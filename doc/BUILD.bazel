@@ -363,9 +363,9 @@ filegroup(
         "test_myst_doc.py",
     ] + glob([
         "source/data/doc_code/working-with-llms/*.py",
-        "source/llm/doc_code/serve/**/*.py",
-        "source/llm/doc_code/serve/**/*.yaml",
-        "source/llm/examples/batch/*.ipynb",
+        "source/serve/llm/doc_code/**/*.py",
+        "source/serve/llm/doc_code/**/*.yaml",
+        "source/data/examples/llm/*.ipynb",
     ]),
     visibility = ["//release:__pkg__"],
 )
