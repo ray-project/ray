@@ -362,7 +362,7 @@ filegroup(
         "test_llm_examples.py",
         "test_myst_doc.py",
     ] + glob([
-        "source/data/doc_code/working-with-llms/*.py",
+        "source/data/llm/doc_code/*.py",
         "source/serve/llm/doc_code/**/*.py",
         "source/serve/llm/doc_code/**/*.yaml",
         "source/data/examples/llm/*.ipynb",
