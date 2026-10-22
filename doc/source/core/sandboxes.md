@@ -690,6 +690,8 @@ volumes:
 
 The role needs `ecr:GetAuthorizationToken`, `ecr:BatchGetImage`, and `ecr:GetDownloadUrlForLayer`, all of which the `AmazonEC2ContainerRegistryReadOnly` managed policy grants.
 
+`image` can also point to a local archive on the node. For `docker save` and OCI image layout archives, Ray applies the layers in order and reads the environment variables and working directory from the image config. Each archive must contain a single image. Other tar archives, such as those created by `docker export`, are treated as flat root filesystems. These have no image config, so pass any required environment variables, including `PATH`, through `env`.
+
 ### Bound the image cache
 
 The cache bounds both EROFS images and downloaded layers so that a node that runs many distinct images doesn't fill its disk. Before each pull, Ray evicts the least recently used layers, then the least recently extracted images until the combined cache fits under the cap and the filesystem that holds the cache has a minimum of free space. Once the pulled image is in the cache, Ray checks the cap again. A sandbox whose image is already cached doesn't pull it, and it evicts only when the filesystem is below that minimum. So the cache still gives way when sandboxes' writable overlays, logs, or spilled objects fill the disk. Images that a running sandbox uses are never evicted. The cap defaults to half of the filesystem and the free-space floor to a tenth of it, the level at which the kubelet starts evicting Pods. Set `RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES` and `RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES` on worker nodes to choose either in bytes, or set both to `0` to disable eviction.
@@ -1067,7 +1069,7 @@ The Ray Sandboxes subsystem has the following layers:
 * **Sandbox actor ({class}`~ray.experimental.sandbox.Sandbox`)**: A Ray actor that serves as a proxy to forward command execution, file I/O, and snapshot checkpointing to the isolated sandbox instance while managing the scheduling and lifecycle of the sandbox.
 * **Sandbox runtime ({class}`~ray.experimental.sandbox.SandboxRuntime`)**: A low-level abstraction that manages the lifecycle, checkpointing, and restoration of local sandboxes, image pulling and caching, and interactions with the execution backend.
 * **gVisor backend (`ray.experimental.sandbox.backend.GVisorSandboxBackend`)**: Executes commands, manages snapshots (`runsc checkpoint` / `runsc restore`), and isolates processes through gVisor's OCI runtime (`runsc`).
-* **Image manager (`ray.experimental.sandbox.image_manager.ImageManager`)**: Automatically pulls container images from sources such as Docker Hub, GHCR, or local tar archives, extracts root filesystems into `/tmp/ray/sandbox/images`, and builds OCI `config.json` runtime specifications.
+* **Image manager (`ray.experimental.sandbox.image_manager.ImageManager`)**: Pulls container images from registries such as Docker Hub or GHCR, or loads them from local `docker save`, OCI image layout, or flat root filesystem archives. It extracts root filesystems into `/tmp/ray/sandbox/images` and builds OCI `config.json` runtime specifications.
 
 ## Security and isolation model
 
