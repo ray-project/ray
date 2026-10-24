@@ -84,6 +84,7 @@ from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
     DEFAULT_BYTES_PER_OUTPUT,
     ResourceBankBase,
+    _prebuffer_blocks_from_object_cap,
 )
 from ray.data._internal.execution.util import memory_string, merge_label_selector
 from ray.data._internal.experimental.execution.actor_only_op_metrics import (
@@ -928,6 +929,27 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # number of object refs on the head node. The bytes cap may stay None,
         # which the pool resolves per actor from its node's object store.
         assert max_num_outputs_per_actor is not None
+
+        # The pull budget subtracts the prebuffer reserve from this cap once a
+        # task starts, so a cap at or below it leaves zero; keep one block.
+        min_num_outputs_per_actor = (
+            _prebuffer_blocks_from_object_cap(
+                raw=self._ray_remote_args.get(
+                    "_actor_generator_backpressure_num_objects"
+                )
+            )
+            + 1
+        )
+        if max_num_outputs_per_actor < min_num_outputs_per_actor:
+            if log_once(f"actor_only_output_count_limit_clamped_{id(self)}"):
+                logger.warning(
+                    f"{self.name}: raising the per-actor output-block cap from "
+                    f"{max_num_outputs_per_actor} to {min_num_outputs_per_actor}, "
+                    "one above the generator's prebuffer reserve, so actors can "
+                    "pull outputs. For a smaller cap, lower "
+                    "DataContext._max_num_blocks_in_streaming_gen_buffer."
+                )
+            max_num_outputs_per_actor = min_num_outputs_per_actor
 
         per_actor_resource_usage = ExecutionResources(
             cpu=self._ray_remote_args.get("num_cpus"),
