@@ -34,11 +34,13 @@ ray_cc_library(
     name = "redis_store_client",
     srcs = [
         "redis_async_context.cc",
+        "redis_auth.cc",
         "redis_context.cc",
         "redis_store_client.cc",
     ],
     hdrs = [
         "redis_async_context.h",
+        "redis_auth.h",
         "redis_context.h",
         "redis_store_client.h",
         "redis_tcp_keepalive.h",
@@ -56,6 +58,7 @@ ray_cc_library(
         "//src/ray/asio:instrumented_io_context",
         "//src/ray/common:ray_config",
         "//src/ray/common:status",
+        "//src/ray/common:status_or",
         "//src/ray/gcs/postable",
         "//src/ray/stats:stats_lib",
         "//src/ray/util:clock",

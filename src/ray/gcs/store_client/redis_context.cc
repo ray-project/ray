@@ -300,6 +300,8 @@ RedisRequestContext::RedisRequestContext(instrumented_io_context &io_service,
       clock_(clock),
       metrics_(metrics) {
   RAY_CHECK(!redis_cmds_.empty());
+  RAY_CHECK_NE(NormalizeRedisCommandLabel(redis_cmds_.front()), "AUTH")
+      << "AUTH must use the dedicated Redis authentication path";
   argc_.reserve(redis_cmds_.size());
   argv_.reserve(redis_cmds_.size());
   for (size_t i = 0; i < redis_cmds_.size(); ++i) {
@@ -551,14 +553,6 @@ void RedisRequestContext::Run() {
   HandleFailure(this, /*reached_redis=*/false, status.message());
 }
 
-#define REDIS_CHECK_ERROR(CONTEXT, REPLY)       \
-  if (REPLY == nullptr) {                       \
-    return Status::RedisError(CONTEXT->errstr); \
-  }                                             \
-  if (REPLY->type == REDIS_REPLY_ERROR) {       \
-    return Status::RedisError(REPLY->str);      \
-  }
-
 namespace {
 
 // The reconnect backoff reuses the command retry settings. A base of 0 keeps
@@ -646,6 +640,7 @@ void RedisContext::Disconnect() {
   reconnecting_ = false;
   reconnect_pending_ = false;
   resolver_.cancel();
+  auth_lifetime_.reset();
   context_.reset();
   redis_async_context_.reset();
   // Drop the retained connection parameters too. If a caller connects this
@@ -654,8 +649,7 @@ void RedisContext::Disconnect() {
   // address and skipped recording the new one.
   address_.clear();
   port_ = 0;
-  username_.clear();
-  password_.clear();
+  reconnect_credentials_ = {};
   enable_ssl_ = false;
   resolved_ip_.clear();
   origin_address_.clear();
@@ -890,53 +884,33 @@ Status ConfigureRedisTcpKeepalive(redisContext *context,
 }  // namespace
 
 Status AuthenticateRedis(redisContext *context,
-                         const std::string &username,
-                         const std::string &password,
+                         const RedisCredentials &credentials,
+                         ClockInterface &clock,
                          int64_t redis_db_probe_timeout_milliseconds) {
-  if (password == "") {
-    RAY_CHECK(username.empty());
+  RAY_RETURN_NOT_OK(ValidateRedisCredentials(credentials, clock.Now()));
+  const auto args = RedisAuthArgs(credentials);
+  if (args.empty()) {
     return Status::OK();
   }
   RAY_RETURN_NOT_OK(SetRedisProbeTimeout(context, redis_db_probe_timeout_milliseconds));
 
-  redisReply *reply;
-  if (username.empty()) {
-    reply = reinterpret_cast<redisReply *>(
-        redisCommand(context, "AUTH %s", password.c_str()));
-  } else {
-    reply = reinterpret_cast<redisReply *>(
-        redisCommand(context, "AUTH %s %s", username.c_str(), password.c_str()));
+  std::vector<const char *> argv;
+  std::vector<size_t> lengths;
+  for (const auto &arg : args) {
+    argv.push_back(arg.data());
+    lengths.push_back(arg.size());
   }
-
-  if (reply == nullptr) {
-    if (context->err == REDIS_ERR_IO && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      return Status::RedisError("Timed out waiting for Redis auth reply");
-    }
+  std::unique_ptr<redisReply, decltype(&freeReplyObject)> reply(
+      static_cast<redisReply *>(
+          redisCommandArgv(context, argv.size(), argv.data(), lengths.data())),
+      freeReplyObject);
+  if (!reply && context->err == REDIS_ERR_IO &&
+      (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    return Status::TimedOut("Timed out waiting for Redis AUTH reply");
   }
-  REDIS_CHECK_ERROR(context, reply);
-
-  freeReplyObject(reply);
+  RAY_RETURN_NOT_OK(RedisAuthReplyStatus(reply.get()));
+  RAY_RETURN_NOT_OK(ValidateRedisCredentials(credentials, clock.Now()));
   RAY_RETURN_NOT_OK(RestoreRedisTimeout(context));
-  return Status::OK();
-}
-
-Status AuthenticateRedis(redisAsyncContext *context,
-                         const std::string &username,
-                         const std::string &password) {
-  if (password == "") {
-    RAY_CHECK(username.empty());
-    return Status::OK();
-  }
-  int status;
-  if (username.empty()) {
-    status = redisAsyncCommand(context, NULL, NULL, "AUTH %s", password.c_str());
-  } else {
-    status = redisAsyncCommand(
-        context, NULL, NULL, "AUTH %s %s", username.c_str(), password.c_str());
-  }
-  if (status == REDIS_ERR) {
-    return Status::RedisError(std::string(context->errstr));
-  }
   return Status::OK();
 }
 
@@ -1168,8 +1142,7 @@ StatusOr<bool> RedisContext::IsRedisSentinel() {
   }
 }
 
-Status RedisContext::ConnectRedisCluster(const std::string &username,
-                                         const std::string &password,
+Status RedisContext::ConnectRedisCluster(RedisAuthProvider &auth_provider,
                                          bool enable_ssl,
                                          const std::string &redis_address) {
   RAY_LOG(INFO) << "Connect to Redis Cluster";
@@ -1210,7 +1183,7 @@ Status RedisContext::ConnectRedisCluster(const std::string &username,
     // Connect to the true leader.
     RAY_LOG(INFO) << "Redis cluster leader is " << BuildAddress(ip, port)
                   << ". Reconnect to it.";
-    return Connect(ip, port, username, password, enable_ssl);
+    return Connect(ip, port, auth_provider, enable_ssl);
   } else {
     RAY_LOG(INFO) << "Redis cluster leader is " << redis_address;
     freeReplyObject(redis_reply);
@@ -1290,8 +1263,7 @@ Status QuerySentinelForPrimary(redisContext *sentinel_context,
 }
 
 Status ConnectRedisSentinel(RedisContext &context,
-                            const std::string &username,
-                            const std::string &password,
+                            RedisAuthProvider &auth_provider,
                             bool enable_ssl) {
   RAY_LOG(INFO) << "Connect to Redis sentinel";
   std::string actual_ip;
@@ -1301,7 +1273,7 @@ Status ConnectRedisSentinel(RedisContext &context,
   RAY_LOG(INFO) << "Connecting to the Redis primary node behind sentinel: "
                 << BuildAddress(actual_ip, actual_port);
   context.Disconnect();
-  return context.Connect(actual_ip, actual_port, username, password, enable_ssl);
+  return context.Connect(actual_ip, actual_port, auth_provider, enable_ssl);
 }
 
 std::vector<std::string> ResolveDNS(instrumented_io_context &io_service,
@@ -1324,8 +1296,16 @@ Status RedisContext::Connect(const std::string &address,
                              const std::string &username,
                              const std::string &password,
                              bool enable_ssl) {
+  StaticRedisAuthProvider auth_provider(username, password);
+  return Connect(address, port, auth_provider, enable_ssl);
+}
+
+Status RedisContext::Connect(const std::string &address,
+                             int port,
+                             RedisAuthProvider &auth_provider,
+                             bool enable_ssl) {
   ++connect_depth_;
-  Status status = ConnectImpl(address, port, username, password, enable_ssl);
+  Status status = ConnectImpl(address, port, auth_provider, enable_ssl);
   // Leave before posting, so the posted handler sees connect_depth_ == 0.
   if (--connect_depth_ == 0 && dropped_while_connecting_.exchange(false) && status.ok()) {
     io_service_.post(
@@ -1342,8 +1322,7 @@ Status RedisContext::Connect(const std::string &address,
 
 Status RedisContext::ConnectImpl(const std::string &address,
                                  int port,
-                                 const std::string &username,
-                                 const std::string &password,
+                                 RedisAuthProvider &auth_provider,
                                  bool enable_ssl) {
   // Connect to the leader of the Redis cluster:
   //   1. Resolve the ip address from domain name.
@@ -1361,6 +1340,10 @@ Status RedisContext::ConnectImpl(const std::string &address,
 
   RAY_CHECK(!context_);
   RAY_CHECK(!redis_async_context_);
+  auto credentials = AcquireRedisCredentials(auth_provider, clock_);
+  if (!credentials.ok()) {
+    return credentials.status();
+  }
   // Reject a bad keepalive configuration before touching the network, so it
   // surfaces as itself rather than as a Redis connectivity error after DNS
   // resolution and the connect-retry budget.
@@ -1408,13 +1391,18 @@ Status RedisContext::ConnectImpl(const std::string &address,
     }
   }
   if (auto status = AuthenticateRedis(
-          context_.get(), username, password, redis_db_probe_timeout_milliseconds_);
+          context_.get(), *credentials, clock_, redis_db_probe_timeout_milliseconds_);
       !status.ok()) {
     Disconnect();
     return status;
   }
 
   // Connect to async context
+  credentials = AcquireRedisCredentials(auth_provider, clock_);
+  if (!credentials.ok()) {
+    Disconnect();
+    return credentials.status();
+  }
   std::unique_ptr<redisAsyncContext, RedisContextDeleter> async_context;
   {
     auto resp =
@@ -1437,11 +1425,6 @@ Status RedisContext::ConnectImpl(const std::string &address,
       return status;
     }
   }
-  if (auto status = AuthenticateRedis(async_context.get(), username, password);
-      !status.ok()) {
-    Disconnect();
-    return status;
-  }
   redis_async_context_.reset(
       new RedisAsyncContext(io_service_, std::move(async_context)));
   redis_async_context_->SetDisconnectHandler([this] { OnAsyncDisconnected(); });
@@ -1457,7 +1440,7 @@ Status RedisContext::ConnectImpl(const std::string &address,
     // The nested Connect() below records the primary's own address. Remember
     // that we got there through a Sentinel, and at which address, so a
     // reconnect can ask again instead of dialling a demoted node.
-    status = ConnectRedisSentinel(*this, username, password, enable_ssl);
+    status = ConnectRedisSentinel(*this, auth_provider, enable_ssl);
     if (status.ok()) {
       via_sentinel_ = true;
       origin_address_ = address;
@@ -1465,7 +1448,7 @@ Status RedisContext::ConnectImpl(const std::string &address,
     }
   } else {
     status = ConnectRedisCluster(
-        username, password, enable_ssl, BuildAddress(ip_addresses[0], port));
+        auth_provider, enable_ssl, BuildAddress(ip_addresses[0], port));
   }
   // Reset partial state on failure so a later attempt (e.g. an in-place
   // reconnect) starts from the clean precondition checked at the top.
@@ -1480,8 +1463,7 @@ Status RedisContext::ConnectImpl(const std::string &address,
   if (address_.empty()) {
     address_ = address;
     port_ = port;
-    username_ = username;
-    password_ = password;
+    reconnect_credentials_ = *credentials;
     enable_ssl_ = enable_ssl;
     resolved_ip_ = ip_addresses[0];
     // This context is the final one, so let hiredis drive it now and not
@@ -1494,6 +1476,19 @@ Status RedisContext::ConnectImpl(const std::string &address,
     redis_async_context_->WithRawContextLocked([this](redisAsyncContext *raw) {
       SetConnectionCallbacks(raw, redis_async_context_.get());
     });
+    auth_lifetime_ = std::make_shared<char>();
+    const std::weak_ptr<char> lifetime = auth_lifetime_;
+    if (!credentials->secret.empty()) {
+      redis_async_context_->Authenticate(
+          *credentials,
+          clock_,
+          redis_db_probe_timeout_milliseconds_,
+          [lifetime](Status auth) {
+            if (!lifetime.expired() && !auth.IsDisconnected()) {
+              RAY_CHECK_OK(auth) << "Redis async authentication failed.";
+            }
+          });
+    }
     if (async_connected_hook_for_testing_) {
       std::exchange(async_connected_hook_for_testing_, nullptr)(*redis_async_context_);
     }
@@ -1591,8 +1586,8 @@ Status RedisContext::RefreshPrimaryFromSentinel(const std::string &sentinel_ip) 
           absl::StrCat("Failed to setup encrypted redis: ", sentinel_context->errstr));
     }
   }
-  RAY_RETURN_NOT_OK(
-      AuthenticateRedis(sentinel_context.get(), username_, password_, timeout_ms));
+  RAY_RETURN_NOT_OK(AuthenticateRedis(
+      sentinel_context.get(), reconnect_credentials_, clock_, timeout_ms));
 
   // AuthenticateRedis restores the socket to no-timeout (and skips the setup
   // entirely without a password), so bound the query ourselves. The context is
@@ -1630,6 +1625,7 @@ struct ReconnectProbe {
 }  // namespace
 
 Status RedisContext::ConnectToResolvedAddress() {
+  RAY_RETURN_NOT_OK(ValidateRedisCredentials(reconnect_credentials_, clock_.Now()));
   auto resp =
       ConnectWithoutRetries<redisAsyncContext>(resolved_ip_, port_, redisAsyncConnect);
   RAY_RETURN_NOT_OK(resp.first);
@@ -1648,23 +1644,24 @@ Status RedisContext::ConnectToResolvedAddress() {
   // AUTH goes out; a reconnect has no such probe. Send AUTH with a reply
   // callback, so a promoted primary that rejects the credentials reads as a
   // failed attempt instead of a "Reconnected" log followed by -NOAUTH replies.
-  if (!password_.empty()) {
+  const auto auth_args = RedisAuthArgs(reconnect_credentials_);
+  if (!auth_args.empty()) {
     auto *probe = new ReconnectProbe{this, std::weak_ptr<bool>(alive_)};
-    int auth_status = username_.empty()
-                          ? redisAsyncCommand(async_context.get(),
-                                              &RedisContext::ReconnectAuthCallback,
-                                              probe,
-                                              "AUTH %s",
-                                              password_.c_str())
-                          : redisAsyncCommand(async_context.get(),
-                                              &RedisContext::ReconnectAuthCallback,
-                                              probe,
-                                              "AUTH %s %s",
-                                              username_.c_str(),
-                                              password_.c_str());
+    std::vector<const char *> argv;
+    std::vector<size_t> lengths;
+    for (const auto &arg : auth_args) {
+      argv.push_back(arg.data());
+      lengths.push_back(arg.size());
+    }
+    const int auth_status = redisAsyncCommandArgv(async_context.get(),
+                                                  &RedisContext::ReconnectAuthCallback,
+                                                  probe,
+                                                  argv.size(),
+                                                  argv.data(),
+                                                  lengths.data());
     if (auth_status == REDIS_ERR) {
       delete probe;
-      return Status::RedisError(std::string(async_context->errstr));
+      return Status::RedisError("Failed to submit Redis reconnect AUTH");
     }
   }
 
@@ -1726,11 +1723,17 @@ void RedisContext::ReconnectAuthCallback(redisAsyncContext *async_context,
   // No reply means the connection died first, and the disconnect callback
   // drives the retry. Success needs no action: the check queued behind AUTH
   // decides the attempt.
-  if (reply == nullptr || reply->type != REDIS_REPLY_ERROR) {
+  if (reply == nullptr) {
     return;
   }
-  RAY_LOG(WARNING) << "Redis rejected AUTH after a reconnect: " << reply->str
-                   << ". Tearing this connection down and retrying.";
+  if (RedisAuthReplyStatus(reply).ok() &&
+      ValidateRedisCredentials(probe->context->reconnect_credentials_,
+                               probe->context->clock_.Now())
+          .ok()) {
+    return;
+  }
+  RAY_LOG(WARNING)
+      << "Redis reconnect AUTH failed. Tearing this connection down and retrying.";
   // Runs from inside a hiredis callback, where redisAsyncDisconnect is the
   // sanctioned teardown: it completes after the callback returns and then
   // invokes the disconnect callback, which schedules the next attempt.

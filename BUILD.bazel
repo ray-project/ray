@@ -335,6 +335,55 @@ pkg_files(
     visibility = ["//visibility:private"],
 )
 
+pkg_files(
+    name = "azure_redis_auth_files",
+    srcs = ["//src/ray/gcs/azure_redis_auth"],
+    attributes = pkg_attributes(mode = "755"),
+    prefix = "ray/core/src/ray/gcs",
+    visibility = ["//visibility:private"],
+)
+
+pkg_zip(
+    name = "azure_redis_auth_pkg_zip",
+    srcs = [
+        ":azure_redis_auth_files",
+        ":entra_azure_license",
+        ":entra_curl_license",
+        ":entra_openssl_license",
+    ],
+    out = "azure_redis_auth_pkg.zip",
+    visibility = ["//visibility:private"],
+)
+
+pkg_files(
+    name = "entra_azure_license",
+    srcs = ["@com_github_azure_azure_sdk_for_cpp//:LICENSE.txt"],
+    prefix = "ray/core/src/ray/gcs/azure_redis_auth_licenses/azure",
+    visibility = ["//visibility:private"],
+)
+
+pkg_files(
+    name = "entra_curl_license",
+    srcs = ["@com_github_curl_curl//:COPYING"],
+    prefix = "ray/core/src/ray/gcs/azure_redis_auth_licenses/curl",
+    visibility = ["//visibility:private"],
+)
+
+pkg_files(
+    name = "entra_openssl_license",
+    srcs = ["@entra_openssl//:LICENSE.txt"],
+    prefix = "ray/core/src/ray/gcs/azure_redis_auth_licenses/openssl",
+    visibility = ["//visibility:private"],
+)
+
+py_binary(
+    name = "gen_azure_redis_auth_pkg",
+    srcs = ["gen_azure_redis_auth_pkg.py"],
+    data = [":azure_redis_auth_pkg_zip"],
+    visibility = ["//visibility:private"],
+    deps = ["//bazel:gen_extract"],
+)
+
 pkg_zip(
     name = "ray_pkg_zip",
     srcs = [

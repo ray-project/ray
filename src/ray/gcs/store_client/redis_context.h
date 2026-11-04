@@ -30,6 +30,7 @@
 #include "ray/common/status.h"
 #include "ray/common/status_or.h"
 #include "ray/gcs/store_client/redis_async_context.h"
+#include "ray/gcs/store_client/redis_auth.h"
 #include "ray/observability/metric_interface.h"
 #include "ray/stats/metric.h"
 #include "ray/stats/tag_defs.h"
@@ -308,6 +309,15 @@ class RedisContext {
                  const std::string &password,
                  bool enable_ssl = false);
 
+  /// Acquires current credentials for each socket, including topology redirects.
+  /// Like the static overload, this is synchronous bootstrap and async AUTH
+  /// submission, not a notification of async connection readiness.
+  /// The provider is borrowed only for the duration of this call.
+  Status Connect(const std::string &address,
+                 int port,
+                 RedisAuthProvider &auth_provider,
+                 bool enable_ssl = false);
+
   /// Disconnect from the server.
   void Disconnect();
 
@@ -367,8 +377,7 @@ class RedisContext {
   /// The body of Connect(). Connect() wraps it to track connect_depth_.
   Status ConnectImpl(const std::string &address,
                      int port,
-                     const std::string &username,
-                     const std::string &password,
+                     RedisAuthProvider &auth_provider,
                      bool enable_ssl);
 
   /// Called when hiredis reports the async connection was lost. Runs from
@@ -451,8 +460,7 @@ class RedisContext {
 
   StatusOr<bool> IsRedisSentinel();
 
-  Status ConnectRedisCluster(const std::string &username,
-                             const std::string &password,
+  Status ConnectRedisCluster(RedisAuthProvider &auth_provider,
                              bool enable_ssl,
                              const std::string &redis_address);
 
@@ -470,13 +478,13 @@ class RedisContext {
   redisSSLContext *ssl_context_;
   std::unique_ptr<RedisAsyncContext> redis_async_context_;
   int64_t redis_db_probe_timeout_milliseconds_;
+  std::shared_ptr<char> auth_lifetime_;
 
   /// Connection parameters retained from the last successful Connect() so the
   /// async connection can be re-established without a caller.
   std::string address_;
   int port_ = 0;
-  std::string username_;
-  std::string password_;
+  RedisCredentials reconnect_credentials_;
   bool enable_ssl_ = false;
   /// The resolved address actually connected to. Reused on reconnect.
   std::string resolved_ip_;

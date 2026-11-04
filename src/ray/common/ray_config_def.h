@@ -388,7 +388,7 @@ RAY_CONFIG(int, worker_niceness, 15)
 RAY_CONFIG(int64_t, redis_db_connect_retries, 120)
 RAY_CONFIG(int64_t, redis_db_connect_wait_milliseconds, 500)
 
-/// Timeout for synchronous Redis probe commands issued while initializing GCS storage.
+/// Timeout for synchronous Redis bootstrap probes and asynchronous AUTH responses.
 RAY_CONFIG(int64_t, redis_db_probe_timeout_milliseconds, 30000)
 
 /// Whether the GCS records per-command Redis payload byte metrics

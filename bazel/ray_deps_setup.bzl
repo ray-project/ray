@@ -435,6 +435,27 @@ def ray_deps_setup():
         url = "https://github.com/google/boringssl/archive/2ff4b968a7e0cfee66d9f151cb95635b43dc1d5b.tar.gz",
     )
 
+    auto_http_archive(
+        name = "entra_openssl",
+        build_file = "@io_ray//bazel:azure_openssl.BUILD",
+        url = "https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz",
+        sha256 = "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a",
+    )
+
+    auto_http_archive(
+        name = "com_github_curl_curl",
+        build_file = "@io_ray//bazel:curl.BUILD",
+        url = "https://curl.se/download/curl-8.17.0.tar.xz",
+        sha256 = "955f6e729ad6b3566260e8fef68620e76ba3c31acf0a18524416a185acf77992",
+    )
+
+    auto_http_archive(
+        name = "com_github_azure_azure_sdk_for_cpp",
+        build_file = "@io_ray//bazel:azure_sdk.BUILD",
+        url = "https://github.com/Azure/azure-sdk-for-cpp/archive/refs/tags/azure-identity_1.13.3.tar.gz",
+        sha256 = "4e83559e53b475e25f6a142604a477609b271111982bd2c88c8a4fe371338fcc",
+    )
+
     # The protobuf version we use to auto generate python and java code.
     # This can be different from the protobuf version that Ray core uses internally.
     # Generally this should be a lower version since protobuf guarantees that
