@@ -388,12 +388,12 @@ class DeploymentAutoscalingState:
 
         self._deployment_info = info
         self._config = config
-        # Apply default autoscaling config to the policy
-        self._policy = _apply_autoscaling_config(
-            _resolve_policy_callable(self._config.policy)
-        )
         gang_size = getattr(
             info.deployment_config.gang_scheduling_config, "gang_size", None
+        )
+        # Apply default autoscaling config to the policy
+        self._policy = _apply_autoscaling_config(
+            _resolve_policy_callable(self._config.policy), gang_size=gang_size or 1
         )
         if gang_size is not None and gang_size > 1:
             self._policy = GangSchedulingAutoscalingPolicy(self._policy, gang_size)
