@@ -100,7 +100,10 @@ class JSONFormatter(AbstractFormatter):
         record_format_attrs = self.generate_record_format_attrs(
             record, exclude_default_standard_attrs=False
         )
-        return json.dumps(record_format_attrs)
+        # Encode values that JSON cannot represent (for example a datetime passed
+        # in `extra`) with `str()`, as `TextFormatter` does, instead of dropping
+        # the whole record.
+        return json.dumps(record_format_attrs, default=str)
 
 
 class TextFormatter(AbstractFormatter):
