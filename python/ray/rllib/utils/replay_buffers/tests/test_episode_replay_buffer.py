@@ -86,6 +86,36 @@ class TestEpisodeReplayBuffer(unittest.TestCase):
             == {"3", "4", "5", "6", "7", "8", "9", "G"}
         )
 
+    def test_evict_episode_whose_latest_chunk_is_last_added(self):
+        """Evicts the oldest episode right after one of its chunks was added.
+
+        The chunk's timestep indices sit at the very end of the buffer's index
+        list, which must not break the eviction logic.
+        """
+        buffer = EpisodeReplayBuffer(capacity=25)
+
+        def _chunk(id_, t_started, length):
+            eps = SingleAgentEpisode(
+                id_=id_, observations=[float(t_started)], t_started=t_started
+            )
+            for t in range(length):
+                eps.add_env_step(float(t_started + t + 1), 0, 1.0)
+            return eps
+
+        # Two ongoing episodes (e.g. from two vectorized sub-envs).
+        buffer.add([_chunk("A", 0, 10), _chunk("B", 0, 10)])
+        # The next chunk of the oldest episode "A" pushes the buffer over capacity
+        # and evicts "A" itself.
+        buffer.add([_chunk("A", 10, 10)])
+
+        self.assertEqual(buffer.get_num_episodes(), 1)
+        self.assertEqual({eps.id_ for eps in buffer.episodes}, {"B"})
+        self.assertEqual(buffer.get_num_timesteps(), 10)
+        self.assertEqual(sorted(i[1] for i in buffer._indices), list(range(10)))
+        # Sampling still works and only returns data from "B".
+        batch = buffer.sample(batch_size_B=4, batch_length_T=3)
+        self.assertEqual(batch["obs"].shape, (4, 3))
+
     def test_episode_replay_buffer_sample_logic(self):
         """Tests whether batches are correctly formed when sampling from the buffer."""
         buffer = EpisodeReplayBuffer(capacity=10000)
