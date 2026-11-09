@@ -3966,6 +3966,7 @@ def read_mcap(
     include_row_id: bool = False,
     video: Optional[VideoOptions] = None,
     video_topics: Optional[Union[List[str], Set[str]]] = None,
+    read_granularity: Literal["message", "attachment", "metadata"] = "message",
     filesystem: Optional["pyarrow.fs.FileSystem"] = None,
     parallelism: int = -1,
     num_cpus: Optional[float] = None,
@@ -4180,6 +4181,19 @@ def read_mcap(
             ``CompressedVideo`` and ``CompressedImage`` in their ROS 1, ROS 2 and
             protobuf names, and ROS's ``sensor_msgs`` ``CompressedImage``. A
             listed topic's codec is read from its payloads.
+        read_granularity: What one row is. ``"message"`` (the default) is one
+            message per row. ``"attachment"`` and ``"metadata"`` return the files'
+            Attachment or Metadata records, one per row. An attachment row has
+            ``path``, ``name``, ``media_type``, ``log_time``, ``create_time`` and
+            ``data``. A metadata row has ``path``, ``name`` and ``metadata``, a
+            ``map<string, string>``. ``topics``, ``message_types``,
+            ``include_paths`` and ``include_metadata=False`` do not apply to
+            these two, and ``time_range`` applies only to attachments. Records
+            are read by byte offset from the summary's index. A read task takes
+            records up to the read-task budget, counting each at three times its
+            size for the memory reading it takes, from at most 16 files
+            (``RAY_DATA_MCAP_RECORD_FILES_PER_READ_TASK``). Requires the V2
+            datasource.
         filesystem: The PyArrow filesystem implementation to read from.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
@@ -4244,6 +4258,7 @@ def read_mcap(
             message_types=message_types,
             log_time_order=log_time_order,
             include_row_id=include_row_id,
+            read_granularity=read_granularity,
             partition_filter=partition_filter,
             partitioning=partitioning,
             include_paths=include_paths,
@@ -4339,6 +4354,7 @@ def read_mcap(
             log_time_order=log_time_order,
             include_row_id=include_row_id,
             include_paths=include_paths,
+            read_granularity=read_granularity,
             filesystem=filesystem,
             partitioning=partitioning,
             partition_filter=partition_filter,
@@ -4363,10 +4379,11 @@ def read_mcap(
             partition_filter=partition_filter,
         )
 
-    if not log_time_order or include_row_id:
+    if not log_time_order or include_row_id or read_granularity != "message":
         raise NotImplementedError(
-            "`log_time_order=False`, `include_row_id` and a checkpoint keyed on "
-            "`row_id` on `read_mcap` require the V2 datasource. Enable it with "
+            "`log_time_order=False`, `include_row_id`, a checkpoint keyed on "
+            "`row_id` and `read_granularity` on `read_mcap` require the V2 "
+            "datasource. Enable it with "
             "`ray.data.DataContext.get_current().use_datasource_v2 = True` "
             "(or set RAY_DATA_USE_DATASOURCE_V2=1)."
         )
