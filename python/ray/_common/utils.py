@@ -110,6 +110,12 @@ def import_module_and_attr(
         module_name, attr_name = full_path.split(":")
     else:
         last_period_idx = full_path.rfind(".")
+        if last_period_idx == -1:
+            raise ValueError(
+                f'Got invalid import path "{full_path}". An import path must '
+                "separate the module from the attribute with a dot or a colon, "
+                'for example "module.attr" or "module:attr".'
+            )
         module_name = full_path[:last_period_idx]
         attr_name = full_path[last_period_idx + 1 :]
     module = importlib.import_module(module_name)

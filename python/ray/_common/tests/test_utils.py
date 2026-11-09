@@ -21,6 +21,7 @@ from ray._common.utils import (
     get_cgroup_aware_swap_memory,
     get_or_create_event_loop,
     get_system_memory,
+    import_attr,
     load_class,
     run_background_task,
     try_to_create_directory,
@@ -270,6 +271,18 @@ class TestLoadClass:
         """Test error handling for nonexistent attributes."""
         with pytest.raises(AttributeError):
             load_class("os.NonexistentClass")
+
+
+class TestImportAttr:
+    """Tests for the import_attr utility function."""
+
+    @pytest.mark.parametrize("path", ["os.path.join", "os.path:join"])
+    def test_import_attr(self, path):
+        assert import_attr(path) is os.path.join
+
+    def test_path_without_separator_error(self):
+        with pytest.raises(ValueError, match='invalid import path "app"'):
+            import_attr("app")
 
 
 class TestGetSystemMemory:
