@@ -505,11 +505,21 @@ def _get_ray_resources_from_group_spec(
     node_selector, annotations = _get_pod_scheduling_metadata(group_spec)
     base_resources = dict(resources)
     derived_resource_owners: Dict[str, str] = {}
+    container_limits = _get_container_limits(k8s_resources)
     for accelerator_manager in sorted(
         get_all_accelerator_managers(), key=lambda m: m.__name__
     ):
-        additional = accelerator_manager.get_node_group_additional_resources(
-            dict(base_resources), node_selector, annotations, group_name=group_name
+        additional = dict(
+            accelerator_manager.get_node_group_resources_from_container_limits(
+                container_limits
+            )
+            or {}
+        )
+        additional.update(
+            accelerator_manager.get_node_group_additional_resources(
+                dict(base_resources), node_selector, annotations, group_name=group_name
+            )
+            or {}
         )
         if additional:
             for key, val in additional.items():
@@ -743,6 +753,20 @@ def _round_up_k8s_quantity(quantity: str) -> int:
     resource_decimal: decimal.Decimal = utils.parse_quantity(quantity)
     rounded = resource_decimal.to_integral_value(rounding=decimal.ROUND_UP)
     return int(rounded)
+
+
+def _get_container_limits(k8s_resources: Dict[str, Dict[str, str]]) -> Dict[str, int]:
+    """Returns the Ray container's resource limits with quantities rounded up.
+
+    Limits whose quantity can't be parsed are skipped.
+    """
+    container_limits = {}
+    for key, quantity in k8s_resources.get("limits", {}).items():
+        try:
+            container_limits[key] = _round_up_k8s_quantity(quantity)
+        except ValueError:
+            logger.debug("Skipping unparsable K8s limit %s=%s.", key, quantity)
+    return container_limits
 
 
 def _get_custom_resources(
