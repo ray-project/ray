@@ -761,11 +761,7 @@ class DeploymentScheduler:
         topology_spread = getattr(replica_config, "topology_spread", None)
         if topology_spread is not None:
             return topology_spread
-        steers_placement_group = (
-            replica_config.placement_group_bundles is None
-            or replica_config.placement_group_strategy == "STRICT_PACK"
-        )
-        if info.pins_replicas or not steers_placement_group:
+        if info.pins_replicas:
             return None
         return [
             {"label_key": RAY_NODE_ID_LABEL, "min_domains": RAY_SERVE_MIN_REPLICA_NODES}
@@ -999,14 +995,35 @@ class DeploymentScheduler:
                 if scheduling_request.placement_group_strategy
                 else "PACK"
             )
+            bundle_label_selector = (
+                scheduling_request.placement_group_bundle_label_selector
+            )
+            fallback_strategy = None
+            if label_selector_chain:
+                rest = list(
+                    (
+                        bundle_label_selector
+                        or [{}] * len(scheduling_request.placement_group_bundles)
+                    )[1:]
+                )
+                bundle_label_selector = [label_selector_chain[0]] + rest
+                fallback_strategy = [
+                    {"bundle_label_selector": [selector] + rest}
+                    for selector in label_selector_chain[1:]
+                ] or None
             try:
                 per_replica_pg = self._create_placement_group_fn(
                     CreatePlacementGroupRequest(
                         bundles=scheduling_request.placement_group_bundles,
                         strategy=placement_group_strategy,
-                        target_node_id=target_node_id,
+                        target_node_id=(
+                            target_node_id
+                            if placement_group_strategy == "STRICT_PACK"
+                            else None
+                        ),
                         name=scheduling_request.actor_options["name"],
-                        bundle_label_selector=scheduling_request.placement_group_bundle_label_selector,
+                        bundle_label_selector=bundle_label_selector,
+                        fallback_strategy=fallback_strategy,
                     )
                 )
             except Exception:
@@ -1321,9 +1338,7 @@ class DeploymentScheduler:
         return deployment_to_replicas_to_stop
 
     def _use_pack_strategy(self) -> bool:
-        return RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY and not any(
-            d.is_non_strict_pack_pg() for d in self._deployments.values()
-        )
+        return RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY
 
     def _node_scorer(self) -> NodeScorer:
         return PackNodeScorer() if self._use_pack_strategy() else SpreadNodeScorer()
@@ -1501,8 +1516,10 @@ class DeploymentScheduler:
         self, scheduling_request: ReplicaSchedulingRequest, scorer: NodeScorer
     ) -> bool:
         """Whether Serve picks the replica's node instead of Ray Core."""
-        deployment_id = scheduling_request.replica_id.deployment_id
-        return scorer.picks_nodes or bool(self._deployments[deployment_id].rules)
+        info = self._deployments[scheduling_request.replica_id.deployment_id]
+        return bool(info.rules) or (
+            scorer.picks_nodes and not info.is_non_strict_pack_pg()
+        )
 
     def _schedule_one(
         self,
@@ -1569,7 +1586,7 @@ class DeploymentScheduler:
             default_scheduling_strategy=scorer.default_scheduling_strategy,
             target_node_id=target_node,
             label_selector_chain=self._label_selector_chain(
-                scheduling_request, rules, ctx
+                scheduling_request, rules, ctx, target_node
             ),
         )
 
@@ -1612,10 +1629,8 @@ class DeploymentScheduler:
                         scheduling_request.placement_group_bundle_label_selector
                     )
                 else:
-                    # TODO(ryanaoleary@): Support PACK strategy with bundle label selectors.
-                    raise NotImplementedError(
-                        "Placement Group strategy 'PACK' with bundle_label_selector "
-                        "is not yet supported in the Serve scheduler."
+                    primary_labels = (
+                        scheduling_request.placement_group_bundle_label_selector[:1]
                     )
         else:
             # Actor: Use Actor label selector
@@ -1945,12 +1960,13 @@ class DeploymentScheduler:
                 continue
 
             resources = dict(info.required_resources)
+            own_selector = (
+                (info.bundle_label_selector or [{}])[0]
+                if info.placement_group_bundles is not None
+                else info.label_selector or {}
+            )
             selector = merge_selectors(
-                [
-                    info.label_selector or {},
-                    unmet.selector(ctx),
-                    self._compaction_rule.selector(ctx),
-                ]
+                [own_selector, unmet.selector(ctx), self._compaction_rule.selector(ctx)]
             )
             if probe is not None:
                 landed_node = probe.landed_node()
@@ -2079,24 +2095,39 @@ class DeploymentScheduler:
         scheduling_request: ReplicaSchedulingRequest,
         rules: Sequence[SchedulingConstraint],
         ctx: SchedulingContext,
+        target_node: Optional[str] = None,
     ) -> Optional[List[Dict[str, str]]]:
         """The rules as Ray Core label selectors, strictest tier first.
 
-        None when the deployment has no rules or the replica can't be steered.
+        For a placement group the chain is for bundle 0. None when the
+        deployment has no rules or the replica can't be steered.
         """
         if (
             not self._deployments[ctx.deployment_id].rules
-            or scheduling_request.placement_group_bundles is not None
             or scheduling_request.gang_placement_group is not None
             or scheduling_request.target_node_id is not None
         ):
             return None
-        options = scheduling_request.actor_options
-        own_selectors = [options.get("label_selector") or {}] + [
-            fallback.get("label_selector") or {}
-            for fallback in options.get("fallback_strategy") or []
-        ]
         chain: List[Dict[str, str]] = []
+        if scheduling_request.placement_group_bundles is not None:
+            own_selectors = [
+                (scheduling_request.placement_group_bundle_label_selector or [{}])[0]
+            ]
+            if (
+                target_node is not None
+                and scheduling_request.placement_group_strategy != "STRICT_PACK"
+            ):
+                chain.append(
+                    merge_selectors(
+                        [own_selectors[0], {RAY_NODE_ID_LABEL: f"in({target_node})"}]
+                    )
+                )
+        else:
+            options = scheduling_request.actor_options
+            own_selectors = [options.get("label_selector") or {}] + [
+                fallback.get("label_selector") or {}
+                for fallback in options.get("fallback_strategy") or []
+            ]
         for tier in rule_tiers(rules):
             tier_selector = merge_selectors(rule.selector(ctx) for rule in tier)
             for own_selector in own_selectors:
@@ -2441,7 +2472,7 @@ class DeploymentScheduler:
     def _get_deployment_placement_candidates(
         self, deployment: DeploymentSchedulingInfo
     ) -> Optional[List[Tuple[RequestedResources, List[Dict[str, str]]]]]:
-        if deployment.is_gang or deployment.is_non_strict_pack_pg():
+        if deployment.is_gang:
             return None
 
         actor_options: Dict[str, Any] = {}
@@ -2659,6 +2690,8 @@ class DeploymentScheduler:
         `view` must already leave the replica out of its deployment's layout.
         """
         deployment = self._deployments[replica_id.deployment_id]
+        if deployment.is_non_strict_pack_pg():
+            return None
         placement_candidates = self._get_deployment_placement_candidates(deployment)
         if placement_candidates is None:
             return None
