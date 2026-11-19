@@ -135,7 +135,8 @@ class TaskReceiverTest : public ::testing::Test {
                                   std::placeholders::_3,
                                   std::placeholders::_4,
                                   std::placeholders::_5,
-                                  std::placeholders::_6);
+                                  std::placeholders::_6,
+                                  std::placeholders::_7);
     RayConfig::instance().initialize(
         R"({"actor_scheduling_queue_max_reorder_wait_seconds": 1})");
     receiver_ = std::make_unique<TaskReceiver>(
@@ -154,6 +155,7 @@ class TaskReceiverTest : public ::testing::Test {
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>>
           *dynamic_return_objects,
       std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+      std::shared_ptr<RayObject> *streaming_generator_completion_error,
       RepeatedObjectRefCount *borrowed_refs) {
     return Status::OK();
   }

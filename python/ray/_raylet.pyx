@@ -1100,6 +1100,7 @@ cdef class StreamingGeneratorExecutionContext:
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns
         c_bool *is_retryable_error
         c_string *application_error
+        shared_ptr[CRayObject] completion_error
         shared_ptr[CTaskGeneratorBackpressureWaiter] waiter
         # Per-task accounting for the actor-wide cap. NULL when the actor
         # option `_actor_generator_backpressure_num_objects` is disabled
@@ -1251,6 +1252,28 @@ class StreamingGeneratorStats:
     object_creation_dur_s: float
 
 
+cdef shared_ptr[CRayObject] make_serialized_generator_error(
+        shared_ptr[CRayObject] return_obj):
+    """Return an owned, inlined copy of a serialized generator error.
+
+    A streamed exception may live in plasma, and the owner needs its serialized
+    cause to terminate the stream returns that a failed replay never produced,
+    without depending on another object fetch. `RayObject(copy_data=True)` alone
+    does not turn an owning plasma buffer into a local buffer, so the payload is
+    copied into a `LocalMemoryBuffer` explicitly.
+    """
+    assert return_obj.get() != NULL and return_obj.get().GetData().get() != NULL, (
+        "Serialized generator errors must contain data."
+    )
+    return make_shared[CRayObject](
+        dynamic_pointer_cast[CBuffer, LocalMemoryBuffer](
+            make_shared[LocalMemoryBuffer](
+                return_obj.get().GetData().get().Data(),
+                return_obj.get().GetData().get().Size(), True)),
+        return_obj.get().GetMetadata(),
+        return_obj.get().GetNestedRefs(), True)
+
+
 cdef report_streaming_generator_output(
     StreamingGeneratorExecutionContext context,
     output: object,
@@ -1310,6 +1333,8 @@ cdef report_streaming_generator_output(
             &return_objs,
             context.application_error)
         output_error_reported = True
+        context.completion_error = make_serialized_generator_error(
+            return_objs.back().second)
 
     # Del output here so that we can GC the memory
     # usage asap.
@@ -1386,6 +1411,10 @@ cdef report_streaming_generator_exception(
         context.is_retryable_error,
         context.application_error
     )
+
+    # Carry an owned, inlined copy for the dedicated reply field. The owner only acts
+    # on it for a lineage replay; a plain retry keeps the generator's None return.
+    context.completion_error = make_serialized_generator_error(return_objs[0].second)
 
     # Del exception here so that we can GC the memory
     # usage asap.
@@ -2077,6 +2106,7 @@ cdef void execute_task(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
         c_string *application_error,
@@ -2292,7 +2322,17 @@ cdef void execute_task(
                         else:
                             execute_streaming_generator_sync(context)
 
-                        # Streaming generator output is not used, so set it to None.
+                        # Keep the static None completion value: the owner cannot
+                        # distinguish a plain retry from a lineage replay, and only
+                        # the latter should observe this error. Report it out of
+                        # band instead, so the owner can terminate the stream
+                        # returns that a failed replay never produced.
+                        if (is_reattempt and
+                                (<StreamingGeneratorExecutionContext>context)
+                                .completion_error.get() != NULL):
+                            streaming_generator_completion_error[0] = (
+                                <StreamingGeneratorExecutionContext>context
+                            ).completion_error
                         outputs = None
 
                     next_breakpoint = (
@@ -2453,6 +2493,19 @@ cdef void execute_task(
                         f"{returns[0].size()} return values already created. "
                         "This should only occur when using generator tasks.\n"
                         "See https://github.com/ray-project/ray/issues/28689.")
+            # A failure before the generator executor starts (for example a failed
+            # by-reference dependency) reports no stream item at all, so the owner
+            # needs this error to terminate the replay's missing stream returns. A
+            # retryable error is retried instead and never reaches the owner as a
+            # completion, so it is not carried here.
+            if (is_reattempt and is_streaming_generator
+                    and not is_retryable_error[0]
+                    and num_errors_stored > 0
+                    and returns[0].size() > 0
+                    and returns[0][0].second.get() != NULL):
+                streaming_generator_completion_error[0] = (
+                    make_serialized_generator_error(returns[0][0].second)
+                )
         finally:
             # exit_actor() sets a worker-wide flag that every task must check, so
             # that the worker exits even when exit_actor() is called from a
@@ -2481,6 +2534,7 @@ cdef execute_task_with_cancellation_handler(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
         c_string *application_error,
@@ -2578,6 +2632,7 @@ cdef execute_task_with_cancellation_handler(
                      returns,
                      dynamic_returns,
                      streaming_generator_returns,
+                     streaming_generator_completion_error,
                      is_retryable_error,
                      actor_repr_name,
                      application_error,
@@ -2700,6 +2755,7 @@ cdef CRayStatus task_execution_handler(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         shared_ptr[LocalMemoryBuffer] &creation_task_exception_pb_bytes,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
@@ -2747,6 +2803,7 @@ cdef CRayStatus task_execution_handler(
                             returns,
                             dynamic_returns,
                             streaming_generator_returns,
+                            streaming_generator_completion_error,
                             is_retryable_error,
                             actor_repr_name,
                             application_error,

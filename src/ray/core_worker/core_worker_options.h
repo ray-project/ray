@@ -54,6 +54,10 @@ struct CoreWorkerOptions {
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *returns,
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *dynamic_returns,
       std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+      // Serialized exception of a failed streaming generator attempt with
+      // attempt_number > 0. Populated by the Python worker only; other language
+      // workers leave it null.
+      std::shared_ptr<RayObject> *streaming_generator_completion_error,
       std::shared_ptr<LocalMemoryBuffer> &creation_task_exception_pb_bytes,
       bool *is_retryable_error,
       // Human-readable name for the actor class.

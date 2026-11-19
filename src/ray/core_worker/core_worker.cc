@@ -507,7 +507,8 @@ CoreWorker::CoreWorker(
                                   std::placeholders::_6,
                                   std::placeholders::_7,
                                   std::placeholders::_8,
-                                  std::placeholders::_9);
+                                  std::placeholders::_9,
+                                  std::placeholders::_10);
     actor_task_execution_arg_waiter_ = std::make_unique<ActorTaskExecutionArgWaiter>(
         [this](const std::vector<rpc::ObjectReference> &args,
                const std::vector<bool> &is_move,
@@ -3143,6 +3144,7 @@ Status CoreWorker::ExecuteTask(
     std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *return_objects,
     std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>> *dynamic_return_objects,
     std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+    std::shared_ptr<RayObject> *streaming_generator_completion_error,
     ReferenceCounterInterface::ReferenceTableProto *borrowed_refs,
     bool *is_retryable_error,
     std::string *actor_repr_name,
@@ -3318,6 +3320,7 @@ Status CoreWorker::ExecuteTask(
       return_objects,
       dynamic_return_objects,
       streaming_generator_returns,
+      streaming_generator_completion_error,
       creation_task_exception_pb_bytes,
       is_retryable_error,
       actor_repr_name,
