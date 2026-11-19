@@ -2806,6 +2806,10 @@ class Dataset:
             With replicated splits, filling a batch on one logical split can require
             buffering blocks for another beyond the object-store budget. Sustained
             differences in rows consumed per step can stall a training barrier.
+            With ``equal=True``, the splitter can also buffer input while waiting
+            for enough rows to balance the splits. If an iterator materializes
+            its split, this can include a long run of empty blocks whose
+            destination depends on later rows.
 
         Examples:
 

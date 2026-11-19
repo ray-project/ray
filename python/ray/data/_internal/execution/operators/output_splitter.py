@@ -250,10 +250,24 @@ class OutputSplitter(InternalQueueOperatorMixin, PhysicalOperator):
         if (
             num_rows == 0
             and self.batch_readers
-            and len(self.batch_readers) == self.num_output_splits()
             and all(b.metadata.num_rows == 0 for b in bundle.blocks)
         ):
-            return
+            if len(self.batch_readers) == self.num_output_splits():
+                return
+            if (
+                self._equal
+                and not self._locality_hints
+                and self._buffer
+                and self._select_next_output_index() == 0
+                and all(
+                    i in self.batch_readers
+                    for i in range(self.consumers_per_split, self.num_output_splits())
+                )
+            ):
+                # Giving the blocked FIFO head to split 0 leaves too few earlier
+                # rows to equalize it again before this empty bundle. At EOF
+                # split 0's allocation fits entirely within the blocked head.
+                return
         self._buffer.add(bundle)
         self._metrics.on_input_queued(bundle, input_index=0)
         # Try dispatch buffered bundles

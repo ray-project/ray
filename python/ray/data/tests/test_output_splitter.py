@@ -105,6 +105,44 @@ def test_replicated_split_reuses_block_refs(ray_start_regular_shared, batch_read
         assert deliveries[slot] == expected
 
 
+@pytest.mark.parametrize("exact_slot,locality", [(0, False), (2, False), (0, True)])
+@pytest.mark.parametrize("add_last_row", [True, False])
+def test_equal_split_empty_block_lookahead(
+    ray_start_regular_shared, monkeypatch, exact_slot, locality, add_last_row
+):
+    ctx = DataContext.get_current()
+    first, empty, last = make_ref_bundles([[0], [], [1]])
+    op = OutputSplitter(
+        InputDataBuffer(ctx, [first, empty, last]),
+        2,
+        equal=True,
+        data_context=ctx,
+        consumers_per_split=2,
+        locality_hints=["local", "remote"] if locality else None,
+    )
+    if locality:
+        # The first rank can prefer the empty block over the earlier nonempty one.
+        monkeypatch.setattr(
+            op, "_get_locations", lambda b: ["local"] if b is empty else []
+        )
+    op.batch_readers = set(range(4)) - {exact_slot}
+    op.start(ExecutionOptions(), noop_counter())
+    op.add_input(first, 0)
+    op.add_input(empty, 0)
+    assert list(op._buffer) == ([first, empty] if exact_slot == 2 else [first])
+    if add_last_row:
+        op.add_input(last, 0)
+    op.all_inputs_done()
+    refs = []
+    while op.has_next():
+        out = op.get_next()
+        if out.output_split_idx == exact_slot:
+            refs.extend(out.block_refs)
+    assert (empty.block_refs[0] in refs) == (
+        locality or (exact_slot == 2 and add_last_row)
+    )
+
+
 @pytest.mark.parametrize("equal", [False, True])
 @pytest.mark.parametrize("random_seed", list(range(10)))
 def test_split_operator_random(ray_start_regular_shared, equal, random_seed):
