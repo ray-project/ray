@@ -3220,7 +3220,8 @@ def read_orc(
         If you encounter a DataSourceV2 limitation, use the V1 reader by
         setting ``ray.data.DataContext.get_current().use_datasource_v2 = False``,
         or ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray. This shared setting also affects ``read_parquet()``.
+        Ray. This shared setting also affects ``read_parquet()`` and
+        ``read_delta()``.
 
     Examples:
         Read an ORC file in remote storage or local storage.
@@ -6917,6 +6918,26 @@ def read_delta(
         ``name`` or ``id``) aren't supported yet, and ``read_delta`` raises
         ``NotImplementedError`` for them.
 
+    .. note::
+
+        ``read_delta`` reads through the DataSourceV2 pipeline. It opens the
+        table once, on the driver, when ``read_delta`` is called, which pins
+        the version, loads the file list in the background, skips files using
+        the statistics in the Delta log, and splits files into row-group read
+        units. It raises ``NotImplementedError`` for tables that need a reader
+        feature other than ``timestampNtz``, or that have binary partition
+        columns, and ``ValueError`` if ``include_paths`` would replace the
+        table's own ``path`` column or, once the dataset runs, if the log
+        names data files outside the table directory, as a shallow clone's
+        does. The driver and the worker nodes need read access to the table;
+        credentials in ``storage_options`` are passed to the Ray tasks that
+        list and read its files. To read with the V1
+        reader, set
+        ``ray.data.DataContext.get_current().use_datasource_v2 = False`` (or
+        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
+        Ray). This shared setting also affects ``read_parquet()`` and
+        ``read_orc()``.
+
     Examples:
 
         Read a local Delta table:
@@ -7085,7 +7106,7 @@ def read_delta(
     )
 
     ctx = DataContext.get_current()
-    if ctx.use_datasource_v2 and ctx._use_delta_datasource_v2:
+    if ctx.use_datasource_v2:
         check_delta_scan_options(arrow_parquet_args)
         # Opens the table once, and puts its file list in the object store for
         # the listing.
