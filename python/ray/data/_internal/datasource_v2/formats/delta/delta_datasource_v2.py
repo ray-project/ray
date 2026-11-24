@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    AbstractSet,
     Any,
     Dict,
     List,
@@ -33,6 +34,10 @@ from typing_extensions import override
 import ray
 from ray._common.utils import env_integer
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
+from ray.data._internal.datasource_v2.formats.delta.delta_column_mapping import (
+    DeltaColumnMapping,
+    column_mapping_mode,
+)
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
     DeltaFileIndexer,
     DeltaTableSnapshot,
@@ -80,8 +85,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# ``delta.columnMapping.mode`` values this reader handles.
+_SUPPORTED_COLUMN_MAPPING_MODES = frozenset({"none", "name"})
+
 # Reader features this reader handles. ``columnMapping`` only with the mapping
-# mode ``none``, which ``check_column_mapping`` checks.
+# modes above, which ``check_column_mapping`` checks.
 #
 # `v2Checkpoint` only changes how the log is stored: checkpoints can list the
 # data files in sidecar files. deltalake replays them when it lists the add
@@ -142,8 +150,11 @@ def check_deltalake_version(installed: str) -> None:
         )
 
 
-def check_column_mapping(configuration: Optional[Mapping[str, str]]) -> None:
-    """Raise if a Delta table uses column mapping, for both readers.
+def check_column_mapping(
+    configuration: Optional[Mapping[str, str]],
+    supported_modes: AbstractSet[str] = frozenset({"none"}),
+) -> None:
+    """Raise if a Delta table uses a column mapping mode a reader can't read.
 
     The data files of a column-mapped table name their columns with physical
     names (such as ``col-<uuid>``) that only the log maps to the table's
@@ -153,13 +164,15 @@ def check_column_mapping(configuration: Optional[Mapping[str, str]]) -> None:
 
     Args:
         configuration: The table's ``Metadata.configuration``.
+        supported_modes: The modes the reader reads. The V1 reader reads only
+            ``none``.
 
     Raises:
         NotImplementedError: If ``delta.columnMapping.mode`` is set to a mode
-            other than ``none``.
+            not in ``supported_modes``.
     """
-    mode = (configuration or {}).get("delta.columnMapping.mode") or "none"
-    if mode.lower() != "none":
+    mode = column_mapping_mode(configuration)
+    if mode not in supported_modes:
         raise NotImplementedError(
             "This Delta table uses column mapping (`delta.columnMapping.mode` "
             f"is {mode!r}), which `ray.data.read_delta` doesn't support yet. Its "
@@ -226,13 +239,16 @@ def check_delta_table_is_readable(
 
     Raises:
         NotImplementedError: If the table needs a feature this reader doesn't
-            support yet: column mapping, a reader version or feature it
-            doesn't know, or a partition column type it doesn't parse.
+            support yet: a column mapping mode other than ``name``, a reader
+            version or feature it doesn't know, or a partition column type it
+            doesn't parse.
         RuntimeError: If the table declares deletion vectors.
         ValueError: If ``include_paths`` would replace the table's own
             ``path`` column.
     """
-    check_column_mapping(metadata.configuration)
+    # With the mode ``name``, the reader reads the data files' columns by their
+    # physical names.
+    check_column_mapping(metadata.configuration, _SUPPORTED_COLUMN_MAPPING_MODES)
     features = set(protocol.reader_features or [])
     if "deletionVectors" in features:
         raise deletion_vectors_error(
@@ -312,12 +328,15 @@ class DeltaTableInfo:
         version: The version the table was opened at.
         schema: The table schema.
         partition_columns: The partition columns.
+        column_mapping: How the data files name the columns, or ``None`` if
+            they use the table's column names.
     """
 
     table_uri: str
     version: int
     schema: pa.Schema
     partition_columns: Tuple[str, ...]
+    column_mapping: Optional[DeltaColumnMapping] = None
 
     @classmethod
     def from_table(
@@ -345,6 +364,7 @@ class DeltaTableInfo:
             version=table.version(),
             schema=schema,
             partition_columns=tuple(metadata.partition_columns),
+            column_mapping=DeltaColumnMapping.of(metadata.configuration, schema),
         )
 
 
@@ -461,6 +481,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             loaded_add_actions=loaded_add_actions,
         )
         self._table_schema = table_info.schema
+        self._column_mapping = table_info.column_mapping
         self._partition_columns: List[str] = list(table_info.partition_columns)
         self._partition_schema = pa.schema(
             [self._table_schema.field(name) for name in self._partition_columns]
@@ -541,6 +562,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
                 DataContext.get_current().small_shuffle_chunk_size
             ),
             synthesized_columns=[c.name for c in self._synthesized_columns],
+            column_mapping=self._column_mapping,
         )
 
     def get_file_partitioner(
@@ -578,4 +600,5 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             table_uri=self._snapshot.table_uri,
             version=self._snapshot.version,
             version_pinned_by_caller=self._version_pinned_by_caller,
+            column_mapping=self._column_mapping,
         )
