@@ -17,7 +17,7 @@ from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnitFragment
-from ray.data._internal.util import infer_compression
+from ray.data._internal.util import KiB, infer_compression
 
 
 def csv_file_format(
@@ -39,6 +39,75 @@ COLUMN_NAMES_KEY = "column_names"
 def has_header(read_options: pcsv.ReadOptions) -> bool:
     """Whether a CSV file's first line names its columns."""
     return not (read_options.column_names or read_options.autogenerate_column_names)
+
+
+def _chunk_ends_in_quoted_value(
+    lines: memoryview, parse_options: pcsv.ParseOptions
+) -> bool:
+    """Return whether a newline-aligned CSV chunk ends inside a quoted field.
+
+    Scan backwards in bounded buffers. An even run of doubled quotes preserves
+    quote state. An odd run toggles it at a field's start, or leaves it outside
+    otherwise. The latter determines the answer without scanning earlier bytes.
+
+    Args:
+        lines: The chunk's newline-aligned bytes.
+        parse_options: The CSV delimiter, quoting and quote-escaping settings.
+
+    Returns:
+        Whether the chunk ends before its quoted field closes.
+    """
+    if not parse_options.quote_char:
+        return False
+    quote = parse_options.quote_char.encode("ascii")
+    quote_byte = ord(quote)
+    separators = (ord(parse_options.delimiter), ord("\r"), ord("\n"))
+    double_quote = parse_options.double_quote
+    toggled = False
+    end = len(lines)
+    while end:
+        start = max(0, end - 64 * KiB)
+        block = lines[start:end].tobytes()
+        if double_quote and quote not in block.replace(quote * 2, b""):
+            # Every quote run is even, so this buffer preserves quote state.
+            end = start
+            continue
+        position = len(block)
+        while position:
+            last = block.rfind(quote, 0, position)
+            if last < 0:
+                break
+            first = last
+            while first and block[first - 1] == quote_byte:
+                first -= 1
+            run_length = last - first + 1
+            crossed_buffer = False
+            # A quote run can cross the scan-buffer boundary. Read backwards
+            # until its start is known, without copying the whole chunk.
+            while first == 0 and start > 0 and lines[start - 1] == quote_byte:
+                end = start
+                start = max(0, end - 64 * KiB)
+                block = lines[start:end].tobytes()
+                prefix = block.rstrip(quote)
+                run_length += len(block) - len(prefix)
+                first = len(prefix)
+                crossed_buffer = True
+            position = first
+            if double_quote and run_length % 2 == 0:
+                if crossed_buffer and quote not in block[:position].replace(
+                    quote * 2, b""
+                ):
+                    break
+                continue
+            if (not double_quote and run_length > 1) or (
+                start + first > 0 and lines[start + first - 1] not in separators
+            ):
+                # A non-opening quote leaves the parser outside a quoted field,
+                # whether it closes one or is literal data such as 5" pipe.
+                return toggled
+            toggled = not toggled
+        end = start
+    return toggled
 
 
 def invalid_csv_error(path: str, error: Exception) -> ValueError:
@@ -86,7 +155,8 @@ class CsvFileReader(LineChunkableFileReader):
 
     A chunk after the first has no header. It is parsed with its file's own
     column names, which ``CsvFileIndexer`` read while listing and stored in
-    the chunk's metadata.
+    the chunk's metadata. Chunks ending inside a quoted value are rejected
+    before parsing, since pyarrow can otherwise accept the incomplete row.
     """
 
     def __init__(
@@ -210,6 +280,22 @@ class CsvFileReader(LineChunkableFileReader):
         options.include_columns = include
         options.include_missing_columns = True
         return options
+
+    @override
+    def _read_chunk_lines(
+        self, fragment_to_read: ReadUnitFragment
+    ) -> Optional[memoryview]:
+        lines = super()._read_chunk_lines(fragment_to_read)
+        if lines is not None and _chunk_ends_in_quoted_value(
+            lines, self._parse_options
+        ):
+            raise ValueError(
+                f"A chunk of CSV file {fragment_to_read.unit.source!r} ends inside "
+                "a quoted value. Pass "
+                "parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True) "
+                "to read the file without byte-range splitting."
+            )
+        return lines
 
     @override
     def _make_chunk_fragment(
