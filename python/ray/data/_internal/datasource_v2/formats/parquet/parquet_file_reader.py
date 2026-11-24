@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
+    AbstractSet,
     Any,
     Dict,
     Iterator,
@@ -536,6 +537,21 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         fragment: pds.Fragment,
         scanner_kwargs: dict,
     ) -> "Iterator[pa.Table]":
+        yield from self._scan_fragment(fragment, scanner_kwargs, self._predicate)
+
+    def _scan_fragment(
+        self,
+        fragment: pds.Fragment,
+        scanner_kwargs: dict,
+        predicate: Optional[Expr],
+        extra_columns: AbstractSet[str] = frozenset(),
+    ) -> "Iterator[pa.Table]":
+        """Scan ``fragment``, applying ``predicate`` and the partition values.
+
+        ``predicate`` is the reader's own, or ``None`` for a subclass that
+        filters the rows itself; ``extra_columns`` are read on top of the
+        projection, such as the ones that later filter needs.
+        """
         from ray.data._internal.planner.plan_expression.expression_visitors import (
             get_column_references,
         )
@@ -558,13 +574,13 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             else fragment.physical_schema
         )
         schema = pa.schema([field for field in schema if field.name not in values])
-        physical_predicate = self._predicate
+        physical_predicate = predicate
         residual_predicate = None
-        if self._predicate is not None:
+        if predicate is not None:
             # Conditions ``schema`` can't type, like ``col("part").abs() * 2``,
             # filter after the read.
             split = _split_predicate_by_columns(
-                predicate=self._predicate,
+                predicate=predicate,
                 partition_columns=set(values),
                 schema=schema,
             )
@@ -596,7 +612,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                     ),
                 )
         columns = scanner_kwargs.get("columns")
-        residual_columns = (
+        residual_columns = set(extra_columns) | (
             set(get_column_references(residual_predicate))
             if residual_predicate is not None
             else set()
