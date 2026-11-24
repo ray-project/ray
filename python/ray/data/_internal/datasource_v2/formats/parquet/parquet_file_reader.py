@@ -503,7 +503,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             )
             local_kwargs["columns"] = physical_columns
         local_kwargs["filter"] = (
-            physical_predicate.to_pyarrow() if physical_predicate is not None else None
+            physical_predicate.to_pyarrow(schema=schema)
+            if physical_predicate is not None
+            else None
         )
         needed = (
             None if self._columns is None else set(self._columns) | residual_columns

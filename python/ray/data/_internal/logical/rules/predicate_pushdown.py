@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
+    has_column_arithmetic,
 )
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
@@ -22,6 +23,7 @@ from ray.data._internal.logical.operators import (
     Limit,
     Project,
     RandomShuffle,
+    ReadFiles,
     Repartition,
     Union,
 )
@@ -230,15 +232,20 @@ class PredicatePushdown(Rule):
         return visitor.visit(predicate_expr)
 
     @classmethod
-    def _split_by_convertibility(cls, predicate: Expr) -> _ConvertibilitySplit:
+    def _split_by_convertibility(
+        cls, predicate: Expr, pushes_arithmetic: bool
+    ) -> _ConvertibilitySplit:
         """Split the top level ``AND`` chain into PyArrow-convertible conjuncts and the rest.
 
-        A conjunct with ``/`` stays, since PyArrow would truncate integer division.
+        Arithmetic is pushed only into a V2 file read, which types it with the
+        read's schema; untyped, PyArrow computes it differently from Ray.
         """
         convertible: List[Expr] = []
         residual: List[Expr] = []
         for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
-            if conjunct._is_pyarrow_convertible() and not conjunct._has_division():
+            if conjunct._is_pyarrow_convertible() and (
+                pushes_arithmetic or not has_column_arithmetic(expr=conjunct)
+            ):
                 convertible.append(conjunct)
             else:
                 residual.append(conjunct)
@@ -270,7 +277,10 @@ class PredicatePushdown(Rule):
             # stay as a Filter. Split the top level AND chain so the convertible
             # conjuncts can still be pushed while the residual ones are kept as
             # a Filter above the read.
-            split = cls._split_by_convertibility(predicate_expr)
+            split = cls._split_by_convertibility(
+                predicate=predicate_expr,
+                pushes_arithmetic=isinstance(input_op, ReadFiles),
+            )
 
             if split.convertible is None:
                 return filter_op
