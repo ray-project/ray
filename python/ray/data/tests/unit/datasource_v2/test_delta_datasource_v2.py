@@ -297,6 +297,14 @@ def _stub_table(
             None,
             "",
         ),
+        (
+            _stub_table(
+                reader_version=2, configuration={"delta.columnMapping.mode": "other"}
+            ),
+            False,
+            NotImplementedError,
+            "`delta.columnMapping.mode` is 'other'",
+        ),
         # Only the unsupported features are named.
         (
             _stub_table(

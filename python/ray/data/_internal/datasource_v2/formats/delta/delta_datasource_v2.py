@@ -86,7 +86,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # ``delta.columnMapping.mode`` values this reader handles.
-_SUPPORTED_COLUMN_MAPPING_MODES = frozenset({"none", "name"})
+_SUPPORTED_COLUMN_MAPPING_MODES = frozenset({"none", "name", "id"})
 
 # Reader features this reader handles. ``columnMapping`` only with the mapping
 # modes above, which ``check_column_mapping`` checks.
@@ -239,15 +239,15 @@ def check_delta_table_is_readable(
 
     Raises:
         NotImplementedError: If the table needs a feature this reader doesn't
-            support yet: a column mapping mode other than ``name``, a reader
-            version or feature it doesn't know, or a partition column type it
-            doesn't parse.
+            support yet: an unknown column mapping mode, a reader version or
+            feature it doesn't know, or a partition column type it doesn't
+            parse.
         RuntimeError: If the table declares deletion vectors.
         ValueError: If ``include_paths`` would replace the table's own
             ``path`` column.
     """
-    # With the mode ``name``, the reader reads the data files' columns by their
-    # physical names.
+    # With the modes ``name`` and ``id``, the reader reads the data files'
+    # columns by the names the files use (``DeltaColumnMapping``).
     check_column_mapping(metadata.configuration, _SUPPORTED_COLUMN_MAPPING_MODES)
     features = set(protocol.reader_features or [])
     if "deletionVectors" in features:
