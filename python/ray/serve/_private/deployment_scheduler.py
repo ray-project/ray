@@ -1201,8 +1201,16 @@ class DeploymentScheduler:
         if scorer.picks_nodes:
             self._log_schedule_order(all_scheduling_requests)
 
-        view = self._cluster_view()
+        view: Optional[ClusterView] = None
         for scheduling_request in all_scheduling_requests:
+            if not self._serve_picks_node(scheduling_request, scorer):
+                self._schedule_replica(
+                    scheduling_request,
+                    default_scheduling_strategy=scorer.default_scheduling_strategy,
+                )
+                continue
+            if view is None:
+                view = self._cluster_view()
             target_node = self._schedule_one(scheduling_request, scorer, view)
             # Incrementally update available resources for the target node.
             # This is slightly conservative compared to recomputing from
@@ -1243,6 +1251,12 @@ class DeploymentScheduler:
             f"Schedule order (first scheduled first): {order_desc}."
         )
 
+    def _serve_picks_node(
+        self, scheduling_request: ReplicaSchedulingRequest, scorer: NodeScorer
+    ) -> bool:
+        """Whether Serve picks the replica's node instead of Ray Core."""
+        return scorer.picks_nodes
+
     def _schedule_one(
         self,
         scheduling_request: ReplicaSchedulingRequest,
@@ -1250,13 +1264,6 @@ class DeploymentScheduler:
         view: ClusterView,
     ) -> Optional[str]:
         """Places one replica. Returns its target node, or None if Serve picked none."""
-        if not scorer.picks_nodes:
-            self._schedule_replica(
-                scheduling_request,
-                default_scheduling_strategy=scorer.default_scheduling_strategy,
-            )
-            return None
-
         deployment_id = scheduling_request.replica_id.deployment_id
         rules = self._rules_for(deployment_id)
         ctx = SchedulingContext(
