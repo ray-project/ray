@@ -594,12 +594,12 @@ def test_best_fit_node_tie_break_key():
         tie_break_key=tie_break_key,
     )
 
-    # An equal key keeps the first node seen; the tie break only wins if strictly smaller.
+    # An equal key falls back to the lowest node id.
     assert "node1" == _best_fit_node(
         required_resources=required_resources,
         available_resources={
-            "node1": AvailableNodeResources(CPU=3),
             "node2": AvailableNodeResources(CPU=3),
+            "node1": AvailableNodeResources(CPU=3),
         },
         tie_break_key=lambda node_id: 0,
     )
@@ -3947,16 +3947,6 @@ def test_best_fit_ties_go_to_the_lowest_node_id():
         available = {n: AvailableNodeResources(CPU=2) for n in order}
         assert _best_fit_node(RequestedResources(CPU=1), available) == "node1"
 
-    available = {n: AvailableNodeResources(CPU=2) for n in ("node1", "node2")}
-    assert (
-        _best_fit_node(
-            RequestedResources(CPU=1),
-            available,
-            tie_break_key={"node1": 1, "node2": 0}.get,
-        )
-        == "node2"
-    )
-
 
 def _request(replica_id: ReplicaID, num_cpus: float = 1) -> ReplicaSchedulingRequest:
     return ReplicaSchedulingRequest(
@@ -4016,6 +4006,43 @@ def test_downscale_ties_go_to_the_lowest_node_id(nodes):
     assert to_stop == {d_id: {ReplicaID("on_node1", d_id)}}
 
 
+def test_replicas_without_a_running_node_stop_in_replica_id_order():
+    d_id = DeploymentID(name="deployment1")
+    cache = MockClusterNodeInfoCache()
+    cache.add_node(f"{1:056x}", {"CPU": 8})
+    scheduler = _compaction_scheduler(cache)
+    scheduler.on_deployment_created(d_id, SpreadDeploymentSchedulingPolicy())
+    scheduler.on_deployment_deployed(d_id, rconfig(ray_actor_options={"num_cpus": 1}))
+    requests = [_request(ReplicaID(f"r{i}", d_id)) for i in range(7, -1, -1)]
+    scheduler.schedule(upscales={d_id: requests}, downscales={})
+
+    to_stop = scheduler.schedule(
+        upscales={},
+        downscales={
+            d_id: DeploymentDownscaleRequest(deployment_id=d_id, num_to_stop=1)
+        },
+    )
+    assert to_stop == {d_id: {ReplicaID("r0", d_id)}}
+
+
+@pytest.mark.skipif(
+    RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY, reason="Needs spread strategy."
+)
+def test_spread_builds_no_cluster_view():
+    d_id = DeploymentID(name="deployment1")
+    cache = MockClusterNodeInfoCache()
+    cache.add_node(f"{1:056x}", {"CPU": 2})
+    scheduler = _compaction_scheduler(cache)
+    scheduler.on_deployment_created(d_id, SpreadDeploymentSchedulingPolicy())
+    scheduler.on_deployment_deployed(d_id, rconfig(ray_actor_options={"num_cpus": 1}))
+
+    with mock.patch.object(scheduler, "_cluster_view") as cluster_view:
+        scheduler.schedule(
+            upscales={d_id: [_request(ReplicaID("r1", d_id))]}, downscales={}
+        )
+    cluster_view.assert_not_called()
+
+
 @pytest.mark.skipif(
     not RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY, reason="Needs pack strategy."
 )
@@ -4026,6 +4053,7 @@ def test_compaction_ties_go_to_the_lowest_node_id(nodes):
     cache = MockClusterNodeInfoCache()
     for node_id in nodes + ["node3"]:
         cache.add_node(node_id, {"CPU": 2})
+    cache.get_active_node_ids = lambda: nodes + ["node3"]
     scheduler = _compaction_scheduler(cache)
     for dep, cpus in ((d_id, 1), (filler_id, 0)):
         scheduler.on_deployment_created(dep, SpreadDeploymentSchedulingPolicy())
