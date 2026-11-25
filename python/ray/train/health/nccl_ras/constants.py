@@ -8,6 +8,12 @@ from enum import Enum
 PY_SPY_NOT_INSTALLED = "py-spy not installed"
 PASSWORDLESS_SUDO_CHECK_TIMEOUT_S = 5.0
 
+# The key a rank's watchdog writes to the job's global TCPStore on a timeout so
+# its peers dump their flight recorder (``kStoreDumpKey`` in torch's
+# ``ProcessGroupNCCL.hpp``), and the longest wait to connect to that store.
+TORCH_DUMP_SIGNAL_KEY = "exception_dump"
+TORCH_STORE_CONNECT_TIMEOUT_S = 2.0
+
 # The diagnostics, by the folder each is uploaded to:
 # `<experiment_fs_path>/<HANG_DETECTOR_DIRNAME>/<tool>/`.
 FLIGHT_RECORDER_TOOL = "flight_recorder"

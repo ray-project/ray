@@ -1,16 +1,21 @@
 """What the NCCL hang detector's probes run: ``ncclras``, ``nvidia-smi``,
-``py-spy`` and the PyTorch Flight Recorder dump. Copied in order from
+``py-spy``, the PyTorch Flight Recorder dump and the read of PyTorch's NCCL
+watchdog timeout. All but the last are copied in order from
 ``NCCLRASCallback``'s module, ``ray.train.v2._internal.callbacks.nccl_ras``,
 which keeps its own copies until it's deleted."""
 import os
 import subprocess
+import sys
 import threading
 import time
-from typing import List, Optional, Tuple
+from datetime import timedelta
+from typing import Any, Callable, List, Optional, Tuple
 
 from ray.train.health.nccl_ras.constants import (
     PASSWORDLESS_SUDO_CHECK_TIMEOUT_S,
     PY_SPY_NOT_INSTALLED,
+    TORCH_DUMP_SIGNAL_KEY,
+    TORCH_STORE_CONNECT_TIMEOUT_S,
 )
 from ray.train.health.probe import ProbeResult
 
@@ -194,7 +199,6 @@ def dump_stack_trace(pyspy_timeout_s: float) -> str:
             stderr = f"{stderr}; with sudo: {sudo_stderr}"
 
     # Python-only fallback: dump every thread's stack (cannot show C/C++ trace).
-    import sys
     import traceback
 
     # Threads not started through ``threading`` (for example C-created ones)
@@ -271,3 +275,79 @@ def dump_flight_recorder() -> ProbeResult:
         return ProbeResult(error=e)
 
     return ProbeResult(detail=trace_json)
+
+
+def connect_probe_store(dist: Any) -> Any:
+    """Connect a client to the global TCPStore behind the default process group.
+
+    A separate connection rather than the default group's own client: an op the
+    training thread is blocked in holds that client's lock for its whole
+    duration.
+
+    Args:
+        dist: The ``torch.distributed`` module.
+
+    Returns:
+        The client ``TCPStore``.
+    """
+    store = dist.distributed_c10d._get_default_store()
+    while isinstance(store, dist.PrefixStore):
+        store = store.underlying_store
+    return dist.TCPStore(
+        store.host,
+        store.port,
+        is_master=False,
+        timeout=timedelta(seconds=TORCH_STORE_CONNECT_TIMEOUT_S),
+        wait_for_workers=False,
+    )
+
+
+def read_torch_nccl_timeout(get_store: Callable[[Any], Any]) -> Tuple[List[str], bool]:
+    """Check whether PyTorch's NCCL watchdog timed out in this (worker) process.
+
+    Torch's watchdog never raises into the training thread. On a timeout it
+    marks the process group's backend with ``ErrorType.TIMEOUT``, writes
+    ``exception_dump`` to the global TCPStore, then sleeps ~60s before tearing
+    the process down (peer ranks that only saw the store key wait ~8 minutes).
+    Both signals can be read from here while the training thread is blocked.
+
+    Every torch internal is accessed behind a guard: a failure means "no
+    signal", never an exception.
+
+    Args:
+        get_store: Returns a client of the default process group's TCPStore,
+            given the ``torch.distributed`` module.
+
+    Returns:
+        ``(timed_out_groups, dump_signal)``: the names of the process groups
+        whose backend reports a timeout (needs torch >= 2.7), and whether the
+        store holds torch's dump signal.
+    """
+    timed_out_groups: List[str] = []
+    # Only look at torch when training already imported it: importing it here
+    # would cost seconds on a worker that never uses it.
+    dist = sys.modules.get("torch.distributed")
+    try:
+        if dist is None or not dist.is_available() or not dist.is_initialized():
+            return timed_out_groups, False
+        import torch
+
+        error_type = getattr(torch._C._distributed_c10d, "ErrorType", None)
+        timeout = getattr(error_type, "TIMEOUT", None)
+        if timeout is not None:
+            for pg, name in list(dist.distributed_c10d._world.pg_names.items()):
+                try:
+                    backend = pg._get_backend(torch.device("cuda"))
+                    if backend.get_error() == timeout:
+                        timed_out_groups.append(name)
+                except Exception:  # noqa: BLE001
+                    # No CUDA backend for this group, or no `get_error` binding
+                    continue
+    except Exception:  # noqa: BLE001
+        return timed_out_groups, False
+
+    try:
+        dump_signal = bool(get_store(dist).check([TORCH_DUMP_SIGNAL_KEY]))
+    except Exception:  # noqa: BLE001
+        dump_signal = False
+    return timed_out_groups, dump_signal

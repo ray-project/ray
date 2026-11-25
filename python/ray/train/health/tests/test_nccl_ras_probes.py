@@ -3,10 +3,12 @@
 Most are copies of ``test_nccl_ras_callback.py``'s, which check the same
 queries in ``NCCLRASCallback``'s module.
 """
+import pickle
 import subprocess
 import sys
 import threading
 import types
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -22,6 +24,7 @@ from ray.train.health.nccl_ras.probes import (
     NCCLRASTextProbe,
     NvidiaSmiProbe,
     StackTraceProbe,
+    TorchNCCLTimeoutProbe,
 )
 
 # Named like Ray Train's worker thread (``ThreadRunner``) so the test reads
@@ -372,6 +375,97 @@ def test_python_fallback_names_each_thread(monkeypatch):
     main = threading.main_thread()
     assert f"# Thread {worker.ident} ({TRAINING_THREAD_NAME})" in trace
     assert f"# Thread {main.ident} ({main.name})" in trace
+
+
+# ---------------------------------------------------------------------------
+# TorchNCCLTimeoutProbe
+# ---------------------------------------------------------------------------
+
+
+def no_timeout_result():
+    return {"timed_out": 0.0, "dump_signal": 0.0}
+
+
+def test_torch_timeout_probe_without_torch_distributed_reports_nothing(monkeypatch):
+    # A worker that never imported torch.distributed has no process group, and
+    # the probe must not import torch for it.
+    monkeypatch.delitem(sys.modules, "torch.distributed", raising=False)
+    result = TorchNCCLTimeoutProbe().poll()
+    assert result.metrics == no_timeout_result()
+    assert result.detail is None
+    assert "torch.distributed" not in sys.modules
+
+
+@pytest.fixture
+def gloo_process_group():
+    """A real single-rank gloo process group with a TCPStore, as Ray Train
+    sets up."""
+    dist = pytest.importorskip("torch.distributed")
+    store = dist.TCPStore("127.0.0.1", 0, world_size=1, is_master=True)
+    dist.init_process_group("gloo", store=store, rank=0, world_size=1)
+    yield store
+    dist.destroy_process_group()
+
+
+def test_torch_timeout_probe_sees_the_dump_signal(gloo_process_group):
+    # Torch writes `exception_dump` to the unprefixed store behind the default
+    # group; the probe reads it through its own client connection.
+    probe = TorchNCCLTimeoutProbe()
+    assert probe.poll().metrics == no_timeout_result()
+    gloo_process_group.set(probe_utils.TORCH_DUMP_SIGNAL_KEY, "1")
+    assert probe.poll().metrics == {"timed_out": 0.0, "dump_signal": 1.0}
+
+
+def test_torch_timeout_probe_pickles_without_its_store(gloo_process_group):
+    # The controller sends the probe to every worker: each connects its own.
+    probe = TorchNCCLTimeoutProbe()
+    probe.poll()
+    assert probe._store is not None
+    assert pickle.loads(pickle.dumps(probe))._store is None
+
+
+def test_torch_timeout_probe_names_the_process_groups_that_timed_out(monkeypatch):
+    # Only groups whose CUDA backend reports TIMEOUT are named; a group without
+    # a CUDA backend is skipped rather than failing the probe.
+    torch = pytest.importorskip("torch")
+    error_type = torch._C._distributed_c10d.ErrorType
+
+    def group(error):
+        backend = MagicMock()
+        backend.get_error.return_value = error
+        return MagicMock(_get_backend=MagicMock(return_value=backend))
+
+    no_cuda = MagicMock(_get_backend=MagicMock(side_effect=RuntimeError("no cuda")))
+    fake_dist = types.SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+        distributed_c10d=types.SimpleNamespace(
+            _world=types.SimpleNamespace(
+                pg_names={
+                    group(error_type.SUCCESS): "default_pg",
+                    group(error_type.TIMEOUT): "tp_group",
+                    group(error_type.TIMEOUT): "dp_group",
+                    no_cuda: "cpu_group",
+                }
+            ),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch.distributed", fake_dist)
+
+    # No store to reach here, so the dump signal is just reported absent.
+    result = TorchNCCLTimeoutProbe().poll()
+    assert result.metrics == {"timed_out": 1.0, "dump_signal": 0.0}
+    assert result.detail == "tp_group, dp_group"
+
+
+def test_torch_timeout_probe_never_raises(monkeypatch):
+    # A broken torch.distributed means "no signal", not a failed poll.
+    def broken():
+        raise RuntimeError("broken")
+
+    fake_dist = types.SimpleNamespace(is_available=broken)
+    monkeypatch.setitem(sys.modules, "torch.distributed", fake_dist)
+    assert TorchNCCLTimeoutProbe().poll().metrics == no_timeout_result()
 
 
 if __name__ == "__main__":

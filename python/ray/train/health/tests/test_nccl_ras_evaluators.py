@@ -22,7 +22,7 @@ from ray.train.health import (
     Reattempt,
 )
 from ray.train.health.nccl_ras import evaluators as nccl_ras, utils
-from ray.train.health.nccl_ras.check import nccl_hang_check
+from ray.train.health.nccl_ras.check import nccl_hang_check, nccl_hang_checks
 from ray.train.health.nccl_ras.constants import (
     GRAFANA_STALL_DURATION_S,
     GRAFANA_STATE,
@@ -30,7 +30,11 @@ from ray.train.health.nccl_ras.constants import (
     RAS_HISTORY_MARGIN_POLLS,
     NCCLHangDetectorState,
 )
-from ray.train.health.nccl_ras.evaluators import ConfirmedHangEvaluator
+from ray.train.health.nccl_ras.evaluators import (
+    ConfirmedHangEvaluator,
+    NCCLHangEvaluator,
+    TorchNCCLTimeoutEvaluator,
+)
 from ray.train.health.nccl_ras.probe_utils import RASQueryError
 from ray.train.health.nccl_ras.utils import RASReport, parse_ras_schema
 from ray.train.v2._internal.constants import (
@@ -40,6 +44,7 @@ from ray.train.v2._internal.constants import (
     NCCL_RAS_ACTION_OBSERVE,
     NCCL_RAS_CONFIRM_DURATION_S_ENV_VAR,
     NCCL_RAS_MIN_POLL_INTERVAL_S_ENV_VAR,
+    NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR,
     TORCH_FR_BUFFER_SIZE_ENV_VAR,
 )
 from ray.train.v2._internal.metrics import base as metrics_base
@@ -1785,6 +1790,258 @@ def test_describing_ranks_never_raises(monkeypatch):
     report = create_single_comm_report({0: 5, 1: 4})
 
     assert detector.evaluator.describe_stalled_comms(report, [_COMM_A]) == ""
+
+
+# ---------------------------------------------------------------------------
+# PyTorch NCCL watchdog timeouts
+# ---------------------------------------------------------------------------
+
+
+def timeout_readings(
+    timed_out: Optional[Dict[int, str]] = None,
+    dump_signal: Tuple[int, ...] = (),
+    ranks: Tuple[int, ...] = (0, 1),
+) -> Dict[int, ProbeResult]:
+    """``TorchNCCLTimeoutProbe``'s readings on each rank.
+
+    Args:
+        timed_out: ``{rank: comma-separated process groups}`` that timed out.
+        dump_signal: The ranks that saw torch's dump signal.
+        ranks: The ranks that answered.
+
+    Returns:
+        ``{rank: ProbeResult}``.
+    """
+    timed_out = timed_out or {}
+    return {
+        rank: ProbeResult(
+            metrics={
+                "timed_out": float(rank in timed_out),
+                "dump_signal": float(rank in dump_signal),
+            },
+            detail=timed_out.get(rank),
+        )
+        for rank in ranks
+    }
+
+
+class TimeoutDetector:
+    """The NCCL hang detector's two checks, driven like the ``HealthManager``
+    drives them: each tick evaluates the RAS check, then the timeout check,
+    on the same state, and runs a ``Diagnose`` either returns at once.
+
+    Args:
+        ras: Drives the RAS check, and runs the ``Diagnose``\\ s.
+        evaluator: The ``TorchNCCLTimeoutEvaluator``.
+    """
+
+    def __init__(self, ras: Detector, evaluator: TorchNCCLTimeoutEvaluator):
+        self.ras = ras
+        self.evaluator = evaluator
+
+    def tick(
+        self,
+        readings: Dict[int, ProbeResult],
+        ras_poll: Union[RASReport, Exception, None] = None,
+        run: bool = True,
+    ):
+        """One tick.
+
+        Args:
+            readings: ``TorchNCCLTimeoutProbe``'s readings.
+            ras_poll: A new RAS report or query error, if any.
+            run: Run a ``Diagnose`` the timeout check returns, rather than
+                return it, as if the HealthManager dropped it.
+
+        Returns:
+            The timeout check's decision.
+        """
+        if ras_poll is not None:
+            self.ras.tick(ras_poll)
+        state = HealthState(probe_results={"TorchNCCLTimeoutProbe": readings})
+        decision = self.evaluator.evaluate(state)
+        return self.ras.run(decision) if run else decision
+
+
+def make_timeout_detector(
+    monkeypatch: pytest.MonkeyPatch, action: str, confirm_count: int = 2
+) -> TimeoutDetector:
+    """Build both checks with ``nccl_hang_checks()``, configured like
+    ``make_detector()``."""
+    detector = make_detector(monkeypatch, action, confirm_count=confirm_count)
+    ras_check, timeout_check = nccl_hang_checks(
+        make_run_context(), lambda: detector.worker_group
+    )
+    (ras_evaluator,) = ras_check.evaluator_creator()
+    (timeout_evaluator,) = timeout_check.evaluator_creator()
+    detector.evaluator = ras_evaluator
+    return TimeoutDetector(detector, timeout_evaluator)
+
+
+def test_nccl_hang_checks_share_the_ras_evaluator(monkeypatch):
+    # The RAS evaluator runs first, so the timeout check sees what it decided
+    # on the same tick.
+    monkeypatch.setenv(NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR, "3")
+    ras_check, timeout_check = nccl_hang_checks(make_run_context(), lambda: None)
+    (ras_evaluator,) = ras_check.evaluator_creator()
+    assert ras_check.evaluator_creator() == [ras_evaluator]
+    assert isinstance(ras_evaluator, NCCLHangEvaluator)
+    (timeout_evaluator,) = timeout_check.evaluator_creator()
+    assert timeout_evaluator._ras_evaluator is ras_evaluator
+    assert [p.probe_name() for p in timeout_check.probe_creator()] == [
+        "TorchNCCLTimeoutProbe"
+    ]
+    assert timeout_check.poll_interval_s == 3.0
+
+
+@pytest.mark.parametrize("interval_s", ["0", "-2"])
+def test_invalid_timeout_poll_interval_fails_fast(monkeypatch, interval_s):
+    monkeypatch.setenv(NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR, interval_s)
+    with pytest.raises(ValueError, match=NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR):
+        nccl_hang_checks(make_run_context(), lambda: None)
+
+
+def test_no_timeout_is_noop(monkeypatch, uploads):
+    detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_FAIL)
+    assert isinstance(detector.tick({}), Noop)
+    assert isinstance(detector.tick(timeout_readings()), Noop)
+    # A failed reading is no timeout.
+    failed = {0: ProbeResult(error=RuntimeError("probe failed"))}
+    assert isinstance(detector.tick(failed), Noop)
+    assert not uploads
+
+
+@pytest.mark.parametrize("action", [NCCL_RAS_ACTION_FAIL, NCCL_RAS_ACTION_OBSERVE])
+def test_timeout_is_diagnosed(monkeypatch, caplog, propagate_logs, uploads, action):
+    # A timeout RAS missed captures the same diagnostics as a confirmed hang,
+    # with the RAS history, then reattempts (fail) or only logs (observe).
+    detector = make_timeout_detector(monkeypatch, action)
+    detector.tick(timeout_readings(), ras_poll=_RESUMED)
+
+    with caplog.at_level(logging.WARNING, logger=nccl_ras.logger.name):
+        decision = detector.tick(
+            timeout_readings(timed_out={1: "default_pg, tp_group"}, dump_signal=(0, 1))
+        )
+
+    if action == NCCL_RAS_ACTION_FAIL:
+        assert isinstance(decision, Reattempt)
+        message = decision.reason
+    else:
+        assert isinstance(decision, Noop)
+        message = caplog.text
+    assert "PyTorch's NCCL watchdog timed out a collective" in message
+    assert "rank 1 in process group(s) default_pg, tp_group" in message
+    assert detector.ras.diagnoses == [
+        ["FlightRecorderProbe", "NvidiaSmiProbe", "NCCLRASTextProbe", "StackTraceProbe"]
+    ]
+    assert uploaded_tools(uploads) == _ALL_DIAGNOSTICS
+    (ras_files,) = [files for path, files in uploads if path.endswith("/nccl_ras")]
+    assert ras_files["ncclras_report.txt"] == TEXT_REPORT
+    assert len(ras_files) == 2  # The RAS report, and NCCL's text report.
+
+
+def test_timeout_seen_only_through_the_dump_signal(monkeypatch, uploads):
+    # The rank that timed out wasn't read in time, but its peers saw the key.
+    detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_FAIL)
+    decision = detector.tick(timeout_readings(dump_signal=(0, 1)))
+    assert isinstance(decision, Reattempt)
+    assert "signalled to train ranks 0-1" in decision.reason
+
+
+def test_timeout_is_diagnosed_once_per_attempt(monkeypatch, uploads):
+    # The readings keep showing the timeout until torch tears the workers down.
+    detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_OBSERVE)
+    timed_out = timeout_readings(timed_out={0: "default_pg"})
+    detector.tick(timed_out)
+    for _ in range(3):
+        assert isinstance(detector.tick(timed_out), Noop)
+    assert len(detector.ras.diagnoses) == 1
+
+    detector.evaluator.on_reset()
+    detector.tick(timed_out)
+    assert len(detector.ras.diagnoses) == 2
+
+
+def test_a_dropped_timeout_diagnosis_is_returned_again(monkeypatch, uploads):
+    # The HealthManager drops a Diagnose returned while other on-demand checks
+    # run, so it's returned until it runs, even once the readings are gone.
+    detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_FAIL)
+    first = detector.tick(timeout_readings(timed_out={0: "pg"}), run=False)
+    assert isinstance(first, Diagnose)
+    assert detector.tick({}, run=False) is first
+    assert isinstance(detector.ras.run(first), Reattempt)
+    assert isinstance(detector.tick({}), Noop)
+
+
+def test_timeout_of_a_hang_ras_diagnoses_is_not_diagnosed_again(monkeypatch, uploads):
+    # Observe mode: RAS confirmed and diagnosed the hang, then torch times out
+    # the same frozen collective.
+    detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_OBSERVE)
+    confirm_hang(detector.ras)
+    assert uploaded_tools(uploads) == _ALL_DIAGNOSTICS
+
+    decision = detector.tick(
+        timeout_readings(timed_out={0: "pg"}), ras_poll=_FROZEN, run=False
+    )
+
+    assert isinstance(decision, Noop)
+    assert uploaded_tools(uploads) == _ALL_DIAGNOSTICS
+
+
+def test_timeout_while_ras_confirms_the_hang_is_diagnosed_once(monkeypatch, uploads):
+    # Both fire on the same tick: RAS evaluates first, and its Diagnose wins.
+    detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_FAIL)
+    detector.ras.tick(_FROZEN)
+    detector.ras.tick(_FROZEN)
+    ras_decision = detector.ras.evaluator.evaluate(
+        HealthState(
+            probe_results={
+                "NCCLRASProbe": {
+                    _NODE: ProbeResult(detail=to_ras_json(_FROZEN), timestamp_s=99)
+                }
+            }
+        )
+    )
+    assert isinstance(ras_decision, Diagnose)
+    decision = detector.tick(timeout_readings(timed_out={0: "pg"}), run=False)
+    assert isinstance(decision, Noop)
+
+
+def test_timeout_is_diagnosed_once_ras_is_degraded(monkeypatch, uploads):
+    # The timeout needs no RAS: without it, NCCL's text report isn't fetched.
+    detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_FAIL)
+    fatal = RASQueryError("binary_not_found", "no ncclras", fatal=True)
+    detector.tick(timeout_readings(), ras_poll=fatal)
+    assert detector.ras.evaluator.is_degraded
+
+    decision = detector.tick(timeout_readings(timed_out={0: "pg"}))
+
+    assert isinstance(decision, Reattempt)
+    assert detector.ras.diagnoses == [
+        ["FlightRecorderProbe", "NvidiaSmiProbe", "StackTraceProbe"]
+    ]
+    assert uploaded_tools(uploads) == [
+        nccl_ras.FLIGHT_RECORDER_TOOL,
+        nccl_ras.NVIDIA_SMI_TOOL,
+        nccl_ras.STACK_TRACES_TOOL,
+    ]
+
+
+def test_timeout_detection_unexpected_error_disables_it(
+    monkeypatch, caplog, propagate_logs, uploads
+):
+    detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_FAIL)
+    detector.ras.worker_group.get_workers.side_effect = RuntimeError("bug")
+    timed_out = timeout_readings(timed_out={0: "pg"})
+
+    with caplog.at_level(logging.ERROR, logger=nccl_ras.logger.name):
+        assert isinstance(detector.tick(timed_out), Noop)
+    assert "disabling it for the rest of this training run" in caplog.text
+
+    detector.ras.worker_group.get_workers.side_effect = None
+    detector.evaluator.on_reset()
+    assert isinstance(detector.tick(timed_out), Noop)
+    assert not uploads
 
 
 if __name__ == "__main__":

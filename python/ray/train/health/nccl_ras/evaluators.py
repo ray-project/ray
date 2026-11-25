@@ -5,6 +5,11 @@ suspected hang, it returns a ``Diagnose`` with ``NCCLRASTextProbe``, which
 ``SuspectedHangEvaluator`` evaluates. On a confirmed hang, it returns a
 ``Diagnose`` with four probes, which ``ConfirmedHangEvaluator`` evaluates: it
 uploads their results, then reattempts the run or only logs the hang.
+
+``TorchNCCLTimeoutEvaluator`` evaluates ``TorchNCCLTimeoutProbe``'s readings.
+On a PyTorch NCCL watchdog timeout that ``NCCLHangEvaluator`` isn't already
+diagnosing, it returns the same ``Diagnose`` as a confirmed hang, in the window
+PyTorch leaves before it tears the workers down.
 """
 import json
 import logging
@@ -50,6 +55,7 @@ from ray.train.health.nccl_ras.probes import (
     NCCLRASTextProbe,
     NvidiaSmiProbe,
     StackTraceProbe,
+    TorchNCCLTimeoutProbe,
 )
 from ray.train.health.nccl_ras.utils import (
     RASReport,
@@ -80,6 +86,28 @@ if TYPE_CHECKING:
     from ray.train.v2._internal.execution.worker_group import Worker, WorkerGroup
 
 logger = logging.getLogger(__name__)
+
+
+def hang_diagnostic_probes(include_ras_text: bool = True) -> List[Probe]:
+    """The probes that capture a hang's diagnostics, for a
+    ``ConfirmedHangEvaluator``.
+
+    Args:
+        include_ras_text: Fetch NCCL's ``ncclras`` text report.
+
+    Returns:
+        The probes. ``FlightRecorderProbe`` only with
+        ``TORCH_FR_BUFFER_SIZE`` set: the buffer has to be armed before the
+        process group is created, so an unarmed one holds no collectives.
+    """
+    probes: List[Probe] = (
+        [FlightRecorderProbe()] if TORCH_FR_BUFFER_SIZE_ENV_VAR in os.environ else []
+    )
+    probes.append(NvidiaSmiProbe())
+    if include_ras_text:
+        probes.append(NCCLRASTextProbe())
+    probes.append(StackTraceProbe())
+    return probes
 
 
 # --------------------------
@@ -192,6 +220,17 @@ class NCCLHangEvaluator(Evaluator):
         self._fatal_error_logged = False
         # Disabled for the rest of the run, such as after a missing binary.
         self._is_ras_degraded = False
+
+    @property
+    def is_degraded(self) -> bool:
+        """Whether the detector is disabled for the rest of the run."""
+        return self._is_ras_degraded
+
+    @property
+    def is_diagnosing_hang(self) -> bool:
+        """Whether a confirmed hang's diagnosis is pending, or was done for a
+        communicator that is still frozen."""
+        return self._pending_diagnose is not None or bool(self._diagnosed_comms)
 
     def on_reset(self) -> None:
         self.prev_report = None
@@ -459,14 +498,7 @@ class NCCLHangEvaluator(Evaluator):
             "early, ranks launching collectives in a different order or with "
             "mismatched shapes or dtypes, or a GPU or network failure.\n"
         )
-        # The buffer has to be armed before the process group is created, so
-        # an unarmed one holds no collectives.
-        probes: List[Probe] = (
-            [FlightRecorderProbe()]
-            if TORCH_FR_BUFFER_SIZE_ENV_VAR in os.environ
-            else []
-        )
-        probes += [NvidiaSmiProbe(), NCCLRASTextProbe(), StackTraceProbe()]
+        probes = hang_diagnostic_probes()
         diagnostics = ConfirmedHangEvaluator(
             self._storage_context,
             {w.metadata.node_id: w.metadata.node_ip for w in self._workers()},
@@ -633,6 +665,164 @@ class NCCLHangEvaluator(Evaluator):
         except Exception:  # noqa: BLE001
             logger.debug("Could not describe the stalled communicators.", exc_info=True)
             return ""
+
+
+# --------------------------
+# Periodic: TorchNCCLTimeoutProbe's readings
+# --------------------------
+
+
+class TorchNCCLTimeoutEvaluator(Evaluator):
+    """Diagnoses a hang once PyTorch's NCCL watchdog times out, as read by
+    ``TorchNCCLTimeoutProbe`` on each worker.
+
+    RAS can miss a hang, such as when every rank is stuck in the same
+    collective, or when RAS is unavailable. The watchdog then times out the
+    collective after the process group's timeout, and tears the workers down
+    about a minute later. The timeout is diagnosed in that window, once per
+    attempt, with the same probes and ``ConfirmedHangEvaluator`` as a hang
+    that ``NCCLHangEvaluator`` confirmed. Torch already waited out the
+    timeout, so there is nothing to debounce.
+
+    It doesn't diagnose a timeout of a hang that ``ras_evaluator`` is already
+    diagnosing, or diagnosed and is still frozen.
+
+    Args:
+        action: ``"fail"`` reattempts the run on a timeout, ``"observe"`` only
+            logs it. Torch tears the workers down either way, which the
+            failure policy handles.
+        train_run_context: The run, which stores the diagnostics.
+        get_worker_group: Returns the attempt's worker group, whose workers
+            name the ``nvidia-smi`` files.
+        ras_evaluator: The run's ``NCCLHangEvaluator``, whose RAS history is
+            saved with the diagnostics, if the run has one.
+    """
+
+    def __init__(
+        self,
+        action: str,
+        train_run_context: "TrainRunContext",
+        get_worker_group: Callable[[], Optional["WorkerGroup"]],
+        ras_evaluator: Optional[NCCLHangEvaluator] = None,
+    ):
+        self._action = action
+        self._storage_context = train_run_context.run_config.storage_context
+        self._get_worker_group = get_worker_group
+        self._ras_evaluator = ras_evaluator
+        # The Diagnose of the timeout, until it runs. The HealthManager drops a
+        # Diagnose returned while other on-demand checks run, so it's returned
+        # on every evaluation until it runs.
+        self._pending_diagnose: Optional[Diagnose] = None
+        # Whether the attempt's timeout was handled: diagnosed, or left to
+        # ``ras_evaluator``.
+        self._handled = False
+        # Disabled for the rest of the run after an unexpected error.
+        self._is_degraded = False
+
+    def on_reset(self) -> None:
+        self._pending_diagnose = None
+        self._handled = False
+
+    def evaluate(self, state: HealthState) -> HealthDecision:
+        if self._is_degraded or self._handled:
+            return Noop()
+        if self._pending_diagnose is not None:
+            return self._pending_diagnose
+        # Detection must never fail the run.
+        try:
+            return self._evaluate(state)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "The Ray Train PyTorch NCCL timeout detection hit an unexpected "
+                "error, therefore, disabling it for the rest of this training run."
+            )
+            self._is_degraded = True
+            return Noop()
+
+    def _evaluate(self, state: HealthState) -> HealthDecision:
+        timed_out_groups: Dict[int, List[str]] = {}
+        dump_signal_ranks: List[int] = []
+        results = state.probe_results.get(TorchNCCLTimeoutProbe.probe_name(), {})
+        for rank, result in sorted(results.items()):
+            if result.error is not None:
+                continue
+            if result.metrics.get("timed_out"):
+                timed_out_groups[rank] = (result.detail or "").split(", ")
+            if result.metrics.get("dump_signal"):
+                dump_signal_ranks.append(rank)
+        if not timed_out_groups and not dump_signal_ranks:
+            return Noop()
+
+        if timed_out_groups:
+            where = "; ".join(
+                f"rank {rank} in process group(s) {', '.join(groups)}"
+                for rank, groups in timed_out_groups.items()
+            )
+        else:
+            # Only the store key was seen: the timing-out rank wasn't read in
+            # time (or runs torch < 2.7), but every rank sees the key.
+            where = "signalled to " + format_ranks(
+                dump_signal_ranks, {rank: rank for rank in dump_signal_ranks}
+            )
+
+        ras = self._ras_evaluator
+        if ras is not None and ras.is_diagnosing_hang:
+            self._handled = True
+            logger.info(
+                "PyTorch's NCCL watchdog timed out a collective (%s), in the "
+                "hang the Ray Train NCCL hang detector already diagnoses.",
+                where,
+            )
+            return Noop()
+
+        logger.warning(
+            "PyTorch's NCCL watchdog timed out a collective (%s). Capturing hang "
+            "diagnostics before PyTorch tears the workers down.",
+            where,
+        )
+        message = (
+            f"PyTorch's NCCL watchdog timed out a collective ({where}) and is "
+            "tearing down the workers. The Ray Train NCCL hang detector did not "
+            "confirm this hang first, which happens when every rank is stuck "
+            "inside the same collective (e.g. a network or GPU failure, or a "
+            "shape/dtype mismatch) or when NCCL RAS is unavailable.\n"
+        )
+        ras_available = ras is not None and not ras.is_degraded
+        worker_group = self._get_worker_group()
+        workers = worker_group.get_workers() if worker_group else []
+        diagnostics = ConfirmedHangEvaluator(
+            self._storage_context,
+            {w.metadata.node_id: w.metadata.node_ip for w in workers},
+            message,
+            list(ras.ras_history) if ras is not None else [],
+            self._action,
+            on_done=self._on_diagnosed,
+        )
+        probes = hang_diagnostic_probes(include_ras_text=ras_available)
+        self._pending_diagnose = Diagnose(
+            reason=(
+                "PyTorch's NCCL watchdog timed out a collective; capturing the "
+                "hang's diagnostics."
+            ),
+            checks=[
+                HealthCheck(
+                    probe_creator=lambda: probes,
+                    evaluator_creator=lambda: [diagnostics],
+                )
+            ],
+        )
+        return self._pending_diagnose
+
+    def _on_diagnosed(self) -> bool:
+        """Called once the timeout's diagnostics are back.
+
+        Returns:
+            ``True``: torch tears the workers down after a timeout, so the
+            hang never resumes.
+        """
+        self._pending_diagnose = None
+        self._handled = True
+        return True
 
 
 # --------------------------
