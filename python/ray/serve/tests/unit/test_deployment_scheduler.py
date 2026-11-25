@@ -25,7 +25,6 @@ from ray.serve._private.constants import (
 )
 from ray.serve._private.deployment_scheduler import (
     AvailableNodeResources,
-    CompactingNodeInfo,
     DeploymentDownscaleRequest,
     DeploymentSchedulingInfo,
     PackNodeScorer,
@@ -4076,6 +4075,7 @@ def test_compaction_ties_go_to_the_lowest_node_id(nodes):
 
 ZONE = "ray.io/availability-zone"
 MARKET = "ray.io/market-type"
+RACK = "rack"
 
 
 def _hex(i: int) -> str:
@@ -4156,6 +4156,60 @@ class TestTopologyFloor:
         scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
         assert _place(scheduler, d_id, ["r1"]) == {"r1": a1}
 
+    def test_floor_counts_replicas_launched_in_an_earlier_update(self):
+        a1, b1 = _hex(1), _hex(2)
+        scheduler, d_id = _rules_scheduler(
+            {a1: (2, {ZONE: "a"}), b1: (8, {ZONE: "b"})},
+            [MinTopologyDomainsConstraint(ZONE, 2)],
+        )
+        first = _place(scheduler, d_id, ["r1"])["r1"]
+        second = _place(scheduler, d_id, ["r2"])["r2"]
+        assert {first, second} == {a1, b1}
+
+    @pytest.mark.skipif(
+        not RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY, reason="Needs pack strategy."
+    )
+    def test_a_zone_the_replica_cant_fit_doesnt_drop_later_floors(self):
+        a1, a2, a3, b1 = _hex(1), _hex(2), _hex(3), _hex(4)
+        scheduler, d_id = _rules_scheduler(
+            {
+                a1: (4, {ZONE: "a"}),
+                a2: (4, {ZONE: "a"}),
+                a3: (4, {ZONE: "a"}),
+                b1: (0.5, {ZONE: "b"}),
+            },
+            [
+                MinTopologyDomainsConstraint(ZONE, 2),
+                MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 3),
+            ],
+        )
+        placed = _place(scheduler, d_id, ["r1", "r2", "r3"])
+        assert set(placed.values()) == {a1, a2, a3}
+
+    def test_floor_takes_a_fallback_before_the_selector_in_a_covered_zone(self):
+        a1, b1 = _hex(1), _hex(2)
+        scheduler, d_id = _rules_scheduler(
+            {
+                a1: (4, {ZONE: "a", MARKET: "spot"}),
+                b1: (4, {ZONE: "b", MARKET: "on-demand"}),
+            },
+            [MinTopologyDomainsConstraint(ZONE, 2)],
+        )
+        scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+        request = ReplicaSchedulingRequest(
+            replica_id=ReplicaID("r1", d_id),
+            actor_def=MockActorClass(),
+            actor_resources={"CPU": 1},
+            actor_options={
+                "label_selector": {MARKET: "spot"},
+                "fallback_strategy": [{"label_selector": {MARKET: "on-demand"}}],
+            },
+            actor_init_args=(),
+            on_scheduled=Mock(),
+        )
+        scheduler.schedule(upscales={d_id: [request]}, downscales={})
+        assert _target_node(request) == b1
+
     @pytest.mark.parametrize("zone_first", [True, False])
     def test_earlier_rules_win(self, zone_first):
         a1, a2, b1 = _hex(1), _hex(2), _hex(3)
@@ -4187,6 +4241,26 @@ def test_spread_picks_the_node_with_the_fewest_replicas_once_floors_hold():
     scheduler.on_replica_running(ReplicaID("r1", d_id), n2)
 
     assert _place(scheduler, d_id, ["r2"]) == {"r2": n3}
+
+
+def test_context_skips_candidate_nodes_without_rules():
+    scheduler, d_id = _rules_scheduler({_hex(1): (4, {})}, [])
+    ctx = scheduler._context_for(
+        d_id, [(RequestedResources(CPU=1), [])], scheduler._cluster_view()
+    )
+    assert ctx.candidate_nodes is None
+
+
+@pytest.mark.skipif(
+    RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY, reason="Needs spread strategy."
+)
+def test_spread_breaks_ties_by_the_most_room():
+    n1, n2 = _hex(1), _hex(2)
+    scheduler, d_id = _rules_scheduler(
+        {n1: (4, {}), n2: (8, {})},
+        [MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 2)],
+    )
+    assert _place(scheduler, d_id, ["r1"]) == {"r1": n2}
 
 
 @pytest.mark.skipif(
@@ -4264,6 +4338,65 @@ class TestDownscaleKeepsRules:
             ReplicaID(f"on_{n2}", d_id),
             ReplicaID(f"on_{n3}", d_id),
         }
+
+    def test_three_floors_drop_the_last_listed_first_when_stuck(self):
+        n0, n1, n2, n3 = _hex(1), _hex(2), _hex(3), _hex(4)
+        scheduler, d_id = _rules_scheduler(
+            {
+                n0: (8, {ZONE: "a", MARKET: "on-demand", RACK: "x"}),
+                n1: (8, {ZONE: "b", MARKET: "on-demand", RACK: "y"}),
+                n2: (8, {ZONE: "a", MARKET: "spot", RACK: "y"}),
+                n3: (8, {ZONE: "b", MARKET: "spot", RACK: "x"}),
+            },
+            [
+                MinTopologyDomainsConstraint(ZONE, 2),
+                MinTopologyDomainsConstraint(MARKET, 2),
+                MinTopologyDomainsConstraint(RACK, 2),
+            ],
+        )
+        for node_id in (n0, n1, n2, n3):
+            scheduler.on_replica_running(ReplicaID(node_id, d_id), node_id)
+
+        assert _downscale(scheduler, d_id, 2) == {
+            ReplicaID(n0, d_id),
+            ReplicaID(n3, d_id),
+        }
+
+    def test_keeps_replicas_that_hold_every_floor_when_the_walk_cant(self):
+        n0, n1, n2, n3 = _hex(1), _hex(2), _hex(3), _hex(4)
+        scheduler, d_id = _rules_scheduler(
+            {
+                n0: (8, {ZONE: "a", MARKET: "on-demand", RACK: "x"}),
+                n1: (8, {ZONE: "c", MARKET: "spot", RACK: "x"}),
+                n2: (8, {ZONE: "c", MARKET: "spot", RACK: "z"}),
+                n3: (8, {ZONE: "c", MARKET: "on-demand", RACK: "z"}),
+            },
+            [
+                MinTopologyDomainsConstraint(MARKET, 3),
+                MinTopologyDomainsConstraint(RACK, 2),
+                MinTopologyDomainsConstraint(ZONE, 2),
+            ],
+        )
+        for node_id, count in ((n0, 1), (n1, 3), (n2, 1), (n3, 1)):
+            for i in range(count):
+                scheduler.on_replica_running(ReplicaID(f"{node_id}_{i}", d_id), node_id)
+
+        stopped = _downscale(scheduler, d_id, 4)
+        assert len(stopped) == 4
+        assert ReplicaID(f"{n0}_0", d_id) not in stopped
+        assert ReplicaID(f"{n2}_0", d_id) not in stopped
+
+    def test_a_launching_replica_holds_its_floor(self):
+        a1, b1 = _hex(1), _hex(2)
+        scheduler, d_id = _rules_scheduler(
+            {a1: (2, {ZONE: "a"}), b1: (2, {ZONE: "b"})},
+            [MinTopologyDomainsConstraint(ZONE, 2)],
+        )
+        scheduler.on_replica_running(ReplicaID("a_0", d_id), a1)
+        scheduler.on_replica_running(ReplicaID("a_1", d_id), a1)
+        assert _place(scheduler, d_id, ["launching"]) == {"launching": b1}
+
+        assert ReplicaID("launching", d_id) not in _downscale(scheduler, d_id, 1)
 
     def test_replicas_without_a_node_stop_first(self):
         n1, n2 = _hex(1), _hex(2)
@@ -4343,16 +4476,25 @@ class TestCompactionKeepsRules:
             {a1: ("a", 1, False), b1: ("b", 1, False), b2: ("b", 0, True)},
             [MinTopologyDomainsConstraint(ZONE, 2)],
         )
+        assert scheduler.get_node_to_compact(allow_new_compaction=True)[0] == b1
+
         d_id = DeploymentID(name="deployment1")
-        leaving = ReplicaID(f"{b1}_0", d_id)
-        scheduler._compacting_node = CompactingNodeInfo(
-            target_node_id=b1,
-            start_timestamp_s=0,
-            cached_running_replicas_on_target_node={leaving},
-        )
         replacement = _request(ReplicaID("replacement", d_id))
         scheduler.schedule(upscales={d_id: [replacement]}, downscales={})
         assert _target_node(replacement) == b2
+
+    def test_a_floor_the_node_doesnt_hold_doesnt_block_compaction(self):
+        a1, a2, b1, c1 = _hex(1), _hex(2), _hex(3), _hex(4)
+        scheduler = _zone_compaction_scheduler(
+            {
+                a1: ("a", 1, False),
+                a2: ("a", 1, False),
+                b1: ("b", 1, False),
+                c1: ("c", 0, False),
+            },
+            [MinTopologyDomainsConstraint(ZONE, 3)],
+        )
+        assert scheduler.get_node_to_compact(allow_new_compaction=True)[0] == a1
 
     def test_may_empty_a_zone_the_floor_doesnt_need(self):
         a1, b1, c1 = _hex(1), _hex(2), _hex(3)

@@ -1,6 +1,6 @@
 """Rules that decide which nodes a Serve replica may be placed on."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import (
     Callable,
@@ -14,7 +14,7 @@ from typing import (
     Tuple,
 )
 
-from ray.serve._private.common import DeploymentID
+from ray.serve._private.common import DeploymentID, ReplicaID
 
 RAY_NODE_ID_LABEL = "ray.io/node-id"
 
@@ -180,3 +180,63 @@ def rule_tiers(
         required + tuple(optional[:num_optional])
         for num_optional in range(len(optional), -1, -1)
     ]
+
+
+def replicas_to_keep(
+    rules: Sequence[SchedulingConstraint],
+    replica_nodes: Sequence[Tuple[ReplicaID, str]],
+    ctx: SchedulingContext,
+    max_to_keep: int,
+) -> Optional[Set[ReplicaID]]:
+    """Up to `max_to_keep` replicas that hold every floor, or None if none found.
+
+    `replica_nodes` lists replicas with their nodes, the ones a downscale keeps
+    longest first. Each pick covers the domain the fewest nodes are in, from
+    the node that covers the most missing domains.
+    """
+    floors = [rule for rule in rules if isinstance(rule, MinTopologyDomainsConstraint)]
+    if len(floors) != len(rules):
+        return None
+    replica_on: Dict[str, ReplicaID] = {}
+    for replica_id, node_id in replica_nodes:
+        replica_on.setdefault(node_id, replica_id)
+    rank = {node_id: i for i, node_id in enumerate(replica_on)}
+
+    def missing(rule: MinTopologyDomainsConstraint, node_id: str) -> Optional[str]:
+        value = label_value(node_id, rule.label_key, ctx.node_labels)
+        return value if value not in covered[rule] else None
+
+    covered: Dict[MinTopologyDomainsConstraint, Set[Optional[str]]] = {
+        rule: {None} for rule in floors
+    }
+    need = {
+        rule: min(
+            rule.effective_floor(ctx),
+            len({missing(rule, node_id) for node_id in replica_on} - {None}),
+        )
+        for rule in floors
+    }
+    kept: List[str] = []
+    while True:
+        unmet = [rule for rule in floors if len(covered[rule]) - 1 < need[rule]]
+        if not unmet:
+            return {replica_on[node_id] for node_id in kept}
+        if len(kept) == max_to_keep:
+            return None
+        nodes_in: Dict[Tuple[int, str], List[str]] = defaultdict(list)
+        for i, rule in enumerate(unmet):
+            for node_id in replica_on:
+                value = missing(rule, node_id)
+                if value is not None and node_id not in kept:
+                    nodes_in[(i, value)].append(node_id)
+        _, candidates = min(nodes_in.items(), key=lambda item: (len(item[1]), item[0]))
+        best = min(
+            candidates,
+            key=lambda node_id: (
+                -sum(missing(rule, node_id) is not None for rule in unmet),
+                rank[node_id],
+            ),
+        )
+        kept.append(best)
+        for rule in floors:
+            covered[rule].add(label_value(best, rule.label_key, ctx.node_labels))
