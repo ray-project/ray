@@ -47,6 +47,7 @@ from ray.serve._private.scheduling_rules import (
     ExcludeNodesConstraint,
     SchedulingConstraint,
     SchedulingContext,
+    replicas_to_keep,
     rule_tiers,
 )
 from ray.serve._private.usage import ServeUsageTag
@@ -1261,20 +1262,22 @@ class DeploymentScheduler:
         placement_candidates: List[Tuple[RequestedResources, List[Dict[str, str]]]],
         view: ClusterView,
     ) -> SchedulingContext:
-        candidate_nodes = {
-            node_id
-            for node_id, total in view.total_resources.items()
-            if any(
-                total.can_fit(resources)
-                and all(
-                    node_labels_match_selector(
-                        view.node_labels.get(node_id, {}), labels
+        candidate_nodes: Optional[Set[str]] = None
+        if self._deployments[deployment_id].rules:
+            candidate_nodes = {
+                node_id
+                for node_id, total in view.total_resources.items()
+                if any(
+                    total.can_fit(resources)
+                    and all(
+                        node_labels_match_selector(
+                            view.node_labels.get(node_id, {}), labels
+                        )
+                        for labels in required_labels
                     )
-                    for labels in required_labels
+                    for resources, required_labels in placement_candidates
                 )
-                for resources, required_labels in placement_candidates
-            )
-        }
+            }
         return SchedulingContext(
             deployment_id=deployment_id,
             node_labels=view.node_labels,
@@ -1601,7 +1604,8 @@ class DeploymentScheduler:
     ) -> Set[ReplicaID]:
         """Picks stops in priority order that keep the deployment's rules.
 
-        If too few stops pass, optional rules are dropped, last listed first.
+        If too few stops pass, keeps replicas that hold every floor and stops the
+        rest. If that fails too, optional rules are dropped, last listed first.
         """
         max_num_to_stop = min(max_num_to_stop, len(replicas_priority))
         rules = self._deployments[deployment_id].rules
@@ -1636,13 +1640,27 @@ class DeploymentScheduler:
                 replicas_to_stop.add(replica_id)
             if len(replicas_to_stop) == max_num_to_stop:
                 break
+            keep = replicas_to_keep(
+                tier,
+                [
+                    (replica_id, node_by_replica[replica_id])
+                    for replica_id in reversed(replicas_priority)
+                    if replica_id in node_by_replica
+                ],
+                ctx,
+                num_replicas_after,
+            )
+            if keep is not None:
+                replicas_to_stop = set(
+                    [r for r in replicas_priority if r not in keep][:max_num_to_stop]
+                )
+                break
 
         if tier != tiers[0]:
             dropped = [rule.describe() for rule in tiers[0] if rule not in tier]
             logger.info(
-                f"No set of {max_num_to_stop} replica(s) of {deployment_id} could "
-                f"stop while keeping every rule, so {dropped} gave way, last "
-                "listed first."
+                f"Found no {max_num_to_stop} replica(s) of {deployment_id} to stop "
+                f"that keep every rule, so {dropped} gave way, last listed first."
             )
         return replicas_to_stop
 
