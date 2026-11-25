@@ -447,16 +447,17 @@ TEST_F(LocalObjectManagerTest, TestHoldsPrimaryCopy) {
   owner_address.set_worker_id(WorkerID::FromRandom().Binary());
   const ObjectID freed_id = ObjectID::FromRandom();
   const ObjectID spilled_id = ObjectID::FromRandom();
+  const ObjectID freed_while_spilling_id = ObjectID::FromRandom();
   ASSERT_FALSE(manager.HoldsPrimaryCopy(freed_id));
 
   std::vector<std::unique_ptr<RayObject>> objects;
-  for (const ObjectID &id : {freed_id, spilled_id}) {
+  for (const ObjectID &id : {freed_id, spilled_id, freed_while_spilling_id}) {
     auto data_buffer = std::make_shared<FakeObjectBuffer>(object_size, id, unpins);
     objects.push_back(std::make_unique<RayObject>(
         data_buffer, nullptr, std::vector<rpc::ObjectReference>()));
   }
   manager.PinObjectsAndWaitForFree(
-      {freed_id, spilled_id}, std::move(objects), owner_address);
+      {freed_id, spilled_id, freed_while_spilling_id}, std::move(objects), owner_address);
   ASSERT_TRUE(manager.HoldsPrimaryCopy(freed_id));
   ASSERT_TRUE(manager.HoldsPrimaryCopy(spilled_id));
 
@@ -464,14 +465,24 @@ TEST_F(LocalObjectManagerTest, TestHoldsPrimaryCopy) {
   manager.ReleaseFreedLocalObject(freed_id);
   ASSERT_FALSE(manager.HoldsPrimaryCopy(freed_id));
 
-  // A primary copy stays one while it is being spilled and once it is on disk.
-  manager.SpillObjects({spilled_id}, [](const Status &status) {});
+  // A primary copy stays one while it is being spilled and once it is on disk,
+  // unless the owner frees it.
+  manager.SpillObjects({spilled_id, freed_while_spilling_id},
+                       [](const Status &status) {});
   ASSERT_TRUE(worker_pool.FlushPopSpillWorkerCallbacks());
   ASSERT_TRUE(manager.HoldsPrimaryCopy(spilled_id));
-  ASSERT_TRUE(worker_pool.io_worker_client->ReplySpillObjects({BuildURL("url")}));
+  ASSERT_TRUE(manager.HoldsPrimaryCopy(freed_while_spilling_id));
+  manager.ReleaseFreedLocalObject(freed_while_spilling_id);
+  ASSERT_FALSE(manager.HoldsPrimaryCopy(freed_while_spilling_id));
+  ASSERT_TRUE(worker_pool.io_worker_client->ReplySpillObjects(
+      {BuildURL("url", 0), BuildURL("url", 1)}));
   ASSERT_TRUE(owner_client->ReplyUpdateObjectLocationBatch());
   ASSERT_EQ((*unpins)[spilled_id], 1);
   ASSERT_TRUE(manager.HoldsPrimaryCopy(spilled_id));
+  ASSERT_FALSE(manager.HoldsPrimaryCopy(freed_while_spilling_id));
+
+  manager.ReleaseFreedLocalObject(spilled_id);
+  ASSERT_FALSE(manager.HoldsPrimaryCopy(spilled_id));
 }
 
 TEST_F(LocalObjectManagerTest, TestReleaseFreedLocalObjectIdempotent) {

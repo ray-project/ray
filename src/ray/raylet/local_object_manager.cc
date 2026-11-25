@@ -143,7 +143,8 @@ bool LocalObjectManager::ObjectPendingDeletion(const ObjectID &object_id) {
 }
 
 bool LocalObjectManager::HoldsPrimaryCopy(const ObjectID &object_id) const {
-  return local_objects_.contains(object_id);
+  auto it = local_objects_.find(object_id);
+  return it != local_objects_.end() && !it->second.is_freed_;
 }
 
 void LocalObjectManager::SpillObjectUptoMaxThroughput() {

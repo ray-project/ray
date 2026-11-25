@@ -161,6 +161,14 @@ class LocalObjectManager : public LocalObjectManagerInterface {
   /// eviction notification.
   bool ObjectPendingDeletion(const ObjectID &object_id) override;
 
+  /**
+   * @brief Whether this raylet holds the object's primary copy, see
+   * LocalObjectManagerInterface::HoldsPrimaryCopy. A freed object being spilled or
+   * deleted doesn't count.
+   *
+   * @param object_id The object to look up.
+   * @return True if the object has an entry here that is not freed.
+   **/
   bool HoldsPrimaryCopy(const ObjectID &object_id) const override;
 
   /// Judge if objects are deletable from pending_delete_queue and delete them if

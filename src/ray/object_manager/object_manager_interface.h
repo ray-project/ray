@@ -33,10 +33,38 @@ class ObjectManagerInterface {
                         BundlePriority prio,
                         const TaskMetricsKey &task_key) = 0;
   virtual void CancelPull(uint64_t request_id) = 0;
+  /**
+   * @brief Record that a pull of `object_id` to this node moves the object (the
+   * requesting actor task's TaskArg.is_move is set), asked for by `worker_id`. An
+   * object is moved by one task, so a later call for the same object replaces the
+   * worker. The record is erased when the last pull that needs the object is
+   * cancelled, or by EraseMovePullsRequestedBy.
+   *
+   * @param object_id The object to pull as a move.
+   * @param worker_id The worker whose task moves the object.
+   **/
   virtual void MarkMovePull(const ObjectID &object_id, const WorkerID &worker_id) = 0;
+  /**
+   * @brief Whether a pull of `object_id` moves the object.
+   *
+   * @param object_id The object to look up.
+   * @return True if a move record exists for the object.
+   **/
   virtual bool IsMovePull(const ObjectID &object_id) const = 0;
+  /**
+   * @brief The worker that asked for `object_id` to be pulled as a move.
+   *
+   * @param object_id The object to look up.
+   * @return The worker from the move record, or nullopt if there is no record.
+   **/
   virtual std::optional<WorkerID> GetMovePullRequester(
       const ObjectID &object_id) const = 0;
+  /**
+   * @brief Erase the move records that `worker_id` asked for and that no pull needs.
+   * A record that a pull still needs is left for that pull's cancel to erase.
+   *
+   * @param worker_id The worker that disconnected.
+   **/
   virtual void EraseMovePullsRequestedBy(const WorkerID &worker_id) = 0;
   /// Mark the specified object as failed with the given error type.
   ///

@@ -52,9 +52,14 @@ class LocalObjectManagerInterface {
 
   virtual bool ObjectPendingDeletion(const ObjectID &) = 0;
 
-  /// Whether this raylet holds the object's primary copy: pinned in memory,
-  /// pending spill, or spilled from this node.
-  virtual bool HoldsPrimaryCopy(const ObjectID &) const = 0;
+  /**
+   * @brief Whether this raylet holds the object's primary copy: pinned in memory,
+   * pending spill, or spilled from this node, and not freed.
+   *
+   * @param object_id The object to look up.
+   * @return True if this node holds the primary copy.
+   **/
+  virtual bool HoldsPrimaryCopy(const ObjectID &object_id) const = 0;
 
   virtual void ProcessSpilledObjectsDeleteQueue(uint32_t) = 0;
 

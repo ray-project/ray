@@ -1030,8 +1030,9 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   uint64_t number_workers_killed_ = 0;
 
   /// Moved objects pinned here as the new primary copy, and moved objects that were
-  /// not pinned: the owner is missing or dead, the copy left the store, or it is
-  /// pending deletion.
+  /// not pinned because no later pull will bring them here: the owner is missing or
+  /// dead, or the object is pending deletion. A copy that left the store before its
+  /// pin is pulled again and counted when it lands.
   uint64_t num_moved_objects_pinned_ = 0;
   uint64_t num_moved_objects_pin_failed_ = 0;
 

@@ -2825,6 +2825,14 @@ NodeManager::MovedObjectPinResult NodeManager::PinAndReportMovedObject(
     num_moved_objects_pin_failed_++;
     return MovedObjectPinResult::kNotPinnable;
   }
+  // The copy can be pending deletion when the owner died, or freed the object,
+  // while the move was in flight; the raylet is about to delete it, so it must
+  // not be pinned, whether or not it is still in the store.
+  if (local_object_manager_.ObjectPendingDeletion(object_id)) {
+    RAY_LOG(DEBUG).WithField(object_id) << "Not pinning moved object being freed";
+    num_moved_objects_pin_failed_++;
+    return MovedObjectPinResult::kNotPinnable;
+  }
   std::vector<ObjectID> object_ids{object_id};
   std::vector<std::unique_ptr<RayObject>> results;
   // The Get misses when the store evicted the copy before this ran. That is
@@ -2832,19 +2840,11 @@ NodeManager::MovedObjectPinResult NodeManager::PinAndReportMovedObject(
   // example one pulled by the owner's ray.get on this node, with the move
   // request arriving after the seal: a plain seal releases the store reference
   // at once, whereas the sealing chunk of a recorded move keeps it until after
-  // the store's notification is handled.
+  // the store's notification is handled. The object is pulled again as a move,
+  // so the miss isn't counted as a failure.
   if (!GetObjectsFromPlasma(object_ids, &results) || results[0] == nullptr) {
     RAY_LOG(DEBUG).WithField(object_id) << "Moved object is not in the object store";
-    num_moved_objects_pin_failed_++;
     return MovedObjectPinResult::kNotInStore;
-  }
-  // The copy can be pending deletion when the owner died, or freed the object,
-  // while the move was in flight; the raylet is about to delete it, so it must
-  // not be pinned.
-  if (local_object_manager_.ObjectPendingDeletion(object_id)) {
-    RAY_LOG(DEBUG).WithField(object_id) << "Not pinning moved object being freed";
-    num_moved_objects_pin_failed_++;
-    return MovedObjectPinResult::kNotPinnable;
   }
   local_object_manager_.PinObjectsAndWaitForFree(
       object_ids, std::move(results), owner_address, /*generator_id=*/ObjectID::Nil());

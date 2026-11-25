@@ -937,29 +937,31 @@ TEST_F(NodeManagerTest, TestHandleObjectLocalSkipsMovedObjectWithoutOwner) {
 /// When the copy left the store before it could be pinned, the record survives
 /// the cancel of the wait pull, so the fetch of the object by the worker that moves it
 /// pulls it as a move. A pinned copy, or one that must not be pinned because it
-/// is being freed, leaves no record behind.
+/// is being freed, leaves no record behind, even if it already left the store.
 TEST_F(NodeManagerTest, TestHandleObjectLocalKeepsRecordAfterPinMiss) {
   const rpc::Address owner_addr = MakeOwnerAddress();
   const WorkerID consumer = WorkerID::FromRandom();
   const ObjectID evicted = ObjectID::FromRandom();
   const ObjectID present = ObjectID::FromRandom();
   const ObjectID freed = ObjectID::FromRandom();
+  const ObjectID freed_and_evicted = ObjectID::FromRandom();
   plasma::flatbuf::ObjectSource source = plasma::flatbuf::ObjectSource::CreatedByWorker;
   for (const ObjectID &id : {present, freed}) {
     RAY_UNUSED(fake_store_client_->TryCreateImmediately(
         id, owner_addr, 1024, nullptr, 1024, nullptr, source, 0));
   }
   objects_pending_deletion_->emplace(freed);
+  objects_pending_deletion_->emplace(freed_and_evicted);
   std::vector<rpc::ObjectReference> refs;
-  for (const ObjectID &id : {evicted, present, freed}) {
+  for (const ObjectID &id : {evicted, present, freed, freed_and_evicted}) {
     rpc::ObjectReference ref;
     ref.set_object_id(id.Binary());
     *ref.mutable_owner_address() = owner_addr;
     refs.push_back(ref);
   }
   lease_dependency_manager_->StartOrUpdateWaitRequest(consumer, refs);
-  ASSERT_EQ(fake_object_manager_->pull_calls.size(), 3u);
-  for (const ObjectID &id : {evicted, present, freed}) {
+  ASSERT_EQ(fake_object_manager_->pull_calls.size(), 4u);
+  for (const ObjectID &id : {evicted, present, freed, freed_and_evicted}) {
     fake_object_manager_->MarkMovePull(id, consumer);
   }
 
@@ -977,6 +979,11 @@ TEST_F(NodeManagerTest, TestHandleObjectLocalKeepsRecordAfterPinMiss) {
   EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{present});
   EXPECT_EQ(fake_object_manager_->cancel_pull_calls.size(), 3u);
   EXPECT_FALSE(fake_object_manager_->IsMovePull(freed));
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(freed_and_evicted, owner_addr));
+  EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{present});
+  EXPECT_EQ(fake_object_manager_->cancel_pull_calls.size(), 4u);
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(freed_and_evicted));
 }
 
 /// Each moved arg of an actor task is handled once, before the wait that
