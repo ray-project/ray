@@ -63,6 +63,7 @@ from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
     AutoscalingActorConfig,
 )
 from ray.data._internal.execution.execution_flags import (
+    ACTOR_ONLY_SLOW_TASK_THRESHOLD_S,
     BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO,
     BUDGET_BASED_BLOCK_SIZING,
     DRAIN_STALL_WARN_S,
@@ -227,6 +228,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # operator; read by
         # ``_task_slot_limit``.
         self._output_backpressured: Optional[Callable[[ActorId], bool]] = None
+        # Whether the operator's tasks are slow enough (or of unknown duration)
+        # that queueing one behind a running task is worse than waiting for a
+        # pending actor. Set by the operator each refresh via
+        # ``set_average_task_duration``; read by ``_task_slot_limit``.
+        self._tasks_are_slow: bool = True
 
         # Global fallback heap of all alive actors that may accept another
         # task (see ``_is_available_for_scheduling``: under the per-actor
@@ -347,7 +353,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         A DRAINING actor never may (the draining gate).
         Otherwise the actor is admitted while it has fewer than
-        ``max_tasks_in_flight`` tasks in flight.
+        ``_task_slot_limit`` tasks in flight.
         """
         if state.status == ActorStatus.DRAINING:
             return False
@@ -361,17 +367,31 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         ``max_actor_concurrency`` tasks."""
         self._output_backpressured = probe
 
+    def set_average_task_duration(self, duration_s: Optional[float]) -> None:
+        self._tasks_are_slow = (
+            duration_s is None or duration_s >= ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
+        )
+
     def _task_slot_limit(self, state: _ExperimentalActorState) -> int:
         """Adjust the max # of tasks that can be submitted per actor based
-        on output backpressure.
+        on output backpressure and task duration.
 
         An output-backpressured actor cannot start queued tasks until its
         outputs are consumed, so queueing more only lengthens its drain if
         it is chosen as a transfer victim.
+
+        While the pool has pending actors and its tasks are slow (or their
+        duration is not known yet), an actor gets no more than it runs at
+        once. A task queued behind a running one waits the whole running
+        task, while a pending actor that becomes ready could start it at
+        once. The extra slot only saves dispatch and input-fetch latency,
+        small next to a slow task.
         """
         if self._output_backpressured is not None and self._output_backpressured(
             state.actor_id
         ):
+            return min(state.max_tasks_in_flight, self.max_actor_concurrency())
+        if self._pending_actors and self._tasks_are_slow:
             return min(state.max_tasks_in_flight, self.max_actor_concurrency())
         return state.max_tasks_in_flight
 
