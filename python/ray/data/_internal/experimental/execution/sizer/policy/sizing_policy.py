@@ -193,14 +193,14 @@ class SizingPolicy:
         # downscale comes up, after every upscale is granted.
         room: Optional[_RoomToMake] = None
         for op in sorted(wanted, key=priority):
-            decision = _within_capacity(op=op, decision=wanted[op], ctx=ctx)
+            decision = _clamp_decision_to_within_capacity(
+                op=op,
+                decision=wanted[op],
+                ctx=ctx,
+            )
             request = decision.request
             if decision.rule is OpRule.DOWNSCALE_BLOCKED and request is not None:
                 if room is None:
-                    # Lazily create until we have a downscale blocked rule. It basically
-                    # takes a snapshot of the free resources, and then delegates them out
-                    # similar to CapacityLedger, except the decisions are not set in stone,
-                    # and does more custom logic.
                     room = _RoomToMake(decisions=decisions, ctx=ctx)
                 assert (
                     request.delta < 0
@@ -227,6 +227,7 @@ class SizingPolicy:
                 if delta > 0:
                     self._statuses.start_cooling(op=op, now=ctx.now, upscale_from=size)
                 else:
+                    assert delta < 0
                     self.steps.record(
                         op=op,
                         direction=Direction.DOWN,
@@ -271,7 +272,7 @@ class SizingPolicy:
                         # Release pending and running actors alike. Running
                         # actors drain first, so in-flight work still finishes.
                         force=True,
-                        reason="operator completed",
+                        reason="operator launches no more tasks",
                     ),
                 )
             case Held():
@@ -400,8 +401,8 @@ class SizingPolicy:
         """One step of ``op`` in ``rule``'s direction, kept within [min size,
         upscale ceiling]. A downscale also keeps at least ``floor`` actors."""
         assert rule in STEP_RULE_DIRECTION, (
-            "Invalid Rule passed into the step function: {rule}."
-            "Must be a one of {STEP_RULE_DIRECTION.keys()}"
+            f"Invalid Rule passed into the step function: {rule}."
+            f"Must be a one of {STEP_RULE_DIRECTION.keys()}"
         )
         direction = STEP_RULE_DIRECTION[rule]
         pool = op.actor_pool
@@ -657,7 +658,7 @@ def _cap_at_ceiling(
     return ActorPoolScalingRequest.upscale(delta=allowed, reason=want.reason)
 
 
-def _within_capacity(
+def _clamp_decision_to_within_capacity(
     *,
     op: "ExperimentalActorPoolMapOperator",
     decision: OpDecision,

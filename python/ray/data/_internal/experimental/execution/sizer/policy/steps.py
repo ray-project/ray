@@ -107,11 +107,15 @@ class StepSizes:
         if moved == 0:
             return
         steps = self._step_fractions(op)
-        if direction is Direction.UP:
-            fraction = moved / before if before > 0 else UPSCALE_STEP_MAX
-            steps.upscale_fraction = min(fraction, UPSCALE_STEP_MAX)
-        else:
-            steps.downscale_fraction = min(moved / before, DOWNSCALE_STEP_MAX)
+        match direction:
+            case Direction.UP:
+                fraction = moved / before if before > 0 else UPSCALE_STEP_MAX
+                steps.upscale_fraction = min(fraction, UPSCALE_STEP_MAX)
+            case Direction.DOWN:
+                assert before > 0
+                steps.downscale_fraction = min(moved / before, DOWNSCALE_STEP_MAX)
+            case _:
+                raise AssertionError(f"Invalid direction {direction}")
         steps.last = direction
 
     def reset(self) -> None:

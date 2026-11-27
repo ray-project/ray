@@ -554,7 +554,7 @@ class OperatorSizer:
         non_pg_ops = set(self._profiles.non_pg_ops)
         released = self._statuses.released_holds()
         for op in snapshot.ordered_ops:
-            if op in held_ops or op not in non_pg_ops or op.has_completed():
+            if op in held_ops or op not in non_pg_ops or op.will_launch_no_more_tasks():
                 continue
             pool = op.actor_pool
             below_min = (
@@ -577,7 +577,11 @@ class OperatorSizer:
         global_limits = snapshot.get_global_limits()
         to_hold: Dict[ExperimentalActorPoolMapOperator, int] = {}
         for op in snapshot.ordered_ops:
-            if op not in held_ops or op not in non_pg_ops or op.has_completed():
+            if (
+                op not in held_ops
+                or op not in non_pg_ops
+                or op.will_launch_no_more_tasks()
+            ):
                 continue
             pool = op.actor_pool
             target = self._policy.warmup.warmup_target(

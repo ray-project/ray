@@ -739,12 +739,16 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         slice, like a GPU op on a cluster with no GPU node yet, would never
         get a node.
 
-        A completed op reports only its actors. So does an op in a placement
-        group: the sizer creates its actors without checking room in the
-        slice, and Ray's autoscaler sees a pending placement group directly.
+        An op that launches no more tasks reports only its actors. So does an
+        op in a placement group: the sizer creates its actors without
+        checking room in the slice, and Ray's autoscaler sees a pending
+        placement group directly.
         """
         requests = super().get_resource_requests()
-        if self.has_completed() or self.placement_constraint().is_pg_managed:
+        if (
+            self.will_launch_no_more_tasks()
+            or self.placement_constraint().is_pg_managed
+        ):
             return requests
         missing = self.actor_pool.min_size() - self.actor_pool.total_size()
         if missing > 0:

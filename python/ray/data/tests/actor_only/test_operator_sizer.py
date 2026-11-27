@@ -183,6 +183,9 @@ class _FakeNonPoolOp(PhysicalOperator):
     def has_completed(self):
         return False
 
+    def will_launch_no_more_tasks(self):
+        return False
+
 
 class _FakePool:
     def __init__(
@@ -411,6 +414,9 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         return 0
 
     def has_completed(self):
+        return self.completed
+
+    def will_launch_no_more_tasks(self):
         return self.completed
 
     def throttling_disabled(self):
