@@ -343,7 +343,6 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         self.out_backpressure = (0, 0)
         self.out_backpressure_actors = None
         self.actor_counts: Dict[str, Counter] = {}
-        self.waited_for_min_actors = False
         self._input_dependencies = list(inputs)
         self._output_dependencies = []
         for dep in inputs:
@@ -403,9 +402,6 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
                 ActorStatus.PENDING
             ] = self._pool.num_pending_actors()
         return counts
-
-    def wait_for_min_actors(self):
-        self.waited_for_min_actors = True
 
     def awaiting_first_input(self):
         return self.pending_first_input
@@ -488,7 +484,7 @@ class _FakeReporter(ActorOnlyResourceReporter):
     def get_reserved_resources_by_node(self):
         return dict(self.view.reserved_by_node)
 
-    def get_cluster_view(self):
+    def get_cluster_view(self, *, recompute: bool = False):
         return replace(
             self.view,
             pg_slots=PlacementGroupSlots.measure(
@@ -511,13 +507,6 @@ class _TestSizer(OperatorSizer):
         self.reporter = reporter
         self.clock = clock
         self.bootstrap(topo)
-
-    def _scale_to_initial_size(self) -> None:
-        """Skipped by ``bootstrap``, so tests start from the fakes' sizes;
-        tests that check initial sizing call ``initial_sizing_request``."""
-
-    def initial_sizing_request(self) -> None:
-        OperatorSizer._scale_to_initial_size(self)
 
     def next_tick(self, *, force: bool = True) -> Optional[ClusterStateSnapshot]:
         """This step's snapshot, or None inside the cadence window; ``force``
@@ -682,7 +671,7 @@ def test_op_awaiting_first_input_gets_no_actors_until_it_arrives():
     # Creating an actor serializes the MapTransformer, so an actor created
     # before ``on_write_start`` ships a datasink without the state it sets
     # (Iceberg: table metadata is None). Such an op stays at zero actors,
-    # through initial sizing and how_many, until its first input runs it.
+    # through bootstrap and how_many, until its first input runs it.
     read = _FakeOp("read", _FakePool(min_size=1, max_size=10, cpu=1))
     write = _write_op(
         "write",
@@ -692,10 +681,7 @@ def test_op_awaiting_first_input_gets_no_actors_until_it_arrives():
     )
     sizer, _ = _bootstrapped(read, write)
 
-    sizer.initial_sizing_request()
-    assert len(read._pool.scaled) == 1
     assert write._pool.scaled == []
-    assert not write.waited_for_min_actors
     assert write not in _tick(sizer)
 
     write.pending_first_input = False
@@ -898,41 +884,6 @@ def test_warmup_times_out_when_a_critical_op_never_produces(caplog, propagate_lo
         "warmup timed out" in r.getMessage() and ops["infer"].name in r.getMessage()
         for r in caplog.records
     )
-
-
-def test_initial_sizing_request_creates_untargeted_in_scarcity_order():
-    # Pools never scale themselves to their initial size under the sizer; the
-    # executor asks it right after building it. Initial actors are created
-    # UNTARGETED (Ray core places them; constrained actors carry their
-    # label_selector), in the sizer's scarcity order -- a tiebreaker, not a
-    # placement guarantee.
-    read = _FakeOp("read", _FakePool(min_size=1, max_size=10, cpu=1))
-    infer = _FakeOp("infer", _FakePool(min_size=4, max_size=4, gpu=1), inputs=[read])
-    write = _write_op(
-        "write", _FakePool(min_size=1, max_size=10, cpu=1), inputs=[infer]
-    )
-    sizer, topo = _bootstrapped(read, infer, write)
-    sizer.initial_sizing_request()
-
-    expected_order = [
-        cast(_FakeOp, op)
-        for op in ordered_actor_pool_ops(topo, OpProfiles(topo).actor_pool_ops)
-    ]
-    scaled_ops = [op for op in expected_order if op._pool.scaled]
-    assert scaled_ops == expected_order
-    for op in scaled_ops:
-        (req,) = op._pool.scaled
-        assert req.delta == op._pool.initial_size()
-        assert not getattr(req, "nodes", ())
-        # The optional wait_for_min_actors_s wait runs here, since start() no
-        # longer creates the actors it would wait on.
-        assert op.waited_for_min_actors
-
-    # Pools already at their initial size get no scale call.
-    _, at_size = _linear_pipeline()
-    sizer = _make_sizer(at_size)
-    sizer.initial_sizing_request()
-    assert all(op._pool.scaled == [] for op in at_size)
 
 
 @pytest.mark.parametrize(

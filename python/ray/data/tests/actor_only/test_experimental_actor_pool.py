@@ -1845,7 +1845,7 @@ def test_scale_to_initial_size_is_a_no_op():
     sizer's first tick, bypassing constraint-aware placement -- a busy
     unconstrained actor landing on a labeled/pinned node is never evicted and
     can wedge a constrained pool below its target for the whole run. The
-    sizer's initial_sizing_request owns initial sizing instead."""
+    sizer brings each pool to its min size once its first input arrives."""
     op = _make_actor_op({"num_cpus": 1})
     calls = []
 
