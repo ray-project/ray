@@ -600,13 +600,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
     @override
     def wait_for_min_actors(self) -> None:
-        """Block until the pool's initial actors are up.
+        """Block until the pool's pending actors are up.
 
-        Always on for this backend. An explicit ``wait_for_min_actors_s`` (> 0)
-        is a hard deadline; otherwise the deadline scales with the number of
-        actors waited on (see ``wait_for_min_actors_budget_s``) and the wait
-        aborts as soon as actor startup stalls, so a wedged pool fails fast no
-        matter how large its budget is.
+        Under this backend only the base ``start()`` calls it, before the sizer
+        creates any actor, so it returns at once. An explicit
+        ``wait_for_min_actors_s`` (> 0) is a hard deadline; otherwise the
+        deadline scales with the number of actors waited on (see
+        ``wait_for_min_actors_budget_s``) and the wait aborts as soon as actor
+        startup stalls, so a wedged pool fails fast no matter how large its
+        budget is.
         """
         refs = self._actor_pool.get_pending_actor_refs()
         if not refs:

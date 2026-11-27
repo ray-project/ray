@@ -1,7 +1,7 @@
 """The actor-only backend's operator sizer.
 
 The sizer owns every actor-pool sizing decision under the actor-only backend:
-initial pool sizes, per-tick up/downscale deltas, and placement-resolved
+per-tick up/downscale deltas, min sizes included, and placement-resolved
 requests (which nodes gain actors, which nodes lose them -- see
 ``ScaleUpRequest`` / ``ScaleDownRequest``). Operators never size themselves:
 ``ExperimentalActorPoolMapOperator._scale_to_initial_size`` is a no-op for
@@ -33,7 +33,6 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
     PlacedScalingRequest,
-    ScaleUpRequest,
 )
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     ActorPlacementStrategy,
@@ -63,9 +62,6 @@ from ray.data._internal.experimental.execution.sizer.op_status import (
     Held,
     OpStatusKind,
     OpStatusMachine,
-)
-from ray.data._internal.experimental.execution.sizer.operator_ordering import (
-    ordered_actor_pool_ops,
 )
 from ray.data._internal.experimental.execution.sizer.policy.context import (
     DecisionContext,
@@ -162,8 +158,12 @@ class OperatorSizer:
     # --- bootstrap ------------------------------------------------------------
 
     def bootstrap(self, topology: "Topology") -> None:
-        """Build the per-run state over ``topology``, then bring every pool up
-        to its initial (min) size."""
+        """Build the per-run state over ``topology``.
+
+        Creates no actors. Bootstrap runs before the scheduling loop queues any
+        input, so every op starts ``Held``. Once an op's first input arrives,
+        a tick brings it to its min size (``SizingPolicy._upscale_to_min``).
+        """
         self._validate_topology(topology)
         self._topology = topology
         self._profiles = OpProfiles(topology)
@@ -174,23 +174,6 @@ class OperatorSizer:
             profiles=self._profiles, clock=self._clock
         )
         self._critical_ops = critical_ops(topology)
-        self._scale_to_initial_size()
-
-    def _scale_to_initial_size(self) -> None:
-        """Bring every pool up to its initial (min) size, untargeted, in
-        scarcity order."""
-        for op in ordered_actor_pool_ops(self._topology, self._profiles.actor_pool_ops):
-            if self._statuses.kind(op) is OpStatusKind.HELD:
-                continue  # held until its first input: no actors yet
-            pool = op.actor_pool
-            delta = pool.initial_size() - pool.serving_size()
-            if delta > 0:
-                pool.scale(
-                    ScaleUpRequest.untargeted(
-                        delta, reason="scaling to initial size (sizer-ordered)"
-                    )
-                )
-            op.wait_for_min_actors()
 
     # --- one sizing evaluation ------------------------------------------------
 
