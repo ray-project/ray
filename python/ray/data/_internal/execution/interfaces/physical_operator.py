@@ -982,10 +982,14 @@ class PhysicalOperator(Operator):
         """Manually mark that this operator has finished execution."""
         self._is_execution_marked_finished = True
 
-    def has_execution_finished(self) -> bool:
-        """Return True when this operator has finished execution.
+    def will_launch_no_more_tasks(self) -> bool:
+        """Return True when this operator will not launch any more tasks.
 
-        The outputs may or may not have been taken.
+        Unlike ``has_execution_finished()``, this ignores tasks still in
+        flight. It usually goes from False to True once. Lineage
+        reconstruction can reopen the operator and turn it back to False.
+        Subclasses that override ``has_execution_finished()`` with extra
+        conditions don't update this method.
         """
         from ..operators.base_physical_operator import InternalQueueOperatorMixin
 
@@ -993,17 +997,23 @@ class PhysicalOperator(Operator):
         if isinstance(self, InternalQueueOperatorMixin):
             internal_input_queue_num_blocks = self.internal_input_queue_num_blocks()
 
-        # NOTE: Execution is considered finished if
+        # NOTE: This operator will not launch more tasks if:
         #   - The operator was explicitly marked finished OR
         #   - The following auto-completion conditions are met
         #       - All input blocks have been ingested
         #       - Internal queue is empty
-        #       - There are no active or pending tasks
         return self._is_execution_marked_finished or (
-            self._inputs_complete
-            and self.num_active_tasks() == 0
-            and internal_input_queue_num_blocks == 0
+            self._inputs_complete and internal_input_queue_num_blocks == 0
         )
+
+    def has_execution_finished(self) -> bool:
+        """Return True when this operator has finished execution.
+
+        The outputs may or may not have been taken.
+        """
+        # NOTE: Execution is considered finished if
+        #   - There are no future or currently active or pending tasks
+        return self.will_launch_no_more_tasks() and self.num_active_tasks() == 0
 
     def has_completed(self) -> bool:
         """Returns whether this operator has been fully completed.
