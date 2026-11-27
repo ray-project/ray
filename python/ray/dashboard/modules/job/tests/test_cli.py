@@ -15,6 +15,7 @@ import yaml
 from click.testing import CliRunner
 
 from ray.dashboard.modules.job.cli import job_cli_group
+from ray.job_submission import JobStatus
 
 logger = logging.getLogger(__name__)
 
@@ -570,6 +571,51 @@ class TestSubmit:
                 None, True, headers=None, verify=verify_param
             )
 
+    @pytest.mark.parametrize(
+        "statuses, exit_code",
+        [
+            ([JobStatus.SUCCEEDED], 0),
+            ([JobStatus.FAILED], 1),
+            ([JobStatus.RUNNING, JobStatus.RUNNING, JobStatus.SUCCEEDED], 0),
+            ([JobStatus.RUNNING, JobStatus.RUNNING, JobStatus.FAILED], 1),
+            ([JobStatus.RUNNING, JobStatus.STOPPED], 0),
+        ],
+        ids=[
+            "succeeded",
+            "failed",
+            "running-then-succeeded",
+            "running-then-failed",
+            "running-then-stopped",
+        ],
+    )
+    def test_exit_code_after_log_stream_closes(
+        self, mock_sdk_client, statuses, exit_code
+    ):
+        """`statuses` is what the job reports once its log stream has closed.
+
+        If the stream closes while the job is still running, the CLI warns, polls
+        the status once a second until it is terminal, and then chooses its exit
+        code.
+        """
+        runner = CliRunner()
+        mock_client_instance = mock_sdk_client.return_value
+        mock_client_instance.get_job_info.side_effect = [
+            mock.Mock(status=statuses[0], message=None),
+            mock.Mock(status=statuses[-1], message=None),
+        ]
+        mock_client_instance.get_job_status.side_effect = statuses[1:]
+
+        with set_env_var("RAY_ADDRESS", "env_addr"):
+            with mock.patch("ray.dashboard.modules.job.cli.time") as mock_time:
+                result = runner.invoke(job_cli_group, ["submit", "--", "echo hello"])
+        check_exit_code(result, exit_code)
+        assert mock_client_instance.get_job_status.call_count == len(statuses) - 1
+        # One second between two status requests.
+        sleeps = max(len(statuses) - 2, 0)
+        assert mock_time.sleep.call_args_list == [mock.call(1)] * sleeps
+        warned = "closed while the job is RUNNING" in result.output
+        assert warned == (statuses[0] == JobStatus.RUNNING)
+
 
 class TestDelete:
     def test_address(self, mock_sdk_client):
@@ -597,6 +643,30 @@ class TestStatus:
             result = runner.invoke(job_cli_group, ["status", "job_id"])
             check_exit_code(result, 0)
             mock_client_instance.get_job_info.assert_called_with("job_id")
+
+
+class TestLogs:
+    def test_follow_waits_after_log_stream_closes(self, mock_sdk_client):
+        """If the log stream closes while the job is still running, `--follow`
+        warns and returns once the job has exited. Its exit code stays 0."""
+        runner = CliRunner()
+        mock_client_instance = mock_sdk_client.return_value
+        mock_client_instance.get_job_info.side_effect = [
+            mock.Mock(status=JobStatus.RUNNING, message=None),
+            mock.Mock(status=JobStatus.FAILED, message=None),
+        ]
+        mock_client_instance.get_job_status.side_effect = [
+            JobStatus.RUNNING,
+            JobStatus.FAILED,
+        ]
+
+        with set_env_var("RAY_ADDRESS", "env_addr"):
+            with mock.patch("ray.dashboard.modules.job.cli.time") as mock_time:
+                result = runner.invoke(job_cli_group, ["logs", "--follow", "job_id"])
+        check_exit_code(result, 0)
+        assert mock_client_instance.get_job_status.call_count == 2
+        assert mock_time.sleep.call_args_list == [mock.call(1)]
+        assert "closed while the job is RUNNING" in result.output
 
 
 class TestEntrypointShellQuoting:
