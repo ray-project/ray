@@ -1490,11 +1490,12 @@ def test_arrow_extension_serialize_deserialize_cache_thread_safety():
         assert result.value_type == results[0].value_type
 
 
-def _arrow_values_view(arr: ArrowVariableShapedTensorArray) -> np.ndarray:
-    """The tensor payload buffer of a variable-shaped tensor array, as ndarray."""
-    data_array = arr.storage.field("data")
-    dtype = data_array.type.value_type.to_pandas_dtype()
-    return np.frombuffer(data_array.buffers()[3], dtype=dtype)
+def _arrow_values_view(arr: pa.ExtensionArray) -> np.ndarray:
+    """The primitive tensor payload buffer, viewed as raw bytes."""
+    data_array = arr.storage
+    if isinstance(arr, ArrowVariableShapedTensorArray):
+        data_array = data_array.field("data")
+    return np.frombuffer(data_array.buffers()[3], dtype=np.uint8)
 
 
 def _to_pandas(arr: ArrowVariableShapedTensorArray) -> TensorArray:
@@ -1719,6 +1720,137 @@ def _variable_shaped_tensors():
 
 def _rows(values):
     return [None if row is None else row.tolist() for row in values]
+
+
+def _with_sliced_tensor_child(tensors):
+    """Keep the rows but give their primitive child a nonzero buffer offset."""
+    storage = tensors.storage
+    variable_shaped = isinstance(tensors, ArrowVariableShapedTensorArray)
+    data = storage.field("data") if variable_shaped else storage
+    values = pa.concat_arrays([pa.repeat(data.values[0], 9), data.values]).slice(9)
+    data = type(data).from_arrays(data.offsets, values, mask=data.is_null())
+    assert data.values.offset == 9
+    if variable_shaped:
+        storage = pa.StructArray.from_arrays(
+            [data, storage.field("shape")],
+            names=["data", "shape"],
+            mask=storage.is_null(),
+        )
+    else:
+        storage = data
+    return tensors.type.wrap_array(storage)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param((FixedShapeTensorFormat.V1, _fixed_tensors), id="v1_numeric"),
+        pytest.param((FixedShapeTensorFormat.V2, _fixed_tensors), id="v2_numeric"),
+        pytest.param((FixedShapeTensorFormat.V1, _boolean_tensors), id="v1_boolean"),
+        pytest.param((FixedShapeTensorFormat.V2, _boolean_tensors), id="v2_boolean"),
+        pytest.param((FixedShapeTensorFormat.V1, _string_tensors), id="v1_unicode"),
+        pytest.param((FixedShapeTensorFormat.V2, _string_tensors), id="v2_unicode"),
+    ]
+)
+def fixed_tensors_with_sliced_child(request, restore_data_context):
+    tensor_format, make_tensors = request.param
+    DataContext.get_current().arrow_fixed_shape_tensor_format = tensor_format
+    tensors = make_tensors()
+    tensors = pa.concat_arrays([tensors, tensors[:1]])
+    expected = tensors.to_numpy()
+    return _with_sliced_tensor_child(tensors), expected
+
+
+def test_fixed_tensor_sliced_child_to_numpy_and_pandas(fixed_tensors_with_sliced_child):
+    """List offsets and the child's buffer offset both locate each tensor."""
+    tensors, expected = fixed_tensors_with_sliced_child
+    dtype = TensorDtype(tensors.type.shape, expected.dtype)
+
+    for start in [0, 1, len(tensors)]:
+        sliced = tensors[start:]
+        as_numpy = sliced.to_numpy()
+        as_pandas = dtype.__from_arrow__(sliced).to_numpy()
+        np.testing.assert_array_equal(as_numpy, expected[start:])
+        np.testing.assert_array_equal(as_pandas, expected[start:])
+        if len(sliced) > 0 and expected.dtype != np.bool_:
+            assert np.shares_memory(as_numpy, _arrow_values_view(tensors))
+            assert np.shares_memory(as_pandas, _arrow_values_view(tensors))
+
+
+def test_fixed_tensor_sliced_child_with_null_rows(fixed_tensors_with_sliced_child):
+    """Null rows keep their place without changing where valid rows begin."""
+    tensors, expected = fixed_tensors_with_sliced_child
+    storage = tensors.storage
+    with_null = tensors.type.wrap_array(
+        type(storage).from_arrays(
+            storage.offsets, storage.values, mask=pa.array([False, True, False])
+        )
+    )
+    expected_rows = _rows(expected)
+    expected_rows[1] = None
+
+    assert _rows(with_null.to_numpy(zero_copy_only=False)) == expected_rows
+    assert _rows(with_null[1:].to_numpy(zero_copy_only=False)) == expected_rows[1:]
+    assert _rows(with_null[len(with_null) :].to_numpy(zero_copy_only=False)) == []
+
+
+def test_variable_tensor_sliced_child_ragged_and_null_rows():
+    """Ragged views include child offsets before and after a missing row."""
+    tensors = _variable_shaped_tensors()
+    tensors = pa.concat_arrays([tensors, tensors[:1]])
+    expected = _rows(tensors.to_numpy())
+    tensors = _with_sliced_tensor_child(tensors)
+
+    assert _rows(tensors.to_numpy()) == expected
+    assert _rows(tensors[1:].to_numpy()) == expected[1:]
+    assert _rows(tensors[len(tensors) :].to_numpy()) == []
+
+    with_null = _with_null_row(tensors, "struct")
+    expected[1] = None
+    assert _rows(with_null.to_numpy(zero_copy_only=False)) == expected
+    assert _rows(with_null[1:].to_numpy(zero_copy_only=False)) == expected[1:]
+    assert _rows(with_null[len(with_null) :].to_numpy(zero_copy_only=False)) == []
+
+
+def test_variable_tensor_sliced_child_dense_and_pandas():
+    """Dense and pandas views use the sliced child's values without copying."""
+    expected = np.arange(20, dtype=np.float32).reshape(5, 4)
+    tensors = _with_sliced_tensor_child(
+        ArrowVariableShapedTensorArray.from_numpy(expected)
+    )
+    sliced = tensors[1:]
+    dense = sliced._to_dense_numpy_or_none()
+    np.testing.assert_array_equal(dense, expected[1:])
+    assert np.shares_memory(dense, _arrow_values_view(tensors))
+
+    for tensor_array in [
+        _to_pandas(sliced),
+        _to_pandas_chunked([tensors[:0], sliced, tensors[len(tensors) :]]),
+    ]:
+        actual = tensor_array.to_numpy()
+        np.testing.assert_array_equal(actual, expected[1:])
+        assert np.shares_memory(actual, _arrow_values_view(tensors))
+
+    np.testing.assert_array_equal(
+        _to_pandas_chunked([tensors[:2], tensors[2:]]).to_numpy(), expected
+    )
+
+
+def test_variable_tensor_sliced_child_zero_dim_boolean():
+    """A scalar Boolean row still counts one bit when its shape is empty."""
+    tensors = ArrowVariableShapedTensorType(pa.bool_(), 0).wrap_array(
+        pa.StructArray.from_arrays(
+            [
+                pa.array([[True], [False], [True]], pa.large_list(pa.bool_())),
+                pa.array([[], [], []], pa.list_(pa.int64())),
+            ],
+            names=["data", "shape"],
+        )
+    )
+    tensors = _with_sliced_tensor_child(tensors)
+
+    assert _rows(tensors.to_numpy()) == [True, False, True]
+    assert _rows(tensors[1:].to_numpy()) == [False, True]
+    np.testing.assert_array_equal(_to_pandas(tensors[1:]).to_numpy(), [False, True])
 
 
 @pytest.mark.parametrize(

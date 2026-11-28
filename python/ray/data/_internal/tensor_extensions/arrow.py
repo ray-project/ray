@@ -2,6 +2,7 @@ import abc
 import functools
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -983,68 +984,17 @@ class ArrowTensorArray(pa.ExtensionArray):
         if self.null_count > 0:
             return self._to_numpy_with_null_rows()
 
+        storage = self.storage
         # Buffers layout: [None, offset_buffer, None, data_buffer]
-        buffers = self.buffers()
-        data_buffer = buffers[3]
-        storage_list_type = self.storage.type
-        value_type = storage_list_type.value_type
-        shape = self.type.shape
-
-        # Batch type checks
-        is_boolean = pa.types.is_boolean(value_type)
-
-        # Calculate buffer item width once
-        if is_boolean:
-            # Arrow boolean array buffers are bit-packed, with 8 entries per byte,
-            # and are accessed via bit offsets.
-            buffer_item_width = value_type.bit_width
-        else:
-            # We assume all other array types are accessed via byte array
-            # offsets.
-            buffer_item_width = value_type.bit_width // 8
-
-        # Base offset into data buffer. The first list offset is absolute into
-        # the child array, so it also covers a slice taken after a null row,
-        # which has no values and so breaks the uniform spacing of the offsets.
-        buffer_offset = int(self.storage.offsets[0].as_py())
-        # Offset of array data in buffer.
-        offset = buffer_item_width * buffer_offset
-        # Update the shape for ndarray
-        shape = (len(self),) + shape
-
-        if is_boolean:
-            # Special handling for boolean arrays, since Arrow bit-packs boolean arrays
-            # while NumPy does not.
-            # Cast as uint8 array and let NumPy unpack into a boolean view.
-            # Offset into uint8 array, where each element is a bucket for 8 booleans.
-            byte_bucket_offset = offset // 8
-            # Offset for a specific boolean, within a uint8 array element.
-            bool_offset = offset % 8
-            # The number of uint8 array elements (buckets) that our slice spans.
-            # Note that, due to the offset for a specific boolean, the slice can span
-            # byte boundaries even if it contains less than 8 booleans.
-            num_boolean_byte_buckets = 1 + ((bool_offset + np.prod(shape) - 1) // 8)
-            # Construct the uint8 array view on the buffer.
-            arr = np.ndarray(
-                (num_boolean_byte_buckets,),
-                dtype=np.uint8,
-                buffer=data_buffer,
-                offset=byte_bucket_offset,
-            )
-            # Unpack into a byte per boolean, using LSB bit-packed ordering.
-            arr = np.unpackbits(arr, bitorder="little")
-            # Interpret buffer as boolean array.
-            return np.ndarray(shape, dtype=np.bool_, buffer=arr, offset=bool_offset)
-
-        # Special handling of binary/string types. Assumes unicode string tensor columns
-        if pa.types.is_fixed_size_binary(value_type):
-            ext_dtype = np.dtype(
-                f"<U{value_type.byte_width // NUM_BYTES_PER_UNICODE_CHAR}"
-            )
-        else:
-            ext_dtype = value_type.to_pandas_dtype()
-
-        return np.ndarray(shape, dtype=ext_dtype, buffer=data_buffer, offset=offset)
+        data_buffer = storage.buffers()[3]
+        value_type = storage.type.value_type
+        # List offsets index the child array, whose own offset locates it in the
+        # buffer. The first list offset also handles a slice after a null row,
+        # which has no values and breaks uniform spacing between row offsets.
+        buffer_offset = storage.values.offset + int(storage.offsets[0].as_py())
+        return _to_ndarray_helper(
+            (len(self), *self.type.shape), value_type, buffer_offset, data_buffer
+        )
 
     def _to_numpy_with_null_rows(self) -> np.ndarray:
         """One ndarray view per row and ``None`` for each null row.
@@ -1054,8 +1004,9 @@ class ArrowTensorArray(pa.ExtensionArray):
         comes back as an object ndarray of per-row views and ``None``.
         """
         storage = self.storage
-        # `offsets` is absolute into the child array, which slicing leaves whole.
+        # List offsets are relative to the child array, not its underlying buffer.
         offsets = np.asarray(storage.offsets)
+        child_offset = storage.values.offset
         is_valid = np.asarray(self.is_valid())
         value_type = storage.type.value_type
         data_buffer = storage.buffers()[3]
@@ -1063,7 +1014,9 @@ class ArrowTensorArray(pa.ExtensionArray):
 
         return create_ragged_ndarray(
             [
-                _to_ndarray_helper(shape, value_type, int(offsets[i]), data_buffer)
+                _to_ndarray_helper(
+                    shape, value_type, child_offset + int(offsets[i]), data_buffer
+                )
                 if is_valid[i]
                 else None
                 for i in range(len(self))
@@ -1428,6 +1381,7 @@ class ArrowVariableShapedTensorArray(pa.ExtensionArray):
 
         shapes = shapes_array.to_pylist()
         offsets = data_array.offsets.to_pylist()
+        child_offset = data_array.values.offset
         # A row is null at the struct level, or in either child: the children
         # do not inherit the struct's validity, and a null child slot would
         # otherwise read as a row over a neighbour's bytes.
@@ -1440,7 +1394,9 @@ class ArrowVariableShapedTensorArray(pa.ExtensionArray):
 
         return create_ragged_ndarray(
             [
-                _to_ndarray_helper(shape, data_value_type, offset, data_array_buffer)
+                _to_ndarray_helper(
+                    shape, data_value_type, child_offset + offset, data_array_buffer
+                )
                 if valid
                 else None
                 for shape, offset, valid in zip(shapes, offsets, is_valid)
@@ -1909,8 +1865,8 @@ def _to_dense_ndarray_or_none(
         # Nothing to point at, and an empty column is not worth a second path.
         return None
 
-    # `offsets` is absolute into the child array, which slicing leaves whole, so
-    # a sliced column indexes into the same buffers as an unsliced one.
+    # List offsets locate rows within the child array. Its own offset is added
+    # separately when viewing the underlying buffer.
     data_offsets = np.asarray(data_array.offsets)
     if data_offsets.size != num_rows + 1:
         return None
@@ -1924,7 +1880,7 @@ def _to_dense_ndarray_or_none(
     return _to_ndarray_helper(
         (num_rows, *shape),
         data_array.type.value_type,
-        int(data_offsets[0]),
+        data_array.values.offset + int(data_offsets[0]),
         data_buffer,
     )
 
@@ -1953,7 +1909,7 @@ def _to_ndarray_helper(shape, value_type, offset, data_buffer):
         # Note that, due to the offset for a specific boolean,
         # the slice can span byte boundaries even if it contains
         # less than 8 booleans.
-        num_boolean_byte_buckets = 1 + ((bool_offset + np.prod(shape) - 1) // 8)
+        num_boolean_byte_buckets = 1 + ((bool_offset + math.prod(shape) - 1) // 8)
         # Construct the uint8 array view on the buffer.
         arr = np.ndarray(
             (num_boolean_byte_buckets,),
@@ -1965,10 +1921,11 @@ def _to_ndarray_helper(shape, value_type, offset, data_buffer):
         arr = np.unpackbits(arr, bitorder="little")
         # Interpret buffer as boolean array.
         return np.ndarray(shape, dtype=np.bool_, buffer=arr, offset=bool_offset)
-    ext_dtype = value_type.to_pandas_dtype()
-    # Special handling of ragged string tensors
+    # String tensors store fixed-width Unicode characters.
     if pa.types.is_fixed_size_binary(value_type):
         ext_dtype = np.dtype(f"<U{value_type.byte_width // NUM_BYTES_PER_UNICODE_CHAR}")
+    else:
+        ext_dtype = value_type.to_pandas_dtype()
     return np.ndarray(shape, dtype=ext_dtype, buffer=data_buffer, offset=data_offset)
 
 
