@@ -8777,9 +8777,14 @@ class Dataset:
 
         # Force execution of the first bundle so executor.get_stats() is populated
         # before we cache it (executor returns a generator that is lazy until next()).
+        # Pop the peeked bundle as soon as it is yielded: `itertools.chain` retains
+        # its input iterables for the lifetime of the chain, and `list_iterator`
+        # does not clear its list reference on first yield (or at all under
+        # free-threaded Python).
         gen = iter(bundle_iter)
         try:
-            bundle_iter = itertools.chain([next(gen)], gen)
+            first_bundle = [next(gen)]
+            bundle_iter = itertools.chain((first_bundle.pop() for _ in range(1)), gen)
         except StopIteration:
             pass
 

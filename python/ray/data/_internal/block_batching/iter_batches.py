@@ -288,6 +288,8 @@ class BatchIterator:
                 self._attribute_blocked_time(batch, blocked_start_s, blocked_end_s)
                 with self.yield_batch_context(batch):
                     yield batch.data
+                # Batch data can be a zero-copy view into the object store.
+                del batch
         finally:
             # A consumer that stops early (``break``, ``close()``, or dropping
             # the iterator) leaves the pipeline suspended in its background
@@ -501,8 +503,10 @@ def prefetch_batches_locally(
             if stats:
                 stats.iter_prefetched_bytes = 0
             for ref_bundle in ref_bundles:
-                for block_ref in ref_bundle.block_refs:
-                    yield block_ref
+                block_refs = collections.deque(ref_bundle.block_refs)
+                del ref_bundle
+                while block_refs:
+                    yield block_refs.popleft()
             return
 
         if batch_size is not None:
@@ -521,6 +525,7 @@ def prefetch_batches_locally(
                 next_ref_bundle = get_next_ref_bundle()
                 sliding_window.extend(next_ref_bundle.blocks)
                 current_window_size += next_ref_bundle.num_rows()
+                del next_ref_bundle
             except StopIteration:
                 break
 
@@ -536,9 +541,11 @@ def prefetch_batches_locally(
             if batch_size is None or current_window_size < num_rows_to_prefetch:
                 try:
                     next_ref_bundle = get_next_ref_bundle()
-                    for next_entry in next_ref_bundle.blocks:
-                        sliding_window.append(next_entry)
-                        current_window_size += next_entry.metadata.num_rows
+                    sliding_window.extend(next_ref_bundle.blocks)
+                    current_window_size += sum(
+                        entry.metadata.num_rows for entry in next_ref_bundle.blocks
+                    )
+                    del next_ref_bundle
                     prefetcher.prefetch_blocks([entry.ref for entry in sliding_window])
                 except StopIteration:
                     pass
@@ -548,6 +555,7 @@ def prefetch_batches_locally(
                 )
             yield entry.ref
             trace_deallocation(entry.ref, loc="iter_batches")
+            del entry
     finally:
         prefetcher.stop()
 
@@ -566,6 +574,7 @@ def restore_original_order(batch_iter: Iterator[Batch]) -> Iterator[Batch]:
     for batch in batch_iter:
         assert batch.metadata.batch_idx not in buffer
         buffer[batch.metadata.batch_idx] = batch
+        del batch
         while next_index_required in buffer:
             yield buffer.pop(next_index_required)
             next_index_required += 1

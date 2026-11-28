@@ -1,3 +1,4 @@
+import gc
 import queue
 import threading
 import time
@@ -9,12 +10,15 @@ import pyarrow as pa
 import pytest
 
 import ray
+from ray._private.internal_api import memory_summary
+from ray._private.test_utils import wait_for_condition
 from ray.data._internal.block_batching.interfaces import (
     Batch,
     BatchMetadata,
     BatchStageTimings,
     BlockPrefetcher,
     FinalizedData,
+    ResolvedBlock,
 )
 from ray.data._internal.block_batching.iter_batches import (
     BatchIterator,
@@ -23,10 +27,12 @@ from ray.data._internal.block_batching.iter_batches import (
 )
 from ray.data._internal.block_batching.util import (
     WaitBlockPrefetcher,
+    blocks_to_batches,
 )
 from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
 from ray.data._internal.stats import DatasetStats, TimeSpan
 from ray.data.block import Block, BlockAccessor, BlockMetadata
+from ray.data.checkpoint.iterator import CheckpointingBatchIterator
 from ray.types import ObjectRef
 
 # Sleep duration injected into each scenario's bottleneck stage. Picked to be
@@ -50,6 +56,177 @@ def ref_bundle_generator(num_rows: int, num_blocks: int) -> Iterator[RefBundle]:
             owns_blocks=True,
             schema=schema,
         )
+
+
+def _assert_blocks_released(block_ids):
+    gc.collect()
+    # Include PINNED_IN_MEMORY references: zero-copy Arrow/NumPy views can pin
+    # plasma buffers even after every Python ObjectRef has been released.
+    summary = memory_summary(address=ray.get_runtime_context().gcs_address)
+    for block_id in block_ids:
+        assert block_id not in summary, f"Consumed block is still pinned: {summary}"
+    return True
+
+
+@pytest.mark.parametrize(
+    "prefetch_batches,batch_size,batch_format,preserve_order,iterator_cls,"
+    "expected_batches,expected_released_blocks",
+    [
+        pytest.param(0, None, "pyarrow", False, BatchIterator, 4, 4, id="whole-blocks"),
+        pytest.param(
+            0, 16384, "numpy", False, BatchIterator, 8, 4, id="split-block-batches"
+        ),
+        pytest.param(
+            1, None, "numpy", False, BatchIterator, 3, 3, id="prefetch-whole-blocks"
+        ),
+        pytest.param(
+            2,
+            32768,
+            "pyarrow",
+            True,
+            BatchIterator,
+            2,
+            2,
+            id="prefetch-ordered-batches",
+        ),
+        pytest.param(
+            0,
+            32768,
+            "pyarrow",
+            False,
+            CheckpointingBatchIterator,
+            4,
+            4,
+            id="checkpointing-batches",
+        ),
+    ],
+)
+def test_batch_iterator_releases_consumed_blocks_while_stalled(
+    ray_start_regular_shared,
+    prefetch_batches,
+    batch_size,
+    batch_format,
+    preserve_order,
+    iterator_cls,
+    expected_batches,
+    expected_released_blocks,
+):
+    stalled = threading.Event()
+    release = threading.Event()
+    block_ids = []
+    consumed = []
+    errors = []
+
+    def bundles():
+        for i in range(4):
+            block = pa.table({"foo": [i] * 32768})
+            metadata = BlockMetadata(
+                num_rows=32768, size_bytes=block.nbytes, input_files=[], exec_stats=None
+            )
+            schema = block.schema
+            ref = ray.put(block)
+            block_ids.append(ref.hex())
+            del block
+            yield RefBundle(
+                blocks=(BlockEntry(ref, metadata),), owns_blocks=True, schema=schema
+            )
+            del ref
+        stalled.set()
+        assert release.wait(timeout=30)
+
+    iterator = iterator_cls(
+        bundles(),
+        batch_size=batch_size,
+        batch_format=batch_format,
+        prefetch_batches=prefetch_batches,
+        preserve_order=preserve_order,
+        collate_fn=lambda batch: batch,
+        finalize_fn=lambda batch: FinalizedData(data=batch),
+    )
+
+    def consume():
+        try:
+            for batch in iterator:
+                consumed.append(int(batch["foo"][0]))
+                del batch
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=consume)
+    thread.start()
+    try:
+        assert stalled.wait(timeout=10)
+        wait_for_condition(lambda: len(consumed) == expected_batches or bool(errors))
+        if errors:
+            raise errors[0]
+        # Prefetch refills the window before yielding its current block, so
+        # unconsumed lookahead blocks are intentionally retained during the stall.
+        wait_for_condition(
+            lambda: _assert_blocks_released(block_ids[:expected_released_blocks]),
+            timeout=5,
+        )
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    if errors:
+        raise errors[0]
+    batches_per_block = 1 if batch_size is None else 32768 // batch_size
+    assert sorted(consumed) == sorted([0, 1, 2, 3] * batches_per_block)
+
+
+def test_blocks_to_batches_releases_empty_blocks_while_stalled(
+    ray_start_regular_shared,
+):
+    stalled = threading.Event()
+    release = threading.Event()
+    block_ids = []
+    errors = []
+
+    def blocks():
+        ref = ray.put(pa.table({"foo": [0] * 32768}))
+        block_ids.append(ref.hex())
+        # Even a zero-row slice holds the original plasma buffer.
+        yield ResolvedBlock(block=ray.get(ref).slice(0, 0))
+        del ref
+        stalled.set()
+        assert release.wait(timeout=30)
+
+    def consume():
+        try:
+            list(blocks_to_batches(blocks()))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=consume)
+    thread.start()
+    try:
+        assert stalled.wait(timeout=10)
+        wait_for_condition(
+            lambda: bool(errors) or _assert_blocks_released(block_ids), timeout=5
+        )
+        if errors:
+            raise errors[0]
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    if errors:
+        raise errors[0]
+
+
+def test_execute_to_iterator_releases_first_bundle(ray_start_regular_shared):
+    ds = ray.data.range(4, override_num_blocks=4).map_batches(lambda batch: batch)
+    bundles = ds.iter_internal_ref_bundles()
+    try:
+        first_bundle = next(bundles)
+        first_block_id = first_bundle.blocks[0].ref.hex()
+        del first_bundle
+        # Must release on the first next() itself, before advancing to bundle 2.
+        wait_for_condition(lambda: _assert_blocks_released([first_block_id]), timeout=5)
+    finally:
+        # Exhaust the iterator even if the lifetime assertion fails.
+        list(bundles)
 
 
 @pytest.mark.parametrize("num_batches_to_prefetch", [1, 2])
