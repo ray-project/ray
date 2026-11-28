@@ -77,6 +77,7 @@ from ray.data._internal.planner.repartition import generate_repartition_fn
 from ray.data._internal.planner.sort import generate_sort_fn
 from ray.data._internal.planner.top_n import plan_top_n_op
 from ray.data._internal.random_config import get_single_integer_random_seed
+from ray.data._internal.table_block import _resolve_aggregated_column_names
 from ray.data.context import DataContext, ShuffleStrategy
 
 logger = logging.getLogger(__name__)
@@ -517,7 +518,7 @@ def _plan_hash_shuffle_aggregate_v2(
     # aggregation named after a key overwrites that column (see
     # _finalize_aggregates), so the output isn't partitioned by it either.
     output_partitioning = None
-    agg_names = {agg.name for agg in aggs}
+    agg_names = set(_resolve_aggregated_column_names([agg.name for agg in aggs]))
     if key_columns and not any(column in agg_names for column in key_columns):
         output_partitioning = HashPartitioning(
             columns=key_columns, num_partitions=num_partitions

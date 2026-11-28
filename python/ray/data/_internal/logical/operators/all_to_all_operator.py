@@ -13,7 +13,8 @@ from ray.data._internal.planner.exchange.interfaces import ExchangeTaskSpec
 from ray.data._internal.planner.exchange.shuffle_task_spec import ShuffleTaskSpec
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
 from ray.data._internal.random_config import RandomSeedConfig
-from ray.data.aggregate import AggregateFn, AggregateFnV2
+from ray.data._internal.table_block import _resolve_aggregated_column_names
+from ray.data.aggregate import AggregateFn, AggregateFnV2, Count
 from ray.data.block import BlockMetadata
 
 if TYPE_CHECKING:
@@ -322,6 +323,8 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
             if not isinstance(agg, AggregateFnV2):
                 return None
             target = agg.get_target_column()
+            if target is None and not isinstance(agg, Count):
+                return None
             if target is not None:
                 required.add(target)
         if not required:
@@ -339,17 +342,20 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
         if not isinstance(input_schema, pa.Schema):
             return None
 
-        fields: List[pa.Field] = []
-        if self.key is not None:
-            keys = self.key if isinstance(self.key, list) else [self.key]
-            for key in keys:
-                try:
-                    fields.append(input_schema.field(key))
-                except (KeyError, TypeError, ValueError):
-                    return None
-        for agg in self.aggs:
+        fields_by_name: Dict[str, pa.Field] = {}
+        for key in SortKey(self.key).get_columns():
+            try:
+                fields_by_name[key] = input_schema.field(key)
+            except (KeyError, TypeError, ValueError):
+                return None
+        resolved_names = _resolve_aggregated_column_names(
+            [agg.name for agg in self.aggs]
+        )
+        for agg, resolved_name in zip(self.aggs, resolved_names):
             f = agg.output_field(input_schema)
             if f is None:
                 return None
-            fields.append(f)
-        return pa.schema(fields)
+            if f.name != resolved_name:
+                f = f.with_name(resolved_name)
+            fields_by_name[resolved_name] = f
+        return pa.schema(list(fields_by_name.values()))

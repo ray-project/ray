@@ -11,13 +11,17 @@ through the public API: this disables the ``limit(1)`` fallback in
 materializing any blocks.
 """
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 import ray
-from ray.data._internal.logical.operators import Project
+from ray.data._internal.logical.operators import Aggregate, Project
+from ray.data._internal.logical.rules import ProjectionPushdown
+from ray.data._internal.util import rows_same
 from ray.data.aggregate import (
+    AggregateFnV2,
     AsList,
     Count,
     CountDistinct,
@@ -30,6 +34,7 @@ from ray.data.aggregate import (
     Unique,
     ZeroPercentage,
 )
+from ray.data.block import BlockAccessor
 from ray.data.expressions import col, lit, star
 from ray.data.tests.conftest import *  # noqa: F401,F403
 from ray.data.tests.util import assert_exprs_equal
@@ -205,6 +210,157 @@ class TestDropColumns:
 
 
 class TestAggregate:
+    @pytest.mark.parametrize(
+        "aggs,expected,suffixed_column",
+        [
+            pytest.param(
+                [Quantile("a", q=0.25), Quantile("a", q=0.75)],
+                pa.table(
+                    {
+                        "k": ["x", "y", "z"],
+                        "quantile(a)": [1.25, 3.25, 5.0],
+                        "quantile(a)_2": [1.75, 3.75, 5.0],
+                    }
+                ),
+                "quantile(a)_2",
+                id="duplicate_default_names",
+            ),
+            pytest.param(
+                [
+                    Sum("a", alias_name="a"),
+                    Max("a", alias_name="a_2"),
+                    Min("a", alias_name="a"),
+                ],
+                pa.table(
+                    {
+                        "k": ["x", "y", "z"],
+                        "a": [3, 7, 5],
+                        "a_2": pa.array([2, 4, 5], type=pa.int32()),
+                        "a_3": pa.array([1, 3, 5], type=pa.int32()),
+                    }
+                ),
+                "a_2",
+                id="explicit_collision_chain",
+            ),
+        ],
+    )
+    def test_resolved_names_in_schema_and_consumers(
+        self,
+        ray_start_regular_shared_2_cpus,
+        parquet_path,
+        aggs,
+        expected,
+        suffixed_column,
+    ):
+        ds = (
+            ray.data.read_parquet(str(parquet_path))
+            .groupby("k", num_partitions=2)
+            .aggregate(*aggs)
+        )
+        assert _static_schema(ds) == expected.schema
+        expected_df = expected.to_pandas()
+        assert rows_same(
+            ds.with_column("new", lit(1)).to_pandas(), expected_df.assign(new=1)
+        )
+        assert rows_same(
+            ds.drop_columns([suffixed_column]).to_pandas(),
+            expected_df.drop(columns=[suffixed_column]),
+        )
+
+        selected = ds.select_columns([suffixed_column])
+        optimized = ProjectionPushdown().apply(selected._logical_plan)
+        aggregate = next(
+            op for op in optimized.dag.post_order_iter() if isinstance(op, Aggregate)
+        )
+        # The suffix must be recognized so pruning can remove the unused b column.
+        assert aggregate.input_dependencies[0].infer_schema() == pa.schema(
+            [("a", pa.int32()), ("k", pa.string())]
+        )
+        assert rows_same(selected.to_pandas(), expected_df[[suffixed_column]])
+
+    @pytest.mark.parametrize(
+        "keys,aggs,expected",
+        [
+            pytest.param(
+                ["k", "a"],
+                [Count(alias_name="k")],
+                pa.table(
+                    {
+                        "k": pa.array([1] * 5, type=pa.int64()),
+                        "a": pa.array([1, 2, 3, 4, 5], type=pa.int32()),
+                    },
+                    schema=pa.schema(
+                        [
+                            pa.field("k", pa.int64(), nullable=False),
+                            pa.field("a", pa.int32()),
+                        ]
+                    ),
+                ),
+                id="direct_key_overwrite",
+            ),
+            pytest.param(
+                ["k", "a_2"],
+                [Count(alias_name="a"), Count(alias_name="a")],
+                pa.table(
+                    {"k": ["x", "x", "y", "y", "z"], "a_2": [1] * 5, "a": [1] * 5},
+                    schema=pa.schema(
+                        [
+                            pa.field("k", pa.string()),
+                            pa.field("a_2", pa.int64(), nullable=False),
+                            pa.field("a", pa.int64(), nullable=False),
+                        ]
+                    ),
+                ),
+                id="suffixed_key_overwrite",
+            ),
+        ],
+    )
+    def test_key_overwrite_preserves_field_order(
+        self, ray_start_regular_shared_2_cpus, parquet_path, keys, aggs, expected
+    ):
+        ds = (
+            ray.data.read_parquet(str(parquet_path))
+            .with_column("a_2", col("a"))
+            .groupby(keys, num_partitions=2)
+            .aggregate(*aggs)
+        )
+        assert _static_schema(ds) == expected.schema
+        assert rows_same(ds.to_pandas(), expected.to_pandas())
+
+    def test_whole_row_aggregation_keeps_input_columns(
+        self, ray_start_regular_shared_2_cpus, parquet_path
+    ):
+        class WholeRowSum(AggregateFnV2):
+            def __init__(self):
+                super().__init__(
+                    "total", zero_factory=lambda: 0, on=None, ignore_nulls=True
+                )
+
+            def aggregate_block(self, block):
+                return BlockAccessor.for_block(block).sum("b", ignore_nulls=True)
+
+            def combine(self, current_accumulator, new):
+                return current_accumulator + new
+
+            def output_field(self, input_schema):
+                return pa.field(self.name, pa.float64())
+
+        ds = (
+            ray.data.read_parquet(str(parquet_path))
+            .groupby("k", num_partitions=2)
+            .aggregate(Count(alias_name="total"), WholeRowSum())
+            .select_columns(["total_2"])
+        )
+        assert _static_schema(ds) == pa.schema([pa.field("total_2", pa.float64())])
+        optimized = ProjectionPushdown().apply(ds._logical_plan)
+        aggregate = next(
+            op for op in optimized.dag.post_order_iter() if isinstance(op, Aggregate)
+        )
+        assert aggregate.input_dependencies[0].infer_schema() == pa.schema(
+            [("a", pa.int32()), ("b", pa.float32()), ("k", pa.string())]
+        )
+        assert rows_same(ds.to_pandas(), pd.DataFrame({"total_2": [3.0, 7.0, 5.0]}))
+
     def test_groupby_multi_aggs(self, ray_start_regular_shared_2_cpus, parquet_path):
         ds = (
             ray.data.read_parquet(str(parquet_path))

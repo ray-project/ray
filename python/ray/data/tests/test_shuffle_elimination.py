@@ -647,6 +647,30 @@ def test_aggregate_alias_overwriting_key_drops_partitioning(
     assert second.take_all() == [{"id": NUM_ROWS // 10, "c": 10}]
 
 
+def test_suffixed_aggregate_overwriting_key_drops_partitioning(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    restore_data_context.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ids = np.arange(NUM_ROWS)
+    keys = ["grp", "sum(lval)_2"]
+    first = (
+        _from_columns(
+            grp=ids % 2,
+            **{"sum(lval)_2": ids % 10},
+            lval=np.ones(NUM_ROWS, dtype=np.int64),
+        )
+        .groupby(keys, num_partitions=NUM_PARTITIONS)
+        .aggregate(Sum("lval"), Sum("lval"))
+    )
+    assert _planned_dag(first).output_partitioning is None
+    second = first.groupby(keys).aggregate(Count())
+    _assert_same_rows(
+        second,
+        pd.DataFrame({"grp": [0, 1], "sum(lval)_2": [12, 12], "count()": [5, 5]}),
+        keys,
+    )
+
+
 def test_elimination_can_be_disabled(
     ray_start_regular_shared_2_cpus, restore_data_context
 ):

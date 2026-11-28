@@ -13,6 +13,7 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
     BlockTransformer,
     ReduceFn,
 )
+from ray.data._internal.table_block import _resolve_aggregated_column_names
 from ray.data.block import Block, BlockAccessor
 
 if TYPE_CHECKING:
@@ -159,13 +160,8 @@ def _finalize_aggregates(
     """Turns each agg's ``__agg{i}_*`` columns into its output column."""
     # Repeated output names become name_2, name_3, ...
     cols = {k: merged[k] for k in keys}
-    seen: dict = {}
-    for i, (agg, spec) in enumerate(zip(aggs, specs)):
-        name = agg.name
-        n = seen.get(name, 0)
-        seen[name] = n + 1
-        if n > 0:
-            name = f"{name}_{n + 1}"
+    resolved_names = _resolve_aggregated_column_names([agg.name for agg in aggs])
+    for i, (name, spec) in enumerate(zip(resolved_names, specs)):
         cols[name] = spec.finalize(merged, comps[i])
     return pa.table(cols)
 
