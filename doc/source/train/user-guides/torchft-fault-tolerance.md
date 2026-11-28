@@ -39,55 +39,40 @@ When a worker fails mid-step, torchft discards that step on the surviving worker
 
 ## Quick start
 
-The following script trains a linear model on two CPU workers and keeps training through a worker failure:
+The following example shows a complete PyTorch training script with torchft fault tolerance. The highlighted lines are the changes relative to a standard Ray Train script, and each `Step` comment matches a subsection after the script:
 
 ```{literalinclude} ../doc_code/torchft_fault_tolerance.py
 :language: python
 :start-after: __torchft_quickstart_start__
 :end-before: __torchft_quickstart_end__
+:emphasize-lines: 48-75,78-79,83-93,97,113,121,122
 ```
 
-The rest of this section walks through each change relative to a standard Ray Train script.
+### Step 1: Create the Manager
 
-### Configure the trainer
+Create a torchft process group and a `Manager` with `state_dict` and `load_state_dict` callbacks. Use `ProcessGroupGloo` on CPU or `ProcessGroupNCCL` on GPU, and set the process group timeouts high enough to re-form the group after a replica fails. The callbacks must include both the model and the optimizer state, because they're what a replacement replica group heals from. Because each Ray Train worker is its own replica group, pass `world_size=1`, `rank=0`, and a `replica_id` that's unique per worker, such as one derived from the Ray Train world rank. Set `min_replica_size` to the same value as the Lighthouse's `min_replicas`. The optional `checkpoint_transport` configures how state transfers between peers during healing. `PGTransport` sends it over the process group.
 
-Pass a {class}`~ray.train.torch.TorchftConfig` as the `torch_config`, with at least `min_replicas`:
-
-```python
-torch_config=TorchftConfig(lighthouse_kwargs={"min_replicas": 1}, backend="gloo")
-```
-
-Also set `max_failures` in {class}`~ray.train.FailureConfig` to 1 or higher. Otherwise, the first worker failure ends the run instead of replacing the failed replica group.
-
-### Create the Manager
-
-Create a torchft process group and a `Manager` with `state_dict` and `load_state_dict` callbacks. Use `ProcessGroupGloo` on CPU or `ProcessGroupNCCL` on GPU. The callbacks must include both the model and the optimizer state, because they're what a replacement replica group heals from. Because each Ray Train worker is its own replica group, pass `world_size=1`, `rank=0`, and a `replica_id` that's unique per worker, such as one derived from the Ray Train world rank. The optional `checkpoint_transport` configures how state transfers between peers during healing. `PGTransport` sends it over the process group.
-
-### Wrap the model and optimizer
+### Step 2: Wrap the model and optimizer
 
 Wrap the model with `torchft.DistributedDataParallel` and the optimizer with `torchft.Optimizer`. These replace {func}`ray.train.torch.prepare_model`, so don't call it. The wrapped optimizer starts quorum negotiation on `zero_grad()` and commits the step on `step()` only if the whole quorum finished it.
 
-### Shard the data
+### Step 3: Shard the data
 
-Shard the dataset with `torchft.DistributedSampler` instead of {func}`ray.train.torch.prepare_data_loader`. It shards first across replica groups, then across the ranks within each group. With DDP, each group has one rank:
+Shard the dataset with `torchft.DistributedSampler` instead of {func}`ray.train.torch.prepare_data_loader`. It shards first across replica groups, then across the ranks within each group. With DDP, each group has one rank, so pass `group_rank=0` and `num_replicas=1`.
 
-```python
-sampler = DistributedSampler(
-    train_dataset,
-    replica_rank=ray.train.get_context().get_world_rank(),
-    num_replica_groups=ray.train.get_context().get_world_size(),
-    group_rank=0,
-    num_replicas=1,
-)
-```
-
-### Train by step count, not epochs
+### Step 4: Train by step count, not epochs
 
 Loop on `while manager.current_step() < num_steps`. The Manager's step count advances across failures, so a replacement replica group continues from the current step instead of starting over. Epoch-based loops don't work, because torchft doesn't transfer the data iterator position to a replacement worker.
 
-### Shut down the Manager
+The example calls {func}`ray.train.report` once, after the loop, when all workers are present. See {ref}`the limitations <train-torchft-limitations>` for why reporting while a replica group is missing doesn't complete.
+
+### Step 5: Shut down the Manager
 
 Call `manager.shutdown()` at the end of the training function. Without it, a worker that rejoins late can hang in `backward()`, waiting for peers that already finished.
+
+### Step 6: Configure the trainer
+
+Pass a {class}`~ray.train.torch.TorchftConfig` as the `torch_config`, with at least `min_replicas` in `lighthouse_kwargs`. Also set `max_failures` in {class}`~ray.train.FailureConfig` to 1 or higher. Otherwise, the first worker failure ends the run instead of replacing the failed replica group.
 
 ## Configure the Lighthouse
 

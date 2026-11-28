@@ -50,9 +50,7 @@ def train_func(config):
     optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
     loss_fn = nn.MSELoss()
 
-    # torchft process group and checkpoint transport. Use ProcessGroupNCCL
-    # and device="cuda" on GPU. Timeouts must be generous enough to re-form
-    # the process group after a replica fails.
+    # Step 1: Create the Manager.
     pg = ProcessGroupGloo(timeout=timedelta(seconds=30))
     transport = PGTransport(
         pg,
@@ -60,9 +58,6 @@ def train_func(config):
         device=torch.device("cpu"),
     )
 
-    # State dict callbacks that torchft uses to recover a replacement
-    # replica group from a live peer. Include both the model and the
-    # optimizer state.
     def load_state_dict(state_dict):
         model.load_state_dict(state_dict["model"])
         optimizer.load_state_dict(state_dict["optim"])
@@ -73,9 +68,6 @@ def train_func(config):
             "optim": optimizer.state_dict(),
         }
 
-    # Each Ray Train worker is its own replica group, so the replica-group
-    # world size is 1, the in-group rank is 0, and the replica ID comes
-    # from the Ray Train world rank.
     manager = Manager(
         pg=pg,
         min_replica_size=min_replicas,
@@ -88,13 +80,11 @@ def train_func(config):
         checkpoint_transport=transport,
     )
 
-    # Wrap the model and optimizer with the torchft primitives instead of
-    # calling ray.train.torch.prepare_model.
+    # Step 2: Wrap the model and optimizer.
     model = DistributedDataParallel(manager, model)
     optimizer = Optimizer(manager, optimizer)
 
-    # Shard the data across replica groups with the torchft
-    # DistributedSampler instead of ray.train.torch.prepare_data_loader.
+    # Step 3: Shard the data.
     train_dataset = LinearDataset(2, 5)
     sampler = DistributedSampler(
         train_dataset,
@@ -108,8 +98,7 @@ def train_func(config):
         train_dataset, batch_size=4, sampler=sampler
     )
 
-    # Train for a fixed number of steps. manager.current_step() advances
-    # across failures, so replacement workers don't start over.
+    # Step 4: Train by step count, not epochs.
     train_iter = iter(train_loader)
     while manager.current_step() < num_steps:
         try:
@@ -122,27 +111,20 @@ def train_func(config):
         pred = model(X)
         loss = loss_fn(pred, y)
         loss.backward()
-        # The wrapped optimizer commits the step only if the whole quorum
-        # finished it. Otherwise, torchft skips the step.
         optimizer.step()
 
-    # Report final metrics once, when all workers are present.
     ray.train.report({"loss": loss.item()})
 
-    # Shut down the manager so a worker that rejoins late doesn't wait
-    # forever for peers that already finished.
+    # Step 5: Shut down the Manager.
     manager.shutdown()
 
 
+# Step 6: Configure the trainer.
 trainer = TorchTrainer(
     train_func,
     train_loop_config={"num_steps": 100, "min_replicas": 1},
     scaling_config=ScalingConfig(num_workers=2),
-    # min_replicas: how many replica groups must stay alive for training
-    # to continue while Ray Train replaces the failed ones.
     torch_config=TorchftConfig(lighthouse_kwargs={"min_replicas": 1}, backend="gloo"),
-    # max_failures must be at least 1. Otherwise, the first failure ends
-    # the run instead of replacing the failed replica group.
     run_config=RunConfig(failure_config=FailureConfig(max_failures=3)),
 )
 result = trainer.fit()
