@@ -1,4 +1,5 @@
 import math
+import numbers
 from fractions import Fraction
 from typing import List, Optional, Union
 
@@ -48,12 +49,15 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
         total_weight = sum(weights)
         self._weights: List[float] = [w / total_weight for w in weights]
         self._exact_weights: Optional[List[Fraction]] = None
-        if all(isinstance(w, (int, Fraction)) or math.isfinite(w) for w in weights):
+        if all(
+            isinstance(w, (numbers.Integral, Fraction)) or math.isfinite(w)
+            for w in weights
+        ):
             # Preserve decimal float weights and rational weights exactly so
             # rounding cannot change deficit ties, even at large row counts.
             exact_weights = [
-                Fraction(w)
-                if isinstance(w, (int, Fraction))
+                (Fraction(int(w)) if isinstance(w, numbers.Integral) else Fraction(w))
+                if isinstance(w, (numbers.Integral, Fraction))
                 else Fraction(str(float(w)))
                 for w in weights
             ]
@@ -93,6 +97,19 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
     def _output_queues(self) -> List[BaseBundleQueue]:
         return [self._output_buffer]
 
+    @override
+    def clear_internal_input_queue(self) -> None:
+        for i, queue in enumerate(self._input_buffers):
+            while queue.has_next():
+                bundle = queue.get_next()
+                self._metrics.on_input_dequeued(bundle, input_index=i)
+
+    @override
+    def clear_internal_output_queue(self) -> None:
+        while self._output_buffer.has_next():
+            bundle = self._output_buffer.get_next()
+            self._metrics.on_output_dequeued(bundle)
+
     # ------------------------------------------------------------------
     # PhysicalOperator interface
     # ------------------------------------------------------------------
@@ -100,13 +117,9 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
     @override
     def mark_execution_finished(self) -> None:
         # Override InternalQueueOperatorMixin's version to preserve the
-        # output buffer for draining. Dequeue discarded inputs from metrics too,
-        # since the metrics queues also hold references to their bundles.
+        # output buffer for draining.
         PhysicalOperator.mark_execution_finished(self)
-        for i, queue in enumerate(self._input_buffers):
-            while queue.has_next():
-                bundle = queue.get_next()
-                self._metrics.on_input_dequeued(bundle, input_index=i)
+        self.clear_internal_input_queue()
 
     @override
     def _add_input_inner(self, refs: RefBundle, input_index: int) -> None:

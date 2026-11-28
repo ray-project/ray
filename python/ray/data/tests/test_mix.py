@@ -46,6 +46,17 @@ def make_mix_input(ray_start_10_cpus_shared):
     return create
 
 
+@pytest.fixture
+def mix_operator(ray_start_10_cpus_shared):
+    context = ray.data.DataContext.get_current()
+    return MixOperator(
+        context,
+        InputDataBuffer(context, input_data=[]),
+        InputDataBuffer(context, input_data=[]),
+        weights=[1, 1],
+    )
+
+
 @pytest.mark.parametrize(
     "block_sizes,weights,expected",
     [
@@ -60,6 +71,12 @@ def make_mix_input(ray_start_10_cpus_shared):
             [10**400, 2 * 10**400],
             {0: 30, 1: 61},
             id="large_integer_weights",
+        ),
+        pytest.param(
+            [[1], [1] * 3],
+            [np.int64(2**53), np.int64(2**53 + 1)],
+            {0: 1, 1: 2},
+            id="large_numpy_integer_weights",
         ),
         pytest.param(
             [[63], [1] * 100],
@@ -215,14 +232,8 @@ def test_mix_stop_on_shortest_empty_blocks(
     assert Counter(df["source"]) == expected
 
 
-def test_mix_stop_on_shortest_releases_discarded_inputs(ray_start_10_cpus_shared):
-    context = ray.data.DataContext.get_current()
-    op = MixOperator(
-        context,
-        InputDataBuffer(context, input_data=[]),
-        InputDataBuffer(context, input_data=[]),
-        weights=[1, 1],
-    )
+def test_mix_stop_on_shortest_releases_discarded_inputs(mix_operator):
+    op = mix_operator
     bundles = make_ref_bundles([[1], [2], [3]])
     discarded = [weakref.ref(bundle) for bundle in bundles[1:]]
     for bundle in bundles:
@@ -241,8 +252,36 @@ def test_mix_stop_on_shortest_releases_discarded_inputs(ray_start_10_cpus_shared
     assert [ref() for ref in discarded] == [None, None]
     output = []
     while op.has_next():
-        output.extend(ray.get(op.get_next().block_refs[0])["id"].tolist())
+        output.extend(ray.get(op.get_next().block_refs)[0]["id"].tolist())
     assert output == [0, 1]
+
+
+def test_mix_stop_on_shortest_releases_cancelled_buffers(mix_operator):
+    op = mix_operator
+    bundles = make_ref_bundles([[0], [1], [2], [3]])
+    refs = [weakref.ref(bundle) for bundle in bundles]
+    for bundle in bundles[1:]:
+        op.add_input(bundle, input_index=1)
+    op.add_input(bundles[0], input_index=0)
+    del bundle, bundles
+    assert (
+        op.internal_input_queue_num_blocks(),
+        op.internal_output_queue_num_blocks(),
+    ) == (2, 2)
+
+    # Early executor shutdown clears both queues before inputs finish.
+    # Repeated cleanup must not double-dequeue metrics.
+    for _ in range(2):
+        op.clear_internal_input_queue()
+        op.clear_internal_output_queue()
+    gc.collect()
+    assert (
+        op.internal_input_queue_num_blocks(),
+        op.internal_output_queue_num_blocks(),
+        op.metrics.obj_store_mem_internal_inqueue_blocks,
+        op.metrics.obj_store_mem_internal_outqueue_blocks,
+    ) == (0, 0, 0, 0)
+    assert [ref() for ref in refs] == [None] * 4
 
 
 @pytest.mark.parametrize("weights", [[1, 1], None])
