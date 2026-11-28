@@ -6,6 +6,7 @@ from typing import Any, List
 import lance
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 from packaging.version import Version
@@ -1489,6 +1490,107 @@ def test_disjunction_over_two_joined_scans_prunes_both_reads(
 
     result = sorted(ds.to_pandas()["volume"].tolist())
     assert result == [10, 20]
+
+
+@pytest.fixture
+def execution_options_probe():
+    def make_probe(marker="preserved", num_cpus=0.5):
+        @udf(return_dtype=DataType(bool))
+        def probe(values):
+            resources = ray.get_runtime_context().get_assigned_resources()
+            options_preserved = (
+                os.environ.get("PREDICATE_FILTER_OPTIONS") == marker
+                and resources.get("CPU") == num_cpus
+            )
+            return pc.and_(pc.greater_equal(values, 2), pa.scalar(options_preserved))
+
+        return probe
+
+    return make_probe
+
+
+@pytest.fixture
+def execution_options():
+    return {
+        "num_cpus": 0.5,
+        "runtime_env": {"env_vars": {"PREDICATE_FILTER_OPTIONS": "preserved"}},
+    }
+
+
+@pytest.fixture
+def execution_options_ds(ray_start_regular_shared):
+    return ray.data.from_items([{"id": i} for i in range(4)])
+
+
+@pytest.mark.parametrize("datasource_v2", [pytest.param(True, id="v2")], indirect=True)
+def test_partial_pushdown_preserves_execution_options(
+    ray_start_regular_shared,
+    tmp_path,
+    datasource_v2,
+    execution_options_probe,
+    execution_options,
+):
+    path = str(tmp_path / "data.parquet")
+    pq.write_table(pa.table({"id": list(range(4))}), path)
+    # Compatible filters fuse before the read accepts the id conditions and
+    # declines path. The path and UDF residuals must share the filter's options.
+    ds = (
+        ray.data.read_parquet(
+            path,
+            include_paths=True,
+            partitioning=None,
+            override_num_blocks=1,
+        )
+        .filter(
+            expr=(col("id") > 0)
+            & (col("path") == path)
+            & execution_options_probe()(col("id")),
+            **execution_options,
+        )
+        .filter(expr=col("id") < 3, **execution_options)
+    )
+
+    assert rows_same(
+        ds.to_pandas(),
+        pd.DataFrame({"id": [2], "path": [path]}),
+    )
+
+
+def test_relocated_filter_preserves_execution_options(
+    execution_options_ds, execution_options_probe, execution_options
+):
+    calls = []
+
+    def remote_options():
+        calls.append(True)
+        return execution_options
+
+    ds = (
+        execution_options_ds.union(execution_options_ds)
+        .sort("id")
+        .rename_columns({"id": "renamed"})
+        .filter(
+            expr=execution_options_probe()(col("renamed")),
+            ray_remote_args_fn=remote_options,
+        )
+    )
+
+    assert rows_same(ds.to_pandas(), pd.DataFrame({"renamed": [2, 3, 2, 3]}))
+    assert calls
+
+
+def test_incompatible_filters_keep_execution_options(
+    execution_options_ds, execution_options_probe, execution_options
+):
+    ds = execution_options_ds.filter(
+        expr=execution_options_probe()(col("id")), **execution_options
+    ).filter(
+        expr=execution_options_probe(marker="downstream", num_cpus=1)(col("id")),
+        num_cpus=1,
+        runtime_env={"env_vars": {"PREDICATE_FILTER_OPTIONS": "downstream"}},
+    )
+
+    assert rows_same(ds.to_pandas(), pd.DataFrame({"id": [2, 3]}))
 
 
 if __name__ == "__main__":
