@@ -1,6 +1,7 @@
 import logging
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -43,6 +44,7 @@ def _run_mount_script(
     image_mount_mode,
     mount_exit_code=0,
     command=("true",),
+    layers_on_disk=False,
     **fake_bodies,
 ):
     """Run the mount snippet around ``command`` with fake `mount`,
@@ -74,7 +76,7 @@ def _run_mount_script(
         fake.chmod(0o755)
     tmpfs, mountpoint = (tmp_path / d for d in ("tmpfs", "mnt"))
     for d in (tmpfs, mountpoint):
-        d.mkdir()
+        d.mkdir(exist_ok=True)
     image = tmp_path / "rootfs.erofs"
     overlay = overlayfs.RootfsOverlay(
         image=str(image),
@@ -83,6 +85,7 @@ def _run_mount_script(
         userns=userns,
         image_mount_mode=image_mount_mode,
         id_maps=None,
+        layers_on_disk=layers_on_disk,
     )
     res = subprocess.run(
         overlay._wrap_in_overlay_mount(list(command)),
@@ -139,6 +142,42 @@ def test_mount_script_mounts_tmpfs_image_then_overlay(
         f"{tmpfs}/upper",
     ]
     assert (tmpfs / "work").is_dir()
+
+
+def test_mount_script_keeps_layers_on_disk(tmp_path):
+    """With its layers on disk, the overlay mounts no tmpfs: the upper layer
+    is a directory that outlives the mount, and keeps a restored sandbox's
+    writes, while the work layer starts afresh each time."""
+    res, mounts, _, (image, layers, mountpoint) = _run_mount_script(
+        tmp_path, UserNamespaceType.PRIVATE, ImageMountMode.FUSE, layers_on_disk=True
+    )
+    assert res.returncode == 0, res.stderr
+    options = (
+        f"lowerdir={layers}/lower,upperdir={layers}/upper,"
+        f"workdir={layers}/work,userxattr"
+    )
+    assert mounts == [f"-t overlay overlay -o {options} {mountpoint}"]
+    (layers / "upper" / "kept").write_text("written")
+    (layers / "work" / "stale").mkdir()
+    overlay = overlayfs.RootfsOverlay(
+        image=str(image),
+        mountpoint=str(mountpoint),
+        tmpfs_dir=str(layers),
+        userns=UserNamespaceType.PRIVATE,
+        image_mount_mode=ImageMountMode.FUSE,
+        id_maps=None,
+        layers_on_disk=True,
+    )
+    res = subprocess.run(
+        overlay._wrap_in_overlay_mount(["true"]),
+        env={**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (layers / "upper" / "kept").read_text() == "written"
+    assert not (layers / "work" / "stale").exists()
 
 
 def test_mount_script_falls_back_to_erofsfuse_when_the_loop_mount_fails(tmp_path):
@@ -258,6 +297,58 @@ def test_wrap_maps_subordinate_ids_before_mounting(monkeypatch):
         f"unshare --user --mount -- bash -c {shlex.quote(run_when_ready)} "
         f"3<> {ready_file} &"
     ) in outer
+
+
+def test_wrap_in_userns_runs_with_the_overlays_ids_without_mounting(monkeypatch):
+    """The overlay's layers are owned by the ids it's mounted with, so the
+    worker reaches them in a user namespace with those ids, which mounts
+    nothing."""
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+    host = _overlay(UserNamespaceType.HOST, ImageMountMode.KERNEL)
+    assert host.wrap_in_userns(["tar", "-c"]) == ["tar", "-c"]
+    unmapped = _overlay(UserNamespaceType.PRIVATE, ImageMountMode.FUSE)
+    assert unmapped.wrap_in_userns(["tar", "-c"]) == [
+        "unshare",
+        "--user",
+        "--map-root-user",
+        "--mount",
+        "--",
+        "tar",
+        "-c",
+    ]
+    mapped = _overlay(UserNamespaceType.PRIVATE, ImageMountMode.FUSE, id_maps=_ID_MAPS)
+    argv = mapped.wrap_in_userns(["tar", "-c"])
+    assert argv == mapped._wrap_in_private_userns(["tar", "-c"])
+    assert 'newuidmap "$ns" 0 1000 1 1 100000 65536' in argv[2]
+    assert "mount -t overlay" not in argv[2]
+
+
+@pytest.mark.parametrize("userns", list(UserNamespaceType))
+def test_remove_layers_removes_them_with_the_overlays_ids(
+    tmp_path, monkeypatch, userns
+):
+    layers = tmp_path / "rootfs-layers"
+    (layers / "upper" / "dir").mkdir(parents=True)
+    (layers / "upper" / "dir" / "file").write_text("x")
+    monkeypatch.setattr(overlayfs.UserNamespaceType, "detect", lambda: userns)
+    monkeypatch.setattr(overlayfs.IdMaps, "detect", lambda: None)
+    ran = []
+    real_run = subprocess.run
+
+    def run(argv, **kwargs):
+        ran.append(argv)
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(overlayfs.subprocess, "run", run)
+    overlayfs.remove_layers(str(layers))
+    assert not layers.exists()
+    (argv,) = ran
+    assert argv[-4:] == ["rm", "-rf", "--", str(layers)]
+    if userns is UserNamespaceType.PRIVATE:
+        assert argv[:2] == ["unshare", "--user"]
+    # Nothing there: nothing runs.
+    overlayfs.remove_layers(str(layers))
+    assert len(ran) == 1
 
 
 def test_wrap_in_private_userns_without_subordinate_ids_maps_only_root(monkeypatch):
@@ -509,8 +600,14 @@ def test_prepare_creates_the_overlay_dirs(
     assert overlay.tmpfs_dir == str(tmp_path / "overlayfs-tmpfs")
     assert os.path.isdir(overlay.tmpfs_dir)
     assert mountpoint.is_dir()
+    private = userns is UserNamespaceType.PRIVATE
     if image_mount_mode is ImageMountMode.EXTRACTED:
-        extract.assert_called_once_with("/cache/rootfs.erofs", timeout_seconds=600)
+        # Extracted in the overlay's user namespace, with its ids.
+        extract.assert_called_once_with(
+            "/cache/rootfs.erofs",
+            timeout_seconds=600,
+            id_maps=_ID_MAPS if private else None,
+        )
         assert overlay.image == "/cache/rootfs.erofs.rootfs"
     else:
         extract.assert_not_called()
@@ -518,7 +615,6 @@ def test_prepare_creates_the_overlay_dirs(
     assert overlay.userns is userns
     assert overlay.image_mount_mode is image_mount_mode
     # Only a new user namespace created for the sandbox maps subordinate ids.
-    private = userns is UserNamespaceType.PRIVATE
     assert overlay.id_maps == (_ID_MAPS if private else None)
 
 
@@ -924,6 +1020,54 @@ def test_rootfs_extraction_keeps_the_cache_free_space_floor(
     assert len(calls) == 1
     # Only a cached image's extraction evicts other images.
     assert other.exists() is not cached
+
+
+def test_rootfs_extraction_in_a_user_namespace_keeps_the_images_owners(tmp_path):
+    """With subordinate ids, the image is extracted in a user namespace with
+    the overlay's ids, so its files keep their owners there, as erofsfuse
+    shows them; each set of id maps gets a directory of its own. An evicted
+    image's extracted tree, owned by those ids, is removed with it."""
+    from ray.experimental.sandbox._internal import image_utils
+
+    id_maps = overlayfs.IdMaps.detect()
+    if id_maps is None or os.getuid() == 0:
+        pytest.skip("Needs a worker other than root with subordinate ids")
+    if not all(shutil.which(tool) for tool in ("fsck.erofs", "newuidmap")):
+        pytest.skip("Needs fsck.erofs and newuidmap")
+    tree = tmp_path / "tree"
+    (tree / "home" / "app").mkdir(parents=True)
+    (tree / "home" / "app" / "g").write_text("app")
+    images_dir = tmp_path / "images"
+    image_dir = images_dir / "img"
+    image_dir.mkdir(parents=True)
+    image = str(image_dir / "rootfs.erofs")
+    owners = {"home/app": (1000, 1000), "home/app/g": (1000, 1000)}
+    image_utils.build_erofs_image(str(tree), owners, image)
+
+    extracted = overlayfs._extract_image_rootfs(image, id_maps=id_maps)
+    assert extracted.startswith(f"{image}.rootfs-")
+    assert extracted == overlayfs._extract_image_rootfs(image, id_maps=id_maps)
+    assert sorted(os.listdir(image_dir)) == sorted(
+        [
+            "rootfs.erofs",
+            os.path.basename(extracted),
+            f"{os.path.basename(extracted)}.lock",
+        ]
+    )
+    stat = ["stat", "-c", "%u:%g", os.path.join(extracted, "home/app/g")]
+    res = subprocess.run(
+        overlayfs._in_private_userns(stat, id_maps, str(tmp_path / "ready")),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.stdout.strip() == "1000:1000", res.stderr
+    # On the host, the file belongs to a subordinate id, not to the worker.
+    assert os.stat(os.path.join(extracted, "home/app/g")).st_uid != os.getuid()
+
+    os.rename(image_dir, images_dir / ".deleting.0")
+    image_utils._remove_stale_deletions(str(images_dir))
+    assert os.listdir(images_dir) == []
 
 
 if __name__ == "__main__":

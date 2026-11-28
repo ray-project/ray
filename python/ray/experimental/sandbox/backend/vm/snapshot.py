@@ -1,0 +1,217 @@
+"""A sandbox VM's checkpoint: Cloud Hypervisor's snapshot, and how it restores.
+
+``vm.snapshot`` writes three files for a paused VM: ``config.json``, the VM's
+configuration, with the absolute host paths of its disks and sockets;
+``state.json``, its devices' and vCPUs' state; and ``memory-ranges``, all of
+its RAM. A checkpoint keeps them as they are written, with the memory file
+optionally sparse or compressed. A restore stages a copy for its own bundle
+(``stage_restore``): the paths rewritten to the new bundle's, and the memory
+file linked, or decompressed, next to them.
+
+The rest of what the guest was saved with must match: the root filesystem's
+upper layer travels with the checkpoint as a tar, the image's EROFS file is
+checked by its superblock, as for a gVisor checkpoint, and the guest image,
+kernel and Cloud Hypervisor by ``asset_fingerprint``.
+"""
+
+import gzip
+import json
+import os
+import shutil
+import subprocess
+from typing import Any, Dict, List, Optional
+
+from ray.experimental.sandbox.backend.vm.assets import VmAssets
+
+CONFIG = "config.json"
+STATE = "state.json"
+MEMORY = "memory-ranges"
+COMPRESSED_MEMORY = MEMORY + ".gz"
+
+# The compressions a checkpoint's memory file can have, by the names
+# ``runsc checkpoint --compression`` uses.
+COMPRESSIONS = ("none", "flate-best-speed")
+
+# kvm_clock_data's flags, a u32 after the u64 clock.
+_CLOCK_FLAGS = slice(8, 12)
+_BLOCK = 1 << 20
+
+
+class SnapshotFormatError(ValueError):
+    """A snapshot this module can't read: not from a Cloud Hypervisor it knows."""
+
+
+def asset_fingerprint(assets: VmAssets) -> Dict[str, Any]:
+    """Identify the node's Cloud Hypervisor, guest kernel and guest image.
+
+    A checkpoint is node-local, so a file's size and modification time tell
+    whether the node's install changed since it was taken.
+
+    Args:
+        assets: The node's assets.
+
+    Returns:
+        A JSON-able fingerprint, which two equal installs share.
+    """
+    fingerprint = {}
+    for name in ("cloud_hypervisor", "kernel", "image", "initrd"):
+        path = getattr(assets, name)
+        if path is None:
+            continue
+        st = os.stat(path)
+        fingerprint[name] = [os.path.realpath(path), st.st_size, st.st_mtime_ns]
+    return fingerprint
+
+
+def finish_memory(state_dir: str, compression: str, sparse: bool) -> str:
+    """Shrink a new snapshot's memory file, as its checkpoint asks.
+
+    Args:
+        state_dir: Where ``vm.snapshot`` wrote the snapshot.
+        compression: One of ``COMPRESSIONS``.
+        sparse: Whether to leave out the pages that are all zeros, which
+            Cloud Hypervisor writes along with the others.
+
+    Returns:
+        The memory file's name in ``state_dir``.
+    """
+    path = os.path.join(state_dir, MEMORY)
+    if sparse:
+        subprocess.run(
+            ["fallocate", "--dig-holes", path],
+            check=True,
+            capture_output=True,
+            timeout=600,
+        )
+    if compression == "none":
+        return MEMORY
+    with open(path, "rb") as src, gzip.open(
+        os.path.join(state_dir, COMPRESSED_MEMORY), "wb", compresslevel=1
+    ) as dst:
+        shutil.copyfileobj(src, dst, _BLOCK)
+    os.unlink(path)
+    return COMPRESSED_MEMORY
+
+
+def stage_restore(
+    state_dir: str,
+    memory_file: str,
+    target: str,
+    *,
+    disks: Dict[str, str],
+    serial: str,
+    vsock: str,
+    fs_socket: Optional[str],
+    kernel: str,
+) -> None:
+    """Stage a snapshot in ``target`` for a VM restored into a new bundle.
+
+    Args:
+        state_dir: The checkpoint's snapshot.
+        memory_file: The memory file's name there, from ``finish_memory``.
+        target: The new directory to stage it in.
+        disks: Each disk's new path, by its device id.
+        serial: The new serial console's path.
+        vsock: The new vsock socket's path.
+        fs_socket: The new virtiofsd socket, for a VM with a share.
+        kernel: The node's guest kernel.
+
+    Raises:
+        SnapshotFormatError: If the snapshot doesn't look like one this
+            module knows how to restore.
+    """
+    os.makedirs(target, mode=0o700)
+    with open(os.path.join(state_dir, CONFIG), encoding="utf-8") as f:
+        config = json.load(f)
+    try:
+        for disk in config["disks"]:
+            disk["path"] = disks[disk["id"]]
+        config["serial"]["file"] = serial
+        config["vsock"]["socket"] = vsock
+        for fs in config.get("fs") or []:
+            if fs_socket is None:
+                raise SnapshotFormatError("the snapshot has a share, the sandbox none")
+            fs["socket"] = fs_socket
+        config["payload"]["kernel"] = kernel
+    except (KeyError, TypeError) as err:
+        raise SnapshotFormatError(f"unexpected VM configuration: {err!r}") from None
+    with open(os.path.join(target, CONFIG), "w", encoding="utf-8") as f:
+        json.dump(config, f)
+
+    with open(os.path.join(state_dir, STATE), encoding="utf-8") as f:
+        state = json.load(f)
+    _clear_clock_flags(state)
+    with open(os.path.join(target, STATE), "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+    memory = os.path.join(target, MEMORY)
+    if memory_file == MEMORY:
+        os.symlink(os.path.join(os.path.abspath(state_dir), MEMORY), memory)
+    else:
+        _decompress_sparse(os.path.join(state_dir, memory_file), memory)
+
+
+def _clear_clock_flags(state: Dict[str, Any]) -> None:
+    """Restore the guest's kvmclock from its saved value alone.
+
+    Cloud Hypervisor saves what KVM_GET_CLOCK returned, flags included, and
+    hands it back to KVM_SET_CLOCK, which Linux before 5.16 refuses with
+    EINVAL when any flag is set. Without KVM_CLOCK_REALTIME the guest's
+    monotonic clock goes on from where it was saved, as a restored gVisor
+    sandbox's does; the backend then sets its wall clock.
+    """
+    try:
+        vm_state = json.loads(state["snapshot_data"]["state"])
+        clock = vm_state["clock"]["Kvm"]
+        clock[_CLOCK_FLAGS] = [0] * (_CLOCK_FLAGS.stop - _CLOCK_FLAGS.start)
+    except (KeyError, TypeError, ValueError) as err:
+        raise SnapshotFormatError(f"unexpected VM state: {err!r}") from None
+    state["snapshot_data"]["state"] = json.dumps(vm_state, separators=(",", ":"))
+
+
+def _decompress_sparse(source: str, target: str) -> None:
+    """Decompress a memory file, leaving its zero blocks as holes."""
+    zero = bytes(_BLOCK)
+    with gzip.open(source, "rb") as src, open(target, "wb") as dst:
+        while True:
+            block = src.read(_BLOCK)
+            if not block:
+                break
+            if block == zero[: len(block)]:
+                dst.seek(len(block), os.SEEK_CUR)
+            else:
+                dst.write(block)
+        dst.truncate()
+
+
+def restore_command(
+    assets: VmAssets,
+    *,
+    api_socket: str,
+    event_log: str,
+    snapshot: str,
+) -> List[str]:
+    """Build the ``cloud-hypervisor`` argv that restores a staged snapshot.
+
+    Args:
+        assets: The node's assets.
+        api_socket: Path for the VM's REST API socket.
+        event_log: File Cloud Hypervisor writes its VM events to.
+        snapshot: The directory ``stage_restore`` staged.
+
+    The memory file is copied in before the guest runs: memory shared with
+    virtiofsd, as every sandbox VM's is, can't be mapped from it
+    copy-on-write.
+
+    Returns:
+        The argv. The VM runs once restored.
+    """
+    return [
+        assets.cloud_hypervisor,
+        "--api-socket",
+        f"path={api_socket}",
+        "--event-monitor",
+        f"path={event_log}",
+        "--restore",
+        f"source_url=file://{snapshot},memory_restore_mode=copy,resume=true",
+    ]

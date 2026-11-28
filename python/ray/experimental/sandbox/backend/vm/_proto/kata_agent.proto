@@ -1,0 +1,279 @@
+// A minimal, hand-authored subset of the kata-agent API (Kata Containers
+// 4.4.0, src/libs/protocols/protos/{agent,oci,types,health}.proto): only the
+// messages and fields the Cloud Hypervisor backend sends or reads.
+//
+// The agent frames fields by number, so the field numbers here are verbatim
+// from upstream. **Do not renumber fields.** Unlisted fields are left at their
+// defaults on send and skipped on receive. The ttRPC service and method names
+// travel as strings in the envelope (see ttrpc.proto), never from this
+// package, which carries a ray_sandbox_kata prefix only so that it can't
+// collide with another copy of the Kata protos in the descriptor pool.
+
+syntax = "proto3";
+
+package ray_sandbox_kata.agent;
+
+// --- oci.proto ---------------------------------------------------------------
+
+message Spec {
+  string Version = 1;
+  Process Process = 2;
+  Root Root = 3;
+  string Hostname = 4;
+  repeated Mount Mounts = 5;
+  map<string, string> Annotations = 7;
+  Linux Linux = 8;
+}
+
+message Process {
+  bool Terminal = 1;
+  User User = 3;
+  repeated string Args = 4;
+  repeated string Env = 5;
+  string Cwd = 6;
+  LinuxCapabilities Capabilities = 7;
+  repeated POSIXRlimit Rlimits = 8;
+  bool NoNewPrivileges = 9;
+  int64 OOMScoreAdj = 11;
+}
+
+message User {
+  uint32 UID = 1;
+  uint32 GID = 2;
+  repeated uint32 AdditionalGids = 3;
+  string Username = 4;
+}
+
+message LinuxCapabilities {
+  repeated string Bounding = 1;
+  repeated string Effective = 2;
+  repeated string Inheritable = 3;
+  repeated string Permitted = 4;
+  repeated string Ambient = 5;
+}
+
+message POSIXRlimit {
+  string Type = 1;
+  uint64 Hard = 2;
+  uint64 Soft = 3;
+}
+
+message Root {
+  string Path = 1;
+  bool Readonly = 2;
+}
+
+message Mount {
+  string destination = 1;
+  string source = 2;
+  string type = 3;
+  repeated string options = 4;
+}
+
+message Linux {
+  map<string, string> Sysctl = 3;
+  string CgroupsPath = 5;
+  repeated LinuxNamespace Namespaces = 6;
+  string RootfsPropagation = 9;
+  repeated string MaskedPaths = 10;
+  repeated string ReadonlyPaths = 11;
+}
+
+message LinuxNamespace {
+  string Type = 1;
+  string Path = 2;
+}
+
+// --- types.proto -------------------------------------------------------------
+
+enum IPFamily {
+  v4 = 0;
+  v6 = 1;
+}
+
+message IPAddress {
+  IPFamily family = 1;
+  string address = 2;
+  string mask = 3;
+}
+
+message Interface {
+  string device = 1;
+  string name = 2;
+  repeated IPAddress IPAddresses = 3;
+  uint64 mtu = 4;
+  string hwAddr = 5;
+  string devicePath = 6;
+  string type = 7;
+  uint32 raw_flags = 8;
+}
+
+message Route {
+  string dest = 1;
+  string gateway = 2;
+  string device = 3;
+  string source = 4;
+  uint32 scope = 5;
+  IPFamily family = 6;
+  uint32 flags = 7;
+  uint32 mtu = 8;
+}
+
+// --- agent.proto -------------------------------------------------------------
+
+message Storage {
+  string driver = 1;
+  repeated string driver_options = 2;
+  string source = 3;
+  string fstype = 4;
+  repeated string options = 5;
+  string mount_point = 6;
+  bool shared = 8;
+}
+
+message StringUser {
+  string uid = 1;
+  string gid = 2;
+  repeated string additionalGids = 3;
+}
+
+message CreateSandboxRequest {
+  string hostname = 1;
+  repeated string dns = 2;
+  repeated Storage storages = 3;
+  bool sandbox_pidns = 4;
+  string sandbox_id = 5;
+  string guest_hook_path = 6;
+}
+
+message DestroySandboxRequest {}
+
+message CreateContainerRequest {
+  string container_id = 1;
+  string exec_id = 2;
+  StringUser string_user = 3;
+  repeated Storage storages = 5;
+  Spec OCI = 6;
+  bool sandbox_pidns = 7;
+}
+
+message StartContainerRequest {
+  string container_id = 1;
+}
+
+message RemoveContainerRequest {
+  string container_id = 1;
+}
+
+message ExecProcessRequest {
+  string container_id = 1;
+  string exec_id = 2;
+  StringUser string_user = 3;
+  Process process = 4;
+}
+
+message SignalProcessRequest {
+  string container_id = 1;
+  string exec_id = 2;
+  uint32 signal = 3;
+}
+
+message WaitProcessRequest {
+  string container_id = 1;
+  string exec_id = 2;
+}
+
+message WaitProcessResponse {
+  int32 status = 1;
+}
+
+message WriteStreamRequest {
+  string container_id = 1;
+  string exec_id = 2;
+  bytes data = 3;
+}
+
+message WriteStreamResponse {
+  uint32 len = 1;
+}
+
+message ReadStreamRequest {
+  string container_id = 1;
+  string exec_id = 2;
+  uint32 len = 3;
+}
+
+message ReadStreamResponse {
+  bytes data = 1;
+}
+
+message CloseStdinRequest {
+  string container_id = 1;
+  string exec_id = 2;
+}
+
+message PauseContainerRequest {
+  string container_id = 1;
+}
+
+message ResumeContainerRequest {
+  string container_id = 1;
+}
+
+message UpdateInterfaceRequest {
+  Interface interface = 1;
+}
+
+message Routes {
+  repeated Route Routes = 1;
+}
+
+message UpdateRoutesRequest {
+  Routes routes = 1;
+}
+
+message GuestDetailsRequest {
+  bool mem_block_size = 1;
+  bool mem_hotplug_probe = 2;
+}
+
+message AgentDetails {
+  string version = 1;
+  bool init_daemon = 2;
+  repeated string device_handlers = 3;
+  repeated string storage_handlers = 4;
+  bool supports_seccomp = 5;
+  repeated string extra_features = 6;
+}
+
+message GuestDetailsResponse {
+  uint64 mem_block_size_bytes = 1;
+  AgentDetails agent_details = 2;
+  bool support_mem_hotplug_probe = 3;
+}
+
+message SetGuestDateTimeRequest {
+  int64 Sec = 1;
+  int64 Usec = 2;
+}
+
+message GetOOMEventRequest {}
+
+message OOMEvent {
+  string container_id = 1;
+}
+
+// --- health.proto ------------------------------------------------------------
+
+message CheckRequest {
+  string service = 1;
+}
+
+message HealthCheckResponse {
+  enum ServingStatus {
+    UNKNOWN = 0;
+    SERVING = 1;
+    NOT_SERVING = 2;
+  }
+  ServingStatus status = 1;
+}

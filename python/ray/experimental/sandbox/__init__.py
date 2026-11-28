@@ -11,6 +11,9 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
     load_checkpoint_manifest,
 )
+from ray.experimental.sandbox.backend.cloud_hypervisor import (
+    CloudHypervisorSandboxBackend,
+)
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
 from ray.experimental.sandbox.config import (
     ALLOW_ALL_CIDRS,
@@ -55,6 +58,7 @@ def create(
     resources: Optional[Dict[str, float]] = None,
     disk: Union[str, int, float] = 0,
     num_gpus: Optional[float] = None,
+    backend: str = "gvisor",
     **kwargs,
 ) -> ActorHandle:
     """Create a remote sandbox environment managed by a Ray actor.
@@ -101,6 +105,11 @@ def create(
         num_gpus: Number of GPUs to schedule the sandbox actor with. The
             sandbox gets every GPU Ray assigns the actor, exposed through CDI.
             This is the only way to give a sandbox created here GPUs.
+        backend: How the sandbox is isolated: "gvisor" (default), or
+            "cloud-hypervisor", which boots it as a microVM with a Linux
+            kernel of its own and needs /dev/kvm and a Kata Containers
+            install on the node; see
+            :class:`~ray.experimental.sandbox.config.SandboxConfig`.
         **kwargs: Additional options. The removed ``readonly`` option is
             still recognized: ``readonly=False`` is ignored with a
             deprecation warning, and ``readonly=True`` raises a
@@ -146,6 +155,7 @@ def create(
         cidr_allowlist=cidr_allowlist,
         capabilities=capabilities,
         disk=disk,
+        backend=backend,
         **kwargs,
     )
 
@@ -258,6 +268,7 @@ __all__ = [
     "ImageManager",
     "get_default_oci_spec",
     "BaseSandboxBackend",
+    "CloudHypervisorSandboxBackend",
     "GVisorSandboxBackend",
     "ExecResult",
     "ExecutionResult",

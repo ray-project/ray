@@ -1,9 +1,15 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, ClassVar, Dict, FrozenSet, List, Optional, Union
 
+from ray.experimental.sandbox.backend.features import (
+    SandboxFeature,
+    config_features,
+    unsupported_message,
+)
 from ray.experimental.sandbox.config import SandboxConfig
+from ray.experimental.sandbox.exceptions import SandboxError, SandboxExecError
 from ray.util.annotations import PublicAPI
 
 
@@ -48,8 +54,93 @@ class ExecResult:
 ExecutionResult = ExecResult
 
 
+def _with_host_mounts(
+    config: SandboxConfig,
+) -> Optional[Callable[[Dict[str, Any]], Dict[str, Any]]]:
+    """The spec transform that adds ``config.mounts`` after the user's own.
+
+    Each host path becomes a read-only bind mount, replacing any mount at
+    the same sandbox path.
+
+    Args:
+        config: The sandbox's configuration.
+
+    Returns:
+        The transform for ``prepare_oci_bundle``, which is the user's own
+        when ``config`` has no mounts.
+    """
+    host_mounts = config.mounts
+    if not host_mounts:
+        return config._oci_spec_transform_fn
+
+    def transform_with_mounts(spec: Dict) -> Dict:
+        if config._oci_spec_transform_fn is not None:
+            result = config._oci_spec_transform_fn(spec)
+            if result is not None:
+                spec = result
+        mounts = spec.setdefault("mounts", [])
+        mounts[:] = [
+            mount for mount in mounts if mount.get("destination") not in host_mounts
+        ]
+        for target, source in host_mounts.items():
+            mounts.append(
+                {
+                    "destination": target,
+                    "type": "bind",
+                    "source": source,
+                    "options": ["rbind", "ro"],
+                }
+            )
+        return spec
+
+    return transform_with_mounts
+
+
+def _lookup_db_entry(text: str, name: str) -> Optional[List[str]]:
+    """Return the fields of the ``name`` entry in passwd- or group-style text."""
+    for line in text.splitlines():
+        fields = line.split(":")
+        if len(fields) >= 3 and fields[0] == name:
+            return fields
+    return None
+
+
 class BaseSandboxBackend(ABC):
-    """Abstract Base Class defining the contract for Sandbox Backends."""
+    """Abstract Base Class defining the contract for Sandbox Backends.
+
+    A backend declares its registry ``name`` and the optional
+    ``SandboxFeature`` members it implements. ``validate_config`` refuses a
+    config that needs one it lacks, so the refusal comes before any image is
+    pulled, and the methods for one it lacks raise ``NotImplementedError``.
+    """
+
+    # The name SandboxConfig.backend selects this backend by.
+    name: ClassVar[str] = ""
+    # The optional features this backend implements.
+    supported_features: ClassVar[FrozenSet[SandboxFeature]] = frozenset()
+
+    @classmethod
+    def validate_config(cls, config: SandboxConfig) -> None:
+        """Refuse a config that this backend can't create a sandbox from.
+
+        Called while the config is built, so the error comes before any image
+        is pulled.
+
+        Args:
+            config: The sandbox configuration.
+
+        Raises:
+            ValueError: If the config needs a feature this backend lacks.
+        """
+        missing = config_features(config) - cls.supported_features
+        if missing:
+            feature = min(missing, key=lambda f: f.value)
+            raise ValueError(unsupported_message(cls.name, feature))
+
+    def _require(self, feature: SandboxFeature, why: str = "") -> None:
+        """Raise ``NotImplementedError`` unless this backend has ``feature``."""
+        if feature not in self.supported_features:
+            raise NotImplementedError(unsupported_message(self.name, feature, why))
 
     def __init__(self, image_manager: Optional[Any] = None):
         if image_manager is None:
@@ -174,6 +265,124 @@ class BaseSandboxBackend(ABC):
             f"{type(self).__name__} does not support changing a sandbox's "
             "egress allowlist"
         )
+
+    def get_termination_reason(self, sandbox_id: str) -> Optional[str]:
+        """Report why a sandbox stopped unexpectedly, such as an OOM kill.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            The reason, or None if the sandbox runs or this backend doesn't
+            track it.
+        """
+        return None
+
+    def get_config(self, sandbox_id: str) -> SandboxConfig:
+        """Return the configuration of a tracked, running sandbox.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            The configuration the sandbox was created with.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not expose configs")
+
+    def sandbox_dir(self, sandbox_id: str) -> str:
+        """Return the sandbox's host directory, which is removed with it.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            The directory's path.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not expose sandbox directories"
+        )
+
+    def mount_points(self, sandbox_id: str) -> List[str]:
+        """Return the paths that something is mounted on inside the sandbox.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            The paths.
+        """
+        self._require(SandboxFeature.COMMIT)
+        return []
+
+    def export_rootfs_changes(
+        self, sandbox_id: str, path: str, timeout: float = 1800.0
+    ) -> None:
+        """Write the sandbox's root filesystem changes to ``path`` as a tar.
+
+        Deletions are 0/0 character devices and opaque directories carry
+        ``trusted.overlay.opaque``, as in an overlayfs upper layer.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+            path: The tar file to write.
+            timeout: Seconds the export may take.
+        """
+        self._require(SandboxFeature.COMMIT)
+
+    def _read_account_file(self, sandbox_id: str, path: str) -> str:
+        """``/etc/passwd`` or ``/etc/group`` as the running sandbox sees it."""
+        try:
+            return self.read_file(sandbox_id, path).decode("utf-8", errors="replace")
+        except SandboxError as err:
+            raise SandboxExecError(
+                f"cannot read {path} inside the sandbox to resolve a user name "
+                f"(pass a numeric uid instead): {err}"
+            ) from err
+
+    def _resolve_exec_user(self, sandbox_id: str, user: str) -> str:
+        """Turn ``user`` into the numeric ``uid[:gid]`` form.
+
+        Names resolve against the ``/etc/passwd`` and ``/etc/group`` inside
+        the running sandbox, read through ``read_file``: that covers users the
+        image ships and users added since, and needs no host copy of the root
+        filesystem. A named user with no explicit group gets its login group.
+
+        Args:
+            sandbox_id: The running sandbox.
+            user: ``uid``, ``uid:gid``, or ``name[:group]``.
+
+        Returns:
+            A ``uid`` or ``uid:gid`` string.
+
+        Raises:
+            SandboxExecError: When a named user or group is unknown to the
+                sandbox, or its account files cannot be read.
+        """
+        name, _, group = user.partition(":")
+        if name.isdigit() and (not group or group.isdigit()):
+            return user
+        uid, login_gid = name, None
+        if not name.isdigit():
+            passwd = self._read_account_file(sandbox_id, "/etc/passwd")
+            entry = _lookup_db_entry(passwd, name)
+            if entry is None:
+                raise SandboxExecError(
+                    f"user {name!r} not found in the sandbox's /etc/passwd; "
+                    "pass a numeric uid instead"
+                )
+            uid = entry[2]
+            login_gid = entry[3] if len(entry) > 3 else None
+        if group and not group.isdigit():
+            groups = self._read_account_file(sandbox_id, "/etc/group")
+            entry = _lookup_db_entry(groups, group)
+            if entry is None:
+                raise SandboxExecError(
+                    f"group {group!r} not found in the sandbox's /etc/group; "
+                    "pass a numeric gid instead"
+                )
+            group = entry[2]
+        gid = group or login_gid
+        return uid if gid is None else f"{uid}:{gid}"
 
     @abstractmethod
     def checkpoint_sandbox(

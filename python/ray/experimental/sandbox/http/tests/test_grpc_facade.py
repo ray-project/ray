@@ -698,6 +698,35 @@ def test_network_policy_maps_to_runtime_config() -> None:
     ]
 
 
+def test_sandboxes_get_the_servers_default_backend() -> None:
+    """A Modal client can't name a backend, so its sandboxes get the
+    server's default_backend."""
+    from ray.experimental.sandbox.http.schemas import SandboxAPISettings
+
+    async def scenario() -> list:
+        backends = []
+        for settings in (
+            SandboxAPISettings(),
+            SandboxAPISettings(
+                default_backend="cloud-hypervisor",
+                allowed_backends=["cloud-hypervisor"],
+            ),
+        ):
+            resolver = FakeResolver()
+            port = next(_next_port)
+            async with _Facade(resolver, port, settings):
+                channel, control, _router = _channel(port)
+                try:
+                    sandbox_id = await _make_sandbox(control)
+                    await _wait_running(control, sandbox_id)
+                    backends.append(resolver.runtimes[-1].create_calls[0]["backend"])
+                finally:
+                    await channel.close()
+        return backends
+
+    assert asyncio.run(scenario()) == ["gvisor", "cloud-hypervisor"]
+
+
 def test_unenforceable_network_policy_is_refused() -> None:
     """Domain allowlists and malformed CIDRs fail the create with
     INVALID_ARGUMENT before any sandbox exists, so no sandbox runs with less

@@ -43,6 +43,7 @@ EXPECTED_MODEL_FIELDS = {
         "dns",
         "shell",
         "cidr_allowlist",
+        "backend",
     },
     "ResourceSpec": {
         "cpu_request",

@@ -48,6 +48,7 @@ from typing import (
     Union,
 )
 
+from ray.experimental.sandbox.backend.registry import DEFAULT_BACKEND
 from ray.experimental.sandbox.config import (
     DEFAULT_PUBLIC_ALLOWLIST,
     normalize_cidr_allowlist,
@@ -86,6 +87,7 @@ class SandboxSpec(_SandboxSpecBase, total=False):
     cidr_allowlist: Optional[List[str]]
     shell: Optional[str]
     rootless: bool
+    backend: str
     capabilities: Optional[List[str]]
     cpu_limit: Optional[float]
     memory_limit_mb: Optional[int]
@@ -346,6 +348,7 @@ class SandboxHost:
                         self._spec.get("start_timeout_seconds", 60.0)
                     ),
                     rootless=bool(self._spec.get("rootless", True)),
+                    backend=self._spec.get("backend", DEFAULT_BACKEND),
                     network=self._spec.get("network", "none"),
                     dns=self._spec.get("dns"),
                     cidr_allowlist=self._spec.get("cidr_allowlist"),

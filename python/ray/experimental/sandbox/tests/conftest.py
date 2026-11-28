@@ -97,6 +97,48 @@ def ensure_runsc():
             pytest.skip(f"Failed to install runsc for sandbox tests: {e}")
 
 
+# The backends the parity tests run every behavior test on.
+SANDBOX_BACKENDS = ("gvisor", "cloud-hypervisor")
+
+
+def sandbox_backend_unavailable(name: str):
+    """Why this machine can't run ``name``'s sandboxes, or None if it can."""
+    if name == "gvisor":
+        return None if shutil.which("runsc") else "needs runsc on PATH"
+    if name == "cloud-hypervisor":
+        from ray.experimental.sandbox.backend.vm.assets import KVM_DEVICE, find_assets
+
+        if not os.access(KVM_DEVICE, os.R_OK | os.W_OK):
+            return f"needs read and write access to {KVM_DEVICE}"
+        try:
+            find_assets()
+        except Exception as err:
+            return f"needs a Kata Containers install: {err}"
+        return None
+    return f"unknown backend {name!r}"
+
+
+@pytest.fixture(params=SANDBOX_BACKENDS)
+def sandbox_backend(request):
+    """The backend a parity test runs on, once per backend in
+    ``SANDBOX_BACKENDS``. A backend this machine can't run is skipped, with
+    the missing prerequisite as the reason."""
+    reason = sandbox_backend_unavailable(request.param)
+    if reason is not None:
+        pytest.skip(f"{request.param}: {reason}")
+    return request.param
+
+
+@pytest.fixture(scope="module", params=SANDBOX_BACKENDS)
+def module_sandbox_backend(request):
+    """``sandbox_backend`` for module-scoped fixtures, such as a sandbox that
+    a module's tests share on each backend."""
+    reason = sandbox_backend_unavailable(request.param)
+    if reason is not None:
+        pytest.skip(f"{request.param}: {reason}")
+    return request.param
+
+
 def _public_netns_supported() -> bool:
     """Whether this host can actually bring a network="public" sandbox up.
 

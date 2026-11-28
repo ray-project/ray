@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from unittest.mock import patch
 
 import pytest
@@ -8,14 +9,22 @@ import ray
 from ray.experimental.sandbox import Sandbox
 from ray.experimental.sandbox.backend.base import SandboxStatus
 from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.experimental.sandbox.tests._backends import (
+    make_backend,
+    running,
+    sandbox_host_pids,
+)
 
 _CGROUP_PROVISIONED = bool(os.environ.get("RAY_SANDBOX_CGROUP_PATH"))
 
 
-def test_sandbox_runtime_interface(tmp_path):
+def test_sandbox_runtime_interface(sandbox_backend, tmp_path):
     rt = SandboxRuntime()
     instance_id = rt.create(
-        image="busybox:latest", shell="/bin/sh", workdir="/workspace"
+        image="busybox:latest",
+        shell="/bin/sh",
+        workdir="/workspace",
+        backend=sandbox_backend,
     )
     assert instance_id.startswith("ray-sandbox-")
 
@@ -37,12 +46,15 @@ def test_sandbox_runtime_interface(tmp_path):
     rt.delete(instance_id)
 
 
-def test_sandbox_actor_wrapper():
+def test_sandbox_actor_wrapper(sandbox_backend):
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True)
 
     actor = Sandbox.remote(
-        image="busybox:latest", shell="/bin/sh", workdir="/workspace"
+        image="busybox:latest",
+        shell="/bin/sh",
+        workdir="/workspace",
+        backend=sandbox_backend,
     )
     instance_id = ray.get(actor.get_instance_id.remote())
     assert instance_id.startswith("ray-sandbox-")
@@ -66,7 +78,9 @@ def test_sandbox_actor_wrapper():
     ray.kill(actor)
 
 
-def test_netns_sandbox_actor_changes_its_egress_allowlist(ensure_slirp4netns):
+def test_netns_sandbox_actor_changes_its_egress_allowlist(
+    sandbox_backend, ensure_slirp4netns
+):
     """A sandbox actor, as create() returns, replaces its egress allowlist
     while it runs."""
     if not ray.is_initialized():
@@ -76,7 +90,12 @@ def test_netns_sandbox_actor_changes_its_egress_allowlist(ensure_slirp4netns):
     # earlier test started Ray's workers, so pass the PATH to the actor.
     actor = Sandbox.options(
         runtime_env={"env_vars": {"PATH": os.environ["PATH"]}}
-    ).remote(image="python:3.10-slim", network="public", cidr_allowlist=[])
+    ).remote(
+        image="python:3.10-slim",
+        network="public",
+        cidr_allowlist=[],
+        backend=sandbox_backend,
+    )
     connect = (
         'python3 -c "import socket; '
         "socket.create_connection(('1.1.1.1', 443), timeout=5).close()\""
@@ -91,7 +110,7 @@ def test_netns_sandbox_actor_changes_its_egress_allowlist(ensure_slirp4netns):
         ray.kill(actor)
 
 
-def test_custom_sandbox_actor_with_sandbox_runtime():
+def test_custom_sandbox_actor_with_sandbox_runtime(sandbox_backend):
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True)
 
@@ -100,7 +119,10 @@ def test_custom_sandbox_actor_with_sandbox_runtime():
         def __init__(self):
             self.runtime = SandboxRuntime()
             self.instance_id = self.runtime.create(
-                image="busybox:latest", shell="/bin/sh", workdir="/workspace"
+                image="busybox:latest",
+                shell="/bin/sh",
+                workdir="/workspace",
+                backend=sandbox_backend,
             )
 
         def exec(self, command, timeout=None, env=None):
@@ -120,7 +142,7 @@ def test_custom_sandbox_actor_with_sandbox_runtime():
     ray.kill(custom_actor)
 
 
-def test_ray_remote_sandbox_runtime():
+def test_ray_remote_sandbox_runtime(sandbox_backend):
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True)
 
@@ -129,7 +151,10 @@ def test_ray_remote_sandbox_runtime():
 
     instance_id = ray.get(
         rt_actor.create.remote(
-            image="busybox:latest", shell="/bin/sh", workdir="/workspace"
+            image="busybox:latest",
+            shell="/bin/sh",
+            workdir="/workspace",
+            backend=sandbox_backend,
         )
     )
     assert instance_id.startswith("ray-sandbox-")
@@ -145,12 +170,16 @@ def test_ray_remote_sandbox_runtime():
 @pytest.mark.skipif(
     not _CGROUP_PROVISIONED, reason="Positive limits need RAY_SANDBOX_CGROUP_PATH"
 )
-def test_sandbox_actor_resource_translation():
+def test_sandbox_actor_resource_translation(sandbox_backend):
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True)
 
     actor = Sandbox.options(num_cpus=2.0).remote(
-        image="busybox:latest", shell="/bin/sh", cpu=2.0, workdir="/workspace"
+        image="busybox:latest",
+        shell="/bin/sh",
+        cpu=2.0,
+        workdir="/workspace",
+        backend=sandbox_backend,
     )
 
     ret_config = ray.get(actor.get_config.remote())
@@ -161,7 +190,7 @@ def test_sandbox_actor_resource_translation():
 
 
 @pytest.mark.skipif(_CGROUP_PROVISIONED, reason="Checks a node without a cgroup")
-def test_sandbox_actor_fails_closed_without_cgroup():
+def test_sandbox_actor_fails_closed_without_cgroup(sandbox_backend):
     if not ray.is_initialized():
         ray.init(ignore_reinit_error=True)
 
@@ -174,7 +203,7 @@ def test_sandbox_actor_fails_closed_without_cgroup():
         ray.get(actor.get_config.remote())
 
 
-def test_sandbox_actor_gpu_ids_default_to_none_without_assigned_gpus():
+def test_sandbox_actor_gpu_ids_default_to_none_without_assigned_gpus(sandbox_backend):
     """Like cpu and memory, gpu_ids comes from the actor's assignment. With
     no GPUs assigned, ray.get_gpu_ids() returns [] and gpu_ids stays None,
     with no error, rather than an empty non-None value. A None gpu_ids
@@ -185,7 +214,10 @@ def test_sandbox_actor_gpu_ids_default_to_none_without_assigned_gpus():
         ray.init(ignore_reinit_error=True)
 
     actor = Sandbox.remote(
-        image="busybox:latest", shell="/bin/sh", workdir="/workspace"
+        image="busybox:latest",
+        shell="/bin/sh",
+        workdir="/workspace",
+        backend=sandbox_backend,
     )
     ret_config = ray.get(actor.get_config.remote())
     assert ret_config.gpu_ids is None
@@ -203,22 +235,47 @@ def test_sandbox_actor_propagates_ray_get_gpu_ids_errors():
             Sandbox.__ray_actor_class__(image="busybox:latest", shell="/bin/sh")
 
 
-def test_sandbox_runtime_create_variants():
+def test_sandbox_runtime_create_variants(sandbox_backend):
     rt = SandboxRuntime()
 
     # Pass image as positional arg
-    id1 = rt.create("busybox:latest", workdir="/workspace")
+    id1 = rt.create("busybox:latest", workdir="/workspace", backend=sandbox_backend)
     assert id1.startswith("ray-sandbox-")
     rt.delete(id1)
 
     # Pass image as keyword arg
-    id2 = rt.create(image="busybox:latest", shell="/bin/sh", workdir="/workspace")
+    id2 = rt.create(
+        image="busybox:latest",
+        shell="/bin/sh",
+        workdir="/workspace",
+        backend=sandbox_backend,
+    )
     assert id2.startswith("ray-sandbox-")
     rt.delete(id2)
 
     # Missing image should raise TypeError
     with pytest.raises(TypeError):
-        rt.create(workdir="/workspace", cpu=1.0)
+        rt.create(workdir="/workspace", cpu=1.0, backend=sandbox_backend)
+
+
+def test_killing_the_actor_kills_its_sandbox(sandbox_backend):
+    """The raylet kills a killed actor's worker's process group, which the
+    sandbox's processes on the node are in."""
+    if not ray.is_initialized():
+        ray.init(ignore_reinit_error=True)
+    actor = Sandbox.remote(
+        image="busybox:latest", shell="/bin/sh", backend=sandbox_backend
+    )
+    instance_id = ray.get(actor.get_instance_id.remote())
+    pids = sandbox_host_pids(instance_id)
+    assert pids
+    ray.kill(actor)
+    deadline = time.monotonic() + 15
+    while running(pids):
+        assert time.monotonic() < deadline, f"Still running: {running(pids)}"
+        time.sleep(0.1)
+    # A killed owner leaves its bundle to a reclaim pass.
+    assert instance_id in make_backend(sandbox_backend)._reclaim_unowned_bundles()
 
 
 if __name__ == "__main__":
