@@ -556,7 +556,11 @@ class OpState:
         """Move a bundle from the operator inqueue to the operator itself."""
         self.move_input_into_op()
 
-    def get_output_blocking(self, output_split_idx: Optional[int]) -> RefBundle:
+    def get_output_blocking(
+        self,
+        output_split_idx: Optional[int],
+        scheduler_wakeup: Optional[threading.Event] = None,
+    ) -> RefBundle:
         """Get an item from this node's output queue, blocking as needed.
 
         This method must be thread-safe.
@@ -564,6 +568,9 @@ class OpState:
         Args:
             output_split_idx: Optional output split index for streaming-split
                 consumers; ``None`` reads from the default output queue.
+            scheduler_wakeup: Set when this consumer takes output or starts
+                waiting for it, either of which can free capacity for the
+                scheduling loop.
 
         Returns:
             The RefBundle from the output queue, or an error / end of stream indicator.
@@ -596,11 +603,15 @@ class OpState:
                         if self.op._resource_bank is not None:
                             for br in ref.block_refs:
                                 self.op._resource_bank.on_block_consumed(input_ref=br)
+                    if scheduler_wakeup is not None:
+                        scheduler_wakeup.set()
                     return ref
                 if not starving:
                     # Queue is empty — mark this consumer as starving.
                     with self._output_lock:
                         self._num_waiting_consumers += 1
+                    if scheduler_wakeup is not None:
+                        scheduler_wakeup.set()
                     starving = True
                 time.sleep(0.01)
         finally:

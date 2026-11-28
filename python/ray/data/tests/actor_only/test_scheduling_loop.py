@@ -24,6 +24,9 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 from ray.data._internal.experimental.execution.streaming_executor import (
     ExperimentalStreamingExecutor,
 )
+from ray.data._internal.experimental.execution.streaming_executor_state import (
+    CompletedTasks,
+)
 from ray.data.context import DataContext
 
 
@@ -229,6 +232,68 @@ def test_escape_hatch_sees_consumption_queued_this_step(monkeypatch):
     assert calls == ["drain_consumed_blocks", "relieve_output_deadlock"]
 
 
+@pytest.mark.parametrize(
+    "idle, num_launched, relieved_op, waits",
+    [
+        pytest.param(True, 0, None, True, id="idle"),
+        pytest.param(False, 0, None, False, id="read_or_waited"),
+        pytest.param(True, 1, None, False, id="launched"),
+        pytest.param(True, 0, object(), False, id="hatch_granted"),
+    ],
+)
+def test_step_waits_for_wakeup_only_when_idle(
+    monkeypatch, idle, num_launched, relieved_op, waits
+):
+    """A step that waited on no task, read nothing, launched nothing and got
+    no escape-hatch grant ends by waiting on the scheduler wakeup, so the
+    next step doesn't spin. Any of those runs the next step right away."""
+    from ray.data._internal.experimental.execution import (
+        streaming_executor as executor_mod,
+    )
+
+    monkeypatch.setattr(
+        executor_mod,
+        "process_completed_tasks",
+        lambda **kwargs: CompletedTasks(num_errored_blocks=0, idle=idle),
+    )
+    monkeypatch.setattr(
+        executor_mod, "relieve_output_deadlock", lambda **kwargs: relieved_op
+    )
+    calls: List[str] = []
+    others: List[str] = []
+    executor = _executor_with(
+        resource_reporter=_Recorder(
+            others,
+            get_cluster_view=SimpleNamespace(reserved_by_node={}),
+            seconds_since_allocation_change=0.0,
+        ),
+        resource_bank=_Recorder(others, set_node_view=None, drain_consumed_blocks=None),
+        actor_only_metrics=_Recorder(others, maybe_update=None),
+        cluster_autoscaler=_Recorder(others, try_trigger_scaling=None),
+        sizer=_Recorder(
+            others, maybe_build_cluster_state_snapshot=None, observe_after_launch=None
+        ),
+        metadata_fetcher=None,
+        lineage_tracker=None,
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+        topology={},
+        # Always due: the escape hatch runs every step.
+        last_detection_timestamp=0.0,
+        idle_detection_interval_s=0.0,
+        output_node=(object(), object()),
+        launch_tasks=lambda: num_launched,
+        report_current_usage=lambda: None,
+        finalize_scheduling_loop_step=lambda topology: True,
+        shutdown=False,
+        scheduler_wakeup=_Recorder(calls, clear=None, wait=True),
+    )
+
+    executor._scheduling_loop_step({})
+
+    assert calls == (["clear", "wait"] if waits else ["clear"])
+
+
 def test_bottleneck_observer_samples_after_tasks_launch():
     """The observer reads slots at one instant. Sampled before the launch,
     every slot a task freed this step looks idle though the launch refills
@@ -258,6 +323,7 @@ def test_bottleneck_observer_samples_after_tasks_launch():
         launch_tasks=lambda: calls.append("launch"),
         report_current_usage=lambda: None,
         finalize_scheduling_loop_step=lambda topology: True,
+        scheduler_wakeup=threading.Event(),
     )
 
     executor._scheduling_loop_step({})
@@ -327,7 +393,11 @@ def test_rejected_placement_refreshes_the_cluster_view(
         streaming_executor as executor_mod,
     )
 
-    monkeypatch.setattr(executor_mod, "process_completed_tasks", lambda **kwargs: 0)
+    monkeypatch.setattr(
+        executor_mod,
+        "process_completed_tasks",
+        lambda **kwargs: CompletedTasks(num_errored_blocks=0, idle=False),
+    )
     op = _PlacementFailedOp(placement_failed)
     reporter = _TwoViewReporter()
     sink = _ViewSink()
@@ -350,9 +420,10 @@ def test_rejected_placement_refreshes_the_cluster_view(
         expire_pending_actors=lambda topology: None,
         release_drained_actors_of_completed_ops=lambda topology: None,
         sample_output_backpressure=lambda topology: None,
-        launch_tasks=lambda: None,
+        launch_tasks=lambda: 0,
         report_current_usage=lambda: None,
         finalize_scheduling_loop_step=lambda topology: True,
+        scheduler_wakeup=threading.Event(),
     )
     topology: Any = {op: None}
 

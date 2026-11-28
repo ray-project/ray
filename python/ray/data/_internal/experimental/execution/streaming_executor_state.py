@@ -10,19 +10,23 @@ Differences from the standard ``process_completed_tasks``:
   ``DataOpTask``s, so a block-level abort cannot leave pending actors stranded.
 - Inputs are moved from an operator's inqueue into the operator eagerly here
   (the operator only enqueues; dispatch happens in the executor's launch phase).
+- Output-backpressured data tasks are not waited on: their generators usually
+  have an output ready that their budget can't take, so waiting on them would
+  return at once and spin the scheduling loop.
 """
 
 from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from typing import TYPE_CHECKING, DefaultDict, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, DefaultDict, Dict, List, NamedTuple, Optional, Tuple
 
 import ray
 from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     MetadataOpTask,
     OpTask,
+    TaskPullRequest,
     Waitable,
 )
 from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
@@ -43,7 +47,25 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["process_completed_tasks"]
+__all__ = ["CompletedTasks", "process_completed_tasks"]
+
+
+class CompletedTasks(NamedTuple):
+    """What one ``process_completed_tasks`` call did."""
+
+    num_errored_blocks: int
+    # No task could be waited on and no block was read, so the call couldn't
+    # have freed anything for the scheduler.
+    idle: bool
+
+
+def _is_output_backpressured(
+    op: ExperimentalActorPoolMapOperator, task: DataOpTask
+) -> bool:
+    """Whether ``task``'s actor has no pull budget left, so reading the
+    task now would take nothing."""
+    budget = op.task_pull_request(task_idx=task.task_index())
+    return not budget.all_fields_gt(TaskPullRequest.zero())
 
 
 def process_completed_tasks(
@@ -52,7 +74,7 @@ def process_completed_tasks(
     max_errored_blocks: int,
     metadata_fetcher: MetadataFetcher,
     lineage_tracker: Optional["LineageTracker"] = None,
-) -> int:
+) -> CompletedTasks:
     """Process newly completed tasks and move queued inputs into operators.
     Call ``update_operator_states()`` afterwards.
 
@@ -67,7 +89,7 @@ def process_completed_tasks(
             counting an errored block.
 
     Returns:
-        The number of errored blocks.
+        The number of errored blocks, and whether the call was idle.
     """
     # All active tasks, keyed by their waitables.
     active_tasks: Dict[Waitable, Tuple[OpState, OpTask]] = {}
@@ -76,20 +98,42 @@ def process_completed_tasks(
             active_tasks[task.get_waitable()] = (state, task)
 
     num_errored_blocks = 0
+    waitables: List[Waitable] = []
+    num_blocks_read = 0
     if active_tasks:
-        ready, _ = ray.wait(
-            list(active_tasks.keys()),
-            num_returns=len(active_tasks),
-            fetch_local=False,
-            timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
-        )
+        # Wait only on tasks that can make progress. If none can, the
+        # scheduling loop waits at the end of its step instead. An
+        # output-backpressured task is neither waited on nor read: its budget
+        # can't change within this call, since consumption is applied only by
+        # ``drain_consumed_blocks`` at fixed points in the scheduling step.
+        # Only its backpressure clock is started.
+        for waitable, (state, task) in active_tasks.items():
+            if (
+                isinstance(task, DataOpTask)
+                and isinstance(state.op, ExperimentalActorPoolMapOperator)
+                and _is_output_backpressured(state.op, task)
+            ):
+                task.on_output_backpressured()
+            else:
+                waitables.append(waitable)
+
+        ready: List[Waitable] = []
+        if waitables:
+            ready, _ = ray.wait(
+                waitables,
+                num_returns=len(waitables),
+                fetch_local=False,
+                timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
+            )
 
         ready_tasks_by_op: DefaultDict[OpState, List[OpTask]] = defaultdict(list)
         for ref in ready:
             state, task = active_tasks[ref]
             ready_tasks_by_op[state].append(task)
 
-        # Consumers first: their pulls free producer budget for this same tick.
+        # Downstream operators first. The order frees no budget for upstream
+        # ones within this call: consumption is applied only by
+        # ``drain_consumed_blocks`` at fixed points in the scheduling step.
         for op, state in reversed(topology.items()):
             ready_tasks = ready_tasks_by_op[state]
             if not ready_tasks:
@@ -123,13 +167,14 @@ def process_completed_tasks(
                     if not isinstance(task, DataOpTask):
                         continue
                     try:
-                        task.on_data_ready(
+                        response = task.on_data_ready(
                             max_to_read=op.task_pull_request(
                                 task_idx=task.task_index()
                             ),
                             metadata_fetcher=metadata_fetcher,
                         )
                         op_data_tasks.append(task)
+                        num_blocks_read += response.blocks_read
                     except Exception as e:
                         num_errored_blocks, _ = recover_or_count_lost_output(
                             topology=topology,
@@ -170,4 +215,7 @@ def process_completed_tasks(
             while op_state.has_pending_input_bundles():
                 op_state.move_input_into_op()
 
-    return num_errored_blocks
+    return CompletedTasks(
+        num_errored_blocks=num_errored_blocks,
+        idle=not waitables and num_blocks_read == 0,
+    )

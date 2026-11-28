@@ -521,6 +521,15 @@ class DataOpTask(OpTask):
 
         return response
 
+    def on_output_backpressured(self) -> None:
+        """Record that this task has no read budget, without reading it.
+
+        Starts the task's output-backpressure clock if it has unread output;
+        the next ``on_data_ready`` with a budget stops it. For a caller that
+        skips reading a task it knows has no budget.
+        """
+        self._track_task_output_backpressure(TaskPullRequest.zero())
+
     def _track_task_output_backpressure(self, max_to_read: TaskPullRequest):
         has_unread_output = (
             not self._pending_block_ref.is_nil()

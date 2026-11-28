@@ -1632,11 +1632,27 @@ class TestDataOpTask:
             "pending_output",
         ],
     )
+    @pytest.mark.parametrize(
+        "see_zero_budget",
+        [
+            pytest.param(
+                lambda task, fetcher: task.on_data_ready(
+                    max_to_read=TaskPullRequest.zero(), metadata_fetcher=fetcher
+                ),
+                id="zero_budget_read",
+            ),
+            pytest.param(
+                lambda task, fetcher: task.on_output_backpressured(),
+                id="on_output_backpressured",
+            ),
+        ],
+    )
     def test_output_backpressure_accounting(
         self,
         ray_start_regular_shared,
         monkeypatch,
         scenario,
+        see_zero_budget,
     ):
         block_nbytes = [] if scenario == "terminal" else [1024]
         streaming_gen = create_stub_streaming_gen(block_nbytes=block_nbytes)
@@ -1689,14 +1705,10 @@ class TestDataOpTask:
             lambda: clock[0],
         )
 
-        # A zero read budget should count as output backpressure only when
-        # there is still unread or pending output.
-        assert (
-            task.on_data_ready(
-                max_to_read=TaskPullRequest.zero(), metadata_fetcher=fetcher
-            ).bytes_read
-            == 0
-        )
+        # A zero read budget, whether read with or skipped through
+        # on_output_backpressured, should count as output backpressure only
+        # when there is still unread or pending output.
+        see_zero_budget(task, fetcher)
         clock[0] += 10
 
         if scenario == "terminal":

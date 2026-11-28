@@ -208,6 +208,11 @@ class StreamingExecutor(Executor, threading.Thread):
         self._shutdown_lock = threading.RLock()
         self._execution_started = False
         self._shutdown = False
+        # Wakes the scheduling loop from its end-of-step wait (the actor-only
+        # executor waits on it after a step that made no progress). Set by
+        # consumer activity, by the metadata fetcher publishing results, and
+        # by shutdown().
+        self._scheduler_wakeup = threading.Event()
 
         # Internal execution state shared across thread boundaries. We run the control
         # loop on a separate thread so that it doesn't become stalled between
@@ -254,7 +259,9 @@ class StreamingExecutor(Executor, threading.Thread):
         # The threaded fetcher (default) fetches metadata on a background thread
         # so the scheduling loop never blocks on ``ray.get(meta_refs)``; the
         # inline fetcher reproduces the synchronous, master-identical path.
-        self._metadata_fetcher = make_metadata_fetcher()
+        self._metadata_fetcher = make_metadata_fetcher(
+            on_results=self._scheduler_wakeup.set
+        )
 
         Executor.__init__(self, self._data_context.execution_options)
         thread_name = f"StreamingExecutor-{self._dataset_id}"
@@ -474,6 +481,7 @@ class StreamingExecutor(Executor, threading.Thread):
 
             _num_shutdown += 1
             self._shutdown = True
+            self._scheduler_wakeup.set()
             # Give the scheduling loop some time to finish processing.
             self.join(timeout=2.0)
             # Stop the metadata fetcher (after the loop thread that feeds it has
@@ -991,7 +999,9 @@ class _ClosingIterator(OutputIterator):
     def get_next(self, output_split_idx: Optional[int] = None) -> RefBundle:
         try:
             op, state = self._executor._output_node
-            bundle = state.get_output_blocking(output_split_idx)
+            bundle = state.get_output_blocking(
+                output_split_idx, self._executor._scheduler_wakeup
+            )
 
             # Update progress-bars
             if self._executor._progress_manager:
