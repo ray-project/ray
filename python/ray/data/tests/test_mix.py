@@ -1,8 +1,17 @@
+import gc
+import weakref
+from collections import Counter
+from fractions import Fraction
+
 import numpy as np
+import pyarrow as pa
 import pytest
 
 import ray
+from ray._common.test_utils import SignalActor
+from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.mix_operator import MixOperator
+from ray.data._internal.execution.util import make_ref_bundles
 from ray.data._internal.logical.operators.n_ary_operator import (
     MixStoppingCondition,
     estimate_num_mix_outputs,
@@ -15,6 +24,225 @@ def _make_ds(source_id, num_rows, rows_per_block):
     return ray.data.from_items([{"source": source_id}] * num_rows).repartition(
         num_blocks
     )
+
+
+@pytest.fixture
+def make_mix_input(ray_start_10_cpus_shared):
+    def create(source_id, block_sizes):
+        offset = 0
+        blocks = []
+        for size in block_sizes:
+            blocks.append(
+                pa.table(
+                    {
+                        "source": np.full(size, source_id, dtype=np.int64),
+                        "id": np.arange(offset, offset + size, dtype=np.int64),
+                    }
+                )
+            )
+            offset += size
+        return ray.data.from_blocks(blocks)
+
+    return create
+
+
+@pytest.mark.parametrize(
+    "block_sizes,weights,expected",
+    [
+        pytest.param([[20], [10] * 10], [1, 1], {0: 20, 1: 20}, id="fast_shorter"),
+        pytest.param([[10] * 10, [20]], [1, 1], {0: 30, 1: 20}, id="fast_shorter_last"),
+        pytest.param([[20], [10] * 20], [0.2, 0.8], {0: 20, 1: 90}, id="coarse_block"),
+        pytest.param([[63], [1] * 100], [0.7, 0.3], {0: 63, 1: 27}, id="decimal_tie"),
+        pytest.param([[30], [1] * 100], [0.1, 0.2], {0: 30, 1: 61}, id="unnormalized"),
+        pytest.param([[30], [1] * 100], [1, 2], {0: 30, 1: 61}, id="integer_weights"),
+        pytest.param(
+            [[30], [1] * 100],
+            [10**400, 2 * 10**400],
+            {0: 30, 1: 61},
+            id="large_integer_weights",
+        ),
+        pytest.param(
+            [[63], [1] * 100],
+            [Fraction(7, 10), Fraction(3, 10)],
+            {0: 63, 1: 27},
+            id="fraction_weights",
+        ),
+        pytest.param(
+            [[20], [80], [10] * 8],
+            [0.2, 0.4, 0.4],
+            {0: 20, 1: 80, 2: 60},
+            id="three_uneven_inputs",
+        ),
+        pytest.param(
+            [[30], [1] * 100, [1] * 100],
+            [1, 1, 1],
+            {0: 30, 1: 30, 2: 30},
+            id="equal_thirds",
+        ),
+    ],
+)
+def test_mix_stop_on_shortest_block_boundaries(
+    make_mix_input, block_sizes, weights, expected
+):
+    inputs = [make_mix_input(i, sizes) for i, sizes in enumerate(block_sizes)]
+    mixed = inputs[0].mix(
+        *inputs[1:],
+        weights=weights,
+        stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+    )
+    assert Counter(row["source"] for row in mixed.take_all()) == expected
+
+
+@pytest.mark.parametrize(
+    "block_sizes,weights,task_indices,expected",
+    [
+        pytest.param(
+            [[20], [10] * 10], [1, 1], [0, 1], {0: 20, 1: 20}, id="all_task_two"
+        ),
+        pytest.param(
+            [[20], [80], [10] * 8],
+            [0.2, 0.4, 0.4],
+            [0, 1, 2],
+            {0: 20, 1: 80, 2: 60},
+            id="all_task_three",
+        ),
+        pytest.param([[20], [10] * 10], [1, 1], [1], {0: 20, 1: 20}, id="fast_shorter"),
+        pytest.param(
+            [[10] * 10, [20]], [1, 1], [0], {0: 30, 1: 20}, id="fast_shorter_last"
+        ),
+        pytest.param(
+            [[20], [10] * 20], [0.2, 0.8], [1], {0: 20, 1: 90}, id="coarse_block"
+        ),
+        pytest.param(
+            [[63], [1] * 100], [0.7, 0.3], [1], {0: 63, 1: 27}, id="decimal_tie"
+        ),
+    ],
+)
+def test_mix_stop_on_shortest_task_inputs(
+    make_mix_input, block_sizes, weights, task_indices, expected
+):
+    inputs = [make_mix_input(i, sizes) for i, sizes in enumerate(block_sizes)]
+    for i in task_indices:
+        inputs[i] = inputs[i].map_batches(lambda batch: batch, batch_size=None)
+    mixed = inputs[0].mix(
+        *inputs[1:],
+        weights=weights,
+        stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+    )
+    assert Counter(row["source"] for row in mixed.take_all()) == expected
+
+
+@pytest.mark.parametrize(
+    "block_sizes,weights,fast_index,expected",
+    [
+        pytest.param([[20], [10] * 10], [0.8, 0.2], 0, {0: 20, 1: 10}, id="fast_first"),
+        pytest.param([[10] * 10, [20]], [0.2, 0.8], 1, {0: 10, 1: 20}, id="fast_last"),
+        pytest.param(
+            [[20], [80], [10] * 8],
+            [0.2, 0.4, 0.4],
+            1,
+            {0: 20, 1: 80, 2: 60},
+            id="middle_finishes_first",
+        ),
+    ],
+)
+def test_mix_stop_on_shortest_gated_inputs(
+    make_mix_input, block_sizes, weights, fast_index, expected
+):
+    gate = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
+
+    def gated_identity(batch):
+        ray.get(gate.wait.remote())
+        return batch
+
+    inputs = [make_mix_input(i, sizes) for i, sizes in enumerate(block_sizes)]
+    for i in set(range(len(inputs))) - {fast_index}:
+        inputs[i] = inputs[i].map_batches(gated_identity, batch_size=None)
+    mixed = inputs[0].mix(
+        *inputs[1:],
+        weights=weights,
+        stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+    )
+    batches = iter(mixed.iter_batches(batch_size=None, prefetch_batches=0))
+    try:
+        # The materialized input is fully dispatched and marked done before its
+        # output reaches the consumer. All other inputs are still gated.
+        first = next(batches)
+        assert first["source"].tolist() == [fast_index] * block_sizes[fast_index][0]
+        ray.get(gate.send.remote())
+        actual = Counter(first["source"])
+        for batch in batches:
+            actual.update(batch["source"])
+        assert actual == expected
+    finally:
+        ray.get(gate.send.remote())
+        batches.close()  # pyrefly: ignore[missing-attribute]  # The iterator is a generator.
+        ray.kill(gate)
+
+
+@pytest.mark.parametrize(
+    "block_sizes,transform,input_order,expected",
+    [
+        pytest.param([0], lambda ds: ds, [0, 1], {}, id="empty_first"),
+        pytest.param([0], lambda ds: ds, [1, 0], {}, id="empty_second"),
+        pytest.param(
+            [10], lambda ds: ds.filter(lambda row: False), [0, 1], {}, id="empty_filter"
+        ),
+        pytest.param(
+            [10, 10],
+            lambda ds: ds.filter(lambda row: row["id"] >= 10),
+            [0, 1],
+            {0: 10, 1: 10},
+            id="empty_block_then_rows",
+        ),
+    ],
+)
+def test_mix_stop_on_shortest_empty_blocks(
+    make_mix_input, block_sizes, transform, input_order, expected
+):
+    inputs = [
+        transform(make_mix_input(0, block_sizes)),
+        make_mix_input(1, [10] * 10).map_batches(lambda batch: batch, batch_size=None),
+    ]
+    first, second = [inputs[i] for i in input_order]
+    mixed = first.mix(
+        second,
+        weights=[1, 1],
+        stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+    )
+    df = mixed.to_pandas()
+    assert list(df.columns) == ["source", "id"]
+    assert Counter(df["source"]) == expected
+
+
+def test_mix_stop_on_shortest_releases_discarded_inputs(ray_start_10_cpus_shared):
+    context = ray.data.DataContext.get_current()
+    op = MixOperator(
+        context,
+        InputDataBuffer(context, input_data=[]),
+        InputDataBuffer(context, input_data=[]),
+        weights=[1, 1],
+    )
+    bundles = make_ref_bundles([[1], [2], [3]])
+    discarded = [weakref.ref(bundle) for bundle in bundles[1:]]
+    for bundle in bundles:
+        op.add_input(bundle, input_index=1)
+    del bundle, bundles
+    op.add_input(make_ref_bundles([[0]])[0], input_index=0)
+    assert op.internal_input_queue_num_blocks() == 2
+
+    op.input_done(0)
+    # Finishing again must neither discard queued outputs nor double-dequeue.
+    op.mark_execution_finished()
+    op.mark_execution_finished()
+    gc.collect()
+    assert op.internal_input_queue_num_blocks() == 0
+    assert op.metrics.obj_store_mem_internal_inqueue_blocks == 0
+    assert [ref() for ref in discarded] == [None, None]
+    output = []
+    while op.has_next():
+        output.extend(ray.get(op.get_next().block_refs[0])["id"].tolist())
+    assert output == [0, 1]
 
 
 @pytest.mark.parametrize("weights", [[1, 1], None])

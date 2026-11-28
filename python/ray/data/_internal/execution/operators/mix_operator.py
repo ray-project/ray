@@ -1,4 +1,6 @@
-from typing import List, Optional
+import math
+from fractions import Fraction
+from typing import List, Optional, Union
 
 from typing_extensions import override
 
@@ -27,7 +29,8 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
     Tracks cumulative row counts per input and always pulls from whichever
     input has fallen furthest behind its target ratio. This ensures the
     output row ratio converges to the target weights regardless of input
-    block size variance.
+    block size variance. STOP_ON_SHORTEST stops when the next selected input
+    is exhausted, or any input is known to be empty.
     """
 
     def __init__(
@@ -43,7 +46,19 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
             raise ValueError("Weights must be positive.")
 
         total_weight = sum(weights)
-        self._weights = [w / total_weight for w in weights]
+        self._weights: List[float] = [w / total_weight for w in weights]
+        self._exact_weights: Optional[List[Fraction]] = None
+        if all(isinstance(w, (int, Fraction)) or math.isfinite(w) for w in weights):
+            # Preserve decimal float weights and rational weights exactly so
+            # rounding cannot change deficit ties, even at large row counts.
+            exact_weights = [
+                Fraction(w)
+                if isinstance(w, (int, Fraction))
+                else Fraction(str(float(w)))
+                for w in weights
+            ]
+            exact_total = sum(exact_weights)
+            self._exact_weights = [w / exact_total for w in exact_weights]
 
         self._stopping_condition = stopping_condition
 
@@ -85,9 +100,13 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
     @override
     def mark_execution_finished(self) -> None:
         # Override InternalQueueOperatorMixin's version to preserve the
-        # output buffer for draining. Only clear input queues.
+        # output buffer for draining. Dequeue discarded inputs from metrics too,
+        # since the metrics queues also hold references to their bundles.
         PhysicalOperator.mark_execution_finished(self)
-        self.clear_internal_input_queue()
+        for i, queue in enumerate(self._input_buffers):
+            while queue.has_next():
+                bundle = queue.get_next()
+                self._metrics.on_input_dequeued(bundle, input_index=i)
 
     @override
     def _add_input_inner(self, refs: RefBundle, input_index: int) -> None:
@@ -159,29 +178,29 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
             self._input_done_flags[index] and not self._input_buffers[index].has_next()
         )
 
-    def _select_most_behind_input(self) -> int:
+    def _select_most_behind_input(self, *, skip_exhausted: bool) -> int:
         """Select which input to pull from next.
 
-        Returns the index of the non-exhausted input that has fallen furthest
+        Returns the index of the input that has fallen furthest
         behind its target row ratio. Ties are broken by weight (prefer higher),
-        then by index. Returns -1 if all inputs are exhausted.
+        then by index. If skip_exhausted is True, exhausted inputs are excluded.
+        Returns -1 if no eligible input remains.
         """
         total = sum(self._rows_seen)
         best_index = -1
-        most_behind = float("-inf")
-        best_weight = -1.0
+        most_behind: Union[float, Fraction] = float("-inf")
+        best_weight: Union[float, Fraction] = -1.0
+        weights = self._exact_weights or self._weights
 
         for i in range(len(self._input_buffers)):
-            if self._is_input_exhausted(i):
+            if skip_exhausted and self._is_input_exhausted(i):
                 continue
             # How far behind this input is: positive means underrepresented.
-            gap = self._weights[i] * total - self._rows_seen[i]
+            gap = weights[i] * total - self._rows_seen[i]
             # Tie-break by weight.
-            if gap > most_behind or (
-                gap == most_behind and self._weights[i] > best_weight
-            ):
+            if gap > most_behind or (gap == most_behind and weights[i] > best_weight):
                 most_behind = gap
-                best_weight = self._weights[i]
+                best_weight = weights[i]
                 best_index = i
 
         return best_index
@@ -193,25 +212,46 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
         If that input has blocks, one is moved to the output. If not, we wait
         rather than pulling from a different input — this keeps the output
         deterministic regardless of block arrival timing.
+        STOP_ON_SHORTEST includes exhausted inputs in selection and stops when
+        one is selected; known empty inputs stop the mix immediately.
         """
         if self._stopped:
             return
 
         while True:
             if self._stopping_condition == MixStoppingCondition.STOP_ON_SHORTEST:
-                if any(
-                    self._is_input_exhausted(i) for i in range(len(self._input_buffers))
-                ):
-                    self._stopped = True
-                    self.mark_execution_finished()
-                    return
+                for i, queue in enumerate(self._input_buffers):
+                    if (
+                        self._input_done_flags[i]
+                        and self._rows_seen[i] == 0
+                        and queue.num_rows() == 0
+                    ):
+                        if not self._output_buffer.has_next() and queue.has_next():
+                            # Preserve an empty bundle so downstream retains schema.
+                            bundle = queue.get_next()
+                            self._metrics.on_input_dequeued(bundle, input_index=i)
+                            self._output_buffer.add(bundle)
+                            self._metrics.on_output_queued(bundle)
+                        self._stopped = True
+                        self.mark_execution_finished()
+                        return
             elif self._stopping_condition != MixStoppingCondition.STOP_ON_LONGEST_DROP:
                 raise ValueError(
                     f"Unknown stopping condition: {self._stopping_condition}"
                 )
 
-            best_index = self._select_most_behind_input()
+            best_index = self._select_most_behind_input(
+                skip_exhausted=(
+                    self._stopping_condition
+                    == MixStoppingCondition.STOP_ON_LONGEST_DROP
+                )
+            )
             if best_index == -1:
+                return
+
+            if self._is_input_exhausted(best_index):
+                self._stopped = True
+                self.mark_execution_finished()
                 return
 
             if not self._input_buffers[best_index].has_next():
