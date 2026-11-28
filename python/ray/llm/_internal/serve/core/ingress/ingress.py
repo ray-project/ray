@@ -43,11 +43,14 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     LLMChatResponse,
     LLMCompletionsResponse,
     LLMEmbeddingsResponse,
+    LLMRerankResponse,
     LLMScoreResponse,
     LLMTranscriptionResponse,
     ModelCard,
     ModelList,
     OpenAIHTTPException,
+    RerankRequest,
+    RerankResponse,
     ScoreRequest,
     ScoreResponse,
     TokenizeCompletionRequest,
@@ -129,6 +132,8 @@ DEFAULT_ENDPOINTS = {
         "/v1/audio/transcriptions",
     ),
     "score": lambda app: app.post("/v1/score"),
+    "rerank": lambda app: app.post("/v1/rerank"),
+    "rerank_v2": lambda app: app.post("/v2/rerank"),
     "tokenize": lambda app: app.post("/tokenize"),
     "detokenize": lambda app: app.post("/detokenize"),
 }
@@ -362,6 +367,7 @@ class OpenAiIngress(DeploymentProtocol):
             EmbeddingRequest,
             TranscriptionRequest,
             ScoreRequest,
+            RerankRequest,
         ],
         call_method: str,
         raw_request: Optional[Request] = None,
@@ -372,6 +378,7 @@ class OpenAiIngress(DeploymentProtocol):
             LLMEmbeddingsResponse,
             LLMTranscriptionResponse,
             LLMScoreResponse,
+            LLMRerankResponse,
         ],
         None,
     ]:
@@ -615,6 +622,39 @@ class OpenAiIngress(DeploymentProtocol):
 
             if isinstance(result, ScoreResponse):
                 return JSONResponse(content=result.model_dump())
+
+    async def rerank(self, body: RerankRequest, request: Request) -> Response:
+        """Rank documents by their relevance to a query.
+
+        Note: This is a vLLM specific endpoint, compatible with the Jina and
+        Cohere rerank APIs.
+
+        Args:
+            body: The rerank request containing the query and the documents.
+            request: The raw FastAPI request object.
+
+        Returns:
+            A response object with the documents sorted by relevance score.
+        """
+
+        async with router_request_timeout(DEFAULT_LLM_ROUTER_HTTP_TIMEOUT):
+            results = self._get_response(
+                body=body, call_method="rerank", raw_request=request
+            )
+            result = await results.__anext__()
+            if isinstance(result, ErrorResponse):
+                raise OpenAIHTTPException(
+                    message=result.error.message,
+                    status_code=result.error.code,
+                    type=result.error.type,
+                )
+
+            if isinstance(result, RerankResponse):
+                return JSONResponse(content=result.model_dump())
+
+    async def rerank_v2(self, body: RerankRequest, request: Request) -> Response:
+        """Same as ``rerank``, at the ``/v2/rerank`` path of Cohere's v2 client."""
+        return await self.rerank(body, request)
 
     async def tokenize(
         self, body: TokenizeCompletionRequest, request: Request

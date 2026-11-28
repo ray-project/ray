@@ -252,6 +252,18 @@ class TestLLMServer:
         # Validate score response
         LLMResponseValidator.validate_score_response(chunks[0])
 
+    @pytest.mark.asyncio
+    async def test_rerank_llm_server(self, serve_handle, mock_rerank_request):
+        """Test rerank API from LLMServer perspective."""
+        chunks = [
+            chunk async for chunk in serve_handle.rerank.remote(mock_rerank_request)
+        ]
+
+        assert len(chunks) == 1
+        LLMResponseValidator.validate_rerank_response(
+            chunks[0], num_documents=len(mock_rerank_request.documents)
+        )
+
     @pytest.mark.parametrize("return_token_strs", [False, True])
     @pytest.mark.asyncio
     async def test_tokenize_llm_server(

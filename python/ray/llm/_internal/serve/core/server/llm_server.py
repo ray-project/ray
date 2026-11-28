@@ -63,6 +63,8 @@ if TYPE_CHECKING:
         EmbeddingRequest,
         EmbeddingResponse,
         ErrorResponse,
+        RerankRequest,
+        RerankResponse,
         ScoreRequest,
         ScoreResponse,
         TokenizeRequest,
@@ -380,6 +382,7 @@ class LLMServer(LLMServerProtocol):
             "EmbeddingRequest",
             "TranscriptionRequest",
             "ScoreRequest",
+            "RerankRequest",
         ],
         *,
         engine_method: str,
@@ -538,6 +541,29 @@ class LLMServer(LLMServerProtocol):
         return await self._run_request(
             request,
             engine_method="score",
+            batch_output_stream=False,
+            raw_request_info=raw_request_info,
+        )
+
+    async def rerank(
+        self,
+        request: "RerankRequest",
+        raw_request_info: Optional[RawRequestInfo] = None,
+    ) -> AsyncGenerator[Union["RerankResponse", "ErrorResponse"], None]:
+        """Runs a rerank request to the engine and returns the response.
+
+        Args:
+            request: A RerankRequest object.
+            raw_request_info: Optional RawRequestInfo containing data from the original
+                HTTP request.
+
+        Returns:
+            An AsyncGenerator over the RerankResponse object.
+        """
+        # NOTE: Rerank does not need batching, similar to score.
+        return await self._run_request(
+            request,
+            engine_method="rerank",
             batch_output_stream=False,
             raw_request_info=raw_request_info,
         )
