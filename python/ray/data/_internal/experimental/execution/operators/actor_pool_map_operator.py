@@ -1775,7 +1775,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
         info = self.get_actor_info()
-        if info.running == 0 or info.pending > 0:
+        # Draining actors count: once the op launches no more tasks its whole
+        # pool drains, and the tasks still in flight need their outputs pulled.
+        if info.running + info.draining == 0 or info.pending > 0:
             return False
         if not self._data_tasks:
             return False

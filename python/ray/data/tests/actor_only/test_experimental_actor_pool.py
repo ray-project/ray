@@ -2236,11 +2236,35 @@ def test_is_output_backpressured_counts_blocked_tasks_not_actors():
     )
 
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
-    op.get_actor_info = lambda: SimpleNamespace(running=38, pending=0)
+    op.get_actor_info = lambda: SimpleNamespace(running=38, draining=0, pending=0)
     op._data_tasks = {0: object(), 1: object()}
     op.output_backpressured_fraction = lambda: (2, 2)
     op.output_backpressured_actors = lambda: (2, 38)
     assert op.is_output_backpressured() is True
+
+
+@pytest.mark.parametrize(
+    "running, draining, pending, expected",
+    [
+        # Once an op launches no more tasks the sizer drains its whole pool;
+        # the blocked tasks still in flight need the hatch.
+        pytest.param(0, 2, 0, True, id="all_draining"),
+        pytest.param(1, 1, 0, True, id="running_and_draining"),
+        pytest.param(0, 0, 0, False, id="no_actors"),
+        # A pending actor will come up and take the work.
+        pytest.param(0, 2, 1, False, id="pending"),
+    ],
+)
+def test_is_output_backpressured_counts_draining_actors(
+    running, draining, pending, expected
+):
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    op.get_actor_info = lambda: SimpleNamespace(
+        running=running, draining=draining, pending=pending
+    )
+    op._data_tasks = {0: object(), 1: object()}
+    op.output_backpressured_fraction = lambda: (2, 2)
+    assert op.is_output_backpressured() is expected
 
 
 def test_slot_usage_counts_output_backpressured_actors_whole():
