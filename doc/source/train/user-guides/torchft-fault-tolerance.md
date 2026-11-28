@@ -39,7 +39,7 @@ When a worker fails mid-step, torchft discards that step on the surviving worker
 
 ## Quick start
 
-The following script trains a linear model on two CPU workers and keeps training through a worker failure. It's based on the [torchft linear example](https://github.com/ray-project/ray/blob/master/python/ray/train/v2/examples/pytorch/torchft_linear_example.py) that Ray CI tests:
+The following script trains a linear model on two CPU workers and keeps training through a worker failure:
 
 ```{literalinclude} ../doc_code/torchft_fault_tolerance.py
 :language: python
