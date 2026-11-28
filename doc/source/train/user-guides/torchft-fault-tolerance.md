@@ -34,7 +34,7 @@ When a worker fails mid-step, torchft discards that step on the surviving worker
 ## Requirements
 
 - Ray 2.56.0 or later.
-- torchft installed on every node, with a PyTorch version that your torchft version supports. The APIs this guide uses are available in torchft 0.2.0 and later. Ray tests the integration against torchft nightly builds.
+- torchft installed on every node, with a PyTorch version that your torchft version supports. The APIs this guide uses are available in torchft 0.2.0 and later.
 - A training function written for DDP. See {ref}`the limitations <train-torchft-limitations>` for what the integration doesn't support.
 
 ## Quick start
