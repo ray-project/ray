@@ -8,11 +8,11 @@ myst:
 
 # Fault-tolerant training with torchft
 
-[torchft](https://github.com/meta-pytorch/torchft) adds per-step fault tolerance to data-parallel PyTorch training. With the Ray Train integration, training keeps running through a worker failure. The surviving workers continue, Ray Train replaces only the failed worker, and the replacement recovers model and optimizer state from a live peer over the network instead of loading a checkpoint.
-
 :::{warning}
 This integration is alpha. The API may change, and {ref}`several limitations <train-torchft-limitations>` apply. It requires Ray 2.56.0 or later.
 :::
+
+[torchft](https://github.com/meta-pytorch/torchft) adds per-step fault tolerance to data-parallel PyTorch training. With the Ray Train integration, training keeps running through a worker failure. The surviving workers continue, Ray Train replaces only the failed worker, and the replacement recovers model and optimizer state from a live peer over the network instead of loading a checkpoint.
 
 Compare this with {ref}`default fault tolerance <train-fault-tolerance>`, where any worker failure shuts down every worker, and the restarted worker group resumes from the latest checkpoint. The torchft integration avoids both costs: healthy workers don't restart, and recovery doesn't read a checkpoint from storage. This matters most for large data-parallel jobs with frequent failures, such as training on spot or preemptible instances, where full restarts and checkpoint reloads add up.
 
