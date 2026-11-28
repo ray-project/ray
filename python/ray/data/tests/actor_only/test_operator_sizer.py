@@ -17,7 +17,10 @@ from ray.data._internal.actor_autoscaler import (
     ActorPoolScalingRequest,
     AutoscalingActorPool,
 )
-from ray.data._internal.execution.execution_flags import SIZER_CADENCE_S
+from ray.data._internal.execution.execution_flags import (
+    ACTOR_ONLY_SLOW_TASK_THRESHOLD_S,
+    SIZER_CADENCE_S,
+)
 from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.execution.interfaces.physical_operator import (
@@ -144,6 +147,8 @@ class _FakeMetrics:
         self.num_tasks_finished = 0
         # Inputs consumed per task; the demand target divides enqueued by this.
         self.average_num_inputs_per_task = 1
+        # None until a task finishes.
+        self.average_total_task_completion_time_s: Optional[float] = None
 
 
 class _FakeNonPoolOp(PhysicalOperator):
@@ -200,6 +205,7 @@ class _FakePool:
         pending=0,
         in_flight=0,
         concurrency=1,
+        max_tasks_in_flight=2,
     ):
         self._min = min_size
         self._max = max_size
@@ -208,6 +214,9 @@ class _FakePool:
         self.pending = pending
         self.in_flight = in_flight
         self.concurrency = concurrency
+        self.max_tasks_in_flight = max_tasks_in_flight
+        # What the sizer last set via set_max_tasks_in_flight_per_actor.
+        self.tasks_in_flight_limit: Optional[int] = None
         self.scaled = []
         # Set by the owning _FakeOp: where its actors are committed, the
         # draining part of that, and how many draining actors are reclaimable.
@@ -274,6 +283,12 @@ class _FakePool:
 
     def max_actor_concurrency(self):
         return self.concurrency
+
+    def max_tasks_in_flight_per_actor(self):
+        return self.max_tasks_in_flight
+
+    def set_max_tasks_in_flight_per_actor(self, limit):
+        self.tasks_in_flight_limit = limit
 
     def get_resource_requests(self):
         # One shape per actor, as the real pool records at creation.
@@ -884,6 +899,40 @@ def test_warmup_times_out_when_a_critical_op_never_produces(caplog, propagate_lo
         "warmup timed out" in r.getMessage() and ops["infer"].name in r.getMessage()
         for r in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    "phase, pending, duration_s, expected_limit",
+    [
+        # Warmup, nothing pending: the pool may still grow.
+        (SizerPhase.WARMUP, 0, None, 1),
+        (SizerPhase.WARMUP, 0, ACTOR_ONLY_SLOW_TASK_THRESHOLD_S, 1),
+        # Steady with a pending actor.
+        (SizerPhase.STEADY, 1, None, 1),
+        (SizerPhase.STEADY, 1, ACTOR_ONLY_SLOW_TASK_THRESHOLD_S, 1),
+        # Fast tasks keep the extra slot even while the pool may grow.
+        (SizerPhase.WARMUP, 1, ACTOR_ONLY_SLOW_TASK_THRESHOLD_S / 10, 2),
+        # Steady with nothing pending: the pool is done growing.
+        (SizerPhase.STEADY, 0, None, 2),
+        (SizerPhase.STEADY, 0, ACTOR_ONLY_SLOW_TASK_THRESHOLD_S, 2),
+    ],
+)
+def test_tick_caps_tasks_in_flight_while_slow_and_pool_may_grow(
+    phase, pending, duration_s, expected_limit
+):
+    """Each tick caps a pool at max_actor_concurrency tasks per actor while
+    its tasks are slow (or not yet measured) and it may still gain actors
+    (warmup, or pending actors), and restores the configured limit
+    otherwise."""
+    pool = _FakePool(min_size=1, max_size=10, cpu=1, running=1, pending=pending)
+    op = _FakeOp("op", pool)
+    op.metrics.average_total_task_completion_time_s = duration_s
+    sizer, _ = _bootstrapped(op)
+    sizer.phase = phase
+
+    sizer._limit_tasks_in_flight()
+
+    assert pool.tasks_in_flight_limit == expected_limit
 
 
 @pytest.mark.parametrize(

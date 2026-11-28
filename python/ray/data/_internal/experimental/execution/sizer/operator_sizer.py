@@ -23,6 +23,7 @@ from collections import Counter
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 from ray.data._internal.execution.execution_flags import (
+    ACTOR_ONLY_SLOW_TASK_THRESHOLD_S,
     SIZER_CADENCE_S,
     SIZER_WARMUP_TIMEOUT_S,
 )
@@ -244,13 +245,15 @@ class OperatorSizer:
         self, snapshot: ClusterStateSnapshot
     ) -> Tuple[OpDecisions, PlacedRequests]:
         """Reserve room, take the bottleneck snapshot, advance the phase, then
-        how many, where, apply."""
+        how many, where, apply, and set each pool's tasks in flight per
+        actor."""
         bottleneck_snapshot = self._prepare_tick(snapshot=snapshot)
         decisions = self._per_op_how_many(
             snapshot=snapshot, bottleneck_snapshot=bottleneck_snapshot
         )
         where = self._per_op_where(decisions=decisions, snapshot=snapshot)
         self._apply(where=where)
+        self._limit_tasks_in_flight()
         return decisions, where
 
     @timed("prepare")
@@ -398,6 +401,32 @@ class OperatorSizer:
                 dict(Counter(req.nodes)),
             )
             op.actor_pool.scale(req)
+
+    def _limit_tasks_in_flight(self) -> None:
+        """Cap each pool's tasks in flight per actor at
+        ``max_actor_concurrency`` while its tasks are slow and the pool may
+        still gain actors; lift the cap otherwise.
+
+        A task queued behind a running one waits for that whole task, while
+        an actor that becomes ready later could start it at once. The pool
+        may still gain actors while any are pending, or while the sizer is in
+        warmup. Tasks count as slow while no task has finished yet. Runs
+        after ``_apply``, so actors requested this tick count as pending.
+        """
+        for op in self._profiles.actor_pool_ops:
+            pool = op.actor_pool
+            duration_s = op.metrics.average_total_task_completion_time_s
+            tasks_are_slow = (
+                duration_s is None or duration_s >= ACTOR_ONLY_SLOW_TASK_THRESHOLD_S
+            )
+            may_gain_actors = (
+                pool.num_pending_actors() > 0 or self.phase is SizerPhase.WARMUP
+            )
+            pool.set_max_tasks_in_flight_per_actor(
+                pool.max_actor_concurrency()
+                if tasks_are_slow and may_gain_actors
+                else pool.max_tasks_in_flight_per_actor()
+            )
 
     # --- phase ------------------------------------------------------------------
 
