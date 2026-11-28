@@ -86,13 +86,28 @@ def py_test_module_list(files, size, deps, extra_srcs=[], name_suffix="", **kwar
         )
 
 def py_test_run_all_subdirectory(include, exclude, extra_srcs, **kwargs):
+    data = kwargs.pop("data", [])
+    imports = kwargs.pop("imports", [])
     for file in native.glob(include = include, exclude = exclude, allow_empty=False):
         basename = paths.split_extension(file)[0]
         if basename == file:
             basename = basename + "_test"
+
+        # The scripts import sibling files from their own directory. The py_test
+        # launcher sets PYTHONSAFEPATH, so from Python 3.11 the script's directory
+        # is no longer on sys.path. Put it on the import path explicitly, and ship
+        # the sibling files in the runfiles so that they can be found there.
+        dirname = paths.dirname(file)
+        siblings = native.glob(
+            [paths.join(dirname, "*.py")],
+            exclude = [file],
+            allow_empty = True,
+        )
         native.py_test(
             name = basename,
             srcs = extra_srcs + [file],
+            data = data + siblings,
+            imports = imports + ([dirname] if dirname else ["."]),
             **kwargs
         )
 
