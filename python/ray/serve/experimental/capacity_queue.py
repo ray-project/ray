@@ -113,18 +113,23 @@ class CapacityQueue:
         interval = self._token_ttl_s / 2
         while True:
             await asyncio.sleep(interval)
-            now = time.time()
-            reclaimed = 0
-            for replica_id, timestamps in list(self._in_flight_timestamps.items()):
-                while timestamps and (now - timestamps[0]) > self._token_ttl_s:
-                    timestamps.popleft()
-                    if replica_id in self._replicas:
-                        self._decrement_in_flight(replica_id)
-                        reclaimed += 1
-            if reclaimed > 0:
-                self._total_ttl_reclaims += reclaimed
-                logger.info(f"TTL reaper reclaimed {reclaimed} expired token(s).")
-                self._fulfill_waiters()
+            self._reap_expired_tokens_once()
+
+    def _reap_expired_tokens_once(self) -> None:
+        if self._token_ttl_s is None:
+            return
+        now = time.time()
+        reclaimed = 0
+        for replica_id, timestamps in list(self._in_flight_timestamps.items()):
+            while timestamps and (now - timestamps[0]) > self._token_ttl_s:
+                timestamps.popleft()
+                if replica_id in self._replicas:
+                    self._decrement_in_flight(replica_id)
+                    reclaimed += 1
+        if reclaimed > 0:
+            self._total_ttl_reclaims += reclaimed
+            logger.info(f"TTL reaper reclaimed {reclaimed} expired token(s).")
+            self._fulfill_waiters()
 
     def _decrement_in_flight(self, replica_id: str) -> None:
         """Decrement in-flight count for a replica, clamping at zero."""
@@ -238,9 +243,8 @@ class CapacityQueue:
         self._max_waiters_seen = max(self._max_waiters_seen, len(self._waiters))
 
         try:
-            replica_id = await asyncio.wait_for(future, timeout=timeout)
-            self._record_acquire_timestamp(replica_id)
-            return replica_id
+            # _fulfill_waiters() accounts for the token before waking this waiter.
+            return await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
             self._total_timeouts += 1
             self._waiters = deque((f, t) for f, t in self._waiters if f is not future)
