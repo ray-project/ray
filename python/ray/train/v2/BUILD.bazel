@@ -920,6 +920,23 @@ py_test(
 )
 
 py_test(
+    name = "test_torchft_scheduling",
+    size = "medium",
+    srcs = ["tests/test_torchft_scheduling.py"],
+    env = _TRAIN_V2_TEST_ENV,
+    tags = [
+        "exclusive",
+        "team:ml",
+        "torchft",
+        "train_v2",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_torch_transformers_train",
     size = "medium",
     srcs = ["tests/test_torch_transformers_train.py"],

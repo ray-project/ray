@@ -34,11 +34,14 @@ class TorchftConfig(TorchConfig):
         return _TorchftBackend
 
 
-@ray.remote
+@ray.remote(num_cpus=0)
 class LighthouseServerActor:
     """Actor that runs the torchft.Lighthouse server.
 
     ray.remote(LighthouseServer) does not work because it is a PyO3 type.
+
+    The actor reserves no CPUs because it's pinned to the controller's node,
+    which is often a head node with no logical CPUs.
     """
 
     def __init__(self, lighthouse_kwargs: Dict[str, Any]):
