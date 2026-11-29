@@ -31,6 +31,14 @@ When you pass `torch_config=TorchftConfig(...)` to a {class}`~ray.train.torch.To
 
 When a worker fails mid-step, torchft discards that step on the surviving workers instead of committing a partial update. If at least `min_replicas` replica groups survive, they keep training without the failed one. Meanwhile, Ray Train starts a replacement worker. The replacement's Manager joins the quorum and *heals*: it copies the current model and optimizer state from a live peer over the network, then trains as a full member. If fewer than `min_replicas` replica groups survive, training waits until the replacement joins.
 
+The following figure shows these components during normal training and the four steps of recovering from a worker failure:
+
+```{figure} ../images/torchft/how_it_works.png
+:alt: Diagram of Ray Train with torchft. The Ray Train controller on the head node starts the torchft Lighthouse, which decides each step's quorum for three workers, each its own replica group, that average gradients with allreduce. When worker 1 fails, the survivors discard the step and keep training, Ray Train starts a new worker 1 in the same placement group bundle, and the new worker copies model and optimizer state from a live peer before rejoining the quorum.
+
+Ray Train with torchft during normal training and when a worker fails.
+```
+
 ## Requirements
 
 - Ray 2.56.0 or later.
