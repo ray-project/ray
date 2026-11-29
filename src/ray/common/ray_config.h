@@ -15,9 +15,11 @@
 #pragma once
 
 #include <boost/algorithm/string.hpp>
+#include <cctype>
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "absl/strings/escaping.h"
@@ -27,6 +29,17 @@
 
 template <typename T>
 T ConvertValue(const std::string &type_string, const std::string &value) {
+  if constexpr (std::is_unsigned_v<T>) {
+    // operator>> wraps a leading '-' into a large unsigned value (e.g. "-1" ->
+    // 4294967295 for uint32_t). Reject that before parsing.
+    const char *start = value.data();
+    const char *end = start + value.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(*start))) {
+      ++start;
+    }
+    RAY_CHECK(start == end || *start != '-')
+        << "Cannot parse \"" << value << "\" to " << type_string;
+  }
   std::istringstream stream(value);
   T parsed_value;
   stream >> parsed_value;
@@ -43,7 +56,11 @@ inline std::string ConvertValue<std::string>(const std::string &type_string,
 
 template <>
 inline bool ConvertValue<bool>(const std::string &type_string, const std::string &value) {
-  auto new_value = absl::AsciiStrToLower(value);
+  const auto new_value = absl::AsciiStrToLower(value);
+  RAY_CHECK(new_value == "true" || new_value == "1" || new_value == "false" ||
+            new_value == "0")
+      << "Cannot parse \"" << value << "\" to " << type_string
+      << ": expected true, false, 1, or 0";
   return new_value == "true" || new_value == "1";
 }
 
