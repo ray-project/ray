@@ -216,6 +216,8 @@ class ResultGrid:
 
         Returns:
             Pandas DataFrame with each trial as a row and their results as columns.
+            The ``trial_name`` column holds the name of each trial, which is set
+            by ``TuneConfig(trial_name_creator=...)`` if given.
         """
         return self._experiment_analysis.dataframe(
             metric=filter_metric, mode=filter_mode
