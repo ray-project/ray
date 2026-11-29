@@ -77,8 +77,7 @@ class _TorchftBackend(_TorchBackend):
 
         # Store reference so the actor lives as long as the backend/controller.
         self.lighthouse_actor = LighthouseServerActor.options(
-            # Schedule lightweight lighthouse actor on the controller's node,
-            # usually the head node, which often has no logical CPUs.
+            # Schedule lightweight lighthouse actor on head node
             num_cpus=0,
             scheduling_strategy=NodeAffinitySchedulingStrategy(
                 node_id=ray.get_runtime_context().get_node_id(),
