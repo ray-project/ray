@@ -109,7 +109,9 @@ class ActorOnlyResourceReporter:
     def get_global_limits(self) -> ExecutionResources:
         """This dataset's allocated cluster capacity, from the coordinator."""
         limits = ExecutionResources.zero()
-        for bundle in self._autoscaling_coordinator.get_reserved_resources().values():
+        for bundle in (
+            self._autoscaling_coordinator.get_reserved_resources().total().values()
+        ):
             limits = limits.add(ExecutionResources.from_resource_dict(bundle))
         return limits
 
@@ -124,7 +126,7 @@ class ActorOnlyResourceReporter:
         alloc = {
             node_id: ExecutionResources.from_resource_dict(resources)
             for node_id, resources in (
-                self._autoscaling_coordinator.get_reserved_resources().items()
+                self._autoscaling_coordinator.get_reserved_resources().total().items()
             )
         }
         # Object store is left out on purpose: it is shared from each node's
