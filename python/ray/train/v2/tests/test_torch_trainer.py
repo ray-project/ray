@@ -2,6 +2,7 @@ import pytest
 import torch
 
 import ray
+from ray.cluster_utils import Cluster
 from ray.train import RunConfig, ScalingConfig
 from ray.train.constants import TORCH_PROCESS_GROUP_SHUTDOWN_TIMEOUT_S
 from ray.train.examples.pytorch.torch_linear_example import (
@@ -13,13 +14,7 @@ from ray.train.v2._internal.constants import HEALTH_CHECK_INTERVAL_S_ENV_VAR
 from ray.train.v2.api.config import FailureConfig
 from ray.train.v2.api.exceptions import WorkerGroupError
 from ray.train.v2.torch.torchft_config import TorchftConfig
-
-
-@pytest.fixture(scope="module")
-def ray_start_4_cpus():
-    ray.init(num_cpus=4)
-    yield
-    ray.shutdown()
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
 @pytest.fixture(autouse=True)
@@ -232,6 +227,51 @@ def test_torchft_linear_replica_failure(
         assert result.error is None
     # Fewer train_fn calls indicate partial worker group restarts.
     assert ray.get(counter.get_count.remote()) == expected_train_fn_calls
+
+
+@pytest.fixture
+def zero_cpu_head_cluster():
+    """Yields a cluster whose head node has no CPUs and one 4-CPU worker node."""
+    cluster = Cluster(initialize_head=True, head_node_args={"num_cpus": 0})
+    cluster.add_node(num_cpus=4)
+    cluster.wait_for_nodes()
+    cluster.connect()
+    yield cluster
+    ray.shutdown()
+    cluster.shutdown()
+
+
+def test_torchft_lighthouse_on_zero_cpu_head_node(zero_cpu_head_cluster):
+    """Training starts when the controller runs on a node with no CPUs.
+
+    The Train controller runs on the driver's node and the Lighthouse actor is
+    pinned to the controller's node, so the Lighthouse must not reserve a CPU.
+    """
+    from ray.train.v2.examples.pytorch.torchft_linear_example import (
+        train_func as torchft_linear_train_func,
+    )
+
+    head_node_id = zero_cpu_head_cluster.head_node.node_id
+
+    # Run the driver on the head node so the controller and Lighthouse land there.
+    @ray.remote(
+        num_cpus=0,
+        scheduling_strategy=NodeAffinitySchedulingStrategy(
+            node_id=head_node_id, soft=False
+        ),
+    )
+    def run_trainer():
+        trainer = TorchTrainer(
+            train_loop_per_worker=torchft_linear_train_func,
+            train_loop_config={"num_steps": 10},
+            scaling_config=ScalingConfig(num_workers=2),
+            torch_config=TorchftConfig(
+                backend="gloo", lighthouse_kwargs={"min_replicas": 2}
+            ),
+        )
+        return trainer.fit().error
+
+    assert ray.get(run_trainer.remote()) is None
 
 
 def test_prepare_data_loader_custom_batch_sampler(ray_start_4_cpus):
