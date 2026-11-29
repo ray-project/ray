@@ -20,6 +20,7 @@ from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
     ResourceRequestPriority,
     ResourceRequestStrategy,
     ResourceType,
+    SplitReservedResources,
 )
 from ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator import (
     NodeResources,
@@ -923,8 +924,13 @@ class _ScriptedClusterCoordinator(_RecordingCoordinator):
         super().__init__(**kwargs)
         self.cluster_resources = list(self._initial_cluster_resources)
 
-    def get_reserved_resources(self) -> NodeResources:
-        return {f"node_{i}": dict(r) for i, r in enumerate(self.cluster_resources)}
+    def get_reserved_resources(self) -> SplitReservedResources:
+        return SplitReservedResources(
+            non_placement_group={
+                f"node_{i}": dict(r) for i, r in enumerate(self.cluster_resources)
+            },
+            placement_group={},
+        )
 
 
 _CoordinatorT = TypeVar("_CoordinatorT", bound=FakeAutoscalingCoordinator)
