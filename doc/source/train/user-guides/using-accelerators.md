@@ -202,9 +202,11 @@ trainer.fit()
 ```
 
 :::{note}
-On TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, each physical chip exposes two logical TPU cores with 96 GB of HBM per core; see {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>`. An eight-chip `2x2x2` slice therefore runs 16 Ray Train workers with 96 GB of HBM each instead of eight workers with 192 GB.
+On TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, each physical chip exposes two logical TPU cores with 96 GiB of HBM per core. See {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>`. An eight-chip `2x2x2` slice therefore runs 16 Ray Train workers with 96 GiB of HBM each instead of eight workers with 192 GiB.
 
-`prepare_model` defaults to PyTorch Distributed Data Parallel (DDP), which replicates parameters, gradients, and optimizer states on every logical core. Models larger than roughly 6B parameters can run out of HBM under DDP, so shard model state across workers with `parallel_strategy="simple_fsdp"` or PyTorch FSDP2.
+`prepare_model` defaults to PyTorch Distributed Data Parallel (DDP), which replicates parameters, gradients, and optimizer states on every logical core. Models larger than roughly 6B parameters can run out of HBM under DDP, so shard model state across workers with `parallel_strategy="simple_fsdp"`.
+
+For multi-slice TorchTPU runs on TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, configure distinct `MEGASCALE_PORT` and `MEGASCALE_DEBUG_PORT` values per local worker if MegaScale reports port conflicts. On large TPU7x hosts, set `LIBTPU_INIT_ARGS="--hugepage_text=false --hugepage_data=false"` if libtpu stalls during initialization.
 :::
 
 (tpu-pytorch-simple-fsdp)=
