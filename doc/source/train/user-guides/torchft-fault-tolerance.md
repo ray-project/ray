@@ -29,14 +29,22 @@ When you pass `torch_config=TorchftConfig(...)` to a {class}`~ray.train.torch.To
 - Makes each Ray Train worker its own replica group and creates one process group per replica group. This integration supports DistributedDataParallel (DDP) only, so each replica group has exactly one worker.
 - On a worker failure, replaces only the failed replica group, in the same placement group bundles, instead of shutting down and restarting the whole worker group.
 
+The following figure shows these components during normal training:
+
+```{figure} ../images/torchft/torchft_architecture.png
+:alt: Diagram of Ray Train with torchft during normal training. On the head node, the Ray Train controller starts the torchft Lighthouse. The Lighthouse connects to the Manager in each of three workers and decides each step's quorum. Each worker is its own replica group with a Manager and a model copy, and the workers average gradients with allreduce.
+
+Ray Train with torchft during normal training.
+```
+
 When a worker fails mid-step, torchft discards that step on the surviving workers instead of committing a partial update. If at least `min_replicas` replica groups survive, they keep training without the failed one. Meanwhile, Ray Train starts a replacement worker. The replacement's Manager joins the quorum and *heals*: it copies the current model and optimizer state from a live peer over the network, then trains as a full member. If fewer than `min_replicas` replica groups survive, training waits until the replacement joins.
 
-The following figure shows these components during normal training and the four steps of recovering from a worker failure:
+The following figure shows the four steps of recovering from a worker failure:
 
-```{figure} ../images/torchft/how_it_works.png
-:alt: Diagram of Ray Train with torchft. The Ray Train controller on the head node starts the torchft Lighthouse, which decides each step's quorum for three workers, each its own replica group, that average gradients with allreduce. When worker 1 fails, the survivors discard the step and keep training, Ray Train starts a new worker 1 in the same placement group bundle, and the new worker copies model and optimizer state from a live peer before rejoining the quorum.
+```{figure} ../images/torchft/torchft_recovery.png
+:alt: Four steps of recovering from a worker failure. First, worker 1 crashes in the middle of a step. Second, the surviving workers discard the step and keep training if at least min_replicas remain. Third, Ray Train starts a new worker 1 in the same placement group bundle. Fourth, the new worker 1 copies model and optimizer state from a live peer and rejoins the quorum.
 
-Ray Train with torchft during normal training and when a worker fails.
+Recovering from a worker failure.
 ```
 
 ## Requirements
