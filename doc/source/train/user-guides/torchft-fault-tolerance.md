@@ -102,7 +102,7 @@ In every recovered case, the interrupted step doesn't commit a partial update. E
 
 ## Limitations
 
-This integration is alpha. The following limitations apply:
+This integration is in alpha. The following limitations apply:
 
 - DDP only, with one worker per replica group. The integration doesn't support fully sharded data parallel (FSDP), hybrid sharded data parallel (HSDP), or tensor or pipeline parallelism.
 - No Ray Data support. Load data with a PyTorch `DataLoader` and `torchft.DistributedSampler`, as in the preceding example.
