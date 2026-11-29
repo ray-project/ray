@@ -31,7 +31,7 @@ Ray supports both *single program, multiple data* (SPMD) and *multiple program, 
 
 On [TPU7x](https://cloud.google.com/tpu/docs/tpu7x#dual-chiplet_architecture), each physical chip contains two compute chiplets that expose two logical TPU devices, so a four-chip `tpu7x-standard-4t` host has eight logical devices. By default, Ray registers one `TPU` resource per physical chip, which is `{"TPU": 4}` on this host and matches host-level SPMD workloads such as JAX.
 
-To run one process per logical device on TPU7x, set `RAY_TPU_RESOURCE_PER_CHIP=2` on both the head and worker containers and set `resources: '"{\"TPU\": 8}"'` in `rayStartParams` on the worker group. Each logical TPU device exposes half of the physical chip's HBM, or 96 GB on TPU7x, so an eight-chip `2x2x2` slice launches 16 `{"TPU": 1}` workers with 96 GB HBM each.
+To run one process per logical device on TPU7x, set `RAY_TPU_RESOURCE_PER_CHIP=2` on both the head and worker containers and set `resources: '"{\"TPU\": 8}"'` in `rayStartParams` on the worker group. Each logical TPU device exposes half of the physical chip's HBM, or 96 GiB on TPU7x, so an eight-chip `2x2x2` slice launches 16 `{"TPU": 1}` workers with 96 GiB of HBM each.
 
 (kuberay-tpu-get-started)=
 
@@ -200,7 +200,11 @@ The `ray.util.tpu` package uses the default TPU node labels and {ref}`label sele
 
 #### `SlicePlacementGroup`
 
-{class}`~ray.util.tpu.SlicePlacementGroup` reserves one or more available TPU slices that match your `topology` and `accelerator_version`, and creates a Ray {ref}`placement group <ray-placement-group-doc-ref>` pinned to those physical slices through the `ray.io/tpu-slice-name` node label. By default, it creates one bundle per TPU host, such as `{"TPU": 4}` on a four-chip host. To create one bundle per logical TPU device instead, pass `resources_per_bundle={"TPU": 1}`. For topologies such as TPU v6e `2x4` that can run on either one eight-chip VM or two four-chip VMs, set `chips_per_vm` to match your node pool. {class}`~ray.train.ScalingConfig` with `use_tpu=True` and {class}`~ray.serve.llm.LLMConfig` with `accelerator_config={"kind": "tpu", "topology": ...}` both create a `SlicePlacementGroup` for their workers.
+{class}`~ray.util.tpu.SlicePlacementGroup` reserves one or more available TPU slices matching your requested topology and accelerator version, creating one Ray {ref}`placement group <ray-placement-group-doc-ref>` per slice. For multi-host slices, it applies a `STRICT_PACK` topology strategy on `ray.io/tpu-slice-name` with topology, accelerator type, and worker ID bundle label selectors. For single-host slices, it packs bundles onto one host matching the requested topology and accelerator type.
+
+By default, `SlicePlacementGroup` creates one bundle per TPU host, such as `{"TPU": 4}` on a four-chip host. To create one bundle per logical TPU device instead, pass `resources_per_bundle={"TPU": 1}`. For topologies such as TPU v6e 2x4 that can run on either one eight-chip VM or two four-chip VMs, set `chips_per_vm` to match your node pool.
+
+Both {class}`~ray.train.ScalingConfig` and {class}`~ray.serve.llm.LLMConfig` create a `SlicePlacementGroup` when you configure TPU topology.
 
 Call {func}`ray.util.tpu.slice_placement_group` to reserve slices and {func}`ray.util.tpu.run_on_slice` to launch tasks or actors across the bundles. The following example reserves two multi-host slices and runs one host-level task on every host:
 
@@ -231,13 +235,15 @@ slice_handle.shutdown()
 
 To run one task per logical TPU device instead, pass `resources_per_bundle={"TPU": 1}`, as the {ref}`Ray Core example <kuberay-tpu-get-started>` does.
 
-To confirm on a running cluster that every bundle of a slice placement group targets the same physical slice, inspect the per-bundle `label_selector` entries with the State CLI:
+To confirm on a running cluster that every bundle of a slice placement group targets the same physical slice, inspect active placement groups with the State CLI:
 
 ```bash
 ray list placement-groups --detail
 ```
 
-Each bundle in a single-slice placement group carries the same `ray.io/tpu-slice-name` value under `label_selector`.
+For a multi-host slice placement group, check that `topology_strategy` sets `ray.io/tpu-slice-name: STRICT_PACK` and `topology_assignments` records the assigned slice name. Each bundle's `label_selector` includes the topology, accelerator type, and worker ID labels.
+
+For a single-host slice placement group, the placement group uses `STRICT_PACK` with `ray.io/tpu-topology` and `ray.io/accelerator-type` under `label_selector`.
 
 #### `SubslicePlacementGroup`
 
@@ -320,7 +326,7 @@ Reinforcement learning (RL) algorithms such as GRPO and PPO alternate between ro
 - **Disaggregated RL**: Rollout actors and training actors run in separate worker groups on distinct TPU slices. Inference and training can use independent sharding strategies and topologies while transferring rollouts and updated weights over DCN. With Ray primitives, reserve separate slices with `slice_placement_group` and launch rollout and trainer actor groups with `run_on_slice`, or pair a Ray Serve deployment on one slice with a Ray Train job on another.
 - **Colocated RL**: A single worker group runs on one TPU slice, and each worker process alternates between rollout generation and policy updates on the same TPU devices to avoid cross-slice weight transfers. With Ray Core, reserve one slice with `slice_placement_group`, then use `run_on_slice` to launch persistent actors that run both generation and training methods in the same process.
 
-Open-source RL frameworks such as [verl](https://github.com/verl-project/verl) use a Ray driver to orchestrate distributed actor groups across TPU slices. With [verl-hardware-plugin](https://github.com/verl-project/verl-hardware-plugin) and `VERL_PLATFORM=tpu`, verl runs disaggregated RL on TorchTPU by placing a vLLM-TorchTPU rollout group on one slice and a [TorchTitan](https://github.com/google-pytorch/torchtitan) trainer group on a second slice. After each training step, it syncs updated weights between slices through [tpu-sync](https://github.com/google/tpu-sync) or the Ray object store. For a complete KubeRay RayCluster manifest and GRPO recipe, see the [verl TPU GRPO example](https://github.com/verl-project/verl/tree/main/examples/tpu/grpo) and the [verl-hardware-plugin TPU user guide](https://github.com/verl-project/verl-hardware-plugin/blob/main/docs/accelerators/tpu/README.md).
+Open-source RL frameworks such as [verl](https://github.com/verl-project/verl) use a Ray driver to orchestrate distributed actor groups across TPU slices. With [verl-hardware-plugin](https://github.com/verl-project/verl-hardware-plugin) and `VERL_PLATFORM=tpu`, verl runs disaggregated RL on TorchTPU by placing a vLLM-TorchTPU rollout group on one slice and a [TorchTitan](https://github.com/pytorch/torchtitan) trainer group on a second slice. After each training step, it syncs updated weights between slices through [tpu-sync](https://github.com/google/tpu-sync) or the Ray object store. For a complete KubeRay RayCluster manifest and GRPO recipe, see the [verl TPU GRPO example](https://github.com/verl-project/verl/tree/main/examples/tpu/grpo) and the [verl-hardware-plugin TPU user guide](https://github.com/verl-project/verl-hardware-plugin/blob/main/docs/accelerators/tpu/README.md).
 
 (kuberay-tpu-autoscaling)=
 
@@ -352,7 +358,8 @@ headGroupSpec:
     spec:
       containers:
         - name: ray-head
-          image: rayproject/ray:2.59.0
+          # Use Ray 2.61.0 or later (or nightly).
+          image: rayproject/ray:nightly
           # Set when a TPU7x worker group uses one process per logical device:
           # env:
           #   - name: RAY_TPU_RESOURCE_PER_CHIP
@@ -384,7 +391,8 @@ workerGroupSpecs:
       spec:
         containers:
           - name: ray-worker
-            image: rayproject/ray:2.59.0
+            # Use Ray 2.61.0 or later (or nightly).
+            image: rayproject/ray:nightly
             resources:
               requests:
                 cpu: "24"
@@ -417,7 +425,8 @@ workerGroupSpecs:
       spec:
         containers:
           - name: ray-worker
-            image: rayproject/ray:2.59.0
+            # Use Ray 2.61.0 or later (or nightly).
+            image: rayproject/ray:nightly
             env:
               # Set on both ray-head and ray-worker for one-process-per-device workloads on TPU7x.
               - name: RAY_TPU_RESOURCE_PER_CHIP
