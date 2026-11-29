@@ -14,6 +14,7 @@ import string
 import time
 from abc import ABC, abstractmethod
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -1247,14 +1248,22 @@ class HAProxyApi(ProxyApi):
 
         try:
             await self._wait_for_hap_availability(proc, timeout_s=timeout_s)
-        except Exception:
-            # If startup fails, ensure the process is killed to avoid orphaned processes
+        except BaseException:
+            # Until readiness succeeds, the caller has no handle to this child.
+            cancelled = None
             if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-            # The proc has exited; retire its log files so a failed start/reload
-            # doesn't orphan them outside the bounded ring.
+                with suppress(ProcessLookupError):  # May have exited before kill().
+                    proc.kill()
+                while True:
+                    try:
+                        await proc.wait()
+                        break
+                    except asyncio.CancelledError as exc:
+                        # Defer cancellation until the child is reaped and logs retired.
+                        cancelled = exc
             self._retire_log_files(proc)
+            if cancelled is not None:
+                raise cancelled
             raise
 
         return proc
