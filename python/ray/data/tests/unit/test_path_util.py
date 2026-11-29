@@ -1,3 +1,4 @@
+import sys
 from unittest import mock
 
 import pyarrow
@@ -9,6 +10,7 @@ from pyarrow.fs import FSSpecHandler, PyFileSystem
 
 from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.datasource.path_util import (
+    _get_fsspec_http_filesystem,
     _has_file_extension,
     _is_filesystem_compatible_with_scheme,
     _is_local_windows_path,
@@ -285,7 +287,26 @@ class TestIsFilesystemCompatibleWithScheme:
         assert _is_filesystem_compatible_with_scheme(fs, "custom") is True
 
 
-if __name__ == "__main__":
-    import sys
+def test_get_fsspec_http_filesystem_reports_missing_aiohttp(monkeypatch):
+    # fsspec's HTTP implementation imports aiohttp when it is imported, so
+    # a missing aiohttp must not be reported as a missing fsspec.
+    monkeypatch.setitem(sys.modules, "aiohttp", None)
+    monkeypatch.delitem(sys.modules, "fsspec.implementations.http", raising=False)
 
+    with pytest.raises(ImportError, match="aiohttp") as exc_info:
+        _get_fsspec_http_filesystem()
+
+    assert "install fsspec" not in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, ModuleNotFoundError)
+
+
+def test_get_fsspec_http_filesystem_reports_missing_fsspec(monkeypatch):
+    monkeypatch.setitem(sys.modules, "fsspec", None)
+    monkeypatch.delitem(sys.modules, "fsspec.implementations.http", raising=False)
+
+    with pytest.raises(ImportError, match="Please install fsspec"):
+        _get_fsspec_http_filesystem()
+
+
+if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

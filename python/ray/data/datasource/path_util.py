@@ -26,13 +26,23 @@ def _get_fsspec_http_filesystem() -> "pyarrow.fs.PyFileSystem":
         PyFileSystem wrapping fsspec HTTPFileSystem.
 
     Raises:
-        ImportError: If fsspec is not installed.
+        ImportError: If fsspec, or a package that fsspec's HTTP support
+            depends on (such as aiohttp), is not installed.
     """
     try:
         import fsspec  # noqa: F401
         from fsspec.implementations.http import HTTPFileSystem
-    except ModuleNotFoundError:
-        raise ImportError("Please install fsspec to read files from HTTP.") from None
+    except ModuleNotFoundError as e:
+        if e.name == "fsspec":
+            raise ImportError(
+                "Please install fsspec to read files from HTTP."
+            ) from None
+        # fsspec is installed, but its HTTP implementation needs another
+        # package (aiohttp), so name the one that is actually missing.
+        raise ImportError(
+            f"Reading files from HTTP requires the '{e.name}' package, "
+            "which is not installed."
+        ) from e
 
     from pyarrow.fs import FSSpecHandler, PyFileSystem
 
