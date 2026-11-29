@@ -582,6 +582,28 @@ def test_union(ray_start_regular_shared, restore_data_context):
     assert ds2.count() == 210
 
 
+def test_union_pandas_and_arrow_blocks(ray_start_regular_shared):
+    # `from_pandas` produces Pandas blocks and `from_arrow` produces Arrow
+    # blocks. Operations that combine adjacent blocks must accept both.
+    pandas_ds = ray.data.from_pandas(pd.DataFrame({"id": range(10)}))
+    arrow_ds = ray.data.from_arrow(pa.table({"id": range(10, 20)}))
+    ds = pandas_ds.union(arrow_ds)
+    expected = list(range(20))
+
+    rows = [i for batch in ds.iter_batches(batch_size=4) for i in batch["id"]]
+    assert sorted(rows) == expected
+    rows = [
+        i
+        for batch in ds.iter_batches(batch_size=4, local_shuffle_buffer_size=8)
+        for i in batch["id"]
+    ]
+    assert sorted(rows) == expected
+    assert len(ds.take_batch(15)["id"]) == 15
+    assert extract_values("id", ds.sort("id").take_all()) == expected
+    assert sorted(extract_values("id", ds.random_shuffle().take_all())) == expected
+    assert sorted(extract_values("id", ds.repartition(1).take_all())) == expected
+
+
 def test_block_builder_for_block(ray_start_regular_shared):
     # pandas dataframe
     builder = BlockBuilder.for_block(pd.DataFrame())
