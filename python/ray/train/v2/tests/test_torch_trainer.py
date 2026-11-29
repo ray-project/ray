@@ -14,7 +14,6 @@ from ray.train.v2._internal.constants import HEALTH_CHECK_INTERVAL_S_ENV_VAR
 from ray.train.v2.api.config import FailureConfig
 from ray.train.v2.api.exceptions import WorkerGroupError
 from ray.train.v2.torch.torchft_config import TorchftConfig
-from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
 @pytest.fixture(autouse=True)
@@ -251,27 +250,20 @@ def test_torchft_lighthouse_on_zero_cpu_head_node(zero_cpu_head_cluster):
         train_func as torchft_linear_train_func,
     )
 
+    # The controller and Lighthouse run on the driver's node, which must be the
+    # zero-CPU head node for this test to cover the bug.
     head_node_id = zero_cpu_head_cluster.head_node.node_id
+    assert ray.get_runtime_context().get_node_id() == head_node_id
 
-    # Run the driver on the head node so the controller and Lighthouse land there.
-    @ray.remote(
-        num_cpus=0,
-        scheduling_strategy=NodeAffinitySchedulingStrategy(
-            node_id=head_node_id, soft=False
+    trainer = TorchTrainer(
+        train_loop_per_worker=torchft_linear_train_func,
+        train_loop_config={"num_steps": 10},
+        scaling_config=ScalingConfig(num_workers=2),
+        torch_config=TorchftConfig(
+            backend="gloo", lighthouse_kwargs={"min_replicas": 2}
         ),
     )
-    def run_trainer():
-        trainer = TorchTrainer(
-            train_loop_per_worker=torchft_linear_train_func,
-            train_loop_config={"num_steps": 10},
-            scaling_config=ScalingConfig(num_workers=2),
-            torch_config=TorchftConfig(
-                backend="gloo", lighthouse_kwargs={"min_replicas": 2}
-            ),
-        )
-        return trainer.fit().error
-
-    assert ray.get(run_trainer.remote()) is None
+    assert trainer.fit().error is None
 
 
 def test_prepare_data_loader_custom_batch_sampler(ray_start_4_cpus):
