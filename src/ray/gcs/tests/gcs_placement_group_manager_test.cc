@@ -924,7 +924,8 @@ TEST_F(GcsPlacementGroupManagerTest, TestSchedulerReinitializeAfterGcsRestart) {
       rpc::PlacementStrategy::SPREAD,
       /* bundles_count */ 2,
       /* cpu_num */ 1.0,
-      /* job_id */ job_id);
+      /* job_id */ job_id,
+      /* actor_id */ ActorID::Of(job_id, TaskID::Nil(), 0));
   auto job_table_data = GenJobTableData(job_id);
   gcs_table_storage_->JobTable().Put(job_id, *job_table_data, {[](auto) {}, io_service_});
   std::atomic<int> registered_placement_group_count{0};
@@ -950,6 +951,11 @@ TEST_F(GcsPlacementGroupManagerTest, TestSchedulerReinitializeAfterGcsRestart) {
   fake_placement_group_scheduler_->initialize_group_to_bundles_calls_.clear();
   fake_placement_group_scheduler_->initialize_prepared_pgs_calls_.clear();
   gcs_placement_group_manager_->Initialize(*gcs_init_data);
+  // The job survived, but the creator actor is absent from storage.
+  EXPECT_TRUE(LoadDataFromDataStorage()
+                  ->PlacementGroups()
+                  .at(placement_group->GetPlacementGroupID())
+                  .creator_actor_dead());
   ASSERT_EQ(fake_placement_group_scheduler_->release_unused_bundles_calls_, 1);
   ASSERT_EQ(fake_placement_group_scheduler_->initialize_group_to_bundles_calls_.size(),
             1);
@@ -1371,8 +1377,11 @@ TEST_F(GcsPlacementGroupManagerTest, TestCheckCreatorJobIsDeadWhenGcsRestart) {
   ASSERT_EQ(fake_placement_group_scheduler_->GetPlacementGroupCount(), 1);
 
   auto placement_group = fake_placement_group_scheduler_->placement_groups_.back();
-  OnPlacementGroupCreationSuccess(placement_group);
-  ASSERT_EQ(placement_group->GetState(), rpc::PlacementGroupTableData::CREATED);
+  PrepareBundleResources(placement_group);
+  gcs_table_storage_->PlacementGroupTable().Put(
+      placement_group->GetPlacementGroupID(),
+      placement_group->GetPlacementGroupTableData(),
+      {[](auto) {}, io_service_});
   // Reinitialize the placement group manager and the job is dead.
   auto gcs_init_data = LoadDataFromDataStorage();
   ASSERT_EQ(1, gcs_init_data->PlacementGroups().size());
@@ -1384,9 +1393,8 @@ TEST_F(GcsPlacementGroupManagerTest, TestCheckCreatorJobIsDeadWhenGcsRestart) {
   gcs_placement_group_manager_->Initialize(*gcs_init_data);
   ASSERT_EQ(fake_placement_group_scheduler_->initialize_group_to_bundles_calls_.size(),
             1);
-  ASSERT_TRUE(
-      fake_placement_group_scheduler_->initialize_group_to_bundles_calls_[0].contains(
-          placement_group->GetPlacementGroupID()));
+  EXPECT_TRUE(
+      fake_placement_group_scheduler_->initialize_group_to_bundles_calls_[0].empty());
   ASSERT_EQ(fake_placement_group_scheduler_->initialize_prepared_pgs_calls_.size(), 1);
   ASSERT_TRUE(fake_placement_group_scheduler_->initialize_prepared_pgs_calls_[0].empty());
   // Make sure placement group is removed after gcs restart for the creator job is dead
