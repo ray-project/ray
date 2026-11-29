@@ -420,8 +420,6 @@ class _BackgroundSyncer(Syncer):
                 self._sync_process.wait(
                     timeout=self.sync_timeout if timeout is None else timeout
                 )
-            except Exception as e:
-                raise e
             finally:
                 # Regardless of whether the sync process succeeded within the timeout,
                 # clear the sync process so a new one can be created.
