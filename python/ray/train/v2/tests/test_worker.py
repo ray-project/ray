@@ -76,11 +76,14 @@ def test_worker_finished_after_all_threads_finish(monkeypatch, created_nested_th
         assert queue_contents == ["main"]
 
 
-def _run_to_completion(worker, train_fn):
+def _run_to_completion(worker, train_fn, timeout_s: float = 10.0):
     train_fn_ref = create_autospec(ObjectRefWrapper, instance=True)
     train_fn_ref.get.return_value = train_fn
     worker.run_train_fn(train_fn_ref)
+    deadline = time.monotonic() + timeout_s
     while worker.poll_status().running:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"Training did not finish within {timeout_s}s.")
         time.sleep(0.01)
     return worker.poll_status()
 
