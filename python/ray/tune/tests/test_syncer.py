@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 import time
 from typing import List, Optional
 
@@ -396,6 +397,133 @@ def test_sync_many_files_local_to_local(tmp_path):
     fs, fs_path = get_fs_and_path(str(tmp_path / "destination"))
     _upload_to_fs_path(str(tmp_path / "source"), fs, fs_path)
     assert (tmp_path / "destination" / "255").exists()
+
+
+def test_background_process_orphaned_thread_exception_does_not_corrupt_next_run():
+    release_first = threading.Event()
+    release_second = threading.Event()
+    first_started = threading.Event()
+    second_started = threading.Event()
+
+    def task(which: int) -> str:
+        if which == 1:
+            first_started.set()
+            release_first.wait(timeout=5.0)
+            raise RuntimeError("stale exception from orphaned run")
+        second_started.set()
+        release_second.wait(timeout=5.0)
+        return "second_ok"
+
+    bp = _BackgroundProcess(task)
+    try:
+        bp.start(1)
+        assert first_started.wait(timeout=2.0)
+        orphaned_thread = bp._process
+        with pytest.raises(TimeoutError):
+            bp.wait(timeout=0.02)
+
+        bp.start(2)
+        assert second_started.wait(timeout=2.0)
+        release_first.set()
+        orphaned_thread.join(timeout=2.0)
+        assert not orphaned_thread.is_alive()
+
+        release_second.set()
+        assert bp.wait(timeout=2.0) == "second_ok"
+    finally:
+        release_first.set()
+        release_second.set()
+
+
+def test_background_process_orphaned_thread_result_does_not_corrupt_next_run():
+    release_first = threading.Event()
+    release_second = threading.Event()
+    first_started = threading.Event()
+    second_started = threading.Event()
+
+    def task(which: int) -> Optional[str]:
+        if which == 1:
+            first_started.set()
+            release_first.wait(timeout=5.0)
+            return "stale_value"
+        second_started.set()
+        release_second.wait(timeout=5.0)
+        return None
+
+    bp = _BackgroundProcess(task)
+    try:
+        bp.start(1)
+        assert first_started.wait(timeout=2.0)
+        orphaned_thread = bp._process
+        with pytest.raises(TimeoutError):
+            bp.wait(timeout=0.02)
+
+        bp.start(2)
+        assert second_started.wait(timeout=2.0)
+        release_first.set()
+        orphaned_thread.join(timeout=2.0)
+        assert not orphaned_thread.is_alive()
+
+        release_second.set()
+        assert bp.wait(timeout=2.0) is None
+    finally:
+        release_first.set()
+        release_second.set()
+
+
+def test_background_process_wait_zero_timeout():
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocked() -> str:
+        started.set()
+        release.wait(timeout=5.0)
+        return "done"
+
+    bp = _BackgroundProcess(blocked)
+    try:
+        bp.start()
+        assert started.wait(timeout=2.0)
+        start_time = time.monotonic()
+        with pytest.raises(TimeoutError):
+            bp.wait(timeout=0)
+        assert time.monotonic() - start_time < 0.5
+    finally:
+        release.set()
+
+    bp_done = _BackgroundProcess(lambda: "done")
+    bp_done.start()
+    bp_done._process.join(timeout=2.0)
+    assert bp_done.wait(timeout=0) == "done"
+
+
+def test_background_syncer_wait_zero_timeout(tmp_path):
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocked_sync(**kwargs):
+        started.set()
+        release.wait(timeout=5.0)
+
+    class _ZeroTimeoutSyncer(_FilesystemSyncer):
+        def _sync_up_command(
+            self, local_path: str, uri: str, exclude: Optional[List] = None
+        ):
+            return blocked_sync, {}
+
+    syncer = _ZeroTimeoutSyncer(
+        storage_filesystem=_create_mock_custom_fs(tmp_path),
+        sync_timeout=60,
+    )
+    try:
+        assert syncer.sync_up(local_dir=str(tmp_path), remote_dir="/test/zero_timeout")
+        assert started.wait(timeout=2.0)
+        start_time = time.monotonic()
+        with pytest.raises(TimeoutError):
+            syncer.wait(timeout=0)
+        assert time.monotonic() - start_time < 0.5
+    finally:
+        release.set()
 
 
 if __name__ == "__main__":

@@ -62,16 +62,19 @@ class _BackgroundProcess:
         if self.is_running:
             return False
 
-        self._result = {}
+        # Give each invocation its own result dict so an orphaned thread after a
+        # timeout cannot write into a subsequent run's self._result.
+        result_dict: Dict[str, Any] = {}
+        self._result = result_dict
 
         def entrypoint():
             try:
                 result = self._fn(*args, **kwargs)
             except Exception as e:
-                self._result["exception"] = e
+                result_dict["exception"] = e
                 return
 
-            self._result["result"] = result
+            result_dict["result"] = result
 
         self._process = threading.Thread(target=entrypoint)
         self._process.daemon = True
@@ -86,7 +89,7 @@ class _BackgroundProcess:
             return None
 
         time_remaining = None
-        if timeout:
+        if timeout is not None:
             elapsed = time.time() - self.start_time
             time_remaining = max(timeout - elapsed, 0)
 
@@ -94,21 +97,21 @@ class _BackgroundProcess:
 
         if self._process.is_alive():
             self._process = None
+            self._result = {}
             raise TimeoutError(
                 f"{getattr(self._fn, '__name__', str(self._fn))} did not finish "
                 f"running within the timeout of {timeout} seconds."
             )
 
+        result_dict = self._result
         self._process = None
+        self._result = {}
 
-        exception = self._result.get("exception")
+        exception = result_dict.get("exception")
         if exception:
             raise exception
 
-        result = self._result.get("result")
-
-        self._result = {}
-        return result
+        return result_dict.get("result")
 
 
 @DeveloperAPI
@@ -220,8 +223,14 @@ class Syncer(abc.ABC):
         """Wait for asynchronous sync command to finish.
 
         You should implement this method if you spawn asynchronous syncing
-        processes. This method should timeout after the asynchronous command
-        has run for `sync_timeout` seconds and raise a `TimeoutError`.
+        processes. This method should timeout after ``timeout`` seconds (or
+        ``sync_timeout`` when ``timeout`` is ``None``) and raise a
+        ``TimeoutError``.
+
+        Args:
+            timeout: The maximum time in seconds to wait for the sync command
+                to finish before raising ``TimeoutError``. If ``None``,
+                subclasses fall back to their configured ``sync_timeout``.
         """
         pass
 
@@ -408,7 +417,9 @@ class _BackgroundSyncer(Syncer):
     def wait(self, timeout: Optional[float] = None):
         if self._sync_process:
             try:
-                self._sync_process.wait(timeout=timeout or self.sync_timeout)
+                self._sync_process.wait(
+                    timeout=self.sync_timeout if timeout is None else timeout
+                )
             except Exception as e:
                 raise e
             finally:
