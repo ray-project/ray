@@ -76,6 +76,42 @@ def test_worker_finished_after_all_threads_finish(monkeypatch, created_nested_th
         assert queue_contents == ["main"]
 
 
+def _run_to_completion(worker, train_fn):
+    train_fn_ref = create_autospec(ObjectRefWrapper, instance=True)
+    train_fn_ref.get.return_value = train_fn
+    worker.run_train_fn(train_fn_ref)
+    while worker.poll_status().running:
+        time.sleep(0.01)
+    return worker.poll_status()
+
+
+def test_later_train_context_gets_its_own_checkpoint_upload_threadpool(monkeypatch):
+    """A finished run shuts its context's upload pool down; a later context in the
+    same process must still get a working pool and its own report condition."""
+    first = _init_worker(monkeypatch)
+    first_context = get_train_context()
+    assert _run_to_completion(first, lambda: None).error is None
+
+    uploaded = queue.Queue()
+
+    def train_fn():
+        get_train_context().checkpoint_upload_threadpool.submit(uploaded.put, "done")
+
+    second = _init_worker(monkeypatch)
+    second_context = get_train_context()
+    assert second_context is not first_context
+    assert (
+        second_context.checkpoint_upload_threadpool
+        is not first_context.checkpoint_upload_threadpool
+    )
+    assert (
+        second_context.report_order_condition
+        is not first_context.report_order_condition
+    )
+    assert _run_to_completion(second, train_fn).error is None
+    assert uploaded.get(timeout=5) == "done"
+
+
 def test_training_thread_name_matches_user_fn(monkeypatch):
     """The training thread should be named after the user's training function.
 
