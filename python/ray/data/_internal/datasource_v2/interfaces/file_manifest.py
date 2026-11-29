@@ -24,14 +24,17 @@ class FileChunk:
     ``ReadUnit.index`` values. The Parquet footer reader builds one run per
     row group, coalescing merges neighbours, the manifest stores
     :meth:`to_metadata` in its chunk column, and ``OnlineBinPacker`` reads it
-    back, splits it at unit boundaries and emits one merged run per group of
-    pairwise-disjoint unit ids — a single run for a file listed once, one run
-    per copy when the user lists the same path repeatedly. The
-    packer only sums ``size_bytes`` against its budget; the indexer decides
-    what the number measures (Parquet records the projection-scoped
-    uncompressed size from the footer). For an exact-count read the indexer
-    prices a fully matched run at zero instead, and the reader answers it
-    from ``num_rows``.
+    back and, within one bin, emits one merged row per group of
+    pairwise-disjoint unit ids — a single row for a file listed once, one per
+    copy when the user lists the same path repeatedly. A count read that does
+    not shuffle row groups is the exception: the indexer prices a fully
+    matched run at zero, the packer keeps those runs in a stubbed row, and
+    the reader answers that row from ``num_rows`` instead of scanning it, so
+    a mixed group comes out as one stubbed row plus one read row and that
+    group's file is opened at most once. The packer sums ``size_bytes``
+    against its budget; the indexer decides what the number measures (Parquet
+    records the uncompressed size of the columns the read decodes from the
+    footer).
     """
 
     unit_ids: Tuple[int, ...]
