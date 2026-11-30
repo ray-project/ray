@@ -6275,6 +6275,10 @@ def read_iceberg(
     to ``False`` or set ``RAY_DATA_USE_DATASOURCE_V2=0``. This also moves
     ``read_parquet`` back to its legacy reader.
 
+    If the table's REST catalog plans scans on its server, the task that lists
+    the files calls the catalog too. Every node then needs the driver's access
+    to the catalog: network, credentials, and files such as a CA bundle.
+
     .. tip::
 
         For more details on PyIceberg, see

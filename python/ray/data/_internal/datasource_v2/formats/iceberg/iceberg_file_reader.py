@@ -16,14 +16,17 @@ One file per call bounds memory; a delete file several of the unit's data
 files share is fetched once and kept for the unit
 (``iceberg_delete_file_cache``). ``IcebergConfig.read_file_tasks_sequentially
 = False`` passes the whole unit in one call instead, as V1 does.
+
+A read of no columns (``count()``) opens no row the listing marked
+``fully_matched``: their row counts are exact, so they become one block of
+that many null rows, and only the other rows are read.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterator, List, Optional, Set
+from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
-from typing_extensions import override
 
 from ray.data._internal.arrow_block import (
     _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
@@ -37,12 +40,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileManifest,
 )
 from ray.data._internal.datasource_v2.interfaces.reader import Reader
-from ray.data._internal.datasource_v2.interfaces.supports_metadata import (
-    MetadataType,
-    SupportsMetadata,
-)
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
-from ray.data.block import BlockMetadata
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
@@ -50,14 +48,13 @@ if TYPE_CHECKING:
     from pyiceberg.io import FileIO
     from pyiceberg.io.pyarrow import ArrowScan
     from pyiceberg.schema import Schema
-    from pyiceberg.table import FileScanTask
     from pyiceberg.table.metadata import TableMetadata
 
     from ray.data.expressions import Expr
 
 
 @DeveloperAPI
-class IcebergFileReader(Reader[FileManifest], SupportsMetadata):
+class IcebergFileReader(Reader[FileManifest]):
     """Decodes a manifest's files with PyIceberg's ``ArrowScan``, one at a time.
 
     ``ArrowScan`` reads Parquet and ORC data files; Avro ones raise
@@ -90,7 +87,7 @@ class IcebergFileReader(Reader[FileManifest], SupportsMetadata):
         self._drop_all_columns = drop_all_columns
         # Applied by Ray after ``ArrowScan``; see ``iceberg_filter_pushdown``.
         self._after_read_filter = after_read_filter
-        # The columns to keep after that filter, ``None`` for all of them.
+        # The columns to keep after reading, ``None`` for all of them.
         self._output_columns = output_columns
 
     def _scan(self, limit: Optional[int], io: Optional["FileIO"] = None) -> "ArrowScan":
@@ -115,7 +112,21 @@ class IcebergFileReader(Reader[FileManifest], SupportsMetadata):
         )
 
         rows_yielded = 0
-        for record_batch in self._record_batches(input_split):
+        if self._drop_all_columns:
+            input_split, matched_rows = _without_fully_matched(input_split)
+            if self._limit is not None:
+                matched_rows = min(matched_rows, self._limit)
+            if matched_rows:
+                yield _null_rows(matched_rows)
+                rows_yielded = matched_rows
+        # ``ArrowScan`` doesn't count the after-read filter, so it gets no limit
+        # then; this loop stops instead.
+        limit = (
+            None
+            if self._limit is None or self._after_read_filter is not None
+            else self._limit - rows_yielded
+        )
+        for record_batch in self._record_batches(input_split, limit=limit):
             if self._limit is not None and rows_yielded >= self._limit:
                 return
             table = pa.Table.from_batches([record_batch])
@@ -127,39 +138,35 @@ class IcebergFileReader(Reader[FileManifest], SupportsMetadata):
                 table = table.slice(0, self._limit - rows_yielded)
             rows_yielded += table.num_rows
             if self._drop_all_columns:
-                # Zero-column tables lose their length on concat, so use the
-                # shared ``FileReader``'s null stub column.
-                table = table.select([]).append_column(
-                    _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
-                    pa.nulls(table.num_rows),
-                )
+                table = _null_rows(table.num_rows)
             yield table
 
     def _apply_after_read_filter(self, table: pa.Table) -> pa.Table:
-        if self._after_read_filter is None:
-            return table
-        table = ArrowBlockAccessor(table).filter(self._after_read_filter)
+        if self._after_read_filter is not None:
+            table = ArrowBlockAccessor(table).filter(self._after_read_filter)
         if self._output_columns is not None:
             table = table.select(self._output_columns)
         return table
 
-    def _record_batches(self, input_split: FileManifest) -> Iterator[pa.RecordBatch]:
+    def _record_batches(
+        self, input_split: FileManifest, *, limit: Optional[int]
+    ) -> Iterator[pa.RecordBatch]:
         from ray.data.context import DataContext
 
-        # ``ArrowScan`` counts rows before the after-read filter, so it gets no
-        # limit then; ``read`` stops instead.
-        limit = self._limit if self._after_read_filter is None else None
-        tasks = scan_tasks_from_manifest(manifest=input_split)
+        if limit is not None and limit <= 0:
+            return
+        tasks = list(scan_tasks_from_manifest(manifest=input_split))
+        if not tasks:
+            return
         if not DataContext.get_current().iceberg_config.read_file_tasks_sequentially:
             # One call reads a delete file shared by several files once, but
             # holds every file's batches. A list, since PyIceberg iterates twice.
-            yield from self._scan(limit=limit).to_record_batches(list(tasks))
+            yield from self._scan(limit=limit).to_record_batches(tasks)
             return
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_file_cache import (  # noqa: E501
             with_shared_delete_files_cached,
         )
 
-        tasks = list(tasks)
         io = with_shared_delete_files_cached(self._io, tasks)
         rows_read = 0
         for task in tasks:
@@ -171,79 +178,21 @@ class IcebergFileReader(Reader[FileManifest], SupportsMetadata):
                 rows_read += record_batch.num_rows
                 yield record_batch
 
-    @override
-    def read_metadata(self, file_manifest: FileManifest) -> Iterator[BlockMetadata]:
-        """Yield one ``BlockMetadata`` per file, with ``num_rows`` from Iceberg.
 
-        A file's ``record_count`` is written into Iceberg's own manifests, so
-        for most files this touches no data at all -- not even a Parquet
-        footer, unlike the equivalent path for a plain Parquet read.
+def _without_fully_matched(manifest: FileManifest) -> Tuple[FileManifest, int]:
+    """``manifest`` without its ``fully_matched`` rows, and how many rows those hold."""
+    chunks = [FileChunk.from_metadata(c) for c in manifest.file_chunk_metadatas]
+    block = manifest.as_block()
+    assert isinstance(block, pa.Table)
+    keep = pa.array([not chunk.fully_matched for chunk in chunks], pa.bool_())
+    matched_rows = sum(chunk.num_rows for chunk in chunks if chunk.fully_matched)
+    return FileManifest(block.filter(keep)), matched_rows
 
-        ``record_count`` is exact only for a file the listing marked
-        ``fully_matched``: no delete files, and every row passes the filter
-        (``iceberg_row_match``). Any other file is counted by decoding it,
-        which is what PyIceberg's own ``count()`` does.
 
-        Args:
-            file_manifest: The read unit's manifest, as the listing wrote it.
+def _null_rows(num_rows: int) -> pa.Table:
+    """A block of ``num_rows`` rows and no data.
 
-        Yields:
-            BlockMetadata: One per file in ``file_manifest``, in order.
-        """
-        tasks = scan_tasks_from_manifest(manifest=file_manifest)
-        for task, chunk in zip(tasks, file_manifest.file_chunk_metadatas):
-            if chunk is not None and FileChunk.from_metadata(chunk).fully_matched:
-                num_rows = task.file.record_count
-            else:
-                num_rows = self._count_by_reading(task)
-            yield BlockMetadata(
-                num_rows=num_rows,
-                size_bytes=None,
-                exec_stats=None,
-                input_files=None,
-            )
-
-    def _count_by_reading(self, task: "FileScanTask") -> int:
-        """Rows ``task`` actually yields, by decoding it.
-
-        ``self._projected_schema`` is whatever the scanner asked for, which on
-        the count path is a stub field no file has (see
-        ``IcebergScanner.create_reader``), so the only columns decoded are the
-        ones the row filter names. PyIceberg reads those alongside the
-        projection, so the filter still binds. ``limit`` is deliberately not
-        passed: a partial read would undercount, and ``available_metadata``
-        already declines when a limit is set.
-
-        No ``raise_on_pickle_object_columns`` here, unlike ``read``: the batches
-        are counted and dropped, never handed to anyone and never unpickled, so
-        there is nothing to protect. A caller who then reads the data gets the
-        check from ``read``.
-
-        Args:
-            task: One Iceberg scan task, naming a single data file.
-
-        Returns:
-            The number of rows the task yields after filters and deletes.
-        """
-        return sum(
-            self._apply_after_read_filter(pa.Table.from_batches([batch])).num_rows
-            for batch in self._scan(None).to_record_batches([task])
-        )
-
-    @override
-    def available_metadata(self) -> Set[MetadataType]:
-        # A limit would make the answer a partial count, and unlike a row
-        # filter there is nothing in the metadata that could account for it.
-        # Only ``NUM_ROWS``: Iceberg records a file's *compressed* size, which
-        # is not what a byte-metadata consumer means.
-        if self._limit is not None:
-            return set()
-        return {MetadataType.NUM_ROWS}
-
-    @override
-    def get_target_metadata_batch_size(self) -> Optional[int]:
-        # ``None`` means one task per manifest, and a manifest is already one
-        # bin-packed read unit. The Parquet reader batches to bound how many
-        # footers one task fetches; here the counts are in the manifest, so
-        # there is no per-file IO to spread out.
-        return None
+    Zero-column tables lose their length on concat, so it holds the shared
+    ``FileReader``'s null stub column.
+    """
+    return pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(num_rows)})
