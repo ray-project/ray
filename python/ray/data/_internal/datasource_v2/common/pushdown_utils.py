@@ -15,6 +15,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data.expressions import (
+    _ARITHMETIC_OPERATIONS,
     BinaryExpr,
     ColumnExpr,
     Expr,
@@ -22,7 +23,6 @@ from ray.data.expressions import (
     Operation,
     PyArrowComputeUDFExpr,
     UnaryExpr,
-    _ARITHMETIC_OPERATIONS,
 )
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
