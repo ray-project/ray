@@ -149,6 +149,7 @@ def ray_deps_setup():
         sha256 = "b6d6f799b7714d85316f9ebfb76a35a78744f42ea3b6774289d882d13a2f0383",
         patches = [
             "@io_ray//thirdparty/patches:hiredis-windows-msvc.patch",
+            "@io_ray//thirdparty/patches:hiredis-verify-server-name.patch",
         ],
     )
 

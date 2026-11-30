@@ -15,17 +15,25 @@
 #include "ray/gcs/store_client/redis_auth.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "gtest/gtest.h"
 #include "hiredis/async.h"
 #include "hiredis/hiredis.h"
+#include "ray/asio/asio_util.h"
 #include "ray/common/test_utils.h"
+#include "ray/gcs/store_client/azure_redis_auth_helper.h"
+#include "ray/gcs/store_client/redis_auth_renewal.h"
 #include "ray/gcs/store_client/redis_context.h"
 #include "ray/gcs/store_client/redis_store_client.h"
 #include "ray/util/clock.h"
@@ -130,17 +138,6 @@ TEST(RedisCredentialsTest, PreservesProviderErrorCodeWithoutItsPayload) {
   }
 }
 
-TEST(RedisCredentialsTest, GenericRequestPathRejectsAuthBeforeLoggingArguments) {
-  instrumented_io_context io;
-  FakeClock clock;
-  EXPECT_DEATH(
-      {
-        RedisRequestContext request(
-            io, nullptr, nullptr, {"aUtH", kSecret}, clock, nullptr, kNoTable);
-      },
-      "AUTH must use the dedicated Redis authentication path");
-}
-
 TEST(RedisAuthReplyTest, RequiresExactOkAndSanitizesEveryFailure) {
   redisReply reply{};
   std::string payload = "OK";
@@ -162,6 +159,32 @@ TEST(RedisAuthReplyTest, RequiresExactOkAndSanitizesEveryFailure) {
   reply.type = REDIS_REPLY_STATUS;
   EXPECT_FALSE(RedisAuthReplyStatus(&reply).ok());
 }
+
+#ifdef __linux__
+TEST(AzureRedisAuthHelperTest, ReadsCredentialsFromPrivatePipe) {
+  const char *path = std::getenv("TEST_AZURE_REDIS_AUTH_HELPER");
+  ASSERT_NE(path, nullptr);
+  Clock clock;
+  AzureRedisAuthHelper provider(
+      std::filesystem::absolute(path).string(), "object-id", clock);
+  const auto credentials = provider.GetCredentials();
+  ASSERT_TRUE(credentials.ok()) << credentials.status();
+  EXPECT_EQ(credentials->username, "object-id");
+  EXPECT_EQ(credentials->secret, "fixture-token");
+  EXPECT_GT(credentials->expires_at, clock.Now());
+  const auto cached = provider.GetCredentials();
+  ASSERT_TRUE(cached.ok());
+  EXPECT_EQ(cached->secret, credentials->secret);
+  provider.Cancel();
+  EXPECT_EQ(provider.GetCredentials().code(), StatusCode::Interrupted);
+}
+
+TEST(AzureRedisAuthHelperTest, MissingHelperFailsWithoutAnonymousFallback) {
+  Clock clock;
+  AzureRedisAuthHelper provider("/nonexistent/azure_redis_auth", "object-id", clock);
+  EXPECT_FALSE(provider.GetCredentials().ok());
+}
+#endif
 
 class RedisAuthTest : public ::testing::Test {
  protected:
@@ -239,6 +262,16 @@ class RedisAuthTest : public ::testing::Test {
   std::optional<Status> result_;
   int completions_ = 0;
 };
+
+TEST_F(RedisAuthTest, GenericRequestPathRejectsAuthBeforeLoggingArguments) {
+  auto context = MakeAsync();
+  EXPECT_DEATH(
+      {
+        RedisRequestContext request(
+            io_, nullptr, context.get(), {"aUtH", kSecret}, clock_, nullptr, kNoTable);
+      },
+      "AUTH must use the dedicated Redis authentication path");
+}
 
 TEST_F(RedisAuthTest, WaitsForAcknowledgementAndAllowsCallbackToSubmitCommands) {
   auto context = MakeAsync();
@@ -456,5 +489,440 @@ TEST_F(RedisAuthTest, CleanupUsesTheSharedStaticAuthPath) {
 }
 
 }  // namespace
+
+class RedisAuthRenewalTest : public RedisAuthTest {
+ protected:
+  std::shared_ptr<RedisAuthRenewal> Start(RedisAsyncContext &connection,
+                                          std::unique_ptr<RedisAuthProvider> provider) {
+    RedisCredentials initial{"auth-test", kSecret, clock_.Now() + absl::Minutes(10)};
+    auto renewal =
+        StartWithCredentials(connection, std::move(provider), clock_, std::move(initial));
+    clock_.AdvanceTime(absl::Seconds(310));
+    return renewal;
+  }
+
+  std::shared_ptr<RedisAuthRenewal> StartWithCredentials(
+      RedisAsyncContext &connection,
+      std::unique_ptr<RedisAuthProvider> provider,
+      ClockInterface &clock,
+      RedisCredentials initial) {
+    connection.Authenticate(initial, clock, 5000, Callback());
+    RunUntilResult();
+    EXPECT_TRUE(result_.has_value() && result_->ok());
+    result_.reset();
+    auto renewal = std::make_shared<RedisAuthRenewal>(
+        io_, clock, connection, std::move(provider), 5000, Callback());
+    renewal->Start(std::move(initial));
+    return renewal;
+  }
+
+  Status ConnectWithRenewal(RedisContext &context,
+                            std::unique_ptr<RedisAuthProvider> provider) {
+    return context.ConnectWithRenewal(
+        "127.0.0.1", TEST_REDIS_SERVER_PORTS.front(), std::move(provider), false);
+  }
+
+  Status ConnectWithRenewal(RedisStoreClient &store,
+                            std::unique_ptr<RedisAuthProvider> provider) {
+    store.primary_context_->Disconnect();
+    return ConnectWithRenewal(*store.primary_context_, std::move(provider));
+  }
+
+  bool RenewalStarted(const RedisContext &context, const std::string &secret = kSecret) {
+    return context.auth_renewal_ && context.auth_renewal_->started_ &&
+           context.auth_renewal_->current_.secret == secret;
+  }
+
+  uint64_t Generation(const RedisAuthRenewal &renewal) { return renewal.generation_; }
+
+  void Refresh(RedisAuthRenewal &renewal) { renewal.Refresh(); }
+  void Expire(RedisAuthRenewal &renewal) { renewal.CheckExpiry(); }
+  void WaitForReauthSubmission(RedisAuthRenewal &renewal) {
+    io_.restart();
+    for (int i = 0; i < 20 && renewal.acquisition_.joinable(); ++i) {
+      io_.run_one_for(250ms);
+    }
+    ASSERT_FALSE(renewal.acquisition_.joinable());
+    ASSERT_TRUE(renewal.in_flight_);
+  }
+
+  uint64_t Finish(RedisAuthRenewal &renewal) {
+    io_.restart();
+    for (int i = 0; i < 20 && renewal.in_flight_; ++i) {
+      io_.run_one_for(250ms);
+    }
+    EXPECT_FALSE(renewal.in_flight_);
+    return renewal.generation_;
+  }
+};
+
+TEST_F(RedisAuthRenewalTest, InitialAuthOnAnAlreadyRunningEventLoopStartsRenewal) {
+  for (const bool delay_auth : {false, true}) {
+    SCOPED_TRACE(delay_auth);
+    std::promise<void> entered, resume;
+    auto entered_io = entered.get_future();
+    auto resume_io = resume.get_future();
+    std::promise<bool> initialized;
+    auto ready = initialized.get_future();
+    InstrumentedIOContextWithThread running_io("redis-renewal-test");
+    std::unique_ptr<RedisContext> context;
+    bool resumed = false;
+    // Stop IO before the connection is destroyed, but keep its service alive.
+    const auto stop_io = absl::MakeCleanup([&] {
+      if (!resumed) {
+        resume.set_value();
+      }
+      running_io.Stop();
+    });
+    auto &io = running_io.GetIoService();
+    io.post(
+        [&] {
+          entered.set_value();
+          resume_io.wait();
+        },
+        "RedisAuthRenewalTest.Gate");
+    EXPECT_EQ(entered_io.wait_for(5s), std::future_status::ready);
+    if (!delay_auth) {
+      resume.set_value();
+      resumed = true;
+    }
+    context = std::make_unique<RedisContext>(io, clock_);
+    auto provider = std::make_unique<FakeRedisAuthProvider>();
+    provider->credentials = {"auth-test", kSecret, clock_.Now() + absl::Minutes(10)};
+    const auto status = ConnectWithRenewal(*context, std::move(provider));
+    if (delay_auth) {
+      resume.set_value();
+      resumed = true;
+    }
+    ASSERT_TRUE(status.ok()) << status;
+    context->RunArgvAsync(
+        {"PING"},
+        [&](std::shared_ptr<CallbackReply>) {
+          // AUTH completion was posted before this reply. Inspect only on IO.
+          io.post([&] { initialized.set_value(RenewalStarted(*context)); },
+                  "RedisAuthRenewalTest.Initialized");
+        },
+        kNoTable);
+    ASSERT_EQ(ready.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(ready.get());
+    running_io.Stop();
+    context.reset();
+  }
+}
+
+TEST_F(RedisAuthRenewalTest, TimersAutomaticallyRetryAndReauthenticate) {
+  // This integration test exercises real Asio timers, not FakeClock transitions.
+  Clock clock;
+  auto connection = MakeAsync();
+  auto provider = std::make_unique<FakeRedisAuthProvider>();
+  auto *fake = provider.get();
+  provider->failure = Status::TimedOut(kSecret);
+  provider->fail_on_call = 1;
+  provider->credentials = {"auth-test", "rotated", clock.Now() + absl::Minutes(20)};
+  auto renewal =
+      StartWithCredentials(*connection,
+                           std::move(provider),
+                           clock,
+                           {"auth-test",
+                            kSecret,
+                            clock.Now() + absl::Seconds(kRedisAuthRefreshAheadSeconds) +
+                                absl::Milliseconds(200)});
+  SetPassword("rotated");
+  const auto deadline = clock.SteadyNow() + 5s;
+  io_.restart();
+  while (Generation(*renewal) == 0 && !result_ && clock.SteadyNow() < deadline) {
+    io_.run_one_for(100ms);
+  }
+  renewal->Stop();
+  EXPECT_EQ(Generation(*renewal), 1);
+  EXPECT_EQ(fake->calls, 2);
+  EXPECT_FALSE(result_);
+  renewal.reset();
+  connection.reset();
+  Drain();
+}
+
+TEST_F(RedisAuthRenewalTest, ReconnectAcquiresFreshCredentialsAndResumesRenewal) {
+  auto provider = std::make_unique<FakeRedisAuthProvider>();
+  auto *fake = provider.get();
+  fake->credentials = {"auth-test", kSecret, clock_.Now() + absl::Minutes(10)};
+  RedisContext context(io_, clock_);
+  ASSERT_TRUE(ConnectWithRenewal(context, std::move(provider)).ok());
+  auto ping = [&] {
+    result_.reset();
+    context.RunArgvAsync(
+        {"PING"},
+        [&](std::shared_ptr<CallbackReply>) {
+          io_.post([&] { Callback()(Status::OK()); }, "RedisAuthRenewalTest.Ping");
+        },
+        kNoTable);
+    RunUntilResult();
+  };
+  ping();
+  ASSERT_TRUE(RenewalStarted(context));
+
+  const std::string rotated("rotated\0credential", 18);
+  SetPassword(rotated);
+  fake->credentials = {"auth-test", rotated, clock_.Now() + absl::Minutes(20)};
+  fake->failure = Status::TimedOut(kSecret);
+  fake->fail_on_call = 3;  // Retry acquisition rather than reconnecting anonymously.
+  Reply killed(static_cast<redisReply *>(
+                   redisCommand(admin_.get(), "CLIENT KILL USER auth-test SKIPME yes")),
+               freeReplyObject);
+  ASSERT_TRUE(killed && killed->type == REDIS_REPLY_INTEGER && killed->integer > 0);
+  clock_.AdvanceTime(absl::Minutes(10));
+  ping();
+  EXPECT_EQ(fake->calls, 4);
+  EXPECT_TRUE(RenewalStarted(context, rotated));
+  context.Disconnect();
+  Drain();
+}
+
+TEST_F(RedisAuthRenewalTest, ReconnectCanReuseOrCancelAnInflightAcquisition) {
+  class WaitingProvider : public RedisAuthProvider {
+   public:
+    WaitingProvider() : ready_(release.get_future()) {}
+    StatusOr<RedisCredentials> GetCredentials() override {
+      entered.set_value();
+      ready_.wait();
+      return RedisCredentials{"auth-test", "rotated", absl::FromUnixSeconds(10000)};
+    }
+    void Cancel() override {
+      std::call_once(released_, [&] { release.set_value(); });
+    }
+    std::promise<void> entered, release;
+
+   private:
+    std::future<void> ready_;
+    std::once_flag released_;
+  };
+  for (const bool stop : {false, true}) {
+    SCOPED_TRACE(stop);
+    auto connection = MakeAsync();
+    auto provider = std::make_unique<WaitingProvider>();
+    auto *fake = provider.get();
+    auto entered = fake->entered.get_future();
+    auto renewal = Start(*connection, std::move(provider));
+    Refresh(*renewal);
+    ASSERT_EQ(entered.wait_for(5s), std::future_status::ready);
+    renewal->Pause();
+    std::optional<RedisCredentials> acquired;
+    renewal->AcquireForReconnect([&](StatusOr<RedisCredentials> credentials) {
+      EXPECT_TRUE(credentials.ok());
+      if (credentials.ok()) {
+        acquired = std::move(credentials).value();
+      }
+      io_.stop();
+    });
+    if (stop) {
+      renewal->Stop();
+      Drain();
+      EXPECT_FALSE(acquired.has_value());
+    } else {
+      fake->Cancel();
+      io_.restart();
+      io_.run_for(5s);
+      ASSERT_TRUE(acquired.has_value());
+      EXPECT_EQ(acquired->secret, "rotated");
+    }
+    EXPECT_EQ(Generation(*renewal), 0);
+    EXPECT_FALSE(result_);
+    renewal->Stop();
+    connection.reset();
+    Drain();
+  }
+}
+
+TEST_F(RedisAuthRenewalTest, OldReauthCompletionCannotFailAResumedConnection) {
+  auto connection = MakeAsync();
+  auto provider = std::make_unique<FakeRedisAuthProvider>();
+  provider->credentials = {
+      "auth-test", "rejected-old-attempt", clock_.Now() + absl::Minutes(20)};
+  auto renewal = Start(*connection, std::move(provider));
+  Refresh(*renewal);
+  WaitForReauthSubmission(*renewal);
+  renewal->Pause();
+  RedisCredentials replacement{"auth-test", kSecret, clock_.Now() + absl::Minutes(30)};
+  renewal->Start(replacement);
+  // The rejected old AUTH arrives before this probe's successful reply.
+  connection->Authenticate(replacement, clock_, 5000, Callback());
+  RunUntilResult();
+  ASSERT_TRUE(result_.has_value());
+  EXPECT_TRUE(result_->ok());
+  EXPECT_EQ(completions_, 2);
+  EXPECT_EQ(Generation(*renewal), 0);
+  renewal->Stop();
+  connection.reset();
+  Drain();
+}
+
+TEST_F(RedisAuthRenewalTest, ExpiryTimerFailsWithoutAcknowledgedRenewal) {
+  Clock clock;
+  auto connection = MakeAsync();
+  auto provider = std::make_unique<FakeRedisAuthProvider>();
+  provider->failure = Status::TimedOut(kSecret);
+  auto renewal =
+      StartWithCredentials(*connection,
+                           std::move(provider),
+                           clock,
+                           {"auth-test", kSecret, clock.Now() + absl::Milliseconds(500)});
+  RunUntilResult();
+  ASSERT_TRUE(result_.has_value());
+  EXPECT_TRUE(result_->IsTimedOut());
+  EXPECT_EQ(Generation(*renewal), 0);
+  renewal.reset();
+  connection.reset();
+  Drain();
+}
+
+TEST_F(RedisAuthRenewalTest, DisconnectBeforeInitialAuthDoesNotStartRenewal) {
+  auto provider = std::make_unique<FakeRedisAuthProvider>();
+  provider->credentials = {"auth-test", kSecret, clock_.Now() + absl::Minutes(10)};
+  RedisContext context(io_, clock_);
+  ASSERT_TRUE(ConnectWithRenewal(context, std::move(provider)).ok());
+  EXPECT_FALSE(RenewalStarted(context));
+  context.Disconnect();
+  Drain();
+  EXPECT_FALSE(RenewalStarted(context));
+}
+
+TEST_F(RedisAuthRenewalTest, RetainedStoreStopsAcquisitionBeforeClockDestruction) {
+  class BlockingRenewalProvider : public RedisAuthProvider {
+   public:
+    explicit BlockingRenewalProvider(ClockInterface &clock)
+        : clock_(clock), released_(release_.get_future()) {}
+
+    StatusOr<RedisCredentials> GetCredentials() override {
+      if (++calls_ <= 2) {
+        return RedisCredentials{"auth-test", kSecret, clock_.Now() + absl::Seconds(1)};
+      }
+      entered.set_value();
+      released_.wait();
+      // Cancellation must join even providers that read the clock while unwinding.
+      clock_.Now();
+      exited.set_value();
+      return Status::Interrupted("cancelled");
+    }
+
+    void Cancel() override {
+      std::call_once(cancelled_, [this] { release_.set_value(); });
+    }
+
+    std::promise<void> entered, exited;
+
+   private:
+    ClockInterface &clock_;
+    int calls_ = 0;
+    std::promise<void> release_;
+    std::future<void> released_;
+    std::once_flag cancelled_;
+  };
+
+  auto clock = std::make_unique<FakeClock>();
+  auto store = std::make_shared<RedisStoreClient>(
+      io_,
+      RedisClientOptions{
+          "127.0.0.1", TEST_REDIS_SERVER_PORTS.front(), "auth-test", kSecret},
+      *clock);
+  auto provider = std::make_unique<BlockingRenewalProvider>(*clock);
+  auto entered = provider->entered.get_future();
+  auto exited = provider->exited.get_future();
+  ASSERT_TRUE(ConnectWithRenewal(*store, std::move(provider)).ok());
+  std::function<void()> retained_health_check = [store] {};
+  std::weak_ptr<RedisStoreClient> retained = store;
+  io_.restart();
+  for (int i = 0; i < 20 && entered.wait_for(0s) != std::future_status::ready; ++i) {
+    io_.run_one_for(100ms);
+  }
+  ASSERT_EQ(entered.wait_for(0s), std::future_status::ready);
+  io_.stop();
+  store->StopAuthRenewal();
+  ASSERT_EQ(exited.wait_for(0s), std::future_status::ready);
+  store.reset();
+  clock.reset();
+  EXPECT_FALSE(retained.expired());
+  retained_health_check = {};
+  EXPECT_TRUE(retained.expired());
+  Drain();
+}
+
+TEST_F(RedisAuthRenewalTest, RetainsValidCredentialsOnFailureThenRenewsAndExpires) {
+  auto connection = MakeAsync();
+  auto provider = std::make_unique<FakeRedisAuthProvider>();
+  auto *fake = provider.get();
+  fake->failure = Status::TimedOut(kSecret);
+  auto renewal = Start(*connection, std::move(provider));
+  Refresh(*renewal);
+  EXPECT_EQ(Finish(*renewal), 0);
+  EXPECT_FALSE(result_.has_value());
+
+  SetPassword("rotated");
+  fake->failure = Status::OK();
+  fake->credentials = {"auth-test", "rotated", clock_.Now() + absl::Minutes(10)};
+  Refresh(*renewal);
+  EXPECT_EQ(Finish(*renewal), 1);
+  EXPECT_FALSE(result_.has_value());
+
+  clock_.AdvanceTime(absl::Minutes(10));
+  Expire(*renewal);
+  ASSERT_TRUE(result_.has_value());
+  EXPECT_TRUE(result_->IsTimedOut());
+  renewal.reset();
+  connection.reset();
+  Drain();
+}
+
+TEST_F(RedisAuthRenewalTest, RejectedReauthIsAnExplicitFailure) {
+  auto connection = MakeAsync();
+  auto provider = std::make_unique<FakeRedisAuthProvider>();
+  provider->credentials = {
+      "auth-test", "invalid-new-password", clock_.Now() + absl::Minutes(20)};
+  auto renewal = Start(*connection, std::move(provider));
+  Refresh(*renewal);
+  EXPECT_EQ(Finish(*renewal), 0);
+  ASSERT_TRUE(result_.has_value());
+  EXPECT_FALSE(result_->ok());
+  EXPECT_EQ(result_->ToString().find("invalid-new-password"), std::string::npos);
+  renewal.reset();
+  connection.reset();
+  Drain();
+}
+
+TEST_F(RedisAuthRenewalTest, AcquisitionDoesNotBlockIoAndShutdownCancelsAndJoins) {
+  class BlockingProvider : public RedisAuthProvider {
+   public:
+    BlockingProvider() : released_(release_.get_future()) {}
+    StatusOr<RedisCredentials> GetCredentials() override {
+      entered.set_value();
+      released_.wait();
+      return Status::Interrupted("cancelled");
+    }
+    void Cancel() override {
+      std::call_once(cancelled_, [this] { release_.set_value(); });
+    }
+    std::promise<void> entered;
+
+   private:
+    std::promise<void> release_;
+    std::future<void> released_;
+    std::once_flag cancelled_;
+  };
+  auto connection = MakeAsync();
+  auto provider = std::make_unique<BlockingProvider>();
+  auto entered = provider->entered.get_future();
+  auto renewal = Start(*connection, std::move(provider));
+  Refresh(*renewal);
+  ASSERT_EQ(entered.wait_for(5s), std::future_status::ready);
+  bool heartbeat = false;
+  io_.post([&] { heartbeat = true; }, "RedisAuthRenewalTest.Heartbeat");
+  io_.restart();
+  io_.poll();
+  EXPECT_TRUE(heartbeat);
+  renewal->Stop();
+  renewal.reset();
+  connection.reset();
+  Drain();
+  EXPECT_FALSE(result_.has_value());
+}
 
 }  // namespace ray::gcs

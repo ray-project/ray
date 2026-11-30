@@ -5,10 +5,12 @@ ray_cc_test(
     size = "small",
     srcs = ["redis_auth_test.cc"],
     data = [
+        "azure_redis_auth_helper_fixture.sh",
         "//:redis-cli",
         "//:redis-server",
     ],
     env = {
+        "TEST_AZURE_REDIS_AUTH_HELPER": "$(rootpath azure_redis_auth_helper_fixture.sh)",
         "TEST_REDIS_SERVER_EXEC_PATH": "$(rootpath //:redis-server)",
         "TEST_REDIS_CLIENT_EXEC_PATH": "$(rootpath //:redis-cli)",
     },

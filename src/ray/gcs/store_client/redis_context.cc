@@ -34,6 +34,8 @@
 #endif
 
 #include "ray/asio/asio_util.h"
+#include "ray/gcs/store_client/azure_redis_auth_helper.h"
+#include "ray/gcs/store_client/redis_auth_renewal.h"
 #include "ray/gcs/store_client/redis_tcp_keepalive.h"
 #include "ray/util/network_util.h"
 
@@ -641,6 +643,7 @@ void RedisContext::Disconnect() {
   reconnect_pending_ = false;
   resolver_.cancel();
   auth_lifetime_.reset();
+  StopAuthRenewal();
   context_.reset();
   redis_async_context_.reset();
   // Drop the retained connection parameters too. If a caller connects this
@@ -655,6 +658,13 @@ void RedisContext::Disconnect() {
   origin_address_.clear();
   origin_port_ = 0;
   via_sentinel_ = false;
+}
+
+void RedisContext::StopAuthRenewal() {
+  if (auth_renewal_) {
+    auth_renewal_->Stop();
+    auth_renewal_.reset();
+  }
 }
 
 Status SetRedisProbeTimeout(redisContext *context, int64_t timeout_ms) {
@@ -1144,7 +1154,8 @@ StatusOr<bool> RedisContext::IsRedisSentinel() {
 
 Status RedisContext::ConnectRedisCluster(RedisAuthProvider &auth_provider,
                                          bool enable_ssl,
-                                         const std::string &redis_address) {
+                                         const std::string &redis_address,
+                                         RedisCredentials &async_credentials) {
   RAY_LOG(INFO) << "Connect to Redis Cluster";
   // Ray has some restrictions for RedisDB. Validate it here.
   RAY_RETURN_NOT_OK(ValidateRedisDB());
@@ -1183,7 +1194,7 @@ Status RedisContext::ConnectRedisCluster(RedisAuthProvider &auth_provider,
     // Connect to the true leader.
     RAY_LOG(INFO) << "Redis cluster leader is " << BuildAddress(ip, port)
                   << ". Reconnect to it.";
-    return Connect(ip, port, auth_provider, enable_ssl);
+    return ConnectInternal(ip, port, auth_provider, enable_ssl, async_credentials);
   } else {
     RAY_LOG(INFO) << "Redis cluster leader is " << redis_address;
     freeReplyObject(redis_reply);
@@ -1262,18 +1273,18 @@ Status QuerySentinelForPrimary(redisContext *sentinel_context,
   return Status::OK();
 }
 
-Status ConnectRedisSentinel(RedisContext &context,
-                            RedisAuthProvider &auth_provider,
-                            bool enable_ssl) {
+Status RedisContext::ConnectRedisSentinel(RedisAuthProvider &auth_provider,
+                                          bool enable_ssl,
+                                          RedisCredentials &async_credentials) {
   RAY_LOG(INFO) << "Connect to Redis sentinel";
   std::string actual_ip;
   int actual_port = 0;
-  RAY_RETURN_NOT_OK(
-      QuerySentinelForPrimary(context.sync_context(), &actual_ip, &actual_port));
+  RAY_RETURN_NOT_OK(QuerySentinelForPrimary(sync_context(), &actual_ip, &actual_port));
   RAY_LOG(INFO) << "Connecting to the Redis primary node behind sentinel: "
                 << BuildAddress(actual_ip, actual_port);
-  context.Disconnect();
-  return context.Connect(actual_ip, actual_port, auth_provider, enable_ssl);
+  Disconnect();
+  return ConnectInternal(
+      actual_ip, actual_port, auth_provider, enable_ssl, async_credentials);
 }
 
 std::vector<std::string> ResolveDNS(instrumented_io_context &io_service,
@@ -1296,6 +1307,24 @@ Status RedisContext::Connect(const std::string &address,
                              const std::string &username,
                              const std::string &password,
                              bool enable_ssl) {
+  const auto &mode = RayConfig::instance().REDIS_AUTH_MODE();
+  if (mode == "entra") {
+    if (!enable_ssl || username.empty() || !password.empty() ||
+        RayConfig::instance().REDIS_SERVER_NAME().empty()) {
+      return Status::InvalidArgument(
+          "Azure Entra Redis auth requires TLS, a username, "
+          "RAY_REDIS_SERVER_NAME, and no static password");
+    }
+    return ConnectWithRenewal(
+        address,
+        port,
+        std::make_unique<AzureRedisAuthHelper>(
+            RayConfig::instance().REDIS_ENTRA_HELPER(), username, clock_),
+        enable_ssl);
+  }
+  if (mode != "static") {
+    return Status::InvalidArgument("Unknown Redis authentication mode");
+  }
   StaticRedisAuthProvider auth_provider(username, password);
   return Connect(address, port, auth_provider, enable_ssl);
 }
@@ -1305,7 +1334,15 @@ Status RedisContext::Connect(const std::string &address,
                              RedisAuthProvider &auth_provider,
                              bool enable_ssl) {
   ++connect_depth_;
-  Status status = ConnectImpl(address, port, auth_provider, enable_ssl);
+  RedisCredentials credentials;
+  auto status = ConnectInternal(address, port, auth_provider, enable_ssl, credentials);
+  if (status.ok()) {
+    AuthenticateAsync(credentials);
+  }
+  return FinishConnect(status);
+}
+
+Status RedisContext::FinishConnect(Status status) {
   // Leave before posting, so the posted handler sees connect_depth_ == 0.
   if (--connect_depth_ == 0 && dropped_while_connecting_.exchange(false) && status.ok()) {
     io_service_.post(
@@ -1320,10 +1357,68 @@ Status RedisContext::Connect(const std::string &address,
   return status;
 }
 
-Status RedisContext::ConnectImpl(const std::string &address,
-                                 int port,
-                                 RedisAuthProvider &auth_provider,
-                                 bool enable_ssl) {
+Status RedisContext::ConnectWithRenewal(const std::string &address,
+                                        int port,
+                                        std::unique_ptr<RedisAuthProvider> auth_provider,
+                                        bool enable_ssl) {
+  ++connect_depth_;
+  RedisCredentials credentials;
+  auto status = ConnectInternal(address, port, *auth_provider, enable_ssl, credentials);
+  if (!status.ok()) {
+    return FinishConnect(status);
+  }
+  if (credentials.expires_at == absl::InfiniteFuture()) {
+    Disconnect();
+    return FinishConnect(
+        Status::InvalidArgument("Renewable Redis credentials require a finite expiry"));
+  }
+  // Install ownership before submitting AUTH: its callback may run before Connect
+  // returns when the internal-KV event loop is already running.
+  auth_renewal_ = std::make_shared<RedisAuthRenewal>(
+      io_service_,
+      clock_,
+      *redis_async_context_,
+      std::move(auth_provider),
+      redis_db_probe_timeout_milliseconds_,
+      [](Status error) { RAY_CHECK_OK(error) << "Redis credential renewal failed."; });
+  // Only the async socket is used after discovery.
+  context_.reset();
+  AuthenticateAsync(credentials);
+  return FinishConnect(Status::OK());
+}
+
+void RedisContext::AuthenticateAsync(const RedisCredentials &credentials) {
+  auth_lifetime_ = std::make_shared<char>();
+  const std::weak_ptr<char> lifetime = auth_lifetime_;
+  const std::weak_ptr<RedisAuthRenewal> renewal = auth_renewal_;
+  redis_async_context_->WithRawContextLocked([this](redisAsyncContext *raw) {
+    SetConnectionCallbacks(raw, redis_async_context_.get());
+  });
+  if (!credentials.secret.empty()) {
+    redis_async_context_->Authenticate(
+        credentials,
+        clock_,
+        redis_db_probe_timeout_milliseconds_,
+        [lifetime, renewal, credentials](Status status) mutable {
+          if (lifetime.expired() || status.IsDisconnected()) {
+            return;
+          }
+          RAY_CHECK_OK(status) << "Redis async authentication failed.";
+          if (auto state = renewal.lock()) {
+            state->Start(std::move(credentials));
+          }
+        });
+  }
+  if (async_connected_hook_for_testing_) {
+    std::exchange(async_connected_hook_for_testing_, nullptr)(*redis_async_context_);
+  }
+}
+
+Status RedisContext::ConnectInternal(const std::string &address,
+                                     int port,
+                                     RedisAuthProvider &auth_provider,
+                                     bool enable_ssl,
+                                     RedisCredentials &async_credentials) {
   // Connect to the leader of the Redis cluster:
   //   1. Resolve the ip address from domain name.
   //      It might return multiple ip addresses
@@ -1428,6 +1523,7 @@ Status RedisContext::ConnectImpl(const std::string &address,
   redis_async_context_.reset(
       new RedisAsyncContext(io_service_, std::move(async_context)));
   redis_async_context_->SetDisconnectHandler([this] { OnAsyncDisconnected(); });
+  async_credentials = std::move(credentials).value();
 
   // handle validation and primary connection for different types of redis
   auto is_sentinel = IsRedisSentinel();
@@ -1437,18 +1533,20 @@ Status RedisContext::ConnectImpl(const std::string &address,
   }
   Status status;
   if (is_sentinel.value()) {
-    // The nested Connect() below records the primary's own address. Remember
+    // The nested ConnectInternal() records the primary's own address. Remember
     // that we got there through a Sentinel, and at which address, so a
     // reconnect can ask again instead of dialling a demoted node.
-    status = ConnectRedisSentinel(*this, auth_provider, enable_ssl);
+    status = ConnectRedisSentinel(auth_provider, enable_ssl, async_credentials);
     if (status.ok()) {
       via_sentinel_ = true;
       origin_address_ = address;
       origin_port_ = port;
     }
   } else {
-    status = ConnectRedisCluster(
-        auth_provider, enable_ssl, BuildAddress(ip_addresses[0], port));
+    status = ConnectRedisCluster(auth_provider,
+                                 enable_ssl,
+                                 BuildAddress(ip_addresses[0], port),
+                                 async_credentials);
   }
   // Reset partial state on failure so a later attempt (e.g. an in-place
   // reconnect) starts from the clean precondition checked at the top.
@@ -1458,40 +1556,14 @@ Status RedisContext::ConnectImpl(const std::string &address,
   }
 
   // Retain what a reconnect needs. ConnectRedisSentinel/ConnectRedisCluster may
-  // have re-entered Connect() against the true primary, in which case those
+  // have re-entered ConnectInternal() against the true primary, in which case those
   // nested calls already recorded the final address; don't overwrite it.
   if (address_.empty()) {
     address_ = address;
     port_ = port;
-    reconnect_credentials_ = *credentials;
+    reconnect_credentials_ = async_credentials;
     enable_ssl_ = enable_ssl;
     resolved_ip_ = ip_addresses[0];
-    // This context is the final one, so let hiredis drive it now and not
-    // earlier: registering the connect callback arms its first write, which the
-    // io_service picks up at once when it already runs on another thread, while
-    // the Sentinel and Cluster discovery above may still destroy the context
-    // from this one. A nested Connect() registered its own context instead.
-    // The discovery commands above already run on the io_service, so take the
-    // lock it reads the callbacks under.
-    redis_async_context_->WithRawContextLocked([this](redisAsyncContext *raw) {
-      SetConnectionCallbacks(raw, redis_async_context_.get());
-    });
-    auth_lifetime_ = std::make_shared<char>();
-    const std::weak_ptr<char> lifetime = auth_lifetime_;
-    if (!credentials->secret.empty()) {
-      redis_async_context_->Authenticate(
-          *credentials,
-          clock_,
-          redis_db_probe_timeout_milliseconds_,
-          [lifetime](Status auth) {
-            if (!lifetime.expired() && !auth.IsDisconnected()) {
-              RAY_CHECK_OK(auth) << "Redis async authentication failed.";
-            }
-          });
-    }
-    if (async_connected_hook_for_testing_) {
-      std::exchange(async_connected_hook_for_testing_, nullptr)(*redis_async_context_);
-    }
   }
   return status;
 }
@@ -1513,6 +1585,10 @@ void RedisContext::OnAsyncDisconnected() {
     }
   }
   // Whatever connect was outstanding is settled now, one way or another.
+  auth_lifetime_.reset();
+  if (auth_renewal_) {
+    auth_renewal_->Pause();
+  }
   reconnect_pending_ = false;
   if (address_.empty()) {
     // Never finished a successful Connect(), so there is nothing to restore.
@@ -1762,6 +1838,13 @@ void RedisContext::ReconnectCheckCallback(redisAsyncContext *async_context,
     // episode, with a fresh budget, on every attempt.
     return;
   }
+  if (!ValidateRedisCredentials(redis_context->reconnect_credentials_,
+                                redis_context->clock_.Now())
+           .ok()) {
+    RAY_LOG(WARNING) << "Redis credentials expired before reconnect verification.";
+    redisAsyncDisconnect(async_context);
+    return;
+  }
   if (reply->type == REDIS_REPLY_ERROR) {
     // -LOADING while Redis reads its data back in, or -NOAUTH behind a rejected
     // AUTH (which has already started the teardown). Either way this server
@@ -1800,6 +1883,9 @@ void RedisContext::OnReconnectConfirmed() {
   reconnect_pending_ = false;
   if (!reconnecting_) {
     return;
+  }
+  if (auth_renewal_) {
+    auth_renewal_->Start(reconnect_credentials_);
   }
   reconnecting_ = false;
   reconnect_backoff_.Reset();
@@ -1896,6 +1982,25 @@ void RedisContext::AttemptReconnect() {
   // timer must not start a second attempt.
   reconnect_pending_ = true;
 
+  if (auth_renewal_) {
+    auth_renewal_->AcquireForReconnect([this, alive = std::weak_ptr<bool>(alive_)](
+                                           StatusOr<RedisCredentials> credentials) {
+      if (alive.expired() || !reconnecting_) {
+        return;
+      }
+      if (!credentials.ok()) {
+        ContinueReconnect(credentials.status());
+        return;
+      }
+      reconnect_credentials_ = std::move(credentials).value();
+      ResolveReconnectAddress();
+    });
+  } else {
+    ResolveReconnectAddress();
+  }
+}
+
+void RedisContext::ResolveReconnectAddress() {
   if (via_sentinel_) {
     // Ask Sentinel where the primary lives now. The Sentinel's own address is
     // commonly a name too (a Kubernetes Service), so it is looked up

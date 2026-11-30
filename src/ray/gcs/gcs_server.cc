@@ -670,6 +670,10 @@ void GcsServer::Stop() {
     }
 
     io_context_provider_.StopAllDedicatedIOContexts();
+    if (redis_tables_client_) {
+      // Health-check closures can retain the store beyond GcsServer's clock.
+      redis_tables_client_->StopAuthRenewal();
+    }
     ray_syncer_.reset();
     observability_pubsub_handler_.reset();
     pubsub_handler_.reset();

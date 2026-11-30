@@ -284,6 +284,8 @@ struct RedisRequestContext {
       {"CustomKey"}};
 };
 
+class RedisAuthRenewal;
+
 class RedisContext {
  public:
   /// \param metrics Payload metrics for commands accepted through this context,
@@ -318,7 +320,7 @@ class RedisContext {
                  RedisAuthProvider &auth_provider,
                  bool enable_ssl = false);
 
-  /// Disconnect from the server.
+  /// Disconnect on the owning event loop, or after that loop has stopped.
   void Disconnect();
 
   /// Called inside Connect() right after the async connection is handed to the
@@ -326,6 +328,10 @@ class RedisContext {
   void SetAsyncConnectedHookForTesting(std::function<void(RedisAsyncContext &)> hook) {
     async_connected_hook_for_testing_ = std::move(hook);
   }
+
+  /// Cancel and join renewal before destroying the borrowed clock, even if other
+  /// shared owners retain this context. Same threading requirements as Disconnect.
+  void StopAuthRenewal();
 
   /// Run an arbitrary Redis command.
   ///
@@ -374,11 +380,7 @@ class RedisContext {
   }
 
  private:
-  /// The body of Connect(). Connect() wraps it to track connect_depth_.
-  Status ConnectImpl(const std::string &address,
-                     int port,
-                     RedisAuthProvider &auth_provider,
-                     bool enable_ssl);
+  Status FinishConnect(Status status);
 
   /// Called when hiredis reports the async connection was lost. Runs from
   /// inside hiredis' teardown, so it only schedules work.
@@ -413,6 +415,8 @@ class RedisContext {
   /// exponential backoff on failure. Runs on the io_service thread and never
   /// blocks it on DNS: a name is resolved asynchronously first.
   void AttemptReconnect();
+
+  void ResolveReconnectAddress();
 
   /// Second half of an attempt, once the target address is known: connect,
   /// or schedule the next attempt if `address_status` or the connect failed.
@@ -450,6 +454,19 @@ class RedisContext {
                     int port,
                     std::function<void(StatusOr<std::string>)> done);
 
+  Status ConnectWithRenewal(const std::string &address,
+                            int port,
+                            std::unique_ptr<RedisAuthProvider> auth_provider,
+                            bool enable_ssl);
+
+  Status ConnectInternal(const std::string &address,
+                         int port,
+                         RedisAuthProvider &auth_provider,
+                         bool enable_ssl,
+                         RedisCredentials &async_credentials);
+
+  void AuthenticateAsync(const RedisCredentials &credentials);
+
   /// Run an arbitrary Redis command synchronously.
   ///
   /// \param args The vector of command args to pass to Redis.
@@ -462,7 +479,12 @@ class RedisContext {
 
   Status ConnectRedisCluster(RedisAuthProvider &auth_provider,
                              bool enable_ssl,
-                             const std::string &redis_address);
+                             const std::string &redis_address,
+                             RedisCredentials &async_credentials);
+
+  Status ConnectRedisSentinel(RedisAuthProvider &auth_provider,
+                              bool enable_ssl,
+                              RedisCredentials &async_credentials);
 
   instrumented_io_context &io_service_;
   ClockInterface &clock_;
@@ -511,7 +533,7 @@ class RedisContext {
   /// callback must not schedule a reconnect: the teardown may be running from
   /// ~RedisContext, where the io_service is already gone.
   std::atomic<bool> disconnect_requested_ = false;
-  /// Connect() calls on the stack (Sentinel and Cluster discovery re-enter it).
+  /// Connect() calls on the stack, including synchronous topology discovery.
   std::atomic<int> connect_depth_ = 0;
   /// The async connection dropped while connect_depth_ > 0. The outermost
   /// Connect() hands the drop to the io_service once it has recorded what a
@@ -521,8 +543,7 @@ class RedisContext {
   std::function<void(const std::string &)> writes_lost_handler_for_testing_;
   /// Guards against overlapping reconnect attempts.
   bool reconnecting_ = false;
-  /// A reconnect attempt is in flight: its DNS resolve or its async connect
-  /// has not reported back yet.
+  /// A reconnect attempt is acquiring credentials, resolving DNS, or connecting.
   bool reconnect_pending_ = false;
   int64_t reconnect_attempts_left_ = 0;
   /// Bumped when a reconnect episode ends in success, so retry timers armed
@@ -535,6 +556,9 @@ class RedisContext {
   /// Resolves the address asynchronously on reconnect. Disconnect() cancels a
   /// pending resolve; its handler then returns without touching this object.
   boost::asio::ip::tcp::resolver resolver_;
+  std::shared_ptr<RedisAuthRenewal> auth_renewal_;
+
+  friend class RedisAuthRenewalTest;
 };
 
 }  // namespace ray::gcs

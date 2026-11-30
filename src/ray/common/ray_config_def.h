@@ -391,6 +391,10 @@ RAY_CONFIG(int64_t, redis_db_connect_wait_milliseconds, 500)
 /// Timeout for synchronous Redis bootstrap probes and asynchronous AUTH responses.
 RAY_CONFIG(int64_t, redis_db_probe_timeout_milliseconds, 30000)
 
+/// Azure Entra helper authentication with background token renewal.
+RAY_CONFIG(std::string, REDIS_AUTH_MODE, "static")
+RAY_CONFIG(std::string, REDIS_ENTRA_HELPER, "")
+
 /// Whether the GCS records per-command Redis payload byte metrics
 /// (gcs_redis_request_payload_bytes, gcs_redis_response_payload_bytes,
 /// gcs_redis_command_count). Recording costs two ray::stats::Metric::Record
