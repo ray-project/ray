@@ -2641,22 +2641,16 @@ def test_group_key_named_like_an_internal_column(key):
 def test_projection_pushdown_keeps_columns_for_aggregation_without_target():
     """A custom aggregation with ``on=None`` may read any column, so the
     optimizer mustn't prune the Aggregate's input to the keys."""
-    from ray.data._internal.logical.operators import Aggregate, Project
+    from ray.data._internal.logical.operators import Aggregate
     from ray.data._internal.logical.operators.input_data_operator import InputData
-    from ray.data._internal.logical.rules.projection_pushdown import (
-        ProjectionPushdown,
-    )
     from ray.data.aggregate import Count
 
-    schema = pa.schema([("k", pa.int64()), ("v", pa.int64()), ("w", pa.int64())])
     source = InputData(input_data=[])
-    with patch.object(InputData, "infer_schema", return_value=schema):
-        custom = Aggregate(key="k", aggs=[_Dot()], input_dependencies=[source])
-        assert ProjectionPushdown._prune_aggregate_input(custom) is custom
-        # Count reads no column: still pruned to the key.
-        count = Aggregate(key="k", aggs=[Count()], input_dependencies=[source])
-        pruned = ProjectionPushdown._prune_aggregate_input(count)
-        assert isinstance(pruned.input_dependencies[0], Project)
+    custom = Aggregate(key="k", aggs=[_Dot()], input_dependencies=[source])
+    assert custom.required_input_columns(None) is None
+    # Count reads no column: still pruned to the key.
+    count = Aggregate(key="k", aggs=[Count()], input_dependencies=[source])
+    assert count.required_input_columns(None) == [{"k"}]
 
 
 if __name__ == "__main__":
