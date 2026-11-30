@@ -28,11 +28,11 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer impor
     IcebergFileIndexer,
     ServerSidePlanning,
 )
-from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
-    scan_projection,
-)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_scanner import (
     IcebergScanner,
+)
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    scan_projection,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DatasourceCategory,
