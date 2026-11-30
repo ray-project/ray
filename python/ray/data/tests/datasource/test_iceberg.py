@@ -3403,23 +3403,6 @@ def test_read_orc_data_files(both_iceberg_readers, tmp_path):
     catalog.drop_table(identifier)
 
 
-def _optimized_count_plan(ds):
-    """The plan ``Dataset.count()`` executes, without executing it.
-
-    ``Dataset.count()`` builds this internally and never exposes it, so tests
-    reconstruct it to assert on the optimizer's output.
-    """
-    from ray.data._internal.logical.interfaces import LogicalPlan
-    from ray.data._internal.logical.operators.count_operator import Count
-
-    count_op = Count(
-        input_dependencies=[
-            Project(exprs=[], input_dependencies=[ds._logical_plan.dag])
-        ]
-    )
-    return LogicalOptimizer().optimize(LogicalPlan(count_op, ds.context))
-
-
 def _walk(op):
     yield op
     for child in op.input_dependencies:
@@ -3432,8 +3415,8 @@ class TestIcebergDatasourceV2:
     The parity tests above cover behavior shared with V1; these cover the three
     pieces V2 adds: the manifest that carries per-file Iceberg state from the
     listing task to the read tasks, the bin packing that decides how many read
-    tasks there are, and the ``count()`` that is answered from that manifest
-    instead of by reading.
+    tasks there are, and the ``count()`` that takes a file's row count from
+    that manifest instead of reading the file, when every row passes.
     """
 
     @staticmethod
@@ -3849,61 +3832,36 @@ class TestIcebergDatasourceV2:
         assert datasource.infer_schema(None).names == ["col_a", "col_b", "col_c"]
         assert datasource.resolve_partitioning(None) is None
 
-    def test_count_is_answered_from_iceberg_metadata(self, restore_data_context):
-        """``count()`` must read no data when nothing can reduce the row count.
+    def test_count_opens_no_file_whose_rows_all_match(
+        self, restore_data_context, clean_table
+    ):
+        """``count()`` sums ``record_count`` for files every row of which passes.
 
-        Iceberg writes each data file's ``record_count`` into its own
-        manifests, so the whole answer is already in the listing task's output
-        -- unlike the Parquet path, which still has to fetch a footer per file.
+        Their data files are gone, so opening one would fail the count.
         """
-        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
-            IcebergFileIndexer,
-        )
-        from ray.data._internal.logical.operators.map_operator import MapBatches
-        from ray.data._internal.logical.operators.read_operator import (
-            ListFiles,
-            ReadFiles,
-        )
-
+        _, table = clean_table
+        _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
+        _append_files(table, [{"col_a": 3, "col_c": 2}])
+        for task in table.scan().plan_files():
+            os.remove(task.file.file_path.removeprefix("file://"))
         restore_data_context._use_iceberg_datasource_v2 = True
-        expected = len(self._load_table().scan().to_arrow())
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
+            row_filter=pyi_expr.EqualTo("col_c", 1),
         )
-        dag = _optimized_count_plan(ds).dag
 
-        assert isinstance(dag, MapBatches)
-        assert not any(isinstance(op, ReadFiles) for op in _walk(dag))
+        assert ds.count() == 2
 
-        # The rule rebuilds ``ListFiles`` with whatever ``as_whole_file_indexer``
-        # returns. For Parquet that is a *different*, plainer indexer, because
-        # the footer one bin-packs row groups and can emit a file once per bin.
-        # Ours must survive intact: it plans the table, and a plain path-walking
-        # indexer has nothing to walk.
-        (list_files,) = [op for op in _walk(dag) if isinstance(op, ListFiles)]
-        assert isinstance(list_files.file_indexer, IcebergFileIndexer)
-        assert list_files.file_partitioner is None
-
-        # The fixture's delete rewrote its files, so their ``record_count``
-        # already excludes the deleted rows.
-        assert expected < len(create_pa_table())
-        assert ds.count() == expected
-
-    def test_count_pushdown_declines_a_limit(self, restore_data_context):
-        """A limit is applied while reading; no metadata says where it stops."""
-        from ray.data._internal.logical.operators.read_operator import ReadFiles
-
+    def test_count_under_a_limit(self, restore_data_context):
+        """A limit caps the rows taken from ``record_count`` too."""
         restore_data_context._use_iceberg_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
         ).limit(7)
 
-        assert any(
-            isinstance(op, ReadFiles) for op in _walk(_optimized_count_plan(ds).dag)
-        )
         assert ds.count() == 7
 
     @pytest.mark.parametrize(
@@ -3943,13 +3901,12 @@ class TestIcebergDatasourceV2:
         assert len(read().take_all()) == 1
         assert read().count() == 1
 
-    def test_read_metadata_subtracts_deleted_rows(self, tmp_path):
-        """A file with delete files is counted by reading it, not by metadata.
+    def test_count_subtracts_deleted_rows(self, tmp_path):
+        """A read of no columns applies a file's delete files.
 
         ``record_count`` counts rows the file holds, including ones a delete
-        file removes, so trusting it on a merge-on-read table would over-report.
-        This is the one branch of ``read_metadata`` that touches data, and it is
-        the branch PyIceberg's own ``count()`` takes for the same reason.
+        file removes, so the reader never takes it for such a file and decodes
+        the file instead.
         """
         from pyiceberg.manifest import DataFileContent
 
@@ -3961,19 +3918,23 @@ class TestIcebergDatasourceV2:
             scan_tasks_from_manifest,
         )
 
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            _get_empty_projection_schema,
+        )
+
         table = self._load_table()
         task = list(table.scan().plan_files())[0]
         reader = IcebergFileReader(
             table_metadata=table.metadata,
             io=table.io,
-            projected_schema=table.scan().projection(),
+            projected_schema=_get_empty_projection_schema(),
             row_filter=pyi_expr.AlwaysTrue(),
+            drop_all_columns=True,
         )
 
         def count(scan_task) -> int:
             manifest = manifest_from_scan_tasks([scan_task])
-            (metadata,) = reader.read_metadata(manifest)
-            return metadata.num_rows
+            return sum(block.num_rows for block in reader.read(manifest))
 
         clean_count = count(task)
         assert clean_count == task.file.record_count
@@ -4006,36 +3967,6 @@ class TestIcebergDatasourceV2:
         # is the reader's doing, not the encoder's.
         (carried,) = scan_tasks_from_manifest(manifest_from_scan_tasks([dirty]))
         assert carried.file.record_count == clean_count
-
-    def test_reader_declines_metadata_under_a_limit(self):
-        """The reader's own guard, independent of the scanner's.
-
-        ``metadata_row_count_is_exact`` already stops the rule from asking, so
-        this is the second of two fail-closed layers: a caller that reaches
-        ``read_metadata`` another way still cannot be handed a partial count.
-        A row filter is deliberately *not* refused here -- ``read_metadata``
-        accounts for one per file.
-        """
-        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
-            IcebergFileReader,
-        )
-        from ray.data._internal.datasource_v2.interfaces.supports_metadata import (
-            MetadataType,
-        )
-
-        table = self._load_table()
-        kwargs = {
-            "table_metadata": table.metadata,
-            "io": table.io,
-            "projected_schema": table.scan().projection(),
-        }
-        limited = IcebergFileReader(**kwargs, row_filter=pyi_expr.AlwaysTrue(), limit=5)
-        assert limited.available_metadata() == set()
-
-        filtered = IcebergFileReader(
-            **kwargs, row_filter=pyi_expr.LessThan("col_a", 50)
-        )
-        assert filtered.available_metadata() == {MetadataType.NUM_ROWS}
 
 
 if __name__ == "__main__":
