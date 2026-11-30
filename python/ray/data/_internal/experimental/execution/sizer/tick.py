@@ -323,7 +323,17 @@ class SizingTicker:
         the schema of that input) must run before the first actor is created.
         Without a hold, ops that started earlier could take every node's
         space. Returns the actors held per op: what it grows to once released.
-        PG-managed ops are not held; their placement group is their room."""
+        PG-managed ops are not held; their placement group is their room.
+
+        Room for actors already requested comes first: untargeted pendings
+        (e.g. a pool's initial actors) have no node yet, so ``free`` does not
+        count them, and a hold taken before them could fill the only nodes
+        they fit on. A downstream op held there waits on the very op it
+        starves.
+        """
+        self._reserve_untargeted_pendings(
+            free, schedulable_nodes_by_op, per_actor_resources_by_op
+        )
         held_actors_by_op: Dict["ExperimentalActorPoolMapOperator", int] = {}
         for op in self._profiles.non_pg_ops:
             if not op.awaiting_first_input() or op.has_completed():
@@ -353,6 +363,36 @@ class SizingTicker:
                 op.name,
             )
         return held_actors_by_op
+
+    def _reserve_untargeted_pendings(
+        self,
+        free: Dict[NodeIdStr, ExecutionResources],
+        schedulable_nodes_by_op: Dict[
+            "ExperimentalActorPoolMapOperator", AbstractSet[NodeIdStr]
+        ],
+        per_actor_resources_by_op: Dict[
+            "ExperimentalActorPoolMapOperator", ExecutionResources
+        ],
+    ) -> None:
+        """Deduct from ``free`` (mutated) the room each op's untargeted pending
+        actors will take, packing the ops with the fewest schedulable nodes
+        first."""
+        ops = sorted(
+            (
+                op
+                for op in self._profiles.non_pg_ops
+                if op.actor_pool.untargeted_pending_ids()
+            ),
+            key=lambda op: len(schedulable_nodes_by_op[op]),
+        )
+        for op in ops:
+            nodes = sorted(n for n in free if n in schedulable_nodes_by_op[op])
+            pack_actors(
+                free,
+                nodes,
+                per_actor_resources_by_op[op],
+                len(op.actor_pool.untargeted_pending_ids()),
+            )
 
     def _constrained_op_count_by_node(
         self,
