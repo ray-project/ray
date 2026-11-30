@@ -47,13 +47,9 @@ class SGLangEngineWrapper:
         # We need to rename the `model` to `model_path` for SGLang.
         kwargs["model_path"] = self.model
 
-        # Set the skip_tokenizer_init to True by default for SGLang engine
-        # because we will not use the tokenizer/detokenizer in SGLang engine
-        # by default.
-        kwargs["skip_tokenizer_init"] = kwargs.pop("skip_tokenizer_init", True)
-        # The processor already applies these, but the stage can be built
+        # The processor already resolved these, but the stage can be built
         # without it.
-        kwargs.update(task_cls.forced_engine_kwargs)
+        kwargs = task_cls.resolve_engine_kwargs(kwargs)
 
         try:
             import sglang

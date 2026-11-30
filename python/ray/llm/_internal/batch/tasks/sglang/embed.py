@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 
-from ray.llm._internal.batch.tasks.sglang.base import _SGLangTask
+from ray.llm._internal.batch.constants import SGLangTaskType
+from ray.llm._internal.batch.tasks.sglang.base import (
+    _SGLangTask,
+    require_engine_kwargs,
+)
 
 if TYPE_CHECKING:
     from ray.llm._internal.batch.processor.sglang_engine_proc import (
@@ -43,7 +47,15 @@ class _SGLangEmbedTask(_SGLangTask):
     # SGLang tokenizes the text prompt, and an embedding has no tokens to
     # detokenize.
     unsupported_stages = ("tokenize_stage", "detokenize_stage")
-    forced_engine_kwargs = {"is_embedding": True, "skip_tokenizer_init": False}
+
+    @classmethod
+    def resolve_engine_kwargs(cls, engine_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        return require_engine_kwargs(
+            SGLangTaskType.EMBED,
+            engine_kwargs,
+            is_embedding=True,
+            skip_tokenizer_init=False,
+        )
 
     @classmethod
     def prepare_config(

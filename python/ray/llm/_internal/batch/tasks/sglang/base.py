@@ -1,6 +1,5 @@
 """The base class for SGLang batch tasks."""
 
-import logging
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, Optional, Tuple, Type
 
 from pydantic import BaseModel
@@ -18,8 +17,6 @@ if TYPE_CHECKING:
     from ray.llm._internal.batch.processor.sglang_engine_proc import (
         SGLangEngineProcessorConfig,
     )
-
-logger = logging.getLogger(__name__)
 
 _STAGE_CONFIG_CLS = {
     "chat_template_stage": ChatTemplateStageConfig,
@@ -45,8 +42,6 @@ class _SGLangTask:
     params_column: ClassVar[Optional[str]] = None
     # Stages the task can't use. They're turned off, and enabling one raises.
     unsupported_stages: ClassVar[Tuple[str, ...]] = ()
-    # Engine kwargs the task requires. They override the user's values.
-    forced_engine_kwargs: ClassVar[Dict[str, Any]] = {}
     # Validates `task_kwargs`. If None, the task takes no `task_kwargs`.
     options_model: ClassVar[Optional[Type[BaseModel]]] = None
 
@@ -78,21 +73,29 @@ class _SGLangTask:
                 )
             update[stage] = False
 
-        engine_kwargs = dict(config.engine_kwargs)
-        for key, value in cls.forced_engine_kwargs.items():
-            if key in engine_kwargs and engine_kwargs[key] != value:
-                logger.warning(
-                    "Overriding engine_kwargs[%r]=%r with %r, which "
-                    "task_type=%r requires.",
-                    key,
-                    engine_kwargs[key],
-                    value,
-                    config.task_type,
-                )
-            engine_kwargs[key] = value
-        update["engine_kwargs"] = engine_kwargs
+        update["engine_kwargs"] = cls.resolve_engine_kwargs(config.engine_kwargs)
 
         return config.model_copy(update=update)
+
+    @classmethod
+    def resolve_engine_kwargs(cls, engine_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """Return the kwargs to create the `sglang.Engine` with.
+
+        The processor calls this when it's built, so conflicts fail early, and
+        the engine stage calls it again before it creates the engine. By
+        default, the engine gets token IDs from the tokenize stage, so it skips
+        its tokenizer unless `skip_tokenizer_init` is set.
+
+        Args:
+            engine_kwargs: The user's engine kwargs. They aren't modified.
+
+        Returns:
+            A new dict with the task's engine kwargs applied.
+
+        Raises:
+            ValueError: If the user's engine kwargs conflict with the task.
+        """
+        return {"skip_tokenizer_init": True, **engine_kwargs}
 
     @classmethod
     def build_tokenize_stage(
@@ -147,3 +150,28 @@ class _SGLangTask:
     async def run(self, engine: Any, request: Any) -> Dict[str, Any]:
         """Run one request on the engine and return its output columns."""
         raise NotImplementedError
+
+
+def require_engine_kwargs(
+    task_type: str, engine_kwargs: Dict[str, Any], **required: Any
+) -> Dict[str, Any]:
+    """Return a copy of `engine_kwargs` with the `required` values set.
+
+    Args:
+        task_type: The task name, used in the error message.
+        engine_kwargs: The user's engine kwargs. They aren't modified.
+        **required: The engine kwargs the task requires, with their values.
+
+    Returns:
+        A new dict with the `required` values set.
+
+    Raises:
+        ValueError: If the user set a required key to a different value.
+    """
+    for key, value in required.items():
+        if key in engine_kwargs and engine_kwargs[key] != value:
+            raise ValueError(
+                f"task_type={task_type!r} requires engine_kwargs[{key!r}]="
+                f"{value!r}, got {engine_kwargs[key]!r}."
+            )
+    return {**engine_kwargs, **required}

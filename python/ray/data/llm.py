@@ -228,8 +228,10 @@ class SGLangEngineProcessorConfig(_SGLangEngineProcessorConfig, ProcessorConfig)
             reduce bubbles in the data pipeline. You can tune the batch size to balance
             the throughput and fault-tolerance based on your use case.
         engine_kwargs: The kwargs to pass to the SGLang engine. Default engine kwargs are
-            tp_size: 1, dp_size: 1, skip_tokenizer_init: True. The ``embed`` task
-            sets is_embedding: True and skip_tokenizer_init: False.
+            tp_size: 1, dp_size: 1, skip_tokenizer_init: True. The ``score`` task
+            requires skip_tokenizer_init: True, and the ``embed`` task requires
+            is_embedding: True and skip_tokenizer_init: False. Setting a
+            different value raises an error.
         task_type: The task type to use: 'generate' (default), 'score', or
             'embed'. For the ``embed`` task, see :ref:`embedding_models`.
         task_kwargs: Options for the task type. The ``generate`` and ``embed``
