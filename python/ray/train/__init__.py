@@ -35,6 +35,9 @@ if is_v2_enabled():
             "`ray.train.v2` requires the pydantic package, which is missing. "
             "Run the following command to fix this: `pip install pydantic`"
         ) from exc
+    from ray.data.checkpoint.interfaces import (  # noqa: F401, F811
+        DatasetCheckpointConfig,
+    )
     from ray.train.v2.api.callback import UserCallback  # noqa: F811
     from ray.train.v2.api.config import (  # noqa: F811
         CheckpointConfig,
@@ -62,6 +65,7 @@ if is_v2_enabled():
     )
     from ray.train.v2.api.result import Result  # noqa: F811
     from ray.train.v2.api.train_fn_utils import (  # noqa: F811
+        annotate,
         get_all_reported_checkpoints,
         get_checkpoint,
         get_context,
@@ -74,6 +78,10 @@ if is_v2_enabled():
         ValidationFn,
         ValidationTaskConfig,
     )
+else:
+    from ray.train.constants import _log_v1_deprecation_warning
+
+    _log_v1_deprecation_warning()
 
 
 __all__ = [
@@ -118,6 +126,7 @@ if is_v2_enabled():
             "CheckpointUploadMode",
             "CheckpointConsistencyMode",
             "ControllerError",
+            "DatasetCheckpointConfig",
             "NCCLHangError",
             "LoggingConfig",
             "PreemptionError",
@@ -129,14 +138,17 @@ if is_v2_enabled():
             "ValidationConfig",
             "ValidationFn",
             "ValidationTaskConfig",
+            "annotate",
             "get_all_reported_checkpoints",
             "get_preemption_info",
         ]
     )
 
+    annotate.__module__ = "ray.train"
     CheckpointUploadMode.__module__ = "ray.train"
     CheckpointConsistencyMode.__module__ = "ray.train"
     ControllerError.__module__ = "ray.train"
+    DatasetCheckpointConfig.__module__ = "ray.train"
     NCCLHangError.__module__ = "ray.train"
     LoggingConfig.__module__ = "ray.train"
     PreemptionError.__module__ = "ray.train"

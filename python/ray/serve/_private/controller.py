@@ -87,6 +87,10 @@ from ray.serve._private.routing_config import (
     RoutingConfigVersion,
 )
 from ray.serve._private.storage.kv_store import RayInternalKVStore
+from ray.serve._private.tracing_utils import (
+    InvalidTracingConfigError,
+    check_tracing_exporter_import_path,
+)
 from ray.serve._private.usage import ServeUsageTag
 from ray.serve._private.utils import (
     call_function_from_import_path,
@@ -168,19 +172,39 @@ class ServeController:
         *,
         http_options: HTTPOptions,
         global_logging_config: LoggingConfig,
-        global_tracing_config: Optional[TracingConfig] = None,
+        tracing_config_fields: Optional[Dict[str, Any]] = None,
         grpc_options: Optional[gRPCOptions] = None,
         proxy_location: Optional[ProxyLocation] = None,
     ):
         if RAY_SERVE_THROUGHPUT_OPTIMIZED:
             self._log_throughput_opt_message()
 
-        self.global_tracing_config = global_tracing_config
-
         self._controller_node_id = ray.get_runtime_context().get_node_id()
         assert (
             self._controller_node_id == get_head_node_id()
         ), "Controller must be on the head node."
+
+        # Tracing is set once, here, from the fields the user set explicitly;
+        # omitted fields default from this process's env vars. It survives
+        # recovery via the replayed constructor arg. Validate before writing any
+        # state: if __init__ raises, Ray doesn't restart the actor and releases
+        # its name. On a restart, the exporter isn't called again, and a failed
+        # check is only logged, so recovery isn't blocked.
+        self.global_tracing_config = TracingConfig(**(tracing_config_fields or {}))
+        reconstructed = ray.get_runtime_context().was_current_actor_reconstructed
+        try:
+            check_tracing_exporter_import_path(
+                self.global_tracing_config, invoke_exporter=not reconstructed
+            )
+        except Exception as e:
+            error = InvalidTracingConfigError(
+                "Invalid tracing config: exporter "
+                f"{self.global_tracing_config.exporter_import_path!r} "
+                f"is unusable ({type(e).__name__}: {e})."
+            )
+            if not reconstructed:
+                raise error from e
+            logger.error(f"{error} Continuing controller recovery.")
 
         self.ray_worker_namespace = ray.get_runtime_context().namespace
         self.gcs_client = GcsClient(address=ray.get_runtime_context().gcs_address)
@@ -204,6 +228,8 @@ class ServeController:
         if log_config_checkpoint is not None:
             global_logging_config = pickle.loads(log_config_checkpoint)
         self.reconfigure_global_logging_config(global_logging_config)
+
+        logger.info(f"Global tracing config: {self.global_tracing_config}.")
 
         configure_component_memory_profiler(
             component_name="controller", component_id=str(os.getpid())
@@ -257,6 +283,7 @@ class ServeController:
             head_node_id=self._controller_node_id,
             cluster_node_info_cache=self.cluster_node_info_cache,
             logging_config=cast(LoggingConfig, self.global_logging_config),
+            tracing_config=self.global_tracing_config,
             grpc_options=set_proxy_default_grpc_options(grpc_options),
             proxy_location=proxy_location,
             proxy_actor_class=cast(
@@ -330,6 +357,7 @@ class ServeController:
         # The target capacity percentage for all deployments across the cluster.
         self._target_capacity: Optional[float] = None
         self._target_capacity_direction: Optional[TargetCapacityDirection] = None
+        self._applied_config_id: Optional[str] = None
         self._recover_state_from_checkpoint()
 
         # Nodes where proxy actors should run.
@@ -359,9 +387,24 @@ class ServeController:
         msg += f"  • Request path log buffer size: {RAY_SERVE_REQUEST_PATH_LOG_BUFFER_SIZE}\n"
         logger.info(msg)
 
-    def get_tracing_config(self) -> Optional[TracingConfig]:
+    def get_tracing_config(self) -> TracingConfig:
         """Return the global tracing config."""
         return self.global_tracing_config
+
+    def check_tracing_config(self, tracing_config_fields: Dict[str, Any]):
+        """Reject a tracing config that differs from the one Serve started with.
+
+        Takes the caller's explicitly set fields and resolves omitted ones from
+        this process's env vars, as at startup, so equal requests compare
+        equal. OpenTelemetry sets the tracer provider once per process, so
+        running components can't adopt a new config.
+        """
+        if TracingConfig(**tracing_config_fields) != self.global_tracing_config:
+            raise ValueError(
+                "Tracing config cannot be changed after Serve has started; it "
+                "is an initialization-time setting. To change it, shut down and "
+                "restart Serve with the new tracing config."
+            )
 
     def reconfigure_global_logging_config(self, global_logging_config: LoggingConfig):
         if (
@@ -981,6 +1024,8 @@ class ServeController:
                 target_capacity,
                 target_capacity_direction,
                 config_checkpoints_dict,
+                # Checkpoints written before `config_id` existed have four fields.
+                *extra,
             ) = pickle.loads(checkpoint)
 
             return (
@@ -988,6 +1033,7 @@ class ServeController:
                 ServeDeploySchema(
                     applications=list(config_checkpoints_dict.values()),
                     target_capacity=target_capacity,
+                    config_id=extra[0] if extra else None,
                 ),
                 target_capacity_direction,
             )
@@ -1218,8 +1264,7 @@ class ServeController:
         name_to_deployment_args_list: Dict[str, List[bytes]],
         name_to_application_args: Dict[str, bytes],
     ) -> None:
-        """
-        Takes in a list of dictionaries that contain deployment arguments.
+        """Takes in a list of dictionaries that contain deployment arguments.
         If same app name deployed, old application will be overwritten.
 
         Args:
@@ -1279,8 +1324,7 @@ class ServeController:
         deployment_args_list: List[bytes],
         application_args: bytes,
     ) -> None:
-        """
-        Deploy a single application
+        """Deploy a single application
         (as deploy_applications(), but it only takes a single name and deployment args).
         This primarily exists as a shim to avoid
         changing Java code in https://github.com/ray-project/ray/pull/49168,
@@ -1310,6 +1354,13 @@ class ServeController:
             )
             return
 
+        # Check before mutating any state: rejects a tracing config change. The
+        # incoming config was built elsewhere, so compare its explicit fields.
+        if config.tracing_config is not None:
+            self.check_tracing_config(
+                config.tracing_config.model_dump(exclude_unset=True)
+            )
+
         ServeUsageTag.API_VERSION.record("v2")
         if not deployment_time:
             deployment_time = time.time()
@@ -1329,12 +1380,7 @@ class ServeController:
             self._target_capacity_direction,
         )
         self._target_capacity = config.target_capacity
-
-        # If a global tracing config is provided in the declarative config,
-        # store it so replicas and proxies started for this config pick it up
-        # when they fetch the tracing config from the controller.
-        if config.tracing_config is not None:
-            self.global_tracing_config = config.tracing_config
+        self._applied_config_id = config.config_id
 
         for app_config in config.applications:
             # If the application logging config is not set, use the global logging
@@ -1353,6 +1399,7 @@ class ServeController:
                     self._target_capacity,
                     self._target_capacity_direction,
                     new_config_checkpoint,
+                    config.config_id,
                 )
             ),
         )
@@ -1546,6 +1593,7 @@ class ServeController:
             controller_health_metrics=self._health_metrics_tracker.collect_metrics(),
             # Set this explicitly so exclude_unset includes it in the response.
             restores_unset_config_options=True,
+            applied_config_id=self._applied_config_id,
         )._get_user_facing_json_serializable_dict(exclude_unset=True)
 
     def _get_proxy_target_groups(self) -> List[TargetGroup]:
@@ -1700,8 +1748,7 @@ class ServeController:
     def _get_target_groups_for_app(
         self, app_name: str, route_prefix: str
     ) -> List[TargetGroup]:
-        """
-        Create HTTP and gRPC target groups for a specific application.
+        """Create HTTP and gRPC target groups for a specific application.
 
         This function can return empty list if there are no running replicas.
         Or replicas have not fully initialized yet, where their ports are not
@@ -1788,8 +1835,7 @@ class ServeController:
     def _get_target_groups_for_app_with_no_running_replicas(
         self, route_prefix: str, app_name: str
     ) -> List[TargetGroup]:
-        """
-        For applications that have no running replicas, we return target groups
+        """For applications that have no running replicas, we return target groups
         for proxy. This will allow applications to be discoverable via the
         proxy in situations where their replicas have scaled down to 0.
         """
@@ -1938,7 +1984,7 @@ class ServeController:
         if checkpoint is None:
             return {}
 
-        _, _, _, config_checkpoints_dict = pickle.loads(checkpoint)
+        _, _, _, config_checkpoints_dict, *_ = pickle.loads(checkpoint)
         return {
             app: ServeApplicationSchema.model_validate(config)
             for app, config in config_checkpoints_dict.items()

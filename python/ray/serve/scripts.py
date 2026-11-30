@@ -63,8 +63,7 @@ RAY_DASHBOARD_ADDRESS_HELP_STR = (
 
 # See https://stackoverflow.com/a/33300001/11162437
 def str_presenter(dumper: yaml.Dumper, data):
-    """
-    A custom representer to write multi-line strings in block notation using a literal
+    """A custom representer to write multi-line strings in block notation using a literal
     style.
 
     Ensures strings with newline characters print correctly.
@@ -97,8 +96,7 @@ def remove_ansi_escape_sequences(input: str):
 
 
 def process_dict_for_yaml_dump(data):
-    """
-    Removes ANSI escape sequences recursively for all strings in dict.
+    """Removes ANSI escape sequences recursively for all strings in dict.
 
     We often need to use yaml.dump() to print dictionaries that contain exception
     tracebacks, which can contain ANSI escape sequences that color printed text. However
@@ -418,6 +416,15 @@ def deploy(
     help=RAY_INIT_ADDRESS_HELP_STR,
 )
 @click.option(
+    "--metrics-export-port",
+    type=int,
+    default=None,
+    help=(
+        "The port to use to expose Ray metrics through a Prometheus endpoint. "
+        "Only applies when `serve run` starts a new local Ray cluster."
+    ),
+)
+@click.option(
     "--blocking/--non-blocking",
     default=True,
     help=(
@@ -466,6 +473,7 @@ def run(
     working_dir: str,
     app_dir: str,
     address: str,
+    metrics_export_port: Optional[int],
     blocking: bool,
     reload: bool,
     route_prefix: str,
@@ -506,7 +514,10 @@ def run(
     if not ray.is_initialized():
         # Setting the runtime_env here will set defaults for the deployments.
         ray.init(
-            address=address, namespace=SERVE_NAMESPACE, runtime_env=final_runtime_env
+            address=address,
+            namespace=SERVE_NAMESPACE,
+            runtime_env=final_runtime_env,
+            _metrics_export_port=metrics_export_port,
         )
     elif (
         address is not None
@@ -526,6 +537,7 @@ def run(
     proxy_location = ProxyLocation.EveryNode
     grpc_options = gRPCOptions()
     controller_options = None
+    global_tracing_config = None
     # Merge http_options, grpc_options, and controller_options with the ones on
     # ServeDeploySchema.
     if is_config and isinstance(config, ServeDeploySchema):
@@ -533,11 +545,14 @@ def run(
         http_options = config.http_options.model_dump()
         grpc_options = gRPCOptions(**config.grpc_options.model_dump())
         controller_options = config.controller_options
+        # Tracing can only be set at controller creation.
+        global_tracing_config = config.tracing_config
 
     client = _private_api.serve_start(
         http_options=http_options,
         proxy_location=proxy_location,
         grpc_options=grpc_options,
+        global_tracing_config=global_tracing_config,
         controller_options=controller_options,
     )
 

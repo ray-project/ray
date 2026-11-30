@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import functools
+import http.client
 import io
 import json
 import logging
@@ -8,6 +9,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import string
 import time
 from abc import ABC, abstractmethod
@@ -15,10 +17,15 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from zlib import crc32
 
 import ray
 from ray._common.network_utils import get_localhost_ip
 from ray._common.utils import get_or_create_event_loop
+from ray._private.authentication import authentication_utils as auth_utils
+from ray._private.authentication.http_token_authentication import (
+    start_metrics_wsgi_server,
+)
 from ray.serve._private.common import (
     NodeId,
     ReplicaID,
@@ -27,6 +34,7 @@ from ray.serve._private.common import (
 )
 from ray.serve._private.constants import (
     DRAINING_MESSAGE,
+    HAPROXY_INGRESS_REQUEST_ROUTER_WEIGHT,
     HEALTHY_MESSAGE,
     NO_REPLICAS_MESSAGE,
     NO_ROUTES_MESSAGE,
@@ -37,6 +45,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_HAPROXY_BROADCAST_COALESCE_S,
     RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S,
     RAY_SERVE_HAPROXY_CONFIG_FILE_LOC,
+    RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH,
     RAY_SERVE_HAPROXY_H2_BE_INITIAL_WINDOW_SIZE,
     RAY_SERVE_HAPROXY_H2_BE_MAX_CONCURRENT_STREAMS,
     RAY_SERVE_HAPROXY_H2_FE_INITIAL_WINDOW_SIZE,
@@ -50,8 +59,6 @@ from ray.serve._private.constants import (
     RAY_SERVE_HAPROXY_HEALTH_CHECK_RISE,
     RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE,
     RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S,
-    RAY_SERVE_HAPROXY_INGRESS_RETRIES,
-    RAY_SERVE_HAPROXY_INGRESS_RETRY_ON,
     RAY_SERVE_HAPROXY_INGRESS_TIMEOUT_SERVER_S,
     RAY_SERVE_HAPROXY_LOG_TARGET,
     RAY_SERVE_HAPROXY_MAXCONN,
@@ -108,6 +115,7 @@ from ray.serve.schema import (
     LoggingConfig,
     Target,
     TargetGroup,
+    TracingConfig,
 )
 from ray.util import metrics
 
@@ -182,6 +190,23 @@ def _routers_and_targets_by_backend(
         routers[backend.name] = pool
         targets[backend.name] = entries
     return routers, targets
+
+
+def _assign_ingress_router_server_ids(servers: "List[ServerConfig]") -> Dict[str, int]:
+    """Assign deterministic server IDs for HAProxy's native hash ring."""
+    # HAProxy 2.8 uses numeric server IDs, not replica names, for ring positions.
+    # Its built-in hash functions hash request keys, not server names.
+    ids = {}
+    used = set()
+    # HAProxy 2.8 scales server IDs by 4096 in its 32-bit ring hash.
+    max_id = (1 << 20) - 1
+    for server in sorted(servers, key=lambda s: s.name):
+        server_id = (crc32(server.name.encode()) & max_id) or 1
+        while server_id in used:
+            server_id = server_id % max_id + 1
+        used.add(server_id)
+        ids[server.name] = server_id
+    return ids
 
 
 def _format_routers_lua(routers: "Dict[str, List[ServerConfig]]") -> str:
@@ -384,8 +409,7 @@ class ServerStats:
 
     @property
     def can_drain_safely(self) -> bool:
-        """
-        Return True if the server can be drained safely based on the current load.
+        """Return True if the server can be drained safely based on the current load.
         Safe to drain when:
         - No current active sessions (0)
         - No queued requests waiting
@@ -734,6 +758,8 @@ class HAProxyConfig:
     stats_uri: str = "/stats"
     metrics_port: int = RAY_SERVE_HAPROXY_METRICS_PORT
     metrics_uri: str = "/metrics"
+    metrics_auth_required: bool = False
+    exporter_socket_path: str = RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH
     # All timeout values are in seconds
     timeout_queue_s: Optional[int] = None
     timeout_connect_s: Optional[int] = RAY_SERVE_HAPROXY_TIMEOUT_CONNECT_S
@@ -811,10 +837,8 @@ class HAProxyConfig:
     retry_on: str = RAY_SERVE_HAPROXY_RETRY_ON
     retries: Optional[int] = RAY_SERVE_HAPROXY_RETRIES
 
-    # Per-ingress-router overrides; when None the ingress backend inherits the
-    # global policy above.
-    ingress_retry_on: Optional[str] = RAY_SERVE_HAPROXY_INGRESS_RETRY_ON
-    ingress_retries: Optional[int] = RAY_SERVE_HAPROXY_INGRESS_RETRIES
+    # Per-ingress-router override for the server timeout. The ingress backend
+    # inherits the global retry policy above.
     ingress_timeout_server_s: Optional[int] = RAY_SERVE_HAPROXY_INGRESS_TIMEOUT_SERVER_S
 
     is_head: bool = False
@@ -836,6 +860,11 @@ class HAProxyConfig:
             return "*"
 
         return self.http_options.host
+
+    @property
+    def ingress_router_socket_path(self) -> str:
+        # Lua sends routing consultations here for HAProxy's native router selection.
+        return str(Path(self.socket_path).with_suffix(".ir"))
 
     @property
     def frontend_port(self) -> int:
@@ -976,8 +1005,7 @@ class HAProxyApi(ProxyApi):
         self._initialize_directories_and_error_files()
 
     def _initialize_directories_and_error_files(self) -> None:
-        """
-        Ensures all required directories exist, creates a unified 500 error file,
+        """Ensures all required directories exist, creates a unified 500 error file,
         and assigns its path to self.cfg.error_file_path. Called once during initialization.
         """
         # Create a config file directory
@@ -987,6 +1015,8 @@ class HAProxyApi(ProxyApi):
         # Create a socket directory
         socket_dir = os.path.dirname(self.cfg.socket_path)
         os.makedirs(socket_dir, exist_ok=True)
+        if self.cfg.metrics_auth_required:
+            os.makedirs(os.path.dirname(self.cfg.exporter_socket_path), exist_ok=True)
 
         # Sweep std-stream logs left by a previous incarnation on this node.
         # No worker has spawned yet, so any match belongs to a dead actor.
@@ -1359,6 +1389,7 @@ class HAProxyApi(ProxyApi):
             SESSION_HEADER=SERVE_SESSION_ID.lower(),
             REQUEST_PATH_HEADER=SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
             ROUTERS=_format_routers_lua(routers),
+            ROUTER_SOCKET=_lua_str(self.cfg.ingress_router_socket_path),
             REPLICA_TARGETS=_format_replica_targets_lua(targets),
             METRICS_PRE_CALL_ROUTER=metrics_pre,
             METRICS_POST_CALL_ROUTER=metrics_post,
@@ -1433,6 +1464,14 @@ class HAProxyApi(ProxyApi):
                 http_backends
             )
             has_ingress_request_router = ingress_request_router_lua_path is not None
+            ingress_router_server_ids = {
+                backend.name: _assign_ingress_router_server_ids(
+                    backend.ingress_request_router_servers
+                )
+                for backend in http_backends
+                if backend.ingress_request_router_servers
+                and any(s.replica_id is not None for s in backend.servers)
+            }
             router_application_lua_path = self._write_router_application_lua(
                 http_backends
             )
@@ -1507,6 +1546,8 @@ class HAProxyApi(ProxyApi):
                     "grpc_healthz_rules": grpc_healthz_rules,
                     "route_info": health_route_info,
                     "has_ingress_request_router": has_ingress_request_router,
+                    "ingress_router_server_ids": ingress_router_server_ids,
+                    "ingress_router_weight": HAPROXY_INGRESS_REQUEST_ROUTER_WEIGHT,
                     "ingress_request_router_lua_path": ingress_request_router_lua_path,
                     "ingress_request_router_timeout_s": (
                         RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S
@@ -1560,8 +1601,7 @@ class HAProxyApi(ProxyApi):
             raise
 
     async def start(self) -> None:
-        """
-        Generate HAProxy configuration files and start the HAProxy server process.
+        """Generate HAProxy configuration files and start the HAProxy server process.
 
         This method creates the necessary configuration files and launches the HAProxy
         process in foreground mode, ensuring that the proxy is running with the latest
@@ -1824,6 +1864,81 @@ class HAProxyApi(ProxyApi):
             return False
 
 
+def haproxy_metrics_auth_required() -> bool:
+    """Whether HAProxy's exporter and stats page need the token: token auth is
+    on and RAY_AUTH_SKIP_METRICS is unset, the rule Ray's metrics endpoints use."""
+    return (
+        auth_utils.is_token_auth_enabled() and not auth_utils.is_metrics_auth_skipped()
+    )
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self._path)
+        except BaseException:
+            # Close now: a failed connect never reaches self.sock, so
+            # HTTPConnection.close() wouldn't close it.
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def _fetch_from_unix_socket(
+    socket_path: str, method: str, target: str, timeout_s: float
+) -> Tuple[str, str, bytes]:
+    """Returns (status line, content type, body) for one HTTP request."""
+    conn = _UnixHTTPConnection(socket_path, timeout=timeout_s)
+    try:
+        conn.request(method, target)
+        resp = conn.getresponse()
+        content_type = resp.getheader("Content-Type", "text/plain")
+        return f"{resp.status} {resp.reason}", content_type, resp.read()
+    finally:
+        conn.close()
+
+
+def make_exporter_proxy_app(cfg: HAProxyConfig, timeout_s: float = 10.0):
+    """WSGI app that forwards GETs for HAProxy's exporter and stats page to
+    HAProxy's unix-socket listener. HAProxyManager serves it behind the token
+    check, so it does no auth itself."""
+    stats_uri = cfg.stats_uri
+
+    def app(environ, start_response):
+        method = environ.get("REQUEST_METHOD")
+        path = environ.get("PATH_INFO", "")
+        is_stats = path == stats_uri or path.startswith(stats_uri + ";")
+        if method not in ("GET", "HEAD") or not (path == cfg.metrics_uri or is_stats):
+            start_response("404 Not Found", [("Content-Type", "text/plain")])
+            return [b"Not Found"]
+        query = environ.get("QUERY_STRING")
+        target = path + ("?" + query if query else "")
+        fetch = functools.partial(
+            _fetch_from_unix_socket, cfg.exporter_socket_path, method, target, timeout_s
+        )
+        try:
+            try:
+                status, content_type, body = fetch()
+            except (OSError, http.client.HTTPException):
+                # An -sf reload can reset a connection still queued on the old
+                # worker's listener; the retry reaches the new worker. -x hands
+                # the listener over and avoids this.
+                status, content_type, body = fetch()
+        except (OSError, http.client.HTTPException) as e:
+            start_response("503 Service Unavailable", [("Content-Type", "text/plain")])
+            return [f"HAProxy exporter unavailable: {e}".encode()]
+        start_response(status, [("Content-Type", content_type)])
+        return [body]
+
+    return app
+
+
 @ray.remote(num_cpus=0)
 class HAProxyManager(ProxyActorInterface):
     def __init__(
@@ -1834,13 +1949,14 @@ class HAProxyManager(ProxyActorInterface):
         node_id: NodeId,
         node_ip_address: str,
         logging_config: LoggingConfig,
-        tracing_config=None,
+        tracing_config: TracingConfig,
         long_poll_client: Optional[LongPollClient] = None,
     ):  # noqa: F821
         super().__init__(
             node_id=node_id,
             node_ip_address=node_ip_address,
             logging_config=logging_config,
+            tracing_config=tracing_config,
             # HAProxyManager is not on the request path, so we can disable
             # the buffer to ensure logs are immediately flushed.
             log_buffer_size=1,
@@ -1919,6 +2035,7 @@ class HAProxyManager(ProxyActorInterface):
             d, f = os.path.split(path)
             return os.path.join(d, self._node_id, f)
 
+        metrics_auth_required = haproxy_metrics_auth_required()
         self._haproxy = HAProxyApi(
             cfg=HAProxyConfig(
                 http_options=http_options,
@@ -1930,9 +2047,21 @@ class HAProxyManager(ProxyActorInterface):
                 ),
                 server_state_file=_per_node(RAY_SERVE_HAPROXY_SERVER_STATE_FILE),
                 metrics_socket_path=_per_node(RAY_SERVE_HAPROXY_METRICS_SOCKET_PATH),
+                metrics_auth_required=metrics_auth_required,
+                exporter_socket_path=_per_node(RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH),
             ),
             config_file_path=_per_node(RAY_SERVE_HAPROXY_CONFIG_FILE_LOC),
         )
+
+        self._exporter_server = None
+        if metrics_auth_required:
+            self._exporter_server = start_metrics_wsgi_server(
+                self._haproxy.cfg.metrics_port,
+                make_exporter_proxy_app(self._haproxy.cfg),
+                # Co-located managers share the port when HAProxy uses
+                # SO_REUSEPORT for its own listeners.
+                reuse_port=self._haproxy.cfg.enable_so_reuseport,
+            )
 
         self._metrics_collector = None
         self._metrics_attach_task: Optional[asyncio.Task] = None
@@ -1985,6 +2114,11 @@ class HAProxyManager(ProxyActorInterface):
         except Exception as e:
             raise RuntimeError(f"Error stopping HAProxy during shutdown: {e}")
         finally:
+            if self._exporter_server is not None:
+                # Free the metrics port before a replacement manager binds it.
+                await asyncio.to_thread(self._exporter_server.shutdown)
+                self._exporter_server.server_close()
+                self._exporter_server = None
             if self._metrics_collector is not None:
                 self._metrics_collector.close()
                 self._metrics_collector = None

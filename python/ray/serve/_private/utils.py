@@ -413,8 +413,7 @@ def merge_dict(dict1, dict2):
 
 
 def parse_import_path(import_path: str):
-    """
-    Takes in an import_path of form:
+    """Takes in an import_path of form:
 
     [subdirectory 1].[subdir 2]...[subdir n].[file name].[attribute name]
 
@@ -609,10 +608,17 @@ def extract_self_if_method_call(args: List[Any], func: Callable) -> Optional[obj
         The ``self`` object if it's a method call, else ``None``.
     """
     if len(args) > 0:
-        method = getattr(args[0], func.__name__, False)
+        method = getattr(args[0], func.__name__, None)
         if method:
-            wrapped = getattr(method, "__wrapped__", False)
-            if wrapped and wrapped == func:
+            # Follow the full ``__wrapped__`` chain set by ``functools.wraps``.
+            # The chain can be longer than one hop when ``@serve.batch`` is
+            # combined with other wrapping decorators, e.g.
+            # ``@other_decorator @serve.batch(...)``. See #47449.
+            # Stop at non-callables: ``DeploymentHandle`` fabricates ``__wrapped__``.
+            unwrapped = inspect.unwrap(
+                method, stop=lambda f: f is func or not callable(f)
+            )
+            if unwrapped is func:
                 return args[0]
 
     return None
@@ -701,8 +707,7 @@ def get_all_live_placement_group_names() -> List[str]:
 
 
 def get_active_placement_group_ids() -> Set[str]:
-    """
-    Retrieve the set of placement group IDs referenced by alive Serve actors.
+    """Retrieve the set of placement group IDs referenced by alive Serve actors.
 
     Returns:
         The set of placement group IDs referenced by alive Serve actors.
