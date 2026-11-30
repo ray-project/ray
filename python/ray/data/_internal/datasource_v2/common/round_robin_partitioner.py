@@ -14,6 +14,8 @@ from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
 
+_MAX_UNKNOWN_FILES_PER_PARTITION = 50
+
 
 class RoundRobinPartitioner(FilePartitioner):
     """Partitions input paths into blocks based on the in-memory size of files.
@@ -36,8 +38,8 @@ class RoundRobinPartitioner(FilePartitioner):
     worth of files.  It's a deterministic algorithm, but it doesn't maintain the order
     of the input paths unless the read preserves order, which selects one bucket.
 
-    Files without a size estimate are emitted immediately, one per partition,
-    rather than buffering unbounded work until listing finishes.
+    Files without a size estimate are grouped by count within each input manifest.
+    A single bucket groups only consecutive unknown files to preserve input order.
     """
 
     def __init__(
@@ -59,7 +61,7 @@ class RoundRobinPartitioner(FilePartitioner):
             min_bucket_size=self._hints.min_bucket_size,
             max_bucket_size=self._hints.max_bucket_size,
             num_buckets=1 if preserve_order else self._hints.num_buckets,
-            isolate_unknown_weights=True,
+            max_unknown_items_per_partition=_MAX_UNKNOWN_FILES_PER_PARTITION,
         )
 
     def add_input(self, input_manifest: FileManifest):
@@ -83,9 +85,6 @@ class RoundRobinPartitioner(FilePartitioner):
             in_memory_size_estimates,
         ):
             # A file of unknown size has a ``NaN`` (or ``None``) estimate.
-            # Passing ``None`` isolates it in its own read task instead of
-            # accumulating unbounded work with zero weight. ``x != x`` is true
-            # only for ``NaN``.
             self._partitioner.add_item(
                 (file_path, file_size, file_chunk_metadata),
                 None
@@ -93,6 +92,9 @@ class RoundRobinPartitioner(FilePartitioner):
                 or in_memory_size_estimate != in_memory_size_estimate
                 else in_memory_size_estimate,
             )
+
+        # Let reads start even if the next listing manifest is delayed.
+        self._partitioner.flush_unknown_items()
 
     def has_partition(self) -> bool:
         return self._partitioner.has_partition()

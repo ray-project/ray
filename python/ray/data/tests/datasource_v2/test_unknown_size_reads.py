@@ -1,5 +1,6 @@
-"""Read-task isolation and streaming listing for files with unknown sizes."""
+"""Read-task batching and streaming listing for files with unknown sizes."""
 
+import re
 from typing import cast
 
 import pytest
@@ -32,18 +33,21 @@ def text_files(tmp_path):
     return write
 
 
-def test_unknown_size_files_are_read_in_separate_tasks(
+def test_unknown_size_files_are_batched_in_order(
     text_files, datasource_v2, restore_data_context
 ):
     restore_data_context.execution_options.preserve_order = True
-    path = text_files(["0", "1", "2", "3"])
+    lines = [str(i) for i in range(128)]
+    path = text_files(lines)
 
     ds = ray.data.read_text(
         str(path), filesystem=UnknownSizeLocalFileSystem(), override_num_blocks=2
     ).materialize()
 
-    assert ds.take_all() == [{"text": str(index)} for index in range(4)]
-    assert "ReadFilesTextV2: 4 tasks executed" in ds.stats()
+    assert ds.take_all() == [{"text": line} for line in lines]
+    match = re.search(r"ReadFilesTextV2: (\d+) tasks executed", ds.stats())
+    assert match is not None
+    assert 1 < int(match.group(1)) < len(lines)
 
 
 def test_unknown_size_read_starts_before_listing_finishes(
