@@ -61,6 +61,50 @@ def test_check_bundle_index(ray_start_cluster):
     placement_group_assert_no_leak([placement_group])
 
 
+def test_check_pinned_bundle_resources(ray_start_cluster):
+    cluster = ray_start_cluster
+    cluster.add_node(num_cpus=4, resources={"custom": 1})
+    ray.init(address=cluster.address)
+    pg = ray.util.placement_group(
+        [{"CPU": 1}, {"CPU": 2}, {"custom": 1}], strategy="STRICT_PACK"
+    )
+    ray.get(pg.ready(), timeout=20)
+
+    @ray.remote(num_cpus=2)
+    def task():
+        return "task"
+
+    @ray.remote(num_cpus=2)
+    class Actor:
+        def get(self):
+            return "actor"
+
+    @ray.remote
+    class DefaultActor:
+        pass
+
+    def strategy(index):
+        return PlacementGroupSchedulingStrategy(pg, placement_group_bundle_index=index)
+
+    for workload in (task, Actor):
+        with pytest.raises(ValueError, match="cannot fit into bundle index 0"):
+            workload.options(scheduling_strategy=strategy(0)).remote()
+
+    with pytest.raises(ValueError, match="requires 1 CPU.*bundle index 2"):
+        DefaultActor.options(scheduling_strategy=strategy(2)).remote()
+
+    for index in (1, -1):
+        result = task.options(scheduling_strategy=strategy(index)).remote()
+        assert ray.get(result, timeout=15) == "task"
+
+    actor = Actor.options(scheduling_strategy=strategy(1)).remote()
+    assert ray.get(actor.get.remote(), timeout=15) == "actor"
+    waiting_task = task.options(scheduling_strategy=strategy(1)).remote()
+    assert ray.wait([waiting_task], timeout=0.1)[0] == []
+    ray.kill(actor)
+    assert ray.get(waiting_task, timeout=15) == "task"
+
+
 def test_pending_placement_group_wait(ray_start_cluster):
     cluster = ray_start_cluster
     [cluster.add_node(num_cpus=2) for _ in range(1)]

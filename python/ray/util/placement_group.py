@@ -565,9 +565,7 @@ def _validate_bundle_label_selector(bundle_label_selector: List[Dict[str, str]])
 
 
 def _valid_resource_shape(resources, bundle_specs):
-    """If the resource shape cannot fit into every
-    bundle spec, return False
-    """
+    """Return whether the resource shape fits in any candidate bundle."""
     for bundle in bundle_specs:
         fit_in_bundle = True
         for resource, requested_val in resources.items():
@@ -585,32 +583,36 @@ def _valid_resource_shape(resources, bundle_specs):
 
 
 def _validate_resource_shape(
-    placement_group, resources, placement_resources, task_or_actor_repr
+    placement_group, resources, placement_resources, task_or_actor_repr, *, bundle_index
 ):
     bundles = placement_group.bundle_specs
-    resources_valid = _valid_resource_shape(resources, bundles)
-    placement_resources_valid = _valid_resource_shape(placement_resources, bundles)
+    candidates = bundles if bundle_index == -1 else [bundles[bundle_index]]
+    resources_valid = _valid_resource_shape(resources, candidates)
+    placement_resources_valid = _valid_resource_shape(placement_resources, candidates)
+    if resources_valid and placement_resources_valid:
+        return
+
+    if bundle_index == -1:
+        target = f"any bundles for the placement group, {bundles}"
+        cpu_hint = "creating a placement group with CPU resources"
+    else:
+        target = f"bundle index {bundle_index} for the placement group, {candidates[0]}"
+        cpu_hint = "selecting a bundle with CPU resources"
 
     if not resources_valid:
         raise ValueError(
             f"Cannot schedule {task_or_actor_repr} with "
             "the placement group because the resource request "
-            f"{resources} cannot fit into any bundles for "
-            f"the placement group, {bundles}."
+            f"{resources} cannot fit into {target}."
         )
-    if not placement_resources_valid:
-        # Happens for the default actor case.
-        # placement_resources is not an exposed concept to users,
-        # so we should write more specialized error messages.
-        raise ValueError(
-            f"Cannot schedule {task_or_actor_repr} with "
-            "the placement group because the actor requires "
-            f"{placement_resources.get('CPU', 0)} CPU for "
-            "creation, but it cannot "
-            f"fit into any bundles for the placement group, "
-            f"{bundles}. Consider "
-            "creating a placement group with CPU resources."
-        )
+
+    # Default actors need CPU at creation even if they reserve none at runtime.
+    raise ValueError(
+        f"Cannot schedule {task_or_actor_repr} with "
+        "the placement group because the actor requires "
+        f"{placement_resources.get('CPU', 0)} CPU for "
+        f"creation, but it cannot fit into {target}. Consider {cpu_hint}."
+    )
 
 
 def _configure_placement_group_based_on_context(
@@ -648,9 +650,8 @@ def _configure_placement_group_based_on_context(
         Placement group instance based on the given context.
 
     Raises:
-        ValueError: If the bundle index is invalid for the placement group
-            or the requested resources shape doesn't fit to any
-            bundles.
+        ValueError: If the bundle index is invalid or the request can't fit
+            in a bundle eligible for the requested index.
     """
     # Validate inputs.
     assert placement_group_capture_child_tasks is not None
@@ -678,6 +679,10 @@ def _configure_placement_group_based_on_context(
     # Validate the shape.
     if not placement_group.is_empty:
         _validate_resource_shape(
-            placement_group, resources, placement_resources, task_or_actor_repr
+            placement_group,
+            resources,
+            placement_resources,
+            task_or_actor_repr,
+            bundle_index=bundle_index,
         )
     return placement_group
