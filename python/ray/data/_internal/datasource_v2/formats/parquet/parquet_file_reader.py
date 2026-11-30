@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from ray.data.datasource.partitioning import Partitioning
 
 from ray._common.utils import env_integer
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
@@ -519,7 +520,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             raise_on_pickle_object_columns(table)
             table = self._apply_partition_values(table, values, required_columns=needed)
             if residual_predicate is not None:
-                table = table.filter(residual_predicate.to_pyarrow())
+                table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
 
     def _iter_fragment_tables_without_pickle_check(
