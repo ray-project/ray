@@ -70,7 +70,7 @@ class _BackgroundProcess:
         def entrypoint():
             try:
                 result = self._fn(*args, **kwargs)
-            except Exception as e:
+            except BaseException as e:
                 result_dict["exception"] = e
                 return
 
@@ -107,11 +107,14 @@ class _BackgroundProcess:
         self._process = None
         self._result = {}
 
-        exception = result_dict.get("exception")
-        if exception:
-            raise exception
-
-        return result_dict.get("result")
+        if "exception" in result_dict:
+            raise result_dict["exception"]
+        if "result" in result_dict:
+            return result_dict["result"]
+        raise RuntimeError(
+            f"Background process {getattr(self._fn, '__name__', str(self._fn))} "
+            "terminated unexpectedly without setting a result."
+        )
 
 
 @DeveloperAPI

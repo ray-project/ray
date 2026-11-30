@@ -526,6 +526,33 @@ def test_background_syncer_wait_zero_timeout(tmp_path):
         release.set()
 
 
+def test_background_process_propagates_base_exception():
+    def abort():
+        raise SystemExit(1)
+
+    bp = _BackgroundProcess(abort)
+    bp.start()
+    with pytest.raises(SystemExit) as exc_info:
+        bp.wait(timeout=2.0)
+    assert exc_info.value.code == 1
+    assert bp._process is None
+    assert bp._result == {}
+
+
+def test_background_process_raises_when_thread_terminates_without_result():
+    bp = _BackgroundProcess(lambda: "unused")
+    t = threading.Thread(target=lambda: None)
+    t.start()
+    t.join(timeout=2.0)
+    bp._process = t
+    bp._result = {}
+
+    with pytest.raises(RuntimeError, match="terminated unexpectedly"):
+        bp.wait(timeout=2.0)
+    assert bp._process is None
+    assert bp._result == {}
+
+
 if __name__ == "__main__":
     import sys
 
