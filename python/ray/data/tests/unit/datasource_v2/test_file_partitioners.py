@@ -120,16 +120,15 @@ def test_round_robin_partitioner_with_no_size_estimates(estimator):
     )
     partitions = [output[PATH_COLUMN_NAME].to_pylist() for output in outputs]
 
-    # An unknown size can't be budgeted against other files in a read task.
-    assert partitions == [["path0"], ["path1"], ["path2"]]
+    assert partitions == [["path0"], ["path1", "path2"]]
 
 
-def test_unknown_size_partition_is_emitted_before_listing_finishes():
+def test_unknown_size_tail_is_emitted_before_the_next_manifest():
     input_table = pa.table(
         {
-            PATH_COLUMN_NAME: ["unknown"],
-            FILE_SIZE_COLUMN_NAME: pa.array([None], type=pa.int64()),
-            FILE_CHUNK_METADATA_COLUMN_NAME: [None],
+            PATH_COLUMN_NAME: ["first", "tail"],
+            FILE_SIZE_COLUMN_NAME: pa.nulls(2, type=pa.int64()),
+            FILE_CHUNK_METADATA_COLUMN_NAME: [None, None],
         }
     )
 
@@ -150,32 +149,34 @@ def test_unknown_size_partition_is_emitted_before_listing_finishes():
         )
     )
 
-    assert next(outputs).to_pydict() == input_table.to_pydict()
+    assert next(outputs).equals(input_table.slice(0, 1))
+    assert next(outputs).equals(input_table.slice(1, 1))
 
 
 @pytest.mark.parametrize(
     "num_buckets, expected_rows",
     [
-        pytest.param(1, [[0], [1], [2], [3], [4]], id="single_bucket_keeps_order"),
-        pytest.param(2, [[1], [3], [0, 2], [4]], id="multi_bucket_groups_known"),
+        pytest.param(
+            1, [[0], [1], [2, 3], [4], [5], [6], [7]], id="single_bucket_keeps_order"
+        ),
+        pytest.param(
+            2, [[1], [2, 3], [5, 7], [0, 4], [6]], id="multi_bucket_groups_known"
+        ),
     ],
 )
 def test_round_robin_partitioner_with_mixed_size_estimates(num_buckets, expected_rows):
+    chunk = FileChunk(unit_ids=(0,), num_rows=1, size_bytes=1)
     input_table = pa.table(
         {
-            PATH_COLUMN_NAME: ["a", "unknown", "b", "unknown", "c"],
-            FILE_SIZE_COLUMN_NAME: pa.array([1, None, 1, None, 1], type=pa.int64()),
-            FILE_CHUNK_METADATA_COLUMN_NAME: [
-                FileChunk(unit_ids=(0,), num_rows=1, size_bytes=1).to_metadata(),
-                None,
-                None,
-                None,
-                None,
-            ],
+            PATH_COLUMN_NAME: list("abcdefgh"),
+            FILE_SIZE_COLUMN_NAME: pa.array(
+                [1, None, None, None, 1, None, 1, None], type=pa.int64()
+            ),
+            FILE_CHUNK_METADATA_COLUMN_NAME: [chunk.to_metadata()] + [None] * 7,
         }
     )
     outputs = partition_files(
-        iter([input_table]),
+        iter([input_table.slice(0, 4), input_table.slice(4)]),
         MagicMock(),
         partitioner=RoundRobinPartitioner(
             _FileSizeEstimator(),
@@ -224,6 +225,23 @@ def test_weighted_round_robin_keeps_default_unknown_weight_grouping():
         [0, 2, 4],
         [1, 3],
     ]
+
+
+def test_weighted_round_robin_bounds_unknown_partitions_and_flushes_tail():
+    partitioner = WeightedRoundRobinPartitioner(
+        num_buckets=2,
+        min_bucket_size=1,
+        max_bucket_size=10,
+        max_unknown_items_per_partition=3,
+    )
+    for item in range(10):
+        partitioner.add_item(item, None)
+    partitioner.finalize()
+
+    partitions = []
+    while partitioner.has_partition():
+        partitions.append(partitioner.next_partition())
+    assert partitions == [[0], [1, 2], [3, 4, 5], [6, 7, 8], [9]]
 
 
 if __name__ == "__main__":
