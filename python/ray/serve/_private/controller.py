@@ -7,6 +7,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Optional,
     Set,
@@ -2047,7 +2048,7 @@ class ServeController:
         """
         return self.application_state_manager.get_ingress_deployment_name(app_name)
 
-    def delete_apps(self, names: List[str]):
+    def delete_apps(self, names: Iterable[str]):
         """Delete applications based on names
 
         During deletion, the application status is DELETING.
