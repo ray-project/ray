@@ -106,7 +106,9 @@ class TrainAutoscalingCoordinatorClient:
             ray.get(
                 self._autoscaling_coordinator.register_placement_groups.remote(
                     requester_id=self._requester_id,
-                    placement_group_ids=[placement_group_id],
+                    placement_group_ids=(
+                        [] if placement_group_id is None else [placement_group_id]
+                    ),
                 ),
                 timeout=AUTOSCALING_REQUESTS_GET_TIMEOUT_S,
             )
