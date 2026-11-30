@@ -76,11 +76,12 @@ try:
         Operation.NOT: Not,
     }
 except ImportError:
-    log_once("pyiceberg.expressions not found. Please install pyiceberg >= 0.9.0")
+    log_once("pyiceberg.expressions not found. Please install pyiceberg >= 0.11.0")
 
 if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
     from pyiceberg.schema import Schema
+    from pyiceberg.table import DataScan
 
 
 # Field ID for the fabricated stub field, see ``_get_empty_projection_schema``.
@@ -121,6 +122,16 @@ def _get_empty_projection_schema() -> "Schema":
             required=False,
         )
     )
+
+
+def scan_projection(scan: "DataScan", *, time_travel: bool) -> "Schema":
+    """The schema ``scan`` reads: the snapshot's on time travel, else the
+    table's current one."""
+    if not time_travel:
+        # A scan with a snapshot id projects that snapshot's schema, which
+        # misses a schema change made after the last write.
+        scan = scan.update(snapshot_id=None)
+    return scan.projection()
 
 
 class _IcebergExpressionVisitor(

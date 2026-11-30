@@ -117,8 +117,23 @@ class ServerSidePlanning:
         )
 
     def load_catalog(self) -> "RestCatalog":
-        """Rebuild the driver's catalog, which fetches the server's config again."""
-        return self.catalog_class(self.catalog_name, **self.catalog_properties)
+        """Rebuild the driver's catalog, which fetches the server's config again.
+
+        Returns:
+            The catalog, configured as on the driver.
+
+        Raises:
+            RuntimeError: If the catalog can't be loaded where the task runs.
+        """
+        try:
+            return self.catalog_class(self.catalog_name, **self.catalog_properties)
+        except Exception as error:
+            raise RuntimeError(
+                f"The file-listing task couldn't load REST catalog "
+                f"{self.catalog_name!r}, which plans scans on its server. Every "
+                "node needs the driver's access to it: network, credentials, and "
+                "files such as a CA bundle."
+            ) from error
 
 
 class IcebergFileIndexer(FileIndexer):
@@ -209,16 +224,25 @@ class IcebergFileIndexer(FileIndexer):
         for task in self._plan_files():
             yield FileInfo(path=task.file.file_path, size=task.file.file_size_in_bytes)
 
+    def _planning_server(self) -> Optional[ServerSidePlanning]:
+        """The REST catalog that plans this scan, if any.
+
+        None without a pinned snapshot: the server would plan whatever is
+        current by then, and local planning lists nothing.
+        """
+        return self._server_side_planning if self._snapshot_id is not None else None
+
     def _plan_files(self) -> Iterator["FileScanTask"]:
         from pyiceberg.table import DataScan
 
         # Not ``Table.scan``: the ``Table`` stays on the driver. A ``DataScan``
         # with a catalog that plans on its server asks it for the file list.
+        server = self._planning_server()
         planning_kwargs: Dict[str, Any] = {}
-        if self._server_side_planning is not None:
+        if server is not None:
             planning_kwargs = {
-                "catalog": self._server_side_planning.load_catalog(),
-                "table_identifier": self._server_side_planning.table_identifier,
+                "catalog": server.load_catalog(),
+                "table_identifier": server.table_identifier,
             }
         scan = DataScan(
             table_metadata=self._table_metadata,

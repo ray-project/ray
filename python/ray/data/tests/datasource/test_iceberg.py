@@ -3338,6 +3338,71 @@ def test_count_and_empty_projection():
     assert empty_projection.schema().names == []
 
 
+def test_read_orc_data_files(both_iceberg_readers, tmp_path):
+    """A table with ORC and Parquet data files reads the same as PyIceberg reads it.
+
+    PyIceberg only writes Parquet, so the ORC file is written with PyArrow
+    (PyIceberg's ORC reader finds columns by the ``iceberg.id`` field metadata)
+    and committed with a fast append.
+    """
+    import pyarrow.orc as orc
+    from pyiceberg.manifest import DataFileContent
+    from pyiceberg.typedef import Record
+
+    catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    identifier = f"{_DB_NAME}.ray_orc"
+    if (_DB_NAME, "ray_orc") in catalog.list_tables(_DB_NAME):
+        catalog.drop_table(identifier)
+    table = catalog.create_table(
+        identifier,
+        schema=pyi_schema.Schema(
+            pyi_types.NestedField(
+                field_id=1, name="id", field_type=pyi_types.LongType(), required=False
+            ),
+            pyi_types.NestedField(
+                field_id=2, name="x", field_type=pyi_types.DoubleType(), required=False
+            ),
+        ),
+    )
+    orc_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={b"iceberg.id": b"1"}),
+            pa.field("x", pa.float64(), metadata={b"iceberg.id": b"2"}),
+        ]
+    )
+    orc_path = str(tmp_path / "data.orc")
+    orc.write_table(
+        pa.table({"id": list(range(100)), "x": [0.5] * 100}, schema=orc_schema),
+        orc_path,
+    )
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=f"file://{orc_path}",
+        file_format=FileFormat.ORC,
+        partition=Record(),
+        record_count=100,
+        file_size_in_bytes=os.path.getsize(orc_path),
+    )
+    data_file.spec_id = 0
+    with table.transaction() as tx:
+        with tx.update_snapshot().fast_append() as append:
+            append.append_data_file(data_file)
+    table = catalog.load_table(identifier)
+    table.append(pa.table({"id": [1000, 1001], "x": [1.5, 2.5]}))
+    expected = table.scan().to_pandas()
+    assert len(expected) == 102
+
+    ds = read_iceberg(
+        table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+    )
+    assert rows_same(ds.to_pandas(), expected)
+    assert ds.count() == 102
+    filtered = ds.filter(expr=col("id") >= 50).select_columns(["id"])
+    assert rows_same(filtered.to_pandas(), expected[expected["id"] >= 50][["id"]])
+    assert ds.limit(5).count() == 5
+    catalog.drop_table(identifier)
+
+
 def _optimized_count_plan(ds):
     """The plan ``Dataset.count()`` executes, without executing it.
 
