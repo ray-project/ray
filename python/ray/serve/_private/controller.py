@@ -2053,28 +2053,21 @@ class ServeController:
 
         During deletion, the application status is DELETING.
 
-        Deleting a declarative app also removes it from the saved declarative
-        config, so it isn't redeployed from that config after a controller
-        restart. The rest of the saved config is left unchanged.
+        The apps are also removed from the saved declarative config, so they
+        aren't redeployed from that config after a controller restart. The rest
+        of the saved config is left unchanged.
         """
-        app_state_manager = self.application_state_manager
-        declarative_names = {
-            name
-            for name in names
-            if app_state_manager.does_app_exist(name)
-            and app_state_manager.get_app_source(name) == APIType.DECLARATIVE
-        }
         # Update the saved config before deleting the apps: if the controller
         # crashes in between, recovery applies a config without these apps,
         # which deletes them.
-        if declarative_names:
-            self._remove_apps_from_config_checkpoint(declarative_names)
+        self._remove_apps_from_config_checkpoint(names)
 
         for name in names:
-            app_state_manager.delete_app(name)
-        app_state_manager.save_checkpoint()
+            self.application_state_manager.delete_app(name)
 
-    def _remove_apps_from_config_checkpoint(self, names: Set[str]):
+        self.application_state_manager.save_checkpoint()
+
+    def _remove_apps_from_config_checkpoint(self, names: Iterable[str]):
         """Remove applications from the saved declarative config."""
         # `shutdown` deletes the config checkpoint, so don't write it back.
         if self._shutting_down:
