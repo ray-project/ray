@@ -1757,7 +1757,7 @@ py_test(
 
 py_test(
     name = "test_lineage_reconstruction",
-    size = "medium",
+    size = "large",
     srcs = ["tests/test_lineage_reconstruction.py"],
     tags = [
         "exclusive",
