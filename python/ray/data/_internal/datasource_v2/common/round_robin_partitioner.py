@@ -12,8 +12,6 @@ from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitione
 
 logger = logging.getLogger(__name__)
 
-_MAX_UNKNOWN_FILES_PER_PARTITION = 50
-
 
 class RoundRobinPartitioner(FilePartitioner):
     """Partitions input paths into blocks based on the in-memory size of files.
@@ -51,7 +49,7 @@ class RoundRobinPartitioner(FilePartitioner):
             min_bucket_size=hints.min_bucket_size,
             max_bucket_size=hints.max_bucket_size,
             num_buckets=hints.num_buckets,
-            max_unknown_items_per_partition=_MAX_UNKNOWN_FILES_PER_PARTITION,
+            max_unknown_items_per_partition=hints.max_unknown_files_per_read_task,
         )
 
     def add_input(self, input_manifest: FileManifest):
