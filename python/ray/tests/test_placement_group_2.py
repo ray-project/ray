@@ -103,6 +103,7 @@ def test_check_pinned_bundle_resources(ray_start_cluster):
     assert ray.wait([waiting_task], timeout=0.1)[0] == []
     ray.kill(actor)
     assert ray.get(waiting_task, timeout=15) == "task"
+    placement_group_assert_no_leak([pg])
 
 
 def test_pending_placement_group_wait(ray_start_cluster):
