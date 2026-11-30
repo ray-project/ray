@@ -687,14 +687,16 @@ def test_sort_planner_routes_to_shuffle_v2(
     assert dag.name.startswith(f"{prefix}SortShuffleReduce")
     map_op = _sort_map_op(dag, use_disk)
     assert isinstance(map_op, map_cls)
-    assert map_op.name.startswith(f"{prefix}SortShuffleMap")
+    assert f"{prefix}SortShuffleMap" in map_op.name
     assert dag._num_partitions == 2
     if use_disk:
         # The writers sort and write their input whole; the regroup computes
         # the boundaries from their key samples, so nothing holds the input.
         assert isinstance(dag.input_dependencies[0], DiskRangeShuffleRegroupOp)
+        # Nothing sits between the read and the writer, so the two fuse.
+        assert map_op.name.startswith("ReadRange->")
         assert not isinstance(map_op.input_dependencies[0], SortSamplingOp)
-        write_fn = map_op._map_transformer._transform_fns[0]._fn
+        write_fn = map_op._map_transformer._transform_fns[-1]._fn
         assert isinstance(write_fn, DiskSortRunWriteFn)
         assert write_fn._sample_rows == SortTaskSpec.SORT_SAMPLE_POINTS_PER_PARTITION
     else:

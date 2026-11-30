@@ -55,6 +55,7 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
     PartitionFn,
     ReduceFn,
     TaskScopedPartitioner,
+    cap_polars_threads,
     resolve_partition_fn,
 )
 from ray.data._internal.output_buffer import (
@@ -309,6 +310,9 @@ def _write_disk_sort_run(
             else tables[0]
         )
         del tables
+        # The op's on_start check sees no schema when a read is fused into
+        # this writer, so check here too for the same error message.
+        sort_key.validate_schema(run.schema)
         run = cast(pa.Table, BlockAccessor.for_block(run).sort(sort_key))
         output_schema = run.schema
         keys = run.select(key_columns)
@@ -408,6 +412,9 @@ class DiskShuffleWriteFn:
         self._block_transformer = block_transformer
 
     def __call__(self, blocks: Iterable[Block], ctx: "TaskContext") -> Iterator[Block]:
+        # Set in the task, not through a runtime env, which would make the
+        # writer unfusable with the upstream read or map.
+        cap_polars_threads()
         handle = _write_disk_shuffle_file(
             blocks,
             partition_fn=self._partition_fn,
@@ -447,6 +454,9 @@ class DiskSortRunWriteFn:
         self._compression = compression
 
     def __call__(self, blocks: Iterable[Block], ctx: "TaskContext") -> Iterator[Block]:
+        # Set in the task, not through a runtime env, which would make the
+        # writer unfusable with the upstream read or map.
+        cap_polars_threads()
         handle = _write_disk_sort_run(
             blocks,
             sort_key=self._sort_key,
