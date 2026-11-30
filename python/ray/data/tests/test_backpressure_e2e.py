@@ -397,12 +397,14 @@ def _make_payload_dataset():
     ).map_batches(add_payload)
 
 
-def _executor_threads():
+def _threads_named(prefix):
     return [
-        thread
-        for thread in threading.enumerate()
-        if thread.name.startswith("StreamingExecutor-")
+        thread for thread in threading.enumerate() if thread.name.startswith(prefix)
     ]
+
+
+def _executor_threads():
+    return _threads_named("StreamingExecutor-")
 
 
 # Raised so that only consumer activity or shutdown can end the executor's
@@ -412,6 +414,18 @@ _patch_long_idle_wait_timeout = patch(
     "WAIT_FOR_TASK_COMPLETION_TIMEOUT_S",
     60,
 )
+
+
+def _assert_close_stops_executor(it):
+    assert _executor_threads()
+    with _patch_long_idle_wait_timeout:
+        time.sleep(0.5)
+        it.close()
+    assert not _executor_threads()
+    # iter_threaded workers stop soon after close() but aren't joined. Wait for
+    # them so the fixture's ray.shutdown() doesn't race a worker's ray.get,
+    # which makes the core worker exit the process.
+    wait_for_condition(lambda: not _threads_named("iter_threaded"))
 
 
 def _iterate_until_output_backpressured():
@@ -464,11 +478,7 @@ def test_executor_shuts_down_while_output_backpressured(
 ):
     it, _, _ = _iterate_until_output_backpressured()
 
-    assert _executor_threads()
-    with _patch_long_idle_wait_timeout:
-        time.sleep(0.5)
-        it.close()
-    assert not _executor_threads()
+    _assert_close_stops_executor(it)
 
 
 def test_streaming_split_consumers_get_every_row_once(
@@ -609,11 +619,7 @@ def test_executor_shuts_down_while_idle_with_unread_output(
 ):
     it, _, _ = _iterate_until_idle_with_unread_output()
 
-    assert _executor_threads()
-    with _patch_long_idle_wait_timeout:
-        time.sleep(0.5)
-        it.close()
-    assert not _executor_threads()
+    _assert_close_stops_executor(it)
 
 
 def test_materialize_with_nothing_dispatchable_does_not_busy_spin(
