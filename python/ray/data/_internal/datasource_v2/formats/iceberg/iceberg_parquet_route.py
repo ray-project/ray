@@ -38,11 +38,11 @@ from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
+    Any,
     Dict,
     FrozenSet,
     Iterator,
     List,
-    Mapping,
     Optional,
     Sequence,
 )
@@ -78,7 +78,7 @@ class IcebergParquetRoute:
         filesystem: "FileSystem",
         scheme: str,
         netloc: str,
-        io_properties: Mapping[str, str],
+        io_properties: Dict[str, Any],
         partition_sources: Dict[int, FrozenSet[int]],
     ):
         self._filesystem = filesystem
