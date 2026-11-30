@@ -560,12 +560,14 @@ class OpState:
             self._warned_on_schema_divergence |= diverged
 
         self.num_completed_tasks += 1
-        with self._output_lock:
-            if ref.output_split_idx in self._finished_output_splits:
-                return
-            self.output_queue.append(ref)
-            self.op.metrics.num_external_outqueue_blocks += len(ref.blocks)
-            self.op.metrics.num_external_outqueue_bytes += ref.size_bytes()
+        if self.has_replicated_outputs:
+            # An early exit can discard this reader's queue during publication.
+            with self._output_lock:
+                if ref.output_split_idx in self._finished_output_splits:
+                    return
+                self._enqueue_output(ref)
+        else:
+            self._enqueue_output(ref)
 
         actor_info = self.op.get_actor_info()
 
@@ -580,6 +582,11 @@ class OpState:
         for next_op in self.op.output_dependencies:
             next_op.metrics.num_external_inqueue_blocks += len(ref.blocks)
             next_op.metrics.num_external_inqueue_bytes += ref.size_bytes()
+
+    def _enqueue_output(self, ref: RefBundle) -> None:
+        self.output_queue.append(ref)
+        self.op.metrics.num_external_outqueue_blocks += len(ref.blocks)
+        self.op.metrics.num_external_outqueue_bytes += ref.size_bytes()
 
     def discard_output_split(self, split_idx: int) -> None:
         """Drop queued and future deliveries to a finished replica."""

@@ -2858,8 +2858,10 @@ class Dataset:
                 blocks from each split. Assign each iterator to one consumer per epoch.
                 Replicas preserve batch order after parallel formatting. Use the same
                 batch size and shuffle seed for matching batches across replicas.
-                Values greater than one are experimental and require the default
-                Ray Data execution backend.
+                All readers must start each epoch. A reader that dies before closing
+                its iterator can stall the others. Restart the group with a fresh split
+                if a reader is lost. Values greater than one are experimental and
+                require the default Ray Data execution backend.
             equal: If ``True``, each output iterator sees an exactly equal number
                 of rows, dropping data if necessary. If ``False``, some iterators may
                 see slightly more or less rows than others, but no data is dropped.

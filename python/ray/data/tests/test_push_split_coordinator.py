@@ -129,44 +129,44 @@ def _make_coordinator(num_rows: int = 100, n: int = 2):
     coordinator = PushSplitCoordinator.options(max_concurrency=n + 2).remote(
         split_dataset, n
     )
-    ray.get(
-        [
-            # pyrefly: ignore[missing-attribute]  # @ray.remote hides .remote
-            coordinator.register_consumer.remote(i, _Receiver.remote(), key=f"test:{i}")
-            for i in range(n)
-        ]
-    )
-    return coordinator
+    # pyrefly: ignore[missing-attribute]  # @ray.remote adds ActorClass.remote
+    receiver = _Receiver.remote()
+
+    def start(slot):
+        return coordinator.start_epoch.remote(slot, receiver, f"test:{slot}")
+
+    return coordinator, start
 
 
 def test_barrier_starts_one_epoch_for_all_splits(ray_start_regular_shared):
-    coordinator = _make_coordinator()
+    coordinator, start = _make_coordinator()
 
-    assert ray.get([coordinator.start_epoch.remote(i) for i in range(2)]) == [0, 0]
-    assert ray.get([coordinator.start_epoch.remote(i) for i in range(2)]) == [1, 1]
+    assert ray.get([start(i) for i in range(2)]) == [0, 0]
+    assert ray.get([start(i) for i in range(2)]) == [1, 1]
 
 
 def test_barrier_waits_for_every_split(ray_start_regular_shared):
-    coordinator = _make_coordinator()
+    coordinator, start = _make_coordinator()
 
-    first = coordinator.start_epoch.remote(0)
-    ready, _ = ray.wait([first], timeout=1)
-    assert not ready, "epoch started before all splits arrived"
+    ready, pending = ray.wait([start(0), start(0)], timeout=30)
+    assert len(ready) == len(pending) == 1
+    with pytest.raises(ValueError, match="already joined"):
+        ray.get(ready[0])
 
-    second = coordinator.start_epoch.remote(1)
-    assert ray.get([first, second]) == [0, 0]
+    second = start(1)
+    assert ray.get([pending[0], second], timeout=30) == [0, 0]
 
 
 @pytest.mark.parametrize("split_idx", [-1, 2])
 def test_start_epoch_rejects_out_of_range_split(ray_start_regular_shared, split_idx):
-    coordinator = _make_coordinator()
+    coordinator, start = _make_coordinator()
     with pytest.raises(ValueError, match="split_idx must be between"):
-        _get(coordinator.start_epoch.remote(split_idx))
+        _get(start(split_idx))
 
 
 def test_teardown_failure_fails_epoch_for_all_splits(ray_start_regular_shared):
-    coordinator = _make_coordinator()
-    assert ray.get([coordinator.start_epoch.remote(i) for i in range(2)]) == [0, 0]
+    coordinator, start = _make_coordinator()
+    assert ray.get([start(i) for i in range(2)]) == [0, 0]
 
     def _failing_teardown(self):
         raise RuntimeError("teardown failed")
@@ -180,7 +180,7 @@ def test_teardown_failure_fails_epoch_for_all_splits(ray_start_regular_shared):
         )
     )
     # Every split gets the error instead of hanging.
-    refs = [coordinator.start_epoch.remote(i) for i in range(2)]
+    refs = [start(i) for i in range(2)]
     for ref in refs:
         with pytest.raises(Exception, match="teardown failed"):
             ray.get(ref, timeout=60)
@@ -189,20 +189,13 @@ def test_teardown_failure_fails_epoch_for_all_splits(ray_start_regular_shared):
     ray.get(
         coordinator.__ray_call__.remote(lambda self: delattr(self, "_teardown_epoch"))
     )
-    epochs = ray.get([coordinator.start_epoch.remote(i) for i in range(2)], timeout=60)
+    epochs = ray.get([start(i) for i in range(2)], timeout=60)
     assert epochs[0] == epochs[1]
 
 
-def test_register_rejects_out_of_range_split(ray_start_regular_shared):
-    coordinator = _make_coordinator()
-    receiver = _Receiver.remote()  # pyrefly: ignore[missing-attribute]
-    with pytest.raises(ValueError, match="split_idx must be between"):
-        _get(coordinator.register_consumer.remote(2, receiver, key="test:2"))
-
-
 def test_request_rows_only_updates_current_epoch(ray_start_regular_shared):
-    coordinator = _make_coordinator()
-    ray.get([coordinator.start_epoch.remote(i) for i in range(2)])
+    coordinator, start = _make_coordinator()
+    ray.get([start(i) for i in range(2)])
 
     _get(coordinator.request_rows.remote(0, 0, 400, 50, 500))
     # Stale (and future) epochs are ignored.
@@ -215,15 +208,15 @@ def test_request_rows_only_updates_current_epoch(ray_start_regular_shared):
     assert state["bytes_consumed"] == {0: 500, 1: 0}
 
     # A new epoch starts with fresh flow state.
-    ray.get([coordinator.start_epoch.remote(i) for i in range(2)])
+    ray.get([start(i) for i in range(2)])
     state = _get(coordinator.debug_state.remote())
     assert state["target_rows"] == {0: 0, 1: 0}
     assert state["rows_consumed"] == {0: 0, 1: 0}
 
 
 def test_shutdown_executor_stops_pushers(ray_start_regular_shared):
-    coordinator = _make_coordinator()
-    ray.get([coordinator.start_epoch.remote(i) for i in range(2)])
+    coordinator, start = _make_coordinator()
+    ray.get([start(i) for i in range(2)])
 
     def _num_live_pushers(self) -> int:
         return sum(t.is_alive() for t in self._pusher_threads)
@@ -237,8 +230,8 @@ def test_shutdown_executor_stops_pushers(ray_start_regular_shared):
 
 
 def test_executor_shuts_down_after_all_splits_finish(ray_start_regular_shared):
-    coordinator = _make_coordinator()
-    ray.get([coordinator.start_epoch.remote(i) for i in range(2)])
+    coordinator, start = _make_coordinator()
+    ray.get([start(i) for i in range(2)])
 
     _get(coordinator.notify_split_finished.remote(0, 0))
     # A stale-epoch notification doesn't count.
@@ -250,7 +243,7 @@ def test_executor_shuts_down_after_all_splits_finish(ray_start_regular_shared):
 
 
 def test_dataset_metadata(ray_start_regular_shared):
-    coordinator = _make_coordinator()
+    coordinator, start = _make_coordinator()
 
     assert _get(coordinator.get_dataset_schema.remote()).names == ["id"]
     tag = _get(coordinator.get_dataset_tag.remote(1))
@@ -260,8 +253,8 @@ def test_dataset_metadata(ray_start_regular_shared):
 
 
 def test_stats_include_coordinator_overhead(ray_start_regular_shared):
-    coordinator = _make_coordinator()
-    ray.get([coordinator.start_epoch.remote(i) for i in range(2)])
+    coordinator, start = _make_coordinator()
+    ray.get([start(i) for i in range(2)])
     _get(coordinator.request_rows.remote(0, 0, 400, 0, 0))
 
     stats = _get(coordinator.stats.remote())

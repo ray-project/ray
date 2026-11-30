@@ -377,19 +377,17 @@ class PushBasedDataIterator(DataIterator):
             ) from e
 
         key = self._receiver_key()
-        receiver = _get_or_create_receiver(key)
-        # Reset receiver state before the barrier; re-registering every
-        # epoch is fine (idempotent overwrite).
-        receiver.reset()
-        ray.get(
-            self._coord_actor.register_consumer.remote(
-                self._output_split_idx, self_handle, key=key
-            )
-        )
         epoch = cast(
             int,
-            ray.get(self._coord_actor.start_epoch.remote(self._output_split_idx)),
+            ray.get(
+                self._coord_actor.start_epoch.remote(
+                    self._output_split_idx, self_handle, key
+                )
+            ),
         )
+        # Blocks cannot arrive until this slot advertises its first row window.
+        receiver = _get_or_create_receiver(key)
+        receiver.reset()
         self._active_epoch = epoch
         receiver.begin_epoch(epoch)
         return receiver, epoch

@@ -18,7 +18,6 @@ methods that ``RayTrainWorker`` mixes in.
 
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
 
-from ray.actor import ActorHandle
 from ray.train._internal.data_config import DataConfig
 
 if TYPE_CHECKING:
@@ -59,57 +58,28 @@ class PushBasedDataConfig(DataConfig):
             enable_shard_locality=enable_shard_locality,
         )
 
-    def configure(
+    def _streaming_split(
         self,
-        datasets: Dict[str, "Dataset"],
+        ds: "Dataset",
         world_size: int,
-        worker_handles: Optional[List[ActorHandle]],
-        worker_node_ids: Optional[List["NodeIdStr"]],
-        **kwargs,
-    ) -> List[Dict[str, "DataIterator"]]:
+        locality_hints: Optional[List["NodeIdStr"]],
+    ) -> List["DataIterator"]:
         from ray.data._internal.iterator.push_split_iterator import (
             streaming_split_push_based,
         )
 
-        # Mirrors DataConfig.configure, swapping Dataset.streaming_split for
-        # the push-based split.
-        output = [{} for _ in range(world_size)]
-
-        for dataset_name, dataset in datasets.items():
-            if dataset.name is None:
-                dataset.set_name(dataset_name)
-
-        if self._datasets_to_split == "all":
-            datasets_to_split = set(datasets.keys())
-        else:
-            datasets_to_split = set(self._datasets_to_split)
-
         k = self._consumers_per_split
-        if datasets_to_split.intersection(datasets) and world_size % k:
+        if world_size % k:
             raise ValueError("consumers_per_split must divide the number of workers")
-        # Use the first rank's preferred node for each logical shard.
-        locality_hints = (
-            worker_node_ids[::k]
-            if self._enable_shard_locality and worker_node_ids is not None
-            else None
+        # Prefer the first worker's node in each contiguous TP group.
+        return list(
+            streaming_split_push_based(
+                ds,
+                world_size // k,
+                equal=True,
+                consumers_per_split=k,
+                locality_hints=locality_hints[::k]
+                if locality_hints is not None
+                else None,
+            )
         )
-        for name, ds in datasets.items():
-            ds = ds.copy(ds)
-            ds.context.execution_options = self._resolve_execution_options(name)
-
-            if name in datasets_to_split:
-                for i, split in enumerate(
-                    streaming_split_push_based(
-                        ds,
-                        world_size // k,
-                        consumers_per_split=k,
-                        equal=True,
-                        locality_hints=locality_hints,
-                    )
-                ):
-                    output[i][name] = split
-            else:
-                for i in range(world_size):
-                    output[i][name] = ds.iterator()
-
-        return output

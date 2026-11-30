@@ -243,13 +243,12 @@ class SplitCoordinator:
         self._dataset_state_lock = threading.Lock()
         self._schema = None
         self._current_executor = None
+        self._shutdown_error: Optional[str] = None
 
         # Guarded by self._lock.
         self._next_bundle: Dict[int, RefBundle] = {}
-        # Number of splits that have not yet arrived at the next-epoch
-        # barrier. Decremented as each split calls ``start_epoch``;
-        # reset to ``n`` when an epoch starts.
-        self._num_unarrived_splits_at_barrier = n
+        # Each distinct slot must join before the next epoch can start.
+        self._unarrived_splits = set(range(n))
         # Splits that have finished consuming the current epoch (via
         # natural exhaustion or early ``break``). Reset on each new
         # epoch. Once every split has finished, the executor is shut
@@ -337,6 +336,8 @@ class SplitCoordinator:
 
     def _try_start_new_epoch(self, starting_epoch: int):
         with self._lock:
+            if self._shutdown_error is not None:
+                raise RuntimeError(self._shutdown_error)
             # This check gates that we start epoch only once
             if self._cur_epoch == starting_epoch:
                 # Reset state
@@ -375,7 +376,7 @@ class SplitCoordinator:
             raise self._gen_epoch_error
 
     def _reset_state(self):
-        self._num_unarrived_splits_at_barrier = self._n
+        self._unarrived_splits = set(range(self._n))
         self._finished_splits.clear()
         self._batch_readers = self._next_batch_readers
         self._next_batch_readers = set()
@@ -411,6 +412,8 @@ class SplitCoordinator:
         """
         start_time = time.perf_counter()
         with self._lock:
+            if self._shutdown_error is not None:
+                raise RuntimeError(self._shutdown_error)
             if epoch_id != self._cur_epoch:
                 raise ValueError(
                     "Invalid iterator: the dataset has moved on to another epoch."
@@ -450,6 +453,8 @@ class SplitCoordinator:
 
             with self._lock:
                 # A prefetched get can outlive its reader or epoch.
+                if self._shutdown_error is not None:
+                    raise RuntimeError(self._shutdown_error)
                 if (
                     epoch_id != self._cur_epoch
                     or output_split_idx in self._finished_splits
@@ -498,6 +503,8 @@ class SplitCoordinator:
         except streaming_executor_state.OutputSplitFinished:
             return None
         except StopIteration:
+            if self._shutdown_error is not None:
+                raise RuntimeError(self._shutdown_error)
             logger.debug(
                 f"Split {output_split_idx} epoch {epoch_id} finished, dispatched "
                 f"{num_rows_dispatched} rows."
@@ -615,9 +622,14 @@ class SplitCoordinator:
         """Shuts down the internal data executor."""
         logger.debug(f"Shutting down executor (epoch={self._cur_epoch}).")
         with self._lock:
-            # Call shutdown on the executor
-            if self._current_executor is not None:
-                self._current_executor.shutdown(force=False)
+            replicated = self._consumers_per_split > 1
+            if replicated:
+                self._shutdown_error = "Owner closed the replicated streaming split"
+                self._next_bundle.clear()
+                self._client_prefetched_bytes.clear()
+            executor = self._current_executor
+        if executor is not None:
+            executor.shutdown(force=replicated)
 
     def notify_split_finished(self, epoch_id: int, split_idx: int) -> None:
         """Called by a split iterator when it stops consuming for ``epoch_id``.
@@ -673,14 +685,21 @@ class SplitCoordinator:
                 f"{self._cur_epoch + 1}."
             )
             starting_epoch = self._cur_epoch
+            if self._shutdown_error is not None:
+                raise RuntimeError(self._shutdown_error)
+            if split_idx not in self._unarrived_splits:
+                raise ValueError(
+                    f"Invalid reader {split_idx} or reader already joined this epoch"
+                )
+            self._unarrived_splits.remove(split_idx)
             if for_batches and self._consumers_per_split > 1:
                 self._next_batch_readers.add(split_idx)
-            self._num_unarrived_splits_at_barrier -= 1
 
         start_time = time.time()
         while (
             self._cur_epoch == starting_epoch
-            and self._num_unarrived_splits_at_barrier != 0
+            and self._unarrived_splits
+            and self._shutdown_error is None
         ):
             if time.time() - start_time > BLOCKED_CLIENT_WARN_TIMEOUT:
                 if log_once(f"stream_split_blocked_{split_idx}_{starting_epoch}"):

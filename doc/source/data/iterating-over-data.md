@@ -358,7 +358,10 @@ results = tune.Tuner(
 assert [result.metrics["rows"] for result in results] == [32, 32]
 ```
 
-All readers must start each epoch, and a reader that stops early can stall
-its peers. After both trials finish reading, you can pass the same
-iterators to the next pair. Each pair starts a fresh execution from the beginning.
+Schedule all readers together for each epoch. A slow reader can throttle its peers.
+When a reader closes its iterator early, its peers can finish the current epoch.
+If a trial never joins or its process dies before closing its iterator, peers can
+wait indefinitely. In that case, stop the group and create a fresh split.
+After both trials finish normally, you can pass the same iterators to the next
+pair. Each pair starts a new epoch from the beginning.
 Replicated splits currently require the default Ray Data execution backend.

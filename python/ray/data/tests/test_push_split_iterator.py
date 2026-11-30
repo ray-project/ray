@@ -127,6 +127,7 @@ class _Consumer(PushSplitReceiverMixin):
         delay_s: float = 0.0,
         max_rows: Optional[int] = None,
         prefetch_batches: int = 4,
+        shuffle_seed: Optional[int] = None,
     ) -> None:
         assert self._thread is None or not self._thread.is_alive()
         self._result = None
@@ -136,7 +137,12 @@ class _Consumer(PushSplitReceiverMixin):
                 batches = []
                 rows = 0
                 for batch in self._it.iter_batches(
-                    batch_size=batch_size, prefetch_batches=prefetch_batches
+                    batch_size=batch_size,
+                    prefetch_batches=prefetch_batches,
+                    local_shuffle_buffer_size=2 * batch_size
+                    if shuffle_seed is not None
+                    else None,
+                    local_shuffle_seed=shuffle_seed,
                 ):
                     rows += len(batch["id"])
                     batches.append(batch["id"].tolist())
@@ -218,7 +224,7 @@ def test_tensor_parallel_shards(ray_start_regular_shared, push):
 
     for epoch in (1, 2):
         # One rank exits early, then rejoins for the next full epoch.
-        options = [{"batch_size": 3} for _ in readers]
+        options = [{"batch_size": 3, "shuffle_seed": 42} for _ in readers]
         if epoch == 1:
             options[0]["max_rows"] = 3
         a, b, c, d = [r["batches"] for r in _run_epochs(consumers, options)]
@@ -227,6 +233,52 @@ def test_tensor_parallel_shards(ray_start_regular_shared, push):
         assert sum(map(len, b)) == sum(map(len, c)) == 16
         assert sorted(i for batch in b + c for i in batch) == list(range(32))
         assert ray.get(counter.get.remote()) == 32 * epoch
+
+
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("at_barrier", [False, True])
+def test_replicated_owner_shutdown_wakes_readers(
+    ray_start_regular_shared, push, at_barrier
+):
+    # pyrefly: ignore[no-matching-overload]  # Actor concurrency is a supported option.
+    @ray.remote(num_cpus=0, max_concurrency=2)
+    class Reader(PushSplitReceiverMixin):
+        def first(self, shard):
+            self.batches = iter(shard.iter_batches(batch_size=1, prefetch_batches=0))
+            return len(next(self.batches)["id"])
+
+        def drain(self):
+            return sum(len(batch["id"]) for batch in self.batches)
+
+    ds = ray.data.range(1000, override_num_blocks=20)
+    shards = (
+        streaming_split_push_based(ds, 1, consumers_per_split=2)
+        if push
+        else ds.streaming_split(1, consumers_per_split=2)
+    )
+    # Both concrete split iterators expose their coordinator internally.
+    shard: Any = shards[0]
+    coord = shard._coord_actor
+    # pyrefly: ignore[missing-attribute]  # @ray.remote adds ActorClass.remote
+    ranks = [Reader.remote() for _ in shards]
+    first = ranks[0].first.remote(shards[0])
+    if at_barrier:
+
+        def waiting(c):
+            return bool(c._next_consumers) if push else 0 not in c._unarrived_splits
+
+        wait_for_condition(
+            lambda: ray.get(coord.__ray_call__.remote(waiting)), timeout=30
+        )
+    else:
+        assert ray.get([first, ranks[1].first.remote(shards[1])], timeout=30) == [1, 1]
+        ray.kill(ranks[1])
+    ray.get(coord.shutdown_executor.remote(), timeout=15)
+    with pytest.raises(RuntimeError, match="Owner closed"):
+        ray.get(first if at_barrier else ranks[0].drain.remote(), timeout=15)
+    if push and not at_barrier:
+        state: Any = ray.get(coord.debug_state.remote(), timeout=15)
+        assert not any(state["unconsumed_refs"].values())
 
 
 def test_push_split_early_exit_then_full_epoch(ray_start_regular_shared):
