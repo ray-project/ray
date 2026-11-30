@@ -92,11 +92,22 @@ class _Pool:
 
 
 class _Op:
-    def __init__(self, name, pool=None, *, held=False, completed=False, cooling=False):
+    def __init__(
+        self,
+        name,
+        pool=None,
+        *,
+        held=False,
+        completed=False,
+        no_more_tasks=False,
+        cooling=False,
+    ):
         self.name = name
         self._pool = pool or _Pool()
         self.pending_first_input = held
         self.completed = completed
+        # Launches no more tasks, with tasks possibly still in flight.
+        self.no_more_tasks = no_more_tasks
         # Read by ``_policy``, which starts the op cooling.
         self.cooling = cooling
         self.input_dependencies = []
@@ -109,6 +120,9 @@ class _Op:
 
     def awaiting_first_input(self):
         return self.pending_first_input
+
+    def will_launch_no_more_tasks(self):
+        return self.no_more_tasks or self.completed
 
     def has_completed(self):
         return self.completed
@@ -130,10 +144,26 @@ class _Op:
         }
 
 
-def _op(name, *, held=False, completed=False, cooling=False, **pool) -> Any:
+def _op(
+    name,
+    *,
+    held=False,
+    completed=False,
+    no_more_tasks=False,
+    cooling=False,
+    **pool,
+) -> Any:
     """An op over a ``_Pool(**pool)``: ``held`` until its first input,
-    ``completed``, or ``cooling`` once ``_policy`` builds its statuses."""
-    return _Op(name, _Pool(**pool), held=held, completed=completed, cooling=cooling)
+    ``completed``, launching ``no_more_tasks`` with tasks still in flight, or
+    ``cooling`` once ``_policy`` builds its statuses."""
+    return _Op(
+        name,
+        _Pool(**pool),
+        held=held,
+        completed=completed,
+        no_more_tasks=no_more_tasks,
+        cooling=cooling,
+    )
 
 
 def _bottleneck_snapshot(
@@ -414,13 +444,24 @@ def _one_op_snapshot(op, shares, severity) -> Snapshot:
     )
 
 
-def test_decide_op_releases_a_completed_pool():
-    op = _op("op", current=3, completed=True)
+@pytest.mark.parametrize(
+    "op_kwargs",
+    [
+        pytest.param(dict(completed=True), id="completed"),
+        # Tasks still in flight, nothing left to launch, and min size above
+        # zero: the pool still goes, and busy actors drain.
+        pytest.param(dict(no_more_tasks=True, min_size=2), id="no-more-tasks"),
+    ],
+)
+def test_decide_op_releases_the_pool_once_no_more_tasks_launch(op_kwargs):
+    op = _op("op", current=3, **op_kwargs)
     policy, _ = _policy([op])
     decision = policy.decide_op(op=op, ctx=_ctx([op]))
     assert (decision.rule, decision.request) == (
         OpRule.RELEASE_POOL,
-        ActorPoolScalingRequest(delta=-3, force=True, reason="operator completed"),
+        ActorPoolScalingRequest(
+            delta=-3, force=True, reason="operator launches no more tasks"
+        ),
     )
 
 

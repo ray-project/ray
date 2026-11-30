@@ -24,7 +24,9 @@ Statuses (``OpStatus``; each carries an ``OpStatusKind`` tag)
                           before the upscale. A downscale cools from the
                           decision: draining actors are not measured, so the
                           window describes the new size at once.
-    Completed             Done. Derived from ``op.has_completed()``.
+    Completed             Launches no more tasks. Derived from
+                          ``op.will_launch_no_more_tasks()``; in-flight
+                          tasks may still be running.
 
 Initial status: ``Held(0)`` for an op awaiting its first input when the sizer
 is built, else ``Active``.
@@ -171,7 +173,7 @@ class OpStatusMachine:
     # --- queries ----------------------------------------------------------
 
     def status(self, op: "ExperimentalActorPoolMapOperator") -> OpStatus:
-        if op.has_completed():
+        if op.will_launch_no_more_tasks():
             return _COMPLETED
         return self._status.get(op, _ACTIVE)
 
@@ -184,7 +186,7 @@ class OpStatusMachine:
         return frozenset(
             op
             for op, s in self._status.items()
-            if s.kind is kind and not op.has_completed()
+            if s.kind is kind and not op.will_launch_no_more_tasks()
         )
 
     def released_holds(
@@ -214,7 +216,7 @@ class OpStatusMachine:
         landed: LandedUpscales = {}
         self._released_holds = {}
         for op, status in list(self._status.items()):
-            if op.has_completed():
+            if op.will_launch_no_more_tasks():
                 del self._status[op]
             elif isinstance(status, Held) and not op.awaiting_first_input():
                 if status.by_node:
@@ -266,7 +268,7 @@ class OpStatusMachine:
     ) -> None:
         """Move ``op`` to ``to``, or raise if the table does not allow it. A
         completed op is left alone: its status is derived from the op."""
-        if op.has_completed():
+        if op.will_launch_no_more_tasks():
             return
         current = self._status.get(op, _ACTIVE)
         if current == to:

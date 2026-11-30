@@ -608,13 +608,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
     @override
     def wait_for_min_actors(self) -> None:
-        """Block until the pool's initial actors are up.
+        """Block until the pool's pending actors are up.
 
-        Always on for this backend. An explicit ``wait_for_min_actors_s`` (> 0)
-        is a hard deadline; otherwise the deadline scales with the number of
-        actors waited on (see ``wait_for_min_actors_budget_s``) and the wait
-        aborts as soon as actor startup stalls, so a wedged pool fails fast no
-        matter how large its budget is.
+        Under this backend only the base ``start()`` calls it, before the sizer
+        creates any actor, so it returns at once. An explicit
+        ``wait_for_min_actors_s`` (> 0) is a hard deadline; otherwise the
+        deadline scales with the number of actors waited on (see
+        ``wait_for_min_actors_budget_s``) and the wait aborts as soon as actor
+        startup stalls, so a wedged pool fails fast no matter how large its
+        budget is.
         """
         refs = self._actor_pool.get_pending_actor_refs()
         if not refs:
@@ -747,12 +749,16 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         slice, like a GPU op on a cluster with no GPU node yet, would never
         get a node.
 
-        A completed op reports only its actors. So does an op in a placement
-        group: the sizer creates its actors without checking room in the
-        slice, and Ray's autoscaler sees a pending placement group directly.
+        An op that launches no more tasks reports only its actors. So does an
+        op in a placement group: the sizer creates its actors without
+        checking room in the slice, and Ray's autoscaler sees a pending
+        placement group directly.
         """
         requests = super().get_resource_requests()
-        if self.has_completed() or self.placement_constraint().is_pg_managed:
+        if (
+            self.will_launch_no_more_tasks()
+            or self.placement_constraint().is_pg_managed
+        ):
             return requests
         missing = self.actor_pool.min_size() - self.actor_pool.total_size()
         if missing > 0:
@@ -1777,7 +1783,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
         info = self.get_actor_info()
-        if info.running == 0 or info.pending > 0:
+        # Draining actors count: once the op launches no more tasks its whole
+        # pool drains, and the tasks still in flight need their outputs pulled.
+        if info.running + info.draining == 0 or info.pending > 0:
             return False
         if not self._data_tasks:
             return False
@@ -1787,7 +1795,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # pool; the actor-denominated pair reads blocked < running there and
         # would disable the hatch at exactly the state it exists for.
         blocked, active = self.output_backpressured_fraction()
-        return blocked == active
+        return active > 0 and blocked == active
 
     def output_backpressured_fraction(self) -> Tuple[int, int]:
         """(blocked, active) data-task counts for output backpressure.

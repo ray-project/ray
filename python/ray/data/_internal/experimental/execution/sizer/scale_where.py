@@ -300,9 +300,10 @@ def place_downscales(
         # The delta is the net change to the LIVE (non-draining) pool;
         # draining actors are already excluded from the view.
         view = views[op]
-        if op.has_completed():
-            # Completed op (execution finished, outputs taken): the whole pool
-            # goes, running and pending alike -- no placement trade-off.
+        if op.will_launch_no_more_tasks():
+            # Completed op (launches no more tasks): the whole pool goes,
+            # running and pending alike -- no placement trade-off. Busy actors
+            # drain, so their in-flight tasks still finish.
             pending_ids = list(view.untargeted_pending_ids)
             nodes = [
                 node_id for node_id, ids in view.victim_ids_by_node.items() for _ in ids
