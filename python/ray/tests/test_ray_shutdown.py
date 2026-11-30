@@ -305,26 +305,22 @@ def test_head_node_down(short_gcs_publish_timeout, ray_start_cluster):
     cluster.wait_for_nodes()
 
     # Start a driver.
-    driver = """
+    num_cpus = 2 * (1 + num_worker_nodes)
+    driver = f"""
+import time
 import ray
-ray.init(address="{}")
+ray.init(address="{cluster.address}")
 @ray.remote
 def f():
-    import time
     time.sleep(100)
 
-num_cpus = int(ray.available_resources()["CPU"])
-tasks = [f.remote() for _ in range(num_cpus)]
-import time
+tasks = [f.remote() for _ in range({num_cpus})]
 time.sleep(100)
-""".format(
-        cluster.address
-    )
+"""
 
     p = run_string_as_driver_nonblocking(driver)
     # A worker that is still starting up when the cluster dies can take 30s or
     # more to exit, so remove the head only once every task is running.
-    num_cpus = 2 * (1 + num_worker_nodes)
     wait_for_condition(
         lambda: num_processes_running_task("f") == num_cpus, timeout=WAIT_TIMEOUT
     )
