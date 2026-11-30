@@ -6,7 +6,7 @@ from typing import List
 
 import ray
 from ray._common.network_utils import build_address
-from ray._common.test_utils import fetch_prometheus_metrics
+from ray._common.test_utils import fetch_prometheus
 from ray._private.memory_monitor import MemoryMonitor, get_top_n_memory_usage
 from ray.job_submission import JobStatus, JobSubmissionClient
 
@@ -22,8 +22,12 @@ def get_agent_uss_bytes() -> List[float]:
         for node in ray.nodes()
         if node["Alive"]
     ]
-    samples = fetch_prometheus_metrics(addresses).get("ray_component_uss_bytes", [])
-    return [s.value for s in samples if s.labels.get("Component") == "agent"]
+    _, _, samples = fetch_prometheus(addresses, timeout=30)
+    return [
+        s.value
+        for s in samples
+        if s.name == "ray_component_uss_bytes" and s.labels.get("Component") == "agent"
+    ]
 
 
 if __name__ == "__main__":
