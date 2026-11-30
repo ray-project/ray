@@ -185,11 +185,9 @@ def test_streaming_repartition_ref_bundler(target, in_bundles, expected_row_coun
         output_values == expected_values
     ), f"Output values {output_values} don't match expected {expected_values}"
 
-    # Verify get_next_with_original tracks all non-empty original bundles
-    # (empty bundles are accumulated separately and have no originals)
-    non_empty_bundles = [b for b in bundles if b.num_rows() > 0]
-    assert len(all_original_bundles) == len(non_empty_bundles)
-    for orig, expected in zip(all_original_bundles, non_empty_bundles):
+    # Metrics must dequeue every original input, including zero-row bundles.
+    assert len(all_original_bundles) == len(bundles)
+    for orig, expected in zip(all_original_bundles, bundles):
         assert orig is expected
 
 
@@ -568,8 +566,9 @@ def test_empty_bundle_merges_with_previous_pending():
     # The two empty bundles merged into the [1,2] pending bundle,
     # then [3] arrived pushing total to 3 → ready bundle built.
     assert bundler.has_next()
-    out = bundler.get_next()
+    out, originals = bundler.get_next_with_original()
     assert out.num_rows() == 3
+    assert [id(b) for b in originals] == [id(b) for b in bundles]
     # Should have 4 blocks: [1,2], [], [], [3]
     assert len(out.block_refs) == 4
 
@@ -588,8 +587,9 @@ def test_empty_bundle_no_previous_pending():
 
     # Two empties merged together in pending, then [1,2] triggers ready.
     assert bundler.has_next()
-    out = bundler.get_next()
+    out, originals = bundler.get_next_with_original()
     assert out.num_rows() == 2
+    assert [id(b) for b in originals] == [id(b) for b in bundles]
     # 3 blocks: [], [], [1,2]
     assert len(out.block_refs) == 3
 
@@ -611,8 +611,9 @@ def test_empty_bundle_only():
     bundler.finalize()
     assert bundler.has_next()
 
-    out = bundler.get_next()
+    out, originals = bundler.get_next_with_original()
     assert out.num_rows() == 0
+    assert [id(b) for b in originals] == [id(b) for b in bundles]
     assert len(out.block_refs) == 2
 
     assert not bundler.has_next()
