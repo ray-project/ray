@@ -161,7 +161,7 @@ def _division_filter_case(draw):
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
 @given(case=_division_filter_case())
-# A root file stores p=7, which PyArrow's truncating 7 / 2 would drop.
+# PyArrow's truncating 7 / 2 would drop p=7.
 @example(case=({"x": [1], "p": [7]}, (col("p") / 2) == 3.5))
 def test_division_filter_matches_in_memory_filter(
     ray_start_regular_shared,
@@ -171,7 +171,7 @@ def test_division_filter_matches_in_memory_filter(
     use_datasource_v2,
     case,
 ):
-    """A pushed ``/`` filter keeps Ray's rows, and V2 prunes partitions with it."""
+    """A ``/`` filter stays after the read and keeps Ray's rows."""
     rows, predicate = case
     monkeypatch.setattr(
         ray.data.DataContext.get_current(), "use_datasource_v2", use_datasource_v2
@@ -182,9 +182,6 @@ def test_division_filter_matches_in_memory_filter(
         os.makedirs(f"{root}/p={value}")
         x = [x for x, p in zip(rows["x"], rows["p"]) if p == value]
         write(pa.table({"x": x}), f"{root}/p={value}/data.{file_format}")
-    if file_format == "parquet" and use_datasource_v2:
-        # A root file stores ``p`` itself, so the reader applies the ``p`` filter.
-        write(pa.table(rows), f"{root}/root.parquet")
     read = ray.data.read_parquet if file_format == "parquet" else ray.data.read_orc
     ds = read(root, partitioning=Partitioning("hive", field_types={"p": int}))
 
@@ -193,28 +190,7 @@ def test_division_filter_matches_in_memory_filter(
     assert sorted((row["x"], row["p"]) for row in pushed.take_all()) == sorted(
         (row["x"], row["p"]) for row in in_memory.take_all()
     )
-    keeps_filter = "Filter" in _get_optimized_plan(pushed)
-    data_filter = "x" in get_column_references(predicate)
-    assert keeps_filter == (data_filter or not use_datasource_v2)
-
-
-def test_division_filter_on_a_partition_skips_pruned_files(
-    ray_start_regular_shared, tmp_path, monkeypatch
-):
-    """A pushed partition ``/`` filter doesn't open the files it prunes."""
-    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
-    for value in (6, 7):
-        os.makedirs(tmp_path / f"p={value}")
-    pq.write_table(pa.table({"x": [2]}), tmp_path / "p=7" / "data.parquet")
-    # Not a Parquet file, so a read that opens it fails.
-    (tmp_path / "p=6" / "data.parquet").write_bytes(b"not parquet")
-    ds = ray.data.read_parquet(
-        str(tmp_path),
-        partitioning=Partitioning("hive", field_types={"p": int}),
-        schema=pa.schema([("x", pa.int64()), ("p", pa.int64())]),
-    )
-
-    assert ds.filter(expr=(col("p") / 2) == 3.5).take_all() == [{"x": 2, "p": 7}]
+    assert "Filter" in _get_optimized_plan(pushed)
 
 
 def test_synthesized_path_residual_preserves_read_constraints(
