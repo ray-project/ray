@@ -769,6 +769,7 @@ def _fallback_aggregating_transformer(
             raw = SortAggregateTaskSpec._prune_unused_columns(
                 block, sort_key, aggregation_fns
             )
+            assert isinstance(raw, pa.Table), type(raw)
             return raw.append_column(raw_marker, pa.nulls(raw.num_rows, pa.null()))
 
         pruned_block = SortAggregateTaskSpec._prune_unused_columns(
