@@ -7,9 +7,9 @@ projected schema, row filter) and creates one ``IcebergFileReader`` per task.
 It takes column pruning, the limit and filters: pruned columns are reprojected
 in the order asked for, the limit is handed to the reader, and a filter is
 split at its ``&`` (``iceberg_filter_pushdown.split_predicate``). Parts Iceberg
-can evaluate go into ``ArrowScan``'s row filter; float parts whose NaN rows
-PyArrow's statistics could drop are applied by the reader after the read, so
-their columns are read too; the rest stay in a ``Filter`` above the read.
+can evaluate as Ray does go into ``ArrowScan``'s row filter; the rest are
+applied by the reader after the read, so their columns are read too. No
+``Filter`` stays above the read.
 
 With no filter or limit, it reports the pinned snapshot's row count from the
 snapshot summary, so ``count()`` runs no task.

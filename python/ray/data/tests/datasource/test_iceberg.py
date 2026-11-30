@@ -1381,15 +1381,13 @@ def test_predicate_pushdown_complex_expression():
 
 
 def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
-    """A predicate Iceberg cannot express must still be applied, above the read.
+    """A predicate Iceberg cannot express is still applied, inside the V2 read.
 
     Iceberg's expression language has no arithmetic, so ``col_a * 2 <= 100``
-    has no equivalent to push. What must not happen is the predicate being
-    dropped: whatever the scanner declines to take has to come back as a
-    ``Filter``, or the read returns rows the user filtered out.
+    has no equivalent to push. V2's reader applies it after reading each file,
+    so no ``Filter`` stays above the read.
 
-    Not a parity test: V1 has no residual mechanism at all, so it raises on the
-    whole query rather than filtering above the read. Pinned here so that the
+    Not a parity test: V1 raises on the whole query. Pinned here so that the
     difference is deliberate and so V1's behaviour cannot change unnoticed.
     """
     ds = ray.data.read_iceberg(
@@ -1404,11 +1402,7 @@ def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
         return
 
     result = filtered_ds.to_pandas()
-
-    # Only the arithmetic part stays above the read; ``col_c >= 3`` is pushed.
-    optimized_plan = LogicalOptimizer().optimize(filtered_ds._logical_plan)
-    (filter_op,) = [op for op in _walk(optimized_plan.dag) if isinstance(op, Filter)]
-    assert filter_op.predicate_expr.structurally_equals(col("col_a") * 2 <= 100)
+    _assert_filter_placement(LogicalOptimizer().optimize(filtered_ds._logical_plan))
 
     sql_catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
     expected = sql_catalog.load_table(f"{_DB_NAME}.{_TABLE_NAME}").scan().to_pandas()
@@ -4884,6 +4878,41 @@ class TestIcebergDatasourceV2:
         assert rows_same(ds.to_pandas(), expected)
         assert ds.count() == len(expected)
 
+    @pytest.mark.parametrize("one_file_per_call", [True, False])
+    @pytest.mark.parametrize(
+        "predicate",
+        [
+            col("f") < col("x"),
+            col("x") * 2 > 2,
+            (col("f") > 0.15) & (col("x") + 1 >= 3),
+            col("x") >= 1.5,
+        ],
+        ids=["column_vs_column", "arithmetic", "mixed", "float_literal_on_long"],
+    )
+    def test_filter_with_no_iceberg_form_runs_in_the_reader(
+        self, restore_data_context, nan_null_iceberg_table, predicate, one_file_per_call
+    ):
+        """A filter Iceberg can't express leaves no ``Filter`` above the read.
+
+        The reader applies it with Ray's evaluator, so the rows and count are
+        Ray's, and a limit counts rows after it.
+        """
+        identifier, full_table = nan_null_iceberg_table
+        restore_data_context.use_datasource_v2 = True
+        restore_data_context.iceberg_config.read_file_tasks_sequentially = (
+            one_file_per_call
+        )
+        ds = read_iceberg(
+            table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+        ).filter(expr=predicate)
+
+        _assert_filter_placement(LogicalOptimizer().optimize(ds._logical_plan))
+        expected = BlockAccessor.for_block(full_table).filter(predicate).to_pandas()
+        assert 0 < len(expected) < full_table.num_rows
+        assert rows_same(ds.to_pandas(), expected)
+        assert ds.count() == len(expected)
+        assert ds.limit(1).count() == 1
+
     def test_after_read_filter_columns_are_dropped(
         self, restore_data_context, nan_null_iceberg_table
     ):
@@ -4920,25 +4949,6 @@ class TestIcebergDatasourceV2:
         rows = ds.take_all()
         assert len(rows) == 2
         assert all(row["f"] != 0.1 for row in rows)
-
-    def test_filter_that_does_not_bind_stays_above_the_read(self, restore_data_context):
-        """``col_a >= 1.5`` on an ``int`` column fails Iceberg's bind, so Ray keeps it."""
-        restore_data_context.use_datasource_v2 = True
-        predicate = (col("col_c") >= 3) & (col("col_a") >= 1.5)
-        ds = read_iceberg(
-            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
-            catalog_kwargs=_CATALOG_KWARGS.copy(),
-        ).filter(expr=predicate)
-
-        optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
-        (filter_op,) = [
-            op for op in _walk(optimized_plan.dag) if isinstance(op, Filter)
-        ]
-        assert filter_op.predicate_expr.structurally_equals(col("col_a") >= 1.5)
-        expected = self._load_table().scan().to_pandas()
-        expected = expected[(expected["col_c"] >= 3) & (expected["col_a"] >= 1.5)]
-        assert len(expected) > 0
-        assert rows_same(ds.to_pandas(), expected)
 
     def test_count_is_answered_from_the_snapshot_summary(self, restore_data_context):
         """``count()`` reads the snapshot's ``total-records`` and runs no task."""

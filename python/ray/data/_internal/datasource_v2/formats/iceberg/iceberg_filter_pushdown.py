@@ -4,27 +4,26 @@ A pushed predicate is split at its top-level ``&`` and each part goes to one of
 three places (``split_predicate``):
 
 - ``scan``: PyIceberg plans files with it and ``ArrowScan`` filters rows with it.
-- ``after_read``: PyIceberg plans files with it, and the reader applies it with
-  Ray's own evaluator after ``ArrowScan``. These are the float parts that
-  ``is_statistics_safe`` rejects, like ``~(col("f") < 1.0)``: Iceberg's file
-  bounds and PyArrow's row-group statistics both leave NaN out, so either can
-  drop a NaN row Ray keeps. For planning, ``to_iceberg_filter`` adds
-  ``| is_nan(f)``, so Iceberg's NaN counts still prune files exactly (a count
-  of 0 skips the file; 1 or a missing count reads it). PyArrow has no such
-  count, so ``ArrowScan`` never sees these parts.
-- ``residual``: parts Iceberg can't express (``col("x") * 2 > 10``) or bind
-  (``col("id") >= 1.5`` on a ``long``). A ``Filter`` above the read keeps them.
+- ``after_read``: the reader applies it with Ray's own evaluator after the
+  file is read, so the rows are Ray's whatever the part is. Three kinds:
 
-Two more cases follow from how PyIceberg binds a literal to a column's type:
+  - Float parts ``is_statistics_safe`` rejects, like ``~(col("f") < 1.0)``:
+    Iceberg's file bounds and PyArrow's row-group statistics both leave NaN
+    out, so either can drop a NaN row Ray keeps.
+  - Parts on a column whose type was widened. Its old files hold the old
+    type, and PyIceberg keeps their null rows for ``!=`` when the literal
+    only fits the new type.
+  - Parts Iceberg can't express (``col("x") * 2 > 10``, ``col("a") > col("b")``)
+    or bind (``col("id") >= 1.5`` on a ``long``), and parts whose literal is
+    outside the column's type (``col("i") < 2**40`` on an ``int``), which
+    PyIceberg binds to always-true or always-false.
 
-- A literal outside the column's type (``col("i") < 2**40`` on an ``int``)
-  binds to always-true or always-false, which keeps null rows or drops ``inf``.
-  The part stays ``residual``.
-- A column whose type was widened holds files of the old type, and PyIceberg
-  keeps their null rows for ``!=`` when the literal only fits the new type.
-  Planning still never drops a matching file, so the part goes to
-  ``after_read``. Before PyIceberg 0.12 planning such a part fails, so there it
-  stays ``residual``.
+  PyIceberg still plans files with the ``planned`` ones: the first kind, with
+  ``| is_nan(f)`` added so its NaN counts prune files exactly, and the second
+  from PyIceberg 0.12 on (earlier versions fail planning it). The third kind
+  prunes nothing.
+- ``residual``: a part naming a column the table doesn't have. A ``Filter``
+  above the read keeps it, and raises there.
 
 Not handled: a file added with ``add_files`` can store a column at a narrower
 type with no schema change, and ``ArrowScan`` then answers a literal outside
@@ -80,6 +79,8 @@ class IcebergFilterParts:
 
     scan: List[Expr]
     after_read: List[Expr]
+    # The ``after_read`` parts PyIceberg also plans files with.
+    planned: List[Expr]
     residual: List[Expr]
 
 
@@ -97,24 +98,29 @@ def split_predicate(
         The parts, grouped by where each one runs.
     """
     schema = table_metadata.schema()
+    column_names = {field.name for field in schema.columns}
     float_columns = _float_column_names(schema)
     widened_columns = _widened_column_names(table_metadata, case_sensitive)
-    parts = IcebergFilterParts(scan=[], after_read=[], residual=[])
+    parts = IcebergFilterParts(scan=[], after_read=[], planned=[], residual=[])
     for part in flatten_predicate_chain(predicate, Operation.AND):
         names = set(get_column_references(part))
-        if not case_sensitive:
-            names = {name.lower() for name in names}
-        if _translate(part, schema=schema, case_sensitive=case_sensitive) is None:
+        folded = names if case_sensitive else {name.lower() for name in names}
+        widened = bool(folded & widened_columns)
+        translates = (
+            _translate(part, schema=schema, case_sensitive=case_sensitive) is not None
+        )
+        if not translates and not names <= column_names:
             parts.residual.append(part)
-        elif names & widened_columns:
-            if _plans_widened_columns():
-                parts.after_read.append(part)
-            else:
-                parts.residual.append(part)
-        elif is_statistics_safe(predicate=part, float_columns=float_columns):
+        elif (
+            translates
+            and not widened
+            and is_statistics_safe(predicate=part, float_columns=float_columns)
+        ):
             parts.scan.append(part)
         else:
             parts.after_read.append(part)
+            if translates and (not widened or _plans_widened_columns()):
+                parts.planned.append(part)
     return parts
 
 
@@ -130,7 +136,7 @@ def to_iceberg_filter(
 
     Args:
         row_filter: ``read_iceberg``'s own filter.
-        parts: Parts ``split_predicate`` put in ``scan`` or ``after_read``.
+        parts: Parts ``split_predicate`` put in ``scan`` or ``planned``.
         schema: The table schema the filter binds to.
         case_sensitive: Whether column names match case-sensitively.
         nan_safe: Add ``| is_nan(f)`` for each float column a part names, so

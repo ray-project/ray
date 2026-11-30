@@ -432,7 +432,7 @@ class IcebergFileIndexer(FileIndexer):
             )
             row_filter = to_iceberg_filter(
                 row_filter,
-                parts.after_read,
+                parts.planned,
                 schema=schema,
                 case_sensitive=case_sensitive,
                 nan_safe=True,
