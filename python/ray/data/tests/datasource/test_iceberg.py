@@ -3917,7 +3917,6 @@ class TestIcebergDatasourceV2:
             manifest_from_scan_tasks,
             scan_tasks_from_manifest,
         )
-
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
             _get_empty_projection_schema,
         )
