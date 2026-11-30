@@ -7,7 +7,7 @@ from collections import Counter
 from contextlib import contextmanager
 from copy import copy
 from functools import partial
-from typing import Iterator, List, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 import httpx
 import pytest
@@ -671,6 +671,64 @@ def test_deploy_does_not_affect_dynamic_apps(serve_instance):
     client.deploy_apps(config)
 
     wait_for_condition(lambda: "declarative-app-2" not in serve.status().applications)
+
+
+def _two_app_config(config_id: Optional[str] = None) -> ServeDeploySchema:
+    return ServeDeploySchema(
+        applications=[
+            ServeApplicationSchema(
+                name=name,
+                route_prefix=f"/{name}",
+                import_path="ray.serve.tests.test_config_files.world.DagNode",
+            )
+            for name in ["app1", "app2"]
+        ],
+        config_id=config_id,
+    )
+
+
+def test_delete_declarative_app_not_recovered_after_controller_restart(
+    serve_instance,
+):
+    """`serve.delete` removes a declarative app from the saved config."""
+    client = serve_instance
+    client.deploy_apps(_two_app_config(config_id="c1"), _blocking=True)
+    app2_config = ray.get(client._controller.get_app_configs.remote())["app2"]
+
+    serve.delete("app1")
+    assert ray.get(client._controller.get_app_configs.remote()) == {"app2": app2_config}
+
+    old_pid = ray.get(client._controller.get_pid.remote())
+    ray.kill(client._controller, no_restart=False)
+    wait_for_condition(lambda: ray.get(client._controller.get_pid.remote()) != old_pid)
+
+    wait_for_condition(check_running, app_name="app2")
+    assert "app1" not in serve.status().applications
+    assert ray.get(client._controller.get_app_configs.remote()) == {"app2": app2_config}
+    details = ray.get(client._controller.get_serve_instance_details.remote())
+    assert details["applied_config_id"] == "c1"
+
+
+def test_delete_declarative_app_does_not_redeploy_other_apps(serve_instance):
+    """Deleting one declarative app leaves the others' replicas untouched."""
+    client = serve_instance
+    client.deploy_apps(_two_app_config(), _blocking=True)
+
+    def app2_state():
+        app2 = ray.get(client._controller.get_serve_instance_details.remote())[
+            "applications"
+        ]["app2"]
+        replica_ids = {
+            replica["replica_id"]
+            for deployment in app2["deployments"].values()
+            for replica in deployment["replicas"]
+        }
+        return app2["last_deployed_time_s"], replica_ids
+
+    before = app2_state()
+    assert before[1]
+    serve.delete("app1")
+    assert app2_state() == before
 
 
 def test_change_route_prefix(serve_instance):

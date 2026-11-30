@@ -1124,6 +1124,11 @@ def delete(name: str, _blocking: bool = True):
 
     Deletes the app with all corresponding deployments.
 
+    If the app was deployed from a declarative config (for example, with
+    ``serve deploy``), it's also removed from the config saved by the
+    controller, so it isn't redeployed when the controller restarts. Remove it
+    from the config file too, or the next ``serve deploy`` deploys it again.
+
     Args:
         name: Name of the application to delete.
         _blocking: Whether to wait until the application is deleted.
