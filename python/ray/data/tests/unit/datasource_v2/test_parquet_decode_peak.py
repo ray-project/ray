@@ -443,7 +443,7 @@ def test_pin_leaves_out_the_columns_the_reader_appends():
             synthesized_columns=["path"],
             format_kwargs=options,
         )
-        return reader._pin(partition_values)
+        return reader._pin(partition_values, reader.read_schema)
 
     assert pin([x, year, path], {"year": "2024"}) == (pa.schema([x]), {})
     assert pin([x, year, path], {}) == (pa.schema([x, year]), {})

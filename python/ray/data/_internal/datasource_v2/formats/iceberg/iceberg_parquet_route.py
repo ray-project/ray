@@ -16,22 +16,36 @@ it when:
 - ``read_iceberg`` got no ``row_filter`` (it has no Ray form), the read is
   case-sensitive and it reads at least one column;
 - the table has no name mapping, which files added without field IDs need;
-- every column the read or its filter uses is a top-level primitive column
-  with the same field ID, name and type in every schema the table has had,
-  so every data file stores it under that name and type.
+- every column the read or its filter uses is a top-level column with the
+  same field ID, name and type in every schema the table has had, so every
+  data file stores it under that name and type. Neither its name nor any
+  nested in it may need escaping: PyIceberg and Java store ``a-b`` as
+  ``a_x2Db``, which a read by name misses.
 
-A file then takes it when it is Parquet, has no delete files and lives on the
-filesystem of the table's location. Every other file is listed and read
-through ``ArrowScan`` as before. Footer pruning and the Parquet reader's filter
-use only the predicate parts PyArrow's statistics handle
-(``iceberg_filter_pushdown``); Ray applies the rest after the read on both
-routes.
+A file then takes it when it is Parquet, lives on the filesystem of the table's
+location, has no delete files, and its manifest stats list every
+identity-partition column the read uses. A migrated file may leave that column
+out; ``ArrowScan`` fills it from the partition, Ray's reader would read nulls.
+Every other file is listed and read through ``ArrowScan`` as before. Footer
+pruning and the Parquet reader's filter use only the predicate parts PyArrow's
+statistics handle (``iceberg_filter_pushdown``); Ray applies the rest after the
+read on both routes.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, AbstractSet, Iterator, List, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 import pyarrow as pa
 
@@ -58,10 +72,22 @@ if TYPE_CHECKING:
 class IcebergParquetRoute:
     """Which of a read's files Ray's Parquet code lists and reads, and how."""
 
-    def __init__(self, *, filesystem: "FileSystem", scheme: str, netloc: str):
+    def __init__(
+        self,
+        *,
+        filesystem: "FileSystem",
+        scheme: str,
+        netloc: str,
+        io_properties: Mapping[str, str],
+        partition_sources: Dict[int, FrozenSet[int]],
+    ):
         self._filesystem = filesystem
         self._scheme = scheme
         self._netloc = netloc
+        # Give a scheme-less path the ``FileIO``'s default scheme, as its reads do.
+        self._io_properties = io_properties
+        # Per spec ID, the identity-partition columns the read uses.
+        self._partition_sources = partition_sources
 
     @classmethod
     def create(
@@ -98,9 +124,15 @@ class IcebergParquetRoute:
             return None
         if not all(_same_in_every_schema(table_metadata, name) for name in columns):
             return None
-        scheme, netloc, _ = PyArrowFileIO.parse_location(table_metadata.location)
+        scheme, netloc, _ = PyArrowFileIO.parse_location(
+            table_metadata.location, io.properties
+        )
         return cls(
-            filesystem=io.fs_by_scheme(scheme, netloc), scheme=scheme, netloc=netloc
+            filesystem=io.fs_by_scheme(scheme, netloc),
+            scheme=scheme,
+            netloc=netloc,
+            io_properties=io.properties,
+            partition_sources=_identity_partition_sources(table_metadata, columns),
         )
 
     def file_path(self, task: "FileScanTask") -> Optional[str]:
@@ -110,7 +142,15 @@ class IcebergParquetRoute:
 
         if task.file.file_format != FileFormat.PARQUET or task.delete_files:
             return None
-        scheme, netloc, path = PyArrowFileIO.parse_location(task.file.file_path)
+        value_counts = task.file.value_counts or {}
+        if any(
+            field_id not in value_counts
+            for field_id in self._partition_sources.get(task.file.spec_id, ())
+        ):
+            return None
+        scheme, netloc, path = PyArrowFileIO.parse_location(
+            task.file.file_path, self._io_properties
+        )
         if (scheme, netloc) != (self._scheme, self._netloc):
             return None
         return path
@@ -199,7 +239,7 @@ def read_routed_rows(
     )
 
     assert isinstance(io, PyArrowFileIO), type(io)
-    scheme, netloc, _ = PyArrowFileIO.parse_location(table_location)
+    scheme, netloc, _ = PyArrowFileIO.parse_location(table_location, io.properties)
     reader = ParquetFileReader(
         columns=columns,
         predicate=predicate,
@@ -212,7 +252,7 @@ def read_routed_rows(
 
 def _same_in_every_schema(table_metadata: "TableMetadata", name: str) -> bool:
     current = _top_level_field(table_metadata.schema(), name)
-    if current is None or not current.field_type.is_primitive:
+    if current is None or not _stored_unescaped(current):
         return False
     for schema in table_metadata.schemas:
         field = _top_level_field(schema, name)
@@ -223,6 +263,40 @@ def _same_in_every_schema(table_metadata: "TableMetadata", name: str) -> bool:
         ):
             return False
     return True
+
+
+def _stored_unescaped(field) -> bool:
+    """Whether writers store ``field`` and the fields nested in it under their
+    own names."""
+    from pyiceberg.schema import index_by_id, make_compatible_name
+
+    names = [field.name] + [f.name for f in index_by_id(field.field_type).values()]
+    return all(make_compatible_name(name) == name for name in names)
+
+
+def _identity_partition_sources(
+    table_metadata: "TableMetadata", columns: Sequence[str]
+) -> Dict[int, FrozenSet[int]]:
+    """Per spec ID, the field IDs of the identity-partition columns the read
+    uses."""
+    from pyiceberg.schema import index_by_id
+    from pyiceberg.transforms import IdentityTransform
+
+    schema = table_metadata.schema()
+    read_ids = set()
+    for name in columns:
+        field = schema.find_field(name)
+        read_ids.add(field.field_id)
+        read_ids.update(index_by_id(field.field_type))
+    return {
+        spec_id: frozenset(
+            field.source_id
+            for field in spec.fields
+            if isinstance(field.transform, IdentityTransform)
+            and field.source_id in read_ids
+        )
+        for spec_id, spec in table_metadata.specs().items()
+    }
 
 
 def _top_level_field(schema, name: str):
