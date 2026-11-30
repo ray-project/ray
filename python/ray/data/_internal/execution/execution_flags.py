@@ -66,8 +66,10 @@ PER_ACTOR_OBJECT_STORE_MAX_BYTES: int = env_integer(
 # The number of output blocks an actor can produce. If both the output bytes
 # and blocks limits are set, whichever is hit first wins.
 # NOTE: A default is needed to bound the number of object refs on the head
-# node: ~100K refs can OOM it in practice. 20K is a reasonable default since
-# pipelines usually have no more than ~5 operators.
+# node. Although an object ID is only 28 bytes, each live ref costs the driver
+# about 2 KB (Python ObjectRef plus reference-table entry, measured with small
+# inlined blocks), so 20K refs per actor is about 40 MB and ~100K across a few
+# operators can OOM the head node.
 PER_ACTOR_OUTPUT_BACKPRESSURE_LIMIT: Optional[int] = env_integer(
     "RAY_DATA_PER_ACTOR_OUTPUT_BACKPRESSURE_LIMIT", 20000
 )

@@ -829,9 +829,32 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         num_downscaled = 0
         for actor_id in victims[:count]:
+            if reason is DrainReason.RESIZE and self._is_last_busy_actor(actor_id):
+                # Draining it would leave its tasks running on an actor the
+                # pool no longer serves from, and nothing to take new input.
+                logger.debug(
+                    f"Skipping resize downscale of actor {actor_id}: it is the "
+                    f"last serving {self._map_worker_cls_name} actor and has "
+                    "tasks in flight."
+                )
+                continue
             if self._downscale_actor_by_id(actor_id, reason):
                 num_downscaled += 1
         return num_downscaled
+
+    def _is_last_busy_actor(self, actor_id: ActorId) -> bool:
+        """Whether ``actor_id`` is a running actor with tasks in flight and
+        the pool's only serving actor, with no pending actor to replace it."""
+        actor = self._id_to_actor.get(actor_id)
+        if actor is None:
+            return False
+        state = self._running_actors[actor]
+        return (
+            state.status != ActorStatus.DRAINING
+            and state.num_tasks_in_flight > 0
+            and self.num_running_actors() <= 1
+            and self.num_pending_actors() == 0
+        )
 
     def _make_running_state(
         self, actor_id: ActorId, actor_location: NodeIdStr
@@ -1628,12 +1651,14 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             f"running actors; pool has nodes={list(self._node_to_actor_states)}"
         )
 
-        alive = [
-            s for s in node_states.values() if s.status != ActorStatus.DRAINING
-        ] or list(node_states.values())
-        # Prefer actors with tasks in flight: they hold the stalled outputs, and
-        # raising an idle actor's caps relieves nothing.
-        candidate_states = [s for s in alive if s.num_tasks_in_flight > 0] or alive
+        # Prefer actors with tasks in flight, draining ones included: they hold
+        # the stalled outputs, and raising an idle actor's caps relieves
+        # nothing. Otherwise prefer actors that are not draining.
+        candidate_states = (
+            [s for s in node_states.values() if s.num_tasks_in_flight > 0]
+            or [s for s in node_states.values() if s.status != ActorStatus.DRAINING]
+            or list(node_states.values())
+        )
         best_state = min(
             candidate_states,
             key=lambda s: (s.max_num_output_bytes, s.max_num_outputs),
