@@ -21,6 +21,8 @@ When the table's REST catalog plans scans on its server, the task rebuilds the
 catalog from the properties the driver resolved (``ServerSidePlanning``) and
 gives it to the ``DataScan``, so PyIceberg asks the server for the file list
 instead of reading the manifests itself, as ``Table.scan`` does on the driver.
+The server may leave a file's residual out, so the listing works it out from
+the file's partition values, as local planning does.
 """
 
 from __future__ import annotations
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
     from pyiceberg.io import FileIO
     from pyiceberg.table import DataScan, FileScanTask, Table
     from pyiceberg.table.metadata import TableMetadata
+    from pyiceberg.types import IcebergType
 
     from ray.data._internal.datasource_v2.formats.iceberg.iceberg_footer_sizing import (  # noqa: E501
         DecodedSize,
@@ -124,8 +127,23 @@ class ServerSidePlanning:
         )
 
     def load_catalog(self) -> "RestCatalog":
-        """Rebuild the driver's catalog, which fetches the server's config again."""
-        return self.catalog_class(self.catalog_name, **self.catalog_properties)
+        """Rebuild the driver's catalog, which fetches the server's config again.
+
+        Returns:
+            The catalog, configured as on the driver.
+
+        Raises:
+            RuntimeError: If the catalog can't be loaded where the task runs.
+        """
+        try:
+            return self.catalog_class(self.catalog_name, **self.catalog_properties)
+        except Exception as error:
+            raise RuntimeError(
+                f"The file-listing task couldn't load REST catalog "
+                f"{self.catalog_name!r}, which plans scans on its server. Every "
+                "node needs the driver's access to it: network, credentials, and "
+                "files such as a CA bundle."
+            ) from error
 
 
 class IcebergFileIndexer(FileIndexer):
@@ -154,29 +172,6 @@ class IcebergFileIndexer(FileIndexer):
         self._reads_footers = reads_footers
 
     @override
-    def as_whole_file_indexer(self) -> "IcebergFileIndexer":
-        """This indexer without the footer reads, so listing reads metadata only.
-
-        The count rule needs one row per file and no per-file IO while listing.
-        An Iceberg scan task names a whole file and is never split, so one file
-        is always one row here; only the Parquet footer reads that size a file
-        are per-file IO, and the copy skips them.
-
-        Returns:
-            A copy that sizes every file at its bytes on disk.
-        """
-        return IcebergFileIndexer(
-            table_metadata=self._table_metadata,
-            io=self._io,
-            scan_kwargs=self._scan_kwargs,
-            snapshot_id=self._snapshot_id,
-            row_filter=self._row_filter,
-            selected_fields=self._selected_fields,
-            reads_footers=False,
-            server_side_planning=self._server_side_planning,
-        )
-
-    @override
     def list_files(
         self,
         paths: "BlockColumn",
@@ -200,8 +195,11 @@ class IcebergFileIndexer(FileIndexer):
         follow-up. The other arguments don't apply and are ignored.
         """
         scan = self._data_scan()
+        planned_on_server = self._planning_server() is not None
         tasks: List["FileScanTask"] = []
         for task in scan.plan_files():
+            if planned_on_server:
+                task.residual = _residual_from_partition(scan, task)
             if excluded_read_unit_ids and task.file.file_path in excluded_read_unit_ids:
                 continue
             tasks.append(task)
@@ -256,16 +254,25 @@ class IcebergFileIndexer(FileIndexer):
         for task in self._data_scan().plan_files():
             yield FileInfo(path=task.file.file_path, size=task.file.file_size_in_bytes)
 
+    def _planning_server(self) -> Optional[ServerSidePlanning]:
+        """The REST catalog that plans this scan, if any.
+
+        None without a pinned snapshot: the server would plan whatever is
+        current by then, and local planning lists nothing.
+        """
+        return self._server_side_planning if self._snapshot_id is not None else None
+
     def _data_scan(self) -> "DataScan":
         from pyiceberg.table import DataScan
 
         # Not ``Table.scan``: the ``Table`` stays on the driver. A ``DataScan``
         # with a catalog that plans on its server asks it for the file list.
+        server = self._planning_server()
         planning_kwargs: Dict[str, Any] = {}
-        if self._server_side_planning is not None:
+        if server is not None:
             planning_kwargs = {
-                "catalog": self._server_side_planning.load_catalog(),
-                "table_identifier": self._server_side_planning.table_identifier,
+                "catalog": server.load_catalog(),
+                "table_identifier": server.table_identifier,
             }
         scan = DataScan(
             table_metadata=self._table_metadata,
@@ -283,3 +290,66 @@ class IcebergFileIndexer(FileIndexer):
             self._row_filter,
         )
         return scan
+
+
+def _residual_from_partition(
+    scan: "DataScan", task: "FileScanTask"
+) -> "BooleanExpression":
+    """The residual local planning gives ``task``, from its partition values.
+
+    PyIceberg reads a residual the REST server left out as ``AlwaysTrue``,
+    which would make ``record_count`` look exact. Falls back to the whole
+    filter.
+    """
+    from pyiceberg.expressions.visitors import residual_evaluator_of
+    from pyiceberg.typedef import Record
+
+    schema = scan.table_metadata.schema()
+    try:
+        spec = scan.table_metadata.specs()[task.file.spec_id]
+        fields = spec.partition_type(schema).fields
+        if len(task.file.partition) != len(fields):
+            return scan.row_filter
+        partition = Record(
+            *(
+                _partition_value(field.field_type, task.file.partition[i])
+                for i, field in enumerate(fields)
+            )
+        )
+        return residual_evaluator_of(
+            spec=spec,
+            expr=scan.row_filter,
+            case_sensitive=scan.case_sensitive,
+            schema=schema,
+        ).residual_for(partition)
+    except Exception:
+        logger.debug("No residual for %s", task.file.file_path, exc_info=True)
+        return scan.row_filter
+
+
+def _partition_value(field_type: "IcebergType", value: Any) -> Any:
+    """A REST partition value as PyIceberg keeps it.
+
+    The REST spec sends dates, times and timestamps as strings; PyIceberg keeps
+    them as days and microseconds.
+    """
+    from datetime import date, datetime, time
+
+    from pyiceberg.conversions import from_json
+    from pyiceberg.utils.datetime import (
+        date_to_days,
+        datetime_to_micros,
+        time_to_micros,
+    )
+
+    if value is None:
+        return None
+    value = from_json(field_type, value)
+    # A ``datetime`` is also a ``date``, so it goes first.
+    if isinstance(value, datetime):
+        return datetime_to_micros(value)
+    if isinstance(value, date):
+        return date_to_days(value)
+    if isinstance(value, time):
+        return time_to_micros(value)
+    return value
