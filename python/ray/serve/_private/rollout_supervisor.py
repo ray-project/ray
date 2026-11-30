@@ -48,27 +48,38 @@ class RolloutSupervisor:
         1. DEPLOY_FAILED — at least one app failed to deploy.
         2. DEPLOYING — at least one app is still deploying.
         3. UNHEALTHY — at least one app's health check is failing.
-        4. RUNNING — all apps are running and healthy.
+        4. DELETING — every remaining app is RUNNING, but at least one app is
+           DELETING or missing from the application state manager.
+        5. RUNNING — all apps are running and healthy.
         """
         app_statuses = self._application_state_manager.list_app_statuses()
+        current_config = self._current_config
+        assert current_config is not None
         atleast_one_deploying = False
         atleast_one_unhealthy = False
-        for app_name in self._current_config.config_dict:
-            # In this case we move to deploy failed since this requires a
-            # fresh config
+        atleast_one_deleted = False
+        for app_name in current_config.config_dict:
+            # An app in the current config is only DELETING or missing if it
+            # was deleted outside the declarative config (e.g. `serve.delete`
+            # or `serve.shutdown`).
             if app_name not in app_statuses:
-                return ApplicationStatus.DEPLOY_FAILED
+                atleast_one_deleted = True
+                continue
             status = app_statuses[app_name].status
             if status == ApplicationStatus.DEPLOY_FAILED:
                 return ApplicationStatus.DEPLOY_FAILED
-            if status == ApplicationStatus.DEPLOYING:
-                atleast_one_deploying = True
+            if status == ApplicationStatus.DELETING:
+                atleast_one_deleted = True
             elif status == ApplicationStatus.UNHEALTHY:
                 atleast_one_unhealthy = True
+            elif status != ApplicationStatus.RUNNING:
+                atleast_one_deploying = True
         if atleast_one_deploying:
             return ApplicationStatus.DEPLOYING
         if atleast_one_unhealthy:
             return ApplicationStatus.UNHEALTHY
+        if atleast_one_deleted:
+            return ApplicationStatus.DELETING
         return ApplicationStatus.RUNNING
 
     def update(self) -> bool:
@@ -85,6 +96,18 @@ class RolloutSupervisor:
 
         # Apps still deploying or unhealthy, wait for the next tick.
         if health in (ApplicationStatus.DEPLOYING, ApplicationStatus.UNHEALTHY):
+            return False
+
+        # The remaining apps are RUNNING, but an app was deleted outside the
+        # declarative config, so the config never fully succeeded. Stop
+        # watching without promoting it or marking a rollback as complete.
+        if health == ApplicationStatus.DELETING:
+            logger.warning(
+                "An application in the current config was deleted outside the "
+                "declarative config. Stopping the auto-rollback watch without "
+                "saving this config as the last good config."
+            )
+            self._state = RolloutState.IDLE
             return False
 
         # If all apps healthy.
@@ -112,6 +135,7 @@ class RolloutSupervisor:
             self._state = RolloutState.IDLE
             return False
 
+        assert self._current_config is not None
         if not self._current_config.auto_rollback_enabled:
             logger.warning(
                 "Deploy failed. Not rolling back since auto_rollback is not enabled."
