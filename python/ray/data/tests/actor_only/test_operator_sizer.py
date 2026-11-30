@@ -198,6 +198,9 @@ class _FakePool:
         self.draining_usage: Dict[str, ExecutionResources] = {}
         self.reclaimable = 0
         self.upkeep_calls = 0
+        # How many of ``pending`` have no target node (e.g. initial actors):
+        # they commit nothing anywhere until Ray places them.
+        self.untargeted = 0
 
     def scale(self, request):
         self.scaled.append(request)
@@ -208,7 +211,10 @@ class _FakePool:
             return self.committed_override
         if self.node is None:
             return {}
-        return {self.node: self._per_actor.scale(self.total_size())}
+        return {self.node: self._per_actor.scale(self.total_size() - self.untargeted)}
+
+    def untargeted_pending_ids(self):
+        return [f"untargeted-{i}" for i in range(self.untargeted)]
 
     def draining_usage_by_node(self):
         return self.draining_usage
@@ -644,6 +650,37 @@ def test_op_awaiting_first_input_gets_no_actors_until_it_arrives():
 
     write.pending_first_input = False
     assert _tick(sizer).request[write].delta >= 1
+
+
+def test_hold_leaves_room_for_untargeted_pending_actors():
+    # A GPU op's initial actors are untargeted pendings, so free capacity does
+    # not count them. Write, held until its first input, must not take the
+    # GPU node's CPUs before them: write's input comes through the GPU op,
+    # which could then never place its actors.
+    gpu_pool = _FakePool(min_size=4, max_size=4, cpu=1, gpu=1, pending=4)
+    gpu_pool.untargeted = 4
+    infer = _FakeOp("infer", gpu_pool, node=None)
+    write = _write_op(
+        "write",
+        _FakePool(min_size=1, max_size=10, cpu=1),
+        inputs=[infer],
+        awaiting_first_input=True,
+        node=None,
+    )
+    view = DatasetAllocationView(
+        reserved_by_node={
+            "cpu_node": ExecutionResources(cpu=2),
+            "gpu_node": ExecutionResources(cpu=4, gpu=4),
+        },
+        labels_by_node={"cpu_node": {}, "gpu_node": {}},
+    )
+    sizer, _ = _bootstrapped(infer, write, view=view)
+
+    snapshot = _snapshot_of(sizer)
+    gpu_free = snapshot.free_by_node["gpu_node"]
+    assert (gpu_free.cpu, gpu_free.gpu) == (0, 0)
+    # Write's hold fits only on the CPU node.
+    assert snapshot.held_actors_by_op[write] <= 2
 
 
 @pytest.mark.parametrize(
