@@ -70,8 +70,11 @@ class FakeWorkerPool : public WorkerPoolInterface {
     return registered_driver_by_connection;
   }
 
-  void HandleJobStarted(const JobID &job_id, const rpc::JobConfig &job_config) override {
+  void HandleJobStarted(const JobID &job_id,
+                        const rpc::JobConfig &job_config,
+                        bool is_dead) override {
     started_jobs.push_back(job_id);
+    started_jobs_is_dead.push_back(is_dead);
   }
 
   void HandleJobFinished(const JobID &job_id) override {
@@ -215,6 +218,7 @@ class FakeWorkerPool : public WorkerPoolInterface {
   std::vector<std::shared_ptr<WorkerInterface>> disconnected_drivers;
   std::vector<std::shared_ptr<PopWorkerRequest>> start_new_worker_calls;
   std::vector<JobID> started_jobs;
+  std::vector<bool> started_jobs_is_dead;
   std::vector<JobID> finished_jobs;
 };
 

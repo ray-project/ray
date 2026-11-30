@@ -806,18 +806,23 @@ static bool NeedToEagerInstallRuntimeEnv(const rpc::JobConfig &job_config) {
   return false;
 }
 
-void WorkerPool::HandleJobStarted(const JobID &job_id, const rpc::JobConfig &job_config) {
+void WorkerPool::HandleJobStarted(const JobID &job_id,
+                                  const rpc::JobConfig &job_config,
+                                  bool is_dead) {
   if (all_jobs_.find(job_id) != all_jobs_.end()) {
     RAY_LOG(INFO) << "Job " << job_id << " already started in worker pool.";
     return;
   }
   all_jobs_[job_id] = job_config;
-  if (NeedToEagerInstallRuntimeEnv(job_config)) {
+  // A dead job never needs its runtime env eagerly installed. A node that starts
+  // after the job finished still records the job config above for the job's detached
+  // actors, and those create the runtime env on demand when their worker starts.
+  if (!is_dead && NeedToEagerInstallRuntimeEnv(job_config)) {
     auto const &runtime_env = job_config.runtime_env_info().serialized_runtime_env();
     auto const &runtime_env_config = job_config.runtime_env_info().runtime_env_config();
-    // NOTE: Technically `HandleJobStarted` isn't idempotent because we'll
-    // increment the ref count multiple times. This is fine because
-    // `HandleJobFinished` will also decrement the ref count multiple times.
+    // Remember that this job holds a reference to the runtime env so that
+    // `HandleJobFinished` removes exactly the reference added here.
+    jobs_with_eager_runtime_env_ref_.insert(job_id);
     RAY_LOG(INFO) << "[Eagerly] Start install runtime environment for job " << job_id
                   << ".";
     RAY_LOG(DEBUG) << "Runtime env for job " << job_id << ": " << runtime_env;
@@ -845,9 +850,9 @@ void WorkerPool::HandleJobFinished(const JobID &job_id) {
   // unfinished_jobs_.erase(job_id);
   auto job_config = GetJobConfig(job_id);
   RAY_CHECK(job_config);
-  // Check eager install here because we only add URI reference when runtime
-  // env install really happens.
-  if (NeedToEagerInstallRuntimeEnv(*job_config)) {
+  // Only remove the URI reference if `HandleJobStarted` added one, which it doesn't
+  // for a job without eager install or a job that was already dead.
+  if (jobs_with_eager_runtime_env_ref_.erase(job_id) > 0) {
     DeleteRuntimeEnvIfPossible(job_config->runtime_env_info().serialized_runtime_env());
   }
   finished_jobs_.insert(job_id);
@@ -998,7 +1003,7 @@ Status WorkerPool::RegisterDriver(const std::shared_ptr<WorkerInterface> &driver
     add_to_cgroup_hook_(std::to_string(driver->GetProcess().GetId()));
   }
 
-  HandleJobStarted(job_id, job_config);
+  HandleJobStarted(job_id, job_config, /*is_dead=*/false);
 
   if (driver->GetLanguage() == Language::JAVA) {
     send_reply_callback(Status::OK(), port);
