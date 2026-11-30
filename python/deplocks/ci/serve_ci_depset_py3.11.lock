@@ -4040,9 +4040,7 @@ uvicorn==0.53.0 \
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   gradio
 #   ray
-# via
-#   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-#   uvicorn
+# via uvicorn
 vine==5.1.0 \
     --hash=sha256:40fdf3c48b2cfe1c38a49e9ae2da6fda88e4794c810050a728bd7413811fb1dc \
     --hash=sha256:8b62e981d35c41049211cf62a0a1242d8c1ee9bd15bb196ce38aefd6799e61e0
