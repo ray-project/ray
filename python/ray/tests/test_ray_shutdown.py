@@ -4,6 +4,7 @@ import platform
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -240,7 +241,14 @@ def test_fate_share_exec_exits_if_parent_died(tmp_path):
     launcher = os.path.join(
         os.path.dirname(ray._private.services.__file__), "fate_share_exec.py"
     )
-    command = [sys.executable, "-I", "-S", launcher, str(os.getppid())]
+    command = [
+        sys.executable,
+        "-I",
+        "-S",
+        launcher,
+        str(os.getppid()),
+        str(threading.get_native_id()),
+    ]
     assert subprocess.call(command + ["touch", str(marker)]) == 1
     assert not marker.exists()
 

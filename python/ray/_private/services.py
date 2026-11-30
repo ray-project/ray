@@ -1042,7 +1042,14 @@ def start_ray_process(
         # The parent-death signal must be set in the child, so a launcher sets
         # it and execs the command; the kernel keeps it across exec.
         launcher = os.path.join(RAY_PATH, RAY_PRIVATE_DIR, "fate_share_exec.py")
-        command = [sys.executable, "-I", "-S", launcher, str(os.getpid())] + command
+        command = [
+            sys.executable,
+            "-I",
+            "-S",
+            launcher,
+            str(os.getpid()),
+            str(threading.get_native_id()),
+        ] + command
 
     win32_fate_sharing = fate_share and sys.platform == "win32"
     # With Windows fate-sharing, we need special care:
