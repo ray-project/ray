@@ -596,9 +596,9 @@ py_test(
 )
 
 py_test(
-    name = "test_nccl_ras_e2e_detection",
+    name = "test_nccl_ras_e2e",
     size = "large",
-    srcs = ["test_nccl_ras_e2e_detection.py"],
+    srcs = ["tests/test_nccl_ras_e2e.py"],
     env = {
         "NCCL_RAS_ENABLE": "1",
         "RAY_TRAIN_V2_ENABLED": "1",
