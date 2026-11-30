@@ -63,6 +63,15 @@ http_archive(
 # protobuf_deps() and rules_foreign_cc_dependencies() skips theirs.
 http_archive(
     name = "rules_python",
+    patch_args = ["-p1"],
+    patches = [
+        # The launcher sets PYTHONSAFEPATH=1, which Python 3.11+ honors by
+        # leaving the script's directory off sys.path. Tests that import a
+        # sibling file (doc examples, release smoke tests, accelerator mocks)
+        # then fail, and the variable leaks into every subprocess. Drop it so
+        # 3.11+ behaves as 3.10 always has.
+        "//thirdparty/patches:rules_python-no-safepath.patch",
+    ],
     sha256 = "690e0141724abb568267e003c7b6d9a54925df40c275a870a4d934161dc9dd53",
     strip_prefix = "rules_python-0.40.0",
     urls = [
