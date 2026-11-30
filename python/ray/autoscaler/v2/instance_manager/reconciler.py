@@ -15,7 +15,6 @@ from ray.autoscaler.v2.instance_manager.common import (
     _UNALLOCATED_INSTANCE_STATUSES,
     InstanceUtil,
     _get_replica_key,
-    _has_teardown_history,
     _MultiHostReplicaView,
 )
 from ray.autoscaler.v2.instance_manager.config import (
@@ -919,30 +918,6 @@ class Reconciler:
         }
         now_ns = time.time_ns()
         retention_ns = retention_s * 1_000_000_000
-        active_lid_cids = {
-            (instance.instance_type, instance.cloud_instance_id)
-            for instance in instances
-            if instance.cloud_instance_id
-            and instance.launch_request_id
-            and (instance.instance_type, instance.launch_request_id) in active_lids
-        }
-        # On a cid that belongs to an open launch batch, retain untagged
-        # terminal teardown rows (so teardown still propagates after pod
-        # deletion) and, while any live untagged row or untagged teardown row
-        # exists on that cid, retain other tagged terminal rows so GC cannot
-        # drop a newer reused-cid batch and let its untagged teardown poison an
-        # older open batch.
-        untagged_guard_cids = {
-            (instance.instance_type, instance.cloud_instance_id)
-            for instance in instances
-            if instance.cloud_instance_id
-            and not instance.launch_request_id
-            and (instance.instance_type, instance.cloud_instance_id) in active_lid_cids
-            and (
-                instance.status not in terminal_statuses
-                or _has_teardown_history(instance)
-            )
-        }
         to_delete: List[str] = []
         for instance in instances:
             if instance.status not in terminal_statuses:
@@ -951,16 +926,12 @@ class Reconciler:
             # ALLOCATED by _handle_extra_cloud_instances_from_ray_nodes.
             if instance.node_id and instance.node_id in live_ray_node_ids:
                 continue
-            if instance.cloud_instance_id:
-                ck = (instance.instance_type, instance.cloud_instance_id)
-                if instance.launch_request_id:
-                    if (
-                        instance.instance_type,
-                        instance.launch_request_id,
-                    ) in active_lids or ck in untagged_guard_cids:
-                        continue
-                elif ck in active_lid_cids and _has_teardown_history(instance):
-                    continue
+            if (
+                instance.cloud_instance_id
+                and instance.launch_request_id
+                and (instance.instance_type, instance.launch_request_id) in active_lids
+            ):
+                continue
             terminal_times = InstanceUtil.get_status_transition_times_ns(
                 instance, instance.status
             )
@@ -1981,9 +1952,6 @@ class Reconciler:
                     if nt in replica_sizes
                     else 0
                 )
-                if gap > 0 and count > 0:
-                    size = replica_sizes[nt]
-                    count = gap + (count - size) if count >= size else gap
                 if nt in node_type_configs:
                     count = min(
                         count,
@@ -2711,6 +2679,16 @@ class Reconciler:
         ray_node_ids_managed_by_im = {
             instance.node_id for instance in instances if instance.node_id
         }
+        active_launch_request_ids: Dict[Tuple[NodeType, CloudInstanceId], str] = {
+            (
+                instance.instance_type,
+                instance.cloud_instance_id,
+            ): instance.launch_request_id
+            for instance in instances
+            if instance.cloud_instance_id
+            and instance.launch_request_id
+            and instance.status not in _TERMINAL_INSTANCE_STATUSES
+        }
 
         for ray_node in ray_nodes:
             if not ray_node.instance_id:
@@ -2725,6 +2703,13 @@ class Reconciler:
                 continue
 
             is_head = is_head_node(ray_node)
+            launch_request_id = (
+                ""
+                if is_head
+                else active_launch_request_ids.get(
+                    (ray_node.ray_node_type_name, cloud_instance_id), ""
+                )
+            )
             updates[ray_node_id] = IMInstanceUpdateEvent(
                 instance_id=InstanceUtil.random_instance_id(),  # Assign a new id.
                 cloud_instance_id=cloud_instance_id,
@@ -2732,6 +2717,7 @@ class Reconciler:
                 node_kind=NodeKind.HEAD if is_head else NodeKind.WORKER,
                 ray_node_id=ray_node_id,
                 instance_type=ray_node.ray_node_type_name,
+                launch_request_id=launch_request_id,
                 details=(
                     "allocated unmanaged worker cloud instance from ray node: "
                     f"{ray_node_id}"

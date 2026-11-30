@@ -612,22 +612,9 @@ class _ReplicaViewBuildState:
     missing_rows_by_lid: Dict[Tuple[NodeType, str], List[Instance]] = field(
         default_factory=lambda: defaultdict(list)
     )
-    untagged_active_cids: Dict[Tuple[NodeType, str], Set[str]] = field(
-        default_factory=lambda: defaultdict(set)
-    )
     teardown_reps: Set[Tuple[NodeType, str]] = field(default_factory=set)
-    tagged_rows_by_cid: Dict[Tuple[NodeType, str], List[Tuple[int, str]]] = field(
-        default_factory=lambda: defaultdict(list)
-    )
-    term_untagged_td_by_cid: Dict[Tuple[NodeType, str], List[int]] = field(
-        default_factory=lambda: defaultdict(list)
-    )
-    live_untagged_td_cids: Set[Tuple[NodeType, str]] = field(default_factory=set)
     rep_occupying_cids: Dict[Tuple[NodeType, str], Set[str]] = field(
         default_factory=lambda: defaultdict(set)
-    )
-    term_tagged_rows: List[Tuple[NodeType, str, str, str, bool, int, Instance]] = field(
-        default_factory=list
     )
 
 
@@ -934,10 +921,8 @@ class _MultiHostReplicaView:
             else:
                 view._record_live_row(inst, st, rid, c_inst, state)
 
-        view._propagate_terminated_untagged_teardowns(state)
-        cls._classify_terminated_tagged_rows(state)
-        view._reattach_live_terminal_rows(state)
         view._propagate_live_teardowns(state)
+        view._reattach_live_terminal_rows(state)
         view._reattach_missing_rows(state, replica_sizes)
         return view
 
@@ -967,19 +952,14 @@ class _MultiHostReplicaView:
     ) -> None:
         nt = inst.instance_type
         lid = inst.launch_request_id
-        ck = (nt, inst.cloud_instance_id)
         if not lid:
-            if _has_teardown_history(inst):
-                end_ns = max((h.timestamp_ns for h in inst.status_history), default=0)
-                state.term_untagged_td_by_cid[ck].append(end_ns)
             return
-        start_ns = _instance_cloud_start_ns(inst)
-        state.tagged_rows_by_cid[ck].append((start_ns, lid))
         if _has_teardown_history(inst):
             self.torn_down_lids.add((nt, lid))
-        state.term_tagged_rows.append(
-            (nt, inst.cloud_instance_id, rid, lid, has_c_inst, start_ns, inst)
-        )
+        if not has_c_inst:
+            state.missing_rows_by_lid[(nt, lid)].append(inst)
+        elif rid:
+            state.live_term_rows_by_rep_lid[((nt, rid), lid)].append(inst)
 
     def _record_live_row(
         self,
@@ -996,12 +976,8 @@ class _MultiHostReplicaView:
         in_teardown = not is_shadowed_stopped and st in (
             _TEARDOWN_INSTANCE_STATUSES | {Instance.RAY_STOPPING}
         )
-        if lid:
-            state.tagged_rows_by_cid[ck].append((_instance_cloud_start_ns(inst), lid))
-            if in_teardown:
-                self.torn_down_lids.add((nt, lid))
-        elif in_teardown:
-            state.live_untagged_td_cids.add(ck)
+        if lid and in_teardown:
+            self.torn_down_lids.add((nt, lid))
 
         if c_inst is None:
             if lid and not is_shadowed_stopped:
@@ -1029,9 +1005,6 @@ class _MultiHostReplicaView:
         if is_shadowed_stopped:
             return
 
-        if not lid:
-            state.untagged_active_cids[rk].add(inst.cloud_instance_id)
-
         if in_teardown:
             state.teardown_reps.add(rk)
         if st in _DRAINING_INSTANCE_STATUSES | _TEARDOWN_INSTANCE_STATUSES:
@@ -1047,76 +1020,28 @@ class _MultiHostReplicaView:
         elif st == Instance.RAY_RUNNING:
             self.ray_running_reps.add(rk)
 
-    def _propagate_terminated_untagged_teardowns(
-        self,
-        state: _ReplicaViewBuildState,
-    ) -> None:
-        # Propagate teardown from already-TERMINATED untagged rows (e.g. after a
-        # mid-boot raylet restart on an unlabeled pod or post-delete reconcile)
-        # before reattaching live terminal rows, bounded by incarnation timestamps
-        # so stale records cannot poison a newer reused cloud_instance_id.
-        for ck, td_end_times in state.term_untagged_td_by_cid.items():
-            tagged_rows = state.tagged_rows_by_cid.get(ck)
-            if not tagged_rows:
-                continue
-            for td_end_ns in td_end_times:
-                _propagate_cid_teardown_lids(
-                    ck[0], tagged_rows, self.torn_down_lids, max_start_ns=td_end_ns
-                )
-
-    @staticmethod
-    def _classify_terminated_tagged_rows(state: _ReplicaViewBuildState) -> None:
-        # Classify terminal tagged rows after all incarnations on (nt, cid) are
-        # known so a stale row on a reused cloud_instance_id cannot hijack a
-        # newer replica or lose its vanished-slot accounting on its original
-        # replica.
-        latest_start_by_cid = {
-            ck: max(start_ns for start_ns, _ in rows)
-            for ck, rows in state.tagged_rows_by_cid.items()
-        }
-        for nt, cid, rid, lid, has_c_inst, start_ns, inst in state.term_tagged_rows:
-            if start_ns < latest_start_by_cid[(nt, cid)] or not has_c_inst:
-                state.missing_rows_by_lid[(nt, lid)].append(inst)
-            elif rid:
-                state.live_term_rows_by_rep_lid[((nt, rid), lid)].append(inst)
-
     def _reattach_live_terminal_rows(self, state: _ReplicaViewBuildState) -> None:
-        # Reattach terminal rows whose cloud pod is still alive (e.g. a raylet
-        # restart mid-replica-boot where an untagged RAY_RUNNING row adopted
-        # the pod).
+        # Reattach terminal rows whose cloud pod is still present on a live
+        # replica bound to the same launch batch (e.g. a torn-down pod not yet
+        # removed from cloud_instances).
         for (rk, lid), rows in state.live_term_rows_by_rep_lid.items():
             nt, rid = rk
-            term_cids = {r.cloud_instance_id for r in rows}
-            is_td = (nt, lid) in self.torn_down_lids
-            if rk in self.assigned_reps and (
-                lid in self.rep_lids.get(rk, ())
-                or (not is_td and bool(term_cids & state.untagged_active_cids[rk]))
-            ):
+            if rk in self.assigned_reps and lid in self.rep_lids.get(rk, ()):
+                term_cids = {r.cloud_instance_id for r in rows}
                 self.claimed_reps_by_lid.setdefault((nt, lid), set()).add(rid)
                 self.rep_bound_cids_by_lid.setdefault((rk, lid), set()).update(
                     term_cids
                 )
-                self.rep_lids.setdefault(rk, set()).add(lid)
-                if is_td:
+                if (nt, lid) in self.torn_down_lids:
                     self.non_fillable_reps.add(rk)
 
     def _propagate_live_teardowns(self, state: _ReplicaViewBuildState) -> None:
-        # Propagate teardown of any live pod on a replica (including untagged
-        # rows from raylet restarts or ray-node adoption) to all launch batches
+        # Propagate teardown of any live pod on a replica to all launch batches
         # bound to that replica so sibling REQUESTED slots fail instead of
         # leaking.
         for rk in state.teardown_reps:
             for bound_lid in self.rep_lids.get(rk, ()):
                 self.torn_down_lids.add((rk[0], bound_lid))
-
-        # Propagate teardown of live untagged rows by (node_type,
-        # cloud_instance_id) so unlabeled legacy pods and pods whose cloud
-        # instance already vanished before _handle_cloud_instance_terminated
-        # still mark their launch batch.
-        for ck in state.live_untagged_td_cids:
-            tagged_rows = state.tagged_rows_by_cid.get(ck)
-            if tagged_rows:
-                _propagate_cid_teardown_lids(ck[0], tagged_rows, self.torn_down_lids)
 
     def _reattach_missing_rows(
         self,
@@ -1199,49 +1124,3 @@ def _has_teardown_history(inst: Instance) -> bool:
     return any(
         h.instance_status in _TEARDOWN_HISTORY_STATUSES for h in inst.status_history
     )
-
-
-def _instance_cloud_start_ns(inst: Instance) -> int:
-    """Earliest post-allocation status timestamp for incarnation ordering on a cid.
-
-    Ignores QUEUED/REQUESTED timestamps because a launch batch can be requested
-    before an earlier incarnation on the same cloud_instance_id starts.
-    """
-    times = [
-        h.timestamp_ns
-        for h in inst.status_history
-        if h.instance_status not in _UNALLOCATED_INSTANCE_STATUSES
-    ]
-    if times:
-        return min(times)
-    if inst.status_history:
-        return min(h.timestamp_ns for h in inst.status_history)
-    return 0
-
-
-def _propagate_cid_teardown_lids(
-    nt: NodeType,
-    tagged_rows: List[Tuple[int, str]],
-    torn_down_lids: Set[Tuple[NodeType, str]],
-    max_start_ns: Optional[int] = None,
-) -> None:
-    """Propagate untagged teardown on `(nt, cid)` to its latest prior tagged batch.
-
-    When `max_start_ns` is given (for a TERMINATED untagged teardown row), only
-    tagged incarnations whose cloud start is at or before `max_start_ns` are
-    considered so a stale terminal row cannot poison a newer reused pod. When
-    `max_start_ns` is None (for a live untagged teardown row), no newer
-    incarnation can have allocated the same cloud_instance_id, so the latest
-    tagged incarnation on that cid owns the pod.
-    """
-    candidates = [
-        (start_ns, lid)
-        for start_ns, lid in tagged_rows
-        if max_start_ns is None or start_ns <= max_start_ns
-    ]
-    if not candidates:
-        return
-    latest_start_ns = max(start_ns for start_ns, _ in candidates)
-    for start_ns, lid in candidates:
-        if start_ns == latest_start_ns:
-            torn_down_lids.add((nt, lid))

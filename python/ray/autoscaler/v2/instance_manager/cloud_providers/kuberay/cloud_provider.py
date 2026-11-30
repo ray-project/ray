@@ -358,7 +358,9 @@ class KubeRayProvider(ICloudInstanceProvider):
                     self._add_launch_errors(shape, request_id, details=str(e), e=e)
             return
 
-        snap_cr = copy.deepcopy(self._ray_cluster)
+        snap_cr = self._ray_cluster
+        if self._ray_cluster is not None:
+            self._ray_cluster = copy.deepcopy(self._ray_cluster)
         snap_reqs = dict(self._requests)
         snap_acc = copy.deepcopy(self._accepted_launch_workers)
         snap_ext = defaultdict(int, self._external_unmaterialized)
