@@ -76,6 +76,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.vllm.kv_events import (
     resolve_kv_event_block_size,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.vllm.prompt_token_forwarding import (
+    install_cache_salt_namespacing,
     install_prompt_token_forwarding,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.vllm.token_tracking import (
@@ -385,6 +386,8 @@ class VLLMEngine(LLMEngine):
         # read must still succeed: otherwise it raises AttributeError, and that
         # replaces the engine error in the response.
         app.state.server = types.SimpleNamespace()
+        if is_kv_aware(self.llm_config):
+            install_cache_salt_namespacing(app.state)
         if self._token_receiver is not None:
             install_prompt_token_forwarding(
                 app.state,

@@ -5,6 +5,7 @@ replica reconciliation.
 
 import asyncio
 import sys
+from types import SimpleNamespace
 from typing import List
 from unittest import mock
 
@@ -228,6 +229,7 @@ class _SelectWorkerStub:
         self.allowed = None
         self.expected_output_tokens = None
         self.lora_name = None
+        self.cache_salt = None
         self.session_kwargs = None
 
     async def __call__(
@@ -237,12 +239,14 @@ class _SelectWorkerStub:
         allowed_worker_ids,
         expected_output_tokens=None,
         lora_name=None,
+        cache_salt=None,
         **session_kwargs,
     ):
         self.token_ids = token_ids
         self.allowed = allowed_worker_ids
         self.expected_output_tokens = expected_output_tokens
         self.lora_name = lora_name
+        self.cache_salt = cache_salt
         self.session_kwargs = session_kwargs
         return {
             "worker_id": self._worker_id,
@@ -316,7 +320,31 @@ async def test_choose_replicas_routes_to_selected_worker():
     assert sorted(select.allowed) == sorted(worker_ids)
     assert select.expected_output_tokens is None
     assert select.lora_name is None
+    assert select.cache_salt is None
     assert select.session_kwargs == {"session_id": "sess-1"}
+
+
+@pytest.mark.asyncio
+async def test_choose_replicas_forwards_cache_salt_unprefixed():
+    """A salted request's salt reaches the tracker unprefixed, and routing
+    leaves the request's salt alone: the ``dynamo-cache-salt:`` prefix is
+    applied later, on the replica, just before the engine sees it."""
+    replicas = [_StubReplica("r1"), _StubReplica("r2")]
+    worker_ids = [get_worker_id("r1"), get_worker_id("r2")]
+
+    router = _build_kv_aware_router(worker_ids[1])
+    pending = PendingRequest(
+        args=[SimpleNamespace(cache_salt="tenant-a")],
+        kwargs={REQUEST_TOKEN_IDS_KWARG: [10, 11, 12]},
+        metadata=RequestMetadata(request_id="req-1", internal_request_id="int-1"),
+    )
+
+    groups = await router.choose_replicas(replicas, pending)
+
+    assert groups == [[replicas[1]]]
+    select = router._kv_token_tracker.select_worker
+    assert select.cache_salt == "tenant-a"
+    assert pending.args[0].cache_salt == "tenant-a"
 
 
 @pytest.mark.asyncio

@@ -568,6 +568,7 @@ class KVTokenTracker:
         expected_output_tokens: Optional[int] = None,
         lora_name: Optional[str] = None,
         session_id: Optional[str] = None,
+        cache_salt: Optional[str] = None,
     ) -> WorkerSelection:
         """Score the allowed workers for a request based on KV-cache overlap and
         load and pick the best one.
@@ -587,6 +588,10 @@ class KVTokenTracker:
                 omitting it on a LoRA request scores against the wrong
                 namespace and never matches.
             session_id: The request's session, if any.
+            cache_salt: The request's cache salt, if any. The selection
+                service salts its KV hashes with it, so omitting it on a
+                salted request scores against the unsalted namespace and never
+                matches the request's own tenant's blocks.
 
         Returns:
             The selected worker (see ``WorkerSelection``).
@@ -611,6 +616,7 @@ class KVTokenTracker:
             "expected_output_tokens": expected_output_tokens,
             "lora_name": lora_name,
             "session_id": session_id,
+            "cache_salt": cache_salt,
         }
         reserve = asyncio.ensure_future(self._svc.select_and_reserve(request))
         try:
@@ -643,6 +649,7 @@ class KVTokenTracker:
                     "expected_output_tokens": expected_output_tokens,
                     "effective_prefill_tokens": selection["effective_prefill_tokens"],
                     "lora_name": lora_name,
+                    "cache_salt": cache_salt,
                 },
             )
         return {

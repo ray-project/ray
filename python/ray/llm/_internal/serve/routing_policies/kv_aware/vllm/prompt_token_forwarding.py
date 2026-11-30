@@ -1,3 +1,4 @@
+import copy
 import functools
 from typing import Any, Optional
 
@@ -5,6 +6,7 @@ from starlette.requests import Request
 
 from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    DYNAMO_CACHE_SALT_PREFIX,
     KV_TOKEN_KEY_HEADER,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.token_channel import (
@@ -138,4 +140,67 @@ def install_prompt_token_forwarding(
             getattr(state, attr_name, None),
             method_name,
             store,
+        )
+
+
+def namespace_cache_salt(request: Any) -> Any:
+    """Return ``request`` with its cache salt namespaced for Dynamo KV routing.
+
+    Dynamo recovers the KV namespace from BlockStored.extra_keys only when
+    the salt carries the ``dynamo-cache-salt:`` prefix, while the selection
+    service scores with the unprefixed salt. The salt is always prefixed, so
+    distinct raw salts stay distinct even when one already carries the
+    prefix. A copy is returned, so the caller's request is never mutated and
+    namespacing the same request twice yields the same result. Requests
+    without a salt pass through unchanged.
+    """
+    cache_salt = getattr(request, "cache_salt", None)
+    if not cache_salt:
+        return request
+    namespaced = copy.copy(request)
+    namespaced.cache_salt = DYNAMO_CACHE_SALT_PREFIX + cache_salt
+    return namespaced
+
+
+def _install_cache_salt_namespacing(
+    serving: Any,
+    method_name: str,
+) -> None:
+    if serving is None:
+        return
+    orig = getattr(serving, method_name, None)
+    if orig is None or getattr(orig, "_kv_cache_salt_namespaced", False):
+        return
+
+    @functools.wraps(orig)
+    async def wrapped(request: Any, raw_request: Optional[Request] = None, *args, **kw):
+        namespaced = namespace_cache_salt(request)
+        if "raw_request" in kw and raw_request is None:
+            return await orig(namespaced, *args, **kw)
+        return await orig(namespaced, raw_request, *args, **kw)
+
+    wrapped._kv_cache_salt_namespaced = True
+    setattr(serving, method_name, wrapped)
+
+
+def install_cache_salt_namespacing(
+    state: Any,
+) -> None:
+    """Namespace cache salts on the vLLM serving methods for KV-aware routing.
+
+    Wraps the same serving methods as ``install_prompt_token_forwarding`` so
+    the prefix applies wherever a request reaches the engine: the native
+    ASGI handlers (direct streaming) and the engine's own chat/completion
+    calls (the normal Serve path) both go through these methods. Only call
+    on KV-aware deployments.
+    """
+    for attr_name, method_name in (
+        ("openai_serving_chat", "create_chat_completion"),
+        ("openai_serving_completion", "create_completion"),
+        # Namespace after create_messages converts the request to chat.
+        ("anthropic_serving_messages", "create_chat_completion"),
+    ):
+        _install_cache_salt_namespacing(
+            getattr(state, attr_name, None),
+            method_name,
         )

@@ -35,6 +35,13 @@ def _get_expected_output_tokens(pending_request: PendingRequest) -> Optional[int
     return None
 
 
+def _get_cache_salt(pending_request: PendingRequest) -> Optional[str]:
+    """The request's cache salt from the routing payload, if present."""
+    if not pending_request.args:
+        return None
+    return getattr(pending_request.args[0], "cache_salt", None) or None
+
+
 class KVAwareRouter(MultiplexMixin, RequestRouter):
     """Routes each request to the candidate that best balances expected KV-cache
     overlap against the worker's current prefill/decode load.
@@ -90,6 +97,9 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
         A LoRA request is narrowed to the replicas already holding the adapter
         before it is scored, and carries the adapter name into scoring.
 
+        A salted request carries its cache salt into scoring, so it matches
+        only blocks cached under that salt.
+
         Args:
             candidate_replicas: The replicas eligible to serve the request.
             pending_request: The request being routed.
@@ -139,6 +149,10 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
             # gets its own KV namespace. Empty means the base model.
             lora_name=pending_request.metadata.multiplexed_model_id or None,
             session_id=pending_request.metadata.session_id or None,
+            # The selection service salts its KV hashes with the request's cache
+            # salt the same way, so a salted request matches only blocks cached
+            # under its own salt.
+            cache_salt=_get_cache_salt(pending_request),
         )
         return [[worker_id_to_replica[selection["worker_id"]]]]
 
