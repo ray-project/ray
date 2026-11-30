@@ -36,6 +36,7 @@ share the same delete files and each row carries its own copy.
 
 from __future__ import annotations
 
+import zlib
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -46,7 +47,6 @@ from typing import (
     Sequence,
     Set,
 )
-import zlib
 
 import pyarrow as pa
 
