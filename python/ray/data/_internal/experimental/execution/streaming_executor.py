@@ -266,8 +266,17 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # processing completed tasks can drop withheld outputs, and the hatch
         # must not count those as still withheld.
         self._resource_bank.drain_consumed_blocks()
+        output_op, output_op_state = self._output_node
+        # Outputs queued for a paused split are backpressure, not a stall, so a
+        # waiting consumer counts only when nothing is queued for anyone.
+        external_consumer_waiting = (
+            output_op_state.num_waiting_consumers > 0
+            and not output_op_state.has_pending_output_bundles()
+        )
         relieved_op = relieve_output_deadlock(
-            output_operator=self._output_node[0], resource_bank=self._resource_bank
+            output_operator=output_op,
+            resource_bank=self._resource_bank,
+            external_consumer_waiting=external_consumer_waiting,
         )
         # The operator records its own grant metric, by deadlock kind.
         if relieved_op is not None:
