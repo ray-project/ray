@@ -1129,7 +1129,7 @@ def _load_deploy_schema(
         return config
 
     if isinstance(config, (str, os.PathLike)):
-        with open(config, "r") as config_file:
+        with open(config, "r", encoding="utf-8") as config_file:
             loaded = yaml.safe_load(config_file)
         if not isinstance(loaded, dict):
             raise ValueError(
@@ -1171,8 +1171,9 @@ def run_config(
 
     This function has no timeout, so, like :func:`serve.run <ray.serve.run>`, it
     waits indefinitely for an application that stays in the ``DEPLOYING`` status.
-    If an application fails to deploy, it raises on the first failure. It doesn't
-    roll back, so the other applications in the config stay deployed.
+    It checks all the applications together, so as soon as any application fails
+    to deploy, it raises, even if other applications are still deploying. It
+    doesn't roll back, so the other applications in the config stay deployed.
 
     A relative config path resolves against the current working directory.
 
@@ -1197,7 +1198,7 @@ def run_config(
             application in the config to a handle to its ingress deployment.
 
     Raises:
-        RuntimeError: If an application fails to deploy.
+        RuntimeError: If any application fails to deploy.
         FileNotFoundError: If ``config`` is a path that doesn't exist.
         ValueError: If the config is invalid.
         TypeError: If ``config`` isn't a path, a dict or a ``ServeDeploySchema``.

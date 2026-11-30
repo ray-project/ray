@@ -467,13 +467,46 @@ class ServeControllerClient:
             its ingress deployment, in the order of ``config.applications``.
 
         Raises:
-            RuntimeError: If an application enters the DEPLOY_FAILED status.
+            RuntimeError: If any application enters the DEPLOY_FAILED status. This
+                is raised as soon as the failure shows, even if other applications
+                are still deploying.
         """
         ray.get(self._controller.apply_config.remote(config))
 
+        # Poll every application together, so a failed application raises right
+        # away instead of waiting behind one that is still deploying.
+        app_names = [app.name for app in config.applications]
+        pending = list(app_names)
+        while pending:
+            status_bytes_list = ray.get(
+                self._controller.get_serve_statuses.remote(pending)
+            )
+            still_pending = []
+            for name, status_bytes in zip(pending, status_bytes_list):
+                if status_bytes is None:
+                    raise RuntimeError(
+                        f"Waiting for application {name} to be RUNNING, "
+                        "but application doesn't exist."
+                    )
+
+                status = StatusOverview.from_proto(
+                    StatusOverviewProto.FromString(status_bytes)
+                )
+                if status.app_status.status == ApplicationStatus.DEPLOY_FAILED:
+                    raise RuntimeError(
+                        f"Deploying application {name} failed: "
+                        f"{status.app_status.message}"
+                    )
+                elif status.app_status.status != ApplicationStatus.RUNNING:
+                    still_pending.append(name)
+
+            pending = still_pending
+            if pending:
+                logger.debug(f"Waiting for applications to be RUNNING: {pending}.")
+                time.sleep(CLIENT_POLLING_INTERVAL_S)
+
         handles = {}
         for app in config.applications:
-            self._wait_for_application_running(app.name)
             ingress_deployment_name = ray.get(
                 self._controller.get_ingress_deployment_name.remote(app.name)
             )

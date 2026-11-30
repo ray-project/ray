@@ -9,7 +9,7 @@ import yaml
 import ray
 from ray import serve
 from ray._common.network_utils import find_free_port
-from ray._common.test_utils import wait_for_condition
+from ray._common.test_utils import SignalActor, wait_for_condition
 from ray.serve._private.test_utils import get_application_url
 from ray.serve.context import _get_global_client
 from ray.serve.handle import DeploymentHandle
@@ -35,7 +35,7 @@ def make_config(messages: dict) -> dict:
 
 
 def write_config(path: Path, config: dict) -> str:
-    path.write_text(yaml.safe_dump(config))
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
     return str(path)
 
 
@@ -73,6 +73,18 @@ class TestRunConfigInputs:
         assert httpx.get(get_application_url("HTTP", app_name="app1")).text == "one"
         assert httpx.get(get_application_url("HTTP", app_name="app2")).text == "two"
 
+    def test_non_ascii_config_file(self, serve_instance, tmp_path):
+        path = tmp_path / "config.yaml"
+        config = make_config({"app1": "héllo wörld ✓"})
+        # The comment and the arg are non-ASCII, so the file only loads if it's read as
+        # UTF-8, whatever the platform's default encoding is.
+        dumped = yaml.safe_dump(config, allow_unicode=True)
+        path.write_text("# Configuración de prueba: 日本語\n" + dumped, encoding="utf-8")
+
+        handles = serve.run_config(str(path))
+
+        assert handles["app1"].remote().result() == "héllo wörld ✓"
+
     def test_missing_file(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             serve.run_config(str(tmp_path / "does_not_exist.yaml"))
@@ -103,6 +115,41 @@ class TestRunConfigDeployment:
             serve.run_config(config)
 
         assert serve.status().applications["bad"].status == "DEPLOY_FAILED"
+
+    def test_deploy_failed_raises_while_another_app_is_deploying(self, serve_instance):
+        """A failed app raises without waiting for an earlier app that is deploying."""
+        # The `hangs` app blocks while it's imported until the signal is sent, so it
+        # stays DEPLOYING until the end of the test.
+        signal = SignalActor.options(name="signal123").remote()
+        config = {
+            "applications": [
+                {
+                    "name": "slow",
+                    "route_prefix": "/slow",
+                    "import_path": "ray.serve.tests.test_config_files.hangs.app",
+                },
+                {
+                    "name": "bad",
+                    "route_prefix": "/bad",
+                    "import_path": IMPORT_ERROR_APP,
+                },
+            ]
+        }
+        try:
+            with pytest.raises(RuntimeError, match="Deploying application bad failed"):
+                serve.run_config(config)
+
+            # The slow app is still deploying: run_config didn't wait for it.
+            statuses = serve.status().applications
+            assert statuses["bad"].status == "DEPLOY_FAILED"
+            assert statuses["slow"].status == "DEPLOYING"
+        finally:
+            ray.get(signal.send.remote())
+
+        # Without a rollback, the slow app finishes deploying.
+        wait_for_condition(
+            lambda: serve.status().applications["slow"].status == "RUNNING", timeout=60
+        )
 
     def test_returns_after_all_applications_are_running(self, serve_instance):
         handles = serve.run_config(make_config({"app1": "one", "app2": "two"}))

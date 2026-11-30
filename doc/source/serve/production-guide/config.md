@@ -229,7 +229,7 @@ If Serve isn't running, `serve.run_config` starts it with the config's `proxy_lo
 
 `serve.run_config` deploys declaratively, like `serve deploy`. Serve deletes each application that an earlier `serve.run_config` call or `serve deploy` deployed and that the new config doesn't list. The deletion happens in the background, so a removed application can still be shutting down when the call returns. Serve doesn't delete applications that you started with `serve.run`.
 
-`serve.run_config` has no timeout, so it waits indefinitely for an application that stays in the `DEPLOYING` status, as `serve.run` does. If an application fails to deploy, the call raises on the first failure and doesn't roll back, so the other applications in the config stay deployed. A relative config path resolves against the current working directory.
+`serve.run_config` has no timeout, so it waits indefinitely for an application that stays in the `DEPLOYING` status, as `serve.run` does. The call checks all the applications together. As soon as any application fails to deploy, it raises, even if other applications are still deploying. It doesn't roll back, so the other applications in the config stay deployed. A relative config path resolves against the current working directory.
 
 With `blocking=True`, the call logs status until you press Ctrl-C. Unlike `serve run`, Ctrl-C doesn't shut Serve down. The interrupt propagates to your script and Serve keeps running until you call `serve.shutdown()`.
 
