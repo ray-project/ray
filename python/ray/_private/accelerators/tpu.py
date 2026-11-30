@@ -592,8 +592,12 @@ def _is_tpu_compute_function(device_path: str) -> bool:
 
     # On tpu7x the third VF handles ICI management. Its PCI device ID is
     # shared with the compute VFs, and its BDF need not end in ".2".
-    vf2 = os.path.join(device_path, "physfn", "virtfn2")
-    if os.path.islink(vf2) and os.path.samefile(vf2, device_path):
+    try:
+        vf2_stat = os.stat(os.path.join(device_path, "physfn", "virtfn2"))
+    except FileNotFoundError:
+        # A missing management VF does not affect its compute siblings.
+        return True
+    if os.path.samestat(vf2_stat, os.stat(device_path)):
         with open(os.path.join(device_path, "device"), encoding="ascii") as f:
             return f.read().strip().lower() != _TPU_V7X_VF_DEVICE_ID
     return True

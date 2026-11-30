@@ -171,14 +171,21 @@ def test_is_vfio_group_a_tpu_unicode_decode_error_fails_closed(mock_list):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Uses PCI sysfs symlinks")
-@pytest.mark.parametrize("device_id,expected_count", [("0x0076", 2), ("0x1234", 3)])
+@pytest.mark.parametrize(
+    "device_id,num_vfs,expected_count",
+    [
+        pytest.param("0x0076", 3, 2, id="tpu7x"),
+        pytest.param("0x1234", 3, 3, id="other-device"),
+        pytest.param("0x0076", 2, 2, id="dangling-virtfn2"),
+    ],
+)
 def test_autodetect_sriov_tpu_functions(
-    tmp_path, monkeypatch, request, device_id, expected_count
+    tmp_path, monkeypatch, request, device_id, num_vfs, expected_count
 ):
     # The VF index is given by the PF's virtfnN link, not the PCI address.
     bdfs = ["0000:03:00.0", "0000:04:00.1", "0000:04:00.2", "0000:04:00.3"]
     pf = tmp_path / bdfs[0]
-    for group, bdf in enumerate(bdfs):
+    for group, bdf in enumerate(bdfs[: num_vfs + 1]):
         device = tmp_path / bdf
         device.mkdir()
         (device / "vendor").write_text("0x1ae0\n")
@@ -189,12 +196,17 @@ def test_autodetect_sriov_tpu_functions(
         if group:
             (pf / f"virtfn{group - 1}").symlink_to(device, target_is_directory=True)
             (device / "physfn").symlink_to(pf, target_is_directory=True)
+    if num_vfs == 2:
+        # The management VF disappeared but its link is still visible from both VFs.
+        (pf / "virtfn2").symlink_to(tmp_path / bdfs[3], target_is_directory=True)
 
     monkeypatch.setattr(tpu, "_IOMMU_GROUPS_PATH", str(tmp_path))
     listdir = os.listdir
 
     def fake_listdir(path):
-        return ["0", "1", "2", "3"] if path == "/dev/vfio" else listdir(path)
+        if path == "/dev/vfio":
+            return [str(i) for i in range(num_vfs + 1)]
+        return listdir(path)
 
     with patch("glob.glob", return_value=[]), patch("os.listdir", fake_listdir):
         count = TPUAcceleratorManager.get_current_node_num_accelerators
