@@ -1686,8 +1686,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         to physically produce more outputs, but because Ray Data wants to avoid
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
-        info = self.get_actor_info()
-        if info.running == 0 or info.pending > 0:
+        if self.get_actor_info().pending > 0:
             return False
         if not self._data_tasks:
             return False
@@ -1695,9 +1694,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # which asks "is every ACTIVE task blocked on output budget?". At the
         # pipeline tail that is a couple of blocked tasks on a mostly-idle
         # pool; the actor-denominated pair reads blocked < running there and
-        # would disable the hatch at exactly the state it exists for.
+        # would disable the hatch at exactly the state it exists for. Tasks on
+        # draining actors count: a draining actor still runs its tasks, and if
+        # it holds the only ones, nothing else frees their output budget.
         blocked, active = self.output_backpressured_fraction()
-        return blocked == active
+        return active > 0 and blocked == active
 
     def output_backpressured_fraction(self) -> Tuple[int, int]:
         """(blocked, active) data-task counts for output backpressure.
