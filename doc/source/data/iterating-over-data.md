@@ -302,6 +302,32 @@ shards = ds.streaming_split(n=4, equal=True)
 ray.get([w.train.remote(s) for w, s in zip(workers, shards)])
 ```
 
+### Feed tensor-parallel ranks from the same shard
+
+Use `consumers_per_split` when several tensor-parallel (TP) ranks need the
+same input at each training step. Set `n` to the number of data-parallel
+groups and assign consecutive readers to the TP ranks within each group.
+Each epoch runs the input pipeline once.
+
+```python
+import ray
+
+@ray.remote(num_cpus=0)
+def read_steps(reader):
+    return [batch["id"].tolist() for batch in reader.iter_batches(batch_size=4)]
+
+ds = ray.data.range(32, override_num_blocks=8)
+readers = ds.streaming_split(n=2, consumers_per_split=2, equal=True)
+rank0, rank1, rank2, rank3 = ray.get([read_steps.remote(r) for r in readers])
+assert rank0 == rank1 and rank2 == rank3
+assert sorted(i for batch in rank0 + rank2 for i in batch) == list(range(32))
+```
+
+Use the same batch size on ranks that need identical batches. If you enable
+local shuffle, set the same explicit shuffle seed on each rank.
+For a four-worker Ray Train V2 example that uses push delivery and sums the TP
+ranks' partial outputs at every step, see {ref}`tensor-parallel-ingest`.
+
 ### Share a stream across concurrent Tune trials
 
 Use `consumers_per_split` to give concurrent trials the same blocks from one

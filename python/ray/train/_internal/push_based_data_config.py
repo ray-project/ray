@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 class PushBasedDataConfig(DataConfig):
     """Shard Train datasets via the push-based streaming split."""
 
+    _consumers_per_split: int = 1
+
     def __init__(
         self,
         datasets_to_split: Union[Literal["all"], List[str]] = "all",
@@ -35,6 +37,8 @@ class PushBasedDataConfig(DataConfig):
             Union["ExecutionOptions", Dict[str, "ExecutionOptions"]]
         ] = None,
         enable_shard_locality: bool = True,
+        *,
+        consumers_per_split: int = 1,
     ):
         """Construct a PushBasedDataConfig.
 
@@ -42,7 +46,13 @@ class PushBasedDataConfig(DataConfig):
             datasets_to_split: Same as :class:`~ray.train.DataConfig`.
             execution_options: Same as :class:`~ray.train.DataConfig`.
             enable_shard_locality: Same as :class:`~ray.train.DataConfig`.
+            consumers_per_split: Number of consecutive worker ranks that read
+                the same shard. Must divide the number of workers.
         """
+        from ray.data._internal.util import validate_consumers_per_split
+
+        validate_consumers_per_split(consumers_per_split)
+        self._consumers_per_split = consumers_per_split
         super().__init__(
             datasets_to_split=datasets_to_split,
             execution_options=execution_options,
@@ -74,7 +84,15 @@ class PushBasedDataConfig(DataConfig):
         else:
             datasets_to_split = set(self._datasets_to_split)
 
-        locality_hints = worker_node_ids if self._enable_shard_locality else None
+        k = self._consumers_per_split
+        if datasets_to_split.intersection(datasets) and world_size % k:
+            raise ValueError("consumers_per_split must divide the number of workers")
+        # Use the first rank's preferred node for each logical shard.
+        locality_hints = (
+            worker_node_ids[::k]
+            if self._enable_shard_locality and worker_node_ids is not None
+            else None
+        )
         for name, ds in datasets.items():
             ds = ds.copy(ds)
             ds.context.execution_options = self._resolve_execution_options(name)
@@ -83,7 +101,8 @@ class PushBasedDataConfig(DataConfig):
                 for i, split in enumerate(
                     streaming_split_push_based(
                         ds,
-                        world_size,
+                        world_size // k,
+                        consumers_per_split=k,
                         equal=True,
                         locality_hints=locality_hints,
                     )

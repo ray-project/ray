@@ -388,6 +388,22 @@ my_trainer.fit()
 ```
 
 
+(tensor-parallel-ingest)=
+
+### Share each shard across tensor-parallel ranks
+
+With Ray Train V2's experimental push-based ingestion, set
+`consumers_per_split=2` on `PushBasedDataConfig` to give each consecutive pair
+of workers the same shard. The example uses four CPU workers and PyTorch's
+Gloo backend. Each rank computes one column's contribution to a linear layer.
+The two ranks in each group sum their contributions at every step and check
+the result against the full layer, including the final partial batch.
+
+```{literalinclude} ../doc_code/tensor_parallel_ingest.py
+:language: python
+:start-at: import torch
+```
+
 (full-customization-advanced)=
 
 ### Advanced: Full customization

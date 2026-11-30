@@ -237,8 +237,22 @@ async def test_dataset_manager_shutdown_multiple_datasets(ray_start_4_cpus):
         remote_mock.assert_called_once()
 
 
+def test_push_based_config_requires_complete_replica_groups():
+    from ray.train._internal.push_based_data_config import PushBasedDataConfig
+
+    with pytest.raises(ValueError, match="positive integer"):
+        PushBasedDataConfig(consumers_per_split=0)
+
+    config = PushBasedDataConfig(consumers_per_split=2)
+    with pytest.raises(ValueError, match="must divide"):
+        config.configure({"train": MagicMock()}, 3, None, None)
+
+
 @pytest.mark.asyncio
-async def test_push_based_split_coordinators_are_cleaned_up(ray_start_4_cpus):
+@pytest.mark.parametrize("consumers_per_split", [1, 2])
+async def test_push_based_split_coordinators_are_cleaned_up(
+    ray_start_4_cpus, consumers_per_split
+):
     """Push-based split coordinators are tracked for executor shutdown, the
     same as pull-based ones."""
     from ray.data._internal.iterator.push_split_iterator import (
@@ -249,7 +263,7 @@ async def test_push_based_split_coordinators_are_cleaned_up(ray_start_4_cpus):
     NUM_TRAIN_WORKERS = 2
     dataset_manager = DatasetManager(
         datasets={"train": ray.data.range(100)},
-        data_config=PushBasedDataConfig(),
+        data_config=PushBasedDataConfig(consumers_per_split=consumers_per_split),
         data_context=DataContext.get_current(),
         world_size=NUM_TRAIN_WORKERS,
         worker_node_ids=None,

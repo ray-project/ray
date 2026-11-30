@@ -118,6 +118,8 @@ class DataIterator(abc.ABC):
     # Set by `_enable_checkpointing`. Declared at the class level so that
     # every subclass has it.
     _checkpointer: Optional["DataIteratorCheckpointer"] = None
+    # Replicas must yield batches in shard order even when formatting is parallel.
+    _preserve_batch_order: bool = False
 
     @abc.abstractmethod
     def _to_ref_bundle_iterator(
@@ -351,7 +353,8 @@ class DataIterator(abc.ABC):
                 shuffle_buffer_min_size=local_shuffle_buffer_size,
                 shuffle_seed=local_shuffle_seed,
                 prefetch_batches=prefetch_batches,
-                preserve_order=self.get_context().execution_options.preserve_order,
+                preserve_order=self._preserve_batch_order
+                or self.get_context().execution_options.preserve_order,
             )
 
             if stats:

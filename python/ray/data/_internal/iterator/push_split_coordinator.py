@@ -57,7 +57,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
 
 import ray
+from ray.data._internal.logical.operators.streaming_split_operator import StreamingSplit
 from ray.data._internal.stats import DatasetStats
+from ray.data._internal.util import byte_ranges_size
 from ray.data.context import DataContext
 
 if TYPE_CHECKING:
@@ -118,6 +120,7 @@ class _SplitFlow:
         self.target_rows = 0
         self.rows_pushed = 0
         self.rows_consumed = 0
+        self.rows_yielded = 0
         self.bytes_pushed = 0
         self.bytes_consumed = 0
         self.finished = False
@@ -220,6 +223,9 @@ class PushSplitCoordinator:
 
         self._base_dataset = dataset
         self._n = n
+        split_op = dataset._logical_plan.dag
+        assert isinstance(split_op, StreamingSplit)
+        self._consumers_per_split = split_op.consumers_per_split
 
         # Guards epoch/barrier/finished-splits state.
         self._lock = threading.RLock()
@@ -296,6 +302,7 @@ class PushSplitCoordinator:
         target_rows: int,
         consumed_rows: int,
         consumed_bytes: int,
+        rows_yielded: int = 0,
     ) -> None:
         """Fire-and-forget consumer report: "my prefetch window is
         ``target_rows`` rows, and I consumed ``consumed_rows`` more rows
@@ -310,13 +317,24 @@ class PushSplitCoordinator:
         downstream capacity, never less.
         """
         start_time = time.perf_counter()
-        flow = self._flows[split_idx]
+        with self._lock:
+            if epoch_id != self._cur_epoch:
+                return
+            flow = self._flows[split_idx]
+            executor = self._current_executor
         with flow.cond:
-            # Checked under the cond: the epoch bump precedes replacing the
-            # flows, so a report either sees the new epoch and is dropped, or
-            # lands on the old epoch's discarded state.
-            if epoch_id == self._cur_epoch:
-                flow.report(target_rows, consumed_rows, consumed_bytes)
+            flow.report(target_rows, consumed_rows, consumed_bytes)
+            if (
+                self._consumers_per_split > 1
+                and not flow.finished
+                and executor is not None
+            ):
+                # A block entering the batcher may still be part of a partial
+                # batch. Use application progress to pace lockstep ranks.
+                flow.rows_yielded = max(flow.rows_yielded, rows_yielded)
+                executor.record_split_progress(
+                    split_idx, flow.rows_yielded, flow.rows_pushed
+                )
         self._coordinator_overhead_s += time.perf_counter() - start_time
 
     def notify_split_finished(self, epoch_id: int, split_idx: int) -> None:
@@ -499,6 +517,8 @@ class PushSplitCoordinator:
                         raise self._teardown_error
                     ds = self._base_dataset
                     self._current_executor = ds._create_executor()
+                    if self._consumers_per_split > 1:
+                        self._current_executor.batch_readers = set(range(self._n))
                     self._output_iterator = ds._build_bundle_iterator(
                         self._current_executor
                     )
@@ -636,6 +656,8 @@ class PushSplitCoordinator:
                 f"{flow.rows_pushed} rows, {flow.rows_consumed} consumed."
             )
             flow.finish()
+            if self._consumers_per_split > 1 and self._current_executor is not None:
+                self._current_executor.discard_output_split(split_idx)
             if (
                 len(self._finished_splits) == self._n
                 and self._current_executor is not None
@@ -660,7 +682,19 @@ class PushSplitCoordinator:
         if executor is None:
             return
         with self._pacing_lock:
-            total = sum(flow.in_flight_bytes() for flow in self._flows.values())
+            k = self._consumers_per_split
+            if k == 1:
+                total = sum(flow.in_flight_bytes() for flow in self._flows.values())
+            else:
+                # Replicas of a shard receive the same ordered byte stream.
+                total = 0
+                for first in range(0, self._n, k):
+                    windows = []
+                    for slot in range(first, first + k):
+                        flow = self._flows[slot]
+                        with flow.cond:
+                            windows.append((flow.bytes_consumed, flow.bytes_pushed))
+                    total += byte_ranges_size(windows)
             try:
                 executor.set_external_consumer_bytes(total)
             except Exception:

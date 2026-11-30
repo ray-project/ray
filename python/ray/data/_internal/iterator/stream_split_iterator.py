@@ -11,6 +11,7 @@ from ray.data._internal.execution.interfaces import (
 )
 from ray.data._internal.logical.operators.streaming_split_operator import StreamingSplit
 from ray.data._internal.stats import DatasetStats
+from ray.data._internal.util import byte_ranges_size
 from ray.data.context import DataContext
 from ray.data.iterator import DataIterator
 from ray.types import ObjectRef
@@ -36,21 +37,30 @@ class StreamSplitDataIterator(DataIterator):
         base_dataset: "Dataset",
         n: int,
         locality_hints: Optional[List[NodeIdStr]],
+        *,
+        consumers_per_split: int = 1,
     ) -> List["StreamSplitDataIterator"]:
         """Create a split iterator from the given base Dataset and options.
 
         See also: `Dataset.streaming_split`.
         """
-        # To avoid deadlock, the concurrency on this actor must be set to at least `n`.
+        num_readers = n * consumers_per_split
+        # All readers can be blocked at the epoch barrier concurrently.
         # We add 1 to the concurrency to allow for a shutdown_executor thread to run.
         coord_actor = SplitCoordinator.options(
-            max_concurrency=n + 1,
+            max_concurrency=num_readers + 1,
             label_selector={
                 ray._raylet.RAY_NODE_ID_KEY: ray.get_runtime_context().get_node_id()
             },
-        ).remote(base_dataset, n, locality_hints)
+        ).remote(base_dataset, num_readers, locality_hints)
 
-        return [StreamSplitDataIterator(coord_actor, i, n) for i in range(n)]
+        readers = [
+            StreamSplitDataIterator(coord_actor, i, num_readers)
+            for i in range(num_readers)
+        ]
+        for reader in readers:
+            reader._preserve_batch_order = consumers_per_split > 1
+        return readers
 
     def __init__(
         self,
@@ -545,10 +555,7 @@ class SplitCoordinator:
                 # All replicas read the same block sequence. Count overlapping
                 # byte ranges once, and count disjoint ranges in full.
                 for reader_windows in windows:
-                    covered_end = 0
-                    for start, end in sorted(reader_windows):
-                        total += max(0, end - max(start, covered_end))
-                        covered_end = max(covered_end, end)
+                    total += byte_ranges_size(reader_windows)
             return total
 
         # Bytes buffered in the coordinator.

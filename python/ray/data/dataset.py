@@ -2826,13 +2826,14 @@ class Dataset:
             >>> ray.get([consume.remote(it1), consume.remote(it2)])
             [None, None]
 
-            Share one execution between two training trials with two workers
-            each. Workers with the same rank in each trial read the same split.
+            Give two tensor-parallel ranks in each data-parallel group the
+            same input. Consecutive iterators read the same split.
 
-            >>> a0, b0, a1, b1 = ds.streaming_split(2, consumers_per_split=2)
-            >>> trial_a, trial_b = (a0, a1), (b0, b1)
-            >>> ray.get([consume.remote(it) for trial in (trial_a, trial_b)
-            ...          for it in trial])
+            >>> group0_rank0, group0_rank1, group1_rank0, group1_rank1 = (
+            ...     ds.streaming_split(2, consumers_per_split=2)
+            ... )
+            >>> ray.get([consume.remote(it) for it in
+            ...          (group0_rank0, group0_rank1, group1_rank0, group1_rank1)])
             [None, None, None, None]
 
             You can loop over the iterators multiple times (multiple epochs).
@@ -2855,6 +2856,8 @@ class Dataset:
             n: Number of disjoint data splits.
             consumers_per_split: Number of independent iterators receiving the same
                 blocks from each split. Assign each iterator to one consumer per epoch.
+                Replicas preserve batch order after parallel formatting. Use the same
+                batch size and shuffle seed for matching batches across replicas.
                 Values greater than one are experimental and require the default
                 Ray Data execution backend.
             equal: If ``True``, each output iterator sees an exactly equal number
@@ -2877,8 +2880,6 @@ class Dataset:
                 Unlike :meth:`~Dataset.streaming_split`, :meth:`~Dataset.split`
                 materializes the dataset in memory.
         """
-        if type(consumers_per_split) is not int or consumers_per_split < 1:
-            raise ValueError("consumers_per_split must be a positive integer")
         split_dataset = create_streaming_split_dataset(
             self,
             n,
@@ -2887,7 +2888,7 @@ class Dataset:
             consumers_per_split=consumers_per_split,
         )
         return StreamSplitDataIterator.create(
-            split_dataset, n * consumers_per_split, locality_hints
+            split_dataset, n, locality_hints, consumers_per_split=consumers_per_split
         )
 
     @ConsumptionAPI
