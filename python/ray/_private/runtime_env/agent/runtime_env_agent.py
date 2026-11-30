@@ -450,7 +450,12 @@ class RuntimeEnvAgent:
             self._plugin_manager.plugins[str(uri_type)].uri_cache.mark_unused(uri)
 
     def unused_runtime_env_processor(self, unused_runtime_env: str) -> None:
+        cached = self._env_cache.get(unused_runtime_env)
+
         def delete_runtime_env():
+            # An old failure's TTL must not remove a replacement cache entry.
+            if self._env_cache.get(unused_runtime_env) is not cached:
+                return
             del self._env_cache[unused_runtime_env]
             self._logger.info(
                 "Runtime env %s removed from env-level cache.",
@@ -640,6 +645,20 @@ class RuntimeEnvAgent:
             self._env_locks[serialized_env] = asyncio.Lock()
 
         async with self._env_locks[serialized_env]:
+            cached = self._env_cache.get(serialized_env)
+            if cached is not None and not cached.success:
+                from ray._private.runtime_env.package_recovery import (
+                    missing_gcs_packages_restored,
+                )
+
+                if await missing_gcs_packages_restored(
+                    cached.result, runtime_env, self._gcs_client, self._logger
+                ):
+                    self._env_cache.pop(serialized_env, None)
+                    self._logger.info(
+                        "Cleared cached missing-package failure after GCS package "
+                        "restoration"
+                    )
             if serialized_env in self._env_cache:
                 serialized_context = self._env_cache[serialized_env]
                 result = self._env_cache[serialized_env]
