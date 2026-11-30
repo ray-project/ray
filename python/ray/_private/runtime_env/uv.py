@@ -268,6 +268,10 @@ class UvProcessor:
                     self._uv_env,
                     logger,
                 )
+        except asyncio.CancelledError:
+            logger.info("Delete incomplete virtualenv after cancellation: %s", path)
+            shutil.rmtree(path, ignore_errors=True)
+            raise
         except Exception:
             logger.info("Delete incomplete virtualenv: %s", path)
             shutil.rmtree(path, ignore_errors=True)
@@ -287,6 +291,9 @@ class UvPlugin(RuntimeEnvPlugin):
         # Maps a URI to a lock that is used to prevent multiple concurrent
         # installs of the same virtualenv, see #24513
         self._create_locks: Dict[str, asyncio.Lock] = {}
+        # Tracks active/waiting create() calls per URI so a lock is only
+        # removed once no create() call holds or awaits it.
+        self._create_lock_refcounts: Dict[str, int] = {}
         # Key: created hashes. Value: size of the uv dir.
         self._created_hash_bytes: Dict[str, int] = {}
         try_to_create_directory(self._uv_resource_dir)
@@ -324,11 +331,14 @@ class UvPlugin(RuntimeEnvPlugin):
         if task is not None:
             task.cancel()
 
-        del self._created_hash_bytes[hash_val]
+        self._created_hash_bytes.pop(hash_val, None)
 
         uv_env_path = self._get_path_from_hash(hash_val)
         local_dir_size = get_directory_size_bytes(uv_env_path)
-        del self._create_locks[uri]
+        if self._create_lock_refcounts.get(uri, 0) == 0:
+            self._create_locks.pop(uri, None)
+        if task is not None and not os.path.exists(uv_env_path):
+            return 0
         try:
             shutil.rmtree(uv_env_path)
         except OSError as e:
@@ -362,18 +372,44 @@ class UvPlugin(RuntimeEnvPlugin):
                 None, get_directory_size_bytes, target_dir
             )
 
-        if uri not in self._create_locks:
-            # async lock to prevent the same virtualenv being concurrently installed
-            self._create_locks[uri] = asyncio.Lock()
-
-        async with self._create_locks[uri]:
-            if hash_val in self._created_hash_bytes:
-                return self._created_hash_bytes[hash_val]
-            self._creating_task[hash_val] = task = create_task(_create_for_hash())
-            task.add_done_callback(lambda _: self._creating_task.pop(hash_val, None))
-            uv_dir_bytes = await task
-            self._created_hash_bytes[hash_val] = uv_dir_bytes
-            return uv_dir_bytes
+        lock = self._create_locks.setdefault(uri, asyncio.Lock())
+        self._create_lock_refcounts[uri] = self._create_lock_refcounts.get(uri, 0) + 1
+        try:
+            async with lock:
+                if hash_val in self._created_hash_bytes:
+                    return self._created_hash_bytes[hash_val]
+                self._creating_task[hash_val] = task = create_task(_create_for_hash())
+                try:
+                    uv_dir_bytes = await task
+                except asyncio.CancelledError:
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+                    elif not task.cancelled():
+                        task.exception()
+                    raise
+                finally:
+                    was_deleted = self._creating_task.get(hash_val) is not task
+                    if not was_deleted:
+                        self._creating_task.pop(hash_val, None)
+                if was_deleted:
+                    # delete_uri() ran after task completed but before create()
+                    # resumed; ensure no partial dir remains and do not cache it.
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                    raise asyncio.CancelledError(
+                        f"Creation of {uri} was cancelled by delete_uri."
+                    )
+                self._created_hash_bytes[hash_val] = uv_dir_bytes
+                return uv_dir_bytes
+        finally:
+            self._create_lock_refcounts[uri] -= 1
+            if self._create_lock_refcounts[uri] == 0:
+                del self._create_lock_refcounts[uri]
+                if self._create_locks.get(uri) is lock:
+                    del self._create_locks[uri]
 
     def modify_context(
         self,
