@@ -8,9 +8,11 @@ one that called ``plan_files()``) has seen.
 
 Each row's chunk metadata is the whole file as one ``FileChunk``, sized as the
 file's decoded bytes for the columns read, which is what ``OnlineBinPacker``
-budgets on, as it does Parquet's row groups. A Parquet file's size and decode
-peak come from its footer (``iceberg_footer_sizing``); any other file is sized
-from ``column_sizes`` (``_estimate_inmemory_file_size``) with no peak. Its
+budgets on, as it does Parquet's row groups. Every Parquet file is sized as
+the largest decoded size among a few sampled footers
+(``iceberg_footer_sizing``); any other file, or every file when none was
+sampled, from ``column_sizes`` (``_estimate_inmemory_file_size``). Each row
+requests ``_MEMORY_PER_DECODED_BYTE`` times its size as memory. Its
 ``fully_matched`` flag says the file's ``record_count`` is exact after the
 filter (``iceberg_row_match``).
 
@@ -27,6 +29,9 @@ The task is pickled without its data and delete files' per-column statistics
 never reads. They are most of a task's bytes: a one-row file of a 1,000-column
 table pickles to 85,746 B with them and 516 B without, and each attached
 position delete file to 370 B with them and 144 B without.
+
+The pickle is then zlib-compressed, since a partition's data files often
+share the same delete files and each row carries its own copy.
 """
 
 from __future__ import annotations
@@ -37,11 +42,11 @@ from typing import (
     Dict,
     Iterator,
     List,
-    Mapping,
     Optional,
     Sequence,
     Set,
 )
+import zlib
 
 import pyarrow as pa
 
@@ -58,20 +63,20 @@ if TYPE_CHECKING:
     from pyiceberg.manifest import DataFile
     from pyiceberg.table import FileScanTask
 
-    from ray.data._internal.datasource_v2.formats.iceberg.iceberg_footer_sizing import (  # noqa: E501
-        DecodedSize,
-    )
-
 # The planned ``FileScanTask``, pickled.
 SCAN_TASK_COLUMN_NAME = "__ib_scan_task"
+
+# A read task's memory request per decoded byte it reads.
+_MEMORY_PER_DECODED_BYTE = 3
 
 
 def manifest_from_scan_tasks(
     tasks: Sequence["FileScanTask"],
     *,
     projected_field_ids: Optional[Set[int]] = None,
-    decoded_sizes: Optional[Mapping[str, "DecodedSize"]] = None,
+    sampled_size: Optional[int] = None,
     fully_matched: Optional[Sequence[bool]] = None,
+    reads_no_columns: bool = False,
 ) -> FileManifest:
     """Encode PyIceberg scan tasks as one manifest block, one row per task.
 
@@ -79,32 +84,42 @@ def manifest_from_scan_tasks(
         tasks: The planned scan tasks, one per data file.
         projected_field_ids: Top-level field ids the read decodes, ``None`` for
             every column. Sizes each row for the bin packer.
-        decoded_sizes: Sizes read from Parquet footers, by file path
-            (``iceberg_footer_sizing``). A file without one is sized from its
-            ``column_sizes`` and requests no memory.
+        sampled_size: The largest decoded size among a few sampled Parquet
+            footers (``iceberg_footer_sizing``), which sizes every Parquet
+            file. Without it, or for any other file, the ``column_sizes``
+            estimate stands.
         fully_matched: Per task, whether every row passes the filter. ``None``
             marks no task.
+        reads_no_columns: Whether the read decodes no column (``count()``).
+            The reader then opens no ``fully_matched`` file, so such a row is
+            sized by its own bytes.
 
     Returns:
         A manifest with one row per task, in order.
     """
-    decoded_sizes = decoded_sizes or {}
+    from pyiceberg.manifest import FileFormat
+
     if fully_matched is None:
         fully_matched = [False] * len(tasks)
+    pickled_tasks = [
+        zlib.compress(cloudpickle.dumps(_without_column_stats(task)), 1)
+        for task in tasks
+    ]
     chunks: List[Optional[Dict[str, Any]]] = []
-    for task, matched in zip(tasks, fully_matched):
-        decoded = decoded_sizes.get(task.file.file_path)
+    for task, pickled, matched in zip(tasks, pickled_tasks, fully_matched):
+        if reads_no_columns and matched:
+            size_bytes = len(pickled)
+        elif sampled_size is not None and task.file.file_format == FileFormat.PARQUET:
+            size_bytes = sampled_size
+        else:
+            size_bytes = _estimate_inmemory_file_size(task.file, projected_field_ids)
         # One unit per file: an Iceberg read unit is a whole file.
         chunks.append(
             FileChunk(
                 unit_ids=(),
                 num_rows=task.file.record_count,
-                size_bytes=(
-                    _estimate_inmemory_file_size(task.file, projected_field_ids)
-                    if decoded is None
-                    else decoded.size_bytes
-                ),
-                memory_bytes=None if decoded is None else decoded.memory_bytes,
+                size_bytes=size_bytes,
+                memory_bytes=size_bytes * _MEMORY_PER_DECODED_BYTE,
                 fully_matched=matched,
             ).to_metadata()
         )
@@ -116,10 +131,7 @@ def manifest_from_scan_tasks(
             {
                 # 64-bit offsets, since a packed bin's tasks can pass binary's
                 # 2 GiB limit.
-                SCAN_TASK_COLUMN_NAME: pa.array(
-                    [cloudpickle.dumps(_without_column_stats(task)) for task in tasks],
-                    type=pa.large_binary(),
-                ),
+                SCAN_TASK_COLUMN_NAME: pa.array(pickled_tasks, type=pa.large_binary()),
             }
         ),
     )
@@ -130,7 +142,7 @@ def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]
     for data in manifest.as_block()[SCAN_TASK_COLUMN_NAME].to_pylist():
         # Rows ``iceberg_parquet_route`` listed carry none.
         assert data is not None, "a row-group run has no scan task"
-        yield cloudpickle.loads(data)
+        yield cloudpickle.loads(zlib.decompress(data))
 
 
 # The ``DataFile`` fields listing reads and the reader never does.
