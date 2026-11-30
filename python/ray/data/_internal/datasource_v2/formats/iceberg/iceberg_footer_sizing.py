@@ -32,7 +32,17 @@ not sized.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 
@@ -58,7 +68,7 @@ class IcebergFooterSizing:
         filesystem: "FileSystem",
         scheme: str,
         netloc: str,
-        io_properties: Mapping[str, str],
+        io_properties: Dict[str, Any],
         read_schema: "pa.Schema",
         column_field_ids: Mapping[str, int],
     ):
@@ -160,6 +170,8 @@ class IcebergFooterSizing:
         )
         sizes: List[int] = []
         try:
+            # ``@ray.method`` types the plain call as an actor method.
+            # pyrefly: ignore[not-callable]
             for chunked_files in reader.read_footers(
                 [FileInfo(path=p, size=files[p].file_size_in_bytes) for p in sampled],
                 result_batch_size=_SAMPLED_FOOTERS,
