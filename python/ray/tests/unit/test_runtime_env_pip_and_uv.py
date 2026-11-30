@@ -1,7 +1,7 @@
 import asyncio
 import os
 import sys
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -331,8 +331,10 @@ async def test_delete_uri_idempotent_and_nonexistent(
     uri = f"{scheme}://{hash_val}"
     payload = b"installed-env"
 
-    # Deleting a URI that was never created should not raise KeyError.
-    assert plugin.delete_uri(uri) == 0
+    # Deleting a URI that was never created should not raise KeyError or warn.
+    mock_logger = MagicMock()
+    assert plugin.delete_uri(uri, logger=mock_logger) == 0
+    mock_logger.warning.assert_not_called()
 
     class _FastProcessor:
         def __init__(self, target_dir, runtime_env, logger):
@@ -357,8 +359,10 @@ async def test_delete_uri_idempotent_and_nonexistent(
     assert hash_val not in plugin._created_hash_bytes
     assert uri not in plugin._create_locks
 
-    # Deleting a second time should be a safe no-op returning 0.
-    assert plugin.delete_uri(uri) == 0
+    # Deleting a second time should be a safe no-op returning 0 without warning.
+    mock_logger.reset_mock()
+    assert plugin.delete_uri(uri, logger=mock_logger) == 0
+    mock_logger.warning.assert_not_called()
 
 
 @pytest.mark.parametrize(

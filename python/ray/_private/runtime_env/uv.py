@@ -334,11 +334,11 @@ class UvPlugin(RuntimeEnvPlugin):
         self._created_hash_bytes.pop(hash_val, None)
 
         uv_env_path = self._get_path_from_hash(hash_val)
-        local_dir_size = get_directory_size_bytes(uv_env_path)
         if self._create_lock_refcounts.get(uri, 0) == 0:
             self._create_locks.pop(uri, None)
-        if task is not None and not os.path.exists(uv_env_path):
+        if not os.path.exists(uv_env_path):
             return 0
+        local_dir_size = get_directory_size_bytes(uv_env_path)
         try:
             shutil.rmtree(uv_env_path)
         except OSError as e:
