@@ -1086,6 +1086,15 @@ class TestAssignRequest:
         )
         fake_request_router.set_replica_to_return_on_retry(replica2)
 
+        routed_model_ids = []
+        choose_replica_for_request = fake_request_router._choose_replica_for_request
+
+        async def record_routed_model_id(pr, *, is_retry=False):
+            routed_model_ids.append(pr.metadata.multiplexed_model_id)
+            return await choose_replica_for_request(pr, is_retry=is_retry)
+
+        fake_request_router._choose_replica_for_request = record_routed_model_id
+
         request_metadata = RequestMetadata(
             request_id="test-request-1",
             internal_request_id="test-internal-request-1",
@@ -1095,6 +1104,7 @@ class TestAssignRequest:
         replica_result = await router.assign_request(request_metadata)
 
         assert replica_result._replica_id == r2_id
+        assert routed_model_ids == ["v7", "v7"]
         assert replica1._requests_sent[0]["multiplexed_model_id"] == "v6"
         assert replica2._requests_sent[0]["multiplexed_model_id"] == "v7"
 
@@ -2426,42 +2436,6 @@ class TestChooseReplica:
             await router.dispatch(selection, request_metadata)
 
         assert replica._requests_sent[0]["multiplexed_model_id"] == "v6"
-
-    async def test_choose_replica_no_reserve_resolves_multiplexed_model_id(
-        self, setup_router: Tuple[AsyncioRouter, FakeRequestRouter]
-    ):
-        """A pick-only selection and its routing callback see the replica's model."""
-        router, fake_request_router = setup_router
-
-        r1_id = ReplicaID(
-            unique_id="test-replica-1", deployment_id=DeploymentID(name="test")
-        )
-        replica = FakeReplica(r1_id, multiplexed_model_ids={"v6"})
-        fake_request_router._replicas_list = [replica]
-        fake_request_router._replicas = {r1_id: replica}
-
-        async def fake_choose_replicas(candidate_replicas, pending_request=None):
-            return [candidate_replicas]
-
-        fake_request_router.choose_replicas = fake_choose_replicas
-
-        routed_model_ids = []
-
-        def record_routed_model_id(pending_request, replica_id, result):
-            routed_model_ids.append(pending_request.metadata.multiplexed_model_id)
-
-        fake_request_router.on_request_routed = record_routed_model_id
-
-        request_metadata = RequestMetadata(
-            request_id="test-request-1",
-            internal_request_id="test-internal-request-1",
-            multiplexed_model_id="v7",
-            candidate_multiplexed_model_ids=("v7", "v6"),
-        )
-        async with router.choose_replica(request_metadata, _reserve=False) as selection:
-            assert selection._request_metadata.multiplexed_model_id == "v6"
-
-        assert routed_model_ids == ["v6"]
 
 
 def running_replica_info(replica_id: ReplicaID) -> RunningReplicaInfo:

@@ -1060,6 +1060,10 @@ class AsyncioRouter:
 
             num_curr_replicas = len(self._active_request_router.curr_replicas)
             with self._metrics_manager.wrap_queued_request(is_retry, num_curr_replicas):
+                candidates = pr.metadata.candidate_multiplexed_model_ids
+                if is_retry and candidates:
+                    # Route a retry by the first candidate, like the first attempt.
+                    pr.metadata.multiplexed_model_id = candidates[0]
                 replica = await self._active_request_router._choose_replica_for_request(
                     pr, is_retry=is_retry
                 )
@@ -1343,7 +1347,6 @@ class AsyncioRouter:
                     finally:
                         await candidates.aclose()
                 slot_token = None
-                self._resolve_multiplexed_model_id(request_meta, replica)
                 # Pick-only callers send the request themselves (e.g. the
                 # direct-streaming LLM ingress router through HAProxy), so this
                 # pick is the routing decision. Report it so stateful policies

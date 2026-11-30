@@ -920,6 +920,37 @@ def test_multiplexed_candidate_model_ids_e2e(serve_instance):
     )
 
 
+def test_multiplexed_candidate_model_ids_default_router(serve_instance):
+    """The default router runs a later candidate that its replica already has."""
+
+    @serve.deployment(num_replicas=1)
+    class Model:
+        @serve.multiplexed(max_num_models_per_replica=2)
+        async def get_model(self, model_id: str):
+            return model_id
+
+        async def __call__(self):
+            model_id = serve.get_multiplexed_model_id()
+            await self.get_model(model_id)
+            return model_id
+
+    handle = serve.run(Model.bind())
+
+    assert handle.options(multiplexed_model_id="v6").remote().result() == "v6"
+    wait_for_condition(check_model_id_in_replicas, handle=handle, model_id="v6")
+
+    model_id = (
+        handle.options(candidate_multiplexed_model_ids=["v7", "v6"]).remote().result()
+    )
+    assert model_id == "v6"
+
+    request_router = _get_request_router(handle)
+    assert all(
+        "v7" not in replica.multiplexed_model_ids
+        for replica in request_router.curr_replicas.values()
+    )
+
+
 @skip_if_haproxy(
     "a custom request_router_class on the ingress deployment is rejected at "
     "serve.run(), because HAProxy bypasses that router"

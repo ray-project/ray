@@ -1153,8 +1153,8 @@ class DeploymentHandle(_DeploymentHandleBase[T]):
             candidate_multiplexed_model_ids: Multiplexed model IDs that are all
                 acceptable for this request, ordered from most to least preferred.
                 The request runs on the first of them that the chosen replica has
-                loaded, or on the first entry if it has none. Setting this clears
-                ``multiplexed_model_id``, and setting that clears this.
+                loaded, or on the first entry if it has none. Setting a non-empty
+                list clears ``multiplexed_model_id``, and setting that clears this.
             session_id: Session identifier used for honoring session stickiness.
             stream: Whether to use streaming for the request.
             _prefer_local_routing: Whether to prefer local routing.

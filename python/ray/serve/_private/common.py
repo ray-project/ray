@@ -849,7 +849,7 @@ class RequestMetadata:
     multiplexed_model_id: str = ""
 
     # Ordered, highest-priority-first multiplexed model IDs that are acceptable
-    # for this request. Choosing among them is a custom request router's job.
+    # for this request. Ray picks one of them once the request's replica is known.
     candidate_multiplexed_model_ids: Tuple[str, ...] = ()
 
     # Session ID.
