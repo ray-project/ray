@@ -5,6 +5,8 @@ from typing import Generator
 import pytest
 
 import ray
+from ray.data._internal.datasource.sql_datasource import SQLDatasource
+from ray.data.block import BlockAccessor
 from ray.tests.conftest import *  # noqa  # noqa
 
 
@@ -208,6 +210,128 @@ def test_read_sql_with_parallelism_mysql(temp_database: str):
 
     assert sorted(actual_values) == sorted(expected_values)
     assert dataset.materialize().num_blocks() == 4
+
+
+def _create_events_table(database: str, num_rows: int) -> None:
+    connection = sqlite3.connect(database)
+    connection.execute("CREATE TABLE events (id INTEGER)")
+    connection.executemany(
+        "INSERT INTO events VALUES (?)", [(i,) for i in range(num_rows)]
+    )
+    connection.commit()
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "read_kwargs",
+    [
+        pytest.param({}, id="no_shard_keys"),
+        pytest.param(
+            {"override_num_blocks": 1, "shard_keys": ["id"]}, id="single_task"
+        ),
+        pytest.param(
+            {
+                "override_num_blocks": 4,
+                "shard_keys": ["id"],
+                "shard_hash_fn": "stable_hash",
+            },
+            id="sharded",
+        ),
+    ],
+)
+def test_read_sql_pushes_limit_into_read_tasks(
+    temp_database: str, read_kwargs, monkeypatch
+):
+    _create_events_table(temp_database, 500)
+    calls = []
+    get_read_tasks = SQLDatasource.get_read_tasks
+
+    def record_read_tasks(
+        self, parallelism, per_task_row_limit=None, data_context=None
+    ):
+        tasks = get_read_tasks(
+            self,
+            parallelism,
+            per_task_row_limit=per_task_row_limit,
+            data_context=data_context,
+        )
+        calls.append((per_task_row_limit, tasks))
+        return tasks
+
+    monkeypatch.setattr(SQLDatasource, "get_read_tasks", record_read_tasks)
+
+    def connection_factory():
+        connection = sqlite3.connect(temp_database)
+        connection.create_function("MOD", 2, lambda value, divisor: value % divisor)
+        connection.create_function("stable_hash", 1, lambda value: value)
+        return connection
+
+    dataset = ray.data.read_sql(
+        "SELECT * FROM events", connection_factory, **read_kwargs
+    )
+    rows = dataset.map(lambda row: row).limit(3).take_all()
+
+    assert len(rows) == 3
+    limited_tasks = [task for limit, tasks in calls if limit == 3 for task in tasks]
+    assert limited_tasks, "the optimizer did not push the limit into the read"
+    assert all(task.per_task_row_limit == 3 for task in limited_tasks)
+
+
+@pytest.mark.parametrize(
+    "parallelism, shard_keys, shard_hash_fn",
+    [
+        pytest.param(1, None, "MD5", id="no_shard_keys"),
+        pytest.param(4, ["id"], "MD5", id="sharding_unsupported"),
+        pytest.param(4, ["id"], "stable_hash", id="sharded"),
+    ],
+)
+@pytest.mark.parametrize("limit", [0, 3])
+def test_sql_read_tasks_fetch_at_most_the_row_limit(
+    temp_database: str, parallelism, shard_keys, shard_hash_fn, limit
+):
+    _create_events_table(temp_database, 500)
+    fetched_rows = []
+
+    class CountingCursor(sqlite3.Cursor):
+        def fetchall(self):
+            rows = super().fetchall()
+            fetched_rows.append(len(rows))
+            return rows
+
+        def fetchmany(self, size=1):
+            rows = super().fetchmany(size)
+            fetched_rows.append(len(rows))
+            return rows
+
+    class CountingConnection(sqlite3.Connection):
+        def cursor(self, factory=CountingCursor):
+            return super().cursor(factory)
+
+    def connection_factory():
+        connection = sqlite3.connect(temp_database, factory=CountingConnection)
+        connection.create_function("MOD", 2, lambda value, divisor: value % divisor)
+        connection.create_function("stable_hash", 1, lambda value: value)
+        return connection
+
+    datasource = SQLDatasource(
+        "SELECT * FROM events",
+        connection_factory,
+        shard_hash_fn=shard_hash_fn,
+        shard_keys=shard_keys,
+    )
+    read_tasks = datasource.get_read_tasks(parallelism, per_task_row_limit=limit)
+    fetched_rows.clear()
+
+    for read_task in read_tasks:
+        assert read_task.per_task_row_limit == limit
+        blocks = list(read_task())
+        num_rows = sum(BlockAccessor.for_block(block).num_rows() for block in blocks)
+        assert num_rows == limit
+        assert all(
+            BlockAccessor.for_block(block).schema().names == ["id"] for block in blocks
+        )
+    # Without the limit the cursor would hand over all 500 rows.
+    assert max(fetched_rows, default=0) <= limit
 
 
 def test_write_sql(temp_database: str):
