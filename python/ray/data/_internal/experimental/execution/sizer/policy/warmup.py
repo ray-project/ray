@@ -20,10 +20,7 @@ from ray.data._internal.experimental.execution.actor_only_resource_reporter impo
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     FIT_EPS,
 )
-from ray.data._internal.experimental.execution.sizer.op_profile import (
-    OpProfiles,
-    has_produced_output,
-)
+from ray.data._internal.experimental.execution.sizer.op_profile import OpProfiles
 
 if TYPE_CHECKING:
     from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
@@ -59,12 +56,8 @@ class WarmupShares:
         what the ledger has free per node / bundle.
 
         Upscale only: a smaller share just stops further upscales, and the
-        delta self-zeroes because serving_size() counts pendings. An op holds
-        at min until every upstream actor-pool op has produced output, so a
-        stage fed by a tiny, finite upstream never takes a full share.
+        delta self-zeroes because serving_size() counts pendings.
         """
-        if not all(has_produced_output(prev) for prev in self._profiles.prev_ops[op]):
-            return None
         pool = op.actor_pool
         target = self.warmup_target(
             op=op, cluster_capacity=cluster_capacity, pg_slots=pg_slots
