@@ -68,7 +68,7 @@ from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_co
 from ray.data._internal.util import MiB
 from ray.data.block import BlockMetadata
 from ray.data.expressions import Expr
-from ray.data.util.expression_utils import division_column_names
+from ray.data.util.expression_utils import _division_column_names
 from ray.util.annotations import DeveloperAPI
 from ray.util.debug import log_once
 
@@ -484,7 +484,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             }
             # A root file's partition filter with ``/`` reaches here; PyArrow
             # would truncate integer division.
-            unsafe |= division_column_names(predicate=physical_predicate)
+            unsafe |= _division_column_names(predicate=physical_predicate)
             if unsafe:
                 split = _split_predicate_by_columns(physical_predicate, unsafe)
                 physical_predicate = split.data_predicate

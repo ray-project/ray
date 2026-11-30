@@ -35,8 +35,8 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 )
 from ray.data.expressions import BinaryExpr, Expr, Operation, col
 from ray.data.util.expression_utils import (
-    combine_predicate_chain,
-    flatten_predicate_chain,
+    _combine_predicate_chain,
+    _flatten_predicate_chain,
 )
 
 __all__ = [
@@ -244,7 +244,7 @@ class PredicatePushdown(Rule):
         """
         convertible: List[Expr] = []
         residual: List[Expr] = []
-        for conjunct in flatten_predicate_chain(predicate, Operation.AND):
+        for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
             if conjunct._is_pyarrow_convertible() and (
                 not conjunct._has_division()
                 or set(get_column_references(conjunct)) <= partition_columns
@@ -253,8 +253,8 @@ class PredicatePushdown(Rule):
             else:
                 residual.append(conjunct)
         return _ConvertibilitySplit(
-            convertible=combine_predicate_chain(convertible, Operation.AND),
-            residual=combine_predicate_chain(residual, Operation.AND),
+            convertible=_combine_predicate_chain(convertible, Operation.AND),
+            residual=_combine_predicate_chain(residual, Operation.AND),
         )
 
     @classmethod
@@ -406,7 +406,7 @@ class PredicatePushdown(Rule):
         # Step 2: Sort the AND conjuncts. A side that can evaluate one as is
         # takes it and the rest stays above the join, but each side still gets the
         # weaker predicate such a conjunct implies about that side alone.
-        for conjunct in flatten_predicate_chain(
+        for conjunct in _flatten_predicate_chain(
             filter_op.predicate_expr, Operation.AND
         ):
             movable = any(
@@ -443,7 +443,7 @@ class PredicatePushdown(Rule):
             # only make sense above the join(`per_block_limit` and `processed_join_conjuncts`).
             branch_filter = replace(
                 filter_op,
-                predicate_expr=combine_predicate_chain(conjuncts, Operation.AND),
+                predicate_expr=_combine_predicate_chain(conjuncts, Operation.AND),
                 input_dependencies=[new_inputs[branch_idx]],
                 per_block_limit=None,
                 processed_join_conjuncts=(),
@@ -454,7 +454,7 @@ class PredicatePushdown(Rule):
         # Step 4: Rebuild the join; the residual stays above it, marked as
         # processed so no later pass derives from it again.
         new_op = cls._clone_op_with_new_inputs(conditional_op, new_inputs)
-        residual_predicate = combine_predicate_chain(residual, Operation.AND)
+        residual_predicate = _combine_predicate_chain(residual, Operation.AND)
         if residual_predicate is None:
             return new_op
         return replace(
@@ -525,22 +525,22 @@ class PredicatePushdown(Rule):
                 cls._derive_one_sided_predicate(
                     conjunct, join, output_to_input_by_side, side
                 )
-                for conjunct in flatten_predicate_chain(predicate, Operation.AND)
+                for conjunct in _flatten_predicate_chain(predicate, Operation.AND)
             ]
-            return combine_predicate_chain(
+            return _combine_predicate_chain(
                 [d for d in derived_conjuncts if d is not None], Operation.AND
             )
 
         if predicate.op == Operation.OR:
             derived_branches: List[Expr] = []
-            for branch in flatten_predicate_chain(predicate, Operation.OR):
+            for branch in _flatten_predicate_chain(predicate, Operation.OR):
                 derived_branch = cls._derive_one_sided_predicate(
                     branch, join, output_to_input_by_side, side
                 )
                 if derived_branch is None:
                     return None
                 append_unique_predicate(derived_branches, derived_branch)
-            return combine_predicate_chain(derived_branches, Operation.OR)
+            return _combine_predicate_chain(derived_branches, Operation.OR)
 
         return None
 

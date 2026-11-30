@@ -275,7 +275,7 @@ def _uuid_fingerprint_key(expr: "UUIDExpr") -> Hashable:
     return ("uuid", _data_type_key(expr))
 
 
-def flatten_predicate_chain(predicate: "Expr", op: "Operation") -> Iterable["Expr"]:
+def _flatten_predicate_chain(predicate: "Expr", op: "Operation") -> Iterable["Expr"]:
     """Operands of ``predicate``'s top level ``op`` chain, left to right (iterative)."""
     from ray.data.expressions import BinaryExpr
 
@@ -289,7 +289,7 @@ def flatten_predicate_chain(predicate: "Expr", op: "Operation") -> Iterable["Exp
             yield expr
 
 
-def combine_predicate_chain(
+def _combine_predicate_chain(
     predicates: List["Expr"], op: "Operation"
 ) -> Optional["Expr"]:
     """Fold ``predicates`` into one ``op`` chain, left to right; ``None`` if empty."""
@@ -300,7 +300,7 @@ def combine_predicate_chain(
     return functools.reduce(lambda left, right: BinaryExpr(op, left, right), predicates)
 
 
-def division_column_names(predicate: "Expr") -> Set[str]:
+def _division_column_names(predicate: "Expr") -> Set[str]:
     """Columns of the top-level ``AND`` conjuncts that use ``/``."""
     from ray.data._internal.planner.plan_expression.expression_visitors import (
         get_column_references,
@@ -309,7 +309,7 @@ def division_column_names(predicate: "Expr") -> Set[str]:
 
     return {
         name
-        for conjunct in flatten_predicate_chain(predicate, Operation.AND)
+        for conjunct in _flatten_predicate_chain(predicate, Operation.AND)
         if conjunct._has_division()
         for name in get_column_references(conjunct)
     }

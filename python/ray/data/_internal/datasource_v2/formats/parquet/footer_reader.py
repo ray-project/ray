@@ -45,7 +45,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 )
 from ray.data._internal.util import call_with_retry, filesystem_for_sized_opens
 from ray.data.datasource.partitioning import Partitioning
-from ray.data.util.expression_utils import division_column_names
+from ray.data.util.expression_utils import _division_column_names
 
 if TYPE_CHECKING:
     import pyarrow.compute as pc
@@ -298,7 +298,7 @@ class FooterReader:
         if physical is not None:
             # A root file's partition filter with ``/`` reaches here; PyArrow
             # would truncate integer division.
-            unsafe = division_column_names(predicate=physical)
+            unsafe = _division_column_names(predicate=physical)
             if logical_schema is not None:
                 physical_schema = schema.to_arrow_schema()
                 unsafe |= {

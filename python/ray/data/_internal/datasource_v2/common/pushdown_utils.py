@@ -24,8 +24,8 @@ from ray.data.expressions import (
     UnaryExpr,
 )
 from ray.data.util.expression_utils import (
-    combine_predicate_chain,
-    flatten_predicate_chain,
+    _combine_predicate_chain,
+    _flatten_predicate_chain,
 )
 
 if TYPE_CHECKING:
@@ -305,7 +305,7 @@ def _split_predicate_by_columns(
     data: List[Expr] = []
     partition: List[Expr] = []
     residual: List[Expr] = []
-    for conjunct in flatten_predicate_chain(predicate, Operation.AND):
+    for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
         referenced_cols = set(get_column_references(conjunct))
         if not (referenced_cols & partition_columns):
             # Pure data conjunct (or no column refs).
@@ -316,7 +316,7 @@ def _split_predicate_by_columns(
             # Straddles both kinds (e.g. an ``OR``): must stay a Filter above.
             residual.append(conjunct)
     return _SplitPredicateResult(
-        data_predicate=combine_predicate_chain(data, Operation.AND),
-        partition_predicate=combine_predicate_chain(partition, Operation.AND),
-        residual_predicate=combine_predicate_chain(residual, Operation.AND),
+        data_predicate=_combine_predicate_chain(data, Operation.AND),
+        partition_predicate=_combine_predicate_chain(partition, Operation.AND),
+        residual_predicate=_combine_predicate_chain(residual, Operation.AND),
     )
