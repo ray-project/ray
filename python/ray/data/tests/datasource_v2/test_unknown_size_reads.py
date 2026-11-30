@@ -1,6 +1,5 @@
 """Read-task batching and streaming listing for files with unknown sizes."""
 
-import re
 from typing import cast
 
 import pytest
@@ -37,7 +36,7 @@ def test_unknown_size_files_are_batched_in_order(
     text_files, datasource_v2, restore_data_context
 ):
     restore_data_context.execution_options.preserve_order = True
-    lines = [str(i) for i in range(128)]
+    lines = [str(i) for i in range(127)]
     path = text_files(lines)
 
     ds = ray.data.read_text(
@@ -45,9 +44,22 @@ def test_unknown_size_files_are_batched_in_order(
     ).materialize()
 
     assert ds.take_all() == [{"text": line} for line in lines]
-    match = re.search(r"ReadFilesTextV2: (\d+) tasks executed", ds.stats())
-    assert match is not None
-    assert 1 < int(match.group(1)) < len(lines)
+    # The default emits batches of 1, 2, 4, 8, 16, 32, and 64 files.
+    assert "ReadFilesTextV2: 7 tasks executed" in ds.stats()
+
+
+def test_unknown_size_read_uses_configured_file_cap(
+    text_files, datasource_v2, restore_data_context
+):
+    restore_data_context.max_unknown_files_per_read_task = 2
+    path = text_files([str(i) for i in range(9)])
+    ds = ray.data.read_text(str(path), filesystem=UnknownSizeLocalFileSystem())
+
+    # The dataset captures the cap when it is created.
+    restore_data_context.max_unknown_files_per_read_task = 1
+    ds = ds.materialize()
+    assert ds.count() == 9
+    assert "ReadFilesTextV2: 5 tasks executed" in ds.stats()
 
 
 def test_unknown_size_read_starts_before_listing_finishes(

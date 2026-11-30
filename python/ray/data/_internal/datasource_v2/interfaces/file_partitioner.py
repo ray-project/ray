@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data.context import DEFAULT_MAX_UNKNOWN_FILES_PER_READ_TASK
 
 
 @dataclass(frozen=True)
@@ -18,11 +19,14 @@ class PartitionHints:
             ``DataContext.target_max_block_size`` (``sys.maxsize`` when unset).
         num_buckets: Target read-unit count: ``override_num_blocks`` when the
             user set it, else ``DataContext.read_op_min_num_blocks``.
+        max_unknown_files_per_read_task: File count limit for read units with
+            unknown size estimates, from ``DataContext.max_unknown_files_per_read_task``.
     """
 
     min_bucket_size: int
     max_bucket_size: int
     num_buckets: int
+    max_unknown_files_per_read_task: int = DEFAULT_MAX_UNKNOWN_FILES_PER_READ_TASK
 
 
 class FilePartitioner(ABC):

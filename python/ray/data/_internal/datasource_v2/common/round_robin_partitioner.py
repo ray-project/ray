@@ -14,8 +14,6 @@ from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
 
-_MAX_UNKNOWN_FILES_PER_PARTITION = 50
-
 
 class RoundRobinPartitioner(FilePartitioner):
     """Partitions input paths into blocks based on the in-memory size of files.
@@ -61,7 +59,7 @@ class RoundRobinPartitioner(FilePartitioner):
             min_bucket_size=self._hints.min_bucket_size,
             max_bucket_size=self._hints.max_bucket_size,
             num_buckets=1 if preserve_order else self._hints.num_buckets,
-            max_unknown_items_per_partition=_MAX_UNKNOWN_FILES_PER_PARTITION,
+            max_unknown_items_per_partition=self._hints.max_unknown_files_per_read_task,
         )
 
     def add_input(self, input_manifest: FileManifest):
