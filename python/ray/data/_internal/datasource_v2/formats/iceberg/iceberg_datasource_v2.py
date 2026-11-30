@@ -52,8 +52,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Bytes per read task. A Parquet file's size is its decoded bytes, estimated from
-# its footer as for Parquet; any other file's is its size on disk.
+# Bytes per read task. Every Parquet file is sized as the largest decoded size
+# among a few sampled footers; any other file, or every file without a sample,
+# at its size on disk.
 _BIN_PACKING_BYTES = env_integer("RAY_DATA_ICEBERG_BIN_PACKING_BYTES", 128 * MiB)
 
 
@@ -186,6 +187,7 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
             io=table.io,
             scan_kwargs=dict(self._scan_kwargs),
             snapshot_id=self.snapshot_id,
+            time_travel=self._time_travel,
             row_filter=self._row_filter,
             server_side_planning=ServerSidePlanning.for_table(table),
             selected_fields=self._selected_fields,

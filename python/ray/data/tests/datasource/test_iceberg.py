@@ -3778,31 +3778,43 @@ class TestIcebergDatasourceV2:
 
         assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
 
-    def test_listing_sizes_parquet_files_from_their_footers(self):
-        """A Parquet file is sized at its decoded bytes, with the memory decoding takes."""
+    def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
+        """A Parquet file is sized at the largest sampled file's decoded bytes,
+        with the memory decoding takes."""
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_footer_sizing,
+        )
+
+        # Every file is sampled, so no file is sized below its decoded bytes.
+        monkeypatch.setattr(iceberg_footer_sizing, "_SAMPLED_FOOTERS", 100)
         chunks = self._listed_chunks(["col_a"])
         assert chunks, "fixture table should plan at least one file"
+        exact = []
         for path, chunk in chunks.items():
             parquet = pq.ParquetFile(path.removeprefix("file://"))
-            # A fixed-width column, so the estimate is exact.
-            assert chunk.size_bytes == parquet.read(columns=["col_a"]).nbytes
+            # A fixed-width column, so the footer estimate is exact.
+            decoded = parquet.read(columns=["col_a"]).nbytes
+            assert chunk.size_bytes >= decoded
+            exact.append(chunk.size_bytes == decoded)
             assert chunk.memory_bytes > chunk.size_bytes
+        assert any(exact)
 
-    def test_listing_falls_back_for_a_renamed_column(self):
-        """A column the files store under an old name is sized without its footer."""
+    def test_listing_sizes_a_renamed_column_from_its_footer(self):
+        """A column the files store under an old name is found by its field id."""
+
+        def sizes(column):
+            chunks = self._listed_chunks([column])
+            return {
+                path: (chunk.size_bytes, chunk.memory_bytes)
+                for path, chunk in chunks.items()
+            }
+
+        before = sizes("col_b")
         table = self._load_table()
         table.update_schema().rename_column("col_b", "col_b_renamed").commit()
 
-        files = {task.file.file_path: task.file for task in table.scan().plan_files()}
-        renamed = self._listed_chunks(["col_b_renamed"])
-        assert {path: chunk.size_bytes for path, chunk in renamed.items()} == {
-            path: file.file_size_in_bytes for path, file in files.items()
-        }
-        assert all(chunk.memory_bytes is None for chunk in renamed.values())
-        assert all(
-            chunk.memory_bytes is not None
-            for chunk in self._listed_chunks(["col_a"]).values()
-        )
+        assert sizes("col_b_renamed") == before
+        assert all(memory is not None for _, memory in before.values())
 
     def test_read_unit_requests_the_memory_its_files_take(self):
         """A packed read unit carries its files' summed decode memory to its task."""
