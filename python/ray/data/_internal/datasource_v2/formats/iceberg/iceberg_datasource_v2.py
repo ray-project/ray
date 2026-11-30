@@ -28,6 +28,9 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer impor
     IcebergFileIndexer,
     ServerSidePlanning,
 )
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    scan_projection,
+)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_scanner import (
     IcebergScanner,
 )
@@ -49,9 +52,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Estimated decoded bytes per read task, as for Parquet. A Parquet file's size
-# comes from its footer, else its read columns' bytes times 5; any other file's
-# is its size on disk.
+# Estimated decoded bytes per read task, as for Parquet. Every Parquet file is
+# sized as the largest decoded size among a few sampled footers; any other
+# file, or every file without a sample, at its read columns' bytes times 5.
 _BIN_PACKING_BYTES = env_integer("RAY_DATA_ICEBERG_BIN_PACKING_BYTES", 128 * MiB)
 
 
@@ -76,6 +79,15 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
     ):
         super().__init__(name="IcebergV2", category=DatasourceCategory.DATA_LAKE)
         _check_import(self, module="pyiceberg", package="pyiceberg")
+        import pyiceberg
+        from packaging.version import parse as parse_version
+
+        if parse_version(pyiceberg.__version__) < parse_version("0.11.0"):
+            raise RuntimeError(
+                "ray.data.read_iceberg requires pyiceberg >= 0.11.0, but found "
+                f"{pyiceberg.__version__}. Please upgrade pyiceberg via "
+                "'pip install -U pyiceberg'."
+            )
 
         from pyiceberg.expressions import AlwaysTrue
         from pyiceberg.expressions.parser import parse
@@ -97,11 +109,10 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
             self._row_filter = row_filter
         # V1 accepted the snapshot either way round; keep both spellings
         # working, with the explicit argument winning.
-        self._snapshot_id = (
-            snapshot_id
-            if snapshot_id is not None
-            else self._scan_kwargs.pop("snapshot_id", None)
-        )
+        scan_snapshot_id = self._scan_kwargs.pop("snapshot_id", None)
+        self._snapshot_id = snapshot_id if snapshot_id is not None else scan_snapshot_id
+        # Whether the caller asked for a snapshot, before one is pinned.
+        self._time_travel = self._snapshot_id is not None
         self._case_sensitive = self._scan_kwargs.get("case_sensitive", True)
         self._limit = self._scan_kwargs.get("limit")
         self._bin_packing_bytes = (
@@ -148,7 +159,7 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         )
 
     def _projected_schema(self) -> "Schema":
-        return self._data_scan().projection()
+        return scan_projection(self._data_scan(), time_travel=self._time_travel)
 
     # --- ``DataSourceV2`` interface -------------------------------------
 
@@ -176,6 +187,7 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
             io=table.io,
             scan_kwargs=dict(self._scan_kwargs),
             snapshot_id=self.snapshot_id,
+            time_travel=self._time_travel,
             row_filter=self._row_filter,
             server_side_planning=ServerSidePlanning.for_table(table),
             selected_fields=self._selected_fields,

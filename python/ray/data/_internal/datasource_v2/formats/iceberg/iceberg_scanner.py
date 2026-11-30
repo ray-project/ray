@@ -12,10 +12,9 @@ Ray filter runs above the read, and filter pushdown is left to a later stack.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, List
 
 import pyarrow as pa
-from typing_extensions import override
 
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (
     IcebergFileReader,
@@ -36,6 +35,7 @@ if TYPE_CHECKING:
     from pyiceberg.io import FileIO
     from pyiceberg.schema import Schema
     from pyiceberg.table.metadata import TableMetadata
+    from pyiceberg.types import NestedField
 
 
 @DeveloperAPI
@@ -84,43 +84,43 @@ class IcebergScanner(
         # The schema the reader projects to, so the column order matches.
         return schema_to_pyarrow(self._pruned_schema(), include_field_ids=False)
 
-    @override
-    def metadata_row_count_is_exact(self) -> bool:
-        """A row filter is fine here; a limit is not.
-
-        Iceberg plans a *residual* per file: the part of the filter that the
-        file's partition values do not already satisfy. Where the residual is
-        ``AlwaysTrue`` every row of the file passes, so the file's recorded
-        ``record_count`` is the post-filter count, and a filter on a partition
-        column makes that true of every file the scan lists.
-        ``IcebergFileReader.read_metadata`` checks the residual per file and
-        decodes the ones that need it, so the answer is exact either way.
-
-        A limit is different: it is applied while reading, and nothing in the
-        metadata says which files it will stop at.
-
-        Column pruning changes a block's width, never its height. Delete files
-        are not visible here at all -- they are a property of a file, not of
-        the scan -- and are likewise handled per file in ``read_metadata``.
-
-        Returns:
-            ``True`` unless a limit has been pushed into this scanner.
-        """
-        return self.limit is None
-
     def create_reader(self) -> IcebergFileReader:
         pruned = self._pruned_schema()
+        output_columns = [field.name for field in pruned.fields]
+        # PyIceberg fills a column a file lacks from the file's partition only
+        # when it is projected, so read the row filter's columns too.
+        read_schema = self._with_fields(pruned, self._filter_fields(self.row_filter))
+        # The reader drops columns read only for a filter.
+        drop_filter_columns = read_schema is not pruned
         # PyIceberg returns zero rows for an empty projection (``count()``), so
         # project V1's stub field: no file has it, so it reads as one null per row.
-        row_count_only = len(pruned.fields) == 0
-        if row_count_only:
-            pruned = _get_empty_projection_schema()
+        row_count_only = not output_columns
+        if len(read_schema.fields) == 0:
+            read_schema = _get_empty_projection_schema()
         return IcebergFileReader(
             table_metadata=self.table_metadata,
             io=self.io,
-            projected_schema=pruned,
+            projected_schema=read_schema,
             row_filter=self.row_filter,
             case_sensitive=self.case_sensitive,
             limit=self.limit,
             drop_all_columns=row_count_only,
+            output_columns=output_columns if drop_filter_columns else None,
         )
+
+    def _filter_fields(self, row_filter: "BooleanExpression") -> List["NestedField"]:
+        from pyiceberg.expressions.visitors import bind, extract_field_ids
+        from pyiceberg.schema import prune_columns
+
+        schema = self.table_metadata.schema()
+        bound = bind(schema, row_filter, case_sensitive=self.case_sensitive)
+        return list(prune_columns(schema, extract_field_ids(bound)).fields)
+
+    def _with_fields(self, schema: "Schema", fields: List["NestedField"]) -> "Schema":
+        from pyiceberg.schema import Schema
+
+        have = {field.field_id for field in schema.fields}
+        extra = {f.field_id: f for f in fields if f.field_id not in have}
+        if not extra:
+            return schema
+        return Schema(*schema.fields, *extra.values(), schema_id=schema.schema_id)
