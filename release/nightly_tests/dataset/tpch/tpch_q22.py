@@ -6,6 +6,7 @@ from common import parse_tpch_args, load_table, to_f64, run_tpch_benchmark
 
 def main(args):
     def benchmark_fn():
+        join_num_partitions = 200
         # Q22: Global Sales Opportunity Query
         # Identify geographic areas where there are customers who may be
         # likely to make a purchase (above-average balance, no existing orders).
@@ -37,11 +38,9 @@ def main(args):
         # The scalar AVG subquery is computed first as a plain float via
         # Dataset.mean(). The NOT EXISTS is implemented as a left_anti join.
 
-        # Load tables with early projection.
-        customer = load_table("customer", args.sf).select_columns(
-            ["c_custkey", "c_phone", "c_acctbal"]
-        )
-        orders = load_table("orders", args.sf).select_columns(["o_custkey"])
+        # Load tables. Projection pushdown derives the columns each read needs.
+        customer = load_table("customer", args.sf)
+        orders = load_table("orders", args.sf)
 
         # Q22 parameters
         codes_regex = "^(13|31|23|29|30|18|17)$"
@@ -68,7 +67,7 @@ def main(args):
         custsale = custsale.join(
             orders,
             join_type="left_anti",
-            num_partitions=16,
+            num_partitions=join_num_partitions,
             on=("c_custkey",),
             right_on=("o_custkey",),
         )

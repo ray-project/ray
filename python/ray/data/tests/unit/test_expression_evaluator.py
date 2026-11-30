@@ -3,14 +3,13 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from pkg_resources import parse_version
 
+from ray.data._internal.logical.operators import CSE_TEMP_COLUMN_PREFIX
 from ray.data._internal.planner.plan_expression.expression_evaluator import (
     ExpressionEvaluator,
     eval_projection,
 )
 from ray.data.expressions import col, star
-from ray.data.tests.conftest import get_pyarrow_version
 
 
 @pytest.fixture(scope="module")
@@ -296,10 +295,6 @@ expressions_and_expected_data = [
 ]
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("20.0.0"),
-    reason="test_filter requires PyArrow >= 20.0.0",
-)
 @pytest.mark.parametrize("expression, expected_data", expressions_and_expected_data)
 def test_filter(sample_data, expression, expected_data):
     """Test the filter functionality of the ExpressionEvaluator."""
@@ -337,10 +332,6 @@ def test_filter_equal_negative_number():
     assert result_df == expected
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("20.0.0"),
-    reason="test_filter requires PyArrow >= 20.0.0",
-)
 def test_filter_bad_expression(sample_data):
     with pytest.raises(ValueError, match="Invalid syntax in the expression"):
         ExpressionEvaluator.get_filters(expression="bad filter")
@@ -360,6 +351,84 @@ def test_eval_projection_star_rename_missing_source_raises():
 
     with pytest.raises(KeyError):
         eval_projection(projection, block)
+
+
+def test_eval_projection_with_common_sub_exprs_arrow():
+    block = pa.table({"a": [1, 2, 3]})
+    common = (col("a") + 1).alias(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+    projection = [
+        (
+            col(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+            + col(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+        ).alias("y")
+    ]
+
+    out = eval_projection(
+        projection,
+        block,
+        common_sub_exprs=[common],
+    )
+
+    assert out.column_names == ["y"]
+    assert out["y"].to_pylist() == [4, 6, 8]
+
+
+def test_eval_projection_cse_temp_columns_do_not_leak_with_star():
+    block = pa.table({"a": [1, 2, 3]})
+    common = (col("a") + 1).alias(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+
+    out = eval_projection(
+        [star(), col(f"{CSE_TEMP_COLUMN_PREFIX}test_0").alias("y")],
+        block,
+        common_sub_exprs=[common],
+    )
+
+    assert out.column_names == ["a", "y"]
+    assert out["y"].to_pylist() == [2, 3, 4]
+
+
+def test_eval_projection_preserves_reserved_prefix_without_cse():
+    block = pa.table({f"{CSE_TEMP_COLUMN_PREFIX}user": [1, 2]})
+    out = eval_projection([star()], block)
+    assert out.column_names == [f"{CSE_TEMP_COLUMN_PREFIX}user"]
+
+
+def test_eval_projection_with_common_sub_exprs_pandas():
+    block = pd.DataFrame({"a": [1, 2, 3]})
+    common = (col("a") + 1).alias(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+    projection = [
+        (
+            col(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+            + col(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+        ).alias("y")
+    ]
+
+    out = eval_projection(
+        projection,
+        block,
+        common_sub_exprs=[common],
+    )
+
+    assert out.columns.tolist() == ["y"]
+    assert out["y"].tolist() == [4, 6, 8]
+
+
+def test_eval_projection_with_common_sub_exprs_schema_less_empty_block():
+    """CSE projection must pass a schema-less empty block through unchanged
+    instead of raising a KeyError while evaluating the common subexpressions."""
+    block = pa.table({})
+    common = (col("a") + 1).alias(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+    projection = [
+        (
+            col(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+            + col(f"{CSE_TEMP_COLUMN_PREFIX}test_0")
+        ).alias("y")
+    ]
+
+    out = eval_projection(projection, block, common_sub_exprs=[common])
+
+    assert out.num_rows == 0
+    assert out.num_columns == 0
 
 
 if __name__ == "__main__":

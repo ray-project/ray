@@ -9,6 +9,8 @@ py_library(
         "//python/ray/autoscaler/v2:__pkg__",
         "//python/ray/dashboard:__pkg__",
         "//python/ray/data:__pkg__",
+        "//python/ray/experimental/sandbox:__pkg__",
+        "//python/ray/experimental/sandbox:__subpackages__",
         "//python/ray/tests:__subpackages__",
     ],
 )
@@ -51,6 +53,7 @@ py_test_module_list(
         "test_autoscaler_drain_node_api.py",
         "test_component_failures_2.py",
         "test_component_failures_3.py",
+        "test_consume_once_cross_node.py",
         "test_dashboard_profiler.py",
         "test_dataclient_disconnect.py",
         "test_debug_tools.py",
@@ -72,6 +75,7 @@ py_test_module_list(
         "test_object_spilling_2.py",
         "test_placement_group.py",
         "test_ray_event_export_task_events.py",
+        "test_ray_event_export_worker_events.py",
         "test_ray_get.py",
         "test_reference_counting_2.py",
         "test_reference_counting_standalone.py",
@@ -80,9 +84,9 @@ py_test_module_list(
         "test_state_api_2.py",
         "test_state_api_summary.py",
         "test_task_events_3.py",
-        "test_tpu.py",
         "test_unavailable_actors.py",
         "test_util_helpers.py",
+        "test_worker_teardown.py",
     ],
     tags = [
         "exclusive",
@@ -318,6 +322,7 @@ py_test_module_list(
     size = "medium",
     files = [
         "accelerators/test_hpu.py",
+        "accelerators/test_mlu.py",
         "accelerators/test_neuron.py",
         "test_actor_bounded_threads.py",
         "test_actor_retry_1.py",
@@ -340,7 +345,6 @@ py_test_module_list(
         "test_placement_group_4.py",
         "test_placement_group_failover.py",
         "test_ray_debugger.py",
-        "test_ray_init.py",
         "test_ray_shutdown.py",
         "test_resize_raylet.py",
         "test_resource_metrics.py",
@@ -353,15 +357,12 @@ py_test_module_list(
         "test_scheduling.py",
         "test_shuffle.py",
         "test_state_api_log.py",
-        "test_streaming_generator.py",
         "test_streaming_generator_2.py",
         "test_streaming_generator_3.py",
         "test_streaming_generator_4.py",
-        "test_streaming_generator_backpressure.py",
         "test_task_metrics.py",
         "test_tempdir.py",
         "test_tls_auth.py",
-        "test_token_auth_integration.py",
         "test_token_auth_integration_2.py",
         "test_traceback.py",
         "test_worker_capping.py",
@@ -404,6 +405,7 @@ py_test_module_list(
         "test_resource_demand_scheduler.py",
         "test_stress.py",
         "test_stress_sharded.py",
+        "test_wait.py",
     ],
     tags = [
         "exclusive",
@@ -482,6 +484,7 @@ py_test_module_list(
         "test_minimal_install.py",
         "test_path_utils.py",
         "test_runtime_env_ray_minimal.py",
+        "test_topology_strategy.py",
     ],
     tags = [
         "exclusive",
@@ -521,6 +524,7 @@ py_test_module_list(
         "accelerators/test_amd_gpu.py",
         "accelerators/test_furiosa.py",
         "accelerators/test_intel_gpu.py",
+        "accelerators/test_mblt.py",
         "accelerators/test_metax_gpu.py",
         "accelerators/test_npu.py",
         "accelerators/test_nvidia_gpu.py",
@@ -537,6 +541,7 @@ py_test_module_list(
         "test_bounded_unix_sockets.py",
         "test_component_failures.py",
         "test_concurrency_group.py",
+        "test_consume_once.py",
         "test_core_worker_io_thread_stack_size.py",
         "test_cpu_tensor_zero_copy_serialization.py",
         "test_cross_language.py",
@@ -560,6 +565,7 @@ py_test_module_list(
         "test_multinode_failures_2.py",
         "test_node_death.py",
         "test_numba.py",
+        "test_object_out_of_scope_callback.py",
         "test_object_spilling_no_asan.py",
         "test_open_telemetry_metric_recorder.py",
         "test_placement_group_metrics.py",
@@ -579,7 +585,6 @@ py_test_module_list(
         "test_top_level_api.py",
         "test_tqdm.py",
         "test_unhandled_error.py",
-        "test_wait.py",
         "test_widgets.py",
         "test_worker_graceful_shutdown.py",
     ],
@@ -602,6 +607,7 @@ py_test_module_list(
     tags = [
         "compiled_graphs",
         "exclusive",
+        "manual",
         "no_windows",
         "team:core",
     ],
@@ -620,6 +626,7 @@ py_test_module_list(
     tags = [
         "compiled_graphs",
         "exclusive",
+        "manual",
         "no_windows",
         "team:core",
     ],
@@ -632,6 +639,8 @@ py_test_module_list(
 py_test_module_list(
     size = "large",
     files = [
+        "rdt/test_nixl_agent_lock.py",
+        "rdt/test_nixl_backend_selection.py",
         "rdt/test_nixl_memory_pool.py",
         "rdt/test_rdt_custom.py",
         "rdt/test_rdt_gloo.py",
@@ -654,8 +663,28 @@ py_test_module_list(
     files = [
         "rdt/test_rdt_ipc.py",
         "rdt/test_rdt_nccl.py",
-        "rdt/test_rdt_nixl.py",
+        "test_gpu_provider_on_gpu.py",
         "test_gpu_tensor_zero_copy_serialization.py",
+    ],
+    tags = [
+        "custom_setup",
+        "exclusive",
+        "multi_gpu",
+        "no_windows",
+        "rdt",
+        "team:core",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test_module_list(
+    size = "large",
+    env = {"RAY_PYTEST_USE_GPU": "1"},
+    files = [
+        "rdt/test_rdt_nixl.py",
     ],
     tags = [
         "custom_setup",
@@ -680,6 +709,23 @@ py_test_module_list(
     tags = [
         "exclusive",
         "small_size_python_tests",
+        "team:core",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_autoscaler_fake_docker_auth_token",
+    size = "large",
+    srcs = ["test_autoscaler_fake_docker_auth_token.py"],
+    tags = [
+        "custom_setup",
+        "exclusive",
+        "ha_integration",
+        "no_windows",
         "team:core",
     ],
     deps = [
@@ -761,6 +807,7 @@ py_test_module_list(
     size = "medium",
     files = [
         "test_autoscaler.py",
+        "test_autoscaler_auth_token.py",
         "test_symmetric_run.py",
     ],
     tags = [
@@ -815,10 +862,12 @@ py_test_module_list(
     files = [
         "kuberay/test_autoscaling_config.py",
         "kuberay/test_kuberay_node_provider.py",
+        "kuberay/test_run_autoscaler_logging.py",
         "test_cli_logger.py",
         "test_client_metadata.py",
         "test_client_terminate.py",
         "test_coordinator_server.py",
+        "test_function_manager_import_error.py",
         "test_monitor.py",
         "test_node_provider_availability_tracker.py",
         "test_response_cache.py",
@@ -889,10 +938,10 @@ py_test_module_list(
         "test_failure_2.py",
         "test_generators.py",
         "test_global_state.py",
-        "test_multi_node.py",
         "test_object_manager_fault_tolerance.py",
         "test_placement_group_3.py",
         "test_placement_group_5.py",
+        "test_ray_init.py",
         "test_ray_init_2.py",
         "test_raylet_fault_tolerance.py",
         "test_reconstruction.py",
@@ -901,13 +950,40 @@ py_test_module_list(
         "test_serialization.py",
         "test_state_api.py",
         "test_state_api_data_source_client_get.py",
+        # In the large shard for its timeout: passing Windows runs take ~296s,
+        # right at the moderate (300s) limit, so it flake-times-out there.
+        "test_streaming_generator.py",
+        "test_streaming_generator_backpressure.py",
         "test_task_events.py",
         "test_task_events_2.py",
+        # In the large shard for its timeout: passing Windows runs take ~277-297s,
+        # right at the moderate (300s) limit, so it times out there.
+        "test_token_auth_integration.py",
+        "test_tpu.py",
     ],
     tags = [
         "exclusive",
         "large_size_python_tests_shard_0",
         "team:core",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+# use_all_core_windows: Windows CI runs these on their own instance with no other
+# test containers alongside.
+py_test_module_list(
+    size = "large",
+    files = [
+        "test_multi_node.py",
+    ],
+    tags = [
+        "exclusive",
+        "large_size_python_tests_shard_0",
+        "team:core",
+        "use_all_core_windows",
     ],
     deps = [
         ":conftest",
@@ -1366,6 +1442,7 @@ py_test_module_list(
         "spark/test_basic.py",
         "spark/test_databricks_hook.py",
         "spark/test_multicores_per_task.py",
+        "spark/test_node_provider.py",
         "spark/test_utils.py",
     ],
     tags = [

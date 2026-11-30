@@ -1,10 +1,14 @@
+import logging
 import multiprocessing
 import os
 import shutil
 import signal
 import time
+import uuid
+from pathlib import Path
 from unittest.mock import create_autospec
 
+import boto3
 import pytest
 
 import ray
@@ -12,9 +16,8 @@ import ray.cloudpickle as ray_pickle
 from ray._common.test_utils import simulate_s3_bucket
 from ray.air._internal.uri_utils import URI
 from ray.tests.client_test_utils import create_remote_signal_actor
-from ray.train import Checkpoint, CheckpointConfig, RunConfig, ScalingConfig
+from ray.train import Checkpoint, CheckpointConfig, Result, RunConfig, ScalingConfig
 from ray.train.tests.util import create_dict_checkpoint, load_dict_checkpoint
-from ray.train.v2.api.context import LocalTrainContext
 from ray.train.v2.api.data_parallel_trainer import DataParallelTrainer
 from ray.train.v2.api.exceptions import WorkerGroupError
 from ray.train.v2.api.report_config import (
@@ -33,6 +36,40 @@ def ray_start_4_cpus():
     ray.init(num_cpus=4)
     yield
     ray.shutdown()
+
+
+@pytest.fixture
+def quiet_werkzeug():
+    """Suppress moto's per-request werkzeug access logs for tests that
+    issue many S3 requests against simulate_s3_bucket."""
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    yield
+    logging.getLogger("werkzeug").setLevel(logging.INFO)
+
+
+def write_file(file_path: Path, content: str):
+    os.makedirs(file_path.parent, exist_ok=True)
+    with open(file_path, "w") as f:
+        f.write(content)
+
+
+def upload(upload_fn):
+    def f(ckpt, dir_name):
+        upload_fn()
+        return ckpt
+
+    return f
+
+
+# Same dummy credentials that `simulate_s3_bucket` sets on the driver. Propagate
+# them to Ray workers via `worker_runtime_env` so boto3 in train_fn can sign
+# requests against the moto server.
+AWS_ENV_VARS = {
+    "AWS_ACCESS_KEY_ID": "testing",
+    "AWS_SECRET_ACCESS_KEY": "testing",
+    "AWS_SECURITY_TOKEN": "testing",
+    "AWS_SESSION_TOKEN": "testing",
+}
 
 
 def test_report_mixed_checkpoint_upload_modes(tmp_path):
@@ -442,19 +479,207 @@ def test_report_validation_fn_keeps_correct_checkpoints(tmp_path):
     assert result.best_checkpoints[1][1] == {"score": 5}
 
 
-@pytest.mark.parametrize("num_validation_workers", [0, 1])
-def test_report_validation_fn_with_trainer_train_fn_report(num_validation_workers):
+@pytest.mark.parametrize("order", ["min", "max"])
+def test_validation_only_score_keeps_best_checkpoint_while_pending(tmp_path, order):
+    """``checkpoint_score_attribute`` names a metric that only the validation
+    function returns, so a checkpoint has no score until its validation
+    finishes. While a validation runs, ``num_to_keep`` must not evict the best
+    validated checkpoint to make room for the unscored one."""
+    signal_actor = create_remote_signal_actor(ray).remote()
+    # The best score is the lowest in "min" order and the highest in "max" order.
+    sign = 1 if order == "min" else -1
+    best, middle, worst = sign * 1, sign * 2, sign * 3
+
+    def validation_fn(checkpoint, val_score, block=False):
+        if block:
+            ray.get(signal_actor.wait.remote())
+        return {"val_score": val_score}
+
+    def reported_by_step(consistency_mode=CheckpointConsistencyMode.VALIDATED):
+        # Checkpoints come back in score order, so key them by reporting step.
+        return {
+            reported.metrics["step"]: reported
+            for reported in ray.train.get_all_reported_checkpoints(
+                consistency_mode=consistency_mode
+            )
+        }
+
+    def train_fn():
+        with create_dict_checkpoint({}) as cp:
+            ray.train.report(
+                metrics={"step": 0},
+                checkpoint=cp,
+                validation=ValidationTaskConfig(fn_kwargs={"val_score": best}),
+            )
+
+        reported = reported_by_step()
+        assert reported[0].metrics == {"step": 0, "val_score": best}
+        best_path = reported[0].checkpoint.path
+
+        # Step 1 has no score until its blocked validation finishes.
+        with create_dict_checkpoint({}) as cp:
+            ray.train.report(
+                metrics={"step": 1},
+                checkpoint=cp,
+                validation=ValidationTaskConfig(
+                    fn_kwargs={"val_score": worst, "block": True}
+                ),
+            )
+
+        try:
+            # Both checkpoints should exist but one is waiting for validation
+            reported = reported_by_step(CheckpointConsistencyMode.COMMITTED)
+            assert sorted(reported) == [0, 1]
+            assert reported[0].status == ReportedCheckpointStatus.VALIDATED
+            assert reported[1].status == ReportedCheckpointStatus.PENDING_VALIDATION
+            assert reported[1].metrics == {"step": 1}
+            assert os.path.exists(best_path)
+            pending_path = reported[1].checkpoint.path
+        finally:
+            ray.get(signal_actor.send.remote())
+
+        # Once checkpoint step 1 is validated, then it should be deleted.
+        with create_dict_checkpoint({}) as cp:
+            ray.train.report(
+                metrics={"step": 2},
+                checkpoint=cp,
+                validation=ValidationTaskConfig(fn_kwargs={"val_score": middle}),
+            )
+
+        reported = reported_by_step()
+        assert sorted(reported) == [0, 2]
+        assert reported[0].metrics == {"step": 0, "val_score": best}
+        assert reported[2].metrics == {"step": 2, "val_score": middle}
+        assert os.path.exists(best_path)
+        assert not os.path.exists(pending_path)
+
+    trainer = DataParallelTrainer(
+        train_fn,
+        validation_config=ValidationConfig(fn=validation_fn),
+        scaling_config=ScalingConfig(num_workers=1),
+        run_config=RunConfig(
+            storage_path=str(tmp_path),
+            checkpoint_config=CheckpointConfig(
+                num_to_keep=1,
+                checkpoint_score_attribute="val_score",
+                checkpoint_score_order=order,
+            ),
+        ),
+    )
+    result = trainer.fit()
+    assert result.error is None
+    # `best_checkpoints` holds the top `num_to_keep`; the latest is kept too.
+    assert result.metrics == {"step": 2, "val_score": middle}
+    assert [metrics for _, metrics in result.best_checkpoints] == [
+        {"step": 0, "val_score": best}
+    ]
+    assert os.path.exists(result.best_checkpoints[0][0].path)
+    assert os.path.exists(result.checkpoint.path)
+
+
+# Failed and timed-out validations take the same eviction path, so only the
+# order that used to mis-rank a missing score ("min") runs both.
+@pytest.mark.parametrize(
+    "order, failure", [("min", "error"), ("min", "timeout"), ("max", "error")]
+)
+def test_validation_only_score_unvalidated_checkpoint_ranks_worst(
+    tmp_path, order, failure
+):
+    """A checkpoint whose validation fails or times out never gets the
+    validation-only score attribute. It must rank below every validated
+    checkpoint, so it never counts as the best checkpoint and ``num_to_keep``
+    deletes it once it is no longer the latest."""
+    sign = 1 if order == "min" else -1
+    best, middle = sign * 1, sign * 2
+
+    def validation_fn(checkpoint, val_score=None, failure=None):
+        if failure == "error":
+            raise ValueError("validation failed")
+        if failure == "timeout":
+            while True:
+                time.sleep(1)
+        return {"val_score": val_score}
+
+    def report(step, **fn_kwargs):
+        with create_dict_checkpoint({}) as cp:
+            ray.train.report(
+                metrics={"step": step},
+                checkpoint=cp,
+                validation=ValidationTaskConfig(
+                    fn_kwargs=fn_kwargs,
+                    timeout_s=1 if fn_kwargs.get("failure") == "timeout" else None,
+                ),
+            )
+
+    expected_status = {
+        "error": ReportedCheckpointStatus.VALIDATION_FAILED,
+        "timeout": ReportedCheckpointStatus.VALIDATION_TIMEOUT,
+    }[failure]
+
+    def reported_by_step(consistency_mode=CheckpointConsistencyMode.VALIDATED):
+        # Checkpoints come back in score order, so key them by reporting step.
+        return {
+            reported.metrics["step"]: reported
+            for reported in ray.train.get_all_reported_checkpoints(
+                consistency_mode=consistency_mode
+            )
+        }
+
+    def train_fn():
+        report(step=0, val_score=best)
+        reported = reported_by_step()
+        best_path = reported[0].checkpoint.path
+
+        # Step 1's validation has a failure or timeout but
+        #   kept only because it is the latest checkpoint.
+        report(step=1, failure=failure)
+        reported = reported_by_step()
+        assert sorted(reported) == [0, 1]
+        assert reported[1].status == expected_status
+        assert reported[1].metrics == {"step": 1}
+        assert os.path.exists(best_path)
+        unvalidated_path = reported[1].checkpoint.path
+
+        # Step 1 is deleted as its no longer the latest
+        report(step=2, val_score=middle)
+        reported = reported_by_step()
+        assert sorted(reported) == [0, 2]
+        assert os.path.exists(best_path)
+        assert not os.path.exists(unvalidated_path)
+
+    trainer = DataParallelTrainer(
+        train_fn,
+        validation_config=ValidationConfig(fn=validation_fn),
+        scaling_config=ScalingConfig(num_workers=1),
+        run_config=RunConfig(
+            storage_path=str(tmp_path),
+            checkpoint_config=CheckpointConfig(
+                num_to_keep=1,
+                checkpoint_score_attribute="val_score",
+                checkpoint_score_order=order,
+            ),
+        ),
+    )
+    result = trainer.fit()
+    assert result.error is None
+    # `best_checkpoints` holds the top `num_to_keep`; the latest is kept too.
+    assert result.metrics == {"step": 2, "val_score": middle}
+    assert [metrics for _, metrics in result.best_checkpoints] == [
+        {"step": 0, "val_score": best}
+    ]
+    assert os.path.exists(result.best_checkpoints[0][0].path)
+    assert os.path.exists(result.checkpoint.path)
+
+
+def test_report_validation_fn_with_trainer_train_fn_report():
     """Test implementing the validation_fn with train_fn that reports metrics."""
 
-    def eval_only_train_fn(config_dict):
-        if isinstance(ray.train.get_context(), LocalTrainContext):
-            checkpoint = config_dict["checkpoint"]
-        else:
-            checkpoint = ray.train.Checkpoint(
-                ray.train.get_context()
-                .get_storage()
-                .build_checkpoint_path_from_name("placeholder")
-            )
+    def eval_only_train_fn():
+        checkpoint = ray.train.Checkpoint(
+            ray.train.get_context()
+            .get_storage()
+            .build_checkpoint_path_from_name("placeholder")
+        )
 
         ray.train.report(
             metrics={"validation": ray.train.get_context().get_world_rank()},
@@ -465,8 +690,7 @@ def test_report_validation_fn_with_trainer_train_fn_report(num_validation_worker
     def validation_fn(checkpoint: ray.train.Checkpoint):
         validation_trainer = DataParallelTrainer(
             eval_only_train_fn,
-            train_loop_config={"checkpoint": checkpoint},
-            scaling_config=ScalingConfig(num_workers=num_validation_workers),
+            scaling_config=ScalingConfig(num_workers=1),
         )
         validation_results = validation_trainer.fit()
         return validation_results.metrics
@@ -488,8 +712,7 @@ def test_report_validation_fn_with_trainer_train_fn_report(num_validation_worker
     assert results.metrics == {"training": 0, "validation": 0}
 
 
-@pytest.mark.parametrize("num_validation_workers", [0, 1])
-def test_report_validation_fn_with_trainer_train_fn_return(num_validation_workers):
+def test_report_validation_fn_with_trainer_train_fn_return():
     """Test implementing the validation_fn with train_fn returns metrics."""
 
     def eval_only_train_fn(config_dict):
@@ -498,7 +721,7 @@ def test_report_validation_fn_with_trainer_train_fn_return(num_validation_worker
     def validation_fn(checkpoint: ray.train.Checkpoint):
         validation_trainer = DataParallelTrainer(
             eval_only_train_fn,
-            scaling_config=ScalingConfig(num_workers=num_validation_workers),
+            scaling_config=ScalingConfig(num_workers=1),
         )
         validation_results = validation_trainer.fit()
         return validation_results.return_value
@@ -1168,6 +1391,202 @@ def test_get_all_reported_checkpoints_empty_reports():
         scaling_config=ScalingConfig(num_workers=2),
     )
     trainer.fit()
+
+
+@pytest.mark.parametrize(
+    "checkpoint_upload_mode",
+    [
+        CheckpointUploadMode.NO_UPLOAD,
+        CheckpointUploadMode.ASYNC,
+        CheckpointUploadMode.SYNC,
+    ],
+)
+def test_out_of_band_checkpoints_local(checkpoint_upload_mode, tmp_path):
+    """Test that out of band checkpoints will raise error rather than progressing."""
+    storage_path = (tmp_path / "storage-path").resolve()
+    out_of_band_path = (tmp_path / "out-of-band-path").resolve()
+    os.makedirs(storage_path, exist_ok=True)
+
+    def train_fn():
+        # in-band: under experiment dir (storage_path/<run-name>), succeeds
+        in_band_ckpt = (
+            storage_path
+            / "test-out-of-band-checkpoints"
+            / "in_band_ckpt"
+            / "result.txt"
+        )
+        if checkpoint_upload_mode == CheckpointUploadMode.NO_UPLOAD:
+            write_file(in_band_ckpt, "in-band")
+            upload_fn = None
+        else:
+            upload_fn = upload(lambda: write_file(in_band_ckpt, "in-band"))
+
+        ray.train.report(
+            metrics={"in-band": True},
+            checkpoint=Checkpoint.from_directory(in_band_ckpt.parent),
+            checkpoint_upload_mode=checkpoint_upload_mode,
+            checkpoint_upload_fn=upload_fn,
+            delete_local_checkpoint_after_upload=False,
+        )
+
+        # out of band: outside experiment dir, should raise
+        out_of_band_ckpt = out_of_band_path / "out_of_band_ckpt" / "result.txt"
+        if checkpoint_upload_mode == CheckpointUploadMode.NO_UPLOAD:
+            write_file(out_of_band_ckpt, "out-of-band")
+            upload_fn = None
+        else:
+            upload_fn = upload(lambda: write_file(out_of_band_ckpt, "out-of-band"))
+
+        ray.train.report(
+            metrics={"out-of-band": True},
+            checkpoint=Checkpoint.from_directory(out_of_band_ckpt.parent),
+            checkpoint_upload_mode=checkpoint_upload_mode,
+            checkpoint_upload_fn=upload_fn,
+            delete_local_checkpoint_after_upload=False,
+        )
+
+    if checkpoint_upload_mode == CheckpointUploadMode.NO_UPLOAD:
+        error_message = "Your `ray\\.train\\.report\\(checkpoint\\)` is outside the experiment directory\\."
+    else:
+        error_message = "Your `checkpoint_upload_fn` returned a checkpoint outside the experiment directory\\."
+    with pytest.raises(WorkerGroupError, match=error_message) as exc_info:
+        DataParallelTrainer(
+            train_fn,
+            run_config=RunConfig(
+                name="test-out-of-band-checkpoints", storage_path=str(storage_path)
+            ),
+        ).fit()
+    assert isinstance(exc_info.value.worker_failures[0], ValueError)
+
+    # The first (in-band) report committed before the second one failed.
+    result = Result.from_path(storage_path / "test-out-of-band-checkpoints")
+    assert len(result.best_checkpoints) == 1
+
+
+@pytest.mark.parametrize(
+    "checkpoint_upload_mode",
+    [
+        CheckpointUploadMode.NO_UPLOAD,
+        CheckpointUploadMode.ASYNC,
+        CheckpointUploadMode.SYNC,
+    ],
+)
+@pytest.mark.parametrize("out_of_band_filesystem", ["s3", "local"])
+def test_out_of_band_checkpoints_s3(
+    checkpoint_upload_mode,
+    out_of_band_filesystem,
+    tmp_path,
+    quiet_werkzeug,
+    region="us-west-2",
+    port=5002,
+):
+    """Same as test_out_of_band_checkpoints_local but with storage on s3."""
+    run_name = "test-out-of-band-checkpoints-s3"
+    out_of_band_local_path = (tmp_path / "out-of-band-path").resolve()
+
+    with simulate_s3_bucket(port=port, region=region) as in_band_s3_uri:
+        in_band_uri = URI(in_band_s3_uri)
+        in_band_bucket = in_band_uri.name
+        # Unique per test: moto retains bucket state across ThreadedMotoServer
+        # start/stop, so a fixed name collides on the next parametrize run.
+        oob_bucket = f"oob-{uuid.uuid4().hex}"
+        # Same moto server, different bucket — same filesystem instance, but the
+        # path is not under the in-band experiment dir.
+        oob_uri = URI(
+            f"s3://{oob_bucket}?region={region}"
+            f"&endpoint_override=http%3A//localhost%3A{port}"
+        )
+
+        s3 = boto3.client(
+            "s3", region_name=region, endpoint_url=f"http://localhost:{port}"
+        )
+        s3.create_bucket(
+            Bucket=in_band_bucket,
+            CreateBucketConfiguration={"LocationConstraint": region},
+        )
+        if out_of_band_filesystem == "s3":
+            s3.create_bucket(
+                Bucket=oob_bucket,
+                CreateBucketConfiguration={"LocationConstraint": region},
+            )
+
+        in_band_ckpt = str(in_band_uri / run_name / "in_band_ckpt")
+        in_band_key = f"{run_name}/in_band_ckpt/result.txt"
+
+        if out_of_band_filesystem == "s3":
+            out_of_band_ckpt = str(oob_uri / "out_of_band_ckpt")
+        else:
+            out_of_band_ckpt = str(out_of_band_local_path / "out_of_band_ckpt")
+
+        def train_fn():
+            s3 = boto3.client(
+                "s3", region_name=region, endpoint_url=f"http://localhost:{port}"
+            )
+
+            # in-band: under experiment dir on s3
+            if checkpoint_upload_mode == CheckpointUploadMode.NO_UPLOAD:
+                s3.put_object(Bucket=in_band_bucket, Key=in_band_key, Body="in-band")
+                upload_fn = None
+            else:
+                upload_fn = upload(
+                    lambda: s3.put_object(
+                        Bucket=in_band_bucket, Key=in_band_key, Body="in-band"
+                    )
+                )
+            ray.train.report(
+                metrics={"in-band": True},
+                checkpoint=Checkpoint(in_band_ckpt),
+                checkpoint_upload_mode=checkpoint_upload_mode,
+                checkpoint_upload_fn=upload_fn,
+                delete_local_checkpoint_after_upload=False,
+            )
+
+            # out of band: wrong location or wrong filesystem
+            def write_out_of_band():
+                if out_of_band_filesystem == "s3":
+                    s3.put_object(
+                        Bucket=oob_bucket,
+                        Key="out_of_band_ckpt/result.txt",
+                        Body="out-of-band",
+                    )
+                else:
+                    write_file(
+                        out_of_band_local_path / "out_of_band_ckpt" / "result.txt",
+                        "out-of-band",
+                    )
+
+            if checkpoint_upload_mode == CheckpointUploadMode.NO_UPLOAD:
+                write_out_of_band()
+                upload_fn = None
+            else:
+                upload_fn = upload(write_out_of_band)
+
+            ray.train.report(
+                metrics={"out-of-band": True},
+                checkpoint=Checkpoint(out_of_band_ckpt),
+                checkpoint_upload_mode=checkpoint_upload_mode,
+                checkpoint_upload_fn=upload_fn,
+                delete_local_checkpoint_after_upload=False,
+            )
+
+        if checkpoint_upload_mode == CheckpointUploadMode.NO_UPLOAD:
+            error_message = "Your `ray\\.train\\.report\\(checkpoint\\)` is outside the experiment directory\\."
+        else:
+            error_message = "Your `checkpoint_upload_fn` returned a checkpoint outside the experiment directory\\."
+        with pytest.raises(WorkerGroupError, match=error_message) as exc_info:
+            DataParallelTrainer(
+                train_fn,
+                run_config=RunConfig(
+                    name=run_name,
+                    storage_path=in_band_s3_uri,
+                    worker_runtime_env={"env_vars": AWS_ENV_VARS},
+                ),
+            ).fit()
+        assert isinstance(exc_info.value.worker_failures[0], ValueError)
+
+        # The first (in-band) report committed before the second one failed.
+        result = Result.from_path(str(in_band_uri / run_name))
+        assert len(result.best_checkpoints) == 1
 
 
 if __name__ == "__main__":

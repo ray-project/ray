@@ -1,4 +1,16 @@
+# Ray resolves external dependencies through WORKSPACE. Bazel 8 turned
+# --enable_workspace off by default and refuses to fetch anything with both
+# switches off, so state both.
 common --noenable_bzlmod
+common --enable_workspace
+# Bazel 8 made a glob() that matches nothing an error. Ray's root BUILD.bazel
+# (and likely third-party BUILD files) glob platform-specific paths that are
+# empty on other platforms. Keep Bazel 7's behaviour until they set allow_empty.
+common --noincompatible_disallow_empty_glob
+# Bazel 8 disallows ctx.resolve_tools, which the 2021 rules_proto_grpc pin
+# (Python/Java proto codegen) still calls. Drop once rules_proto_grpc is
+# replaced.
+common --noincompatible_disallow_ctx_resolve_tools
 
 # Must be first. Enables build:windows, build:linux, build:macos, build:freebsd, build:openbsd
 build --enable_platform_specific_config
@@ -10,6 +22,26 @@ build:linux --workspace_status_command="bash ./bazel/workspace_status.sh"
 
 # To distinguish different incompatible environments.
 build --action_env=RAY_BUILD_ENV
+
+# Let the invoking environment pick the Python package index that repository
+# rules resolve from, e.g. to point a CI fleet at a caching mirror instead of
+# pypi.org. Both are deliberately valueless, so bazel inherits whatever the
+# client environment holds and pins nothing here. rules_python runs
+# whl_library's pip with --isolated, which makes pip ignore every PIP_* variable,
+# so RULES_PYTHON_PIP_ISOLATED=0 is what lets the other through. Neither is set
+# in a plain checkout, and then pip resolves from PyPI as before.
+common --repo_env=PIP_INDEX_URL
+common --repo_env=RULES_PYTHON_PIP_ISOLATED
+
+# The same again for test actions, which get a curated environment rather than the
+# client's: --repo_env covers repository rules only. //ci/raydepsets:test_cli shells
+# out to uv, so without these it resolves against PyPI no matter what the step is
+# configured to use, which is how a 502 reached it while every other resolve in the
+# same job went through the mirror. The hosted index is one fleet-wide URL rather
+# than per job, so this does not churn test cache keys; unset in a plain checkout,
+# these forward nothing.
+test --test_env=PIP_INDEX_URL
+test --test_env=UV_INDEX_URL
 
 ###############################################################################
 # On       Windows, provide: BAZEL_SH, and BAZEL_LLVM (if using clang-cl)
@@ -30,6 +62,11 @@ build:clang-cl --cxxopt="-std=c++17"
 build:msvc-cl --cxxopt="/std:c++17"
 build:windows --cxxopt="/std:c++17"
 build:windows --cxxopt="/utf-8"
+# Compile out protobuf's deprecated Arena::CreateMessage shim. GCC 10 (the
+# manylinux2014 devtoolset) warns on the shim's own body in every file that
+# includes arena.h, which -Werror turns into an error. Nothing calls it.
+build --cxxopt="-DPROTOBUF_FUTURE_REMOVE_CREATEMESSAGE"
+build --host_cxxopt="-DPROTOBUF_FUTURE_REMOVE_CREATEMESSAGE"
 # This workaround is needed to prevent Bazel from compiling the same file twice (once PIC and once not).
 build:linux --copt="-fPIC"
 build:macos --copt="-fPIC"
@@ -49,6 +86,12 @@ test --test_env=RAY_USAGE_STATS_REPORT_URL="http://127.0.0.1:8000"
 # Enable cluster mode for OSX and Windows. By default, Ray
 # will not allow multinode OSX and Windows clusters.
 test --test_env=RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER="1"
+# Work around an NVIDIA driver bug that breaks NCCL cuMem host buffer
+# registration on non-P2P GPUs (e.g. T4) with CUDA error 217 (peer access not
+# supported), failing multi-GPU collectives. Affects drivers 560-575
+# (CUDA 12.6-12.9); NVIDIA fixed it in r580+ (see NVIDIA/nccl#1838).
+# TODO(elliot-barn): remove once the CI GPU fleet is on driver r580 or newer.
+test --test_env=NCCL_CUMEM_HOST_ENABLE=0
 # This is needed for some core tests to run correctly
 build:windows --enable_runfiles
 # TODO(mehrdadn): Revert the "-\\.(asm|S)$" exclusion when this Bazel bug
@@ -120,6 +163,13 @@ build:tsan --copt -Wno-uninitialized
 build:tsan --linkopt -fsanitize=thread
 build:tsan --cxxopt="-D_RAY_TSAN_BUILD"
 build:tsan --no//:jemalloc_flag
+# RocksDB is a static library built by an out-of-band CMake action
+# (bazel/rocksdb.BUILD via rules_foreign_cc), so the --copt/--per_file_copt
+# above never reach it. Propagate a define that the RocksDB build reads to
+# turn on its native WITH_TSAN option (-fsanitize=thread), so ThreadSanitizer
+# can observe RocksDB's lock-free synchronization instead of reporting false
+# races on its uninstrumented memtable skiplist.
+build:tsan --define=ray_rocksdb_tsan=true
 # This config is only for running TSAN with LLVM toolchain on Linux.
 build:tsan-clang --config=tsan
 build:tsan-clang --config=llvm
@@ -162,7 +212,7 @@ aquery:ci --noshow_progress
 
 test:ci-base --test_output=errors
 test:ci-base --test_verbose_timeout_warnings
-test:ci-base --flaky_test_attempts=3
+test:ci-base --flaky_test_attempts=2
 
 # Sending in PATH is required for tests to run on CI, after we enable
 # --incompatible_strict_action_env, until we either convert all Python tests to
@@ -228,7 +278,14 @@ build:ubsan --copt -fno-sanitize-recover=all
 build:ubsan --copt -g
 build:ubsan --linkopt -fsanitize=undefined
 build:ubsan --linkopt -fno-sanitize-recover=all
-build:ubsan --per_file_copt="-external/com_github_grpc_grpc/.*@-fsanitize=undefined"
+# GCC rejects abseil (>= 20240722) hash containers under the null,
+# nonnull-attribute and returns-nonnull-attribute checks: they make a
+# function-pointer comparison in a constexpr no longer a constant expression.
+# They have to follow -fsanitize=undefined, so they live in the same flag list.
+build:ubsan --per_file_copt="-external/com_github_grpc_grpc/.*@-fsanitize=undefined,-fno-sanitize=null,-fno-sanitize=nonnull-attribute,-fno-sanitize=returns-nonnull-attribute"
+# GCC 11 reports a false -Wmaybe-uninitialized in protobuf's generated
+# move-assignment (CanMoveWithInternalSwap) when inlined under ubsan.
+build:ubsan --copt -Wno-error=maybe-uninitialized
 
 build:cgroup --sandbox_writable_path=/sys/fs/cgroup --config=llvm
 
@@ -264,3 +321,6 @@ build:macos --host_copt=-mmacosx-version-min=12.0
 build:macos --host_linkopt=-mmacosx-version-min=12.0
 # This option controls whether javac checks for missing direct dependencies.
 build --experimental_strict_java_deps=off
+# Emit Java 8 bytecode. rules_java 7.x defaulted to 8; 8.x defaults to 11, which
+# breaks consumers on a Java 8 runtime (e.g. RayDP).
+build --java_language_version=8

@@ -1,13 +1,15 @@
 import enum
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Set
 
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorSupportsPredicatePassThrough,
+    LogicalOperatorSupportsProjectionPassThrough,
     LogicalOperatorUnifiesInputSchemas,
     PredicatePassThroughBehavior,
 )
+from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.util.annotations import PublicAPI
 
 if TYPE_CHECKING:
@@ -68,28 +70,19 @@ class NAry(LogicalOperator):
 
     def __init__(
         self,
-        *input_ops: LogicalOperator,
-        num_outputs: Optional[int] = None,
+        input_dependencies: List[LogicalOperator],
     ):
         """Initialize the n-ary operator.
 
         Args:
-            *input_ops: The input operators.
-            num_outputs: The estimated number of output bundles, or ``None`` if unknown.
+            input_dependencies: The input operators.
         """
-        super().__init__(
-            _num_outputs=num_outputs,
-        )
-        object.__setattr__(self, "_input_dependencies", list(input_ops))
-
-    @property
-    def num_outputs(self) -> Optional[int]:
-        return self._num_outputs
+        object.__setattr__(self, "_input_dependencies", list(input_dependencies))
 
     def _with_new_input_dependencies(
         self, input_dependencies: List[LogicalOperator]
     ) -> LogicalOperator:
-        return self.__class__(*input_dependencies)
+        return self.__class__(input_dependencies)
 
 
 @dataclass(frozen=True, repr=False, eq=False, init=False)
@@ -97,16 +90,14 @@ class Zip(NAry):
     """Logical operator for zip."""
 
     _input_dependencies: List[LogicalOperator] = field(init=False, repr=False)
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
 
     def __init__(
         self,
-        *input_ops: LogicalOperator,
+        input_dependencies: List[LogicalOperator],
     ):
-        for input_op in input_ops:
+        for input_op in input_dependencies:
             assert isinstance(input_op, LogicalOperator), input_op
-        object.__setattr__(self, "_input_dependencies", list(input_ops))
-        object.__setattr__(self, "_num_outputs", None)
+        object.__setattr__(self, "_input_dependencies", list(input_dependencies))
 
     def estimated_num_outputs(self):
         total_num_outputs = 0
@@ -131,9 +122,9 @@ class Zip(NAry):
         ):
             return None
         try:
-            combined = input_schemas[0].empty_table()
+            combined = _create_empty_table(input_schemas[0])
             for s in input_schemas[1:]:
-                combined = BlockAccessor.for_block(combined).zip(s.empty_table())
+                combined = BlockAccessor.for_block(combined).zip(_create_empty_table(s))
         except (pa.ArrowTypeError, pa.ArrowInvalid):
             return None
         return combined.schema
@@ -145,29 +136,28 @@ class Mix(NAry, LogicalOperatorUnifiesInputSchemas):
 
     _name: str = field(init=False, repr=False)
     _input_dependencies: List[LogicalOperator] = field(init=False, repr=False)
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
     weights: List[float] = field(init=False, repr=False)
     stopping_condition: MixStoppingCondition = field(init=False, repr=False)
 
     def __init__(
         self,
-        *input_ops: LogicalOperator,
+        input_dependencies: List[LogicalOperator],
+        *,
         weights: List[float],
         stopping_condition: MixStoppingCondition = MixStoppingCondition.STOP_ON_SHORTEST,
     ):
-        if len(input_ops) != len(weights):
+        if len(input_dependencies) != len(weights):
             raise ValueError(
-                f"Number of input operators ({len(input_ops)}) must match "
+                f"Number of input operators ({len(input_dependencies)}) must match "
                 f"number of weights ({len(weights)})."
             )
         if any(weight <= 0 for weight in weights):
             raise ValueError(f"Weights must be positive. Got weights: {weights}")
 
-        for input_op in input_ops:
+        for input_op in input_dependencies:
             assert isinstance(input_op, LogicalOperator), input_op
         object.__setattr__(self, "_name", self.__class__.__name__)
-        object.__setattr__(self, "_input_dependencies", list(input_ops))
-        object.__setattr__(self, "_num_outputs", None)
+        object.__setattr__(self, "_input_dependencies", list(input_dependencies))
         object.__setattr__(self, "weights", weights)
         object.__setattr__(self, "stopping_condition", stopping_condition)
 
@@ -185,7 +175,7 @@ class Mix(NAry, LogicalOperatorUnifiesInputSchemas):
         self, input_dependencies: List[LogicalOperator]
     ) -> LogicalOperator:
         return self.__class__(
-            *input_dependencies,
+            input_dependencies,
             weights=self.weights,
             stopping_condition=self.stopping_condition,
         )
@@ -195,21 +185,20 @@ class Mix(NAry, LogicalOperatorUnifiesInputSchemas):
 class Union(
     NAry,
     LogicalOperatorSupportsPredicatePassThrough,
+    LogicalOperatorSupportsProjectionPassThrough,
     LogicalOperatorUnifiesInputSchemas,
 ):
     """Logical operator for union."""
 
     _input_dependencies: List[LogicalOperator] = field(init=False, repr=False)
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
 
     def __init__(
         self,
-        *input_ops: LogicalOperator,
+        input_dependencies: List[LogicalOperator],
     ):
-        for input_op in input_ops:
+        for input_op in input_dependencies:
             assert isinstance(input_op, LogicalOperator), input_op
-        object.__setattr__(self, "_input_dependencies", list(input_ops))
-        object.__setattr__(self, "_num_outputs", None)
+        object.__setattr__(self, "_input_dependencies", list(input_dependencies))
 
     def estimated_num_outputs(self):
         total_num_outputs = 0
@@ -223,3 +212,8 @@ class Union(
     def predicate_passthrough_behavior(self) -> PredicatePassThroughBehavior:
         # Union allows pushing filter into each branch
         return PredicatePassThroughBehavior.PUSH_INTO_BRANCHES
+
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        return [required_output_columns for _ in self.input_dependencies]

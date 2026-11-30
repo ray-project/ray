@@ -114,16 +114,18 @@ def ray_deps_setup():
     # https://github.com/ray-project/ray/issues/14117
     # This is copied from grpc's bazel/grpc_deps.bzl
     #
-    # Pinned grpc version: v23.4
+    # Pinned protobuf version: v29.6. This is the first major whose Bazel rules
+    # (//bazel:*.bzl) rules_java 8.x loads from, and rules_java 8.x is what
+    # Bazel 8 needs. It is newer than what grpc 1.58.0 declares, so grpc's own
+    # third_party/protobuf.patch no longer applies and is not used.
+    #
+    # Note: this is only the C++ runtime / build-time protobuf. The protoc that
+    # generates Ray's Python and Java bindings is com_google_protobuf_rules_proto_grpc
+    # below, and is what sets the runtime protobuf floor for users.
     auto_http_archive(
         name = "com_google_protobuf",
-        sha256 = "76a33e2136f23971ce46c72fd697cd94dc9f73d56ab23b753c3e16854c90ddfd",
-        url = "https://github.com/protocolbuffers/protobuf/archive/2c5fa078d8e86e5f4bd34e6f4c9ea9e8d7d4d44a.tar.gz",
-        patches = [
-            "@com_github_grpc_grpc//third_party:protobuf.patch",
-            "//thirdparty/patches:protobuf-bazel7.patch",
-        ],
-        patch_args = ["-p1"],
+        sha256 = "2af2352d9e89992ae634257a16cff4c5143c8504db972307e49e61ed1047334e",
+        url = "https://github.com/protocolbuffers/protobuf/archive/refs/tags/v29.6.tar.gz",
     )
 
     # NOTE(lingxuan.zlx): 3rd party dependencies could be accessed, so it suggests
@@ -170,6 +172,32 @@ def ray_deps_setup():
         sha256 = "b09565b22b50c505a5faa86a7e40b6683afb22f3c17c5e6a5e35fc9b7c03f4c2",
     )
 
+    # RocksDB is the embedded storage backend for GCS fault tolerance
+    # (REP-64). It is built minimally via rules_foreign_cc's cmake() rule;
+    # see bazel/rocksdb.BUILD for the build configuration.
+    #
+    # Version constraint: pin to a RocksDB release that supports C++17.
+    # RocksDB 10.7.0 (Sep 2025) raised the minimum to C++20 for both the
+    # library and any code including its headers (GCC >= 11, Clang >= 10,
+    # MSVC >= 2019). Ray's .bazelrc sets `-std=c++17`, so bumping past
+    # 10.6.2 requires a coordinated C++20 migration across Ray. v10.6.2
+    # is the latest C++17-compatible release; keep it until/unless Ray
+    # itself moves to C++20.
+    auto_http_archive(
+        name = "com_github_facebook_rocksdb",
+        build_file = "@io_ray//bazel:rocksdb.BUILD",
+        url = "https://github.com/facebook/rocksdb/archive/refs/tags/v10.6.2.tar.gz",
+        sha256 = "14c619b8a10f994aa6061bd12182b20270c4c27c2f3d9cb4376d57f3cd1c5d7f",
+        patches = [
+            # WITH_TSAN=ON injects `-Wl,-pie`, which breaks every CMake
+            # try_compile under the rules_foreign_cc crosstool (clang +
+            # static libc++), aborting configure at find_package(Threads).
+            # `-fsanitize=thread` alone is sufficient for TSan.
+            "@io_ray//thirdparty/patches:rocksdb-tsan-no-pie.patch",
+        ],
+        patch_args = ["-p1"],
+    )
+
     auto_http_archive(
         name = "rules_jvm_external",
         url = "https://github.com/bazelbuild/rules_jvm_external/archive/2.10.tar.gz",
@@ -180,13 +208,6 @@ def ray_deps_setup():
         name = "bazel_common",
         url = "https://github.com/google/bazel-common/archive/084aadd3b854cad5d5e754a7e7d958ac531e6801.tar.gz",
         sha256 = "a6e372118bc961b182a3a86344c0385b6b509882929c6b12dc03bb5084c775d5",
-    )
-
-    auto_http_archive(
-        name = "bazel_skylib",
-        sha256 = "9f38886a40548c6e96c106b752f242130ee11aaa068a56ba7e56f4511f33e4f2",
-        url = "https://github.com/bazelbuild/bazel-skylib/releases/download/1.6.1/bazel-skylib-1.6.1.tar.gz",
-        strip_prefix = None
     )
 
     # Declare org_lzma_lzma before com_github_nelhage_rules_boost so that
@@ -201,10 +222,10 @@ def ray_deps_setup():
         sha256 = "06327c2ddc81e126a6d9a78b0be5014b976a2c0832f492dcfc4755d7facf6d33",
         strip_prefix = "xz-5.2.7",
         urls = [
-            "https://cfhcable.dl.sourceforge.net/project/lzmautils/xz-5.2.7.tar.gz",
-            "https://superb-sea2.dl.sourceforge.net/project/lzmautils/xz-5.2.7.tar.gz",
-            "https://ayera.dl.sourceforge.net/project/lzmautils/xz-5.2.7.tar.gz",
-            "https://astuteinternet.dl.sourceforge.net/project/lzmautils/xz-5.2.7.tar.gz",
+            # Use the SourceForge redirector, which picks a live mirror,
+            # instead of pinning specific mirrors that can go offline.
+            "https://downloads.sourceforge.net/project/lzmautils/xz-5.2.7.tar.gz",
+            "https://tukaani.org/xz/xz-5.2.7.tar.gz",
         ],
         build_file = "//thirdparty/patches:org_lzma_lzma.BUILD.bazel",
     )
@@ -296,11 +317,12 @@ def ray_deps_setup():
     # OpenCensus depends on Abseil so we have to explicitly pull it in.
     # This is how diamond dependencies are prevented.
     #
-    # TODO(owner): Upgrade abseil to latest version after protobuf updated, which requires to upgrade `rules_cc` first.
+    # The LTS grpc 1.69.0 declares (20240722), at patch 2: patch 1 fixed a
+    # security issue in hash container create/resize.
     auto_http_archive(
         name = "com_google_absl",
-        sha256 = "987ce98f02eefbaf930d6e38ab16aa05737234d7afbab2d5c4ea7adbe50c28ed",
-        url = "https://github.com/abseil/abseil-cpp/archive/refs/tags/20230802.1.tar.gz",
+        sha256 = "ec820b01d9b328ca1f1b9c4e5b305d7a9fa03dc410ef64ba6654b637f9a4c3a8",
+        url = "https://github.com/abseil/abseil-cpp/archive/refs/tags/20240722.2.tar.gz",
         patches = [
             # TODO (israbbani): #55430 Separate the compiler flags and remove this patch
             "@io_ray//thirdparty/patches:abseil-cpp-shadow.patch",
@@ -321,22 +343,49 @@ def ray_deps_setup():
         ],
     )
 
+    # Declared before grpc_deps() so its maybe() skips rules_proto 6.0.2, which
+    # reads native proto_common.ProtoLangToolchainInfo (removed in Bazel 8).
+    # 7.x forwards to protobuf's own proto rules instead.
+    auto_http_archive(
+        name = "rules_proto",
+        url = "https://github.com/bazelbuild/rules_proto/releases/download/7.1.0/rules_proto-7.1.0.tar.gz",
+        sha256 = "14a225870ab4e91869652cfd69ef2028277fc1dc4910d65d353b62d6e0ae21f4",
+        strip_prefix = "rules_proto-7.1.0",
+    )
+
     auto_http_archive(
         name = "com_github_grpc_grpc",
         # NOTE: If you update this, also update @boringssl's hash.
-        url = "https://github.com/grpc/grpc/archive/refs/tags/v1.58.0.tar.gz",
-        sha256 = "ec64fdab22726d50fc056474dd29401d914cc616f53ab8f2fe4866772881d581",
+        # 1.69.0 is the first release whose grpc_deps.bzl pins protobuf 29
+        # (and abseil 20240722.0). Older gRPC builds a standalone @upb that
+        # does not compile against protobuf 29's descriptor.proto.
+        url = "https://github.com/grpc/grpc/archive/refs/tags/v1.69.0.tar.gz",
+        sha256 = "cd256d91781911d46a57506978b3979bfee45d5086a1b6668a3ae19c5e77f8dc",
         patches = [
             "@io_ray//thirdparty/patches:grpc-cython-copts.patch",
-            # Work around bazelbuild/bazel#21592: with layering_check and
-            # non-sandbox/local spawn, clang can record transitive *.cppmap files
-            # in .d files, which Bazel then reports as undeclared direct deps.
-            # Fixed in Bazel 7.3.0. LLVM used the same workaround by disabling
-            # layering_check in Bazel overlays (llvm/llvm-project@5bba176).
+            # gRPC turns on layering_check for its own packages, but its BUILD
+            # files do not declare every header they use (e.g. the Apple-only
+            # cf_event_engine includes absl/status/status.h without depending
+            # on it), which fails on macOS where clang enforces it.
             "@io_ray//thirdparty/patches:grpc-disable-layering-check.patch",
+            # gRPC 1.69 turns on its EventEngine client and listener on Windows
+            # (1.58 marked them broken there). They abort at teardown
+            # (win_socket.cc: Check failed: is_shutdown_), so keep Windows on the
+            # iomgr path 1.58 used. Posix is unaffected. The EventEngine
+            # callback CQ goes too: with it on, Windows iomgr reports that it
+            # runs in the background, so callback-API code gets no thread
+            # polling the iomgr sockets and connections never complete in a
+            # process with no CompletionQueue-based gRPC.
+            "@io_ray//thirdparty/patches:grpc-windows-disable-event-engine.patch",
             "@io_ray//thirdparty/patches:grpc-zlib-fdopen.patch",
             "@io_ray//thirdparty/patches:grpc-configurable-thread-count.patch",
             "@io_ray//thirdparty/patches:grpc-nextresult-cancelled-init.patch",
+            # The *_pb2_grpc.py stubs come from this gRPC's Python plugin. From
+            # 1.63 on it emits `_registered_method=True` and
+            # `server.add_registered_method_handlers()`, which need grpcio >= 1.64
+            # at runtime. Leave them out so the stubs keep working with the
+            # grpcio >= 1.42.0 that setup.py allows, as the 1.58 plugin's did.
+            "@io_ray//thirdparty/patches:grpc-python-plugin-no-registered-method.patch",
         ],
     )
 
@@ -376,7 +425,11 @@ def ray_deps_setup():
         # This rule is used by @com_github_grpc_grpc, and using a GitHub mirror
         # provides a deterministic archive hash for caching. Explanation here:
         # https://github.com/grpc/grpc/blob/1ff1feaa83e071d87c07827b0a317ffac673794f/bazel/grpc_deps.bzl#L189
-        # Ensure this rule matches the rule used by grpc's bazel/grpc_deps.bzl
+        #
+        # Deliberately older than what grpc 1.69.0 declares (b8b3e6e1). Every
+        # boringssl after this one requires C11 <stdalign.h> on MSVC, which the
+        # Windows SDK on the CI image (10.0.19041) does not ship; this commit
+        # still falls back to __declspec(align) there.
         name = "boringssl",
         sha256 = "b21994a857a7aa6d5256ffe355c735ad4c286de44c6c81dfc04edc41a8feaeef",
         url = "https://github.com/google/boringssl/archive/2ff4b968a7e0cfee66d9f151cb95635b43dc1d5b.tar.gz",
@@ -388,6 +441,16 @@ def ray_deps_setup():
     # code generated by protoc of version X can be used with protobuf library of version >= X.
     # So the version here effectively determines the lower bound of python/java
     # protobuf library that Ray supports.
+    # Declared before protobuf_deps() so its maybe() skips rules_pkg 1.0.1.
+    # 0.9.1 is the ceiling: the v3.20.3 protobuf below loads the root
+    # @rules_pkg//:providers.bzl stub, which rules_pkg 0.10.0 deleted.
+    # Protobuf 29 only uses the //pkg: paths, which 0.9.1 also has.
+    auto_http_archive(
+        name = "rules_pkg",
+        url = "https://github.com/bazelbuild/rules_pkg/releases/download/0.9.1/rules_pkg-0.9.1.tar.gz",
+        sha256 = "8f9ee2dc10c1ae514ee599a8b42ed99fa262b757058f65ad3c384289ff70c4b8",
+        strip_prefix = None,
+    )
     auto_http_archive(
         name = "com_google_protobuf_rules_proto_grpc",
         url = "https://github.com/protocolbuffers/protobuf/archive/v3.20.3.tar.gz",

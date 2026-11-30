@@ -39,7 +39,7 @@ extern "C" {
 namespace ray {
 
 /// ConcurrencyGroup is a group of actor methods that shares
-/// a executing thread pool.
+/// an executing thread pool.
 struct ConcurrencyGroup {
   // Name of this group.
   std::string name_;
@@ -185,6 +185,15 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
   /// executor.
   std::optional<std::string> ArgTensorTransport(size_t arg_index) const;
 
+  /**
+   * @brief Whether this task consumes the argument at the given index, which was
+   * created with consume_once.
+   *
+   * @param arg_index The index of the argument.
+   * @return True if the argument is moved to this task.
+   **/
+  bool ArgIsMove(size_t arg_index) const;
+
   ObjectID ReturnId(size_t return_index) const;
 
   bool ReturnsDynamic() const;
@@ -192,6 +201,19 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
   bool IsStreamingGenerator() const;
 
   int64_t GeneratorBackpressureNumObjects() const;
+
+  bool HasActorGeneratorBackpressure() const;
+
+  /// Per-stream upper bound used on the task owner to defer
+  /// ReportGeneratorItemReturns callbacks (TaskManager tracks counts per generator
+  /// only, not actor-wide).
+  ///
+  /// When actor_task_spec.actor_generator_backpressure_num_objects (>0) is set,
+  /// always returns 1 so every yield can defer until a read flushes report replies with
+  /// updated total_consumed (we do it for every read as
+  /// actor_generator_backpressure_num_objects is a global cap for all streams on the
+  /// actor)
+  int64_t EffectiveStreamingGeneratorOwnerBackpressureThreshold() const;
 
   int64_t NumObjectsPerYield() const;
 
@@ -269,6 +291,14 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
   /// \return The recomputed dependencies for the task.
   std::vector<rpc::ObjectReference> GetDependencies() const;
 
+  /**
+   * @brief Whether this task consumes each of its dependencies.
+   *
+   * @return One entry per dependency, in GetDependencies() order: true if this task
+   * consumes it (TaskArg.is_move).
+   **/
+  std::vector<bool> GetDependencyIsMove() const;
+
   std::string GetDebuggerBreakpoint() const;
 
   /// Return the depth of this task. The depth of a graph, is the number of
@@ -329,6 +359,11 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
 
   int MaxActorConcurrency() const;
 
+  // Actor-wide cap on unconsumed streaming-generator objects across all
+  // generator tasks running on this actor. -1 means disabled. Valid only
+  // on an actor creation task spec.
+  int64_t ActorGeneratorBackpressureNumObjects() const;
+
   bool IsAsyncioActor() const;
 
   bool IsDetachedActor() const;
@@ -341,12 +376,6 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
 
   // A one-word summary of the task func as a call site (e.g., __main__.foo).
   std::string CallSiteString() const;
-
-  // Lookup the resource shape that corresponds to the static key.
-  static SchedulingClassDescriptor &GetSchedulingClassDescriptor(SchedulingClass id);
-
-  // Compute a static key that represents the given resource shape.
-  static SchedulingClass GetSchedulingClass(const SchedulingClassDescriptor &sched_cls);
 
   // Placement Group bundle that this task or actor creation is associated with.
   const BundleID PlacementGroupBundleId() const;

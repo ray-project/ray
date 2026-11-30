@@ -8,8 +8,12 @@ from typing import (
     Callable,
     Dict,
     Iterable,
+    List,
     Literal,
     Optional,
+    Sequence,
+    Set,
+    Tuple,
     Union,
 )
 
@@ -18,15 +22,21 @@ from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorPreservesSchema,
     LogicalOperatorSupportsPredicatePassThrough,
+    LogicalOperatorSupportsProjectionPassThrough,
     PredicatePassThroughBehavior,
 )
 from ray.data._internal.logical.operators.one_to_one_operator import AbstractOneToOne
+from ray.data._internal.random_config import RandomSeedConfig
 from ray.data.block import UserDefinedFunction
 from ray.data.expressions import (
+    AliasExpr,
+    ColumnExpr,
     Expr,
     StarExpr,
+    expand_projection_exprs,
     expand_star_exprs,
     exprlist_to_fields,
+    is_rename_expr,
 )
 from ray.data.preprocessor import Preprocessor
 
@@ -42,10 +52,14 @@ __all__ = [
     "MapRows",
     "Project",
     "StreamingRepartition",
+    "ShuffleBatches",
+    "CSE_TEMP_COLUMN_PREFIX",
 ]
 
 
 logger = logging.getLogger(__name__)
+
+CSE_TEMP_COLUMN_PREFIX = "__ray_data_cse_"
 
 
 @dataclass(frozen=True, repr=False, eq=False, init=False)
@@ -57,8 +71,7 @@ class AbstractMap(AbstractOneToOne):
     def __init__(
         self,
         name: Optional[str] = None,
-        input_op: Optional[LogicalOperator] = None,
-        num_outputs: Optional[int] = None,
+        input_dependencies: Optional[List[LogicalOperator]] = None,
         *,
         can_modify_num_rows: bool,
         min_rows_per_bundled_input: Optional[int] = None,
@@ -72,9 +85,9 @@ class AbstractMap(AbstractOneToOne):
         Args:
             name: Name for this operator. This is the name that will appear when
                 inspecting the logical plan of a Dataset.
-            input_op: The operator preceding this operator in the plan DAG. The
-                outputs of ``input_op`` will be the inputs to this operator.
-            num_outputs: Number of outputs for this operator.
+            input_dependencies: The operators preceding this operator in the plan
+                DAG. The outputs of these operators will be the inputs to this
+                operator.
             can_modify_num_rows: Whether the operator can change the row count. False if
                 # of input rows = # of output rows. True otherwise.
             min_rows_per_bundled_input: Minimum number of rows a single bundle of
@@ -92,9 +105,8 @@ class AbstractMap(AbstractOneToOne):
                 autoscaling actor pool.
         """
         super().__init__(
-            input_op=input_op,
+            input_dependencies=input_dependencies,
             can_modify_num_rows=can_modify_num_rows,
-            num_outputs=num_outputs,
             name=name,
         )
         object.__setattr__(
@@ -107,6 +119,32 @@ class AbstractMap(AbstractOneToOne):
 
     def set_per_block_limit(self, per_block_limit: int):
         object.__setattr__(self, "per_block_limit", per_block_limit)
+
+
+@dataclass(frozen=True, repr=False, eq=False, init=False)
+class DiskShuffleMap(AbstractMap):
+    """Logical identity of a disk-shuffle writer (``plan_disk_hash_shuffle_map``).
+
+    The writer is a plain task-pool map, but the planner would tag it with the
+    shuffle's logical op (Repartition, Sort, Aggregate, Join), which map fusion
+    can't reason about. The plan function tags the writer with this op instead
+    so the upstream read or map fuses into it like into any other map. Not
+    user-facing: it never appears in a logical plan.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        input_op: Optional[LogicalOperator],
+        ray_remote_args: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(
+            name,
+            [input_op] if input_op is not None else [],
+            # The writer emits one handle row per task, unrelated to its input.
+            can_modify_num_rows=True,
+            ray_remote_args=ray_remote_args,
+        )
 
     def _get_args(self) -> Dict[str, Any]:
         args = super()._get_args()
@@ -138,7 +176,7 @@ class AbstractUDFMap(AbstractMap):
     def __init__(
         self,
         name: str,
-        input_op: LogicalOperator,
+        input_dependencies: List[LogicalOperator],
         fn: UserDefinedFunction,
         *,
         can_modify_num_rows: bool,
@@ -156,8 +194,8 @@ class AbstractUDFMap(AbstractMap):
         Args:
             name: Name for this operator. This is the name that will appear when
                 inspecting the logical plan of a Dataset.
-            input_op: The operator preceding this operator in the plan DAG. The outputs
-                of `input_op` will be the inputs to this operator.
+            input_dependencies: The operators preceding this operator in the plan DAG.
+                The outputs of these operators will be the inputs to this operator.
             fn: User-defined function to be called.
             can_modify_num_rows: Whether the UDF can change the row count. False if
                 # of input rows = # of output rows. True otherwise.
@@ -182,7 +220,7 @@ class AbstractUDFMap(AbstractMap):
         name = self._get_operator_name(name, fn)
         super().__init__(
             name,
-            input_op,
+            input_dependencies,
             can_modify_num_rows=can_modify_num_rows,
             min_rows_per_bundled_input=min_rows_per_bundled_input,
             ray_remote_args=ray_remote_args,
@@ -244,7 +282,6 @@ class MapBatches(AbstractUDFMap):
     ray_remote_args_fn: Optional[Callable[[], Dict[str, Any]]] = None
     ray_remote_args: Dict[str, Any] = field(default_factory=dict)
     per_block_limit: Optional[int] = None
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
@@ -255,7 +292,83 @@ class MapBatches(AbstractUDFMap):
             "_name",
             self._get_operator_name(self.__class__.__name__, self.fn),
         )
-        object.__setattr__(self, "_num_outputs", None)
+        self._wrap_torch_inference()
+
+    def _wrap_torch_inference(self) -> None:
+        """Detect a ``TorchInference`` UDF and wrap it in the managed
+        callable that drives collate/transfer/process/finalize.
+        """
+        from ray.data._internal.utils.torch_inference import (
+            is_torch_inference_class,
+            is_torch_inference_instance,
+            validate_torch_inference_op,
+        )
+
+        if is_torch_inference_instance(self.fn):
+            raise ValueError(
+                "Pass the `TorchInference` subclass to `map_batches`, "
+                "not an instance of it."
+            )
+        if not is_torch_inference_class(self.fn):
+            return
+
+        validate_torch_inference_op(
+            self.fn,
+            self.fn_args,
+            self.fn_kwargs,
+            self.compute,
+            self.ray_remote_args,
+        )
+        self._set_torch_inference_udf()
+
+    def _set_torch_inference_udf(self) -> None:
+        """Replace ``fn`` with the managed serial wrapper."""
+        from ray.data._internal.utils.torch_inference import (
+            make_torch_inference_callable,
+        )
+
+        object.__setattr__(self, "fn", make_torch_inference_callable(self.fn))
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class ShuffleBatches(
+    AbstractMap,
+    LogicalOperatorSupportsProjectionPassThrough,
+    LogicalOperatorPreservesSchema,
+):
+    """Shuffle rows within target-sized batches or whole input blocks.
+
+    Limit pushdown can truncate shuffle batches. Fusion must not rebundle them
+    because task grouping determines the batch-indexed random seeds.
+    """
+
+    batch_size: Optional[int]
+    seed_config: RandomSeedConfig
+    input_dependencies: list[LogicalOperator] = field(repr=False, kw_only=True)
+    can_modify_num_rows: bool = field(init=False, default=False)
+    min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
+    ray_remote_args: Dict[str, Any] = field(default_factory=dict)
+    ray_remote_args_fn: Optional[Callable[[], Dict[str, Any]]] = None
+    compute: Optional[ComputeStrategy] = None
+    per_block_limit: Optional[int] = None
+
+    def __post_init__(self):
+        assert len(self.input_dependencies) == 1, len(self.input_dependencies)
+        if self.batch_size is not None and self.batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {self.batch_size}")
+        if self.compute is None:
+            object.__setattr__(self, "compute", TaskPoolStrategy())
+        object.__setattr__(
+            self,
+            "min_rows_per_bundled_input",
+            self.batch_size,
+        )
+        object.__setattr__(self, "_name", "ShuffleBatches")
+
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        return [required_output_columns]
 
 
 @dataclass(frozen=True, repr=False, eq=False)
@@ -274,18 +387,20 @@ class MapRows(AbstractUDFMap):
     can_modify_num_rows: bool = field(init=False, default=False)
     min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
     per_block_limit: Optional[int] = None
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
         if self.compute is None:
             object.__setattr__(self, "compute", TaskPoolStrategy())
         object.__setattr__(self, "_name", self._get_operator_name("Map", self.fn))
-        object.__setattr__(self, "_num_outputs", None)
 
 
 @dataclass(frozen=True, repr=False, eq=False)
-class Filter(AbstractUDFMap, LogicalOperatorPreservesSchema):
+class Filter(
+    AbstractUDFMap,
+    LogicalOperatorSupportsProjectionPassThrough,
+    LogicalOperatorPreservesSchema,
+):
     """Logical operator for filter."""
 
     predicate_expr: Optional[Expr] = None
@@ -301,7 +416,7 @@ class Filter(AbstractUDFMap, LogicalOperatorPreservesSchema):
     can_modify_num_rows: bool = field(init=False, default=True)
     min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
     per_block_limit: Optional[int] = None
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
+    processed_join_conjuncts: Tuple[Expr, ...] = ()
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
@@ -318,10 +433,21 @@ class Filter(AbstractUDFMap, LogicalOperatorPreservesSchema):
             "_name",
             self._get_operator_name(self.__class__.__name__, self.fn),
         )
-        object.__setattr__(self, "_num_outputs", None)
 
     def is_expression_based(self) -> bool:
         return self.predicate_expr is not None
+
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        if self.predicate_expr is None or required_output_columns is None:
+            return None
+        from ray.data._internal.planner.plan_expression.expression_visitors import (
+            get_column_references,
+        )
+
+        predicate_columns = set(get_column_references(self.predicate_expr))
+        return [required_output_columns | predicate_columns]
 
     def _get_operator_name(self, op_name: str, fn: UserDefinedFunction):
         if self.is_expression_based():
@@ -342,10 +468,19 @@ class Filter(AbstractUDFMap, LogicalOperatorPreservesSchema):
 
 
 @dataclass(frozen=True, repr=False, eq=False)
-class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
+class Project(
+    AbstractMap,
+    LogicalOperatorSupportsPredicatePassThrough,
+    LogicalOperatorSupportsProjectionPassThrough,
+):
     """Logical operator for all Projection Operations."""
 
     exprs: list["Expr"]
+    _common_sub_exprs: list["Expr"] = field(
+        default_factory=list,
+        repr=False,
+        kw_only=True,
+    )
     input_dependencies: list[LogicalOperator] = field(repr=False, kw_only=True)
     compute: Optional[ComputeStrategy] = None
     ray_remote_args: Dict[str, Any] = field(default_factory=dict)
@@ -356,7 +491,6 @@ class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
     batch_format: str = field(init=False, default="pyarrow")
     zero_copy_batch: bool = field(init=False, default=True)
     per_block_limit: Optional[int] = None
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
@@ -373,9 +507,27 @@ class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
             object.__setattr__(
                 self, "exprs", expand_star_exprs(self.exprs, input_schema)
             )
+        # Eagerly expand any expression that stands for several output
+        # columns (``UnnestExpr`` today) into ordinary named expressions, via
+        # ``Expr.expand_projection``. Unlike star expansion this runs even
+        # without an input schema: an unnest wrapping a UDF resolves its
+        # struct type from the UDF's declared ``return_dtype``. If an
+        # expression cannot be expanded at plan time it raises here, so no
+        # multi-column marker survives into optimizer rules or runtime
+        # evaluation.
+        object.__setattr__(
+            self,
+            "exprs",
+            expand_projection_exprs(
+                self.exprs,
+                input_schema if isinstance(input_schema, pa.Schema) else None,
+            ),
+        )
         if self.compute is None:
             object.__setattr__(
-                self, "compute", self._detect_and_get_compute_strategy(self.exprs)
+                self,
+                "compute",
+                self._detect_and_get_compute_strategy(self.get_all_exprs()),
             )
         for expr in self.exprs:
             if expr.name is None and not isinstance(expr, StarExpr):
@@ -383,7 +535,6 @@ class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
                     "All Project expressions must be named (use .alias(name) or col(name)), "
                     "or be a star() expression."
                 )
-        object.__setattr__(self, "_num_outputs", None)
 
     def _detect_and_get_compute_strategy(self, exprs: list["Expr"]) -> ComputeStrategy:
         """Detect if expressions contain callable class UDFs and return appropriate compute strategy.
@@ -413,6 +564,10 @@ class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
     def has_star_expr(self) -> bool:
         return self.get_star_expr() is not None
 
+    def is_idempotent(self) -> bool:
+        """Return whether every output expression of this projection is idempotent."""
+        return all(expr.is_idempotent() for expr in self.exprs)
+
     def get_star_expr(self) -> Optional[StarExpr]:
         """Check if this projection contains a star() expression."""
         for expr in self.exprs:
@@ -420,6 +575,34 @@ class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
                 return expr
 
         return None
+
+    def get_common_sub_exprs(self) -> list["Expr"]:
+        return self._common_sub_exprs
+
+    def get_all_exprs(self) -> list["Expr"]:
+        """Both projection expressions and common expressions"""
+        return [*self._common_sub_exprs, *self.exprs]
+
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        if self.has_star_expr():
+            return None
+        from ray.data._internal.planner.plan_expression.expression_visitors import (
+            get_column_references,
+        )
+
+        exprs = [
+            expr
+            for expr in self.exprs
+            if required_output_columns is None or expr.name in required_output_columns
+        ]
+        common_sub_exprs = self.get_common_sub_exprs()
+        temp_names = {expr.name for expr in common_sub_exprs}
+        required: Set[str] = set()
+        for expr in [*common_sub_exprs, *exprs]:
+            required.update(get_column_references(expr))
+        return [required - temp_names]
 
     def predicate_passthrough_behavior(self) -> PredicatePassThroughBehavior:
         return PredicatePassThroughBehavior.PASSTHROUGH_WITH_SUBSTITUTION
@@ -438,6 +621,32 @@ class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
         rename_map = _extract_input_columns_renaming_mapping(self.exprs)
         return rename_map if rename_map else None
 
+    def preserves_columns(self, columns: Sequence[str]) -> bool:
+        """Whether each of ``columns`` passes through unchanged, same name."""
+
+        has_star = any(isinstance(e, StarExpr) for e in self.exprs)
+        # The last expression for a name wins, as in eval_projection.
+        final_exprs: Dict[str, "Expr"] = {}
+        for e in self.exprs:
+            if not isinstance(e, StarExpr):
+                final_exprs[e.name] = e
+        # star() doesn't pass along a column that another expression renames.
+        rename_sources = {e.expr.name for e in self.exprs if is_rename_expr(e)}
+
+        for column in columns:
+            expr = final_exprs.get(column)
+            if expr is None:
+                # Only star() can pass it along.
+                if not has_star or column in rename_sources:
+                    return False
+                continue
+            # Must be the same column, maybe aliased to its own name.
+            while isinstance(expr, AliasExpr):
+                expr = expr.expr
+            if not (isinstance(expr, ColumnExpr) and expr.name == column):
+                return False
+        return True
+
     def infer_schema(self) -> Optional["Schema"]:
         import pyarrow as pa
 
@@ -447,9 +656,18 @@ class Project(AbstractMap, LogicalOperatorSupportsPredicatePassThrough):
         # (``PandasBlockSchema`` chains fall back to ``limit(1)`` execution.)
         if not isinstance(input_schema, pa.Schema):
             return None
-        fields = exprlist_to_fields(self.exprs, input_schema)
+        working_schema = input_schema
+        for common_expr in self.get_common_sub_exprs():
+            field = common_expr.to_field(working_schema)
+            if field is None:
+                return None
+            working_schema = working_schema.append(field)
+        fields = exprlist_to_fields(self.exprs, working_schema)
         if fields is None:
             return None
+        if self.get_common_sub_exprs():
+            temp_names = {expr.name for expr in self.get_common_sub_exprs()}
+            fields = [field for field in fields if field.name not in temp_names]
         return pa.schema(fields)
 
 
@@ -469,7 +687,6 @@ class FlatMap(AbstractUDFMap):
     can_modify_num_rows: bool = field(init=False, default=True)
     min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
     per_block_limit: Optional[int] = None
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
@@ -480,19 +697,19 @@ class FlatMap(AbstractUDFMap):
             "_name",
             self._get_operator_name(self.__class__.__name__, self.fn),
         )
-        object.__setattr__(self, "_num_outputs", None)
 
 
 @dataclass(frozen=True, repr=False, eq=False)
 class StreamingRepartition(
     AbstractMap,
     LogicalOperatorSupportsPredicatePassThrough,
+    LogicalOperatorSupportsProjectionPassThrough,
     LogicalOperatorPreservesSchema,
 ):
     """Logical operator for streaming repartition operation.
 
     Args:
-        input_op: The operator preceding this operator in the plan DAG.
+        input_dependencies: The operators preceding this operator in the plan DAG.
         target_num_rows_per_block: The target number of rows per block granularity for
             streaming repartition.
         strict: If True, guarantees that all output blocks, except for the last one,
@@ -511,7 +728,6 @@ class StreamingRepartition(
     ray_remote_args_fn: Optional[Callable[[], Dict[str, Any]]] = None
     compute: Optional[ComputeStrategy] = None
     per_block_limit: Optional[int] = None
-    _num_outputs: Optional[int] = field(init=False, default=None, repr=False)
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
@@ -527,7 +743,11 @@ class StreamingRepartition(
             "_name",
             f"StreamingRepartition[num_rows_per_block={self.target_num_rows_per_block},strict={self.strict}]",
         )
-        object.__setattr__(self, "_num_outputs", None)
+
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        return [required_output_columns]
 
     def predicate_passthrough_behavior(self) -> PredicatePassThroughBehavior:
         # StreamingRepartition only re-bundles rows into different block sizes.

@@ -7,6 +7,7 @@ from ray.data._internal.logical.operators.all_to_all_operator import (
     RandomShuffle,
     Repartition,
     Sort,
+    TopN,
 )
 from ray.data._internal.logical.operators.count_operator import Count
 from ray.data._internal.logical.operators.from_operators import (
@@ -20,13 +21,16 @@ from ray.data._internal.logical.operators.from_operators import (
 from ray.data._internal.logical.operators.input_data_operator import InputData
 from ray.data._internal.logical.operators.join_operator import Join, JoinSide, JoinType
 from ray.data._internal.logical.operators.map_operator import (
+    CSE_TEMP_COLUMN_PREFIX,
     AbstractMap,
     AbstractUDFMap,
+    DiskShuffleMap,
     Filter,
     FlatMap,
     MapBatches,
     MapRows,
     Project,
+    ShuffleBatches,
     StreamingRepartition,
 )
 from ray.data._internal.logical.operators.n_ary_operator import (
@@ -56,8 +60,10 @@ __all__ = [
     "AbstractOneToOne",
     "AbstractUDFMap",
     "Aggregate",
+    "CSE_TEMP_COLUMN_PREFIX",
     "Count",
     "Download",
+    "DiskShuffleMap",
     "Filter",
     "FlatMap",
     "FromArrow",
@@ -83,9 +89,11 @@ __all__ = [
     "ReadFiles",
     "Repartition",
     "Sort",
+    "TopN",
     "StreamingRepartition",
     "StreamingSplit",
     "Union",
+    "ShuffleBatches",
     "Write",
     "Zip",
 ]

@@ -2,7 +2,16 @@ import copy
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Set,
+)
 
 from .operator import Operator
 from ray.data.block import BlockMetadata
@@ -24,17 +33,15 @@ class LogicalOperator(Operator, ABC):
     _input_dependencies: List["LogicalOperator"] = field(
         init=False, default_factory=list, repr=False
     )
-    _num_outputs: Optional[int] = field(default=None, repr=False)
 
     @property
     def name(self) -> str:
         return self._name or self.__class__.__name__
 
     @property
-    @abstractmethod
     def num_outputs(self) -> Optional[int]:
         """Expected number of output blocks, if known."""
-        ...
+        return None
 
     def estimated_num_outputs(self) -> Optional[int]:
         """Returns the estimated number of blocks that
@@ -108,6 +115,11 @@ class LogicalOperator(Operator, ABC):
         args["_name"] = self.name
         # Preserve legacy export shape even though output deps are no longer tracked.
         args["_output_dependencies"] = []
+        # Do not include input dependencies, since we only want to export this
+        # operator-specific args. Adding input_dependencies isn't wrong, but can
+        # lead to slow recursive calls with `sanitize_for_struct`, since logical
+        # operators are dataclasses.
+        args["_input_dependencies"] = []
         return args
 
     def infer_schema(self) -> Optional["Schema"]:
@@ -147,6 +159,33 @@ class LogicalOperatorSupportsProjectionPushdown(LogicalOperator):
         projection_map: Optional[Dict[str, str]],
     ) -> LogicalOperator:
         return self
+
+
+class LogicalOperatorSupportsProjectionPassThrough(ABC):
+    """Mixin for operators that let a required-column set pass through them.
+
+    ``ProjectionPushdown`` walks the plan top-down carrying the set of output
+    columns an operator's consumers reference and asks each operator on the
+    way which columns of its inputs that entails, so the pruning reaches the
+    reads instead of stopping at the first non-``Project`` operator.
+
+    This is distinct from ``LogicalOperatorSupportsProjectionPushdown``, which
+    is for operators that *accept* a projection (like a read).
+    """
+
+    @abstractmethod
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        """The columns each input has to provide for this operator to produce
+        ``required_output_columns`` (``None`` meaning every output column).
+
+        One entry per input, in ``input_dependencies`` order; a ``None`` entry
+        keeps every column of that input. Returning ``None`` declines pruning
+        below this operator altogether (e.g. when the output-to-input column
+        mapping is unknown).
+        """
+        ...
 
 
 class LogicalOperatorPreservesSchema(LogicalOperator):
@@ -209,7 +248,7 @@ class LogicalOperatorSupportsPredicatePushdown(LogicalOperator):
 class PredicatePassThroughBehavior(Enum):
     """Defines how predicates can be passed through an operator."""
 
-    # Predicate can be pushed through as-is (e.g., Sort, Repartition, RandomShuffle, Limit)
+    # Predicate can be pushed through as-is (e.g., Sort, Repartition, RandomShuffle)
     PASSTHROUGH = "passthrough"
 
     # Predicate can be pushed through but needs column rebinding (e.g., Project)

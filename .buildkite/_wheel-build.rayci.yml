@@ -4,6 +4,8 @@ steps:
   - name: ray-core-build
     label: "wanda: core binary parts py{{array.python}} (x86_64)"
     wanda: ci/docker/ray-core.wanda.yaml
+    # TODO: drop after the move to manylinux_2_28 (see _forge.rayci.yml).
+    depends_on: bazel-glibc217-x86_64
     array:
       python:
         - "3.10"
@@ -11,6 +13,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -32,6 +35,8 @@ steps:
   - name: ray-java-build
     label: "wanda: java build (x86_64)"
     wanda: ci/docker/ray-java.wanda.yaml
+    # TODO: drop after the move to manylinux_2_28 (see _forge.rayci.yml).
+    depends_on: bazel-glibc217-x86_64
     env_file: rayci.env
     env:
       ARCH_SUFFIX: ""
@@ -50,6 +55,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
@@ -58,6 +64,7 @@ steps:
       JDK_SUFFIX: "-jdk"
       RAY_JAVA_IMAGE: "cr.ray.io/rayproject/ray-java-build"
       RAY_DASHBOARD_IMAGE: "cr.ray.io/rayproject/ray-dashboard"
+      WHEEL_NAME_SUFFIX: ""
     tags:
       - release_wheels
       - linux_wheels
@@ -66,6 +73,10 @@ steps:
       - ray-java-build
       - ray-dashboard-build
 
+  # Exercises the no-java/no-dashboard wheel build path. WHEEL_NAME_SUFFIX
+  # keeps its wanda image name distinct from the real py3.13 wheel: both
+  # builds otherwise publish to the same name, and whichever finishes last
+  # silently replaces the full wheel for every downstream consumer.
   - name: ray-wheel-minimal-build
     label: "wanda: wheel-minimal py3.13 (x86_64)"
     wanda: ci/docker/ray-wheel.wanda.yaml
@@ -77,6 +88,7 @@ steps:
       JDK_SUFFIX: ""
       RAY_JAVA_IMAGE: "scratch"
       RAY_DASHBOARD_IMAGE: "scratch"
+      WHEEL_NAME_SUFFIX: "-minimal"
     tags:
       - release_wheels
       - linux_wheels

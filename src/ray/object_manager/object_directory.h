@@ -41,6 +41,13 @@ class IObjectDirectory {
  public:
   virtual ~IObjectDirectory() {}
 
+  /// Signal that the owning node is shutting down. After this call,
+  /// object-location subscription failures caused by local client
+  /// teardown are no longer surfaced as fatal remote-owner failures
+  /// to dependent tasks. Genuine owner deaths are still detected via
+  /// the GCS worker/node-death path.
+  virtual void MarkShuttingDown() {}
+
   /// Handle the removal of an object manager node. This updates the
   /// locations of all subscribed objects that have the removed node as a
   /// location, and fires the subscribed callbacks for those objects.
@@ -107,6 +114,16 @@ class IObjectDirectory {
                                    const std::string &spilled_url,
                                    const ObjectID &generator_id,
                                    const bool spilled_to_local_storage) = 0;
+
+  /// Report to the owner that the primary copy of a moved object is now pinned on
+  /// this node.
+  ///
+  /// \param object_id The moved object.
+  /// \param node_id The node id corresponding to this node.
+  /// \param owner_address The address of the owner of the object.
+  virtual void ReportObjectPrimaryMoved(const ObjectID &object_id,
+                                        const NodeID &node_id,
+                                        const rpc::Address &owner_address) = 0;
 
   /// Record metrics.
   virtual void RecordMetrics(uint64_t duration_ms) = 0;
