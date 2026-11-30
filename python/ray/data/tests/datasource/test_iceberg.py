@@ -3332,6 +3332,71 @@ def test_count_and_empty_projection():
     assert empty_projection.schema().names == []
 
 
+def test_read_orc_data_files(both_iceberg_readers, tmp_path):
+    """A table with ORC and Parquet data files reads the same as PyIceberg reads it.
+
+    PyIceberg only writes Parquet, so the ORC file is written with PyArrow
+    (PyIceberg's ORC reader finds columns by the ``iceberg.id`` field metadata)
+    and committed with a fast append.
+    """
+    import pyarrow.orc as orc
+    from pyiceberg.manifest import DataFileContent
+    from pyiceberg.typedef import Record
+
+    catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    identifier = f"{_DB_NAME}.ray_orc"
+    if (_DB_NAME, "ray_orc") in catalog.list_tables(_DB_NAME):
+        catalog.drop_table(identifier)
+    table = catalog.create_table(
+        identifier,
+        schema=pyi_schema.Schema(
+            pyi_types.NestedField(
+                field_id=1, name="id", field_type=pyi_types.LongType(), required=False
+            ),
+            pyi_types.NestedField(
+                field_id=2, name="x", field_type=pyi_types.DoubleType(), required=False
+            ),
+        ),
+    )
+    orc_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={b"iceberg.id": b"1"}),
+            pa.field("x", pa.float64(), metadata={b"iceberg.id": b"2"}),
+        ]
+    )
+    orc_path = str(tmp_path / "data.orc")
+    orc.write_table(
+        pa.table({"id": list(range(100)), "x": [0.5] * 100}, schema=orc_schema),
+        orc_path,
+    )
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=f"file://{orc_path}",
+        file_format=FileFormat.ORC,
+        partition=Record(),
+        record_count=100,
+        file_size_in_bytes=os.path.getsize(orc_path),
+    )
+    data_file.spec_id = 0
+    with table.transaction() as tx:
+        with tx.update_snapshot().fast_append() as append:
+            append.append_data_file(data_file)
+    table = catalog.load_table(identifier)
+    table.append(pa.table({"id": [1000, 1001], "x": [1.5, 2.5]}))
+    expected = table.scan().to_pandas()
+    assert len(expected) == 102
+
+    ds = read_iceberg(
+        table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+    )
+    assert rows_same(ds.to_pandas(), expected)
+    assert ds.count() == 102
+    filtered = ds.filter(expr=col("id") >= 50).select_columns(["id"])
+    assert rows_same(filtered.to_pandas(), expected[expected["id"] >= 50][["id"]])
+    assert ds.limit(5).count() == 5
+    catalog.drop_table(identifier)
+
+
 @pytest.fixture
 def nan_null_iceberg_table() -> Generator[Tuple[str, pa.Table], None, None]:
     """Three files: NaN and null in the first, the rest plain.
@@ -3365,21 +3430,34 @@ def nan_null_iceberg_table() -> Generator[Tuple[str, pa.Table], None, None]:
     catalog.drop_table(identifier)
 
 
-def _optimized_count_plan(ds):
-    """The plan ``Dataset.count()`` executes, without executing it.
-
-    ``Dataset.count()`` builds this internally and never exposes it, so tests
-    reconstruct it to assert on the optimizer's output.
-    """
-    from ray.data._internal.logical.interfaces import LogicalPlan
-    from ray.data._internal.logical.operators.count_operator import Count
-
-    count_op = Count(
-        input_dependencies=[
-            Project(exprs=[], input_dependencies=[ds._logical_plan.dag])
-        ]
+@pytest.fixture
+def widened_iceberg_table() -> Generator[Tuple[str, pa.Table], None, None]:
+    """Two files: ``w`` is an ``int`` in the first and a ``long`` in the second."""
+    catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    identifier = f"{_DB_NAME}.ray_widened"
+    if (_DB_NAME, "ray_widened") in catalog.list_tables(_DB_NAME):
+        catalog.drop_table(identifier)
+    table = catalog.create_table(
+        identifier,
+        schema=pyi_schema.Schema(
+            pyi_types.NestedField(
+                field_id=1, name="i", field_type=pyi_types.IntegerType(), required=False
+            ),
+            pyi_types.NestedField(
+                field_id=2, name="w", field_type=pyi_types.IntegerType(), required=False
+            ),
+        ),
     )
-    return LogicalOptimizer().optimize(LogicalPlan(count_op, ds.context))
+    table.append(
+        pa.table({"i": [0, None], "w": [1, None]}, schema=table.schema().as_arrow())
+    )
+    with table.update_schema() as update:
+        update.update_column("w", pyi_types.LongType())
+    table.append(
+        pa.table({"i": [1, 2], "w": [2**40, 3]}, schema=table.schema().as_arrow())
+    )
+    yield identifier, table.scan().to_arrow()
+    catalog.drop_table(identifier)
 
 
 def _walk(op):
@@ -3394,8 +3472,8 @@ class TestIcebergDatasourceV2:
     The parity tests above cover behavior shared with V1; these cover the three
     pieces V2 adds: the manifest that carries per-file Iceberg state from the
     listing task to the read tasks, the bin packing that decides how many read
-    tasks there are, and the ``count()`` that is answered from that manifest
-    instead of by reading.
+    tasks there are, and the ``count()`` that takes a file's row count from
+    that manifest instead of reading the file, when every row passes.
     """
 
     @staticmethod
@@ -3666,6 +3744,97 @@ class TestIcebergDatasourceV2:
         assert ServerSidePlanning.for_table(rest_table) is None
         assert ServerSidePlanning.for_table(self._load_table()) is None
 
+    @_requires_server_side_planning
+    def test_count_matches_the_read_when_the_server_plans(
+        self, fake_rest_catalog, restore_data_context
+    ):
+        """A filtered ``count()`` agrees with the read when the server plans.
+
+        The fake server sends no residual, which PyIceberg reads as
+        ``AlwaysTrue``.
+        """
+        restore_data_context.use_datasource_v2 = True
+        path = fake_rest_catalog.planned_path.removeprefix("file://")
+        values = sorted(
+            pq.ParquetFile(path).read(columns=["col_a"])["col_a"].to_pylist()
+        )
+        row_filter = pyi_expr.GreaterThanOrEqual("col_a", values[len(values) // 2])
+
+        def read():
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs={
+                    "name": "fake_rest",
+                    "type": "rest",
+                    "uri": fake_rest_catalog.uri,
+                    **_SERVER_SIDE_PLANNING_ON,
+                },
+                row_filter=row_filter,
+            )
+
+        # A fresh Dataset each time: one that has been read counts its rows.
+        assert read().count() == len(read().take_all())
+
+    @pytest.mark.parametrize(
+        "row_filter, day, every_row_matches",
+        [
+            ("ts >= '2026-11-02T12:00:00'", "2026-11-03", True),
+            ("ts >= '2026-11-02T12:00:00'", "2026-11-02", False),
+            ("ts != '2026-11-02T11:00:00'", "2026-11-02", False),
+        ],
+    )
+    def test_server_planned_residual_comes_from_the_partition(
+        self, row_filter, day, every_row_matches
+    ):
+        """A server-planned file's residual comes from its partition values.
+
+        The REST spec sends a ``day(ts)`` value as a string, which PyIceberg
+        compares as days since 1970.
+        """
+        from pyiceberg.expressions.parser import parse
+        from pyiceberg.io import load_file_io
+        from pyiceberg.manifest import DataFileContent
+        from pyiceberg.table import DataScan
+        from pyiceberg.table.metadata import new_table_metadata
+        from pyiceberg.table.sorting import UNSORTED_SORT_ORDER
+        from pyiceberg.transforms import DayTransform
+        from pyiceberg.typedef import Record
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
+            _residual_from_partition,
+        )
+
+        metadata = new_table_metadata(
+            pyi_schema.Schema(
+                pyi_types.NestedField(
+                    1, "ts", pyi_types.TimestampType(), required=False
+                )
+            ),
+            PartitionSpec(
+                PartitionField(
+                    source_id=1, field_id=1000, transform=DayTransform(), name="ts_day"
+                )
+            ),
+            UNSORTED_SORT_ORDER,
+            "file:///unused",
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path="file:///unused/f.parquet",
+            file_format=FileFormat.PARQUET,
+            partition=Record(day),
+            record_count=1,
+            file_size_in_bytes=1,
+        )
+        data_file.spec_id = metadata.default_spec_id
+        scan = DataScan(
+            table_metadata=metadata, io=load_file_io(), row_filter=parse(row_filter)
+        )
+
+        residual = _residual_from_partition(scan, FileScanTask(data_file))
+
+        assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
+
     def test_listing_sizes_files_by_the_columns_read(self):
         """Without footer reads, a file is its read columns' bytes times 5, as in V1."""
 
@@ -3689,32 +3858,43 @@ class TestIcebergDatasourceV2:
             for file in files
         }
 
-    def test_listing_sizes_parquet_files_from_their_footers(self):
-        """A Parquet file is sized at its decoded bytes, with the memory decoding takes."""
+    def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
+        """A Parquet file is sized at the largest sampled file's decoded bytes,
+        with the memory decoding takes."""
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_footer_sizing,
+        )
+
+        # Every file is sampled, so no file is sized below its decoded bytes.
+        monkeypatch.setattr(iceberg_footer_sizing, "_SAMPLED_FOOTERS", 100)
         chunks = self._listed_chunks(["col_a"])
         assert chunks, "fixture table should plan at least one file"
+        exact = []
         for path, chunk in chunks.items():
             parquet = pq.ParquetFile(path.removeprefix("file://"))
-            # A fixed-width column, so the estimate is exact.
-            assert chunk.size_bytes == parquet.read(columns=["col_a"]).nbytes
+            # A fixed-width column, so the footer estimate is exact.
+            decoded = parquet.read(columns=["col_a"]).nbytes
+            assert chunk.size_bytes >= decoded
+            exact.append(chunk.size_bytes == decoded)
             assert chunk.memory_bytes > chunk.size_bytes
+        assert any(exact)
 
-    def test_listing_falls_back_for_a_renamed_column(self):
-        """A column the files store under an old name is sized without its footer."""
+    def test_listing_sizes_a_renamed_column_from_its_footer(self):
+        """A column the files store under an old name is found by its field id."""
+
+        def sizes(column):
+            chunks = self._listed_chunks([column])
+            return {
+                path: (chunk.size_bytes, chunk.memory_bytes)
+                for path, chunk in chunks.items()
+            }
+
+        before = sizes("col_b")
         table = self._load_table()
         table.update_schema().rename_column("col_b", "col_b_renamed").commit()
 
-        files = {task.file.file_path: task.file for task in table.scan().plan_files()}
-        renamed = self._listed_chunks(["col_b_renamed"])
-        assert {path: chunk.size_bytes for path, chunk in renamed.items()} == {
-            path: file.column_sizes[2] * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
-            for path, file in files.items()
-        }
-        assert all(chunk.memory_bytes is None for chunk in renamed.values())
-        assert all(
-            chunk.memory_bytes is not None
-            for chunk in self._listed_chunks(["col_a"]).values()
-        )
+        assert sizes("col_b_renamed") == before
+        assert all(memory is not None for _, memory in before.values())
 
     def test_read_unit_requests_the_memory_its_files_take(self):
         """A packed read unit carries its files' summed decode memory to its task."""
@@ -3809,48 +3989,26 @@ class TestIcebergDatasourceV2:
         assert datasource.infer_schema(None).names == ["col_a", "col_b", "col_c"]
         assert datasource.resolve_partitioning(None) is None
 
-    def test_count_is_answered_from_iceberg_metadata(self, restore_data_context):
-        """``count()`` must read no data when nothing can reduce the row count.
+    def test_count_opens_no_file_whose_rows_all_match(
+        self, restore_data_context, clean_table
+    ):
+        """``count()`` sums ``record_count`` for files every row of which passes.
 
-        Iceberg writes each data file's ``record_count`` into its own
-        manifests, so the whole answer is already in the listing task's output
-        -- unlike the Parquet path, which still has to fetch a footer per file.
+        Their data files are gone, so opening one would fail the count.
         """
-        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
-            IcebergFileIndexer,
-        )
-        from ray.data._internal.logical.operators.map_operator import MapBatches
-        from ray.data._internal.logical.operators.read_operator import (
-            ListFiles,
-            ReadFiles,
-        )
-
+        _, table = clean_table
+        _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
+        _append_files(table, [{"col_a": 3, "col_c": 2}])
+        for task in table.scan().plan_files():
+            os.remove(task.file.file_path.removeprefix("file://"))
         restore_data_context.use_datasource_v2 = True
-        expected = len(self._load_table().scan().to_arrow())
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
-        )
-        dag = _optimized_count_plan(ds).dag
+        ).filter(expr=col("col_c") == 1)
 
-        assert isinstance(dag, MapBatches)
-        assert not any(isinstance(op, ReadFiles) for op in _walk(dag))
-
-        # The rule rebuilds ``ListFiles`` with whatever ``as_whole_file_indexer``
-        # returns. For Parquet that is a *different*, plainer indexer, because
-        # the footer one bin-packs row groups and can emit a file once per bin.
-        # Ours must stay an Iceberg indexer, since it plans the table, but one
-        # that reads no Parquet footers.
-        (list_files,) = [op for op in _walk(dag) if isinstance(op, ListFiles)]
-        assert isinstance(list_files.file_indexer, IcebergFileIndexer)
-        assert not list_files.file_indexer._reads_footers
-        assert list_files.file_partitioner is None
-
-        # The fixture's delete rewrote its files, so their ``record_count``
-        # already excludes the deleted rows.
-        assert expected < len(create_pa_table())
-        assert ds.count() == expected
+        assert ds.count() == 2
 
     @pytest.mark.parametrize(
         "predicate,free",
@@ -3861,10 +4019,8 @@ class TestIcebergDatasourceV2:
         ],
         ids=["partition_column", "data_column", "unprojected_data_column"],
     )
-    def test_count_pushdown_survives_a_filter(
-        self, restore_data_context, predicate, free
-    ):
-        """A filtered ``count()`` is still answered without a read.
+    def test_count_under_a_filter(self, restore_data_context, predicate, free):
+        """A filtered ``count()`` agrees with the read.
 
         Iceberg plans a residual per file, the part of the filter the file's
         partition values don't already satisfy, so a filter on the partition
@@ -3874,25 +4030,12 @@ class TestIcebergDatasourceV2:
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
             scan_tasks_from_manifest,
         )
-        from ray.data._internal.logical.operators.read_operator import (
-            ListFiles,
-            ReadFiles,
-        )
 
         restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
         ).filter(expr=predicate)
-
-        count_plan = _optimized_count_plan(ds)
-        assert not any(isinstance(op, ReadFiles) for op in _walk(count_plan.dag))
-        # Listing must prune by the same predicate the count relies on.
-        (list_files,) = [
-            op for op in _walk(count_plan.dag) if isinstance(op, ListFiles)
-        ]
-        assert list_files.predicate.structurally_equals(predicate)
-        assert list_files.pushdown_is_final
 
         # ``count()`` first, on a fresh ``Dataset``: a materialized one answers
         # from the blocks it already holds.
@@ -3911,19 +4054,14 @@ class TestIcebergDatasourceV2:
         ]
         assert residuals and all(residuals) == free
 
-    def test_count_pushdown_declines_a_limit(self, restore_data_context):
-        """A limit is applied while reading; no metadata says where it stops."""
-        from ray.data._internal.logical.operators.read_operator import ReadFiles
-
+    def test_count_under_a_limit(self, restore_data_context):
+        """A limit caps the rows taken from ``record_count`` too."""
         restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
         ).limit(7)
 
-        assert any(
-            isinstance(op, ReadFiles) for op in _walk(_optimized_count_plan(ds).dag)
-        )
         assert ds.count() == 7
 
     @pytest.mark.parametrize(
@@ -3963,13 +4101,12 @@ class TestIcebergDatasourceV2:
         assert len(read().take_all()) == 1
         assert read().count() == 1
 
-    def test_read_metadata_subtracts_deleted_rows(self, tmp_path):
-        """A file with delete files is counted by reading it, not by metadata.
+    def test_count_subtracts_deleted_rows(self, tmp_path):
+        """A read of no columns applies a file's delete files.
 
         ``record_count`` counts rows the file holds, including ones a delete
-        file removes, so trusting it on a merge-on-read table would over-report.
-        This is the one branch of ``read_metadata`` that touches data, and it is
-        the branch PyIceberg's own ``count()`` takes for the same reason.
+        file removes, so the reader never takes it for such a file and decodes
+        the file instead.
         """
         from pyiceberg.manifest import DataFileContent
 
@@ -3981,19 +4118,23 @@ class TestIcebergDatasourceV2:
             scan_tasks_from_manifest,
         )
 
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            _get_empty_projection_schema,
+        )
+
         table = self._load_table()
         task = list(table.scan().plan_files())[0]
         reader = IcebergFileReader(
             table_metadata=table.metadata,
             io=table.io,
-            projected_schema=table.scan().projection(),
+            projected_schema=_get_empty_projection_schema(),
             row_filter=pyi_expr.AlwaysTrue(),
+            drop_all_columns=True,
         )
 
         def count(scan_task) -> int:
             manifest = manifest_from_scan_tasks([scan_task])
-            (metadata,) = reader.read_metadata(manifest)
-            return metadata.num_rows
+            return sum(block.num_rows for block in reader.read(manifest))
 
         clean_count = count(task)
         assert clean_count == task.file.record_count
@@ -4027,36 +4168,6 @@ class TestIcebergDatasourceV2:
         (carried,) = scan_tasks_from_manifest(manifest_from_scan_tasks([dirty]))
         assert carried.file.record_count == clean_count
 
-    def test_reader_declines_metadata_under_a_limit(self):
-        """The reader's own guard, independent of the scanner's.
-
-        ``metadata_row_count_is_exact`` already stops the rule from asking, so
-        this is the second of two fail-closed layers: a caller that reaches
-        ``read_metadata`` another way still cannot be handed a partial count.
-        A row filter is deliberately *not* refused here -- ``read_metadata``
-        accounts for one per file.
-        """
-        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
-            IcebergFileReader,
-        )
-        from ray.data._internal.datasource_v2.interfaces.supports_metadata import (
-            MetadataType,
-        )
-
-        table = self._load_table()
-        kwargs = {
-            "table_metadata": table.metadata,
-            "io": table.io,
-            "projected_schema": table.scan().projection(),
-        }
-        limited = IcebergFileReader(**kwargs, row_filter=pyi_expr.AlwaysTrue(), limit=5)
-        assert limited.available_metadata() == set()
-
-        filtered = IcebergFileReader(
-            **kwargs, row_filter=pyi_expr.LessThan("col_a", 50)
-        )
-        assert filtered.available_metadata() == {MetadataType.NUM_ROWS}
-
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(
         "predicate",
@@ -4088,6 +4199,36 @@ class TestIcebergDatasourceV2:
         ).filter(expr=predicate)
 
         _assert_filter_placement(LogicalOptimizer().optimize(ds._logical_plan))
+        expected = BlockAccessor.for_block(full_table).filter(predicate).to_pandas()
+        assert len(expected) > 0
+        assert rows_same(ds.to_pandas(), expected)
+        assert ds.count() == len(expected)
+
+    @pytest.mark.parametrize(
+        "predicate",
+        [
+            col("i") < 2**40,
+            col("w") != 2**40,
+            col("i").not_in([float("nan")]),
+            col("i").is_in([0, 0.0]),
+        ],
+        ids=["literal_out_of_range", "widened_column", "not_in_nan", "mixed_in_list"],
+    )
+    def test_filter_literal_pyiceberg_binds_differently(
+        self, restore_data_context, widened_iceberg_table, predicate
+    ):
+        """A literal PyIceberg binds unlike Ray still gives Ray's rows and count.
+
+        PyIceberg turns ``i < 2**40`` on an ``int`` into always-true, which keeps
+        the null row, keeps the old file's null row for ``w != 2**40``, and has
+        no literal for NaN or for ``0.0`` on an ``int``.
+        """
+        identifier, full_table = widened_iceberg_table
+        restore_data_context.use_datasource_v2 = True
+        ds = read_iceberg(
+            table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+        ).filter(expr=predicate)
+
         expected = BlockAccessor.for_block(full_table).filter(predicate).to_pandas()
         assert len(expected) > 0
         assert rows_same(ds.to_pandas(), expected)
