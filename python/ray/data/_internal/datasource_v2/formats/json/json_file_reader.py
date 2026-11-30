@@ -22,6 +22,7 @@ from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
     _MAX_BLOCK_SIZE,
     LineChunkableFileReader,
     one_block_size,
+    open_buffered_stream,
     read_snappy_buffer,
 )
 from ray.data._internal.datasource_v2.common.line_chunking import iter_line_pieces
@@ -39,35 +40,15 @@ logger = logging.getLogger(__name__)
 _STRADDLING_ERROR = "straddling object straddles two block boundaries"
 
 
-def infer_json_compression(path: str) -> Optional[str]:
-    """Return the codec named by ``path``'s extension, ignoring case.
-
-    ``infer_compression`` misses upper-case extensions and ``.br``.
-    """
-    lowered = path.lower()
-    if lowered.endswith(".br"):
-        return "brotli"
-    return infer_compression(lowered)
-
-
-def _is_json_lines_path(path: str) -> bool:
-    """Whether ``path`` names a ``.jsonl`` file, compressed or not."""
-    lowered = path.lower()
-    if infer_json_compression(lowered) is not None:
-        lowered = lowered.rsplit(".", 1)[0]
-    return lowered.endswith(".jsonl")
-
-
 def open_json_stream(path: str, filesystem: "FileSystem") -> pa.NativeFile:
     """Open a file for reading its decompressed bytes.
 
     A Snappy file is decompressed whole into memory, since pyarrow can't
     stream it.
     """
-    compression = infer_json_compression(path)
-    if compression == "snappy":
+    if infer_compression(path) == "snappy":
         return pa.BufferReader(read_snappy_buffer(path, filesystem))
-    return filesystem.open_input_stream(path, compression=compression)
+    return open_buffered_stream(path, filesystem)
 
 
 def read_whole_json_file(path: str, filesystem: "FileSystem") -> pa.Buffer:
@@ -211,13 +192,14 @@ class JsonFileReader(LineChunkableFileReader):
         each parsed like a split chunk; a larger uncompressed one is split by
         the indexer. A ``.json`` file may be one document, so it is parsed whole.
         """
-        return (
-            not self._parse_options.newlines_in_values
-            and _is_json_lines_path(path)
-            and (
-                self._file_sizes[path] is None
-                or infer_json_compression(path) is not None
-            )
+        if self._parse_options.newlines_in_values:
+            return False
+        compression = infer_compression(path)
+        stem = path.lower()
+        if compression is not None:
+            stem = stem.rsplit(".", 1)[0]
+        return stem.endswith(".jsonl") and (
+            compression is not None or self._file_sizes[path] is None
         )
 
     @override

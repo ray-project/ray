@@ -12,6 +12,7 @@ from ray.data._internal.datasource_v2.common.file_reader import FileFormat
 from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
     LineChunkableFileReader,
     one_block_size,
+    open_buffered_stream,
     read_snappy_buffer,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
@@ -161,29 +162,30 @@ class CsvFileReader(LineChunkableFileReader):
 
         pyarrow's dataset scan of a CSV stream reads ahead of its consumer
         without bound, so a file larger than memory would fill it. ``open_csv``
-        parses a block only when asked for the next one, and converts only the
-        projected columns. Each block is scanned as an in-memory fragment, the way
-        a chunk is.
+        reads a bounded number of blocks ahead of its consumer and converts only
+        the projected columns. Each block is scanned as an in-memory fragment, the
+        way a chunk is.
         """
         path = fragment_to_read.unit.source
         convert_options = self._streamed_convert_options(
             path, scanner_kwargs.get("columns")
         )
-        with self._open_stream(path) as file:
-            reader = pcsv.open_csv(
-                file,
-                read_options=self._read_options,
-                parse_options=self._parse_options,
-                convert_options=convert_options,
-            )
-            for batch in reader:
-                table = pa.Table.from_batches([batch])
-                for fragment in pds.dataset(table).get_fragments():
+        assert self._filesystem is not None
+        with open_buffered_stream(path, self._filesystem) as file:
+            for batch in self._open_csv(file, convert_options):
+                # An in-memory dataset of one record batch has one fragment.
+                for fragment in pds.dataset(batch).get_fragments():
                     yield from self._iter_fragment_tables(fragment, scanner_kwargs)
 
-    def _open_stream(self, path: str) -> pa.NativeFile:
-        assert self._filesystem is not None
-        return self._filesystem.open_input_stream(path)
+    def _open_csv(
+        self, file: pa.NativeFile, convert_options: pcsv.ConvertOptions
+    ) -> pcsv.CSVStreamingReader:
+        return pcsv.open_csv(
+            file,
+            read_options=self._read_options,
+            parse_options=self._parse_options,
+            convert_options=convert_options,
+        )
 
     def _streamed_convert_options(
         self, path: str, columns: Optional[List[str]]
@@ -200,13 +202,9 @@ class CsvFileReader(LineChunkableFileReader):
             return self._convert_options
         include = list(columns)
         if self._partition_keys.intersection(self._columns or ()):
-            with self._open_stream(path) as file:
-                names = pcsv.open_csv(
-                    file,
-                    read_options=self._read_options,
-                    parse_options=self._parse_options,
-                    convert_options=self._convert_options,
-                ).schema.names
+            assert self._filesystem is not None
+            with open_buffered_stream(path, self._filesystem) as file:
+                names = self._open_csv(file, self._convert_options).schema.names
             include = self._with_file_partition_keys(include, names)
         options = copy.copy(self._convert_options)
         options.include_columns = include

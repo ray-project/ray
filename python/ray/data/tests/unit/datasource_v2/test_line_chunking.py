@@ -318,6 +318,34 @@ def test_iter_line_pieces_cuts_a_stream_at_newlines(text, piece_size, expected):
     assert pieces == expected
 
 
+@pytest.mark.parametrize(
+    "data, piece_size, ln_delimiter, expected",
+    [
+        (b"aa|bb|cc|", 4, b"|", [b"aa|bb|", b"cc|"]),
+        (b"aa\r\nbb\r\ncc", 3, b"\r\n", [b"aa\r\n", b"bb\r\n", b"cc"]),
+        (b"a\nb|c|", 2, b"|", [b"a\nb|", b"c|"]),
+    ],
+    ids=["one_byte", "straddles_a_read", "ignores_newlines"],
+)
+def test_iter_line_pieces_cuts_at_a_custom_delimiter(
+    data, piece_size, ln_delimiter, expected
+):
+    with mock.patch.object(line_chunking, "_STREAM_READ_BYTES", 3):
+        pieces = iter_line_pieces(
+            pa.BufferReader(data), piece_size, ln_delimiter=ln_delimiter
+        )
+
+        assert list(pieces) == expected
+
+
+def test_iter_line_pieces_pieces_stay_valid_while_iterating():
+    with mock.patch.object(line_chunking, "_STREAM_READ_BYTES", 3):
+        pieces = iter_line_pieces(pa.BufferReader(b"aa\nbb\ncc\ndd\n"), 5)
+        views = [memoryview(piece) for piece in pieces]
+
+    assert b"".join(bytes(view) for view in views) == b"aa\nbb\ncc\ndd\n"
+
+
 class _ShortReads:
     """A stream whose ``read(n)`` returns between one and ``n`` bytes."""
 

@@ -169,8 +169,8 @@ def read_line_aligned(
 
 
 def iter_line_pieces(
-    file: "pyarrow.NativeFile", piece_size: NumBytes
-) -> Iterator[bytes]:
+    file: "pyarrow.NativeFile", piece_size: NumBytes, *, ln_delimiter: bytes = b"\n"
+) -> Iterator[bytearray]:
     """Yield a stream's bytes as pieces of whole lines, about ``piece_size`` each.
 
     A line longer than ``piece_size`` makes its piece longer. The stream is read
@@ -179,11 +179,13 @@ def iter_line_pieces(
 
     Args:
         file: The stream to read.
-        piece_size: Bytes to gather before cutting a piece at its last newline.
+        piece_size: Bytes to gather before cutting a piece at its last line ending.
+        ln_delimiter: The bytes that end a line, not a field separator.
 
     Yields:
-        bytes: Each piece, ending in a newline except possibly the last.
+        bytearray: Each piece, ending in ``ln_delimiter`` except possibly the last.
     """
+    assert ln_delimiter, "A line ending needs at least one byte."
     buffer = bytearray()
     searched = 0
     while True:
@@ -191,13 +193,17 @@ def iter_line_pieces(
         buffer += part
         if not part:
             if buffer:
-                yield bytes(buffer)
+                yield buffer
             return
         if len(buffer) >= piece_size:
-            cut = buffer.rfind(b"\n", searched) + 1
-            if cut:
-                yield bytes(memoryview(buffer)[:cut])
-                del buffer[:cut]
+            # A line ending can straddle the end of the bytes already searched.
+            found = buffer.rfind(ln_delimiter, max(searched - len(ln_delimiter) + 1, 0))
+            if found != -1:
+                cut = found + len(ln_delimiter)
+                # Hand the buffer over and keep a copy of only the tail.
+                piece, buffer = buffer, buffer[cut:]
+                del piece[cut:]
+                yield piece
             searched = len(buffer)
 
 

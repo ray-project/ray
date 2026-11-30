@@ -74,9 +74,6 @@ import pyarrow.dataset as pds
 from typing_extensions import override
 
 from ray.data._internal.datasource_v2.common.file_reader import FileFormat, FileReader
-from ray.data._internal.datasource_v2.common.line_chunk_file_indexer import (
-    _is_compressed,
-)
 from ray.data._internal.datasource_v2.common.line_chunking import (
     line_chunk_byte_range,
     read_line_aligned,
@@ -90,7 +87,8 @@ from ray.data._internal.datasource_v2.interfaces.read_units import (
     ReadUnitFragment,
 )
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
-from ray.data._internal.util import NumBytes, RetryingPyFileSystem
+from ray.data._internal.util import NumBytes, RetryingPyFileSystem, infer_compression
+from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import _decompress_snappy
 
 if TYPE_CHECKING:
@@ -105,6 +103,20 @@ def read_snappy_buffer(path: str, filesystem: "FileSystem") -> pa.Buffer:
         filesystem = filesystem.unwrap()
     with filesystem.open_input_stream(path, compression=None) as file:
         return pa.py_buffer(_decompress_snappy(file, filesystem).getbuffer())
+
+
+def open_buffered_stream(path: str, filesystem: "FileSystem") -> pa.NativeFile:
+    """Open a file for reading its decompressed bytes, except a Snappy file's.
+
+    The codec comes from the file's extension. Reads go in blocks of
+    ``streaming_read_buffer_size``, as the V1 reader does, so an HTTP server
+    without range requests returns a file up to that size in one request.
+    """
+    return filesystem.open_input_stream(
+        path,
+        compression=infer_compression(path),
+        buffer_size=DataContext.get_current().streaming_read_buffer_size,
+    )
 
 
 # pyarrow's ``ReadOptions.block_size`` is a 32-bit int.
@@ -248,10 +260,7 @@ class LineChunkableFileReader(FileReader):
 
         That is a compressed file, a file of unknown size, and a file larger than
         a chunk that can't be split. Override this when pyarrow's dataset scan of
-        the stream would read ahead of the consumer without bound. CSV does;
-        JSON handles its whole-file units in its own ``_iter_unit_tables``,
-        because a small ``.json`` file needs the ``json.load`` fallback that
-        ``_make_chunk_fragment`` lacks.
+        the stream would read ahead of the consumer without bound.
         """
         yield from super()._iter_unit_tables(fragment_to_read, scanner_kwargs)
 
@@ -271,7 +280,11 @@ class LineChunkableFileReader(FileReader):
         """
         path = fragment_to_read.unit.source
         size = self._file_sizes[path]
-        if _is_compressed(path) or size is None or size > self._chunk_size:
+        if (
+            infer_compression(path) is not None
+            or size is None
+            or size > self._chunk_size
+        ):
             return None
         with fragment_to_read.fragment.open() as file:
             return memoryview(file.read_buffer())

@@ -27,6 +27,8 @@ from ray.data._internal.datasource_v2.formats.json.json_datasource_v2 import (
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.util import RetryingPyFileSystem
+from ray.data.context import DataContext
 from ray.data.datasource.partitioning import (
     HIVE_DEFAULT_PARTITION,
     Partitioning,
@@ -310,9 +312,8 @@ def _snappy_compress(data: bytes) -> bytes:
     ids=["jsonl", "json", "jsonl-snappy"],
 )
 def test_streams_only_compressed_json_lines_in_pieces(
-    tmp_path, monkeypatch, path, compress, in_pieces
+    tmp_path, small_chunks, path, compress, in_pieces
 ):
-    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", "100")
     file = str(tmp_path / path)
     with open(file, "wb") as f:
         f.write(compress(b"".join(b'{"id": %d}\n' % i for i in range(200))))
@@ -321,6 +322,29 @@ def test_streams_only_compressed_json_lines_in_pieces(
 
     assert (len(tables) > 1) == in_pieces
     assert sorted(pa.concat_tables(tables).column("id").to_pylist()) == list(range(200))
+
+
+def test_opens_a_streamed_file_with_the_streaming_read_buffer_size(
+    tmp_path, monkeypatch
+):
+    file = str(tmp_path / "a.jsonl.gz")
+    with open(file, "wb") as f:
+        f.write(gzip.compress(b'{"id": 1}\n'))
+    buffer_sizes = []
+    open_input_stream = RetryingPyFileSystem.open_input_stream
+
+    def spy_open_input_stream(self, path, **kwargs):
+        buffer_sizes.append(kwargs.get("buffer_size"))
+        return open_input_stream(self, path, **kwargs)
+
+    monkeypatch.setattr(
+        RetryingPyFileSystem, "open_input_stream", spy_open_input_stream
+    )
+
+    _read_all(JsonDatasourceV2([file]), [file])
+
+    assert buffer_sizes
+    assert set(buffer_sizes) == {DataContext.get_current().streaming_read_buffer_size}
 
 
 def test_lines_true_reports_the_file_of_a_bad_line(tmp_path):
