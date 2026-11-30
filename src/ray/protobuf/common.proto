@@ -700,6 +700,17 @@ message Bundle {
   map<string, string> label_selector = 4;
 }
 
+// The label selector of one placement group bundle.
+message BundleLabelSelector {
+  map<string, string> label_selector = 1;
+}
+
+// One placement group fallback option: a label selector for each bundle.
+message PlacementGroupFallbackOption {
+  // One label selector per bundle, in bundle order.
+  repeated BundleLabelSelector bundle_label_selector = 1;
+}
+
 message PlacementGroupSpec {
   // ID of the PlacementGroup.
   bytes placement_group_id = 1;
@@ -727,6 +738,9 @@ message PlacementGroupSpec {
   // Topology strategy. Maps non-node topology label keys (e.g.
   // "ray.io/gpu-domain") to the placement strategy applied at that label.
   map<string, PlacementStrategy> topology_strategy = 12;
+  // Label selector options to try, in order, when the bundles can't be placed
+  // with their own label selectors. All bundles are placed with one option.
+  repeated PlacementGroupFallbackOption fallback_strategy = 13;
 }
 
 message ObjectReference {
