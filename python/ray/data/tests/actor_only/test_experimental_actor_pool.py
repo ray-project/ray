@@ -1783,6 +1783,8 @@ def test_exact_resource_requests_lifecycle(pool_cls, removal, monkeypatch):
         else:
             pool._release_running_actor(actor)
     assert pool.get_resource_requests() == []
+
+
 def test_output_backpressured_actors_counts_serving_actors_only():
     """``blocked`` and ``running`` cover the same actors: a draining or
     restarting actor with an exhausted budget is not a stuck serving actor,
