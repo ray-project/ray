@@ -255,6 +255,62 @@ def test_prebuffer_estimate_treats_absent_backpressure_keys_as_disabled():
     assert num_prebuffered_objects(op=op_capped) == 3
 
 
+def _make_uncapped_op(*, outputs_per_finished_task: float | None) -> PhysicalOperator:
+    """A fake actor operator with generator backpressure disabled, whose
+    finished tasks averaged ``outputs_per_finished_task`` outputs."""
+    op = cast(Any, _make_op())
+    op._ray_remote_args = {}
+    op._ray_actor_task_remote_args = {}
+    op.metrics = MagicMock(average_num_outputs_per_task=outputs_per_finished_task)
+    return cast(PhysicalOperator, op)
+
+
+def test_uncapped_prebuffer_estimate_excludes_outputs_already_produced():
+    """Without a generator cap, an actor's prebuffer is what its tasks in
+    flight have left to produce. A single long task (e.g. file listing) that
+    has produced far more blocks than the per-actor output limit, all of them
+    consumed, must not be charged for them as prebuffered."""
+    bank = ResourceBank()
+    op = _make_uncapped_op(outputs_per_finished_task=None)
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
+    refs = [_new_output(bank, op, f"out-{i}", task_id=TASK) for i in range(500)]
+    _consume(bank, *refs)
+
+    # No finished task to learn from: assume one block is buffered.
+    usage = bank.live_object_store(actor_id=ACTOR)
+    assert usage.num_pulled_output_blocks == 0
+    assert usage.num_prebuffered_output_blocks == 1
+
+
+@pytest.mark.parametrize(
+    "outputs_per_finished_task, produced, expected",
+    [
+        pytest.param(10, 3, 7, id="remaining-outputs"),
+        pytest.param(10, 25, 1, id="overran-the-average"),
+    ],
+)
+def test_uncapped_prebuffer_estimate_uses_finished_task_average(
+    outputs_per_finished_task, produced, expected
+):
+    bank = ResourceBank()
+    op = _make_uncapped_op(outputs_per_finished_task=outputs_per_finished_task)
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+
+    # A finished task's outputs no longer count toward the in-flight ones.
+    bank.on_task_submitted(actor_id=ACTOR, task_id=_tid(1), input_bms=[])
+    done = [_new_output(bank, op, f"done-{i}", task_id=_tid(1)) for i in range(10)]
+    bank.on_task_completed(op=op, task_id=_tid(1))
+    _consume(bank, *done)
+
+    bank.on_task_submitted(actor_id=ACTOR, task_id=_tid(2), input_bms=[])
+    for i in range(produced):
+        _new_output(bank, op, f"live-{i}", task_id=_tid(2))
+
+    usage = bank.live_object_store(actor_id=ACTOR)
+    assert usage.num_prebuffered_output_blocks == expected
+
+
 def test_source_output_created_consumed_and_duplicate_consumption_is_idempotent():
     bank = ResourceBank()
     source_op = _make_op()
