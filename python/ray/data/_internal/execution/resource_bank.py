@@ -404,6 +404,8 @@ class TaskInfo:
     # only safe to drop once the task has completed AND every output block it
     # produced has been consumed downstream.
     completed: bool = False
+    # Output blocks this task has produced so far, consumed or not.
+    num_outputs_generated: int = 0
 
     live: LiveObjStore = field(default_factory=LiveObjStore)
 
@@ -419,6 +421,8 @@ class ActorInfo:
 
     # Number of tasks currently running on this actor.
     num_tasks_in_flight: int = 0
+    # Output blocks produced so far by the tasks in flight on this actor.
+    num_outputs_from_tasks_in_flight: int = 0
 
     live: LiveObjStore = field(default_factory=LiveObjStore)
 
@@ -429,6 +433,7 @@ class ActorInfo:
             op_stats=self.op_stats,
             downscaled=self.downscaled,
             num_tasks_in_flight=self.num_tasks_in_flight,
+            num_outputs_from_tasks_in_flight=self.num_outputs_from_tasks_in_flight,
             live=self.live.clone(),
         )
 
@@ -451,7 +456,10 @@ class ActorInfo:
         if self.num_tasks_in_flight == 0:
             return LiveObjStore()
 
-        prebuffered = self.op_stats.estimate_npo_per_actor()
+        prebuffered = self.op_stats.estimate_npo_per_actor(
+            num_tasks_in_flight=self.num_tasks_in_flight,
+            num_outputs_from_tasks_in_flight=self.num_outputs_from_tasks_in_flight,
+        )
         bpo = self.op_stats.bytes_per_output_estimate()
         rpo = self.op_stats.average_rows_per_output() or 1
         return LiveObjStore(
@@ -539,9 +547,12 @@ class ActorRegistry(TracksObjStore):
     def on_new_output(self, *, bm: BlockMetadata, task_id: ray.TaskID | None):
         task_info = self.task_info_map[task_id]
         task_info.live.on_new_output(bm=bm)
+        task_info.num_outputs_generated += 1
         actor_info = self._actor_for_task(task_info=task_info)
         if actor_info is not None:
             actor_info.live.on_new_output(bm=bm)
+            if not task_info.completed:
+                actor_info.num_outputs_from_tasks_in_flight += 1
 
     @override
     def on_task_completed(self, *, task_id: ray.TaskID):
@@ -556,6 +567,11 @@ class ActorRegistry(TracksObjStore):
                 # drained must not drive it negative.
                 actor_info.num_tasks_in_flight = max(
                     0, actor_info.num_tasks_in_flight - 1
+                )
+                actor_info.num_outputs_from_tasks_in_flight = max(
+                    0,
+                    actor_info.num_outputs_from_tasks_in_flight
+                    - task_info.num_outputs_generated,
                 )
             else:
                 # else: the actor was released before its last task reported in
@@ -749,17 +765,36 @@ class PerOpStats(PerScopeStats):
     # Num_Prebuffered_Objects, static
     npo: int
 
-    def estimate_npo_per_actor(self) -> int:
-        """Estimating the number of prebuffered objects (npo), by assuming
-        worst case its filled with objects"""
+    def estimate_npo_per_actor(
+        self, *, num_tasks_in_flight: int, num_outputs_from_tasks_in_flight: int
+    ) -> int:
+        """Estimate an actor's prebuffered objects (npo), assuming its
+        generator buffer is full.
+
+        With a generator backpressure cap, that is the cap. Without one, it is
+        what the actor's tasks in flight have left to produce: the average
+        outputs of a finished task, times the tasks in flight, minus what they
+        have already produced, and at least 1. The average excludes tasks in
+        flight, whose outputs so far are partly pulled already; counting them
+        would charge a long uncapped task's whole output as prebuffered.
+
+        Args:
+            num_tasks_in_flight: Tasks running on the actor.
+            num_outputs_from_tasks_in_flight: Outputs those tasks have produced.
+
+        Returns:
+            The estimated number of prebuffered output blocks on the actor.
+        """
         if self.npo >= 0:
             return self.npo
-        # TODO(Justin): Probably can unify parts of OpRuntimeMetrics
-        num_blocks = self.op.metrics.num_task_outputs_generated
-        num_tasks_submitted = self.op.metrics.num_tasks_submitted
-        if num_tasks_submitted > 0:
-            return max(1, math.ceil(num_blocks / num_tasks_submitted))
-        return 1
+        outputs_per_task = self.op.metrics.average_num_outputs_per_task
+        if outputs_per_task is None:
+            return 1
+        remaining = (
+            math.ceil(outputs_per_task * num_tasks_in_flight)
+            - num_outputs_from_tasks_in_flight
+        )
+        return max(1, remaining)
 
     def bytes_per_output_estimate(self) -> float:
         """Average bytes one output block of this operator produces"""

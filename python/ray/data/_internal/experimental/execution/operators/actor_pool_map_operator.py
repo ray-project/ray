@@ -1787,7 +1787,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # pool; the actor-denominated pair reads blocked < running there and
         # would disable the hatch at exactly the state it exists for.
         blocked, active = self.output_backpressured_fraction()
-        return blocked == active
+        return active > 0 and blocked == active
 
     def output_backpressured_fraction(self) -> Tuple[int, int]:
         """(blocked, active) data-task counts for output backpressure.
