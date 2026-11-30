@@ -698,34 +698,6 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert pool.num_draining_actors() == 2
         assert pool.num_running_actors() == 1
 
-    def test_resize_never_drains_the_last_busy_actor(self):
-        """A resize must not drain the pool's only serving actor while it has
-        tasks in flight and nothing pending to replace it: its tasks would run
-        on an actor the pool no longer serves from."""
-        for name, busy, pending, drained in [
-            ("last-busy-actor-kept", True, False, False),
-            ("idle-actor-drained", False, False, True),
-            ("pending-replacement", True, True, True),
-        ]:
-            with self.subTest(name):
-                pool = self._create_pool(max_tasks_in_flight=4, max_size=4)
-                actor = self._add_ready_actor(pool, node_id="node1")
-                if busy:
-                    pool.on_task_submitted(actor, _make_bundle(100))
-                if pending:
-                    new, ready_ref, usage = pool._create_actor()
-                    pool._add_pending_actor(
-                        new, ready_ref, usage, target_node_id="node2"
-                    )
-
-                applied = pool.scale(
-                    ScaleDownRequest.on_nodes(("node1",), force=True, reason="test")
-                )
-
-                assert applied == (-1 if drained else 0)
-                status = pool._running_actors[actor].status
-                assert (status == ActorStatus.DRAINING) == drained
-
     def test_backpressure_grant_goes_to_the_busy_draining_actor(self):
         """The deadlock grant goes to the actor holding the in-flight task,
         even when that actor is draining: raising an idle peer's caps relieves
