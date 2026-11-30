@@ -157,6 +157,11 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
   void DeleteRuntimeEnvIfPossible(const std::string &serialized_runtime_env,
                                   DeleteRuntimeEnvIfPossibleCallback callback) override {
     num_delete_runtime_env_requests++;
+    if (serialized_runtime_env == kBadRuntimeEnv) {
+      // The runtime env was never created, so there is no reference to remove.
+      callback(false);
+      return;
+    }
     auto it = runtime_env_reference.find(serialized_runtime_env);
     RAY_CHECK(it != runtime_env_reference.end());
     runtime_env_reference[serialized_runtime_env] -= 1;
@@ -2312,6 +2317,50 @@ TEST_F(WorkerPoolDriverRegisteredTest, EagerInstallFailureOnlyForLiveJob) {
   ASSERT_EQ(popped_worker, nullptr);
   ASSERT_EQ(status, PopWorkerStatus::RuntimeEnvCreationFailed);
   ASSERT_EQ(error_msg, kBadRuntimeEnvErrorMsg);
+  ASSERT_EQ(num_delete_runtime_env_requests, 0);
+
+  // The job level reference is still released exactly once when the live job
+  // finishes, even though the eager setup failed.
+  worker_pool_->HandleJobFinished(live_job_id);
+  ASSERT_EQ(num_delete_runtime_env_requests, 1);
+  worker_pool_->HandleJobFinished(live_job_id);
+  ASSERT_EQ(num_delete_runtime_env_requests, 1);
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, RuntimeEnvUriReferenceOfRegisteredDriverJob) {
+  // A job whose driver registers on this node eagerly installs its runtime env once,
+  // no matter how often the node is notified about the job afterwards.
+  JobID job_id = JobID::FromInt(12345);
+  rpc::RuntimeEnvInfo runtime_env_info = ExampleRuntimeEnvInfo({"s3://123"}, true);
+  rpc::JobConfig job_config;
+  job_config.mutable_runtime_env_info()->CopyFrom(runtime_env_info);
+  RegisterDriver(Language::PYTHON, job_id, job_config);
+  ASSERT_EQ(num_create_runtime_env_requests, 1);
+  ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 1);
+
+  worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/false);
+  ASSERT_EQ(num_create_runtime_env_requests, 1);
+  ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 1);
+
+  for (int i = 0; i < 2; i++) {
+    worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/true);
+    worker_pool_->HandleJobFinished(job_id);
+    ASSERT_EQ(num_create_runtime_env_requests, 1);
+    ASSERT_EQ(num_delete_runtime_env_requests, 1);
+    ASSERT_EQ(GetReferenceCount(runtime_env_info.serialized_runtime_env()), 0);
+  }
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest, DeadJobWithoutEagerInstallSendsNoRequests) {
+  JobID job_id = JobID::FromInt(12345);
+  rpc::RuntimeEnvInfo runtime_env_info = ExampleRuntimeEnvInfo({"s3://123"}, false);
+  rpc::JobConfig job_config;
+  job_config.mutable_runtime_env_info()->CopyFrom(runtime_env_info);
+  worker_pool_->HandleJobStarted(job_id, job_config, /*is_dead=*/true);
+  worker_pool_->HandleJobFinished(job_id);
+  ASSERT_EQ(num_create_runtime_env_requests, 0);
+  ASSERT_EQ(num_delete_runtime_env_requests, 0);
+  ASSERT_TRUE(worker_pool_->GetJobConfig(job_id));
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, CacheWorkersByRuntimeEnvHash) {
