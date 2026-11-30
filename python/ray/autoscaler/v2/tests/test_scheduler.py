@@ -2881,6 +2881,72 @@ def test_scale_up_node_to_satisfy_labels():
     assert to_launch == {"gpu_node": 1}
 
 
+@pytest.mark.parametrize(
+    "constraints, expected_to_launch",
+    [
+        (
+            [
+                ("zone", LabelSelectorOperator.LABEL_OPERATOR_EXISTS, []),
+                ("zone", LabelSelectorOperator.LABEL_OPERATOR_NOT_IN, ["a"]),
+            ],
+            {"zone_b_node": 1},
+        ),
+        (
+            [("zone", LabelSelectorOperator.LABEL_OPERATOR_DOES_NOT_EXIST, [])],
+            {"no_zone_node": 1},
+        ),
+        # Without exists, not in also matches the node type with no zone label.
+        (
+            [("zone", LabelSelectorOperator.LABEL_OPERATOR_NOT_IN, ["a", "b"])],
+            {"no_zone_node": 1},
+        ),
+        (
+            [
+                ("zone", LabelSelectorOperator.LABEL_OPERATOR_EXISTS, []),
+                ("zone", LabelSelectorOperator.LABEL_OPERATOR_NOT_IN, ["a", "b"]),
+            ],
+            {},
+        ),
+    ],
+    ids=["exists-and-not-in", "does-not-exist", "not-in-alone", "no-match"],
+)
+def test_scale_up_node_to_satisfy_exists_labels(constraints, expected_to_launch):
+    """
+    Test that a node type matches exists when it declares the label key, and
+    does not exist when it doesn't.
+    """
+    scheduler = ResourceDemandScheduler(event_logger)
+
+    node_type_configs = {
+        name: NodeTypeConfig(
+            name=name,
+            resources={"CPU": 1},
+            labels=labels,
+            min_worker_nodes=0,
+            max_worker_nodes=10,
+        )
+        for name, labels in [
+            ("no_zone_node", {}),
+            ("zone_a_node", {"zone": "a"}),
+            ("zone_b_node", {"zone": "b"}),
+        ]
+    }
+
+    resource_request = ResourceRequestUtil.make(
+        {"CPU": 1}, label_selectors=[constraints]
+    )
+
+    request = sched_request(
+        node_type_configs=node_type_configs,
+        resource_requests=[resource_request],
+    )
+
+    reply = scheduler.schedule(request)
+    to_launch, _ = _launch_and_terminate(reply)
+
+    assert to_launch == expected_to_launch
+
+
 def test_label_selector_fallback_priority():
     """
     Test that a resource request with multiple label selectors scales up
