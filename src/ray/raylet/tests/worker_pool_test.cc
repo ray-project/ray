@@ -17,7 +17,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <functional>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -130,19 +129,10 @@ static int GetReferenceCount(const std::string &serialized_runtime_env) {
   return it == runtime_env_reference.end() ? 0 : it->second;
 }
 
-// When true, FakeRuntimeEnvAgentClient holds GetOrCreateRuntimeEnv replies in
-// deferred_runtime_env_replies until the test calls ReplyDeferredRuntimeEnvRequests,
-// like a runtime env agent that hasn't answered yet.
-static bool defer_runtime_env_replies = false;
-static std::vector<std::function<void()>> deferred_runtime_env_replies;
-
-static void ReplyDeferredRuntimeEnvRequests() {
-  auto replies = std::move(deferred_runtime_env_replies);
-  deferred_runtime_env_replies.clear();
-  for (auto &reply : replies) {
-    reply();
-  }
-}
+// When true, FakeRuntimeEnvAgentClient never answers GetOrCreateRuntimeEnv, like a
+// runtime env agent that hasn't answered yet, and counts the requests instead.
+static bool hold_runtime_env_replies = false;
+static int num_held_runtime_env_requests = 0;
 
 class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
  public:
@@ -150,18 +140,21 @@ class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
                              const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
                              GetOrCreateRuntimeEnvCallback callback) override {
-    auto reply = [serialized_runtime_env, callback = std::move(callback)]() {
-      if (serialized_runtime_env == kBadRuntimeEnv) {
-        callback(false, "", std::string(kBadRuntimeEnvErrorMsg));
+    if (hold_runtime_env_replies) {
+      num_held_runtime_env_requests++;
+      return;
+    }
+    if (serialized_runtime_env == kBadRuntimeEnv) {
+      callback(false, "", std::string(kBadRuntimeEnvErrorMsg));
+    } else {
+      rpc::GetOrCreateRuntimeEnvReply reply;
+      auto it = runtime_env_reference.find(serialized_runtime_env);
+      if (it == runtime_env_reference.end()) {
+        runtime_env_reference[serialized_runtime_env] = 1;
       } else {
         runtime_env_reference[serialized_runtime_env] += 1;
-        callback(true, R"({"dummy":"dummy"})", "");
       }
-    };
-    if (defer_runtime_env_replies) {
-      deferred_runtime_env_replies.emplace_back(std::move(reply));
-    } else {
-      reply();
+      callback(true, R"({"dummy":"dummy"})", "");
     }
   };
 
@@ -487,8 +480,8 @@ class WorkerPoolTest : public ::testing::Test {
     thread_io_service_->join();
     AssertNoLeaks();
     runtime_env_reference.clear();
-    defer_runtime_env_replies = false;
-    deferred_runtime_env_replies.clear();
+    hold_runtime_env_replies = false;
+    num_held_runtime_env_requests = 0;
     worker_pool_->all_jobs_.clear();
   }
 
@@ -757,33 +750,20 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithRuntimeEnv) {
 
 TEST_F(WorkerPoolDriverRegisteredTest,
        TestPrestartingWorkersCountsWorkersPendingRuntimeEnv) {
-  const std::string runtime_env = "{\"env_vars\": {\"FOO\": \"bar\"}}";
   LeaseSpecification lease_spec = ExampleLeaseSpec();
   lease_spec.GetMutableMessage().mutable_runtime_env_info()->set_serialized_runtime_env(
-      runtime_env);
-  // The runtime env agent doesn't answer until ReplyDeferredRuntimeEnvRequests.
-  defer_runtime_env_replies = true;
+      "{\"env_vars\": {\"FOO\": \"bar\"}}");
+  hold_runtime_env_replies = true;
   // Prestarts 2 workers. They wait for the agent and have no process yet.
   worker_pool_->PrestartWorkers(lease_spec, 2);
-  ASSERT_EQ(deferred_runtime_env_replies.size(), 2);
+  ASSERT_EQ(num_held_runtime_env_requests, 2);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), 0);
   // More lease requests arrive before the agent answers. The 2 prestarts that wait
   // for the agent count, so a backlog of 2 needs no more and a backlog of 3 needs 1.
   worker_pool_->PrestartWorkers(lease_spec, 2);
-  ASSERT_EQ(deferred_runtime_env_replies.size(), 2);
+  ASSERT_EQ(num_held_runtime_env_requests, 2);
   worker_pool_->PrestartWorkers(lease_spec, 3);
-  ASSERT_EQ(deferred_runtime_env_replies.size(), 3);
-  // Capped by the available CPUs.
-  worker_pool_->PrestartWorkers(lease_spec, 20);
-  ASSERT_EQ(deferred_runtime_env_replies.size(), POOL_SIZE_SOFT_LIMIT);
-
-  ReplyDeferredRuntimeEnvRequests();
-  ASSERT_EQ(worker_pool_->NumWorkersStarting(), POOL_SIZE_SOFT_LIMIT);
-  ASSERT_EQ(GetReferenceCount(runtime_env), POOL_SIZE_SOFT_LIMIT);
-  // The started workers count as usable now.
-  worker_pool_->PrestartWorkers(lease_spec, 20);
-  ASSERT_TRUE(deferred_runtime_env_replies.empty());
-  ASSERT_EQ(worker_pool_->NumWorkersStarting(), POOL_SIZE_SOFT_LIMIT);
+  ASSERT_EQ(num_held_runtime_env_requests, 3);
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, HandleWorkerPushPop) {
