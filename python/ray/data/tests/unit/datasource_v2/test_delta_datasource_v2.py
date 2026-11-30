@@ -309,8 +309,9 @@ def test_generated_id_column_is_bound(partitioned_table, tmp_path, monkeypatch, 
     plan = _bind_generated_id_column(datasource, tmp_path)
 
     assert isinstance(plan.dag, ReadFiles), plan.dag
-    scanner = plan.dag.scanner
-    assert scanner.read_schema().names == ["id", "grp", "value", "generated_id"]
+    schema = plan.dag.scanner.read_schema()
+    assert schema is not None
+    assert schema.names == ["id", "grp", "value", "generated_id"]
     if pinned:
         assert warnings == []
     else:
