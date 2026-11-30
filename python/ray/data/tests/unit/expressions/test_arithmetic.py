@@ -61,7 +61,7 @@ def _column_and_number(draw):
         if number_on_left:
             values = [value if value != 0 else 1 for value in values]
         elif number == 0:
-            number = 1
+            number = type(number)(1)
     return pa.array(values, column_type), symbol, number, number_on_left
 
 
