@@ -19,10 +19,7 @@ from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
     FIT_EPS,
 )
-from ray.data._internal.experimental.execution.sizer.op_profile import (
-    OpProfiles,
-    has_produced_output,
-)
+from ray.data._internal.experimental.execution.sizer.op_profile import OpProfiles
 from ray.data._internal.experimental.execution.sizer.pg_bundles import (
     PlacementGroupBundles,
 )
@@ -144,12 +141,8 @@ class OpSizingPolicy:
         grant to what fits per node / bundle.
 
         Upscale only: a shrinking share just stops further growth, and the
-        delta self-zeroes because serving_size() counts pendings. An op holds
-        at min until every upstream actor-pool op has produced output, so a
-        stage fed by a tiny, finite upstream never takes a full share.
+        delta self-zeroes because serving_size() counts pendings.
         """
-        if not all(has_produced_output(prev) for prev in self._profiles.prev_ops[op]):
-            return None
         pool = op.actor_pool
         target = self.warmup_target(op, cluster_capacity)
         if target is None:
