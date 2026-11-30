@@ -1,3 +1,4 @@
+import asyncio
 import time
 
 import pytest
@@ -315,6 +316,125 @@ def test_straggler_does_not_satisfy_a_non_relaxable_collective():
 
     done, _ = ray.wait([straggler], num_returns=1, timeout=1)
     assert not done, "straggler should still be parked"
+
+
+def test_world_size_mismatch_does_not_corrupt_waiting_barrier():
+    """A mismatched world_size must not decrement _counter or wake waiting ranks."""
+    sync_actor = SynchronizationActor.remote()
+
+    rank0_task = sync_actor.broadcast_from_rank_zero.remote(
+        world_rank=0,
+        world_size=2,
+        data="ckpt_v1",
+        caller_method_name="broadcast_from_rank_zero",
+    )
+    _wait_until_parked(sync_actor, 1)
+
+    # Mismatched calls (both a different rank and the already-parked rank 0)
+    # must fail validation without mutating the waiting barrier's state.
+    for bad_rank in (1, 0):
+        mismatch_task = sync_actor.broadcast_from_rank_zero.remote(
+            world_rank=bad_rank,
+            world_size=3,
+            data="bad",
+            caller_method_name="broadcast_from_rank_zero",
+        )
+        with pytest.raises(ValueError, match="same world size"):
+            ray.get(mismatch_task, timeout=10)
+
+        assert ray.get(sync_actor.get_counter.remote()) == 1
+        assert ray.get(sync_actor.get_world_size.remote()) == 2
+        assert ray.get(sync_actor.get_reduced_data.remote()) == "ckpt_v1"
+
+    # Rank 0 must still be waiting for rank 1 rather than woken prematurely.
+    done, _ = ray.wait([rank0_task], num_returns=1, timeout=1)
+    assert not done, "Rank 0 was prematurely released by a mismatched caller."
+
+    # Valid rank 1 joins and completes the barrier normally.
+    rank1_task = sync_actor.broadcast_from_rank_zero.remote(
+        world_rank=1,
+        world_size=2,
+        data="other",
+        caller_method_name="broadcast_from_rank_zero",
+    )
+    assert ray.get([rank0_task, rank1_task]) == ["ckpt_v1", "ckpt_v1"]
+    assert ray.get(sync_actor.get_counter.remote()) == 0
+    assert ray.get(sync_actor.get_world_size.remote()) == 0
+    assert ray.get(sync_actor.get_reduced_data.remote()) is None
+
+    # A subsequent valid collective must also succeed cleanly.
+    next_tasks = [
+        sync_actor.broadcast_from_rank_zero.remote(
+            world_rank=r,
+            world_size=2,
+            data="ckpt_v2" if r == 0 else "other",
+            caller_method_name="broadcast_from_rank_zero",
+        )
+        for r in (0, 1)
+    ]
+    assert ray.get(next_tasks) == ["ckpt_v2", "ckpt_v2"]
+    assert ray.get(sync_actor.get_counter.remote()) == 0
+    assert ray.get(sync_actor.get_world_size.remote()) == 0
+    assert ray.get(sync_actor.get_reduced_data.remote()) is None
+
+
+def test_world_size_mismatch_with_multiple_waiting_ranks_completes_cleanly():
+    """With multiple ranks waiting, a mismatched call must not skew _counter."""
+    sync_actor = SynchronizationActor.remote()
+
+    remote_tasks = [_broadcast(sync_actor, rank, 10) for rank in range(9)]
+    _wait_until_parked(sync_actor, len(remote_tasks))
+
+    mismatch_task = _broadcast(sync_actor, 9, 11)
+    with pytest.raises(ValueError, match="same world size"):
+        ray.get(mismatch_task)
+
+    assert ray.get(sync_actor.get_counter.remote()) == 9
+    assert ray.get(sync_actor.get_world_size.remote()) == 10
+
+    remote_tasks.append(_broadcast(sync_actor, 9, 10))
+    assert ray.get(remote_tasks) == ["data-0"] * 10
+    assert ray.get(sync_actor.get_counter.remote()) == 0
+    assert ray.get(sync_actor.get_world_size.remote()) == 0
+    assert ray.get(sync_actor.get_reduced_data.remote()) is None
+
+
+def test_cancelled_caller_waiting_for_reset_does_not_decrement_counter():
+    """Cancellation while waiting for a reset to drain must not call _clear_states."""
+
+    async def _run():
+        actor = SynchronizationActor.__ray_actor_class__()
+        actor._world_size = 2
+        actor._counter = 1
+        actor._arrived_ranks = {0}
+        actor._arrived_seq = {0: 1}
+        actor._reduced_data = "ckpt_v1"
+        actor._reset = True
+
+        task = asyncio.create_task(
+            actor.broadcast_from_rank_zero(
+                world_rank=0,
+                world_size=2,
+                data="ckpt_v2",
+                caller_method_name="broadcast_from_rank_zero",
+            )
+        )
+        # Let the task enter _setup_or_validate_collective_op and block on wait_for.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert actor.get_counter() == 1
+        assert actor.get_world_size() == 2
+        assert actor.get_reduced_data() == "ckpt_v1"
+        assert actor._arrived_ranks == {0}
+        assert actor._arrived_seq == {0: 1}
+        assert actor._reset is True
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":
