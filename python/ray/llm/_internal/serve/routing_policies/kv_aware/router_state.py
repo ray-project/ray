@@ -7,6 +7,11 @@ from ray.llm._internal.serve.observability.logging import get_logger
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_TOKEN_KEY_HEADER,
 )
+from ray.llm._internal.serve.routing_policies.kv_aware.metrics import (
+    TokenizationBypassOutcome,
+    init_tokenization_bypass_counter,
+    record_tokenization_bypass,
+)
 
 if TYPE_CHECKING:
     from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
@@ -63,6 +68,7 @@ class KVRouterState:
         self.tracker = build_kv_token_tracker(self._llm_config, deployment_id)
         self.tracker.start_replica_broadcast(peer_handle, model_id=model_id)
         self.tracker.subscribe_token_endpoints(self.token_sender.connect)
+        init_tokenization_bypass_counter()
 
     def check_health(self) -> None:
         if self.tokenizer_task.done():
@@ -104,6 +110,7 @@ class KVRouterState:
                     "ZMQ endpoint; falling back to engine tokenization.",
                     replica_id,
                 )
+            record_tokenization_bypass(TokenizationBypassOutcome.SEND_FAILED)
             return {}
 
         from ray.llm._internal.serve.routing_policies.kv_aware import token_channel
@@ -118,8 +125,10 @@ class KVRouterState:
                 replica_id,
                 e,
             )
+            record_tokenization_bypass(TokenizationBypassOutcome.SEND_FAILED)
             return {}
         if not self.token_sender.push(token_endpoint, key, payload):
+            record_tokenization_bypass(TokenizationBypassOutcome.SEND_FAILED)
             return {}
         return {KV_TOKEN_KEY_HEADER: key}
 
