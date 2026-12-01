@@ -3,6 +3,7 @@ import logging
 import os
 import shlex
 import tempfile
+from pathlib import Path
 from typing import List, Optional
 
 from ray._private.authentication.authentication_token_setup import (
@@ -125,11 +126,15 @@ def _modify_context_impl(
             container_command.extend(["-v", f"{token_path}:{token_path}:ro"])
             ray_container_env["RAY_AUTH_TOKEN_PATH"] = token_path
 
-    # Python servers in the container, such as a Serve replica's gRPC server, accept
-    # the tokens in this file, and the host's RAY_* vars reach the container by name,
-    # so mount the file it names. Like the token path above, the job's env_vars are
-    # ignored.
+    # HTTP servers in the container, such as a Serve app's metrics server, accept the
+    # tokens in this file. The host's RAY_* vars reach the container by name, and its
+    # home directory differs, so mount the file and name it explicitly. Like the token
+    # path above, the job's env_vars are ignored.
     additional_tokens_path = os.environ.get("RAY_AUTH_ADDITIONAL_TOKENS_PATH")
+    if not additional_tokens_path:
+        default_path = Path.home() / ".ray" / "additional_auth_tokens.json"
+        if default_path.is_file():
+            additional_tokens_path = str(default_path)
     if is_token_auth_enabled() and additional_tokens_path:
         additional_tokens_path = os.path.abspath(additional_tokens_path)
         if os.path.isfile(additional_tokens_path):

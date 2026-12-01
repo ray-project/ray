@@ -14,6 +14,7 @@ from ray.includes.rpc_token_authentication cimport (
     CTokenValidationResult,
     AUTHENTICATION_SCOPE_FULL_ACCESS,
     AUTHENTICATION_SCOPE_METRICS,
+    AUTHENTICATION_SCOPE_CLUSTER_TOKEN,
     TOKEN_VALIDATION_VALID,
     TOKEN_VALIDATION_PERMISSION_DENIED,
 )
@@ -54,28 +55,32 @@ def is_k8s_token_auth_enabled():
 
 
 def check_authentication_token(
-    provided_metadata: str, metrics_scope: bool, endpoint: str
+    provided_metadata: str, required_scope: str, endpoint: str
 ) -> str:
     """Check a provided authentication token against the endpoint's required scope.
 
     For TOKEN mode, compares against the cluster token, which has full access, and
-    the RAY_AUTH_ADDITIONAL_TOKENS_PATH tokens. If K8S auth is enabled, validates
-    against the Kubernetes API.
+    the additional tokens file. If K8S auth is enabled, validates against the
+    Kubernetes API.
 
     Args:
         provided_metadata: Full authorization header value (e.g., "Bearer <token>").
-        metrics_scope: Whether the endpoint only serves metrics, so a metrics-scope
-            token may reach it.
+        required_scope: "full_access", "metrics" or "cluster_token".
         endpoint: Names the endpoint in the log line for a rejected scope.
 
     Returns:
         "valid", "unauthenticated" or "permission_denied".
     """
     cdef shared_ptr[const CAuthenticationToken] expected_ptr
-    cdef CAuthenticationScope scope = (
-        AUTHENTICATION_SCOPE_METRICS if metrics_scope
-        else AUTHENTICATION_SCOPE_FULL_ACCESS
-    )
+    cdef CAuthenticationScope scope
+    if required_scope == "full_access":
+        scope = AUTHENTICATION_SCOPE_FULL_ACCESS
+    elif required_scope == "metrics":
+        scope = AUTHENTICATION_SCOPE_METRICS
+    elif required_scope == "cluster_token":
+        scope = AUTHENTICATION_SCOPE_CLUSTER_TOKEN
+    else:
+        raise ValueError(f"Unknown required scope: {required_scope}")
     cdef CTokenValidationResult result
 
     if get_authentication_mode() == CAuthenticationMode.TOKEN and not is_k8s_token_auth_enabled():

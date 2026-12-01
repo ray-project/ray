@@ -26,16 +26,16 @@ def write_additional_tokens_file(
 
     Args:
         path: Where to write the file.
-        tokens: Maps each entry's name to its scope and raw token. The file holds
+        tokens: Maps each entry's name to its role and raw token. The file holds
             the token's SHA-256, as Ray expects.
     """
     entries = [
         {
             "name": name,
-            "scope": scope,
+            "role": role,
             "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
         }
-        for name, (scope, token) in tokens.items()
+        for name, (role, token) in tokens.items()
     ]
     Path(path).write_text(json.dumps({"tokens": entries}))
 

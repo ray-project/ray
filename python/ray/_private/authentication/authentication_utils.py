@@ -48,16 +48,26 @@ class TokenCheckResult(enum.Enum):
     PERMISSION_DENIED = "permission_denied"
 
 
+class RequiredScope(enum.Enum):
+    # Every HTTP endpoint: the cluster token or a kuberay-role token.
+    FULL_ACCESS = "full_access"
+    # Metrics servers: also a metrics-role token.
+    METRICS = "metrics"
+    # gRPC servers: only the cluster token.
+    CLUSTER_TOKEN = "cluster_token"
+
+
 def check_request_token(
-    auth_header: str, endpoint: str, metrics_scope: bool = False
+    auth_header: str,
+    endpoint: str,
+    required_scope: RequiredScope = RequiredScope.FULL_ACCESS,
 ) -> TokenCheckResult:
     """Check the Authorization header of a request against the endpoint's scope.
 
     Args:
         auth_header: The Authorization header value (e.g., "Bearer <token>").
         endpoint: Names the endpoint in the log line for a rejected scope.
-        metrics_scope: Whether the endpoint only serves metrics, so a metrics-scope
-            token may reach it.
+        required_scope: Which tokens the endpoint accepts.
 
     Returns:
         VALID, UNAUTHENTICATED for a missing or unknown token, or PERMISSION_DENIED
@@ -66,7 +76,7 @@ def check_request_token(
     if not _RAYLET_AVAILABLE or not auth_header:
         return TokenCheckResult.UNAUTHENTICATED
     return TokenCheckResult(
-        check_authentication_token(auth_header, metrics_scope, endpoint)
+        check_authentication_token(auth_header, required_scope.value, endpoint)
     )
 
 

@@ -37,9 +37,9 @@ class AuthenticationTokenValidatorTest : public ::testing::Test {
                    "/ray_additional_tokens_validator_test.json";
     // SHA-256 hex digests of "operator-token" and "metrics-token".
     std::ofstream(tokens_path_) << R"({"tokens": [
-        {"name": "operator", "scope": "full-access", "token_sha256":
+        {"name": "operator", "role": "kuberay", "token_sha256":
          "0850123315d21ab90f4f7236408a52ef6dbd6a02a6550e5c10dc73f4d993680e"},
-        {"name": "podmonitor", "scope": "metrics", "token_sha256":
+        {"name": "podmonitor", "role": "metrics", "token_sha256":
          "eb5a63e42b6b498364b3f10d5c3bb71cd8c7a7a9ad16524875557fa2e52f5d41"}]})";
     ray::SetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", tokens_path_);
     AuthenticationTokenLoader::instance().ResetCache();
@@ -110,7 +110,7 @@ TEST_F(AuthenticationTokenValidatorTest, FileWithEmptyTokenHashAcceptsNoToken) {
   // The parser rejects this entry, so the file loads as empty and `Bearer ` is
   // rejected.
   std::ofstream(tokens_path_) << R"({"tokens": [
-      {"name": "empty", "scope": "full-access", "token_sha256":
+      {"name": "empty", "role": "kuberay", "token_sha256":
        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}]})";
   AuthenticationTokenLoader::instance().ResetCache();
   for (auto scope : {AuthenticationScope::kFullAccess, AuthenticationScope::kMetrics}) {

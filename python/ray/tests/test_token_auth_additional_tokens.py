@@ -1,4 +1,4 @@
-"""End-to-end tests for RAY_AUTH_ADDITIONAL_TOKENS_PATH scoped tokens."""
+"""End-to-end tests for additional auth tokens and their roles."""
 
 import os
 import secrets
@@ -25,7 +25,7 @@ from ray._private.authentication_test_utils import (
 )
 from ray.cluster_utils import Cluster
 
-FULL_ACCESS_TOKEN = secrets.token_hex(32)
+KUBERAY_TOKEN = secrets.token_hex(32)
 METRICS_TOKEN = secrets.token_hex(32)
 
 
@@ -40,7 +40,7 @@ def cluster_with_additional_tokens(tmp_path_factory):
     write_additional_tokens_file(
         tokens_path,
         {
-            "operator": ("full-access", FULL_ACCESS_TOKEN),
+            "operator": ("kuberay", KUBERAY_TOKEN),
             "podmonitor": ("metrics", METRICS_TOKEN),
         },
     )
@@ -99,12 +99,12 @@ def test_metrics_token_scrapes_metrics_but_not_the_dashboard(
     assert dashboard.text == TOKEN_SCOPE_FORBIDDEN_MESSAGE
 
 
-def test_full_access_token_submits_a_job_over_http(cluster_with_additional_tokens):
+def test_kuberay_token_submits_a_job_over_http(cluster_with_additional_tokens):
     dashboard_url = cluster_with_additional_tokens["dashboard_url"]
     response = requests.post(
         f"{dashboard_url}/api/jobs/",
         json={"entrypoint": "echo additional-token-job"},
-        headers=_bearer(FULL_ACCESS_TOKEN),
+        headers=_bearer(KUBERAY_TOKEN),
         timeout=30,
     )
     assert response.status_code == 200, response.text
@@ -113,7 +113,7 @@ def test_full_access_token_submits_a_job_over_http(cluster_with_additional_token
     def job_succeeded():
         status = requests.get(
             f"{dashboard_url}/api/jobs/{job_id}",
-            headers=_bearer(FULL_ACCESS_TOKEN),
+            headers=_bearer(KUBERAY_TOKEN),
             timeout=10,
         ).json()["status"]
         assert status not in ("FAILED", "STOPPED"), status
@@ -132,7 +132,7 @@ def test_full_access_token_submits_a_job_over_http(cluster_with_additional_token
             "echo",
             "additional-token-cli-job",
         ],
-        env=_client_env(FULL_ACCESS_TOKEN),
+        env=_client_env(KUBERAY_TOKEN),
         capture_output=True,
         text=True,
         timeout=120,
@@ -167,23 +167,19 @@ def _run_ray_client(client_address: str, token: str) -> subprocess.CompletedProc
     )
 
 
-def test_ray_client_with_full_access_token_runs_tasks(cluster_with_additional_tokens):
-    result = _run_ray_client(
-        cluster_with_additional_tokens["client_address"], FULL_ACCESS_TOKEN
-    )
-    assert result.returncode == 0, result.stderr
-    assert "RESULT 42" in result.stdout
-
-
-def test_ray_client_with_metrics_token_fails_fast(cluster_with_additional_tokens):
+@pytest.mark.parametrize(
+    "token", [KUBERAY_TOKEN, METRICS_TOKEN], ids=["kuberay", "metrics"]
+)
+def test_ray_client_with_an_additional_token_fails_fast(
+    cluster_with_additional_tokens, token
+):
     start = time.monotonic()
-    result = _run_ray_client(
-        cluster_with_additional_tokens["client_address"], METRICS_TOKEN
-    )
+    result = _run_ray_client(cluster_with_additional_tokens["client_address"], token)
     assert result.returncode != 0
     assert "AuthenticationError" in result.stderr, result.stderr
+    assert "cluster's own token" in result.stderr, result.stderr
     assert time.monotonic() - start < 60
-    assert METRICS_TOKEN not in result.stderr
+    assert token not in result.stderr
 
 
 if __name__ == "__main__":

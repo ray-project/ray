@@ -160,7 +160,9 @@ def get_token_auth_wsgi_app(app: Callable) -> Callable:
 
         if (
             auth_utils.check_request_token(
-                auth_header, environ.get("PATH_INFO", ""), metrics_scope=True
+                auth_header,
+                environ.get("PATH_INFO", ""),
+                auth_utils.RequiredScope.METRICS,
             )
             != auth_utils.TokenCheckResult.VALID
         ):

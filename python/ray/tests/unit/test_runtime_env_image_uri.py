@@ -205,6 +205,21 @@ def test_ignores_additional_tokens_path_from_job_env_vars(auth_env, tmp_path):
     assert f"-v {host_file}" not in command
 
 
+def test_mounts_default_additional_tokens_file(auth_env, tmp_path):
+    tokens_path = tmp_path / ".ray" / "additional_auth_tokens.json"
+    tokens_path.parent.mkdir()
+    tokens_path.write_text('{"tokens": []}')
+    auth_env.setenv("RAY_AUTH_MODE", "token")
+    auth_env.setenv("RAY_AUTH_TOKEN", TOKEN)
+    reset_auth_token_state()
+
+    command = _container_command()
+
+    # The container's home differs, so the variable names the mounted file.
+    assert f"-v {tokens_path}:{tokens_path}:ro" in command
+    assert f"--env RAY_AUTH_ADDITIONAL_TOKENS_PATH={tokens_path}" in command
+
+
 def test_warns_when_additional_tokens_file_is_missing(auth_env, tmp_path, caplog):
     missing = tmp_path / "missing.json"
     auth_env.setenv("RAY_AUTH_MODE", "token")

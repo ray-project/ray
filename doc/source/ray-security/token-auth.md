@@ -275,29 +275,33 @@ To give a scraper a token that reaches only the metrics endpoints, add it as a `
 
 ## Accept additional tokens
 
-Starting in Ray 2.62, a cluster can accept tokens besides its own. Use them for clients that serve several clusters with one token, such as an operator that submits jobs or a Prometheus scraper. Each additional token has one of two scopes:
+Starting in Ray 2.62, a cluster can accept tokens besides its own. Use them for clients that serve several clusters with one token, such as the KubeRay operator or a Prometheus scraper. Each additional token has one of two roles:
 
-- `full-access` reaches every HTTP endpoint, such as the dashboard and the Jobs API, and Ray Client connections.
+- `kuberay` reaches every HTTP endpoint, such as the dashboard, the Jobs API, and the Serve API.
 - `metrics` reaches only the Prometheus metrics endpoints.
 
-A `metrics` token sent to any other endpoint gets HTTP 403 with a message saying the endpoint needs a full-access token. Over gRPC, it gets `PERMISSION_DENIED`, which Ray raises as `ray.exceptions.AuthenticationError` without retrying.
+A `metrics` token sent to any other HTTP endpoint gets HTTP 403 with a message naming the role the endpoint needs.
 
-The cluster's own token keeps working with full access. The GCS, raylets, and workers accept only the cluster's own token over gRPC, so Ray processes and drivers, including `ray.init(address=...)`, must keep using it. A driver that presents an additional token fails in `ray.init` with `AuthenticationError`. Use additional tokens only in HTTP clients, such as `ray job submit` and Prometheus, and in Ray Client connections to a `ray://` address.
+Ray's gRPC services, including Ray Client connections to a `ray://` address, accept only the cluster's own token. Ray processes, drivers such as `ray.init(address=...)`, and Ray Client must keep using it. An additional token sent over gRPC gets `PERMISSION_DENIED`, which Ray raises as `ray.exceptions.AuthenticationError` without retrying.
+
+:::{warning}
+A `kuberay` token can submit jobs and deploy Serve applications, so it can run code on every cluster that accepts it. Share one `kuberay` token only among clusters that belong to the same user.
+:::
 
 ### Create the additional tokens file
 
-List the additional tokens in a JSON file. Each entry holds a name for logs, a scope, and the SHA-256 hash of the token as 64 lowercase hexadecimal characters:
+List the additional tokens in a JSON file. Each entry holds a name for logs, a role, and the SHA-256 hash of the token as 64 lowercase hexadecimal characters:
 
 ```json
 {
   "tokens": [
-    {"name": "operator", "scope": "full-access", "token_sha256": "<sha256-of-operator-token>"},
-    {"name": "prometheus", "scope": "metrics", "token_sha256": "<sha256-of-metrics-token>"}
+    {"name": "operator", "role": "kuberay", "token_sha256": "<sha256-of-operator-token>"},
+    {"name": "prometheus", "role": "metrics", "token_sha256": "<sha256-of-metrics-token>"}
   ]
 }
 ```
 
-The file holds hashes rather than tokens because job code on any node can read it. A raw shared token in the file would let a job on one cluster reach every cluster that accepts that token.
+The file holds hashes rather than tokens because job code runs as the same user as Ray and can read the file regardless of its mode. A raw shared token in the file would let a job on one cluster reach every cluster that accepts that token.
 
 Generate a token and print its hash with the following commands:
 
@@ -310,23 +314,25 @@ Use `printf %s` rather than `echo`, which adds a trailing newline to the hashed 
 
 ### Point Ray to the file
 
-Set `RAY_AUTH_ADDITIONAL_TOKENS_PATH` to the file's path on every node before `ray start`. Every node serves a metrics endpoint and checks tokens, so each one needs the file:
+Put the file at `~/.ray/additional_auth_tokens.json`, or set `RAY_AUTH_ADDITIONAL_TOKENS_PATH` to its path. `RAY_AUTH_ADDITIONAL_TOKENS_PATH` takes precedence. Do this on every node before `ray start`. Every node serves a metrics endpoint and checks tokens, so each one needs the file:
 
 ```bash
 RAY_AUTH_ADDITIONAL_TOKENS_PATH=/etc/ray/additional_tokens.json ray start --head
 ```
 
-`ray start` checks the file strictly and fails with an error that describes the problem, naming the entry where there is one, when it finds one of the following problems:
+As it does for `~/.ray/auth_token`, Ray restricts `~/.ray/additional_auth_tokens.json` to its owner with mode `0600` and logs a warning when it changes the mode. Without either file, the cluster accepts only its own token.
+
+`ray start` checks the file strictly. When it finds one of the following problems, it fails with an error that describes the problem and names the entry, if there is one:
 
 - A file that can't be read, isn't valid JSON, or lists no tokens.
-- A missing, unknown, or repeated field, or a scope other than `full-access` or `metrics`.
+- A missing, unknown, or repeated field, or a role other than `kuberay` or `metrics`.
 - An entry that holds the hash of an empty token, which `sha256sum` prints when `$TOKEN` is unset.
 - Two entries with the same name or the same hash.
 - An entry whose hash matches the cluster's own token.
 
 Each Ray process that accepts additional tokens reads the file once when it starts and keeps that list until it exits. Treat the file as fixed while the cluster runs. To add or remove a token, edit the file and restart the cluster. `ray start` reports any problem in it. Any other process that reads a bad file logs an error and accepts only the cluster's own token until it restarts.
 
-With `RAY_AUTH_MODE=disabled` or Kubernetes token authentication, Ray logs a warning and ignores the file.
+With `RAY_AUTH_MODE=disabled` or Kubernetes token authentication, Ray ignores the file and logs a warning when `RAY_AUTH_ADDITIONAL_TOKENS_PATH` is set.
 
 ### Use an additional token from a client
 

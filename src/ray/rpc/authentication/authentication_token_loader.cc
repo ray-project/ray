@@ -97,10 +97,11 @@ void RestrictToOwner(int fd,
 #endif
 
 // Ray 2.59.0 and earlier left ~/.ray and ~/.ray/auth_token with the umask's modes
-// (often 0755/0644), and an upgrade keeps them. Only the default path: a
-// RAY_AUTH_TOKEN_PATH file may be shared on purpose, and a Kubernetes projected token
+// (often 0755/0644), and an upgrade keeps them. Only default paths: a file an
+// environment variable names may be shared on purpose, and a Kubernetes projected token
 // is read-only.
-void RestrictDefaultTokenPathToOwner(const std::string &token_path) {
+void RestrictDefaultTokenPathToOwner(const std::string &token_path,
+                                     const std::string &consequence) {
 #ifndef _WIN32
   const int token_fd = open(token_path.c_str(), O_RDONLY | O_CLOEXEC);
   if (token_fd < 0) {
@@ -112,16 +113,7 @@ void RestrictDefaultTokenPathToOwner(const std::string &token_path) {
     RestrictToOwner(dir_fd, token_dir, 0700, "");
     close(dir_fd);
   }
-  RestrictToOwner(
-      token_fd,
-      token_path,
-      0600,
-      " Other users may have read the Ray authentication token in it. To rotate "
-      "it, stop Ray, delete " +
-          token_path +
-          ", run `ray get-auth-token --generate`, and copy the new token "
-          "to every node and client that used the old one before starting "
-          "Ray again.");
+  RestrictToOwner(token_fd, token_path, 0600, consequence);
   close(token_fd);
 #endif
 }
@@ -320,7 +312,14 @@ TokenLoadResult AuthenticationTokenLoader::TryLoadTokenFromSources() {
 
   // Precedence 4: Default token path ~/.ray/auth_token
   std::string default_path = GetDefaultTokenPath();
-  RestrictDefaultTokenPathToOwner(default_path);
+  RestrictDefaultTokenPathToOwner(
+      default_path,
+      " Other users may have read the Ray authentication token in it. To rotate "
+      "it, stop Ray, delete " +
+          default_path +
+          ", run `ray get-auth-token --generate`, and copy the new token "
+          "to every node and client that used the old one before starting "
+          "Ray again.");
   std::string token_str = TrimWhitespace(ReadTokenFromFile(default_path));
   if (!token_str.empty()) {
     RAY_LOG(DEBUG) << "Loaded authentication token from default path: " << default_path;
@@ -428,6 +427,15 @@ std::string AuthenticationTokenLoader::CreateTokenIfMissing() {
   return "";
 }
 
+std::string AuthenticationTokenLoader::GetDefaultAdditionalTokensPath() {
+  const std::string token_path = GetDefaultTokenPath();
+  if (token_path.empty()) {
+    return "";
+  }
+  return (std::filesystem::path(token_path).parent_path() / "additional_auth_tokens.json")
+      .string();
+}
+
 std::string AuthenticationTokenLoader::GetDefaultTokenPath() {
   std::string home_dir;
 
@@ -511,8 +519,8 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
   };
   // Neither the parse error nor any dump of the document goes into a message: both
   // can quote token values.
-  // nlohmann::json keeps the last of two equal keys, so {"scope": "metrics",
-  // "scope": "full-access"} would load as full-access without this check.
+  // nlohmann::json keeps the last of two equal keys, so {"role": "metrics",
+  // "role": "kuberay"} would load as kuberay without this check.
   std::vector<std::set<std::string>> keys_per_object;
   bool has_duplicate_key = false;
   nlohmann::json::parser_callback_t track_keys =
@@ -539,7 +547,7 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
   if (!document.is_object()) {
     return fail("the file must be a JSON object with a \"tokens\" list");
   }
-  // Unknown keys and scopes aren't echoed: a token pasted into the wrong place would
+  // Unknown keys and roles aren't echoed: a token pasted into the wrong place would
   // land in the error, which Ray logs and raises.
   for (const auto &[key, value] : document.items()) {
     if (key != "tokens") {
@@ -560,31 +568,32 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
     const std::string where = "entry " + std::to_string(i);
     if (!entry.is_object()) {
       return fail(where +
-                  " must be an object with \"name\", \"scope\" and \"token_sha256\"");
+                  " must be an object with \"name\", \"role\" and \"token_sha256\"");
     }
     for (const auto &[key, value] : entry.items()) {
-      if (key != "name" && key != "scope" && key != "token_sha256") {
+      if (key != "name" && key != "role" && key != "token_sha256") {
         return fail(where + " has " +
                     (key == "token" ? "unknown key \"token\"" : "an unknown key") +
-                    "; allowed keys are \"name\", \"scope\" and \"token_sha256\" "
+                    "; allowed keys are \"name\", \"role\" and \"token_sha256\" "
                     "(the token's SHA-256 as 64 lowercase hex characters)");
       }
     }
-    for (const char *key : {"name", "scope", "token_sha256"}) {
+    for (const char *key : {"name", "role", "token_sha256"}) {
       if (!entry.contains(key) || !entry[key].is_string() ||
           entry[key].get_ref<const std::string &>().empty()) {
         return fail(where + " needs a non-empty string \"" + key + "\"");
       }
     }
     const std::string &name = entry["name"].get_ref<const std::string &>();
-    const std::string &scope = entry["scope"].get_ref<const std::string &>();
+    const std::string &role = entry["role"].get_ref<const std::string &>();
     const std::string &sha256_hex = entry["token_sha256"].get_ref<const std::string &>();
+    // The kuberay role reaches every HTTP endpoint, as the cluster token does.
     AdditionalToken token{name, AuthenticationScope::kFullAccess, ""};
-    if (scope == "metrics") {
+    if (role == "metrics") {
       token.scope = AuthenticationScope::kMetrics;
-    } else if (scope != "full-access") {
+    } else if (role != "kuberay") {
       return fail(where + " (\"" + name +
-                  "\") has an unknown scope; use \"full-access\" or \"metrics\"");
+                  "\") has an unknown role; use \"kuberay\" or \"metrics\"");
     }
     const bool is_lowercase_hex =
         sha256_hex.size() == 64 &&
@@ -606,8 +615,8 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
           "\"" + name +
           "\" matches this process's own token (from RAY_AUTH_TOKEN, "
           "RAY_AUTH_TOKEN_PATH or ~/.ray/auth_token). Ray processes and drivers must "
-          "use the cluster's own token; additional tokens are only for HTTP and "
-          "ray:// clients");
+          "use the cluster's own token; additional tokens are only for HTTP "
+          "clients");
     }
     for (const AdditionalToken &earlier : result.tokens) {
       if (earlier.name == name) {
@@ -638,22 +647,32 @@ AuthenticationTokenLoader::GetAdditionalTokens() {
 
 AdditionalTokensLoadResult AuthenticationTokenLoader::LoadAdditionalTokens() {
   AdditionalTokensLoadResult result;
-  const char *path = std::getenv("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
-  if (path == nullptr || path[0] == '\0') {
+  const char *env_path = std::getenv("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
+  const bool from_env = env_path != nullptr && env_path[0] != '\0';
+  if (GetAuthenticationMode() != AuthenticationMode::TOKEN || IsK8sTokenAuthEnabled()) {
+    if (from_env) {
+      RAY_LOG(WARNING) << "Ignoring RAY_AUTH_ADDITIONAL_TOKENS_PATH: additional tokens "
+                          "only apply with RAY_AUTH_MODE=token and without Kubernetes "
+                          "token authentication.";
+    }
     return result;
   }
-  if (GetAuthenticationMode() != AuthenticationMode::TOKEN || IsK8sTokenAuthEnabled()) {
-    RAY_LOG(WARNING) << "Ignoring RAY_AUTH_ADDITIONAL_TOKENS_PATH: additional tokens "
-                        "only apply with RAY_AUTH_MODE=token and without Kubernetes "
-                        "token authentication.";
-    return result;
+  std::string path;
+  if (from_env) {
+    path = env_path;
+  } else {
+    path = GetDefaultAdditionalTokensPath();
+    if (path.empty() || !std::filesystem::exists(path)) {
+      return result;
+    }
+    RestrictDefaultTokenPathToOwner(path, "");
   }
   std::ifstream file(path);
   if (!file.is_open()) {
     result.error_message =
-        std::string(
-            "RAY_AUTH_ADDITIONAL_TOKENS_PATH is set but file cannot be opened: ") +
-        path;
+        from_env
+            ? "RAY_AUTH_ADDITIONAL_TOKENS_PATH is set but file cannot be opened: " + path
+            : "The additional tokens file cannot be opened: " + path;
     return result;
   }
   const std::string content((std::istreambuf_iterator<char>(file)),
@@ -663,8 +682,8 @@ AdditionalTokensLoadResult AuthenticationTokenLoader::LoadAdditionalTokens() {
   result =
       ParseAdditionalTokens(content, cluster_token.token.value_or(AuthenticationToken()));
   if (result.hasError()) {
-    result.error_message = std::string("Invalid RAY_AUTH_ADDITIONAL_TOKENS_PATH file ") +
-                           path + ": " + result.error_message;
+    result.error_message =
+        "Invalid additional tokens file " + path + ": " + result.error_message;
   }
   return result;
 }

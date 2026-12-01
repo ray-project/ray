@@ -33,6 +33,7 @@ cdef extern from "ray/rpc/authentication/authentication_token_loader.h" namespac
     cdef enum CAuthenticationScope "ray::rpc::AuthenticationScope":
         AUTHENTICATION_SCOPE_FULL_ACCESS "ray::rpc::AuthenticationScope::kFullAccess"
         AUTHENTICATION_SCOPE_METRICS "ray::rpc::AuthenticationScope::kMetrics"
+        AUTHENTICATION_SCOPE_CLUSTER_TOKEN "ray::rpc::AuthenticationScope::kClusterToken"
 
     cdef cppclass CAdditionalTokensLoadResult "ray::rpc::AdditionalTokensLoadResult":
         string error_message

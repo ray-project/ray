@@ -32,7 +32,7 @@ from ray.core.generated import reporter_pb2, reporter_pb2_grpc
 from ray.exceptions import AuthenticationError
 
 CLUSTER_TOKEN = "cluster-token"
-FULL_ACCESS_TOKEN = "operator-token"
+KUBERAY_TOKEN = "operator-token"
 METRICS_TOKEN = "metrics-token"
 
 
@@ -42,7 +42,7 @@ def additional_tokens(tmp_path):
     write_additional_tokens_file(
         path,
         {
-            "operator": ("full-access", FULL_ACCESS_TOKEN),
+            "operator": ("kuberay", KUBERAY_TOKEN),
             "podmonitor": ("metrics", METRICS_TOKEN),
         },
     )
@@ -72,14 +72,12 @@ def _call_wsgi(token: str):
     "token,expected_status",
     [
         (CLUSTER_TOKEN, "200 OK"),
-        (FULL_ACCESS_TOKEN, "200 OK"),
+        (KUBERAY_TOKEN, "200 OK"),
         (METRICS_TOKEN, "200 OK"),
         ("unknown-token", "403 Forbidden"),
     ],
 )
-def test_metrics_endpoint_accepts_every_scope(
-    additional_tokens, token, expected_status
-):
+def test_metrics_endpoint_accepts_every_role(additional_tokens, token, expected_status):
     status, _ = _call_wsgi(token)
     assert status == expected_status
 
@@ -104,17 +102,17 @@ def _call_aiohttp(token: str):
     "token,expected_status,expected_body",
     [
         (CLUSTER_TOKEN, 200, ""),
-        (FULL_ACCESS_TOKEN, 200, ""),
+        (KUBERAY_TOKEN, 200, ""),
         (
             METRICS_TOKEN,
             403,
-            "Forbidden: this endpoint needs a full-access token, and the "
-            "authentication token has a narrower scope",
+            "Forbidden: this endpoint needs the cluster's own token or a "
+            "kuberay-role token, and the authentication token has the metrics role",
         ),
         ("unknown-token", 403, "Forbidden: Invalid authentication token"),
     ],
 )
-def test_dashboard_endpoint_needs_full_access(
+def test_dashboard_endpoint_accepts_the_kuberay_role(
     additional_tokens, token, expected_status, expected_body
 ):
     status, body = _call_aiohttp(token)
@@ -125,12 +123,13 @@ def test_dashboard_endpoint_needs_full_access(
 @pytest.mark.parametrize(
     "token,expected_code",
     [
-        (FULL_ACCESS_TOKEN, None),
+        (CLUSTER_TOKEN, None),
+        (KUBERAY_TOKEN, grpc.StatusCode.PERMISSION_DENIED),
         (METRICS_TOKEN, grpc.StatusCode.PERMISSION_DENIED),
         ("unknown-token", grpc.StatusCode.UNAUTHENTICATED),
     ],
 )
-def test_python_grpc_server_needs_full_access(
+def test_python_grpc_server_accepts_only_the_cluster_token(
     additional_tokens, create_sync_test_server, token, expected_code
 ):
     server, port = create_sync_test_server(with_auth=True)
@@ -155,12 +154,13 @@ def test_python_grpc_server_needs_full_access(
 @pytest.mark.parametrize(
     "token,expected_code",
     [
-        (FULL_ACCESS_TOKEN, None),
+        (CLUSTER_TOKEN, None),
+        (KUBERAY_TOKEN, grpc.StatusCode.PERMISSION_DENIED),
         (METRICS_TOKEN, grpc.StatusCode.PERMISSION_DENIED),
         ("unknown-token", grpc.StatusCode.UNAUTHENTICATED),
     ],
 )
-def test_async_python_grpc_server_needs_full_access(
+def test_async_python_grpc_server_accepts_only_the_cluster_token(
     additional_tokens, create_async_test_server, token, expected_code
 ):
     async def call_server():

@@ -39,19 +39,20 @@ struct TokenLoadResult {
 
 /// What a token may reach. The cluster's own token always has kFullAccess.
 enum class AuthenticationScope {
+  /// Every HTTP endpoint. The "kuberay" role in the additional tokens file.
   kFullAccess,
-  /// Only the dedicated metrics HTTP servers.
+  /// Only the dedicated metrics HTTP servers. The "metrics" role.
   kMetrics,
-  /// Never a token's scope, only an endpoint's requirement: Ray's own gRPC services,
-  /// which every Ray process and driver calls, accept no additional token. A driver
-  /// holding one would reject the cluster-token calls workers make back into it.
+  /// Never a token's scope, only an endpoint's requirement: gRPC services, which every
+  /// Ray process and driver calls, accept no additional token. A driver holding one
+  /// would reject the cluster-token calls workers make back into it.
   kClusterToken,
 };
 
 /// SHA-256 digest (32 raw bytes) of a raw token value.
 std::string TokenSha256(std::string_view token);
 
-/// A token from the RAY_AUTH_ADDITIONAL_TOKENS_PATH file, accepted on top of the
+/// A token from the additional tokens file, accepted on top of the
 /// cluster's own token but never sent. The file holds only the token's SHA-256, so
 /// job code, which can read the file, can't recover a token that opens other clusters.
 struct AdditionalToken {
@@ -73,8 +74,8 @@ struct AdditionalTokensLoadResult {
   bool hasError() const { return !error_message.empty(); }
 };
 
-/// Parse the RAY_AUTH_ADDITIONAL_TOKENS_PATH file content:
-/// {"tokens": [{"name": str, "scope": "full-access"|"metrics",
+/// Parse the additional tokens file content:
+/// {"tokens": [{"name": str, "role": "kuberay"|"metrics",
 ///              "token_sha256": <64 lowercase hex chars>}, ...]}.
 /// Every field is required, and unknown or repeated keys, duplicate names or hashes,
 /// the hash of an empty token, and the hash of cluster_token are errors.
@@ -113,10 +114,11 @@ class AuthenticationTokenLoader {
   /// \return TokenLoadResult with token or error_message.
   TokenLoadResult TryLoadToken(bool ignore_auth_mode = false);
 
-  /// Load the RAY_AUTH_ADDITIONAL_TOKENS_PATH file once and cache the result, error
-  /// included, with no tokens on error. Returns no tokens when the variable is unset,
-  /// and, with a warning, when auth isn't static token mode (disabled or Kubernetes
-  /// token auth).
+  /// Load the additional tokens file once and cache the result, error included, with
+  /// no tokens on error. The file is RAY_AUTH_ADDITIONAL_TOKENS_PATH, else
+  /// ~/.ray/additional_auth_tokens.json if it exists, whose mode is restricted to its
+  /// owner like ~/.ray/auth_token's. Returns no tokens when neither exists, or when auth
+  /// isn't static token mode (disabled or Kubernetes token auth).
   std::shared_ptr<const AdditionalTokensLoadResult> GetAdditionalTokens();
 
   void ResetCache() {
@@ -145,6 +147,9 @@ class AuthenticationTokenLoader {
   /// Default token file path (~/.ray/auth_token or %USERPROFILE%\.ray\auth_token).
   std::string GetDefaultTokenPath();
 
+  /// ~/.ray/additional_auth_tokens.json, next to the default token file.
+  std::string GetDefaultAdditionalTokensPath();
+
   /// Trim whitespace from the beginning and end of the string.
   std::string TrimWhitespace(const std::string &str);
 
@@ -164,7 +169,7 @@ class AuthenticationTokenLoader {
   std::shared_ptr<const AdditionalTokensLoadResult> cached_additional_tokens_;
 };
 
-/// Stop the process when the RAY_AUTH_ADDITIONAL_TOKENS_PATH file is invalid. Only the
+/// Stop the process when the additional tokens file is invalid. Only the
 /// GCS and the raylet call it, so `ray start` reports a bad file; every other process
 /// loads the file lazily and treats a bad one as empty, so an edit to the file on a
 /// running cluster can't crash workers.

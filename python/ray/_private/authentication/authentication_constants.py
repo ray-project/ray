@@ -22,11 +22,20 @@ K8S_TOKEN_AUTH_REQUIRES_TOKEN_MODE_ERROR_MESSAGE = (
     "ENABLE_K8S_TOKEN_AUTH to run with auth disabled."
 )
 
-# For a known token whose scope, such as "metrics", doesn't cover the endpoint. Every
-# endpoint that returns it needs a full-access token.
+# For a metrics-role token sent to an HTTP endpoint other than metrics. Every endpoint
+# that returns it accepts the cluster's own token or a kuberay-role token.
 TOKEN_SCOPE_FORBIDDEN_MESSAGE = (
-    "Forbidden: this endpoint needs a full-access token, and the authentication "
-    "token has a narrower scope"
+    "Forbidden: this endpoint needs the cluster's own token or a kuberay-role token, "
+    "and the authentication token has the metrics role"
+)
+
+# For an additional token sent to a gRPC server.
+# Keep in sync with kClusterTokenOnlyErrorMessage in
+# src/ray/rpc/authentication/authentication_token_validator.h.
+TOKEN_CLUSTER_ONLY_ERROR_MESSAGE = (
+    "Ray's gRPC services, including ray://, accept only the cluster's own token, so "
+    "Ray processes, drivers, and Ray Client must use it. Additional tokens are only "
+    "for HTTP clients."
 )
 
 TOKEN_INVALID_ERROR_MESSAGE = "Token authentication is enabled but the authentication token is invalid or incorrect."  # noqa: E501

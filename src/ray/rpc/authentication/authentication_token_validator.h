@@ -25,9 +25,9 @@ namespace ray {
 namespace rpc {
 
 constexpr char kClusterTokenOnlyErrorMessage[] =
-    "The GCS, raylets, and workers accept only the cluster's own token over gRPC, "
-    "so Ray processes and drivers must use it. Additional tokens from "
-    "RAY_AUTH_ADDITIONAL_TOKENS_PATH are only for HTTP and ray:// clients.";
+    "Ray's gRPC services, including ray://, accept only the cluster's own token, so "
+    "Ray processes, drivers, and Ray Client must use it. Additional tokens are only "
+    "for HTTP clients.";
 
 enum class TokenValidationResult {
   kValid,

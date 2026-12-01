@@ -268,7 +268,7 @@ def test_connect_without_token_raises_error(setup_cluster_with_token_auth):
     assert isinstance(exc_info.value, AuthenticationError)
 
 
-@pytest.mark.parametrize("scope", ["metrics", "full-access"])
+@pytest.mark.parametrize("scope", ["metrics", "kuberay"])
 def test_ray_init_with_additional_token_raises_authentication_error(
     cleanup_auth_token_env, tmp_path, scope
 ):

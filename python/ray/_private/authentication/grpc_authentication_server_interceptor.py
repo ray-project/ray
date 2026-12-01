@@ -9,9 +9,10 @@ from grpc import aio as aiogrpc
 from ray._private.authentication.authentication_constants import (
     AUTHORIZATION_HEADER_NAME,
     TOKEN_AUTH_ERROR_MESSAGE,
-    TOKEN_SCOPE_FORBIDDEN_MESSAGE,
+    TOKEN_CLUSTER_ONLY_ERROR_MESSAGE,
 )
 from ray._private.authentication.authentication_utils import (
+    RequiredScope,
     TokenCheckResult,
     check_request_token,
     is_token_auth_enabled,
@@ -53,9 +54,9 @@ def _authentication_error(
         logger.warning("Authentication required but no authorization header provided")
         return grpc.StatusCode.UNAUTHENTICATED, _UNAUTHENTICATED_MESSAGE
 
-    check = check_request_token(auth_header, method)
+    check = check_request_token(auth_header, method, RequiredScope.CLUSTER_TOKEN)
     if check == TokenCheckResult.PERMISSION_DENIED:
-        return grpc.StatusCode.PERMISSION_DENIED, TOKEN_SCOPE_FORBIDDEN_MESSAGE
+        return grpc.StatusCode.PERMISSION_DENIED, TOKEN_CLUSTER_ONLY_ERROR_MESSAGE
     if check != TokenCheckResult.VALID:
         return grpc.StatusCode.UNAUTHENTICATED, _UNAUTHENTICATED_MESSAGE
     return None
@@ -159,9 +160,9 @@ class AsyncAuthenticationServerInterceptor(aiogrpc.ServerInterceptor):
     """Async gRPC server interceptor that validates authentication tokens.
 
     With RAY_AUTH_MODE=token, a request without a valid Bearer token in the
-    "authorization" metadata header is rejected with UNAUTHENTICATED status. The
-    cluster's token and full-access additional tokens pass, and a metrics-scope
-    additional token is rejected with PERMISSION_DENIED. With auth disabled, a
+    "authorization" metadata header is rejected with UNAUTHENTICATED status. Only
+    the cluster's token passes; an additional token of any role is rejected with
+    PERMISSION_DENIED. With auth disabled, a
     request that carries that header is rejected with UNAUTHENTICATED and the same
     token auth error a client without a token gets.
     """
@@ -199,9 +200,9 @@ class SyncAuthenticationServerInterceptor(grpc.ServerInterceptor):
     """Synchronous gRPC server interceptor that validates authentication tokens.
 
     With RAY_AUTH_MODE=token, a request without a valid Bearer token in the
-    "authorization" metadata header is rejected with UNAUTHENTICATED status. The
-    cluster's token and full-access additional tokens pass, and a metrics-scope
-    additional token is rejected with PERMISSION_DENIED. With auth disabled, a
+    "authorization" metadata header is rejected with UNAUTHENTICATED status. Only
+    the cluster's token passes; an additional token of any role is rejected with
+    PERMISSION_DENIED. With auth disabled, a
     request that carries that header is rejected with UNAUTHENTICATED and the same
     token auth error a client without a token gets.
     """

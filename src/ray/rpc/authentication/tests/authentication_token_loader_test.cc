@@ -115,6 +115,7 @@ class AuthenticationTokenLoaderTest : public ::testing::Test {
     unset_env_var("RAY_AUTH_TOKEN_PATH");
     unset_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
     remove(default_token_path_.c_str());
+    remove(default_additional_tokens_path().c_str());
   }
 
   std::string get_temp_token_path() {
@@ -148,6 +149,12 @@ class AuthenticationTokenLoaderTest : public ::testing::Test {
       mkdir(ray_dir.c_str(), 0700);
     }
 #endif
+  }
+
+  std::string default_additional_tokens_path() {
+    return default_token_path_.substr(
+               0, default_token_path_.size() - std::string("auth_token").size()) +
+           "additional_auth_tokens.json";
   }
 
   void write_token_file(const std::string &path, const std::string &content) {
@@ -577,9 +584,9 @@ constexpr char kClusterTokenSha256[] =
     "3d2cc85c4b0476e14576a3969f154bd5524b15286f396e35ed94910c26dd1815";
 
 std::string Entry(const std::string &name,
-                  const std::string &scope,
+                  const std::string &role,
                   const std::string &sha256) {
-  return R"({"name": ")" + name + R"(", "scope": ")" + scope + R"(", "token_sha256": ")" +
+  return R"({"name": ")" + name + R"(", "role": ")" + role + R"(", "token_sha256": ")" +
          sha256 + R"("})";
 }
 
@@ -587,9 +594,9 @@ std::string File(const std::string &entries) {
   return R"({"tokens": [)" + entries + "]}";
 }
 
-TEST(ParseAdditionalTokensTest, ParsesEveryEntryWithItsScope) {
+TEST(ParseAdditionalTokensTest, MapsEachRoleToItsScope) {
   auto result =
-      ParseAdditionalTokens(File(Entry("operator", "full-access", kTokASha256) + "," +
+      ParseAdditionalTokens(File(Entry("operator", "kuberay", kTokASha256) + "," +
                                  Entry("podmonitor", "metrics", kTokBSha256)),
                             AuthenticationToken("cluster-token"));
 
@@ -618,18 +625,22 @@ TEST(ParseAdditionalTokensTest, RejectsInvalidConfig) {
       {R"({"tokens": []})", "no tokens"},
       {R"({"tokens": [], "extra": 1})", "unknown key"},
       {R"({"tokens": ["x"]})", "\"token_sha256\""},
-      {File(R"({"scope": "metrics", "token_sha256": ")" + std::string(kTokASha256) +
+      {File(R"({"role": "metrics", "token_sha256": ")" + std::string(kTokASha256) +
             R"("})"),
        "\"name\""},
       {File(R"({"name": "a", "token_sha256": ")" + std::string(kTokASha256) + R"("})"),
-       "\"scope\""},
-      {File(R"({"name": "a", "scope": "metrics"})"), "\"token_sha256\""},
-      {File(R"({"name": "a", "scope": "metrics", "token": "tok-a"})"),
+       "\"role\""},
+      {File(R"({"name": "a", "role": "metrics"})"), "\"token_sha256\""},
+      {File(R"({"name": "a", "role": "metrics", "token": "tok-a"})"),
        "unknown key \"token\""},
       {File(Entry("", "metrics", kTokASha256)), "\"name\""},
       {File(Entry("a", "metrics", "abc")), "64 lowercase hex"},
       {File(Entry("a", "metrics", upper_hex)), "64 lowercase hex"},
-      {File(Entry("a", "metric", kTokASha256)), "\"a\") has an unknown scope"},
+      {File(Entry("a", "metric", kTokASha256)), "\"a\") has an unknown role"},
+      {File(Entry("a", "full-access", kTokASha256)), "\"a\") has an unknown role"},
+      {File(R"({"name": "a", "scope": "metrics", "token_sha256": ")" +
+            std::string(kTokASha256) + R"("})"),
+       "an unknown key"},
       {File(Entry("a", "metrics", kTokASha256) + "," +
             Entry("a", "metrics", kTokBSha256)),
        "duplicate name \"a\""},
@@ -654,7 +665,7 @@ TEST(ParseAdditionalTokensTest, RejectsTheHashOfAnEmptyToken) {
   // SHA-256 of "", which `printf %s "$TOKEN" | sha256sum` prints for an empty $TOKEN.
   auto result = ParseAdditionalTokens(
       File(Entry("a",
-                 "full-access",
+                 "kuberay",
                  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")),
       AuthenticationToken("cluster-token"));
   EXPECT_TRUE(result.hasError());
@@ -666,9 +677,8 @@ TEST(ParseAdditionalTokensTest, RejectsTheHashOfAnEmptyToken) {
 
 TEST(ParseAdditionalTokensTest, RejectsDuplicateKeys) {
   const std::vector<std::string> files = {
-      File(
-          R"({"name": "a", "scope": "metrics", "scope": "full-access", "token_sha256": ")" +
-          std::string(kTokASha256) + R"("})"),
+      File(R"({"name": "a", "role": "metrics", "role": "kuberay", "token_sha256": ")" +
+           std::string(kTokASha256) + R"("})"),
       R"({"tokens": [], "tokens": [)" + Entry("a", "metrics", kTokASha256) + "]}",
   };
   for (const auto &file : files) {
@@ -683,7 +693,7 @@ TEST(ParseAdditionalTokensTest, ErrorsNeverEchoUserSuppliedValues) {
   const std::string secret = "raw-token-pasted-by-mistake";
   const std::vector<std::string> files = {
       File(Entry("a", secret, kTokASha256)),
-      File(R"({"name": "a", "scope": "metrics", ")" + secret +
+      File(R"({"name": "a", "role": "metrics", ")" + secret +
            R"(": "x", "token_sha256": ")" + std::string(kTokASha256) + R"("})"),
       R"({"tokens": [], ")" + secret + R"(": 1})",
   };
@@ -696,9 +706,9 @@ TEST(ParseAdditionalTokensTest, ErrorsNeverEchoUserSuppliedValues) {
 }
 
 TEST(ParseAdditionalTokensTest, RawTokenKeyErrorPointsToTokenSha256) {
-  auto result = ParseAdditionalTokens(
-      File(R"({"name": "a", "scope": "metrics", "token": "tok-a"})"),
-      AuthenticationToken("cluster-token"));
+  auto result =
+      ParseAdditionalTokens(File(R"({"name": "a", "role": "metrics", "token": "tok-a"})"),
+                            AuthenticationToken("cluster-token"));
   EXPECT_NE(result.error_message.find("token_sha256"), std::string::npos)
       << result.error_message;
   EXPECT_EQ(result.error_message.find("tok-a"), std::string::npos)
@@ -726,6 +736,61 @@ TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensLoadFromFile) {
   unset_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
   remove(path.c_str());
 }
+
+TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensLoadFromDefaultPath) {
+  set_env_var("RAY_AUTH_TOKEN", "cluster-token");
+  ensure_ray_dir_exists();
+  write_token_file(default_additional_tokens_path(),
+                   File(Entry("operator", "kuberay", kTokASha256)));
+
+  auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  ASSERT_FALSE(result->hasError()) << result->error_message;
+  ASSERT_EQ(result->tokens.size(), 1);
+  EXPECT_EQ(result->tokens[0].name, "operator");
+}
+
+TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensPathOverridesDefaultPath) {
+  set_env_var("RAY_AUTH_TOKEN", "cluster-token");
+  ensure_ray_dir_exists();
+  write_token_file(default_additional_tokens_path(),
+                   File(Entry("from-default", "kuberay", kTokASha256)));
+  const std::string path = get_temp_token_path() + "_additional.json";
+  write_token_file(path, File(Entry("from-env", "metrics", kTokBSha256)));
+  set_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH", path.c_str());
+
+  auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  ASSERT_FALSE(result->hasError()) << result->error_message;
+  ASSERT_EQ(result->tokens.size(), 1);
+  EXPECT_EQ(result->tokens[0].name, "from-env");
+  remove(path.c_str());
+}
+
+TEST_F(AuthenticationTokenLoaderTest, InvalidDefaultAdditionalTokensFileIsAnError) {
+  set_env_var("RAY_AUTH_TOKEN", "cluster-token");
+  ensure_ray_dir_exists();
+  write_token_file(default_additional_tokens_path(), "not json");
+
+  auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  EXPECT_TRUE(result->hasError());
+  EXPECT_NE(result->error_message.find(default_additional_tokens_path()),
+            std::string::npos)
+      << result->error_message;
+}
+
+#ifndef _WIN32
+TEST_F(AuthenticationTokenLoaderTest, DefaultAdditionalTokensFileIsRestrictedToOwner) {
+  set_env_var("RAY_AUTH_TOKEN", "cluster-token");
+  ensure_ray_dir_exists();
+  const std::string path = default_additional_tokens_path();
+  write_token_file(path, File(Entry("operator", "kuberay", kTokASha256)));
+  chmod(path.c_str(), 0644);
+
+  ASSERT_FALSE(AuthenticationTokenLoader::instance().GetAdditionalTokens()->hasError());
+  struct stat file_stat;
+  ASSERT_EQ(stat(path.c_str(), &file_stat), 0);
+  EXPECT_EQ(file_stat.st_mode & 0777, 0600);
+}
+#endif
 
 TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensUnreadableFileIsAnError) {
   set_env_var("RAY_AUTH_TOKEN", "cluster-token");
