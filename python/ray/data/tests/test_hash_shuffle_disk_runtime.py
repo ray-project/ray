@@ -21,6 +21,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _ENDPOINT_CACHE_LOCK,
     _FLIGHT_CHUNK,
     _RECORD_HEADER,
+    _RECORD_MAGIC,
     _SHUFFLE_FILE_SERVER_NAMESPACE,
     ShuffleDiskError,
     ShuffleFileServer,
@@ -495,9 +496,10 @@ def _read_record(prefix, partition_id, off, length, map_id=None):
     with open(f"{prefix}_p{partition_id}.shf", "rb") as f:
         f.seek(off)
         record = f.read(length)
-    frame_len, rec_map_id, _attempt_token = _RECORD_HEADER.unpack(
+    magic, frame_len, rec_map_id, _attempt_token = _RECORD_HEADER.unpack(
         record[: _RECORD_HEADER.size]
     )
+    assert magic == _RECORD_MAGIC
     assert frame_len == length - _RECORD_HEADER.size
     if map_id is not None:
         assert rec_map_id == map_id
@@ -674,9 +676,9 @@ def test_append_record_offsets_are_record_relative(tmp_path):
     assert r1 == (r0[1], _RECORD_HEADER.size + 5)
     with open(path, "rb") as f:
         assert f.read() == (
-            _RECORD_HEADER.pack(3, 4, 100)
+            _RECORD_HEADER.pack(_RECORD_MAGIC, 3, 4, 100)
             + b"abc"
-            + _RECORD_HEADER.pack(5, 9, 200)
+            + _RECORD_HEADER.pack(_RECORD_MAGIC, 5, 9, 200)
             + b"defgh"
         )
 
@@ -725,7 +727,7 @@ def test_decode_records_never_reads_partial_record_past_committed_end(tmp_path):
     )
     frame = _encode_shard(pa.table({"v": [2]}), "lz4")
     with open(path, "ab") as f:
-        f.write(_RECORD_HEADER.pack(frame.size, 1, 11))
+        f.write(_RECORD_HEADER.pack(_RECORD_MAGIC, frame.size, 1, 11))
         f.write(frame.to_pybytes()[: frame.size // 2])
 
     fd = os.open(path, os.O_RDONLY)
@@ -736,6 +738,47 @@ def test_decode_records_never_reads_partial_record_past_committed_end(tmp_path):
             _decode_records(fd, 0, os.path.getsize(path), {0: 10}, "lz4")
     finally:
         os.close(fd)
+
+
+def test_decode_records_skips_torn_record_in_the_middle(tmp_path):
+    """A writer killed mid-append leaves a record whose header claims the
+    full length but whose payload stops short, with later records appended
+    after it. The reducer must not trust that header: it scans for the next
+    magic, passing over a magic that occurs inside the torn payload, and a
+    dead attempt's whole record is skipped by its header alone."""
+    import pyarrow as pa
+
+    path = str(tmp_path / "node_p0.shf")
+
+    def record(map_id, token, value):
+        return _append_record(
+            path, map_id, token, _encode_shard(pa.table({"v": [value]}), "none")
+        )
+
+    record(0, 10, "a")
+    # Map 1, attempt 20: killed mid-write. Uncompressed so the magic planted
+    # in the payload lands in the file verbatim, as a false lead for the scan.
+    frame = _encode_shard(
+        pa.table({"v": [_RECORD_MAGIC.decode("latin-1") * 4]}), "none"
+    )
+    with open(path, "ab") as f:
+        f.write(_RECORD_HEADER.pack(_RECORD_MAGIC, frame.size, 1, 20))
+        f.write(frame.to_pybytes()[: frame.size - 16])
+    record(2, 30, "c")
+    record(3, 40, "dead but whole")  # attempt that died after writing
+    _, last = record(1, 21, "b")  # map 1's retry
+    size = os.path.getsize(path)
+
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        records = _decode_records(fd, 0, size, {0: 10, 1: 21, 2: 30}, "none")
+    finally:
+        os.close(fd)
+    assert [(m, t.column("v").to_pylist()) for m, t in records] == [
+        (0, ["a"]),
+        (2, ["c"]),
+        (1, ["b"]),
+    ]
 
 
 def test_partition_input():
