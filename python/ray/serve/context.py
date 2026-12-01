@@ -1,5 +1,4 @@
-"""
-This file stores global state for a Serve application. Deployment replicas
+"""This file stores global state for a Serve application. Deployment replicas
 can use this state to access metadata or the Serve controller.
 """
 
@@ -348,7 +347,7 @@ _serve_batch_request_context = contextvars.ContextVar(
 )
 
 
-def _get_serve_request_context():
+def _get_serve_request_context() -> "_RequestContext":
     """Get the current request context.
 
     Returns:

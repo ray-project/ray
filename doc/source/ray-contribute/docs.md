@@ -4,6 +4,8 @@ myst:
     description: "How to contribute to the Ray documentation: building the docs locally, the Google developer style guide enforced by Vale, and the conventions for writing and previewing pages. Use this when editing or adding Ray documentation."
 ---
 
+(docs-contribute)=
+
 # Contributing to the Ray documentation
 
 There are many ways to contribute to the Ray documentation, and we're always looking for new contributors. Even if you want to fix a typo or expand a section, feel free to do so!
@@ -15,7 +17,9 @@ This document walks you through everything you need to do to get started.
 
 The Ray documentation follows a house style guide that covers voice, word choice, sentence structure, headings, lists, links, and formatting. Read it before you write or edit a page. See {ref}`documentation-style`.
 
-The house guide builds on the [Google developer documentation style guide](https://developers.google.com/style), which is the fallback for anything the house guide doesn't cover. Vale enforces an automated subset of the Google guide in CI. For more information, see [How to use Vale](vale).
+The house guide builds on the [Google developer documentation style guide](https://developers.google.com/style), which is the fallback for anything the house guide doesn't cover. Vale checks an automated subset of the Google guide. Its CI check is temporarily off, so run Vale locally. For more information, see [How to use Vale](vale).
+
+(build-ray-docs)=
 
 ## Building the Ray documentation
 
@@ -132,28 +136,28 @@ Esbonio also works with neovim. [See the lspconfig repository for installation i
 
 The Ray documentation is built with the [`sphinx`](https://www.sphinx-doc.org/) build system. We use the [PyData Sphinx Theme](https://pydata-sphinx-theme.readthedocs.io/en/stable/) for the documentation.
 
-We use [`myst-parser`](https://myst-parser.readthedocs.io/en/latest/) so you can write Ray documentation in either Sphinx's native [reStructuredText (rST)](https://www.sphinx-doc.org/en/master/usage/restructuredtext/index.html) or [Markedly Structured Text (MyST)](https://myst-parser.readthedocs.io/en/latest/). You can convert the two formats to each other, so the choice is up to you. MyST is [common markdown compliant](https://myst-parser.readthedocs.io/en/latest/syntax/reference.html#commonmark-block-tokens). Most developers are familiar with `md` syntax, so if you intend to add a new document, we recommend starting from an `.md` file.
+We use [`myst-parser`](https://myst-parser.readthedocs.io/en/latest/) so Ray documentation supports both Sphinx's native [reStructuredText (rST)](https://www.sphinx-doc.org/en/master/usage/restructuredtext/index.html) and [Markedly Structured Text (MyST)](https://myst-parser.readthedocs.io/en/latest/). New pages must be MyST Markdown (`.md`). A lint check rejects newly added `.rst` files, though edits to existing `.rst` files are fine. MyST is [CommonMark-compliant](https://myst-parser.readthedocs.io/en/latest/syntax/reference.html#commonmark-block-tokens), and you can convert between the two formats, so existing rST pages are straightforward to work with.
 
-The Ray documentation also fully supports executable formats such as [Jupyter Notebooks](https://jupyter.org/). Many of our examples are notebooks with [MyST markdown cells](https://myst-nb.readthedocs.io/en/latest/index.html).
+Some older examples are [Jupyter notebooks](https://jupyter.org/) (`.ipynb`), which the build renders with [MyST-NB](https://myst-nb.readthedocs.io/en/latest/index.html). Don't add new notebooks. Write new examples as MyST Markdown pages. See {ref}`writing-e2e-guide`.
 
 ## What to contribute?
 
 If you take Ray Tune as an example, you can see that our documentation consists of several types of documentation, all of which you can contribute to:
 
-- [a project landing page](https://docs.ray.io/en/latest/tune/index.html),
-- [a getting started guide](https://docs.ray.io/en/latest/tune/getting-started.html),
-- [a key concepts page](https://docs.ray.io/en/latest/tune/key-concepts.html),
-- [user guides for key features](https://docs.ray.io/en/latest/tune/tutorials/overview.html),
-- [practical examples](https://docs.ray.io/en/latest/tune/examples/index.html),
-- [a detailed FAQ](https://docs.ray.io/en/latest/tune/faq.html),
-- [and API references](https://docs.ray.io/en/latest/tune/api/api.html).
+- [a project landing page](../tune/index.md),
+- [a getting started guide](../tune/getting-started.md),
+- [a key concepts page](../tune/key-concepts.md),
+- [user guides for key features](../tune/tutorials/index.md),
+- [practical examples](../tune/examples/index.md),
+- [a detailed FAQ](../tune/faq.md),
+- {doc}`and API references </tune/api/api>`.
 
 This structure is reflected in the [Ray documentation source code](https://github.com/ray-project/ray/tree/master/doc/source/tune) as well, so you should have no problem finding what you're looking for. All other Ray projects share a similar structure, but depending on the project there might be minor differences.
 
 Each type of documentation listed above has its own purpose, but ultimately our documentation comes down to _two types_ of documents:
 
-- Markup documents, written in MyST or rST. If you don't have a lot of (executable) code to contribute or use more complex features such as [tabbed content blocks](https://docs.ray.io/en/latest/ray-core/walkthrough.html#starting-ray), this is the right choice. Most of the documents in Ray Tune are written in this way, for instance the [key concepts](https://github.com/ray-project/ray/blob/master/doc/source/tune/key-concepts.rst) or [API documentation](https://github.com/ray-project/ray/blob/master/doc/source/tune/api/api.rst).
-- Notebooks, written in `.ipynb` format. All Tune examples are written as notebooks. These notebooks render in the browser like `.md` or `.rst` files, but have the added benefit that users can run the code themselves.
+- Markup documents, written in MyST or rST. Every new page uses this format, including examples. Most of the documents in Ray Tune are written in this way, for instance the [key concepts](https://github.com/ray-project/ray/blob/master/doc/source/tune/key-concepts.md) or [API documentation](https://github.com/ray-project/ray/blob/master/doc/source/tune/api/api.rst).
+- Notebooks, written in `.ipynb` format. Some existing examples, such as many of the Tune examples, are notebooks. Don't add new ones.
 
 ## Fixing typos and improving explanations
 
@@ -166,16 +170,16 @@ We use [Sphinx's autodoc extension](https://www.sphinx-doc.org/en/master/usage/e
 For example, here's how you can add a function or class reference using `autofunction` and `autoclass`:
 
 ```markdown
-.. autofunction:: ray.tune.integration.docker.DockerSyncer
+.. autofunction:: ray.tune.register_env
 
-.. autoclass:: ray.tune.integration.keras.TuneReportCallback
+.. autoclass:: ray.tune.Tuner
 ```
 
-The above snippet comes from the [Tune API documentation](https://github.com/ray-project/ray/blob/master/doc/source/tune/api/integration.rst), which you can look at for reference.
+These directives appear throughout the API reference, such as the [Tune API documentation](https://github.com/ray-project/ray/tree/master/doc/source/tune/api), which you can look at for reference.
 
-If you want to change the content of the API documentation, you must edit the function or class signatures directly in the source code. For example, in the above `autofunction` call, to change the API reference for `ray.tune.integration.docker.DockerSyncer`, you would [change the following source file](https://github.com/ray-project/ray/blob/7f1bacc7dc9caf6d0ec042e39499bbf1d9a7d065/python/ray/tune/integration/docker.py#L15-L38).
+If you want to change the content of the API documentation, you must edit the function or class signatures directly in the source code. For example, in the above `autofunction` call, to change the API reference for `ray.tune.register_env`, you would edit its docstring in the [source file](https://github.com/ray-project/ray/blob/master/python/ray/tune/registry.py).
 
-To show the usage of APIs, it's important to have small usage examples embedded in the API documentation. These should be self-contained and run out of the box, so a user can copy and paste them into a Python interpreter and play around with them. For example, if applicable, they should point to example data. Users often rely on these examples to build their applications. To learn more about writing examples, read [How to write code snippets](writing-code-snippets).
+To show the usage of APIs, it's important to have small usage examples embedded in the API documentation. These should be self-contained and run out of the box, so a user can copy and paste them into a Python interpreter and play around with them. For example, if applicable, they should point to example data. Users often rely on these examples to build their applications. To learn more about writing examples, read [How to write code snippets](writing-code-snippets.md).
 
 (api-ref-build-behavior)=
 
@@ -185,11 +189,11 @@ The API reference is generated from your source code: autodoc imports the module
 
 **Heavy dependencies are mocked, so keep your imports safe.** The docs build installs only a light dependency set, not Ray's full runtime. Heavy or optional libraries such as `torch`, `tensorflow`, and `pandas` are replaced by mock objects, listed in `autodoc_mock_imports` in `doc/source/conf.py`, so autodoc can import your module without importing those libraries. If your module imports a heavy dependency at import time and that library isn't mocked, the API-ref build fails. Note that Sphinx's autodoc sets `typing.TYPE_CHECKING` to `True` during the build to resolve type annotations, so imports guarded by `if TYPE_CHECKING:` will still be executed and can cause failures if not mocked. A mock can also stand in for an object incorrectly and abort the whole module import, which surfaces as a confusing, unrelated error. To avoid both, import heavy dependencies lazily inside the function or method that needs them rather than at module top level. If you add a public API that puts a new heavy dependency in a signature, add that library to `autodoc_mock_imports`.
 
-**Type annotations link to external docs through intersphinx.** When a public signature is annotated with a type from an external library, such as `numpy.ndarray` or `torch.Tensor`, the build turns it into a link to that library's own documentation using the `intersphinx_mapping` in `doc/source/conf.py`. The link resolves only if the library is in that mapping. If you add a public API whose signature references a new external library and you want its types linked, add the library to `intersphinx_mapping` (and, per the point above, usually to `autodoc_mock_imports` too). Annotations that don't resolve render as plain text; they don't fail the build.
+**Type annotations link to external docs through intersphinx.** When a public signature is annotated with a type from an external library, such as `numpy.ndarray` or `torch.Tensor`, the build turns it into a link to that library's own documentation using the `intersphinx_mapping` in `doc/source/conf.py`. The link resolves only if the library is in that mapping. If you add a public API whose signature references a new external library and you want its types linked, add the library to `intersphinx_mapping` (and, per the point above, usually to `autodoc_mock_imports` too). Annotations that don't resolve render as plain text; they don't fail the build. That holds for third-party types, which resolve as `py:class` and fall under a blanket `nitpick_ignore_regex` entry. It does not hold for `None` and `typing.*` annotations, which Sphinx emits as `py:obj`. Since there is no blanket ignore rule for `py:obj`, they build cleanly only because the `python` intersphinx target resolves them.
 
 ## Adding code to an `.rST` or `.md` file
 
-Modifying text in an existing documentation file is easy, but you need to be careful when it comes to adding code. The reason is that we want to ensure every code snippet in our documentation is tested. This requires us to have a process for including and testing code snippets in documents. To learn how to write testable code snippets, read [How to write code snippets](writing-code-snippets).
+Modifying text in an existing documentation file is easy, but adding code takes more care. To show code that Ray CI tests, use a `testcode` block or include a script that CI runs. Use these only for code that runs as written. To learn how to write tested code snippets, read [How to write code snippets](writing-code-snippets.md).
 
 ```python
 from ray import train
@@ -207,9 +211,9 @@ def trainable(config):  # Pass a "config" dictionary into your trainable.
         train.report({"score": score})  # Send the score to Tune.
 ```
 
-This code is imported by `literalinclude` from a file called `doc_code/key_concepts.py`. Every Python file in the `doc_code` directory is automatically tested by our CI system, but make sure to run scripts that you change (or new scripts) locally first. You don't need to run the testing framework locally.
+This code is imported by `literalinclude` from a file called `doc_code/key_concepts.py`. CI runs the `doc_code` scripts that the targets in `doc/BUILD.bazel` select, which excludes some files and some directories. Check that a target covers your script, and run scripts that you change or add locally first. You don't need to run the testing framework locally.
 
-In rare situations, when you're adding _obvious_ pseudo-code to demonstrate a concept, it's OK to add it literally into your `.rst` or `.md` file, for example, using a `.. code-cell:: python` directive. But if your code is supposed to run, it needs to be tested.
+When CI can't run your code, such as pseudo-code that demonstrates a concept or a step that needs a cluster or credentials, put it in a plain fenced code block with a language, such as `` ```python ``. CI doesn't run plain code blocks, so run the code yourself before you open a pull request. For a full guide that CI doesn't test, see {ref}`writing-e2e-guide`.
 
 ## Creating a new document from scratch
 
@@ -217,139 +221,36 @@ Sometimes you might want to add a completely new document to the Ray documentati
 
 For this to work, you must add the new document explicitly to a parent document's toctree, which determines the structure of the Ray documentation. See [the Sphinx documentation](https://www.sphinx-doc.org/en/master/usage/restructuredtext/directives.html#directive-toctree) for more information.
 
-Depending on the type of document you're adding, you might also have to make changes to an existing overview page that curates the list of documents in question. For instance, for Ray Tune each user guide is added to the [user guide overview page](https://docs.ray.io/en/latest/tune/tutorials/overview.html) as a panel, and the same goes for [all Tune examples](https://docs.ray.io/en/latest/tune/examples/index.html). Always check the structure of the Ray sub-project whose documentation you're working on to see how to integrate it within the existing structure. In some cases you may need to choose an image for the panel. Images are in `doc/source/images`.
+Depending on the type of document you're adding, you might also have to make changes to an existing overview page that curates the list of documents in question. For instance, for Ray Tune each user guide is added to the [user guide overview page](../tune/tutorials/index.md) as a panel, and the same goes for [all Tune examples](../tune/examples/index.md). Always check the structure of the Ray sub-project whose documentation you're working on to see how to integrate it within the existing structure. In some cases you may need to choose an image for the panel. Images are in `doc/source/images`.
 
-## Creating a notebook example
+(writing-e2e-guide)=
 
-To add a new executable example to the Ray documentation, you can start from our [MyST notebook template](https://github.com/ray-project/ray/blob/master/doc/source/_templates/template.md) or [Jupyter notebook template](https://github.com/ray-project/ray/blob/master/doc/source/_templates/template.ipynb). You could also download the document you're reading right now and start modifying it. Click the download button at the top of this page to get the `.ipynb` file. All the example notebooks in Ray Tune are automatically tested by our CI system, provided you place them in the [`examples` folder](https://github.com/ray-project/ray/tree/master/doc/source/tune/examples). If you have questions about how to test your notebook when contributing to other Ray sub-projects, ask in [the Ray community Slack](https://www.ray.io/join-slack) or directly on GitHub when opening your pull request.
+## Writing an end-to-end guide
 
-To work from an existing example, look at the [Ray Tune Hyperopt example (`.ipynb`)](https://github.com/ray-project/ray/blob/master/doc/source/tune/examples/hyperopt_example.ipynb) or the [Ray Serve guide for text classification (`.md`)](https://github.com/ray-project/ray/blob/master/doc/source/serve/tutorials/text-classification.md). We recommend that you start with an `.md` file and convert it to an `.ipynb` notebook at the end of the process. We'll walk you through this process below.
+An _end-to-end guide_ walks the reader through a complete task, from installing dependencies to a working result. Write it as a MyST Markdown page, like any other page in the Ray documentation.
 
-What makes these notebooks different from other documents is that they combine code and text in one document, and you can launch them in the browser. We also make sure our CI system tests them before we add them to our documentation. To make this work, notebooks need to define a _kernel specification_ to tell a notebook server how to interpret and run the code. For instance, here's the kernel specification of a Python notebook:
+To start, copy the [end-to-end guide template](https://github.com/ray-project/ray/blob/master/doc/source/_templates/template.md) into the directory of the library your guide covers. The template shows the page structure and the syntax Ray uses for admonitions, tabs, dropdowns, and cross-references. Then add the page to a toctree. Ray Data, Ray Serve, and Ray Train also have an `examples.yml` gallery, and for those libraries you can list the page there instead.
 
-```markdown
----
-jupytext:
-    text_representation:
-        extension: .md
-        format_name: myst
-kernelspec:
-    display_name: Python 3
-    language: python
-    name: python3
----
+Ray CI doesn't run the code in a guide like this, so the guide is only as current as the last time someone ran it. Run every step yourself before you open a pull request, and record the Ray version you used in the HTML comment that the template puts under the title. The comment is for maintainers and doesn't render on the page. When you update the guide later, run it again and update the version.
+
+To publish an example that Ray tests and keeps current, use the template-collections flow instead. See {ref}`publishing-examples`.
+
+Don't write the guide as a notebook. Leave out Jupyter front matter such as `jupytext` and `kernelspec`, `{code-cell}` blocks, and companion `.ipynb` files. The docs build doesn't execute them, and the Ray documentation is retiring in-tree notebooks. To turn an existing notebook into a guide, convert it to Markdown, then edit the result to match the template:
+
+```bash
+jupyter nbconvert your-example.ipynb --to markdown
 ```
 
-If you write a notebook in `.md` format, you need this YAML front matter at the top of the file. To add code to your notebook, you can use the `code-cell` directive. Here's an example:
+The converted file shows cell outputs as indented blocks and writes images to a `your-example_files/` directory. Move any images you keep to an `images/` directory next to your guide.
 
-````markdown
-```python
-
-import ray
-import ray.rllib.agents.ppo as ppo
-from ray import serve
-
-def train_ppo_model():
-    trainer = ppo.PPOTrainer(
-        config={"framework": "torch", "num_workers": 0},
-        env="CartPole-v0",
-    )
-    # Train for one iteration
-    trainer.train()
-    trainer.save("/tmp/rllib_checkpoint")
-    return "/tmp/rllib_checkpoint/checkpoint_000001/checkpoint-1"
-
-
-checkpoint_path = train_ppo_model()
-```
-````
-
-Putting this markdown block into your document renders as follows in the browser:
-
-```python
-import ray
-import ray.rllib.agents.ppo as ppo
-from ray import serve
-
-def train_ppo_model():
-    trainer = ppo.PPOTrainer(
-        config={"framework": "torch", "num_workers": 0},
-        env="CartPole-v0",
-    )
-    # Train for one iteration
-    trainer.train()
-    trainer.save("/tmp/rllib_checkpoint")
-    return "/tmp/rllib_checkpoint/checkpoint_000001/checkpoint-1"
-
-
-checkpoint_path = train_ppo_model()
-```
-
-### Tags for your notebook
-
-What makes this work is the `:tags: [hide-cell]` directive in the `code-cell`. The reason we suggest starting with `.md` files is that it's much easier to add tags to them, as you've seen. You can also add tags to `.ipynb` files, but you'll need to start a notebook server for that first, which you may not want to do to contribute a piece of documentation.
-
-Apart from `hide-cell`, you also have `hide-input` and `hide-output` tags that hide the input and output of a cell. Also, if you need code that runs in the notebook but you don't want to show it in the documentation, you can use the `remove-cell`, `remove-input`, and `remove-output` tags in the same way.
-
-### Reference section labels
-
-[Reference section labels](https://jupyterbook.org/en/stable/content/references.html#reference-section-labels) are a way to link to specific parts of the documentation from within a notebook. Creating one inside a markdown cell is simple:
-
-```markdown
-(my-label)=
-# The thing to label
-```
-
-Then, you can link it in .rst files with the following syntax:
-
-```rst
-See {ref}`the thing that I labeled <my-label>` for more information.
-```
-
-### Testing notebooks
-
-Removing cells can be particularly interesting for compute-intensive notebooks. We want you to contribute notebooks that use _realistic_ values, not just toy examples. At the same time, we want our CI system to test our notebooks, and running them shouldn't take too long. To address this, use notebook cells with the parameters you want the users to see first:
-
-````markdown
-```{code-cell} python3
-num_workers = 8
-num_gpus = 2
-```
-````
-
-which will render as follows in the browser:
-
-```python
-num_workers = 8
-num_gpus = 2
-```
-
-But then in your notebook, you follow that up with a _removed_ cell that won't render, but has much smaller values and makes the notebook run faster:
-
-````markdown
-```{code-cell} python3
-:tags: [remove-cell]
-num_workers = 0
-num_gpus = 0
-```
-````
-
-### Converting markdown notebooks to ipynb
-
-Once you're finished writing your example, you can convert it to an `.ipynb` notebook using `jupytext`:
-
-```shell
-jupytext your-example.md --to ipynb
-```
-
-In the same way, you can convert `.ipynb` notebooks to `.md` notebooks with `--to myst`. And if you want to convert your notebook to a Python file, for example, to test whether your whole script runs without errors, you can use `--to py` instead.
+If you have questions about your guide, ask in [the Ray community Slack](https://www.ray.io/join-slack) or on your pull request.
 
 (vale)=
 
 ## How to use Vale
 ### What is Vale?
 
-[Vale](https://vale.sh/) checks whether your writing adheres to the [Google developer documentation style guide](https://developers.google.com/style). It's only enforced on the Ray Data documentation.
+[Vale](https://vale.sh/) checks whether your writing adheres to the [Google developer documentation style guide](https://developers.google.com/style). The CI check that runs Vale on the Ray Data documentation and the example gallery is temporarily off.
 
 Vale catches typos and grammatical errors. It also enforces stylistic rules such as "use contractions" and "use second person." For the full list of rules, see the [configuration in the Ray repository](https://github.com/ray-project/ray/tree/master/.vale/styles/Google).
 
@@ -369,7 +270,7 @@ Vale catches typos and grammatical errors. It also enforces stylistic rules such
     pip install vale
     ```
 
-    For more information on installation, see the [Vale documentation](https://vale.sh/docs/vale-cli/installation/).
+    For more information on installation, see the [Vale documentation](https://vale.sh/docs/install).
 
 2. Install the Vale VS Code extension by following these [installation instructions](https://marketplace.visualstudio.com/items?itemName=ChrisChinchilla.vale-vscode).
 
@@ -391,7 +292,7 @@ Vale catches typos and grammatical errors. It also enforces stylistic rules such
     pip install vale
     ```
 
-    For more information on installation, see the [Vale documentation](https://vale.sh/docs/vale-cli/installation/).
+    For more information on installation, see the [Vale documentation](https://vale.sh/docs/install).
 
 2. Run Vale in your terminal.
 
@@ -427,7 +328,7 @@ To add custom terminology, complete the following steps:
 2. If it doesn't already exist, create a text file named `accept.txt`. For example, `.vale/styles/Vocab/Data/accept.txt`.
 3. Add your term to `accept.txt`. Vale accepts Regex.
 
-For more information, see [Vocabularies](https://vale.sh/docs/topics/vocab/) in the Vale documentation.
+For more information, see [Vocabularies](https://vale.sh/docs/keys/vocab) in the Vale documentation.
 
 ### How to handle false Google.WordList errors
 
@@ -438,7 +339,7 @@ Vale errors if you use a word that isn't on [Google's word list](https://develop
                       'check'.
 ```
 
-If you want to use the word anyway, modify the appropriate field in the [WordList configuration](https://github.com/ray-project/ray/blob/81c169bde2414fe4237f3d2f05fc76fccfd52dee/.vale/styles/Google/WordList.yml#L41).
+If you want to use the word anyway, modify the appropriate field in the [WordList configuration](https://github.com/ray-project/ray/blob/master/.vale/styles/Google/WordList.yml).
 
 ## Troubleshooting
 
@@ -449,6 +350,20 @@ If you run into a problem building the docs, following these steps can help isol
 3. **Match the Read the Docs Python version.** The docs build system doesn't keep the same dependency and Python version requirements as Ray. Read the Docs builds with the Python version pinned in `.readthedocs.yaml` (currently 3.11), so use that same version locally; building with a different version can surface or hide warnings that then behave differently on Read the Docs.
 4. **Enable breakpoints in Sphinx.** Add `-P` to the `SPHINXOPTS` in `doc/Makefile` to tell `sphinx` to stop when it encounters a breakpoint, and remove `-j auto` to disable parallel builds. Now you can put breakpoints in the modules you're trying to import, or in `sphinx` code itself, which can help isolate stubborn build issues.
 5. **[Incremental build] Side navigation bar doesn't reflect new pages.** If you're adding new pages, they should always show up in the side navigation bar on index pages. However, incremental builds with `make local` skip rebuilding many other pages, so Sphinx doesn't update the side navigation bar on those pages. To build docs with a correct side navigation bar on all pages, consider using `make develop`.
+
+(backport-docs-to-release)=
+
+## Getting a docs change onto the released version
+
+`docs.ray.io/en/latest` is built from the newest `releases/X.Y.Z` branch, not from `master`. A docs change merged to `master` appears on `docs.ray.io/en/master` right away, but only reaches the default `/latest` site once it's cherry-picked onto the current release branch.
+
+If a merged docs change should be live on the released version — for example, documentation for a feature that has already shipped — open a cherry-pick pull request against the `releases/X.Y.Z` branch:
+
+- Base the PR on `releases/X.Y.Z` and title it `[cherry-pick][X.Y.Z][docs] ...` to match the branch's convention.
+- Apply the commits with `git cherry-pick -x --signoff` to preserve provenance and the required DCO sign-off.
+- Before you start, check that the change isn't already backported under a different commit (`git log --oneline <remote>/releases/X.Y.Z --grep "#<PR>)"`) and that no cherry-pick PR is already open against the branch.
+
+If you use Claude Code, the `/backport-docs` skill walks through this end to end, including the build-safety checks. See {ref}`agent-development`.
 
 ## Where to go from here?
 

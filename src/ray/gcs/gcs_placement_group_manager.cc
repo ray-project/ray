@@ -235,6 +235,11 @@ void GcsPlacementGroupManager::OnPlacementGroupCreationFailed(
       // priority than trying to place other placement groups.
       stats->set_scheduling_state(rpc::PlacementGroupStats::FAILED_TO_COMMIT_RESOURCES);
       AddToPendingQueue(std::move(placement_group), /*rank=*/0);
+      // Return without posting another scheduling pass. Retrying right away
+      // could cause a retry storm, so the retry is only on the next
+      // Tick() or the next event trigger.
+      MarkSchedulingDone();
+      return;
     } else if (state == rpc::PlacementGroupTableData::PENDING) {
       stats->set_scheduling_state(rpc::PlacementGroupStats::NO_RESOURCES);
       AddToPendingQueue(std::move(placement_group), std::nullopt, backoff);
@@ -732,7 +737,7 @@ void GcsPlacementGroupManager::OnNodeDead(const NodeID &node_id) {
             iter->second->GetPlacementGroupTableData(),
             {[this](Status status) { SchedulePendingPlacementGroups(); }, io_context_});
       } else if (iter->second->GetState() == rpc::PlacementGroupTableData::RESCHEDULING) {
-        // For topology-aware PGs that are stuck in the infeasible queue: if ALL
+        // For topology strategy PGs that are stuck in the infeasible queue: if ALL
         // bundles are now unplaced (total failure), move the PG back to the
         // pending queue so the scheduler can clear the stale topology
         // assignments and retry on a fresh selection. The manager here is just

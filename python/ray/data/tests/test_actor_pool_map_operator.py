@@ -33,10 +33,13 @@ from ray.data._internal.execution.interfaces import (
     ExecutionOptions,
     ExecutionResources,
     PhysicalOperator,
+    actor_resource_dict,
 )
 from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.actor_pool_map_operator import (
+    ActorPoolMapOperator,
+    _actor_task_rerun_policy,
     _ActorPool,
     _MapWorker,
 )
@@ -93,6 +96,10 @@ def _make_bundle_queue(n_or_bundles) -> HashLinkedQueue:
     return queue
 
 
+def _dummy_bundle() -> RefBundle:
+    return make_ref_bundles([[0]])[0]
+
+
 def _schedule_bundles(
     pool: _ActorPool,
     queue: HashLinkedQueue,
@@ -100,13 +107,17 @@ def _schedule_bundles(
 ) -> list:
     """Schedule all bundles via select_actors; return list of actors."""
     results = []
-    while queue.has_next() and pool.can_schedule_task():
-        bundle = queue.get_next()
+    while queue.has_next():
+        bundle = queue.peek_next()
+        if not pool.can_schedule_task(
+            bundle=bundle, actor_locality_enabled=actor_locality_enabled
+        ):
+            break
         actor = pool.select_actors(
             bundle=bundle,
             actor_locality_enabled=actor_locality_enabled,
         )
-        pool.on_task_submitted(actor)
+        pool.on_task_submitted(actor, bundle)
         results.append(actor)
     return results
 
@@ -130,7 +141,12 @@ class TestActorPool(unittest.TestCase):
     ) -> Optional[ActorHandle]:
         queue = _make_bundle_queue([bundle] if bundle is not None else 1)
 
-        if not pool.can_schedule_task() or not queue.has_next():
+        if (
+            not pool.can_schedule_task(
+                bundle=None, actor_locality_enabled=actor_locality_enabled
+            )
+            or not queue.has_next()
+        ):
             return None
 
         bundle = queue.get_next()
@@ -138,7 +154,7 @@ class TestActorPool(unittest.TestCase):
             bundle=bundle,
             actor_locality_enabled=actor_locality_enabled,
         )
-        pool.on_task_submitted(actor)
+        pool.on_task_submitted(actor, bundle)
         return actor
 
     def _create_actor_fn(
@@ -146,9 +162,13 @@ class TestActorPool(unittest.TestCase):
         labels: Dict[str, Any],
         logical_actor_id: str = "Actor1",
     ) -> Tuple[ActorHandle, ObjectRef[Any], ExecutionResources]:
-        actor = PoolWorker.options(_labels=labels).remote(self._actor_node_id)
+        actor_options = {"num_cpus": 1, "_labels": labels}
+        actor = PoolWorker.options(**actor_options).remote(self._actor_node_id)
         ready_ref = actor.get_location.remote()
         self._last_created_actor_and_ready_ref = actor, ready_ref
+        # Mirrors `ActorPoolMapOperator._start_actor`, which registers the exact
+        # creation request with the pool as it creates each actor.
+        self._pool.record_resource_request(actor, actor_resource_dict(actor_options))
         return actor, ready_ref, ExecutionResources(cpu=1)
 
     def _create_actor_pool(
@@ -172,6 +192,7 @@ class TestActorPool(unittest.TestCase):
             map_worker_cls_name=map_worker_cls_name,
             config=config,
         )
+        self._pool = pool
         return pool
 
     def _add_pending_actor(
@@ -217,6 +238,20 @@ class TestActorPool(unittest.TestCase):
         assert pool.max_size() == 4
         assert pool.current_size() == 0
         assert pool.max_tasks_in_flight_per_actor() == 4
+
+    def test_resource_requests_track_pending_actors(self):
+        """The pool reports one exact request per actor it is holding."""
+        pool = self._create_actor_pool()
+
+        self._add_pending_actor(pool)
+
+        assert pool.get_resource_requests() == [{"CPU": 1}]
+
+        # Removing the actor releases its request, so a finished pool stops
+        # asking the cluster autoscaler for capacity.
+        pool._try_remove_pending_actor()
+
+        assert pool.get_resource_requests() == []
 
     def test_can_scale_down(self):
         pool = self._create_actor_pool(min_size=1, max_size=4)
@@ -338,7 +373,7 @@ class TestActorPool(unittest.TestCase):
         )
 
         # Return the actor
-        pool.on_task_completed(picked_actor)
+        pool.on_task_completed(picked_actor, _dummy_bundle())
         assert pool.current_size() == 1
         assert pool.num_pending_actors() == 0
         assert pool.num_running_actors() == 1
@@ -373,12 +408,12 @@ class TestActorPool(unittest.TestCase):
             picked_actor = self._assign_actor(pool)
         # Return the actor as many times as it was picked.
         for _ in range(10):
-            pool.on_task_completed(picked_actor)
+            pool.on_task_completed(picked_actor, _dummy_bundle())
 
         # Returning the actor more times than it has been picked should raise an
         # AssertionError.
         with pytest.raises(AssertionError):
-            pool.on_task_completed(picked_actor)
+            pool.on_task_completed(picked_actor, _dummy_bundle())
         # Check that the per-state pool sizes are as expected.
         assert pool.current_size() == 1
         assert pool.num_pending_actors() == 0
@@ -452,7 +487,7 @@ class TestActorPool(unittest.TestCase):
         # Double-check that both actors were picked.
         assert set(picked_actors) == {actor1, actor2}
         # Return actor 2, implying that it's now idle.
-        pool.on_task_completed(actor2)
+        pool.on_task_completed(actor2, _dummy_bundle())
         # Check that actor 2 is the next actor that's picked.
         picked_actor = self._assign_actor(pool)
         assert picked_actor == actor2
@@ -531,7 +566,7 @@ class TestActorPool(unittest.TestCase):
         # Check that the idle actor is still in the pool.
         picked_actor = self._assign_actor(pool)
         assert picked_actor == idle_actor
-        pool.on_task_completed(idle_actor)
+        pool.on_task_completed(idle_actor, _dummy_bundle())
         # Check that the pending actor is not in pool.
         assert pool.get_pending_actor_refs() == []
         # Check that actor is dead.
@@ -617,12 +652,14 @@ class TestActorPool(unittest.TestCase):
         actor1 = self._add_ready_actor(pool, node_id="node1")
 
         # Schedule one bundle on actor1
-        assert bundle_queue.has_next() and pool.can_schedule_task()
+        assert bundle_queue.has_next() and pool.can_schedule_task(
+            bundle=None, actor_locality_enabled=True
+        )
         bundle = bundle_queue.get_next()
         res1 = pool.select_actors(bundle=bundle, actor_locality_enabled=True)
-        pool.on_task_submitted(res1)
+        pool.on_task_submitted(res1, bundle)
         assert res1 == actor1
-        pool.on_task_completed(actor1)
+        pool.on_task_completed(actor1, bundle)
 
         # Add another actor to the pool
         self._add_ready_actor(pool, node_id="node2")
@@ -639,7 +676,7 @@ class TestActorPool(unittest.TestCase):
         assert len(set(first_half)) == 2
         assert len(set(last_half)) == 2
 
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=True)
 
     def test_selector_select_actors_strict(self):
         """Tests that `select_actors` returns None when no capacity."""
@@ -656,7 +693,7 @@ class TestActorPool(unittest.TestCase):
         assert _estimate_total_available_task_slots(pool) == 1
 
         # Verify still can schedule
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Assign another task (exhaust both slots)
         picked = self._assign_actor(pool)
@@ -666,7 +703,7 @@ class TestActorPool(unittest.TestCase):
         assert _estimate_total_available_task_slots(pool) == 0
 
         # Verify can_schedule_task() returns False when actor is busy
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # select_actors() returns None when no capacity
         bundle = make_ref_bundles([[0]])[0]
@@ -678,59 +715,59 @@ class TestActorPool(unittest.TestCase):
 
         # Empty pool
         assert pool.select_actors() is None
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # One actor ready
         actor = self._add_ready_actor(pool)
         assert pool.select_actors() is not None
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Exhaust capacity
-        pool.on_task_submitted(actor)
-        pool.on_task_submitted(actor)
+        pool.on_task_submitted(actor, _dummy_bundle())
+        pool.on_task_submitted(actor, _dummy_bundle())
         assert pool.select_actors() is None
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Free a slot
-        pool.on_task_completed(actor)
+        pool.on_task_completed(actor, _dummy_bundle())
         assert pool.select_actors() is not None
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
     def test_selector_can_schedule_task_basic(self):
         pool = self._create_actor_pool(max_tasks_in_flight=2)
 
         # Case 1: Empty pool - no actors at all
         assert pool.current_size() == 0
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Case 2: Only pending actors (not yet ready)
         _, ready_ref = self._add_pending_actor(pool)
         assert pool.num_pending_actors() == 1
         assert pool.num_running_actors() == 0
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Case 3: Actor becomes ready - should be schedulable
         self._wait_for_actor_ready(pool, ready_ref)
         assert pool.num_running_actors() == 1
         assert _estimate_total_available_task_slots(pool) == 2
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Case 4: Actor partially busy (1 of 2 slots used) - still schedulable
         actor = self._assign_actor(pool)
         assert actor is not None
         assert _estimate_total_available_task_slots(pool) == 1
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Case 5: Actor fully busy (2 of 2 slots used) - not schedulable
         actor2 = self._assign_actor(pool)
         assert actor2 == actor
         assert _estimate_total_available_task_slots(pool) == 0
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Case 6: Task completes, slot freed - schedulable again
-        pool.on_task_completed(actor)
+        pool.on_task_completed(actor, _dummy_bundle())
         assert _estimate_total_available_task_slots(pool) == 1
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Case 7: Actor restarting - not schedulable (mock _get_local_state)
         with patch.object(
@@ -740,7 +777,7 @@ class TestActorPool(unittest.TestCase):
         ):
             pool.refresh_actor_state()
         assert pool.num_restarting_actors() == 1
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Case 8: Actor recovered from restart - schedulable again
         with patch.object(
@@ -750,7 +787,7 @@ class TestActorPool(unittest.TestCase):
         ):
             pool.refresh_actor_state()
         assert pool.num_restarting_actors() == 0
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
     def test_selector_can_schedule_task_multi_actor(self):
         pool = self._create_actor_pool(max_tasks_in_flight=1)
@@ -759,7 +796,7 @@ class TestActorPool(unittest.TestCase):
         actor1 = self._add_ready_actor(pool)
         actor2 = self._add_ready_actor(pool)
         assert pool.num_running_actors() == 2
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Make actor1 busy
         assigned = self._assign_actor(pool)
@@ -768,18 +805,18 @@ class TestActorPool(unittest.TestCase):
         idle_actor = actor2 if busy_actor == actor1 else actor1
 
         # Still schedulable (actor2 or actor1 is free)
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Make both busy
         assigned2 = self._assign_actor(pool)
         assert assigned2 == idle_actor
         assert _estimate_total_available_task_slots(pool) == 0
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Free one actor
-        pool.on_task_completed(busy_actor)
+        pool.on_task_completed(busy_actor, _dummy_bundle())
         assert _estimate_total_available_task_slots(pool) == 1
-        assert pool.can_schedule_task()
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Make one actor restarting (mock _get_local_state), but other is still available
         with patch.object(
@@ -790,11 +827,11 @@ class TestActorPool(unittest.TestCase):
             pool.refresh_actor_state()
         # assigned now has 0 tasks but is restarting
         # assigned2 still has 1 task (at max)
-        assert not pool.can_schedule_task()
+        assert not pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
         # Free the non-restarting actor
-        pool.on_task_completed(assigned2)
-        assert pool.can_schedule_task()
+        pool.on_task_completed(assigned2, _dummy_bundle())
+        assert pool.can_schedule_task(bundle=None, actor_locality_enabled=False)
 
     def test_actor_pool_info_metrics(self):
         """Test that ActorPoolInfo includes utilization metrics."""
@@ -880,7 +917,7 @@ class TestActorPool(unittest.TestCase):
         assert info.tasks_in_flight == 1
 
         # Complete the task
-        pool.on_task_completed(actor)
+        pool.on_task_completed(actor, _dummy_bundle())
         info = pool.get_actor_info()
         assert info.running == 1
         assert info.active == 0
@@ -902,7 +939,7 @@ class TestActorPool(unittest.TestCase):
         assert pool.get_pool_util() == 1.0
 
         # Complete the task
-        pool.on_task_completed(actor)
+        pool.on_task_completed(actor, _dummy_bundle())
         assert pool.get_pool_util() == 0.0
 
 
@@ -977,6 +1014,51 @@ def test_setting_initial_size_for_actor_pool():
         tasks_in_flight=0,
     )
     ray.shutdown()
+
+
+def test_max_concurrent_calls_per_actor_raises_on_invalid():
+    # The value must be positive.
+    with pytest.raises(ValueError, match="max_concurrent_calls_per_actor"):
+        ActorPoolStrategy(max_concurrent_calls_per_actor=0)
+
+
+def test_max_concurrent_calls_per_actor_passed_to_actor_pool():
+    data_context = DataContext.get_current()
+    # Use 2 instead of the default 1 so the test fails if the option is ignored.
+    compute_strategy = ActorPoolStrategy(
+        size=1,
+        max_concurrent_calls_per_actor=2,
+    )
+    op = MapOperator.create(
+        map_transformer=MagicMock(),
+        input_op=InputDataBuffer(data_context, input_data=MagicMock()),
+        data_context=data_context,
+        compute_strategy=compute_strategy,
+    )
+
+    # Verify that the value is passed to the operator's actor pool.
+    pools = op.get_autoscaling_actor_pools()
+    assert len(pools) == 1, len(pools)
+    assert pools[0].max_actor_concurrency() == 2
+
+
+def test_max_concurrent_calls_per_actor_warns_on_conflict():
+    data_context = DataContext.get_current()
+    # Set the new actor concurrency option.
+    compute_strategy = ActorPoolStrategy(
+        size=1,
+        max_concurrent_calls_per_actor=2,
+    )
+
+    # Warn that max_concurrent_calls_per_actor takes precedence over max_concurrency.
+    with pytest.warns(UserWarning, match="takes precedence"):
+        MapOperator.create(
+            map_transformer=MagicMock(),
+            input_op=InputDataBuffer(data_context, input_data=MagicMock()),
+            data_context=data_context,
+            compute_strategy=compute_strategy,
+            ray_remote_args={"max_concurrency": 1},
+        )
 
 
 def _create_bundle_with_single_row(row):
@@ -1167,11 +1249,14 @@ def test_min_max_resource_requirements(restore_data_context):
         max_resource_usage_bound,
     ) = op.min_max_resource_requirements()
 
-    # min_resource_usage: 1 actor * (1 gpu, 3 obj_store_mem)
-    # max_resource_usage: 2 actors * (1 gpu)
-    assert min_resource_usage_bound == ExecutionResources(gpu=1, object_store_memory=0)
+    # GPU ops default to 1 CPU per actor.
+    # min_resource_usage: 1 actor * (1 cpu, 1 gpu, 3 obj_store_mem)
+    # max_resource_usage: 2 actors * (1 cpu, 1 gpu)
+    assert min_resource_usage_bound == ExecutionResources(
+        cpu=1, gpu=1, object_store_memory=0
+    )
     assert max_resource_usage_bound == ExecutionResources(
-        gpu=2, object_store_memory=float("inf")
+        cpu=2, gpu=2, object_store_memory=float("inf")
     )
 
 
@@ -1193,10 +1278,12 @@ def test_min_max_resource_requirements_unbounded(restore_data_context):
         max_resource_usage_bound,
     ) = op.min_max_resource_requirements()
 
-    # Unbounded pools should return infinite max resources for GPU (which is used),
-    # but 0 for CPU/memory (which are not specified) to prevent hoarding.
-    assert min_resource_usage_bound == ExecutionResources(gpu=1, object_store_memory=0)
-    assert max_resource_usage_bound == ExecutionResources.for_limits(cpu=0, memory=0)
+    # Unbounded pools should return infinite max resources for GPU and CPU (GPU
+    # ops default to 1 CPU), but 0 for memory (not specified) to prevent hoarding.
+    assert min_resource_usage_bound == ExecutionResources(
+        cpu=1, gpu=1, object_store_memory=0
+    )
+    assert max_resource_usage_bound == ExecutionResources.for_limits(memory=0)
 
 
 def test_start_actor_timeout(ray_start_regular_shared, restore_data_context):
@@ -1310,6 +1397,58 @@ def test_completed_when_downstream_op_has_finished_execution(ray_start_regular_s
     # ASSERT: Since the downstream operator has finished execution, the actor pool
     # operator should consider itself completed.
     assert actor_pool_map_op.has_completed()
+
+
+def test_dead_actor_released_and_replaced_e2e(shutdown_only, restore_data_context):
+    """A dead actor must be released from the pool and replaced (#62746).
+
+    With a fixed-size pool and `max_errored_blocks = -1`, an actor that dies
+    mid-pipeline (e.g. `sys.exit(0)` inside the UDF) used to stay in
+    `_running_actors` forever: the pool's size never dropped, the autoscaler
+    never created a replacement, and the pipeline silently hung.
+    """
+    import sys as _sys
+
+    ray.shutdown()
+    ray.init(num_cpus=2)
+
+    ctx = ray.data.DataContext.get_current()
+    ctx.max_errored_blocks = -1
+
+    @ray.remote(num_cpus=0)
+    class DeathFlag:
+        def __init__(self):
+            self._died = False
+
+        def should_die(self) -> bool:
+            died, self._died = self._died, True
+            return not died
+
+    flag = DeathFlag.remote()
+
+    class DiesOnce:
+        def __init__(self):
+            self._counter = 0
+
+        def __call__(self, batch):
+            self._counter += 1
+            if self._counter == 3 and ray.get(flag.should_die.remote()):
+                _sys.exit(0)
+            return batch
+
+    ds = (
+        ray.data.range(20, override_num_blocks=20)
+        .map_batches(
+            DiesOnce,
+            batch_size=1,
+            compute=ray.data.ActorPoolStrategy(size=1),
+        )
+        .materialize()
+    )
+
+    # The pipeline completes (instead of hanging), with only the blocks that
+    # were in flight on the dead actor dropped.
+    assert ds.count() > 0
 
 
 def test_actor_pool_fault_tolerance_e2e(ray_start_cluster, restore_data_context):
@@ -1491,6 +1630,152 @@ def test_actor_init_failure_retry(
                 FailingInitMapper,
                 batch_size=1,
             ).take_all()
+
+
+def _make_flaky_init_mapper(num_init_failures: int):
+    """Returns a map_batches UDF class whose first `num_init_failures`
+    __init__ attempts raise, counted across all actor processes (including
+    replacements) and in-actor retries (via a counter actor)."""
+
+    @ray.remote(num_cpus=0)
+    class Counter:
+        def __init__(self):
+            self._count = 0
+
+        def increment(self):
+            self._count += 1
+            return self._count
+
+    init_counter = Counter.remote()
+
+    class FlakyInitMapper:
+        def __init__(self):
+            if ray.get(init_counter.increment.remote()) <= num_init_failures:
+                raise ValueError("init_failed")
+
+        def __call__(self, batch):
+            return batch
+
+    return FlakyInitMapper
+
+
+@pytest.mark.parametrize(
+    "budget,num_failures,should_succeed",
+    [
+        # Budget covers both deaths: replaced actors, job succeeds.
+        (2, 2, True),
+        # Budget exceeded on the second death: job fails.
+        (1, 2, False),
+        # Unlimited budget: job succeeds.
+        (-1, 2, True),
+    ],
+)
+def test_actor_init_death_budget(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    budget,
+    num_failures,
+    should_succeed,
+):
+    """Tests that actor deaths during initialization are tolerated (by
+    replacing the dead actor) up to
+    DataContext.max_consecutive_actor_init_deaths, and that the original
+    ActorDiedError propagates once the budget is exceeded.
+    """
+    from ray.exceptions import ActorDiedError
+
+    ctx = ray.data.DataContext.get_current()
+    ctx.max_consecutive_actor_init_deaths = budget
+    # Set to 0 so actors start asynchronously
+    ctx.wait_for_min_actors_s = 0
+
+    # With actor_init_retry_on_errors disabled (default), each init attempt
+    # corresponds to one actor process.
+    mapper = _make_flaky_init_mapper(num_failures)
+    ds = ray.data.range(10).map_batches(mapper, batch_size=1, concurrency=1)
+    if should_succeed:
+        assert len(ds.take_all()) == 10
+    else:
+        with pytest.raises(ActorDiedError, match="init_failed"):
+            ds.take_all()
+
+
+def test_actor_init_death_budget_with_in_actor_retries(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    """Tests that the pool-level death budget counts dead actor processes,
+    not in-actor init retry attempts (actor_init_retry_on_errors runs first).
+
+    actor_init_max_retries=1 gives each actor process 2 init attempts, so the
+    first 3 init failures play out as:
+
+    T1: actor process 1 fails once and retries in-process.
+    T2: actor process 1 fails again, exhausts its retry, and dies.
+    T3: the death is charged to the pool budget
+        (max_consecutive_actor_init_deaths=1, so this one is tolerated) and
+        actor process 2 is started as a replacement.
+    T4: actor process 2 fails once and retries in-process.
+    T5: actor process 2 succeeds.
+
+    The budget is never exceeded because only one actor process died, even
+    though init failed 3 times overall.
+    """
+    ctx = ray.data.DataContext.get_current()
+    ctx.actor_init_retry_on_errors = True
+    ctx.actor_init_max_retries = 1
+    ctx.max_consecutive_actor_init_deaths = 1
+    # Set to 0 so actors start asynchronously
+    ctx.wait_for_min_actors_s = 0
+
+    # Fail the first 3 init attempts; see the timeline above.
+    mapper = _make_flaky_init_mapper(3)
+    result = ray.data.range(10).map_batches(mapper, batch_size=1, concurrency=1)
+    assert len(result.take_all()) == 10
+
+
+def test_on_actor_init_death_unit(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    """Unit test for ActorPoolMapOperator._on_actor_init_death: raise timing
+    against the consecutive-death budget, reset-on-success, and re-raise
+    identity.
+    """
+    from ray.exceptions import RayActorError
+
+    ctx = ray.data.DataContext.get_current()
+    ctx.max_consecutive_actor_init_deaths = 2
+
+    input_op = InputDataBuffer(
+        DataContext.get_current(), make_ref_bundles([[i] for i in range(2)])
+    )
+    op = MapOperator.create(
+        create_map_transformer_from_block_fn(lambda block_iter: block_iter),
+        input_op=input_op,
+        data_context=DataContext.get_current(),
+        name="TestMapper",
+        compute_strategy=ActorPoolStrategy(min_size=1),
+    )
+
+    error = RayActorError()
+
+    # Failures within the budget are tolerated; a successful actor start (which
+    # zeroes the counter) restores the full budget.
+    op._on_actor_init_death(error)
+    op._on_actor_init_death(error)
+    op._consecutive_actor_init_deaths = 0  # What _task_done_callback does.
+    op._on_actor_init_death(error)
+    op._on_actor_init_death(error)
+    # The third consecutive failure exceeds the budget.
+    with pytest.raises(RayActorError) as exc_info:
+        op._on_actor_init_death(error)
+    # The original error object is re-raised unchanged.
+    assert exc_info.value is error
+
+    # With an unlimited budget, failures never raise.
+    ctx.max_consecutive_actor_init_deaths = -1
+    op._consecutive_actor_init_deaths = 0
+    for _ in range(10):
+        op._on_actor_init_death(error)
 
 
 def test_actor_pool_map_operator_init(ray_start_regular_shared, data_context_override):
@@ -1705,6 +1990,41 @@ def test_merge_ray_remote_args_op_wins_on_collision(restore_data_context):
     )
     merged = op._merge_ray_remote_args()
     assert merged["label_selector"] == {"subcluster": "val", "node": "X"}
+
+
+@pytest.mark.parametrize(
+    "actor_args, reruns",
+    [
+        # By default the operator gives actors unlimited task retries.
+        ({}, True),
+        # With ``max_restarts=0`` it leaves ``max_task_retries`` at Ray's 0.
+        ({"max_restarts": 0}, False),
+        ({"max_task_retries": 0}, False),
+    ],
+)
+def test_actor_task_rerun_policy_follows_max_task_retries(
+    restore_data_context, actor_args, reruns
+):
+    """An actor task counts as rerun on ``actor_task_retry_on_errors`` only when
+    its actor's ``max_task_retries`` lets Ray rerun it, so a task that won't
+    rerun emits its buffered rows before an error the job skips."""
+    context = DataContext.get_current()
+    context.actor_task_retry_on_errors = [ValueError]
+    # The operator applies its actor and task defaults at construction.
+    op = MapOperator.create(
+        map_transformer=MagicMock(),
+        input_op=InputDataBuffer(context, input_data=MagicMock()),
+        data_context=context,
+        compute_strategy=ray.data.ActorPoolStrategy(size=1),
+        ray_remote_args={"num_cpus": 1, **actor_args},
+    )
+    assert isinstance(op, ActorPoolMapOperator)
+
+    policy = _actor_task_rerun_policy(
+        op._ray_actor_task_remote_args, op._ray_remote_args
+    )
+
+    assert policy.may_rerun(ValueError("bad input")) is reruns
 
 
 if __name__ == "__main__":

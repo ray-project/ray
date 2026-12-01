@@ -2,11 +2,12 @@ import collections
 import inspect
 import logging
 from functools import wraps
-from typing import Any, Callable, Dict, List, Optional, Sequence, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Type, Union, overload
 
 from attr import dataclass
 from fastapi import APIRouter, FastAPI
 from starlette.types import ASGIApp
+from typing_extensions import TypedDict, Unpack
 
 import ray
 from ray import cloudpickle
@@ -32,6 +33,7 @@ from ray.serve._private.usage import ServeUsageTag
 from ray.serve._private.utils import (
     DEFAULT,
     MULTIPLEXED_FUNCTION_MARKER_ATTR,
+    ROUTER_APPLICATION_MARKER_ATTR,
     Default,
     copy_class_metadata,
     ensure_serialization_context,
@@ -41,6 +43,7 @@ from ray.serve._private.utils import (
 )
 from ray.serve.config import (
     AutoscalingConfig,
+    BackpressureConfig,
     ControllerOptions,
     DeploymentActorConfig,
     GangSchedulingConfig,
@@ -63,7 +66,12 @@ from ray.serve.deployment import Application, Deployment
 from ray.serve.exceptions import RayServeException
 from ray.serve.handle import DeploymentHandle
 from ray.serve.multiplex import _ModelMultiplexWrapper
-from ray.serve.schema import LoggingConfig, ServeInstanceDetails, ServeStatus
+from ray.serve.schema import (
+    LoggingConfig,
+    ServeInstanceDetails,
+    ServeStatus,
+    TracingConfig,
+)
 from ray.util.annotations import DeveloperAPI, PublicAPI
 
 from ray.serve._private import api as _private_api  # isort:skip
@@ -78,6 +86,7 @@ def start(
     http_options: Union[None, dict, HTTPOptions] = None,
     grpc_options: Union[None, dict, gRPCOptions] = None,
     logging_config: Union[None, dict, LoggingConfig] = None,
+    tracing_config: Union[None, dict, TracingConfig] = None,
     controller_options: Union[None, dict, ControllerOptions] = None,
     **kwargs,
 ):
@@ -104,6 +113,13 @@ def start(
           class See `gRPCOptions` for supported options.
         logging_config: logging config options for the serve component (
             controller & proxy).
+        tracing_config: Tracing config for distributed tracing. Can be passed as
+            a dictionary or a ``TracingConfig`` instance. See ``TracingConfig``
+            for supported options. Tracing configuration is fixed when Serve
+            starts; to change it, shut down and restart Serve. Calling
+            ``serve.start`` again with a different config raises an error. A
+            custom exporter is called once in the controller to validate it,
+            so an exporter that raises fails ``serve.start``.
         controller_options: [EXPERIMENTAL] Options for the Serve controller actor.
           Currently scoped to a strictly-validated ``runtime_env.env_vars``
           (other ``runtime_env`` keys are rejected). See
@@ -118,6 +134,7 @@ def start(
         proxy_location=proxy_location,
         grpc_options=grpc_options,
         global_logging_config=logging_config,
+        global_tracing_config=tracing_config,
         controller_options=controller_options,
         **kwargs,
     )
@@ -507,6 +524,67 @@ def ingress(app: Optional[Union[ASGIApp, Callable]] = None) -> Callable:
     return decorator
 
 
+def _router_application(cls: Type[Any]) -> Type[Any]:
+    """Mark a deployment class as an application-level router.
+
+    HAProxy asks the ingress of an application whose class carries this marker for
+    ``{"application", "replica_id"}`` and sends the request to that replica.
+    Routing decisions must be returned as non-streaming JSON responses.
+
+    Internal-only, unstable hook for Serve LLM direct streaming.
+    """
+    if not isinstance(cls, type):
+        raise TypeError(
+            "@serve._router_application can only decorate a class, got "
+            f"{type(cls).__name__}."
+        )
+    setattr(cls, ROUTER_APPLICATION_MARKER_ATTR, True)
+    return cls
+
+
+# Keyword options accepted by `deployment`. Kept in sync with its signature
+# below; used only to type the `@overload`s.
+class _DeploymentOptions(TypedDict, total=False):
+    name: Default[str]
+    version: Default[str]
+    num_replicas: Default[Optional[Union[int, str]]]
+    ray_actor_options: Default[Dict]
+    placement_group_bundles: Default[List[Dict[str, float]]]
+    placement_group_strategy: Default[str]
+    placement_group_bundle_label_selector: Default[List[Dict[str, str]]]
+    max_replicas_per_node: Default[int]
+    user_config: Default[Optional[Any]]
+    max_ongoing_requests: Default[int]
+    max_queued_requests: Default[int]
+    backpressure_config: Default[Union[Dict, BackpressureConfig, None]]
+    autoscaling_config: Default[Union[Dict, AutoscalingConfig, None]]
+    graceful_shutdown_wait_loop_s: Default[float]
+    graceful_shutdown_timeout_s: Default[float]
+    health_check_period_s: Default[float]
+    health_check_timeout_s: Default[float]
+    logging_config: Default[Union[Dict, LoggingConfig, None]]
+    request_router_config: Default[Union[Dict, RequestRouterConfig, None]]
+    max_constructor_retry_count: Default[int]
+    gang_scheduling_config: Default[Union[Dict, GangSchedulingConfig, None]]
+    deployment_actors: Default[Optional[List[Union[Dict, DeploymentActorConfig]]]]
+    rolling_update_percentage: Default[float]
+    max_surge_percent: Default[int]
+
+
+@overload
+def deployment(
+    _func_or_class: Callable, /, **options: Unpack[_DeploymentOptions]
+) -> Deployment:
+    ...
+
+
+@overload
+def deployment(
+    _func_or_class: None = None, /, **options: Unpack[_DeploymentOptions]
+) -> Callable[[Callable], Deployment]:
+    ...
+
+
 @PublicAPI(stability="stable")
 def deployment(
     _func_or_class: Optional[Callable] = None,
@@ -523,6 +601,7 @@ def deployment(
     user_config: Default[Optional[Any]] = DEFAULT.VALUE,
     max_ongoing_requests: Default[int] = DEFAULT.VALUE,
     max_queued_requests: Default[int] = DEFAULT.VALUE,
+    backpressure_config: Default[Union[Dict, BackpressureConfig, None]] = DEFAULT.VALUE,
     autoscaling_config: Default[Union[Dict, AutoscalingConfig, None]] = DEFAULT.VALUE,
     graceful_shutdown_wait_loop_s: Default[float] = DEFAULT.VALUE,
     graceful_shutdown_timeout_s: Default[float] = DEFAULT.VALUE,
@@ -540,7 +619,8 @@ def deployment(
         Optional[List[Union[Dict, DeploymentActorConfig]]]
     ] = DEFAULT.VALUE,
     rolling_update_percentage: Default[float] = DEFAULT.VALUE,
-) -> Callable[[Callable], Deployment]:
+    max_surge_percent: Default[int] = DEFAULT.VALUE,
+) -> Union[Deployment, Callable[[Callable], Deployment]]:
     """Decorator that converts a Python class to a `Deployment`.
 
     Example:
@@ -558,7 +638,9 @@ def deployment(
     Args:
         _func_or_class: The class or function to be decorated.
         name: Name uniquely identifying this deployment within the application.
-            If not provided, the name of the class or function is used.
+            If not provided, the name of the class or function is used. The name
+            must not contain the `#` character, which Serve reserves as the
+            replica ID delimiter; passing one raises a ValueError.
         version: Removed. Specifying this argument raises a ValueError.
         num_replicas: Number of replicas to run that handle requests to
             this deployment. Defaults to 1.
@@ -590,8 +672,15 @@ def deployment(
         max_queued_requests: Maximum number of requests to this
             deployment that will be queued at each *caller* (proxy or DeploymentHandle).
             Once this limit is reached, subsequent requests will raise a
-            BackPressureError (for handles) or return an HTTP 503 status code (for HTTP
-            requests). Defaults to -1 (no limit).
+            BackPressureError (for handles) or return an HTTP 503 status code by
+            default (configurable via `backpressure_config.status_code`) for HTTP
+            requests. Defaults to -1 (no limit).
+        backpressure_config: Configuration of the HTTP response returned for
+            requests rejected due to backpressure (`max_queued_requests`
+            exceeded): the status code (503 by default, or 429) and an optional
+            `Retry-After` header. Requests rejected because the deployment is
+            unavailable (e.g., it failed to deploy) always return 503. See
+            `BackpressureConfig` for options.
         autoscaling_config: Parameters to configure autoscaling behavior. If this
             is set, `num_replicas` should be "auto" or not set.
         graceful_shutdown_wait_loop_s: Duration that replicas wait until there is
@@ -620,6 +709,17 @@ def deployment(
         rolling_update_percentage: The fraction of replicas to update at a
             time during a rolling update. Must be in ``(0.0, 1.0]``.
             Defaults to ``0.2`` (20%).
+        max_surge_percent: Extra replicas allowed during a rolling restart,
+            as a percentage of the target count. Must be in ``[0, 100]``;
+            rounds up to whole replicas or gangs. With a positive value, old
+            replicas keep serving until replacements are ready. Stopping
+            replicas do not count toward the limit, so live actors and resource
+            usage can exceed the target plus surge while old replicas drain.
+            Lightweight configuration changes to replicas on the new code wait
+            until restarts finish. During a surge, replacement ranks may be at
+            or above ``world_size``. Ranks are reassigned after the deployment
+            becomes healthy. Defaults to ``0``, which stops old replicas before
+            starting replacements.
 
     Returns:
         `Deployment`
@@ -691,6 +791,7 @@ def deployment(
         user_config=user_config,
         max_ongoing_requests=max_ongoing_requests,
         max_queued_requests=max_queued_requests,
+        backpressure_config=backpressure_config,
         autoscaling_config=autoscaling_config,
         graceful_shutdown_wait_loop_s=graceful_shutdown_wait_loop_s,
         graceful_shutdown_timeout_s=graceful_shutdown_timeout_s,
@@ -702,6 +803,7 @@ def deployment(
         gang_scheduling_config=gang_scheduling_config,
         deployment_actors=deployment_actors,
         rolling_update_percentage=rolling_update_percentage,
+        max_surge_percent=max_surge_percent,
     )
     deployment_config.user_configured_option_names = set(user_configured_option_names)
 
@@ -859,6 +961,24 @@ def _run(
 
     This is only used internally with the _blocking not totally blocking the following
     code indefinitely until Ctrl-C'd.
+
+    Args:
+        target: A Serve application returned by ``Deployment.bind()``.
+        _blocking: Whether to wait until the application is running.
+        name: Application name.
+        route_prefix: Route prefix for HTTP requests. If None, the application
+            isn't exposed over HTTP.
+        logging_config: Application logging config, applied to deployments
+            that don't set their own.
+        _local_testing_mode: Internal flag for running the application in
+            local-testing mode.
+        external_scaler_enabled: Whether external autoscaling is enabled for
+            this application.
+        controller_options: Options for the Serve controller actor. Only
+            applied when this call creates the controller.
+
+    Returns:
+        A handle to the application's ingress deployment.
     """
     return _run_many(
         [
@@ -946,6 +1066,16 @@ def run(
         handle = serve.run(MyDeployment.bind())
         ray.get(handle.remote())
 
+    `serve.run` deploys imperatively: it deploys an application object. Serve
+    can't tell which version of the code an application object holds, so every
+    `serve.run` call redeploys the whole application, replacing all of its
+    replicas, even when only a deployment option such as `num_replicas` changed.
+    To update a running application in place, deploy it declaratively instead,
+    from a config file with `serve deploy` or through the REST API: Serve then
+    applies a lightweight config change, such as `num_replicas`,
+    `autoscaling_config` or `user_config`, to the running replicas without
+    restarting them. See :ref:`serve-inplace-updates`.
+
     Args:
         target:
             A Serve application returned by `Deployment.bind()`.
@@ -993,6 +1123,10 @@ def delete(name: str, _blocking: bool = True):
     """Delete an application by its name.
 
     Deletes the app with all corresponding deployments.
+
+    Args:
+        name: Name of the application to delete.
+        _blocking: Whether to wait until the application is deleted.
     """
     client = _get_global_client()
     client.delete_apps([name], blocking=_blocking)
@@ -1180,6 +1314,9 @@ def get_multiplexed_model_id() -> str:
             @serve.deployment
             def my_deployment_function(request):
                 assert serve.get_multiplexed_model_id() == "model_1"
+
+    Returns:
+        The multiplexed model ID for the current request.
     """
     # First check if we're inside a batch context. If so, get the model ID
     # from the batch request context. All requests in a batch are guaranteed
@@ -1209,6 +1346,9 @@ def status() -> ServeStatus:
             serve.run(MyDeployment.bind())
             status = serve.status()
             assert status.applications["default"].status == "RUNNING"
+
+    Returns:
+        The status of Serve, or an empty status if Serve hasn't started.
     """
 
     client = _get_global_client(raise_if_no_controller_running=False)

@@ -130,8 +130,7 @@ class PortAllocator:
         raise NoAvailablePortError(self._protocol, self._node_id)
 
     def release(self, replica_id: str, port: int, block_port: bool = False):
-        """
-        Releases a port for a replica.
+        """Releases a port for a replica.
 
         Args:
             replica_id: The ID of the replica to release the port for.
@@ -195,8 +194,7 @@ class PortAllocator:
 
 
 class NodePortManager:
-    """
-    This class is responsible for managing replica-specific port allocations on a node,
+    """This class is responsible for managing replica-specific port allocations on a node,
     and is only used in direct ingress mode, where each Serve replica is exposed individually
     via a Kubernetes or GCP or AWS Ingress.
 
@@ -239,6 +237,11 @@ class NodePortManager:
         return cls._node_managers[node_id]
 
     @classmethod
+    def any_pending_quarantine(cls) -> bool:
+        """True if any node manager still holds a port in quarantine awaiting reclaim."""
+        return any(m.has_pending_quarantine() for m in cls._node_managers.values())
+
+    @classmethod
     def prune(cls, node_id_to_alive_replica_ids: Dict[str, Set[str]]):
         # this doesn't need to be behind a lock because it will already be called from same thread
         for node_id in list(cls._node_managers):
@@ -262,7 +265,12 @@ class NodePortManager:
                 del cls._node_managers[node_id]
 
     @classmethod
-    def update_ports(cls, ingress_replicas_info: List[Tuple[str, str, int, int]]):
+    def update_ports(
+        cls,
+        ingress_replicas_info: List[
+            Tuple[Optional[str], str, Optional[int], Optional[int]]
+        ],
+    ):
         """Update port values for ingress replicas."""
         for node_id, replica_id, http_port, grpc_port in ingress_replicas_info:
             if node_id is None:

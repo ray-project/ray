@@ -6,6 +6,7 @@ from common import parse_tpch_args, load_table, run_tpch_benchmark
 
 def main(args):
     def benchmark_fn():
+        join_num_partitions = 200
         # Q13: Customer Distribution Query
         # Find the distribution of customers by number of orders,
         # excluding orders with comments matching '%[WORD1]%[WORD2]%'
@@ -26,24 +27,21 @@ def main(args):
         word1 = "special"
         word2 = "requests"
 
-        customers = load_table("customer", args.sf).select_columns(["c_custkey"])
-        orders = load_table("orders", args.sf).select_columns(
-            ["o_orderkey", "o_custkey", "o_comment"]
-        )
+        customers = load_table("customer", args.sf)
+        orders = load_table("orders", args.sf)
 
         # Filter out orders whose comment matches '%<word1>%<word2>%' before the join
         # o_comment NOT LIKE '%special%requests%'
         orders = orders.filter(
             expr=~col("o_comment").str.match_regex(f"{word1}.*{word2}")
         )
-        orders = orders.select_columns(["o_orderkey", "o_custkey"])
 
         # Left outer join: customer LEFT OUTER JOIN orders ON c_custkey = o_custkey
         # Customers with no matching orders will have null o_orderkey
         joined = customers.join(
             orders,
             join_type="left_outer",
-            num_partitions=128,
+            num_partitions=join_num_partitions,
             on=("c_custkey",),
             right_on=("o_custkey",),
         )

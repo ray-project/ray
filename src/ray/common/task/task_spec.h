@@ -39,7 +39,7 @@ extern "C" {
 namespace ray {
 
 /// ConcurrencyGroup is a group of actor methods that shares
-/// a executing thread pool.
+/// an executing thread pool.
 struct ConcurrencyGroup {
   // Name of this group.
   std::string name_;
@@ -185,6 +185,15 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
   /// executor.
   std::optional<std::string> ArgTensorTransport(size_t arg_index) const;
 
+  /**
+   * @brief Whether this task consumes the argument at the given index, which was
+   * created with consume_once.
+   *
+   * @param arg_index The index of the argument.
+   * @return True if the argument is moved to this task.
+   **/
+  bool ArgIsMove(size_t arg_index) const;
+
   /// Whether any argument or return uses tensor transport.
   bool UsesTensorTransport() const;
 
@@ -285,6 +294,14 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
   /// \return The recomputed dependencies for the task.
   std::vector<rpc::ObjectReference> GetDependencies() const;
 
+  /**
+   * @brief Whether this task consumes each of its dependencies.
+   *
+   * @return One entry per dependency, in GetDependencies() order: true if this task
+   * consumes it (TaskArg.is_move).
+   **/
+  std::vector<bool> GetDependencyIsMove() const;
+
   std::string GetDebuggerBreakpoint() const;
 
   /// Return the depth of this task. The depth of a graph, is the number of
@@ -362,12 +379,6 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
 
   // A one-word summary of the task func as a call site (e.g., __main__.foo).
   std::string CallSiteString() const;
-
-  // Lookup the resource shape that corresponds to the static key.
-  static SchedulingClassDescriptor &GetSchedulingClassDescriptor(SchedulingClass id);
-
-  // Compute a static key that represents the given resource shape.
-  static SchedulingClass GetSchedulingClass(const SchedulingClassDescriptor &sched_cls);
 
   // Placement Group bundle that this task or actor creation is associated with.
   const BundleID PlacementGroupBundleId() const;

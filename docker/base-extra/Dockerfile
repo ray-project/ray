@@ -48,7 +48,7 @@ wget -O - https://packages.cloud.google.com/apt/doc/apt-key.gpg \
 # Add gdb since ray dashboard uses `memray attach`, which requires gdb.
 
 APT_PKGS=(
-    google-cloud-sdk
+    google-cloud-cli
     supervisor
     vim
     zsh
@@ -115,7 +115,7 @@ sudo mkdir -p /var/run/sshd
 echo Port $SSH_PORT | sudo tee -a /etc/ssh/sshd_config
 
 if [[ ! -d /usr/local/cuda ]]; then
-    EFA_VERSION="1.42.0"
+    EFA_VERSION="1.51.0"
     GDRCOPY_VERSION=""
     AWS_OFI_NCCL_VERSION=""
 elif [[ -d "/usr/local/cuda-11" ]]; then

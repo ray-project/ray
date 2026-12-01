@@ -6,6 +6,7 @@ from common import parse_tpch_args, load_table, to_f64, run_tpch_benchmark
 
 def main(args):
     def benchmark_fn():
+        join_num_partitions = 200
         from datetime import datetime
 
         # Q15: Top Supplier Query
@@ -37,12 +38,8 @@ def main(args):
         start_date = datetime(1996, 1, 1)
         end_date = datetime(1996, 4, 1)
 
-        supplier = load_table("supplier", args.sf).select_columns(
-            ["s_suppkey", "s_name", "s_address", "s_phone"]
-        )
-        lineitem = load_table("lineitem", args.sf).select_columns(
-            ["l_suppkey", "l_extendedprice", "l_discount", "l_shipdate"]
-        )
+        supplier = load_table("supplier", args.sf)
+        lineitem = load_table("lineitem", args.sf)
 
         lineitem = lineitem.filter(
             expr=((col("l_shipdate") >= start_date) & (col("l_shipdate") < end_date))
@@ -66,7 +63,7 @@ def main(args):
             supplier.join(
                 top,
                 join_type="inner",
-                num_partitions=16,
+                num_partitions=join_num_partitions,
                 on=("s_suppkey",),
                 right_on=("l_suppkey",),
             )

@@ -18,18 +18,38 @@
 #include <string>
 
 #include "gtest/gtest.h"
-#include "mock/ray/gcs/gcs_kv_manager.h"
-#include "mock/ray/pubsub/publisher.h"
-#include "mock/ray/rpc/worker/core_worker_client.h"
 #include "ray/common/test_utils.h"
 #include "ray/core_worker_rpc_client/core_worker_client_pool.h"
+#include "ray/core_worker_rpc_client/fake_core_worker_client.h"
+#include "ray/gcs/fake_gcs_kv_manager.h"
 #include "ray/gcs/gcs_kv_manager.h"
 #include "ray/gcs/store_client/in_memory_store_client.h"
 #include "ray/observability/fake_metric.h"
 #include "ray/observability/fake_ray_event_recorder.h"
+#include "ray/pubsub/fake_publisher.h"
+#include "ray/pubsub/gcs_publisher.h"
 #include "ray/util/clock.h"
 
 namespace ray {
+
+// Fake core worker client whose NumPendingTasks reply reports a configurable
+// number of running tasks.
+class FakeCoreWorkerClientConfigurableRunningTasks : public rpc::FakeCoreWorkerClient {
+ public:
+  explicit FakeCoreWorkerClientConfigurableRunningTasks(int num_running_tasks)
+      : num_running_tasks_(num_running_tasks) {}
+
+  void NumPendingTasks(std::unique_ptr<rpc::NumPendingTasksRequest> request,
+                       const rpc::ClientCallback<rpc::NumPendingTasksReply> &callback,
+                       int64_t timeout_ms = -1) override {
+    rpc::NumPendingTasksReply reply;
+    reply.set_num_pending_tasks(num_running_tasks_);
+    callback(Status::OK(), std::move(reply));
+  }
+
+ private:
+  int num_running_tasks_;
+};
 
 class GcsJobManagerTest : public ::testing::Test {
  public:
@@ -41,22 +61,22 @@ class GcsJobManagerTest : public ::testing::Test {
       promise.set_value(true);
       io_service_.run();
     });
-    promise.get_future().get();
+    (void)promise.get_future().get();
 
-    gcs_publisher_ = std::make_unique<pubsub::GcsPublisher>(
-        std::make_unique<ray::pubsub::MockPublisher>());
+    gcs_publisher_ =
+        std::make_unique<pubsub::GcsPublisher>(std::make_unique<pubsub::FakePublisher>());
     store_client_ = std::make_shared<gcs::InMemoryStoreClient>();
     gcs_table_storage_ = std::make_shared<gcs::GcsTableStorage>(store_client_);
-    kv_ = std::make_unique<gcs::MockInternalKVInterface>();
-    fake_kv_ = std::make_unique<gcs::FakeInternalKVInterface>();
+    kv_ = std::make_unique<gcs::FakeInternalKV>();
+    fake_kv_ = std::make_unique<gcs::FakeInternalKV>();
     function_manager_ = std::make_unique<gcs::GCSFunctionManager>(*kv_, io_service_);
 
-    // Mock client pool which abuses the "address" argument to return a
+    // Fake client pool which abuses the "address" argument to return a
     // CoreWorkerClient whose number of running tasks equal to the address port. This is
     // just for testing purposes.
     worker_client_pool_ =
         std::make_unique<rpc::CoreWorkerClientPool>([](const rpc::Address &address) {
-          return std::make_shared<rpc::MockCoreWorkerClientConfigurableRunningTasks>(
+          return std::make_shared<FakeCoreWorkerClientConfigurableRunningTasks>(
               address.port());
         });
     fake_ray_event_recorder_ = std::make_unique<observability::FakeRayEventRecorder>();
@@ -88,8 +108,8 @@ class GcsJobManagerTest : public ::testing::Test {
   std::shared_ptr<gcs::GcsTableStorage> gcs_table_storage_;
   std::shared_ptr<pubsub::GcsPublisher> gcs_publisher_;
   std::unique_ptr<gcs::GCSFunctionManager> function_manager_;
-  std::unique_ptr<gcs::MockInternalKVInterface> kv_;
-  std::unique_ptr<gcs::FakeInternalKVInterface> fake_kv_;
+  std::unique_ptr<gcs::FakeInternalKV> kv_;
+  std::unique_ptr<gcs::FakeInternalKV> fake_kv_;
   std::unique_ptr<rpc::CoreWorkerClientPool> worker_client_pool_;
   RuntimeEnvManager runtime_env_manager_;
   const std::chrono::milliseconds timeout_ms_{5000};
@@ -157,7 +177,7 @@ TEST_F(GcsJobManagerTest, TestIsRunningTasks) {
         [&promise](Status, std::function<void()>, std::function<void()>) {
           promise.set_value(true);
         });
-    promise.get_future().get();
+    (void)promise.get_future().get();
   }
 
   // Get all jobs.
@@ -171,7 +191,7 @@ TEST_F(GcsJobManagerTest, TestIsRunningTasks) {
       [&all_job_info_promise](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise.set_value(true);
       });
-  all_job_info_promise.get_future().get();
+  (void)all_job_info_promise.get_future().get();
 
   ASSERT_EQ(all_job_info_reply.job_info_list().size(), num_jobs);
 
@@ -209,7 +229,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
         [&promise](Status, std::function<void()>, std::function<void()>) {
           promise.set_value(true);
         });
-    promise.get_future().get();
+    (void)promise.get_future().get();
   }
 
   // Get all jobs.
@@ -223,7 +243,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
       [&all_job_info_promise](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise.set_value(true);
       });
-  all_job_info_promise.get_future().get();
+  (void)all_job_info_promise.get_future().get();
 
   ASSERT_EQ(all_job_info_reply.job_info_list().size(), 100);
 
@@ -240,7 +260,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
       [&promise](Status, std::function<void()>, std::function<void()>) {
         promise.set_value(true);
       });
-  promise.get_future().get();
+  (void)promise.get_future().get();
 
   // Manually put sample JobInfo for that job into the internal kv.
   // This is ordinarily done in Python by the Ray Job API.
@@ -263,7 +283,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
                 job_info_json,
                 /*overwrite=*/true,
                 {[&kv_promise](auto) { kv_promise.set_value(true); }, io_service_});
-  kv_promise.get_future().get();
+  (void)kv_promise.get_future().get();
 
   // Get all job info again.
   rpc::GetAllJobInfoRequest all_job_info_request2;
@@ -276,7 +296,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
       [&all_job_info_promise2](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise2.set_value(true);
       });
-  all_job_info_promise2.get_future().get();
+  (void)all_job_info_promise2.get_future().get();
 
   ASSERT_EQ(all_job_info_reply2.job_info_list().size(), 101);
 
@@ -314,7 +334,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
                 job_info_json,
                 /*overwrite=*/true,
                 {[&kv_promise2](auto) { kv_promise2.set_value(true); }, io_service_});
-  kv_promise2.get_future().get();
+  (void)kv_promise2.get_future().get();
 
   // Get all job info again.
   rpc::GetAllJobInfoRequest all_job_info_request3;
@@ -329,7 +349,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
       });
 
   // Make sure the GCS didn't hang or crash.
-  all_job_info_promise3.get_future().get();
+  (void)all_job_info_promise3.get_future().get();
 
   // Add another job with the *same* submission ID. This can happen if the entrypoint
   // script calls ray.init() multiple times.
@@ -342,7 +362,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
       [&promise4](Status, std::function<void()>, std::function<void()>) {
         promise4.set_value(true);
       });
-  promise4.get_future().get();
+  (void)promise4.get_future().get();
 
   // Get all job info again.
   rpc::GetAllJobInfoRequest all_job_info_request4;
@@ -355,7 +375,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
       [&all_job_info_promise4](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise4.set_value(true);
       });
-  all_job_info_promise4.get_future().get();
+  (void)all_job_info_promise4.get_future().get();
 
   ASSERT_EQ(all_job_info_reply4.job_info_list().size(), 101);
 }
@@ -377,7 +397,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithFilter) {
       [&promise1](Status, std::function<void()>, std::function<void()>) {
         promise1.set_value(true);
       });
-  promise1.get_future().get();
+  (void)promise1.get_future().get();
 
   auto add_job_request2 = GenAddJobRequest(job_id2, "namespace_2", "submission_2");
   gcs_job_manager_->HandleAddJob(
@@ -386,7 +406,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithFilter) {
       [&promise2](Status, std::function<void()>, std::function<void()>) {
         promise2.set_value(true);
       });
-  promise2.get_future().get();
+  (void)promise2.get_future().get();
 
   // Get all jobs with job_id filter.
   rpc::GetAllJobInfoRequest all_job_info_request;
@@ -400,7 +420,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithFilter) {
       [&all_job_info_promise](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise.set_value(true);
       });
-  all_job_info_promise.get_future().get();
+  (void)all_job_info_promise.get_future().get();
   ASSERT_EQ(all_job_info_reply.job_info_list().size(), 1);
   ASSERT_EQ(all_job_info_reply.job_info_list(0).job_id(), job_id2.Binary());
 
@@ -416,7 +436,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithFilter) {
       [&all_job_info_promise2](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise2.set_value(true);
       });
-  all_job_info_promise2.get_future().get();
+  (void)all_job_info_promise2.get_future().get();
   ASSERT_EQ(all_job_info_reply2.job_info_list().size(), 1);
   ASSERT_EQ(all_job_info_reply2.job_info_list(0).job_id(), job_id1.Binary());
 
@@ -432,7 +452,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithFilter) {
       [&all_job_info_promise3](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise3.set_value(true);
       });
-  all_job_info_promise3.get_future().get();
+  (void)all_job_info_promise3.get_future().get();
   ASSERT_EQ(all_job_info_reply3.job_info_list().size(), 0);
 }
 
@@ -453,7 +473,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithLimit) {
       [&promise1](Status, std::function<void()>, std::function<void()>) {
         promise1.set_value(true);
       });
-  promise1.get_future().get();
+  (void)promise1.get_future().get();
 
   auto add_job_request2 = GenAddJobRequest(job_id2, "namespace_2");
   gcs_job_manager_->HandleAddJob(
@@ -462,7 +482,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithLimit) {
       [&promise2](Status, std::function<void()>, std::function<void()>) {
         promise2.set_value(true);
       });
-  promise2.get_future().get();
+  (void)promise2.get_future().get();
 
   // Get all jobs with limit.
   rpc::GetAllJobInfoRequest all_job_info_request;
@@ -476,7 +496,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithLimit) {
       [&all_job_info_promise](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise.set_value(true);
       });
-  all_job_info_promise.get_future().get();
+  (void)all_job_info_promise.get_future().get();
 
   ASSERT_EQ(all_job_info_reply.job_info_list().size(), 1);
 
@@ -492,7 +512,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithLimit) {
       [&all_job_info_promise2](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise2.set_value(true);
       });
-  all_job_info_promise2.get_future().get();
+  (void)all_job_info_promise2.get_future().get();
 
   ASSERT_EQ(all_job_info_reply2.job_info_list().size(), 0);
 
@@ -508,7 +528,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithLimit) {
       [&all_job_info_promise3](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise3.set_value(true);
       });
-  all_job_info_promise3.get_future().get();
+  (void)all_job_info_promise3.get_future().get();
 
   ASSERT_EQ(all_job_info_reply3.job_info_list().size(), 2);
 
@@ -524,7 +544,7 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithLimit) {
       [&all_job_info_promise4](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise4.set_value(true);
       });
-  all_job_info_promise4.get_future().get();
+  (void)all_job_info_promise4.get_future().get();
 
   // Check that the reply has the invalid status.
   ASSERT_EQ(all_job_info_reply4.status().code(), (int)StatusCode::Invalid);
@@ -549,7 +569,7 @@ TEST_F(GcsJobManagerTest, TestGetJobConfig) {
       [&promise1](Status, std::function<void()>, std::function<void()>) {
         promise1.set_value(true);
       });
-  promise1.get_future().get();
+  (void)promise1.get_future().get();
 
   auto add_job_request2 = GenAddJobRequest(job_id2, "namespace_2");
   gcs_job_manager_->HandleAddJob(
@@ -558,7 +578,7 @@ TEST_F(GcsJobManagerTest, TestGetJobConfig) {
       [&promise2](Status, std::function<void()>, std::function<void()>) {
         promise2.set_value(true);
       });
-  promise2.get_future().get();
+  (void)promise2.get_future().get();
 
   auto job_config1 = gcs_job_manager_->GetJobConfig(job_id1);
   ASSERT_EQ("namespace_1", job_config1->ray_namespace());
@@ -592,7 +612,7 @@ TEST_F(GcsJobManagerTest, TestPreserveDriverInfo) {
       [&promise](Status, std::function<void()>, std::function<void()>) {
         promise.set_value(true);
       });
-  promise.get_future().get();
+  (void)promise.get_future().get();
 
   rpc::MarkJobFinishedRequest job_finished_request;
   rpc::MarkJobFinishedReply job_finished_reply;
@@ -606,7 +626,7 @@ TEST_F(GcsJobManagerTest, TestPreserveDriverInfo) {
       [&job_finished_promise](Status, std::function<void()>, std::function<void()>) {
         job_finished_promise.set_value(true);
       });
-  job_finished_promise.get_future().get();
+  (void)job_finished_promise.get_future().get();
 
   rpc::GetAllJobInfoRequest all_job_info_request;
   rpc::GetAllJobInfoReply all_job_info_reply;
@@ -618,7 +638,7 @@ TEST_F(GcsJobManagerTest, TestPreserveDriverInfo) {
       [&all_job_info_promise](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise.set_value(true);
       });
-  all_job_info_promise.get_future().get();
+  (void)all_job_info_promise.get_future().get();
 
   ASSERT_EQ(all_job_info_reply.job_info_list().size(), 1);
   rpc::JobTableData data = all_job_info_reply.job_info_list().Get(0);
@@ -658,7 +678,7 @@ TEST_F(GcsJobManagerTest, TestMarkJobFinishedIdempotency) {
       [&add_promise](Status, std::function<void()>, std::function<void()>) {
         add_promise.set_value(true);
       });
-  add_promise.get_future().get();
+  (void)add_promise.get_future().get();
 
   // Call MarkJobFinished multiple times to simulate retry scenarios
   rpc::MarkJobFinishedRequest job_finished_request;
@@ -675,7 +695,7 @@ TEST_F(GcsJobManagerTest, TestMarkJobFinishedIdempotency) {
           EXPECT_TRUE(status.ok());
           promise.set_value(true);
         });
-    promise.get_future().get();
+    (void)promise.get_future().get();
   }
 
   // Second call - should handle gracefully (idempotent)
@@ -689,7 +709,7 @@ TEST_F(GcsJobManagerTest, TestMarkJobFinishedIdempotency) {
           EXPECT_TRUE(status.ok());
           promise.set_value(true);
         });
-    promise.get_future().get();
+    (void)promise.get_future().get();
   }
 
   // Third call - should still handle gracefully
@@ -703,7 +723,7 @@ TEST_F(GcsJobManagerTest, TestMarkJobFinishedIdempotency) {
           EXPECT_TRUE(status.ok());
           promise.set_value(true);
         });
-    promise.get_future().get();
+    (void)promise.get_future().get();
   }
 
   // Verify job is still marked as finished correctly
@@ -716,7 +736,7 @@ TEST_F(GcsJobManagerTest, TestMarkJobFinishedIdempotency) {
       [&get_promise](Status, std::function<void()>, std::function<void()>) {
         get_promise.set_value(true);
       });
-  get_promise.get_future().get();
+  (void)get_promise.get_future().get();
 
   ASSERT_EQ(all_job_info_reply.job_info_list_size(), 1);
   auto job_table_data = all_job_info_reply.job_info_list(0);
@@ -745,7 +765,7 @@ TEST_F(GcsJobManagerTest, TestNodeFailure) {
       [&promise1](Status, std::function<void()>, std::function<void()>) {
         promise1.set_value(true);
       });
-  promise1.get_future().get();
+  (void)promise1.get_future().get();
 
   auto add_job_request2 = GenAddJobRequest(job_id2, "namespace_2");
   gcs_job_manager_->HandleAddJob(
@@ -754,7 +774,7 @@ TEST_F(GcsJobManagerTest, TestNodeFailure) {
       [&promise2](Status, std::function<void()>, std::function<void()>) {
         promise2.set_value(true);
       });
-  promise2.get_future().get();
+  (void)promise2.get_future().get();
 
   rpc::GetAllJobInfoRequest all_job_info_request;
   rpc::GetAllJobInfoReply all_job_info_reply;
@@ -767,7 +787,7 @@ TEST_F(GcsJobManagerTest, TestNodeFailure) {
       [&all_job_info_promise](Status, std::function<void()>, std::function<void()>) {
         all_job_info_promise.set_value(true);
       });
-  all_job_info_promise.get_future().get();
+  (void)all_job_info_promise.get_future().get();
   for (auto job_info : all_job_info_reply.job_info_list()) {
     ASSERT_TRUE(!job_info.is_dead());
   }
@@ -788,7 +808,7 @@ TEST_F(GcsJobManagerTest, TestNodeFailure) {
         [&all_job_info_promise2](Status, std::function<void()>, std::function<void()>) {
           all_job_info_promise2.set_value(true);
         });
-    all_job_info_promise2.get_future().get();
+    (void)all_job_info_promise2.get_future().get();
 
     bool job_condition = true;
     // job1 from the current node should dead, while job2 is still alive

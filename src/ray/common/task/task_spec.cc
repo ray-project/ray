@@ -328,6 +328,10 @@ std::optional<std::string> TaskSpecification::ArgTensorTransport(size_t arg_inde
   return std::nullopt;
 }
 
+bool TaskSpecification::ArgIsMove(size_t arg_index) const {
+  return message_->args(arg_index).is_move();
+}
+
 bool TaskSpecification::UsesTensorTransport() const {
   if (message_->has_tensor_transport() && !message_->tensor_transport().empty()) {
     return true;
@@ -419,6 +423,16 @@ std::vector<rpc::ObjectReference> TaskSpecification::GetDependencies() const {
     }
   }
   return dependencies;
+}
+
+std::vector<bool> TaskSpecification::GetDependencyIsMove() const {
+  std::vector<bool> is_move;
+  for (size_t i = 0; i < NumArgs(); ++i) {
+    if (ArgByRef(i)) {
+      is_move.push_back(ArgIsMove(i));
+    }
+  }
+  return is_move;
 }
 
 const ResourceSet &TaskSpecification::GetRequiredPlacementResources() const {
@@ -707,7 +721,7 @@ std::string TaskSpecification::CallSiteString() const {
   } else {
     stream << "(deserialize task arg) ";
   }
-  stream << FunctionDescriptor()->CallSiteString();
+  stream << desc->CallSiteString();
   return stream.str();
 }
 

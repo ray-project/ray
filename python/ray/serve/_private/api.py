@@ -1,8 +1,10 @@
 import asyncio
 import inspect
 import logging
-from types import FunctionType
-from typing import Any, Dict, List, Tuple, Union
+
+# Exists on all supported versions; pyrefly mis-resolves it at python-version 3.9.
+from types import FunctionType  # pyrefly: ignore[missing-module-attribute]
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from pydantic import BaseModel
 
@@ -10,6 +12,7 @@ import ray
 from ray import ObjectRef
 from ray._common.usage import usage_lib
 from ray.actor import ActorHandle
+from ray.exceptions import RayActorError, RayTaskError
 from ray.serve._private.client import ServeControllerClient
 from ray.serve._private.constants import (
     HTTP_PROXY_TIMEOUT,
@@ -17,6 +20,7 @@ from ray.serve._private.constants import (
     SERVE_NAMESPACE,
 )
 from ray.serve._private.default_impl import get_controller_impl
+from ray.serve._private.tracing_utils import InvalidTracingConfigError
 from ray.serve.config import (
     ControllerOptions,
     HTTPOptions,
@@ -30,7 +34,7 @@ from ray.serve.context import (
 )
 from ray.serve.deployment import Application
 from ray.serve.exceptions import RayServeException
-from ray.serve.schema import LoggingConfig
+from ray.serve.schema import LoggingConfig, TracingConfig
 
 logger = logging.getLogger(SERVE_LOGGER_NAME)
 
@@ -75,10 +79,52 @@ def _check_http_options(
             )
 
 
+def _tracing_config_fields(
+    tracing_config: Union[None, dict, TracingConfig],
+) -> Optional[Dict[str, Any]]:
+    """Validate a tracing config and return only its explicitly set fields.
+
+    The controller builds the effective config from these, so omitted fields
+    default from its env vars rather than this process's.
+    """
+    if tracing_config is None:
+        return None
+    config = (
+        TracingConfig.model_validate(tracing_config)
+        if isinstance(tracing_config, dict)
+        else tracing_config
+    )
+    return config.model_dump(exclude_unset=True)
+
+
+def _check_tracing_config_unchanged(
+    client: ServeControllerClient,
+    tracing_config: Union[dict, TracingConfig],
+) -> None:
+    """Reject a tracing config that differs from the running controller's."""
+    ray.get(
+        client._controller.check_tracing_config.remote(  # type: ignore[attr-defined]
+            _tracing_config_fields(tracing_config)
+        )
+    )
+
+
+def _get_actor_init_error(error: RayActorError) -> Optional[BaseException]:
+    """Return the exception raised by the actor's __init__, if any.
+
+    Ray raises ``ActorDiedError(RayTaskError)`` for a constructor failure.
+    """
+    if not error.actor_init_failed or not error.args:
+        return None
+    task_error = error.args[0]
+    return task_error.cause if isinstance(task_error, RayTaskError) else None
+
+
 def _create_controller_and_proxy_refs(
     http_options: Union[None, dict, HTTPOptions],
     grpc_options: Union[None, dict, gRPCOptions],
     global_logging_config: Union[None, dict, LoggingConfig],
+    global_tracing_config: Union[None, dict, TracingConfig],
     controller_options: ControllerOptions,
     proxy_location: Union[None, str, ProxyLocation] = None,
     **kwargs,
@@ -136,9 +182,17 @@ def _create_controller_and_proxy_refs(
         grpc_options=grpc_options,
         global_logging_config=global_logging_config,
         proxy_location=proxy_location,
+        tracing_config_fields=_tracing_config_fields(global_tracing_config),
     )
 
-    proxy_handles = ray.get(controller.get_proxies.remote())
+    try:
+        proxy_handles: Any = ray.get(controller.get_proxies.remote())
+    except RayActorError as e:
+        # Surface an invalid tracing config as-is; re-raise anything else.
+        init_error = _get_actor_init_error(e)
+        if isinstance(init_error, InvalidTracingConfigError):
+            raise init_error from None
+        raise
     proxy_ready_refs = (
         [handle.ready.remote() for handle in proxy_handles.values()]
         if len(proxy_handles) > 0
@@ -151,6 +205,7 @@ async def serve_start_async(
     http_options: Union[None, dict, HTTPOptions] = None,
     grpc_options: Union[None, dict, gRPCOptions] = None,
     global_logging_config: Union[None, dict, LoggingConfig] = None,
+    global_tracing_config: Union[None, dict, TracingConfig] = None,
     controller_options: Union[None, dict, ControllerOptions] = None,
     proxy_location: Union[None, str, ProxyLocation] = None,
     **kwargs,
@@ -184,6 +239,11 @@ async def serve_start_async(
         )
         if http_options:
             _check_http_options(client, http_options)
+        if global_tracing_config is not None:
+            # Blocking RPC; keep it off the event loop.
+            await asyncio.to_thread(
+                _check_tracing_config_unchanged, client, global_tracing_config
+            )
         return client
 
     # Run the blocking controller-creation helper in a worker thread so its
@@ -199,6 +259,7 @@ async def serve_start_async(
         http_options,
         grpc_options,
         global_logging_config,
+        global_tracing_config,
         controller_options,
         proxy_location,
         **kwargs,
@@ -225,6 +286,7 @@ def serve_start(
     http_options: Union[None, dict, HTTPOptions] = None,
     grpc_options: Union[None, dict, gRPCOptions] = None,
     global_logging_config: Union[None, dict, LoggingConfig] = None,
+    global_tracing_config: Union[None, dict, TracingConfig] = None,
     controller_options: Union[None, dict, ControllerOptions] = None,
     proxy_location: Union[None, str, ProxyLocation] = None,
     **kwargs,
@@ -244,9 +306,10 @@ def serve_start(
               localhost. To expose Serve publicly, you probably want to set
               this to "0.0.0.0" for IPv4 or "::" for IPv6.
             - port(int): Port for HTTP server. Defaults to 8000.
-            - root_path(str): Root path to mount the serve application
-              (for example, "/serve"). All deployment routes will be prefixed
-              with this path. Defaults to "".
+            - root_path(str): ASGI root path that the serve application is
+              mounted at (for example, "/serve"), for when Serve runs behind
+              a proxy that strips this prefix before forwarding. Requests
+              reach Serve without the prefix. Defaults to "".
             - middlewares(list): A list of Starlette middlewares that will be
               applied to the HTTP servers in the cluster. Defaults to [].
             - location(str, serve.config.ProxyLocation): The deployment
@@ -269,6 +332,10 @@ def serve_start(
         global_logging_config: Optional ``LoggingConfig`` (or dict) applied as
             the default logging configuration for the Serve controller and all
             proxies/replicas in this Serve instance.
+        global_tracing_config: Optional ``TracingConfig`` (or dict) applied as
+            the default tracing configuration for the Serve controller and all
+            proxies/replicas in this Serve instance. Fixed when Serve starts;
+            changing it requires shutting down and restarting Serve.
         controller_options: Optional ``ControllerOptions`` (or dict) for the
             Serve controller actor. Currently only ``runtime_env.env_vars``
             is honored; see ``ray.serve.config.ControllerOptions``. Only
@@ -303,12 +370,15 @@ def serve_start(
         )
         if http_options:
             _check_http_options(client, http_options)
+        if global_tracing_config is not None:
+            _check_tracing_config_unchanged(client, global_tracing_config)
         return client
 
     controller, proxy_ready_refs = _create_controller_and_proxy_refs(
         http_options,
         grpc_options,
         global_logging_config,
+        global_tracing_config,
         controller_options,
         proxy_location,
         **kwargs,

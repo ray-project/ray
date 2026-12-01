@@ -12,11 +12,12 @@ import pytest
 
 import ray
 from ray.data.catalog import (
-    Catalog,
+    CatalogAccessMode,
     DatabricksUnityCatalog,
     ReaderFormat,
     ResolvedSource,
 )
+from ray.data.tests.catalog_test_utils import FakeCatalog
 
 # conftest provides ray_start_regular_shared
 from ray.data.tests.conftest import *  # noqa: F401,F403
@@ -79,11 +80,26 @@ def uc_catalog():
 
 @pytest.fixture
 def isolated_env(monkeypatch):
-    # resolve() exports vended creds to os.environ and may call ray.init.
-    # Isolate the env mutation and skip the real ray.init for unit tests.
-    monkeypatch.setattr("ray.is_initialized", lambda: True)
+    """A private copy of ``os.environ`` that must come back unchanged, and a
+    ``ray.init`` that fails if called.
+
+    ``resolve()`` must neither write vended credentials to the environment nor
+    start Ray: in the environment they override the instance role for every
+    other cloud access in the job.
+    """
     monkeypatch.setattr(os, "environ", dict(os.environ))
-    return os.environ
+    monkeypatch.setattr("ray.is_initialized", lambda: False)
+    monkeypatch.setattr(
+        "ray.init", mock.Mock(side_effect=AssertionError("resolve() started Ray"))
+    )
+
+    def snapshot():
+        # pytest itself updates PYTEST_CURRENT_TEST at each test phase.
+        return {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+
+    env_before = snapshot()
+    yield os.environ
+    assert snapshot() == env_before, "resolve() changed os.environ"
 
 
 # ---------------------------------------------------------------------------
@@ -100,46 +116,44 @@ def test_resolve_storage_aws(uc_catalog, isolated_env, reader):
         patcher.stop()
 
     assert resolved.path == "s3://bucket/path"
-    # AWS creds are exported to the environment for both readers.
-    assert isolated_env["AWS_ACCESS_KEY_ID"] == "AKIA"
-    assert isolated_env["AWS_SESSION_TOKEN"] == "token"
-    # Delta additionally gets an explicit S3FileSystem for the data scan;
-    # Parquet reads via the environment-configured filesystem.
+    # Both readers get an explicit S3FileSystem carrying the vended creds, which
+    # pickles into the read tasks; Delta also gets them in `storage_options`
+    # for deltalake's transaction log read.
+    assert isinstance(resolved.filesystem, pafs.S3FileSystem)
     if reader is ReaderFormat.DELTA:
-        assert isinstance(resolved.filesystem, pafs.S3FileSystem)
+        assert resolved.storage_options == {
+            "AWS_ACCESS_KEY_ID": "AKIA",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+            "AWS_SESSION_TOKEN": "token",
+            "AWS_REGION": "us-west-2",
+        }
     else:
-        assert resolved.filesystem is None
+        assert resolved.storage_options is None
     assert resolved.data_format is ReaderFormat.DELTA
 
 
-def test_resolve_aws_requires_region(isolated_env):
+@pytest.mark.parametrize("reader", [ReaderFormat.DELTA, ReaderFormat.PARQUET])
+def test_resolve_aws_requires_region(isolated_env, reader):
     catalog = DatabricksUnityCatalog(
         url="https://h.databricks.com", token="t"
     )  # no region
     patcher = _mock_uc_sdk()
     try:
         with pytest.raises(ValueError, match="region"):
-            catalog.resolve("main.sales.txns", reader=ReaderFormat.DELTA)
+            catalog.resolve("main.sales.txns", reader=reader)
     finally:
         patcher.stop()
 
 
-def test_resolve_initializes_ray_with_runtime_env(uc_catalog, monkeypatch):
-    # When Ray isn't running, vended creds are propagated via runtime_env.
-    monkeypatch.setattr(os, "environ", dict(os.environ))
-    monkeypatch.setattr("ray.is_initialized", lambda: False)
-    init_kwargs = {}
-    monkeypatch.setattr("ray.init", lambda **kw: init_kwargs.update(kw))
-
-    patcher = _mock_uc_sdk()
+def test_resolve_rejects_unknown_credential_type(uc_catalog, isolated_env):
+    patcher = _mock_uc_sdk(
+        creds=GenerateTemporaryTableCredentialResponse(url="s3://bucket/path")
+    )
     try:
-        uc_catalog.resolve("main.sales.txns", reader=ReaderFormat.PARQUET)
+        with pytest.raises(ValueError, match="No known credential type"):
+            uc_catalog.resolve("main.sales.txns", reader=ReaderFormat.DELTA)
     finally:
         patcher.stop()
-
-    env_vars = init_kwargs["runtime_env"]["env_vars"]
-    assert env_vars["AWS_ACCESS_KEY_ID"] == "AKIA"
-    assert env_vars["AWS_SESSION_TOKEN"] == "token"
 
 
 def test_resolve_retries_once_on_401(uc_catalog, isolated_env):
@@ -185,7 +199,7 @@ def test_resolve_iceberg(uc_catalog):
     assert ckw["header.X-Iceberg-Access-Delegation"] == "vended-credentials"
 
 
-def test_resolve_azure_sets_env(isolated_env):
+def test_resolve_azure_vends_sas_via_storage_options(isolated_env):
     catalog = DatabricksUnityCatalog(url="https://h.databricks.com", token="t")
     azure_resp = GenerateTemporaryTableCredentialResponse(
         url="abfss://c@acct.dfs.core.windows.net/path",
@@ -197,16 +211,17 @@ def test_resolve_azure_sets_env(isolated_env):
     finally:
         patcher.stop()
 
-    # Azure creds flow via the environment (read by both pyarrow and the
-    # deltalake object_store log reader); no filesystem/storage_options.
+    # There is no picklable pyarrow Azure filesystem to build a SAS into, so the
+    # credential travels to the read tasks in `storage_options` -- a plain dict
+    # that pickles with the read plan. It's not written to the environment.
     assert resolved.filesystem is None
-    assert resolved.storage_options is None
-    assert isolated_env["AZURE_STORAGE_SAS_TOKEN"] == "sv=2021&sig=abc"
+    assert resolved.storage_options == {"azure_storage_sas_token": "sv=2021&sig=abc"}
+    assert "AZURE_STORAGE_SAS_TOKEN" not in isolated_env
 
 
 def test_resolve_azure_strips_leading_question_mark(isolated_env):
     # UC may return the SAS as a full query string ("?sv=..."); the leading "?"
-    # must be stripped for AZURE_STORAGE_SAS_TOKEN.
+    # must be stripped for deltalake's `storage_options`.
     catalog = DatabricksUnityCatalog(url="https://h.databricks.com", token="t")
     azure_resp = GenerateTemporaryTableCredentialResponse(
         url="abfss://c@acct.dfs.core.windows.net/path",
@@ -214,11 +229,75 @@ def test_resolve_azure_strips_leading_question_mark(isolated_env):
     )
     patcher = _mock_uc_sdk(creds=azure_resp)
     try:
-        catalog.resolve("main.sales.txns", reader=ReaderFormat.DELTA)
+        resolved = catalog.resolve("main.sales.txns", reader=ReaderFormat.DELTA)
     finally:
         patcher.stop()
 
-    assert isolated_env["AZURE_STORAGE_SAS_TOKEN"] == "sv=2021&sig=abc"
+    assert resolved.storage_options == {"azure_storage_sas_token": "sv=2021&sig=abc"}
+
+
+def _azure_parquet_resolve(isolated_env):
+    """Resolve an Azure Parquet table that vends a SAS credential."""
+    catalog = DatabricksUnityCatalog(url="https://h.databricks.com", token="t")
+    azure_resp = GenerateTemporaryTableCredentialResponse(
+        url="abfss://c@acct.dfs.core.windows.net/path",
+        azure_user_delegation_sas=AzureUserDelegationSas(sas_token="sv=2021&sig=abc"),
+    )
+    patcher = _mock_uc_sdk(data_source_format="PARQUET", creds=azure_resp)
+    try:
+        return catalog.resolve("main.sales.txns", reader=ReaderFormat.PARQUET)
+    finally:
+        patcher.stop()
+
+
+def test_resolve_azure_parquet_builds_filesystem(isolated_env):
+    # The Parquet branch builds an explicit AzureFileSystem carrying the SAS --
+    # `read_parquet` is filesystem-only, so that is the channel that has to be
+    # populated.
+    resolved = _azure_parquet_resolve(isolated_env)
+
+    assert isinstance(resolved.filesystem, pafs.AzureFileSystem)
+    # The `<container>@<account>.dfs.core.windows.net` authority must be gone:
+    # pyarrow only parses that form when it builds the filesystem from the URI
+    # itself, and here we are handing it one, so the authority would be taken as
+    # part of the path and the read would 404.
+    assert resolved.path == "abfs://c/path"
+    # storage_options is still populated for readers that take it.
+    assert resolved.storage_options == {"azure_storage_sas_token": "sv=2021&sig=abc"}
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        (
+            "abfss://cont@acct.dfs.core.windows.net/a/b",
+            ("acct", "cont", "a/b"),
+        ),
+        ("abfs://cont@acct.dfs.core.windows.net/x", ("acct", "cont", "x")),
+        # Table at the container root: no key.
+        ("abfss://cont@acct.dfs.core.windows.net/", ("acct", "cont", "")),
+    ],
+)
+def test_parse_azure_url(url, expected):
+    from ray.data.catalog import _parse_azure_url
+
+    assert _parse_azure_url(url) == expected
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # No account authority -- nothing to take the account name from.
+        "abfss://container/path",
+        "s3://bucket/key",
+        "https://acct.dfs.core.windows.net/cont/path",
+    ],
+)
+def test_parse_azure_url_rejects_unexpected_shapes(url):
+    from ray.data.catalog import _parse_azure_url
+
+    with pytest.raises(ValueError):
+        _parse_azure_url(url)
 
 
 def _gcp_resp():
@@ -259,16 +338,10 @@ def test_resolve_gcp_delta_raises(uc_catalog, isolated_env):
 # ---------------------------------------------------------------------------
 
 
-class _FakeCatalog(Catalog):
-    """Returns a pre-baked ResolvedSource; records the reader it was asked for."""
-
-    def __init__(self, resolved):
-        self._resolved = resolved
-        self.calls = []
-
-    def resolve(self, table, *, reader):
-        self.calls.append((table, reader))
-        return self._resolved
+# Defined in an importable module rather than here so it survives pickling to a
+# Ray worker -- ``write_delta`` ships the catalog to its write tasks, and a class
+# defined in a pytest module can't be imported back by name there.
+_FakeCatalog = FakeCatalog
 
 
 def test_read_parquet_with_catalog(ray_start_regular_shared, tmp_path):
@@ -279,7 +352,9 @@ def test_read_parquet_with_catalog(ray_start_regular_shared, tmp_path):
     ds = ray.data.read_parquet("main.db.tbl", catalog=catalog)
 
     assert sorted(r["id"] for r in ds.take_all()) == [1, 2, 3]
-    assert catalog.calls == [("main.db.tbl", ReaderFormat.PARQUET)]
+    assert catalog.calls == [
+        ("main.db.tbl", ReaderFormat.PARQUET, CatalogAccessMode.READ)
+    ]
 
 
 @pytest.mark.parametrize("reader", ["parquet", "delta"])
@@ -313,7 +388,9 @@ def test_read_delta_with_catalog(ray_start_regular_shared, tmp_path):
     ds = ray.data.read_delta("main.db.tbl", catalog=catalog)
 
     assert sorted(r["id"] for r in ds.take_all()) == [1, 2, 3]
-    assert catalog.calls == [("main.db.tbl", ReaderFormat.DELTA)]
+    assert catalog.calls == [
+        ("main.db.tbl", ReaderFormat.DELTA, CatalogAccessMode.READ)
+    ]
 
 
 def test_read_iceberg_uses_catalog_resolved_kwargs():
@@ -327,7 +404,9 @@ def test_read_iceberg_uses_catalog_resolved_kwargs():
 
     _, kwargs = ds_cls.call_args
     assert kwargs["catalog_kwargs"] == {"type": "rest", "uri": "u", "token": "tk"}
-    assert catalog.calls == [("main.db.tbl", ReaderFormat.ICEBERG)]
+    assert catalog.calls == [
+        ("main.db.tbl", ReaderFormat.ICEBERG, CatalogAccessMode.READ)
+    ]
 
 
 def test_read_iceberg_explicit_catalog_kwargs_take_precedence():
@@ -345,6 +424,228 @@ def test_read_iceberg_explicit_catalog_kwargs_take_precedence():
     _, kwargs = ds_cls.call_args
     assert kwargs["catalog_kwargs"] == {"type": "sql", "uri": "explicit"}
     assert catalog.calls == []  # catalog was not consulted
+
+
+# ---------------------------------------------------------------------------
+# CatalogAccessMode + write-mode credential vending
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode,expected_op",
+    [(CatalogAccessMode.READ, "READ"), (CatalogAccessMode.WRITE, "READ_WRITE")],
+)
+def test_access_mode_maps_to_databricks_table_op(mode, expected_op):
+    from databricks.sdk.service.catalog import TableOperation
+
+    assert mode.as_databricks_table_op() == TableOperation[expected_op]
+
+
+@pytest.mark.parametrize(
+    "mode,expected_op",
+    [(CatalogAccessMode.READ, "READ"), (CatalogAccessMode.WRITE, "READ_WRITE")],
+)
+def test_resolve_requests_operation_for_mode(
+    uc_catalog, isolated_env, mode, expected_op
+):
+    # resolve() must vend credentials for the requested access mode.
+    from databricks.sdk.service.catalog import TableOperation
+
+    client = mock.MagicMock()
+    client.tables.get.return_value = TableInfo(
+        table_id="tid-123", data_source_format=DataSourceFormat("DELTA")
+    )
+    gen = client.temporary_table_credentials.generate_temporary_table_credentials
+    gen.return_value = AWS_RESP
+    with mock.patch.object(
+        DatabricksUnityCatalog, "_workspace_client", return_value=client
+    ):
+        uc_catalog.resolve("main.sales.txns", reader=ReaderFormat.PARQUET, mode=mode)
+
+    assert gen.call_args.kwargs["operation"] == TableOperation[expected_op]
+
+
+def test_resolve_write_mode_builds_aws_filesystem(uc_catalog, isolated_env):
+    # WRITE builds an explicit S3FileSystem (as READ does) so the vended
+    # session token travels with the pickled datasink to the write workers.
+    patcher = _mock_uc_sdk()
+    try:
+        resolved = uc_catalog.resolve(
+            "main.sales.txns", reader=ReaderFormat.PARQUET, mode=CatalogAccessMode.WRITE
+        )
+    finally:
+        patcher.stop()
+
+    assert isinstance(resolved.filesystem, pafs.S3FileSystem)
+
+
+# ---------------------------------------------------------------------------
+# Writer integration via a fake catalog (no network)
+# ---------------------------------------------------------------------------
+
+
+def test_write_parquet_with_catalog(ray_start_regular_shared, tmp_path):
+    # write_parquet resolves the table identifier on the driver and writes to the
+    # catalog-resolved physical location, requesting WRITE access. The location is
+    # pre-created and try_create_dir=False, since a catalog write targets an
+    # existing location (try_create_dir=True with a catalog is rejected).
+    out = str(tmp_path / "out")
+    os.makedirs(out)
+    catalog = _FakeCatalog(ResolvedSource(path=out))
+    ray.data.range(3).write_parquet(
+        "main.db.tbl", catalog=catalog, try_create_dir=False
+    )
+
+    assert catalog.calls == [
+        ("main.db.tbl", ReaderFormat.PARQUET, CatalogAccessMode.WRITE)
+    ]
+    ds = ray.data.read_parquet(out)
+    assert sorted(r["id"] for r in ds.take_all()) == [0, 1, 2]
+
+
+def test_write_parquet_catalog_rejects_try_create_dir(ray_start_regular_shared):
+    # try_create_dir=True (the default) with a catalog is rejected: the catalog
+    # targets an existing location, and directory creation on object storage needs
+    # bucket-level access the vended, prefix-scoped credentials may not have.
+    catalog = _FakeCatalog(ResolvedSource(path="s3://bucket/prefix"))
+    with pytest.raises(ValueError, match="try_create_dir"):
+        ray.data.range(1).write_parquet("main.db.tbl", catalog=catalog)
+    assert catalog.calls == []  # rejected before the catalog is consulted
+
+
+def test_write_parquet_catalog_rejects_filesystem(ray_start_regular_shared):
+    # Passing both `filesystem` and `catalog` is rejected — the catalog resolves
+    # the filesystem itself with the appropriate credentials.
+    catalog = _FakeCatalog(
+        ResolvedSource(path="s3://bucket/prefix", filesystem=pafs.LocalFileSystem())
+    )
+    with pytest.raises(ValueError, match="filesystem"):
+        ray.data.range(1).write_parquet(
+            "main.db.tbl",
+            catalog=catalog,
+            try_create_dir=False,
+            filesystem=pafs.LocalFileSystem(),
+        )
+
+
+def test_write_iceberg_uses_catalog_resolved_kwargs(ray_start_regular_shared):
+    catalog = _FakeCatalog(
+        ResolvedSource(
+            catalog_kwargs={"type": "rest", "uri": "u", "token": "tk"},
+            table_identifier="db.tbl",
+        )
+    )
+    with mock.patch("ray.data.dataset.IcebergDatasink") as ds_cls, mock.patch.object(
+        ray.data.Dataset, "write_datasink"
+    ):
+        ray.data.range(1).write_iceberg("main.db.tbl", catalog=catalog)
+
+    _, kwargs = ds_cls.call_args
+    assert kwargs["catalog_kwargs"] == {"type": "rest", "uri": "u", "token": "tk"}
+    assert kwargs["table_identifier"] == "db.tbl"
+    assert catalog.calls == [
+        ("main.db.tbl", ReaderFormat.ICEBERG, CatalogAccessMode.WRITE)
+    ]
+
+
+def test_write_iceberg_rejects_catalog_kwargs_with_catalog(ray_start_regular_shared):
+    # Passing both `catalog` and `catalog_kwargs` is rejected.
+    catalog = _FakeCatalog(ResolvedSource(catalog_kwargs={"type": "rest", "uri": "u"}))
+    with pytest.raises(ValueError, match="catalog_kwargs"):
+        ray.data.range(1).write_iceberg(
+            "main.db.tbl",
+            catalog=catalog,
+            catalog_kwargs={"type": "sql", "uri": "explicit"},
+        )
+    assert catalog.calls == []  # rejected before the catalog is consulted
+
+
+def test_write_delta_with_catalog(ray_start_regular_shared, tmp_path):
+    # write_delta resolves the table identifier on the driver and writes to the
+    # catalog-resolved physical location, requesting WRITE access.
+    deltalake = pytest.importorskip("deltalake")  # noqa: F841
+    out = str(tmp_path / "delta-out")
+    catalog = _FakeCatalog(ResolvedSource(path=out))
+
+    ray.data.range(3).write_delta("main.db.tbl", catalog=catalog)
+
+    assert catalog.calls == [
+        ("main.db.tbl", ReaderFormat.DELTA, CatalogAccessMode.WRITE)
+    ]
+    ds = ray.data.read_delta(out)
+    assert sorted(r["id"] for r in ds.take_all()) == [0, 1, 2]
+
+
+def test_write_delta_catalog_rejects_filesystem(ray_start_regular_shared):
+    # Passing both `filesystem` and `catalog` is rejected, matching write_parquet:
+    # a silent credential swap is a bigger hazard on a write than on a read.
+    catalog = _FakeCatalog(ResolvedSource(path="s3://bucket/prefix"))
+    with pytest.raises(ValueError, match="filesystem"):
+        ray.data.range(1).write_delta(
+            "main.db.tbl", catalog=catalog, filesystem=pafs.LocalFileSystem()
+        )
+
+
+def test_write_delta_catalog_merges_storage_options_user_wins(
+    ray_start_regular_shared, tmp_path
+):
+    # The catalog supplies defaults; the caller's own storage_options override
+    # them. Asserted on the datasink rather than end-to-end, since the merged
+    # dict is what gets forwarded to deltalake.
+    out = str(tmp_path / "delta-out")
+    catalog = _FakeCatalog(
+        ResolvedSource(
+            path=out,
+            storage_options={
+                "AWS_SESSION_TOKEN": "catalog-token",
+                "AWS_REGION": "catalog-region",
+            },
+        )
+    )
+
+    with mock.patch(
+        "ray.data.dataset.DeltaDatasink"
+    ) as datasink_cls, mock.patch.object(ray.data.Dataset, "write_datasink"):
+        ray.data.range(1).write_delta(
+            "main.db.tbl",
+            catalog=catalog,
+            storage_options={"AWS_REGION": "user-region"},
+        )
+
+    _, kwargs = datasink_cls.call_args
+    assert kwargs["storage_options"] == {
+        "AWS_SESSION_TOKEN": "catalog-token",
+        "AWS_REGION": "user-region",
+    }
+    # The caller's original values are threaded through separately so a later
+    # credential refresh re-merges against them rather than the merged dict.
+    assert kwargs["user_storage_options"] == {"AWS_REGION": "user-region"}
+
+
+def test_write_delta_with_unity_catalog_builds_s3_filesystem(uc_catalog, monkeypatch):
+    # The real DatabricksUnityCatalog (SDK mocked, no workspace hit) must hand
+    # write_delta an S3FileSystem carrying the vended session token. That
+    # explicit filesystem is the AWS-shaped signal a worker uses to decide a
+    # credential refresh is safe -- see DeltaDatasink._can_refresh_worker_credentials.
+    # Ray Data would start Ray for `ray.data.range`; the write itself is mocked.
+    monkeypatch.setattr("ray.is_initialized", lambda: True)
+    patcher = _mock_uc_sdk(storage_location="s3://bucket/tbl")
+    try:
+        with mock.patch(
+            "ray.data.dataset.DeltaDatasink"
+        ) as datasink_cls, mock.patch.object(ray.data.Dataset, "write_datasink"):
+            ray.data.range(1).write_delta("main.sales.txns", catalog=uc_catalog)
+    finally:
+        patcher.stop()
+
+    _, kwargs = datasink_cls.call_args
+    assert isinstance(kwargs["filesystem"], pafs.S3FileSystem)
+    # The driver's Delta commit reads these, not the environment.
+    assert kwargs["storage_options"]["AWS_SESSION_TOKEN"] == "token"
+    assert kwargs["storage_options"]["AWS_REGION"] == "us-west-2"
+    assert kwargs["catalog"] is uc_catalog
+    # The identifier, not the resolved physical path -- a refresh re-resolves it.
+    assert kwargs["table_identifier"] == "main.sales.txns"
 
 
 # ---------------------------------------------------------------------------

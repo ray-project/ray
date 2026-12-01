@@ -20,7 +20,10 @@ SHUFFLE_ALL_TO_ALL_OPS = [
 def test_debug_limit_shuffle_execution_to_num_blocks(
     ray_start_regular, restore_data_context, configure_shuffle_method, shuffle_op
 ):
-    if configure_shuffle_method == ShuffleStrategy.HASH_SHUFFLE:
+    if configure_shuffle_method in (
+        ShuffleStrategy.HASH_SHUFFLE,
+        ShuffleStrategy.SHUFFLE_V2,
+    ):
         pytest.skip("Not supported by hash-shuffle")
 
     shuffle_fn = shuffle_op
@@ -46,6 +49,12 @@ def test_sort_object_ref_warnings(
     propagate_logs,
     caplog,
 ):
+    ctx = DataContext.get_current()
+    if (
+        configure_shuffle_method == ShuffleStrategy.SHUFFLE_V2
+        and ctx.use_disk_based_hash_shuffle
+    ):
+        pytest.skip("Driver-memory estimates are emitted by the legacy all-to-all op")
     # Test that we warn iff expected driver memory usage from
     # storing ObjectRefs is higher than the configured
     # threshold.
@@ -79,6 +88,12 @@ def test_sort_inlined_objects_warnings(
     propagate_logs,
     caplog,
 ):
+    ctx = DataContext.get_current()
+    if (
+        configure_shuffle_method == ShuffleStrategy.SHUFFLE_V2
+        and ctx.use_disk_based_hash_shuffle
+    ):
+        pytest.skip("Driver-memory estimates are emitted by the legacy all-to-all op")
     # Test that we warn iff expected driver memory usage from
     # storing tiny Ray objects on driver heap is higher than
     # the configured threshold.

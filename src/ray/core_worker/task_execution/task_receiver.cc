@@ -160,6 +160,7 @@ void TaskReceiver::BeginActorTaskArgsFetch(const rpc::PushTaskRequest &request) 
   // attempt number.
   // So no two BeginArgsFetch/MarkReady calls ever collide on the same key.
   waiter_.BeginArgsFetch(dependencies,
+                         task_spec.GetDependencyIsMove(),
                          TaskAttempt{task_spec.TaskId(), task_spec.AttemptNumber()});
 }
 
@@ -213,6 +214,7 @@ void TaskReceiver::QueueTaskForExecution(rpc::PushTaskRequest request,
                                  task_execution_service_,
                                  waiter_,
                                  task_event_buffer_,
+                                 ray_task_event_recorder_,
                                  pool_manager_,
                                  fiber_state_manager_,
                                  is_asyncio_,
@@ -225,6 +227,7 @@ void TaskReceiver::QueueTaskForExecution(rpc::PushTaskRequest request,
                                  task_execution_service_,
                                  waiter_,
                                  task_event_buffer_,
+                                 ray_task_event_recorder_,
                                  pool_manager_,
                                  RayConfig::instance()
                                      .actor_scheduling_queue_max_reorder_wait_seconds(),
