@@ -390,21 +390,47 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     assert handle["schema"] == blocks[0].schema
 
 
-def test_disk_sort_run_chunk_rows():
-    """Chunks are about 1/8 of a partition's share of the run, within the
-    64 KiB floor and the block size cap."""
-    chunk_rows = disk_shuffle_tasks._sort_run_chunk_rows
-    kib = 1024
-    # 8 MiB run, 4 partitions: 8 MiB / 32 = 256 KiB chunks of 1 KiB rows.
-    assert chunk_rows(8192, 8192 * kib, 4, 128 * 1024 * kib) == 256
-    # A small run hits the floor: 64 KiB chunks.
-    assert chunk_rows(8192, 512 * kib, 4, 128 * 1024 * kib) == 1024
-    # A huge run hits the cap.
-    assert chunk_rows(8192, 8192 * kib, 1, 1024 * kib) == 1024
-    assert chunk_rows(5, 0, 4, 1024 * kib) == 5
-    assert chunk_rows(0, 0, 4, 1024 * kib) == 1
-    # No block size cap (target_max_block_size=None): the 1/8 rule alone.
-    assert chunk_rows(8192, 8192 * kib, 1, None) == 1024
+def test_disk_sort_run_chunks_bound_reducer_over_fetch(tmp_path):
+    """A run is cut into about ``_SORT_RUN_CHUNKS_PER_PARTITION`` chunks per
+    partition share, so wherever the boundaries land a reducer decodes at most
+    its share plus the two chunks straddling them, never the whole run."""
+    sort_key = SortKey("k")
+    num_partitions = 4
+    num_rows = 128 * 1024  # 1 MiB of int64 keys, 256 KiB per share.
+    keys = list(range(num_rows))
+    random.Random(0).shuffle(keys)
+    handle = _write_sort_run(
+        [pa.table({"k": keys})],
+        sort_key,
+        str(tmp_path),
+        num_partitions=num_partitions,
+        max_chunk_bytes=None,
+    )
+    chunk_rows = handle["chunk_num_rows"]
+    per_share = disk_shuffle_tasks._SORT_RUN_CHUNKS_PER_PARTITION
+    assert len(chunk_rows) == num_partitions * per_share
+
+    share = num_rows // num_partitions
+    for lower in range(0, num_rows - share, num_rows // 16):
+        selector = _KeyRangeSources(sort_key, (lower,), (lower + share,))
+        fetched = _read_chunks(handle, selector.ranges_for(handle))
+        assert sum(t.num_rows for t in fetched) <= share + 2 * chunk_rows.max()
+        assert sum(t.num_rows for t in selector.trim(fetched)) == share
+
+    # A run below the chunk floor is one chunk; a cap bounds the chunk size.
+    small = _write_sort_run(
+        [pa.table({"k": keys[:1024]})], sort_key, str(tmp_path), map_id=1
+    )
+    assert len(small["chunk_num_rows"]) == 1
+    capped = _write_sort_run(
+        [pa.table({"k": keys})],
+        sort_key,
+        str(tmp_path),
+        map_id=2,
+        num_partitions=num_partitions,
+        max_chunk_bytes=64 * 1024,
+    )
+    assert capped["chunk_decoded_bytes"].max() <= 64 * 1024
 
 
 @pytest.mark.parametrize(

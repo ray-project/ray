@@ -85,7 +85,7 @@ _DEFAULT_FETCH_THREADS = 16
 
 # Chunks per partition share of a sorted run: more chunks mean less over-fetch
 # (at most two partial chunks per run), fewer mean fewer IPC decodes per reducer.
-_SORT_RUN_CHUNKS_PER_PARTITION = 8
+_SORT_RUN_CHUNKS_PER_PARTITION = 2
 _SORT_RUN_MIN_CHUNK_BYTES = 64 * 1024
 
 
