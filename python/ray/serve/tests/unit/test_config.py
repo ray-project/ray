@@ -989,7 +989,7 @@ class TestReplicaConfig:
             ReplicaConfig.create(Class, topology_spread={"label_key": "a"})
         with pytest.raises(TypeError, match="must be a dictionary"):
             ReplicaConfig.create(Class, topology_spread=["ray.io/node-id"])
-        with pytest.raises(ValueError, match="unknown keys"):
+        with pytest.raises(ValueError, match="max_skew"):
             ReplicaConfig.create(
                 Class,
                 topology_spread=[
@@ -997,13 +997,13 @@ class TestReplicaConfig:
                 ],
             )
         for label_key in (None, "", 3):
-            with pytest.raises(ValueError, match="non-empty string label_key"):
+            with pytest.raises(ValueError, match="label_key"):
                 ReplicaConfig.create(
                     Class,
                     topology_spread=[{"label_key": label_key, "min_domains": 2}],
                 )
         for min_domains in (None, 0, -1, 1.5, True):
-            with pytest.raises(ValueError, match="positive integer"):
+            with pytest.raises(ValueError, match="min_domains"):
                 ReplicaConfig.create(
                     Class,
                     topology_spread=[

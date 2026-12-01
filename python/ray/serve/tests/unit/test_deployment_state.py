@@ -1513,6 +1513,19 @@ def test_outdated_replicas_reach_the_scheduler(mock_deployment_state_manager):
     assert reported[TEST_DEPLOYMENT_ID] == old_replicas
 
 
+def test_user_config_redeploy_has_no_outdated_replicas(mock_deployment_state_manager):
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+    ds = _deploy_running(
+        dsm, TEST_DEPLOYMENT_ID, num_replicas=2, version="1", user_config={"a": 1}
+    )
+    info_2, _ = deployment_info(num_replicas=2, version="1", user_config={"a": 2})
+    assert dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
+
+    assert all(r.version != ds.target_version for r in ds._replicas.get())
+    assert ds.get_outdated_replica_ids() == set()
+
+
 def test_redeploy_different_num_replicas(mock_deployment_state_manager):
     """Tests status changes when redeploying with different num_replicas.
 

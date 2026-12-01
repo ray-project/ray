@@ -4570,14 +4570,23 @@ class TestMinReplicaNodes:
 
 
 class TestRolloutFloors:
-    def test_outdated_replicas_dont_cover_a_floor(self):
+    @staticmethod
+    def _add(scheduler, d_id, name, node_id, launching):
+        replica_id = ReplicaID(name, d_id)
+        if launching:
+            scheduler._on_replica_launching(replica_id, target_node_id=node_id)
+        else:
+            scheduler.on_replica_running(replica_id, node_id)
+
+    @pytest.mark.parametrize("launching", [False, True])
+    def test_outdated_replicas_dont_cover_a_floor(self, launching):
         a1, b1 = _hex(1), _hex(2)
         scheduler, d_id = _rules_scheduler(
             {a1: (4, {ZONE: "a"}), b1: (4, {ZONE: "b"})},
             [MinTopologyDomainsConstraint(ZONE, 2)],
         )
         scheduler.on_replica_running(ReplicaID("new_a", d_id), a1)
-        scheduler.on_replica_running(ReplicaID("old_b", d_id), b1)
+        self._add(scheduler, d_id, "old_b", b1, launching)
 
         assert _place(scheduler, d_id, ["r1"]) == {"r1": a1}
 
@@ -4585,7 +4594,8 @@ class TestRolloutFloors:
         scheduler.on_replicas_outdated(d_id, {ReplicaID("old_b", d_id)})
         assert _place(scheduler, d_id, ["r2"]) == {"r2": b1}
 
-    def test_stopping_an_outdated_replica_is_never_refused(self):
+    @pytest.mark.parametrize("launching", [False, True])
+    def test_stopping_an_outdated_replica_is_never_refused(self, launching):
         n1, n2 = _hex(1), _hex(2)
         scheduler, d_id = _rules_scheduler(
             {n1: (4, {}), n2: (4, {})},
@@ -4593,25 +4603,26 @@ class TestRolloutFloors:
         )
         scheduler.on_replica_running(ReplicaID("a", d_id), n1)
         scheduler.on_replica_running(ReplicaID("b", d_id), n1)
-        scheduler.on_replica_running(ReplicaID("old", d_id), n2)
+        self._add(scheduler, d_id, "old", n2, launching)
         scheduler.on_replicas_outdated(d_id, {ReplicaID("old", d_id)})
 
         assert _downscale(scheduler, d_id, 1) == {ReplicaID("old", d_id)}
 
-    def test_downscale_keeps_the_new_version_spread(self):
+    @pytest.mark.parametrize("launching", [False, True])
+    def test_downscale_keeps_the_new_version_spread(self, launching):
         n1, n2, n3 = _hex(1), _hex(2), _hex(3)
         scheduler, d_id = _rules_scheduler(
             {n1: (8, {}), n2: (8, {}), n3: (8, {})},
             [MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 3)],
         )
         for name, node_id in (
-            ("new_1", n1),
             ("old_1", n1),
             ("old_2", n1),
+            ("new_1", n1),
             ("new_2", n2),
             ("new_3", n3),
         ):
-            scheduler.on_replica_running(ReplicaID(name, d_id), node_id)
+            self._add(scheduler, d_id, name, node_id, launching)
         outdated = {ReplicaID("old_1", d_id), ReplicaID("old_2", d_id)}
         scheduler.on_replicas_outdated(d_id, outdated)
 

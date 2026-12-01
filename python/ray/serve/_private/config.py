@@ -672,9 +672,6 @@ def handle_num_replicas_auto(
     return max_ongoing_requests, autoscaling_config
 
 
-TOPOLOGY_SPREAD_RULE_KEYS = frozenset({"label_key", "min_domains"})
-
-
 def topology_spread_to_dicts(
     topology_spread: Optional[List[Union[TopologySpread, Dict[str, Any]]]],
 ) -> Optional[List[Dict[str, Any]]]:
@@ -991,29 +988,7 @@ class ReplicaConfig:
                     f"topology_spread rule at index {i} must be a dictionary. "
                     f"Got: {type(rule)}."
                 )
-            unknown = set(rule) - TOPOLOGY_SPREAD_RULE_KEYS
-            if unknown:
-                raise ValueError(
-                    f"topology_spread rule at index {i} has unknown keys "
-                    f"{sorted(unknown)}. Allowed keys: "
-                    f"{sorted(TOPOLOGY_SPREAD_RULE_KEYS)}."
-                )
-            label_key = rule.get("label_key")
-            if not isinstance(label_key, str) or not label_key:
-                raise ValueError(
-                    f"topology_spread rule at index {i} needs a non-empty "
-                    f"string label_key. Got: {label_key!r}."
-                )
-            min_domains = rule.get("min_domains")
-            if (
-                not isinstance(min_domains, int)
-                or isinstance(min_domains, bool)
-                or min_domains < 1
-            ):
-                raise ValueError(
-                    f"topology_spread rule at index {i} needs min_domains to be "
-                    f"a positive integer. Got: {min_domains!r}."
-                )
+            TopologySpread.model_validate(rule, strict=True)
 
     def _validate_placement_group_options(self) -> None:
         if self.placement_group_strategy is not None:
