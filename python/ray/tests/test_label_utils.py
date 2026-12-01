@@ -289,6 +289,10 @@ def test_validate_label_selector(label_selector, expected_error):
         ("exists(a)", "Invalid label selector value"),
         ("!!exists()", "Invalid label selector value"),
         ("in(exists())", "Invalid label selector value"),
+        ("(a,b)", "Invalid label selector value"),
+        ("!(a,b)", "Invalid label selector value"),
+        ("in(a,b),(c)", "Invalid label selector value"),
+        ("!!in(a,b)", "Invalid label selector value"),
     ],
     ids=[
         "spot",
@@ -317,6 +321,10 @@ def test_validate_label_selector(label_selector, expected_error):
         "exists-with-value",
         "double-not-exists",
         "exists-inside-in",
+        "list-without-operator",
+        "negated-list-without-operator",
+        "second-list-without-operator",
+        "double-not-in",
     ],
 )
 def test_validate_label_selector_value(selector, expected_error):

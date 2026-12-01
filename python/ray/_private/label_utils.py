@@ -33,12 +33,12 @@ OPERATOR_PATTERN = "|".join([re.escape(operator) for operator in LABEL_OPERATORS
 
 # Pattern for one label selector expression: an optional "!", then `exists()`, a label
 # value, or an operator with a list of label values.
-LABEL_SELECTOR_EXPRESSION = rf"!?(?:exists\(\)|(?:{OPERATOR_PATTERN})?\({LABEL_REGEX.pattern}(?:, ?{LABEL_REGEX.pattern})*\)|{LABEL_REGEX.pattern})"
+LABEL_SELECTOR_EXPRESSION = rf"!?(?:exists\(\)|(?:{OPERATOR_PATTERN})\({LABEL_REGEX.pattern}(?:, ?{LABEL_REGEX.pattern})*\)|{LABEL_REGEX.pattern})"
 
 # Regex to match a label selector value: one or more expressions separated by commas
 # Examples:
 #   Valid matches: "spot", "!GPU", "213521", "in(A123, B456, C789)", "!in(spot, on-demand)", "valid-value", "in(a,b),!c", "exists(),!in(a,b)"
-#   Invalid matches: "-spot", "spot_", "in()", "in(spot,", "in(H100, TPU!GPU)", "!!!in(H100, TPU)", "in(a,b),", "exists(a)"
+#   Invalid matches: "-spot", "spot_", "in()", "in(spot,", "in(H100, TPU!GPU)", "!!!in(H100, TPU)", "in(a,b),", "exists(a)", "(a,b)"
 LABEL_SELECTOR_REGEX = re.compile(
     rf"^{LABEL_SELECTOR_EXPRESSION}(?:,{LABEL_SELECTOR_EXPRESSION})*$"
 )
