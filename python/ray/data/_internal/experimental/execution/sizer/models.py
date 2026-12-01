@@ -69,9 +69,10 @@ class TickCapacitySnapshot:
     # the coordinator shrank our slice, or a node is draining. scale_where
     # sheds exactly enough actors to erase it.
     nodes_to_reclaim: Dict[NodeIdStr, ExecutionResources] = field(default_factory=dict)
-    # How many constrained ops can use each node (lower = less contended).
+    # How contended each node is (lower = less contended): the sum, over the
+    # constrained ops that can use it, of 1 / (number of nodes the op can use).
     # Drives grant order and the placement tie-break.
-    constrained_op_count_by_node: Dict[NodeIdStr, int] = field(default_factory=dict)
+    constrained_op_count_by_node: Dict[NodeIdStr, float] = field(default_factory=dict)
     # Static-PG ops size against their PG's bundles, not the free map: each
     # bundle is a slot an actor must fit inside, like a node. Free = bundle
     # shape minus the PG ops' held actors (see
