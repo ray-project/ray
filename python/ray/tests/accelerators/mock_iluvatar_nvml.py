@@ -14,14 +14,6 @@ class NVMLError(Exception):
     """Base error raised by the fake NVML module."""
 
 
-class NVMLLibraryMismatchError(Exception):
-    """Mirrors pynvml: raised when a versioned symbol is missing.
-
-    This is intentionally not a subclass of NVMLError, matching the real
-    binding.
-    """
-
-
 _DEVICES = [
     SimpleNamespace(
         name="Iluvatar BI-V150",

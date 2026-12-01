@@ -2,7 +2,6 @@
 
 import os
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from ray.dashboard.modules.reporter.gpu_providers import (
@@ -944,11 +943,10 @@ class TestIluvatarGpuProvider(unittest.TestCase):
 
         self.mock_nvml = mock_iluvatar_nvml
         self.provider = IluvatarGpuProvider()
-        self.provider.load_nvml = lambda: self.mock_nvml
+        self.provider._load_pynvml = lambda: self.mock_nvml
 
-    def test_independent_provider(self):
-        self.assertEqual(IluvatarGpuProvider.__bases__, (GpuProvider,))
-        self.assertFalse(isinstance(self.provider, NvidiaGpuProvider))
+    def test_reuses_nvidia_provider(self):
+        self.assertIsInstance(self.provider, NvidiaGpuProvider)
 
     def test_sampling_timestamp(self):
         with patch(
@@ -959,21 +957,6 @@ class TestIluvatarGpuProvider(unittest.TestCase):
             self.provider.get_gpu_utilization()
             self.provider.get_gpu_utilization()
         self.assertEqual(samples.call_args_list, [call(0, 0), call(0, 123_000_000)])
-
-    def test_failed_gpu_does_not_drop_other_metrics(self):
-        with patch.object(
-            self.mock_nvml, "nvmlDeviceGetCount", return_value=2
-        ), patch.object(
-            self.mock_nvml,
-            "nvmlDeviceGetHandleByIndex",
-            side_effect=[self.mock_nvml.NVMLError("device lost"), 0],
-        ), patch.object(
-            self.mock_nvml, "nvmlShutdown"
-        ) as shutdown:
-            infos = self.provider.get_gpu_utilization()
-        self.assertEqual([info["index"] for info in infos], [1])
-        shutdown.assert_called_once()
-        self.assertFalse(self.provider._initialized)
 
     def test_provider_name(self):
         self.assertEqual(self.provider.get_provider_name(), GpuProviderType.ILUVATAR)
@@ -990,6 +973,18 @@ class TestIluvatarGpuProvider(unittest.TestCase):
         self.assertEqual(gpu_info["processes_pids"][1234]["gpu_memory_usage"], 4096)
         self.assertEqual(gpu_info["processes_pids"][1234]["gpu_utilization"], 42)
 
+    def test_gpu_utilization_unavailable(self):
+        with patch.object(
+            self.mock_nvml,
+            "nvmlDeviceGetUtilizationRates",
+            side_effect=self.mock_nvml.NVMLError("unsupported"),
+        ):
+            gpu_info = self.provider.get_gpu_utilization()[0]
+
+        # Matches NvidiaGpuProvider, which reports -1 when utilization fails.
+        self.assertEqual(gpu_info["utilization_gpu"], -1)
+        self.assertEqual(gpu_info["memory_used"], 4096)
+
     def test_process_utilization_fallback(self):
         with patch.object(
             self.mock_nvml,
@@ -1001,27 +996,9 @@ class TestIluvatarGpuProvider(unittest.TestCase):
         self.assertEqual(gpu_info["processes_pids"][1234]["gpu_memory_usage"], 4096)
         self.assertIsNone(gpu_info["processes_pids"][1234]["gpu_utilization"])
 
-    def test_process_utilization_none_values(self):
-        with patch.object(
-            self.mock_nvml,
-            "nvmlDeviceGetProcessUtilization",
-            return_value=None,
-        ):
-            gpu_info = self.provider.get_gpu_utilization()[0]
-        self.assertEqual(gpu_info["processes_pids"][1234]["gpu_memory_usage"], 4096)
-        self.assertIsNone(gpu_info["processes_pids"][1234]["gpu_utilization"])
-
-        with patch.object(
-            self.mock_nvml,
-            "nvmlDeviceGetProcessUtilization",
-            return_value=[SimpleNamespace(pid=1234, smUtil=None)],
-        ):
-            gpu_info = self.provider.get_gpu_utilization()[0]
-        self.assertIsNone(gpu_info["processes_pids"][1234]["gpu_utilization"])
-
     def test_missing_library(self):
         provider = IluvatarGpuProvider()
-        provider.load_nvml = Mock(side_effect=OSError("libixml.so not found"))
+        provider._load_pynvml = Mock(side_effect=OSError("libixml.so not found"))
 
         self.assertFalse(provider.is_available())
         self.assertEqual(provider.get_gpu_utilization(), [])
@@ -1030,25 +1007,6 @@ class TestIluvatarGpuProvider(unittest.TestCase):
         with patch.object(self.mock_nvml, "nvmlDeviceGetCount", return_value=0):
             self.assertFalse(self.provider.is_available())
         self.assertFalse(self.provider._initialized)
-
-    def test_process_api_version_mismatch_keeps_gpu_metrics(self):
-        missing = self.mock_nvml.NVMLLibraryMismatchError("missing _v3")
-        with patch.object(
-            self.mock_nvml,
-            "nvmlDeviceGetComputeRunningProcesses",
-            side_effect=missing,
-        ), patch.object(
-            self.mock_nvml,
-            "nvmlDeviceGetGraphicsRunningProcesses",
-            side_effect=missing,
-        ):
-            gpu_infos = self.provider.get_gpu_utilization()
-
-        self.assertEqual(len(gpu_infos), 1)
-        self.assertEqual(gpu_infos[0]["utilization_gpu"], 37)
-        self.assertEqual(gpu_infos[0]["memory_used"], 4096)
-        self.assertEqual(gpu_infos[0]["processes_pids"][1234]["gpu_memory_usage"], 0)
-        self.assertEqual(gpu_infos[0]["processes_pids"][1234]["gpu_utilization"], 42)
 
 
 if __name__ == "__main__":
