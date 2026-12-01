@@ -6320,6 +6320,8 @@ def read_iceberg(
     the files calls the catalog too. Every node then needs the driver's access
     to the catalog: network, credentials, and files such as a CA bundle.
 
+    Requires PyIceberg 0.11.0 or later.
+
     .. tip::
 
         For more details on PyIceberg, see
