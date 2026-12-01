@@ -515,20 +515,96 @@ def test_falls_back_to_v1_with_pyarrow_scan_options(
     assert opened == ([0] if deltalake_version == "1.6.6" else [0, 0])
 
 
+@pytest.fixture
+def typed_partitions_table(tmp_path) -> str:
+    """Date, timestamp, decimal, boolean and float partitions, and a null one."""
+    path = str(tmp_path / "typed")
+    ts = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    deltalake.write_deltalake(
+        path,
+        pa.table(
+            {
+                "id": [1, 2, 3],
+                "day": [datetime.date(2024, 1, 2), datetime.date(2024, 11, 20), None],
+                "ts": pa.array(
+                    [ts, ts.replace(microsecond=6), None],
+                    pa.timestamp("us", tz="UTC"),
+                ),
+                "dec": pa.array(
+                    [Decimal("1.50"), Decimal("12.25"), None], pa.decimal128(5, 2)
+                ),
+                "flag": [True, False, None],
+                "score": [0.5, 1.5, None],
+            }
+        ),
+        partition_by=["day", "ts", "dec", "flag", "score"],
+    )
+    return path
+
+
 @pytest.mark.parametrize(
-    "partition_filters",
+    "table, partition_filters",
     [
-        [("grp", "=", "a b")],
-        [("grp", "in", ["e=f", "c/d"])],
-        [("grp", "=", "")],
-        [("grp", "!=", "a b"), ("num", ">", 1)],
+        ("partitioned_table", [("grp", "=", "a b")]),
+        ("partitioned_table", [("grp", "in", ["e=f", "c/d"])]),
+        ("partitioned_table", [("grp", "=", "")]),
+        ("partitioned_table", [("grp", "!=", "a b"), ("num", ">", 1)]),
+        ("partitioned_table", [("grp", "not in", ["a b"])]),
+        ("partitioned_table", [("grp", "in", ["", "x"])]),
+        ("partitioned_table", [("grp", "not in", ["", "x"])]),
+        ("partitioned_table", [("num", "!=", "")]),
+        ("partitioned_table", [("num", "<", "10")]),
+        ("typed_partitions_table", [("day", "=", "2024-1-2")]),
+        ("typed_partitions_table", [("day", "not in", [datetime.date(2024, 1, 2)])]),
+        ("typed_partitions_table", [("ts", "=", "2024-01-02 03:04:05")]),
+        ("typed_partitions_table", [("ts", ">", "2024-01-02T03:04:05Z")]),
+        ("typed_partitions_table", [("dec", ">=", "12.25")]),
+        ("typed_partitions_table", [("flag", "!=", "TRUE")]),
     ],
-    ids=["special-characters", "in", "null", "and"],
+    ids=[
+        "special-characters",
+        "in",
+        "null",
+        "and",
+        "not-in-leaves-out-null",
+        "in-with-null",
+        "not-in-with-null",
+        "not-null",
+        "int-not-string-order",
+        "unpadded-date",
+        "date-not-in",
+        "timestamp-in-log-form",
+        "timestamp-utc",
+        "decimal",
+        "boolean",
+    ],
 )
-def test_partition_filters_match_v1(partitioned_table, partition_filters):
-    """V2 reads the files ``deltalake`` selects, as V1 does: ``''`` is the
-    null partition, and ``num`` compares as an integer."""
-    _assert_matches_v1(partitioned_table, partition_filters=partition_filters)
+def test_partition_filters_match_v1(request, table, partition_filters):
+    """V2 selects the files ``deltalake`` selects for V1: values are read as
+    the column's type, ``''`` is null, and only ``= ''`` matches a null
+    partition."""
+    path = request.getfixturevalue(table)
+    _assert_matches_v1(path, partition_filters=partition_filters)
+
+
+@pytest.mark.parametrize(
+    "partition_filters, match",
+    [
+        ([("dec", "=", "1.5")], "2 decimal places"),
+        ([("flag", "=", "1")], "not 'true' or 'false'"),
+        ([("day", "in", ["2024/01/02"])], "not a YYYY-MM-DD date"),
+        ([("ts", "=", "2024-01-02 04:04:05+01:00")], "UTC offset"),
+        ([("score", "!=", "nan")], "NaN"),
+    ],
+    ids=["decimal-scale", "boolean", "date", "utc-offset", "nan"],
+)
+def test_partition_filters_reject_unreadable_values(
+    typed_partitions_table, partition_filters, match
+):
+    """``read_delta`` raises for a value ``deltalake`` can't read, and for two
+    it misreads: it ignores a UTC offset and takes NaN as equal to anything."""
+    with pytest.raises(ValueError, match=match):
+        _read(typed_partitions_table, partition_filters=partition_filters)
 
 
 def _random_prefix_table(path: str) -> None:

@@ -7030,8 +7030,8 @@ def read_delta(
         )
         if unsupported_reason is None:
             if partition_filters is not None:
-                # Rejects what the V1 reader rejects; the V2 listing then has
-                # ``deltalake`` select the files, as V1 does.
+                # Rejects what the V1 reader rejects; the V2 listing then
+                # selects the files by deltalake's rules.
                 _delta_partition_filter_kwargs(checked_table, partition_filters)
             datasource_v2 = DeltaDatasourceV2(
                 checked_table,
