@@ -1,26 +1,26 @@
 {
     "1_1_actor_calls_async": [
-        8642.187729243917,
-        81.2263150135109
+        8854.749685756567,
+        255.3742044361707
     ],
     "1_1_actor_calls_concurrent": [
-        5606.358191098721,
-        270.4169550311988
+        5281.3543939447145,
+        119.39953405869535
     ],
     "1_1_actor_calls_sync": [
-        2004.3427290168765,
-        24.33685481061387
+        1973.7472976984457,
+        34.87537849211221
     ],
     "1_1_async_actor_calls_async": [
-        3711.9786572844655,
-        52.280071904843055
+        4023.3371257168887,
+        91.03483162084609
     ],
     "1_1_async_actor_calls_sync": [
-        1180.226787562504,
-        13.90269497557582
+        1394.0726179238618,
+        51.22360620177518
     ],
     "1_1_async_actor_calls_with_args_async": [
-        2423.1079438315005,
+        2860.1952299883487,
         54.03420669838817
     ],
     "1_n_actor_calls_async": [
@@ -28,75 +28,75 @@
         130.83558332800007
     ],
     "1_n_async_actor_calls_async": [
-        5744.861037255342,
-        163.6669999270184
+        6847.206775727884,
+        77.13901667231326
     ],
     "client__1_1_actor_calls_async": [
-        798.9158764089924,
-        15.821316723652448
+        1018.1511692988599,
+        15.92462532195243
     ],
     "client__1_1_actor_calls_concurrent": [
-        790.6652562096106,
-        6.366491006875791
+        1006.2604481674689,
+        13.150645798080664
     ],
     "client__1_1_actor_calls_sync": [
-        373.36655444459836,
-        13.352340555751434
+        463.94722444810196,
+        8.142403147826816
     ],
     "client__get_calls": [
-        951.7712893353225,
-        7.893547567141164
+        1231.4030911086547,
+        10.93815212047041
     ],
     "client__put_calls": [
-        682.9049320597111,
-        9.118525182936963
+        853.564322077933,
+        11.43240889610443
     ],
     "client__put_gigabytes": [
-        0.08861266344188751,
-        0.0004937923892742691
+        0.09589439695199967,
+        0.000356749080065311
     ],
     "client__tasks_and_get_batch": [
-        0.7472395168222761,
-        0.01288665665389475
+        0.9357372704377563,
+        0.01955121464341109
     ],
     "client__tasks_and_put_batch": [
-        10655.304940747616,
-        91.87429967246035
+        12795.227133588109,
+        95.45228765517648
     ],
     "multi_client_put_calls_Plasma_Store": [
         13066.019745021047,
-        512.2089795549118
+        175.53386305812822
     ],
     "multi_client_put_gigabytes": [
-        30.474476067543346,
-        3.174166474617209
+        27.21988102544475,
+        2.0283265701844457
     ],
     "multi_client_tasks_async": [
-        21830.838326948888,
-        2068.88299181528
+        21657.27454048235,
+        2004.7748574360626
     ],
     "n_n_actor_calls_async": [
-        19774.425160039755,
-        1035.6694094129937
+        23372.26778316869,
+        1007.5804207212481
     ],
     "n_n_actor_calls_with_arg_async": [
-        11751.932099150856,
-        134.52055061633527
+        12107.822743435805,
+        234.32813002866448
     ],
     "n_n_async_actor_calls_async": [
-        18135.406542829052,
+        20543.85119061332,
         328.8713422507688
     ],
     "perf_metrics": [
         {
             "perf_metric_name": "single_client_get_calls_Plasma_Store",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 13182.452533114876
+            "perf_metric_value": 12910.601089089027
         },
         {
             "perf_metric_name": "single_client_put_calls_Plasma_Store",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 4826.684706721813
+            "perf_metric_value": 4855.901737234229
         },
         {
             "perf_metric_name": "multi_client_put_calls_Plasma_Store",
@@ -106,32 +106,32 @@
         {
             "perf_metric_name": "single_client_put_gigabytes",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 13.705548661360867
+            "perf_metric_value": 13.826862064793637
         },
         {
             "perf_metric_name": "single_client_tasks_and_get_batch",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 7.374706767883781
+            "perf_metric_value": 7.42155122151579
         },
         {
             "perf_metric_name": "multi_client_put_gigabytes",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 30.474476067543346
+            "perf_metric_value": 27.21988102544475
         },
         {
             "perf_metric_name": "single_client_get_object_containing_10k_refs",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 11.385510799951202
+            "perf_metric_value": 11.988876531875492
         },
         {
             "perf_metric_name": "single_client_wait_1k_refs",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 5.079133532848834
+            "perf_metric_value": 5.130855285994483
         },
         {
             "perf_metric_name": "single_client_tasks_sync",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 898.2930105611454
+            "perf_metric_value": 853.909264808957
         },
         {
             "perf_metric_name": "single_client_tasks_async",
@@ -141,22 +141,22 @@
         {
             "perf_metric_name": "multi_client_tasks_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 21830.838326948888
+            "perf_metric_value": 21657.27454048235
         },
         {
             "perf_metric_name": "1_1_actor_calls_sync",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 2004.3427290168765
+            "perf_metric_value": 1973.7472976984457
         },
         {
             "perf_metric_name": "1_1_actor_calls_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 8642.187729243917
+            "perf_metric_value": 8854.749685756567
         },
         {
             "perf_metric_name": "1_1_actor_calls_concurrent",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 5606.358191098721
+            "perf_metric_value": 5281.3543939447145
         },
         {
             "perf_metric_name": "1_n_actor_calls_async",
@@ -166,118 +166,118 @@
         {
             "perf_metric_name": "n_n_actor_calls_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 19774.425160039755
+            "perf_metric_value": 23372.26778316869
         },
         {
             "perf_metric_name": "n_n_actor_calls_with_arg_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 11751.932099150856
+            "perf_metric_value": 12107.822743435805
         },
         {
             "perf_metric_name": "1_1_async_actor_calls_sync",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 1180.226787562504
+            "perf_metric_value": 1394.0726179238618
         },
         {
             "perf_metric_name": "1_1_async_actor_calls_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 3711.9786572844655
+            "perf_metric_value": 4023.3371257168887
         },
         {
             "perf_metric_name": "1_1_async_actor_calls_with_args_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 2423.1079438315005
+            "perf_metric_value": 2860.1952299883487
         },
         {
             "perf_metric_name": "1_n_async_actor_calls_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 5744.861037255342
+            "perf_metric_value": 6847.206775727884
         },
         {
             "perf_metric_name": "n_n_async_actor_calls_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 18135.406542829052
+            "perf_metric_value": 20543.85119061332
         },
         {
             "perf_metric_name": "placement_group_create/removal",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 531.0868584707055
+            "perf_metric_value": 657.3497099199461
         },
         {
             "perf_metric_name": "client__get_calls",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 951.7712893353225
+            "perf_metric_value": 1231.4030911086547
         },
         {
             "perf_metric_name": "client__put_calls",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 682.9049320597111
+            "perf_metric_value": 853.564322077933
         },
         {
             "perf_metric_name": "client__put_gigabytes",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 0.08861266344188751
+            "perf_metric_value": 0.09589439695199967
         },
         {
             "perf_metric_name": "client__tasks_and_put_batch",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 10655.304940747616
+            "perf_metric_value": 12795.227133588109
         },
         {
             "perf_metric_name": "client__1_1_actor_calls_sync",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 373.36655444459836
+            "perf_metric_value": 463.94722444810196
         },
         {
             "perf_metric_name": "client__1_1_actor_calls_async",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 798.9158764089924
+            "perf_metric_value": 1018.1511692988599
         },
         {
             "perf_metric_name": "client__1_1_actor_calls_concurrent",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 790.6652562096106
+            "perf_metric_value": 1006.2604481674689
         },
         {
             "perf_metric_name": "client__tasks_and_get_batch",
             "perf_metric_type": "THROUGHPUT",
-            "perf_metric_value": 0.7472395168222761
+            "perf_metric_value": 0.9357372704377563
         }
     ],
     "placement_group_create/removal": [
-        531.0868584707055,
-        10.056890251595519
+        657.3497099199461,
+        7.254248553150688
     ],
     "single_client_get_calls_Plasma_Store": [
-        13182.452533114876,
-        156.64033667070066
+        12910.601089089027,
+        81.9762570863231
     ],
     "single_client_get_object_containing_10k_refs": [
-        11.385510799951202,
-        1.1167694190454365
+        11.988876531875492,
+        0.28196489550144854
     ],
     "single_client_put_calls_Plasma_Store": [
-        4826.684706721813,
-        61.31354117597534
+        4855.901737234229,
+        53.81269431563182
     ],
     "single_client_put_gigabytes": [
-        13.705548661360867,
+        13.826862064793637,
         3.447625957364768
     ],
     "single_client_tasks_and_get_batch": [
-        7.374706767883781,
-        0.43947343870935485
+        7.42155122151579,
+        0.34923483670093475
     ],
     "single_client_tasks_async": [
         7849.845583372702,
         344.4047346022299
     ],
     "single_client_tasks_sync": [
-        898.2930105611454,
-        9.450439687609546
+        853.909264808957,
+        16.50530682980984
     ],
     "single_client_wait_1k_refs": [
-        5.079133532848834,
-        0.10174729410552362
+        5.130855285994483,
+        0.12282348690839412
     ]
 }
