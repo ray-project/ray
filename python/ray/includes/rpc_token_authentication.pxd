@@ -39,7 +39,12 @@ cdef extern from "ray/rpc/authentication/authentication_token_loader.h" namespac
         string CreateTokenIfMissing()
 
 cdef extern from "ray/rpc/authentication/authentication_token_validator.h" namespace "ray::rpc" nogil:
+    cdef enum CTokenValidationResult "ray::rpc::TokenValidationResult":
+        TOKEN_VALIDATION_VALID "ray::rpc::TokenValidationResult::kValid"
+        TOKEN_VALIDATION_UNAUTHENTICATED "ray::rpc::TokenValidationResult::kUnauthenticated"
+        TOKEN_VALIDATION_PERMISSION_DENIED "ray::rpc::TokenValidationResult::kPermissionDenied"
+
     cdef cppclass CAuthenticationTokenValidator "ray::rpc::AuthenticationTokenValidator":
         @staticmethod
         CAuthenticationTokenValidator& instance()
-        c_bool ValidateToken(const shared_ptr[const CAuthenticationToken]& expected_token, const string& provided_metadata)
+        CTokenValidationResult ValidateToken(const shared_ptr[const CAuthenticationToken]& expected_token, const string& provided_metadata)

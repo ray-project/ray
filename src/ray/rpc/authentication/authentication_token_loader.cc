@@ -16,6 +16,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -481,6 +482,128 @@ std::string AuthenticationTokenLoader::TrimWhitespace(const std::string &str) {
 
   trimmed_str.erase(trimmed_str.find_last_not_of(whitespace) + 1);
   return trimmed_str;
+}
+
+AdditionalTokensLoadResult ParseAdditionalTokens(
+    const std::string &json_text, const AuthenticationToken &cluster_token) {
+  auto fail = [](std::string message) {
+    AdditionalTokensLoadResult result;
+    result.error_message = std::move(message);
+    return result;
+  };
+  // Neither the parse error nor any dump of the document goes into a message: both
+  // can quote token values.
+  nlohmann::json document = nlohmann::json::parse(json_text,
+                                                  nullptr,
+                                                  /*allow_exceptions=*/false);
+  if (document.is_discarded()) {
+    return fail("the file is not valid JSON");
+  }
+  if (!document.is_object()) {
+    return fail("the file must be a JSON object with a \"tokens\" list");
+  }
+  for (const auto &[key, value] : document.items()) {
+    if (key != "tokens") {
+      return fail("unknown key \"" + key + "\"; only \"tokens\" is allowed");
+    }
+  }
+  if (!document.contains("tokens") || !document["tokens"].is_array()) {
+    return fail("\"tokens\" must be a list");
+  }
+  const nlohmann::json &entries = document["tokens"];
+  if (entries.empty()) {
+    return fail("the file lists no tokens");
+  }
+
+  AdditionalTokensLoadResult result;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const nlohmann::json &entry = entries[i];
+    const std::string where = "entry " + std::to_string(i);
+    if (!entry.is_object()) {
+      return fail(where + " must be an object with \"name\", \"scope\" and \"token\"");
+    }
+    for (const auto &[key, value] : entry.items()) {
+      if (key != "name" && key != "scope" && key != "token") {
+        return fail(where + " has unknown key \"" + key +
+                    "\"; allowed keys are \"name\", \"scope\" and \"token\"");
+      }
+    }
+    for (const char *key : {"name", "scope", "token"}) {
+      if (!entry.contains(key) || !entry[key].is_string() ||
+          entry[key].get_ref<const std::string &>().empty()) {
+        return fail(where + " needs a non-empty string \"" + key + "\"");
+      }
+    }
+    const std::string &name = entry["name"].get_ref<const std::string &>();
+    const std::string &scope = entry["scope"].get_ref<const std::string &>();
+    AdditionalToken token{
+        name,
+        AuthenticationScope::kFullAccess,
+        AuthenticationToken(entry["token"].get_ref<const std::string &>())};
+    if (scope == "metrics") {
+      token.scope = AuthenticationScope::kMetrics;
+    } else if (scope != "full-access") {
+      return fail(where + " (\"" + name + "\") has unknown scope \"" + scope +
+                  "\"; use \"full-access\" or \"metrics\"");
+    }
+    if (token.token.Equals(cluster_token)) {
+      return fail("\"" + name + "\" holds the cluster's own token, which always has " +
+                  "full access; remove it from the file");
+    }
+    for (const AdditionalToken &earlier : result.tokens) {
+      if (earlier.name == name) {
+        return fail(where + " has a duplicate name \"" + name + "\"");
+      }
+      if (earlier.token.Equals(token.token)) {
+        return fail("\"" + name + "\" holds the same token as \"" + earlier.name + "\"");
+      }
+    }
+    result.tokens.push_back(std::move(token));
+  }
+  return result;
+}
+
+std::shared_ptr<const AdditionalTokensLoadResult>
+AuthenticationTokenLoader::GetAdditionalTokens() {
+  absl::MutexLock lock(&additional_tokens_mutex_);
+  if (!cached_additional_tokens_) {
+    cached_additional_tokens_ =
+        std::make_shared<const AdditionalTokensLoadResult>(LoadAdditionalTokens());
+  }
+  return cached_additional_tokens_;
+}
+
+AdditionalTokensLoadResult AuthenticationTokenLoader::LoadAdditionalTokens() {
+  AdditionalTokensLoadResult result;
+  const char *path = std::getenv("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
+  if (path == nullptr || path[0] == '\0') {
+    return result;
+  }
+  if (GetAuthenticationMode() != AuthenticationMode::TOKEN || IsK8sTokenAuthEnabled()) {
+    RAY_LOG(WARNING) << "Ignoring RAY_AUTH_ADDITIONAL_TOKENS_PATH: additional tokens "
+                        "only apply with RAY_AUTH_MODE=token and without Kubernetes "
+                        "token authentication.";
+    return result;
+  }
+  std::ifstream file(path);
+  if (!file.is_open()) {
+    result.error_message =
+        std::string(
+            "RAY_AUTH_ADDITIONAL_TOKENS_PATH is set but file cannot be opened: ") +
+        path;
+    return result;
+  }
+  const std::string content((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+
+  TokenLoadResult cluster_token = TryLoadToken();
+  result =
+      ParseAdditionalTokens(content, cluster_token.token.value_or(AuthenticationToken()));
+  if (result.hasError()) {
+    result.error_message = std::string("Invalid RAY_AUTH_ADDITIONAL_TOKENS_PATH file ") +
+                           path + ": " + result.error_message;
+  }
+  return result;
 }
 
 std::string CreateTokenIfMissingForOwnCluster() {

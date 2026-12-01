@@ -27,6 +27,19 @@ ray_cc_test(
 )
 
 ray_cc_test(
+    name = "authentication_token_validator_test",
+    size = "small",
+    srcs = ["authentication_token_validator_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/common:ray_config",
+        "//src/ray/rpc/authentication:authentication_token_loader",
+        "//src/ray/rpc/authentication:authentication_token_validator",
+        "//src/ray/util:env",
+    ],
+)
+
+ray_cc_test(
     name = "authentication_mode_test",
     size = "small",
     srcs = ["authentication_mode_test.cc"],

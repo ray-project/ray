@@ -379,7 +379,8 @@ class ServerCallImpl : public ServerCall {
       RAY_LOG(WARNING) << "Missing authorization header in request!";
     } else if (ray::rpc::AuthenticationTokenValidator::instance().ValidateToken(
                    auth_token_,
-                   std::string_view(it->second.data(), it->second.length()))) {
+                   std::string_view(it->second.data(), it->second.length())) ==
+               ray::rpc::TokenValidationResult::kValid) {
       return Status::OK();
     }
     return Status::Unauthenticated(

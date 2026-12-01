@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/synchronization/mutex.h"
 #include "ray/rpc/authentication/authentication_token.h"
@@ -34,6 +35,37 @@ struct TokenLoadResult {
   /// Returns true if an error occurred.
   bool hasError() const { return !error_message.empty(); }
 };
+
+/// What a token may reach. The cluster's own token always has kFullAccess.
+enum class AuthenticationScope {
+  kFullAccess,
+  /// Only the dedicated metrics HTTP servers.
+  kMetrics,
+};
+
+/// A token from the RAY_AUTH_ADDITIONAL_TOKENS_PATH file, accepted on top of the
+/// cluster's own token but never sent.
+struct AdditionalToken {
+  /// Identifies the token in logs, which never show its value.
+  std::string name;
+  AuthenticationScope scope;
+  AuthenticationToken token;
+};
+
+/// Either the additional tokens or an error message (not both).
+struct AdditionalTokensLoadResult {
+  std::vector<AdditionalToken> tokens;
+  std::string error_message;
+
+  bool hasError() const { return !error_message.empty(); }
+};
+
+/// Parse the RAY_AUTH_ADDITIONAL_TOKENS_PATH file content:
+/// {"tokens": [{"name": str, "scope": "full-access"|"metrics", "token": str}, ...]}.
+/// Every field is required, unknown keys, duplicate names or tokens, and a token equal
+/// to cluster_token are errors, and error messages never contain a token value.
+AdditionalTokensLoadResult ParseAdditionalTokens(
+    const std::string &json_text, const AuthenticationToken &cluster_token);
 
 /// Singleton class for loading and caching authentication tokens.
 /// Supports loading tokens from multiple sources with precedence:
@@ -67,10 +99,19 @@ class AuthenticationTokenLoader {
   /// \return TokenLoadResult with token or error_message.
   TokenLoadResult TryLoadToken(bool ignore_auth_mode = false);
 
+  /// Load the RAY_AUTH_ADDITIONAL_TOKENS_PATH file once and cache the result, error
+  /// included. Returns no tokens when the variable is unset, and, with a warning, when
+  /// auth isn't static token mode (disabled or Kubernetes token auth).
+  std::shared_ptr<const AdditionalTokensLoadResult> GetAdditionalTokens();
+
   void ResetCache() {
-    absl::MutexLock lock(&token_mutex_);
-    cached_token_ = nullptr;
-    cached_token_expiration_time_ = std::nullopt;
+    {
+      absl::MutexLock lock(&token_mutex_);
+      cached_token_ = nullptr;
+      cached_token_expiration_time_ = std::nullopt;
+    }
+    absl::MutexLock lock(&additional_tokens_mutex_);
+    cached_additional_tokens_ = nullptr;
   }
 
   AuthenticationTokenLoader(const AuthenticationTokenLoader &) = delete;
@@ -101,6 +142,11 @@ class AuthenticationTokenLoader {
   absl::Mutex token_mutex_;
   std::shared_ptr<const AuthenticationToken> cached_token_;
   std::optional<std::chrono::system_clock::time_point> cached_token_expiration_time_;
+
+  AdditionalTokensLoadResult LoadAdditionalTokens();
+
+  absl::Mutex additional_tokens_mutex_;
+  std::shared_ptr<const AdditionalTokensLoadResult> cached_additional_tokens_;
 };
 
 /// For a driver that starts its own cluster with `ray start --head`, which never

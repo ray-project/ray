@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "absl/strings/escaping.h"
 #include "gtest/gtest.h"
@@ -111,6 +112,7 @@ class AuthenticationTokenLoaderTest : public ::testing::Test {
   void cleanup_env() {
     unset_env_var("RAY_AUTH_TOKEN");
     unset_env_var("RAY_AUTH_TOKEN_PATH");
+    unset_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
     remove(default_token_path_.c_str());
   }
 
@@ -563,6 +565,117 @@ TEST_F(AuthenticationTokenLoaderTest, TestK8sTokenAuthWithAuthDisabledFails) {
 
   RayConfig::instance().initialize(
       R"({"AUTH_MODE": "token", "ENABLE_K8S_TOKEN_AUTH": false})");
+}
+
+TEST(ParseAdditionalTokensTest, ParsesEveryEntryWithItsScope) {
+  auto result = ParseAdditionalTokens(
+      R"({"tokens": [
+            {"name": "operator", "scope": "full-access", "token": "tok-a"},
+            {"name": "podmonitor", "scope": "metrics", "token": "tok-b"}]})",
+      AuthenticationToken("cluster-token"));
+
+  ASSERT_FALSE(result.hasError()) << result.error_message;
+  ASSERT_EQ(result.tokens.size(), 2);
+  EXPECT_EQ(result.tokens[0].name, "operator");
+  EXPECT_EQ(result.tokens[0].scope, AuthenticationScope::kFullAccess);
+  EXPECT_TRUE(result.tokens[0].token.Equals(AuthenticationToken("tok-a")));
+  EXPECT_EQ(result.tokens[1].name, "podmonitor");
+  EXPECT_EQ(result.tokens[1].scope, AuthenticationScope::kMetrics);
+  EXPECT_TRUE(result.tokens[1].token.Equals(AuthenticationToken("tok-b")));
+}
+
+TEST(ParseAdditionalTokensTest, RejectsInvalidConfigWithoutLeakingTokens) {
+  const std::string kSecret = "s3cr3t-value";
+  struct Case {
+    std::string json;
+    std::string expected_error_substring;
+  };
+  const std::vector<Case> cases = {
+      {"not json", "not valid JSON"},
+      {R"([])", "must be a JSON object"},
+      {R"({})", "\"tokens\""},
+      {R"({"tokens": {}})", "\"tokens\""},
+      {R"({"tokens": []})", "no tokens"},
+      {R"({"tokens": [], "extra": 1})", "unknown key \"extra\""},
+      {R"({"tokens": ["s3cr3t-value"]})", "entry 0"},
+      {R"({"tokens": [{"scope": "metrics", "token": "s3cr3t-value"}]})", "\"name\""},
+      {R"({"tokens": [{"name": "a", "token": "s3cr3t-value"}]})", "\"scope\""},
+      {R"({"tokens": [{"name": "a", "scope": "metrics"}]})", "\"token\""},
+      {R"({"tokens": [{"name": "", "scope": "metrics", "token": "s3cr3t-value"}]})",
+       "\"name\""},
+      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": ""}]})", "\"token\""},
+      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": 7}]})", "\"token\""},
+      {R"({"tokens": [{"name": "a", "scope": "metric", "token": "s3cr3t-value"}]})",
+       "unknown scope \"metric\""},
+      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": "s3cr3t-value",
+                        "scpoe": "x"}]})",
+       "unknown key \"scpoe\""},
+      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": "s3cr3t-value"},
+                      {"name": "a", "scope": "metrics", "token": "other"}]})",
+       "duplicate name \"a\""},
+      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": "s3cr3t-value"},
+                      {"name": "b", "scope": "metrics", "token": "s3cr3t-value"}]})",
+       "same token as \"a\""},
+      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": "cluster-token"}]})",
+       "cluster's own token"},
+  };
+  for (const auto &c : cases) {
+    auto result = ParseAdditionalTokens(c.json, AuthenticationToken("cluster-token"));
+    EXPECT_TRUE(result.hasError()) << c.json;
+    EXPECT_TRUE(result.tokens.empty()) << c.json;
+    EXPECT_NE(result.error_message.find(c.expected_error_substring), std::string::npos)
+        << c.json << " -> " << result.error_message;
+    EXPECT_EQ(result.error_message.find(kSecret), std::string::npos)
+        << c.json << " -> " << result.error_message;
+    EXPECT_EQ(result.error_message.find("cluster-token"), std::string::npos)
+        << c.json << " -> " << result.error_message;
+  }
+}
+
+TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensUnsetMeansNone) {
+  set_env_var("RAY_AUTH_TOKEN", "cluster-token");
+  auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  ASSERT_FALSE(result->hasError());
+  EXPECT_TRUE(result->tokens.empty());
+}
+
+TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensLoadFromFile) {
+  set_env_var("RAY_AUTH_TOKEN", "cluster-token");
+  const std::string path = get_temp_token_path() + "_additional.json";
+  write_token_file(
+      path, R"({"tokens": [{"name": "pm", "scope": "metrics", "token": "tok-b"}]})");
+  set_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH", path.c_str());
+
+  auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  ASSERT_FALSE(result->hasError()) << result->error_message;
+  ASSERT_EQ(result->tokens.size(), 1);
+  EXPECT_EQ(result->tokens[0].name, "pm");
+
+  unset_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
+  remove(path.c_str());
+}
+
+TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensUnreadableFileIsAnError) {
+  set_env_var("RAY_AUTH_TOKEN", "cluster-token");
+  set_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH", "/nonexistent/ray_additional.json");
+
+  auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  EXPECT_TRUE(result->hasError());
+  EXPECT_NE(result->error_message.find("RAY_AUTH_ADDITIONAL_TOKENS_PATH"),
+            std::string::npos);
+
+  unset_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
+}
+
+TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensIgnoredWhenAuthDisabled) {
+  RayConfig::instance().initialize(R"({"AUTH_MODE": "disabled"})");
+  set_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH", "/nonexistent/ray_additional.json");
+
+  auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  EXPECT_FALSE(result->hasError());
+  EXPECT_TRUE(result->tokens.empty());
+
+  unset_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
 }
 
 }  // namespace rpc

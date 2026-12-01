@@ -84,12 +84,14 @@ ray_cc_library(
     srcs = ["authentication_token_validator.cc"],
     hdrs = ["authentication_token_validator.h"],
     visibility = [
+        ":__subpackages__",
         "//src/ray/ray_syncer:__pkg__",
         "//src/ray/rpc:__pkg__",
     ],
     deps = [
         ":authentication_mode",
         ":authentication_token",
+        ":authentication_token_loader",
         ":k8s_util",
     ],
 )

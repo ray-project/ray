@@ -9,6 +9,7 @@ from ray.includes.rpc_token_authentication cimport (
     CAuthenticationTokenLoader,
     CAuthenticationTokenValidator,
     CTokenLoadResult,
+    TOKEN_VALIDATION_VALID,
 )
 from ray._private.authentication.authentication_constants import AUTHORIZATION_HEADER_NAME
 import logging
@@ -66,7 +67,7 @@ def validate_authentication_token(provided_metadata: str) -> bool:
             return False
 
     return CAuthenticationTokenValidator.instance().ValidateToken(
-        expected_ptr, provided_metadata.encode())
+        expected_ptr, provided_metadata.encode()) == TOKEN_VALIDATION_VALID
 
 
 class AuthenticationTokenLoader:
