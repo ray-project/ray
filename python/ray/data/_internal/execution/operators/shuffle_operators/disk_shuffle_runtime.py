@@ -17,6 +17,7 @@ from typing import (
     Any,
     Dict,
     Iterable,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -33,7 +34,7 @@ import pyarrow as pa
 
 import ray
 from ray.data._internal.arrow_ops import transform_pyarrow
-from ray.data._internal.util import MiB
+from ray.data._internal.util import GiB, MiB
 from ray.data._internal.utils.transform_pyarrow import _is_pa_extension_type
 from ray.exceptions import ActorDiedError, ActorUnschedulableError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -56,9 +57,17 @@ Compression = Optional[
 # SHARED: shard codec, ShuffleFileServer identity/lookup, the
 # ShuffleHandle type, and the error hierarchy, which are used by both map and reduce.
 # =============================================================================
-# Each range's payload length is framed as a u64 in the sink, so a single
-# range/IPC frame may be up to 16 EiB. Checked at mapper write time.
-_MAX_RANGE_BYTES: int = (1 << 64) - 1
+# Largest record (header + frame) a mapper may append. Linux moves at most
+# MAX_RW_COUNT bytes in one ``writev`` or ``pread``, and a record is written
+# and read in one call each. Checked before the write (``_PartitionWriter``):
+# past the cap every attempt would write short and leave its bytes dead in
+# the shared file.
+_MAX_RECORD_BYTES: int = 0x7FFFF000
+# A partition whose decoded bytes exceed this is written as several records
+# (``_PartitionWriter``), each a row slice encoded on its own. lz4 and zstd
+# never grow input by more than a few percent, so every record stays well
+# under ``_MAX_RECORD_BYTES``.
+_MAX_RECORD_DECODED_BYTES: int = GiB
 
 
 # ----------------------------------------------------------------- Arrow IPC
@@ -120,13 +129,11 @@ def _file_server_name(shuffle_id: str, node_id: str) -> str:
 
 
 class ShuffleHandle(TypedDict, total=False):
-    """Handle written by each mapper task.
+    """What a map task returns, read only by the driver's regroup operator.
 
-    Fetch/runtime fields (``path``, ``index_ranges``, ``shuffle_id``,
-    ``node_id``) are consumed by reducers. Driver bookkeeping fields
-    (``num_rows``, ``decoded_bytes``, ``schema``, ``num_partitions``,
-    ``total_bytes``, ``compression``) are consumed by the map operator
-    when emitting partition wrappers.
+    The regroup folds every handle of an input into one node table (file
+    sizes, committed attempt tokens, schema) that its reducers receive;
+    reducers never see a handle.
     """
 
     # Node-file prefix: this task's record for partition ``p`` is in
@@ -140,12 +147,10 @@ class ShuffleHandle(TypedDict, total=False):
     # handle; the reducer skips records with any other token (a dead
     # attempt's).
     attempt_token: int
-    # Dense per-partition range index (see _build_range_index): row ``p`` is
-    # ``(offset, length)`` of this task's record (header included) in
-    # ``{path}_p{p}.shf``.
-    # ``length == 0`` => this mapper wrote no frame for ``p`` (reducer skips
-    # the fetch). Not the same as decoded ``nbytes`` or ``num_rows``.
-    index_ranges: "np.ndarray"  # shape [num_partitions, 2], int64
+    # Dense per-partition record ends (see _record_ends): entry ``p`` is the
+    # end offset of this task's last record in ``{path}_p{p}.shf``, 0 when
+    # it wrote none. The regroup folds these into each node file's size.
+    record_ends: "np.ndarray"  # shape [num_partitions], int64
     # Dense per-partition row counts (see _counts_to_array). Empty-partition
     # gating uses this, not ``decoded_bytes``: a ``null``-typed table can
     # have ``num_rows > 0`` with ``tbl.nbytes == 0``.
@@ -155,11 +160,17 @@ class ShuffleHandle(TypedDict, total=False):
     decoded_bytes: "np.ndarray"  # shape [num_partitions], int64
     shuffle_id: str
     node_id: str
+    # First schema the task saw; types an empty partition's output.
     schema: Optional["pa.Schema"]
-    # Extra mapper bookkeeping (not required for fetch).
-    num_partitions: int
-    total_bytes: int
-    compression: Optional[str]
+
+
+class _NodeFile(NamedTuple):
+    """One node's partition files for one shuffle: ``{prefix}_p{p}.shf``,
+    served by the ``ShuffleFileServer`` named by ``(shuffle_id, node_id)``."""
+
+    shuffle_id: str
+    node_id: str
+    prefix: str
 
 
 class _Endpoint(NamedTuple):
@@ -223,17 +234,15 @@ class ShuffleFileServerAnomalyError(RuntimeError):
 # counts. What this writes is exactly what the SERVER serves and the FETCH
 # side reads.
 # =============================================================================
-def _build_range_index(index, num_partitions):
-    """Dense per-partition (offset, length) index: one row per partition.
-
-    Row ``p`` is ``(offset, length)`` of partition ``p``'s on-disk IPC frame;
-    mappers that wrote nothing for ``p`` stay ``(0, 0)`` (``length == 0`` =>
-    the reducer skips the fetch).
-    """
-    ranges = np.zeros((num_partitions, 2), dtype=np.int64)
-    for partition_id, frame_range in index.items():
-        ranges[partition_id] = frame_range[0]
-    return ranges
+def _record_ends(
+    index: Dict[int, List[Tuple[int, int]]], num_partitions: int
+) -> "np.ndarray":
+    """Dense per-partition end offset of this task's last record, 0 for a
+    partition it wrote nothing for."""
+    ends = np.zeros(num_partitions, dtype=np.int64)
+    for partition_id, ranges in index.items():
+        ends[partition_id] = max(offset + length for offset, length in ranges)
+    return ends
 
 
 def _counts_to_array(counts: Dict[int, int], num_partitions: int) -> "np.ndarray":
@@ -264,9 +273,9 @@ def _append_record(
       each ``writev`` at end-of-file under the inode lock, and the offset is
       the descriptor's position after the write minus the record length.
       This holds on a local filesystem (Ray's temp dir), not NFS.
-    - A short write (disk full, or a frame over the 2 GiB one ``writev``
-      takes) raises, so the task fails instead of publishing a truncated
-      record; nothing references the partial bytes.
+    - A short write (disk full) raises, so the task fails instead of
+      publishing a truncated record; nothing references the partial bytes.
+      Records over ``_MAX_RECORD_BYTES`` are rejected before the write.
     """
     size = _RECORD_HEADER.size + buf.size
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
@@ -286,17 +295,18 @@ def _decode_records(
     fd: int,
     base: int,
     size: int,
-    committed_attempts: Mapping[int, int],
+    committed_token_by_map_id: Mapping[int, int],
     compression: Optional[str],
 ) -> List[Tuple[int, pa.Table]]:
     """Return ``(map_id, table)`` for every committed record in
     ``[base, base + size)`` of the file behind ``fd``, in file order.
 
-    - A record is kept iff ``committed_attempts[map_id]`` equals its attempt
-      token. Other records are a dead attempt's (its retry appended again)
+    - A record is kept iff ``committed_token_by_map_id[map_id]`` equals its
+      attempt token. Other records are a dead attempt's (its retry appended again)
       and are skipped without reading their frame.
-    - A record running past ``base + size`` raises: it is a torn write,
-      which only a disk error leaves behind, and decoding on would desync.
+    - A record running past ``base + size`` raises: it is a torn write (a
+      writer killed mid-append, or a disk error) and decoding on would
+      desync.
     """
     out: List[Tuple[int, pa.Table]] = []
     pos, end = base, base + size
@@ -311,7 +321,7 @@ def _decode_records(
             raise RuntimeError(
                 f"torn record at {pos}: {length} bytes run past region end {end}"
             )
-        if committed_attempts.get(map_id) == attempt_token:
+        if committed_token_by_map_id.get(map_id) == attempt_token:
             ipc_buf = os.pread(fd, length, pos + header_size)
             out.append((map_id, _read_ipc(ipc_buf, compression)))
         pos += header_size + length
@@ -320,13 +330,16 @@ def _decode_records(
 
 class _PartitionWriter:
     """Buffer shards per partition and seal each partition to disk as one
-    record.
+    record, or several when it is too big for one.
 
     ``add_shard`` buffers; ``flush_all`` concatenates each partition's
-    shards, encodes one IPC frame, appends it to ``{node_prefix}_p{p}.shf``
-    (``_append_record``) and stores the record's ``(offset, length)`` in
-    ``index``. Frames are written as soon as encoded, so at most one is
-    held in memory.
+    shards, encodes one IPC frame per row slice of at most
+    ``max_record_decoded_bytes``, appends each to ``{node_prefix}_p{p}.shf``
+    (``_append_record``) and stores the records' ``(offset, length)`` in
+    ``index``. A record is one ``writev``, so other writers may land between
+    two slices of one partition; the reducer's stable sort by map id puts
+    them back together in write order. Frames are written as soon as
+    encoded, so at most one is held in memory.
     """
 
     __slots__ = (
@@ -334,6 +347,7 @@ class _PartitionWriter:
         "_map_id",
         "_attempt_token",
         "_compression",
+        "_max_record_decoded_bytes",
         "_staging",
         "_index",
         "_rows_per_partition",
@@ -347,12 +361,15 @@ class _PartitionWriter:
         map_id: int,
         attempt_token: int,
         compression: Optional[str],
+        *,
+        max_record_decoded_bytes: int = _MAX_RECORD_DECODED_BYTES,
     ):
         self._node_prefix = node_prefix
         self._map_id = map_id
         self._attempt_token = attempt_token
         # Codec from data_context.shuffle_compression (same field the reduce reads).
         self._compression = compression
+        self._max_record_decoded_bytes = max_record_decoded_bytes
         self._staging: Dict[int, List[pa.Table]] = {}
         self._index: Dict[int, List[Tuple[int, int]]] = {}
         self._rows_per_partition: Dict[int, int] = {}
@@ -381,19 +398,25 @@ class _PartitionWriter:
             )
         self._rows_per_partition[partition_id] = tbl.num_rows
         self._decoded_bytes_per_partition[partition_id] = tbl.nbytes
-        buf = _encode_shard(tbl, self._compression, self._combine_native_ok)
-        if buf.size > _MAX_RANGE_BYTES:
-            raise RuntimeError(
-                f"map task {self._map_id} partition {partition_id}: IPC frame is "
-                f"{buf.size} bytes, exceeding the u64 wire-protocol "
-                f"per-range limit ({_MAX_RANGE_BYTES}). Increase "
-                f"``num_partitions`` or reduce the upstream block size."
-            )
         path = f"{self._node_prefix}_p{partition_id}.shf"
         self._index[partition_id] = [
-            _append_record(path, self._map_id, self._attempt_token, buf)
+            self._append(path, partition_id, piece)
+            for piece in _row_slices(tbl, self._max_record_decoded_bytes)
         ]
         self._staging[partition_id] = []
+
+    def _append(self, path: str, partition_id: int, tbl: pa.Table) -> Tuple[int, int]:
+        buf = _encode_shard(tbl, self._compression, bool(self._combine_native_ok))
+        record_size = _RECORD_HEADER.size + buf.size
+        if record_size > _MAX_RECORD_BYTES:
+            # Only a row slice of a handful of enormous rows gets here.
+            raise RuntimeError(
+                f"map task {self._map_id} partition {partition_id}: record is "
+                f"{record_size} bytes, over the {_MAX_RECORD_BYTES} bytes one "
+                "write or read syscall moves. Increase ``num_partitions`` or "
+                "reduce the upstream block size."
+            )
+        return _append_record(path, self._map_id, self._attempt_token, buf)
 
     def add_shard(self, partition_id: int, shard: pa.Table) -> None:
         if not shard.num_rows:
@@ -415,6 +438,18 @@ class _PartitionWriter:
     @property
     def decoded_bytes_per_partition(self) -> Dict[int, int]:
         return self._decoded_bytes_per_partition
+
+
+def _row_slices(tbl: pa.Table, max_bytes: int) -> Iterator[pa.Table]:
+    """Yield ``tbl`` whole when its decoded size fits ``max_bytes``, else in
+    equal row slices, as many as needed for each to fit on average."""
+    pieces = max(1, -(-tbl.nbytes // max_bytes))
+    if pieces == 1:
+        yield tbl
+        return
+    rows = -(-tbl.num_rows // pieces)
+    for start in range(0, tbl.num_rows, rows):
+        yield tbl.slice(start, rows)
 
 
 # =============================================================================
@@ -441,9 +476,10 @@ def _make_flight_server(host: str, base_dir: str):
     partition files on ``DoAction("fetch")``.
 
     Ranges are served verbatim (records are self-framed, ``_RECORD_HEADER``)
-    and packed into ``Result``s of about ``_FLIGHT_CHUNK`` bytes. A range
-    the file cannot fill raises instead of sending short: a short body
-    would desync every later record at the client.
+    in ``Result``s of about ``_FLIGHT_CHUNK`` bytes: a full chunk goes out
+    as read, short tails are coalesced. A range the file cannot fill raises
+    instead of sending short: a short body would desync every later record
+    at the client.
     """
     import pyarrow.flight as flight
 
@@ -467,6 +503,11 @@ def _make_flight_server(host: str, base_dir: str):
                                     f"got {pos - off}"
                                 )
                             pos += len(buf)
+                            if not out and len(buf) >= _FLIGHT_CHUNK:
+                                # Full chunk with nothing pending: send the
+                                # read buffer itself, no copy.
+                                yield flight.Result(pa.py_buffer(buf))
+                                continue
                             out += buf
                             # Bound the server's per-Result memory.
                             if len(out) >= _FLIGHT_CHUNK:
@@ -800,36 +841,38 @@ class _PartitionInput(NamedTuple):
     sources: List[_SourceRef]
     # map_id -> attempt token the regroup committed; ``_decode_records``
     # keeps only records carrying it.
-    committed_attempts: Mapping[int, int]
+    committed_token_by_map_id: Mapping[int, int]
     schema: Optional[pa.Schema]
 
 
 def _partition_input(table: Dict[str, Any], partition_id: int) -> _PartitionInput:
-    """Slice ``partition_id`` out of an input's node table: its sources,
+    """Pick ``partition_id`` out of an input's node table: its sources,
     committed attempts and schema.
 
-    The table is one object per input, shared by every partition: ``nodes``
-    names each node's file server and file prefix, ``committed_attempts``
-    maps map id to the committed attempt token, and ``sizes`` is ``[N, P]``,
-    the size of each node's ``node_p{p}.shf`` up to its last committed
-    record. A node with size 0 wrote nothing for ``p`` and gets no source.
+    The table is one object per input, shared by every partition.
+    ``sizes_by_node`` maps each node's ``_NodeFile`` to a ``[P]`` array, the
+    size of its ``{prefix}_p{p}.shf`` up to the last committed record;
+    ``committed_token_by_map_id`` maps map id to the committed attempt
+    token. A node whose size for ``p`` is 0 wrote nothing for it and gets
+    no source.
     """
-    nodes = table["nodes"]
-    sizes = table["sizes"][:, partition_id]
     sources: List[_SourceRef] = []
-    for i in np.flatnonzero(sizes > 0).tolist():
-        shuffle_id, node_id, prefix = nodes[i]
+    for node, sizes in table["sizes_by_node"].items():
+        size = int(sizes[partition_id])
+        if size == 0:
+            continue
         sources.append(
             _SourceRef(
-                shuffle_id=shuffle_id,
-                node_id=node_id,
+                shuffle_id=node.shuffle_id,
+                node_id=node.node_id,
                 file=_FileRanges(
-                    path=f"{prefix}_p{partition_id}.shf",
-                    ranges=[(0, int(sizes[i]))],
+                    path=f"{node.prefix}_p{partition_id}.shf", ranges=[(0, size)]
                 ),
             )
         )
-    return _PartitionInput(sources, table["committed_attempts"], table.get("schema"))
+    return _PartitionInput(
+        sources, table["committed_token_by_map_id"], table.get("schema")
+    )
 
 
 def _group_by_server(sources: List[_SourceRef]) -> List[_NodeGroup]:
@@ -856,7 +899,8 @@ def _order_by_map_id(
 
     Fetch groups follow scheduler placement and records within a file follow
     append order, so without this sort the reduce input would differ run to
-    run.
+    run. The sort is stable, so the several records of one map task (a
+    partition split by ``_PartitionWriter``) keep their write order.
     """
     records = [rec for group in records_by_group for rec in group]
     records.sort(key=lambda rec: rec[0])

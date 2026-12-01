@@ -19,6 +19,7 @@ from ray.data._internal.execution.operators.shuffle_operators import (
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
     _ENDPOINT_CACHE,
     _ENDPOINT_CACHE_LOCK,
+    _FLIGHT_CHUNK,
     _RECORD_HEADER,
     _SHUFFLE_FILE_SERVER_NAMESPACE,
     ShuffleDiskError,
@@ -35,12 +36,14 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _FileRanges,
     _group_by_server,
     _make_flight_server,
+    _NodeFile,
     _NodeGroup,
     _order_by_map_id,
     _partition_input,
     _PartitionWriter,
     _PwriteSink,
     _read_ipc,
+    _record_ends,
     _SourceRef,
     _stream_members_flight,
 )
@@ -270,6 +273,8 @@ def test_fetch_same_incarnation_escalate(tmp_path):
         [("s.bin", [(0, 0)])],
         [("s.bin", [(0, 0), (0, 8), (8, 0)])],
         [("a.bin", [(0, 10)]), ("b.bin", [(0, 20)])],
+        # Over _FLIGHT_CHUNK: two full chunks sent as read, then the tail.
+        [("big.bin", [(0, 2 * _FLIGHT_CHUNK + 12345)])],
     ],
 )
 def test_layout_vs_wire(tmp_path, members_spec):
@@ -281,7 +286,7 @@ def test_layout_vs_wire(tmp_path, members_spec):
     members = []
     for path, ranges in members_spec:
         need = max((off + length for off, length in ranges), default=0)
-        payload = bytes((i % 256) for i in range(need))
+        payload = (bytes(range(256)) * (need // 256 + 1))[:need]
         (tmp_path / path).write_bytes(payload)
         file_bytes[path] = payload
         members.append(_FileRanges(path=path, ranges=list(ranges)))
@@ -559,6 +564,42 @@ def test_decoded_stats_tracks_rows_when_nbytes_zero(tmp_path):
     assert not nbytes[1:].any()
 
 
+def test_partition_writer_splits_oversized_partition(tmp_path):
+    """A partition over the decoded-byte budget is written as several
+    records, one writev each, that decode back to the same table in write
+    order; the handle reports the end of the last one."""
+    import pyarrow as pa
+
+    prefix = str(tmp_path / "node")
+    tbl = pa.table({"v": list(range(5000))})
+    w = _PartitionWriter(
+        prefix,
+        map_id=3,
+        attempt_token=7,
+        compression="lz4",
+        max_record_decoded_bytes=8 * 1024,
+    )
+    w.add_shard(0, tbl)
+    w.flush_all()
+
+    ranges = w.index[0]
+    size = os.path.getsize(f"{prefix}_p0.shf")
+    assert len(ranges) > 1
+    assert all(
+        off + length == nxt for (off, length), (nxt, _) in zip(ranges, ranges[1:])
+    )
+    assert sum(length for _, length in ranges) == size
+    assert _record_ends(w.index, 2).tolist() == [size, 0]
+
+    fd = os.open(f"{prefix}_p0.shf", os.O_RDONLY)
+    try:
+        records = _decode_records(fd, 0, size, {3: 7}, "lz4")
+    finally:
+        os.close(fd)
+    assert len(records) == len(ranges)
+    assert pa.concat_tables(_order_by_map_id([records])).equals(tbl)
+
+
 def test_append_record_concurrent_writers_stay_contiguous(tmp_path):
     """Map tasks on one node append to the same partition file concurrently.
     Every (offset, length) a writer gets back must cover exactly its own
@@ -597,6 +638,32 @@ def test_append_record_concurrent_writers_stay_contiguous(tmp_path):
         assert tbl.column("i").to_pylist() == [i] * (i + 1)
 
 
+def test_node_files_are_named_by_node_id(ray_start_regular_shared_2_cpus, tmp_path):
+    """Raylets that share a temp dir share ``out_dir``; the node id in the
+    file name keeps each node's file server serving only its own records."""
+    import pyarrow as pa
+
+    import ray
+    from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_tasks import (  # noqa: E501
+        _write_disk_shuffle_file,
+    )
+
+    handle = _write_disk_shuffle_file(
+        [pa.table({"k": [1, 2]})],
+        partition_fn=lambda table: {0: table},
+        num_partitions=1,
+        out_dir=str(tmp_path),
+        map_id=0,
+        shuffle_id="shuffle-0",
+        compression="none",
+        block_transformer=None,
+    )
+    node_id = ray.get_runtime_context().get_node_id()
+    assert handle["node_id"] == node_id
+    assert handle["path"] == str(tmp_path / f"node_{node_id}")
+    assert os.path.getsize(f"{handle['path']}_p0.shf") == handle["record_ends"][0]
+
+
 def test_append_record_offsets_are_record_relative(tmp_path):
     path = str(tmp_path / "node_p3.shf")
     import pyarrow as pa
@@ -614,7 +681,7 @@ def test_append_record_offsets_are_record_relative(tmp_path):
         )
 
 
-def test_decode_records_keeps_committed_attempts_in_file_order(tmp_path):
+def test_decode_records_keeps_committed_tokens_in_file_order(tmp_path):
     """A node file can hold records of a map task attempt that died after
     appending; only the attempt the regroup published is decoded."""
     import pyarrow as pa
@@ -645,22 +712,50 @@ def test_decode_records_keeps_committed_attempts_in_file_order(tmp_path):
         os.close(fd)
 
 
+def test_decode_records_never_reads_partial_record_past_committed_end(tmp_path):
+    """A map task killed mid-write leaves a partial record whose header still
+    claims the full length. The regroup grows a file's size only to the ends
+    of committed records, so a partial record after them is never read; a
+    region that reaches into it raises instead of decoding on."""
+    import pyarrow as pa
+
+    path = str(tmp_path / "node_p0.shf")
+    _, committed_end = _append_record(
+        path, 0, 10, _encode_shard(pa.table({"v": [1]}), "lz4")
+    )
+    frame = _encode_shard(pa.table({"v": [2]}), "lz4")
+    with open(path, "ab") as f:
+        f.write(_RECORD_HEADER.pack(frame.size, 1, 11))
+        f.write(frame.to_pybytes()[: frame.size // 2])
+
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        records = _decode_records(fd, 0, committed_end, {0: 10}, "lz4")
+        assert [(m, t.column("v").to_pylist()) for m, t in records] == [(0, [1])]
+        with pytest.raises(RuntimeError, match="torn record"):
+            _decode_records(fd, 0, os.path.getsize(path), {0: 10}, "lz4")
+    finally:
+        os.close(fd)
+
+
 def test_partition_input():
     """One source per node with records for this partition, naming the node
     file of that partition and its whole size; empty files are skipped."""
     import numpy as np
 
-    sizes = np.zeros((2, 8), dtype=np.int64)
-    sizes[:, 7] = [26, 0]
+    sizes_a = np.zeros(8, dtype=np.int64)
+    sizes_a[7] = 26
     table = {
-        "nodes": [("s", "node-1", "/a/node"), ("s", "node-2", "/b/node")],
-        "committed_attempts": {0: 5, 1: 6},
-        "sizes": sizes,
+        "sizes_by_node": {
+            _NodeFile("s", "node-1", "/a/node"): sizes_a,
+            _NodeFile("s", "node-2", "/b/node"): np.zeros(8, dtype=np.int64),
+        },
+        "committed_token_by_map_id": {0: 5, 1: 6},
         "schema": "schema",
     }
     inp = _partition_input(table, partition_id=7)
     assert inp.schema == "schema"
-    assert inp.committed_attempts == {0: 5, 1: 6}
+    assert inp.committed_token_by_map_id == {0: 5, 1: 6}
     assert [(s.node_id, s.file.path, s.file.ranges) for s in inp.sources] == [
         ("node-1", "/a/node_p7.shf", [(0, 26)]),
     ]

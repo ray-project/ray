@@ -2,7 +2,7 @@ import functools
 import logging
 import typing
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -29,7 +29,9 @@ from ray.data._internal.execution.interfaces.physical_operator import (
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
     _SHUFFLE_FILE_SERVER_NAMESPACE,
     ShuffleFileServer,
+    ShuffleHandle,
     _file_server_name,
+    _NodeFile,
     disk_shuffle_dirs,
     handle_from_block,
     teardown_disk_shuffle,
@@ -80,12 +82,12 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
     one task per ``add_input``, which the executor's backpressure paces.
 
     A partition's bundle holds one block entry per input: a ref to the
-    input's node table, one object shared by every partition that names
-    each node's file server and node-file prefix, the committed attempt
-    token per map task, and the ``[N, P]`` sizes of the nodes' partition
-    files. The entry's metadata carries the partition's rows and decoded
-    bytes from that input. Bookkeeping here and per reducer is per node,
-    not per map task.
+    input's node table, one object shared by every partition that maps each
+    node (file server identity and node-file prefix) to the sizes of its
+    partition files, plus the committed attempt token per map task. The
+    entry's metadata carries the partition's rows and decoded bytes from
+    that input. File bookkeeping here and per reducer is per node, not per
+    map task.
 
     The op also owns the per-node ``ShuffleFileServer`` actors: it creates one
     per (shuffle_id, node_id) the first time a mapper handle from that node
@@ -111,14 +113,15 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         )
         self._num_partitions: int = num_partitions
         self._handle_bundles: List[RefBundle] = []
-        # Per input: (shuffle_id, node_id, node-file prefix) -> node index,
-        # and per node the [P] sizes of its partition files (end of the last
-        # committed record in each).
-        self._node_index_by_input: List[Dict[tuple, int]] = [{} for _ in input_ops]
-        self._file_sizes_by_input: List[List[np.ndarray]] = [[] for _ in input_ops]
-        # Per input: map task index -> attempt token of the attempt whose
-        # handle arrived. Only its records count (``_decode_records``).
-        self._committed_attempts_by_input: List[Dict[int, int]] = [
+        # Per input: node file -> [P] sizes of its partition files (end of
+        # the last committed record in each). Shipped as is to the input's
+        # reducers.
+        self._sizes_by_node_by_input: List[Dict[_NodeFile, np.ndarray]] = [
+            {} for _ in input_ops
+        ]
+        # Per input: map id -> attempt token of the attempt whose handle
+        # arrived (the committed one). Only its records are decoded.
+        self._committed_token_by_map_id_by_input: List[Dict[int, int]] = [
             {} for _ in input_ops
         ]
         self._partition_rows_by_input: List[np.ndarray] = [
@@ -128,6 +131,10 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             np.zeros(num_partitions, dtype=np.int64) for _ in input_ops
         ]
         self._schema_by_input: List[Optional[pa.Schema]] = [None] * len(input_ops)
+        # Map id the schema came from: the lowest that reported one, so an
+        # empty partition's output type does not depend on handle arrival
+        # order.
+        self._schema_map_id_by_input: List[Optional[int]] = [None] * len(input_ops)
         # (shuffle_id, node_id) -> owned ShuffleFileServer handle, created on
         # the first handle from that node and killed in teardown.
         self._file_servers: Dict[Tuple[str, str], "ray.actor.ActorHandle"] = {}
@@ -160,32 +167,25 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             self._fold_file_sizes(handle, input_index)
         self._handle_bundles.append(refs)
 
-    def _fold_file_sizes(self, handle: Mapping[str, Any], input_index: int) -> None:
-        """Record ``handle``: grow its node's per-partition file sizes to its
-        records' ends and store its attempt token as the committed one for
-        its map id.
+    def _fold_file_sizes(self, handle: ShuffleHandle, input_index: int) -> None:
+        """Grow the handle's node's per-partition file sizes to its records'
+        ends and commit its attempt token for its map id.
 
-        Ray returns one result per task, so each map id is recorded once,
+        Ray returns one result per task, so each map id is committed once,
         from the attempt that finished; a dead attempt's records are then
         skipped by the reducer.
         """
-        key = (handle["shuffle_id"], handle["node_id"], handle["path"])
-        nodes = self._node_index_by_input[input_index]
-        sizes_by_node = self._file_sizes_by_input[input_index]
-        node = nodes.get(key)
-        if node is None:
-            node = nodes[key] = len(sizes_by_node)
-            sizes_by_node.append(np.zeros(self._num_partitions, np.int64))
-        ranges = np.asarray(handle["index_ranges"], dtype=np.int64)
-        sizes = sizes_by_node[node]
-        np.maximum(
-            sizes, ranges[:, 0] + ranges[:, 1], out=sizes, where=ranges[:, 1] > 0
-        )
-        self._committed_attempts_by_input[input_index][int(handle["map_id"])] = int(
-            handle["attempt_token"]
-        )
+        node = _NodeFile(handle["shuffle_id"], handle["node_id"], handle["path"])
+        sizes_by_node = self._sizes_by_node_by_input[input_index]
+        sizes = sizes_by_node.get(node)
+        if sizes is None:
+            sizes = sizes_by_node[node] = np.zeros(self._num_partitions, np.int64)
+        np.maximum(sizes, np.asarray(handle["record_ends"], dtype=np.int64), out=sizes)
+        self._committed_token_by_map_id_by_input[input_index][
+            int(handle["map_id"])
+        ] = int(handle["attempt_token"])
 
-    def _record_handle(self, handle: Mapping[str, Any], input_index: int) -> None:
+    def _record_handle(self, handle: ShuffleHandle, input_index: int) -> None:
         for key, tallies in (
             ("num_rows", self._partition_rows_by_input),
             ("decoded_bytes", self._partition_bytes_by_input),
@@ -193,8 +193,12 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             counts = handle.get(key)
             if counts is not None:
                 tallies[input_index] += np.asarray(counts, dtype=np.int64)
-        if self._schema_by_input[input_index] is None:
-            self._schema_by_input[input_index] = handle.get("schema")
+        schema = handle.get("schema")
+        map_id = int(handle["map_id"])
+        schema_map_id = self._schema_map_id_by_input[input_index]
+        if schema is not None and (schema_map_id is None or map_id < schema_map_id):
+            self._schema_by_input[input_index] = schema
+            self._schema_map_id_by_input[input_index] = map_id
         shuffle_id = handle.get("shuffle_id")
         node_id = handle.get("node_id")
         if shuffle_id and node_id and (shuffle_id, node_id) not in self._file_servers:
@@ -223,13 +227,13 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
 
     def all_inputs_done(self) -> None:
         super().all_inputs_done()
-        if not any(self._node_index_by_input):
+        if not any(self._sizes_by_node_by_input):
             return
         self._emit_file_sizes()
 
     def _emit_file_sizes(self) -> None:
         """Put one node table per input and emit one bundle per partition
-        whose entries all point at those tables (``_partition_input`` slices
+        whose entries all point at those tables (``_partition_input`` picks
         out the partition).
 
         A node's file for a partition holds only that partition, so the
@@ -240,18 +244,14 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         tables = [
             ray.put(
                 {
-                    "nodes": list(nodes),
-                    "committed_attempts": committed_attempts,
-                    "sizes": np.stack(sizes_by_node)
-                    if sizes_by_node
-                    else np.zeros((0, self._num_partitions), np.int64),
+                    "sizes_by_node": sizes_by_node,
+                    "committed_token_by_map_id": committed_token_by_map_id,
                     "schema": schema,
                 }
             )
-            for nodes, sizes_by_node, committed_attempts, schema in zip(
-                self._node_index_by_input,
-                self._file_sizes_by_input,
-                self._committed_attempts_by_input,
+            for sizes_by_node, committed_token_by_map_id, schema in zip(
+                self._sizes_by_node_by_input,
+                self._committed_token_by_map_id_by_input,
                 self._schema_by_input,
             )
         ]
@@ -321,9 +321,8 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         for bundle in self._handle_bundles:
             bundle.destroy_if_owned()
         self._handle_bundles.clear()
-        self._node_index_by_input = [{} for _ in range(self.num_inputs)]
-        self._file_sizes_by_input = [[] for _ in range(self.num_inputs)]
-        self._committed_attempts_by_input = [{} for _ in range(self.num_inputs)]
+        self._sizes_by_node_by_input = [{} for _ in range(self.num_inputs)]
+        self._committed_token_by_map_id_by_input = [{} for _ in range(self.num_inputs)]
 
 
 class DiskHashShuffleReduceOp(PhysicalOperator):

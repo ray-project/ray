@@ -27,7 +27,6 @@ from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E402,E501
     ShuffleDiskError,
     ShuffleHandle,
-    _build_range_index,
     _compute_prefetch_layout,
     _counts_to_array,
     _decode_records,
@@ -38,6 +37,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _partition_input,
     _PartitionWriter,
     _PwriteSink,
+    _record_ends,
     disk_shuffle_dirs,
     handle_to_block,
 )
@@ -84,12 +84,14 @@ def _write_disk_shuffle_file(
     block_transformer: Optional[BlockTransformer],
 ) -> ShuffleHandle:
     """Partition ``blocks``, append each partition's IPC frame to this node's
-    file for it (``out_dir/node_p{p}.shf``) and return the ``ShuffleHandle``
-    reducers fetch from. Shuffle bytes never enter the object store.
+    file for it (``out_dir/node_{node_id}_p{p}.shf``) and return the
+    ``ShuffleHandle`` the regroup folds into its node table. Shuffle bytes
+    never enter the object store.
 
     - Every map task on a node appends to the same per-partition files, in
       one ``O_APPEND`` ``writev`` per record (``_append_record``), so there
-      is no coordinator and a reducer fetches one file per node.
+      is no coordinator and a reducer fetches one file per node. A partition
+      over ``_MAX_RECORD_DECODED_BYTES`` becomes several records.
     - Records carry the map id and a per-attempt token. A failed attempt's
       records stay in the files with a token the regroup never commits;
       reducers skip them.
@@ -100,7 +102,7 @@ def _write_disk_shuffle_file(
         blocks: Input blocks to partition.
         partition_fn: Hash partitioner returning ``Dict[partition_id, Table]``.
         num_partitions: Total downstream partitions M.
-        out_dir: This node's directory for the shuffle's ``node_p{p}.shf`` files.
+        out_dir: This node's directory for the shuffle's partition files.
         map_id: This map task's index.
         shuffle_id: Unique per-shuffle id; part of the file server's actor name.
         compression: Arrow IPC codec name (e.g. "lz4", "zstd") or None.
@@ -130,7 +132,11 @@ def _write_disk_shuffle_file(
     node_id = ray.get_runtime_context().get_node_id()
 
     os.makedirs(out_dir, exist_ok=True)
-    prefix = os.path.join(out_dir, "node")
+    # The node id is part of the file name: raylets that share a temp dir
+    # (several raylets on one host, TMPDIR on a shared filesystem) share
+    # ``out_dir``, and each node's file server must serve only the records
+    # its own map tasks wrote, or a reducer decodes them once per node.
+    prefix = os.path.join(out_dir, f"node_{node_id}")
     # Tells this attempt's records from those a dead earlier attempt of the
     # same map task left in the files.
     attempt_token = secrets.randbits(64)
@@ -155,19 +161,13 @@ def _write_disk_shuffle_file(
 
     return {
         "path": prefix,
-        # Dense per-partition range index (see _build_range_index): row ``p`` is
-        # ``(offset, length)`` of this task's record in ``node_p{p}.shf``.
-        "index_ranges": _build_range_index(writer.index, num_partitions),
+        # Dense [num_partitions] end offsets of this task's last record in
+        # ``{prefix}_p{p}.shf``; the regroup folds them into file sizes.
+        "record_ends": _record_ends(writer.index, num_partitions),
         "shuffle_id": shuffle_id,
         "node_id": node_id,
         "map_id": map_id,
         "attempt_token": attempt_token,
-        "num_partitions": num_partitions,
-        # Total bytes this task appended across its partition files.
-        "total_bytes": sum(
-            length for ranges in writer.index.values() for _, length in ranges
-        ),
-        "compression": compression,
         # Dense [num_partitions] row counts; empty-gating uses this, not nbytes.
         "num_rows": _counts_to_array(writer.rows_per_partition, num_partitions),
         # Dense [num_partitions] decoded tbl.nbytes; reduce memory estimates.
@@ -180,8 +180,8 @@ def _write_disk_shuffle_file(
 
 class DiskShuffleWriteFn:
     """Block transform that closes a disk-shuffle map task: partition the
-    task's blocks, append them to the node's per-partition ``node_p{p}.shf``
-    files, and yield the handle block (``handle_to_block``).
+    task's blocks, append them to the node's per-partition files, and yield
+    the handle block (``handle_to_block``).
     """
 
     def __init__(
@@ -356,8 +356,8 @@ def _disk_shuffle_reduce_task(
         groups_by_input = [_group_by_server(srcs) for srcs in sources_by_input]
         flat_groups = [group for groups in groups_by_input for group in groups]
         # Committed attempt token per map id, per fetch group's input.
-        committed_attempts_by_group = [
-            inp.committed_attempts
+        committed_token_by_map_id_by_group = [
+            inp.committed_token_by_map_id
             for inp, groups in zip(inputs, groups_by_input)
             for _ in groups
         ]
@@ -459,7 +459,7 @@ def _disk_shuffle_reduce_task(
                                     fd,
                                     base,
                                     size,
-                                    committed_attempts_by_group[group_idx],
+                                    committed_token_by_map_id_by_group[group_idx],
                                     _compression,
                                 )
 

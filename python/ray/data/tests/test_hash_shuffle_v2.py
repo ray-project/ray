@@ -136,7 +136,7 @@ def _handle_bundle(handle) -> RefBundle:
         "path": "/shuffle/node",
         "map_id": 0,
         "attempt_token": 0,
-        "index_ranges": np.zeros((len(handle.get("num_rows", [])), 2), np.int64),
+        "record_ends": np.zeros(len(handle.get("num_rows", [])), np.int64),
         **handle,
     }
     block = handle_to_block(handle)
@@ -769,17 +769,19 @@ def test_disk_regroup_folds_handles_into_node_file_sizes(
     regroup_op.start(ExecutionOptions(), BlockRefCounter())
 
     # Map tasks 0 and 2 ran on node-0 and appended back to back to its
-    # partition files (task 2 first); task 1 ran on node-1 and wrote nothing
-    # for partition 1. Handles arrive in any order.
+    # partition files (task 0 first for partition 0, task 2 first for
+    # partition 1); task 1 ran on node-1 and wrote nothing for partition 1.
+    # Handles arrive in any order. Task 2 saw a null-typed column where task
+    # 0 saw int64; the table carries the lowest map id's.
     handles = [
-        (2, "node-0", [[7, 5], [0, 4]]),
-        (1, "node-1", [[0, 9], [0, 0]]),
-        (0, "node-0", [[0, 7], [4, 4]]),
+        (2, "node-0", [12, 4], pa.schema([("x", pa.null())])),
+        (1, "node-1", [9, 0], None),
+        (0, "node-0", [7, 8], pa.schema([("x", pa.int64())])),
     ]
     with patch.object(
         DiskHashShuffleRegroupOp, "_create_file_server", return_value=MagicMock()
     ):
-        for map_id, node_id, index_ranges in handles:
+        for map_id, node_id, record_ends, schema in handles:
             regroup_op.add_input(
                 _handle_bundle(
                     {
@@ -787,8 +789,9 @@ def test_disk_regroup_folds_handles_into_node_file_sizes(
                         "attempt_token": 100 + map_id,
                         "num_rows": np.array([1, 1]),
                         "node_id": node_id,
-                        "path": f"/{node_id}/node",
-                        "index_ranges": np.array(index_ranges),
+                        "path": f"/shuffle/node_{node_id}",
+                        "record_ends": np.array(record_ends),
+                        "schema": schema,
                     }
                 ),
                 0,
@@ -799,13 +802,13 @@ def test_disk_regroup_folds_handles_into_node_file_sizes(
     refs = [regroup_op.get_next().blocks[0].ref for _ in range(2)]
     assert refs[0] == refs[1]
     table = ray.get(refs[0])
-    assert table["nodes"] == [
-        ("shuffle-0", "node-0", "/node-0/node"),
-        ("shuffle-0", "node-1", "/node-1/node"),
-    ]
-    assert table["committed_attempts"] == {0: 100, 1: 101, 2: 102}
-    # [node, partition] sizes: the end of the last of the node's records.
-    assert table["sizes"].tolist() == [[12, 8], [9, 0]]
+    # Per node, per partition: the end of the last of the node's records.
+    assert {n: s.tolist() for n, s in table["sizes_by_node"].items()} == {
+        ("shuffle-0", "node-0", "/shuffle/node_node-0"): [12, 8],
+        ("shuffle-0", "node-1", "/shuffle/node_node-1"): [9, 0],
+    }
+    assert table["committed_token_by_map_id"] == {0: 100, 1: 101, 2: 102}
+    assert table["schema"] == pa.schema([("x", pa.int64())])
 
 
 def test_disk_shuffle_reduce_op_emits_partitions_in_order(restore_data_context):
