@@ -1,6 +1,6 @@
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple, cast
+from typing import Any, Callable, Dict, List, Tuple, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -1027,3 +1027,129 @@ def test_reserved_headroom_is_not_free_twice():
     assert bank.reserve_headroom(node_id=NODE, num_bytes=5000) == 900
     assert bank.free_object_store_bytes(node_id=NODE) == 0
     assert bank.reserve_headroom(node_id=NODE, num_bytes=1) == 0
+
+
+class _FakeAddCallback:
+    """Stands in for ``add_object_out_of_scope_callback``: records callbacks so
+    a test can fire them. ``result`` is what registration returns, or an
+    exception it raises (Core raises ValueError for refs it doesn't own)."""
+
+    def __init__(self, result: Any = True):
+        self._result = result
+        self._callbacks: Dict[str, List[Callable[[bytes], None]]] = {}
+
+    def __call__(self, ref: _FakeRef, callback: Callable[[bytes], None]) -> bool:
+        if isinstance(self._result, Exception):
+            raise self._result
+        if self._result:
+            self._callbacks.setdefault(ref.hex(), []).append(callback)
+        return self._result
+
+    def free(self, bank: ResourceBank, ref: _FakeRef) -> None:
+        """Fire every callback registered for ``ref``, as Core does when the
+        object is freed, then let the executor thread apply them."""
+        for callback in self._callbacks.pop(ref.hex()):
+            callback(bytes.fromhex(ref.hex()))
+        bank.drain_consumed_blocks()
+
+
+def _watched_bank(add_callback: _FakeAddCallback) -> Tuple[ResourceBank, Any]:
+    bank = ResourceBank(add_object_out_of_scope_callback=cast(Any, add_callback))
+    actor_op = _make_op()
+    bank.maybe_register_actor(op=actor_op, actor_id=ACTOR, node_id=NODE)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
+    return bank, actor_op
+
+
+def _pulled_and_resident(bank: ResourceBank) -> Tuple[int, int]:
+    return (
+        bank.live_object_store(actor_id=ACTOR).num_pulled_output_bytes,
+        bank.resident_output_bytes(actor_id=ACTOR),
+    )
+
+
+def test_handed_on_output_stays_resident_until_core_frees_it():
+    add_callback = _FakeAddCallback()
+    bank, actor_op = _watched_bank(add_callback)
+    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
+    assert _pulled_and_resident(bank) == (100, 100)
+
+    # Handing it on returns the budget, but the object is still in the store.
+    _consume(bank, ref)
+    assert _pulled_and_resident(bank) == (0, 100)
+
+    add_callback.free(bank, ref)
+    assert _pulled_and_resident(bank) == (0, 0)
+    assert bank.live_block_refs == {}
+
+
+def test_output_freed_before_it_is_handed_on_keeps_its_budget():
+    add_callback = _FakeAddCallback()
+    bank, actor_op = _watched_bank(add_callback)
+    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
+
+    add_callback.free(bank, ref)
+    assert _pulled_and_resident(bank) == (100, 0)
+
+    _consume(bank, ref)
+    assert _pulled_and_resident(bank) == (0, 0)
+    assert bank.live_block_refs == {}
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        pytest.param(False, id="already_freed"),
+        pytest.param(ValueError("not the owner"), id="not_owned"),
+    ],
+)
+def test_output_core_cannot_watch_is_dropped_when_handed_on(registration):
+    bank, actor_op = _watched_bank(_FakeAddCallback(registration))
+    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
+    assert _pulled_and_resident(bank) == (100, 0)
+
+    _consume(bank, ref)
+    assert bank.live_block_refs == {}
+
+
+def test_handed_on_output_no_longer_counts_as_the_producers():
+    """Until Core frees it, a handed-on block keeps its entry, but every reader
+    of the budget side must treat it as gone."""
+    add_callback = _FakeAddCallback()
+    bank, actor_op = _watched_bank(add_callback)
+    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
+    bank.on_output_withheld(ref=cast(ObjectRef[Block], ref))
+    _consume(bank, ref)
+
+    # A second hand-on report (e.g. task completion after a local transfer)
+    # and a late withheld mark must not touch the budget again.
+    _consume(bank, ref)
+    bank.on_output_withheld(ref=cast(ObjectRef[Block], ref))
+
+    for live in (
+        bank.live_object_store(actor_id=ACTOR),
+        bank.live_object_store(op=actor_op),
+    ):
+        assert (live.num_pulled_output_blocks, live.num_withheld_output_blocks) == (
+            0,
+            0,
+        )
+
+
+def test_retried_output_after_hand_on_is_charged_again_and_resident_once():
+    """A retried task re-yields the same ObjectRef. If the first copy was
+    already handed on, the rebuilt one is a new pulled output, but it is still
+    one object in the store."""
+    add_callback = _FakeAddCallback()
+    bank, actor_op = _watched_bank(add_callback)
+    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
+    _consume(bank, ref)
+
+    _new_output(bank, actor_op, "aa01", task_id=TASK)
+    assert _pulled_and_resident(bank) == (100, 100)
+
+    # Both registrations fire when the object is freed; the budget stays held.
+    add_callback.free(bank, ref)
+    assert _pulled_and_resident(bank) == (100, 0)
+    _consume(bank, ref)
+    assert bank.live_block_refs == {}
