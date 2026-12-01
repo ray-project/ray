@@ -88,6 +88,7 @@ from ray.serve._private.test_utils import (
 )
 from ray.serve._private.utils import (
     get_capacity_adjusted_num_replicas,
+    get_live_placement_group_names_by_id,
     get_random_string,
 )
 from ray.serve.config import DeploymentActorConfig, GangSchedulingConfig
@@ -4877,21 +4878,19 @@ def test_gang_pg_leak_detection_survives_state_api_failure(
 ):
     """The controller must still start when the state API is unreachable.
 
-    get_active_placement_group_ids() calls the dashboard, which Serve does not
+    get_serve_actor_placement_groups() calls the dashboard, which Serve does not
     otherwise need, so a failure there must not drop a live gang reservation.
     """
     create_deployment_state_manager, _, _, _ = mock_deployment_state_manager
     gang_pg_name = f"{GANG_PG_NAME_PREFIX}app_D_abc123"
-    pg_table = {"pg-id-1": {"name": gang_pg_name}}
-
-    with patch("ray.util.placement_group_table", return_value=pg_table), patch(
-        "ray.util.get_placement_group"
-    ), patch("ray.util.remove_placement_group") as mock_remove, patch.object(
+    with patch("ray.util.get_placement_group"), patch(
+        "ray.util.remove_placement_group"
+    ) as mock_remove, patch.object(
         ds_mod,
-        "get_active_placement_group_ids",
+        "get_serve_actor_placement_groups",
         side_effect=ConnectionError("state API unavailable"),
     ):
-        create_deployment_state_manager(placement_group_names=[gang_pg_name])
+        create_deployment_state_manager(live_pg_names_by_id={"pg-id-1": gang_pg_name})
 
     mock_remove.assert_not_called()
 
@@ -4900,14 +4899,12 @@ def test_gang_pg_leak_detection_removes_unoccupied_pg(mock_deployment_state_mana
     """Control for the test above: a gang PG with no live actors is still removed."""
     create_deployment_state_manager, _, _, _ = mock_deployment_state_manager
     gang_pg_name = f"{GANG_PG_NAME_PREFIX}app_D_abc123"
-    pg_table = {"pg-id-1": {"name": gang_pg_name}}
-
-    with patch("ray.util.placement_group_table", return_value=pg_table), patch(
-        "ray.util.get_placement_group"
-    ), patch("ray.util.remove_placement_group") as mock_remove, patch.object(
-        ds_mod, "get_active_placement_group_ids", return_value=set()
+    with patch("ray.util.get_placement_group"), patch(
+        "ray.util.remove_placement_group"
+    ) as mock_remove, patch.object(
+        ds_mod, "get_serve_actor_placement_groups", return_value=(set(), {})
     ):
-        create_deployment_state_manager(placement_group_names=[gang_pg_name])
+        create_deployment_state_manager(live_pg_names_by_id={"pg-id-1": gang_pg_name})
 
     mock_remove.assert_called_once()
 
@@ -4951,24 +4948,25 @@ class TestRestoreGangReservations:
         def restart(
             actor_pg_ids: Callable[[], Dict[str, str]],
         ) -> Tuple[DeploymentStateManager, DeploymentState, str]:
+            def list_placements():
+                # At least one live actor occupies the PG unless the lookup fails.
+                return {"pg-old"}, actor_pg_ids()
+
             with patch(
                 "ray.util.placement_group_table",
                 return_value={"pg-old": {"name": old_pg_name}},
-            ), patch("ray.util.get_placement_group"), patch(
+            ) as mock_pg_table, patch("ray.util.get_placement_group"), patch(
                 "ray.util.remove_placement_group"
             ) as mock_remove, patch.object(
-                # The members are alive, so the startup leak scan keeps their PG.
-                ds_mod,
-                "get_active_placement_group_ids",
-                return_value={"pg-old"},
-            ), patch.object(
-                ds_mod, "get_actor_placement_group_ids", side_effect=actor_pg_ids
-            ):
+                ds_mod, "get_serve_actor_placement_groups", side_effect=list_placements
+            ) as mock_list_placements:
                 new_dsm = create_dsm(
                     actor_names,
-                    placement_group_names=[old_pg_name],
+                    live_pg_names_by_id=get_live_placement_group_names_by_id(),
                     create_placement_group_fn_override=MockPlacementGroup,
                 )
+            mock_pg_table.assert_called_once_with()
+            mock_list_placements.assert_called_once_with()
             mock_remove.assert_not_called()
             new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
             check_counts(new_ds, total=2, by_state=[(ReplicaState.RECOVERING, 2, v1)])
@@ -4999,16 +4997,28 @@ class TestRestoreGangReservations:
 
         assert REMOVED_GANG_PG_NAMES == [old_pg_name]
 
-    def test_pg_kept_when_gang_recovers(self, restart_with_recovering_gang):
+    @pytest.mark.parametrize("first_to_fail", [0, 1])
+    def test_pg_kept_until_last_recovering_member_stops(
+        self, restart_with_recovering_gang, first_to_fail
+    ):
         restart, actor_names = restart_with_recovering_gang
-        new_dsm, new_ds, _ = restart(lambda: {name: "pg-old" for name in actor_names})
+        new_dsm, new_ds, old_pg_name = restart(
+            lambda: {name: "pg-old" for name in actor_names}
+        )
+        replicas = new_ds._replicas.get()
+        failed, survivor = replicas[first_to_fail], replicas[1 - first_to_fail]
 
-        for replica in new_ds._replicas.get():
-            replica._actor.set_ready()
+        failed._actor.set_failed_to_start()
+        new_dsm.update()
+        failed._actor.set_done_stopping()
         new_dsm.update()
 
-        check_counts(new_ds, total=2, by_state=[(ReplicaState.RUNNING, 2, None)])
+        assert failed not in new_ds._replicas.get()
+        assert survivor in new_ds._replicas.get(states=[ReplicaState.RECOVERING])
         assert REMOVED_GANG_PG_NAMES == []
+
+        self._stop_all_recovering(new_dsm, new_ds)
+        assert REMOVED_GANG_PG_NAMES == [old_pg_name]
 
     def test_registration_widens_restored_reservation(
         self, restart_with_recovering_gang
