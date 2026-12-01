@@ -668,6 +668,7 @@ class Dataset:
         fn: UserDefinedFunction[DataBatch, DataBatch],
         *,
         batch_size: Union[int, None, Literal["auto"]] = None,
+        drop_last: bool = False,
         compute: Optional[ComputeStrategy] = None,
         batch_format: Optional[str] = "default",
         zero_copy_batch: bool = True,
@@ -806,6 +807,10 @@ class Dataset:
                 explicit integer value, not ``"auto"`` or ``None``. Only use ``None``
                 if you intend to process entire blocks as batches. Otherwise,
                 prefer ``"auto"``, or an explicit batch size (e.g., ``1024``).
+            drop_last: If True, skip the final incomplete batch of each map task
+                before calling ``fn``. Requires an explicit integer ``batch_size``.
+                For example, if two tasks each receive five rows and ``batch_size=3``,
+                each task passes three rows to ``fn`` and drops two. Defaults to False.
             compute: The compute strategy to use for the map operation.
 
                 * If ``compute`` is not specified for a function, will use ``ray.data.TaskPoolStrategy()`` to launch concurrent tasks based on the available resources and number of input blocks.
@@ -929,6 +934,7 @@ class Dataset:
         return self.map_batches_internal(
             fn,
             batch_size=batch_size,
+            drop_last=drop_last,
             compute=compute,
             batch_format=batch_format,
             zero_copy_batch=zero_copy_batch,
@@ -957,6 +963,7 @@ class Dataset:
         fn: UserDefinedFunction[DataBatch, DataBatch],
         *,
         batch_size: Union[int, None, Literal["auto"]] = None,
+        drop_last: bool = False,
         compute: Optional[ComputeStrategy] = None,
         batch_format: Optional[str] = "default",
         zero_copy_batch: bool = True,
@@ -979,7 +986,44 @@ class Dataset:
         ray_remote_args_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         **ray_remote_args,
     ) -> "Dataset":
-        """Apply a function to batches without public ``map_batches`` validation."""
+        """Apply a batch UDF, allowing whole-block GPU calls from ``map_groups``.
+
+        Args:
+            fn: Batch transformation function or callable class.
+            batch_size: Batch row count, "auto", or None for whole blocks.
+            drop_last: Skip each task's final incomplete batch.
+            compute: Task or actor pool strategy.
+            batch_format: Input batch representation.
+            zero_copy_batch: Allow read-only views of input data.
+            fn_args: Positional arguments for the UDF.
+            fn_kwargs: Keyword arguments for the UDF.
+            fn_constructor_args: Positional arguments for the callable class.
+            fn_constructor_kwargs: Keyword arguments for the callable class.
+            num_cpus: CPUs per worker.
+            num_gpus: GPUs per worker.
+            memory: Heap memory reservation per worker, in bytes.
+            concurrency: Deprecated pool sizing argument.
+            udf_modifying_row_count: Whether the UDF can change the row count.
+            label_selector: Required node labels.
+            fallback_strategy: Alternative node label requirements.
+            max_calls: Maximum invocations per task worker.
+            resources: Custom resource requirements per worker.
+            accelerator_type: Required accelerator type.
+            runtime_env: Runtime environment for workers.
+            ray_remote_args_fn: Function providing dynamic remote arguments.
+            **ray_remote_args: Additional Ray remote arguments.
+
+        Returns:
+            The transformed dataset.
+        """
+        if drop_last and (
+            not isinstance(batch_size, (int, np.integer))
+            or isinstance(batch_size, bool)
+            or batch_size <= 0
+        ):
+            raise ValueError(
+                "drop_last requires an explicit positive integer batch_size"
+            )
         # NOTE: The `map_groups` implementation calls `map_batches` with
         # `batch_size=None`. The issue is that if you request GPUs with
         # `batch_size=None`, then `map_batches` raises a value error. So, to allow users
@@ -1022,7 +1066,8 @@ class Dataset:
             fn,
             input_dependencies=[self._logical_plan.dag],
             batch_size=batch_size,
-            can_modify_num_rows=udf_modifying_row_count,
+            drop_last=drop_last,
+            can_modify_num_rows=udf_modifying_row_count or drop_last,
             batch_format=batch_format,
             zero_copy_batch=zero_copy_batch,
             min_rows_per_bundled_input=min_rows_per_bundled_input,

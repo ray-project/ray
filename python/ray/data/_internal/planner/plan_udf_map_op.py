@@ -363,6 +363,7 @@ def plan_udf_map_op(
         transform_fn = BatchMapTransformFn(
             _generate_transform_fn_for_map_batches(fn),
             batch_size=op.batch_size,
+            drop_last=op.drop_last,
             batch_format=op.batch_format,
             zero_copy_batch=op.zero_copy_batch,
             output_block_size_option=output_block_size_option,

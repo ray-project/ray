@@ -690,6 +690,48 @@ def test_map_batches_block_bundling_skewed_auto(
     assert ds._logical_plan.initial_num_blocks() == num_out_blocks
 
 
+@pytest.mark.parametrize("drop_last", [False, True])
+def test_map_batches_drop_last_per_task(ray_start_regular_shared, drop_last):
+    ds = ray.data.from_blocks(
+        [pa.table({"id": range(5)}), pa.table({"id": range(5, 10)})]
+    )
+
+    def check_batch(batch):
+        if drop_last:
+            assert len(batch["id"]) == 3
+        return batch
+
+    ds = ds.map_batches(
+        check_batch, batch_size=3, drop_last=drop_last, udf_modifying_row_count=False
+    )
+    expected = [0, 1, 2, 5, 6, 7] if drop_last else list(range(10))
+    assert ds.count() == len(expected)
+    assert len(ds.limit(4).take_all()) == 4
+    assert sorted(row["id"] for row in ds.take_all()) == expected
+
+
+@pytest.mark.parametrize("batch_size", [None, "auto", True, 1.5, "3"])
+def test_map_batches_drop_last_requires_explicit_size(
+    ray_start_regular_shared, batch_size
+):
+    with pytest.raises(
+        ValueError, match="drop_last requires an explicit positive integer batch_size"
+    ):
+        ray.data.range(1).map_batches(
+            lambda batch: batch, batch_size=batch_size, drop_last=True
+        )
+
+
+@pytest.mark.parametrize("num_rows,expected", [(2, []), (3, [0, 1, 2])])
+def test_map_batches_drop_last_single_batch(
+    ray_start_regular_shared, num_rows, expected
+):
+    ds = ray.data.range(num_rows, override_num_blocks=1).map_batches(
+        lambda batch: batch, batch_size=3, drop_last=True
+    )
+    assert [row["id"] for row in ds.take_all()] == expected
+
+
 def test_map_batches_empty_numpy_tensor(
     ray_start_regular_shared, disable_fallback_to_object_extension
 ):

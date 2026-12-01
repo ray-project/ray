@@ -282,6 +282,7 @@ class MapBatches(AbstractUDFMap):
     ray_remote_args_fn: Optional[Callable[[], Dict[str, Any]]] = None
     ray_remote_args: Dict[str, Any] = field(default_factory=dict)
     per_block_limit: Optional[int] = None
+    drop_last: bool = False
 
     def __post_init__(self):
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)

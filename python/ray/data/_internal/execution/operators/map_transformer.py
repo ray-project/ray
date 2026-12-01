@@ -748,6 +748,7 @@ class BatchMapTransformFn(MapTransformFn):
         *,
         batch_size: Union[Optional[int], Literal["auto"]] = None,
         batch_format: Optional[BatchFormat] = None,
+        drop_last: bool = False,
         zero_copy_batch: bool = True,
         output_block_size_option: Optional[OutputBlockSizeOption] = None,
         target_batch_size_bytes: int = _DEFAULT_BATCH_SIZE_BYTES,
@@ -761,6 +762,7 @@ class BatchMapTransformFn(MapTransformFn):
         )
 
         self._batch_size = batch_size
+        self._drop_last = drop_last
         self._batch_format = batch_format
         self._zero_copy_batch = zero_copy_batch
         self._target_batch_size_bytes = target_batch_size_bytes
@@ -785,6 +787,7 @@ class BatchMapTransformFn(MapTransformFn):
             blocks=iter(blocks),
             stats=None,
             batch_size=batch_size,
+            drop_last=self._drop_last,
             batch_format=self._batch_format,
             ensure_copy=ensure_copy,
         )
