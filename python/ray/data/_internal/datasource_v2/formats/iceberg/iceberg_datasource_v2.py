@@ -32,6 +32,7 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_scanner import (
     IcebergScanner,
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    check_pyiceberg_version,
     scan_projection,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
@@ -79,15 +80,7 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
     ):
         super().__init__(name="IcebergV2", category=DatasourceCategory.DATA_LAKE)
         _check_import(self, module="pyiceberg", package="pyiceberg")
-        import pyiceberg
-        from packaging.version import parse as parse_version
-
-        if parse_version(pyiceberg.__version__) < parse_version("0.11.0"):
-            raise RuntimeError(
-                "ray.data.read_iceberg requires pyiceberg >= 0.11.0, but found "
-                f"{pyiceberg.__version__}. Please upgrade pyiceberg via "
-                "'pip install -U pyiceberg'."
-            )
+        check_pyiceberg_version()
 
         from pyiceberg.expressions import AlwaysTrue
         from pyiceberg.expressions.parser import parse
