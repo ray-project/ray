@@ -63,7 +63,7 @@ run_config = RunConfig(
 # __result_metrics_start__
 result = trainer.fit()
 
-print("Observed metrics:", result.latest_metrics)
+print("Observed metrics:", result.latest_checkpoint_metrics)
 # __result_metrics_end__
 
 
@@ -115,7 +115,7 @@ print(f"Results location (fs, path) = ({result_filesystem}, {result_path})")
 from ray.train import Result
 
 restored_result = Result.from_path(result_path)
-print("Restored loss", restored_result.latest_metrics["loss"])
+print("Restored loss", restored_result.latest_checkpoint_metrics["loss"])
 # __result_restore_end__
 
 

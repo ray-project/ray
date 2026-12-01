@@ -28,12 +28,21 @@ logger = logging.getLogger(__name__)
 class Result(ResultV1):
     """The output of ``trainer.fit()``.
 
+    Ray Train keeps the metrics passed to :func:`ray.train.report` only when
+    that call also saves a checkpoint. If the training function reports metrics
+    without a checkpoint after its last checkpoint, ``latest_checkpoint_metrics``
+    and ``metrics_dataframe`` don't include them. To record every reported metric,
+    log it to an experiment tracking tool or read it in
+    :meth:`ray.train.UserCallback.after_report`.
+
     Attributes:
-        latest_metrics: The metrics attached to the latest checkpoint saved by the
-            training function with :func:`ray.train.report`.
+        latest_checkpoint_metrics: The metrics attached to the latest checkpoint
+            saved by the training function with :func:`ray.train.report`. These aren't
+            the metrics of the last ``ray.train.report`` call unless that call
+            saved a checkpoint. ``None`` if no checkpoint was saved.
         latest_checkpoint: The latest checkpoint saved by the training function
-            with :func:`ray.train.report`.
-        metrics: Same as ``latest_metrics``.
+            with :func:`ray.train.report`. ``None`` if no checkpoint was saved.
+        metrics: Same as ``latest_checkpoint_metrics``.
         checkpoint: Same as ``latest_checkpoint``.
         return_value: The value returned by the user-defined training function on the
             rank 0 worker, or ``None`` if no value was returned or if training did
@@ -56,6 +65,18 @@ class Result(ResultV1):
     error: Optional[TrainingFailedError]
     best_checkpoints: Optional[List[Tuple[Checkpoint, Dict[str, Any]]]] = None
     return_value: Optional[Any] = None
+
+    @property
+    def latest_checkpoint_metrics(self) -> Optional[Dict[str, Any]]:
+        """The metrics attached to the latest checkpoint.
+
+        Ray Train keeps only the metrics reported together with a checkpoint,
+        so if the last :func:`ray.train.report` call had no checkpoint, these
+        are the metrics of an earlier call. ``None`` if no checkpoint was saved.
+
+        Equivalent to ``Result.metrics``.
+        """
+        return self.metrics
 
     @PublicAPI(stability="alpha")
     def get_best_checkpoint(
