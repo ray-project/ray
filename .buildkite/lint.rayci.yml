@@ -147,3 +147,182 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # Campaign-owned transient R259 N=16 scale wave: 8x gpu (gpu_runner_queue_pr / g4dn.xlarge) +
+  # 8x gpu-large (gpu_large_runner_queue_pr / g4dn.12xlarge); fail-soft read-only battery; reverted after measurement.
+  - label: ':campaign: r259mcscale 0'
+    key: campaign-r259-mcscale-0
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 0"
+  - label: ':campaign: r259mcscale 1'
+    key: campaign-r259-mcscale-1
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 1"
+  - label: ':campaign: r259mcscale 2'
+    key: campaign-r259-mcscale-2
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 2"
+  - label: ':campaign: r259mcscale 3'
+    key: campaign-r259-mcscale-3
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 3"
+  - label: ':campaign: r259mcscale 4'
+    key: campaign-r259-mcscale-4
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 4"
+  - label: ':campaign: r259mcscale 5'
+    key: campaign-r259-mcscale-5
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 5"
+  - label: ':campaign: r259mcscale 6'
+    key: campaign-r259-mcscale-6
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 6"
+  - label: ':campaign: r259mcscale 7'
+    key: campaign-r259-mcscale-7
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 7"
+  - label: ':campaign: r259mcscale 8'
+    key: campaign-r259-mcscale-8
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 8"
+  - label: ':campaign: r259mcscale 9'
+    key: campaign-r259-mcscale-9
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 9"
+  - label: ':campaign: r259mcscale 10'
+    key: campaign-r259-mcscale-10
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 10"
+  - label: ':campaign: r259mcscale 11'
+    key: campaign-r259-mcscale-11
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 11"
+  - label: ':campaign: r259mcscale 12'
+    key: campaign-r259-mcscale-12
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 12"
+  - label: ':campaign: r259mcscale 13'
+    key: campaign-r259-mcscale-13
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 13"
+  - label: ':campaign: r259mcscale 14'
+    key: campaign-r259-mcscale-14
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 14"
+  - label: ':campaign: r259mcscale 15'
+    key: campaign-r259-mcscale-15
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r259_mcscale_probe.sh 15"
