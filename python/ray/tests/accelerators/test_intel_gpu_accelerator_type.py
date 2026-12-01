@@ -1,7 +1,9 @@
 import sys
+from unittest.mock import patch
 
 import pytest
 
+from ray._private.accelerators import IntelGPUAcceleratorManager as Accelerator
 from ray._private.accelerators.intel_gpu import _accelerator_type_from_device_name
 from ray.util.accelerators import (
     INTEL_ARC_PRO_B50,
@@ -31,6 +33,14 @@ from ray.util.accelerators import (
 )
 def test_accelerator_type_from_device_name(device_name, expected):
     assert _accelerator_type_from_device_name(device_name) == expected
+
+
+def test_get_current_node_accelerator_type_uses_device_name():
+    with patch(
+        "ray._private.accelerators.intel_gpu._get_level_zero_gpu_names",
+        return_value=["Intel(R) Arc(TM) Pro B60 Graphics"] * 2,
+    ):
+        assert Accelerator.get_current_node_accelerator_type() == INTEL_ARC_PRO_B60
 
 
 if __name__ == "__main__":
