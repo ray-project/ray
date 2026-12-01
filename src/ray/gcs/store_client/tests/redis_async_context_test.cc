@@ -718,6 +718,19 @@ TEST_F(RedisAsyncContextTest, TestRejectedAuthFailsTheAttemptEvenIfTheCheckPasse
   ASSERT_TRUE(
       ctx->Connect("127.0.0.1", port, /*username=*/"", /*password=*/"auth_loop_pw").ok());
 
+  // Connect queues AUTH. A PONG on the same socket proves the initial AUTH
+  // succeeded before we remove the password to reject the reconnect AUTH.
+  auto pong = std::make_shared<std::promise<std::string>>();
+  auto future = pong->get_future();
+  ctx->RunArgvAsync(
+      {"PING"},
+      [pong](const std::shared_ptr<CallbackReply> &reply) {
+        pong->set_value(reply->ReadAsStatus().message());
+      },
+      kNoTable);
+  ASSERT_EQ(future.wait_for(20s), std::future_status::ready);
+  ASSERT_EQ(future.get(), "PONG");
+
   // From now on AUTH is an error, while a command without it goes through.
   admin_command("CONFIG SET requirepass %s", "");
   auto connections = [&admin_command]() {
