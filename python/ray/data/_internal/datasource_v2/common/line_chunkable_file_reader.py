@@ -19,9 +19,8 @@ a byte range of a text file. For each chunk the reader:
 
 A whole-file row of an uncompressed file of known size, at most ``chunk_size``
 bytes, is read with one request and scanned like a chunk. Larger, compressed
-and unknown-size files are streamed by ``_iter_streamed_unit_tables``, which by
-default is the plain ``FileReader`` scan that lets pyarrow decompress them by
-extension.
+and unknown-size files are streamed by ``_iter_streamed_unit_tables``, which each
+format's subclass implements.
 
 Design decisions:
 
@@ -259,10 +258,11 @@ class LineChunkableFileReader(FileReader):
         """Stream a whole-file unit that can't be read into one chunk.
 
         That is a compressed file, a file of unknown size, and a file larger than
-        a chunk that can't be split. Override this when pyarrow's dataset scan of
-        the stream would read ahead of the consumer without bound.
+        a chunk that can't be split. Each format's subclass implements it, since
+        pyarrow's dataset scan of a stream reads ahead of the consumer without
+        bound and doesn't know every codec.
         """
-        yield from super()._iter_unit_tables(fragment_to_read, scanner_kwargs)
+        raise NotImplementedError
 
     def _read_whole_file(
         self, fragment_to_read: ReadUnitFragment

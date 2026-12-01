@@ -28,6 +28,7 @@ from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
 from ray.data._internal.datasource_v2.formats.json.json_file_reader import (
     JsonFileReader,
     PandasJsonLinesFileReader,
+    is_json_lines_path,
     open_json_stream,
     parse_json,
 )
@@ -62,7 +63,7 @@ class _JsonLinesFileIndexer(LineChunkFileIndexer):
     def _chunk_metadatas_of_file(
         self, file_info: FileInfo
     ) -> List[Optional[ChunkMetadata]]:
-        if not file_info.path.lower().endswith(".jsonl"):
+        if not is_json_lines_path(file_info.path):
             return [None]
         return super()._chunk_metadatas_of_file(file_info)
 

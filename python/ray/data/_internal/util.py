@@ -2116,8 +2116,9 @@ def infer_compression(path: Union[str, "os.PathLike[str]"]) -> Optional[str]:
     """Return the compression codec named by the path's extension, or None.
 
     The match is case-insensitive and covers ``.br`` and ``.snappy``, which
-    pyarrow doesn't detect. Every file reader uses it, so a ``.br`` file is
-    decompressed on read, including by ``read_binary_files``.
+    pyarrow doesn't detect. V1 file-based datasources and the V2 text, CSV, JSON
+    and WebDataset readers use it, so a ``.br`` file is decompressed on read,
+    including by ``read_binary_files``.
 
     Args:
         path: The file path, a ``str`` or ``os.PathLike``.

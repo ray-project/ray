@@ -25,6 +25,9 @@ from ray.data._internal.datasource_v2.formats.json.json_datasource_v2 import (
     JsonDatasourceV2,
     JsonScanner,
 )
+from ray.data._internal.datasource_v2.formats.json.json_file_reader import (
+    is_json_lines_path,
+)
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.util import RetryingPyFileSystem
@@ -431,6 +434,22 @@ def test_reads_snappy_files_whole(tmp_path):
         snappy.stream_compress(io.BytesIO(b'{"id": 1}\n{"id": 2}\n'), f)
     table = _read_all(JsonDatasourceV2([path]), [path])
     assert table.to_pylist() == [{"id": 1}, {"id": 2}]
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("a.jsonl", True),
+        ("A.JSONL", True),
+        ("a.jsonl.gz", True),
+        ("a.JSONL.BR", True),
+        ("a.json", False),
+        ("a.json.gz", False),
+        ("a.gz", False),
+    ],
+)
+def test_is_json_lines_path(path: str, expected: bool):
+    assert is_json_lines_path(path) is expected
 
 
 if __name__ == "__main__":

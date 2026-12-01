@@ -40,6 +40,14 @@ logger = logging.getLogger(__name__)
 _STRADDLING_ERROR = "straddling object straddles two block boundaries"
 
 
+def is_json_lines_path(path: str) -> bool:
+    """Whether ``path`` names a ``.jsonl`` file, compressed or not."""
+    stem = path.lower()
+    if infer_compression(stem) is not None:
+        stem = stem.rsplit(".", 1)[0]
+    return stem.endswith(".jsonl")
+
+
 def open_json_stream(path: str, filesystem: "FileSystem") -> pa.NativeFile:
     """Open a file for reading its decompressed bytes.
 
@@ -164,13 +172,7 @@ class JsonFileReader(LineChunkableFileReader):
             yield from super()._iter_unit_tables(fragment_to_read, scanner_kwargs)
             return
         if self._streams_in_pieces(unit.source):
-            with open_json_stream(unit.source, self._filesystem) as file:
-                for piece in iter_line_pieces(file, self._chunk_size):
-                    fragment = self._make_chunk_fragment(
-                        memoryview(piece), starts_at_file_start=False, path=unit.source
-                    )
-                    if fragment is not None:
-                        yield from self._iter_fragment_tables(fragment, scanner_kwargs)
+            yield from self._iter_streamed_unit_tables(fragment_to_read, scanner_kwargs)
             return
         table = parse_json(
             read_whole_json_file(unit.source, self._filesystem),
@@ -184,6 +186,22 @@ class JsonFileReader(LineChunkableFileReader):
             for fragment in pds.dataset(table).get_fragments():
                 yield from self._iter_fragment_tables(fragment, scanner_kwargs)
 
+    @override
+    def _iter_streamed_unit_tables(
+        self,
+        fragment_to_read: ReadUnitFragment,
+        scanner_kwargs: dict,
+    ) -> Iterator[pa.Table]:
+        """Read the stream in pieces of lines, each parsed like a split chunk."""
+        path = fragment_to_read.unit.source
+        with open_json_stream(path, self._filesystem) as file:
+            for piece in iter_line_pieces(file, self._chunk_size):
+                fragment = self._make_chunk_fragment(
+                    memoryview(piece), starts_at_file_start=False, path=path
+                )
+                if fragment is not None:
+                    yield from self._iter_fragment_tables(fragment, scanner_kwargs)
+
     def _streams_in_pieces(self, path: str) -> bool:
         """Whether a whole-file unit is read as pieces of lines, not parsed whole.
 
@@ -194,12 +212,8 @@ class JsonFileReader(LineChunkableFileReader):
         """
         if self._parse_options.newlines_in_values:
             return False
-        compression = infer_compression(path)
-        stem = path.lower()
-        if compression is not None:
-            stem = stem.rsplit(".", 1)[0]
-        return stem.endswith(".jsonl") and (
-            compression is not None or self._file_sizes[path] is None
+        return is_json_lines_path(path) and (
+            infer_compression(path) is not None or self._file_sizes[path] is None
         )
 
     @override
@@ -309,5 +323,15 @@ class PandasJsonLinesFileReader(LineChunkableFileReader):
                     yield from iter_json_lines_frames(file, unit.source, target)
             return
 
-        with open_json_stream(unit.source, self._filesystem) as file:
-            yield from iter_json_lines_frames(file, unit.source, target)
+        yield from self._iter_streamed_unit_tables(fragment_to_read, scanner_kwargs)
+
+    @override
+    def _iter_streamed_unit_tables(
+        self,
+        fragment_to_read: ReadUnitFragment,
+        scanner_kwargs: dict,
+    ) -> Iterator[pd.DataFrame]:
+        path = fragment_to_read.unit.source
+        target = DataContext.get_current().target_max_block_size
+        with open_json_stream(path, self._filesystem) as file:
+            yield from iter_json_lines_frames(file, path, target)

@@ -12,7 +12,7 @@ import pytest
 from pyarrow.fs import FSSpecHandler, LocalFileSystem, PyFileSystem
 
 from ray.data._internal.datasource_v2.common import line_chunking
-from ray.data._internal.datasource_v2.common.file_reader import FileFormat
+from ray.data._internal.datasource_v2.common.file_reader import FileFormat, FileReader
 from ray.data._internal.datasource_v2.common.line_chunk_file_indexer import (
     LineChunkFileIndexer,
 )
@@ -108,6 +108,9 @@ def test_one_block_size_is_the_buffer_length_within_pyarrow_bounds(size, expecte
 
 
 class _JsonlReader(LineChunkableFileReader):
+    def _iter_streamed_unit_tables(self, fragment_to_read, scanner_kwargs):
+        yield from FileReader._iter_unit_tables(self, fragment_to_read, scanner_kwargs)
+
     def _make_chunk_fragment(self, lines, *, starts_at_file_start, path):
         if not bytes(lines).strip():
             return None
