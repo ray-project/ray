@@ -76,11 +76,12 @@ try:
         Operation.NOT: Not,
     }
 except ImportError:
-    log_once("pyiceberg.expressions not found. Please install pyiceberg >= 0.9.0")
+    log_once("pyiceberg.expressions not found. Please install pyiceberg >= 0.11.0")
 
 if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
     from pyiceberg.schema import Schema
+    from pyiceberg.table import DataScan
 
 
 # Field ID for the fabricated stub field, see ``_get_empty_projection_schema``.
@@ -91,6 +92,19 @@ if TYPE_CHECKING:
 # large will not collide; Iceberg reserves 2147483546 and above for metadata
 # columns, so stay below that.
 _STUB_FIELD_ID = 2147483000
+
+
+def check_pyiceberg_version() -> None:
+    """Raise if the installed PyIceberg is older than ``read_iceberg`` supports."""
+    import pyiceberg
+    from packaging.version import parse as parse_version
+
+    if parse_version(pyiceberg.__version__) < parse_version("0.11.0"):
+        raise ImportError(
+            "ray.data.read_iceberg requires pyiceberg >= 0.11.0, but "
+            f"{pyiceberg.__version__} is installed. Upgrade with "
+            '`pip install -U "pyiceberg>=0.11.0"`.'
+        )
 
 
 def _get_empty_projection_schema() -> "Schema":
@@ -121,6 +135,16 @@ def _get_empty_projection_schema() -> "Schema":
             required=False,
         )
     )
+
+
+def scan_projection(scan: "DataScan", *, time_travel: bool) -> "Schema":
+    """The schema ``scan`` reads: the snapshot's on time travel, else the
+    table's current one."""
+    if not time_travel:
+        # A scan with a snapshot id projects that snapshot's schema, which
+        # misses a schema change made after the last write.
+        scan = scan.update(snapshot_id=None)
+    return scan.projection()
 
 
 class _IcebergExpressionVisitor(
