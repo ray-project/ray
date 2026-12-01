@@ -639,9 +639,12 @@ def test_client_reconnect_grace_period(call_ray_start_shared):
         assert time.time() - start_time < 20
 
 
-class _UnauthenticatedError(grpc.RpcError):
+class _AuthRejectionError(grpc.RpcError):
+    def __init__(self, code=grpc.StatusCode.UNAUTHENTICATED):
+        self._code = code
+
     def code(self):
-        return grpc.StatusCode.UNAUTHENTICATED
+        return self._code
 
     def details(self):
         return "Invalid or missing authentication token"
@@ -650,18 +653,24 @@ class _UnauthenticatedError(grpc.RpcError):
 class _RejectingStub:
     """Stands in for a restarted server that rejects the client's token."""
 
+    def __init__(self, code=grpc.StatusCode.UNAUTHENTICATED):
+        self._code = code
+
     def __getattr__(self, method):
         def reject(*args, **kwargs):
-            raise _UnauthenticatedError()
+            raise _AuthRejectionError(self._code)
 
         return reject
 
 
 @pytest.mark.parametrize(
+    "code", [grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED]
+)
+@pytest.mark.parametrize(
     "operation", ["put", "get", "pending_future", "cluster_resources"]
 )
 def test_rejected_reconnect_raises_authentication_error(
-    operation, call_ray_start_shared
+    operation, code, call_ray_start_shared
 ):
     from ray.exceptions import AuthenticationError
 
@@ -679,7 +688,7 @@ def test_rejected_reconnect_raises_authentication_error(
             middleman.data_servicer,
             middleman.logs_servicer,
         ):
-            servicer.stub = _RejectingStub()
+            servicer.stub = _RejectingStub(code)
         middleman.reset_channel = lambda: None
         middleman.channel.close()
 

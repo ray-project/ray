@@ -118,6 +118,9 @@ cdef int check_status(const CRayStatus& status) except -1 nogil:
         raise IOError(message)
     elif status.IsUnauthenticated():
         raise AuthenticationError(message)
+    elif status.IsPermissionDenied():
+        # Today only a token whose scope doesn't cover the endpoint gets here.
+        raise AuthenticationError(message)
     elif status.IsRpcError():
         raise RpcError(message, rpc_code=status.rpc_code())
     elif status.IsIntentionalSystemExit():

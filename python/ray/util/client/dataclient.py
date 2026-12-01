@@ -15,6 +15,7 @@ import ray.core.generated.ray_client_pb2 as ray_client_pb2
 import ray.core.generated.ray_client_pb2_grpc as ray_client_pb2_grpc
 from ray.exceptions import AuthenticationError
 from ray.util.client.common import (
+    GRPC_AUTH_REJECTION_CODES,
     INT32_MAX,
     OBJECT_TRANSFER_CHUNK_SIZE,
     OBJECT_TRANSFER_WARNING_SIZE,
@@ -273,7 +274,7 @@ class DataClient:
                 except grpc.RpcError as e:
                     reconnecting = self._can_reconnect(e)
                     if not reconnecting:
-                        if e.code() == grpc.StatusCode.UNAUTHENTICATED:
+                        if e.code() in GRPC_AUTH_REJECTION_CODES:
                             self._last_exception = self.client_worker._reject(e)
                         else:
                             self._last_exception = e

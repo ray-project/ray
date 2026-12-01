@@ -267,6 +267,55 @@ def test_connect_without_token_raises_error(setup_cluster_with_token_auth):
     assert isinstance(exc_info.value, AuthenticationError)
 
 
+def test_ray_init_with_metrics_scope_token_raises_authentication_error(
+    cleanup_auth_token_env, tmp_path
+):
+    """A driver that presents a metrics-scope token fails fast with the shared auth
+    error instead of retrying."""
+    import hashlib
+    import json
+
+    cluster_token = secrets.token_hex(32)
+    metrics_token = secrets.token_hex(32)
+    tokens_path = tmp_path / "additional_tokens.json"
+    tokens_path.write_text(
+        json.dumps(
+            {
+                "tokens": [
+                    {
+                        "name": "podmonitor",
+                        "scope": "metrics",
+                        "token_sha256": hashlib.sha256(
+                            metrics_token.encode()
+                        ).hexdigest(),
+                    }
+                ]
+            }
+        )
+    )
+    set_auth_mode("token")
+    set_env_auth_token(cluster_token)
+    os.environ["RAY_AUTH_ADDITIONAL_TOKENS_PATH"] = str(tokens_path)
+    reset_auth_token_state()
+    cluster = Cluster()
+    cluster.add_node(dashboard_agent_listen_port=find_free_port())
+    try:
+        # The driver's own gRPC server would reject a file listing its own token.
+        os.environ.pop("RAY_AUTH_ADDITIONAL_TOKENS_PATH")
+        set_env_auth_token(metrics_token)
+        reset_auth_token_state()
+
+        start = time.monotonic()
+        with pytest.raises(AuthenticationError, match="scope"):
+            ray.init(address=cluster.address)
+        assert time.monotonic() - start < 30
+    finally:
+        ray.shutdown()
+        set_env_auth_token(cluster_token)
+        reset_auth_token_state()
+        cluster.shutdown()
+
+
 def test_ray_init_address_without_token_does_not_create_token(
     setup_cluster_with_token_auth: dict,
 ) -> None:

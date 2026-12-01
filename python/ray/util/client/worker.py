@@ -37,6 +37,7 @@ from ray.exceptions import AuthenticationError, GetTimeoutError
 from ray.job_config import JobConfig
 from ray.util.client.client_pickler import dumps_from_client, loads_from_server
 from ray.util.client.common import (
+    GRPC_AUTH_REJECTION_CODES,
     GRPC_OPTIONS,
     GRPC_UNRECOVERABLE_ERRORS,
     INT32_MAX,
@@ -360,7 +361,7 @@ class Worker:
             # Unrecoverable error -- These errors are specifically raised
             # by the server's application logic
             return False
-        if e.code() == grpc.StatusCode.UNAUTHENTICATED:
+        if e.code() in GRPC_AUTH_REJECTION_CODES:
             # A rejected token stays rejected; retrying can't fix it.
             return False
         if e.code() == grpc.StatusCode.INTERNAL:
@@ -387,7 +388,7 @@ class Worker:
                 if self._rejection is None and self._can_reconnect(e):
                     time.sleep(0.5)
                     continue
-                if e.code() == grpc.StatusCode.UNAUTHENTICATED:
+                if e.code() in GRPC_AUTH_REJECTION_CODES:
                     raise self._reject(e) from e
                 if self._rejection is not None:
                     raise self._rejection from e
@@ -440,7 +441,7 @@ class Worker:
                 if self._rejection is None and self._can_reconnect(e):
                     time.sleep(0.5)
                     continue
-                if e.code() == grpc.StatusCode.UNAUTHENTICATED:
+                if e.code() in GRPC_AUTH_REJECTION_CODES:
                     raise self._reject(e) from e
                 if self._rejection is not None:
                     raise self._rejection from e
@@ -865,7 +866,7 @@ class Worker:
         except grpc.RpcError as e:
             # Only a rejection is converted: _connect_channel retries other
             # RpcErrors from ping_server.
-            if e.code() == grpc.StatusCode.UNAUTHENTICATED:
+            if e.code() in GRPC_AUTH_REJECTION_CODES:
                 raise self._reject(e) from e
             raise
         if resp.WhichOneof("response_type") == "resource_table":
@@ -1027,7 +1028,7 @@ def make_client_id() -> str:
 
 
 def decode_exception(e: grpc.RpcError) -> Exception:
-    if e.code() == grpc.StatusCode.UNAUTHENTICATED:
+    if e.code() in GRPC_AUTH_REJECTION_CODES:
         return AuthenticationError(e.details())
     if e.code() != grpc.StatusCode.ABORTED:
         # The ABORTED status code is used by the server when an application
