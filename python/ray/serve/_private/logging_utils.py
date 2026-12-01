@@ -273,18 +273,26 @@ class _ServeLogFileHandler(logging.handlers.MemoryHandler):
 _component_log_file_handler: Optional[_ServeLogFileHandler] = None
 
 
-def get_component_logger_absolute_file_path() -> Optional[str]:
-    """Return the configured log file path while the Serve handler is active."""
+def _get_active_component_log_file_handler(
+    logger: logging.Logger,
+) -> Optional[_ServeLogFileHandler]:
     handler = _component_log_file_handler
-    logger = logging.getLogger(SERVE_LOGGER_NAME)
     if (
         handler is not None
         and handler.target is not None
         and handler in logger.handlers
         and not logger.disabled
     ):
-        return handler.log_file_path
+        return handler
     return None
+
+
+def get_component_logger_absolute_file_path() -> Optional[str]:
+    """Return the configured log file path while the Serve handler is active."""
+    handler = _get_active_component_log_file_handler(
+        logging.getLogger(SERVE_LOGGER_NAME)
+    )
+    return handler.log_file_path if handler is not None else None
 
 
 def restore_component_logger() -> None:
@@ -402,7 +410,7 @@ class StreamToLogger(object):
     def _write_to_original_if_file_unavailable(self, buf: str) -> bool:
         if (
             not self._fallback_on_unavailable_file
-            or get_component_logger_absolute_file_path() is not None
+            or _get_active_component_log_file_handler(self._logger) is not None
         ):
             return False
         # Library startup can close the Serve handler before logging to stdout.
@@ -425,16 +433,13 @@ def redirected_print(*objects, sep=" ", end="\n", file=None, flush=False):
 
     See https://docs.python.org/3/library/functions.html#print
     """
-    if (
-        file not in [sys.stdout, sys.stderr, None]
-        or get_component_logger_absolute_file_path() is None
-    ):
-        return buildin_print(*objects, sep=sep, end=end, file=file, flush=flush)
-
-    serve_logger = logging.getLogger(SERVE_LOGGER_NAME)
-    message = sep.join(map(str, objects)) + end
-    # We monkey patched print function, so this is always at stack level 2.
-    serve_logger.log(logging.INFO, message, stacklevel=2)
+    if file in [sys.stdout, sys.stderr, None]:
+        serve_logger = logging.getLogger(SERVE_LOGGER_NAME)
+        if _get_active_component_log_file_handler(serve_logger) is not None:
+            message = sep.join(map(str, objects)) + end
+            serve_logger.log(logging.INFO, message, stacklevel=2)
+            return
+    return buildin_print(*objects, sep=sep, end=end, file=file, flush=flush)
 
 
 def configure_component_logger(
