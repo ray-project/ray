@@ -1,5 +1,6 @@
 """Hive metadata planning composed with native Parquet and ORC datasources."""
 
+import copy
 import logging
 import re
 from contextlib import suppress
@@ -844,6 +845,12 @@ class _HiveFileIndexer(FileIndexer):
         self._filesystem = source.filesystem
         self._retained = retained
 
+    def with_read_schema(self, schema: pa.Schema) -> "_HiveFileIndexer":
+        """A copy whose wrapped indexer sizes files as cast to ``schema``."""
+        indexer = copy.copy(self)
+        indexer._indexer = self._indexer.with_read_schema(schema)
+        return indexer
+
     def list_files(self, paths, *, filesystem=None, **kwargs) -> Iterable[FileManifest]:
         if self._retained is not None:
             pruners = kwargs.pop("pruners", None) or []
@@ -979,7 +986,7 @@ class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
     def paths(self) -> List[str]:
         return ["hive://direct"]
 
-    def _get_file_indexer(self, schema: Optional[pa.Schema] = None) -> FileIndexer:
+    def _get_file_indexer(self) -> FileIndexer:
         return _HiveFileIndexer(self._source, self._retained)
 
     def get_file_partitioner(self, **kwargs):

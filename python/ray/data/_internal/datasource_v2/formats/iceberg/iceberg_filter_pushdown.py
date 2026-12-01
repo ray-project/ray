@@ -44,10 +44,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Set, Tuple
 
-from ray.data._internal.datasource_v2.common.pushdown_utils import (
-    flatten_predicate_chain,
-    is_statistics_safe,
-)
+from ray.data._internal.datasource_v2.common.pushdown_utils import is_statistics_safe
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     _IcebergExpressionVisitor,
 )
@@ -62,6 +59,7 @@ from ray.data.expressions import (
     Operation,
     UnaryExpr,
 )
+from ray.data.util.expression_utils import _flatten_predicate_chain
 
 if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
@@ -102,7 +100,7 @@ def split_predicate(
     float_columns = _float_column_names(schema)
     widened_columns = _widened_column_names(table_metadata, case_sensitive)
     parts = IcebergFilterParts(scan=[], after_read=[], planned=[], residual=[])
-    for part in flatten_predicate_chain(predicate, Operation.AND):
+    for part in _flatten_predicate_chain(predicate, Operation.AND):
         names = set(get_column_references(part))
         folded = names if case_sensitive else {name.lower() for name in names}
         widened = bool(folded & widened_columns)

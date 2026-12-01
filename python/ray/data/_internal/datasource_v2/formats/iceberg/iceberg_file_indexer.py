@@ -53,9 +53,6 @@ from typing import (
 
 from typing_extensions import override
 
-from ray.data._internal.datasource_v2.common.pushdown_utils import (
-    combine_predicate_chain,
-)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_filter_pushdown import (
     split_predicate,
     to_iceberg_filter,
@@ -84,6 +81,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data.expressions import Operation
+from ray.data.util.expression_utils import _combine_predicate_chain
 
 if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
@@ -284,7 +282,7 @@ class IcebergFileIndexer(FileIndexer):
                 predicate=(
                     None
                     if parts is None
-                    else combine_predicate_chain(parts.scan, Operation.AND)
+                    else _combine_predicate_chain(parts.scan, Operation.AND)
                 ),
                 projected_columns=projected_columns,
                 # The footer indexer counts its own exact rows only, and none
