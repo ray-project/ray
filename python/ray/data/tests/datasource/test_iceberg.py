@@ -4216,6 +4216,59 @@ class TestIcebergDatasourceV2:
 
         assert check.every_row_matches(task) == expected
 
+    def test_file_without_its_partition_column(
+        self, restore_data_context, clean_table, tmp_path
+    ):
+        """A file lacking its identity-partition column filters on the partition value.
+
+        A table migrated from Hive keeps that value only in the partition, and
+        PyIceberg fills the column from it only when the column is read.
+        """
+        from pyiceberg.manifest import DataFileContent
+        from pyiceberg.typedef import Record
+
+        _, table = clean_table
+        path = tmp_path / "part-0.parquet"
+        pq.write_table(
+            pa.table(
+                {"col_a": [1, 2, 3], "col_b": ["x", "y", "z"]},
+                schema=pa.schema(
+                    [
+                        pa.field("col_a", pa.int32(), {"PARQUET:field_id": "1"}),
+                        pa.field("col_b", pa.string(), {"PARQUET:field_id": "2"}),
+                    ]
+                ),
+            ),
+            path,
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path=f"file://{path}",
+            file_format=FileFormat.PARQUET,
+            partition=Record(2),
+            record_count=3,
+            file_size_in_bytes=path.stat().st_size,
+        )
+        data_file.spec_id = table.metadata.default_spec_id
+        with table.transaction() as tx:
+            with tx.update_snapshot().fast_append() as append:
+                append.append_data_file(data_file)
+        restore_data_context.use_datasource_v2 = True
+
+        def read(row_filter):
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+                row_filter=row_filter,
+            )
+
+        on_partition = pyi_expr.EqualTo("col_c", 2)
+        both = pyi_expr.And(on_partition, pyi_expr.GreaterThan("col_a", 1))
+        assert read(both).count() == 2
+        rows = read(on_partition).select_columns(["col_a"]).take_all()
+        assert sorted(row["col_a"] for row in rows) == [1, 2, 3]
+        assert all(set(row) == {"col_a"} for row in rows)
+
     def test_count_subtracts_deleted_rows(self, tmp_path):
         """A read of no columns applies a file's delete files.
 
