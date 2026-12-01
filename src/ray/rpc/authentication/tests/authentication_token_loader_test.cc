@@ -616,8 +616,8 @@ TEST(ParseAdditionalTokensTest, RejectsInvalidConfig) {
       {R"({})", "\"tokens\""},
       {R"({"tokens": {}})", "\"tokens\""},
       {R"({"tokens": []})", "no tokens"},
-      {R"({"tokens": [], "extra": 1})", "unknown key \"extra\""},
-      {R"({"tokens": ["x"]})", "entry 0"},
+      {R"({"tokens": [], "extra": 1})", "unknown key"},
+      {R"({"tokens": ["x"]})", "\"token_sha256\""},
       {File(R"({"scope": "metrics", "token_sha256": ")" + std::string(kTokASha256) +
             R"("})"),
        "\"name\""},
@@ -629,7 +629,7 @@ TEST(ParseAdditionalTokensTest, RejectsInvalidConfig) {
       {File(Entry("", "metrics", kTokASha256)), "\"name\""},
       {File(Entry("a", "metrics", "abc")), "64 lowercase hex"},
       {File(Entry("a", "metrics", upper_hex)), "64 lowercase hex"},
-      {File(Entry("a", "metric", kTokASha256)), "unknown scope \"metric\""},
+      {File(Entry("a", "metric", kTokASha256)), "\"a\") has an unknown scope"},
       {File(Entry("a", "metrics", kTokASha256) + "," +
             Entry("a", "metrics", kTokBSha256)),
        "duplicate name \"a\""},
@@ -647,6 +647,51 @@ TEST(ParseAdditionalTokensTest, RejectsInvalidConfig) {
         << c.json << " -> " << result.error_message;
     EXPECT_EQ(result.error_message.find("cluster-token"), std::string::npos)
         << c.json << " -> " << result.error_message;
+  }
+}
+
+TEST(ParseAdditionalTokensTest, RejectsTheHashOfAnEmptyToken) {
+  // SHA-256 of "", which `printf %s "$TOKEN" | sha256sum` prints for an empty $TOKEN.
+  auto result = ParseAdditionalTokens(
+      File(Entry("a",
+                 "full-access",
+                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")),
+      AuthenticationToken("cluster-token"));
+  EXPECT_TRUE(result.hasError());
+  EXPECT_NE(result.error_message.find("\"a\""), std::string::npos)
+      << result.error_message;
+  EXPECT_NE(result.error_message.find("empty token"), std::string::npos)
+      << result.error_message;
+}
+
+TEST(ParseAdditionalTokensTest, RejectsDuplicateKeys) {
+  const std::vector<std::string> files = {
+      File(
+          R"({"name": "a", "scope": "metrics", "scope": "full-access", "token_sha256": ")" +
+          std::string(kTokASha256) + R"("})"),
+      R"({"tokens": [], "tokens": [)" + Entry("a", "metrics", kTokASha256) + "]}",
+  };
+  for (const auto &file : files) {
+    auto result = ParseAdditionalTokens(file, AuthenticationToken("cluster-token"));
+    EXPECT_TRUE(result.hasError()) << file;
+    EXPECT_NE(result.error_message.find("duplicate key"), std::string::npos)
+        << result.error_message;
+  }
+}
+
+TEST(ParseAdditionalTokensTest, ErrorsNeverEchoUserSuppliedValues) {
+  const std::string secret = "raw-token-pasted-by-mistake";
+  const std::vector<std::string> files = {
+      File(Entry("a", secret, kTokASha256)),
+      File(R"({"name": "a", "scope": "metrics", ")" + secret +
+           R"(": "x", "token_sha256": ")" + std::string(kTokASha256) + R"("})"),
+      R"({"tokens": [], ")" + secret + R"(": 1})",
+  };
+  for (const auto &file : files) {
+    auto result = ParseAdditionalTokens(file, AuthenticationToken("cluster-token"));
+    EXPECT_TRUE(result.hasError()) << file;
+    EXPECT_EQ(result.error_message.find(secret), std::string::npos)
+        << result.error_message;
   }
 }
 
@@ -692,6 +737,20 @@ TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensUnreadableFileIsAnError) {
             std::string::npos);
 
   unset_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
+}
+
+TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensIgnoredWithK8sTokenAuth) {
+  RayConfig::instance().initialize(
+      R"({"AUTH_MODE": "token", "ENABLE_K8S_TOKEN_AUTH": true})");
+  set_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH", "/nonexistent/ray_additional.json");
+
+  auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  EXPECT_FALSE(result->hasError());
+  EXPECT_TRUE(result->tokens.empty());
+
+  unset_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
+  RayConfig::instance().initialize(
+      R"({"AUTH_MODE": "token", "ENABLE_K8S_TOKEN_AUTH": false})");
 }
 
 TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensIgnoredWhenAuthDisabled) {

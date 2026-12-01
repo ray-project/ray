@@ -205,6 +205,21 @@ def test_ignores_additional_tokens_path_from_job_env_vars(auth_env, tmp_path):
     assert f"-v {host_file}" not in command
 
 
+def test_warns_when_additional_tokens_file_is_missing(auth_env, tmp_path, caplog):
+    missing = tmp_path / "missing.json"
+    auth_env.setenv("RAY_AUTH_MODE", "token")
+    auth_env.setenv("RAY_AUTH_TOKEN", TOKEN)
+    auth_env.setenv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", str(missing))
+    reset_auth_token_state()
+
+    with caplog.at_level(logging.WARNING):
+        command = _container_command()
+
+    assert f"-v {missing}" not in command
+    assert f"RAY_AUTH_ADDITIONAL_TOKENS_PATH={missing}" not in command
+    assert str(missing) in caplog.text
+
+
 def test_no_mount_when_auth_disabled(auth_env, tmp_path):
     _write_default_token(tmp_path)
     auth_env.setenv("RAY_AUTH_MODE", "disabled")

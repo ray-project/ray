@@ -38,19 +38,19 @@ logger = logging.getLogger(__name__)
 # Failed precondition: Reserverd for application errors
 # Aborted: Set when an error is serialized into the details of the context,
 #   signals that error should be deserialized on the client side
-# A rejected token, or one whose scope doesn't cover the call, stays rejected, so
-# these end every retry and reconnect loop with AuthenticationError.
-GRPC_AUTH_REJECTION_CODES = (
-    grpc.StatusCode.UNAUTHENTICATED,
-    grpc.StatusCode.PERMISSION_DENIED,
-)
-
 GRPC_UNRECOVERABLE_ERRORS = (
     grpc.StatusCode.RESOURCE_EXHAUSTED,
     grpc.StatusCode.INVALID_ARGUMENT,
     grpc.StatusCode.NOT_FOUND,
     grpc.StatusCode.FAILED_PRECONDITION,
     grpc.StatusCode.ABORTED,
+)
+
+# A rejected token, or one whose scope doesn't cover the call, stays rejected, so
+# these end every retry and reconnect loop with AuthenticationError.
+GRPC_AUTH_REJECTION_CODES = (
+    grpc.StatusCode.UNAUTHENTICATED,
+    grpc.StatusCode.PERMISSION_DENIED,
 )
 
 # TODO: Instead of just making the max message size large, the right thing to

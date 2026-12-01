@@ -15,7 +15,7 @@ from ray._private.authentication.authentication_utils import (
     TokenCheckResult,
     check_request_token,
     is_token_auth_enabled,
-    raise_if_additional_tokens_invalid,
+    load_additional_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -159,13 +159,15 @@ class AsyncAuthenticationServerInterceptor(aiogrpc.ServerInterceptor):
     """Async gRPC server interceptor that validates authentication tokens.
 
     With RAY_AUTH_MODE=token, a request without a valid Bearer token in the
-    "authorization" metadata header is rejected with UNAUTHENTICATED status. With
-    auth disabled, a request that carries that header is rejected with
-    UNAUTHENTICATED and the same token auth error a client without a token gets.
+    "authorization" metadata header is rejected with UNAUTHENTICATED status. The
+    cluster's token and full-access additional tokens pass, and a metrics-scope
+    additional token is rejected with PERMISSION_DENIED. With auth disabled, a
+    request that carries that header is rejected with UNAUTHENTICATED and the same
+    token auth error a client without a token gets.
     """
 
     def __init__(self):
-        raise_if_additional_tokens_invalid()
+        load_additional_tokens()
 
     async def intercept_service(
         self,
@@ -197,13 +199,15 @@ class SyncAuthenticationServerInterceptor(grpc.ServerInterceptor):
     """Synchronous gRPC server interceptor that validates authentication tokens.
 
     With RAY_AUTH_MODE=token, a request without a valid Bearer token in the
-    "authorization" metadata header is rejected with UNAUTHENTICATED status. With
-    auth disabled, a request that carries that header is rejected with
-    UNAUTHENTICATED and the same token auth error a client without a token gets.
+    "authorization" metadata header is rejected with UNAUTHENTICATED status. The
+    cluster's token and full-access additional tokens pass, and a metrics-scope
+    additional token is rejected with PERMISSION_DENIED. With auth disabled, a
+    request that carries that header is rejected with UNAUTHENTICATED and the same
+    token auth error a client without a token gets.
     """
 
     def __init__(self):
-        raise_if_additional_tokens_invalid()
+        load_additional_tokens()
 
     def intercept_service(
         self,

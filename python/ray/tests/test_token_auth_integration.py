@@ -37,6 +37,7 @@ from ray._private.authentication_test_utils import (
     reset_auth_token_state,
     set_auth_mode,
     set_env_auth_token,
+    write_additional_tokens_file,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -267,32 +268,17 @@ def test_connect_without_token_raises_error(setup_cluster_with_token_auth):
     assert isinstance(exc_info.value, AuthenticationError)
 
 
-def test_ray_init_with_metrics_scope_token_raises_authentication_error(
-    cleanup_auth_token_env, tmp_path
+@pytest.mark.parametrize("scope", ["metrics", "full-access"])
+def test_ray_init_with_additional_token_raises_authentication_error(
+    cleanup_auth_token_env, tmp_path, scope
 ):
-    """A driver that presents a metrics-scope token fails fast with the shared auth
-    error instead of retrying."""
-    import hashlib
-    import json
-
+    """A driver that presents an additional token of any scope fails fast with the
+    shared auth error: Ray's own gRPC services accept only the cluster's token, and
+    a driver holding another one would fail later on worker-to-driver calls."""
     cluster_token = secrets.token_hex(32)
-    metrics_token = secrets.token_hex(32)
+    additional_token = secrets.token_hex(32)
     tokens_path = tmp_path / "additional_tokens.json"
-    tokens_path.write_text(
-        json.dumps(
-            {
-                "tokens": [
-                    {
-                        "name": "podmonitor",
-                        "scope": "metrics",
-                        "token_sha256": hashlib.sha256(
-                            metrics_token.encode()
-                        ).hexdigest(),
-                    }
-                ]
-            }
-        )
-    )
+    write_additional_tokens_file(tokens_path, {"client": (scope, additional_token)})
     set_auth_mode("token")
     set_env_auth_token(cluster_token)
     os.environ["RAY_AUTH_ADDITIONAL_TOKENS_PATH"] = str(tokens_path)
@@ -300,13 +286,13 @@ def test_ray_init_with_metrics_scope_token_raises_authentication_error(
     cluster = Cluster()
     cluster.add_node(dashboard_agent_listen_port=find_free_port())
     try:
-        # The driver's own gRPC server would reject a file listing its own token.
+        # Like a client machine, the driver has no additional-tokens file.
         os.environ.pop("RAY_AUTH_ADDITIONAL_TOKENS_PATH")
-        set_env_auth_token(metrics_token)
+        set_env_auth_token(additional_token)
         reset_auth_token_state()
 
         start = time.monotonic()
-        with pytest.raises(AuthenticationError, match="scope"):
+        with pytest.raises(AuthenticationError, match="cluster's own token"):
             ray.init(address=cluster.address)
         assert time.monotonic() - start < 30
     finally:
@@ -314,6 +300,57 @@ def test_ray_init_with_metrics_scope_token_raises_authentication_error(
         set_env_auth_token(cluster_token)
         reset_auth_token_state()
         cluster.shutdown()
+
+
+@pytest.mark.parametrize("node", ["head", "worker"])
+@pytest.mark.parametrize(
+    "file_content,expected_error",
+    [
+        (None, "file cannot be opened"),
+        ("not json", "not valid JSON"),
+    ],
+    ids=["missing_file", "invalid_json"],
+)
+def test_ray_start_fails_fast_on_a_bad_tokens_file(
+    cleanup_auth_token_env, tmp_path, file_content, expected_error, node
+):
+    """`ray start` names the file's problem before launching anything, on a worker
+    node as well as on the head."""
+    tokens_path = tmp_path / "additional_tokens.json"
+    if file_content is not None:
+        tokens_path.write_text(file_content)
+    env = dict(os.environ, RAY_AUTH_MODE="token", RAY_AUTH_TOKEN=secrets.token_hex(32))
+    env.pop("RAY_AUTH_TOKEN_PATH", None)
+    env.pop("RAY_AUTH_ADDITIONAL_TOKENS_PATH", None)
+    head_port = find_free_port()
+    try:
+        if node == "head":
+            command = ["ray", "start", "--head", f"--port={head_port}"]
+        else:
+            subprocess.run(
+                ["ray", "start", "--head", f"--port={head_port}"],
+                env=env,
+                check=True,
+                capture_output=True,
+            )
+            command = ["ray", "start", f"--address=127.0.0.1:{head_port}"]
+        start = time.monotonic()
+        result = subprocess.run(
+            command,
+            env=dict(env, RAY_AUTH_ADDITIONAL_TOKENS_PATH=str(tokens_path)),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert result.returncode != 0, result.stdout
+        # Without the up-front check, a worker node waits out the 30 s raylet
+        # startup timeout and prints a generic message.
+        assert time.monotonic() - start < 20
+        assert expected_error in result.stdout + result.stderr
+        # The cluster-token fix doesn't apply to a bad additional-tokens file.
+        assert "get-auth-token" not in result.stdout + result.stderr
+    finally:
+        subprocess.run(["ray", "stop", "--force"], capture_output=True)
 
 
 def test_ray_init_address_without_token_does_not_create_token(

@@ -93,5 +93,7 @@ ray_cc_library(
         ":authentication_token",
         ":authentication_token_loader",
         ":k8s_util",
+        "//src/ray/util:logging",
+        "@com_google_absl//absl/strings",
     ],
 )

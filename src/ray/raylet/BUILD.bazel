@@ -422,6 +422,7 @@ ray_cc_binary(
         "//src/ray/raylet_rpc_client:raylet_client_lib",
         "//src/ray/raylet_rpc_client:raylet_client_pool",
         "//src/ray/rpc:metrics_agent_client",
+        "//src/ray/rpc/authentication:authentication_token_loader",
         "//src/ray/stats:stats_lib",
         "//src/ray/util:clock",
         "//src/ray/util:cmd_line_utils",

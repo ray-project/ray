@@ -122,11 +122,6 @@ class GrpcServer {
     } else {
       auth_token_ = AuthenticationTokenLoader::instance().GetToken();
     }
-    // Fail at startup, not on the first request, on a bad additional-tokens file.
-    auto additional_tokens = AuthenticationTokenLoader::instance().GetAdditionalTokens();
-    if (additional_tokens->hasError()) {
-      RAY_LOG(FATAL) << additional_tokens->error_message;
-    }
     Init();
   }
 

@@ -24,6 +24,11 @@
 namespace ray {
 namespace rpc {
 
+constexpr char kClusterTokenOnlyErrorMessage[] =
+    "The GCS, raylets, and workers accept only the cluster's own token over gRPC, "
+    "so Ray processes and drivers must use it. Additional tokens from "
+    "RAY_AUTH_ADDITIONAL_TOKENS_PATH are only for HTTP and ray:// clients.";
+
 enum class TokenValidationResult {
   kValid,
   /// Missing, malformed or unknown token.
@@ -47,8 +52,8 @@ class AuthenticationTokenValidator {
   TokenValidationResult ValidateToken(
       const std::shared_ptr<const AuthenticationToken> &expected_token,
       std::string_view provided_metadata,
-      AuthenticationScope required_scope = AuthenticationScope::kFullAccess,
-      std::string_view endpoint = "");
+      AuthenticationScope required_scope,
+      std::string_view endpoint);
 
  private:
   // Cache for K8s tokens.

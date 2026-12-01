@@ -19,6 +19,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -510,18 +511,39 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
   };
   // Neither the parse error nor any dump of the document goes into a message: both
   // can quote token values.
+  // nlohmann::json keeps the last of two equal keys, so {"scope": "metrics",
+  // "scope": "full-access"} would load as full-access without this check.
+  std::vector<std::set<std::string>> keys_per_object;
+  bool has_duplicate_key = false;
+  nlohmann::json::parser_callback_t track_keys =
+      [&](int, nlohmann::json::parse_event_t event, nlohmann::json &parsed) {
+        if (event == nlohmann::json::parse_event_t::object_start) {
+          keys_per_object.emplace_back();
+        } else if (event == nlohmann::json::parse_event_t::object_end) {
+          keys_per_object.pop_back();
+        } else if (event == nlohmann::json::parse_event_t::key &&
+                   !keys_per_object.back().insert(parsed.get<std::string>()).second) {
+          has_duplicate_key = true;
+        }
+        return true;
+      };
   nlohmann::json document = nlohmann::json::parse(json_text,
-                                                  nullptr,
+                                                  track_keys,
                                                   /*allow_exceptions=*/false);
   if (document.is_discarded()) {
     return fail("the file is not valid JSON");
   }
+  if (has_duplicate_key) {
+    return fail("the file has a duplicate key in one of its objects");
+  }
   if (!document.is_object()) {
     return fail("the file must be a JSON object with a \"tokens\" list");
   }
+  // Unknown keys and scopes aren't echoed: a token pasted into the wrong place would
+  // land in the error, which Ray logs and raises.
   for (const auto &[key, value] : document.items()) {
     if (key != "tokens") {
-      return fail("unknown key \"" + key + "\"; only \"tokens\" is allowed");
+      return fail("the file has an unknown key; only \"tokens\" is allowed");
     }
   }
   if (!document.contains("tokens") || !document["tokens"].is_array()) {
@@ -537,12 +559,14 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
     const nlohmann::json &entry = entries[i];
     const std::string where = "entry " + std::to_string(i);
     if (!entry.is_object()) {
-      return fail(where + " must be an object with \"name\", \"scope\" and \"token\"");
+      return fail(where +
+                  " must be an object with \"name\", \"scope\" and \"token_sha256\"");
     }
     for (const auto &[key, value] : entry.items()) {
       if (key != "name" && key != "scope" && key != "token_sha256") {
-        return fail(where + " has unknown key \"" + key +
-                    "\"; allowed keys are \"name\", \"scope\" and \"token_sha256\" "
+        return fail(where + " has " +
+                    (key == "token" ? "unknown key \"token\"" : "an unknown key") +
+                    "; allowed keys are \"name\", \"scope\" and \"token_sha256\" "
                     "(the token's SHA-256 as 64 lowercase hex characters)");
       }
     }
@@ -559,8 +583,8 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
     if (scope == "metrics") {
       token.scope = AuthenticationScope::kMetrics;
     } else if (scope != "full-access") {
-      return fail(where + " (\"" + name + "\") has unknown scope \"" + scope +
-                  "\"; use \"full-access\" or \"metrics\"");
+      return fail(where + " (\"" + name +
+                  "\") has an unknown scope; use \"full-access\" or \"metrics\"");
     }
     const bool is_lowercase_hex =
         sha256_hex.size() == 64 &&
@@ -570,6 +594,11 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
     if (!is_lowercase_hex || !absl::HexStringToBytes(sha256_hex, &token.sha256)) {
       return fail(where + " (\"" + name +
                   "\") needs \"token_sha256\" as 64 lowercase hex characters");
+    }
+    if (token.MatchesDigest(TokenSha256(""))) {
+      return fail(where + " (\"" + name +
+                  "\") holds the hash of an empty token; check that the token was "
+                  "set when you hashed it");
     }
     if (!cluster_token.empty() &&
         token.MatchesDigest(TokenSha256(cluster_token.GetRawValue()))) {
@@ -599,6 +628,10 @@ AuthenticationTokenLoader::GetAdditionalTokens() {
   if (!cached_additional_tokens_) {
     cached_additional_tokens_ =
         std::make_shared<const AdditionalTokensLoadResult>(LoadAdditionalTokens());
+    if (cached_additional_tokens_->hasError()) {
+      RAY_LOG(ERROR) << "Additional tokens are disabled in this process: "
+                     << cached_additional_tokens_->error_message;
+    }
   }
   return cached_additional_tokens_;
 }
@@ -634,6 +667,13 @@ AdditionalTokensLoadResult AuthenticationTokenLoader::LoadAdditionalTokens() {
                            path + ": " + result.error_message;
   }
   return result;
+}
+
+void ExitIfAdditionalTokensFileInvalid() {
+  auto additional_tokens = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  if (additional_tokens->hasError()) {
+    RAY_LOG(FATAL) << additional_tokens->error_message;
+  }
 }
 
 std::string CreateTokenIfMissingForOwnCluster() {

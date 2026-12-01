@@ -70,11 +70,27 @@ def check_request_token(
     )
 
 
-def raise_if_additional_tokens_invalid() -> None:
-    """Raise AuthenticationError when the RAY_AUTH_ADDITIONAL_TOKENS_PATH file is
-    invalid, so a server fails at startup instead of on its first request."""
+def load_additional_tokens() -> None:
+    """Read the RAY_AUTH_ADDITIONAL_TOKENS_PATH file when a server is built, so the
+    server keeps that list. A bad file is logged and accepted as empty."""
     if _RAYLET_AVAILABLE and is_token_auth_enabled():
         load_additional_authentication_tokens()
+
+
+def raise_if_additional_tokens_file_invalid() -> None:
+    """For a node about to start its processes: report a bad
+    RAY_AUTH_ADDITIONAL_TOKENS_PATH file at once. Otherwise the raylet exits on it
+    and a worker node only reports a generic startup timeout.
+
+    Raises:
+        ValueError: The file can't be read or is invalid. Not AuthenticationError,
+            whose message would add the unrelated fix for a missing cluster token.
+    """
+    if not (_RAYLET_AVAILABLE and is_token_auth_enabled()):
+        return
+    error = load_additional_authentication_tokens()
+    if error:
+        raise ValueError(error)
 
 
 def get_authentication_mode_name(mode: AuthenticationMode) -> str:

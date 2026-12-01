@@ -244,7 +244,7 @@ TEST_F(TestGrpcServerClientTokenAuthFixture,
       << "Got: " << result.error_msg;
 }
 
-TEST_F(TestGrpcServerClientTokenAuthFixture, AdditionalTokensAreCheckedByScope) {
+TEST_F(TestGrpcServerClientTokenAuthFixture, RayServicesAcceptOnlyTheClusterToken) {
   const char *tmpdir = std::getenv("TEST_TMPDIR");
   const std::string path = std::string(tmpdir != nullptr ? tmpdir : "/tmp") +
                            "/grpc_auth_additional_tokens.json";
@@ -257,25 +257,36 @@ TEST_F(TestGrpcServerClientTokenAuthFixture, AdditionalTokensAreCheckedByScope) 
   ray::SetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", path);
   SetUpServerAndClient("server_token", "server_token");
 
-  EXPECT_TRUE(PingWithMetadata({{"authorization", "Bearer operator-token"}}).ok());
+  EXPECT_TRUE(PingWithMetadata({{"authorization", "Bearer server_token"}}).ok());
 
-  auto metrics_status = PingWithMetadata({{"authorization", "Bearer metrics-token"}});
-  EXPECT_EQ(metrics_status.error_code(), grpc::StatusCode::PERMISSION_DENIED)
-      << metrics_status.error_message();
+  for (const char *additional : {"Bearer operator-token", "Bearer metrics-token"}) {
+    auto status = PingWithMetadata({{"authorization", additional}});
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::PERMISSION_DENIED)
+        << status.error_message();
+    EXPECT_NE(status.error_message().find("cluster's own token"), std::string::npos)
+        << status.error_message();
+  }
 
   auto unknown_status = PingWithMetadata({{"authorization", "Bearer unknown-token"}});
   EXPECT_EQ(unknown_status.error_code(), grpc::StatusCode::UNAUTHENTICATED);
   std::remove(path.c_str());
 }
 
-TEST_F(TestGrpcServerClientTokenAuthFixture, InvalidAdditionalTokensFileFailsServer) {
+TEST_F(TestGrpcServerClientTokenAuthFixture,
+       InvalidAdditionalTokensFileDoesNotStopTheServer) {
+  // Workers start mid-run, after a possible edit to the file, so only the GCS and
+  // the raylet stop on a bad file.
   ray::SetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", "/nonexistent/additional_tokens.json");
-  EXPECT_DEATH(GrpcServer("test",
-                          0,
-                          true,
-                          1,
-                          7200000,
-                          std::make_shared<AuthenticationToken>("server_token")),
+  SetUpServerAndClient("server_token", "server_token");
+
+  EXPECT_TRUE(PingWithMetadata({{"authorization", "Bearer server_token"}}).ok());
+  EXPECT_EQ(PingWithMetadata({{"authorization", "Bearer operator-token"}}).error_code(),
+            grpc::StatusCode::UNAUTHENTICATED);
+}
+
+TEST_F(TestGrpcServerClientTokenAuthFixture, ExitIfAdditionalTokensFileInvalidExits) {
+  ray::SetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", "/nonexistent/additional_tokens.json");
+  EXPECT_DEATH(ExitIfAdditionalTokensFileInvalid(),
                "RAY_AUTH_ADDITIONAL_TOKENS_PATH is set but file cannot be opened");
 }
 

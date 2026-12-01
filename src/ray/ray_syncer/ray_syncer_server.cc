@@ -79,10 +79,10 @@ RayServerBidiReactor::RayServerBidiReactor(
     const std::string_view header(it->second.data(), it->second.length());
 
     const auto validation = auth_token_validator_.ValidateToken(
-        auth_token_, header, ray::rpc::AuthenticationScope::kFullAccess, "ray syncer");
+        auth_token_, header, ray::rpc::AuthenticationScope::kClusterToken, "ray syncer");
     if (validation == ray::rpc::TokenValidationResult::kPermissionDenied) {
       Finish(grpc::Status(grpc::StatusCode::PERMISSION_DENIED,
-                          "The authentication token's scope does not allow the syncer"));
+                          ray::rpc::kClusterTokenOnlyErrorMessage));
       return;
     }
     if (validation != ray::rpc::TokenValidationResult::kValid) {

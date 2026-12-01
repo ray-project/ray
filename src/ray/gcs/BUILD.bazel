@@ -627,6 +627,7 @@ ray_cc_binary(
         "//src/ray/common:metrics",
         "//src/ray/observability:metrics",
         "//src/ray/raylet:metrics",
+        "//src/ray/rpc/authentication:authentication_token_loader",
         "//src/ray/stats:stats_lib",
         "//src/ray/util:event",
         "//src/ray/util:port_persistence",

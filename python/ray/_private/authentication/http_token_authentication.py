@@ -40,11 +40,8 @@ def get_token_auth_middleware(
         whitelisted_path_prefixes: List of path prefixes that don't require authentication
     Returns:
         An aiohttp middleware function
-
-    Raises:
-        AuthenticationError: The RAY_AUTH_ADDITIONAL_TOKENS_PATH file is invalid.
     """
-    auth_utils.raise_if_additional_tokens_invalid()
+    auth_utils.load_additional_tokens()
 
     @aiohttp_module.web.middleware
     async def token_auth_middleware(request, handler):
@@ -129,11 +126,8 @@ def get_token_auth_wsgi_app(app: Callable) -> Callable:
 
     Returns:
         The wrapping WSGI app.
-
-    Raises:
-        AuthenticationError: The RAY_AUTH_ADDITIONAL_TOKENS_PATH file is invalid.
     """
-    auth_utils.raise_if_additional_tokens_invalid()
+    auth_utils.load_additional_tokens()
 
     def token_auth_app(environ, start_response):
         if (

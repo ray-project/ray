@@ -57,7 +57,7 @@ class AuthenticationTokenValidatorTest : public ::testing::Test {
   TokenValidationResult Validate(const std::string &header,
                                  AuthenticationScope required_scope) {
     return AuthenticationTokenValidator::instance().ValidateToken(
-        cluster_token_, header, required_scope);
+        cluster_token_, header, required_scope, "test");
   }
 
   std::string tokens_path_;
@@ -85,8 +85,43 @@ TEST_F(AuthenticationTokenValidatorTest, MetricsTokenOnlyReachesMetrics) {
             TokenValidationResult::kPermissionDenied);
 }
 
-TEST_F(AuthenticationTokenValidatorTest, UnknownOrMalformedTokenIsUnauthenticated) {
+TEST_F(AuthenticationTokenValidatorTest, ClusterTokenScopeRejectsEveryAdditionalToken) {
+  EXPECT_EQ(Validate("Bearer cluster-token", AuthenticationScope::kClusterToken),
+            TokenValidationResult::kValid);
+  EXPECT_EQ(Validate("Bearer operator-token", AuthenticationScope::kClusterToken),
+            TokenValidationResult::kPermissionDenied);
+  EXPECT_EQ(Validate("Bearer metrics-token", AuthenticationScope::kClusterToken),
+            TokenValidationResult::kPermissionDenied);
+}
+
+TEST_F(AuthenticationTokenValidatorTest, WithoutTheFileOnlyTheClusterTokenWorks) {
+  ray::UnsetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
+  AuthenticationTokenLoader::instance().ResetCache();
+  auto additional = AuthenticationTokenLoader::instance().GetAdditionalTokens();
+  EXPECT_FALSE(additional->hasError());
+  EXPECT_TRUE(additional->tokens.empty());
+  EXPECT_EQ(Validate("Bearer cluster-token", AuthenticationScope::kFullAccess),
+            TokenValidationResult::kValid);
+  EXPECT_EQ(Validate("Bearer operator-token", AuthenticationScope::kFullAccess),
+            TokenValidationResult::kUnauthenticated);
+}
+
+TEST_F(AuthenticationTokenValidatorTest, FileWithEmptyTokenHashAcceptsNoToken) {
+  // The parser rejects this entry, so the file loads as empty and `Bearer ` is
+  // rejected.
+  std::ofstream(tokens_path_) << R"({"tokens": [
+      {"name": "empty", "scope": "full-access", "token_sha256":
+       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}]})";
+  AuthenticationTokenLoader::instance().ResetCache();
   for (auto scope : {AuthenticationScope::kFullAccess, AuthenticationScope::kMetrics}) {
+    EXPECT_EQ(Validate("Bearer ", scope), TokenValidationResult::kUnauthenticated);
+  }
+}
+
+TEST_F(AuthenticationTokenValidatorTest, UnknownOrMalformedTokenIsUnauthenticated) {
+  for (auto scope : {AuthenticationScope::kFullAccess,
+                     AuthenticationScope::kMetrics,
+                     AuthenticationScope::kClusterToken}) {
     EXPECT_EQ(Validate("Bearer wrong-token", scope),
               TokenValidationResult::kUnauthenticated);
     EXPECT_EQ(Validate("metrics-token", scope), TokenValidationResult::kUnauthenticated);
@@ -98,7 +133,7 @@ TEST_F(AuthenticationTokenValidatorTest, AuthDisabledAcceptsAnything) {
   RayConfig::instance().initialize(R"({"AUTH_MODE": "disabled"})");
   AuthenticationTokenLoader::instance().ResetCache();
   EXPECT_EQ(AuthenticationTokenValidator::instance().ValidateToken(
-                nullptr, "", AuthenticationScope::kFullAccess),
+                nullptr, "", AuthenticationScope::kFullAccess, "test"),
             TokenValidationResult::kValid);
 }
 

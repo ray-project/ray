@@ -447,6 +447,9 @@ class Node:
         if not head and not connect_only:
             self.check_version_info()
 
+        if not connect_only:
+            auth_utils.raise_if_additional_tokens_file_invalid()
+
         if not connect_only and spawn_reaper and not self.kernel_fate_share:
             self.start_reaper_process()
         if not connect_only:

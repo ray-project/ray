@@ -22,9 +22,11 @@ K8S_TOKEN_AUTH_REQUIRES_TOKEN_MODE_ERROR_MESSAGE = (
     "ENABLE_K8S_TOKEN_AUTH to run with auth disabled."
 )
 
-# For a known token whose scope, such as "metrics", doesn't cover the endpoint.
+# For a known token whose scope, such as "metrics", doesn't cover the endpoint. Every
+# endpoint that returns it needs a full-access token.
 TOKEN_SCOPE_FORBIDDEN_MESSAGE = (
-    "Forbidden: the authentication token's scope does not allow this endpoint"
+    "Forbidden: this endpoint needs a full-access token, and the authentication "
+    "token has a narrower scope"
 )
 
 TOKEN_INVALID_ERROR_MESSAGE = "Token authentication is enabled but the authentication token is invalid or incorrect."  # noqa: E501

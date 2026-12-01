@@ -92,18 +92,18 @@ def check_authentication_token(
     return "unauthenticated"
 
 
-def load_additional_authentication_tokens() -> None:
-    """Load the RAY_AUTH_ADDITIONAL_TOKENS_PATH file so a server fails at startup,
-    not on its first request, when the file is invalid.
+def load_additional_authentication_tokens() -> str:
+    """Read the RAY_AUTH_ADDITIONAL_TOKENS_PATH file now, so a server keeps the list
+    it started with even if the file changes later.
 
-    Raises:
-        AuthenticationError: The file can't be read or is invalid.
+    Returns:
+        The file's error message, or an empty string when it loaded.
     """
     cdef shared_ptr[const CAdditionalTokensLoadResult] result = \
         CAuthenticationTokenLoader.instance().GetAdditionalTokens()
-    if result.get().hasError():
-        from ray.exceptions import AuthenticationError
-        raise AuthenticationError(result.get().error_message.decode('utf-8'))
+    if not result.get().hasError():
+        return ""
+    return result.get().error_message.decode('utf-8', 'replace')
 
 
 class AuthenticationTokenLoader:

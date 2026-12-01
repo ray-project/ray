@@ -42,6 +42,10 @@ enum class AuthenticationScope {
   kFullAccess,
   /// Only the dedicated metrics HTTP servers.
   kMetrics,
+  /// Never a token's scope, only an endpoint's requirement: Ray's own gRPC services,
+  /// which every Ray process and driver calls, accept no additional token. A driver
+  /// holding one would reject the cluster-token calls workers make back into it.
+  kClusterToken,
 };
 
 /// SHA-256 digest (32 raw bytes) of a raw token value.
@@ -72,8 +76,8 @@ struct AdditionalTokensLoadResult {
 /// Parse the RAY_AUTH_ADDITIONAL_TOKENS_PATH file content:
 /// {"tokens": [{"name": str, "scope": "full-access"|"metrics",
 ///              "token_sha256": <64 lowercase hex chars>}, ...]}.
-/// Every field is required, and unknown keys, duplicate names or hashes, and the hash
-/// of cluster_token are errors.
+/// Every field is required, and unknown or repeated keys, duplicate names or hashes,
+/// the hash of an empty token, and the hash of cluster_token are errors.
 AdditionalTokensLoadResult ParseAdditionalTokens(
     const std::string &json_text, const AuthenticationToken &cluster_token);
 
@@ -110,8 +114,9 @@ class AuthenticationTokenLoader {
   TokenLoadResult TryLoadToken(bool ignore_auth_mode = false);
 
   /// Load the RAY_AUTH_ADDITIONAL_TOKENS_PATH file once and cache the result, error
-  /// included. Returns no tokens when the variable is unset, and, with a warning, when
-  /// auth isn't static token mode (disabled or Kubernetes token auth).
+  /// included, with no tokens on error. Returns no tokens when the variable is unset,
+  /// and, with a warning, when auth isn't static token mode (disabled or Kubernetes
+  /// token auth).
   std::shared_ptr<const AdditionalTokensLoadResult> GetAdditionalTokens();
 
   void ResetCache() {
@@ -158,6 +163,12 @@ class AuthenticationTokenLoader {
   absl::Mutex additional_tokens_mutex_;
   std::shared_ptr<const AdditionalTokensLoadResult> cached_additional_tokens_;
 };
+
+/// Stop the process when the RAY_AUTH_ADDITIONAL_TOKENS_PATH file is invalid. Only the
+/// GCS and the raylet call it, so `ray start` reports a bad file; every other process
+/// loads the file lazily and treats a bad one as empty, so an edit to the file on a
+/// running cluster can't crash workers.
+void ExitIfAdditionalTokensFileInvalid();
 
 /// For a driver that starts its own cluster with `ray start --head`, which never
 /// creates a token: when token auth is enabled, create a missing token first.

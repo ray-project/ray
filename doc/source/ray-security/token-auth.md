@@ -277,12 +277,12 @@ To give a scraper a token that reaches only the metrics endpoints, add it as a `
 
 Starting in Ray 2.62, a cluster can accept tokens besides its own. Use them for clients that serve several clusters with one token, such as an operator that submits jobs or a Prometheus scraper. Each additional token has one of two scopes:
 
-- `full-access` reaches every endpoint that accepts the cluster's own token.
+- `full-access` reaches every HTTP endpoint, such as the dashboard and the Jobs API, and Ray Client connections.
 - `metrics` reaches only the Prometheus metrics endpoints.
 
-A `metrics` token sent to any other endpoint gets HTTP 403 with a message about the token's scope. Over gRPC, it gets `PERMISSION_DENIED`, which Ray raises as `ray.exceptions.AuthenticationError` without retrying.
+A `metrics` token sent to any other endpoint gets HTTP 403 with a message saying the endpoint needs a full-access token. Over gRPC, it gets `PERMISSION_DENIED`, which Ray raises as `ray.exceptions.AuthenticationError` without retrying.
 
-The cluster's own token keeps working with full access. Ray processes and drivers, including `ray.init(address=...)`, must keep using it, because every Ray process checks the calls it receives against its own token. Use additional tokens only in HTTP clients, such as `ray job submit` and Prometheus, and in Ray Client connections to a `ray://` address.
+The cluster's own token keeps working with full access. The GCS, raylets, and workers accept only the cluster's own token over gRPC, so Ray processes and drivers, including `ray.init(address=...)`, must keep using it. A driver that presents an additional token fails in `ray.init` with `AuthenticationError`. Use additional tokens only in HTTP clients, such as `ray job submit` and Prometheus, and in Ray Client connections to a `ray://` address.
 
 ### Create the additional tokens file
 
@@ -303,7 +303,7 @@ Generate a token and print its hash with the following commands:
 
 ```bash
 TOKEN=$(python -c "import secrets; print(secrets.token_hex(32))")
-printf %s "$TOKEN" | sha256sum
+printf %s "$TOKEN" | sha256sum | cut -d' ' -f1
 ```
 
 Use `printf %s` rather than `echo`, which adds a trailing newline to the hashed value. Give the client the token itself and keep only the hash in the file.
@@ -316,14 +316,15 @@ Set `RAY_AUTH_ADDITIONAL_TOKENS_PATH` to the file's path on every node before `r
 RAY_AUTH_ADDITIONAL_TOKENS_PATH=/etc/ray/additional_tokens.json ray start --head
 ```
 
-Ray reads the file once when each process starts. To add or remove a token, edit the file and restart the cluster.
-
-Ray checks the file strictly. A Ray process that finds a problem fails at startup with an error that names the entry. Problems include the following:
+`ray start` checks the file strictly and fails with an error that describes the problem, naming the entry where there is one, when it finds one of the following problems:
 
 - A file that can't be read, isn't valid JSON, or lists no tokens.
-- A missing field, an unknown field, or a scope other than `full-access` or `metrics`.
+- A missing, unknown, or repeated field, or a scope other than `full-access` or `metrics`.
+- An entry that holds the hash of an empty token, which `sha256sum` prints when `$TOKEN` is unset.
 - Two entries with the same name or the same hash.
-- An entry whose hash matches the token of the Ray process reading the file.
+- An entry whose hash matches the cluster's own token.
+
+Each Ray process that accepts additional tokens reads the file once when it starts and keeps that list until it exits. Treat the file as fixed while the cluster runs. To add or remove a token, edit the file and restart the cluster. `ray start` reports any problem in it. Any other process that reads a bad file logs an error and accepts only the cluster's own token until it restarts.
 
 With `RAY_AUTH_MODE=disabled` or Kubernetes token authentication, Ray logs a warning and ignores the file.
 

@@ -381,13 +381,12 @@ class ServerCallImpl : public ServerCall {
       switch (ray::rpc::AuthenticationTokenValidator::instance().ValidateToken(
           auth_token_,
           std::string_view(it->second.data(), it->second.length()),
-          AuthenticationScope::kFullAccess,
+          AuthenticationScope::kClusterToken,
           call_name_)) {
       case TokenValidationResult::kValid:
         return Status::OK();
       case TokenValidationResult::kPermissionDenied:
-        return Status::PermissionDenied(
-            "The authentication token's scope does not allow " + call_name_);
+        return Status::PermissionDenied(kClusterTokenOnlyErrorMessage);
       case TokenValidationResult::kUnauthenticated:
         break;
       }

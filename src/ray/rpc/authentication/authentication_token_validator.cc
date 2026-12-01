@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 
+#include "absl/strings/escaping.h"
 #include "ray/rpc/authentication/authentication_mode.h"
 #include "ray/rpc/authentication/k8s_util.h"
 #include "ray/util/logging.h"
@@ -48,7 +49,10 @@ TokenValidationResult AuthenticationTokenValidator::ValidateToken(
       auto additional_tokens =
           AuthenticationTokenLoader::instance().GetAdditionalTokens();
       constexpr std::string_view bearer_prefix(kBearerPrefix);
+      // The empty-token check backs up ParseAdditionalTokens, which already rejects
+      // an entry holding the hash of an empty token, so no test reaches it.
       if (additional_tokens->tokens.empty() ||
+          provided_metadata.size() <= bearer_prefix.size() ||
           provided_metadata.substr(0, bearer_prefix.size()) != bearer_prefix) {
         return TokenValidationResult::kUnauthenticated;
       }
@@ -58,10 +62,19 @@ TokenValidationResult AuthenticationTokenValidator::ValidateToken(
         if (!additional.MatchesDigest(provided_digest)) {
           continue;
         }
-        if (required_scope == AuthenticationScope::kFullAccess &&
-            additional.scope != AuthenticationScope::kFullAccess) {
-          RAY_LOG(WARNING) << "Rejected the metrics-scope token \"" << additional.name
-                           << "\" for " << endpoint << ", which needs full access.";
+        const bool scope_covers_endpoint =
+            required_scope == AuthenticationScope::kMetrics ||
+            (required_scope == AuthenticationScope::kFullAccess &&
+             additional.scope == AuthenticationScope::kFullAccess);
+        if (!scope_covers_endpoint) {
+          // Throttled: a scraper polling the wrong path would log on every request.
+          // Escaped: HTTP paths are client-controlled and could forge log lines.
+          RAY_LOG_EVERY_MS(WARNING, 60000)
+              << "Rejected additional token \"" << absl::CEscape(additional.name)
+              << "\" for " << absl::CEscape(endpoint) << ", which "
+              << (required_scope == AuthenticationScope::kClusterToken
+                      ? "accepts only the cluster's own token."
+                      : "needs a full-access token.");
           return TokenValidationResult::kPermissionDenied;
         }
         return TokenValidationResult::kValid;

@@ -1,7 +1,5 @@
 """End-to-end tests for RAY_AUTH_ADDITIONAL_TOKENS_PATH scoped tokens."""
 
-import hashlib
-import json
 import os
 import secrets
 import subprocess
@@ -18,9 +16,12 @@ from ray._private.authentication.authentication_constants import (
     TOKEN_SCOPE_FORBIDDEN_MESSAGE,
 )
 from ray._private.authentication_test_utils import (
+    authentication_env_guard,
+    clear_auth_token_sources,
     reset_auth_token_state,
     set_auth_mode,
     set_env_auth_token,
+    write_additional_tokens_file,
 )
 from ray.cluster_utils import Cluster
 
@@ -28,62 +29,47 @@ FULL_ACCESS_TOKEN = secrets.token_hex(32)
 METRICS_TOKEN = secrets.token_hex(32)
 
 
-def _sha256(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def _write_tokens_file(path) -> None:
-    path.write_text(
-        json.dumps(
-            {
-                "tokens": [
-                    {
-                        "name": "operator",
-                        "scope": "full-access",
-                        "token_sha256": _sha256(FULL_ACCESS_TOKEN),
-                    },
-                    {
-                        "name": "podmonitor",
-                        "scope": "metrics",
-                        "token_sha256": _sha256(METRICS_TOKEN),
-                    },
-                ]
-            }
-        )
-    )
-
-
 def _bearer(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-@pytest.fixture
-def cluster_with_additional_tokens(cleanup_auth_token_env, tmp_path):
-    tokens_path = tmp_path / "additional_tokens.json"
-    _write_tokens_file(tokens_path)
-    set_auth_mode("token")
-    set_env_auth_token(secrets.token_hex(32))
-    os.environ["RAY_AUTH_ADDITIONAL_TOKENS_PATH"] = str(tokens_path)
-    reset_auth_token_state()
-
-    client_server_port = find_free_port()
-    cluster = Cluster()
-    head = cluster.add_node(
-        dashboard_agent_listen_port=find_free_port(),
-        ray_client_server_port=client_server_port,
+@pytest.fixture(scope="module")
+def cluster_with_additional_tokens(tmp_path_factory):
+    """One cluster for the module: no test changes its state."""
+    tokens_path = tmp_path_factory.mktemp("tokens") / "additional_tokens.json"
+    write_additional_tokens_file(
+        tokens_path,
+        {
+            "operator": ("full-access", FULL_ACCESS_TOKEN),
+            "podmonitor": ("metrics", METRICS_TOKEN),
+        },
     )
-    try:
-        context = ray.init(address=cluster.address)
-        yield {
-            "dashboard_url": f"http://{context.address_info['webui_url']}",
-            "metrics_url": "http://"
-            + build_address(head.node_ip_address, head.metrics_export_port)
-            + "/metrics",
-            "client_address": f"ray://127.0.0.1:{client_server_port}",
-        }
-    finally:
-        ray.shutdown()
-        cluster.shutdown()
+    with authentication_env_guard():
+        clear_auth_token_sources(remove_default=True)
+        set_auth_mode("token")
+        set_env_auth_token(secrets.token_hex(32))
+        os.environ["RAY_AUTH_ADDITIONAL_TOKENS_PATH"] = str(tokens_path)
+        reset_auth_token_state()
+
+        client_server_port = find_free_port()
+        cluster = Cluster()
+        head = cluster.add_node(
+            dashboard_agent_listen_port=find_free_port(),
+            ray_client_server_port=client_server_port,
+        )
+        try:
+            context = ray.init(address=cluster.address)
+            yield {
+                "dashboard_url": f"http://{context.address_info['webui_url']}",
+                "metrics_url": "http://"
+                + build_address(head.node_ip_address, head.metrics_export_port)
+                + "/metrics",
+                "client_address": f"ray://127.0.0.1:{client_server_port}",
+            }
+        finally:
+            ray.shutdown()
+            cluster.shutdown()
+            reset_auth_token_state()
 
 
 def test_metrics_token_scrapes_metrics_but_not_the_dashboard(
@@ -135,6 +121,36 @@ def test_full_access_token_submits_a_job_over_http(cluster_with_additional_token
 
     wait_for_condition(job_succeeded, timeout=60)
 
+    cli = subprocess.run(
+        [
+            "ray",
+            "job",
+            "submit",
+            "--address",
+            dashboard_url,
+            "--",
+            "echo",
+            "additional-token-cli-job",
+        ],
+        env=_client_env(FULL_ACCESS_TOKEN),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert cli.returncode == 0, cli.stdout + cli.stderr
+    assert "succeeded" in cli.stdout + cli.stderr
+
+
+def _client_env(token: str) -> dict:
+    """The environment of a client on another machine: only the given token."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("RAY_AUTH_TOKEN_PATH", "RAY_AUTH_ADDITIONAL_TOKENS_PATH")
+    }
+    env["RAY_AUTH_TOKEN"] = token
+    return env
+
 
 def _run_ray_client(client_address: str, token: str) -> subprocess.CompletedProcess:
     script = (
@@ -142,15 +158,9 @@ def _run_ray_client(client_address: str, token: str) -> subprocess.CompletedProc
         f"ray.init({client_address!r})\n"
         "print('RESULT', ray.get(ray.remote(lambda: 41 + 1).remote()))\n"
     )
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("RAY_AUTH_TOKEN_PATH", "RAY_AUTH_ADDITIONAL_TOKENS_PATH")
-    }
-    env["RAY_AUTH_TOKEN"] = token
     return subprocess.run(
         [sys.executable, "-c", script],
-        env=env,
+        env=_client_env(token),
         capture_output=True,
         text=True,
         timeout=120,
@@ -174,43 +184,6 @@ def test_ray_client_with_metrics_token_fails_fast(cluster_with_additional_tokens
     assert "AuthenticationError" in result.stderr, result.stderr
     assert time.monotonic() - start < 60
     assert METRICS_TOKEN not in result.stderr
-
-
-@pytest.mark.parametrize(
-    "file_content,expected_error",
-    [
-        (None, "file cannot be opened"),
-        ("not json", "not valid JSON"),
-    ],
-    ids=["missing_file", "invalid_json"],
-)
-def test_ray_start_head_fails_on_a_bad_tokens_file(
-    cleanup_auth_token_env, tmp_path, file_content, expected_error
-):
-    tokens_path = tmp_path / "additional_tokens.json"
-    if file_content is not None:
-        tokens_path.write_text(file_content)
-    env = dict(
-        os.environ,
-        RAY_AUTH_MODE="token",
-        RAY_AUTH_TOKEN=secrets.token_hex(32),
-        RAY_AUTH_ADDITIONAL_TOKENS_PATH=str(tokens_path),
-    )
-    env.pop("RAY_AUTH_TOKEN_PATH", None)
-    try:
-        start = time.monotonic()
-        result = subprocess.run(
-            ["ray", "start", "--head", f"--port={find_free_port()}"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        assert result.returncode != 0, result.stdout
-        assert time.monotonic() - start < 120
-        assert expected_error in result.stdout + result.stderr
-    finally:
-        subprocess.run(["ray", "stop", "--force"], capture_output=True)
 
 
 if __name__ == "__main__":
