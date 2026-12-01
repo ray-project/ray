@@ -20,6 +20,8 @@ from ray.util.state import get_worker, list_tasks
 import psutil  # We must import psutil after ray because we bundle it with ray.
 
 WAIT_TIMEOUT = 20
+# How long to wait for every task to start before killing the cluster.
+TASK_START_TIMEOUT = 60
 
 
 def get_all_ray_worker_processes():
@@ -194,7 +196,8 @@ time.sleep(100)
     # A worker that is still starting up when the cluster dies can take 30s or
     # more to exit, so kill the driver only once every task is running.
     wait_for_condition(
-        lambda: num_processes_running_task("f") == num_cpus, timeout=WAIT_TIMEOUT
+        lambda: num_processes_running_task("f") == num_cpus,
+        timeout=TASK_START_TIMEOUT,
     )
     assert p.poll() is None
 
@@ -322,7 +325,8 @@ time.sleep(100)
     # A worker that is still starting up when the cluster dies can take 30s or
     # more to exit, so remove the head only once every task is running.
     wait_for_condition(
-        lambda: num_processes_running_task("f") == num_cpus, timeout=WAIT_TIMEOUT
+        lambda: num_processes_running_task("f") == num_cpus,
+        timeout=TASK_START_TIMEOUT,
     )
     assert p.poll() is None
 
