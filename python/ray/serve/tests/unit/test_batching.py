@@ -1,6 +1,9 @@
 import asyncio
+import gc
 import logging
 import time
+import weakref
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import AsyncIterator, Dict, List
 from unittest.mock import call, patch
@@ -314,6 +317,72 @@ async def test_batch_size_multiple_long_timeout(use_class):
         t2.result()
     with pytest.raises(ZeroDivisionError):
         t3.result()
+
+
+@pytest.mark.asyncio
+async def test_batch_method_groups_requests_by_instance():
+    @dataclass
+    class Model:
+        name: str = field(compare=False)
+
+        @serve.batch(max_batch_size=2, batch_wait_timeout_s=10)
+        async def predict(self, items):
+            return [(self.name, tuple(items)) for _ in items]
+
+    class ImageModel(Model):
+        pass
+
+    first = ImageModel("first")
+    second = ImageModel("second")
+    # Equal, unhashable instances inherit the same decorated method.
+    assert first == second
+    results = await asyncio.gather(
+        first.predict(1), second.predict(2), first.predict(3), second.predict(4)
+    )
+    assert results == [
+        ("first", (1, 3)),
+        ("second", (2, 4)),
+        ("first", (1, 3)),
+        ("second", (2, 4)),
+    ]
+
+    refs = [weakref.ref(first), weakref.ref(second)]
+    del first, second
+    await asyncio.sleep(0)  # Let the completed batch tasks release their inputs.
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
+@pytest.mark.asyncio
+async def test_batch_method_gauge_includes_other_instances_backlog():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Model:
+        @serve.batch(max_batch_size=1)
+        async def predict(self, items):
+            if "hold" in items:
+                started.set()
+                await release.wait()
+            return items
+
+    first, second = Model(), Model()
+    with patch("ray.serve.batching.Gauge") as gauge:
+        held = asyncio.create_task(first.predict("hold"))
+        try:
+            await started.wait()
+            pending = asyncio.create_task(first.predict("queued"))
+            assert await asyncio.wait_for(second.predict("other"), timeout=5) == "other"
+            assert gauge.return_value.set.call_args == call(
+                1, tags={"function_name": "predict"}
+            )
+        finally:
+            release.set()
+            await held
+        assert await pending == "queued"
+        assert gauge.return_value.set.call_args == call(
+            0, tags={"function_name": "predict"}
+        )
 
 
 @pytest.mark.asyncio

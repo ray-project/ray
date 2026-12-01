@@ -147,6 +147,13 @@ def _is_first_input_value(
     return True
 
 
+@dataclass
+class _QueueLength:
+    """Aggregate queue length for all receivers sharing a batching metric."""
+
+    value: int = 0
+
+
 class _BatchQueue:
     def __init__(
         self,
@@ -155,6 +162,7 @@ class _BatchQueue:
         max_concurrent_batches: int,
         handle_batch_func: Optional[Callable] = None,
         batch_size_fn: Optional[Callable[[List], int]] = None,
+        queue_length: Optional[_QueueLength] = None,
     ) -> None:
         """Async queue that accepts individual items and returns batches.
 
@@ -180,6 +188,7 @@ class _BatchQueue:
                 representing the batch size. This is useful for batching based
                 on custom metrics such as total nodes in graphs, total tokens
                 in sequences, etc.
+            queue_length: optional shared count for queues reporting to the same gauge.
         """
         self.queue: asyncio.Queue[_SingleRequest] = asyncio.Queue()
         self.max_batch_size = max_batch_size
@@ -189,6 +198,9 @@ class _BatchQueue:
         self.semaphore = asyncio.Semaphore(max_concurrent_batches)
         self.requests_available_event = asyncio.Event()
         self.tasks: Set[asyncio.Task] = set()
+        self._forming_batch = False
+        self.on_idle: Optional[Callable[[], None]] = None
+        self._queue_length = queue_length or _QueueLength()
 
         # Used for observability.
         self.curr_iteration_start_times: Dict[asyncio.Task, float] = {}
@@ -263,8 +275,9 @@ class _BatchQueue:
         self.max_batch_size = new_max_batch_size
         self._warn_if_max_batch_size_exceeds_max_ongoing_requests()
 
-    def put(self, request: Tuple[_SingleRequest, asyncio.Future]) -> None:
+    def put(self, request: _SingleRequest) -> None:
         self.queue.put_nowait(request)
+        self._queue_length.value += 1
         self.requests_available_event.set()
 
     def _compute_batch_size(self, batch: List[_SingleRequest]) -> int:
@@ -279,7 +292,7 @@ class _BatchQueue:
 
     def _record_queue_length(self) -> None:
         self._batch_queue_length_gauge.set(
-            self.queue.qsize(), tags={"function_name": self._function_name}
+            self._queue_length.value, tags={"function_name": self._function_name}
         )
 
     async def wait_for_batch(self) -> Tuple[List[_SingleRequest], int]:
@@ -296,6 +309,9 @@ class _BatchQueue:
 
         batch = []
         first_item = await self.queue.get()  # Block until first item arrives
+
+        self._queue_length.value -= 1
+        self._forming_batch = True
 
         # Cache current max_batch_size and batch_wait_timeout_s for this batch.
         max_batch_size = self.max_batch_size
@@ -343,6 +359,7 @@ class _BatchQueue:
                 deferred_item = None
                 while not self.queue.empty():
                     next_item = self.queue.get_nowait()
+                    self._queue_length.value -= 1
                     # Temporarily add to check size
                     batch.append(next_item)
                     new_size = self._compute_batch_size(batch)
@@ -359,7 +376,7 @@ class _BatchQueue:
                     # NOTE: The deferred item goes to the back of the queue (FIFO),
                     # so newer requests may be processed before it. Consider using
                     # asyncio.PriorityQueue if strict ordering is required.
-                    self.queue.put_nowait(deferred_item)
+                    self.put(deferred_item)
                     # Compute final batch size before breaking (batch is now valid
                     # after popping the deferred item).
                     current_batch_size = self._compute_batch_size(batch)
@@ -369,6 +386,7 @@ class _BatchQueue:
                 # Default behavior: use original len() check logic
                 while len(batch) < max_batch_size and not self.queue.empty():
                     batch.append(self.queue.get_nowait())
+                    self._queue_length.value -= 1
 
             # Only clear the put event if the queue is empty. If it's not empty
             # we can start constructing a new batch immediately in the next loop.
@@ -519,6 +537,7 @@ class _BatchQueue:
             await self.semaphore.acquire()
             try:
                 batch, _ = await self.wait_for_batch()
+                self._forming_batch = False
 
                 # Split batch by multiplexed_model_id to ensure requests for different
                 # models are processed in separate batches. This is necessary when using
@@ -532,6 +551,9 @@ class _BatchQueue:
                 # in _handle_completed_task.
                 promise = self._process_sub_batches(func, sub_batches)
                 task = asyncio.create_task(promise)
+                # The task now owns these requests. Release the receivers when
+                # it finishes, even if no more requests arrive on this queue.
+                del batch, sub_batches
             except BaseException:
                 self.semaphore.release()
                 raise
@@ -646,6 +668,13 @@ class _BatchQueue:
         self.tasks.remove(task)
         del self.curr_iteration_start_times[task]
         self._log_if_exception(task.exception())
+        if (
+            self.on_idle
+            and not self.tasks
+            and not self._forming_batch
+            and self.queue.empty()
+        ):
+            self.on_idle()
 
     @staticmethod
     def _log_if_exception(exception_maybe: Optional[BaseException]) -> None:
@@ -684,42 +713,87 @@ class _LazyBatchQueueWrapper:
         handle_batch_func: Optional[Callable] = None,
         batch_size_fn: Optional[Callable[[List], int]] = None,
     ):
-        self._queue: Optional[_BatchQueue] = None
+        # Only active receivers need their own queue. Reuse one idle queue
+        # between bursts without keeping model instances or idle workers alive.
+        self._active_queues: Dict[int, _BatchQueue] = {}
+        self._idle_queue: Optional[_BatchQueue] = None
+        self._queue_length = _QueueLength()
         self.max_batch_size = max_batch_size
         self.batch_wait_timeout_s = batch_wait_timeout_s
         self.max_concurrent_batches = max_concurrent_batches
         self.handle_batch_func = handle_batch_func
         self.batch_size_fn = batch_size_fn
 
-    @property
-    def queue(self) -> _BatchQueue:
-        """Returns _BatchQueue.
+    def _new_queue(self) -> _BatchQueue:
+        return _BatchQueue(
+            self.max_batch_size,
+            self.batch_wait_timeout_s,
+            self.max_concurrent_batches,
+            self.handle_batch_func,
+            self.batch_size_fn,
+            queue_length=self._queue_length,
+        )
 
-        Initializes queue when called for the first time.
-        """
-        if self._queue is None:
-            self._queue = _BatchQueue(
-                self.max_batch_size,
-                self.batch_wait_timeout_s,
-                self.max_concurrent_batches,
-                self.handle_batch_func,
-                self.batch_size_fn,
-            )
-        return self._queue
+    def __setstate__(self, state):
+        # A deserialized deployment's decorator may predate per-instance queues.
+        # Only its configuration is serializable; workers are created locally.
+        self.__init__(
+            max_batch_size=state["max_batch_size"],
+            batch_wait_timeout_s=state["batch_wait_timeout_s"],
+            max_concurrent_batches=state.get("max_concurrent_batches", 1),
+            handle_batch_func=state["handle_batch_func"],
+            batch_size_fn=state.get("batch_size_fn"),
+        )
+
+    @property
+    def queue(self) -> "_LazyBatchQueueWrapper":
+        """Older serialized enqueue_request closures dispatch via wrapper.queue.put."""
+        return self
+
+    def put(self, request: _SingleRequest) -> None:
+        # Requests hold the receiver throughout dispatch. Key by identity to
+        # support both unhashable objects and objects with custom equality.
+        key = id(request.self_arg)
+        if key not in self._active_queues:
+            queue = self._idle_queue or self._new_queue()
+            self._idle_queue = None
+            self._active_queues[key] = queue
+            queue.on_idle = lambda: self._release_queue(key)
+
+        self._active_queues[key].put(request)
+
+    def _release_queue(self, key: int) -> None:
+        queue = self._active_queues.pop(key)
+        queue.on_idle = None
+        if self._idle_queue is None:
+            self._idle_queue = queue
+        else:
+            queue._handle_batch_task.cancel()
+
+    def __del__(self):
+        queue = self._idle_queue
+        if queue is not None and not queue._loop.is_closed():
+            queue._handle_batch_task.cancel()
+
+    def _queues(self) -> List[_BatchQueue]:
+        queues = list(self._active_queues.values())
+        if self._idle_queue is not None:
+            queues.append(self._idle_queue)
+        return queues
 
     def set_max_batch_size(self, new_max_batch_size: int) -> None:
         """Updates queue's max_batch_size."""
 
         self.max_batch_size = new_max_batch_size
 
-        if self._queue is not None:
-            self._queue.set_max_batch_size(new_max_batch_size)
+        for queue in self._queues():
+            queue.set_max_batch_size(new_max_batch_size)
 
     def set_batch_wait_timeout_s(self, new_batch_wait_timeout_s: float) -> None:
         self.batch_wait_timeout_s = new_batch_wait_timeout_s
 
-        if self._queue is not None:
-            self._queue.batch_wait_timeout_s = new_batch_wait_timeout_s
+        for queue in self._queues():
+            queue.batch_wait_timeout_s = new_batch_wait_timeout_s
 
     def get_max_batch_size(self) -> int:
         return self.max_batch_size
@@ -730,32 +804,26 @@ class _LazyBatchQueueWrapper:
     def _get_curr_iteration_start_times(self) -> _RuntimeSummaryStatistics:
         """Gets summary statistics of current iteration's start times."""
         return _RuntimeSummaryStatistics(
-            list(self.queue.curr_iteration_start_times.values())
+            [
+                t
+                for queue in self._queues()
+                for t in queue.curr_iteration_start_times.values()
+            ]
         )
 
     async def _is_batching_task_alive(self) -> bool:
-        """Gets whether default _BatchQueue's background task is alive.
-
-        Returns False if the batch handler doesn't use a default _BatchQueue.
-        """
-
-        if hasattr(self.queue, "_handle_batch_task"):
-            return not self.queue._handle_batch_task.done()
-        else:
-            return False
+        """Whether the batch workers are alive, including before the first request."""
+        if not self._queues():
+            self._idle_queue = self._new_queue()
+        return all(not queue._handle_batch_task.done() for queue in self._queues())
 
     async def _get_handling_task_stack(self) -> Optional[str]:
-        """Gets the stack for the default _BatchQueue's background task.
-
-        Returns empty string if the batch handler doesn't use a default _BatchQueue.
-        """
-
-        if hasattr(self.queue, "_handle_batch_task"):
-            str_buffer = io.StringIO()
-            self.queue._handle_batch_task.print_stack(file=str_buffer)
-            return str_buffer.getvalue()
-        else:
-            return None
+        if not self._queues():
+            self._idle_queue = self._new_queue()
+        str_buffer = io.StringIO()
+        for queue in self._queues():
+            queue._handle_batch_task.print_stack(file=str_buffer)
+        return str_buffer.getvalue()
 
 
 def _validate_max_batch_size(max_batch_size):
@@ -895,7 +963,8 @@ def batch(
 
     When invoked, the caller passes a single object. These will be batched
     and executed asynchronously once there is a batch of `max_batch_size`
-    or `batch_wait_timeout_s` has elapsed, whichever occurs first.
+    or `batch_wait_timeout_s` has elapsed, whichever occurs first. When several
+    instances share a decorated method, each instance forms its own batches.
 
     `max_batch_size` and `batch_wait_timeout_s` can be updated using setter
     methods from the batch_handler (`set_max_batch_size` and
@@ -937,7 +1006,8 @@ def batch(
         batch_wait_timeout_s: the maximum duration to wait for
             `max_batch_size` elements before running the current batch.
         max_concurrent_batches: the maximum number of batches that can be
-            executed concurrently. If the number of concurrent batches exceeds
+            executed concurrently per function or per method receiver. If the
+            number of concurrent batches exceeds
             this limit, the batch handler will wait for a batch to complete
             before sending the next batch to the underlying function.
         batch_size_fn: optional function to compute the effective batch size.
@@ -1013,12 +1083,10 @@ def batch(
                         "with more than one value."
                     )
 
-            batch_queue = lazy_batch_queue_wrapper.queue
-
             future = get_or_create_event_loop().create_future()
             request_context = serve.context._get_serve_request_context()
             trace_context = get_trace_context()
-            batch_queue.put(
+            lazy_batch_queue_wrapper.put(
                 _SingleRequest(
                     self, flattened_args, future, request_context, trace_context
                 )
