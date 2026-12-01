@@ -726,8 +726,13 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             Callable[[RefBundle, int, Optional[Exception]], None]
         ] = None,
         task_resource_request: Optional[Dict[str, float]] = None,
+        actor_id: Optional[str] = None,
     ):
-        """Submit a new data-handling task."""
+        """Submit a new data-handling task.
+
+        ``actor_id`` is the hex ID of the actor the task runs on, or None for a
+        task not run on an actor; see ``DataOpTask``.
+        """
         # TODO(hchen):
         # 1. Move this to the base PhyscialOperator class.
         # 2. This method should only take a block-processing function as input,
@@ -938,6 +943,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             operator_name=self.name,
             lineage_task_id=lineage_task_id,
             reconstruction_plan_ids=reconstruction_plan_ids,
+            actor_id=actor_id,
         )
         self._metrics.on_task_submitted(
             task_index, inputs, task_id=data_task.get_task_id()
