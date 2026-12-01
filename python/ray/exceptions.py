@@ -975,8 +975,9 @@ class ObjectReconstructionFailedError(ObjectLostError):
             "is disabled system-wide (object_reconstruction_enabled=False)."
         ),
         ErrorType.OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY: (
-            "The object cannot be reconstructed because its task uses "
-            "Ray Direct Transport."
+            "The object cannot be reconstructed because an argument or return "
+            "value of the task that created it uses Ray Direct Transport (RDT), "
+            "and RDT doesn't support lineage reconstruction yet."
         ),
     }
 

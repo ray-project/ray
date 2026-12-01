@@ -507,9 +507,14 @@ std::optional<rpc::ErrorType> TaskManager::ResubmitTask(
         // If the last attempt is in progress.
         return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_MAX_ATTEMPTS_EXCEEDED;
       }
+      if (task_entry.spec_.UsesTensorTransport()) {
+        return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY;
+      }
       // If the task is a running streaming generator, the object may have been created,
-      // deleted, and then needed again for recovery. When the task is finished / failed,
-      // ResubmitTask will be called again.
+      // deleted, and then needed again for recovery. When the current attempt ends, the
+      // submitter resubmits the task through MarkGeneratorFailedAndResubmit, which
+      // doesn't come back through here, so anything that must block the resubmit has to
+      // be checked above.
       should_queue_generator_resubmit = true;
     } else if (task_entry.GetStatus() != rpc::TaskStatus::FINISHED &&
                task_entry.GetStatus() != rpc::TaskStatus::FAILED) {

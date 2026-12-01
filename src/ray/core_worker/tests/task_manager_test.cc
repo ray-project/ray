@@ -1498,6 +1498,37 @@ TEST_F(TaskManagerLineageTest, TestResubmitTaskWithTensorTransportFails) {
   assert_resubmit_fails(spec_with_rdt_return);
 }
 
+// A running streaming generator's resubmit is queued, and the submitter later re-runs it
+// through MarkGeneratorFailedAndResubmit without calling ResubmitTask again. So a
+// generator that takes an RDT arg has to be rejected before its resubmit is queued.
+TEST_F(TaskManagerLineageTest, TestResubmitRunningGeneratorWithTensorTransportFails) {
+  rpc::Address caller_address;
+  // If the RDT check were skipped, queueing would succeed and ResubmitTask would
+  // return std::nullopt.
+  did_queue_generator_resubmit_ = true;
+  auto spec = CreateTaskHelper(/*num_returns=*/1,
+                               {ObjectID::FromRandom()},
+                               /*dynamic_returns=*/true,
+                               /*streaming_generator=*/true,
+                               /*generator_backpressure_num_objects=*/2);
+  spec.GetMutableMessage().mutable_args(0)->mutable_object_ref()->set_tensor_transport(
+      "random transport");
+  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/2);
+  manager_.MarkDependenciesResolved(spec.TaskId());
+  manager_.MarkTaskWaitingForExecution(
+      spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+
+  std::vector<ObjectID> task_deps;
+  ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &task_deps),
+            rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY);
+  ASSERT_TRUE(task_deps.empty());
+  ASSERT_TRUE(manager_.IsTaskWaitingForExecution(spec.TaskId()));
+  ASSERT_EQ(num_retries_, 0);
+
+  CompletePendingStreamingTask(
+      spec, caller_address, /*num_streaming_generator_returns=*/0);
+}
+
 // Test resubmission for a task that was successfully executed once and stored
 // its return values in plasma. On re-execution, the task's return values
 // should be stored in plasma again, even if the worker returns its values

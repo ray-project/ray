@@ -333,6 +333,9 @@ bool TaskSpecification::ArgIsMove(size_t arg_index) const {
 }
 
 bool TaskSpecification::UsesTensorTransport() const {
+  // Each check needs the !empty(): when the dependency resolver leaves an arg in
+  // plasma, it copies object_ref().tensor_transport() into the arg, so every plasma
+  // arg has tensor_transport set to "" even when it isn't an RDT object.
   if (message_->has_tensor_transport() && !message_->tensor_transport().empty()) {
     return true;
   }
