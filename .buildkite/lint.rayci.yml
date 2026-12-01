@@ -147,3 +147,181 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # Campaign-owned transient r493 GPU-queue mining battery: fail-soft, reverted after measurement.
+  - label: ':campaign: r493 gpu-large 1'
+    key: campaign-r493-gpu-large-1
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='309911 468273 946314 137460' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu-large 2'
+    key: campaign-r493-gpu-large-2
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='791637 588794 878199 240907' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu-large 3'
+    key: campaign-r493-gpu-large-3
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='274226 975437 679039 570395' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu-large 4'
+    key: campaign-r493-gpu-large-4
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='344904 738771 549566 303504' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu-large 5'
+    key: campaign-r493-gpu-large-5
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='546468 505837 365206 600860' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu-large 6'
+    key: campaign-r493-gpu-large-6
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='352454 210731 397217 841045' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu-large 7'
+    key: campaign-r493-gpu-large-7
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='369619 803651 199883 516247' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu-large 8'
+    key: campaign-r493-gpu-large-8
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='429645 744376 286630 290025' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu 1'
+    key: campaign-r493-gpu-1
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='939467' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu 2'
+    key: campaign-r493-gpu-2
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='922606' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu 3'
+    key: campaign-r493-gpu-3
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='423411' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu 4'
+    key: campaign-r493-gpu-4
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='313598' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu 5'
+    key: campaign-r493-gpu-5
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='752441' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu 6'
+    key: campaign-r493-gpu-6
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='509722' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu 7'
+    key: campaign-r493-gpu-7
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='125997' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r493 gpu 8'
+    key: campaign-r493-gpu-8
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='903085' bash .buildkite/r256_gpu_probe.sh"
