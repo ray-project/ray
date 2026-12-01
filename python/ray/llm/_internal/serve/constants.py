@@ -86,6 +86,7 @@ DIRECT_STREAMING_VLLM_ROUTES = frozenset(
         "/v1/audio/translations",
         "/v1/score",
         "/v1/rerank",
+        "/v2/rerank",
         "/pooling",
         "/classify",
         "/score",

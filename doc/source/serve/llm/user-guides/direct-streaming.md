@@ -161,6 +161,7 @@ With vLLM, the replica serves only these routes:
 
 - OpenAI: `/v1/chat/completions`, `/v1/completions`, `/v1/responses` (including retrieve and cancel), `/v1/embeddings`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/score`, `/v1/rerank`, and `/v1/models`
 - Anthropic: `/v1/messages` and `/v1/messages/count_tokens`
+- Cohere: `/v2/rerank`
 - vLLM: `/tokenize`, `/detokenize`, `/pooling`, `/classify`, `/score`, and `/rerank`
 
 All other routes return 404. This includes vLLM's operational routes, such as `/pause`, `/collective_rpc`, and `/scale_elastic_ep`, which have no authentication, and routes from vLLM endpoint plugins. To serve more routes, list them in `RAY_SERVE_LLM_DIRECT_STREAMING_EXTRA_ROUTES` in the `LLMConfig`'s `runtime_env`:
