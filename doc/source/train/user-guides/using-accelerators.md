@@ -206,7 +206,11 @@ On TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, each physical chip exposes two logi
 
 `prepare_model` defaults to PyTorch Distributed Data Parallel (DDP), which replicates parameters, gradients, and optimizer states on every logical core. Models larger than roughly 6B parameters can run out of HBM under DDP, so shard model state across workers with `parallel_strategy="simple_fsdp"`.
 
-For multi-slice TorchTPU runs on TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, configure distinct `MEGASCALE_PORT` and `MEGASCALE_DEBUG_PORT` values per local worker if MegaScale reports port conflicts. On large TPU7x hosts, set `LIBTPU_INIT_ARGS="--hugepage_text=false --hugepage_data=false"` if libtpu stalls during initialization.
+On large TPU7x hosts, include `--hugepage_text=false --hugepage_data=false` and any training recipe XLA flags in `LIBTPU_INIT_ARGS` if libtpu stalls during PJRT initialization. On Kubernetes, set this variable on both the `ray-head` and `ray-worker` containers, or pass it through `runtime_env`, so head-to-worker environment forwarding doesn't drop flags and PJRT initializes with them before your training function runs.
+
+Leave `TORCH_TPU_DEVICES_PER_HOST` unset when running TorchTPU under Ray with `RAY_TPU_RESOURCE_PER_CHIP=2`. TorchTPU keys `/dev/shm/torch_tpu_pg_store_<ppid>` on `getppid()`, which collides across raylet-spawned workers on the same host.
+
+For multi-slice TorchTPU runs on TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, configure distinct `MEGASCALE_PORT` and `MEGASCALE_DEBUG_PORT` values per local worker if MegaScale reports port conflicts.
 :::
 
 (tpu-pytorch-simple-fsdp)=
@@ -265,6 +269,10 @@ def train_func():
 
     ray.train.report({"loss": loss.item()})
 ```
+
+:::{tip}
+When restoring large sharded checkpoints from remote storage on dual-core TPU7x hosts with eight workers per host, stream each rank's shard directly with `checkpoint.filesystem.open_input_file(...)` instead of calling `checkpoint.as_directory()`. Downloading the full checkpoint directory onto `/tmp` can fill root-disk ephemeral storage and, on Kubernetes, trigger kubelet `DiskPressure` eviction.
+:::
 ::::
 :::::
 
