@@ -1833,8 +1833,9 @@ void GcsActorManager::Initialize(const GcsInitData &gcs_init_data) {
         // A DEAD actor that got here is restartable (see OnInitializeActorShouldLoad),
         // i.e. it went out of scope. Rebuild what DestroyActor leaves in place: it
         // stays in registered_actors_, named_actors_ and its owner's children, but
-        // it has no worker and the owner is no longer polled for it. Registering
-        // the child lets the owner's death destroy it.
+        // it has no worker and the owner is no longer polled for it. The owner entry
+        // is needed because RemoveActorFromOwner RAY_CHECKs that it exists when the
+        // reference is finally deleted and DestroyActor runs with REF_DELETED.
         if (!actor->IsDetached()) {
           auto &workers = owners_[actor->GetOwnerNodeID()];
           auto owner_it = workers.find(actor->GetOwnerID());

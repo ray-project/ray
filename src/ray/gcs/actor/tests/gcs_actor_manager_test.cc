@@ -302,6 +302,14 @@ class GcsActorManagerTest : public ::testing::Test {
                                                               : nullptr;
   }
 
+  void DestroyActorRefDeleted(gcs::GcsActorManager &actor_manager,
+                              const ActorID &actor_id) {
+    rpc::ActorDeathCause death_cause;
+    death_cause.mutable_actor_died_error_context()->set_reason(
+        rpc::ActorDiedErrorContext::REF_DELETED);
+    actor_manager.DestroyActor(actor_id, death_cause);
+  }
+
   size_t CreatedActorNodeCount(const gcs::GcsActorManager &actor_manager) const {
     return actor_manager.created_actors_.size();
   }
@@ -3105,6 +3113,51 @@ TEST_F(GcsActorManagerTest, TestInitializeLoadsRestartableDeadActor) {
   ASSERT_EQ(actor->GetState(), rpc::ActorTableData::RESTARTING);
   ASSERT_EQ(actor->GetActorTableData().num_restarts(), 1);
   ASSERT_EQ(actor->GetActorTableData().num_restarts_due_to_lineage_reconstruction(), 1);
+}
+
+TEST_F(GcsActorManagerTest, TestDestroyReloadedRestartableDeadActor) {
+  // Once all references are deleted, DestroyActor runs with REF_DELETED and calls
+  // RemoveActorFromOwner, which needs the owner entry rebuilt by Initialize.
+  auto job_id = JobID::FromInt(1);
+  rpc::JobTableData job_data;
+  job_data.set_job_id(job_id.Binary());
+  job_data.set_is_dead(false);
+
+  auto actor_id = ActorID::Of(job_id, RandomTaskId(), 0);
+  rpc::ActorTableData actor_table_data;
+  actor_table_data.set_actor_id(actor_id.Binary());
+  actor_table_data.set_job_id(job_id.Binary());
+  actor_table_data.set_state(rpc::ActorTableData::DEAD);
+  actor_table_data.set_max_restarts(-1);
+  actor_table_data.mutable_death_cause()->mutable_actor_died_error_context()->set_reason(
+      rpc::ActorDiedErrorContext::OUT_OF_SCOPE);
+  auto *owner_address = actor_table_data.mutable_owner_address();
+  owner_address->set_node_id(NodeID::FromRandom().Binary());
+  owner_address->set_worker_id(WorkerID::FromRandom().Binary());
+
+  rpc::TaskSpec task_spec;
+  task_spec.mutable_actor_creation_task_spec()->set_actor_id(actor_id.Binary());
+  task_spec.set_root_detached_actor_id("");
+
+  TestGcsInitData gcs_init_data(*gcs_table_storage_);
+  absl::flat_hash_map<JobID, rpc::JobTableData> job_data_map;
+  job_data_map[job_id] = job_data;
+  gcs_init_data.SetJobTableData(job_data_map);
+  absl::flat_hash_map<ActorID, rpc::ActorTableData> actor_data;
+  actor_data[actor_id] = actor_table_data;
+  gcs_init_data.SetActorTableData(actor_data);
+  absl::flat_hash_map<ActorID, rpc::TaskSpec> task_spec_data;
+  task_spec_data[actor_id] = task_spec;
+  gcs_init_data.SetActorTaskSpecTableData(task_spec_data);
+
+  auto manager = CreateActorManagerForInitializeTest();
+  manager->Initialize(gcs_init_data);
+  drain_io_context();
+  ASSERT_NE(GetRegisteredActor(*manager, actor_id), nullptr);
+
+  DestroyActorRefDeleted(*manager, actor_id);
+  drain_io_context();
+  ASSERT_EQ(GetRegisteredActor(*manager, actor_id), nullptr);
 }
 
 TEST_F(GcsActorManagerTest, TestInitializeDropsNonRestartableDeadActor) {
