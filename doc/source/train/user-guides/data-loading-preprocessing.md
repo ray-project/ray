@@ -394,10 +394,21 @@ my_trainer.fit()
 
 With Ray Train V2's experimental push-based ingestion, set
 `consumers_per_split=2` on `PushBasedDataConfig` to give each consecutive pair
-of workers the same shard. The example uses four CPU workers and PyTorch's
-Gloo backend. Each rank computes one column's contribution to a linear layer.
-The two ranks in each group sum their contributions at every step and check
-the result against the full layer, including the final partial batch.
+of workers the same shard. With four workers, ranks 0 and 1 read one shard
+and ranks 2 and 3 read the other. Each rank computes one column's contribution
+to a linear layer. The pair sums its contributions with PyTorch Gloo and
+checks the result against the full layer, including the final partial batch.
+
+From a Ray checkout with Ray Data, Ray Train, and PyTorch installed for this
+revision, run the example on a local machine:
+
+```bash
+python doc/source/train/doc_code/tensor_parallel_ingest.py
+```
+
+The example starts a local Ray instance with five logical CPUs. It checks that
+each rank reads 32 rows and that the two shards together cover all 64 input
+rows exactly once.
 
 ```{literalinclude} ../doc_code/tensor_parallel_ingest.py
 :language: python
