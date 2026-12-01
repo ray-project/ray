@@ -149,7 +149,7 @@ depsets:
       - --python-version=${PYTHON_VERSION}
       - --python-platform=linux
     build_arg_sets:
-      - py310_cu128
+      - py311_cu128
 
   - name: ray_base_extra_testdeps_gpu_${CUDA_CODE}_${PYTHON_SHORT}
     operation: expand
