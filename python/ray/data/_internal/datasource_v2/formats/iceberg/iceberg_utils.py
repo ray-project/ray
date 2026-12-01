@@ -94,6 +94,19 @@ if TYPE_CHECKING:
 _STUB_FIELD_ID = 2147483000
 
 
+def check_pyiceberg_version() -> None:
+    """Raise if the installed PyIceberg is older than ``read_iceberg`` supports."""
+    import pyiceberg
+    from packaging.version import parse as parse_version
+
+    if parse_version(pyiceberg.__version__) < parse_version("0.11.0"):
+        raise RuntimeError(
+            "ray.data.read_iceberg requires pyiceberg >= 0.11.0, but found "
+            f"{pyiceberg.__version__}. Please upgrade pyiceberg via "
+            "'pip install -U pyiceberg'."
+        )
+
+
 def _get_empty_projection_schema() -> "Schema":
     """Return a projected schema that reads no data but keeps the row count.
 
