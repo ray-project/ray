@@ -1,7 +1,4 @@
 build_arg_sets:
-  py310:
-    PYTHON_VERSION: "3.10"
-    PYTHON_SHORT: "310"
   py311:
     PYTHON_VERSION: "3.11"
     PYTHON_SHORT: "311"
@@ -23,7 +20,6 @@ depsets:
       - --python-platform=linux
       - --unsafe-package pip
     build_arg_sets:
-      - py310
       - py311
       - py312
     pre_hooks:
@@ -44,7 +40,6 @@ depsets:
       - --unsafe-package ray
       - --unsafe-package pip
     build_arg_sets:
-      - py310
       - py311
     pre_hooks:
       - ci/raydepsets/pre_hooks/remove-compiled-headers.sh 3.13
@@ -72,7 +67,6 @@ depsets:
       - --unsafe-package ray
       - --unsafe-package pip
     build_arg_sets:
-      - py310
       - py311
       - py312
 
@@ -99,7 +93,6 @@ depsets:
       - --unsafe-package ray
       - --unsafe-package pip
     build_arg_sets:
-      - py310
       - py311
       - py312
 
@@ -129,5 +122,4 @@ depsets:
     pre_hooks:
       - ci/raydepsets/pre_hooks/strip-pytorch-lightning-constraint.sh
     build_arg_sets:
-      - py310
       - py311
