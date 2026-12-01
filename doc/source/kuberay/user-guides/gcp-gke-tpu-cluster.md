@@ -100,6 +100,8 @@ gcloud container node-pools create tpu7x-multihost \
     --enable-autoscaling
 ```
 
+After creating the node pool, see {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>` for TPU7x container environment variables when configuring your RayCluster.
+
 :::
 
 ::::

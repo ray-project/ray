@@ -33,6 +33,12 @@ On [TPU7x](https://cloud.google.com/tpu/docs/tpu7x#dual-chiplet_architecture), e
 
 To run one process per logical device on TPU7x, set `RAY_TPU_RESOURCE_PER_CHIP=2` on both the head and worker containers and set `resources: '"{\"TPU\": 8}"'` in `rayStartParams` on the worker group. Each logical TPU device exposes half of the physical chip's HBM, or 96 GiB on TPU7x, so an eight-chip `2x2x2` slice launches 16 `{"TPU": 1}` workers with 96 GiB of HBM each.
 
+:::{note}
+Leave `TORCH_TPU_DEVICES_PER_HOST` unset when you set `RAY_TPU_RESOURCE_PER_CHIP=2` for TorchTPU workloads. TorchTPU keys `/dev/shm/torch_tpu_pg_store_<ppid>` on `getppid()`, which collides across raylet-spawned workers on the same host.
+
+On large TPU7x hosts, set `LIBTPU_INIT_ARGS` to `--hugepage_text=false --hugepage_data=false` on both the `ray-head` and `ray-worker` containers to avoid a libtpu and tcmalloc hugepage initialization deadlock.
+:::
+
 (kuberay-tpu-get-started)=
 
 ## Get started
@@ -360,10 +366,12 @@ headGroupSpec:
         - name: ray-head
           # Use Ray 2.61.0 or later (or nightly).
           image: rayproject/ray:nightly
-          # Set when a TPU7x worker group uses one process per logical device:
+          # Set on both ray-head and ray-worker for TPU7x workloads:
           # env:
           #   - name: RAY_TPU_RESOURCE_PER_CHIP
           #     value: "2"
+          #   - name: LIBTPU_INIT_ARGS
+          #     value: "--hugepage_text=false --hugepage_data=false"
           resources:
             requests:
               cpu: "8"
@@ -431,6 +439,10 @@ workerGroupSpecs:
               # Set on both ray-head and ray-worker for one-process-per-device workloads on TPU7x.
               - name: RAY_TPU_RESOURCE_PER_CHIP
                 value: "2"
+              # Avoid libtpu and tcmalloc hugepage initialization deadlocks on large TPU7x hosts.
+              # Set on both ray-head and ray-worker containers.
+              - name: LIBTPU_INIT_ARGS
+                value: "--hugepage_text=false --hugepage_data=false"
             resources:
               requests:
                 cpu: "24"
