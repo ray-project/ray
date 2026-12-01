@@ -57,6 +57,7 @@ from ray.data._internal.execution.util import make_ref_bundles
 from ray.data._internal.logical.optimizers import get_execution_plan
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
 from ray.data._internal.planner.plan_all_to_all_op import (
+    _DISK_SORT_SAMPLE_POINTS_PER_PARTITION,
     plan_disk_hash_shuffle_map,
     plan_disk_hash_shuffle_reduce,
 )
@@ -418,7 +419,10 @@ def test_disk_sort_run_chunks_bound_reducer_over_fetch(tmp_path):
         )
         fetched = _read_chunks(handle, [tuple(ranges[1])])
         assert sum(t.num_rows for t in fetched) <= share + 2 * chunk_rows.max()
-        assert sum(t.num_rows for t in _fetch_tables(handle, sort_key, *boundaries)) == share
+        assert (
+            sum(t.num_rows for t in _fetch_tables(handle, sort_key, *boundaries))
+            == share
+        )
 
     # A run below the chunk floor is one chunk; a cap bounds the chunk size.
     small = _write_sort_run(
@@ -781,7 +785,8 @@ def test_sort_planner_routes_to_shuffle_v2(
         assert not isinstance(map_op.input_dependencies[0], SortSamplingOp)
         write_fn = map_op._map_transformer._transform_fns[-1]._fn
         assert isinstance(write_fn, DiskSortRunWriteFn)
-        assert write_fn._sample_rows == SortTaskSpec.SORT_SAMPLE_POINTS_PER_PARTITION
+        # Two blocks, two partitions: each run samples the per-partition budget.
+        assert write_fn._sample_rows == _DISK_SORT_SAMPLE_POINTS_PER_PARTITION
     else:
         sampling_op = map_op.input_dependencies[0]
         assert isinstance(sampling_op, SortSamplingOp)

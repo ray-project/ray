@@ -77,7 +77,7 @@ from ray.data._internal.logical.operators import (
     TopN,
 )
 from ray.data._internal.planner.aggregate import generate_aggregate_fn
-from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
+from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 from ray.data._internal.planner.random_shuffle import generate_random_shuffle_fn
 from ray.data._internal.planner.randomize_blocks import generate_randomize_blocks_fn
 from ray.data._internal.planner.repartition import generate_repartition_fn
@@ -95,6 +95,11 @@ logger = logging.getLogger(__name__)
 # The generic 2x shuffle estimate under-requests it, overpacking reducers
 # per node and risking OOM kills.
 _SORT_REDUCE_PEAK_MEMORY_MULTIPLIER = 3
+
+# Pooled key samples per partition for the disk sort's range boundaries. The
+# partition size error shrinks with the square root of this; the pooled sample
+# is this many keys times the partition count, sorted once on the driver.
+_DISK_SORT_SAMPLE_POINTS_PER_PARTITION = 40
 
 
 def plan_disk_hash_shuffle_map(
@@ -180,8 +185,8 @@ def plan_disk_sort_shuffle_map(
         sort_key: Sort columns and directions; validated against the first
             input's schema before any task runs.
         estimated_num_input_blocks: Sizes each task's key sample so the
-            dataset contributes about ``SORT_SAMPLE_POINTS_PER_PARTITION``
-            samples per partition, as the object-store sort samples.
+            dataset contributes about
+            ``_DISK_SORT_SAMPLE_POINTS_PER_PARTITION`` samples per partition.
         map_cpus: CPU request per map task.
         name: Display name of the map operator.
 
@@ -190,7 +195,7 @@ def plan_disk_sort_shuffle_map(
     """
     if estimated_num_input_blocks:
         sample_rows = math.ceil(
-            SortTaskSpec.SORT_SAMPLE_POINTS_PER_PARTITION
+            _DISK_SORT_SAMPLE_POINTS_PER_PARTITION
             * num_partitions
             / estimated_num_input_blocks
         )
