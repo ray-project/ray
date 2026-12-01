@@ -100,6 +100,23 @@ A single line is enough, e.g. `Subsystems: physical planning, execution`. If a
 change spans many subsystems, call out which one carries the behavioral change
 versus which are mechanical ripple edits.
 
+### 5. Describe the PR stack (stacked PRs only)
+
+If the PR is part of a stack, reviewers need to see where it sits and what
+is deliberately left for later PRs. Add a `Stack` section that:
+
+- Lists every PR in the stack in merge order, each with its link (or branch
+  name if not yet opened) and a one-line summary. Mark the current PR.
+- Names the base this PR targets. Until the PRs below it merge, the diff
+  includes their changes, so tell reviewers which commits belong to this PR.
+- States what this PR deliberately leaves out and which later PR covers it,
+  so reviewers don't flag planned follow-up work as missing.
+- Says whether this PR can merge on its own or depends on the PRs below it.
+
+Keep it current: when a PR in the stack merges, is reordered, or changes
+scope, update the section in every open PR of the stack. Omit the section
+for standalone PRs.
+
 ### Template
 
 ````markdown
@@ -125,6 +142,14 @@ versus which are mechanical ripple edits.
 flowchart LR
     ...
 ```
+
+## Stack
+<!-- Optional - include only for stacked PRs -->
+1. #<pr> <one-line summary> (merged / in review)
+2. **#<pr> <one-line summary> ← this PR** (base: `<branch>`)
+3. `<branch or #pr>` <one-line summary> (planned)
+
+Deferred to later PRs: <what's intentionally not here, and which PR covers it>
 
 ## Testing
 <commands run and results>
