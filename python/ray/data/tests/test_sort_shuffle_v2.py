@@ -412,10 +412,13 @@ def test_disk_sort_run_chunks_bound_reducer_over_fetch(tmp_path):
 
     share = num_rows // num_partitions
     for lower in range(0, num_rows - share, num_rows // 16):
-        selector = _KeyRangeSources(sort_key, (lower,), (lower + share,))
-        fetched = _read_chunks(handle, selector.ranges_for(handle))
+        boundaries = [(lower,), (lower + share,)]
+        ranges = _run_chunk_ranges(
+            handle["chunk_index"], handle["chunk_first_keys"], boundaries, sort_key
+        )
+        fetched = _read_chunks(handle, [tuple(ranges[1])])
         assert sum(t.num_rows for t in fetched) <= share + 2 * chunk_rows.max()
-        assert sum(t.num_rows for t in selector.trim(fetched)) == share
+        assert sum(t.num_rows for t in _fetch_tables(handle, sort_key, *boundaries)) == share
 
     # A run below the chunk floor is one chunk; a cap bounds the chunk size.
     small = _write_sort_run(
@@ -559,21 +562,23 @@ def test_disk_range_regroup_computes_boundaries_from_handles(
     ray_start_regular_shared_2_cpus, tmp_path
 ):
     """The regroup pools the writers' key samples into boundaries and size
-    estimates, and hands each reduce task its key range."""
+    estimates, hands each reduce task its key range, and sizes the reduce
+    memory request for the straddling chunks the task decodes and trims."""
     ctx = DataContext.get_current()
     sort_key = SortKey("k")
     # The regroup pins a file server to each handle's node, so use a real one.
     node_id = ray.get_runtime_context().get_node_id()
-    handles = [
-        _write_sort_run(
-            [pa.table({"k": list(range(i, 40, 2))})],
-            sort_key,
-            str(tmp_path),
-            node_id=node_id,
-            map_id=i,
-        )
-        for i in range(2)
-    ]
+    with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=3):
+        handles = [
+            _write_sort_run(
+                [pa.table({"k": list(range(i, 40, 2))})],
+                sort_key,
+                str(tmp_path),
+                node_id=node_id,
+                map_id=i,
+            )
+            for i in range(2)
+        ]
     regroup = DiskRangeShuffleRegroupOp(
         InputDataBuffer(ctx, []), ctx, num_partitions=4, sort_key=sort_key
     )
@@ -612,6 +617,27 @@ def test_disk_range_regroup_computes_boundaries_from_handles(
     assert len(bounds) == 4
     assert bounds[1] == ((10,), (20,))
     assert bounds[0][0] is None and bounds[3][1] is None
+
+    reduce_op = DiskHashShuffleReduceOp(
+        regroup,
+        ctx,
+        num_partitions=4,
+        reduce_fn=lambda *_: iter(()),
+        peak_memory_multiplier=3,
+    )
+    trimmed_away = 0
+    for partition_id, (inp, bundle) in enumerate(zip(inputs, bundles)):
+        assert inp.key_range is not None
+        fetched = [
+            _read_chunks(h, [tuple(table["ranges_by_run"][run][partition_id])])
+            for run, h in zip(table["ranges_by_run"], handles)
+        ]
+        decoded = sum(t.nbytes for tables in fetched for t in tables)
+        kept = sum(t.nbytes for tables in fetched for t in inp.key_range.trim(tables))
+        trimmed_away += decoded - kept
+        estimate = bundle.blocks[0].metadata.size_bytes or 0
+        assert reduce_op._reduce_task_memory(bundle) >= 3 * estimate + decoded - kept
+    assert trimmed_away > 0
     regroup.teardown()
 
 

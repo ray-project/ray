@@ -161,6 +161,12 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         return True
 
     @property
+    def reduce_fetch_overhead_bytes(self) -> int:
+        """Decoded bytes a reduce task fetches on top of its partition's
+        estimate; zero when a node file holds exactly one partition."""
+        return 0
+
+    @property
     def is_synchronization_barrier(self) -> bool:
         # Every partition's bundle needs every writer's handle.
         return True
@@ -377,6 +383,7 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
         # Each run's file, chunk index and chunk first keys, cut into
         # per-partition ranges once the boundaries are known.
         self._runs: List[Tuple[_RunFile, np.ndarray, pa.Table]] = []
+        self._fetch_overhead_bytes = 0
 
     @property
     def boundaries(self) -> Optional[List[Tuple]]:
@@ -386,6 +393,12 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
     def partition_sizes_exact(self) -> bool:
         # With no rows at all every partition is exactly empty.
         return self._inputs_complete and self._total_rows == 0
+
+    @property
+    def reduce_fetch_overhead_bytes(self) -> int:
+        # A reducer decodes the chunk straddling each of its two boundaries in
+        # every run and trims them, which comes to about one chunk per run.
+        return self._fetch_overhead_bytes
 
     def _fold_file_sizes(self, handle: ShuffleHandle, input_index: int) -> None:
         """Keep the run's chunk index for the cut at ``all_inputs_done`` and
@@ -407,6 +420,9 @@ class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
         sample: pa.Table = handle["key_sample"]
         num_rows = int(handle["run_num_rows"])
         self._total_rows += num_rows
+        chunk_bytes = handle["chunk_decoded_bytes"]
+        if len(chunk_bytes) > 0:
+            self._fetch_overhead_bytes += int(chunk_bytes.max())
         if sample.num_rows > 0:
             self._key_samples.append(sample)
             self._rows_per_sample.append(num_rows / sample.num_rows)
@@ -620,15 +636,21 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             self._output_queue.finalize(key=partition_id)
         return True
 
+    def _reduce_task_memory(self, refs: RefBundle) -> int:
+        """Memory request for the reduce task over ``refs``: the multiplier
+        times the partition's estimate, plus what the task fetches and trims."""
+        estimated_bytes = sum((m.size_bytes or 0) for m in refs.metadata)
+        if estimated_bytes <= 0:
+            return 0
+        regroup_op = self.input_dependencies[0]
+        assert isinstance(regroup_op, DiskHashShuffleRegroupOp)
+        estimated_bytes += regroup_op.reduce_fetch_overhead_bytes
+        return int(estimated_bytes * self._peak_memory_multiplier)
+
     def _submit_reduce_task(self, partition_id: int, refs: RefBundle) -> None:
         # One entry per input, each a ref to that input's node table.
         table_refs = [entry.ref for entry in refs.blocks]
-        estimated_bytes = sum((m.size_bytes or 0) for m in refs.metadata)
-        reduce_options = self._reduce_task_remote_args(
-            int(estimated_bytes * self._peak_memory_multiplier)
-            if estimated_bytes > 0
-            else 0
-        )
+        reduce_options = self._reduce_task_remote_args(self._reduce_task_memory(refs))
 
         target_max_block_size = (
             None
@@ -861,7 +883,10 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         total_bytes = np.asarray(sum(regroup_op.partition_bytes_by_input))
         non_empty = total_bytes[total_bytes > 0]
         memory = (
-            int(non_empty.mean() * self._peak_memory_multiplier)
+            int(
+                (non_empty.mean() + regroup_op.reduce_fetch_overhead_bytes)
+                * self._peak_memory_multiplier
+            )
             if non_empty.size
             else 0
         )
