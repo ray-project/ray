@@ -204,18 +204,6 @@ Operator 1 ReadCSV->Map(<lambda>): 1 tasks executed, 1 blocks produced in 0.01s
 ...
 ```
 
-### Tune read tasks for files with unknown sizes
-
-V2 readers that use round-robin file partitioning group files with unknown size estimates into batches of up to 64 files per read task. To change the cap, set `max_unknown_files_per_read_task` on the {class}`~ray.data.context.DataContext` before creating the dataset.
-
-```{testcode}
-from ray.data import DataContext
-
-DataContext.get_current().max_unknown_files_per_read_task = 16
-```
-
-A smaller cap can spread the work across more read tasks. Set the cap to `1` to read each file with an unknown size estimate in a separate task.
-
 (tuning_read_resources)=
 
 ### Tune read resources

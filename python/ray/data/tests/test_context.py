@@ -15,21 +15,6 @@ _RECONSTRUCTION_OVERRIDE_ERROR = (
 )
 
 
-@pytest.mark.parametrize(
-    "value",
-    [
-        pytest.param(0, id="zero"),
-        pytest.param(-1, id="negative"),
-        pytest.param(1.5, id="fractional"),
-        pytest.param(True, id="boolean"),
-        pytest.param(None, id="none"),
-    ],
-)
-def test_max_unknown_files_per_read_task_requires_positive_integer(value):
-    with pytest.raises(ValueError, match="max_unknown_files_per_read_task"):
-        ray.data.DataContext(max_unknown_files_per_read_task=value)
-
-
 def test_write_file_retry_on_errors_emits_deprecation_warning(caplog):
     ctx = ray.data.DataContext.get_current()
     with pytest.warns(DeprecationWarning):

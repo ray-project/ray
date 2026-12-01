@@ -32,7 +32,7 @@ def text_files(tmp_path):
     return write
 
 
-def test_unknown_size_files_are_batched_in_order(
+def test_unknown_size_files_are_read_in_order(
     text_files, datasource_v2, restore_data_context
 ):
     restore_data_context.execution_options.preserve_order = True
@@ -41,25 +41,9 @@ def test_unknown_size_files_are_batched_in_order(
 
     ds = ray.data.read_text(
         str(path), filesystem=UnknownSizeLocalFileSystem(), override_num_blocks=2
-    ).materialize()
+    )
 
     assert ds.take_all() == [{"text": line} for line in lines]
-    # The default emits batches of 1, 2, 4, 8, 16, 32, and 64 files.
-    assert "ReadFilesTextV2: 7 tasks executed" in ds.stats()
-
-
-def test_unknown_size_read_uses_configured_file_cap(
-    text_files, datasource_v2, restore_data_context
-):
-    restore_data_context.max_unknown_files_per_read_task = 2
-    path = text_files([str(i) for i in range(9)])
-    ds = ray.data.read_text(str(path), filesystem=UnknownSizeLocalFileSystem())
-
-    # The dataset captures the cap when it is created.
-    restore_data_context.max_unknown_files_per_read_task = 1
-    ds = ds.materialize()
-    assert ds.count() == 9
-    assert "ReadFilesTextV2: 5 tasks executed" in ds.stats()
 
 
 def test_unknown_size_read_starts_before_listing_finishes(
@@ -79,7 +63,6 @@ def test_unknown_size_read_starts_before_listing_finishes(
         ds = ray.data.read_text(
             str(path),
             filesystem=ReadGatedLocalFileSystem(listing_blocked, first_read),
-            override_num_blocks=2,
         )
         assert ds.limit(1).take_all() == [{"text": "ready"}]
     finally:
