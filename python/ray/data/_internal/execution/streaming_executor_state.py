@@ -30,8 +30,8 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     OpTask,
     TaskPullRequest,
     Waitable,
-    is_actor_death,
     is_data_lineage_recoverable_error,
+    is_own_actor_death,
 )
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
@@ -768,8 +768,12 @@ def _reconstruct_lost_object(
 
     def available_input(lineage_task_id: "LineageTaskId") -> Optional[RefBundle]:
         # A lost object may be the failed task's own input, so that input is
-        # trusted only when the task's actor died.
-        if lineage_task_id == task.lineage_task_id and not is_actor_death(lost_error):
+        # trusted only when the task's own actor died. When an input's producer
+        # died instead (``RayTaskError(ActorDiedError)``), the input holds the
+        # error and re-running on it fails forever (see ``is_own_actor_death``).
+        if lineage_task_id == task.lineage_task_id and not is_own_actor_death(
+            lost_error, task.actor_id
+        ):
             return None
         op = owning_op(lineage_task_id)
         return op.available_task_inputs(lineage_task_id) if op else None

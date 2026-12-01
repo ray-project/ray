@@ -634,6 +634,7 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
                     _task_done_callback,
                     actor_to_return=actor,
                 ),
+                actor_id=actor._actor_id.hex(),
             )
 
             num_submitted_tasks += 1
