@@ -36,6 +36,7 @@ from ray.serve._private.constants import (
     DEFAULT_REQUEST_ROUTING_STATS_TIMEOUT_S,
     DEFAULT_TARGET_ONGOING_REQUESTS,
     DEFAULT_UVICORN_KEEP_ALIVE_TIMEOUT_S,
+    DEFAULT_UVICORN_WS_MAX_SIZE,
     RAY_SERVE_ROUTER_RETRY_BACKOFF_MULTIPLIER,
     RAY_SERVE_ROUTER_RETRY_INITIAL_BACKOFF_S,
     RAY_SERVE_ROUTER_RETRY_MAX_BACKOFF_S,
@@ -1002,6 +1003,8 @@ class HTTPOptions(BaseModel):
     - request_timeout_s: End-to-end timeout for HTTP requests.
     - keep_alive_timeout_s: Duration to keep idle connections alive when no
       requests are ongoing.
+    - ws_max_size: Maximum size in bytes of an incoming WebSocket message that Uvicorn
+      accepts. Defaults to 16 MiB.
     - ssl_keyfile: Path to the SSL key file for HTTPS. If provided with
       ssl_certfile, the HTTP server will use HTTPS.
     - ssl_certfile: Path to the SSL certificate file for HTTPS. If provided
@@ -1039,6 +1042,7 @@ class HTTPOptions(BaseModel):
     root_path: str = ""
     request_timeout_s: Optional[float] = None
     keep_alive_timeout_s: int = DEFAULT_UVICORN_KEEP_ALIVE_TIMEOUT_S
+    ws_max_size: PositiveInt = DEFAULT_UVICORN_WS_MAX_SIZE
     ssl_keyfile: Optional[str] = None
     ssl_certfile: Optional[str] = None
     ssl_keyfile_password: Optional[str] = None

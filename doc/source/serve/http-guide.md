@@ -117,6 +117,8 @@ Serve supports WebSockets via FastAPI:
 
 Decorate the function that handles WebSocket requests with `@app.websocket`. Read more about FastAPI WebSockets in the [FastAPI documentation](https://fastapi.tiangolo.com/advanced/websockets/).
 
+If one message contains a batch of images, its size can exceed the default 16 MiB limit for incoming WebSocket messages in Uvicorn. For example, set `http_options.ws_max_size` to `33554432` in your Serve config to accept incoming messages up to 32 MiB. Set this option before starting Serve.
+
 Query the deployment using the `websockets` package (`pip install websockets`):
 
 ```{literalinclude} doc_code/http_guide/websockets_example.py

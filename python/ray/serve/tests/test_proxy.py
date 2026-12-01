@@ -2,6 +2,9 @@ import sys
 
 import grpc
 import pytest
+from fastapi import FastAPI, WebSocket
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
 
 import ray
 from ray import serve
@@ -14,6 +17,7 @@ from ray.serve._private.constants import (
     SERVE_NAMESPACE,
 )
 from ray.serve._private.test_utils import (
+    get_application_url,
     ping_grpc_healthz,
     ping_grpc_list_applications,
     request_with_retries,
@@ -22,7 +26,7 @@ from ray.serve._private.test_utils import (
 from ray.serve.config import gRPCOptions
 from ray.serve.context import _get_global_client
 from ray.serve.generated import serve_pb2
-from ray.serve.schema import ProxyStatus, ServeInstanceDetails
+from ray.serve.schema import HTTPOptionsSchema, ProxyStatus, ServeInstanceDetails
 from ray.tests.conftest import call_ray_stop_only  # noqa: F401
 from ray.util.state import list_actors
 
@@ -75,6 +79,33 @@ class TestTimeoutKeepAliveConfig:
             ray.get(proxy_actor._get_http_options.remote()).keep_alive_timeout_s
             == keep_alive_timeout_s
         )
+
+
+def test_websocket_message_size_limit(ray_shutdown):
+    options = HTTPOptionsSchema(host="127.0.0.1", ws_max_size=64)
+    serve.start(http_options=options.model_dump())
+    app = FastAPI()
+
+    @serve.deployment
+    @serve.ingress(app)
+    class Echo:
+        @app.websocket("/")
+        async def echo(self, ws: WebSocket):
+            await ws.accept()
+            await ws.send_bytes(await ws.receive_bytes())
+
+    serve.run(Echo.bind())
+    url = f"{get_application_url(is_websocket=True, use_localhost=True)}/"
+    with connect(url) as websocket:
+        message = b"x" * 64
+        websocket.send(message)
+        assert websocket.recv() == message
+
+    with connect(url) as websocket:
+        websocket.send(b"x" * 65)
+        with pytest.raises(ConnectionClosed) as exc:
+            websocket.recv()
+        assert exc.value.rcvd.code == 1009
 
 
 @skip_if_haproxy(
