@@ -333,14 +333,9 @@ bool TaskSpecification::ArgIsMove(size_t arg_index) const {
 }
 
 bool TaskSpecification::UsesTensorTransport() const {
-  // Checks for a non-empty transport, not has_tensor_transport(): when the dependency
-  // resolver leaves an arg in plasma, it copies object_ref().tensor_transport() into
-  // the arg, so every plasma arg has tensor_transport set to "" even when it isn't an
-  // RDT object. An unset field (or an unset object_ref) also reads as "".
-  //
-  // Refs nested inside an arg aren't checked. Their protos come from
-  // CoreWorker::GetObjectRefs, which doesn't set tensor_transport, and they're counted
-  // the same way on resubmit and on completion, so they don't need blocking.
+  // Check for a non-empty transport rather than has_tensor_transport(): args left in
+  // plasma have it set to "". Refs nested inside args don't need blocking, so they
+  // aren't checked.
   if (!message_->tensor_transport().empty()) {
     return true;
   }
