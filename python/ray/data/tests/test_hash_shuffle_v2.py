@@ -3,6 +3,7 @@ import glob
 import os
 import tempfile
 import time
+import uuid
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -21,7 +22,6 @@ from ray.data._internal.execution.operators.input_data_buffer import InputDataBu
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduce_operator import (  # noqa: E501
     DiskHashShuffleReduceOp,
-    DiskHashShuffleRegroupOp,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
     handle_from_block,
@@ -128,11 +128,12 @@ def _num_reduce_tasks(ds) -> int:
 
 def _handle_bundle(handle) -> RefBundle:
     """What the disk-shuffle writer emits per task: one handle block. Tests
-    pass the fields they care about; the fetch fields the regroup requires
-    get placeholders."""
+    pass the fields they care about; the rest get placeholders. The node id
+    is this node's, so the regroup can start the node's real file server;
+    tests call ``teardown`` to stop it."""
     handle = {
         "shuffle_id": "shuffle-0",
-        "node_id": "node-0",
+        "node_id": ray.get_runtime_context().get_node_id(),
         "path": "/shuffle/node",
         "map_id": 0,
         "attempt_token": 0,
@@ -768,47 +769,49 @@ def test_disk_regroup_folds_handles_into_node_file_sizes(
     regroup_op = reduce_op.input_dependencies[0]
     regroup_op.start(ExecutionOptions(), BlockRefCounter())
 
-    # Map tasks 0 and 2 ran on node-0 and appended back to back to its
-    # partition files (task 0 first for partition 0, task 2 first for
-    # partition 1); task 1 ran on node-1 and wrote nothing for partition 1.
-    # Handles arrive in any order. Task 2 saw a null-typed column where task
-    # 0 saw int64; the table carries the lowest map id's.
+    # Three map tasks on this node appended to its partition files: for
+    # partition 0 in the order 0, 2, 1 and for partition 1 in the order 2, 0;
+    # task 1 wrote nothing for partition 1. Handles arrive in any order. Task
+    # 2 saw a null-typed column where task 0 saw int64; the table carries
+    # the lowest map id's.
+    shuffle_id = f"shuffle-{uuid.uuid4().hex[:8]}"
+    node_id = ray.get_runtime_context().get_node_id()
+    prefix = f"/shuffle/node_{node_id}"
     handles = [
-        (2, "node-0", [12, 4], pa.schema([("x", pa.null())])),
-        (1, "node-1", [9, 0], None),
-        (0, "node-0", [7, 8], pa.schema([("x", pa.int64())])),
+        (2, [12, 4], pa.schema([("x", pa.null())])),
+        (1, [21, 0], None),
+        (0, [7, 8], pa.schema([("x", pa.int64())])),
     ]
-    with patch.object(
-        DiskHashShuffleRegroupOp, "_create_file_server", return_value=MagicMock()
-    ):
-        for map_id, node_id, record_ends, schema in handles:
+    try:
+        for map_id, record_ends, schema in handles:
             regroup_op.add_input(
                 _handle_bundle(
                     {
+                        "shuffle_id": shuffle_id,
                         "map_id": map_id,
                         "attempt_token": 100 + map_id,
                         "num_rows": np.array([1, 1]),
-                        "node_id": node_id,
-                        "path": f"/shuffle/node_{node_id}",
+                        "path": prefix,
                         "record_ends": np.array(record_ends),
                         "schema": schema,
                     }
                 ),
                 0,
             )
-    regroup_op.all_inputs_done()
+        regroup_op.all_inputs_done()
 
-    # Every partition's entry is the same shared node table.
-    refs = [regroup_op.get_next().blocks[0].ref for _ in range(2)]
-    assert refs[0] == refs[1]
-    table = ray.get(refs[0])
-    # Per node, per partition: the end of the last of the node's records.
-    assert {n: s.tolist() for n, s in table["sizes_by_node"].items()} == {
-        ("shuffle-0", "node-0", "/shuffle/node_node-0"): [12, 8],
-        ("shuffle-0", "node-1", "/shuffle/node_node-1"): [9, 0],
-    }
-    assert table["committed_token_by_map_id"] == {0: 100, 1: 101, 2: 102}
-    assert table["schema"] == pa.schema([("x", pa.int64())])
+        # Every partition's entry is the same shared node table.
+        refs = [regroup_op.get_next().blocks[0].ref for _ in range(2)]
+        assert refs[0] == refs[1]
+        table = ray.get(refs[0])
+        # Per node, per partition: the end of the last of the node's records.
+        assert {n: s.tolist() for n, s in table["sizes_by_node"].items()} == {
+            (shuffle_id, node_id, prefix): [21, 8]
+        }
+        assert table["committed_token_by_map_id"] == {0: 100, 1: 101, 2: 102}
+        assert table["schema"] == pa.schema([("x", pa.int64())])
+    finally:
+        regroup_op.teardown()
 
 
 def test_disk_shuffle_reduce_op_emits_partitions_in_order(restore_data_context):
@@ -981,27 +984,36 @@ def test_disk_regroup_emits_one_bundle_per_partition(
     regroup_op.start(ExecutionOptions(), BlockRefCounter())
     reduce_op.start(ExecutionOptions(), BlockRefCounter())
     schema = pa.schema([("id", pa.int64())])
-    with patch.object(
-        DiskHashShuffleRegroupOp, "_create_file_server", return_value=MagicMock()
-    ):
-        for rows in ([5, 0, 3], [2, 0, 0]):
+    shuffle_id = f"shuffle-{uuid.uuid4().hex[:8]}"
+    try:
+        for map_id, rows in enumerate(([5, 0, 3], [2, 0, 0])):
             regroup_op.add_input(
-                _handle_bundle({"num_rows": np.array(rows), "schema": schema}), 0
+                _handle_bundle(
+                    {
+                        "shuffle_id": shuffle_id,
+                        "map_id": map_id,
+                        "num_rows": np.array(rows),
+                        "schema": schema,
+                    }
+                ),
+                0,
             )
-    assert not regroup_op.has_next()
+        assert not regroup_op.has_next()
 
-    regroup_op.all_inputs_done()
-    bundles = []
-    while regroup_op.has_next():
-        bundles.append(regroup_op.get_next())
-    assert [b.num_rows() for b in bundles] == [7, 0, 3]
+        regroup_op.all_inputs_done()
+        bundles = []
+        while regroup_op.has_next():
+            bundles.append(regroup_op.get_next())
+        assert [b.num_rows() for b in bundles] == [7, 0, 3]
 
-    with patch.object(reduce_op, "_submit_reduce_task") as submit:
-        for bundle in bundles:
-            reduce_op.add_input(bundle, 0)
-    # Partition 1 is empty: one typed empty block queued, no task.
-    assert [b.num_rows() for b in reduce_op._output_queue] == [0]
-    assert [c.args[0] for c in submit.call_args_list] == [0, 2]
+        with patch.object(reduce_op, "_submit_reduce_task") as submit:
+            for bundle in bundles:
+                reduce_op.add_input(bundle, 0)
+        # Partition 1 is empty: one typed empty block queued, no task.
+        assert [b.num_rows() for b in reduce_op._output_queue] == [0]
+        assert [c.args[0] for c in submit.call_args_list] == [0, 2]
+    finally:
+        regroup_op.teardown()
 
 
 def test_disk_regroup_op_owns_file_servers(ray_start_regular_shared_2_cpus):
@@ -1114,26 +1126,27 @@ def test_disk_shuffle_resource_eligibility_by_phase(ray_start_regular_shared_2_c
     # ingested the last handle and handed its bundles to the reduce. Both
     # partitions are empty, so the reduce emits typed empty blocks on the
     # driver and launches no task.
-    with patch.object(
-        DiskHashShuffleRegroupOp, "_create_file_server", return_value=MagicMock()
-    ):
+    try:
         regroup_op.add_input(
             _handle_bundle(
                 {
+                    "shuffle_id": f"shuffle-{uuid.uuid4().hex[:8]}",
                     "num_rows": np.array([0, 0]),
                     "schema": pa.schema([("id", pa.int64())]),
                 }
             ),
             0,
         )
-    writer.mark_execution_finished()
-    regroup_op.all_inputs_done()
-    while regroup_op.has_next():
-        reduce_op.add_input(regroup_op.get_next(), 0)
-    assert [b.num_rows() for b in reduce_op._output_queue] == [0, 0]
+        writer.mark_execution_finished()
+        regroup_op.all_inputs_done()
+        while regroup_op.has_next():
+            reduce_op.add_input(regroup_op.get_next(), 0)
+        assert [b.num_rows() for b in reduce_op._output_queue] == [0, 0]
 
-    # Reduce phase.
-    assert allocator._get_eligible_ops() == [reduce_op, tail]
+        # Reduce phase.
+        assert allocator._get_eligible_ops() == [reduce_op, tail]
+    finally:
+        regroup_op.teardown()
 
 
 def _ipc_shard_bundle(partition_id, table):

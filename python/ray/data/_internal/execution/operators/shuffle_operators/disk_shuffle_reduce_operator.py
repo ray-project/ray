@@ -112,7 +112,6 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             data_context=data_context,
         )
         self._num_partitions: int = num_partitions
-        self._handle_bundles: List[RefBundle] = []
         # Per input: node file -> [P] sizes of its partition files (end of
         # the last committed record in each). Shipped as is to the input's
         # reducers.
@@ -165,7 +164,9 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             handle = handle_from_block(handle_block)
             self._record_handle(handle, input_index)
             self._fold_file_sizes(handle, input_index)
-        self._handle_bundles.append(refs)
+        # Everything the handle says is folded in; drop the block so the
+        # driver does not pin one handle per map task through the reduce.
+        refs.destroy_if_owned()
 
     def _fold_file_sizes(self, handle: ShuffleHandle, input_index: int) -> None:
         """Grow the handle's node's per-partition file sizes to its records'
@@ -318,9 +319,6 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             ray.kill(server, no_restart=True)
         teardown_disk_shuffle(self._file_servers.keys())
         self._file_servers.clear()
-        for bundle in self._handle_bundles:
-            bundle.destroy_if_owned()
-        self._handle_bundles.clear()
         self._sizes_by_node_by_input = [{} for _ in range(self.num_inputs)]
         self._committed_token_by_map_id_by_input = [{} for _ in range(self.num_inputs)]
 
