@@ -147,3 +147,49 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # Campaign-owned transient A1336 two-sample NVSMI hold: fail-soft, reverted after measurement.
+  - label: ':campaign: a1336 t4hold gpu-large 1'
+    key: campaign-a1336-gpu-large-1
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; bash .buildkite/a1336_gpu_probe.sh"
+  - label: ':campaign: a1336 t4hold gpu-large 2'
+    key: campaign-a1336-gpu-large-2
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; bash .buildkite/a1336_gpu_probe.sh"
+  - label: ':campaign: a1336 t4hold gpu 1'
+    key: campaign-a1336-gpu-1
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; bash .buildkite/a1336_gpu_probe.sh"
+  - label: ':campaign: a1336 t4hold gpu 2'
+    key: campaign-a1336-gpu-2
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; bash .buildkite/a1336_gpu_probe.sh"
