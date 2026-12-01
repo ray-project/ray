@@ -7,18 +7,32 @@ from unittest.mock import MagicMock
 import pytest
 
 import ray
-from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
+from ray.data._internal.execution.interfaces.physical_operator import (
+    DataOpTask,
+    is_actor_death,
+    is_data_lineage_recoverable_error,
+    is_own_actor_death,
+)
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.lineage_tracker import (
     LineageTracker,
     make_lineage_task_id,
     parse_lineage_task_id,
 )
+from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    LineageReconstructionMixin,
+)
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
 )
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ObjectLostError
+from ray.exceptions import (
+    ActorDiedError,
+    ActorUnavailableError,
+    ObjectLostError,
+    OutOfMemoryError,
+    RayTaskError,
+)
 
 
 def _lost_error() -> ObjectLostError:
@@ -211,6 +225,137 @@ def test_started_reconstruction_aborts_for_reconstruction():
 
     assert task.has_finished
     assert done_calls == [_done_call(lost_error, aborted_for_reconstruction=True)]
+
+
+# ---------------------------------------------------------------------------
+# Whose actor died
+# ---------------------------------------------------------------------------
+
+_OWN_ACTOR = "aa" * 16
+_OTHER_ACTOR = "bb" * 16
+
+
+def _actor_died(actor_id=None) -> ActorDiedError:
+    """An ``ActorDiedError`` naming ``actor_id``; None, as Ray core raises it
+    without a death context, names no actor."""
+    error = ActorDiedError()
+    # The attribute is typed ``str``, but Ray core sets it to None when the
+    # error has no death context.
+    error.actor_id = actor_id  # pyrefly: ignore[bad-assignment]
+    return error
+
+
+def _wrapped(cause: Exception) -> Exception:
+    """``cause`` as a task raises it when it came from inside the task, e.g. an
+    input argument holding the error: a ``RayTaskError`` subclassing both."""
+    return RayTaskError("submit", "traceback", cause).as_instanceof_cause()
+
+
+@pytest.mark.parametrize(
+    "error, recoverable, actor_death",
+    [
+        pytest.param(_actor_died(), True, True, id="actor_died"),
+        pytest.param(_wrapped(_actor_died()), True, True, id="wrapped_actor_died"),
+        pytest.param(OutOfMemoryError("oom"), True, True, id="oom_killed"),
+        pytest.param(
+            _wrapped(OutOfMemoryError("oom")), True, True, id="wrapped_oom_killed"
+        ),
+        pytest.param(_lost_error(), True, False, id="object_lost"),
+        pytest.param(_wrapped(_lost_error()), True, False, id="wrapped_object_lost"),
+        pytest.param(
+            ActorUnavailableError("unreachable", b"a" * 16),
+            False,
+            False,
+            id="actor_unavailable",
+        ),
+        pytest.param(_wrapped(ValueError("udf")), False, False, id="user_error"),
+    ],
+)
+def test_error_classification(error, recoverable, actor_death):
+    """Any actor death is recoverable and counts as an actor death, wrapped in
+    ``RayTaskError`` or not."""
+    assert (is_data_lineage_recoverable_error(error), is_actor_death(error)) == (
+        recoverable,
+        actor_death,
+    )
+
+
+@pytest.mark.parametrize(
+    "error, task_actor_id, own_death",
+    [
+        # The error names its actor: compare the IDs.
+        pytest.param(_actor_died(_OWN_ACTOR), _OWN_ACTOR, True, id="own_actor_died"),
+        pytest.param(
+            _wrapped(_actor_died(_OTHER_ACTOR)),
+            _OWN_ACTOR,
+            False,
+            id="input_producer_died",
+        ),
+        pytest.param(
+            _actor_died(_OTHER_ACTOR), None, False, id="task_op_input_producer_died"
+        ),
+        # The error names no actor: wrapped in RayTaskError means it came from
+        # inside the task.
+        pytest.param(_actor_died(), _OWN_ACTOR, True, id="unnamed_actor_died"),
+        pytest.param(
+            _wrapped(_actor_died()),
+            _OWN_ACTOR,
+            False,
+            id="unnamed_input_producer_died",
+        ),
+        pytest.param(OutOfMemoryError("oom"), _OWN_ACTOR, True, id="own_oom_killed"),
+        pytest.param(
+            _wrapped(OutOfMemoryError("oom")),
+            _OWN_ACTOR,
+            False,
+            id="input_producer_oom_killed",
+        ),
+        # Not an actor death.
+        pytest.param(_lost_error(), _OWN_ACTOR, False, id="object_lost"),
+    ],
+)
+def test_is_own_actor_death(error, task_actor_id, own_death):
+    assert is_own_actor_death(error, task_actor_id) is own_death
+
+
+@pytest.mark.parametrize(
+    "error, reuses_own_input",
+    [
+        pytest.param(_actor_died(_OWN_ACTOR), True, id="own_actor_died"),
+        pytest.param(
+            _wrapped(_actor_died(_OTHER_ACTOR)), False, id="input_producer_died"
+        ),
+    ],
+)
+def test_reconstruction_reuses_own_input_only_when_own_actor_died(
+    error, reuses_own_input
+):
+    """Regression test: a task whose input holds an upstream actor's
+    ``ActorDiedError`` must not be re-run on that input, which fails the same
+    way forever. Its input is reported unavailable, so the trace walks up to
+    the input's producer."""
+    task = DataOpTask(
+        0,
+        MagicMock(),  # streaming_gen
+        MagicMock(),  # block_ref_counter
+        "test_op",
+        task_done_callback=lambda exc, worker_stats, driver_stats, aborted: None,
+        lineage_task_id="seed:0",
+        cancel_callback=lambda: None,
+        actor_id=_OWN_ACTOR,
+    )
+    own_input = MagicMock()
+    op = MagicMock(spec=LineageReconstructionMixin)
+    op.owns_data_task.return_value = True
+    op.available_task_inputs.return_value = own_input
+    tracker = MagicMock()
+    tracker.register_task_failed.return_value = ({}, "plan_a")
+
+    _reconstruct_lost_object({op: MagicMock()}, tracker, MagicMock(), task, error)
+
+    available_input = tracker.register_task_failed.call_args.kwargs["available_input"]
+    expected = own_input if reuses_own_input else None
+    assert available_input(task.lineage_task_id) is expected
 
 
 # ---------------------------------------------------------------------------
