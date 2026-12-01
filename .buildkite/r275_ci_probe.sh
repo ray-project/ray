@@ -26,3 +26,4 @@ docker run --rm --gpus all -v "$WORK/inner_r275_${IDX}.sh:/work/inner.sh" "$IMG"
 rc=$?
 echo "DOCKER_RC=${rc}"
 exit 0
+# sync-trigger 1
