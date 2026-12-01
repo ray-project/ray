@@ -4897,6 +4897,33 @@ class TestDomainProbes:
         scheduler.schedule(upscales={}, downscales={})
         assert scheduler._probes[d_id] is probe
 
+    def test_probe_restarts_when_its_request_changes(self):
+        a1, b1 = _hex(1), _hex(2)
+        rule = MinTopologyDomainsConstraint(ZONE, 3, required=True)
+        scheduler, d_id = _rules_scheduler(
+            {a1: (4, {ZONE: "a"}), b1: (0, {ZONE: "b"})}, [rule]
+        )
+        scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+        scheduler.schedule(
+            upscales={d_id: [_request(ReplicaID("r1", d_id))]}, downscales={}
+        )
+        first = scheduler._probes[d_id]
+        assert first.label_selector == {ZONE: "exists(),!in(a)"}
+
+        scheduler.on_replica_running(ReplicaID("r2", d_id), b1)
+        scheduler.schedule(upscales={}, downscales={})
+        second = scheduler._probes[d_id]
+        assert first.killed
+        assert second.label_selector == {ZONE: "exists(),!in(a,b)"}
+
+        scheduler.on_deployment_deployed(
+            d_id, rconfig(ray_actor_options={"num_cpus": 2})
+        )
+        scheduler._deployments[d_id].rules = (rule,)
+        scheduler.schedule(upscales={}, downscales={})
+        assert second.killed
+        assert scheduler._probes[d_id].resources["CPU"] == 2
+
     def test_landed_probe_leaves_room_for_the_held_replica(self):
         a1, b1 = _hex(1), _hex(2)
         cache = MockClusterNodeInfoCache()
