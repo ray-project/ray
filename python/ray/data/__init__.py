@@ -225,3 +225,5 @@ __all__ = [
     "KafkaAuthConfig",
     "Preprocessor",
 ]
+
+# campaign-a1297 tag carrier (no functional change)
