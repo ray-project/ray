@@ -127,7 +127,7 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
                 namespace=actor_namespace,
                 get_if_exists=True,
                 lifetime="detached",
-                # Routers cache this handle, so the actor must outlive its node.
+                # Routers cache this handle, so restart the actor if its node dies.
                 max_restarts=-1,
             ).remote()
 
