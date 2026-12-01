@@ -1300,7 +1300,7 @@
     script: python image_embedding_from_jsonl/main.py {{args}}
 
 - name: text_embedding_{{case}}
-  python: "3.10"
+  python: "3.11"
   frequency: weekly
   group: data-batch-inference
 
