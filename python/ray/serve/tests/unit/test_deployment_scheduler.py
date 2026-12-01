@@ -5194,11 +5194,31 @@ class TestRebalanceMoves:
             move.target_node_id, {"CPU": 0}
         )
         replacement = _request(ReplicaID("r3", d_id))
-        scheduler.schedule(upscales={d_id: [replacement]}, downscales={})
+        stops = scheduler.schedule(upscales={d_id: [replacement]}, downscales={})
 
+        assert not replacement.on_scheduled.called
+        assert stops == {d_id: {ReplicaID("r3", d_id)}}
         assert scheduler.get_replicas_to_move() == {}
         assert scheduler._num_failed_moves[d_id] == 1
         assert scheduler._next_move_timestamp_s[d_id] > 0
+        assert scheduler.schedule(upscales={}, downscales={}) == {}
+
+    def test_failed_replacement_launch_keeps_the_move(self):
+        scheduler, d_id, move = self._two_node_move()
+        scheduler.start_rebalance_move(move)
+        attempts = []
+
+        class FailingActorClass(MockActorClass):
+            def remote(self, *args):
+                attempts.append(args)
+                raise RuntimeError("Simulated actor creation failure")
+
+        replacement = _request(ReplicaID("r3", d_id))
+        replacement.actor_def = FailingActorClass()
+        scheduler.schedule(upscales={d_id: [replacement]}, downscales={})
+
+        assert len(attempts) == 1
+        assert scheduler.get_replicas_to_move() == {d_id: {move.replica_id}}
 
     def test_move_times_out(self):
         timer = MockTimer(0)

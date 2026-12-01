@@ -50,6 +50,7 @@ from ray.serve._private.constants import (
     REPLICA_HEALTH_CHECK_UNHEALTHY_THRESHOLD,
 )
 from ray.serve._private.deployment_info import DeploymentInfo
+from ray.serve._private.deployment_scheduler import RebalanceMove
 from ray.serve._private.deployment_state import (
     ALL_REPLICA_STATES,
     CHECKPOINT_KEY,
@@ -74,6 +75,10 @@ from ray.serve._private.deployment_state import (
 from ray.serve._private.endpoint_state import EndpointState
 from ray.serve._private.exceptions import DeploymentIsBeingDeletedError
 from ray.serve._private.long_poll import LongPollNamespace
+from ray.serve._private.scheduling_rules import (
+    RAY_NODE_ID_LABEL,
+    MinTopologyDomainsConstraint,
+)
 from ray.serve._private.test_utils import (
     REMOVED_GANG_PG_NAMES,
     MockDeploymentActorWrapper,
@@ -1565,6 +1570,39 @@ def test_moved_replica_runs_until_its_replacement_does(mock_deployment_state_man
 
     ds.migrate_replicas_on_draining_nodes({}, migrating_replicas=set())
     assert moving in {
+        r.replica_id for r in ds._replicas.get(states=[ReplicaState.RUNNING])
+    }
+
+
+def test_cancelled_move_never_launches_its_replacement(mock_deployment_state_manager):
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+    ds = _deploy_running(dsm, TEST_DEPLOYMENT_ID, num_replicas=2, version="1")
+    scheduler = dsm._deployment_scheduler
+    scheduler._deployments[TEST_DEPLOYMENT_ID].rules = (
+        MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 2),
+    )
+    moving = ds._replicas.get(states=[ReplicaState.RUNNING])[0]
+    scheduler.start_rebalance_move(
+        RebalanceMove(
+            replica_id=moving.replica_id,
+            source_node_id=moving.actor_node_id,
+            target_node_id="full-node",
+            reason="a test",
+        )
+    )
+    launched = []
+    schedule_replica = scheduler._schedule_replica
+    scheduler._schedule_replica = lambda request, **kwargs: (
+        launched.append(request.replica_id) or schedule_replica(request, **kwargs)
+    )
+
+    dsm.update()
+    dsm.update()
+
+    assert launched == []
+    assert ds._replicas.count(states=[ReplicaState.STARTING]) == 0
+    assert moving.replica_id in {
         r.replica_id for r in ds._replicas.get(states=[ReplicaState.RUNNING])
     }
 

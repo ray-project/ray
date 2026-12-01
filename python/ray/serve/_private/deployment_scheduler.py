@@ -671,6 +671,7 @@ class DeploymentScheduler:
         self._outdated_to_stop: Dict[DeploymentID, Set[ReplicaID]] = {}
         self._stopped_for_held: Dict[ReplicaID, ReplicaID] = {}
         self._moves: Dict[ReplicaID, MoveInfo] = {}
+        self._cancelled_replacements: Set[ReplicaID] = set()
         self._num_failed_moves: DefaultDict[DeploymentID, int] = defaultdict(int)
         self._next_move_timestamp_s: Dict[DeploymentID, float] = {}
 
@@ -1316,6 +1317,11 @@ class DeploymentScheduler:
                 replicas_by_gang_id=downscale.replicas_by_gang_id,
                 gang_size=downscale.gang_size,
             )
+        for replica_id in self._cancelled_replacements:
+            deployment_to_replicas_to_stop.setdefault(
+                replica_id.deployment_id, set()
+            ).add(replica_id)
+        self._cancelled_replacements.clear()
 
         return deployment_to_replicas_to_stop
 
@@ -1511,10 +1517,11 @@ class DeploymentScheduler:
     ) -> Optional[str]:
         """Places one replica. Returns its target node, or None if Serve picked none."""
         deployment_id = scheduling_request.replica_id.deployment_id
-        if self._bind_move_replacement(scheduling_request, view):
-            return self._launching_replicas[deployment_id][
-                scheduling_request.replica_id
-            ].target_node_id
+        is_replacement, target_node = self._bind_move_replacement(
+            scheduling_request, view
+        )
+        if is_replacement:
+            return target_node
         rules = self._rules_for(deployment_id)
         placement_candidates = self._build_pack_placement_candidates(scheduling_request)
         ctx = self._context_for(deployment_id, placement_candidates, view)
@@ -2241,10 +2248,11 @@ class DeploymentScheduler:
 
     def _bind_move_replacement(
         self, scheduling_request: ReplicaSchedulingRequest, view: ClusterView
-    ) -> bool:
-        """Binds a replacement to its move's planned node. Returns whether it did.
+    ) -> Tuple[bool, Optional[str]]:
+        """Binds a replacement to its move's planned node.
 
-        Cancels the move if the node has no room.
+        Returns whether the replica is a move's replacement, and its node once
+        launched. If the node has no room, cancels the move and stops the replica.
         """
         deployment_id = scheduling_request.replica_id.deployment_id
         moving = next(
@@ -2259,14 +2267,15 @@ class DeploymentScheduler:
             None,
         )
         if moving is None:
-            return False
+            return False, None
         moving_id, info = moving
         available = view.available_resources.get(info.target_node_id)
         if available is None or not available.can_fit(
             scheduling_request.requested_resources
         ):
             self._fail_move(moving_id, "the target node no longer has room")
-            return False
+            self._cancelled_replacements.add(scheduling_request.replica_id)
+            return True, None
         if not self._schedule_replica(
             scheduling_request,
             default_scheduling_strategy="DEFAULT",
@@ -2279,9 +2288,9 @@ class DeploymentScheduler:
                 )
             ),
         ):
-            return False
+            return True, None
         info.replacement_id = scheduling_request.replica_id
-        return True
+        return True, info.target_node_id
 
     @staticmethod
     def _pinned_selector_chain(
