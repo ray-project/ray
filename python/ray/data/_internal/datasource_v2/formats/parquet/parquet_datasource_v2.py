@@ -238,7 +238,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
     def shuffle(self) -> Optional[Union[Literal["files"], "FileShuffleConfig"]]:
         return self._shuffle
 
-    def _get_file_indexer(self, schema: Optional[pa.Schema] = None) -> FileIndexer:
+    def _get_file_indexer(self) -> FileIndexer:
         # Parquet V2 reads always use the footer-based indexer: it reads each
         # file's footer on a ``FooterReader`` actor pool so listing rows carry
         # per-row-group stats, and predicate / limit / projection push-down
@@ -258,7 +258,6 @@ class ParquetDatasourceV2(FileDataSourceV2):
             partitioning=self._partitioning,
             logical_schema=self._user_schema,
             format_kwargs=self._parquet_format_kwargs,
-            read_schema=schema,
             synthesized_columns=[c.name for c in self._synthesized_columns],
         )
 
@@ -442,6 +441,7 @@ def make_row_group_bin_packer(
     # Bins are budgeted on the estimated decoded size, so a read task's output
     # stays near ``target_max_block_size``. Without a block target ``read_api``
     # passes ``sys.maxsize``, one bin for every file, so that takes the default.
+    # ``RAY_DATA_PARQUET_BIN_PACKING_BYTES`` overrides the budget, in decoded bytes.
     budget = hints.max_bucket_size if hints is not None else None
     if not budget or budget >= sys.maxsize:
         budget = DEFAULT_TARGET_MAX_BLOCK_SIZE
