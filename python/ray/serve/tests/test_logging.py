@@ -26,7 +26,11 @@ from ray import serve
 from ray._common.formatters import JSONFormatter
 from ray._common.test_utils import wait_for_condition
 from ray.serve._private.common import DeploymentID, ReplicaID, ServeComponentType
-from ray.serve._private.constants import SERVE_LOG_EXTRA_FIELDS, SERVE_LOGGER_NAME
+from ray.serve._private.constants import (
+    SERVE_LOG_EXTRA_FIELDS,
+    SERVE_LOGGER_NAME,
+    SERVE_NAMESPACE,
+)
 from ray.serve._private.logging_utils import (
     ServeComponentFilter,
     ServeFormatter,
@@ -480,28 +484,87 @@ def test_handle_access_log(serve_instance):
         )
 
 
-def test_replica_reopens_log_file_after_dictconfig(serve_instance):
-    @serve.deployment
+@pytest.mark.parametrize("log_to_stderr", ["1", "0"])
+def test_replica_reopens_log_file_after_dictconfig(serve_instance, log_to_stderr):
+    @serve.deployment(
+        ray_actor_options={
+            "runtime_env": {
+                "env_vars": {
+                    "RAY_SERVE_LOG_TO_STDERR": log_to_stderr,
+                    "RAY_SERVE_REQUEST_PATH_LOG_BUFFER_SIZE": "1",
+                }
+            }
+        }
+    )
     class Handler:
         def __init__(self):
+            self.configure_vllm_logging()
+            logging.getLogger("vllm").info("vLLM log during initialization")
+
+        def configure_vllm_logging(self):
             logging.config.dictConfig(
                 {
                     "version": 1,
                     "disable_existing_loggers": False,
-                    "loggers": {"vllm": {}},
+                    "handlers": {
+                        "vllm": {
+                            "class": "logging.StreamHandler",
+                            "stream": "ext://sys.stdout",
+                        }
+                    },
+                    "loggers": {
+                        "vllm": {
+                            "handlers": ["vllm"],
+                            "level": "INFO",
+                            "propagate": False,
+                        }
+                    },
                 }
             )
 
         def __call__(self):
-            logging.getLogger(SERVE_LOGGER_NAME).error(
-                "log after replica initialization"
+            logging.getLogger("vllm").info("vLLM log after initialization")
+            return (
+                serve.get_replica_context().replica_id,
+                ray.get_runtime_context().get_worker_id(),
+                get_component_logger_absolute_file_path(),
             )
-            return get_component_logger_absolute_file_path()
 
     handle = serve.run(Handler.bind())
-    log_path = handle.remote().result()
+    replica_id, worker_id, log_path = handle.remote().result()
     assert log_path is not None
-    assert "log after replica initialization" in Path(log_path).read_text()
+    serve_log = Path(log_path)
+    worker_logs_dir = Path(get_serve_logs_dir()).parent
+    (worker_stdout,) = worker_logs_dir.glob(f"worker-{worker_id}-*.out")
+    vllm_log = worker_stdout if log_to_stderr == "1" else serve_log
+
+    def check_logs():
+        assert "vLLM log during initialization" in worker_stdout.read_text()
+        assert "vLLM log after initialization" in vllm_log.read_text()
+        assert "CALL __call__ OK" in serve_log.read_text()
+        return True
+
+    wait_for_condition(check_logs)
+
+    # Recovery must also adopt the live replica if its log file is unavailable
+    # when is_allocated() runs.
+    handle.configure_vllm_logging.remote().result()
+    replica = ray.get_actor(replica_id.to_full_id_str(), namespace=SERVE_NAMESPACE)
+    assert ray.get(replica.is_allocated.remote(), timeout=10)[-1] is None
+
+    controller = serve_instance._controller
+    previous_controller = ray.get(controller.get_actor_details.remote())
+    ray.kill(controller, no_restart=False)
+
+    def check_recovered_replica():
+        current_controller = ray.get(controller.get_actor_details.remote(), timeout=5)
+        assert current_controller.worker_id != previous_controller.worker_id
+        running = ray.get(controller._all_running_replicas.remote(), timeout=5)
+        assert [r.replica_id for r in running[replica_id.deployment_id]] == [replica_id]
+        return True
+
+    wait_for_condition(check_recovered_replica)
+    assert handle.remote().result(timeout_s=10) == (replica_id, worker_id, log_path)
 
 
 def test_user_logs(serve_instance):

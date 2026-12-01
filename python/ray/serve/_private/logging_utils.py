@@ -333,10 +333,18 @@ class StreamToLogger(object):
     This comes from https://stackoverflow.com/a/36296215 directly.
     """
 
-    def __init__(self, logger: logging.Logger, log_level: int, original_object: Any):
+    def __init__(
+        self,
+        logger: logging.Logger,
+        log_level: int,
+        original_object: Any,
+        *,
+        fallback_on_unavailable_file: bool = False,
+    ):
         self._logger = logger
         self._log_level = log_level
         self._original_object = original_object
+        self._fallback_on_unavailable_file = fallback_on_unavailable_file
         self._linebuf = ""
 
     def __getattr__(self, attr: str) -> Any:
@@ -360,6 +368,8 @@ class StreamToLogger(object):
         return 1
 
     def write(self, buf: str):
+        if self._write_to_original_if_file_unavailable(buf):
+            return
         temp_linebuf = self._linebuf + buf
         self._linebuf = ""
         for line in temp_linebuf.splitlines(True):
@@ -378,6 +388,9 @@ class StreamToLogger(object):
                 self._linebuf += line
 
     def flush(self):
+        if self._write_to_original_if_file_unavailable(""):
+            self._original_object.flush()
+            return
         if self._linebuf != "":
             self._logger.log(
                 self._log_level,
@@ -385,6 +398,20 @@ class StreamToLogger(object):
                 stacklevel=self.get_stacklevel(),
             )
         self._linebuf = ""
+
+    def _write_to_original_if_file_unavailable(self, buf: str) -> bool:
+        if (
+            not self._fallback_on_unavailable_file
+            or get_component_logger_absolute_file_path() is not None
+        ):
+            return False
+        # Library startup can close the Serve handler before logging to stdout.
+        # Let Ray's worker output capture those messages until the file is reopened.
+        text = self._linebuf + buf
+        if text:
+            self._original_object.write(text)
+            self._linebuf = ""
+        return True
 
     def isatty(self) -> bool:
         return True
@@ -398,7 +425,10 @@ def redirected_print(*objects, sep=" ", end="\n", file=None, flush=False):
 
     See https://docs.python.org/3/library/functions.html#print
     """
-    if file not in [sys.stdout, sys.stderr, None]:
+    if (
+        file not in [sys.stdout, sys.stderr, None]
+        or get_component_logger_absolute_file_path() is None
+    ):
         return buildin_print(*objects, sep=sep, end=end, file=file, flush=flush)
 
     serve_logger = logging.getLogger(SERVE_LOGGER_NAME)
@@ -511,8 +541,14 @@ def configure_component_logger(
     # Redirect print, stdout, and stderr to Serve logger, only when it's on the replica.
     if not RAY_SERVE_LOG_TO_STDERR and component_type == ServeComponentType.REPLICA:
         builtins.print = redirected_print
-        sys.stdout = StreamToLogger(logger, logging.INFO, sys.stdout)  # type: ignore[assignment]
-        sys.stderr = StreamToLogger(logger, logging.INFO, sys.stderr)  # type: ignore[assignment]
+        if not isinstance(sys.stdout, StreamToLogger):
+            sys.stdout = StreamToLogger(  # type: ignore[assignment]
+                logger, logging.INFO, sys.stdout, fallback_on_unavailable_file=True
+            )
+        if not isinstance(sys.stderr, StreamToLogger):
+            sys.stderr = StreamToLogger(  # type: ignore[assignment]
+                logger, logging.INFO, sys.stderr, fallback_on_unavailable_file=True
+            )
 
     # Add the memory handler instead of the file handler directly
     logger.addHandler(memory_handler)
