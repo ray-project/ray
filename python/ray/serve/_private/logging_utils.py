@@ -1,8 +1,10 @@
 import builtins
 import logging
+import logging.handlers
 import os
 import sys
 import traceback
+from pathlib import Path
 from typing import Any, Optional
 
 import ray
@@ -239,40 +241,90 @@ def log_access_log_filter(record: logging.LogRecord) -> bool:
     return not record.serve_access_log
 
 
-# Absolute path of this process's Serve component log file, recorded by
-# configure_component_logger(). The path is read from here rather than from the
-# handler: a library calling logging.config.dictConfig (vLLM does at startup)
-# closes every existing handler, which leaves MemoryHandler.target as None.
-_component_log_file_path: Optional[str] = None
+class _ServeLogFileHandler(logging.handlers.MemoryHandler):
+    def __init__(
+        self, file_handler: logging.handlers.RotatingFileHandler, capacity: int
+    ):
+        super().__init__(capacity, flushLevel=logging.ERROR, target=file_handler)
+        self._file_handler = file_handler
+        self.log_file_path = file_handler.baseFilename
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # dictConfig can close this handler while leaving it on the logger.
+        # With no target, MemoryHandler would buffer every record indefinitely.
+        if self.target is not None:
+            super().emit(record)
+
+    def reopen(self) -> "_ServeLogFileHandler":
+        # dictConfig clears logging's handler registry, so create fresh handlers
+        # that will be flushed and closed normally at shutdown.
+        file_handler = logging.handlers.RotatingFileHandler(
+            self.log_file_path,
+            maxBytes=int(self._file_handler.maxBytes),
+            backupCount=self._file_handler.backupCount,
+        )
+        file_handler.setFormatter(self._file_handler.formatter)
+        handler = _ServeLogFileHandler(file_handler, self.capacity)
+        for log_filter in self.filters:
+            handler.addFilter(log_filter)
+        return handler
+
+
+_component_log_file_handler: Optional[_ServeLogFileHandler] = None
+
+
+def get_component_logger_absolute_file_path() -> Optional[str]:
+    """Return the configured log file path while the Serve handler is active."""
+    handler = _component_log_file_handler
+    logger = logging.getLogger(SERVE_LOGGER_NAME)
+    if (
+        handler is not None
+        and handler.target is not None
+        and handler in logger.handlers
+        and not logger.disabled
+    ):
+        return handler.log_file_path
+    return None
+
+
+def restore_component_logger() -> None:
+    """Reopen the Serve log file if user initialization closed its handler."""
+    global _component_log_file_handler
+    handler = _component_log_file_handler
+    logger = logging.getLogger(SERVE_LOGGER_NAME)
+    if (
+        handler is None
+        or handler.target is not None
+        or handler not in logger.handlers
+        or logger.disabled
+    ):
+        return
+
+    try:
+        replacement = handler.reopen()
+    except OSError:
+        logging.getLogger("ray").exception(
+            "Failed to reopen the Serve log file %s", handler.log_file_path
+        )
+        return
+    logger.removeHandler(handler)
+    logger.addHandler(replacement)
+    _component_log_file_handler = replacement
 
 
 def get_component_logger_file_path() -> Optional[str]:
-    """Returns the relative file path for the Serve logger, if it exists.
-
-    If a logger was configured through configure_component_logger() for the Serve
-    component that's calling this function, this returns the location of the log file
-    relative to the ray logs directory.
-
-    Never raises: Replica.is_allocated() calls this, and the controller treats an
-    exception there as a failed replica when it recovers live replicas.
-    """
-    absolute_path = _component_log_file_path
-    if absolute_path is None:
-        logger = logging.getLogger(SERVE_LOGGER_NAME)
-        for handler in logger.handlers:
-            if isinstance(handler, logging.handlers.MemoryHandler):
-                absolute_path = getattr(handler.target, "baseFilename", None)
-                break
-    if absolute_path is None:
-        return None
+    """Return the active log file's path relative to the Ray logs directory."""
+    absolute_path = get_component_logger_absolute_file_path()
     global_node = ray._private.worker._global_node
-    if global_node is None:
-        # Outside a Ray cluster there is no Ray logs dir to be relative to.
+    if absolute_path is None or global_node is None:
         return None
     ray_logs_dir = global_node.get_logs_dir_path()  # type: ignore[attr-defined]
-    if absolute_path.startswith(ray_logs_dir):
-        return absolute_path[len(ray_logs_dir) :]
-    return None
+    try:
+        relative_path = Path(absolute_path).relative_to(os.path.abspath(ray_logs_dir))
+    except ValueError:
+        return None
+    # The dashboard appends this path to the Ray logs directory.
+    return os.sep + str(relative_path)
 
 
 class StreamToLogger(object):
@@ -373,8 +425,8 @@ def configure_component_logger(
 
     This logger will *not* propagate its log messages to the parent logger(s).
     """
-    global _component_log_file_path
-    _component_log_file_path = None
+    global _component_log_file_handler
+    _component_log_file_handler = None
 
     logger = logging.getLogger(SERVE_LOGGER_NAME)
     logger.propagate = False
@@ -436,11 +488,7 @@ def configure_component_logger(
     # Create a memory handler that buffers log records and flushes to file handler
     # Buffer capacity: buffer_size records
     # Flush triggers: buffer full, ERROR messages, or explicit flush
-    memory_handler = logging.handlers.MemoryHandler(
-        capacity=buffer_size,
-        target=file_handler,
-        flushLevel=logging.ERROR,  # Auto-flush on ERROR/CRITICAL
-    )
+    memory_handler = _ServeLogFileHandler(file_handler, capacity=buffer_size)
     # Add filters directly to the memory handler effective for both buffered and non buffered cases
     if logging_config.encoding == EncodingType.JSON:
         memory_handler.addFilter(ServeCoreContextFilter())
@@ -468,7 +516,7 @@ def configure_component_logger(
 
     # Add the memory handler instead of the file handler directly
     logger.addHandler(memory_handler)
-    _component_log_file_path = log_file_path
+    _component_log_file_handler = memory_handler
 
 
 def configure_default_serve_logger():

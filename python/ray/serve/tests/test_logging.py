@@ -2,6 +2,7 @@ import builtins
 import io
 import json
 import logging
+import logging.config
 import os
 import re
 import string
@@ -32,6 +33,7 @@ from ray.serve._private.logging_utils import (
     StreamToLogger,
     configure_component_logger,
     configure_default_serve_logger,
+    get_component_logger_absolute_file_path,
     get_serve_logs_dir,
     redirected_print,
 )
@@ -476,6 +478,30 @@ def test_handle_access_log(serve_instance):
         wait_for_condition(
             check_log, replica_id=replica_id, method_name="throw", fail=True
         )
+
+
+def test_replica_reopens_log_file_after_dictconfig(serve_instance):
+    @serve.deployment
+    class Handler:
+        def __init__(self):
+            logging.config.dictConfig(
+                {
+                    "version": 1,
+                    "disable_existing_loggers": False,
+                    "loggers": {"vllm": {}},
+                }
+            )
+
+        def __call__(self):
+            logging.getLogger(SERVE_LOGGER_NAME).error(
+                "log after replica initialization"
+            )
+            return get_component_logger_absolute_file_path()
+
+    handle = serve.run(Handler.bind())
+    log_path = handle.remote().result()
+    assert log_path is not None
+    assert "log after replica initialization" in Path(log_path).read_text()
 
 
 def test_user_logs(serve_instance):

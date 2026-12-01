@@ -1,17 +1,21 @@
 import logging
-import logging.config
 import logging.handlers
+import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import ray
+from ray.serve._private import logging_utils
 from ray.serve._private.constants import SERVE_LOGGER_NAME
 from ray.serve._private.logging_utils import (
     configure_component_logger,
     get_component_file_name,
+    get_component_logger_absolute_file_path,
     get_component_logger_file_path,
+    restore_component_logger,
 )
 from ray.serve.schema import LoggingConfig
 
@@ -26,13 +30,25 @@ def serve_logger_in(tmp_path, monkeypatch):
         SimpleNamespace(get_logs_dir_path=lambda: str(tmp_path)),
         raising=False,
     )
+    monkeypatch.setattr(logging_utils, "_component_log_file_handler", None)
     logger = logging.getLogger(SERVE_LOGGER_NAME)
     saved_handlers, saved_propagate = list(logger.handlers), logger.propagate
+    saved_level = logger.level
     yield tmp_path
     for handler in logger.handlers:
+        if handler in saved_handlers:
+            continue
+        target = (
+            handler.target
+            if isinstance(handler, logging.handlers.MemoryHandler)
+            else None
+        )
         handler.close()
+        if target is not None:
+            target.close()
     logger.handlers[:] = saved_handlers
     logger.propagate = saved_propagate
+    logger.setLevel(saved_level)
 
 
 def _configure(logs_dir, **kwargs):
@@ -46,42 +62,59 @@ def _configure(logs_dir, **kwargs):
     )
 
 
-def test_logger_file_path_survives_dictconfig(serve_logger_in):
-    """A library calling logging.config.dictConfig must not break the lookup.
-
-    dictConfig closes every existing handler, which leaves Serve's MemoryHandler
-    attached with target=None. vLLM does this at startup, so in an LLM replica
-    Replica.is_allocated() used to raise AttributeError and the controller
-    stopped healthy replicas during recovery.
-    """
+def test_logger_file_path_tracks_active_handler(serve_logger_in):
     _configure(serve_logger_in)
-    expected = "/" + get_component_file_name(
+    filename = get_component_file_name(
         component_name="test_component",
         component_id="abc123",
         component_type=None,
         suffix=".log",
     )
-    assert get_component_logger_file_path() == expected
+    logfile = serve_logger_in / filename
+    assert get_component_logger_absolute_file_path() == str(logfile)
+    assert get_component_logger_file_path() == os.sep + filename
 
-    logging.config.dictConfig(
-        {"version": 1, "disable_existing_loggers": False, "loggers": {"vllm": {}}}
+    logger = logging.getLogger(SERVE_LOGGER_NAME)
+    (handler,) = (
+        h for h in logger.handlers if isinstance(h, logging.handlers.MemoryHandler)
     )
-    memory_handlers = [
-        h
-        for h in logging.getLogger(SERVE_LOGGER_NAME).handlers
-        if isinstance(h, logging.handlers.MemoryHandler)
-    ]
-    assert memory_handlers and memory_handlers[0].target is None
+    # Reproduce dictConfig's shutdown for the Serve handlers only.
+    target = handler.target
+    assert target is not None
+    handler.close()
+    target.close()
+    logger.info("log after the file handler closed")
+    assert handler.buffer == []
+    assert get_component_logger_absolute_file_path() is None
+    assert get_component_logger_file_path() is None
 
-    assert get_component_logger_file_path() == expected
+    restore_component_logger()
+    assert handler not in logger.handlers
+    assert get_component_logger_file_path() == os.sep + filename
+    logger.error("log after restoration")
+    assert "log after restoration" in logfile.read_text()
 
 
-def test_logger_file_path_is_none_for_closed_unrecorded_handler(serve_logger_in):
-    """A closed MemoryHandler the path was not recorded for gives None, not an error."""
-    _configure(serve_logger_in, stream_handler_only=True)
-    handler = logging.handlers.MemoryHandler(capacity=1, target=None)
-    logging.getLogger(SERVE_LOGGER_NAME).addHandler(handler)
+def test_logger_file_path_for_relative_logs_dir(serve_logger_in, monkeypatch):
+    monkeypatch.chdir(serve_logger_in)
+    _configure("serve")
 
+    absolute_path = get_component_logger_absolute_file_path()
+    assert absolute_path is not None
+    assert Path(absolute_path).parent == serve_logger_in / "serve"
+    assert get_component_logger_file_path() == os.sep + os.path.join(
+        "serve", Path(absolute_path).name
+    )
+
+
+def test_logger_file_path_outside_ray_logs_directory(serve_logger_in, monkeypatch):
+    ray_logs_dir = serve_logger_in / "logs"
+    monkeypatch.setattr(
+        ray._private.worker._global_node, "get_logs_dir_path", lambda: str(ray_logs_dir)
+    )
+    _configure(serve_logger_in / "logs_custom")
+
+    assert get_component_logger_absolute_file_path() is not None
     assert get_component_logger_file_path() is None
 
 
