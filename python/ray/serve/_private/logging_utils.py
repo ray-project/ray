@@ -270,6 +270,7 @@ class _ServeLogFileHandler(logging.handlers.MemoryHandler):
         return handler
 
 
+# One Serve component logger per process. Retain its handler across logging resets.
 _component_log_file_handler: Optional[_ServeLogFileHandler] = None
 
 
