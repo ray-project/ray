@@ -6561,9 +6561,9 @@ pytest-httpserver==1.1.3 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   -r python/requirements/test-requirements.txt
-pytest-lazy-fixtures==1.1.2 \
-    --hash=sha256:14ba4154dab52066c1c4d6547cc40bbf60726445cb16f1d2dcc9485cdf38964d \
-    --hash=sha256:e04c164d2caa5a6b9c846fa7559aad2ce0980a944daf4b75579f39920ae961e4
+pytest-lazy-fixtures==1.4.1 \
+    --hash=sha256:42213af5859ea4a3c7ec86a7f9dbb43efa9b02547460bddad041e846cdcf921d \
+    --hash=sha256:8684abfd4914ea01f1e2f7b24524739344421d8f3f12286fb3100fb5681e1181
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   -r python/requirements/test-requirements.txt
