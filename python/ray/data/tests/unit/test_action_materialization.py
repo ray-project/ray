@@ -907,3 +907,9 @@ def test_stats_registration_preserves_only_explicit_action_start(
     metadata = actor.dataset_metadatas["action"]
     assert metadata.execution_start_time == (20.0 if action_start is None else 1.0)
     assert not metadata.data_context.config
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main(["-v", __file__]))

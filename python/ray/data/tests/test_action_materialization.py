@@ -273,3 +273,9 @@ def test_uncaptured_iterator_owns_action_cleanup(
         assert not retained.bundles
     finally:
         action.shutdown(force=True)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main(["-v", __file__]))
