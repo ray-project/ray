@@ -275,6 +275,7 @@ def test_topology_spread():
         "1", DeploymentConfig(), {"num_cpus": 0.1}, topology_spread=nodes
     )
 
+    assert unset.version_id == "2d48bbe8"
     assert v_zones == v_zones_again
     assert not v_zones.requires_actor_restart(v_zones_again)
 
