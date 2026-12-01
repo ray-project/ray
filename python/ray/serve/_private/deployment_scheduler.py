@@ -1844,6 +1844,14 @@ class DeploymentScheduler:
                 self._stop_probe(deployment_id)
                 continue
 
+            resources = dict(info.required_resources)
+            selector = merge_selectors(
+                [
+                    info.label_selector or {},
+                    unmet.selector(ctx),
+                    self._compaction_rule.selector(ctx),
+                ]
+            )
             if probe is not None:
                 landed_node = probe.landed_node()
                 if landed_node is not None:
@@ -1852,18 +1860,14 @@ class DeploymentScheduler:
                         f"found room on node {landed_node}."
                     )
                     self._stop_probe(deployment_id)
-                continue
+                    continue
+                if (probe.resources, probe.label_selector) == (resources, selector):
+                    continue
+                self._stop_probe(deployment_id)
 
-            selector = merge_selectors(
-                [
-                    info.label_selector or {},
-                    unmet.selector(ctx),
-                    self._compaction_rule.selector(ctx),
-                ]
-            )
             try:
                 self._probes[deployment_id] = self._create_domain_probe_fn(
-                    deployment_id, dict(info.required_resources), selector
+                    deployment_id, resources, selector
                 )
             except Exception:
                 logger.exception(f"Failed to start a probe for {deployment_id}.")

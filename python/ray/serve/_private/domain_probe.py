@@ -57,6 +57,8 @@ class DomainProbe:
         resources: Dict[str, float],
         label_selector: Dict[str, str],
     ):
+        self.resources = resources
+        self.label_selector = label_selector
         self._actor = _DomainProbeActor.options(  # type: ignore[attr-defined]
             **probe_actor_options(deployment_id, resources, label_selector)
         ).remote()
