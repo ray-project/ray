@@ -105,9 +105,10 @@ class OpPlacementView:
     # enforces capacity, so ``filter_schedulable_nodes(free)`` = match ∩
     # free-keys and the fit check narrows that to nodes with room.
     match_nodes: Optional[AbstractSet[NodeIdStr]] = None
-    # How many constrained operators can use each node (lower = less
-    # contended); breaks ties when several ops want the same node.
-    constrained_op_count_by_node: Dict[NodeIdStr, int] = field(default_factory=dict)
+    # How contended each node is (lower = less contended; see
+    # ``OperatorSizer._constrained_op_count_by_node``); breaks ties when
+    # several ops want the same node.
+    constrained_op_count_by_node: Dict[NodeIdStr, float] = field(default_factory=dict)
     # Per-victim drain cost aligned with ``victim_ids_by_node``: (tasks in
     # flight, unconsumed output blocks). Both must reach zero before a
     # draining victim exits, so lower = frees capacity sooner.
