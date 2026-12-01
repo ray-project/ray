@@ -114,6 +114,11 @@ class FileStreamReader(Reader[FileManifest], ABC):
             PathPartitionParser(partitioning) if partitioning is not None else None
         )
         self._partition_predicate = partition_predicate
+        self._predicate_columns = (
+            list(dict.fromkeys(get_column_references(partition_predicate)))
+            if partition_predicate is not None
+            else []
+        )
         self._synthesized_columns: Tuple[SynthesizedColumn, ...] = tuple(
             synthesized_columns
         )
@@ -218,14 +223,11 @@ class FileStreamReader(Reader[FileManifest], ABC):
 
     def _partition_matches(self, path: str) -> bool:
         """Return whether the path's partition values pass the pushed-down predicate."""
-        if self._partition_predicate is None:
-            return True
-        referenced = dict.fromkeys(get_column_references(self._partition_predicate))
-        if not referenced:
+        if self._partition_predicate is None or not self._predicate_columns:
             return True
         parsed = self._partition_parser(path) if self._partition_parser else {}
         # Same evaluator as listing-time pruning; a key the path lacks is a null.
-        values = {name: parsed.get(name) for name in referenced}
+        values = {name: parsed.get(name) for name in self._predicate_columns}
         return bool(
             _evaluate_path_predicate(
                 self._partition_predicate, values, self._schema, path=path
