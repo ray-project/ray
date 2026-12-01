@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 
 import ray
+from ray._private.client_mode_hook import disable_client_hook
 from ray._private.runtime_env.context import RuntimeEnvContext
 from ray._private.runtime_env.packaging import (
     get_uri_for_directory,
@@ -54,7 +55,19 @@ async def test_working_dir_cleanup(tmpdir, ray_start_regular):
     plugin = WorkingDirPlugin(tmpdir, gcs_client)
     await plugin.create(HTTPS_PACKAGE_URI, {}, RuntimeEnvContext())
 
-    files = os.listdir(f"{tmpdir}/working_dir_files")
+    def list_package_files() -> list[str]:
+        # Skip the `<pkg>.lock` file guarding the download. filelock>=4 keeps
+        # it on disk after release and reopens it without truncating, so its
+        # ctime never changes; it isn't part of the downloaded package.
+        files = [
+            f
+            for f in os.listdir(f"{tmpdir}/working_dir_files")
+            if not f.endswith(".lock")
+        ]
+        assert files, "Expected the package to be unpacked in working_dir_files."
+        return files
+
+    files = list_package_files()
 
     # Iterate over the files and storing creation metadata.
     creation_metadata = {}
@@ -66,7 +79,7 @@ async def test_working_dir_cleanup(tmpdir, ray_start_regular):
     time.sleep(1)
 
     await plugin.create(HTTPS_PACKAGE_URI, {}, RuntimeEnvContext())
-    files = os.listdir(f"{tmpdir}/working_dir_files")
+    files = list_package_files()
 
     for file in files:
         file_metadata = os.stat(f"{tmpdir}/working_dir_files/{file}")
@@ -796,8 +809,19 @@ class TestLocalWorkingDir:
 
     def test_relative_path_rejected_on_the_client(self, start_cluster):
         _, address = start_cluster
-        with pytest.raises(ValueError, match="the path must be absolute"):
-            ray.init(address, runtime_env={"working_dir": "local://relative/path"})
+        try:
+            with pytest.raises(ValueError, match="the path must be absolute"):
+                ray.init(address, runtime_env={"working_dir": "local://relative/path"})
+        finally:
+            # `connect` sets the driver's node before it validates the runtime_env,
+            # so the failed `ray.init` leaves the driver attached to the head node
+            # and `Cluster.remove_node` then refuses to tear that node down. Detach
+            # it here. Under RAY_CLIENT_MODE the fixture's own `ray.shutdown` is
+            # redirected to the Ray Client and never clears `worker.node`, so bypass
+            # the hook to reach the real one. This runs in a `finally` so that a
+            # real assertion failure is not masked by the teardown error.
+            with disable_client_hook():
+                ray.shutdown()
 
     @pytest.mark.asyncio
     async def test_directory_is_never_deleted(self, tmpdir, tmp_working_dir):

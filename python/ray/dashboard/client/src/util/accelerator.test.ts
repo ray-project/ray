@@ -1,5 +1,24 @@
-import { GPUStats, TPUStats } from "../type/node";
-import { normalizeAccelerators } from "./accelerator";
+import { GPUStats, NPUStats, TPUStats } from "../type/node";
+import { hasAnyAccelerator, normalizeAccelerators } from "./accelerator";
+
+describe("hasAnyAccelerator", () => {
+  it("detects an NPU-only node", () => {
+    const npus: NPUStats[] = [
+      {
+        index: 0,
+        cardId: 2,
+        deviceId: 0,
+        name: "Ascend910",
+      },
+    ];
+
+    expect(hasAnyAccelerator(undefined, undefined, npus)).toBe(true);
+  });
+
+  it("returns false when all accelerator lists are empty", () => {
+    expect(hasAnyAccelerator([], [], [])).toBe(false);
+  });
+});
 
 describe("normalizeAccelerators", () => {
   it("handles undefined inputs", () => {
@@ -61,10 +80,10 @@ describe("normalizeAccelerators", () => {
     });
   });
 
-  it("preserves null memory metrics for gpus", () => {
+  it("normalizes null gpu memory to NaN", () => {
     // Devices with no separate GPU memory pool (e.g. unified-memory parts such
-    // as GB10) report null. The GPU must survive normalization so the rest of
-    // its stats are still shown.
+    // as GB10) report null. Normalization maps it to NaN, matching the NPU
+    // branch, so the memory column treats it as unknown rather than zero.
     const gpus: GPUStats[] = [
       {
         uuid: "gpu-1",
@@ -79,8 +98,40 @@ describe("normalizeAccelerators", () => {
     const result = normalizeAccelerators(gpus, undefined);
     expect(result).toHaveLength(1);
     expect(result[0].utilization).toEqual(30);
-    expect(result[0].memoryUsed).toBeNull();
-    expect(result[0].memoryTotal).toBeNull();
+    expect(result[0].memoryUsed).toBeNaN();
+    expect(result[0].memoryTotal).toBeNaN();
+  });
+
+  it("normalizes Ascend NPUs and converts bytes to MiB", () => {
+    const npus: NPUStats[] = [
+      {
+        index: 0,
+        cardId: 2,
+        deviceId: 0,
+        physicalId: 4,
+        name: "Ascend910",
+        utilizationAicore: 97,
+        memoryUsed: 4270 * 1024 * 1024,
+        memoryTotal: 65536 * 1024 * 1024,
+        healthStatus: 0,
+        powerMw: 940700,
+        temperatureC: 71,
+        processesPids: [{ pid: 123, npuMemoryUsage: 2048 * 1024 * 1024 }],
+      },
+    ];
+
+    const result = normalizeAccelerators(undefined, undefined, npus);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toEqual({
+      name: "Ascend910",
+      index: 0,
+      type: "NPU",
+      utilization: 97,
+      memoryUsed: 4270,
+      memoryTotal: 65536,
+      processesPids: [{ pid: 123, memoryUsage: 2048 }],
+      rawNpu: npus[0],
+    });
   });
 
   it("does not filter out tpus with <= 0 memoryTotal", () => {

@@ -11,6 +11,9 @@ import ray
 import ray.actor
 from ray import serve
 from ray._common.test_utils import SignalActor, wait_for_condition
+from ray._private.authentication.http_token_authentication import (
+    get_auth_headers_if_auth_enabled,
+)
 from ray.cluster_utils import AutoscalingCluster, Cluster
 from ray.exceptions import RayActorError
 from ray.serve._private.constants import SERVE_DEFAULT_APP_NAME, SERVE_LOGGER_NAME
@@ -23,7 +26,10 @@ from ray.serve._private.test_utils import (
 from ray.serve._private.utils import get_head_node_id
 from ray.serve.context import _get_global_client
 from ray.serve.schema import ProxyStatus, ServeInstanceDetails
-from ray.tests.conftest import call_ray_stop_only  # noqa: F401
+from ray.tests.conftest import (  # noqa: F401
+    call_ray_stop_only,
+    hold_test_auth_mode,
+)
 from ray.util.state import list_actors
 
 # Multi-node convergence here (autoscaler node churn, cluster-wide actor teardown)
@@ -32,6 +38,11 @@ WAIT_TIMEOUT_S = 60
 # Deliberately-held requests must outlive the waits above, so httpx's 5s default
 # read timeout cannot be left in place.
 HTTP_TIMEOUT_S = 2 * WAIT_TIMEOUT_S
+
+
+def num_alive_nodes() -> int:
+    # A node the autoscaler replaced stays in ray.nodes() as a dead entry.
+    return len([n for n in ray.nodes() if n["Alive"]])
 
 
 @pytest.fixture
@@ -45,13 +56,14 @@ def shutdown_ray():
 
 @contextmanager
 def start_and_shutdown_ray_cli():
-    subprocess.check_output(
-        ["ray", "start", "--head"],
-    )
-    yield
-    subprocess.check_output(
-        ["ray", "stop", "--force"],
-    )
+    with hold_test_auth_mode():
+        subprocess.check_output(
+            ["ray", "start", "--head"],
+        )
+        yield
+        subprocess.check_output(
+            ["ray", "stop", "--force"],
+        )
 
 
 @pytest.fixture(scope="function")
@@ -152,7 +164,9 @@ def test_replica_health_metric(ray_instance):
     serve.run(f.bind())
 
     def count_live_replica_metrics():
-        resp = httpx.get("http://127.0.0.1:9999").text
+        resp = httpx.get(
+            "http://127.0.0.1:9999", headers=get_auth_headers_if_auth_enabled({})
+        ).text
         resp = resp.split("\n")
         count = 0
         for metrics in resp:
@@ -281,10 +295,11 @@ def test_autoscaler_shutdown_node_http_everynode(
     autoscaler_v2, monkeypatch, shutdown_ray, call_ray_stop_only  # noqa: F811
 ):
     monkeypatch.setenv("RAY_SERVE_PROXY_MIN_DRAINING_PERIOD_S", "1")
-    # Faster health check interval to speed up the test.
-    monkeypatch.setenv("RAY_health_check_failure_threshold", "1")
+    # Detect the autoscaler-removed node within a few seconds, but never on a single
+    # missed check: one 2s stall of a raylet on a loaded CI runner is not a dead node.
+    monkeypatch.setenv("RAY_health_check_failure_threshold", "3")
     monkeypatch.setenv("RAY_health_check_timeout_ms", "2000")
-    monkeypatch.setenv("RAY_health_check_period_ms", "3000")
+    monkeypatch.setenv("RAY_health_check_period_ms", "1000")
 
     cluster = AutoscalingCluster(
         head_resources={"CPU": 4},
@@ -326,7 +341,7 @@ def test_autoscaler_shutdown_node_http_everynode(
     wait_for_condition(
         lambda: alive_actor_counts() == expected_actors, timeout=WAIT_TIMEOUT_S
     )
-    assert len(ray.nodes()) == 2
+    assert num_alive_nodes() == 2
 
     # Stop all deployment replicas.
     serve.delete("app_f")
@@ -353,10 +368,7 @@ def test_autoscaler_shutdown_node_http_everynode(
     assert serve_details.proxies[get_head_node_id()].status == ProxyStatus.HEALTHY
 
     # Only head node should exist now.
-    wait_for_condition(
-        lambda: len(list(filter(lambda n: n["Alive"], ray.nodes()))) == 1,
-        timeout=WAIT_TIMEOUT_S,
-    )
+    wait_for_condition(lambda: num_alive_nodes() == 1, timeout=WAIT_TIMEOUT_S)
 
     # Clean up serve.
     serve.shutdown()

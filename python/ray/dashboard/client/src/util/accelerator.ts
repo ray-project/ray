@@ -1,4 +1,10 @@
-import { GPUStats, ProcessGPUUsage, TPUStats } from "../type/node";
+import {
+  GPUStats,
+  NPUStats,
+  ProcessGPUUsage,
+  ProcessNPUUsage,
+  TPUStats,
+} from "../type/node";
 
 export type UnifiedProcessAcceleratorUsage = {
   pid: number;
@@ -9,20 +15,26 @@ export type UnifiedAcceleratorStat = {
   uuid?: string;
   name: string;
   index: number;
-  type: "GPU" | "TPU";
+  type: "GPU" | "NPU" | "TPU";
   utilization?: number;
-  // null for GPUs that report no separate memory pool; NaN for TPU generations
-  // that omit the absolute memory metrics. Both mean "unknown", not zero.
-  memoryUsed: number | null;
-  memoryTotal: number | null;
+  memoryUsed: number;
+  memoryTotal: number;
   processesPids?: UnifiedProcessAcceleratorUsage[];
   rawGpu?: GPUStats;
+  rawNpu?: NPUStats;
   rawTpu?: TPUStats;
 };
+
+export const hasAnyAccelerator = (
+  gpus?: GPUStats[],
+  tpus?: TPUStats[],
+  npus?: NPUStats[],
+): boolean => Boolean(gpus?.length || tpus?.length || npus?.length);
 
 export const normalizeAccelerators = (
   gpus?: GPUStats[],
   tpus?: TPUStats[],
+  npus?: NPUStats[],
 ): UnifiedAcceleratorStat[] => {
   const normalized: UnifiedAcceleratorStat[] = [];
   if (gpus) {
@@ -33,13 +45,32 @@ export const normalizeAccelerators = (
         index: gpu.index,
         type: "GPU",
         utilization: gpu.utilizationGpu,
-        memoryUsed: gpu.memoryUsed,
-        memoryTotal: gpu.memoryTotal,
+        // null when the GPU reports no separate memory pool (e.g. unified-memory
+        // parts); normalize to NaN like the NPU branch so "unknown" renders N/A.
+        memoryUsed: gpu.memoryUsed ?? Number.NaN,
+        memoryTotal: gpu.memoryTotal ?? Number.NaN,
         processesPids: gpu.processesPids?.map((p: ProcessGPUUsage) => ({
           pid: p.pid,
           memoryUsage: p.gpuMemoryUsage,
         })),
         rawGpu: gpu,
+      });
+    });
+  }
+  if (npus) {
+    npus.forEach((npu) => {
+      normalized.push({
+        name: npu.name,
+        index: npu.index,
+        type: "NPU",
+        utilization: npu.utilizationAicore,
+        memoryUsed: (npu.memoryUsed ?? Number.NaN) / (1024 * 1024),
+        memoryTotal: (npu.memoryTotal ?? Number.NaN) / (1024 * 1024),
+        processesPids: npu.processesPids?.map((p: ProcessNPUUsage) => ({
+          pid: p.pid,
+          memoryUsage: p.npuMemoryUsage / (1024 * 1024),
+        })),
+        rawNpu: npu,
       });
     });
   }

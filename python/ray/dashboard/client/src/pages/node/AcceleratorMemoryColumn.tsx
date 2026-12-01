@@ -2,18 +2,17 @@ import { Box, Tooltip, Typography } from "@mui/material";
 import React from "react";
 import { RightPaddedTypography } from "../../common/CustomTypography";
 import PercentageBar from "../../components/PercentageBar";
-import { GPUStats, NodeDetail, TPUStats } from "../../type/node";
+import { GPUStats, NodeDetail, NPUStats, TPUStats } from "../../type/node";
 import { normalizeAccelerators } from "../../util/accelerator";
 import { memoryConverter } from "../../util/converter";
 
 const GRAM_COL_WIDTH = 120;
 
 export const NodeAcceleratorMemory = ({ node }: { node: NodeDetail }) => {
-  const accelerators = normalizeAccelerators(node.gpus, node.tpus);
+  const accelerators = normalizeAccelerators(node.gpus, node.tpus, node.npus);
 
   const nodeGRAMEntries = accelerators.map((acc, i) => {
     const props = {
-      key: acc.uuid || acc.name + acc.index,
       gpuName: acc.name,
       utilization: acc.memoryUsed,
       total: acc.memoryTotal,
@@ -22,7 +21,12 @@ export const NodeAcceleratorMemory = ({ node }: { node: NodeDetail }) => {
       // absolute usage is not available.
       utilPercent: acc.rawTpu ? acc.rawTpu.hbmUtilization : undefined,
     };
-    return <AcceleratorMemoryEntry {...props} />;
+    return (
+      <AcceleratorMemoryEntry
+        key={acc.uuid || acc.name + acc.index}
+        {...props}
+      />
+    );
   });
   return (
     <div style={{ minWidth: 60 }}>
@@ -40,13 +44,15 @@ export const NodeAcceleratorMemory = ({ node }: { node: NodeDetail }) => {
 export const WorkerAcceleratorMemory = ({
   workerPID,
   gpus,
+  npus,
   tpus,
 }: {
   workerPID: number | null;
   gpus?: GPUStats[];
+  npus?: NPUStats[];
   tpus?: TPUStats[];
 }) => {
-  const accelerators = normalizeAccelerators(gpus, tpus);
+  const accelerators = normalizeAccelerators(gpus, tpus, npus);
 
   const workerGRAMEntries = accelerators
     .map((acc, i) => {
@@ -57,7 +63,6 @@ export const WorkerAcceleratorMemory = ({
         return undefined;
       }
       const props = {
-        key: acc.uuid || acc.name + acc.index,
         gpuName: acc.name,
         total: acc.memoryTotal,
         utilization: process.memoryUsage,
@@ -66,7 +71,13 @@ export const WorkerAcceleratorMemory = ({
         // absolute usage is not available.
         utilPercent: acc.rawTpu ? acc.rawTpu.hbmUtilization : undefined,
       };
-      return <AcceleratorMemoryEntry {...props} />;
+      return (
+        <AcceleratorMemoryEntry
+          key={acc.uuid || acc.name + acc.index}
+          showUsedWhenTotalMissing
+          {...props}
+        />
+      );
     })
     .filter((entry) => entry !== undefined);
 
@@ -83,8 +94,9 @@ export const getSumAcceleratorMemoryUsage = (
   workerPID: number | null,
   gpus?: GPUStats[],
   tpus?: TPUStats[],
+  npus?: NPUStats[],
 ) => {
-  const accelerators = normalizeAccelerators(gpus, tpus);
+  const accelerators = normalizeAccelerators(gpus, tpus, npus);
 
   const workerGRAMEntries = accelerators
     .map((acc, i) => {
@@ -107,19 +119,13 @@ const getMemDisplayRatioNoPercent = (used: number, total: number) => {
   return `${memoryConverter(usedBytes)}/${memoryConverter(totalBytes)}`;
 };
 
-// Accelerators may report memory as null (GPUs with no separate memory pool, such
-// as unified-memory parts) or NaN (TPU generations that omit the absolute
-// metrics). Both mean "unknown" and must not be rendered as a quantity.
-const isKnownMemoryValue = (
-  value: number | null | undefined,
-): value is number => value !== null && value !== undefined && !isNaN(value);
-
 type AcceleratorMemoryEntryProps = {
   gpuName: string;
   slot: number;
-  utilization: number | null;
-  total: number | null;
-  utilPercent?: number | null;
+  utilization: number;
+  total: number;
+  utilPercent?: number;
+  showUsedWhenTotalMissing?: boolean;
 };
 
 const AcceleratorMemoryEntry: React.FC<AcceleratorMemoryEntryProps> = ({
@@ -128,45 +134,40 @@ const AcceleratorMemoryEntry: React.FC<AcceleratorMemoryEntryProps> = ({
   utilization,
   total,
   utilPercent,
+  showUsedWhenTotalMissing = false,
 }) => {
-  let used = utilization;
-  let capacity = total;
-  let ratioStr: string | undefined;
-
+  let ratioOverride: string | undefined;
   // When the utilization percentage is present but absolute usage is missing
   // (as is the case on some TPU generations), spoof the bar with just a percentage.
   if (
     utilPercent !== undefined &&
     utilPercent !== null &&
-    (capacity === 0 || !isKnownMemoryValue(capacity))
+    Number.isFinite(utilPercent) &&
+    (total === 0 || !Number.isFinite(total))
   ) {
-    ratioStr = `${utilPercent.toFixed(1)}%`;
-    used = utilPercent;
-    capacity = 100;
+    ratioOverride = `${utilPercent.toFixed(1)}%`;
+    utilization = utilPercent;
+    total = 100;
   }
 
-  let body: React.ReactNode;
-  if (isKnownMemoryValue(used) && isKnownMemoryValue(capacity)) {
-    body = (
-      <PercentageBar num={used} total={capacity}>
-        {ratioStr ?? getMemDisplayRatioNoPercent(used, capacity)}
-      </PercentageBar>
-    );
-  } else if (isKnownMemoryValue(used)) {
-    // Usage is known but capacity is not, so there is no ratio to draw. Show the
-    // absolute usage rather than discarding a real measurement.
-    body = (
-      <Typography component="span" variant="inherit">
-        {memoryConverter(used * 1024 * 1024)}
-      </Typography>
-    );
-  } else {
-    body = (
-      <Typography color="textSecondary" component="span" variant="inherit">
-        N/A
-      </Typography>
-    );
-  }
+  const hasValidUtilization = Number.isFinite(utilization) && utilization >= 0;
+  const hasValidTotal = Number.isFinite(total) && total > 0;
+  const ratioStr =
+    hasValidUtilization && hasValidTotal
+      ? ratioOverride ?? getMemDisplayRatioNoPercent(utilization, total)
+      : undefined;
+
+  const memoryDisplay = ratioStr ? (
+    <PercentageBar num={utilization} total={total}>
+      {ratioStr}
+    </PercentageBar>
+  ) : (
+    <Typography color="textSecondary" component="span" variant="inherit">
+      {showUsedWhenTotalMissing && hasValidUtilization
+        ? memoryConverter(utilization * 1024 * 1024)
+        : "N/A"}
+    </Typography>
+  );
 
   return (
     <Box display="flex" flexWrap="nowrap" style={{ minWidth: GRAM_COL_WIDTH }}>
@@ -175,7 +176,7 @@ const AcceleratorMemoryEntry: React.FC<AcceleratorMemoryEntryProps> = ({
           <RightPaddedTypography variant="body1">
             [{slot}]:{" "}
           </RightPaddedTypography>
-          {body}
+          {memoryDisplay}
         </Box>
       </Tooltip>
     </Box>

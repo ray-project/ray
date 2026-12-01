@@ -18,7 +18,6 @@ from ray.data._internal.execution.operators.base_physical_operator import (
     AllToAllOperator,
 )
 from ray.data._internal.tensor_extensions.arrow import ArrowTensorArray
-from ray.data._internal.utils.arrow_utils import get_pyarrow_version
 from ray.data._internal.utils.cache import _disable_timed_cache_for_tests
 from ray.data.block import BlockExecStats, BlockMetadata
 from ray.data.constants import TENSOR_COLUMN_NAME
@@ -27,7 +26,12 @@ from ray.data.tests.mock_server import *  # noqa
 
 # Trigger pytest hook to automatically zip test cluster logs to archive dir on failure
 from ray.tests.conftest import *  # noqa
-from ray.tests.conftest import _ray_start
+from ray.tests.conftest import (  # noqa: F401
+    _isolate_token_auth_state,
+    _ray_start,
+    _restore_token_auth_env,
+    _token_auth_env_baseline,
+)
 from ray.util.debug import reset_log_once
 from ray.util.state import list_actors
 
@@ -36,6 +40,40 @@ from ray.util.state import list_actors
 # can override with monkeypatch.setenv. Mirrored in python/ray/data/test.bzl
 # for bazel test targets.
 os.environ.setdefault("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "1")
+
+# One Hypothesis profile for every Ray Data property-based test, defined here so
+# it cannot drift between files: `load_profile` is process-global, so two test
+# modules each loading their own copy silently override each other by import
+# order.
+#
+# - `derandomize`: a given commit always explores the same inputs, so a CI
+#   failure reproduces locally and is never a flake.
+# - `deadline=None`: per-example timing on shared CI hosts is too noisy to gate on.
+# - `max_examples`: there is no formula. Hypothesis defaults to 100; raise it
+#   while the suite stays cheap (these run in seconds) and the input space is
+#   wide relative to the bugs being hunted. Keep CI's budget fixed and search
+#   harder locally instead, with `HYPOTHESIS_PROFILE=ray_data_thorough`.
+#
+# Guarded so this shared conftest stays importable where hypothesis is absent.
+try:
+    from hypothesis import HealthCheck, settings as hypothesis_settings
+except ImportError:
+    pass
+else:
+    _ray_data_ci_profile = dict(
+        derandomize=True,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    hypothesis_settings.register_profile(
+        "ray_data_ci", max_examples=200, **_ray_data_ci_profile
+    )
+    hypothesis_settings.register_profile(
+        "ray_data_thorough", max_examples=5000, **_ray_data_ci_profile
+    )
+    hypothesis_settings.load_profile(
+        os.environ.get("HYPOTHESIS_PROFILE", "ray_data_ci")
+    )
 
 
 def mock_all_to_all_op(input_op, name="MockAllToAll"):
@@ -52,7 +90,7 @@ def mock_all_to_all_op(input_op, name="MockAllToAll"):
         data_context=ray.data.DataContext.get_current(),
         name=name,
     )
-    op.start = MagicMock(side_effect=lambda *_: None)
+    op.start = MagicMock(side_effect=lambda *_, **__: None)
     return op
 
 
@@ -171,13 +209,9 @@ def s3_fs_with_anonymous_crendential(
 def _s3_fs(aws_credentials, s3_server, s3_path):
     import urllib.parse
 
-    from packaging.version import parse as parse_version
-
     kwargs = aws_credentials.copy()
-
-    if get_pyarrow_version() >= parse_version("9.0.0"):
-        kwargs["allow_bucket_creation"] = True
-        kwargs["allow_bucket_deletion"] = True
+    kwargs["allow_bucket_creation"] = True
+    kwargs["allow_bucket_deletion"] = True
 
     fs = None
     try:
@@ -275,33 +309,34 @@ def restore_data_context(request):
     ray.data.context.DataContext._set_current(original)
 
 
-def _get_supported_tensor_formats():
-    """Get list of supported tensor formats based on PyArrow version.
+@pytest.fixture(params=[False, True], ids=["v1", "v2"])
+def datasource_v2(request, restore_data_context):
+    """Run a test once through the V1 reader and once through DataSourceV2.
 
-    Returns V1, V2, and ARROW_NATIVE only if PyArrow >= 16 (which supports
-    native FixedShapeTensorScalar, FixedShapeTensorType, FixedShapeTensorArray).
+    The value is ``DataContext.use_datasource_v2`` for that run. For a
+    V2-only test, write
+    ``@pytest.mark.parametrize("datasource_v2", [True], indirect=True)``.
+    For every test in a module, set
+    ``pytestmark = pytest.mark.usefixtures("datasource_v2")``.
     """
-    from ray.data._internal.tensor_extensions.arrow import (
-        MIN_PYARROW_VERSION_FIXED_SHAPE_TENSOR_SCALAR,
-        FixedShapeTensorFormat,
-    )
+    restore_data_context.use_datasource_v2 = request.param
+    return request.param
 
-    formats = [FixedShapeTensorFormat.V1, FixedShapeTensorFormat.V2]
-    if get_pyarrow_version() >= MIN_PYARROW_VERSION_FIXED_SHAPE_TENSOR_SCALAR:
-        formats.append(FixedShapeTensorFormat.ARROW_NATIVE)
-    return formats
+
+def _get_supported_tensor_formats():
+    """Get the list of supported tensor formats."""
+    from ray.data._internal.tensor_extensions.arrow import FixedShapeTensorFormat
+
+    return [
+        FixedShapeTensorFormat.V1,
+        FixedShapeTensorFormat.V2,
+        FixedShapeTensorFormat.ARROW_NATIVE,
+    ]
 
 
 @pytest.fixture(params=_get_supported_tensor_formats())
 def tensor_format(request):
-    """Fixture that yields supported tensor formats.
-
-    Yields V1, V2 for all PyArrow versions.
-    Yields ARROW_NATIVE only when PyArrow >= 16.
-
-    This allows tests to use `tensor_format.to_type()` safely without
-    needing fallback logic for unsupported PyArrow versions.
-    """
+    """Fixture that yields supported tensor formats (V1, V2, ARROW_NATIVE)."""
     return request.param
 
 
@@ -325,8 +360,8 @@ def disable_fallback_to_object_extension(request, restore_data_context):
     )
 
 
-# (shuffle_strategy, use_external_hash_shuffle) params. The fixture yields the
-# strategy, so ``shuffle_v2_external`` presents as SHUFFLE_V2 to tests.
+# (shuffle_strategy, use_disk_based_hash_shuffle) params. The fixture yields the
+# strategy, so ``shuffle_v2_disk`` presents as SHUFFLE_V2 to tests.
 _SHUFFLE_METHOD_PARAMS = [
     pytest.param(
         (ShuffleStrategy.SORT_SHUFFLE_PULL_BASED, False), id="sort_shuffle_pull_based"
@@ -336,7 +371,7 @@ _SHUFFLE_METHOD_PARAMS = [
     ),
     pytest.param((ShuffleStrategy.HASH_SHUFFLE, False), id="hash_shuffle"),
     pytest.param((ShuffleStrategy.SHUFFLE_V2, False), id="shuffle_v2"),
-    pytest.param((ShuffleStrategy.SHUFFLE_V2, True), id="shuffle_v2_external"),
+    pytest.param((ShuffleStrategy.SHUFFLE_V2, True), id="shuffle_v2_disk"),
 ]
 if os.environ.get("RAY_PYTEST_USE_GPU") == "1":
     _SHUFFLE_METHOD_PARAMS.append(
@@ -346,18 +381,18 @@ if os.environ.get("RAY_PYTEST_USE_GPU") == "1":
 
 @pytest.fixture(params=_SHUFFLE_METHOD_PARAMS)
 def configure_shuffle_method(request):
-    shuffle_strategy, use_external_hash_shuffle = request.param
+    shuffle_strategy, use_disk_based_hash_shuffle = request.param
 
     ctx = ray.data.context.DataContext.get_current()
 
     original_shuffle_strategy = ctx.shuffle_strategy
     original_default_hash_shuffle_parallelism = ctx.default_hash_shuffle_parallelism
     original_gpu_shuffle_num_actors = ctx.gpu_shuffle_num_actors
-    original_use_external_hash_shuffle = ctx.use_external_hash_shuffle
+    original_use_disk_based_hash_shuffle = ctx.use_disk_based_hash_shuffle
     original_shuffle_input_batch_bytes = ctx.shuffle_input_batch_bytes
 
     ctx.shuffle_strategy = shuffle_strategy
-    ctx.use_external_hash_shuffle = use_external_hash_shuffle
+    ctx.use_disk_based_hash_shuffle = use_disk_based_hash_shuffle
     if shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:
         # One map task per input bundle, so reducers see multiple shards per
         # partition (the default batching folds small test data into one mapper).
@@ -381,7 +416,7 @@ def configure_shuffle_method(request):
     ctx.shuffle_strategy = original_shuffle_strategy
     ctx.default_hash_shuffle_parallelism = original_default_hash_shuffle_parallelism
     ctx.gpu_shuffle_num_actors = original_gpu_shuffle_num_actors
-    ctx.use_external_hash_shuffle = original_use_external_hash_shuffle
+    ctx.use_disk_based_hash_shuffle = original_use_disk_based_hash_shuffle
     ctx.shuffle_input_batch_bytes = original_shuffle_input_batch_bytes
 
 
@@ -534,16 +569,17 @@ def op_two_block():
 
     block_delay = 20
     block_meta_list = []
+    unix_base_s = 1_700_000_000.0
     for i in range(len(block_params["num_rows"])):
         start_time_s = time.perf_counter() + i * block_delay
         # The blocks are executing from [0, 5] and [20, 30].
         block_exec_stats = BlockExecStats(
             start_time_s=start_time_s,
             end_time_s=start_time_s + block_params["wall_time"][i],
+            start_unix_time_s=unix_base_s + i * block_delay,
             wall_time_s=block_params["wall_time"][i],
             cpu_time_s=block_params["cpu_time"][i],
             block_transform_time_s=block_params["block_transform_time"][i],
-            node_id=block_params["node_id"][i],
             task_idx=block_params["task_idx"][i],
         )
         block_meta_list.append(
@@ -552,6 +588,7 @@ def op_two_block():
                 size_bytes=block_params["size_bytes"][i],
                 input_files=None,
                 exec_stats=block_exec_stats,
+                node_id=block_params["node_id"][i],
             )
         )
     return block_params, block_meta_list
