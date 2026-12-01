@@ -104,6 +104,10 @@ With the default topology-aware bundles, one vLLM-TPU worker actor maps to one T
 
 Per-chip bundles apply only to per-device backends such as vLLM-TorchTPU, which runs one worker actor per logical TPU device. On `LLMConfig`, set `placement_group_config={"bundle_per_worker": {"TPU": 1}}`, and set `"TPU_MULTIHOST_BACKEND": "ray"` in `runtime_env`. For TPU7x, see {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>`.
 
+:::{note}
+If libtpu stalls during PJRT initialization on large TPU7x hosts, set `LIBTPU_INIT_ARGS` to include `--hugepage_text=false --hugepage_data=false`. Pass it through `runtime_env`, or on Kubernetes set it on both the `ray-head` and `ray-worker` containers.
+:::
+
 ## Example
 
 Build the container image from a vLLM-TPU or vLLM-TorchTPU base image that matches the vLLM version your Ray release pins. See the vLLM compatibility table in {doc}`Troubleshooting <../troubleshooting>`. On Ray `master` and nightly builds, `ray[llm]` pins vLLM 0.34.0, while Ray 2.60.x pins vLLM 0.29.0. Update the base image tag and Ray package version together when upgrading.
