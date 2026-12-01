@@ -147,3 +147,14 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+  # Campaign-owned transient R262 gpu-large-flex queue probe (ONE fail-soft lint-tagged step).
+  # Inline two-sample nvidia-smi battery >=260 s; reverted (PR closed, branch deleted) after measurement.
+  - label: ":campaign: r262 flexgpu probe"
+    key: campaign-r262-flexgpu-probe
+    tags:
+      - lint
+    instance_type: gpu-large-flex
+    commands:
+      - "set +e; echo R262BEGIN; date -u; nvidia-smi -L 2>&1 | head -8; nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>&1 | head -8; echo S1; sleep 260; nvidia-smi -L 2>&1 | head -8; nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>&1 | head -8; echo R262END"
+    timeout_in_minutes: 25
+    soft_fail: true
