@@ -34,7 +34,8 @@ AuthenticationTokenValidator &AuthenticationTokenValidator::instance() {
 TokenValidationResult AuthenticationTokenValidator::ValidateToken(
     const std::shared_ptr<const AuthenticationToken> &expected_token,
     std::string_view provided_metadata,
-    AuthenticationScope required_scope) {
+    AuthenticationScope required_scope,
+    std::string_view endpoint) {
   if (GetAuthenticationMode() == AuthenticationMode::TOKEN) {
     if (!IsK8sTokenAuthEnabled()) {
       RAY_CHECK(expected_token && !expected_token->empty())
@@ -44,13 +45,23 @@ TokenValidationResult AuthenticationTokenValidator::ValidateToken(
       if (expected_token->CompareWithMetadata(provided_metadata)) {
         return TokenValidationResult::kValid;
       }
-      for (const AdditionalToken &additional :
-           AuthenticationTokenLoader::instance().GetAdditionalTokens()->tokens) {
-        if (!additional.token.CompareWithMetadata(provided_metadata)) {
+      auto additional_tokens =
+          AuthenticationTokenLoader::instance().GetAdditionalTokens();
+      constexpr std::string_view bearer_prefix(kBearerPrefix);
+      if (additional_tokens->tokens.empty() ||
+          provided_metadata.substr(0, bearer_prefix.size()) != bearer_prefix) {
+        return TokenValidationResult::kUnauthenticated;
+      }
+      const std::string provided_digest =
+          TokenSha256(provided_metadata.substr(bearer_prefix.size()));
+      for (const AdditionalToken &additional : additional_tokens->tokens) {
+        if (!additional.MatchesDigest(provided_digest)) {
           continue;
         }
         if (required_scope == AuthenticationScope::kFullAccess &&
             additional.scope != AuthenticationScope::kFullAccess) {
+          RAY_LOG(WARNING) << "Rejected the metrics-scope token \"" << additional.name
+                           << "\" for " << endpoint << ", which needs full access.";
           return TokenValidationResult::kPermissionDenied;
         }
         return TokenValidationResult::kValid;

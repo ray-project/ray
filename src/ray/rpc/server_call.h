@@ -377,11 +377,20 @@ class ServerCallImpl : public ServerCall {
 
     if (it == metadata.end()) {
       RAY_LOG(WARNING) << "Missing authorization header in request!";
-    } else if (ray::rpc::AuthenticationTokenValidator::instance().ValidateToken(
-                   auth_token_,
-                   std::string_view(it->second.data(), it->second.length())) ==
-               ray::rpc::TokenValidationResult::kValid) {
-      return Status::OK();
+    } else {
+      switch (ray::rpc::AuthenticationTokenValidator::instance().ValidateToken(
+          auth_token_,
+          std::string_view(it->second.data(), it->second.length()),
+          AuthenticationScope::kFullAccess,
+          call_name_)) {
+      case TokenValidationResult::kValid:
+        return Status::OK();
+      case TokenValidationResult::kPermissionDenied:
+        return Status::PermissionDenied(
+            "The authentication token's scope does not allow " + call_name_);
+      case TokenValidationResult::kUnauthenticated:
+        break;
+      }
     }
     return Status::Unauthenticated(
         "InvalidAuthToken: Authentication token is missing or incorrect");

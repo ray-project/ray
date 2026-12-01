@@ -43,10 +43,12 @@ class AuthenticationTokenValidator {
   /// \param expected_token The expected token (nullptr if auth disabled or K8S mode).
   /// \param provided_metadata The authorization header value (e.g., "Bearer <token>").
   /// \param required_scope The scope the endpoint requires.
+  /// \param endpoint Names the endpoint in the warning logged for kPermissionDenied.
   TokenValidationResult ValidateToken(
       const std::shared_ptr<const AuthenticationToken> &expected_token,
       std::string_view provided_metadata,
-      AuthenticationScope required_scope = AuthenticationScope::kFullAccess);
+      AuthenticationScope required_scope = AuthenticationScope::kFullAccess,
+      std::string_view endpoint = "");
 
  private:
   // Cache for K8s tokens.

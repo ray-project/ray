@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/escaping.h"
 #include "gtest/gtest.h"
 #include "ray/common/ray_config.h"
@@ -567,29 +568,48 @@ TEST_F(AuthenticationTokenLoaderTest, TestK8sTokenAuthWithAuthDisabledFails) {
       R"({"AUTH_MODE": "token", "ENABLE_K8S_TOKEN_AUTH": false})");
 }
 
+// SHA-256 hex digests of "tok-a", "tok-b" and "cluster-token".
+constexpr char kTokASha256[] =
+    "4f66a4283f8bc9768c3cb97fd06d267b79315aee941c9c1727b9354509242ffe";
+constexpr char kTokBSha256[] =
+    "efa1cd32d437a4dd30463a379503cadfb2b13481660f6345110f3bde01f2e773";
+constexpr char kClusterTokenSha256[] =
+    "3d2cc85c4b0476e14576a3969f154bd5524b15286f396e35ed94910c26dd1815";
+
+std::string Entry(const std::string &name,
+                  const std::string &scope,
+                  const std::string &sha256) {
+  return R"({"name": ")" + name + R"(", "scope": ")" + scope + R"(", "token_sha256": ")" +
+         sha256 + R"("})";
+}
+
+std::string File(const std::string &entries) {
+  return R"({"tokens": [)" + entries + "]}";
+}
+
 TEST(ParseAdditionalTokensTest, ParsesEveryEntryWithItsScope) {
-  auto result = ParseAdditionalTokens(
-      R"({"tokens": [
-            {"name": "operator", "scope": "full-access", "token": "tok-a"},
-            {"name": "podmonitor", "scope": "metrics", "token": "tok-b"}]})",
-      AuthenticationToken("cluster-token"));
+  auto result =
+      ParseAdditionalTokens(File(Entry("operator", "full-access", kTokASha256) + "," +
+                                 Entry("podmonitor", "metrics", kTokBSha256)),
+                            AuthenticationToken("cluster-token"));
 
   ASSERT_FALSE(result.hasError()) << result.error_message;
   ASSERT_EQ(result.tokens.size(), 2);
   EXPECT_EQ(result.tokens[0].name, "operator");
   EXPECT_EQ(result.tokens[0].scope, AuthenticationScope::kFullAccess);
-  EXPECT_TRUE(result.tokens[0].token.Equals(AuthenticationToken("tok-a")));
+  EXPECT_TRUE(result.tokens[0].MatchesDigest(TokenSha256("tok-a")));
+  EXPECT_FALSE(result.tokens[0].MatchesDigest(TokenSha256("tok-b")));
   EXPECT_EQ(result.tokens[1].name, "podmonitor");
   EXPECT_EQ(result.tokens[1].scope, AuthenticationScope::kMetrics);
-  EXPECT_TRUE(result.tokens[1].token.Equals(AuthenticationToken("tok-b")));
+  EXPECT_TRUE(result.tokens[1].MatchesDigest(TokenSha256("tok-b")));
 }
 
-TEST(ParseAdditionalTokensTest, RejectsInvalidConfigWithoutLeakingTokens) {
-  const std::string kSecret = "s3cr3t-value";
+TEST(ParseAdditionalTokensTest, RejectsInvalidConfig) {
   struct Case {
     std::string json;
     std::string expected_error_substring;
   };
+  const std::string upper_hex = absl::AsciiStrToUpper(kTokASha256);
   const std::vector<Case> cases = {
       {"not json", "not valid JSON"},
       {R"([])", "must be a JSON object"},
@@ -597,27 +617,26 @@ TEST(ParseAdditionalTokensTest, RejectsInvalidConfigWithoutLeakingTokens) {
       {R"({"tokens": {}})", "\"tokens\""},
       {R"({"tokens": []})", "no tokens"},
       {R"({"tokens": [], "extra": 1})", "unknown key \"extra\""},
-      {R"({"tokens": ["s3cr3t-value"]})", "entry 0"},
-      {R"({"tokens": [{"scope": "metrics", "token": "s3cr3t-value"}]})", "\"name\""},
-      {R"({"tokens": [{"name": "a", "token": "s3cr3t-value"}]})", "\"scope\""},
-      {R"({"tokens": [{"name": "a", "scope": "metrics"}]})", "\"token\""},
-      {R"({"tokens": [{"name": "", "scope": "metrics", "token": "s3cr3t-value"}]})",
+      {R"({"tokens": ["x"]})", "entry 0"},
+      {File(R"({"scope": "metrics", "token_sha256": ")" + std::string(kTokASha256) +
+            R"("})"),
        "\"name\""},
-      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": ""}]})", "\"token\""},
-      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": 7}]})", "\"token\""},
-      {R"({"tokens": [{"name": "a", "scope": "metric", "token": "s3cr3t-value"}]})",
-       "unknown scope \"metric\""},
-      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": "s3cr3t-value",
-                        "scpoe": "x"}]})",
-       "unknown key \"scpoe\""},
-      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": "s3cr3t-value"},
-                      {"name": "a", "scope": "metrics", "token": "other"}]})",
+      {File(R"({"name": "a", "token_sha256": ")" + std::string(kTokASha256) + R"("})"),
+       "\"scope\""},
+      {File(R"({"name": "a", "scope": "metrics"})"), "\"token_sha256\""},
+      {File(R"({"name": "a", "scope": "metrics", "token": "tok-a"})"),
+       "unknown key \"token\""},
+      {File(Entry("", "metrics", kTokASha256)), "\"name\""},
+      {File(Entry("a", "metrics", "abc")), "64 lowercase hex"},
+      {File(Entry("a", "metrics", upper_hex)), "64 lowercase hex"},
+      {File(Entry("a", "metric", kTokASha256)), "unknown scope \"metric\""},
+      {File(Entry("a", "metrics", kTokASha256) + "," +
+            Entry("a", "metrics", kTokBSha256)),
        "duplicate name \"a\""},
-      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": "s3cr3t-value"},
-                      {"name": "b", "scope": "metrics", "token": "s3cr3t-value"}]})",
+      {File(Entry("a", "metrics", kTokASha256) + "," +
+            Entry("b", "metrics", kTokASha256)),
        "same token as \"a\""},
-      {R"({"tokens": [{"name": "a", "scope": "metrics", "token": "cluster-token"}]})",
-       "cluster's own token"},
+      {File(Entry("a", "metrics", kClusterTokenSha256)), "cluster's own token"},
   };
   for (const auto &c : cases) {
     auto result = ParseAdditionalTokens(c.json, AuthenticationToken("cluster-token"));
@@ -625,11 +644,19 @@ TEST(ParseAdditionalTokensTest, RejectsInvalidConfigWithoutLeakingTokens) {
     EXPECT_TRUE(result.tokens.empty()) << c.json;
     EXPECT_NE(result.error_message.find(c.expected_error_substring), std::string::npos)
         << c.json << " -> " << result.error_message;
-    EXPECT_EQ(result.error_message.find(kSecret), std::string::npos)
-        << c.json << " -> " << result.error_message;
     EXPECT_EQ(result.error_message.find("cluster-token"), std::string::npos)
         << c.json << " -> " << result.error_message;
   }
+}
+
+TEST(ParseAdditionalTokensTest, RawTokenKeyErrorPointsToTokenSha256) {
+  auto result = ParseAdditionalTokens(
+      File(R"({"name": "a", "scope": "metrics", "token": "tok-a"})"),
+      AuthenticationToken("cluster-token"));
+  EXPECT_NE(result.error_message.find("token_sha256"), std::string::npos)
+      << result.error_message;
+  EXPECT_EQ(result.error_message.find("tok-a"), std::string::npos)
+      << result.error_message;
 }
 
 TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensUnsetMeansNone) {
@@ -642,8 +669,7 @@ TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensUnsetMeansNone) {
 TEST_F(AuthenticationTokenLoaderTest, AdditionalTokensLoadFromFile) {
   set_env_var("RAY_AUTH_TOKEN", "cluster-token");
   const std::string path = get_temp_token_path() + "_additional.json";
-  write_token_file(
-      path, R"({"tokens": [{"name": "pm", "scope": "metrics", "token": "tok-b"}]})");
+  write_token_file(path, File(Entry("pm", "metrics", kTokBSha256)));
   set_env_var("RAY_AUTH_ADDITIONAL_TOKENS_PATH", path.c_str());
 
   auto result = AuthenticationTokenLoader::instance().GetAdditionalTokens();

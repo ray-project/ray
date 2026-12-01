@@ -78,8 +78,14 @@ RayServerBidiReactor::RayServerBidiReactor(
 
     const std::string_view header(it->second.data(), it->second.length());
 
-    if (auth_token_validator_.ValidateToken(auth_token_, header) !=
-        ray::rpc::TokenValidationResult::kValid) {
+    const auto validation = auth_token_validator_.ValidateToken(
+        auth_token_, header, ray::rpc::AuthenticationScope::kFullAccess, "ray syncer");
+    if (validation == ray::rpc::TokenValidationResult::kPermissionDenied) {
+      Finish(grpc::Status(grpc::StatusCode::PERMISSION_DENIED,
+                          "The authentication token's scope does not allow the syncer"));
+      return;
+    }
+    if (validation != ray::rpc::TokenValidationResult::kValid) {
       RAY_LOG(WARNING) << "Invalid bearer token in syncer connection from node "
                        << NodeID::FromBinary(GetRemoteNodeID());
       Finish(grpc::Status(grpc::StatusCode::UNAUTHENTICATED, "Invalid bearer token"));

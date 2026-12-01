@@ -14,6 +14,7 @@
 
 #include "ray/rpc/authentication/authentication_token_loader.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,10 +23,13 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_split.h"
 #include "nlohmann/json.hpp"
+#include "openssl/mem.h"
 #include "openssl/rand.h"
+#include "openssl/sha.h"
 #include "ray/common/constants.h"
 #include "ray/common/ray_config.h"
 #include "ray/rpc/authentication/authentication_mode.h"
@@ -484,6 +488,19 @@ std::string AuthenticationTokenLoader::TrimWhitespace(const std::string &str) {
   return trimmed_str;
 }
 
+std::string TokenSha256(std::string_view token) {
+  std::string digest(SHA256_DIGEST_LENGTH, '\0');
+  SHA256(reinterpret_cast<const uint8_t *>(token.data()),
+         token.size(),
+         reinterpret_cast<uint8_t *>(digest.data()));
+  return digest;
+}
+
+bool AdditionalToken::MatchesDigest(const std::string &digest) const {
+  return digest.size() == sha256.size() &&
+         CRYPTO_memcmp(digest.data(), sha256.data(), sha256.size()) == 0;
+}
+
 AdditionalTokensLoadResult ParseAdditionalTokens(
     const std::string &json_text, const AuthenticationToken &cluster_token) {
   auto fail = [](std::string message) {
@@ -523,12 +540,13 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
       return fail(where + " must be an object with \"name\", \"scope\" and \"token\"");
     }
     for (const auto &[key, value] : entry.items()) {
-      if (key != "name" && key != "scope" && key != "token") {
+      if (key != "name" && key != "scope" && key != "token_sha256") {
         return fail(where + " has unknown key \"" + key +
-                    "\"; allowed keys are \"name\", \"scope\" and \"token\"");
+                    "\"; allowed keys are \"name\", \"scope\" and \"token_sha256\" "
+                    "(the token's SHA-256 as 64 lowercase hex characters)");
       }
     }
-    for (const char *key : {"name", "scope", "token"}) {
+    for (const char *key : {"name", "scope", "token_sha256"}) {
       if (!entry.contains(key) || !entry[key].is_string() ||
           entry[key].get_ref<const std::string &>().empty()) {
         return fail(where + " needs a non-empty string \"" + key + "\"");
@@ -536,17 +554,25 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
     }
     const std::string &name = entry["name"].get_ref<const std::string &>();
     const std::string &scope = entry["scope"].get_ref<const std::string &>();
-    AdditionalToken token{
-        name,
-        AuthenticationScope::kFullAccess,
-        AuthenticationToken(entry["token"].get_ref<const std::string &>())};
+    const std::string &sha256_hex = entry["token_sha256"].get_ref<const std::string &>();
+    AdditionalToken token{name, AuthenticationScope::kFullAccess, ""};
     if (scope == "metrics") {
       token.scope = AuthenticationScope::kMetrics;
     } else if (scope != "full-access") {
       return fail(where + " (\"" + name + "\") has unknown scope \"" + scope +
                   "\"; use \"full-access\" or \"metrics\"");
     }
-    if (token.token.Equals(cluster_token)) {
+    const bool is_lowercase_hex =
+        sha256_hex.size() == 64 &&
+        std::all_of(sha256_hex.begin(), sha256_hex.end(), [](char c) {
+          return absl::ascii_isdigit(c) || (c >= 'a' && c <= 'f');
+        });
+    if (!is_lowercase_hex || !absl::HexStringToBytes(sha256_hex, &token.sha256)) {
+      return fail(where + " (\"" + name +
+                  "\") needs \"token_sha256\" as 64 lowercase hex characters");
+    }
+    if (!cluster_token.empty() &&
+        token.MatchesDigest(TokenSha256(cluster_token.GetRawValue()))) {
       return fail("\"" + name + "\" holds the cluster's own token, which always has " +
                   "full access; remove it from the file");
     }
@@ -554,7 +580,7 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
       if (earlier.name == name) {
         return fail(where + " has a duplicate name \"" + name + "\"");
       }
-      if (earlier.token.Equals(token.token)) {
+      if (earlier.MatchesDigest(token.sha256)) {
         return fail("\"" + name + "\" holds the same token as \"" + earlier.name + "\"");
       }
     }

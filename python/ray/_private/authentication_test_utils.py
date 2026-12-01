@@ -8,7 +8,12 @@ from typing import Dict, Optional
 
 from ray._raylet import AuthenticationTokenLoader, Config
 
-_AUTH_ENV_VARS = ("RAY_AUTH_MODE", "RAY_AUTH_TOKEN", "RAY_AUTH_TOKEN_PATH")
+_AUTH_ENV_VARS = (
+    "RAY_AUTH_MODE",
+    "RAY_AUTH_TOKEN",
+    "RAY_AUTH_TOKEN_PATH",
+    "RAY_AUTH_ADDITIONAL_TOKENS_PATH",
+)
 _DEFAULT_AUTH_TOKEN_RELATIVE_PATH = Path(".ray") / "auth_token"
 
 

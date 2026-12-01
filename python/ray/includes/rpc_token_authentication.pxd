@@ -30,6 +30,14 @@ cdef extern from "ray/rpc/authentication/authentication_token_loader.h" namespac
         string error_message
         c_bool hasError()
 
+    cdef enum CAuthenticationScope "ray::rpc::AuthenticationScope":
+        AUTHENTICATION_SCOPE_FULL_ACCESS "ray::rpc::AuthenticationScope::kFullAccess"
+        AUTHENTICATION_SCOPE_METRICS "ray::rpc::AuthenticationScope::kMetrics"
+
+    cdef cppclass CAdditionalTokensLoadResult "ray::rpc::AdditionalTokensLoadResult":
+        string error_message
+        c_bool hasError()
+
     cdef cppclass CAuthenticationTokenLoader "ray::rpc::AuthenticationTokenLoader":
         @staticmethod
         CAuthenticationTokenLoader& instance()
@@ -37,6 +45,7 @@ cdef extern from "ray/rpc/authentication/authentication_token_loader.h" namespac
         shared_ptr[const CAuthenticationToken] GetToken(c_bool ignore_auth_mode)
         CTokenLoadResult TryLoadToken(c_bool ignore_auth_mode)
         string CreateTokenIfMissing()
+        shared_ptr[const CAdditionalTokensLoadResult] GetAdditionalTokens()
 
 cdef extern from "ray/rpc/authentication/authentication_token_validator.h" namespace "ray::rpc" nogil:
     cdef enum CTokenValidationResult "ray::rpc::TokenValidationResult":
@@ -47,4 +56,4 @@ cdef extern from "ray/rpc/authentication/authentication_token_validator.h" names
     cdef cppclass CAuthenticationTokenValidator "ray::rpc::AuthenticationTokenValidator":
         @staticmethod
         CAuthenticationTokenValidator& instance()
-        CTokenValidationResult ValidateToken(const shared_ptr[const CAuthenticationToken]& expected_token, const string& provided_metadata)
+        CTokenValidationResult ValidateToken(const shared_ptr[const CAuthenticationToken]& expected_token, const string& provided_metadata, CAuthenticationScope required_scope, const string& endpoint)

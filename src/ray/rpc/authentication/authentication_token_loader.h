@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/synchronization/mutex.h"
@@ -43,13 +44,21 @@ enum class AuthenticationScope {
   kMetrics,
 };
 
+/// SHA-256 digest (32 raw bytes) of a raw token value.
+std::string TokenSha256(std::string_view token);
+
 /// A token from the RAY_AUTH_ADDITIONAL_TOKENS_PATH file, accepted on top of the
-/// cluster's own token but never sent.
+/// cluster's own token but never sent. The file holds only the token's SHA-256, so
+/// job code, which can read the file, can't recover a token that opens other clusters.
 struct AdditionalToken {
   /// Identifies the token in logs, which never show its value.
   std::string name;
   AuthenticationScope scope;
-  AuthenticationToken token;
+  /// 32 raw bytes.
+  std::string sha256;
+
+  /// Constant-time comparison against a TokenSha256() result.
+  bool MatchesDigest(const std::string &digest) const;
 };
 
 /// Either the additional tokens or an error message (not both).
@@ -61,9 +70,10 @@ struct AdditionalTokensLoadResult {
 };
 
 /// Parse the RAY_AUTH_ADDITIONAL_TOKENS_PATH file content:
-/// {"tokens": [{"name": str, "scope": "full-access"|"metrics", "token": str}, ...]}.
-/// Every field is required, unknown keys, duplicate names or tokens, and a token equal
-/// to cluster_token are errors, and error messages never contain a token value.
+/// {"tokens": [{"name": str, "scope": "full-access"|"metrics",
+///              "token_sha256": <64 lowercase hex chars>}, ...]}.
+/// Every field is required, and unknown keys, duplicate names or hashes, and the hash
+/// of cluster_token are errors.
 AdditionalTokensLoadResult ParseAdditionalTokens(
     const std::string &json_text, const AuthenticationToken &cluster_token);
 

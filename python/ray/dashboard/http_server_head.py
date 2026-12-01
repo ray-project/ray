@@ -221,7 +221,13 @@ class HttpServerDashboardHead:
                 )
 
             # Validate the token
-            if not auth_utils.validate_request_token(auth_header):
+            check = auth_utils.check_request_token(auth_header, req.path)
+            if check == auth_utils.TokenCheckResult.PERMISSION_DENIED:
+                return aiohttp.web.Response(
+                    status=403,
+                    text=authentication_constants.TOKEN_SCOPE_FORBIDDEN_MESSAGE,
+                )
+            if check != auth_utils.TokenCheckResult.VALID:
                 return aiohttp.web.Response(
                     status=403,
                     text="Forbidden: Invalid authentication token",

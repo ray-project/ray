@@ -4,7 +4,7 @@ import threading
 from http.cookies import CookieError, SimpleCookie
 from socketserver import ThreadingMixIn
 from types import ModuleType
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from ray._private.authentication import (
@@ -40,7 +40,11 @@ def get_token_auth_middleware(
         whitelisted_path_prefixes: List of path prefixes that don't require authentication
     Returns:
         An aiohttp middleware function
+
+    Raises:
+        AuthenticationError: The RAY_AUTH_ADDITIONAL_TOKENS_PATH file is invalid.
     """
+    auth_utils.raise_if_additional_tokens_invalid()
 
     @aiohttp_module.web.middleware
     async def token_auth_middleware(request, handler):
@@ -98,7 +102,12 @@ def get_token_auth_middleware(
                 status=401, text="Unauthorized: Missing authentication token"
             )
 
-        if not auth_utils.validate_request_token(auth_header):
+        check = auth_utils.check_request_token(auth_header, request.path)
+        if check == auth_utils.TokenCheckResult.PERMISSION_DENIED:
+            return aiohttp_module.web.Response(
+                status=403, text=authentication_constants.TOKEN_SCOPE_FORBIDDEN_MESSAGE
+            )
+        if check != auth_utils.TokenCheckResult.VALID:
             return aiohttp_module.web.Response(
                 status=403, text="Forbidden: Invalid authentication token"
             )
@@ -108,13 +117,23 @@ def get_token_auth_middleware(
     return token_auth_middleware
 
 
-def get_token_auth_wsgi_app(app):
+def get_token_auth_wsgi_app(app: Callable) -> Callable:
     """Wrap a metrics WSGI app so it requires the token when token auth is on,
     unless RAY_AUTH_SKIP_METRICS is set.
 
-    Accepts the same token sources as the dashboard. A missing token gets 401
-    with ``WWW-Authenticate: Bearer``, a wrong one 403.
+    Accepts the same token sources as the dashboard, and metrics-scope tokens. A
+    missing token gets 401 with ``WWW-Authenticate: Bearer``, a wrong one 403.
+
+    Args:
+        app: The metrics WSGI app to wrap.
+
+    Returns:
+        The wrapping WSGI app.
+
+    Raises:
+        AuthenticationError: The RAY_AUTH_ADDITIONAL_TOKENS_PATH file is invalid.
     """
+    auth_utils.raise_if_additional_tokens_invalid()
 
     def token_auth_app(environ, start_response):
         if (
@@ -145,7 +164,12 @@ def get_token_auth_wsgi_app(app):
             )
             return [b"Unauthorized: Missing authentication token"]
 
-        if not auth_utils.validate_request_token(auth_header):
+        if (
+            auth_utils.check_request_token(
+                auth_header, environ.get("PATH_INFO", ""), metrics_scope=True
+            )
+            != auth_utils.TokenCheckResult.VALID
+        ):
             start_response("403 Forbidden", [("Content-Type", "text/plain")])
             return [b"Forbidden: Invalid authentication token"]
 
@@ -240,6 +264,9 @@ def format_authentication_http_error(status: int, body: str) -> Optional[str]:
     # which the one message covers, so the body would only repeat it.
     if status == 401:
         return authentication_constants.TOKEN_AUTH_ERROR_MESSAGE
+
+    if status == 403 and body == authentication_constants.TOKEN_SCOPE_FORBIDDEN_MESSAGE:
+        return body
 
     if status == 403:
         return "Authentication failed: {body}\n\n{details}".format(

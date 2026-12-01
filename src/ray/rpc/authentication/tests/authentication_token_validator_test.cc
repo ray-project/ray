@@ -35,9 +35,12 @@ class AuthenticationTokenValidatorTest : public ::testing::Test {
     const char *tmpdir = std::getenv("TEST_TMPDIR");
     tokens_path_ = std::string(tmpdir != nullptr ? tmpdir : "/tmp") +
                    "/ray_additional_tokens_validator_test.json";
+    // SHA-256 hex digests of "operator-token" and "metrics-token".
     std::ofstream(tokens_path_) << R"({"tokens": [
-        {"name": "operator", "scope": "full-access", "token": "operator-token"},
-        {"name": "podmonitor", "scope": "metrics", "token": "metrics-token"}]})";
+        {"name": "operator", "scope": "full-access", "token_sha256":
+         "0850123315d21ab90f4f7236408a52ef6dbd6a02a6550e5c10dc73f4d993680e"},
+        {"name": "podmonitor", "scope": "metrics", "token_sha256":
+         "eb5a63e42b6b498364b3f10d5c3bb71cd8c7a7a9ad16524875557fa2e52f5d41"}]})";
     ray::SetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", tokens_path_);
     AuthenticationTokenLoader::instance().ResetCache();
     cluster_token_ = AuthenticationTokenLoader::instance().GetToken();

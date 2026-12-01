@@ -9,7 +9,13 @@ from ray.includes.rpc_token_authentication cimport (
     CAuthenticationTokenLoader,
     CAuthenticationTokenValidator,
     CTokenLoadResult,
+    CAdditionalTokensLoadResult,
+    CAuthenticationScope,
+    CTokenValidationResult,
+    AUTHENTICATION_SCOPE_FULL_ACCESS,
+    AUTHENTICATION_SCOPE_METRICS,
     TOKEN_VALIDATION_VALID,
+    TOKEN_VALIDATION_PERMISSION_DENIED,
 )
 from ray._private.authentication.authentication_constants import AUTHORIZATION_HEADER_NAME
 import logging
@@ -47,27 +53,57 @@ def is_k8s_token_auth_enabled():
     return IsK8sTokenAuthEnabled()
 
 
-def validate_authentication_token(provided_metadata: str) -> bool:
-    """Validate provided authentication token.
+def check_authentication_token(
+    provided_metadata: str, metrics_scope: bool, endpoint: str
+) -> str:
+    """Check a provided authentication token against the endpoint's required scope.
 
-    For TOKEN mode, compares against the expected token.
-    If K8S auth is enabled, validates against the Kubernetes API.
+    For TOKEN mode, compares against the cluster token, which has full access, and
+    the RAY_AUTH_ADDITIONAL_TOKENS_PATH tokens. If K8S auth is enabled, validates
+    against the Kubernetes API.
 
     Args:
-        provided_metadata: Full authorization header value (e.g., "Bearer <token>")
+        provided_metadata: Full authorization header value (e.g., "Bearer <token>").
+        metrics_scope: Whether the endpoint only serves metrics, so a metrics-scope
+            token may reach it.
+        endpoint: Names the endpoint in the log line for a rejected scope.
 
     Returns:
-        bool: True if token is valid, False otherwise
+        "valid", "unauthenticated" or "permission_denied".
     """
     cdef shared_ptr[const CAuthenticationToken] expected_ptr
+    cdef CAuthenticationScope scope = (
+        AUTHENTICATION_SCOPE_METRICS if metrics_scope
+        else AUTHENTICATION_SCOPE_FULL_ACCESS
+    )
+    cdef CTokenValidationResult result
 
     if get_authentication_mode() == CAuthenticationMode.TOKEN and not is_k8s_token_auth_enabled():
         expected_ptr = CAuthenticationTokenLoader.instance().GetToken(False)
         if not expected_ptr:
-            return False
+            return "unauthenticated"
 
-    return CAuthenticationTokenValidator.instance().ValidateToken(
-        expected_ptr, provided_metadata.encode()) == TOKEN_VALIDATION_VALID
+    result = CAuthenticationTokenValidator.instance().ValidateToken(
+        expected_ptr, provided_metadata.encode(), scope, endpoint.encode())
+    if result == TOKEN_VALIDATION_VALID:
+        return "valid"
+    if result == TOKEN_VALIDATION_PERMISSION_DENIED:
+        return "permission_denied"
+    return "unauthenticated"
+
+
+def load_additional_authentication_tokens() -> None:
+    """Load the RAY_AUTH_ADDITIONAL_TOKENS_PATH file so a server fails at startup,
+    not on its first request, when the file is invalid.
+
+    Raises:
+        AuthenticationError: The file can't be read or is invalid.
+    """
+    cdef shared_ptr[const CAdditionalTokensLoadResult] result = \
+        CAuthenticationTokenLoader.instance().GetAdditionalTokens()
+    if result.get().hasError():
+        from ray.exceptions import AuthenticationError
+        raise AuthenticationError(result.get().error_message.decode('utf-8'))
 
 
 class AuthenticationTokenLoader:

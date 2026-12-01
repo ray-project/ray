@@ -1,11 +1,14 @@
+import enum
+
 from ray._common.utils import env_bool
 
 try:
     from ray._raylet import (
         AuthenticationMode,
+        check_authentication_token,
         get_authentication_mode,
         is_k8s_token_auth_enabled as _is_k8s_token_auth_enabled,
-        validate_authentication_token,
+        load_additional_authentication_tokens,
     )
 
     _RAYLET_AVAILABLE = True
@@ -37,21 +40,41 @@ def is_metrics_auth_skipped() -> bool:
     return env_bool("RAY_AUTH_SKIP_METRICS", False)
 
 
-def validate_request_token(auth_header: str) -> bool:
-    """Validate the Authorization header from an HTTP request.
+class TokenCheckResult(enum.Enum):
+    VALID = "valid"
+    # Missing, malformed or unknown token.
+    UNAUTHENTICATED = "unauthenticated"
+    # A known token whose scope doesn't cover the endpoint.
+    PERMISSION_DENIED = "permission_denied"
+
+
+def check_request_token(
+    auth_header: str, endpoint: str, metrics_scope: bool = False
+) -> TokenCheckResult:
+    """Check the Authorization header of a request against the endpoint's scope.
 
     Args:
-        auth_header: The Authorization header value (e.g., "Bearer <token>")
+        auth_header: The Authorization header value (e.g., "Bearer <token>").
+        endpoint: Names the endpoint in the log line for a rejected scope.
+        metrics_scope: Whether the endpoint only serves metrics, so a metrics-scope
+            token may reach it.
 
     Returns:
-        bool: True if token is valid, False otherwise
+        VALID, UNAUTHENTICATED for a missing or unknown token, or PERMISSION_DENIED
+        for a known token whose scope doesn't cover the endpoint.
     """
     if not _RAYLET_AVAILABLE or not auth_header:
-        return False
+        return TokenCheckResult.UNAUTHENTICATED
+    return TokenCheckResult(
+        check_authentication_token(auth_header, metrics_scope, endpoint)
+    )
 
-    # validate_authentication_token expects full "Bearer <token>" format
-    # and performs equality comparison via C++ layer
-    return validate_authentication_token(auth_header)
+
+def raise_if_additional_tokens_invalid() -> None:
+    """Raise AuthenticationError when the RAY_AUTH_ADDITIONAL_TOKENS_PATH file is
+    invalid, so a server fails at startup instead of on its first request."""
+    if _RAYLET_AVAILABLE and is_token_auth_enabled():
+        load_additional_authentication_tokens()
 
 
 def get_authentication_mode_name(mode: AuthenticationMode) -> str:
