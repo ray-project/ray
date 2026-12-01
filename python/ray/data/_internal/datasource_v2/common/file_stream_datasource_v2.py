@@ -4,8 +4,7 @@ formats.
 Each file is one read unit, read whole. The schema is the format's data
 columns, the partition columns found in the sampled paths, and the
 synthesized columns (``path`` for ``include_paths``). No file is opened while
-planning: read tasks are sized by bytes on disk unless a format supplies its
-own estimator.
+planning: read tasks are sized by bytes on disk.
 """
 
 from __future__ import annotations
@@ -43,9 +42,6 @@ from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     FilePartitioner,
     PartitionHints,
 )
-from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
-    InMemorySizeEstimator,
-)
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
@@ -78,8 +74,7 @@ class FileStreamDatasourceV2(FileDataSourceV2):
 
     Subclass it with the format's name, implement :meth:`_infer_file_schema`
     for its data columns and :meth:`create_scanner` for its scanner, built on
-    :meth:`_scanner_kwargs`. Override :meth:`_in_memory_size_estimator` when
-    decoded rows are much larger than the bytes on disk.
+    :meth:`_scanner_kwargs`.
     """
 
     def __init__(
@@ -149,10 +144,6 @@ class FileStreamDatasourceV2(FileDataSourceV2):
             ignore_missing_paths=self._ignore_missing_paths, keep_empty_files=True
         )
 
-    def _in_memory_size_estimator(self) -> InMemorySizeEstimator:
-        """Size read tasks by bytes on disk, as V1 does, without opening files."""
-        return OnDiskSizeEstimator()
-
     @override
     def get_file_partitioner(
         self, *, hints: Optional[PartitionHints] = None
@@ -162,7 +153,8 @@ class FileStreamDatasourceV2(FileDataSourceV2):
         if DataContext.get_current().execution_options.preserve_order:
             # One bucket fills in listing order; several deal files round-robin.
             hints = dataclasses.replace(hints, num_buckets=1)
-        return RoundRobinPartitioner(self._in_memory_size_estimator(), hints=hints)
+        # Sized by bytes on disk, as V1 does, without opening files.
+        return RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
 
     @property
     @override
@@ -171,23 +163,18 @@ class FileStreamDatasourceV2(FileDataSourceV2):
         return True
 
     @abstractmethod
-    def _infer_file_schema(self, sample: Optional[FileManifest]) -> Optional[pa.Schema]:
+    def _infer_file_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
         """Return the schema of the columns the reader decodes from a file.
 
         Partition and synthesized columns are appended by :meth:`infer_schema`.
         A fixed schema needs no file opened; a format whose types depend on the
-        data may read from ``sample``, which lists up to 16 files. Return
-        ``None`` when the types are only known after decoding (variable-shaped
-        tensors): the first read block then defines the dataset schema, and the
-        reader types partition columns from their values.
+        data may read from ``sample``, which lists up to 16 files.
         """
         ...
 
     @override
-    def infer_schema(self, sample: Optional[FileManifest]) -> Optional[pa.Schema]:
+    def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
         schema = self._infer_file_schema(sample)
-        if schema is None:
-            return None
         sample_paths: List[str] = sample.paths.tolist() if sample is not None else []
 
         resolved_partitioning = self.resolve_partitioning(sample)
@@ -226,7 +213,7 @@ class FileStreamDatasourceV2(FileDataSourceV2):
 
     def _scanner_kwargs(
         self,
-        schema: Optional[pa.Schema],
+        schema: pa.Schema,
         filesystem: Optional["FileSystem"],
         options: Dict[str, Any],
     ) -> Dict[str, Any]:
@@ -244,7 +231,7 @@ class FileStreamDatasourceV2(FileDataSourceV2):
     @override
     def create_scanner(
         self,
-        schema: Optional[pa.Schema],
+        schema: pa.Schema,
         filesystem: Optional["FileSystem"] = None,
         **options: Any,
     ) -> "FileStreamScanner":

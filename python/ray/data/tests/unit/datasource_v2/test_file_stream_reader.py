@@ -1,13 +1,18 @@
-"""Unit tests for the shared byte-stream reader, through a minimal format."""
+"""Unit tests for the shared byte-stream reader, scanner and datasource,
+through a minimal format."""
 
+import gzip
+import io
 from pathlib import Path
 from typing import Any, Iterator, List, Optional
 from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
-from pyarrow.fs import FileSystem
+import snappy
+from pyarrow.fs import FileSystem, LocalFileSystem
 
+from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource_v2.common import (
     file_stream_reader as file_stream_reader_mod,
 )
@@ -20,6 +25,10 @@ from ray.data._internal.datasource_v2.common.file_stream_reader import (
 from ray.data._internal.datasource_v2.common.file_stream_scanner import (
     FileStreamScanner,
 )
+from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
+    NonSamplingFileIndexer,
+)
+from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
@@ -28,6 +37,8 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
+
+LINE_SCHEMA = pa.schema([("line", pa.string())])
 
 
 class LineReader(FileStreamReader):
@@ -39,28 +50,21 @@ class LineReader(FileStreamReader):
             yield pa.table({"line": [line]})
 
 
-class ThreadedLineReader(LineReader):
-    num_threads_per_task = 2
-
-
 class LineScanner(FileStreamScanner):
     def create_reader(self) -> LineReader:
         return LineReader(**self._reader_kwargs())
 
 
 class LineDatasource(FileStreamDatasourceV2):
-    """Leaves the schema to the first read block, as a format whose types are
-    only known after decoding would."""
-
     def __init__(self, paths: List[str], **kwargs: Any):
-        super().__init__(paths, name="Lines", **kwargs)
+        super().__init__(paths, name="Line", **kwargs)
 
-    def _infer_file_schema(self, sample: Optional[FileManifest]) -> Optional[pa.Schema]:
-        return None
+    def _infer_file_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
+        return LINE_SCHEMA
 
     def create_scanner(
         self,
-        schema: Optional[pa.Schema],
+        schema: pa.Schema,
         filesystem: Optional[FileSystem] = None,
         **options: Any,
     ) -> LineScanner:
@@ -83,6 +87,18 @@ def _write(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
     return path
+
+
+def _write_bytes(path: Path, content: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def _snappy_stream_compress(data: bytes) -> bytes:
+    out = io.BytesIO()
+    snappy.stream_compress(io.BytesIO(data), out)
+    return out.getvalue()
 
 
 def _manifest(*paths: Path) -> FileManifest:
@@ -172,81 +188,207 @@ def test_reader_bad_file_fails_the_read_after_earlier_files(tmp_path):
         next(tables)
 
 
-def test_reader_threads_keep_manifest_order_and_limit(tmp_path):
-    files = [_write(tmp_path / f"{i}.txt", f"{i}\n") for i in range(5)]
+def test_reader_empty_projection_keeps_the_row_count(tmp_path):
+    path = _write(tmp_path / "a.txt", "a\nb\n")
+    reader = LineScanner(schema=LINE_SCHEMA).prune_columns([]).create_reader()
 
-    rows = _rows(ThreadedLineReader(), *files)
-    limited = list(ThreadedLineReader(limit=2).read(_manifest(*files)))
+    table = pa.concat_tables(list(reader.read(_manifest(path))))
 
-    assert [row["line"] for row in rows] == ["0", "1", "2", "3", "4"]
-    assert pa.concat_tables(limited).column("line").to_pylist() == ["0", "1"]
-
-
-def test_reader_reads_sequentially_under_preserve_order(tmp_path, monkeypatch):
-    files = [_write(tmp_path / f"{i}.txt", f"{i}\n") for i in range(3)]
-    monkeypatch.setattr(
-        DataContext.get_current().execution_options, "preserve_order", True
-    )
-    monkeypatch.setattr(
-        file_stream_reader_mod,
-        "make_async_gen",
-        Mock(side_effect=AssertionError("threads under preserve_order")),
-    )
-
-    rows = _rows(ThreadedLineReader(), *files)
-
-    assert [row["line"] for row in rows] == ["0", "1", "2"]
+    assert table.column_names == [_BATCH_SIZE_PRESERVING_STUB_COL_NAME]
+    assert table.num_rows == 2
 
 
-def test_datasource_may_leave_the_schema_to_the_first_block(tmp_path):
+@pytest.mark.parametrize(
+    "columns",
+    [None, ["path", "year", "line"], ["year"]],
+    ids=["no_projection", "reordered", "partition_only"],
+)
+def test_reader_appends_partition_and_synthesized_columns(tmp_path, columns):
     path = _write(tmp_path / "year=2024" / "a.txt", "a\n")
+    schema = pa.schema(
+        [("line", pa.string()), ("year", pa.int64()), ("path", pa.string())]
+    )
+    reader = LineReader(
+        columns=columns,
+        partitioning=Partitioning(
+            PartitionStyle.HIVE, base_dir=str(tmp_path), field_types={"year": int}
+        ),
+        synthesized_columns=(PathColumn(),),
+        schema=schema,
+    )
+
+    rows = _rows(reader, path)
+
+    expected = {"line": "a", "year": 2024, "path": str(path)}
+    wanted = columns or ["line", "year", "path"]
+    assert rows == [{name: expected[name] for name in wanted}]
+
+
+def test_reader_null_fills_partition_columns_of_root_files(tmp_path):
+    root = _write(tmp_path / "root.txt", "r\n")
+    nested = _write(tmp_path / "year=2024" / "a.txt", "n\n")
+    schema = pa.schema([("line", pa.string()), ("year", pa.string())])
+    reader = LineReader(
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
+        schema=schema,
+    )
+
+    tables = list(reader.read(_manifest(root, nested)))
+
+    assert [table.schema for table in tables] == [schema, schema]
+    assert pa.concat_tables(tables).to_pylist() == [
+        {"line": "r", "year": None},
+        {"line": "n", "year": "2024"},
+    ]
+
+
+def test_reader_rejects_a_partition_field_named_like_a_data_column(tmp_path):
+    path = _write(tmp_path / "line=a" / "a.txt", "a\n")
+    reader = LineReader(
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
+        schema=LINE_SCHEMA,
+    )
+
+    with pytest.raises(ValueError, match="Partition field 'line'"):
+        list(reader.read(_manifest(path)))
+
+
+def test_reader_applies_partition_predicate_before_opening(tmp_path):
+    root = _write(tmp_path / "root.txt", "r\n")
+    nested = _write(tmp_path / "year=2024" / "a.txt", "n\n")
+    opened = []
+
+    class CountingReader(LineReader):
+        def _open_stream(self, path):
+            opened.append(path)
+            return super()._open_stream(path)
+
+    reader = CountingReader(
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
+        partition_predicate=col("year").is_null(),
+        schema=pa.schema([("line", pa.string()), ("year", pa.string())]),
+    )
+
+    assert _rows(reader, root, nested) == [{"line": "r", "year": None}]
+    assert opened == [str(root)]
+
+
+@pytest.mark.parametrize(
+    "suffix, compress, open_stream_args",
+    [
+        pytest.param(".txt.gz", gzip.compress, None, id="gzip_by_extension"),
+        pytest.param(".txt.snappy", _snappy_stream_compress, None, id="snappy_by_ext"),
+        pytest.param(
+            ".txt",
+            _snappy_stream_compress,
+            {"compression": "snappy"},
+            id="snappy_by_open_stream_args",
+        ),
+        pytest.param(".txt.gz", gzip.compress, {"buffer_size": 1}, id="buffer_size"),
+    ],
+)
+def test_reader_decompresses_by_extension_or_open_stream_args(
+    tmp_path, suffix, compress, open_stream_args
+):
+    path = _write_bytes(tmp_path / f"data{suffix}", compress(b"hello\n"))
+
+    rows = _rows(LineReader(open_stream_args=open_stream_args), path)
+
+    assert rows == [{"line": "hello"}]
+
+
+def test_reader_runs_the_pickle_object_gate(tmp_path, monkeypatch):
+    path = _write(tmp_path / "a.txt", "a\n")
+    gate = Mock(side_effect=ValueError("arrow_pickled_object"))
+    monkeypatch.setattr(file_stream_reader_mod, "raise_on_pickle_object_columns", gate)
+
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        list(LineReader().read(_manifest(path)))
+
+
+def test_scanner_options_and_pushdowns_reach_the_reader(tmp_path):
+    kept = _write_bytes(
+        tmp_path / "year=2024" / "a.txt.snappy", _snappy_stream_compress(b"a\n")
+    )
+    dropped = _write(tmp_path / "year=2023" / "b.txt", "b\n")
+    second = _write(tmp_path / "year=2024" / "c.txt", "c\n")
+    schema = pa.schema(
+        [("line", pa.string()), ("year", pa.int64()), ("path", pa.string())]
+    )
+    scanner = (
+        LineScanner(
+            schema=schema,
+            synthesized_columns=(PathColumn(),),
+            partitioning=Partitioning(
+                PartitionStyle.HIVE, base_dir=str(tmp_path), field_names=["year"]
+            ),
+        )
+        .prune_columns(["path", "line"])
+        .push_limit(1)
+        .prune_partitions(col("year") == 2024)
+    )
+
+    pruned = scanner.prune_input_split(_manifest(kept, dropped, second))
+    rows = pa.concat_tables(list(scanner.create_reader().read(pruned))).to_pylist()
+
+    assert scanner.read_schema() == pa.schema(
+        [("path", pa.string()), ("line", pa.string())]
+    )
+    assert pruned.paths.tolist() == [str(kept), str(second)]
+    assert rows == [{"path": str(kept), "line": "a"}]
+
+
+def test_datasource_schema_adds_partition_and_path_columns(tmp_path):
+    sample = FileManifest.construct_manifest(
+        paths=[str(tmp_path / "year=2024" / "missing.txt")],
+        sizes=[1],
+        chunk_metadatas=[None],
+    )
     datasource = LineDatasource(
         [str(tmp_path)],
         partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
         include_paths=True,
     )
 
-    assert datasource.infer_schema(_manifest(path)) is None
-    scanner = datasource.create_scanner(None).prune_columns(["line", "year"])
-    assert scanner.read_schema() is None
-
-    rows = _rows(scanner.create_reader(), path)
-
-    assert rows == [{"line": "a", "year": "2024"}]
+    assert datasource.infer_schema(sample) == pa.schema(
+        [("line", pa.string()), ("year", pa.string()), ("path", pa.string())]
+    )
+    assert LineDatasource([str(tmp_path)]).infer_schema(None) == LINE_SCHEMA
 
 
-def test_reader_types_partition_values_from_field_types_without_a_schema(tmp_path):
-    path = _write(tmp_path / "year=2024" / "a.txt", "a\n")
-    reader = LineReader(
-        partitioning=Partitioning(
-            PartitionStyle.HIVE, base_dir=str(tmp_path), field_types={"year": int}
-        )
+def test_datasource_rejects_a_partition_field_named_like_a_data_column(tmp_path):
+    sample = FileManifest.construct_manifest(
+        paths=[str(tmp_path / "line=a" / "missing.txt")],
+        sizes=[1],
+        chunk_metadatas=[None],
+    )
+    datasource = LineDatasource(
+        [str(tmp_path)],
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
     )
 
-    tables = list(reader.read(_manifest(path)))
-
-    assert tables[0].schema.field("year").type == pa.int64()
-    assert tables[0].to_pylist() == [{"line": "a", "year": 2024}]
+    with pytest.raises(ValueError, match="Partition field 'line'"):
+        datasource.infer_schema(sample)
 
 
-def test_scanner_prunes_by_field_types_without_a_schema(tmp_path):
-    kept = _write(tmp_path / "year=2024" / "a.txt", "a\n")
-    dropped = _write(tmp_path / "year=2023" / "b.txt", "b\n")
-    scanner = LineScanner(
-        schema=None,
-        partitioning=Partitioning(
-            PartitionStyle.HIVE,
-            base_dir=str(tmp_path),
-            field_names=["year"],
-            field_types={"year": int},
-        ),
-    ).prune_partitions(col("year") == 2024)
+def test_datasource_lists_empty_files(tmp_path):
+    empty = _write(tmp_path / "empty.txt", "")
+    indexer = LineDatasource([str(tmp_path)])._get_file_indexer()
+    whole_file_indexer = indexer.as_whole_file_indexer()
+    assert isinstance(indexer, NonSamplingFileIndexer)
+    assert isinstance(whole_file_indexer, NonSamplingFileIndexer)
 
-    pruned = scanner.prune_input_split(_manifest(kept, dropped))
-    rows = pa.concat_tables(list(scanner.create_reader().read(pruned))).to_pylist()
+    listed = [
+        [
+            (info.path, info.size)
+            for info in each.list_file_infos(
+                pa.array([str(tmp_path)]), filesystem=LocalFileSystem()
+            )
+        ]
+        for each in (indexer, whole_file_indexer)
+    ]
 
-    assert pruned.paths.tolist() == [str(kept)]
-    assert rows == [{"line": "a", "year": 2024}]
+    assert listed == [[(str(empty), 0)], [(str(empty), 0)]]
 
 
 if __name__ == "__main__":

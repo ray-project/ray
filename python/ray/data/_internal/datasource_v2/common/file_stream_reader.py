@@ -1,7 +1,7 @@
 """``FileStreamReader``: the shared reader for formats that decode a file as one
 byte stream.
 
-Binary, text, image, NumPy, audio and video files have no row groups to seek
+Binary, image, NumPy, audio and video files have no row groups to seek
 to and no columnar layout for ``pyarrow.dataset`` to scan: a reader opens the
 file as a stream and decodes it from the first byte to the last. This module
 holds everything about such a read that is not the decoding itself. A format
@@ -32,7 +32,6 @@ from pyarrow.fs import FileSystem, HadoopFileSystem, LocalFileSystem
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     _evaluate_path_predicate,
-    partition_value_schema,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
@@ -48,7 +47,6 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 from ray.data._internal.util import (
     infer_compression,
     iterate_with_retry,
-    make_async_gen,
 )
 from ray.data.datasource.partitioning import (
     Partitioning,
@@ -74,18 +72,8 @@ class FileStreamReader(Reader[FileManifest], ABC):
     """Reads each file of a manifest as one byte stream, one file at a time.
 
     Subclass this for a format that decodes a whole file from an open stream
-    and implement :meth:`_read_stream`. Override :meth:`_open_stream` only
-    when the format needs random access instead of a sequential stream.
-
-    Attributes:
-        num_threads_per_task: Files one read task opens at once; ``0`` reads
-            them one after another. Raise it for a format whose files are
-            small and many, as V1's ``ImageDatasource`` did with 8 threads.
-            Tables still come out in manifest order, and ``preserve_order``
-            forces ``0``.
+    and implement :meth:`_read_stream`.
     """
-
-    num_threads_per_task: int = 0
 
     def __init__(
         self,
@@ -130,7 +118,6 @@ class FileStreamReader(Reader[FileManifest], ABC):
             synthesized_columns
         )
         self._schema = schema
-        self._partition_value_schema = partition_value_schema(schema, partitioning)
 
     @abstractmethod
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
@@ -167,46 +154,24 @@ class FileStreamReader(Reader[FileManifest], ABC):
         if remaining is not None and remaining <= 0:
             return
         ctx = DataContext.get_current()
-        paths = [str(path) for path in input_split.paths]
-        paths = [path for path in paths if self._partition_matches(path)]
-        read_paths = partial(self._read_paths, ctx.retried_io_errors)
-        num_threads = (
-            0
-            if ctx.execution_options.preserve_order
-            else min(self.num_threads_per_task, len(paths))
-        )
-        if num_threads > 0:
-            tables = make_async_gen(
-                iter(paths),
-                read_paths,
-                preserve_ordering=True,
-                num_workers=num_threads,
-            )
-        else:
-            tables = read_paths(iter(paths))
-        for table in tables:
-            if remaining is not None:
-                if table.num_rows > remaining:
-                    table = table.slice(0, remaining)
-                remaining -= table.num_rows
-            yield table
-            if remaining is not None and remaining <= 0:
-                return
-
-    def _read_paths(
-        self, retried_io_errors: Sequence[str], paths: Iterator[str]
-    ) -> Iterator[pa.Table]:
-        """Yield the tables of each path in turn, retrying transient errors.
-
-        Each attempt reopens the file and replays its tables from the start;
-        ``iterate_with_retry`` skips the ones already yielded.
-        """
-        for path in paths:
-            yield from iterate_with_retry(
+        for path in input_split.paths:
+            path = str(path)
+            if not self._partition_matches(path):
+                continue
+            # Each attempt reopens the file and replays its tables from the
+            # start; ``iterate_with_retry`` skips the ones already yielded.
+            for table in iterate_with_retry(
                 partial(self._read_file, path),
                 f"read {path}",
-                match=list(retried_io_errors),
-            )
+                match=list(ctx.retried_io_errors),
+            ):
+                if remaining is not None:
+                    if table.num_rows > remaining:
+                        table = table.slice(0, remaining)
+                    remaining -= table.num_rows
+                yield table
+                if remaining is not None and remaining <= 0:
+                    return
 
     def _read_file(self, path: str) -> Iterator[pa.Table]:
         """Yield the finished tables of one file; empty tables are dropped."""
@@ -263,10 +228,7 @@ class FileStreamReader(Reader[FileManifest], ABC):
         values = {name: parsed.get(name) for name in referenced}
         return bool(
             _evaluate_path_predicate(
-                self._partition_predicate,
-                values,
-                self._partition_value_schema,
-                path=path,
+                self._partition_predicate, values, self._schema, path=path
             )
         )
 
@@ -323,10 +285,7 @@ class FileStreamReader(Reader[FileManifest], ABC):
             if wanted is not None and name not in wanted:
                 continue
             table = table.append_column(
-                name,
-                _broadcast_partition_value(
-                    name, value, num_rows, self._partition_value_schema
-                ),
+                name, _broadcast_partition_value(name, value, num_rows, self._schema)
             )
         return table
 
