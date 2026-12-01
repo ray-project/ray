@@ -269,6 +269,68 @@ With token authentication on, Ray's Prometheus metrics endpoints require the tok
 
 To keep the metrics endpoints open while token authentication protects everything else, set `RAY_AUTH_SKIP_METRICS=1` on every node before `ray start`. Scrapers then need no token. The setting has no effect when authentication is disabled.
 
+To give a scraper a token that reaches only the metrics endpoints, add it as a `metrics` token, as described in [Accept additional tokens](#accept-additional-tokens).
+
+(token-auth-additional-tokens)=
+
+## Accept additional tokens
+
+Starting in Ray 2.62, a cluster can accept tokens besides its own. Use them for clients that serve several clusters with one token, such as an operator that submits jobs or a Prometheus scraper. Each additional token has one of two scopes:
+
+- `full-access` reaches every endpoint that accepts the cluster's own token.
+- `metrics` reaches only the Prometheus metrics endpoints.
+
+A `metrics` token sent to any other endpoint gets HTTP 403 with a message about the token's scope. Over gRPC, it gets `PERMISSION_DENIED`, which Ray raises as `ray.exceptions.AuthenticationError` without retrying.
+
+The cluster's own token keeps working with full access. Ray processes and drivers, including `ray.init(address=...)`, must keep using it, because every Ray process checks the calls it receives against its own token. Use additional tokens only in HTTP clients, such as `ray job submit` and Prometheus, and in Ray Client connections to a `ray://` address.
+
+### Create the additional tokens file
+
+List the additional tokens in a JSON file. Each entry holds a name for logs, a scope, and the SHA-256 hash of the token as 64 lowercase hexadecimal characters:
+
+```json
+{
+  "tokens": [
+    {"name": "operator", "scope": "full-access", "token_sha256": "<sha256-of-operator-token>"},
+    {"name": "prometheus", "scope": "metrics", "token_sha256": "<sha256-of-metrics-token>"}
+  ]
+}
+```
+
+The file holds hashes rather than tokens because job code on any node can read it. A raw shared token in the file would let a job on one cluster reach every cluster that accepts that token.
+
+Generate a token and print its hash with the following commands:
+
+```bash
+TOKEN=$(python -c "import secrets; print(secrets.token_hex(32))")
+printf %s "$TOKEN" | sha256sum
+```
+
+Use `printf %s` rather than `echo`, which adds a trailing newline to the hashed value. Give the client the token itself and keep only the hash in the file.
+
+### Point Ray to the file
+
+Set `RAY_AUTH_ADDITIONAL_TOKENS_PATH` to the file's path on every node before `ray start`. Every node serves a metrics endpoint and checks tokens, so each one needs the file:
+
+```bash
+RAY_AUTH_ADDITIONAL_TOKENS_PATH=/etc/ray/additional_tokens.json ray start --head
+```
+
+Ray reads the file once when each process starts. To add or remove a token, edit the file and restart the cluster.
+
+Ray checks the file strictly. A Ray process that finds a problem fails at startup with an error that names the entry. Problems include the following:
+
+- A file that can't be read, isn't valid JSON, or lists no tokens.
+- A missing field, an unknown field, or a scope other than `full-access` or `metrics`.
+- Two entries with the same name or the same hash.
+- An entry whose hash matches the token of the Ray process reading the file.
+
+With `RAY_AUTH_MODE=disabled` or Kubernetes token authentication, Ray logs a warning and ignores the file.
+
+### Use an additional token from a client
+
+A client sends an additional token the same way it sends the cluster's own token. For example, set `RAY_AUTH_TOKEN` for `ray job submit`, or send the token in the `Authorization: Bearer <token>` header from an HTTP client or a Prometheus scrape configuration.
+
 ## Troubleshooting token authentication issues
 
 You might encounter the following problems with token authentication.
