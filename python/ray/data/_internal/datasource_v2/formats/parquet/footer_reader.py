@@ -87,23 +87,6 @@ class ChunkedFile:
     row_groups: Tuple[FileChunk, ...]
 
 
-def _get_prefix_matches(path: str, names: set[str]) -> set[str]:
-    """Return the names that ``path`` equals or is nested under.
-
-    A leaf matches a name outright (a flat column, whose *name* may itself
-    contain dots -- ``sepal.length`` is a real one), or as a descendant of it
-    (``outer.a`` under ``outer``). Splitting the leaf on ``.`` and comparing the
-    first segment gets the nested case right and the dotted-flat-name case
-    silently wrong, so match the whole path first.
-    """
-    return {n for n in names if path == n or path.startswith(f"{n}.")}
-
-
-def _leaf_matches(leaf_path: str, names: set[str]) -> bool:
-    """Whether a Parquet leaf belongs to any of ``names``."""
-    return bool(_get_prefix_matches(leaf_path, names))
-
-
 def _column_leaves(
     columns: list[ColumnSchema], names: Iterable[str]
 ) -> dict[str, list[int]]:
@@ -112,6 +95,8 @@ def _column_leaves(
     for leaf_idx, column in enumerate(columns):
         # A leaf belongs to the longest of its path's dotted prefixes in ``names``,
         # once: a flat ``user.id`` beside a ``user`` column is ``user.id``'s alone.
+        # A flat column's name may itself hold dots (``sepal.length``), so the
+        # whole path is tried first.
         parts = column.path.split(".")
         for end in range(len(parts), 0, -1):
             indices = leaves.get(".".join(parts[:end]))
@@ -124,7 +109,7 @@ def _column_leaves(
 class _FileSizing(NamedTuple):
     """What sizing a file's row groups needs, resolved once per file."""
 
-    size: int  # of the file on disk
+    file_size: int  # the file's bytes on disk
     columns: list[ColumnSchema]  # every leaf, by leaf index
     leaf_indices: list[int]  # the leaves a read task decodes
     column_leaves: list[list[int]]  # each column read, in PyArrow's order, as leaves
@@ -140,11 +125,11 @@ class _FileSizing(NamedTuple):
     read: Read  # the columns it appends
 
 
-# What a row group's leaves the estimator doesn't model add to its decoded size,
-# and so to its peak: this many times their uncompressed bytes, and never less
-# than the floor.
-_UNMODELLED_RATIO = 4
-_UNMODELLED_MIN_BYTES = 12 << 20
+# What a row group's unestimated leaves, those the estimator doesn't model, add to
+# its decoded size, and so to its peak: this many times their uncompressed bytes,
+# and never less than the floor.
+_UNESTIMATED_RATIO = 4
+_UNESTIMATED_MIN_BYTES = 12 << 20
 
 # Sizing a row group from the footer takes about 10 microseconds a leaf. A file
 # with more column chunks to size than this has only its first, middle and last
@@ -201,14 +186,14 @@ class _SizedRates:
         return decoded, math.ceil(max(peak, decoded + self._least_overhead))
 
 
-def _unmodelled_bytes(
+def _unestimated_bytes(
     row_group: RowGroupMetaData, leaf_indices: Collection[int]
 ) -> int:
     """The charge for ``leaf_indices``, the leaves of ``row_group`` left unsized."""
-    uncompressed = sum(
-        row_group.column(leaf_idx).total_uncompressed_size for leaf_idx in leaf_indices
+    uncompressed = _row_group_uncompressed_size(
+        rg_meta=row_group, column_indices=leaf_indices
     )
-    return max(_UNMODELLED_MIN_BYTES, _UNMODELLED_RATIO * uncompressed)
+    return max(_UNESTIMATED_MIN_BYTES, _UNESTIMATED_RATIO * uncompressed)
 
 
 # Half floats are the odd one out: they ride on FIXED_LEN_BYTE_ARRAY, which
@@ -381,10 +366,10 @@ class FooterReader:
     ) -> _FileSizing:
         """Resolve what sizing ``file``'s row groups needs, once per file."""
         path = file.path
-        size = file.size
-        if size is None:
+        file_size = file.size
+        if file_size is None:
             # Ray's listing sizes every file; a row built without one looks it up.
-            size = call_with_retry(
+            file_size = call_with_retry(
                 lambda: self.filesystem.get_file_info(path).size,
                 description=f"size {path}",
                 match=self.retried_io_errors,
@@ -453,10 +438,10 @@ class FooterReader:
                     file_metadata=metadata,
                 )
                 if cast_profiles is None:
-                    # A cast the estimator doesn't model: charge every leaf as unmodelled.
+                    # A cast the estimator doesn't model: charge every leaf as unestimated.
                     profiles = None
         return _FileSizing(
-            size=size,
+            file_size=file_size,
             columns=columns,
             leaf_indices=leaf_indices,
             column_leaves=column_leaves,
@@ -480,10 +465,10 @@ class FooterReader:
         bytes decoding it as a read task does. Both lean high: a read task over its
         estimate is what runs a node out of memory."""
         buffers = 0
-        # The columns Ray appends count for every file, modelled or not.
+        # The columns Ray appends count for every file, estimated or not.
         decoded = estimate_added_columns(row_group=row_group, read=sizing.read)
         if sizing.profiles is None:
-            unmodelled = set(sizing.leaf_indices)
+            unestimated = set(sizing.leaf_indices)
         else:
             leaves = leaf_chunks(
                 row_group=row_group,
@@ -499,36 +484,40 @@ class FooterReader:
                 decode_threads=READER_CPU_COUNT,
             )
             decoded += columns_decoded
-            unmodelled = {j for j in sizing.leaf_indices if j not in leaves}
-            if sizing.pinned_schema is not None:
-                assert sizing.file_schema is not None
-                # Here ``cast_leaves`` is empty unless ``cast_profiles`` was built.
+            unestimated = {j for j in sizing.leaf_indices if j not in leaves}
+            if sizing.cast_leaves:
+                # ``_file_sizing`` resolved all three for the columns the pin retypes.
+                assert (
+                    sizing.cast_profiles is not None
+                    and sizing.file_schema is not None
+                    and sizing.pinned_schema is not None
+                )
                 cast_leaves = {}
                 for name, indices in sizing.cast_leaves.items():
                     cast_leaves[name] = leaf_chunks(
                         row_group=row_group,
-                        leaf_profiles=sizing.cast_profiles or [],
+                        leaf_profiles=sizing.cast_profiles,
                         leaf_indices=indices,
                         size_stats=size_stats,
                     )
                     # A leaf unsized both as stored and as cast is charged once.
-                    unmodelled.update(j for j in indices if j not in cast_leaves[name])
+                    unestimated.update(j for j in indices if j not in cast_leaves[name])
                 decoded += estimate_cast(
                     row_group=row_group,
                     cast_leaves=cast_leaves,
                     file_schema=sizing.file_schema,
                     pinned_schema=sizing.pinned_schema,
                 )
-        if unmodelled:
+        if unestimated:
             # A leaf or cast the estimator doesn't model, such as a dictionary-encoded
             # string with neither SizeStatistics nor a min and max, a view or a struct
             # gaining a field.
-            decoded += _unmodelled_bytes(row_group=row_group, leaf_indices=unmodelled)
+            decoded += _unestimated_bytes(row_group=row_group, leaf_indices=unestimated)
         peak = estimate_row_group_peak(
             row_group=row_group,
             leaf_indices=sizing.leaf_indices,
             row_group_work=decoded + buffers,
-            file_size=sizing.size,
+            file_size=sizing.file_size,
         )
         return decoded, peak
 
@@ -547,17 +536,11 @@ class FooterReader:
         if not columns:
             return _FilterLeaves([], True)
         wanted = set(columns)
-        indices: list[int] = []
-        matched: set[str] = set()
-        has_float_leaf = False
-        for j in range(len(schema)):
-            column = schema.column(j)
-            hits = _get_prefix_matches(column.path, wanted)
-            if hits:
-                matched.update(hits)
-                indices.append(j)
-                has_float_leaf = has_float_leaf or _is_float_leaf(column)
-        return _FilterLeaves(indices, matched == wanted, has_float_leaf)
+        leaf_columns = [schema.column(j) for j in range(len(schema))]
+        leaves = _column_leaves(columns=leaf_columns, names=wanted)
+        indices = sorted(j for found in leaves.values() for j in found)
+        has_float_leaf = any(_is_float_leaf(leaf_columns[j]) for j in indices)
+        return _FilterLeaves(indices, len(leaves) == len(wanted), has_float_leaf)
 
     def _filter_for_file(
         self, path: str, schema: ParquetSchema
@@ -567,11 +550,7 @@ class FooterReader:
             self.partitioning is None and self.logical_schema is None
         ):
             return self.filter, set(self.filter_columns), True
-        values = (
-            self._partition_value_parser(path)
-            if self._partition_value_parser is not None
-            else {}
-        )
+        values = self._partition_values(path)
         split = _split_predicate_by_columns(self._predicate, set(values))
         complete = split.residual_predicate is None
         if split.partition_predicate is not None:

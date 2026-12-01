@@ -1,6 +1,6 @@
 from dataclasses import asdict, dataclass
 from functools import cached_property
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -74,6 +74,16 @@ class FileChunk:
                 else int(metadata["memory_bytes"])
             ),
         )
+
+
+def sum_memory_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
+    """The chunks' ``memory_bytes`` summed; ``None`` unless every one has an estimate."""
+    total = 0
+    for chunk in chunks:
+        if chunk.memory_bytes is None:
+            return None
+        total += chunk.memory_bytes
+    return total
 
 
 # File manifest column names

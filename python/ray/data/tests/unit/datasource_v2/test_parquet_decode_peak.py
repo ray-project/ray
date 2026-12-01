@@ -331,13 +331,13 @@ def _assert_small_row_groups_pay_the_floor(path, **kwargs):
     """Each of ``path``'s four small row groups is charged the floor, once."""
     import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
 
-    charge = _SAFETY_FACTOR * reader._UNMODELLED_MIN_BYTES
+    charge = _SAFETY_FACTOR * reader._UNESTIMATED_MIN_BYTES
     sizes = _peaks(path, **kwargs)
     assert len(sizes) == 4
     assert all(charge < size < charge + (1 << 20) for size in sizes), sizes
 
 
-def test_small_row_groups_of_an_unmodelled_file_pay_the_floor(tmp_path):
+def test_small_row_groups_of_an_unestimated_file_pay_the_floor(tmp_path):
     """A read with an option the estimator doesn't model."""
     path = tmp_path / "f.parquet"
     pq.write_table(_mixed(), path, row_group_size=M // 4)
@@ -379,7 +379,7 @@ def test_small_row_groups_with_a_delta_byte_array_leaf_pay_the_floor(tmp_path):
         ),
     ],
 )
-def test_large_unmodelled_leaves_pay_by_their_uncompressed_bytes(
+def test_large_unestimated_leaves_pay_by_their_uncompressed_bytes(
     tmp_path, monkeypatch, read_schema
 ):
     """Past the floor, the charge is a multiple of the unsized leaves' uncompressed
@@ -400,13 +400,13 @@ def test_large_unmodelled_leaves_pay_by_their_uncompressed_bytes(
     # max its page still leaves the strings unsized.
     pq.write_table(table, path, row_group_size=N, write_statistics=["i"])
     strings = pq.read_metadata(path).row_group(0).column(1).total_uncompressed_size
-    charge = _SAFETY_FACTOR * reader._UNMODELLED_RATIO * strings
-    assert charge > _SAFETY_FACTOR * reader._UNMODELLED_MIN_BYTES
+    charge = _SAFETY_FACTOR * reader._UNESTIMATED_RATIO * strings
+    assert charge > _SAFETY_FACTOR * reader._UNESTIMATED_MIN_BYTES
     (size,) = _peaks(path, read_schema=read_schema)
     assert charge < size < charge + _SAFETY_FACTOR * (12 << 20), (size, charge)
 
 
-def test_unmodelled_file_counts_the_added_columns(tmp_path, monkeypatch):
+def test_unestimated_file_counts_the_added_columns(tmp_path, monkeypatch):
     """A file the estimator doesn't model still pays for a column Ray fills."""
     import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
 

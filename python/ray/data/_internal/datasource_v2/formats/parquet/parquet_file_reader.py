@@ -36,7 +36,9 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
 )
-from ray.data._internal.datasource_v2.formats.parquet.footer_reader import _leaf_matches
+from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
+    _column_leaves,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _fragments_from_row_group_ids,
     _with_io_retry,
@@ -137,14 +139,12 @@ def _estimate_batch_size_from_metadata(
     # (apache/arrow#48138).
     projected_leaf_indices: Optional[List[int]] = None
     if columns is not None:
-        projected_columns = set(columns)
-        projected_leaf_indices = [
-            col_idx
-            for col_idx in range(row_group_meta.num_columns)
-            if _leaf_matches(
-                row_group_meta.column(col_idx).path_in_schema, projected_columns
-            )
-        ]
+        parquet_schema = metadata.schema
+        leaves = _column_leaves(
+            columns=[parquet_schema.column(j) for j in range(len(parquet_schema))],
+            names=columns,
+        )
+        projected_leaf_indices = sorted(j for found in leaves.values() for j in found)
     row_group_uncompressed_size = _row_group_uncompressed_size(
         row_group_meta, projected_leaf_indices
     )

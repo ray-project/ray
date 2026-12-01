@@ -9,7 +9,7 @@ from ``ray.data._internal.util``, so it can be imported from anywhere without
 creating import cycles.
 """
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 import pyarrow as pa
 
@@ -125,7 +125,7 @@ def _has_susceptible_nested_types(schema: pa.Schema) -> bool:
 
 def _row_group_uncompressed_size(
     rg_meta: "pyarrow.parquet.RowGroupMetaData",
-    column_indices: Optional[List[int]] = None,
+    column_indices: Optional[Iterable[int]] = None,
 ) -> int:
     """Total uncompressed byte size of columns in a row group.
 
