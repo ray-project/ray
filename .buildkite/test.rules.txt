@@ -41,14 +41,14 @@
 ! core_doc data_doc ml_doc rllib_doc serve_doc
 ! doc_example
 
-# TEMPORARY (do not merge): run only the macOS and Windows suites for the
+# TEMPORARY (do not merge): run only the Windows suite for the
 # experimental-queue test.
 .rayciversion
-.buildkite/macos/macos.rayci.yml
 .buildkite/windows.rayci.yml
 .buildkite/hooks/pre-command
 ci/pipeline/fix-windows-host-gateway.ps1
-@ macos_wheels windows
+ci/ray_ci/windows/build_base.sh
+@ windows
 ;
 
 # Per-team API reference pages. Editing these can change the documented public

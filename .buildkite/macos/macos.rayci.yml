@@ -7,7 +7,7 @@ steps:
       - core_cpp
       - macos_wheels
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     commands:
       - ./ci/ray_ci/macos/macos_ci.sh run_smoke_test
     depends_on: block-macos-tests
@@ -26,7 +26,7 @@ steps:
       - python_dependencies
       - release_wheels
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     commands:
       - bash ci/ray_ci/macos/macos_ci_build.sh
     depends_on: block-macos-tests
@@ -39,7 +39,7 @@ steps:
       - core_python
       - macos_wheels
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     commands:
       - ./ci/ray_ci/macos/macos_ci.sh run_small_test
     depends_on: block-macos-tests
@@ -51,7 +51,7 @@ steps:
       - core_python
       - macos_wheels
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     commands:
       - ./ci/ray_ci/macos/macos_ci.sh run_medium_test_shard_0
     depends_on: block-macos-tests
@@ -63,7 +63,7 @@ steps:
       - core_python
       - macos_wheels
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     commands:
       - ./ci/ray_ci/macos/macos_ci.sh run_medium_test_shard_1
     depends_on: block-macos-tests
@@ -76,7 +76,7 @@ steps:
       - macos_wheels
       - oss
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     parallelism: 3
     commands:
       - ./ci/ray_ci/macos/macos_ci.sh run_large_test
@@ -90,7 +90,7 @@ steps:
       - dashboard
       - macos_wheels
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     commands:
       - ./ci/ray_ci/macos/macos_ci.sh run_core_dashboard_test
     depends_on: block-macos-tests
@@ -102,7 +102,7 @@ steps:
       - java
       - macos_wheels
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     commands:
       - RAY_INSTALL_JAVA=0 ./ci/ray_ci/macos/macos_ci.sh run_ray_cpp
     depends_on: block-macos-tests
@@ -117,7 +117,7 @@ steps:
       - flaky
       - skip_on_premerge
     job_env: MACOS
-    instance_type: macos-arm64-experimental
+    instance_type: macos-arm64
     soft_fail: true
     commands:
       - ./ci/ray_ci/macos/macos_ci.sh run_flaky_tests
