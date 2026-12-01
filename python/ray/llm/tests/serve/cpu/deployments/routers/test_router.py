@@ -76,6 +76,7 @@ def _new_direct_router(handle=None):
     router._tokenizer = None
     router._llm_config = None
     router._base_model_id = None
+    router._scale_to_zero_cache = {}
     return router
 
 
@@ -268,6 +269,24 @@ class TestDirectStreamingLLMRouter:
             release_lookup.set()
 
         router._pick_replica.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_health_caches_deployment_config(self, deployment_info, monkeypatch):
+        router = _new_direct_router()
+        router._pick_replica = AsyncMock(
+            return_value=("127.0.0.1", 9001, "DeploymentName#replica", None)
+        )
+
+        await router.check_health()
+        await router.check_health()
+        deployment_info.assert_called_once()
+
+        monkeypatch.setattr(router_module, "_SCALE_TO_ZERO_REFRESH_S", 0)
+        deployment_info.side_effect = RuntimeError("controller unavailable")
+        await router.check_health()
+
+        assert deployment_info.call_count == 2
+        assert router._pick_replica.await_count == 3
 
     @pytest.mark.asyncio
     async def test_health_exercises_tokenization(self):

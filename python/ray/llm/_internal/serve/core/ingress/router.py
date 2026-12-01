@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import uuid
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -78,25 +79,59 @@ def _parse_routing_payload(body: bytes) -> Optional[SimpleNamespace]:
     return _get_routing_payload_from_body(_parse_request_body(body))
 
 
+# How long a router reuses a target deployment's scale-to-zero setting.
+_SCALE_TO_ZERO_REFRESH_S = 60.0
+
+
+async def _scales_to_zero(
+    handle: DeploymentHandle, cache: Dict[Tuple[str, str], Tuple[bool, float]]
+) -> bool:
+    """Whether the target deployment scales to zero, refreshed at most once a minute.
+
+    A failed refresh reuses the last value so a slow controller does not fail
+    every router at once. Without a previous value the failure propagates.
+    """
+    key = (handle.app_name, handle.deployment_name)
+    cached = cache.get(key)
+    now = time.monotonic()
+    if cached is not None and now - cached[1] < _SCALE_TO_ZERO_REFRESH_S:
+        return cached[0]
+    try:
+        deployment_info, _ = await asyncio.wait_for(
+            asyncio.to_thread(
+                lambda: _get_global_client().get_deployment_info(
+                    handle.deployment_name, handle.app_name
+                )
+            ),
+            timeout=RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S,
+        )
+    except Exception:
+        if cached is None:
+            raise
+        logger.warning(
+            "Deployment config lookup for %s failed. Reusing the last value.",
+            key,
+            exc_info=True,
+        )
+        return cached[0]
+    autoscaling_config = deployment_info.deployment_config.autoscaling_config
+    scales_to_zero = (
+        autoscaling_config is not None and autoscaling_config.min_replicas == 0
+    )
+    cache[key] = (scales_to_zero, now)
+    return scales_to_zero
+
+
 async def _check_router_health(
     handle: DeploymentHandle,
     route: Callable[[Request], Awaitable[Any]],
+    scale_to_zero_cache: Dict[Tuple[str, str], Tuple[bool, float]],
     model_id: Optional[str] = None,
 ) -> None:
     """Exercise routing without sending an inference request."""
     if not handle.running_replicas_populated():
         return
-
-    deployment_info, _ = await asyncio.wait_for(
-        asyncio.to_thread(
-            lambda: _get_global_client().get_deployment_info(
-                handle.deployment_name, handle.app_name
-            )
-        ),
-        timeout=RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S,
-    )
-    autoscaling_config = deployment_info.deployment_config.autoscaling_config
-    if autoscaling_config is not None and autoscaling_config.min_replicas == 0:
+    if await _scales_to_zero(handle, scale_to_zero_cache):
         return
 
     # A plain prompt also works for tokenizers without a chat template.
@@ -208,6 +243,7 @@ class LLMRouter:
         self._handle: DeploymentHandle = server
         self._llm_config = llm_config
         self._base_model_id = base_model_id
+        self._scale_to_zero_cache: Dict[Tuple[str, str], Tuple[bool, float]] = {}
         self._tokenizer = None
         self._token_sender = None
         # Holds the KVTokenTracker (KV-aware deployments only) so the
@@ -257,6 +293,7 @@ class LLMRouter:
         await _check_router_health(
             self._handle,
             self.route,
+            self._scale_to_zero_cache,
             self._llm_config.model_id
             if self._llm_config is not None
             else self._base_model_id,

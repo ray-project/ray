@@ -14,7 +14,7 @@ import os
 import secrets
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import unquote
 
 from fastapi import FastAPI, Request, status
@@ -181,6 +181,7 @@ class RouterApplication:
             model_id: asyncio.create_task(self._resolve_handle(app_name))
             for model_id, app_name in self._model_applications.items()
         }
+        self._scale_to_zero_cache: Dict[Tuple[str, str], Tuple[bool, float]] = {}
 
     async def check_health(self):
         handles = {
@@ -190,7 +191,9 @@ class RouterApplication:
         }
         await asyncio.gather(
             *(
-                _check_router_health(handle, self.route, model_id)
+                _check_router_health(
+                    handle, self.route, self._scale_to_zero_cache, model_id
+                )
                 for model_id, handle in handles.items()
             )
         )
