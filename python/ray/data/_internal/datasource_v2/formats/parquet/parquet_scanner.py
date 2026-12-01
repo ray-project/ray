@@ -9,9 +9,7 @@ from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
-    combine_predicate_chain,
     combine_predicates,
-    flatten_predicate_chain,
     float_column_names,
     is_parquet_pushdown_safe,
 )
@@ -26,6 +24,10 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data.expressions import Expr, Operation
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_predicate_chain,
+)
 from ray.util.annotations import DeveloperAPI
 
 
@@ -61,15 +63,15 @@ class ParquetScanner(ArrowFileScanner):
         safe: List[Expr] = []
         unsafe: List[Expr] = []
         float_columns = float_column_names(self.schema)
-        for conjunct in flatten_predicate_chain(predicate, Operation.AND):
+        for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
             if is_parquet_pushdown_safe(
                 predicate=conjunct, float_columns=float_columns
             ):
                 safe.append(conjunct)
             else:
                 unsafe.append(conjunct)
-        safe_predicate = combine_predicate_chain(safe, Operation.AND)
-        unsafe_predicate = combine_predicate_chain(unsafe, Operation.AND)
+        safe_predicate = _combine_predicate_chain(safe, Operation.AND)
+        unsafe_predicate = _combine_predicate_chain(unsafe, Operation.AND)
         if safe_predicate is None:
             return self, unsafe_predicate
         scanner, residual = super().push_filters(predicate=safe_predicate)

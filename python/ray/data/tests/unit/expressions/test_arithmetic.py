@@ -10,13 +10,70 @@ This module tests:
 """
 
 import math
+import operator
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
+from hypothesis import example, given, settings, strategies as st
 
 from ray.data._internal.planner.plan_expression.expression_evaluator import eval_expr
 from ray.data.expressions import BinaryExpr, Operation, UDFExpr, col, lit
+
+_OPERATORS = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+    "/": operator.truediv,
+}
+_INT_TYPES = [
+    pa.int8(),
+    pa.int16(),
+    pa.int32(),
+    pa.int64(),
+    pa.uint8(),
+    pa.uint16(),
+    pa.uint32(),
+]
+
+
+@st.composite
+def _column_and_number(draw):
+    """A column, ``+ - * /``, and a number of the column's kind on either side."""
+    symbol = draw(st.sampled_from(list(_OPERATORS)))
+    column_type = draw(st.sampled_from(_INT_TYPES + [pa.float32(), pa.float64()]))
+    if pa.types.is_integer(column_type):
+        info = np.iinfo(column_type.to_pandas_dtype())
+        low, high = int(info.min), int(info.max)
+        if symbol != "/":
+            # Keeps ``x * 300`` inside int64.
+            low, high = max(low, -(2**53)), min(high, 2**53)
+        element = st.integers(low, high)
+        number = draw(st.integers(-300, 300))
+    else:
+        element = st.floats(-1e6, 1e6, width=column_type.bit_width)
+        number = draw(st.floats(-300, 300))
+    values = draw(st.lists(st.one_of(st.none(), element), min_size=1, max_size=5))
+    number_on_left = draw(st.booleans())
+    if symbol == "/":
+        # Python raises on division by zero.
+        if number_on_left:
+            values = [value if value != 0 else 1 for value in values]
+        elif number == 0:
+            number = type(number)(1)
+    return pa.array(values, column_type), symbol, number, number_on_left
+
+
+def _python_answer(symbol, left, right):
+    if left is None or right is None:
+        return None
+    if symbol == "/":
+        # Integers round to float64 first, as in NumPy. Above 2**53 Python's
+        # own ``/`` can differ in the last digit.
+        return float(left) / float(right)
+    return _OPERATORS[symbol](left, right)
+
 
 # ──────────────────────────────────────
 # Basic Arithmetic Operations
@@ -226,6 +283,127 @@ class TestBasicArithmetic:
             pd.Series(expected_values, name=None),
             check_names=False,
         )
+
+    @pytest.mark.parametrize("block_format", ["arrow", "pandas"])
+    @settings(max_examples=300, derandomize=True, deadline=None)
+    @given(case=_column_and_number())
+    def test_arithmetic_with_a_number_matches_python(self, block_format, case):
+        """Arrow and pandas blocks both give Python's answer and result type."""
+        values, symbol, number, number_on_left = case
+        if block_format == "pandas":
+            # NumPy integer columns can't hold nulls.
+            values = values.drop_null()
+        operation = _OPERATORS[symbol]
+        if number_on_left:
+            expr = operation(number, col("x"))
+            expected = [_python_answer(symbol, number, v) for v in values.to_pylist()]
+        else:
+            expr = operation(col("x"), number)
+            expected = [_python_answer(symbol, v, number) for v in values.to_pylist()]
+        table = pa.table({"x": values})
+        block = table if block_format == "arrow" else table.to_pandas()
+        result = eval_expr(expr, block)
+        actual = result.to_pylist() if block_format == "arrow" else result.tolist()
+        assert actual == expected
+        assert [type(value) for value in actual] == [type(value) for value in expected]
+        if symbol == "/":
+            # ``ds.schema()`` reports the plan-time type; both are float64.
+            assert expr.get_type(table.schema) == pa.float64()
+            assert pa.array(result).type == pa.float64()
+
+    @settings(max_examples=100, derandomize=True, deadline=None)
+    @given(
+        symbol=st.sampled_from(["//", "%"]),
+        values=st.lists(st.floats(-1e6, 1e6, width=32), min_size=1, max_size=5),
+        number=st.floats(-300, 300).filter(lambda number: number != 0),
+    )
+    # Widening float32 0.7 to float64 first gives 0.0 and 0.7, not 1.0 and 0.0.
+    @example(symbol="//", values=[0.7], number=0.7)
+    @example(symbol="%", values=[0.7], number=0.7)
+    def test_pandas_floordiv_and_mod_keep_the_column_width(
+        self, symbol, values, number
+    ):
+        """pandas blocks leave ``//`` and ``%`` to NumPy at the column's width."""
+        series = pd.Series(np.array(values, np.float32))
+        operation = operator.floordiv if symbol == "//" else operator.mod
+        result = eval_expr(operation(col("x"), number), pd.DataFrame({"x": series}))
+        pd.testing.assert_series_equal(
+            result, operation(series, number), check_names=False
+        )
+
+    # ── Floor division and modulo on Arrow blocks with negative operands ──
+
+    @pytest.mark.parametrize(
+        "make_expr",
+        [
+            pytest.param(lambda: col("n") // col("m"), id="floordiv_col_col"),
+            pytest.param(lambda: col("n") % col("m"), id="mod_col_col"),
+        ],
+    )
+    def test_arrow_floordiv_mod_match_python_for_negative_ints(self, make_expr):
+        """Integer ``//`` and ``%`` follow Python (floor) semantics on Arrow blocks.
+
+        ``pc.divide`` truncates toward zero for integers, so ``-7 // 2`` used to
+        give ``-3`` and ``-7 % 2`` gave ``-1`` instead of ``-4`` and ``1``.
+        """
+        n = [7, -7, 7, -7, 6, -6, 0, None]
+        m = [2, 2, -2, -2, 3, 3, 5, 2]
+        block = pa.table({"n": n, "m": m})
+        expr = make_expr()
+        result = eval_expr(expr, block).to_pylist()
+        op = (
+            (lambda a, b: a // b)
+            if expr.op == Operation.FLOORDIV
+            else (lambda a, b: a % b)
+        )
+        expected = [None if a is None else op(a, b) for a, b in zip(n, m)]
+        assert result == expected
+
+    def test_arrow_floordiv_mod_literals_with_negative_ints(self):
+        """Literal operands on either side also follow Python semantics."""
+        block = pa.table({"n": [7, -7, 6, -6]})
+        assert eval_expr(col("n") // -2, block).to_pylist() == [-4, 3, -3, 3]
+        assert eval_expr(col("n") % -2, block).to_pylist() == [-1, -1, 0, 0]
+        assert eval_expr(-7 // col("n"), block).to_pylist() == [-1, 1, -2, 1]
+        assert eval_expr(-7 % col("n"), block).to_pylist() == [0, 0, 5, -1]
+
+    def test_arrow_floordiv_by_zero_still_raises(self):
+        block = pa.table({"n": [1, 2], "m": [1, 0]})
+        with pytest.raises(pa.ArrowInvalid):
+            eval_expr(col("n") // col("m"), block)
+
+    @pytest.mark.parametrize("int_type", [pa.int8(), pa.int32(), pa.int64()])
+    def test_arrow_floordiv_mod_match_python_over_small_int_grid(self, int_type):
+        """Every sign combination of small integers agrees with Python."""
+        pairs = [(n, m) for n in range(-9, 10) for m in range(-9, 10) if m != 0]
+        block = pa.table(
+            {
+                "n": pa.array([n for n, _ in pairs], type=int_type),
+                "m": pa.array([m for _, m in pairs], type=int_type),
+            }
+        )
+        floordiv = eval_expr(col("n") // col("m"), block).to_pylist()
+        mod = eval_expr(col("n") % col("m"), block).to_pylist()
+        assert floordiv == [n // m for n, m in pairs]
+        assert mod == [n % m for n, m in pairs]
+
+    def test_to_pyarrow_floordiv_mod_match_python_for_negative_ints(self):
+        """Pushed-down (``to_pyarrow``) expressions agree with Python too."""
+        import pyarrow.dataset as pa_ds
+
+        n = [7, -7, 7, -7, 6, -6, 0]
+        m = [2, 2, -2, -2, 3, 3, 5]
+        dataset = pa_ds.dataset(pa.table({"n": n, "m": m}))
+        result = dataset.to_table(
+            columns={
+                "floordiv": (col("n") // col("m")).to_pyarrow(),
+                "mod": (col("n") % col("m")).to_pyarrow(),
+                "floordiv_lit": (col("n") // -2).to_pyarrow(),
+            }
+        )
+        assert result["floordiv"].to_pylist() == [a // b for a, b in zip(n, m)]
+        assert result["mod"].to_pylist() == [a % b for a, b in zip(n, m)]
+        assert result["floordiv_lit"].to_pylist() == [a // -2 for a in n]
 
 
 # ──────────────────────────────────────

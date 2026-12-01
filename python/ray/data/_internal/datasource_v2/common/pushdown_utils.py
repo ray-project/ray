@@ -1,4 +1,3 @@
-import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, AbstractSet, List, Optional, Set
 
@@ -23,6 +22,10 @@ from ray.data.expressions import (
     Operation,
     PyArrowComputeUDFExpr,
     UnaryExpr,
+)
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_predicate_chain,
 )
 
 if TYPE_CHECKING:
@@ -105,27 +108,6 @@ def combine_predicates(left: Optional[Expr], right: Optional[Expr]) -> Optional[
     if right is None:
         return left
     return left & right
-
-
-def flatten_predicate_chain(predicate: Expr, op: Operation) -> List[Expr]:
-    """Operands of ``predicate``'s top level ``op`` chain, left to right (iterative)."""
-    operands: List[Expr] = []
-    stack = [predicate]
-    while stack:
-        expr = stack.pop()
-        if isinstance(expr, BinaryExpr) and expr.op == op:
-            stack.append(expr.right)
-            stack.append(expr.left)
-        else:
-            operands.append(expr)
-    return operands
-
-
-def combine_predicate_chain(predicates: List[Expr], op: Operation) -> Optional[Expr]:
-    """Fold ``predicates`` into one ``op`` chain, left to right; ``None`` if empty."""
-    if not predicates:
-        return None
-    return functools.reduce(lambda left, right: BinaryExpr(op, left, right), predicates)
 
 
 def append_unique_predicate(predicates: List[Expr], predicate: Expr) -> None:
@@ -330,7 +312,7 @@ def _split_predicate_by_columns(
     data: List[Expr] = []
     partition: List[Expr] = []
     residual: List[Expr] = []
-    for conjunct in flatten_predicate_chain(predicate, Operation.AND):
+    for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
         referenced_cols = set(get_column_references(conjunct))
         if not (referenced_cols & partition_columns):
             # Pure data conjunct (or no column refs).
@@ -341,7 +323,7 @@ def _split_predicate_by_columns(
             # Straddles both kinds (e.g. an ``OR``): must stay a Filter above.
             residual.append(conjunct)
     return _SplitPredicateResult(
-        data_predicate=combine_predicate_chain(data, Operation.AND),
-        partition_predicate=combine_predicate_chain(partition, Operation.AND),
-        residual_predicate=combine_predicate_chain(residual, Operation.AND),
+        data_predicate=_combine_predicate_chain(data, Operation.AND),
+        partition_predicate=_combine_predicate_chain(partition, Operation.AND),
+        residual_predicate=_combine_predicate_chain(residual, Operation.AND),
     )
