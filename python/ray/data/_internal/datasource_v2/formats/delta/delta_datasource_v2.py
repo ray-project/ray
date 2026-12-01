@@ -28,6 +28,9 @@ from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
 from ray.data._internal.datasource_v2.formats.delta.delta_filesystem import (
     make_table_filesystem,
 )
+from ray.data._internal.datasource_v2.formats.delta.delta_partition_filters import (
+    partition_filters_to_expr,
+)
 from ray.data._internal.datasource_v2.formats.delta.delta_scanner import (
     DeltaScanner,
 )
@@ -149,6 +152,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
         include_paths: bool = False,
         shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]] = None,
         version_pinned_by_caller: bool = False,
+        partition_filters: Optional[List[Any]] = None,
     ):
         """Create the datasource.
 
@@ -168,6 +172,14 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
                 table's data files before reading them.
             version_pinned_by_caller: Whether the caller chose the version
                 ``table`` is opened at, rather than the latest one.
+            partition_filters: ``read_delta``'s ``partition_filters``, already
+                checked. The listing reads only the files they select,
+                following ``deltalake``'s rules, as the V1 reader does (see
+                ``delta_partition_filters``).
+
+        Raises:
+            ValueError: For a ``partition_filters`` value that can't be read
+                as its column's type.
         """
         super().__init__(name="DeltaV2", category=DatasourceCategory.DATA_LAKE)
         # Pinned here so every listing task, retry and re-execution reads the
@@ -176,12 +188,17 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             table_uri=table.table_uri,
             version=table.version(),
             storage_options=storage_options,
+            partition_filters=partition_filters,
         )
         self._table_schema = pa.schema(table.schema().to_arrow())
         self._partition_columns: List[str] = list(table.metadata().partition_columns)
         self._partition_schema = pa.schema(
             [self._table_schema.field(name) for name in self._partition_columns]
         )
+        if partition_filters is not None:
+            # Raises here, when the read is created, for a value the listing
+            # couldn't read.
+            partition_filters_to_expr(partition_filters, self._partition_schema)
         self._partitioning = make_partitioning(self._partition_columns)
         self._version_pinned_by_caller = version_pinned_by_caller
         if filesystem is None:
