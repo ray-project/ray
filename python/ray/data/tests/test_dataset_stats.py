@@ -808,6 +808,8 @@ class TestDatasetSummary:
         assert len(min_row) == 1
         assert min_row["id"].iloc[0] == 0
         assert pd.isna(min_row["emb"].iloc[0])
+        emb_type = summary._stats_matching_column_dtype.schema.field("emb").type
+        assert isinstance(emb_type, pa.FixedShapeTensorType)
 
 
 if __name__ == "__main__":
