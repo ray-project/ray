@@ -147,3 +147,49 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # Campaign-owned transient r491 GPU-queue mining battery: fail-soft, reverted after measurement.
+  - label: ':campaign: r491 gpu-large 1'
+    key: campaign-r491-gpu-large-1
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='658346 701741 960370 858469' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r491 gpu-large 2'
+    key: campaign-r491-gpu-large-2
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='180561 395663 849361 860473' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r491 gpu 1'
+    key: campaign-r491-gpu-1
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='234527' bash .buildkite/r256_gpu_probe.sh"
+  - label: ':campaign: r491 gpu 2'
+    key: campaign-r491-gpu-2
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; NAMES='463345' bash .buildkite/r256_gpu_probe.sh"
