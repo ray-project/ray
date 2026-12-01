@@ -1000,12 +1000,10 @@ class DeploymentScheduler:
             )
             fallback_strategy = None
             if label_selector_chain:
-                rest = list(
-                    (
-                        bundle_label_selector
-                        or [{}] * len(scheduling_request.placement_group_bundles)
-                    )[1:]
-                )
+                rest = (
+                    bundle_label_selector
+                    or [{} for _ in scheduling_request.placement_group_bundles]
+                )[1:]
                 bundle_label_selector = [label_selector_chain[0]] + rest
                 fallback_strategy = [
                     {"bundle_label_selector": [selector] + rest}
