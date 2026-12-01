@@ -201,7 +201,7 @@ You can add, remove or update entries under the `applications` field to add, rem
 The in-place update behavior for an application when you resubmit a config is the same as the single-application behavior. For how an application reacts to different config changes, see [Updating a Serve Application](serve-inplace-updates).
 :::
 
-If you delete an application from the config with `serve.delete()`, Serve also removes it from the config that the controller saved, so the application stays deleted if the controller restarts. Remove it from the config file too, or the next `serve deploy` deploys it again.
+If you delete an application with `serve.delete()`, Serve also removes it from the config that the controller saved, so the application stays deleted if the controller restarts. To keep it deleted, also remove it from your config before you submit it again.
 
 
 

@@ -687,6 +687,12 @@ def _two_app_config(config_id: Optional[str] = None) -> ServeDeploySchema:
     )
 
 
+def _restart_controller(client):
+    old_pid = ray.get(client._controller.get_pid.remote())
+    ray.kill(client._controller, no_restart=False)
+    wait_for_condition(lambda: ray.get(client._controller.get_pid.remote()) != old_pid)
+
+
 def test_delete_declarative_app_not_recovered_after_controller_restart(
     serve_instance,
 ):
@@ -698,15 +704,27 @@ def test_delete_declarative_app_not_recovered_after_controller_restart(
     serve.delete("app1")
     assert ray.get(client._controller.get_app_configs.remote()) == {"app2": app2_config}
 
-    old_pid = ray.get(client._controller.get_pid.remote())
-    ray.kill(client._controller, no_restart=False)
-    wait_for_condition(lambda: ray.get(client._controller.get_pid.remote()) != old_pid)
-
+    _restart_controller(client)
     wait_for_condition(check_running, app_name="app2")
     assert "app1" not in serve.status().applications
     assert ray.get(client._controller.get_app_configs.remote()) == {"app2": app2_config}
     details = ray.get(client._controller.get_serve_instance_details.remote())
     assert details["applied_config_id"] == "c1"
+
+
+def test_delete_all_declarative_apps_not_recovered_after_controller_restart(
+    serve_instance,
+):
+    """Deleting every declarative app leaves an empty saved config that recovers."""
+    client = serve_instance
+    client.deploy_apps(_two_app_config(), _blocking=True)
+
+    serve.delete("app1")
+    serve.delete("app2")
+    _restart_controller(client)
+
+    assert serve.status().applications == {}
+    assert ray.get(client._controller.get_app_configs.remote()) == {}
 
 
 def test_delete_declarative_app_does_not_redeploy_other_apps(serve_instance):

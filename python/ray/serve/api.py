@@ -1127,7 +1127,7 @@ def delete(name: str, _blocking: bool = True):
     If the app was deployed from a declarative config (for example, with
     ``serve deploy``), it's also removed from the config saved by the
     controller, so it isn't redeployed when the controller restarts. Remove it
-    from the config file too, or the next ``serve deploy`` deploys it again.
+    from the submitted config too, or the next submission deploys it again.
 
     Args:
         name: Name of the application to delete.

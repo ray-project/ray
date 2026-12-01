@@ -2057,6 +2057,7 @@ class ServeController:
         aren't redeployed from that config after a controller restart. The rest
         of the saved config is left unchanged.
         """
+        names = list(dict.fromkeys(names))
         # Update the saved config before deleting the apps: if the controller
         # crashes in between, recovery applies a config without these apps,
         # which deletes them.
@@ -2078,6 +2079,8 @@ class ServeController:
             return
 
         config_checkpoint = pickle.loads(checkpoint)
+        # Keep `config_id`: it names the last accepted config, which a delete
+        # modifies rather than replaces.
         _, _, _, config_checkpoints_dict, *_ = config_checkpoint
         removed = [name for name in names if name in config_checkpoints_dict]
         if not removed:
@@ -2086,9 +2089,9 @@ class ServeController:
         for name in removed:
             del config_checkpoints_dict[name]
         self.kv_store.put(CONFIG_CHECKPOINT_KEY, pickle.dumps(config_checkpoint))
-        logger.warning(
+        logger.info(
             f"Removed applications {removed} from the saved declarative config. "
-            "Remove them from the config file too, or the next `serve deploy` "
+            "Remove them from the submitted config too, or the next submission "
             "deploys them again."
         )
 
