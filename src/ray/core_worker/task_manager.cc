@@ -501,14 +501,27 @@ std::optional<rpc::ErrorType> TaskManager::ResubmitTask(
       return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_TASK_CANCELLED;
     }
 
-    if (task_entry.spec_.IsStreamingGenerator() &&
-        task_entry.GetStatus() == rpc::TaskStatus::SUBMITTED_TO_WORKER) {
+    const bool is_running_streaming_generator =
+        task_entry.spec_.IsStreamingGenerator() &&
+        task_entry.GetStatus() == rpc::TaskStatus::SUBMITTED_TO_WORKER;
+    if (!is_running_streaming_generator &&
+        task_entry.GetStatus() != rpc::TaskStatus::FINISHED &&
+        task_entry.GetStatus() != rpc::TaskStatus::FAILED) {
+      // Assuming the task retry is already submitted / running.
+      RAY_LOG(DEBUG).WithField(task_id)
+          << "Task is already submitted/running, skipping resubmit";
+      return std::nullopt;
+    }
+
+    // Both paths below run the task again.
+    if (task_entry.spec_.UsesTensorTransport()) {
+      return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY;
+    }
+
+    if (is_running_streaming_generator) {
       if (task_entry.num_retries_left_ == 0) {
         // If the last attempt is in progress.
         return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_MAX_ATTEMPTS_EXCEEDED;
-      }
-      if (task_entry.spec_.UsesTensorTransport()) {
-        return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY;
       }
       // If the task is a running streaming generator, the object may have been created,
       // deleted, and then needed again for recovery. When the current attempt ends, the
@@ -516,14 +529,6 @@ std::optional<rpc::ErrorType> TaskManager::ResubmitTask(
       // doesn't come back through here, so anything that must block the resubmit has to
       // be checked above.
       should_queue_generator_resubmit = true;
-    } else if (task_entry.GetStatus() != rpc::TaskStatus::FINISHED &&
-               task_entry.GetStatus() != rpc::TaskStatus::FAILED) {
-      // Assuming the task retry is already submitted / running.
-      RAY_LOG(DEBUG).WithField(task_id)
-          << "Task is already submitted/running, skipping resubmit";
-      return std::nullopt;
-    } else if (task_entry.spec_.UsesTensorTransport()) {
-      return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY;
     } else {
       // Going to resubmit the task now.
       SetupTaskEntryForResubmit(task_entry);

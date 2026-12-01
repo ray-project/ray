@@ -195,10 +195,6 @@ class TaskSpecification : public MessageWrapper<rpc::TaskSpec> {
   bool ArgIsMove(size_t arg_index) const;
 
   /// Whether any argument or return uses tensor transport.
-  ///
-  /// TODO: This only sees RDT refs in the task spec: args, their object refs,
-  /// and refs nested in inlined args. An RDT ref nested inside an arg that's passed
-  /// through the object store isn't visible here, so that task is still resubmitted.
   bool UsesTensorTransport() const;
 
   ObjectID ReturnId(size_t return_index) const;
