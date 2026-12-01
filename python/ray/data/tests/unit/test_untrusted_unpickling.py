@@ -263,6 +263,41 @@ def test_pickled_column_in_ipc_stream_refused_inside_read(shape):
 
 
 @pytest.mark.parametrize("shape", SHAPES)
+def test_arrow_block_from_bytes_refuses_pickled_column(shape):
+    # ``from_arrow(bytes)`` decodes user-supplied IPC bytes through
+    # ``ArrowBlockAccessor.from_bytes``, outside any datasource read, so the
+    # decode itself must set the forbid flag.
+    from ray.data._internal.arrow_block import ArrowBlockAccessor
+
+    def to_ipc(table: pa.Table) -> bytes:
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+        return sink.getvalue().to_pybytes()
+
+    with pytest.raises(UntrustedUnpicklingError, match="arrow_pickled_object"):
+        ArrowBlockAccessor.from_bytes(
+            to_ipc(pa.table({"col": _nest(shape, _object_array())}))
+        )
+    assert not is_unpickling_forbidden()
+
+    plain = ArrowBlockAccessor.from_bytes(to_ipc(pa.table({"x": [7]})))
+    assert plain.to_arrow().to_pylist() == [{"x": 7}]
+
+
+def test_arrow_block_from_bytes_autoload_env_var(monkeypatch):
+    from ray.data._internal.arrow_block import ArrowBlockAccessor
+
+    monkeypatch.setenv(AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR, "1")
+    table = pa.table({"col": _object_array()})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    block = ArrowBlockAccessor.from_bytes(sink.getvalue().to_pybytes())
+    assert block.to_arrow()["col"][0].as_py() == {"key": "value"}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
 def test_pickled_column_via_c_data_interface_refused_inside_read(shape):
     # Native readers (e.g. Hudi, Lance) hand batches to pyarrow through the
     # Arrow C Data Interface, which also rebuilds the extension type on import.

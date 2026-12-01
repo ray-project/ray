@@ -141,6 +141,50 @@ def test_v1_parquet_read_with_sampling(ray_start_regular_shared, tmp_path):
     assert sorted(r["a"] for r in rows) == [0, 1, 2]
 
 
+def _ipc_bytes(table: pa.Table) -> bytes:
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    return sink.getvalue().to_pybytes()
+
+
+class _Exploit:
+    def __init__(self, marker: str):
+        self._marker = marker
+
+    def __reduce__(self):
+        return (open, (self._marker, "w"))
+
+
+@pytest.mark.parametrize("api", ["from_arrow", "from_arrow_refs"])
+def test_from_arrow_ipc_bytes_pickled_column_refused(
+    ray_start_regular_shared, tmp_path, api
+):
+    # ``from_arrow`` accepts raw Arrow IPC bytes, which are external input like a
+    # file. A stream declaring a pickled-object column is refused at decode.
+    marker = tmp_path / "marker"
+    ext_type = ArrowPythonObjectType()
+    storage = pa.array(
+        [pickle.dumps(_Exploit(str(marker)))], type=ext_type.storage_type
+    )
+    attack = _ipc_bytes(
+        pa.table({"obj": pa.ExtensionArray.from_storage(ext_type, storage)})
+    )
+
+    def build(data: bytes):
+        if api == "from_arrow":
+            return ray.data.from_arrow(data)
+        # pyrefly: ignore[bad-argument-type]  # ray.put's ObjectRef vs ray.types.ObjectRef
+        return ray.data.from_arrow_refs(ray.put(data))
+
+    with pytest.raises(Exception, match="arrow_pickled_object"):
+        build(attack).take_all()
+    assert not marker.exists()
+
+    # Plain IPC bytes still work.
+    assert build(_ipc_bytes(pa.table({"x": [7]}))).take_all() == [{"x": 7}]
+
+
 def test_autoload_env_var_disables_guard_end_to_end(
     ray_start_regular_shared, monkeypatch, tmp_path
 ):
