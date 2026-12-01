@@ -45,6 +45,7 @@ from ray.data.util.expression_utils import (
     _combine_predicate_chain,
     _flatten_predicate_chain,
 )
+
 if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
 
