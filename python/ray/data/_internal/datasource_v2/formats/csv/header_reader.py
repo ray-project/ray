@@ -70,7 +70,9 @@ class HeaderReader:
         """Read one file's header line and return its column names."""
         assert file_info.size is not None
         with self._filesystem.open_input_file(file_info.path) as file:
-            header = read_line_aligned(file, start=0, end=1, file_size=file_info.size)
+            header, _ = read_line_aligned(
+                file, start=0, end=1, file_size=file_info.size
+            )
         return self._file_format.inspect(pa.py_buffer(header)).names
 
 

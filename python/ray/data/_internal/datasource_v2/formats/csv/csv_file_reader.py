@@ -36,6 +36,7 @@ def csv_file_format(
 # Chunk metadata key for a split file's column names, read from its header.
 COLUMN_NAMES_KEY = "column_names"
 
+# Keep copies small while skipping long quote-free runs in few iterations.
 _QUOTE_SCAN_BUFFER_BYTES = 64 * KiB
 _MULTILINE_CSV_HINT = (
     "Pass parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True) "
@@ -165,8 +166,8 @@ class CsvFileReader(LineChunkableFileReader):
 
     A chunk after the first has no header. It is parsed with its file's own
     column names, which ``CsvFileIndexer`` read while listing and stored in
-    the chunk's metadata. By default, the reader rejects chunks ending inside a
-    quoted value before parsing, since pyarrow can accept the incomplete row.
+    the chunk's metadata. By default, the reader rejects boundaries between
+    chunks that fall inside a quoted value. PyArrow handles the final record.
     """
 
     def __init__(
@@ -297,8 +298,8 @@ class CsvFileReader(LineChunkableFileReader):
     def _read_chunk_lines(
         self, fragment_to_read: ReadUnitFragment
     ) -> Optional[memoryview]:
-        lines = super()._read_chunk_lines(fragment_to_read)
-        if lines is None:
+        lines, reaches_eof = self._read_chunk_lines_with_eof(fragment_to_read)
+        if not lines:
             return None
         scan_lines = lines
         if lines[: len(BOM_UTF8)] == BOM_UTF8:
@@ -308,8 +309,10 @@ class CsvFileReader(LineChunkableFileReader):
                 # Arrow strips a BOM from every fragment. Supply a signature
                 # so the field's leading U+FEFF survives parsing.
                 lines = memoryview(BOM_UTF8 + lines)
-        if self._validate_chunk_boundaries and _chunk_ends_in_quoted_value(
-            scan_lines, self._parse_options
+        if (
+            self._validate_chunk_boundaries
+            and not reaches_eof
+            and _chunk_ends_in_quoted_value(scan_lines, self._parse_options)
         ):
             raise ValueError(
                 f"A chunk of CSV file {fragment_to_read.unit.source!r} ends inside "

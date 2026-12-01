@@ -311,7 +311,8 @@ def test_read_csv_v2_preserves_a_bom_in_a_later_chunk(
 ):
     path = tmp_path / "cities.csv"
     # The BOM and the following quote are both part of the unquoted field.
-    cities = ["Shanghai", "\ufeff'Beijing"]
+    # The trailing rows keep the BOM in a chunk whose end is validated.
+    cities = ["Shanghai", "\ufeff'Beijing", "Paris", "Rome"]
     pd.DataFrame({"city": cities}).to_csv(path, index=False, lineterminator="\n")
     monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", str(len(b"city\nShanghai\n")))
 
@@ -319,24 +320,52 @@ def test_read_csv_v2_preserves_a_bom_in_a_later_chunk(
         str(path), partitioning=None, parse_options=pcsv.ParseOptions(quote_char="'")
     ).take_all()
 
-    assert sorted(row["city"] for row in rows) == cities
+    assert sorted(row["city"] for row in rows) == sorted(cities)
 
 
 def test_read_csv_can_skip_chunk_boundary_validation(
     ray_start_regular_shared, tmp_path, datasource_v2, monkeypatch
 ):
-    # PyArrow accepts an unclosed final field at EOF. V2's boundary check
-    # would reject the last chunk; opting out leaves parsing to PyArrow.
-    head = b'city\n"Shanghai, CN"\n'
     path = tmp_path / "cities.csv"
-    path.write_bytes(head + b'"Beijing, CN')
-    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", str(len(head)))
+    pd.DataFrame({"city": ["Shanghai,\nCN", "Beijing, CN"]}).to_csv(
+        path, index=False, lineterminator="\n"
+    )
+    # The first V2 chunk ends at the newline inside the Shanghai field.
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", str(path.read_bytes().index(b"CN")))
     monkeypatch.setenv("RAY_DATA_CSV_HEADER_NUM_ACTORS", "0")
 
     rows = ray.data.read_csv(
         str(path), partitioning=None, validate_chunk_boundaries=False
     ).take_all()
-    assert sorted(row["city"] for row in rows) == ["Beijing, CN", "Shanghai, CN"]
+    # The opt-out leaves the split field to PyArrow. Check the intact record.
+    assert {"city": "Beijing, CN"} in rows
+
+
+@pytest.mark.parametrize(
+    "chunk_size,ending",
+    [
+        pytest.param(20, b"", id="last_range"),
+        pytest.param(20, b"\n", id="last_range_with_newline"),
+        pytest.param(10, b"", id="earlier_range_reaches_eof"),
+        pytest.param(10, b"\n", id="earlier_range_reaches_eof_with_newline"),
+    ],
+)
+def test_read_csv_v2_leaves_a_trailing_unclosed_quote_to_arrow(
+    ray_start_regular_shared,
+    tmp_path,
+    csv_v2_small_chunks,
+    monkeypatch,
+    chunk_size,
+    ending,
+):
+    path = tmp_path / "cities.csv"
+    path.write_bytes(b'city\n"Shanghai, CN"\n"Beijing, CN' + ending)
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", str(chunk_size))
+    expected = pcsv.read_csv(str(path)).column("city").to_pylist()
+
+    rows = ray.data.read_csv(str(path), partitioning=None).take_all()
+
+    assert sorted(row["city"] for row in rows) == sorted(expected)
 
 
 def test_read_csv_v2_preserves_three_quotes_when_double_quote_is_disabled(

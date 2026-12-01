@@ -261,7 +261,7 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
     options let a row span lines (``newlines_in_values`` or
     ``escape_char``), skip rows at the start of each file, or use a non-UTF-8
     encoding. For split reads, ``validate_chunk_boundaries`` (default True)
-    checks that chunks end outside quoted fields.
+    checks that boundaries between chunks fall outside quoted fields.
     """
 
     _FORMAT_NAME = "CSV"

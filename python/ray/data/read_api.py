@@ -2609,7 +2609,8 @@ def read_csv(
         Column types are inferred per piece, so :meth:`Dataset.schema` before
         execution is a guess from the first about 1 MiB of up to 16 sampled
         files, and one file's pieces can produce different types for the same
-        column. By default, a piece ending inside a quoted value raises ``ValueError``.
+        column. By default, a boundary between pieces that falls inside a quoted
+        value raises ``ValueError``. PyArrow handles the final record at EOF.
         Pass ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)``
         to read files containing quoted newlines without splitting them.
         ``arrow_open_stream_args``, and PyArrow CSV options other than
@@ -2734,11 +2735,12 @@ def read_csv(
             If setting to :class:`~ray.data.FileShuffleConfig`, you can pass a seed to
             shuffle the input files. Defaults to not shuffle with ``None``.
         file_extensions: A list of file extensions to filter files by.
-        validate_chunk_boundaries: Check whether a byte-range chunk ends inside a
-            quoted field. Defaults to True. Set to False to skip this check when
-            the producer guarantees one physical line per record. If a quoted
-            field spans a chunk boundary, disabling the check can silently
-            produce incorrect rows. Applies only to DataSourceV2 split reads.
+        validate_chunk_boundaries: Check whether a boundary between byte-range
+            chunks falls inside a quoted field. Defaults to True. Set to False
+            to skip this check when the producer guarantees one physical line
+            per record. If a quoted field spans a chunk boundary, disabling the
+            check can silently produce incorrect rows. Applies only to DataSourceV2
+            split reads.
         concurrency: The maximum number of Ray tasks to run concurrently. Set this
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,

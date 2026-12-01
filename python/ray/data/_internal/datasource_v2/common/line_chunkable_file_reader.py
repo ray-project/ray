@@ -66,7 +66,7 @@ Design decisions:
   override, so JSONL carries nothing for it.
 """
 
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set, Tuple
 
 import pyarrow as pa
 import pyarrow.dataset as pds
@@ -293,14 +293,20 @@ class LineChunkableFileReader(FileReader):
         self, fragment_to_read: ReadUnitFragment
     ) -> Optional[memoryview]:
         """Fetch a chunk unit's whole lines; ``None`` when it holds no rows."""
+        lines, _ = self._read_chunk_lines_with_eof(fragment_to_read)
+        return lines or None
+
+    def _read_chunk_lines_with_eof(
+        self, fragment_to_read: ReadUnitFragment
+    ) -> Tuple[memoryview, bool]:
+        """Fetch a chunk's whole lines and whether they reach the end of its file."""
         unit = fragment_to_read.unit
         with fragment_to_read.fragment.open() as file:
             file_size = file.size()
             start, end = line_chunk_byte_range(
                 index=unit.index, chunk_size=self._chunk_size, file_size=file_size
             )
-            lines = read_line_aligned(file, start=start, end=end, file_size=file_size)
-        return lines or None
+            return read_line_aligned(file, start=start, end=end, file_size=file_size)
 
     def _read_chunk_fragment(
         self, fragment_to_read: ReadUnitFragment
