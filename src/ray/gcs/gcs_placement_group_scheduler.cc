@@ -90,18 +90,20 @@ void GcsPlacementGroupScheduler::ScheduleUnplacedBundles(
     // A fallback option changes only the label selectors, so the bundles prepare and
     // commit as usual once a node is chosen for each.
     std::vector<ResourceRequest> fallback_requests;
-    fallback_requests.reserve(bundles.size());
+    if (fallback_index > 0) {
+      fallback_requests.reserve(bundles.size());
+      for (const auto &bundle : bundles) {
+        fallback_requests.push_back(bundle->GetRequiredResources());
+        fallback_requests.back().SetLabelSelector(
+            placement_group->GetFallbackLabelSelector(fallback_index, bundle->Index()));
+      }
+    }
     std::vector<const ResourceRequest *> resource_request_list;
     resource_request_list.reserve(bundles.size());
-    for (const auto &bundle : bundles) {
-      if (fallback_index == 0) {
-        resource_request_list.emplace_back(&bundle->GetRequiredResources());
-        continue;
-      }
-      fallback_requests.push_back(bundle->GetRequiredResources());
-      fallback_requests.back().SetLabelSelector(
-          placement_group->GetFallbackLabelSelector(fallback_index, bundle->Index()));
-      resource_request_list.emplace_back(&fallback_requests.back());
+    for (size_t i = 0; i < bundles.size(); ++i) {
+      resource_request_list.emplace_back(fallback_index == 0
+                                             ? &bundles[i]->GetRequiredResources()
+                                             : &fallback_requests[i]);
     }
 
     scheduling_result = cluster_resource_scheduler_.SchedulePlacementGroup(
