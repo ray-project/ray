@@ -188,6 +188,7 @@ int GcsPlacementGroup::GetFallbackStrategySize() const {
 LabelSelector GcsPlacementGroup::GetFallbackLabelSelector(int fallback_index,
                                                           int64_t bundle_index) const {
   RAY_CHECK(fallback_index > 0 && fallback_index <= GetFallbackStrategySize());
+  RAY_CHECK_GE(bundle_index, 0);
   const auto &option = placement_group_table_data_.fallback_strategy(fallback_index - 1);
   if (bundle_index >= option.bundle_label_selector_size()) {
     return LabelSelector();
