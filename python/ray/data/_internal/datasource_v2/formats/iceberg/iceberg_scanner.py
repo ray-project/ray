@@ -20,10 +20,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import pyarrow as pa
 from typing_extensions import override
 
-from ray.data._internal.datasource_v2.common.pushdown_utils import (
-    combine_predicate_chain,
-    combine_predicates,
-)
+from ray.data._internal.datasource_v2.common.pushdown_utils import combine_predicates
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (
     IcebergFileReader,
 )
@@ -45,6 +42,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data.expressions import Expr, Operation
+from ray.data.util.expression_utils import _combine_predicate_chain
 from ray.util.annotations import DeveloperAPI
 
 if TYPE_CHECKING:
@@ -111,8 +109,10 @@ class IcebergScanner(
             table_metadata=self.table_metadata,
             case_sensitive=self.case_sensitive,
         )
-        accepted = combine_predicate_chain(parts.scan + parts.after_read, Operation.AND)
-        residual = combine_predicate_chain(parts.residual, Operation.AND)
+        accepted = _combine_predicate_chain(
+            parts.scan + parts.after_read, Operation.AND
+        )
+        residual = _combine_predicate_chain(parts.residual, Operation.AND)
         if accepted is None:
             return self, residual
         pushed = combine_predicates(self.predicate, accepted)
@@ -140,7 +140,7 @@ class IcebergScanner(
                 schema=schema,
                 case_sensitive=self.case_sensitive,
             )
-            after_read = combine_predicate_chain(parts.after_read, Operation.AND)
+            after_read = _combine_predicate_chain(parts.after_read, Operation.AND)
         # PyIceberg fills a column a file lacks from the file's partition only
         # when it is projected, so read the row filter's columns too.
         read_schema = self._with_fields(pruned, self._filter_fields(row_filter))
