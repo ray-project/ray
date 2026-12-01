@@ -865,7 +865,6 @@ dm-tree==0.1.10 \
     --hash=sha256:f395390d6acfb5d39c564c8bbcaf35352a81eb2f0d34d449739039b2ef786e14
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-    #   ray
     #   tensorflow-probability
 docker==7.1.0 \
     --hash=sha256:ad8c70e6e3f8926cb8a92619b832b4ea5299e2831c14284663184e200546fa6c \
@@ -3254,6 +3253,7 @@ optree==0.19.0 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   keras
+    #   ray
 ormsgpack==1.12.2 \
     --hash=sha256:0b39e629fd2e1c5b2f46f99778450b59454d1f901bc507963168985e79f09c5d \
     --hash=sha256:118576ea6006893aea811b17429bfc561b4778fad393f5f538c84af70b01260c \

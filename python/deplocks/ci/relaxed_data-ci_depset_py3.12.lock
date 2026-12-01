@@ -1402,7 +1402,6 @@ dm-tree==0.1.10 \
     --hash=sha256:f395390d6acfb5d39c564c8bbcaf35352a81eb2f0d34d449739039b2ef786e14
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-#   ray
 #   tensorflow-datasets
 #   tensorflow-probability
 docker==7.1.0 \
@@ -3254,7 +3253,7 @@ opt-einsum==3.4.0 \
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   jax
 #   tensorflow
-optree==0.19.0; python_full_version < "3.14" \
+optree==0.19.0 \
     --hash=sha256:0230ed9ba60fbe97ee23c000850c54308009ba51a129a1060137f329f460e42e \
     --hash=sha256:045cf112adaebc76c9c7cabde857c01babfc9fae8aa0a28d48f7c565fadf0cb9 \
     --hash=sha256:0461f796b4ade3fab519d821b0fa521f07e2af70206b76aac75fcfdc2e051fca \
@@ -3356,6 +3355,7 @@ optree==0.19.0; python_full_version < "3.14" \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   keras
+#   ray
 orderly-set==5.5.0; python_full_version < "3.14" \
     --hash=sha256:46f0b801948e98f427b412fcabb831677194c05c3b699b80de260374baa0b1e7 \
     --hash=sha256:e87185c8e4d8afa64e7f8160ee2c542a475b738bc891dc3f58102e654125e6ce

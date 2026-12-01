@@ -498,7 +498,6 @@ dm-env==1.6
     # via dm-control
 dm-tree==0.1.10
     # via
-    #   -r python/requirements.txt
     #   dm-control
     #   dm-env
     #   tensorflow-datasets
@@ -1469,7 +1468,9 @@ opt-einsum==3.4.0
     #   pyro-ppl
     #   tensorflow
 optree==0.19.0
-    # via keras
+    # via
+    #   -r python/requirements.txt
+    #   keras
 optuna==4.1.0
     # via -r python/requirements/ml/tune-requirements.txt
 orjson==3.11.8

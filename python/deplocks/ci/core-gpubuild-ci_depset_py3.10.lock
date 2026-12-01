@@ -1180,7 +1180,6 @@ dm-tree==0.1.10 \
     --hash=sha256:f395390d6acfb5d39c564c8bbcaf35352a81eb2f0d34d449739039b2ef786e14
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-    #   ray
     #   tensorflow-probability
 dnspython==2.8.0 ; python_full_version < '3.14' \
     --hash=sha256:01d9bbc4a2d76bf0db7c1f729812ded6d912bd318d3b1cf81d30c0f845dbf3af \
@@ -3895,7 +3894,7 @@ opt-einsum==3.4.0 ; python_full_version < '3.12' or sys_platform != 'darwin' \
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   jax
     #   tensorflow
-optree==0.19.0 ; python_full_version < '3.12' \
+optree==0.19.0 \
     --hash=sha256:0230ed9ba60fbe97ee23c000850c54308009ba51a129a1060137f329f460e42e \
     --hash=sha256:045cf112adaebc76c9c7cabde857c01babfc9fae8aa0a28d48f7c565fadf0cb9 \
     --hash=sha256:0461f796b4ade3fab519d821b0fa521f07e2af70206b76aac75fcfdc2e051fca \
@@ -3997,6 +3996,7 @@ optree==0.19.0 ; python_full_version < '3.12' \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   keras
+    #   ray
 orjson==3.11.8 ; python_full_version < '3.13' or sys_platform != 'win32' \
     --hash=sha256:0022bb50f90da04b009ce32c512dc1885910daa7cb10b7b0cba4505b16db82a8 \
     --hash=sha256:003646067cc48b7fcab2ae0c562491c9b5d2cbd43f1e5f16d98fd118c5522d34 \
