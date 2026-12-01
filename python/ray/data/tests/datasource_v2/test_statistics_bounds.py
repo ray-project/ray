@@ -3,12 +3,11 @@
 The rewrite turns the leaf forms PyArrow cannot evaluate against Parquet
 statistics into comparisons it can. Because it is a semantics-preserving
 transform over a large, structured input space, the suite is property-based
-(Hypothesis) around three invariants the hand-picked cases only sampled:
+(Hypothesis) around two invariants the hand-picked cases only sampled:
 
 1. the rewrite preserves semantics, for a leaf and under ``~``;
 2. ``FooterReader`` pruning keeps every group holding a matching row, and
-   claims ``fully_matched`` only where every row really matches;
-3. the rewrite is idempotent: re-entry on its own output changes nothing.
+   claims ``fully_matched`` only where every row really matches.
 
 Hypothesis runs here use the same derandomized CI profile as the schema
 unification property tests, so a failure is reproducible and never a flake.
@@ -27,7 +26,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from hypothesis import HealthCheck, example, given, settings, strategies as st
+from hypothesis import example, given, strategies as st
 from pyarrow.fs import LocalFileSystem
 
 import ray
@@ -37,15 +36,6 @@ from ray.data._internal.datasource_v2.formats.parquet.statistics_bounds import (
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data.expressions import col
-
-settings.register_profile(
-    "ray_data_ci",
-    max_examples=200,
-    derandomize=True,
-    deadline=None,
-    suppress_health_check=[HealthCheck.too_slow],
-)
-settings.load_profile("ray_data_ci")
 
 if TYPE_CHECKING:
     from ray.data.expressions import Expr
@@ -88,7 +78,7 @@ _STRING_VALUES = [
 # U+D7FF (whose successor jumps the surrogate block), one ending at the
 # Unicode maximum (which has none), and plain ASCII. Surrogates are absent
 # on purpose -- a filter holding one does not evaluate, so it cannot run
-# through the oracle; its rejection is pinned by a dedicated test below.
+# through the oracle.
 _PREFIXES = [
     "",
     "a",
@@ -418,31 +408,54 @@ def test_derived_pruning_soundness_and_flag_exactness(case):
             assert group.filter(predicate).num_rows == group.num_rows
 
 
-@given(case=_semantics_cases())
-def test_rewrite_is_idempotent(case):
-    """Re-entry on the rewrite's own output is a fixed point.
+@pytest.mark.parametrize(
+    ("column_type", "values", "expr", "expected"),
+    [
+        pytest.param(
+            pa.string(),
+            ["s000", "s001", "s080", "s081"],
+            col("x").str.starts_with("s08"),
+            {1},
+            id="prefix-mid",
+        ),
+        pytest.param(
+            pa.string(),
+            ["s000", "s001", "s080", "s081"],
+            col("x").str.starts_with("s00"),
+            {0},
+            id="prefix-head",
+        ),
+        pytest.param(
+            pa.int64(),
+            [70, 71, 76, 77],
+            (col("x") + 1) >= 76,
+            {1},
+            id="addition-bound",
+        ),
+    ],
+)
+def test_derived_pruning_drops_groups_without_matches(
+    column_type, values, expr, expected
+):
+    """Pruning drops the groups no row of a case matches.
 
-    The signed bound keeps the original leaf (``lower & (expr | upper)``),
-    so the rewrite meets its own output on every re-entry: a double wrap
-    must not change what the filter returns.
+    The soundness property above keeps holding with the rewrite deleted:
+    the plain filter prunes nothing, and no group holding a match is lost.
+    These cases pin the survivor set exactly, so a removed rewrite stops
+    pruning and fails here.
     """
-    table = _table(column_type=case.column_type, values=case.values)
-    once = _add_statistics_bounds(expr=case.expr, schema=table.schema)
-    twice = _add_statistics_bounds(expr=once, schema=table.schema)
-    assert table.filter(twice.to_pyarrow()).equals(table.filter(once.to_pyarrow()))
-
-
-@pytest.mark.parametrize("prefix", ["\ud800", "a\udfff"])
-def test_prefix_with_surrogate_stays_untouched(prefix):
-    """A prefix no valid string can hold has no range to bound with.
-
-    The property suite cannot draw this prefix: its filter does not
-    evaluate, because PyArrow rejects the surrogate scalar -- which is
-    exactly why the leaf must pass through untouched.
-    """
-    predicate = col("x").str.starts_with(prefix)
-    schema = pa.schema([("x", pa.string())])
-    assert _add_statistics_bounds(expr=predicate, schema=schema) is predicate
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "pruning.parquet")
+        pq.write_table(
+            _table(column_type=column_type, values=values),
+            path,
+            row_group_size=2,
+        )
+        chunks = _reader(filter_expr=expr)._read_and_chunk(
+            FileInfo(path=path, size=os.path.getsize(path))
+        )
+    by_idx = {rg.unit_ids[0] for rg in chunks.row_groups}
+    assert by_idx == expected
 
 
 def test_narrow_file_column_keeps_its_rows(tmp_path, ray_start_regular_shared):

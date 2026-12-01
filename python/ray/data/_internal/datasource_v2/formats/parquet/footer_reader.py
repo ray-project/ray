@@ -10,6 +10,7 @@ from typing import (
     Iterator,
     NamedTuple,
     Tuple,
+    cast,
 )
 
 import pyarrow as pa
@@ -528,19 +529,13 @@ class FooterReader:
             # the limit push-down. Any failure defaults to "not fully matched",
             # which is always safe (falls back to the post-filter stop).
             # ``prune_filter`` matches the same rows as the original, and its
-            # negation can prune where ``~original`` cannot.
-            # ``prune_filter`` is never None alongside a PyArrow
-            # ``file_filter`` -- the deriver returns the plain form or a
-            # rewrite of it -- but the type keeps the possibility, and the
-            # negation test treats an absent filter like any other split
-            # failure: fail closed.
-            prune_filter = per_file.prune_filter
-            not_fully_ids = (
-                self._try_split_by_row_group(
-                    fragment=fragment, expr=~prune_filter, path=path
-                )
-                if prune_filter is not None
-                else None
+            # negation can prune where ``~original`` cannot. It is never None
+            # alongside a PyArrow ``file_filter``: the deriver returns the
+            # plain form or a rewrite of it.
+            not_fully_ids = self._try_split_by_row_group(
+                fragment=fragment,
+                expr=~cast("pc.Expression", per_file.prune_filter),
+                path=path,
             )
             not_fully = set(rg_indices) if not_fully_ids is None else set(not_fully_ids)
             # The negation test alone is not sufficient: ``~filter`` can prune a

@@ -43,8 +43,7 @@ class _StatisticsBoundRule:
     ``_STATISTICS_BOUND_RULES``, never a change to the traversal. Every rule
     must return an expression matching exactly the rows its leaf matches:
     the property tests hold the rewrite to that for the leaves and under
-    ``~``, and pin that re-entry on the rewrite's own output is a fixed
-    point.
+    ``~``.
     """
 
     def rewrite(self, expr: Expr, schema: pa.Schema) -> Expr | None:
