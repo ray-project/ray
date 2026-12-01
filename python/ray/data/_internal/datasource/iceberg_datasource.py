@@ -15,6 +15,7 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     _estimate_inmemory_file_size,
     _get_empty_projection_schema,
     _IcebergExpressionVisitor,
+    check_pyiceberg_version,
 )
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import _check_import
@@ -171,6 +172,7 @@ class IcebergDatasource(Datasource):
         super().__init__()
 
         _check_import(self, module="pyiceberg", package="pyiceberg")
+        check_pyiceberg_version()
         from pyiceberg.expressions import AlwaysTrue
 
         # Copy both dicts: we pop ``name`` from the catalog kwargs and write
