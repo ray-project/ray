@@ -2127,6 +2127,7 @@ def read_images(
     partitioning: Partitioning = None,
     size: Optional[Tuple[int, int]] = None,
     mode: Optional[str] = None,
+    read_all_tiff_pages: bool = False,
     include_paths: bool = False,
     ignore_missing_paths: bool = False,
     shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
@@ -2225,6 +2226,11 @@ def read_images(
             describing the desired type and depth of pixels. If unspecified, image
             modes are inferred by
             `Pillow <https://pillow.readthedocs.io/en/stable/index.html>`_.
+        read_all_tiff_pages: If True, stack all pages of each TIFF file along a
+            leading dimension in Pillow page order, including single-page TIFFs. Each file produces
+            one row. Pages must have the same shape and dtype after applying
+            ``size`` and ``mode``. By default, read only the first page. Other
+            image formats keep their original shape.
         include_paths: If ``True``, include the path to each image. File paths are
             stored in the ``'path'`` column.
         ignore_missing_paths: If True, ignores any file/directory paths in ``paths``
@@ -2267,6 +2273,7 @@ def read_images(
         paths,
         size=size,
         mode=mode,
+        read_all_tiff_pages=read_all_tiff_pages,
         include_paths=include_paths,
         filesystem=filesystem,
         meta_provider=ImageFileMetadataProvider(),
