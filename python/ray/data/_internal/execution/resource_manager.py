@@ -10,6 +10,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Set,
 )
 
 from ray._common.utils import env_bool, env_float
@@ -574,6 +575,10 @@ class OpResourceAllocator(ABC):
     def __init__(self, resource_manager: "ResourceManager"):
         self._resource_manager = resource_manager
         self._topology = resource_manager._topology
+        # Ops that have finished execution at least once. Lineage reconstruction
+        # can reopen a finished op to re-run the tasks behind a lost block. That
+        # work doesn't need a share of the reservation.
+        self._finished_ops: Set[PhysicalOperator] = set()
 
     @abstractmethod
     def update_budgets(
@@ -638,15 +643,19 @@ class OpResourceAllocator(ABC):
             )
         ]
 
-    @staticmethod
-    def _is_op_eligible(op: PhysicalOperator) -> bool:
-        """Whether the op is eligible for memory reservation."""
-        return (
-            not op.throttling_disabled()
-            # As long as the op has finished execution, even if there are still
-            # non-taken outputs, we don't need to allocate resources for it.
-            and not op.has_execution_finished()
-        )
+    def _is_op_eligible(self, op: PhysicalOperator) -> bool:
+        """Whether the op is eligible for memory reservation.
+
+        An op that has finished execution stays ineligible even if lineage
+        reconstruction reopens it. Otherwise every reopened op would take a full
+        share of the reservation for a few reconstruction tasks, shrinking the
+        share of every op that still has work.
+        """
+        # As long as the op has finished execution, even if there are still
+        # non-taken outputs, we don't need to allocate resources for it.
+        if op.has_execution_finished():
+            self._finished_ops.add(op)
+        return not op.throttling_disabled() and op not in self._finished_ops
 
 
 class ReservationOpResourceAllocator(OpResourceAllocator):
@@ -822,6 +831,37 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
                 " The job may hang forever unless the cluster scales up."
             )
 
+    def _is_reopened(self, op: PhysicalOperator) -> bool:
+        """Whether lineage reconstruction reopened the op after it finished."""
+        return (
+            op in self._finished_ops
+            and not op.has_execution_finished()
+            and not op.throttling_disabled()
+        )
+
+    def _can_submit_reconstruction_task(self, op: PhysicalOperator) -> bool:
+        """Whether a reopened op can submit its next reconstruction task.
+
+        A reopened op has no reservation and no budget. Each task is admitted
+        against the resources that are free right now, so reconstruction never
+        takes resources the other ops are using. Object store memory isn't checked,
+        since it can be oversubscribed. With no task running, one task is always
+        admitted, so a busy cluster can't stall reconstruction.
+        """
+        if op.num_active_tasks() == 0:
+            return True
+        # Usage can exceed the limits, e.g., actors on a dead node still count. Flooring
+        # each resource at zero keeps an overused resource from blocking a task that
+        # doesn't need it, as the regular budgets do.
+        free = (
+            self._resource_manager.get_global_limits()
+            .subtract(self._resource_manager.get_global_usage())
+            .max(ExecutionResources.zero())
+        )
+        return op.incremental_resource_usage().satisfies_limit(
+            free, ignore_object_store_memory=True
+        )
+
     def can_submit_new_task(self, op: PhysicalOperator) -> bool:
         """Return whether the given operator can submit a new task based on budget.
 
@@ -830,6 +870,9 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         allowed one task, so it drains what it holds instead of upstream being
         relaxed to push more into an already-full store.
         """
+        if self._is_reopened(op):
+            return self._can_submit_reconstruction_task(op)
+
         budget = self.get_budget(op)
 
         if budget is None:
@@ -995,6 +1038,13 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
         # Remaining of shared resources.
         remaining_shared = self._total_shared
+        # A reopened op takes no reservation, but its reconstruction tasks still use
+        # resources, so their usage comes out of the shared resources too.
+        for op in self._topology:
+            if self._is_reopened(op):
+                remaining_shared = remaining_shared.subtract(
+                    self._resource_manager.get_op_usage(op)
+                ).max(ExecutionResources.zero())
         for op in eligible_ops:
             # Calculate the memory usage of the operator.
             op_mem_usage = 0
