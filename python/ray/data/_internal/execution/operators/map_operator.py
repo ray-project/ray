@@ -848,6 +848,8 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             task_exec_driver_stats: Optional[TaskExecDriverStats],
             aborted: bool,
         ):
+            if self._shutdown:
+                return
             # NOTE: `TaskExecStats` could be null in case there's no blocks
             #       emitted (current limitation, since it's emitted along with
             #       `BlockMetadata`)
@@ -1016,6 +1018,15 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
     def _do_shutdown(self, force: bool = False):
         # Invoke base-class sequence
         super()._do_shutdown(force)
+        for task_index, task in self._data_tasks.items():
+            task_info = self._metrics._running_tasks.get(task_index)
+            if task_info is None or not task_info.inputs._shared_allocation_leases:
+                continue
+            leases = list(task_info.inputs._shared_allocation_leases)
+            task.get_waitable()._generator_ref.future().add_done_callback(
+                lambda _, held=leases: held.clear()
+            )
+            self._metrics.on_task_aborted(task_index)
         # Release refs
         self._data_tasks.clear()
         self._metadata_tasks.clear()

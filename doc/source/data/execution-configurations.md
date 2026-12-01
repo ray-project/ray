@@ -68,6 +68,59 @@ Many {class}`~ray.data.DataContext` options are for advanced use cases or debugg
 
 For more details on each of the preceding options, see {class}`~ray.data.DataContext`.
 
+(experimental-plan-dag-cse)=
+
+### Reuse a repeated subplan experimentally
+
+`DataContext._enable_plan_dag_cse` is an experimental, disabled-by-default option.
+Within one Dataset action, Ray Data evaluates an eligible repeated subplan once
+with a preparatory `StreamingExecutor`. An action-scoped coordinator retains the
+block references and starts a second `StreamingExecutor`, which reads them
+through an independent input operator for each branch. The producer finishes before
+the second executor starts, including work in unrelated branches. This is automatic
+materialization, not streaming broadcast or a cache shared between actions.
+
+For example, the following query can reuse an inner join in two branches:
+
+```python
+import ray
+from ray.data.expressions import col
+
+ctx = ray.data.DataContext.get_current()
+ctx._enable_plan_dag_cse = True
+
+suppliers = ray.data.from_items([{"id": 1, "price": 10}, {"id": 2, "price": 20}])
+regions = ray.data.from_items([{"id": 1, "region": "west"}, {"id": 2, "region": "east"}])
+joined = suppliers.join(regions, join_type="inner", num_partitions=2, on=("id",))
+result = joined.filter(expr=col("price") < 15).union(
+    joined.filter(expr=col("price") >= 15)
+)
+rows = result.take_all()
+```
+
+Ray Data selects at most one safe, repeated subplan containing an inner join.
+It doesn't require output-size estimates or a general cost model. The producer
+keeps its original output columns, and each branch applies its own projections
+and filters.
+
+`_plan_dag_cse_max_retained_bytes` caps unique retained block bytes, and
+`_plan_dag_cse_max_metadata_entries` caps retained and per-reader metadata.
+`_plan_dag_cse_max_retained_fraction` limits retention to a fraction of the Data
+object-store budget, with a default of 0.25. The consumer executor deducts these
+bytes once from its working budget, regardless of the number of readers. Exceeding
+a runtime limit fails the action rather than silently switching to recomputation.
+
+Unsupported candidates keep the existing clone path. For example, when every
+branch uses `joined.limit(1)`, each clone stops early without collecting the entire
+join. Unknown user-defined functions aren't assumed deterministic.
+
+External Parquet sources require `_plan_dag_cse_assume_immutable_inputs=True`.
+Checkpointing, application-level lineage reconstruction, error-tolerant execution,
+distributed splits, and unsupported scheduling modes keep the existing path.
+Stats and plan metadata include both executions under one action. Ray Core uses
+its existing spill and restore behavior; spilling doesn't reduce the logical
+retained-byte charge or bypass the retention cap.
+
 (job-level-checkpointing)=
 
 ### Configure job-level checkpointing

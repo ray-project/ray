@@ -1,6 +1,6 @@
 import itertools
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Dict,
     FrozenSet,
@@ -14,7 +14,11 @@ from typing import (
 
 import ray
 from .common import NodeIdStr
-from ray.data._internal.memory_tracing import trace_deallocation
+from ray.data._internal.memory_tracing import (
+    SharedAllocationLease,
+    select_allocation_leases,
+    trace_deallocation,
+)
 from ray.data.block import (
     Block,
     BlockAccessor,
@@ -133,6 +137,10 @@ class RefBundle:
     # largest total number of bytes present there has the highest preference.
     _cached_preferred_locations: Optional[Dict[NodeIdStr, int]] = None
 
+    _shared_allocation_leases: Tuple[SharedAllocationLease, ...] = field(
+        default=(), repr=False, compare=False
+    )
+
     def __post_init__(self):
         if self.schema is not None:
             import pyarrow as pa
@@ -179,6 +187,14 @@ class RefBundle:
                 raise ValueError(
                     "The size in bytes of the block must be known: {}".format(entry)
                 )
+        if self._shared_allocation_leases:
+            object.__setattr__(
+                self,
+                "_shared_allocation_leases",
+                select_allocation_leases(
+                    self._shared_allocation_leases, self.block_refs
+                ),
+            )
 
     @property
     def block_refs(self) -> List[ObjectRef[Block]]:
@@ -376,6 +392,7 @@ class RefBundle:
             schema=self.schema,
             owns_blocks=False,
             slices=tuple(consumed_slices) if consumed_slices else None,
+            _shared_allocation_leases=self._shared_allocation_leases,
         )
 
         remaining_bundle = RefBundle(
@@ -383,6 +400,7 @@ class RefBundle:
             schema=self.schema,
             owns_blocks=False,
             slices=tuple(remaining_slices) if remaining_slices else None,
+            _shared_allocation_leases=self._shared_allocation_leases,
         )
 
         return sliced_bundle, remaining_bundle
@@ -421,6 +439,11 @@ class RefBundle:
             schema=schema,
             owns_blocks=owns_blocks,
             slices=merged_slices,
+            _shared_allocation_leases=tuple(
+                itertools.chain.from_iterable(
+                    bundle._shared_allocation_leases for bundle in bundles
+                )
+            ),
         )
 
     def __eq__(self, other: "RefBundle"):

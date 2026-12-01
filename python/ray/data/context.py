@@ -887,6 +887,19 @@ class DataContext:
             with ``retry_exceptions``), a failed attempt emits no rows, so the rerun
             produces each row once. This option can be useful to prevent a
             long-running job from failing due to a small number of bad blocks.
+        _enable_plan_dag_cse: Enable action-scoped automatic materialization of
+            safe, repeated join subplans. Uses two sequential executors instead
+            of sharing a physical operator. Disabled by default.
+        _plan_dag_cse_max_retained_bytes: Upper bound on unique retained block
+            bytes. Exceeding the bound fails the action.
+        _plan_dag_cse_max_metadata_entries: Bound retained and per-reader metadata.
+        _plan_dag_cse_max_retained_fraction: Maximum fraction of the Data
+            object-store budget reserved for retained input, leaving the rest
+            for consumer work. Defaults to 0.25.
+        _plan_dag_cse_assume_immutable_inputs: Assert that external files used by a
+            candidate are immutable and their reads are deterministic and free of
+            side effects throughout the action. Without this assertion external
+            file inputs are not shared.
         log_internal_stack_trace: Whether to write the full Ray Data/Ray Core
             internal code stack frames to the Ray Data log file when logging a
             user-code error. These internal frames are always omitted from
@@ -1241,6 +1254,11 @@ class DataContext:
         float
     ] = DEFAULT_OUTPUT_BACKPRESSURE_GUARD_RELEASE_INTERVAL_S
     max_errored_blocks: int = DEFAULT_MAX_ERRORED_BLOCKS
+    _enable_plan_dag_cse: bool = False
+    _plan_dag_cse_max_retained_bytes: int = 256 * 1024 * 1024
+    _plan_dag_cse_max_metadata_entries: int = 65536
+    _plan_dag_cse_max_retained_fraction: float = 0.25
+    _plan_dag_cse_assume_immutable_inputs: bool = False
     execution_no_progress_timeout_s: float = DEFAULT_EXECUTION_NO_PROGRESS_TIMEOUT_S
     log_internal_stack_trace: bool = DEFAULT_LOG_INTERNAL_STACK_TRACE
     raise_original_map_exception: bool = DEFAULT_RAY_DATA_RAISE_ORIGINAL_MAP_EXCEPTION

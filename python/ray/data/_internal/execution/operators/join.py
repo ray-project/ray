@@ -266,6 +266,8 @@ def _join_tables_iter(
         JoinType.RIGHT_SEMI,
         JoinType.RIGHT_ANTI,
     )
+    left_suffix_columns: Set[str] = set()
+    right_suffix_columns: Set[str] = set()
 
     # Eagerly validate suffix conflicts so callers get a clear error instead
     # of an opaque schema-merge failure. Skip for semi/anti joins: only one
@@ -278,6 +280,8 @@ def _join_tables_iter(
         # right_on (not left_on) correctly handles asymmetric key names.
         right_output_cols = set(right_table.schema.names) - set(right_on)
         collisions = left_cols & right_output_cols
+        left_suffix_columns = collisions - set(left_on)
+        right_suffix_columns = collisions
         if left_columns_suffix is None and right_columns_suffix is None and collisions:
             raise ValueError(
                 "Left and right columns suffixes cannot be both None "
@@ -296,12 +300,31 @@ def _join_tables_iter(
             collisions,
         )
 
+    # Internal names must not shadow user columns, including names created by
+    # the explicit and Polars fallback suffixes.
+    used_names = set(left_table.schema.names) | set(right_table.schema.names)
+    for suffix in (
+        left_columns_suffix,
+        right_columns_suffix,
+        right_columns_suffix or "_right",
+    ):
+        if suffix:
+            used_names.update(f"{name}{suffix}" for name in list(used_names))
+    left_index_name = _unique_join_column_name(_index_name("left"), used_names)
+    right_index_name = _unique_join_column_name(_index_name("right"), used_names)
+    condition_match_cols = [
+        _unique_join_column_name(f"__ray_join_condition_key_{i}__", used_names)
+        for i in range(len(left_condition_key_col_names))
+    ]
+
     preprocess_result_l, preprocess_result_r = _preprocess(
         left_table,
         right_table,
         left_on + list(left_condition_key_col_names),
         right_on + list(right_condition_key_col_names),
         join_type,
+        left_index_name,
+        right_index_name,
     )
 
     left_df = pl.from_arrow(
@@ -311,10 +334,25 @@ def _join_tables_iter(
         preprocess_result_r.supported_projection, rechunk=False
     ).lazy()
 
-    condition_match_cols = [
-        f"__ray_join_condition_key_{i}__"
-        for i in range(len(left_condition_key_col_names))
-    ]
+    # Keep unsupported payload names in the Polars plan so it resolves suffixes
+    # and duplicate names exactly as it does for scalar payloads. Distinct
+    # placeholder types let us recover their output names after the join.
+    placeholder_columns = {}
+    for side, projection in (
+        ("left", preprocess_result_l.unsupported_projection),
+        ("right", preprocess_result_r.unsupported_projection),
+    ):
+        expressions = []
+        for name in projection.schema.names:
+            dtype = pl.Array(pl.Null, len(placeholder_columns) + 1)
+            placeholder_columns[dtype] = (side, name)
+            expressions.append(pl.lit(None, dtype=dtype).alias(name))
+        if expressions:
+            if side == "left":
+                left_df = left_df.with_columns(expressions)
+            else:
+                right_df = right_df.with_columns(expressions)
+
     if condition_match_cols:
         left_df = left_df.with_columns(
             [
@@ -356,21 +394,22 @@ def _join_tables_iter(
     # Skip for semi/anti: only one side appears in the result, so suffixes
     # must not rewrite the kept side's names (Arrow left them unchanged).
     if not is_semi_or_anti:
-        left_cols = set(left_df.collect_schema().names())
-        right_output_cols = set(right_df.collect_schema().names()) - set(right_on)
-        collisions = left_cols & right_output_cols
-
         if left_cols_suffix:
             # Exclude left keys: left_on still references their original names.
-            renameable_on_left = collisions - set(left_on)
+            renameable_on_left = left_suffix_columns & set(
+                left_df.collect_schema().names()
+            )
             if renameable_on_left:
                 left_df = left_df.rename(
                     {c: f"{c}{left_cols_suffix}" for c in renameable_on_left}
                 )
 
-        if right_cols_suffix and collisions:
+        renameable_on_right = right_suffix_columns & set(
+            right_df.collect_schema().names()
+        )
+        if right_cols_suffix and renameable_on_right:
             right_df = right_df.rename(
-                {c: f"{c}{right_cols_suffix}" for c in collisions}
+                {c: f"{c}{right_cols_suffix}" for c in renameable_on_right}
             )
 
     right_suffix = right_cols_suffix or "_right"
@@ -409,6 +448,21 @@ def _join_tables_iter(
     if condition_match_cols:
         joined = joined.drop(condition_match_cols)
 
+    left_output_names = {}
+    right_output_names = {}
+    placeholder_output_names = []
+    if placeholder_columns:
+        for output_name, dtype in joined.collect_schema().items():
+            if dtype in placeholder_columns:
+                side, input_name = placeholder_columns[dtype]
+                output_names = (
+                    left_output_names if side == "left" else right_output_names
+                )
+                output_names[input_name] = output_name
+                placeholder_output_names.append(output_name)
+    if placeholder_output_names:
+        joined = joined.drop(placeholder_output_names)
+
     has_output = False
     for batch in joined.collect_batches(engine="streaming"):
         has_output = True
@@ -416,6 +470,10 @@ def _join_tables_iter(
             batch.to_arrow(),
             preprocess_result_l.unsupported_projection,
             preprocess_result_r.unsupported_projection,
+            left_output_names,
+            right_output_names,
+            left_index_name,
+            right_index_name,
         )
 
     # Streaming collect can return no batches for a 0-row join. Yield a
@@ -427,6 +485,10 @@ def _join_tables_iter(
             empty,
             preprocess_result_l.unsupported_projection,
             preprocess_result_r.unsupported_projection,
+            left_output_names,
+            right_output_names,
+            left_index_name,
+            right_index_name,
         )
 
 
@@ -488,6 +550,8 @@ def _preprocess(
     left_on: List[str],
     right_on: List[str],
     join_type: JoinType,
+    left_index_name: str,
+    right_index_name: str,
 ) -> Tuple[_DatasetPreprocessingResult, _DatasetPreprocessingResult]:
     """Split inputs into supported/unsupported columns and add indices."""
     supported_l, unsupported_l = _split_unsupported_columns(left_table)
@@ -516,13 +580,9 @@ def _preprocess(
 
     # Add index columns for back-referencing if we have unsupported columns
     if should_index_l:
-        supported_l = _append_index_column(
-            table=supported_l, col_name=_index_name("left")
-        )
+        supported_l = _append_index_column(table=supported_l, col_name=left_index_name)
     if should_index_r:
-        supported_r = _append_index_column(
-            table=supported_r, col_name=_index_name("right")
-        )
+        supported_r = _append_index_column(table=supported_r, col_name=right_index_name)
 
     left = _DatasetPreprocessingResult(
         supported_projection=supported_l,
@@ -539,24 +599,34 @@ def _postprocess(
     supported: "pa.Table",
     unsupported_l: "pa.Table",
     unsupported_r: "pa.Table",
+    left_output_names: Dict[str, str],
+    right_output_names: Dict[str, str],
+    left_index_name: str,
+    right_index_name: str,
 ) -> "pa.Table":
     """Re-attach unsupported columns to the joined table via the index column."""
-    should_index_l = _index_name("left") in supported.schema.names
-    should_index_r = _index_name("right") in supported.schema.names
+    should_index_l = left_index_name in supported.schema.names
+    should_index_r = right_index_name in supported.schema.names
 
     # Add back unsupported columns (join type logic is in should_index_* variables)
     if should_index_l:
+        unsupported_l = unsupported_l.select(list(left_output_names)).rename_columns(
+            list(left_output_names.values())
+        )
         supported = _add_back_unsupported_columns(
             joined_table=supported,
             unsupported_table=unsupported_l,
-            index_col_name=_index_name("left"),
+            index_col_name=left_index_name,
         )
 
     if should_index_r:
+        unsupported_r = unsupported_r.select(list(right_output_names)).rename_columns(
+            list(right_output_names.values())
+        )
         supported = _add_back_unsupported_columns(
             joined_table=supported,
             unsupported_table=unsupported_r,
-            index_col_name=_index_name("right"),
+            index_col_name=right_index_name,
         )
 
     return supported
@@ -564,6 +634,16 @@ def _postprocess(
 
 def _index_name(suffix: str) -> str:
     return f"__rd_index_level_{suffix}__"
+
+
+def _unique_join_column_name(base: str, used_names: Set[str]) -> str:
+    name = base
+    i = 0
+    while name in used_names:
+        i += 1
+        name = f"{base}_{i}"
+    used_names.add(name)
+    return name
 
 
 def _should_index_side(

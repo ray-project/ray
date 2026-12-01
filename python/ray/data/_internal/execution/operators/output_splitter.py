@@ -481,11 +481,13 @@ def _split(
         [BlockEntry(b, m) for b, m in zip(left_blocks, left_meta)],
         owns_blocks=bundle.owns_blocks,
         schema=bundle.schema,
+        _shared_allocation_leases=bundle._shared_allocation_leases,
     )
     right = RefBundle(
         [BlockEntry(b, m) for b, m in zip(right_blocks, right_meta)],
         owns_blocks=bundle.owns_blocks,
         schema=bundle.schema,
+        _shared_allocation_leases=bundle._shared_allocation_leases,
     )
     assert left.num_rows() == left_size
     assert left.num_rows() + right.num_rows() == bundle.num_rows()

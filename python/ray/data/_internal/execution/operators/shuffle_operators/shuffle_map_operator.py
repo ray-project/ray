@@ -270,7 +270,16 @@ class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
         )
         self._map_metrics.on_task_submitted(
             cur_task_idx,
-            RefBundle(all_blocks_meta, schema=None, owns_blocks=False),
+            RefBundle(
+                all_blocks_meta,
+                schema=None,
+                owns_blocks=False,
+                _shared_allocation_leases=tuple(
+                    lease
+                    for bundle in input_bundles
+                    for lease in bundle._shared_allocation_leases
+                ),
+            ),
             task_id=task.get_task_id(),
         )
 
@@ -363,6 +372,7 @@ class ShuffleMapOp(InternalQueueOperatorMixin, PhysicalOperator):
                 tuple(stamped_blocks),
                 schema=merged.schema,
                 owns_blocks=merged.owns_blocks,
+                _shared_allocation_leases=merged._shared_allocation_leases,
             )
             self._output_queue.add(stamped)
             self._map_metrics.on_output_queued(stamped)

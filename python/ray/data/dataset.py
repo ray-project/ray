@@ -175,9 +175,11 @@ if TYPE_CHECKING:
     import torch.utils.data
     from tensorflow_metadata.proto.v0 import schema_pb2
 
-    from ray.data._internal.execution.interfaces import Executor, NodeIdStr
+    from ray.data._internal.execution.action_materialization import (
+        ActionMaterializationExecution,
+    )
+    from ray.data._internal.execution.interfaces import NodeIdStr
     from ray.data._internal.execution.streaming_executor import StreamingExecutor
-    from ray.data._internal.execution.streaming_executor_state import Topology
     from ray.data._internal.logical.interfaces.logical_operator import LogicalOperator
     from ray.data.catalog import Catalog
     from ray.data.grouped_data import GroupedData
@@ -386,8 +388,9 @@ class Dataset:
         self._dataset_name = dataset_name
         self._run_index = -1
 
-        # Handle to currently running executor for this dataset.
-        self._current_executor: Optional["Executor"] = None
+        self._current_execution: Optional[
+            "Union[StreamingExecutor, ActionMaterializationExecution]"
+        ] = None
         self._write_ds = None
 
         # Bind context to logical plan.
@@ -8167,7 +8170,7 @@ class Dataset:
         """Get stats summary from dataset, handling both streaming and plan stats.
 
         After materialize() with streaming execution, stats are stored in
-        _current_executor. This method returns the correct stats summary
+        _current_execution. This method returns the correct stats summary
         regardless of execution mode.
 
         Args:
@@ -8177,8 +8180,8 @@ class Dataset:
         Returns:
             DatasetStatsSummary object containing execution statistics.
         """
-        if self._current_executor:
-            summary = self._current_executor.get_stats().to_summary()
+        if self._current_execution:
+            summary = self._current_execution.get_stats().to_summary()
         elif self._write_ds is not None and self._write_ds._has_computed_output():
             summary = self._write_ds.get_stats_summary(detail=detail)
         else:
@@ -8585,11 +8588,21 @@ class Dataset:
         stream has finished. Explicit shutdown avoids this, which can clobber console
         output (https://github.com/ray-project/ray/issues/32414).
         """
-        if self._current_executor:
+        if self._current_execution:
             # NOTE: This method expected to have executor fully shutdown upon returning
             #       from this method
-            self._current_executor.shutdown(force=True)
-            self._current_executor = None
+            self._current_execution.shutdown(force=True)
+            self._current_execution = None
+
+    @property
+    def _current_executor(self) -> Optional["StreamingExecutor"]:
+        from ray.data._internal.execution.action_materialization import (
+            ActionMaterializationExecution,
+        )
+
+        if isinstance(self._current_execution, ActionMaterializationExecution):
+            return self._current_execution.consumer_executor
+        return self._current_execution
 
     def _create_executor(self) -> "StreamingExecutor":
         """Create a StreamingExecutor for this dataset.
@@ -8604,7 +8617,28 @@ class Dataset:
         from ray.data._internal.execution.streaming_executor import StreamingExecutor
 
         self._run_index += 1
-        return StreamingExecutor(self._context, self.get_dataset_id())
+        context = self._context
+        if self._context._enable_plan_dag_cse:
+            context = context.copy()
+        return StreamingExecutor(
+            context,
+            self.get_dataset_id(),
+            _register_logger=not self._context._enable_plan_dag_cse,
+        )
+
+    def _create_execution(
+        self,
+    ) -> "Union[StreamingExecutor, ActionMaterializationExecution]":
+        executor = self._create_executor()
+        if not self._context._enable_plan_dag_cse:
+            return executor
+        from ray.data._internal.execution.action_materialization import (
+            ActionMaterializationExecution,
+        )
+
+        return ActionMaterializationExecution(
+            self._context, self.get_dataset_id(), executor
+        )
 
     def _initial_stats(self) -> DatasetStats:
         """The initial stats to seed a fresh executor for this dataset.
@@ -8626,7 +8660,7 @@ class Dataset:
 
     def _execute_dag(
         self,
-        executor: "Executor",
+        executor: "Union[StreamingExecutor, ActionMaterializationExecution]",
         preserve_order: bool = False,
     ) -> "OutputIterator":
         """Optimize the logical plan and start the executor.
@@ -8635,9 +8669,19 @@ class Dataset:
         `_execute()` (which drains the iterator into a single RefBundle) and
         `_build_bundle_iterator()` (which streams the iterator to the caller).
         """
+        from ray.data._internal.execution.action_materialization import (
+            ActionMaterializationExecution,
+        )
         from ray.data._internal.logical.optimizers import get_execution_plan
 
         record_operators_usage(self._logical_plan.dag)
+
+        if isinstance(executor, ActionMaterializationExecution):
+            return executor.execute(
+                self._logical_plan,
+                initial_stats=self._initial_stats(),
+                preserve_order=preserve_order,
+            )
 
         physical_plan, callbacks = get_execution_plan(self._logical_plan)
         dag = physical_plan.dag
@@ -8651,7 +8695,7 @@ class Dataset:
 
     def _build_bundle_iterator(
         self,
-        executor: "Executor",
+        executor: "Union[StreamingExecutor, ActionMaterializationExecution]",
         preserve_order: bool = False,
     ) -> "OutputIterator":
         """Build a metadata-collecting bundle iterator over `executor`'s output.
@@ -8662,7 +8706,7 @@ class Dataset:
         (`StreamSplitDataIterator`).
         """
         bundle_iter = self._execute_dag(executor, preserve_order=preserve_order)
-        return _CacheMetadataIterator(bundle_iter, executor._topology, self)
+        return _CacheMetadataIterator(bundle_iter, executor.get_output_schema, self)
 
     @omit_traceback_stdout
     def _execute(self, preserve_order: bool = False) -> RefBundle:
@@ -8701,7 +8745,7 @@ class Dataset:
                     schema=schema,
                 )
             else:
-                with self._create_executor() as executor:
+                with self._create_execution() as executor:
                     bundles = self._execute_dag(executor, preserve_order=preserve_order)
                     bundle = RefBundle.merge_ref_bundles(list(bundles))
                     executor.get_stats().set_uuid_recursive(self._uuid)
@@ -8757,7 +8801,7 @@ class Dataset:
         """Execute this dataset and return a streaming iterator over RefBundles.
 
         Args:
-            capture_executor: If True, store the executor on `self._current_executor`
+            capture_executor: If True, store the action on `self._current_execution`
                 so it can be shut down on Dataset GC. Set False when an intermediate
                 Dataset is about to be unreferenced (e.g.,
                 ``ds.map_batches(...).iter_internal_ref_bundles()``).
@@ -8769,31 +8813,48 @@ class Dataset:
         cached_bundle = self._cache.get_bundle(self._logical_plan.dag)
         if cached_bundle is not None:
             if capture_executor:
-                self._current_executor = None
+                self._current_execution = None
             return iter([cached_bundle]), self._cache.get_stats(), None
 
-        executor = self._create_executor()
-        bundle_iter = self._build_bundle_iterator(executor)
-
-        # Force execution of the first bundle so executor.get_stats() is populated
-        # before we cache it (executor returns a generator that is lazy until next()).
-        gen = iter(bundle_iter)
+        execution = self._create_execution()
+        if capture_executor and self._context._enable_plan_dag_cse:
+            self._current_execution = execution
         try:
-            bundle_iter = itertools.chain([next(gen)], gen)
-        except StopIteration:
-            pass
+            bundle_iter = self._build_bundle_iterator(execution)
 
-        self._cache.set_stats(executor.get_stats())
+            # Populate stats before caching them, including for lazy generators.
+            gen = iter(bundle_iter)
+            try:
+                bundle_iter = itertools.chain([next(gen)], gen)
+            except StopIteration:
+                pass
+        except BaseException:
+            if self._context._enable_plan_dag_cse:
+                execution.shutdown(force=True)
+                if capture_executor:
+                    self._current_execution = None
+            raise
+
+        self._cache.set_stats(execution.get_stats())
 
         if capture_executor:
             # Capture current executor to be able to clean it up properly,
             # once dataset is garbage-collected
-            self._current_executor = executor
+            self._current_execution = execution
 
+        from ray.data._internal.execution.action_materialization import (
+            ActionMaterializationExecution,
+        )
+
+        executor = (
+            execution.consumer_executor
+            if isinstance(execution, ActionMaterializationExecution)
+            else execution
+        )
         return bundle_iter, self._cache.get_stats(), executor
 
     def __getstate__(self):
-        # Note: excludes _current_executor which is not serializable.
+        # Note: excludes _current_execution which is not serializable.
         return {
             "uuid": self._uuid,
             "logical_plan": self._logical_plan,
@@ -8813,11 +8874,11 @@ class Dataset:
             self._set_uuid(generate_dataset_ulid())
         self._cache = _ExecutionCache()
         self._run_index = -1
-        self._current_executor = None
+        self._current_execution = None
         self._write_ds = None
 
     def __del__(self):
-        if not self._current_executor:
+        if not self._current_execution:
             return
 
         # When Python shuts down, `ray` might evaluate to `<module None from None>`.
@@ -8828,7 +8889,7 @@ class Dataset:
                 # NOTE: Upon garbage-collection we're allowing running tasks
                 #       to be terminated asynchronously (ie avoid unnecessary
                 #       synchronization on their completion)
-                self._current_executor.shutdown(force=False)
+                self._current_execution.shutdown(force=False)
         except TypeError:
             pass
 
@@ -9013,13 +9074,13 @@ class _CacheMetadataIterator(OutputIterator):
     def __init__(
         self,
         base_iterator: OutputIterator,
-        topology: "Topology",
+        get_schema: Callable[[], Optional["Schema"]],
         dataset: "Dataset",
     ):
         self._base_iterator = base_iterator
         self._num_rows = 0
         self._size_bytes = 0
-        self._topology = topology
+        self._get_schema = get_schema
         self._dataset = dataset
 
     def get_next(self, output_split_idx: Optional[int] = None) -> RefBundle:
@@ -9029,12 +9090,7 @@ class _CacheMetadataIterator(OutputIterator):
             self._size_bytes += bundle.size_bytes()
             return bundle
         except StopIteration:
-            # Get the last operator from the topology and retrieve the schema.
-            schema = (
-                next(reversed(self._topology.values()))._schema
-                if self._topology
-                else None
-            )
+            schema = self._get_schema()
 
             dag = self._dataset._logical_plan.dag
             self._dataset._cache.set_num_rows(dag, self._num_rows)

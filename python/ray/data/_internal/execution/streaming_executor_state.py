@@ -1408,10 +1408,12 @@ def dedupe_schemas_with_validation(
             bundle.blocks,
             schema=old_schema,
             owns_blocks=bundle.owns_blocks,
+            slices=bundle.slices,
             output_split_idx=bundle.output_split_idx,
             reconstruction_stamp=bundle.reconstruction_stamp,
             _cached_object_meta=bundle._cached_object_meta,
             _cached_preferred_locations=bundle._cached_preferred_locations,
+            _shared_allocation_leases=bundle._shared_allocation_leases,
         ),
         diverged,
     )

@@ -2184,6 +2184,20 @@ py_test(
 )
 
 py_test(
+    name = "test_action_materialization",
+    size = "medium",
+    srcs = ["tests/test_action_materialization.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_no_progress_guard",
     size = "medium",
     srcs = ["tests/test_no_progress_guard.py"],

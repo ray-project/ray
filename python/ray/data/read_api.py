@@ -90,6 +90,7 @@ from ray.data._internal.logical.operators import (
     Read,
     ReadFiles,
 )
+from ray.data._internal.logical.operators.read_operator import _no_file_shuffle
 from ray.data._internal.remote_fn import cached_remote_fn
 from ray.data._internal.stats import DatasetStats
 from ray.data._internal.tensor_extensions.utils import _create_possibly_ragged_ndarray
@@ -750,7 +751,10 @@ def _read_datasource_v2(
         file_partitioner=partitioner,
         file_extensions=file_extensions,
         partition_filter=partition_filter,
-        shuffle_config_factory=_shuffle_config_factory,
+        shuffle_config_factory=(
+            _no_file_shuffle if shuffle is None else _shuffle_config_factory
+        ),
+        has_file_shuffle=shuffle is not None,
     )
 
     compute_strategy = get_compute_strategy_for_read_api(compute, concurrency)

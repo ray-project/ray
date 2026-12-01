@@ -851,6 +851,7 @@ class HashShufflingOperatorBase(PhysicalOperator, SubProgressBarMixin):
                     [BlockEntry(block_ref, block_metadata)],
                     schema=None,
                     owns_blocks=False,
+                    _shared_allocation_leases=input_bundle._shared_allocation_leases,
                 ),
                 task_id=task.get_task_id(),
             )

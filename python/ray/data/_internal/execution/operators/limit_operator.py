@@ -113,6 +113,7 @@ class LimitOperator(PhysicalOperator):
             [BlockEntry(b, m) for b, m in zip(out_blocks, out_metadata)],
             owns_blocks=refs.owns_blocks,
             schema=refs.schema,
+            _shared_allocation_leases=refs._shared_allocation_leases,
         )
         self._buffer.append(out_refs)
         self._metrics.on_output_queued(out_refs)

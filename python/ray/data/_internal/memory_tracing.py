@@ -15,10 +15,88 @@ in Ray. This is just to surface objects that Ray Data is holding longer than exp
 """
 
 from io import StringIO
-from typing import Dict, List
+from threading import RLock
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+from weakref import finalize
 
 import ray
 from ray.data.context import DataContext
+from ray.types import ObjectRef
+
+_retained_lock = RLock()
+_retained_refs = {}
+
+
+def retain_allocation(ref: ObjectRef) -> None:
+    """Keep tracing an allocation until all shared owners release it."""
+    with _retained_lock:
+        count, pending = _retained_refs.get(ref, (0, None))
+        _retained_refs[ref] = (count + 1, pending)
+
+
+def release_allocation(ref: ObjectRef, loc: str) -> None:
+    """Release a shared owner and record its final deallocation if necessary."""
+    release_allocations((ref,), loc)
+
+
+def release_allocations(refs: Iterable[ObjectRef], loc: str) -> None:
+    """Release local retention before invoking potentially failing tracing RPCs."""
+    deallocations = []
+    with _retained_lock:
+        for ref in refs:
+            count, pending = _retained_refs[ref]
+            if count > 1:
+                _retained_refs[ref] = (count - 1, pending or loc)
+            else:
+                del _retained_refs[ref]
+                deallocations.append((ref, pending or loc))
+    for ref, release_loc in deallocations:
+        trace_deallocation(ref, release_loc)
+
+
+def _discard_shared_allocation_lease():
+    return None
+
+
+def _release_shared_allocations(refs):
+    release_allocations(refs, "SharedMaterialization.reader")
+
+
+class SharedAllocationLease:
+    """Keep delivered blocks traced while any derived bundle still refers to them."""
+
+    def __init__(self, refs):
+        refs = tuple(dict.fromkeys(refs))
+        self._refs = refs
+        for ref in refs:
+            retain_allocation(ref)
+        self._finalizer = finalize(self, _release_shared_allocations, refs)
+        self._finalizer.atexit = False
+
+    def __reduce__(self):
+        # Tracing is driver-local; workers must not release driver-side leases.
+        return _discard_shared_allocation_lease, ()
+
+    def for_refs(self, refs: Set[ObjectRef]) -> Optional["SharedAllocationLease"]:
+        selected = tuple(ref for ref in self._refs if ref in refs)
+        if not selected:
+            return None
+        if len(selected) == len(self._refs):
+            return self
+        return SharedAllocationLease(selected)
+
+
+def select_allocation_leases(
+    leases: Iterable[SharedAllocationLease], refs: Iterable[ObjectRef]
+) -> Tuple[SharedAllocationLease, ...]:
+    selected = []
+    refs = set(refs)
+    for lease in dict.fromkeys(leases):
+        if isinstance(lease, SharedAllocationLease):
+            subset = lease.for_refs(refs)
+            if subset is not None:
+                selected.append(subset)
+    return tuple(selected)
 
 
 def trace_allocation(ref: ray.ObjectRef, loc: str) -> None:
@@ -35,7 +113,7 @@ def trace_allocation(ref: ray.ObjectRef, loc: str) -> None:
         ray.get(tracer.trace_alloc.remote([ref], loc))
 
 
-def trace_deallocation(ref: ray.ObjectRef, loc: str) -> None:
+def trace_deallocation(ref: ObjectRef, loc: str) -> None:
     """Record that an object is no longer needed by Ray Data.
 
     Used only for memory tracing / leak reporting; objects are never eagerly
@@ -45,6 +123,15 @@ def trace_deallocation(ref: ray.ObjectRef, loc: str) -> None:
         ref: The object we no longer need.
         loc: A human-readable string identifying the call site.
     """
+    with _retained_lock:
+        if ref in _retained_refs:
+            count, pending = _retained_refs[ref]
+            _retained_refs[ref] = (count, pending or loc)
+            return
+        _trace_deallocation(ref, loc)
+
+
+def _trace_deallocation(ref: ObjectRef, loc: str) -> None:
     ctx = DataContext.get_current()
     if ctx.trace_allocations:
         tracer = _get_mem_actor()

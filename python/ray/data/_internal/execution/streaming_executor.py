@@ -4,7 +4,7 @@ import os
 import threading
 import time
 import typing
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from ray.data._internal.actor_autoscaler import (
     create_actor_autoscaler,
@@ -66,10 +66,17 @@ from ray.data._internal.operator_schema_exporter import (
     get_operator_schema_exporter,
 )
 from ray.data._internal.progress import get_progress_manager
-from ray.data._internal.stats import DatasetStats, Timer, _StatsManager
+from ray.data._internal.stats import (
+    DatasetStats,
+    ExecutionStatsContext,
+    ExecutionStatsSnapshot,
+    Timer,
+    _StatsManager,
+)
 from ray.data._internal.stats_summary_actor import report_stats_summary
 from ray.data.context import OK_PREFIX, WARN_PREFIX, DataContext
-from ray.exceptions import UserCodeException
+from ray.exceptions import AuthenticationError, UserCodeException
+from ray.types import ObjectRef
 from ray.util.debug import log_once
 from ray.util.metrics import Gauge
 
@@ -188,6 +195,8 @@ class StreamingExecutor(Executor, threading.Thread):
         self,
         data_context: DataContext,
         dataset_id: str = "unknown_dataset",
+        *,
+        _register_logger: bool = True,
     ):
         self._data_context = data_context
         # Resolved once so the backend can't change mid-execution.
@@ -222,6 +231,7 @@ class StreamingExecutor(Executor, threading.Thread):
         )
 
         self._dataset_id = dataset_id
+        self._stats_context = ExecutionStatsContext()
         # Set by IssueDetectionExecutionCallback when issue detection is registered;
         # otherwise remains None. Access via the issue_detector_manager property.
         self._issue_detector_manager: Optional["IssueDetectorManager"] = None
@@ -233,9 +243,9 @@ class StreamingExecutor(Executor, threading.Thread):
 
         self._last_debug_log_time = 0
 
-        self._data_context.set_dataset_logger_id(
-            register_dataset_logger(self._dataset_id)
-        )
+        self._dataset_logger_registered = False
+        if _register_logger:
+            self._register_dataset_logger()
 
         # This stores the last time we updated the metrics.
         # This allows us to update metrics on some interval,
@@ -264,6 +274,28 @@ class StreamingExecutor(Executor, threading.Thread):
         return self._issue_detector_manager
 
     @property
+    def execution_started(self) -> bool:
+        return self._execution_started
+
+    @property
+    def stats_context(self) -> ExecutionStatsContext:
+        return self._stats_context
+
+    def _register_dataset_logger(self) -> None:
+        if not self._dataset_logger_registered:
+            self._data_context.set_dataset_logger_id(
+                register_dataset_logger(self._dataset_id)
+            )
+            self._dataset_logger_registered = True
+
+    def _unregister_dataset_logger(self) -> None:
+        if getattr(self, "_dataset_logger_registered", False):
+            self._data_context.set_dataset_logger_id(
+                unregister_dataset_logger(self._dataset_id)
+            )
+            self._dataset_logger_registered = False
+
+    @property
     def ray_data_reconstruction_enabled(self) -> bool:
         """Whether this execution runs Ray Data lineage reconstruction: the
         context requested it and the DAG supports it. False before ``execute``."""
@@ -274,6 +306,11 @@ class StreamingExecutor(Executor, threading.Thread):
         dag: PhysicalOperator,
         initial_stats: Optional[DatasetStats] = None,
         callbacks: Optional[List] = None,
+        *,
+        preserve_order: bool = False,
+        retained_input_blocks: Optional[Mapping[ObjectRef, int]] = None,
+        max_retained_input_fraction: float = 0.25,
+        stats_context: Optional[ExecutionStatsContext] = None,
     ) -> OutputIterator:
         """Executes the DAG using a streaming execution strategy.
 
@@ -288,13 +325,22 @@ class StreamingExecutor(Executor, threading.Thread):
 
         self._initial_stats = initial_stats
         self._start_time = time.perf_counter()
+        self._options.preserve_order |= preserve_order
+        if stats_context is not None:
+            self._stats_context = stats_context
+        self._register_dataset_logger()
 
         if logger.isEnabledFor(logging.DEBUG):
             _log_ray_data_env_vars()
 
         if not isinstance(dag, InputDataBuffer):
             if self._data_context.print_on_execution_start:
-                message = f"Starting execution of Dataset {self._dataset_id}."
+                phase = (
+                    f" ({self._stats_context.phase})"
+                    if self._stats_context.phase
+                    else ""
+                )
+                message = f"Starting execution of Dataset {self._dataset_id}{phase}."
                 log_path = get_log_directory()
                 if log_path is not None:
                     message += f" Full logs are in {log_path}"
@@ -325,6 +371,11 @@ class StreamingExecutor(Executor, threading.Thread):
         ):
             self._lineage_tracker = LineageTracker()
         self._block_ref_counter = BlockRefCounter()
+        retained_input_bytes = sum((retained_input_blocks or {}).values())
+        for ref, size in (retained_input_blocks or {}).items():
+            # Seed deduplication without attributing replayed inputs to new tasks.
+            self._block_ref_counter.on_block_produced(ref, size, "retained-input")
+        retained_input_blocks = None
         self._topology = build_streaming_topology(
             dag,
             self._options,
@@ -354,6 +405,8 @@ class StreamingExecutor(Executor, threading.Thread):
             lambda: self._cluster_autoscaler.get_total_resources(),
             self._data_context,
             self._block_ref_counter,
+            retained_input_bytes=retained_input_bytes,
+            max_retained_input_fraction=max_retained_input_fraction,
         )
 
         # Constructed once per executor (not per scheduling iteration) so the
@@ -396,21 +449,38 @@ class StreamingExecutor(Executor, threading.Thread):
         self._has_op_completed = dict.fromkeys(self._topology, False)
 
         self._output_node = dag, self._topology[dag]
+        # Operators are already started; failures below must tear them down even
+        # when the scheduling thread hasn't started yet.
+        self._execution_started = True
 
-        op_to_id = {
-            op: self._get_operator_id(op, i) for i, op in enumerate(self._topology)
-        }
+        stats_topology = self._create_stats_topology(dag)
         _StatsManager.register_dataset_to_stats_actor(
             self._dataset_id,
-            self._get_operator_tags(),
-            TopologyMetadata.create_topology_metadata(dag, op_to_id),
+            [op.id for op in stats_topology.operators],
+            stats_topology,
             self._data_context,
+            start_time=self._stats_context.start_time,
         )
-        for callback in self._callbacks:
-            callback.before_execution_starts(self)
+        try:
+            for callback in self._callbacks:
+                callback.before_execution_starts(self)
+        except BaseException as error:
+            try:
+                self.shutdown(
+                    force=True,
+                    exception=error if isinstance(error, Exception) else None,
+                )
+            except AuthenticationError:
+                if isinstance(error, AuthenticationError):
+                    raise error
+                raise
+            except Exception:
+                logger.debug("Executor cleanup failed after a startup error")
+            raise
 
+        if self._shutdown:
+            raise RuntimeError("Dataset execution was cancelled before scheduling")
         self.start()
-        self._execution_started = True
 
         return _ClosingIterator(self)
 
@@ -424,7 +494,10 @@ class StreamingExecutor(Executor, threading.Thread):
         global _num_shutdown
 
         with self._shutdown_lock:
-            if not self._execution_started or self._shutdown:
+            if not self._execution_started:
+                self._unregister_dataset_logger()
+                return
+            if self._shutdown:
                 return
 
             start = time.perf_counter()
@@ -449,12 +522,17 @@ class StreamingExecutor(Executor, threading.Thread):
             self._shutdown = True
             self._scheduler_wakeup.set()
             # Give the scheduling loop some time to finish processing.
-            self.join(timeout=2.0)
+            if self.ident is not None:
+                self.join(timeout=2.0)
             # Stop the metadata fetcher (after the loop thread that feeds it has
             # been joined). No-op for the inline fetcher.
             self._metadata_fetcher.stop()
             self._update_stats_metrics(
-                state=DatasetState.FINISHED.name
+                state=(
+                    DatasetState.RUNNING.name
+                    if not self._stats_context.is_final_phase
+                    else DatasetState.FINISHED.name
+                )
                 if exception is None
                 else DatasetState.FAILED.name,
                 force_update=True,
@@ -471,13 +549,18 @@ class StreamingExecutor(Executor, threading.Thread):
             if self._data_context.enable_auto_log_stats:
                 logger.info(stats_summary_string)
             # Close the progress manager with a finishing message.
+            phase = (
+                f" ({self._stats_context.phase})" if self._stats_context.phase else ""
+            )
             if exception is None:
                 desc = (
-                    f"{OK_PREFIX} Dataset {self._dataset_id} execution finished in "
+                    f"{OK_PREFIX} Dataset {self._dataset_id}{phase} execution finished in "
                     f"{self._final_stats.time_total_s:.2f} seconds"
                 )
             else:
-                desc = f"{WARN_PREFIX} Dataset {self._dataset_id} execution failed"
+                desc = (
+                    f"{WARN_PREFIX} Dataset {self._dataset_id}{phase} execution failed"
+                )
 
             self._progress_manager.close_with_finishing_description(
                 desc, exception is None
@@ -517,9 +600,7 @@ class StreamingExecutor(Executor, threading.Thread):
 
             # Unregister should be called after all operators are shut down to
             # capture as many logs as possible.
-            self._data_context.set_dataset_logger_id(
-                unregister_dataset_logger(self._dataset_id)
-            )
+            self._unregister_dataset_logger()
 
     def _clear_topology_queues_post_shutdown(
         self, force: bool, exception: Optional[Exception] = None
@@ -591,6 +672,24 @@ class StreamingExecutor(Executor, threading.Thread):
         else:
             return self._generate_stats()
 
+    def get_output_schema(self) -> Optional["Schema"]:
+        if self._output_node is None:
+            return None
+        return self._output_node[1]._schema
+
+    def get_stats_snapshot(self) -> ExecutionStatsSnapshot:
+        assert self._output_node is not None
+        assert self._topology is not None
+        return ExecutionStatsSnapshot.capture(
+            self._create_stats_topology(self._output_node[0]),
+            self._get_state_dict(DatasetState.FINISHED.name)["operators"],
+            list(self._topology),
+            self._get_operator_tags(),
+        )
+
+    def update_execution_state(self, state: str) -> None:
+        self._update_stats_metrics(state, force_update=True)
+
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
         """Set the bytes buffered by external consumers."""
         if self._resource_manager is not None:
@@ -621,7 +720,7 @@ class StreamingExecutor(Executor, threading.Thread):
             if self._initial_stats
             else Timer()
         )
-        return stats
+        return self._stats_context.update_stats(stats)
 
     def _scheduling_loop_step(self, topology: Topology) -> bool:
         """Run one step of the scheduling loop.
@@ -860,7 +959,15 @@ class StreamingExecutor(Executor, threading.Thread):
         self._progress_manager.update_total_resource_status(resources_status)
 
     def _get_operator_id(self, op: PhysicalOperator, topology_index: int) -> str:
-        return f"{op.name}_{topology_index}"
+        return f"{self._stats_context.operator_id_prefix}{op.name}_{topology_index}"
+
+    def _create_stats_topology(self, dag: PhysicalOperator) -> TopologyMetadata:
+        op_to_id = {
+            op: self._get_operator_id(op, i) for i, op in enumerate(self._topology)
+        }
+        return self._stats_context.compose_topology(
+            TopologyMetadata.create_topology_metadata(dag, op_to_id)
+        )
 
     def _get_operator_tags(self):
         """Returns a list of operator tags."""
@@ -878,28 +985,30 @@ class StreamingExecutor(Executor, threading.Thread):
 
     def _get_state_dict(self, state):
         last_op, last_state = list(self._topology.items())[-1]
-        return {
-            "state": state,
-            "progress": last_state.num_completed_tasks,
-            "total": last_op.num_outputs_total(),
-            "total_rows": last_op.num_output_rows_total(),
-            "end_time": time.time()
-            if state in (DatasetState.FINISHED.name, DatasetState.FAILED.name)
-            else None,
-            "operators": {
-                f"{self._get_operator_id(op, i)}": {
-                    "name": op.name,
-                    "progress": op_state.num_completed_tasks,
-                    "total": op.num_outputs_total(),
-                    "total_rows": op.num_output_rows_total(),
-                    "queued_blocks": op_state.total_enqueued_input_blocks(),
-                    "state": DatasetState.FINISHED.name
-                    if op.has_execution_finished()
-                    else state,
-                }
-                for i, (op, op_state) in enumerate(self._topology.items())
-            },
-        }
+        return self._stats_context.compose_state(
+            {
+                "state": state,
+                "progress": last_state.num_completed_tasks,
+                "total": last_op.num_outputs_total(),
+                "total_rows": last_op.num_output_rows_total(),
+                "end_time": time.time()
+                if state in (DatasetState.FINISHED.name, DatasetState.FAILED.name)
+                else None,
+                "operators": {
+                    f"{self._get_operator_id(op, i)}": {
+                        "name": op.name,
+                        "progress": op_state.num_completed_tasks,
+                        "total": op.num_outputs_total(),
+                        "total_rows": op.num_output_rows_total(),
+                        "queued_blocks": op_state.total_enqueued_input_blocks(),
+                        "state": DatasetState.FINISHED.name
+                        if op.has_execution_finished()
+                        else state,
+                    }
+                    for i, (op, op_state) in enumerate(self._topology.items())
+                },
+            }
+        )
 
     def _update_stats_metrics(self, state: str, force_update: bool = False):
         now = time.time()
@@ -913,6 +1022,16 @@ class StreamingExecutor(Executor, threading.Thread):
                 self._get_operator_tags(),
                 self._get_state_dict(state=state),
                 phase_metrics=self._get_phase_metrics(),
+                extra_operator_metrics=(
+                    self._stats_context.completed.operator_metrics
+                    if self._stats_context.completed is not None
+                    else None
+                ),
+                extra_per_node_metrics=(
+                    self._stats_context.completed.per_node_metrics
+                    if self._stats_context.completed is not None
+                    else None
+                ),
             )
             self._metrics_last_updated = now
 

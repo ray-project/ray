@@ -26,6 +26,8 @@ class InputDataBuffer(PhysicalOperator):
         data_context: DataContext,
         input_data: Optional[List[RefBundle]] = None,
         input_data_factory: Optional[Callable[[int], List[RefBundle]]] = None,
+        *,
+        name: str = "Input",
     ):
         """Create an InputDataBuffer.
 
@@ -34,8 +36,9 @@ class InputDataBuffer(PhysicalOperator):
                 object to use injestion.
             input_data: The list of bundles to output from this operator.
             input_data_factory: The factory to get input data, if input_data is None.
+            name: Name used in the execution plan.
         """
-        super().__init__("Input", [], data_context)
+        super().__init__(name, [], data_context)
         if input_data is not None:
             assert input_data_factory is None
             # Copy the input data to avoid mutating the original list.

@@ -341,7 +341,14 @@ class ShuffleReduceOp(PhysicalOperator):
             self.data_context,
         )
         metrics_bundle = RefBundle(
-            tuple(metrics_blocks), schema=None, owns_blocks=False
+            tuple(metrics_blocks),
+            schema=None,
+            owns_blocks=False,
+            _shared_allocation_leases=tuple(
+                lease
+                for bundle in bundles
+                for lease in bundle._shared_allocation_leases
+            ),
         )
 
         data_task = DataOpTask(

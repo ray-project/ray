@@ -260,6 +260,288 @@ def test_simple_full_outer_join(
         pd.testing.assert_frame_equal(expected_pd_sorted, joined_pd_sorted)
 
 
+@pytest.mark.parametrize("join_type", ["inner", "full_outer"])
+def test_join_struct_columns_with_suffixes(ray_start_regular_shared_2_cpus, join_type):
+    import pyarrow as pa
+
+    left = ray.data.from_arrow(
+        pa.table(
+            {
+                "id": [1, 2],
+                "payload": pa.array(
+                    [{"left": "a"}, {"left": "left-only"}],
+                    type=pa.struct([("left", pa.string())]),
+                ),
+            }
+        )
+    )
+    right = ray.data.from_arrow(
+        pa.table(
+            {
+                "id": [1, 3],
+                "payload": pa.array(
+                    [{"right": "b"}, {"right": "right-only"}],
+                    type=pa.struct([("right", pa.string())]),
+                ),
+            }
+        )
+    )
+
+    joined = left.join(
+        right,
+        join_type=join_type,
+        num_partitions=1,
+        on=("id",),
+        left_suffix="_left",
+        right_suffix="_right",
+    )
+
+    result = sorted(joined.take_all(), key=lambda row: row["id"])
+    expected = [
+        {
+            "id": 1,
+            "payload_left": {"left": "a"},
+            "payload_right": {"right": "b"},
+        }
+    ]
+    if join_type == "full_outer":
+        expected.extend(
+            [
+                {"id": 2, "payload_left": {"left": "left-only"}, "payload_right": None},
+                {
+                    "id": 3,
+                    "payload_left": None,
+                    "payload_right": {"right": "right-only"},
+                },
+            ]
+        )
+
+    assert result == expected
+
+
+@pytest.mark.parametrize("join_type", ["inner", "right_outer", "full_outer"])
+@pytest.mark.parametrize(
+    "left_suffix,right_suffix,extra_left",
+    [("_left", None, False), (None, "_right", False), (None, "_right", True)],
+)
+def test_join_asymmetric_key_struct_suffix_matches_scalar(
+    ray_start_regular_shared_2_cpus, join_type, left_suffix, right_suffix, extra_left
+):
+    import pyarrow as pa
+
+    left_data = {"id": [1, 2]}
+    if extra_left:
+        left_data["id_right"] = [100, 200]
+    left = ray.data.from_arrow(pa.table(left_data))
+
+    results = []
+    for payload in ([10, 30], [{"value": 10}, {"value": 30}]):
+        right = ray.data.from_arrow(pa.table({"rid": [1, 3], "id": payload}))
+        joined = left.join(
+            right,
+            join_type=join_type,
+            num_partitions=1,
+            on=("id",),
+            right_on=("rid",),
+            left_suffix=left_suffix,
+            right_suffix=right_suffix,
+        )
+        results.append(joined.take_all())
+
+    scalar, struct = results
+    for row in struct:
+        for key, value in row.items():
+            if isinstance(value, dict):
+                row[key] = value["value"]
+    assert sorted(scalar, key=str) == sorted(struct, key=str)
+
+
+@pytest.mark.parametrize("extra_side", ["left", "right"])
+def test_join_asymmetric_key_struct_fallback_collision_matches_scalar(extra_side):
+    import polars as pl
+    import pyarrow as pa
+
+    from ray.data._internal.execution.operators.join import join_tables
+
+    left_data = {"id": [1]}
+    if extra_side == "left":
+        left_data["id_right"] = [100]
+    for payload in ([10], [{"value": 10}]):
+        right_data = {"rid": [1], "id": payload}
+        if extra_side == "right":
+            right_data["id_right"] = [100]
+        with pytest.raises(pl.exceptions.DuplicateError):
+            join_tables(
+                pa.table(left_data),
+                pa.table(right_data),
+                join_type=JoinType.INNER,
+                left_key_col_names=("id",),
+                right_key_col_names=("rid",),
+                left_columns_suffix="_left",
+            )
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_join_struct_left_suffix_creates_right_collision(matched):
+    import pyarrow as pa
+
+    from ray.data._internal.execution.operators.join import join_tables
+
+    results = []
+    for payload in ([10], [{"value": 10}]):
+        left = pa.table({"id": [1], "v": payload})
+        right = pa.table({"rid": [1 if matched else 2], "v": [20], "v_left": [30]})
+        result = join_tables(
+            left,
+            right,
+            join_type=JoinType.INNER,
+            left_key_col_names=("id",),
+            right_key_col_names=("rid",),
+            left_columns_suffix="_left",
+        )
+        results.append(result)
+
+    scalar, struct = results
+    assert (
+        set(scalar.schema.names)
+        == set(struct.schema.names)
+        == {
+            "id",
+            "v",
+            "v_left",
+            "v_left_right",
+        }
+    )
+    struct_rows = struct.to_pylist()
+    for row in struct_rows:
+        row["v_left"] = row["v_left"]["value"]
+    assert scalar.to_pylist() == struct_rows
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("kind", ["index", "condition"])
+@pytest.mark.parametrize("payload", [10, {"value": 10}], ids=["scalar", "struct"])
+def test_join_payload_named_like_internal_column(side, kind, payload):
+    import pyarrow as pa
+
+    from ray.data._internal.execution.operators.join import join_tables
+
+    name = (
+        f"__rd_index_level_{side}__"
+        if kind == "index"
+        else "__ray_join_condition_key_0__"
+    )
+    left = {"id": [1], "x": [7]}
+    right = {"rid": [1], "y": [7]}
+    (left if side == "left" else right)[name] = [payload]
+    condition = (
+        {
+            "left_condition_key_col_names": ("x",),
+            "right_condition_key_col_names": ("y",),
+        }
+        if kind == "condition"
+        else {}
+    )
+    result = join_tables(
+        pa.table(left),
+        pa.table(right),
+        join_type=JoinType.INNER,
+        left_key_col_names=("id",),
+        right_key_col_names=("rid",),
+        **condition,
+    )
+    assert result.to_pylist() == [{"id": 1, "x": 7, "y": 7, name: payload}]
+
+
+def test_join_internal_names_avoid_suffixed_user_columns():
+    import pyarrow as pa
+
+    from ray.data._internal.execution.operators.join import join_tables
+
+    index_name = "__rd_index_level_left__"
+    condition_name = "__ray_join_condition_key_0__"
+    left = pa.table(
+        {
+            "id": [1],
+            "x": [7],
+            index_name: [{"value": 10}],
+            condition_name: [{"value": 20}],
+        }
+    )
+    right = pa.table(
+        {
+            "rid": [1],
+            "y": [7],
+            index_name: [{"value": 30}],
+            condition_name: [{"value": 40}],
+        }
+    )
+    result = join_tables(
+        left,
+        right,
+        join_type=JoinType.INNER,
+        left_key_col_names=("id",),
+        right_key_col_names=("rid",),
+        left_columns_suffix="_1",
+        right_columns_suffix="_r",
+        left_condition_key_col_names=("x",),
+        right_condition_key_col_names=("y",),
+    )
+    assert result.to_pylist() == [
+        {
+            "id": 1,
+            "x": 7,
+            "y": 7,
+            f"{index_name}_1": {"value": 10},
+            f"{index_name}_r": {"value": 30},
+            f"{condition_name}_1": {"value": 20},
+            f"{condition_name}_r": {"value": 40},
+        }
+    ]
+
+
+def test_join_internal_named_struct_payloads_e2e(ray_start_regular_shared_2_cpus):
+    import pyarrow as pa
+
+    left = ray.data.from_arrow(
+        pa.table(
+            {
+                "id": [1],
+                "x": [7],
+                "__rd_index_level_left__": [{"value": 10}],
+                "__ray_join_condition_key_0__": [{"value": 20}],
+            }
+        )
+    )
+    right = ray.data.from_arrow(
+        pa.table(
+            {
+                "rid": [1],
+                "y": [7],
+                "__rd_index_level_right__": [{"value": 30}],
+            }
+        )
+    )
+    result = left.join(
+        right,
+        "inner",
+        num_partitions=1,
+        on=("id",),
+        right_on=("rid",),
+        condition=col("x") == col("y"),
+    ).take_all()
+    assert result == [
+        {
+            "id": 1,
+            "x": 7,
+            "y": 7,
+            "__rd_index_level_left__": {"value": 10},
+            "__ray_join_condition_key_0__": {"value": 20},
+            "__rd_index_level_right__": {"value": 30},
+        }
+    ]
+
+
 @pytest.mark.parametrize("left_suffix", [None, "_left"])
 @pytest.mark.parametrize("right_suffix", [None, "_right"])
 def test_simple_self_join(ray_start_regular_shared_2_cpus, left_suffix, right_suffix):
