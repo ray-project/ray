@@ -114,8 +114,6 @@ DEFAULT_ENABLE_AGGREGATION_BASED_PREPROCESSORS = env_bool(
 
 DEFAULT_READ_OP_MIN_NUM_BLOCKS = 200
 
-DEFAULT_MAX_UNKNOWN_FILES_PER_READ_TASK = 64
-
 DEFAULT_USE_DATASOURCE_V2 = env_bool("RAY_DATA_USE_DATASOURCE_V2", True)
 
 DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE = 64 * 1024 * 1024
@@ -739,9 +737,6 @@ class DataContext:
         min_parallelism: This setting is deprecated. Use ``read_op_min_num_blocks``
             instead.
         read_op_min_num_blocks: Minimum number of read output blocks for a dataset.
-        max_unknown_files_per_read_task: Maximum number of files with unknown
-            size estimates in a V2 round-robin read task. Set a positive integer
-            before creating the dataset. Defaults to 64.
         use_datasource_v2: When True, ``ray.data.read_parquet()``,
             ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
             ``ray.data.read_text()``, ``ray.data.read_json()`` and
@@ -1200,9 +1195,6 @@ class DataContext:
     decoding_size_estimation: bool = DEFAULT_DECODING_SIZE_ESTIMATION_ENABLED
     min_parallelism: int = DEFAULT_MIN_PARALLELISM
     read_op_min_num_blocks: int = DEFAULT_READ_OP_MIN_NUM_BLOCKS
-    max_unknown_files_per_read_task: int = field(
-        default=DEFAULT_MAX_UNKNOWN_FILES_PER_READ_TASK, kw_only=True
-    )
     use_datasource_v2: bool = DEFAULT_USE_DATASOURCE_V2
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
@@ -1362,13 +1354,6 @@ class DataContext:
         self._execution_idx = 0
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name == "max_unknown_files_per_read_task" and (
-            isinstance(value, bool) or not isinstance(value, int) or value < 1
-        ):
-            raise ValueError(
-                "max_unknown_files_per_read_task must be a positive integer"
-            )
-
         if name == "scheduling_strategy" and (
             name in self.__dict__ or value != DEFAULT_SCHEDULING_STRATEGY
         ):

@@ -16,6 +16,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_SIZE_COLUMN_NAME,
     PATH_COLUMN_NAME,
     FileChunk,
+    FileManifest,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     PartitionHints,
@@ -123,12 +124,13 @@ def test_round_robin_partitioner_with_no_size_estimates(estimator):
     assert partitions == [["path0"], ["path1", "path2"]]
 
 
-def test_unknown_size_tail_is_emitted_before_the_next_manifest():
+def test_unknown_size_batches_are_ready_before_listing_continues():
+    num_files = 1000
     input_table = pa.table(
         {
-            PATH_COLUMN_NAME: ["first", "tail"],
-            FILE_SIZE_COLUMN_NAME: pa.nulls(2, type=pa.int64()),
-            FILE_CHUNK_METADATA_COLUMN_NAME: [None, None],
+            PATH_COLUMN_NAME: [str(i) for i in range(num_files)],
+            FILE_SIZE_COLUMN_NAME: pa.nulls(num_files, type=pa.int64()),
+            FILE_CHUNK_METADATA_COLUMN_NAME: [None] * num_files,
         }
     )
 
@@ -143,14 +145,18 @@ def test_unknown_size_tail_is_emitted_before_the_next_manifest():
             partitioner=RoundRobinPartitioner(
                 _FileSizeEstimator(),
                 hints=PartitionHints(
-                    min_bucket_size=1, max_bucket_size=10, num_buckets=2
+                    min_bucket_size=1024**2,
+                    max_bucket_size=128 * 1024**2,
+                    num_buckets=200,
                 ),
             ),
         )
     )
 
-    assert next(outputs).equals(input_table.slice(0, 1))
-    assert next(outputs).equals(input_table.slice(1, 1))
+    offset = 0
+    for size in [1, 2, 4, 8, 16, 32] + [64] * 14 + [41]:
+        assert next(outputs).equals(input_table.slice(offset, size))
+        offset += size
 
 
 @pytest.mark.parametrize(
@@ -186,9 +192,27 @@ def test_round_robin_partitioner_with_mixed_size_estimates(num_buckets, expected
         ),
     )
 
-    assert [output.to_pydict() for output in outputs] == [
-        input_table.take(rows).to_pydict() for rows in expected_rows
-    ]
+    for output, rows in zip(outputs, expected_rows, strict=True):
+        assert isinstance(output, pa.Table)
+        assert output.to_pydict() == input_table.take(rows).to_pydict()
+
+
+def test_ready_weighted_partitions_interleave_with_unknown_batches():
+    manifest = FileManifest.construct_manifest(
+        paths=list("abcdef"),
+        sizes=[10, None, None, 10, None, 10],
+        chunk_metadatas=[None] * 6,
+    )
+    partitioner = RoundRobinPartitioner(
+        _FileSizeEstimator(),
+        hints=PartitionHints(min_bucket_size=1, max_bucket_size=10, num_buckets=2),
+    )
+    partitioner.add_input(manifest)
+
+    batches = []
+    while partitioner.has_partition():
+        batches.append(partitioner.next_partition().paths.tolist())
+    assert batches == [["a"], ["b"], ["d"], ["c", "e"], ["f"]]
 
 
 def test_weighted_round_robin_partitioner_can_emit_before_overflow():
@@ -208,40 +232,6 @@ def test_weighted_round_robin_partitioner_can_emit_before_overflow():
     partitioner.finalize()
     assert partitioner.has_partition()
     assert partitioner.next_partition() == ["b"]
-
-
-def test_weighted_round_robin_keeps_default_unknown_weight_grouping():
-    partitioner = WeightedRoundRobinPartitioner(
-        num_buckets=2,
-        min_bucket_size=1,
-        max_bucket_size=3,
-        emit_before_overflow=True,
-    )
-    for item in range(5):
-        partitioner.add_item(item, None)
-    partitioner.finalize()
-
-    assert [partitioner.next_partition(), partitioner.next_partition()] == [
-        [0, 2, 4],
-        [1, 3],
-    ]
-
-
-def test_weighted_round_robin_bounds_unknown_partitions_and_flushes_tail():
-    partitioner = WeightedRoundRobinPartitioner(
-        num_buckets=2,
-        min_bucket_size=1,
-        max_bucket_size=10,
-        max_unknown_items_per_partition=3,
-    )
-    for item in range(10):
-        partitioner.add_item(item, None)
-    partitioner.finalize()
-
-    partitions = []
-    while partitioner.has_partition():
-        partitions.append(partitioner.next_partition())
-    assert partitions == [[0], [1, 2], [3, 4, 5], [6, 7, 8], [9]]
 
 
 if __name__ == "__main__":
