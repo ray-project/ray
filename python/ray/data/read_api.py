@@ -6313,6 +6313,10 @@ def read_iceberg(
     which can be requested from this interface or automatically chosen if
     unspecified.
 
+    If the table's REST catalog plans scans on its server, the task that lists
+    the files calls the catalog too. Every node then needs the driver's access
+    to the catalog: network, credentials, and files such as a CA bundle.
+
     .. tip::
 
         For more details on PyIceberg, see
@@ -7039,6 +7043,7 @@ def read_delta(
                 columns=columns,
                 include_paths=include_paths,
                 shuffle=shuffle,
+                version_pinned_by_caller=version is not None,
             )
             return _read_datasource_v2(
                 datasource_v2,
