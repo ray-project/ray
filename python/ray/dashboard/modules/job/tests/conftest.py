@@ -59,6 +59,6 @@ def _job_process_stacks() -> str:
                 graph = sample.partition("Call graph:")[2].partition("\n\n")[0]
                 frames = [f for f in graph.splitlines() if f and "(in python" not in f]
                 out += [f"--- pid {proc.pid} {proc.name()}"] + frames
-        except (IndexError, psutil.Error, subprocess.SubprocessError):
+        except (IndexError, OSError, psutil.Error, subprocess.SubprocessError):
             continue
     return "\n".join(out)
