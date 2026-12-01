@@ -147,3 +147,28 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # Campaign-owned transient R25 AWS managed-API screen: 2 fail-soft read-only steps
+  # (one per GPU queue). Fail-soft; fully reverted (PR closed, branch deleted) after measurement.
+  - label: ':campaign: r25aws managed screen gpu'
+    key: campaign-r25-aws-gpu
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r25_aws_managed_probe.sh gpu"
+  - label: ':campaign: r25aws managed screen gpu-large'
+    key: campaign-r25-aws-gpularge
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r25_aws_managed_probe.sh gpularge"
