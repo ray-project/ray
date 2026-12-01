@@ -100,10 +100,10 @@ def check_pyiceberg_version() -> None:
     from packaging.version import parse as parse_version
 
     if parse_version(pyiceberg.__version__) < parse_version("0.11.0"):
-        raise RuntimeError(
-            "ray.data.read_iceberg requires pyiceberg >= 0.11.0, but found "
-            f"{pyiceberg.__version__}. Please upgrade pyiceberg via "
-            "'pip install -U pyiceberg'."
+        raise ImportError(
+            "ray.data.read_iceberg requires pyiceberg >= 0.11.0, but "
+            f"{pyiceberg.__version__} is installed. Upgrade with "
+            '`pip install -U "pyiceberg>=0.11.0"`.'
         )
 
 
