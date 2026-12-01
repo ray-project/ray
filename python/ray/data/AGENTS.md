@@ -176,7 +176,7 @@ explicit justification in the PR.
   objects are recovered (Ray Core retries/lineage, actor restarts,
   `max_errored_blocks`). Execution state lives only in driver memory, so a
   driver or head failure fails the run. This is an accepted design trade-off,
-  not a bug to fix; the only recovery is job-level checkpointing (`ray.data.checkpoint`, at-least-once, no join/aggregate state).
+  not a bug to fix; the only recovery is job-level checkpointing (`ray.data.checkpoint`, enabled via `DataContext.checkpoint_config`, at-least-once, no join/aggregate state).
 - **Work stays off the driver.** Listing, reading, and per-block work run in
   tasks; the driver only schedules.
 
@@ -210,7 +210,7 @@ the `REVIEW.md` next to the code; read it before changing that subsystem.
 - **Pattern:** operators are frozen dataclasses; rewrites go bottom-up through
   `_apply_transform` and copy only changed nodes. Capabilities are mixins
   (`LogicalOperatorSupports*Pushdown`) that rules check for. Two rulesets:
-  logical, then plan, then physical. Each runs to a fixpoint;
+  logical (before planning) and physical (after planning). Each runs to a fixpoint;
   order comes from a topological sort over `Rule.dependencies()`/`dependents()`.
 - **Lives by:** rules are semantics-preserving and idempotent, declare
   ordering through dependencies, and never mutate shared operators.
@@ -261,7 +261,7 @@ the `REVIEW.md` next to the code; read it before changing that subsystem.
 - **Owns:** budgets, admission control, and scaling.
 - **Pattern:** `ReservationOpResourceAllocator` reserves a share of global
   limits per eligible operator and shares the rest evenly. Backpressure policies are
-  pluggable (`backpressure_policies.enabled`): any policy can block a submission,
+  pluggable (`DataContext.set_config` key `backpressure_policies.enabled`): any policy can block a submission,
   and output reads take the minimum across policies. Operator ranking (`Ranker`) and both autoscalers are
   strategies selected by env var. Cluster requests go through one detached
   `AutoscalingCoordinator` actor shared by all datasets.
