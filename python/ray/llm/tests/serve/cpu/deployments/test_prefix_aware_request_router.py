@@ -839,8 +839,8 @@ class TestMultiDeploymentIsolation:
 
 class TestTreeActorRestart:
     @pytest.mark.asyncio
-    async def test_cached_handle_survives_tree_actor_restart(self):
-        """The router keeps using its cached handle after the tree actor dies."""
+    async def test_tenants_re_added_after_tree_actor_restart(self):
+        """A lookup after the tree actor restarts re-adds the router's tenants."""
         serve.start()
         try:
             router = PrefixCacheAffinityRouter(
@@ -850,19 +850,25 @@ class TestTreeActorRestart:
                 get_curr_time_s=TIMER.time,
             )
             router.initialize_state()
-            ray.kill(router._tree_actor, no_restart=False)
-
             replica = FakeRunningReplica("r1")
             replica.set_queue_len_response(0)
             router.update_replicas([replica])
+            await router._prefix_match_best_replicas(
+                fake_pending_request(prompt="hello"), [replica]
+            )
 
-            def tenant_added() -> bool:
-                tenants = ray.get(
-                    router._tree_actor.getattr.remote("tenant_to_char_count")
+            ray.kill(router._tree_actor, no_restart=False)
+
+            async def tenant_re_added() -> bool:
+                await router._prefix_match_best_replicas(
+                    fake_pending_request(prompt="hello"), [replica]
+                )
+                tenants = await router._tree_actor.getattr.remote(
+                    "tenant_to_char_count"
                 )
                 return replica.replica_id.to_full_id_str() in tenants
 
-            await async_wait_for_condition(tenant_added, timeout=30)
+            await async_wait_for_condition(tenant_re_added, timeout=30)
         finally:
             serve.shutdown()
 

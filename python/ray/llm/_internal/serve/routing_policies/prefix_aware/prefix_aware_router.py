@@ -10,6 +10,7 @@ from typing import (
 
 import ray
 from ray.actor import ActorHandle
+from ray.exceptions import RayActorError
 from ray.llm._internal.serve.routing_policies.prefix_aware.prefix_tree import (
     PrefixTreeActor,
 )
@@ -107,6 +108,10 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
             else eviction_threshold_chars
         )
         self._eviction_interval_secs = eviction_interval_secs
+
+        # Incarnation of the tree actor from the last lookup. A change means the actor
+        # restarted and lost this router's tenants.
+        self._tree_incarnation: Optional[str] = None
 
         if tree_actor is None:
             # Create deployment-specific detached actor to avoid replica ID conflicts
@@ -229,11 +234,13 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
         candidate_replicas: List[RunningReplica],
     ) -> ray.ObjectRef:
         """Sends the prefix tree lookup for a request's text among the candidates."""
-        return self._tree_actor.prefix_match_or_smallest_tenants.remote(
-            input_text,
-            [r.replica_id.to_full_id_str() for r in candidate_replicas],
-            self._match_rate_threshold,
-            key_prefix,
+        return (
+            self._tree_actor.prefix_match_or_smallest_tenants_with_incarnation.remote(
+                input_text,
+                [r.replica_id.to_full_id_str() for r in candidate_replicas],
+                self._match_rate_threshold,
+                key_prefix,
+            )
         )
 
     async def _send_tree_lookup_if_balanced(
@@ -313,9 +320,9 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
                     candidate_replicas,
                 )
                 if tree_lookup is not None:
-                    # Await rather than ray.get, which would block the event loop
-                    # that every router in this process shares.
-                    chosen_replica_id_strings = (await tree_lookup) or []
+                    chosen_replica_id_strings = await self._await_tree_lookup(
+                        tree_lookup
+                    )
         chosen_replicas = []
         for chosen_id_string in chosen_replica_id_strings:
             # The replica set can change while the tree lookup is in flight.
@@ -323,6 +330,35 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
             if replica is not None:
                 chosen_replicas.append(replica)
         return [chosen_replicas]
+
+    async def _await_tree_lookup(self, tree_lookup: ray.ObjectRef) -> List[str]:
+        """Returns the lookup's tenants, or an empty list if the tree actor died.
+
+        Re-adds this router's tenants and eviction loop if the actor restarted.
+        """
+        try:
+            # Await rather than ray.get, which would block the event loop that every
+            # router in this process shares.
+            incarnation, tenants = await tree_lookup
+        except RayActorError as e:
+            logger.warning(f"Prefix tree lookup failed, skipping prefix match: {e}")
+            return []
+        if incarnation != self._tree_incarnation:
+            self._tree_incarnation = incarnation
+            self._tree_actor.add_tenants.remote(
+                [rid.to_full_id_str() for rid in self._replica_id_set], time.time()
+            )
+            if self._do_eviction:
+                self._start_eviction_loop()
+        return tenants or []
+
+    def _start_eviction_loop(self):
+        self._tree_actor.start_eviction_loop.remote(
+            self._eviction_threshold_chars,
+            self._eviction_target_chars,
+            self._eviction_interval_secs,
+        )
+        self._eviction_loop_running = True
 
     def on_replica_actor_died(self, replica_id: ReplicaID):
         """Drop replica from replica set so it's not considered for future requests."""
@@ -359,12 +395,7 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
 
         # === Start tasks (if enabled and not already running) ===
         if self._do_eviction and not self._eviction_loop_running:
-            self._tree_actor.start_eviction_loop.remote(
-                self._eviction_threshold_chars,
-                self._eviction_target_chars,
-                self._eviction_interval_secs,
-            )
-            self._eviction_loop_running = True
+            self._start_eviction_loop()
 
     async def choose_replicas(
         self,

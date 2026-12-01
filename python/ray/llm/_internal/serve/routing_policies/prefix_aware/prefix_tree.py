@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import uuid
 from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -98,6 +99,9 @@ class PrefixTree:
         self.tenant_to_lru_tail: Dict[str, Optional[Node]] = {}
         self._eviction_thread: Optional[threading.Thread] = None
         self._eviction_stop_event: threading.Event = threading.Event()
+
+        # New on every actor restart, so routers can tell when to re-add their tenants.
+        self.incarnation: str = uuid.uuid4().hex
 
     @staticmethod
     def _shared_prefix_count(a: str, b: str) -> int:
@@ -611,6 +615,18 @@ class PrefixTree:
             if match_rate < match_rate_threshold:
                 return self.get_smallest_tenants(available_tenants)
             return matched_tenants
+
+    def prefix_match_or_smallest_tenants_with_incarnation(
+        self,
+        text: str,
+        available_tenants: Optional[List[str]] = None,
+        match_rate_threshold: float = 0.0,
+        key_prefix: str = "",
+    ) -> Tuple[str, Optional[List[str]]]:
+        """Returns the incarnation and the result of prefix_match_or_smallest_tenants."""
+        return self.incarnation, self.prefix_match_or_smallest_tenants(
+            text, available_tenants, match_rate_threshold, key_prefix
+        )
 
     def start_eviction_loop(
         self, eviction_threshold: int, eviction_target: int, interval_secs: float
