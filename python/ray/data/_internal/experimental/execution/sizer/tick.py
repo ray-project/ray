@@ -315,7 +315,7 @@ class SizingTicker:
         per_actor_resources_by_op: Dict[
             "ExperimentalActorPoolMapOperator", ExecutionResources
         ],
-        constrained_op_count_by_node: Dict[NodeIdStr, int],
+        constrained_op_count_by_node: Dict[NodeIdStr, float],
         global_limits: ExecutionResources,
     ) -> Dict["ExperimentalActorPoolMapOperator", int]:
         """Reserve each op's warmup share until its first input arrives,
@@ -402,21 +402,29 @@ class SizingTicker:
         schedulable_nodes_by_op: Dict[
             "ExperimentalActorPoolMapOperator", AbstractSet[NodeIdStr]
         ],
-    ) -> Dict[NodeIdStr, int]:
-        """How many constrained non-PG ops can use each node.
+    ) -> Dict[NodeIdStr, float]:
+        """How contended each node is: the sum, over the constrained non-PG ops
+        that can use it, of ``1 / (number of nodes the op can use)``.
 
-        An unconstrained op can use every node, so counting it would add the
-        same +1 everywhere and never change an ordering; only constrained ops
-        tell nodes apart. The ledger fills the least contended nodes first,
-        and placement breaks ties the same way.
+        An op with few nodes to choose from weighs more on each of them. With
+        10 CPU nodes that two label-selected ops can use and 2 GPU nodes only a
+        GPU op can use, each CPU node scores 2/10 and each GPU node 1/2, so the
+        GPU nodes are the scarcer ones. A count of ops would score them 2 and
+        1, and send unconstrained claims to the GPU nodes first.
+
+        An unconstrained op can use every node, so it would add the same amount
+        everywhere and never change an ordering; only constrained ops tell
+        nodes apart. The ledger fills the least contended nodes first, held
+        room packs the same way, and placement breaks ties with it.
         """
-        count: Dict[NodeIdStr, int] = {}
+        contention: Dict[NodeIdStr, float] = {}
         for op, nodes in schedulable_nodes_by_op.items():
-            if self._profiles.is_pg_managed(op) or not is_constrained(op):
+            if self._profiles.is_pg_managed(op) or not is_constrained(op) or not nodes:
                 continue
+            weight = 1.0 / len(nodes)
             for node_id in nodes:
-                count[node_id] = count.get(node_id, 0) + 1
-        return count
+                contention[node_id] = contention.get(node_id, 0.0) + weight
+        return contention
 
     def _unknown_pg_headroom(self) -> Dict["ExperimentalActorPoolMapOperator", int]:
         """How many more actors each op whose PG capacity is unknown may add

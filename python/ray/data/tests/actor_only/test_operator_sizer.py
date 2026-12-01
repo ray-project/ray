@@ -2360,6 +2360,42 @@ def test_gpu_nodes_are_scarce_in_node_pressure():
     assert snap.constrained_op_count_by_node.get("n1", 0) == 0
 
 
+def test_contention_weighs_ops_by_how_few_nodes_they_can_use():
+    """Two label-selected ops share 10 CPU nodes (2/10 each); only the GPU op
+    can use the 2 GPU nodes (1/2 each). The GPU nodes are the scarce ones,
+    though fewer ops can use them."""
+    cpu_nodes = [f"c{i}" for i in range(10)]
+    reserved = {n: ExecutionResources(cpu=8) for n in cpu_nodes}
+    reserved.update({g: ExecutionResources(cpu=4, gpu=4) for g in ("g1", "g2")})
+    labels = {n: {"node-pool": "cpu"} for n in cpu_nodes}
+    labels.update({"g1": {}, "g2": {}})
+    view = DatasetAllocationView(reserved_by_node=reserved, labels_by_node=labels)
+    cpu_only = {"label_selector": {"node-pool": "cpu"}}
+    gen = _FakeOp(
+        "gen_data",
+        _FakePool(min_size=1, max_size=100, cpu=1, running=1),
+        node=None,
+        ray_remote_args=cpu_only,
+    )
+    cpu_process = _FakeOp(
+        "cpu_process",
+        _FakePool(min_size=1, max_size=100, cpu=1, running=1),
+        inputs=[gen],
+        node=None,
+        ray_remote_args=cpu_only,
+    )
+    gpu = _FakeOp(
+        "FakeGPUInference",
+        _FakePool(min_size=1, max_size=8, cpu=1, gpu=1, running=1),
+        inputs=[cpu_process],
+        node=None,
+    )
+    sizer, _ = _bootstrapped(gen, cpu_process, gpu, view=view)
+    contention = _snapshot_of(sizer).constrained_op_count_by_node
+    assert contention["c0"] == pytest.approx(0.2)
+    assert contention["g1"] == pytest.approx(0.5)
+
+
 # --- reclaiming a shrunk allocation ------------------------------------------
 
 
