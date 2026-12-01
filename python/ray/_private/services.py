@@ -1038,13 +1038,11 @@ def start_ray_process(
             "kernel-level fate-sharing must only be specified if "
             "detect_fate_sharing_support() has returned True"
         )
-
-    def preexec_fn():
-        import signal
-
-        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-        if fate_share and sys.platform.startswith("linux"):
-            ray._private.utils.set_kill_on_parent_death_linux()
+    if fate_share and sys.platform.startswith("linux"):
+        # The parent-death signal must be set in the child, so a launcher sets
+        # it and execs the command; the kernel keeps it across exec.
+        launcher = os.path.join(RAY_PATH, RAY_PRIVATE_DIR, "fate_share_exec.py")
+        command = [sys.executable, "-I", "-S", launcher, str(os.getpid())] + command
 
     win32_fate_sharing = fate_share and sys.platform == "win32"
     # With Windows fate-sharing, we need special care:
@@ -1064,16 +1062,23 @@ def start_ray_process(
                 f"got {total_chrs}"
             )
 
-    process = ConsolePopen(
-        command,
-        env=modified_env,
-        cwd=cwd,
-        stdout=stdout_file,
-        stderr=stderr_file,
-        stdin=subprocess.PIPE if pipe_stdin else None,
-        preexec_fn=preexec_fn if sys.platform != "win32" else None,
-        creationflags=CREATE_SUSPENDED if win32_fate_sharing else 0,
-    )
+    if sys.platform != "win32":
+        # No preexec_fn, so Python uses vfork and runs no fork handlers (e.g.
+        # grpcio's) in a copy of this process. The child inherits SIGINT blocked.
+        old_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        process = ConsolePopen(
+            command,
+            env=modified_env,
+            cwd=cwd,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            stdin=subprocess.PIPE if pipe_stdin else None,
+            creationflags=CREATE_SUSPENDED if win32_fate_sharing else 0,
+        )
+    finally:
+        if sys.platform != "win32":
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_sigmask)
 
     if win32_fate_sharing:
         try:
@@ -2515,12 +2520,18 @@ def start_ray_client_server(
     if node_id:
         command.append(f"--node-id={node_id}")
 
+    # Rather than kernel fate-sharing, a specific server is passed the pid of
+    # the proxier and exits when the proxier does.
+    is_specific_server = server_type == "specific-server" and sys.platform != "win32"
+    if is_specific_server:
+        command.append(f"--proxier-pid={os.getpid()}")
+
     process_info = start_ray_process(
         command,
         ray_constants.PROCESS_TYPE_RAY_CLIENT_SERVER,
         stdout_file=stdout_file,
         stderr_file=stderr_file,
-        fate_share=fate_share,
+        fate_share=fate_share and not is_specific_server,
         env_updates=env_updates,
     )
     return process_info
