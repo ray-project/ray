@@ -4283,8 +4283,12 @@ class TestIcebergDatasourceV2:
                 {"col_a": [1, 2, 3], "col_b": ["x", "y", "z"]},
                 schema=pa.schema(
                     [
-                        pa.field("col_a", pa.int32(), {"PARQUET:field_id": "1"}),
-                        pa.field("col_b", pa.string(), {"PARQUET:field_id": "2"}),
+                        pa.field(
+                            "col_a", pa.int32(), metadata={"PARQUET:field_id": "1"}
+                        ),
+                        pa.field(
+                            "col_b", pa.string(), metadata={"PARQUET:field_id": "2"}
+                        ),
                     ]
                 ),
             ),
