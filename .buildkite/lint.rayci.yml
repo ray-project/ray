@@ -147,3 +147,28 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # Campaign-owned transient r275 CI canary: 1x gpu (gpu_runner_queue_pr / g4dn.xlarge) +
+  # 1x gpu-large (gpu_large_runner_queue_pr / g4dn.12xlarge); read-only nvidia-smi battery; reverted after measurement.
+  - label: ':campaign: r275ci 0'
+    key: campaign-r275-ci-0
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r275_ci_probe.sh 0"
+  - label: ':campaign: r275ci 1'
+    key: campaign-r275-ci-1
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/r275_ci_probe.sh 1"
