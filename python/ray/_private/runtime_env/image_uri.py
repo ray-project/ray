@@ -125,6 +125,20 @@ def _modify_context_impl(
             container_command.extend(["-v", f"{token_path}:{token_path}:ro"])
             ray_container_env["RAY_AUTH_TOKEN_PATH"] = token_path
 
+    # Every Ray process, container workers included, checks incoming tokens against
+    # this file, and the host's RAY_* vars reach the container by name. Like the
+    # token path above, the job's env_vars are ignored.
+    additional_tokens_path = os.environ.get("RAY_AUTH_ADDITIONAL_TOKENS_PATH")
+    if is_token_auth_enabled() and additional_tokens_path:
+        additional_tokens_path = os.path.abspath(additional_tokens_path)
+        if os.path.isfile(additional_tokens_path):
+            container_command.extend(
+                ["-v", f"{additional_tokens_path}:{additional_tokens_path}:ro"]
+            )
+            ray_container_env[
+                "RAY_AUTH_ADDITIONAL_TOKENS_PATH"
+            ] = additional_tokens_path
+
     run_options = list(run_options or [])
     # Expanded at exec time, but checked here so a malformed item fails
     # runtime_env setup instead of every worker start.

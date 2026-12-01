@@ -573,8 +573,12 @@ AdditionalTokensLoadResult ParseAdditionalTokens(
     }
     if (!cluster_token.empty() &&
         token.MatchesDigest(TokenSha256(cluster_token.GetRawValue()))) {
-      return fail("\"" + name + "\" holds the cluster's own token, which always has " +
-                  "full access; remove it from the file");
+      return fail(
+          "\"" + name +
+          "\" matches this process's own token (from RAY_AUTH_TOKEN, "
+          "RAY_AUTH_TOKEN_PATH or ~/.ray/auth_token). Ray processes and drivers must "
+          "use the cluster's own token; additional tokens are only for HTTP and "
+          "ray:// clients");
     }
     for (const AdditionalToken &earlier : result.tokens) {
       if (earlier.name == name) {

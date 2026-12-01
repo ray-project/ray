@@ -20,7 +20,12 @@ def auth_env(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     # Path.home() reads USERPROFILE on Windows and ignores HOME.
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    for var in ("RAY_AUTH_MODE", "RAY_AUTH_TOKEN", "RAY_AUTH_TOKEN_PATH"):
+    for var in (
+        "RAY_AUTH_MODE",
+        "RAY_AUTH_TOKEN",
+        "RAY_AUTH_TOKEN_PATH",
+        "RAY_AUTH_ADDITIONAL_TOKENS_PATH",
+    ):
         monkeypatch.delenv(var, raising=False)
     yield monkeypatch
     monkeypatch.undo()
@@ -164,6 +169,40 @@ def test_token_from_env_is_passed_by_name(auth_env, tmp_path):
     assert launcher_env["RAY_AUTH_TOKEN"] == TOKEN
     assert TOKEN not in " ".join(argv)
     assert list(token_path.parent.iterdir()) == [token_path]
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_mounts_additional_tokens_file(auth_env, tmp_path, relative):
+    tokens_path = tmp_path / "additional_tokens.json"
+    tokens_path.write_text('{"tokens": []}')
+    auth_env.chdir(tmp_path)
+    auth_env.setenv("RAY_AUTH_MODE", "token")
+    auth_env.setenv("RAY_AUTH_TOKEN", TOKEN)
+    auth_env.setenv(
+        "RAY_AUTH_ADDITIONAL_TOKENS_PATH",
+        tokens_path.name if relative else str(tokens_path),
+    )
+    reset_auth_token_state()
+
+    command = _container_command()
+
+    assert f"-v {tokens_path}:{tokens_path}:ro" in command
+    assert f"--env RAY_AUTH_ADDITIONAL_TOKENS_PATH={tokens_path}" in command
+
+
+def test_ignores_additional_tokens_path_from_job_env_vars(auth_env, tmp_path):
+    host_file = tmp_path / "host_file"
+    host_file.write_text("not a token file")
+    auth_env.setenv("RAY_AUTH_MODE", "token")
+    auth_env.setenv("RAY_AUTH_TOKEN", TOKEN)
+    reset_auth_token_state()
+    context = RuntimeEnvContext(
+        env_vars={"RAY_AUTH_ADDITIONAL_TOKENS_PATH": str(host_file)}
+    )
+
+    command = _container_command(context)
+
+    assert f"-v {host_file}" not in command
 
 
 def test_no_mount_when_auth_disabled(auth_env, tmp_path):

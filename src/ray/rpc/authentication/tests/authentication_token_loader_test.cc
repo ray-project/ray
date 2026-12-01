@@ -636,7 +636,8 @@ TEST(ParseAdditionalTokensTest, RejectsInvalidConfig) {
       {File(Entry("a", "metrics", kTokASha256) + "," +
             Entry("b", "metrics", kTokASha256)),
        "same token as \"a\""},
-      {File(Entry("a", "metrics", kClusterTokenSha256)), "cluster's own token"},
+      {File(Entry("a", "metrics", kClusterTokenSha256)),
+       "\"a\" matches this process's own token"},
   };
   for (const auto &c : cases) {
     auto result = ParseAdditionalTokens(c.json, AuthenticationToken("cluster-token"));
