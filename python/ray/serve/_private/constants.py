@@ -748,6 +748,14 @@ RAY_SERVE_REQUEST_PATH_LOG_BUFFER_SIZE = get_env_int(
     "RAY_SERVE_REQUEST_PATH_LOG_BUFFER_SIZE", 1
 )
 
+# When log buffering is enabled, buffered records are also flushed to the file
+# handler every this many seconds, so a process that is killed loses at most
+# this much of its log. Set to 0 to flush only when the buffer is full or on
+# ERROR.
+RAY_SERVE_LOG_BUFFER_FLUSH_INTERVAL_S = get_env_float_non_negative(
+    "RAY_SERVE_LOG_BUFFER_FLUSH_INTERVAL_S", 1.0
+)
+
 # Feature flag to fail the deployment if the rank is not set.
 # TODO (abrar): Remove this flag after the feature is stable.
 RAY_SERVE_FAIL_ON_RANK_ERROR = get_env_bool("RAY_SERVE_FAIL_ON_RANK_ERROR", "0")
