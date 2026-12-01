@@ -1730,18 +1730,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         the cache fresh.
         """
         info = self.get_actor_info()
-        if info.running == 0 or info.pending > 0:
-            result = (0, 0)
-        else:
-            zeros = TaskPullRequest.zero()
-            blocked = 0
-            for states in self.actor_pool.alive_actor_states_by_node().values():
-                for actor_id, state in states.items():
-                    if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
-                        continue
-                    if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
-                        blocked += 1
-            result = (blocked, info.running)
+        zeros = TaskPullRequest.zero()
+        blocked = 0
+        for states in self.actor_pool.alive_actor_states_by_node().values():
+            for actor_id, state in states.items():
+                if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
+                    continue
+                if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
+                    blocked += 1
+        result = (blocked, info.running)
         self._output_backpressured_actors_cache = result
         self._output_backpressured_actors_cache_ts = time.monotonic()
         return result
