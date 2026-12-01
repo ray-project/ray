@@ -46,6 +46,8 @@
 .rayciversion
 .buildkite/macos/macos.rayci.yml
 .buildkite/windows.rayci.yml
+.buildkite/hooks/pre-command
+ci/pipeline/fix-windows-host-gateway.ps1
 @ macos_wheels windows
 ;
 

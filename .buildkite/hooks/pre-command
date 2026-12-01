@@ -31,6 +31,8 @@ elif [[ "${OSTYPE}" == msys ]]; then
     rm -rf /c/tmp/artifacts/*
   fi
   mkdir -p /c/tmp/artifacts
+  # TEMPORARY (experimental-queue test): see the script for why.
+  powershell -NoProfile -ExecutionPolicy Bypass -File ci/pipeline/fix-windows-host-gateway.ps1
 fi
 
 
