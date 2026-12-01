@@ -318,7 +318,7 @@ def _wg(name, replicas=0, *, min_r=0, max_r=4, hosts=None, wtd=None) -> dict:
     return spec
 
 
-def _pod(name, group, rep=None, kind="worker", deleting=False) -> dict:
+def _pod(name, group, rep=None, kind="worker", deleting=False, phase=None) -> dict:
     labels = {
         "ray.io/cluster": "test",
         "ray.io/node-type": kind,
@@ -329,9 +329,16 @@ def _pod(name, group, rep=None, kind="worker", deleting=False) -> dict:
     meta = {"name": name, "labels": labels}
     if deleting:
         meta["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+    status = {
+        "containerStatuses": [
+            {"state": {"terminated": {}} if phase == "Failed" else {"running": {}}}
+        ]
+    }
+    if phase is not None:
+        status["phase"] = phase
     return {
         "metadata": meta,
-        "status": {"containerStatuses": [{"state": {"running": {}}}]},
+        "status": status,
     }
 
 
@@ -470,11 +477,21 @@ class _StatefulK8sClient(MockKubernetesHttpApiClient):
 
     def patch(self, path: str, patches, content_type="application/json-patch+json"):
         self.patch_calls.append(list(patches))
+        cur_rv = (self._ray_cluster.get("metadata") or {}).get("resourceVersion")
         for op in patches:
+            if op.get("op") == "test" and op.get("path") == "/metadata/resourceVersion":
+                if op.get("value") != cur_rv:
+                    raise RuntimeError(
+                        f"422 Unprocessable Entity: resourceVersion mismatch "
+                        f"{op.get('value')!r} != {cur_rv!r}"
+                    )
+                continue
             parts = op["path"].split("/")
             self._ray_cluster["spec"]["workerGroupSpecs"][int(parts[3])][parts[4]] = op[
                 "value"
             ]
+        if cur_rv is not None and str(cur_rv).isdigit():
+            self._ray_cluster["metadata"]["resourceVersion"] = str(int(cur_rv) + 1)
         return self._ray_cluster
 
 
@@ -500,12 +517,22 @@ class _OperatorSimClient(MockKubernetesHttpApiClient):
         raise NotImplementedError(path)
 
     def patch(self, path: str, patches, content_type="application/json-patch+json"):
-        self.rv += 1
+        cur_rv = (self._ray_cluster.get("metadata") or {}).get("resourceVersion")
         for op in patches:
+            if op.get("op") == "test" and op.get("path") == "/metadata/resourceVersion":
+                if op.get("value") != cur_rv:
+                    raise RuntimeError(
+                        f"422 Unprocessable Entity: resourceVersion mismatch "
+                        f"{op.get('value')!r} != {cur_rv!r}"
+                    )
+                continue
             parts = op["path"].split("/")
             self._ray_cluster["spec"]["workerGroupSpecs"][int(parts[3])][
                 parts[4]
             ] = copy.deepcopy(op["value"])
+        self.rv += 1
+        if cur_rv is not None and str(cur_rv).isdigit():
+            self._ray_cluster["metadata"]["resourceVersion"] = str(int(cur_rv) + 1)
         return copy.deepcopy(self._ray_cluster)
 
     def step_operator(self):
@@ -601,8 +628,8 @@ class _KubeRayE2EEnv:
         )
 
     @staticmethod
-    def pod(name, group, rep=None, kind="worker"):
-        return _pod(name, group, rep=rep, kind=kind)
+    def pod(name, group, rep=None, kind="worker", deleting=False, phase=None):
+        return _pod(name, group, rep=rep, kind=kind, deleting=deleting, phase=phase)
 
     def add_pods(self, *items, rv: Optional[str] = None):
         self.pods["items"].extend(items)
@@ -656,19 +683,6 @@ class _KubeRayE2EEnv:
             prov,
             store,
             InstanceManager(store, instance_status_update_subscribers=subs),
-        )
-
-    def as_tuple(self):
-        return (
-            self.cr,
-            self.pods,
-            self.client,
-            self.provider,
-            self.cfg,
-            self.store,
-            self.im,
-            self.head_state,
-            _pod,
         )
 
 
@@ -789,18 +803,6 @@ class TestReconcilerMultiHost:
         return _ReconcileEnv(cfg, store, sub, im)
 
     @staticmethod
-    def _setup_multihost_reconcile_env(
-        cluster_id: str,
-        instances,
-        max_worker_nodes: int = 8,
-        workers_per_replica: int = 4,
-    ):
-        e = TestReconcilerMultiHost._env(
-            cluster_id, instances, max_worker_nodes, workers_per_replica
-        )
-        return e.cfg, e.store, e.sub, e.im
-
-    @staticmethod
     def _replica_cloud(rep_ranges, include_head: bool = False):
         cloud = (
             {"c-head": _cloud("c-head", "head", kind=NodeKind.HEAD)}
@@ -873,22 +875,6 @@ class TestReconcilerMultiHost:
             max_w=nt_max if max_w is None else max_w,
             initial_pods=pods,
         )
-
-    @staticmethod
-    def _make_kuberay_e2e_env(
-        cluster_id,
-        worker_groups,
-        node_type_configs,
-        max_num_worker_nodes=8,
-        initial_pods=None,
-    ):
-        return TestReconcilerMultiHost._kuberay_env(
-            cluster_id,
-            worker_groups,
-            node_type_configs,
-            max_num_worker_nodes,
-            initial_pods,
-        ).as_tuple()
 
     def test_multihost_replica_launch_batching_bounds_and_fifo(self):
         """Multi-worker replica groups launch whole replicas atomically without
@@ -2646,7 +2632,7 @@ class TestReconcilerMultiHost:
         )
         assert (
             hv.vanished_cids_by_lid[("tpu-a", "lid-1")] == {"p0"}
-            and ("tpu-a", "rep-0") not in hv.assigned_reps
+            and ("tpu-a", "rep-0") not in hv.rep_assigned_cids
         )
 
         cfg = _mk_cfg(
@@ -2846,7 +2832,7 @@ class TestReconcilerMultiHost:
         view.consume_requested_slot("tpu-a", "lid-1")
         assert view.requested_by_lid[("tpu-a", "lid-1")] == 2
         view.claim_replica_slot("tpu-a", "rep-1", "lid-1", "p-live")
-        assert ("tpu-a", "rep-1") in view.assigned_reps
+        assert ("tpu-a", "rep-1") in view.rep_assigned_cids
         assert view.rep_bound_cids_by_lid[(("tpu-a", "rep-1"), "lid-1")] == {
             "p-old",
             "p-live",
@@ -2881,7 +2867,7 @@ class TestReconcilerMultiHost:
         assert view.pop_matching_candidate("tpu", "lid-b", 4, cands) is None
         popped = view.pop_matching_candidate("tpu", "lid-a", 4, cands)
         assert popped is not None and popped.cloud_instance_id == "c1"
-        assert ("tpu", "rep-new") in view.assigned_reps and view.requested_by_lid[
+        assert ("tpu", "rep-new") in view.rep_assigned_cids and view.requested_by_lid[
             ("tpu", "lid-a")
         ] == 3
 
@@ -3006,7 +2992,7 @@ class TestReconcilerMultiHost:
             to_launch=[_lreq("cpu", 1, "l-1")], metrics=metrics, log=mock_log
         )
         env.client.get = real_get
-        assert not env.provider._in_reconcile_step and mock_log.warning.called
+        assert env.provider._active_step is None and mock_log.warning.called
         assert metrics.report_instances.called and state.autoscaler_state_version > 0
         assert "expired-term-2" not in env.insts()
         assert _status_counts(env.store, "cpu") == {"ALLOCATED": 1, "QUEUED": 1}
@@ -3018,7 +3004,7 @@ class TestReconcilerMultiHost:
         boom.schedule.side_effect = RuntimeError("scheduler boom")
         with pytest.raises(RuntimeError, match="scheduler boom"):
             env.tick(sched=boom)
-        assert not env.provider._in_reconcile_step
+        assert env.provider._active_step is None
 
     def test_real_scheduler_multihost_and_partial_queued_cancellation(self):
         """Real ResourceDemandScheduler scales KubeRay multi-host groups up and down
@@ -3226,7 +3212,7 @@ class TestReconcilerMultiHost:
             )
         assert (
             env.store.get_instances()[1] == ver_before
-            and not env.provider._in_reconcile_step
+            and env.provider._active_step is None
         )
 
     @pytest.mark.parametrize("labeled", [True, False])
@@ -3366,7 +3352,7 @@ class TestReconcilerMultiHost:
                         ray_stop_errors=stop_errs,
                     )
                     sim.inject_err = False
-                    assert not prov._in_reconcile_step
+                    assert prov._active_step is None
 
             assert _count(store, S_RUN, "tpu") == demand_reps * 4
 
@@ -3989,6 +3975,267 @@ class TestReconcilerMultiHost:
             e.im, self._replica_cloud({"rep-0": range(4)}), [], autoscaling_config=cfg
         )
         assert [e.insts()[f"qd-{h}"].status for h in range(4)] == [S_QUEUED] * 4
+
+    @pytest.mark.parametrize("degrade_mode", ["deleting", "failed"])
+    def test_multihost_degraded_replica_end_to_end_preserves_inplace_replacement(
+        self, degrade_mode
+    ):
+        """E2E S7a: when one pod of a 4-host replica is deleting or Failed while
+        siblings remain Running, Reconciler + ResourceDemandScheduler + KubeRayProvider
+        neither overshoots CR.replicas to 2 nor sweeps surviving siblings into
+        workersToDelete / CR.replicas=0, and resumes normal scaling once replaced."""
+        res_tpu = {"CPU": 4, "TPU": 4}
+        env = self._kr_single(
+            f"s7a_e2e_{degrade_mode}",
+            "tpu",
+            replicas=1,
+            max_r=4,
+            hosts=4,
+            rep=True,
+            res=res_tpu,
+            max_w=16,
+        )
+        sched = ResourceDemandScheduler()
+        env.add_pods(*(env.pod(f"r0-{h}", "tpu", "rep-0") for h in range(4)), rv="2")
+        r0_nodes = [
+            _node(_nid(f"n0-{h}", b"\0"), f"r0-{h}", "tpu", res=res_tpu, avail={})
+            for h in range(4)
+        ]
+        env.tick(sched=sched, rs=env.rs(*r0_nodes))
+        assert env.wg()["replicas"] == 1
+        assert _count(env.store, S_RUN, "tpu") == 4
+
+        # Degrade pod r0-3 via deletionTimestamp or Failed phase while its raylet dies.
+        # Pending demand for a 4-host job triggers a replacement launch request; S7a
+        # must absorb it without bumping CR.replicas to 2 or touching workersToDelete.
+        degraded_pod = env.pod(
+            "r0-3",
+            "tpu",
+            "rep-0",
+            deleting=(degrade_mode == "deleting"),
+            phase=("Failed" if degrade_mode == "failed" else None),
+        )
+        env.rm_pods(lambda n: n == "r0-3", add=[degraded_pod], rv="3")
+        surviving_nodes = r0_nodes[:3]
+        for _ in range(2):
+            env.tick(
+                sched=sched,
+                rs=env.rs(*surviving_nodes, pending=[_pending(res_tpu, 4)]),
+            )
+            assert _count(env.store, S_REQ, "tpu") == 4
+            assert env.wg()["replicas"] == 1
+            assert env.wg().get("scaleStrategy", {}).get("workersToDelete", []) == []
+            live_cids = {i.cloud_instance_id for i in env.by_status(S_RUN, "tpu")}
+            assert live_cids == {"r0-0", "r0-1", "r0-2"}
+
+        # KubeRay replaces rep-0 atomically in place with healthy rep-1.
+        env.rm_pods(
+            lambda n: n.startswith("r0-"),
+            add=[env.pod(f"r1-{h}", "tpu", "rep-1") for h in range(4)],
+            rv="4",
+        )
+        r1_nodes = [
+            _node(_nid(f"n1-{h}", b"\0"), f"r1-{h}", "tpu", res=res_tpu, avail={})
+            for h in range(4)
+        ]
+        env.tick(sched=sched, rs=env.rs(*r1_nodes))
+        assert env.wg()["replicas"] == 1
+        assert env.wg().get("scaleStrategy", {}).get("workersToDelete", []) == []
+        assert {i.cloud_instance_id for i in env.by_status(S_RUN, "tpu")} == {
+            f"r1-{h}" for h in range(4)
+        }
+
+        # Negative counter-case: once healthy, genuine demand for a 2nd slice scales 1 -> 2.
+        env.tick(
+            sched=sched,
+            rs=env.rs(*r1_nodes, pending=[_pending(res_tpu, 4)]),
+        )
+        assert env.wg()["replicas"] == 2
+        assert not env.provider.poll_errors()
+
+    def test_stale_over_max_replicas_clamps_downward_on_idle_tick(self):
+        """Downward clamp: when spec.replicas > maxReplicas after KubeRay self-evicted
+        excess pods so live observed replicas <= maxReplicas (0 launches, 0 terms),
+        Autoscaler V2 clamps spec.replicas down to maxReplicas without touching
+        workersToDelete; preserves all negative counter-cases."""
+        res_tpu = {"CPU": 4, "TPU": 4}
+        sched = ResourceDemandScheduler()
+
+        # 1. Positive (multi-host): spec.replicas=2, maxReplicas=1, 1 healthy slice (4 pods).
+        env = self._kr_single(
+            "clamp_mh_idle",
+            "tpu",
+            replicas=2,
+            max_r=1,
+            hosts=4,
+            rep=True,
+            res=res_tpu,
+            max_w=4,
+            pods=[_pod(f"r0-{h}", "tpu", "rep-0") for h in range(4)],
+        )
+        r0_nodes = [
+            _node(_nid(f"n0-{h}", b"\0"), f"r0-{h}", "tpu", res=res_tpu, avail={})
+            for h in range(4)
+        ]
+        env.tick(sched=sched, rs=env.rs(*r0_nodes))
+        assert env.wg()["replicas"] == 1
+        assert env.wg().get("scaleStrategy", {}).get("workersToDelete", []) == []
+        assert env.provider._external_unmaterialized["tpu"] == 0
+        assert len(env.client.patch_calls) == 1
+        assert env.client.patch_calls[0] == [
+            {
+                "op": "test",
+                "path": "/metadata/resourceVersion",
+                "value": "123456",
+            },
+            {
+                "op": "replace",
+                "path": "/spec/workerGroupSpecs/0/replicas",
+                "value": 1,
+            },
+        ]
+
+        # Negative (d): subsequent idle tick with cur_replicas <= maxReplicas is a zero-op.
+        env.tick(sched=sched, rs=env.rs(*r0_nodes))
+        assert len(env.client.patch_calls) == 1
+        assert env.wg()["replicas"] == 1
+
+        # 2. Positive (single-host): spec.replicas=3, maxReplicas=1, 1 live pod -> 1.
+        env_sh = self._kr_single(
+            "clamp_sh_idle",
+            "cpu",
+            replicas=3,
+            max_r=1,
+            hosts=1,
+            res={"CPU": 2},
+            max_w=1,
+            pods=[_pod("c-0", "cpu")],
+        )
+        c0_node = _node(_nid("nc-0", b"\0"), "c-0", "cpu", res={"CPU": 2}, avail={})
+        env_sh.tick(sched=sched, rs=env_sh.rs(c0_node))
+        assert env_sh.wg()["replicas"] == 1
+        assert env_sh.wg().get("scaleStrategy", {}).get("workersToDelete", []) == []
+        assert len(env_sh.client.patch_calls) == 1
+
+        # 3. Negative (a): live healthy replicas STILL exceed maxReplicas (2 slices vs
+        # maxReplicas=1) -> must NOT blindly clamp spec.replicas before Ray drains.
+        env_live = self._kr_single(
+            "clamp_neg_live",
+            "tpu",
+            replicas=2,
+            max_r=1,
+            hosts=4,
+            rep=True,
+            res=res_tpu,
+            max_w=4,
+            pods=[
+                *(_pod(f"a-{h}", "tpu", "rep-a") for h in range(4)),
+                *(_pod(f"b-{h}", "tpu", "rep-b") for h in range(4)),
+            ],
+        )
+        ab_nodes = [
+            _node(_nid(f"na-{h}", b"\0"), f"a-{h}", "tpu", res=res_tpu, avail={})
+            for h in range(4)
+        ] + [
+            _node(_nid(f"nb-{h}", b"\0"), f"b-{h}", "tpu", res=res_tpu, avail={})
+            for h in range(4)
+        ]
+        env_live.tick(sched=sched, rs=env_live.rs(*ab_nodes))
+        assert env_live.wg()["replicas"] == 2
+        assert env_live.client.patch_calls == []
+        assert _count(env_live.store, S_STOP_REQ, "tpu") == 4
+
+        # 4. Negative (b): maxReplicas unset (None) -> no clamp, 0 patches.
+        wg_unbounded = _wg("tpu", replicas=2, min_r=0, max_r=4, hosts=4)
+        wg_unbounded.pop("maxReplicas")
+        env_none = self._kuberay_env(
+            "clamp_neg_none",
+            [wg_unbounded],
+            {"tpu": _nt_cfg("tpu", 16, 4, res=res_tpu)},
+            max_w=16,
+            initial_pods=[_pod(f"u-{h}", "tpu", "rep-u") for h in range(4)],
+        )
+        u_nodes = [
+            _node(_nid(f"nu-{h}", b"\0"), f"u-{h}", "tpu", res=res_tpu, avail={})
+            for h in range(4)
+        ]
+        env_none.tick(sched=sched, rs=env_none.rs(*u_nodes))
+        assert env_none.wg()["replicas"] == 2
+        assert env_none.client.patch_calls == []
+
+        # 5. Negative (c): non-empty workersToDelete -> do not race pending deletes.
+        env_wtd = self._kr_single(
+            "clamp_neg_wtd",
+            "tpu",
+            replicas=2,
+            max_r=1,
+            hosts=4,
+            rep=True,
+            res=res_tpu,
+            max_w=4,
+            wtd=["r1-0", "r1-1", "r1-2", "r1-3"],
+            pods=[_pod(f"r0-{h}", "tpu", "rep-0") for h in range(4)],
+        )
+        env_wtd.tick(sched=sched, rs=env_wtd.rs(*r0_nodes))
+        assert env_wtd.wg()["replicas"] == 2
+        assert env_wtd.client.patch_calls == []
+
+        # 6. Negative (e): READ_ONLY provider does not patch CR.
+        env_ro = self._kr_single(
+            "clamp_neg_ro",
+            "tpu",
+            replicas=2,
+            max_r=1,
+            hosts=4,
+            rep=True,
+            res=res_tpu,
+            max_w=4,
+            pods=[_pod(f"r0-{h}", "tpu", "rep-0") for h in range(4)],
+        )
+        env_ro.cfg._configs["provider"] = Provider.READ_ONLY
+        env_ro.tick(sched=sched, rs=env_ro.rs(*r0_nodes))
+        assert env_ro.wg()["replicas"] == 2
+        assert env_ro.client.patch_calls == []
+
+    def test_healed_replica_retained_terminated_sibling_not_non_fillable(self):
+        """A healed replica with a retained TERMINATED sibling from a torn-down batch
+        must not stay poisoned in non_fillable_reps, while owed_batch_slots still
+        returns 0 for torn_down_lids and active teardown still marks non_fillable."""
+        cloud = _clouds(
+            [(f"p-{h}", "rep-0") for h in range(3)] + [("p-3-new", "rep-0")]
+        )
+        dead_row = _term_i(
+            "w-dead",
+            cid="p-3-old",
+            lid="lid-0",
+            times=[(S_ALLOC, 1), (S_TERMING, 2), (S_TERM, 3)],
+        )
+        rows = [
+            *(_run(f"w-{h}", f"p-{h}", lid="lid-0") for h in range(3)),
+            dead_row,
+            _run("w-new", "p-3-new", lid="lid-1"),
+        ]
+        view = _MultiHostReplicaView.build(rows, cloud, {"tpu": 4})
+        assert ("tpu", "lid-0") in view.torn_down_lids
+        assert ("tpu", "rep-0") not in view.non_fillable_reps
+        assert view.owed_batch_slots("tpu", "rep-0", "lid-0", 4) == 0
+
+        # With only 2 live + 1 dead = 3 bound (< size=4), owed_batch_slots must
+        # still return 0 strictly because ("tpu", "lid-0") is in torn_down_lids.
+        partial_view = _MultiHostReplicaView.build(
+            [rows[0], rows[1], dead_row],
+            {"p-0": cloud["p-0"], "p-1": cloud["p-1"]},
+            {"tpu": 4},
+        )
+        assert ("tpu", "lid-0") in partial_view.torn_down_lids
+        assert ("tpu", "rep-0") not in partial_view.non_fillable_reps
+        assert len(partial_view.rep_bound_cids_by_lid[(("tpu", "rep-0"), "lid-0")]) == 3
+        assert partial_view.owed_batch_slots("tpu", "rep-0", "lid-0", 4) == 0
+
+        # Negative counter-case: active live teardown still marks replica non-fillable.
+        draining_rows = rows[:3] + [_inst("w-term", S_TERMING, "tpu", cid="p-3-new")]
+        draining_view = _MultiHostReplicaView.build(draining_rows, cloud, {"tpu": 4})
+        assert ("tpu", "rep-0") in draining_view.non_fillable_reps
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from ray.autoscaler._private.kuberay.node_provider import (
     _worker_group_replicas,
     finalizer_patch,
     idle_suspend_patch,
+    resource_version_test_patch,
     worker_delete_patch,
     worker_replica_patch,
 )
@@ -108,6 +109,7 @@ class KubeRayProvider(ICloudInstanceProvider):
         # Below are states that are fetched from the Kubernetes API server.
         self._ray_cluster = None
         self._cached_instances: Optional[Dict[CloudInstanceId, CloudInstance]] = None
+        self._degraded_replicas: Dict[NodeType, Dict[str, Set[CloudInstanceId]]] = {}
         self._last_pod_list_rv: Optional[str] = None
         self._last_seen_cr_workers: Optional[Dict[NodeType, int]] = None
         self._external_unmaterialized: Dict[NodeType, int] = defaultdict(int)
@@ -169,10 +171,6 @@ class KubeRayProvider(ICloudInstanceProvider):
     # Interface for ICloudInstanceProvider
     ################################
 
-    @property
-    def _in_reconcile_step(self) -> bool:
-        return self._active_step is not None
-
     def _record_bounded_entry(
         self, store: Dict[Any, Any], key: Any, value: Any = None
     ) -> None:
@@ -216,29 +214,23 @@ class KubeRayProvider(ICloudInstanceProvider):
                 for nt, lid in self._claimed_pre_step_lids
                 if (nt, lid) in active_pre_lids
             }
-        for nt, counts in step.pre_sh_in_flight.items():
-            for lid, cnt in counts.items():
-                if (
-                    cnt > 0
-                    and lid not in self._requests
-                    and (nt, lid) not in self._claimed_pre_step_lids
-                ):
-                    self._claimed_pre_step_lids[(nt, lid)] = None
-                    self._external_unmaterialized[nt] = max(
-                        0, self._external_unmaterialized.get(nt, 0) - cnt
-                    )
-        for nt, counts in step.pre_mh_in_flight.items():
-            hosts = max(1, hosts_by_type.get(nt, 1))
-            for lid, reps in counts.items():
-                if (
-                    reps > 0
-                    and lid not in self._requests
-                    and (nt, lid) not in self._claimed_pre_step_lids
-                ):
-                    self._claimed_pre_step_lids[(nt, lid)] = None
-                    self._external_unmaterialized[nt] = max(
-                        0, self._external_unmaterialized.get(nt, 0) - reps * hosts
-                    )
+        for src, is_mh in (
+            (step.pre_sh_in_flight, False),
+            (step.pre_mh_in_flight, True),
+        ):
+            for nt, counts in src.items():
+                mult = max(1, hosts_by_type.get(nt, 1)) if is_mh else 1
+                for lid, units in counts.items():
+                    if (
+                        units > 0
+                        and lid not in self._requests
+                        and (nt, lid) not in self._claimed_pre_step_lids
+                    ):
+                        self._claimed_pre_step_lids[(nt, lid)] = None
+                        self._external_unmaterialized[nt] = max(
+                            0,
+                            self._external_unmaterialized.get(nt, 0) - units * mult,
+                        )
 
     def _apply_reconcile_step_context(self, context: ReconcileStepContext) -> None:
         if self._active_step is None:
@@ -403,9 +395,12 @@ class KubeRayProvider(ICloudInstanceProvider):
         if not final_patches:
             return
 
+        patch_payload = self._with_resource_version_test(
+            self._ray_cluster, final_patches
+        )
         try:
-            logger.info(f"Submitting coalesced scale patch: {final_patches}")
-            resp = self._patch(f"rayclusters/{self._cluster_name}", final_patches)
+            logger.info(f"Submitting coalesced scale patch: {patch_payload}")
+            resp = self._patch(f"rayclusters/{self._cluster_name}", patch_payload)
             if isinstance(resp, dict) and "spec" in resp:
                 self._ray_cluster = resp
             if self._ray_cluster is not None:
@@ -431,7 +426,7 @@ class KubeRayProvider(ICloudInstanceProvider):
                 self._active_step.synced = False
             del self._launch_errors_queue[snap_err_len:]
             logger.exception(
-                f"Error submitting coalesced launch patch: {final_patches}"
+                f"Error submitting coalesced launch patch: {patch_payload}"
             )
             for request_id, shape in attempted_fresh:
                 self._add_launch_errors(shape, request_id, details=str(e), e=e)
@@ -633,7 +628,7 @@ class KubeRayProvider(ICloudInstanceProvider):
         # Update the cached states (once per reconcile step, or every standalone call).
         self._ensure_synced_for_step()
         ray_cluster = self.ray_cluster
-        cur_instances = self.instances
+        cur_instances = self._cached_instances or {}
 
         # Get the worker groups that have pending deletes and the worker groups that
         # have finished deletes, and the set of workers included in the workersToDelete
@@ -671,36 +666,71 @@ class KubeRayProvider(ICloudInstanceProvider):
             to_delete_id_set.add(to_delete_id)
             to_delete_instances_by_type[nt].append(to_delete_instance)
 
-        pods_by_type: Dict[NodeType, List[CloudInstance]] = defaultdict(list)
-        for instance in cur_instances.values():
-            if (
-                instance.node_kind != NodeKind.WORKER
-                or instance.cloud_instance_id in worker_to_delete_set
-            ):
-                continue
-            pods_by_type[instance.node_type].append(instance)
+        pods_by_type = self._group_worker_pods_by_type(
+            cur_instances, worker_to_delete_set
+        )
 
         # Calculate the desired number of workers by type.
         num_workers_dict: Dict[NodeType, int] = defaultdict(int)
         step = self._active_step
-        for worker_group in worker_groups:
+        for group_idx, worker_group in enumerate(worker_groups):
             node_type = worker_group["groupName"]
-            req_w = to_launch.get(node_type, 0)
-            is_targeted = req_w > 0 or node_type in to_delete_instances_by_type
-            if step is not None and not is_targeted:
-                continue
-
             num_of_hosts = hosts_by_type[node_type]
             if num_of_hosts <= 0:
                 continue
 
-            min_w = (worker_group.get("minReplicas") or 0) * num_of_hosts
+            req_w = to_launch.get(node_type, 0)
+            is_targeted = req_w > 0 or node_type in to_delete_instances_by_type
+
+            min_replicas = worker_group.get("minReplicas") or 0
+            min_w = min_replicas * num_of_hosts
             (
                 by_replica,
                 ungrouped_pods,
                 obs_ungrouped_reps,
                 effective_observed,
             ) = self._group_observed_pods(pods_by_type.get(node_type, []), num_of_hosts)
+            degraded_rids = {
+                rid
+                for rid, pods in self._degraded_replicas.get(node_type, {}).items()
+                if not (pods & worker_to_delete_set)
+            }
+
+            if step is not None and not is_targeted:
+                # Sync untargeted groups upward when spec.replicas lags behind
+                # max(minReplicas, healthy observed replicas) (e.g. user raised
+                # minReplicas and KubeRay materialized pods without bumping replicas),
+                # and clamp stale spec.replicas > maxReplicas down once observed
+                # live replicas are already <= maxReplicas. Never touch groups with
+                # pending deletes or drop spec.replicas below live pods.
+                if node_type in worker_groups_with_pending_deletes:
+                    continue
+                cur_replicas = _worker_group_replicas(ray_cluster, group_idx)
+                observed_live_reps = effective_observed // num_of_hosts
+                replacing_reps = (
+                    sum(1 for rid in by_replica if rid in degraded_rids)
+                    if num_of_hosts > 1 and degraded_rids
+                    else 0
+                )
+                healthy_observed_reps = observed_live_reps - replacing_reps
+                sync_replicas = max(min_replicas, healthy_observed_reps)
+                max_replicas = _worker_group_max_replicas(ray_cluster, group_idx)
+                if max_replicas is not None:
+                    sync_replicas = min(sync_replicas, max_replicas)
+                sync_replicas = max(sync_replicas, min_replicas)
+                if sync_replicas > cur_replicas:
+                    num_workers_dict[node_type] = sync_replicas * num_of_hosts
+                else:
+                    clamp_replicas = self._over_max_clamp_replicas(
+                        ray_cluster,
+                        group_idx,
+                        worker_group,
+                        observed_live_reps,
+                        worker_groups_with_pending_deletes,
+                    )
+                    if clamp_replicas is not None:
+                        num_workers_dict[node_type] = clamp_replicas * num_of_hosts
+                continue
 
             # KubeRay reconciles a labeled multi-host group by replica name: each
             # replica counts whole even while < num_of_hosts pods exist, and naming
@@ -708,11 +738,13 @@ class KubeRayProvider(ICloudInstanceProvider):
             # of its pods so the replica reads as pending deletion until every pod
             # is gone. Single-host pods and unlabeled multi-host pods stay in
             # `ungrouped_pods`, using 1-worker or ceiling-replica units uniformly.
-            removed_replicas = [
-                r_pods
-                for r_pods in by_replica.values()
+            removed_replica_items = [
+                (rid, r_pods)
+                for rid, r_pods in by_replica.items()
                 if any(p.cloud_instance_id in to_delete_id_set for p in r_pods)
             ]
+            removed_replica_ids = {rid for rid, _ in removed_replica_items}
+            removed_replicas = [r_pods for _, r_pods in removed_replica_items]
             for r_pods in removed_replicas:
                 for pod in r_pods:
                     if pod.cloud_instance_id not in to_delete_id_set:
@@ -765,10 +797,24 @@ class KubeRayProvider(ICloudInstanceProvider):
                 in_flight_reps = self._compute_in_flight_units(
                     pre_map, step_map, request_id, req_reps, newly_materialized_reps
                 )
+                # Each degraded/partially deleted replica still occupies a CR replica
+                # slot that KubeRay will replace in place; absorb up to one in-flight
+                # launch replica per replacing slice without decrementing CR.replicas
+                # or touching workersToDelete.
+                replacing_reps = (
+                    sum(
+                        1
+                        for rid in by_replica
+                        if rid in degraded_rids and rid not in removed_replica_ids
+                    )
+                    if degraded_rids
+                    else 0
+                )
+                effective_in_flight_reps = max(0, in_flight_reps - replacing_reps)
                 num_workers_dict[node_type] = (
                     effective_observed
                     + ext_w
-                    + in_flight_reps * num_of_hosts
+                    + effective_in_flight_reps * num_of_hosts
                     + cur_unaligned
                     - removed_workers
                 )
@@ -942,7 +988,10 @@ class KubeRayProvider(ICloudInstanceProvider):
                 resp = None
             else:
                 logger.info(f"Submitting a scale request: {scale_request}")
-                resp = self._patch(f"rayclusters/{self._cluster_name}", patch_payload)
+                resp = self._patch(
+                    f"rayclusters/{self._cluster_name}",
+                    self._with_resource_version_test(raycluster, patch_payload),
+                )
             if isinstance(resp, dict) and "spec" in resp:
                 self._ray_cluster = resp
             elif self._ray_cluster is not None:
@@ -1016,6 +1065,17 @@ class KubeRayProvider(ICloudInstanceProvider):
             )
 
     @staticmethod
+    def _with_resource_version_test(
+        ray_cluster: Optional[Dict[str, Any]],
+        patch_payload: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Prepend a resourceVersion CAS test op when metadata.resourceVersion is set."""
+        rv = ((ray_cluster or {}).get("metadata") or {}).get("resourceVersion")
+        if rv is not None and str(rv) != "":
+            return [resource_version_test_patch(str(rv)), *patch_payload]
+        return patch_payload
+
+    @staticmethod
     def _compute_in_flight_units(
         pre_map: Dict[str, int],
         step_map: Dict[str, int],
@@ -1030,6 +1090,117 @@ class KubeRayProvider(ICloudInstanceProvider):
         )
         return pre_rem + step_extra
 
+    @staticmethod
+    def _group_worker_pods_by_type(
+        instances: Dict[CloudInstanceId, CloudInstance],
+        worker_to_delete_set: Set[CloudInstanceId],
+    ) -> Dict[NodeType, List[CloudInstance]]:
+        pods_by_type: Dict[NodeType, List[CloudInstance]] = defaultdict(list)
+        for cid, inst in instances.items():
+            if inst.node_kind == NodeKind.WORKER and cid not in worker_to_delete_set:
+                pods_by_type[inst.node_type].append(inst)
+        return pods_by_type
+
+    @staticmethod
+    def _over_max_clamp_replicas(
+        ray_cluster: Dict[str, Any],
+        group_idx: int,
+        worker_group: Dict[str, Any],
+        observed_live_reps: int,
+        worker_groups_with_pending_deletes: Set[NodeType],
+    ) -> Optional[int]:
+        """Return target replicas when spec.replicas > maxReplicas can safely clamp down."""
+        node_type = worker_group["groupName"]
+        if node_type in worker_groups_with_pending_deletes or worker_group.get(
+            "scaleStrategy", {}
+        ).get("workersToDelete"):
+            return None
+        max_replicas = _worker_group_max_replicas(ray_cluster, group_idx)
+        if max_replicas is None:
+            return None
+        min_replicas = worker_group.get("minReplicas") or 0
+        clamp_replicas = max(min_replicas, max_replicas)
+        cur_replicas = _worker_group_replicas(ray_cluster, group_idx)
+        if cur_replicas > clamp_replicas and observed_live_reps <= clamp_replicas:
+            return clamp_replicas
+        return None
+
+    def reconcile_over_max_replicas(self) -> None:
+        """Clamp stale spec.replicas > maxReplicas downward when live pods <= maxReplicas."""
+        if self._ray_cluster is None:
+            return
+        # Fast in-memory pre-check so normal idle ticks issue zero API requests.
+        wgs = self._ray_cluster.get("spec", {}).get("workerGroupSpecs", [])
+        if not any(
+            (max_r := _worker_group_max_replicas(self._ray_cluster, idx)) is not None
+            and _worker_group_replicas(self._ray_cluster, idx)
+            > max(wg.get("minReplicas") or 0, max_r)
+            for idx, wg in enumerate(wgs)
+        ):
+            return
+
+        try:
+            self._ensure_synced_for_step()
+            ray_cluster = self._ray_cluster
+            if ray_cluster is None:
+                return
+            cur_instances = self._cached_instances or {}
+            (
+                worker_groups_with_pending_deletes,
+                _,
+                worker_to_delete_set,
+            ) = self._get_workers_delete_info(ray_cluster, set(cur_instances.keys()))
+            pods_by_type = self._group_worker_pods_by_type(
+                cur_instances, worker_to_delete_set
+            )
+            hosts_by_type = self._hosts_by_type(ray_cluster)
+
+            patch_payload: List[Dict[str, Any]] = []
+            patched_replicas: List[Tuple[int, int]] = []
+            for group_idx, worker_group in enumerate(
+                ray_cluster.get("spec", {}).get("workerGroupSpecs", [])
+            ):
+                node_type = worker_group["groupName"]
+                num_of_hosts = hosts_by_type.get(node_type, 0)
+                if num_of_hosts <= 0:
+                    continue
+                _, _, _, effective_observed = self._group_observed_pods(
+                    pods_by_type.get(node_type, []), num_of_hosts
+                )
+                clamp_replicas = self._over_max_clamp_replicas(
+                    ray_cluster,
+                    group_idx,
+                    worker_group,
+                    effective_observed // num_of_hosts,
+                    worker_groups_with_pending_deletes,
+                )
+                if clamp_replicas is not None:
+                    patch_payload.append(
+                        worker_replica_patch(group_idx, clamp_replicas)
+                    )
+                    patched_replicas.append((group_idx, clamp_replicas))
+
+            if not patch_payload:
+                return
+
+            full_patch = self._with_resource_version_test(ray_cluster, patch_payload)
+            logger.info(f"Clamping stale over-max worker replicas: {full_patch}")
+            resp = self._patch(f"rayclusters/{self._cluster_name}", full_patch)
+            if isinstance(resp, dict) and "spec" in resp:
+                self._ray_cluster = resp
+            elif self._ray_cluster is not None:
+                cur_wgs = self._ray_cluster.get("spec", {}).get("workerGroupSpecs", [])
+                for group_idx, target_replicas in patched_replicas:
+                    cur_wgs[group_idx]["replicas"] = target_replicas
+            self._update_external_cr_capacity()
+        except Exception:
+            if self._active_step is not None:
+                self._active_step.synced = False
+            logger.warning(
+                "Failed to clamp stale over-max worker replicas; will retry next tick.",
+                exc_info=True,
+            )
+
     def _update_external_cr_capacity(
         self, autoscaler_patched_types: Optional[Set[NodeType]] = None
     ) -> None:
@@ -1040,10 +1211,7 @@ class KubeRayProvider(ICloudInstanceProvider):
         _, _, worker_to_delete_set = self._get_workers_delete_info(
             self._ray_cluster, set(cached.keys())
         )
-        pods_by_type: Dict[NodeType, List[CloudInstance]] = defaultdict(list)
-        for cid, inst in cached.items():
-            if inst.node_kind == NodeKind.WORKER and cid not in worker_to_delete_set:
-                pods_by_type[inst.node_type].append(inst)
+        pods_by_type = self._group_worker_pods_by_type(cached, worker_to_delete_set)
         cur_cr: Dict[NodeType, int] = {}
         for idx, wg in enumerate(
             self._ray_cluster.get("spec", {}).get("workerGroupSpecs", [])
@@ -1056,9 +1224,27 @@ class KubeRayProvider(ICloudInstanceProvider):
             min_w = (wg.get("minReplicas") or 0) * hosts
             cur_cr[nt] = replicas_w
             if nt in patched:
+                if nt in self._external_unmaterialized:
+                    _, _, _, eff_obs = self._group_observed_pods(
+                        pods_by_type[nt], hosts
+                    )
+                    self._external_unmaterialized[nt] = min(
+                        self._external_unmaterialized[nt],
+                        max(0, replicas_w - max(eff_obs, min_w)),
+                    )
                 continue
-            _, _, _, eff_obs = self._group_observed_pods(pods_by_type[nt], hosts)
-            unbacked = max(0, replicas_w - max(eff_obs, min_w))
+            by_rep, _, _, eff_obs = self._group_observed_pods(pods_by_type[nt], hosts)
+            degraded_only_w = (
+                sum(
+                    1
+                    for rid, pods in self._degraded_replicas.get(nt, {}).items()
+                    if rid not in by_rep and not (pods & worker_to_delete_set)
+                )
+                * hosts
+                if hosts > 1
+                else 0
+            )
+            unbacked = max(0, replicas_w - max(eff_obs + degraded_only_w, min_w))
             if self._last_seen_cr_workers is None:
                 self._external_unmaterialized[nt] = unbacked
             else:
@@ -1165,7 +1351,7 @@ class KubeRayProvider(ICloudInstanceProvider):
         # https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-get-and-list
         resource_version = (
             self._last_pod_list_rv or self._get_head_pod_resource_version()
-            if self._in_reconcile_step
+            if self._active_step is not None
             else self._get_head_pod_resource_version()
         )
         if resource_version:
@@ -1200,18 +1386,41 @@ class KubeRayProvider(ICloudInstanceProvider):
 
         # Extract node data from the pod list.
         cloud_instances = {}
+        hosts_by_type = self._hosts_by_type()
+        degraded_replicas: Dict[
+            NodeType, Dict[str, Set[CloudInstanceId]]
+        ] = defaultdict(lambda: defaultdict(set))
         for pod in pod_list["items"]:
+            meta = pod["metadata"]
+            labels = meta.get("labels") or {}
             # Kubernetes sets metadata.deletionTimestamp immediately after admitting a
             # request to delete an object. Full removal of the object may take some time
             # after the deletion timestamp is set. See link for details:
             # https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-deletion
-            if "deletionTimestamp" in pod["metadata"]:
-                # Ignore pods marked for termination.
+            is_deleting = "deletionTimestamp" in meta
+            is_failed = (pod.get("status") or {}).get("phase") == "Failed"
+            is_multihost_labeled = False
+            if (is_deleting or is_failed) and labels.get(
+                KUBERAY_LABEL_KEY_KIND
+            ) == KUBERAY_KIND_WORKER:
+                nt = labels.get(KUBERAY_LABEL_KEY_TYPE)
+                rep_id = labels.get(KUBERAY_LABEL_KEY_REPLICA_NAME)
+                if nt and rep_id:
+                    degraded_replicas[nt][rep_id].add(meta["name"])
+                    is_multihost_labeled = hosts_by_type.get(nt, 1) > 1
+            if is_deleting or (is_failed and is_multihost_labeled):
+                # Ignore pods marked for termination and terminally-Failed pods of
+                # labeled multi-host replicas (which KubeRay replaces atomically in
+                # place) so the reconciler does not sweep surviving siblings into
+                # workersToDelete and decrement CR.replicas.
                 continue
             cloud_instance = self._cloud_instance_from_pod(pod)
             if cloud_instance:
-                cloud_instances[pod["metadata"]["name"]] = cloud_instance
+                cloud_instances[meta["name"]] = cloud_instance
 
+        self._degraded_replicas = {
+            nt: dict(reps) for nt, reps in degraded_replicas.items()
+        }
         self._ippr_provider.sync_ippr_status_from_pods(pod_list["items"])
 
         return cloud_instances

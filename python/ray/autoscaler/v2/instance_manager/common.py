@@ -626,7 +626,6 @@ class _MultiHostReplicaView:
 
     active_cids: Set[CloudInstanceId] = field(default_factory=set)
     live_cids: Set[Tuple[NodeType, CloudInstanceId]] = field(default_factory=set)
-    assigned_reps: Set[Tuple[NodeType, str]] = field(default_factory=set)
     rep_assigned_cids: Dict[Tuple[NodeType, str], Set[str]] = field(
         default_factory=dict
     )
@@ -653,7 +652,12 @@ class _MultiHostReplicaView:
     def owed_batch_slots(self, nt: NodeType, rid: str, lid: str, size: int) -> int:
         """Unallocated pods that batch `lid` still owes live replica `(nt, rid)`."""
         rk = (nt, rid)
-        if not rid or not lid or rk in self.non_fillable_reps:
+        if (
+            not rid
+            or not lid
+            or rk in self.non_fillable_reps
+            or (nt, lid) in self.torn_down_lids
+        ):
             return 0
         bound = self.rep_bound_cids_by_lid.get((rk, lid))
         if not bound:
@@ -677,7 +681,6 @@ class _MultiHostReplicaView:
     ) -> None:
         """Bind allocated pod `cid` in replica `(nt, rid)` to batch `lid`."""
         rk = (nt, rid)
-        self.assigned_reps.add(rk)
         self.rep_assigned_cids.setdefault(rk, set()).add(cid)
         if lid:
             self.rep_lids.setdefault(rk, set()).add(lid)
@@ -781,12 +784,15 @@ class _MultiHostReplicaView:
             if avail_req + vanished_slots - open_live_slots >= size:
                 cand_counts: Dict[str, int] = defaultdict(int)
                 for c in candidates:
-                    if c.replica_id and (nt, c.replica_id) not in self.assigned_reps:
+                    if (
+                        c.replica_id
+                        and (nt, c.replica_id) not in self.rep_assigned_cids
+                    ):
                         cand_counts[c.replica_id] += 1
                 fallback_idx = None
                 for idx in range(len(candidates) - 1, -1, -1):
                     rid = candidates[idx].replica_id
-                    if rid and (nt, rid) not in self.assigned_reps:
+                    if rid and (nt, rid) not in self.rep_assigned_cids:
                         if cand_counts[rid] >= avail_req:
                             match_idx = idx
                             break
@@ -971,8 +977,9 @@ class _MultiHostReplicaView:
     ) -> None:
         nt = inst.instance_type
         lid = inst.launch_request_id
-        ck = (nt, inst.cloud_instance_id)
-        is_shadowed_stopped = st == Instance.RAY_STOPPED and ck in state.active_nt_cids
+        is_shadowed_stopped = _is_shadowed_stopped(
+            nt, st, inst.cloud_instance_id, state.active_nt_cids
+        )
         in_teardown = not is_shadowed_stopped and st in (
             _TEARDOWN_INSTANCE_STATUSES | {Instance.RAY_STOPPING}
         )
@@ -992,7 +999,6 @@ class _MultiHostReplicaView:
             return
 
         rk = (nt, rid)
-        self.assigned_reps.add(rk)
         if lid:
             self.claimed_reps_by_lid.setdefault((nt, lid), set()).add(rid)
             self.rep_bound_cids_by_lid.setdefault((rk, lid), set()).add(
@@ -1025,15 +1031,11 @@ class _MultiHostReplicaView:
         # replica bound to the same launch batch (e.g. a torn-down pod not yet
         # removed from cloud_instances).
         for (rk, lid), rows in state.live_term_rows_by_rep_lid.items():
-            nt, rid = rk
-            if rk in self.assigned_reps and lid in self.rep_lids.get(rk, ()):
+            if rk in self.rep_assigned_cids and lid in self.rep_lids.get(rk, ()):
                 term_cids = {r.cloud_instance_id for r in rows}
-                self.claimed_reps_by_lid.setdefault((nt, lid), set()).add(rid)
                 self.rep_bound_cids_by_lid.setdefault((rk, lid), set()).update(
                     term_cids
                 )
-                if (nt, lid) in self.torn_down_lids:
-                    self.non_fillable_reps.add(rk)
 
     def _propagate_live_teardowns(self, state: _ReplicaViewBuildState) -> None:
         # Propagate teardown of any live pod on a replica to all launch batches
@@ -1063,8 +1065,6 @@ class _MultiHostReplicaView:
                     self.rep_bound_cids_by_lid.setdefault((rk, lid), set()).update(
                         missing_cids
                     )
-                    if is_td:
-                        self.non_fillable_reps.add(rk)
             elif (
                 not is_td
                 and self.requested_by_lid.get((nt, lid), 0) > 0
@@ -1073,6 +1073,20 @@ class _MultiHostReplicaView:
                 self.vanished_cids_by_lid.setdefault((nt, lid), set()).update(
                     missing_cids
                 )
+
+
+def _is_shadowed_stopped(
+    nt: NodeType,
+    status: "Instance.InstanceStatus",
+    cloud_instance_id: Optional[str],
+    active_nt_cids: Set[Tuple[NodeType, str]],
+) -> bool:
+    """Return True if a RAY_STOPPED row is shadowed by an active row on the same pod."""
+    return (
+        status == Instance.RAY_STOPPED
+        and bool(cloud_instance_id)
+        and (nt, cloud_instance_id) in active_nt_cids
+    )
 
 
 def _match_worker_cloud_instance(

@@ -414,6 +414,13 @@ class Reconciler:
                 _logger=_logger or logger,
             )
 
+            if (
+                isinstance(cloud_provider, KubeRayProvider)
+                and autoscaling_config.provider != Provider.READ_ONLY
+                and Reconciler._is_head_node_running(instance_manager)
+            ):
+                cloud_provider.reconcile_over_max_replicas()
+
         if not autoscaling_config.disable_node_updaters():
             Reconciler._install_ray(
                 instance_manager=instance_manager,
@@ -1167,12 +1174,12 @@ class Reconciler:
 
         unlabeled_backfill_gaps: Dict[NodeType, int] = {}
         if replica_sizes and non_terminated_cloud_instances:
-            view = (
-                view_cache.get(instances, version)
-                if view_cache is not None
-                else _MultiHostReplicaView.build(
-                    instances, non_terminated_cloud_instances, replica_sizes
-                )
+            view = Reconciler._get_replica_view(
+                view_cache,
+                instances,
+                version,
+                non_terminated_cloud_instances,
+                replica_sizes,
             )
             unlabeled_backfill_gaps = {
                 nt: view.unlabeled_backfill_gap(nt, size)
@@ -1310,18 +1317,14 @@ class Reconciler:
                     size if len(queued_instances_for_type) >= size else min_batch,
                 )
             # Cap both ends 0 <= num_to_launch <= num_queued
-            num_to_launch = min(
-                len(queued_instances_for_type),
-                max(0, min(available, num_desired_to_upscale)),
+            num_to_launch = Reconciler._align_replica_count(
+                min(
+                    len(queued_instances_for_type),
+                    max(0, min(available, num_desired_to_upscale)),
+                ),
+                size,
+                gap,
             )
-            if gap > 0:
-                num_to_launch = (
-                    0
-                    if num_to_launch < gap
-                    else gap + ((num_to_launch - gap) // size) * size
-                )
-            else:
-                num_to_launch -= num_to_launch % size
             if num_to_launch > 0:
                 all_to_launch[instance_type].extend(
                     queued_instances_for_type[:num_to_launch]
@@ -1329,6 +1332,24 @@ class Reconciler:
                 total_num_requested_to_launch += num_to_launch
 
         return all_to_launch
+
+    @staticmethod
+    def _get_replica_view(
+        view_cache: Optional[_ReplicaViewCache],
+        im_instances: List[IMInstance],
+        version: int,
+        cloud_instances: Dict[CloudInstanceId, CloudInstance],
+        replica_sizes: Dict[NodeType, int],
+    ) -> _MultiHostReplicaView:
+        if view_cache is not None:
+            return view_cache.get(im_instances, version)
+        return _MultiHostReplicaView.build(im_instances, cloud_instances, replica_sizes)
+
+    @staticmethod
+    def _align_replica_count(count: int, size: int, gap: int) -> int:
+        if gap > 0:
+            return 0 if count < gap else gap + ((count - gap) // size) * size
+        return count - count % size
 
     @staticmethod
     def _get_multihost_replica_sizes(
@@ -1741,12 +1762,8 @@ class Reconciler:
         if replica_sizes is None:
             replica_sizes = Reconciler._get_multihost_replica_sizes(autoscaling_config)
         pre_view = (
-            (
-                view_cache.get(im_instances, version)
-                if view_cache is not None
-                else _MultiHostReplicaView.build(
-                    im_instances, cloud_instances, replica_sizes
-                )
+            Reconciler._get_replica_view(
+                view_cache, im_instances, version, cloud_instances, replica_sizes
             )
             if replica_sizes
             else None
@@ -1870,7 +1887,7 @@ class Reconciler:
                     else 0
                 )
                 total_q = len(rem_queued)
-                rem = total_q if total_q < gap_0 else (total_q - gap_0) % size
+                rem = total_q - Reconciler._align_replica_count(total_q, size, gap_0)
                 if rem > 0:
                     for inst in rem_queued[-rem:]:
                         updates[inst.instance_id] = IMInstanceUpdateEvent(
@@ -1963,13 +1980,9 @@ class Reconciler:
                 if max_num_nodes is not None:
                     count = min(count, max(0, max_num_nodes - active_total))
                 if nt in replica_sizes:
-                    size = replica_sizes[nt]
-                    if gap > 0:
-                        count = (
-                            0 if count < gap else gap + ((count - gap) // size) * size
-                        )
-                    else:
-                        count -= count % size
+                    count = Reconciler._align_replica_count(
+                        count, replica_sizes[nt], gap
+                    )
                 item[1] = count
                 active_by_type[nt] += count
                 queued_by_type[nt] += count
@@ -2102,12 +2115,8 @@ class Reconciler:
         if replica_sizes is None:
             replica_sizes = Reconciler._get_multihost_replica_sizes(autoscaling_config)
         cloud_instances = non_terminated_cloud_instances or {}
-        view = (
-            view_cache.get(im_instances, version)
-            if view_cache is not None
-            else _MultiHostReplicaView.build(
-                im_instances, cloud_instances, replica_sizes
-            )
+        view = Reconciler._get_replica_view(
+            view_cache, im_instances, version, cloud_instances, replica_sizes
         )
         # A RAY_STOPPED row can be stale after a raylet restart on the same
         # cloud instance. If another active IM row still owns that cloud

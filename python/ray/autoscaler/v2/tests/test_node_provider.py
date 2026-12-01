@@ -399,6 +399,7 @@ class FakeK8sApiClient(MockKubernetesHttpApiClient):
         self.patch_history: List[List[Dict[str, Any]]] = []
         self.rv_checks: List[tuple] = []
         self.strict_rv: bool = False
+        self.enforce_cr_rv: bool = False
         self.fail_patch_error: Optional[Exception] = None
         self.on_patch: Optional[Callable[["FakeK8sApiClient", str, Any], None]] = None
 
@@ -412,6 +413,8 @@ class FakeK8sApiClient(MockKubernetesHttpApiClient):
                 raise RuntimeError(
                     f"504 Too large resource version: {floor}, current: {current}"
                 )
+        if "rayclusters" in path and self.enforce_cr_rv:
+            return copy.deepcopy(self._ray_cluster)
         return super().get(path)
 
     def patch(
@@ -423,6 +426,31 @@ class FakeK8sApiClient(MockKubernetesHttpApiClient):
         self.patch_history.append(list(patches))
         if self.fail_patch_error is not None:
             raise self.fail_patch_error
+        if self.enforce_cr_rv and isinstance(patches, list):
+            cur_rv = (self._ray_cluster.get("metadata") or {}).get("resourceVersion")
+            for op in patches:
+                if (
+                    op.get("op") == "test"
+                    and op.get("path") == "/metadata/resourceVersion"
+                ):
+                    if op.get("value") != cur_rv:
+                        resp = requests.Response()
+                        resp.status_code = 422
+                        raise requests.HTTPError(
+                            f"422 Unprocessable Entity: resourceVersion mismatch "
+                            f"{op.get('value')!r} != {cur_rv!r}",
+                            response=resp,
+                        )
+            for op in patches:
+                if op.get("op") == "replace":
+                    _, _, _, idx, field = op["path"].split("/")
+                    self.wg(int(idx))[field] = copy.deepcopy(op["value"])
+            if cur_rv is not None and str(cur_rv).isdigit():
+                self._ray_cluster["metadata"]["resourceVersion"] = str(int(cur_rv) + 1)
+            self._patches[path] = patches
+            if self.on_patch is not None:
+                self.on_patch(self, path, patches)
+            return copy.deepcopy(self._ray_cluster)
         if self.on_patch is not None:
             self.on_patch(self, path, patches)
         return super().patch(path, patches, content_type)
@@ -432,6 +460,12 @@ class FakeK8sApiClient(MockKubernetesHttpApiClient):
 
     def set_rv(self, rv: str) -> None:
         self._pod_list["metadata"]["resourceVersion"] = rv
+
+    def set_cr_rv(self, rv: Optional[str]) -> None:
+        if rv is None:
+            self._ray_cluster.setdefault("metadata", {}).pop("resourceVersion", None)
+        else:
+            self._ray_cluster.setdefault("metadata", {})["resourceVersion"] = rv
 
     def rm_pods(self, *names: str) -> None:
         drop = set(names)
@@ -460,6 +494,8 @@ class FakeK8sApiClient(MockKubernetesHttpApiClient):
 
     def apply_recorded_patches(self, path: str = "rayclusters/test") -> None:
         for op in self.get_patches(path):
+            if op.get("op") == "test":
+                continue
             _, _, _, idx, field = op["path"].split("/")
             self.wg(int(idx))[field] = op["value"]
         self._patches.clear()
@@ -519,12 +555,14 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         patches = self.mock_client.get_patches(
             f"rayclusters/{self.provider._cluster_name}"
         )
-        assert len(patches) == 1
-        assert patches[0] == {
-            "op": "replace",
-            "path": "/spec/workerGroupSpecs/0/replicas",
-            "value": 2,  # 1 + 1
-        }
+        assert patches == [
+            self._rv_op(),
+            {
+                "op": "replace",
+                "path": "/spec/workerGroupSpecs/0/replicas",
+                "value": 2,  # 1 + 1
+            },
+        ]
 
     def test_launch_total_max_replicas_cap_fails_and_caches_request(self):
         """A fully capped launch is cached and reports LaunchNodeError."""
@@ -561,11 +599,12 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             f"rayclusters/{self.provider._cluster_name}"
         )
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/0/replicas",
                 "value": 2,
-            }
+            },
         ]
 
         errors = self.provider.poll_errors()
@@ -582,8 +621,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         patches = self.mock_client.get_patches(
             f"rayclusters/{self.provider._cluster_name}"
         )
-        assert len(patches) == 2
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/0/replicas",
@@ -611,6 +650,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             f"rayclusters/{self.provider._cluster_name}"
         )
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/0/scaleStrategy",
@@ -652,6 +692,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
 
         patches = mock_client.get_patches(f"rayclusters/{provider._cluster_name}")
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/0/replicas",
@@ -707,8 +748,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         patches = self.mock_client.get_patches(
             f"rayclusters/{self.provider._cluster_name}"
         )
-        assert len(patches) == 2
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/0/replicas",
@@ -746,12 +787,14 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         patches = self.mock_client.get_patches(
             f"rayclusters/{self.provider._cluster_name}"
         )
-        assert len(patches) == 1
-        assert patches[0] == {
-            "op": "replace",
-            "path": "/spec/workerGroupSpecs/0/replicas",
-            "value": num_pods + 1,
-        }
+        assert patches == [
+            self._rv_op(),
+            {
+                "op": "replace",
+                "path": "/spec/workerGroupSpecs/0/replicas",
+                "value": num_pods + 1,
+            },
+        ]
 
     def test_inconsistent_pods_raycr_scale_up(self):
         """
@@ -783,12 +826,14 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         patches = self.mock_client.get_patches(
             f"rayclusters/{self.provider._cluster_name}"
         )
-        assert len(patches) == 1
-        assert patches[0] == {
-            "op": "replace",
-            "path": "/spec/workerGroupSpecs/0/replicas",
-            "value": desired_replicas + 1,
-        }
+        assert patches == [
+            self._rv_op(),
+            {
+                "op": "replace",
+                "path": "/spec/workerGroupSpecs/0/replicas",
+                "value": desired_replicas + 1,
+            },
+        ]
 
     def test_inconsistent_pods_raycr_scale_down(self):
         """
@@ -821,8 +866,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         patches = self.mock_client.get_patches(
             f"rayclusters/{self.provider._cluster_name}"
         )
-        assert len(patches) == 2
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/0/replicas",
@@ -880,8 +925,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
 
         # Expected: replicas becomes observed-1; workersToDelete contains the pod.
         patches = mock_client.get_patches(f"rayclusters/{provider._cluster_name}")
-        assert len(patches) == 2
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/0/replicas",
@@ -942,8 +987,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         # Check the patches applied to the RayCluster resource
         patches = mock_client.get_patches(f"rayclusters/{provider._cluster_name}")
 
-        assert len(patches) == 2
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/0/replicas",
@@ -1364,8 +1409,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         # Check that scale request successfully created
         patches = mock_client.get_patches(f"rayclusters/{provider._cluster_name}")
 
-        assert len(patches) == 2
         assert patches == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/2/replicas",
@@ -1400,11 +1445,12 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         assert mock_client_min1.get_patches(
             f"rayclusters/{provider_min1._cluster_name}"
         ) == [
+            self._rv_op(),
             {
                 "op": "replace",
                 "path": "/spec/workerGroupSpecs/2/scaleStrategy",
                 "value": {"workersToDelete": pods_to_terminate},
-            }
+            },
         ]
 
     @staticmethod
@@ -1462,11 +1508,21 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         ]
 
     @staticmethod
+    def _rv_op(rv: str = "123456") -> Dict[str, Any]:
+        return {
+            "op": "test",
+            "path": "/metadata/resourceVersion",
+            "value": rv,
+        }
+
+    @staticmethod
     def _make_multihost_pod(
         name: str,
         kind: str = "worker",
         group: str = "tpu-group",
         rep: Optional[str] = None,
+        deleting: bool = False,
+        phase: str = "Running",
     ) -> Dict[str, Any]:
         labels = {
             "ray.io/cluster": "test",
@@ -1475,9 +1531,18 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         }
         if rep is not None:
             labels[KUBERAY_LABEL_KEY_REPLICA_NAME] = rep
+        metadata: Dict[str, Any] = {"name": name, "labels": labels}
+        if deleting:
+            metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+        status: Dict[str, Any] = {
+            "phase": phase,
+            "containerStatuses": [{"state": {"running": {}}}]
+            if phase == "Running"
+            else [{"state": {"terminated": {"exitCode": 1}}}],
+        }
         return {
-            "metadata": {"name": name, "labels": labels},
-            "status": {"containerStatuses": [{"state": {"running": {}}}]},
+            "metadata": metadata,
+            "status": status,
         }
 
     @classmethod
@@ -1547,7 +1612,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         )
         prov_sd.terminate(ids=[f"r0-{i}" for i in range(4)], request_id="sd-1")
         assert client_sd.get_patches("rayclusters/test") == [
-            self._wtd_op([f"r0-{i}" for i in range(4)])
+            self._rv_op(),
+            self._wtd_op([f"r0-{i}" for i in range(4)]),
         ]
 
         prov_deg, client_deg = self._make_tpu_group_provider(
@@ -1563,6 +1629,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         )
         prov_deg.terminate(ids=["r0-0", "r0-1", "r1-0"], request_id="sd-deg")
         assert client_deg.get_patches("rayclusters/test") == [
+            self._rv_op(),
             self._rep_op(1),
             self._wtd_op(["r0-0", "r0-1", "r1-0"]),
         ]
@@ -1578,6 +1645,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         prov_z, client_z = self._make_tpu_group_provider(2, 0, copy.deepcopy(two_reps))
         prov_z.terminate(["r0-2", "r0-3", "r1-2", "r1-3"], "evict-faulted-pods")
         assert client_z.get_patches("rayclusters/test") == [
+            self._rv_op(),
             self._rep_op(0),
             self._wtd_op(
                 ["r0-2", "r0-3", "r1-2", "r1-3", "r0-0", "r0-1", "r1-0", "r1-1"]
@@ -1603,12 +1671,18 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             0, 0, [_pod("r0-0", rep="rep-0"), _pod("r0-1", rep="rep-0")]
         )
         prov_up.launch({"tpu-group": 4}, "up-1")
-        assert client_up.get_patches("rayclusters/test") == [self._rep_op(2)]
+        assert client_up.get_patches("rayclusters/test") == [
+            self._rv_op(),
+            self._rep_op(2),
+        ]
 
         # Standalone / legacy multi-host without replica_config stays quiet (R1).
         prov_leg, client_leg = self._make_tpu_group_provider(0, 0, [])
         prov_leg.launch({"tpu-group": 6}, "up-legacy")
-        assert client_leg.get_patches("rayclusters/test") == [self._rep_op(1)]
+        assert client_leg.get_patches("rayclusters/test") == [
+            self._rv_op(),
+            self._rep_op(1),
+        ]
         assert prov_leg.poll_errors() == []
 
         # Replica-managed group inside reconcile_step reports unaligned remainder.
@@ -1619,7 +1693,10 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         )
         with prov_un.reconcile_step(ctx):
             prov_un.launch({"tpu-group": 6}, "up-unaligned")
-        assert client_un.get_patches("rayclusters/test") == [self._rep_op(1)]
+        assert client_un.get_patches("rayclusters/test") == [
+            self._rv_op(),
+            self._rep_op(1),
+        ]
         errs = prov_un.poll_errors()
         assert [(e.node_type, e.count, e.request_id) for e in errs] == [
             ("tpu-group", 2, "up-unaligned")
@@ -1633,7 +1710,10 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             1, 0, [*(_pod(f"r0-{i}", rep="rep-0") for i in range(4)), _pod("stray")]
         )
         prov_s.launch({"tpu-group": 4}, "up-stray")
-        assert client_s.get_patches("rayclusters/test") == [self._rep_op(3)]
+        assert client_s.get_patches("rayclusters/test") == [
+            self._rv_op(),
+            self._rep_op(3),
+        ]
         assert prov_s.poll_errors() == []
 
         prov_m, client_m = self._make_tpu_group_provider(
@@ -1647,6 +1727,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         )
         prov_m.terminate(["r0-0"], "del-mix")
         assert client_m.get_patches("rayclusters/test") == [
+            self._rv_op(),
             self._rep_op(1),
             self._wtd_op([f"r0-{i}" for i in range(4)]),
         ]
@@ -1655,7 +1736,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         prov_neg, client_neg = self._make_tpu_group_provider(0, 0, [_pod("legacy-0")])
         prov_neg.terminate(["legacy-0"], "del-legacy")
         assert client_neg.get_patches("rayclusters/test") == [
-            self._wtd_op(["legacy-0"])
+            self._rv_op(),
+            self._wtd_op(["legacy-0"]),
         ]
 
         # Unlabeled scale-down: 3 of 4 -> replicas 0; 1 of 8 -> replicas 1.
@@ -1668,6 +1750,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             )
             prov_u.terminate(del_ids, f"leg-{len(del_ids)}")
             assert client_u.get_patches("rayclusters/test") == [
+                self._rv_op(),
                 self._rep_op(exp_rep),
                 self._wtd_op(del_ids),
             ]
@@ -1677,7 +1760,10 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             1, 0, [_pod(f"u-{i}") for i in range(7)]
         )
         prov_up.launch({"tpu-group": 4}, "leg-up")
-        assert client_up.get_patches("rayclusters/test") == [self._rep_op(3)]
+        assert client_up.get_patches("rayclusters/test") == [
+            self._rv_op(),
+            self._rep_op(3),
+        ]
         assert prov_up.poll_errors() == []
 
     def test_reconcile_step_single_sync_and_untargeted_group_isolation(self):
@@ -1694,7 +1780,10 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             prov.launch({"cpu": 0, "tpu-a": 4}, "rep-req-1")
             prov.launch({"tpu-a": 4}, "rep-req-2")
         assert len(client.get_calls) == 2
-        assert client.patch_history == [[self._rep_op(1, 1)], [self._rep_op(2, 1)]]
+        assert client.patch_history == [
+            [self._rv_op(), self._rep_op(1, 1)],
+            [self._rv_op(), self._rep_op(2, 1)],
+        ]
         assert prov.poll_errors() == []
 
     def test_reconcile_step_max_replicas_and_pending_delete_group_isolation(self):
@@ -1723,7 +1812,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             assert [
                 (e.request_id, e.node_type, e.count) for e in prov2.poll_errors()
             ] == [("heal-req-2", "tpu-a", 4)]
-        assert client2.patch_history == [[self._rep_op(3)]]
+        assert client2.patch_history == [[self._rv_op(), self._rep_op(3)]]
 
         prov3, client3 = self._make_kuberay_provider(
             [
@@ -1741,7 +1830,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         assert prov3.get_node_types_with_pending_deletes({"b-0"}) == {"tpu-a", "tpu-b"}
         prov3.launch({"tpu-b": 2}, "b-up")
         assert prov3.poll_errors() == [] and client3.patch_history[-1] == [
-            self._rep_op(2, 1)
+            self._rv_op(),
+            self._rep_op(2, 1),
         ]
         prov3.launch({"tpu-a": 2}, "a-up")
         assert [(e.request_id, e.node_type, e.count) for e in prov3.poll_errors()] == [
@@ -1764,7 +1854,10 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         ):
             prov4.launch({"tpu-a": 4}, "legacy-1")
             prov4.launch({"tpu-a": 4}, "legacy-2")
-        assert client4.patch_history == [[self._rep_op(1)], [self._rep_op(2)]]
+        assert client4.patch_history == [
+            [self._rv_op(), self._rep_op(1)],
+            [self._rv_op(), self._rep_op(2)],
+        ]
 
         # Split sub-replica launches (1 + 3) accumulate across in-flight request_ids.
         prov_sp, client_sp = self._make_kuberay_provider(
@@ -1777,7 +1870,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         with prov_sp.reconcile_step(ctx_sp):
             prov_sp.launch({"tpu-a": 3}, "split-2")
         assert prov_sp.poll_errors() == [] and client_sp.patch_history == [
-            [self._rep_op(1)]
+            [self._rv_op(), self._rep_op(1)]
         ]
 
         # Invalid numOfHosts <= 0 fails both launch and terminate closed; None defaults to 1.
@@ -1795,7 +1888,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
                         else:
                             p.launch({"cpu-none": 2}, "none-hosts")
                         assert p.poll_errors() == [] and c.patch_history == [
-                            [self._rep_op(2)]
+                            [self._rv_op(), self._rep_op(2)]
                         ]
                         continue
 
@@ -1847,7 +1940,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         with prov_mix.reconcile_step(ctx_m):
             prov_mix.terminate(["bad-a", "good-a"], "mix-term")
         assert client_mix.patch_history == [
-            [self._rep_op(1, 1), self._wtd_op(["good-a"], 1)]
+            [self._rv_op(), self._rep_op(1, 1), self._wtd_op(["good-a"], 1)]
         ]
         assert [e.cloud_instance_id for e in prov_mix.poll_errors()] == ["bad-a"]
 
@@ -1874,7 +1967,10 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         with prov7.reconcile_step(ctx7):
             prov7.launch({"cpu": 1}, "cpu-next")
             prov7.launch({"tpu-a": 4}, "tpu-next")
-        assert client7.patch_history == [[self._rep_op(2, 0)], [self._rep_op(3, 1)]]
+        assert client7.patch_history == [
+            [self._rv_op(), self._rep_op(2, 0)],
+            [self._rv_op(), self._rep_op(3, 1)],
+        ]
 
         # Unlabeled 1-pod backfill at 11/12 pods scales 2 -> 3 cleanly.
         prov_bf, client_bf = self._make_tpu_group_provider(
@@ -1887,7 +1983,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         with prov_bf.reconcile_step(ctx_bf):
             prov_bf.launch({"tpu-group": 1}, "bf-1")
         assert prov_bf.poll_errors() == [] and client_bf.patch_history == [
-            [self._rep_op(3)]
+            [self._rv_op(), self._rep_op(3)]
         ]
 
     def test_reconcile_step_not_older_than_and_rv_rollback(self):
@@ -1906,7 +2002,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             "resourceVersion=10&resourceVersionMatch=NotOlderThan" in p
             for p in client.pod_paths()
         )
-        assert client.patch_history == [[self._rep_op(6)]]
+        assert client.patch_history == [[self._rv_op(), self._rep_op(6)]]
 
         # RV rollback (5000 -> 4000) raises once, clears _last_pod_list_rv, and succeeds.
         prov_rb, client_rb = self._make_kuberay_provider(
@@ -2217,7 +2313,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         )
         with prov.reconcile_step(ctx):
             CloudInstanceUpdater(prov).notify(self._req_events("rep", 25, "tpu-4h"))
-        assert client.patch_history == [[self._rep_op(25)]]
+        assert client.patch_history == [[self._rv_op(), self._rep_op(25)]]
         assert isinstance(prov._requests, dict) and len(prov._requests) == 25
         assert prov.poll_errors() == []
 
@@ -2259,7 +2355,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         ):
             CloudInstanceUpdater(prov_e).notify(events_20)
         assert len(client_e.patch_history) == 2 and client_e.patch_history[-1] == [
-            self._rep_op(22)
+            self._rv_op(),
+            self._rep_op(22),
         ]
         assert isinstance(prov_e._requests, dict) and len(prov_e._requests) == 16
 
@@ -2280,7 +2377,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         assert (
             prov_m._active_step is None and len(client_m.get_calls) - gets_before <= 2
         )
-        assert client_m.patch_history == [[self._rep_op(4, 1)]]
+        assert client_m.patch_history == [[self._rv_op(), self._rep_op(4, 1)]]
         assert [(e.request_id, e.node_type, e.count) for e in prov_m.poll_errors()] == [
             ("cap-0", "capped", 4)
         ]
@@ -2395,10 +2492,448 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
         with prov.reconcile_step(ctx):
             prov.launch_many({"req-0": {"tpu-4h": 4}, "req-1": {"tpu-4h": 4}})
         assert len(client.patch_history) == 2 and client.patch_history[-1] == [
-            self._rep_op(2)
+            self._rv_op(),
+            self._rep_op(2),
         ]
         assert prov._ray_cluster["spec"]["workerGroupSpecs"][0]["replicas"] == 2
         assert prov.poll_errors() == []
+
+    def test_reconcile_step_untargeted_group_upward_sync_only(self):
+        """Untargeted worker groups in reconcile_step sync spec.replicas upward to
+        max(minReplicas, observed) (Buildkite #77950 e2e sequence) without ever
+        scaling downward or mutating groups with pending deletes or capped excess."""
+        _pod = self._make_multihost_pod
+        # 1. Exact e2e failure sequence: small-group minReplicas bumped to 2 while
+        # spec.replicas=1 and KubeRay materialized pod 2; fake-gpu-group launches.
+        prov, client = self._make_kuberay_provider(
+            [
+                self._wg("small-group", 1, min_r=2, max_r=300),
+                self._wg("fake-gpu-group", 0, min_r=0, max_r=1),
+            ],
+            [
+                _pod("small-0", group="small-group"),
+                _pod("small-1", group="small-group"),
+            ],
+        )
+        known = set(prov.get_non_terminated())
+        with prov.reconcile_step(ReconcileStepContext(known_cloud_instance_ids=known)):
+            prov.launch_many({"gpu-req": {"fake-gpu-group": 1}})
+        assert client.replica_path_patches() == [
+            ("/spec/workerGroupSpecs/0/replicas", 2),
+            ("/spec/workerGroupSpecs/1/replicas", 1),
+        ]
+        assert prov._ray_cluster["spec"]["workerGroupSpecs"][0]["replicas"] == 2
+        assert prov._ray_cluster["spec"]["workerGroupSpecs"][1]["replicas"] == 1
+        assert prov._external_unmaterialized["small-group"] == 0
+        assert prov.poll_errors() == []
+
+        # 2. Multi-host untargeted group with minReplicas=2 > replicas=1 also syncs
+        # upward, while an untargeted group with replicas=5 > observed=0 is NEVER
+        # scaled downward and a pending-delete group is untouched.
+        prov_mh, client_mh = self._make_kuberay_provider(
+            [
+                self._wg("tpu-up", 1, min_r=2, max_r=4, hosts=4),
+                self._wg("cpu-no-down", 5, min_r=0, max_r=10),
+                self._wg("cpu-del", 1, min_r=2, max_r=10, wtd=["del-0"]),
+                self._wg("cpu-target", 0, min_r=0, max_r=10),
+            ],
+            [
+                *(_pod(f"tu-0-{h}", group="tpu-up", rep="r0") for h in range(4)),
+                *(_pod(f"tu-1-{h}", group="tpu-up", rep="r1") for h in range(4)),
+                _pod("del-0", group="cpu-del"),
+                _pod("del-1", group="cpu-del"),
+            ],
+        )
+        known_mh = set(prov_mh.get_non_terminated())
+        ctx_mh = ReconcileStepContext(
+            known_cloud_instance_ids=known_mh,
+            unclaimed_replicas_by_lid={"tpu-up": {}},
+        )
+        with prov_mh.reconcile_step(ctx_mh):
+            prov_mh.launch({"cpu-target": 1}, "launch-target")
+        assert client_mh.replica_path_patches() == [
+            ("/spec/workerGroupSpecs/0/replicas", 2),
+            ("/spec/workerGroupSpecs/3/replicas", 1),
+        ]
+        assert prov_mh._ray_cluster["spec"]["workerGroupSpecs"][1]["replicas"] == 5
+        assert prov_mh._ray_cluster["spec"]["workerGroupSpecs"][2]["replicas"] == 1
+        assert prov_mh.poll_errors() == []
+
+        # 3. Negative counter-cases:
+        #    (a) Untargeted group with replicas=3 > maxReplicas=1 is NOT scaled down.
+        #    (b) Untargeted group with replicas=0, maxReplicas=1, observed=2 caps upward
+        #        sync at maxReplicas=1 without error.
+        #    (c) Untargeted multi-host group with replicas=1 and 1 degraded + 1 healthy
+        #        replacement overlap does NOT overshoot to 2.
+        prov_neg, client_neg = self._make_kuberay_provider(
+            [
+                self._wg("over-max", 3, min_r=0, max_r=1),
+                self._wg("cap-up", 0, min_r=0, max_r=1),
+                self._wg("tpu-overlap", 1, min_r=0, max_r=4, hosts=4),
+                self._wg("gpu-go", 0, min_r=0, max_r=2),
+            ],
+            [
+                *(_pod(f"om-{i}", group="over-max") for i in range(3)),
+                *(_pod(f"cu-{i}", group="cap-up") for i in range(2)),
+                *(_pod(f"old-{h}", group="tpu-overlap", rep="r-old") for h in range(3)),
+                _pod("old-3", group="tpu-overlap", rep="r-old", deleting=True),
+                *(_pod(f"new-{h}", group="tpu-overlap", rep="r-new") for h in range(4)),
+            ],
+        )
+        known_neg = set(prov_neg.get_non_terminated())
+        ctx_neg = ReconcileStepContext(
+            known_cloud_instance_ids=known_neg,
+            unclaimed_replicas_by_lid={"tpu-overlap": {}},
+        )
+        with prov_neg.reconcile_step(ctx_neg):
+            prov_neg.launch({"gpu-go": 1}, "gpu-1")
+        assert client_neg.replica_path_patches() == [
+            ("/spec/workerGroupSpecs/1/replicas", 1),
+            ("/spec/workerGroupSpecs/3/replicas", 1),
+        ]
+        assert prov_neg._ray_cluster["spec"]["workerGroupSpecs"][0]["replicas"] == 3
+        assert prov_neg._ray_cluster["spec"]["workerGroupSpecs"][2]["replicas"] == 1
+        assert prov_neg.poll_errors() == []
+
+    def test_scaling_patches_include_resource_version_cas_and_retry_on_conflict(self):
+        """Scaling JSON patches prepend /metadata/resourceVersion test CAS when present,
+        roll back cleanly on stale-RV 422 conflict, retry with fresh RV, and omit the
+        test op when CR metadata lacks resourceVersion."""
+        _pod = self._make_multihost_pod
+        # 1. Stale-RV conflict on launch_many -> atomic rollback -> resync -> retry succeeds.
+        prov, client = self._make_kuberay_provider(
+            [self._wg("tpu", 0, max_r=6, hosts=4)], []
+        )
+        client.enforce_cr_rv = True
+        client.set_cr_rv("100")
+        known = set(prov.get_non_terminated())
+        ctx = ReconcileStepContext(
+            known_cloud_instance_ids=known, unclaimed_replicas_by_lid={"tpu": {}}
+        )
+        with prov.reconcile_step(ctx):
+            # Sync inside step reads RV=100; simulate concurrent external CR edit
+            # bumping replicas 0 -> 1 and RV 100 -> 101 before PATCH lands.
+            prov._ensure_synced_for_step()
+            client.wg()["replicas"] = 1
+            client.set_cr_rv("101")
+            prov.launch_many({"r1": {"tpu": 4}, "r2": {"tpu": 4}})
+
+        assert len(client.patch_history) == 1
+        assert client.patch_history[0] == [
+            self._rv_op("100"),
+            self._rep_op(2),
+        ]
+        errs = prov.poll_errors()
+        assert len(errs) == 2
+        assert all(isinstance(e, LaunchNodeError) for e in errs)
+        assert prov._requests == {}
+        assert client.wg()["replicas"] == 1
+
+        # Next tick re-syncs RV=101 and external replicas=1, then coalesces to 3.
+        known2 = set(prov.get_non_terminated())
+        with prov.reconcile_step(
+            ReconcileStepContext(known2, unclaimed_replicas_by_lid={"tpu": {}})
+        ):
+            prov.launch_many({"r1": {"tpu": 4}, "r2": {"tpu": 4}})
+        assert client.patch_history[-1] == [
+            self._rv_op("101"),
+            self._rep_op(3),
+        ]
+        assert client.wg()["replicas"] == 3
+        assert client._ray_cluster["metadata"]["resourceVersion"] == "102"
+        assert prov.poll_errors() == []
+
+        # 2. Direct launch() and terminate() also emit RV CAS and recover from 422.
+        prov_t, client_t = self._make_kuberay_provider(
+            [self._wg("cpu", 1, max_r=4)], [_pod("cpu-0", group="cpu")]
+        )
+        client_t.enforce_cr_rv = True
+        client_t.set_cr_rv("200")
+        known_t = set(prov_t.get_non_terminated())
+        with prov_t.reconcile_step(ReconcileStepContext(known_t)):
+            prov_t._ensure_synced_for_step()
+            client_t.set_cr_rv("201")
+            prov_t.terminate(["cpu-0"], "term-stale")
+        assert client_t.patch_history[-1][0] == self._rv_op("200")
+        t_errs = prov_t.poll_errors()
+        assert len(t_errs) == 1 and isinstance(t_errs[0], TerminateNodeError)
+        assert "term-stale" not in prov_t._requests
+        assert client_t.wg()["replicas"] == 1
+
+        with prov_t.reconcile_step(ReconcileStepContext(known_t)):
+            prov_t.terminate(["cpu-0"], "term-stale")
+        assert client_t.patch_history[-1] == [
+            self._rv_op("201"),
+            self._rep_op(0),
+            self._wtd_op(["cpu-0"]),
+        ]
+        assert client_t.wg()["replicas"] == 0
+        assert prov_t.poll_errors() == []
+
+        # 3. Negative counter-case: CR omitting metadata.resourceVersion still patches
+        # cleanly without emitting a test op.
+        prov_no_rv, client_no_rv = self._make_kuberay_provider(
+            [self._wg("cpu", 0, max_r=4)], []
+        )
+        client_no_rv.enforce_cr_rv = True
+        client_no_rv.set_cr_rv(None)
+        prov_no_rv.launch({"cpu": 1}, "no-rv-launch")
+        assert client_no_rv.patch_history == [[self._rep_op(1)]]
+        client_no_rv._pod_list["items"].append(_pod("cpu-0", group="cpu"))
+        prov_no_rv.launch_many({"no-rv-batch": {"cpu": 1}})
+        assert client_no_rv.patch_history[-1] == [self._rep_op(2)]
+        assert prov_no_rv.poll_errors() == []
+
+    def test_multihost_degraded_replica_suppresses_duplicate_launch_without_overshoot(
+        self,
+    ):
+        """Passive S7a: a multi-host replica with a deleting or Failed sibling suppresses
+        duplicate replacement launches without decrementing CR.replicas or editing
+        workersToDelete, while still scaling genuine excess demand and healthy slices."""
+        _pod = self._make_multihost_pod
+
+        # 1. Positive (partial deletion): 3 live pods + 1 deleting pod in rep-0,
+        # CR.replicas=1. Launching 1 slice must emit ZERO patches and NOT touch wtd.
+        prov_del, client_del = self._make_kuberay_provider(
+            [self._wg("tpu", 1, max_r=4, hosts=4)],
+            [
+                *(_pod(f"p-{h}", group="tpu", rep="rep-0") for h in range(3)),
+                _pod("p-3", group="tpu", rep="rep-0", deleting=True),
+            ],
+        )
+        known_del = set(prov_del.get_non_terminated())
+        assert "p-3" not in known_del and len(known_del) == 4  # head + 3 surviving
+        ctx_del = ReconcileStepContext(
+            known_cloud_instance_ids=known_del,
+            unclaimed_replicas_by_lid={"tpu": {}},
+        )
+        with prov_del.reconcile_step(ctx_del):
+            prov_del.launch_many({"rep-replace": {"tpu": 4}})
+        assert client_del.patch_history == []
+        assert prov_del._ray_cluster["spec"]["workerGroupSpecs"][0]["replicas"] == 1
+        assert (
+            prov_del._ray_cluster["spec"]["workerGroupSpecs"][0]
+            .get("scaleStrategy", {})
+            .get("workersToDelete", [])
+            == []
+        )
+        assert prov_del.poll_errors() == []
+
+        # 2. Positive (Failed phase sibling): 3 Running + 1 Failed pod in rep-0.
+        prov_fail, client_fail = self._make_kuberay_provider(
+            [self._wg("tpu", 1, max_r=4, hosts=4)],
+            [
+                *(_pod(f"p-{h}", group="tpu", rep="rep-0") for h in range(3)),
+                _pod("p-3", group="tpu", rep="rep-0", phase="Failed"),
+            ],
+        )
+        known_fail = set(prov_fail.get_non_terminated())
+        assert "p-3" not in known_fail and len(known_fail) == 4
+        ctx_fail = ReconcileStepContext(
+            known_cloud_instance_ids=known_fail,
+            unclaimed_replicas_by_lid={"tpu": {}},
+        )
+        with prov_fail.reconcile_step(ctx_fail):
+            prov_fail.launch({"tpu": 4}, "rep-replace-failed")
+        assert client_fail.patch_history == []
+        assert prov_fail._ray_cluster["spec"]["workerGroupSpecs"][0]["replicas"] == 1
+        assert prov_fail.poll_errors() == []
+
+        # 3. Negative counter-case (genuine demand above healthy + replacing launches):
+        # 1 healthy (rep-0) + 1 degraded (rep-1), CR.replicas=2. Demand for 2 slices
+        # suppresses only the 1 replacing slice and patches CR.replicas 2 -> 3 (not 4).
+        prov_ex, client_ex = self._make_kuberay_provider(
+            [self._wg("tpu", 2, max_r=6, hosts=4)],
+            [
+                *(_pod(f"h-{h}", group="tpu", rep="rep-0") for h in range(4)),
+                *(_pod(f"d-{h}", group="tpu", rep="rep-1") for h in range(3)),
+                _pod("d-3", group="tpu", rep="rep-1", deleting=True),
+            ],
+        )
+        known_ex = set(prov_ex.get_non_terminated())
+        ctx_ex = ReconcileStepContext(
+            known_cloud_instance_ids=known_ex,
+            unclaimed_replicas_by_lid={"tpu": {}},
+        )
+        with prov_ex.reconcile_step(ctx_ex):
+            prov_ex.launch_many({"req-a": {"tpu": 4}, "req-b": {"tpu": 4}})
+        assert client_ex.replica_patches() == [3]
+        assert prov_ex.poll_errors() == []
+
+        # 4. Negative counter-case (healthy slices NOT suppressed & recovery resumes):
+        # Once rep-0 completes replacement with healthy 4-pod rep-1, normal scale-up
+        # from 1 -> 2 is NOT suppressed.
+        client_del._pod_list["items"] = [
+            _pod("head-0", kind="head", group="headgroup"),
+            *(_pod(f"q-{h}", group="tpu", rep="rep-1") for h in range(4)),
+        ]
+        client_del.set_rv("2")
+        known_rec = set(prov_del.get_non_terminated())
+        with prov_del.reconcile_step(
+            ReconcileStepContext(known_rec, unclaimed_replicas_by_lid={"tpu": {}})
+        ):
+            prov_del.launch({"tpu": 4}, "scale-after-recovery")
+        assert client_del.replica_patches() == [2]
+        assert prov_del.poll_errors() == []
+
+        # 5. Negative counter-case (all old pods terminated cleanly -> normal launches):
+        prov_gone, client_gone = self._make_kuberay_provider(
+            [self._wg("tpu", 1, max_r=4, hosts=4)],
+            [_pod(f"g-{h}", group="tpu", rep="rep-0", deleting=True) for h in range(4)],
+        )
+        known_gone = set(prov_gone.get_non_terminated())
+        assert known_gone == {"head-0"}
+        with prov_gone.reconcile_step(
+            ReconcileStepContext(known_gone, unclaimed_replicas_by_lid={"tpu": {}})
+        ):
+            prov_gone.launch_many({"r-slot1": {"tpu": 4}, "r-slot2": {"tpu": 4}})
+        assert client_gone.replica_patches() == [2]
+        assert prov_gone.poll_errors() == []
+
+        # 6. Negative counter-case (single-host group with Failed/deleting sibling is
+        # NOT suppressed).
+        prov_sh, client_sh = self._make_kuberay_provider(
+            [self._wg("cpu", 2, max_r=4)],
+            [
+                _pod("c-0", group="cpu"),
+                _pod("c-1", group="cpu", phase="Failed"),
+            ],
+        )
+        known_sh = set(prov_sh.get_non_terminated())
+        assert "c-1" in known_sh
+        with prov_sh.reconcile_step(ReconcileStepContext(known_sh)):
+            prov_sh.launch({"cpu": 1}, "cpu-up")
+        assert client_sh.replica_patches() == [3]
+        assert prov_sh.poll_errors() == []
+
+    def test_initialize_scale_request_avoids_deepcopying_cached_instances(self):
+        """launch_many reads _cached_instances directly without deepcopying per request
+        and never mutates cached CloudInstance entries."""
+        _pod = self._make_multihost_pod
+        prov, client = self._make_kuberay_provider(
+            [self._wg("tpu", 1, max_r=20, hosts=4)],
+            [_pod(f"p-{h}", group="tpu", rep="rep-0") for h in range(4)],
+        )
+        known = set(prov.get_non_terminated())
+        snapshot_before = copy.deepcopy(prov._cached_instances)
+        orig_deepcopy = copy.deepcopy
+        cached_deepcopy_calls = 0
+
+        def tracking_deepcopy(x, *args, **kwargs):
+            nonlocal cached_deepcopy_calls
+            if x is prov._cached_instances:
+                cached_deepcopy_calls += 1
+            return orig_deepcopy(x, *args, **kwargs)
+
+        ctx = ReconcileStepContext(
+            known_cloud_instance_ids=known, unclaimed_replicas_by_lid={"tpu": {}}
+        )
+        with prov.reconcile_step(ctx):
+            with mock.patch(
+                "ray.autoscaler.v2.instance_manager.cloud_providers.kuberay."
+                "cloud_provider.copy.deepcopy",
+                side_effect=tracking_deepcopy,
+            ):
+                prov.launch_many({f"req-{i}": {"tpu": 4} for i in range(10)})
+        assert cached_deepcopy_calls == 0
+        assert prov._cached_instances == snapshot_before
+        assert client.replica_patches() == [11]
+        assert prov.poll_errors() == []
+
+    def test_stale_over_max_replicas_clamp_coalescing_cas_and_boundaries(self):
+        """Downward clamp coalesces with sibling launches, honors RV CAS 422 retry,
+        skips GETs on normal idle ticks, respects minReplicas > maxReplicas, and
+        guards degraded slices with > maxReplicas live replicas."""
+        _pod = self._make_multihost_pod
+        # 1. Coalesces untargeted over-max clamp into a sibling group's launch patch
+        # and clears phantom _external_unmaterialized capacity.
+        prov, client = self._make_kuberay_provider(
+            [
+                self._wg("tpu", 2, min_r=0, max_r=1, hosts=4),
+                self._wg("cpu", 0, min_r=0, max_r=4),
+            ],
+            [_pod(f"p-{h}", group="tpu", rep="rep-0") for h in range(4)],
+        )
+        known = set(prov.get_non_terminated())
+        assert prov._external_unmaterialized["tpu"] == 4
+        with prov.reconcile_step(
+            ReconcileStepContext(known, unclaimed_replicas_by_lid={"tpu": {}})
+        ):
+            prov.launch_many({"cpu-req": {"cpu": 1}})
+            gets_after_launch = len(client.get_calls)
+            prov.reconcile_over_max_replicas()
+            # Already clamped by sibling launch; zero extra GETs or patches.
+            assert len(client.get_calls) == gets_after_launch
+        assert len(client.patch_history) == 1
+        assert client.replica_path_patches() == [
+            ("/spec/workerGroupSpecs/0/replicas", 1),
+            ("/spec/workerGroupSpecs/1/replicas", 1),
+        ]
+        assert prov._external_unmaterialized["tpu"] == 0
+
+        # 2. RV CAS 422 conflict on reconcile_over_max_replicas does not raise and
+        # converges cleanly on retry next tick.
+        prov_rv, client_rv = self._make_kuberay_provider(
+            [self._wg("tpu", 2, min_r=0, max_r=1, hosts=4)],
+            [_pod(f"p-{h}", group="tpu", rep="rep-0") for h in range(4)],
+        )
+        client_rv.enforce_cr_rv = True
+        client_rv.set_cr_rv("50")
+        known_rv = set(prov_rv.get_non_terminated())
+        with prov_rv.reconcile_step(
+            ReconcileStepContext(known_rv, unclaimed_replicas_by_lid={"tpu": {}})
+        ):
+            prov_rv._ensure_synced_for_step()
+            client_rv.set_cr_rv("51")
+            prov_rv.reconcile_over_max_replicas()
+        assert client_rv.wg()["replicas"] == 2
+        assert client_rv.patch_history == [[self._rv_op("50"), self._rep_op(1)]]
+
+        with prov_rv.reconcile_step(
+            ReconcileStepContext(known_rv, unclaimed_replicas_by_lid={"tpu": {}})
+        ):
+            prov_rv.reconcile_over_max_replicas()
+        assert client_rv.wg()["replicas"] == 1
+        assert client_rv.patch_history[-1] == [self._rv_op("51"), self._rep_op(1)]
+
+        # 3. Normal idle tick (replicas <= maxReplicas) issues zero GETs and zero patches.
+        gets_before = len(client_rv.get_calls)
+        patches_before = len(client_rv.patch_history)
+        with prov_rv.reconcile_step(
+            ReconcileStepContext(known_rv, unclaimed_replicas_by_lid={"tpu": {}})
+        ):
+            prov_rv.reconcile_over_max_replicas()
+        assert len(client_rv.get_calls) == gets_before
+        assert len(client_rv.patch_history) == patches_before
+
+        # 4. Degraded slice boundaries and minReplicas > maxReplicas floor:
+        #    (a) 1 degraded slice (3 live + 1 deleting) with replicas=2, max=1 -> clamps to 1
+        #        (preserving the 1 in-place replacement slot).
+        #    (b) 1 healthy + 1 degraded (2 observed live reps > max=1) -> does NOT clamp.
+        #    (c) minReplicas=2 > maxReplicas=1 with replicas=2 -> no-op (respects minReplicas).
+        prov_b, client_b = self._make_kuberay_provider(
+            [
+                self._wg("tpu-deg-1", 2, min_r=0, max_r=1, hosts=4),
+                self._wg("tpu-deg-2", 2, min_r=0, max_r=1, hosts=4),
+                self._wg("min-gt-max", 2, min_r=2, max_r=1, hosts=1),
+            ],
+            [
+                *(_pod(f"d1-{h}", group="tpu-deg-1", rep="r1") for h in range(3)),
+                _pod("d1-3", group="tpu-deg-1", rep="r1", deleting=True),
+                *(_pod(f"h2-{h}", group="tpu-deg-2", rep="rh") for h in range(4)),
+                *(_pod(f"d2-{h}", group="tpu-deg-2", rep="rd") for h in range(3)),
+                _pod("d2-3", group="tpu-deg-2", rep="rd", deleting=True),
+                _pod("m-0", group="min-gt-max"),
+            ],
+        )
+        known_b = set(prov_b.get_non_terminated())
+        with prov_b.reconcile_step(ReconcileStepContext(known_b)):
+            prov_b.reconcile_over_max_replicas()
+        assert client_b.replica_path_patches() == [
+            ("/spec/workerGroupSpecs/0/replicas", 1)
+        ]
+        assert prov_b._ray_cluster["spec"]["workerGroupSpecs"][1]["replicas"] == 2
+        assert prov_b._ray_cluster["spec"]["workerGroupSpecs"][2]["replicas"] == 2
 
 
 if __name__ == "__main__":
