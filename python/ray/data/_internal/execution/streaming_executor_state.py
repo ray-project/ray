@@ -75,6 +75,9 @@ Topology = Dict[PhysicalOperator, "OpState"]
 
 # Maximum time `process_completed_tasks` will block in `ray.wait()` waiting for tasks to complete.
 WAIT_FOR_TASK_COMPLETION_TIMEOUT_S = 0.1
+# Maximum time `process_completed_tasks` blocks for in-flight block metadata
+# before emitting, so a fetched block isn't held until the next `ray.wait()`.
+WAIT_FOR_METADATA_TIMEOUT_S = 0.01
 
 
 class CompletedTasks(NamedTuple):
@@ -1033,6 +1036,7 @@ def route_metadata_fetch_failures(
     Emit failures are routed before done-callbacks fire: a drained task whose
     last fetch failed is still live then, so it can be reconstructed rather
     than marked done and its loss counted."""
+    metadata_fetcher.wait_for_results(WAIT_FOR_METADATA_TIMEOUT_S)
     for step in (metadata_fetcher.emit_ready, metadata_fetcher.fire_done_callbacks):
         num_errored_blocks = recover_or_count_fetch_failures(
             topology=topology,
