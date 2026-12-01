@@ -1265,24 +1265,17 @@ class DeploymentScheduler:
     ) -> Optional[str]:
         """Places one replica. Returns its target node, or None if Serve picked none."""
         deployment_id = scheduling_request.replica_id.deployment_id
-        rules = self._rules_for(deployment_id)
-        ctx = SchedulingContext(
-            deployment_id=deployment_id, node_labels=view.node_labels
+        chosen = self._choose_node(
+            scorer,
+            self._build_pack_placement_candidates(scheduling_request),
+            self._rules_for(deployment_id),
+            SchedulingContext(
+                deployment_id=deployment_id, node_labels=view.node_labels
+            ),
+            view.available_resources,
+            view.node_to_assigned_replicas,
         )
-        target_node = None
-        for (
-            required_resources,
-            required_labels,
-        ) in self._build_pack_placement_candidates(scheduling_request):
-            target_node = scorer.choose(
-                required_resources,
-                self._filter_candidate_nodes(
-                    view.available_resources, required_labels, rules, ctx
-                ),
-                view.node_to_assigned_replicas,
-            )
-            if target_node:
-                break
+        target_node = chosen[0] if chosen else None
 
         replica_id = scheduling_request.replica_id
 
@@ -1539,6 +1532,28 @@ class DeploymentScheduler:
     ) -> Tuple[SchedulingConstraint, ...]:
         """The rules every node picked for the deployment must pass."""
         return (self._compaction_rule,)
+
+    def _choose_node(
+        self,
+        scorer: NodeScorer,
+        placement_candidates: List[Tuple[RequestedResources, List[Dict[str, str]]]],
+        rules: Sequence[SchedulingConstraint],
+        ctx: SchedulingContext,
+        available_resources: Dict[str, AvailableNodeResources],
+        node_to_assigned_replicas: Dict[str, Set[ReplicaID]],
+    ) -> Optional[Tuple[str, RequestedResources]]:
+        """The scorer's pick for the first fitting candidate, and its resources."""
+        for required_resources, required_labels in placement_candidates:
+            node_id = scorer.choose(
+                required_resources,
+                self._filter_candidate_nodes(
+                    available_resources, required_labels, rules, ctx
+                ),
+                node_to_assigned_replicas,
+            )
+            if node_id:
+                return node_id, required_resources
+        return None
 
     def _filter_candidate_nodes(
         self,
@@ -1821,26 +1836,22 @@ class DeploymentScheduler:
                     assignment.clear()
                     break
 
-                rules = self._rules_for(replica_id.deployment_id)
-                ctx = SchedulingContext(
-                    deployment_id=replica_id.deployment_id,
-                    node_labels=all_node_labels,
+                chosen = self._choose_node(
+                    self._compaction_scorer,
+                    placement_candidates,
+                    self._rules_for(replica_id.deployment_id),
+                    SchedulingContext(
+                        deployment_id=replica_id.deployment_id,
+                        node_labels=all_node_labels,
+                    ),
+                    available_resources,
+                    node_to_simulated_replicas,
                 )
-                chosen_node = None
-                for required_resources, required_labels in placement_candidates:
-                    chosen_node = self._compaction_scorer.choose(
-                        required_resources,
-                        self._filter_candidate_nodes(
-                            available_resources, required_labels, rules, ctx
-                        ),
-                        node_to_simulated_replicas,
-                    )
-                    if chosen_node:
-                        break
-                if not chosen_node:
+                if chosen is None:
                     assignment.clear()
                     break
 
+                chosen_node, required_resources = chosen
                 assignment[replica_id] = chosen_node
                 available_resources[chosen_node] -= required_resources
                 node_to_simulated_replicas[chosen_node].add(replica_id)
