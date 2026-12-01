@@ -23,8 +23,6 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     _shuffle_file_infos,
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
-    combine_predicate_chain,
-    flatten_predicate_chain,
     float_column_names,
     is_parquet_pushdown_safe,
 )
@@ -43,7 +41,10 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data.expressions import Expr, Operation
-
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_predicate_chain,
+)
 if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
 
@@ -245,10 +246,10 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         ):
             synthesized_columns = scanner._synthesized_column_names()
             float_columns = float_column_names(scanner.schema)
-            safe_predicate = combine_predicate_chain(
+            safe_predicate = _combine_predicate_chain(
                 [
                     conjunct
-                    for conjunct in flatten_predicate_chain(residual, Operation.AND)
+                    for conjunct in _flatten_predicate_chain(residual, Operation.AND)
                     if conjunct._is_pyarrow_convertible()
                     and synthesized_columns.isdisjoint(get_column_references(conjunct))
                     and is_parquet_pushdown_safe(
