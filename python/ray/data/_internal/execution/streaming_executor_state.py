@@ -81,6 +81,15 @@ Topology = Dict[PhysicalOperator, "OpState"]
 WAIT_FOR_TASK_COMPLETION_TIMEOUT_S = 0.1
 
 
+class CompletedTasks(NamedTuple):
+    """What one ``process_completed_tasks`` call did."""
+
+    num_errored_blocks: int
+    # No task could be waited on and no task output was read, so the call
+    # couldn't have freed anything for the scheduler.
+    idle: bool
+
+
 class IdleDetector:
     """Utility class for detecting idle operators.
 
@@ -547,7 +556,9 @@ class OpState:
 
         assert False, "Nothing to dispatch"
 
-    def get_output_blocking(self, output_split_idx: Optional[int]) -> RefBundle:
+    def get_output_blocking(
+        self, output_split_idx: Optional[int], scheduler_wakeup: threading.Event
+    ) -> RefBundle:
         """Get an item from this node's output queue, blocking as needed.
 
         This method must be thread-safe.
@@ -555,6 +566,9 @@ class OpState:
         Args:
             output_split_idx: Optional output split index for streaming-split
                 consumers; ``None`` reads from the default output queue.
+            scheduler_wakeup: Set when this consumer takes output or starts
+                waiting for it, either of which can free capacity for the
+                scheduling loop.
 
         Returns:
             The RefBundle from the output queue, or an error / end of stream indicator.
@@ -587,11 +601,13 @@ class OpState:
                         if self.op._resource_bank is not None:
                             for br in ref.block_refs:
                                 self.op._resource_bank.on_block_consumed(input_ref=br)
+                    scheduler_wakeup.set()
                     return ref
                 if not starving:
                     # Queue is empty — mark this consumer as starving.
                     with self._output_lock:
                         self._num_waiting_consumers += 1
+                    scheduler_wakeup.set()
                     starving = True
                 time.sleep(0.01)
         finally:
@@ -763,8 +779,9 @@ class _ReconstructionPlan(NamedTuple):
     # Names the task in logs.
     description: str
     reconstruction_plan_ids: Set[str]
-    # A ``(seed_task_id, seed_operator, retained_input)`` triple per seed.
-    resubmissions: List[Tuple[str, LineageReconstructionMixin, RefBundle]]
+    # A ``(seed_task_id, seed_operator, retained_input, seed_plan_ids)`` tuple per
+    # seed. ``seed_plan_ids`` are the plans whose trace returned the seed.
+    resubmissions: List[Tuple[str, LineageReconstructionMixin, RefBundle, Set[str]]]
 
 
 def _plan_reconstruction(
@@ -796,7 +813,10 @@ def _plan_reconstruction(
     # A retry of a failed reconstruction attempt reuses the reconstruction plans it served; a fresh failure
     # opens a new one. Plans keep separate buckets on shared ancestors, so concurrent
     # plans do not interfere.
-    traced_seed_ids: Set[str] = set()
+    # A plan's trace can stop at a task with a queued reconstruction task and return
+    # no seeds, while another plan of the same task reaches a seed. So each seed is
+    # re-executed only for the plans whose trace returned it.
+    seed_to_plan_ids: Dict[str, Set[str]] = defaultdict(set)
     reconstruction_plan_ids: Set[str] = set()
     try:
         if failed_plan_ids:
@@ -804,13 +824,15 @@ def _plan_reconstruction(
                 seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
                     lineage_task_id, failed_plan_id
                 )
-                traced_seed_ids.update(seed_ids)
+                for seed_id in seed_ids:
+                    seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
                 reconstruction_plan_ids.add(reconstruction_plan_id)
         else:
             seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
                 lineage_task_id
             )
-            traced_seed_ids.update(seed_ids)
+            for seed_id in seed_ids:
+                seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
             reconstruction_plan_ids.add(reconstruction_plan_id)
     except ValueError as err:
         raise LineageReconstructionError(
@@ -818,7 +840,7 @@ def _plan_reconstruction(
             f"{description} is not registered with the lineage graph ({err}).",
         ) from lost_error
 
-    seed_task_ids = sorted(traced_seed_ids)
+    seed_task_ids = sorted(seed_to_plan_ids)
 
     # Get each seed's retained input from the tracker, and the operator that ran the
     # seed, which is where the input is re-injected.
@@ -843,7 +865,7 @@ def _plan_reconstruction(
             raise LineageReconstructionError(
                 lost_error, f"no operator owns seed task {seed_id}."
             ) from lost_error
-        resubmissions.append((seed_id, seed_op, seed_input))
+        resubmissions.append((seed_id, seed_op, seed_input, seed_to_plan_ids[seed_id]))
     return _ReconstructionPlan(description, reconstruction_plan_ids, resubmissions)
 
 
@@ -851,16 +873,17 @@ def _reinject_seed_inputs(topology: Topology, plan: _ReconstructionPlan) -> None
     """Re-inject each seed's retained input, stamped for the plans it serves."""
     reconstruction_plan_ids = plan.reconstruction_plan_ids
     plans_str = ", ".join(sorted(reconstruction_plan_ids))
-    for seed_id, seed_op, seed_input in plan.resubmissions:
+    for seed_id, seed_op, seed_input, seed_plan_ids in plan.resubmissions:
         # Clear the completion state of the seed op and everything downstream so a
         # re-injected seed input can flow through again.
         _clear_downstream_completion_state(topology, seed_op)
+        seed_plans_str = ", ".join(sorted(seed_plan_ids))
         # If a reconstruction task for this seed is already queued, these plans join it.
-        if seed_op.join_queued_reconstruction_task(seed_id, reconstruction_plan_ids):
+        if seed_op.join_queued_reconstruction_task(seed_id, seed_plan_ids):
             logger.info(
                 "[lineage-reconstruction] Plan(s) %s joined the queued reconstruction task "
                 "of seed task %s on operator %r.",
-                plans_str,
+                seed_plans_str,
                 seed_id,
                 seed_op.name,
             )
@@ -872,7 +895,7 @@ def _reinject_seed_inputs(topology: Topology, plan: _ReconstructionPlan) -> None
         # Without it the resubmitted bundle is minted a fresh id and the plan never
         # resolves.
         seed_input = seed_op.stamp_seed_reconstruction_task(
-            seed_id, reconstruction_plan_ids, seed_input
+            seed_id, seed_plan_ids, seed_input
         )
         source_op = seed_op.input_dependencies[0]
         topology[source_op].add_output(seed_input)
@@ -882,14 +905,22 @@ def _reinject_seed_inputs(topology: Topology, plan: _ReconstructionPlan) -> None
             seed_id,
             seed_op.name,
             seed_input.size_bytes(),
-            plans_str,
+            seed_plans_str,
         )
 
+    if not plan.resubmissions:
+        logger.warning(
+            "Reconstructing lost object for %s via plan(s) %s from pending "
+            "reconstruction tasks. No seed task is resubmitted.",
+            plan.description,
+            plans_str,
+        )
+        return
     logger.warning(
         "Reconstructing lost object for %s via plan(s) %s from seed task(s) %s.",
         plan.description,
         plans_str,
-        ", ".join(seed_id for seed_id, _, _ in plan.resubmissions),
+        ", ".join(seed_id for seed_id, _, _, _ in plan.resubmissions),
     )
 
 
@@ -901,7 +932,7 @@ def process_completed_tasks(
     metadata_fetcher: "MetadataFetcher",
     lineage_tracker: Optional["LineageTracker"] = None,
     external_consumer_tasks: Optional["ExternalConsumerTasks"] = None,
-) -> int:
+) -> CompletedTasks:
     """Process any newly completed tasks. To update operator
     states, call `update_operator_states()` afterwards.
 
@@ -925,7 +956,7 @@ def process_completed_tasks(
             reconstructed like a lost task output.
 
     Returns:
-        The number of errored blocks.
+        The number of errored blocks, and whether the call was idle.
     """
     # All active tasks, keyed by their waitables.
     active_tasks: Dict[Waitable, Tuple[OpState, OpTask]] = {}
@@ -976,6 +1007,8 @@ def process_completed_tasks(
 
     # Process completed Ray tasks and notify operators.
     num_errored_blocks = 0
+    waitables: List[Waitable] = []
+    num_bytes_read = 0
 
     def _record_errored_block(e: BaseException, op_name: str) -> None:
         """Apply ``max_errored_blocks`` accounting to a block-level error from
@@ -1015,12 +1048,30 @@ def process_completed_tasks(
             raise e from None
 
     if active_tasks:
-        ready, _ = ray.wait(
-            list(active_tasks.keys()),
-            num_returns=len(active_tasks),
-            fetch_local=False,
-            timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
-        )
+        # A task whose operator may read 0 bytes this iteration can't make
+        # progress, yet its streaming generator usually has its next output
+        # ready, so waiting on it would return immediately and busy-spin the
+        # scheduling loop. Wait only on the other tasks. If there are none, the
+        # scheduling loop waits at the end of its step instead. Still process
+        # the output-backpressured tasks below so `on_data_ready(0)` keeps
+        # tracking their backpressure time and drained tasks still reach the
+        # fetcher.
+        output_backpressured: List[Waitable] = []
+        for waitable, (state, task) in active_tasks.items():
+            if isinstance(task, DataOpTask) and remaining_output_budget.get(state) == 0:
+                output_backpressured.append(waitable)
+            else:
+                waitables.append(waitable)
+
+        ready = []
+        if waitables:
+            ready, _ = ray.wait(
+                waitables,
+                num_returns=len(waitables),
+                fetch_local=False,
+                timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
+            )
+        ready += output_backpressured
 
         # Organize tasks by the operator they belong to, and sort them by task index.
         # So that we'll process them in a deterministic order.
@@ -1055,6 +1106,7 @@ def process_completed_tasks(
                                 metadata_fetcher,
                             )
                             op_data_tasks.append(task)
+                            num_bytes_read += bytes_read
                             if bytes_read > 0 and state.op in guard_released_ops:
                                 # The guard's release produced real output, so
                                 # start this op's interval from here.
@@ -1144,7 +1196,9 @@ def process_completed_tasks(
         while op.has_next():
             op_state.add_output(op.get_next())
 
-    return num_errored_blocks
+    return CompletedTasks(
+        num_errored_blocks, idle=not waitables and num_bytes_read == 0
+    )
 
 
 def update_operator_states(topology: Topology) -> None:

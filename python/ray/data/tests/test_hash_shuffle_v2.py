@@ -17,9 +17,6 @@ from ray.data._internal.execution.interfaces import (
     ExecutionOptions,
     RefBundle,
 )
-from ray.data._internal.execution.operators.hash_shuffle_v2 import (
-    _SHUFFLE_MAP_RUNTIME_ENV,
-)
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduce_operator import (  # noqa: E501
@@ -45,6 +42,7 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
     _encode_partition_ipc,
     _get_shard_batch,
     _ipc_write_options,
+    cap_polars_threads,
 )
 from ray.data._internal.execution.resource_manager import ResourceManager
 from ray.data._internal.execution.streaming_executor_state import (
@@ -694,7 +692,7 @@ def test_shuffle_map_task_uses_context_label_selector(
                 "num_cpus": 2,
                 "num_gpus": 1,
                 "resources": {"bar": 1},
-                "runtime_env": {"env_vars": {"POLARS_MAX_THREADS": "1", "CUSTOM": "x"}},
+                "runtime_env": {"env_vars": {"CUSTOM": "x"}},
             },
         ),
         # None means "default" to ray.remote and must not override the operator's ask.
@@ -716,6 +714,44 @@ def test_disk_shuffle_map_applies_ray_remote_args(
     assert {k: kwargs[k] for k in expected_options} == expected_options
     assert ("num_gpus" in kwargs) == ("num_gpus" in expected_options)
     assert "memory" not in kwargs
+
+
+def test_disk_shuffle_write_fn_caps_polars_threads_in_task(monkeypatch):
+    """Shuffle map tasks cap polars at one thread from inside the task instead
+    of through a runtime env, so the writer's remote args stay equal to the
+    upstream read's and the two fuse. A cap the user already set wins."""
+    from ray.data._internal.execution.interfaces.task_context import TaskContext
+
+    write_fn = DiskShuffleWriteFn(
+        partition_fn=lambda table: {},
+        num_partitions=1,
+        out_dir="unused",
+        shuffle_id="s",
+        compression=None,
+        block_transformer=None,
+    )
+    seen = []
+
+    def _fake_write(blocks, **kwargs):
+        seen.append(os.environ.get("POLARS_MAX_THREADS"))
+        return {"path": "unused"}
+
+    ctx = TaskContext(task_idx=0, op_name="writer")
+    with patch(
+        "ray.data._internal.execution.operators.shuffle_operators."
+        "disk_shuffle_tasks._write_disk_shuffle_file",
+        side_effect=_fake_write,
+    ):
+        monkeypatch.delenv("POLARS_MAX_THREADS", raising=False)
+        list(write_fn([], ctx))
+        monkeypatch.setenv("POLARS_MAX_THREADS", "4")
+        list(write_fn([], ctx))
+    assert seen == ["1", "4"]
+
+    # The object-store map task shares the helper.
+    monkeypatch.delenv("POLARS_MAX_THREADS", raising=False)
+    cap_polars_threads()
+    assert os.environ["POLARS_MAX_THREADS"] == "1"
 
 
 def test_disk_regroup_orders_handles_by_map_id(ray_start_regular_shared_2_cpus):
@@ -800,13 +836,15 @@ def test_disk_shuffle_map_is_plain_map_operator(restore_data_context):
     )
     assert isinstance(map_op, TaskPoolMapOperator)
     assert not map_op.isolate_workers
-    assert not map_op.supports_fusion()
+    assert map_op.supports_fusion()
     remote_args = map_op._get_dynamic_ray_remote_args()
     assert remote_args["label_selector"] == {
         "subcluster": "train",
         "zone": "us-west",
     }
-    assert remote_args["runtime_env"] == _SHUFFLE_MAP_RUNTIME_ENV
+    # No runtime env of its own: the polars thread cap is set in the task so
+    # the writer's remote args match the upstream read's and the two fuse.
+    assert "runtime_env" not in remote_args
 
 
 @pytest.mark.parametrize(
@@ -931,6 +969,84 @@ def test_disk_regroup_emits_one_bundle_per_partition(
     # Partition 1 is empty: one typed empty block queued, no task.
     assert [b.num_rows() for b in reduce_op._output_queue] == [0]
     assert [c.args[0] for c in submit.call_args_list] == [0, 2]
+
+
+def test_disk_regroup_op_owns_file_servers(ray_start_regular_shared_2_cpus):
+    """The regroup op, not the writer task, creates the per-node
+    ``ShuffleFileServer``: none exists after the writer ran, exactly one
+    (this node) exists once the regroup ingests the first handle, and it is
+    gone after the reduce op shuts down."""
+    from ray._common.test_utils import wait_for_condition
+    from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
+        _SHUFFLE_FILE_SERVER_NAMESPACE,
+        _file_server_name,
+    )
+    from ray.data._internal.stats import Timer
+
+    ctx = DataContext.get_current()
+    writer = plan_disk_hash_shuffle_map(
+        InputDataBuffer(ctx, []), ctx, num_partitions=2, partition_fn=lambda t: {}
+    )
+    reduce_op = plan_disk_hash_shuffle_reduce(
+        writer, ctx, num_partitions=2, reduce_fn=lambda *args: []
+    )
+    regroup_op = reduce_op.input_dependencies[0]
+    writer.start(ExecutionOptions(), noop_counter())
+    regroup_op.start(ExecutionOptions(), noop_counter())
+    reduce_op.start(ExecutionOptions(), noop_counter())
+    for bundle in make_ref_bundles([[0], [1]]):
+        writer.add_input(bundle, 0)
+    writer.all_inputs_done()
+    run_op_tasks_sync(writer)
+
+    handle_bundles = []
+    while writer.has_next():
+        handle_bundles.append(writer.get_next())
+    handle = handle_from_block(ray.get(handle_bundles[0].block_refs[0]))
+    key = (handle["shuffle_id"], handle["node_id"])
+    assert key[1] == ray.get_runtime_context().get_node_id()
+
+    def _server_registered() -> bool:
+        try:
+            ray.get_actor(
+                _file_server_name(*key), namespace=_SHUFFLE_FILE_SERVER_NAMESPACE
+            )
+            return True
+        except ValueError:
+            return False
+
+    # Writer done, nothing ingested by the regroup yet: no server.
+    assert not _server_registered()
+    assert regroup_op._file_servers == {}
+
+    for bundle in handle_bundles:
+        regroup_op.add_input(bundle, 0)
+    assert list(regroup_op._file_servers) == [key]
+    assert _server_registered()
+
+    regroup_op.all_inputs_done()
+    reduce_op.shutdown(Timer(), force=True)
+    assert regroup_op._file_servers == {}
+    wait_for_condition(lambda: not _server_registered())
+
+
+def test_disk_shuffle_leaves_no_file_server_actors(
+    ray_start_regular_shared_2_cpus, data_context_shuffle_v2
+):
+    """File servers are owned by the regroup op and killed at executor
+    shutdown, so none survive a finished dataset execution."""
+    from ray._common.test_utils import wait_for_condition
+    from ray.util.state import list_actors
+
+    DataContext.get_current().use_disk_based_hash_shuffle = True
+
+    def _alive_file_servers():
+        return list_actors(
+            filters=[("class_name", "=", "ShuffleFileServer"), ("state", "=", "ALIVE")]
+        )
+
+    assert ray.data.range(200).repartition(4, keys=["id"]).count() == 200
+    wait_for_condition(lambda: not _alive_file_servers())
 
 
 def test_disk_shuffle_resource_eligibility_by_phase(ray_start_regular_shared_2_cpus):
@@ -2059,27 +2175,82 @@ def test_vectorized_std_is_numerically_stable():
         assert row["std(v)"] == pytest.approx(np.std(values, ddof=1), rel=1e-6)
 
 
-def test_unsupported_value_types_use_python_engine():
-    """Arrow can't group by list values, so TopKUnique over a list column
-    ships raw rows and the reducer runs the Python engine."""
+@pytest.mark.parametrize("mode", ["always", "estimate", "never"])
+def test_unsupported_value_types_use_python_engine(mode):
+    """Arrow can't group by list values, so a map task pre-aggregates a list
+    column for TopKUnique on the Python engine (one row per key, tagged), in
+    every mode, and the reducer merges on the Python engine."""
     table = pa.table({"k": [0, 0, 0, 1], "v": [[1, 2], [1, 2], [3], [4]]})
     aggs = (TopKUnique("v", k=1),)
     from ray.data._internal.execution.operators.hash_aggregate_v2 import (
+        _PYTHON_PARTIALS_MARKER,
         PartialAggMode,
         PartialAggPolicy,
         _make_aggregating_transformer,
     )
 
     shard = _make_aggregating_transformer(
-        ("k",), aggs, policy=PartialAggPolicy(mode=PartialAggMode.ALWAYS)
+        ("k",), aggs, policy=PartialAggPolicy(mode=PartialAggMode(mode))
     )(table)
-    assert shard.column_names == ["k", "v"]  # raw rows
+    assert _PYTHON_PARTIALS_MARKER in shard.column_names
+    assert shard.num_rows == 2  # one partial row per key, not the raw rows
     expected = _aggregate_shards(aggs, [table], modes=None).to_pylist()
     assert _aggregate_shards(aggs, [table], ("always",)).to_pylist() == expected
     assert sorted(expected, key=lambda r: r["k"]) == [
         {"k": 0, "topk_unique(v)": [[1, 2]]},
         {"k": 1, "topk_unique(v)": [[4]]},
     ]
+
+
+@pytest.mark.parametrize("mode", ["always", "estimate", "never"])
+@pytest.mark.parametrize("agg_cls", [AbsMax, Quantile, Std])
+def test_decimal_pre_aggregates_on_python_engine(mode, agg_cls):
+    """Decimal isn't supported by these specs. Map tasks pre-aggregate it on
+    the Python engine, as master did, rather than shipping every row."""
+    import decimal
+
+    from ray.data._internal.execution.operators.hash_aggregate_v2 import (
+        PartialAggMode,
+        PartialAggPolicy,
+        _make_aggregating_transformer,
+    )
+
+    values = [decimal.Decimal(i) / 4 for i in range(-20, 20)]
+    tables = [
+        pa.table(
+            {
+                "k": pa.array([i % 3 for i in range(40)]),
+                "v": pa.array(values, type=pa.decimal128(10, 2)),
+            }
+        )
+        for _ in range(2)
+    ]
+    agg = agg_cls("v")
+    shard = _make_aggregating_transformer(
+        ("k",), (agg,), policy=PartialAggPolicy(mode=PartialAggMode(mode))
+    )(tables[0])
+    assert shard.num_rows == 3
+    if agg_cls is Std:
+        # Python's Std can't combine float and Decimal accumulators (as on
+        # master).
+        with pytest.raises(TypeError):
+            _aggregate_shards((agg,), tables, (mode, mode))
+        return
+    expected = _rows_by_key(_aggregate_shards((agg,), tables, modes=None))
+    assert _rows_by_key(_aggregate_shards((agg,), tables, (mode, mode))) == expected
+
+
+def test_supported_and_unsupported_blocks_of_one_column():
+    """Vectorized partials (int64 blocks) can't be turned into Python-engine
+    accumulators to merge with decimal blocks' partials: a clear error."""
+    import decimal
+
+    ints = pa.table({"k": [0, 1], "v": [1, -5]})
+    decimals = pa.table(
+        {"k": [0, 1], "v": pa.array([decimal.Decimal("2.5")] * 2, pa.decimal128(5, 1))}
+    )
+    with pytest.raises(ValueError, match="different types"):
+        _aggregate_shards((AbsMax("v"),), [ints, decimals], ("always", "always"))
 
 
 @pytest.mark.parametrize("modes", [("always", "always"), ("never", "always")])
@@ -2149,6 +2320,76 @@ def test_null_typed_block(modes, second, expected):
         for r in rows
     }
     assert got == expected
+
+
+@pytest.mark.parametrize(
+    "num_groups", [1, 7, 2048, 2049, 70_000, 5_000_000], ids=lambda g: f"{g}_groups"
+)
+def test_group_order_is_a_stable_sort(num_groups):
+    from ray.data._internal.arrow_aggregation import _group_order
+
+    ids = np.random.default_rng(0).integers(0, num_groups, 200_000)
+    assert np.array_equal(_group_order(ids, num_groups), np.argsort(ids, kind="stable"))
+
+
+def _quantile_by_sorting(values, groups, num_groups, q):
+    """Per group, linear-interpolation quantile of its values, by sorting."""
+    out = np.full(num_groups, np.nan)
+    for g in range(num_groups):
+        xs = np.sort(values[groups == g])
+        if len(xs):
+            pos = q * (len(xs) - 1)
+            lo, hi = xs[int(np.floor(pos))], xs[int(np.ceil(pos))]
+            t = pos - np.floor(pos)
+            out[g] = lo if lo == hi else (1 - t) * lo + t * hi
+    return out
+
+
+@pytest.mark.parametrize("q", [0.0, 0.3, 0.5, 1.0])
+@pytest.mark.parametrize(
+    "sizes",
+    [
+        [5000],  # one large group: np.partition
+        [3, 1, 0, 2],  # small groups only: one (group, value) sort
+        [1023, 1024, 1025, 1],  # either side of the partition threshold
+        [20_000] + [2] * 500,  # skewed: one huge group and many tiny ones
+    ],
+    ids=["one_large", "small", "threshold", "skewed"],
+)
+def test_quantile_finalize_matches_sorting(sizes, q):
+    from ray.data._internal.arrow_aggregation import quantile_spec
+
+    rng = np.random.default_rng(0)
+    groups = np.repeat(np.arange(len(sizes)), sizes)
+    rng.shuffle(groups)
+    values = rng.integers(0, 50, len(groups)).astype(float)  # with duplicates
+    order = np.argsort(groups, kind="stable")
+    offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int32)
+    merged = pa.table(
+        {
+            "values": pa.ListArray.from_arrays(offsets, values[order]),
+            "nulls": np.zeros(len(sizes), dtype=np.int64),
+        }
+    )
+    got = quantile_spec(q, ignore_nulls=True).finalize(merged, ("values", "nulls"))
+    expected = _quantile_by_sorting(values, groups, len(sizes), q)
+    got = np.array([np.nan if x is None else x for x in got.to_pylist()])
+    np.testing.assert_allclose(got, expected, equal_nan=True)
+
+
+def test_quantile_with_infinities():
+    """Infinities interpolate as in pc.quantile: equal neighbors give
+    themselves, (-inf, finite) gives -inf, and (-inf, inf) is undefined."""
+    inf = float("inf")
+    table = pa.table(
+        {
+            "k": [0, 0, 0, 1, 2, 2, 3, 3],
+            "v": [-inf, -inf, 1.0, inf, -inf, inf, -inf, 1.0],
+        }
+    )
+    rows = _aggregate_shards((Quantile("v", q=0.3),), [table], ("always",))
+    got = {r["k"]: r["quantile(v)"] for r in rows.to_pylist()}
+    assert got[0] == -inf and got[1] == inf and np.isnan(got[2]) and got[3] == -inf
 
 
 @pytest.mark.parametrize("modes", [("always", "never"), ("never", "never")])
@@ -2225,6 +2466,191 @@ def test_python_engine_without_raw_to_partial_always_pre_aggregates():
         policy=PartialAggPolicy(mode=PartialAggMode.NEVER),
     )(table)
     assert shard.column_names == ["k", "sum_sq(v)"]
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [None, ("always", "always"), ("never", "never"), ("always", "never")],
+)
+def test_std_keeps_precision_with_large_offset(modes):
+    """[1e16, 1e16 + 2] has std 1, but its mean, 1e16 + 1, isn't a double,
+    so a mean-first computation gives 1.414. Both values in one block, or one
+    per block (pre-aggregated or raw), give 1."""
+    tables = [pa.table({"k": [0], "v": [1e16]}), pa.table({"k": [0], "v": [1e16 + 2]})]
+    if modes is not None:
+        single = _aggregate_shards(
+            (Std("v", ddof=0),), [pa.concat_tables(tables)], modes[:1]
+        )
+        assert single.to_pylist() == [{"k": 0, "std(v)": 1.0}]
+    rows = _aggregate_shards((Std("v", ddof=0),), tables, modes)
+    assert rows.to_pylist() == [{"k": 0, "std(v)": 1.0}]
+
+
+def test_quantile_of_large_integers_matches_python_engine():
+    """Integers past 2^53 round to doubles, as in pc.quantile."""
+    table = pa.table({"k": [0, 0], "v": pa.array([10**18, 10**18 + 1], pa.int64())})
+    aggs = (Quantile("v", q=0.5),)
+    assert (
+        _aggregate_shards(aggs, [table], ("always",)).to_pylist()
+        == _aggregate_shards(aggs, [table], None).to_pylist()
+    )
+
+
+@pytest.mark.parametrize("q", [-0.5, 1.5, float("nan")])
+def test_quantile_rejects_q_outside_zero_one(q):
+    table = pa.table({"k": [0, 0, 0], "v": [1, 2, 3]})
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        _aggregate_shards((Quantile("v", q=q),), [table], ("always",))
+
+
+@pytest.mark.parametrize("dtype", [pa.int8(), pa.int16(), pa.int32()])
+def test_absmax_of_narrow_int_min_widens_to_int64(dtype):
+    """abs(-128) doesn't fit in int8: narrow signed ints give int64, as the
+    Python engine does, and output_field says so."""
+    low = -(2 ** (dtype.bit_width - 1))
+    table = pa.table({"k": [0, 0], "v": pa.array([low, 1], dtype)})
+    rows = _aggregate_shards((AbsMax("v"),), [table], ("always",))
+    assert rows.to_pylist() == [{"k": 0, "abs_max(v)": -low}]
+    assert rows.schema.field("abs_max(v)").type == pa.int64()
+    assert AbsMax("v").output_field(table.schema).type == pa.int64()
+
+
+@pytest.mark.parametrize(
+    "agg, expected",
+    [(TopKUnique("v", k=2), [2.0, 1.0]), (AbsMax("v"), 3.0)],
+)
+def test_float16_blocks_merge_with_float32_blocks(agg, expected):
+    """float16 is widened to float32 (Arrow can't hash, sort or abs it), so
+    float16 and float32 blocks of one column merge."""
+    tables = [
+        pa.table({"k": [0, 0, 0], "v": np.array([1, 1, 2], dtype=np.float16)}),
+        pa.table({"k": [0, 0, 0], "v": np.array([2, 2, -3], dtype=np.float32)}),
+    ]
+    rows = _aggregate_shards((agg,), tables, ("always", "always"))
+    assert rows.column(agg.name).to_pylist() == [expected]
+
+
+class _Dot(AggregateFnV2):
+    """Reads two columns, so it has no single target column (``on=None``)."""
+
+    def __init__(self):
+        super().__init__("dot", lambda key: 0, on=None, ignore_nulls=True)
+
+    def aggregate_block(self, block):
+        table = BlockAccessor.for_block(block).to_arrow()
+        return pc.sum(pc.multiply(table["v"], table["w"])).as_py() or 0
+
+    def combine(self, current_accumulator, new):
+        return current_accumulator + new
+
+    def raw_to_partial(self, block):
+        return pc.multiply(block["v"], block["w"])
+
+
+class _CountAndValues(AggregateFnV2):
+    """Accumulator ``(count, [values])``: a tuple mixing an int and a list."""
+
+    def __init__(self):
+        super().__init__(
+            "count_and_values", lambda key: (0, []), on="v", ignore_nulls=True
+        )
+
+    def aggregate_block(self, block):
+        values = BlockAccessor.for_block(block).to_arrow()["v"].to_pylist()
+        return (len(values), values)
+
+    def combine(self, current_accumulator, new):
+        return (
+            current_accumulator[0] + new[0],
+            list(current_accumulator[1]) + list(new[1]),
+        )
+
+    def finalize(self, accumulator):
+        return f"{accumulator[0]}: {sorted(accumulator[1])}"
+
+    def raw_to_partial(self, block):
+        return [(1, [v]) for v in block["v"].to_pylist()]
+
+
+@pytest.mark.parametrize("agg_cls", [_Dot, _CountAndValues])
+@pytest.mark.parametrize(
+    "modes", [("never", "never"), ("always", "never"), ("never", "always")]
+)
+def test_python_raw_rows_match_pre_aggregation(agg_cls, modes):
+    """Raw rows keep every column an aggregation without a target column
+    reads, and their accumulators merge with pre-aggregated ones."""
+    tables = [
+        pa.table({"k": [0, 1], "v": [1, 2], "w": [3, 4]}),
+        pa.table({"k": [0, 1], "v": [5, 6], "w": [7, 8]}),
+    ]
+    expected = _aggregate_shards((agg_cls(),), tables, ("always", "always"))
+    result = _aggregate_shards((agg_cls(),), tables, modes)
+    assert _rows_by_key(result) == _rows_by_key(expected)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["__ray_row", "__ray_python_partials", "__ray_raw_rows"],
+)
+def test_group_key_named_like_an_internal_column(key):
+    """Internal columns pick names no key or target column uses."""
+    import decimal
+
+    ints = pa.table({key: [0, 0, 1], "v": [1, -5, 2]})
+    decimals = pa.table(
+        {key: [0, 1], "v": pa.array([decimal.Decimal("2.5")] * 2, pa.decimal128(5, 1))}
+    )
+
+    def run(aggs, tables, modes):
+        from ray.data._internal.execution.operators.hash_aggregate_v2 import (
+            PartialAggMode,
+            PartialAggPolicy,
+            _make_aggregating_reduce_fn,
+            _make_aggregating_transformer,
+        )
+
+        shards = [
+            _make_aggregating_transformer(
+                (key,), aggs, policy=PartialAggPolicy(mode=PartialAggMode(mode))
+            )(t)
+            for t, mode in zip(tables, modes)
+        ]
+        reduce_fn = _make_aggregating_reduce_fn((key,), aggs)
+        rows = pa.concat_tables(list(reduce_fn(0, [shards]))).to_pylist()
+        return sorted(rows, key=lambda r: r[key])
+
+    assert run((AsList("v"),), [ints], ("always",)) == [
+        {key: 0, "list(v)": [1, -5]},
+        {key: 1, "list(v)": [2]},
+    ]
+    # Vectorized partials and raw rows aren't mistaken for Python partials.
+    assert run((AbsMax("v"),), [ints, ints], ("always", "never")) == [
+        {key: 0, "abs_max(v)": 5},
+        {key: 1, "abs_max(v)": 2},
+    ]
+    assert run((AbsMax("v"),), [decimals, decimals], ("always", "never")) == [
+        {key: 0, "abs_max(v)": decimal.Decimal("2.5")},
+        {key: 1, "abs_max(v)": decimal.Decimal("2.5")},
+    ]
+    custom = run(
+        (_SumOfSquaresWithRawToPartial("v"),), [ints, ints], ("never", "always")
+    )
+    assert custom == [{key: 0, "sum_sq(v)": 52}, {key: 1, "sum_sq(v)": 8}]
+
+
+def test_projection_pushdown_keeps_columns_for_aggregation_without_target():
+    """A custom aggregation with ``on=None`` may read any column, so the
+    optimizer mustn't prune the Aggregate's input to the keys."""
+    from ray.data._internal.logical.operators import Aggregate
+    from ray.data._internal.logical.operators.input_data_operator import InputData
+    from ray.data.aggregate import Count
+
+    source = InputData(input_data=[])
+    custom = Aggregate(key="k", aggs=[_Dot()], input_dependencies=[source])
+    assert custom.required_input_columns(None) is None
+    # Count reads no column: still pruned to the key.
+    count = Aggregate(key="k", aggs=[Count()], input_dependencies=[source])
+    assert count.required_input_columns(None) == [{"k"}]
 
 
 if __name__ == "__main__":
