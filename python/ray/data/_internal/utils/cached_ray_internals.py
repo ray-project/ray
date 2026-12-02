@@ -1,4 +1,4 @@
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import ray
 import ray._private.internal_api
@@ -36,3 +36,21 @@ def get_actor_locations(logical_actor_ids: Tuple[str, ...]) -> Dict[str, str]:
             logical_actor_ids
         )
     )
+
+
+# Node sizes change only as nodes join or leave.
+@timed_cache(ttl=10)
+def get_max_single_node_memory() -> Optional[int]:
+    """Largest ``memory`` capacity of any single node, or ``None`` if it can't be
+    determined. A task or actor asking for more never schedules.
+    """
+    try:
+        per_node_resources = ray._private.state.total_resources_per_node()
+    except Exception:
+        return None
+
+    max_node_memory = max(
+        (res.get("memory", 0) for res in per_node_resources.values()),
+        default=0,
+    )
+    return int(max_node_memory) if max_node_memory > 0 else None

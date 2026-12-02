@@ -3,12 +3,12 @@ from typing import Any, Dict, List
 
 import gymnasium as gym
 import numpy as np
-import tree
 
 from ray._common.deprecation import Deprecated
 from ray.rllib.offline.offline_evaluator import OfflineEvaluator
 from ray.rllib.policy import Policy
 from ray.rllib.policy.sample_batch import SampleBatch, convert_ma_batch_to_sample_batch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import (
     DeveloperAPI,
     ExperimentalAPI,

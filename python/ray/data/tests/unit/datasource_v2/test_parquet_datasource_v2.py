@@ -41,6 +41,9 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import
 from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
     ParquetScanner,
 )
+from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
+    read_format_kwargs,
+)
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
@@ -544,14 +547,23 @@ def test_file_partitioner_bins_fill_to_the_block_target(tmp_path, bucket, budget
     assert _bin_bytes(partitioner, [budget // 2] * 4) == [budget, budget]
 
 
-@pytest.mark.parametrize("schema", [None, pa.schema([("a", pa.string())])])
-def test_reader_drops_type_options_when_it_casts(schema):
-    """A reader that casts to the schema doesn't pass ``dictionary_columns``."""
-    reader = ParquetFileReader(
-        schema=schema, parquet_format_kwargs={"dictionary_columns": ["a"]}
-    )
-    expected = set() if schema is not None else {"a"}
-    assert set(reader._make_format().read_options.dictionary_columns) == expected
+@pytest.mark.parametrize(
+    "schema, expected",
+    [
+        pytest.param(None, {"a"}, id="no_cast"),
+        pytest.param(pa.schema([("a", pa.string())]), set(), id="cast_to_string"),
+        pytest.param(
+            pa.schema([("a", pa.dictionary(pa.int32(), pa.string()))]),
+            {"a"},
+            id="cast_to_dictionary",
+        ),
+    ],
+)
+def test_read_passes_the_dictionary_columns_its_cast_keeps(schema, expected):
+    """A read that casts to the schema passes ``dictionary_columns`` only for the
+    columns the schema holds as dictionaries."""
+    kwargs = read_format_kwargs({"dictionary_columns": ["a"]}, schema)
+    assert set(kwargs.get("dictionary_columns", ())) == expected
 
 
 def test_paths_and_filesystem_resolved(tmp_path):
@@ -782,7 +794,7 @@ class _FakeFooterActor:
     def __init__(self):
         self.read_footers = self
 
-    def remote(self, batch, *, result_batch_size):
+    def remote(self, batch, *, result_batch_size, partition_values):
         return [
             [
                 ChunkedFile(
