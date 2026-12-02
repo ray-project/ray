@@ -10,12 +10,12 @@ to ``_FILES_PER_MANIFEST_BLOCK`` rows, one row per data file:
 
 Each row is sized by the columns the read decodes (``projected_columns``, else
 the scan's projection, plus the columns its filters use), so a narrow read of a
-wide table packs many files per read task. Every Parquet file is sized as
-the largest decoded size among the footers of up to 8 of the read's files
-(``iceberg_footer_sizing``); any other file, or every file when none was
-sampled, from Iceberg's per-column sizes. A read of no columns (``count()``)
-opens no ``fully_matched`` file, so such a row is sized by its own bytes, and
-no footer is sampled.
+wide table packs many files per read task. Every Parquet file is sized as its
+``record_count`` times the most decoded bytes per row among the footers of up
+to 8 of the read's files (``iceberg_footer_sizing``); any other file, or every
+file when none was sampled, from Iceberg's per-column sizes. A read of no
+columns (``count()``) opens no ``fully_matched`` file, so such a row is sized by
+its own bytes, and no footer is sampled.
 
 Planning reads Iceberg metadata only. It prunes on ``read_iceberg``'s
 ``row_filter`` ANDed with the predicate the scanner accepted, in the planning
@@ -75,6 +75,8 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 )
 
 if TYPE_CHECKING:
+    from fractions import Fraction
+
     from pyarrow.fs import FileSystem
     from pyiceberg.catalog.rest import RestCatalog
     from pyiceberg.expressions import BooleanExpression
@@ -212,10 +214,10 @@ class IcebergFileIndexer(FileIndexer):
         file. ``predicate`` is the scanner's accepted predicate, planned with
         ``read_iceberg``'s ``row_filter``. ``projected_columns`` and the
         filters' columns size each row from ``column_sizes``, or with
-        ``reads_footers`` every Parquet file as the largest of a few sampled
-        footers. ``limit`` is applied by the reader; stopping listing early
-        from Iceberg's per-file row counts is a follow-up. The other arguments
-        don't apply and are ignored.
+        ``reads_footers`` every Parquet file as its rows times the most bytes
+        per row in a few sampled footers. ``limit`` is applied by the reader;
+        stopping listing early from Iceberg's per-file row counts is a
+        follow-up. The other arguments don't apply and are ignored.
         """
         scan, filters_after_read = self._data_scan(predicate)
         decoded = self._decoded_projection(scan, predicate, projected_columns)
@@ -238,13 +240,13 @@ class IcebergFileIndexer(FileIndexer):
                 continue
             tasks.append(task)
             matched.append(row_match.every_row_matches(task))
-        sampled_size = self._sampled_size(decoded, tasks)
+        bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
             end = start + _FILES_PER_MANIFEST_BLOCK
             yield manifest_from_scan_tasks(
                 tasks=tasks[start:end],
                 projected_field_ids=field_ids,
-                sampled_size=sampled_size,
+                sampled_bytes_per_row=bytes_per_row,
                 fully_matched=matched[start:end],
                 reads_no_columns=reads_no_columns,
             )
@@ -287,10 +289,10 @@ class IcebergFileIndexer(FileIndexer):
             return projection if projection.fields else None
         return Schema(*projection.fields, *extra, schema_id=projection.schema_id)
 
-    def _sampled_size(
+    def _sampled_bytes_per_row(
         self, projection: Optional["Schema"], tasks: List["FileScanTask"]
-    ) -> Optional[int]:
-        """The decoded size every Parquet file is given, from a few footers."""
+    ) -> Optional["Fraction"]:
+        """Decoded bytes per row for every Parquet file, from a few footers."""
         if not self._reads_footers or projection is None:
             # ``count()`` outputs no column, so needs no footer to size it.
             return None
