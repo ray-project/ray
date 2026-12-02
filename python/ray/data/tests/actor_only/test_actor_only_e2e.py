@@ -182,5 +182,39 @@ def test_union_then_map_then_splitter_runs_e2e(
     assert sorted(lengths) == [60, 60], lengths
 
 
+def test_output_backpressure_does_not_busy_spin(
+    ray_start_10_cpus_shared: "BaseContext", restore_data_context
+) -> None:
+    """While a paused consumer leaves every actor output-backpressured, the
+    scheduling loop waits between steps instead of spinning, and the
+    iteration still returns every row once the consumer resumes."""
+    from ray.data._internal.execution.execution_callback import ExecutionCallback
+
+    num_steps = [0]
+
+    class StepCounter(ExecutionCallback):
+        def on_execution_step(self, executor) -> None:
+            num_steps[0] += 1
+
+    ray.data.DataContext.get_current().custom_execution_callback_classes.append(
+        StepCounter
+    )
+    ds = _items(100).map_batches(
+        Consumer, compute=ActorPoolStrategy(size=1, max_num_outputs_per_actor=2)
+    )
+    it = iter(ds.iter_rows())
+    ids = [next(it)["item"]]
+    time.sleep(1)  # Let the actor fill its output budget.
+
+    steps_before = num_steps[0]
+    time.sleep(1)
+    # A blocked step waits up to WAIT_FOR_TASK_COMPLETION_TIMEOUT_S (0.1 s), so
+    # a second allows about 10 steps; a busy-spinning loop runs thousands.
+    assert num_steps[0] - steps_before < 50
+
+    ids.extend(row["item"] for row in it)
+    assert sorted(ids) == list(range(100))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", "-x", __file__]))
