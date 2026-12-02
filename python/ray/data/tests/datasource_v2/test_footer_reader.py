@@ -759,7 +759,6 @@ class TestSizingLeaves:
             file=FileInfo(path, size),
             fragment=fragment,
             metadata=metadata,
-            partition_values=None,
         )
 
     @staticmethod

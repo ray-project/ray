@@ -89,20 +89,22 @@ def _read_and_chunk(path, partition_values=None, **kwargs):
     )
 
 
-def _peaks(path, **kwargs):
-    """Each row group's ``peak_decoded_memory_bytes``, the estimated decode peak,
-    as the footer reader lists it."""
-    peaks = []
+def _sizes_and_peaks(path, **kwargs):
+    """Each row group's ``size_bytes`` and ``peak_decoded_memory_bytes``, the
+    estimated decoded size and decode peak, as the footer reader lists them."""
+    pairs = []
     for run in _read_and_chunk(path, **kwargs).row_groups:
         assert run.peak_decoded_memory_bytes is not None
-        peaks.append(run.peak_decoded_memory_bytes)
-    return peaks
+        pairs.append((run.size_bytes, run.peak_decoded_memory_bytes))
+    return pairs
+
+
+def _peaks(path, **kwargs):
+    return [peak for _, peak in _sizes_and_peaks(path, **kwargs)]
 
 
 def _sizes(path, **kwargs):
-    """Each row group's ``size_bytes``, the estimated decoded size, as the footer
-    reader lists it."""
-    return [run.size_bytes for run in _read_and_chunk(path, **kwargs).row_groups]
+    return [size for size, _ in _sizes_and_peaks(path, **kwargs)]
 
 
 def _ints(rows=N):
@@ -243,9 +245,10 @@ def _write(tmp_path, label):
 def test_estimate_bounds_measured_peak(tmp_path, label):
     case = _CASES[label]
     path = _write(tmp_path, label)
-    config = RowGroupSizingConfig(decode_threads=case.threads)
     # A read task's estimate is the sum of its row groups'.
-    estimate = sum(_peaks(path, projected_cols=case.columns, sizing_config=config))
+    estimate = sum(
+        _peaks(path, projected_cols=case.columns, decode_threads=case.threads)
+    )
     peak = _peak(path=path, rows=case.rows, columns=case.columns, threads=case.threads)
     # The estimate carries a flat safety factor over the pool's peak.
     ratio = estimate / (_SAFETY_FACTOR * peak)
@@ -254,10 +257,7 @@ def test_estimate_bounds_measured_peak(tmp_path, label):
 
 def test_no_thread_count_charges_every_columns_buffers(tmp_path):
     path = _write(tmp_path, "similar-lists")
-    one, eight, unset = (
-        _peaks(path, sizing_config=RowGroupSizingConfig(decode_threads=threads))
-        for threads in (1, 8, 0)
-    )
+    one, eight, unset = (_peaks(path, decode_threads=threads) for threads in (1, 8, 0))
     assert one < eight == unset
 
 
@@ -271,8 +271,9 @@ def test_unknown_file_size_is_charged_as_a_large_file(tmp_path):
             row_group=row_group,
             leaf_indices=[0],
             row_group_work=0,
+            fixed_work=0,
             file_size=file_size,
-        )
+        )[0]
         for file_size in (None, os.path.getsize(path), 1 << 30)
     )
     assert small < unknown == large
@@ -385,11 +386,11 @@ def test_small_unestimated_row_groups_pay_the_floor(
     path = tmp_path / "f.parquet"
     pq.write_table(_mixed(), path, row_group_size=M // 4, **write_kwargs)
     floor = RowGroupSizingConfig().unestimated_min_bytes
-    sizes, peaks = _sizes(path, **read_kwargs), _peaks(path, **read_kwargs)
-    assert all(floor <= size < floor + (1 << 20) for size in sizes)
+    sizes_and_peaks = _sizes_and_peaks(path, **read_kwargs)
+    assert all(floor <= size < floor + (1 << 20) for size, _ in sizes_and_peaks)
     assert all(
         _SAFETY_FACTOR * size < peak < _SAFETY_FACTOR * (size + (1 << 20))
-        for size, peak in zip(sizes, peaks)
+        for size, peak in sizes_and_peaks
     )
 
 
@@ -414,8 +415,7 @@ def test_large_unestimated_leaves_pay_by_their_uncompressed_bytes(
     strings = pq.read_metadata(path).row_group(0).column(1).total_uncompressed_size
     charge = config.unestimated_ratio * strings
     assert charge > config.unestimated_min_bytes
-    (size,) = _sizes(path, read_schema=read_schema)
-    (peak,) = _peaks(path, read_schema=read_schema)
+    ((size, peak),) = _sizes_and_peaks(path, read_schema=read_schema)
     assert charge + 8 * N <= size < charge + 9 * N
     assert _SAFETY_FACTOR * size < peak < _SAFETY_FACTOR * (size + (12 << 20))
 
@@ -602,7 +602,7 @@ def test_size_is_the_decoded_size_under_the_peak(tmp_path):
     pq.write_table(_mixed(), path, row_group_size=M // 4)
     parquet = pq.ParquetFile(path)
     true = [parquet.read_row_group(i).nbytes for i in range(parquet.num_row_groups)]
-    sizes, peaks = _sizes(path), _peaks(path)
+    sizes, peaks = zip(*_sizes_and_peaks(path))
     assert all(0.95 <= size / t <= 1.05 for size, t in zip(sizes, true)), (sizes, true)
     assert all(size < peak for size, peak in zip(sizes, peaks))
 
@@ -614,10 +614,6 @@ def _write_row_groups(path, lengths, rows):
         for length, count in zip(lengths, rows):
             columns = {"a": ["x" * length] * count, "b": list(range(count))}
             writer.write_table(pa.table(columns, schema=schema))
-
-
-def _sizes_and_peaks(path, **kwargs):
-    return list(zip(_sizes(path, **kwargs), _peaks(path, **kwargs)))
 
 
 @pytest.mark.parametrize(

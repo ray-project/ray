@@ -154,8 +154,16 @@ class RowGroupSizingConfig:
     scaled_size_factor: float = dataclass_field(
         default_factory=lambda: env_float("RAY_DATA_PARQUET_SCALED_SIZE_FACTOR", 1.25)
     )
-    # The CPU threads a read task decodes on: the reader's.
-    decode_threads: int = READER_CPU_COUNT
+
+
+class _RowGroupSizes(NamedTuple):
+    """A row group's estimated decoded and peak bytes, and the part of each it pays
+    whatever its rows."""
+
+    decoded: int
+    peak: int
+    fixed_decoded: int
+    fixed_peak: int
 
 
 def _row_groups_to_size(
@@ -180,22 +188,16 @@ class _SizedRates:
         self._least_overhead = math.inf
 
     def add(
-        self,
-        row_group: RowGroupMetaData,
-        uncompressed: int,
-        decoded: int,
-        peak: int,
-        fixed_decoded: int,
-        fixed_peak: int,
+        self, row_group: RowGroupMetaData, uncompressed: int, sizes: _RowGroupSizes
     ) -> None:
-        """Count a sized row group, whose read leaves are ``uncompressed`` bytes
-        and whose sizes hold ``fixed_decoded`` and ``fixed_peak``."""
+        """Count a sized row group, whose read leaves are ``uncompressed`` bytes."""
         rows = max(row_group.num_rows, 1)
         stored = max(row_group.total_byte_size, 1)
-        self._least_overhead = min(self._least_overhead, peak - decoded)
-        self._fixed_decoded = max(self._fixed_decoded, fixed_decoded)
-        self._fixed_peak = max(self._fixed_peak, fixed_peak)
-        decoded, peak = decoded - fixed_decoded, peak - fixed_peak
+        self._least_overhead = min(self._least_overhead, sizes.peak - sizes.decoded)
+        self._fixed_decoded = max(self._fixed_decoded, sizes.fixed_decoded)
+        self._fixed_peak = max(self._fixed_peak, sizes.fixed_peak)
+        decoded = sizes.decoded - sizes.fixed_decoded
+        peak = sizes.peak - sizes.fixed_peak
         self._decoded_per_row = max(self._decoded_per_row, decoded / rows)
         # No less than the uncompressed bytes, so a scaled row group isn't sized
         # under them either.
@@ -206,9 +208,7 @@ class _SizedRates:
         self._peak_per_byte = max(self._peak_per_byte, peak / stored)
 
     def sizes(self, row_group: RowGroupMetaData) -> tuple[int, int]:
-        """The decoded and peak bytes of a row group not sized itself: the larger
-        of what its rows and its stored bytes give at the sized row groups' rates,
-        on top of the fixed part."""
+        """The decoded and peak bytes of a row group not sized itself."""
         rows, stored = row_group.num_rows, row_group.total_byte_size
         decoded = self._fixed_decoded + math.ceil(
             self._scaled_size_factor
@@ -292,6 +292,7 @@ class FooterReader:
         read_schema: pa.Schema | None = None,
         synthesized_columns: Collection[str] = (),
         sizing_config: RowGroupSizingConfig | None = None,
+        decode_threads: int = READER_CPU_COUNT,
     ):
         from ray.data.context import DEFAULT_RETRIED_IO_ERRORS
 
@@ -369,6 +370,8 @@ class FooterReader:
         self.read_schema = read_schema
         self.synthesized_columns = frozenset(synthesized_columns)
         self.sizing_config = sizing_config or RowGroupSizingConfig()
+        # The CPU threads a read task decodes on; 0 or less is a thread a column.
+        self.decode_threads = decode_threads
         # ``_pin`` by partition keys, which a hive layout names per path.
         self._pins: dict[frozenset[str], tuple[pa.Schema | None, dict]] = {}
         # The last few ``_leaf_profiles``. The footer threads only ever swap in a
@@ -436,7 +439,7 @@ class FooterReader:
         file: FileInfo,
         fragment: pds.ParquetFileFragment,
         metadata: FileMetaData,
-        partition_values: Mapping[str, Any] | None,
+        partition_values: Mapping[str, Any] | None = None,
     ) -> _FileSizing:
         """Resolve what sizing ``file``'s row groups needs, once per file.
         ``partition_values`` are the file's when the listing brought them; ``None``
@@ -532,11 +535,9 @@ class FooterReader:
         row_group: RowGroupMetaData,
         sizing: _FileSizing,
         size_stats: list[LeafSizeStats | None] | None,
-    ) -> tuple[int, int, int]:
-        """``row_group``'s estimated decoded bytes, PyArrow's estimated peak bytes
-        decoding it as a read task does, and the floor in both, 0 if it paid none.
-        The sizes lean high: a read task over its estimate is what runs a node out
-        of memory."""
+    ) -> _RowGroupSizes:
+        """``row_group``'s sizes as a read task decodes it. They lean high: a read
+        task over its estimate is what runs a node out of memory."""
         buffers = floor = 0
         # The columns Ray appends count for every file, estimated or not.
         decoded = estimate_added_columns(row_group=row_group, read=sizing.read)
@@ -554,7 +555,7 @@ class FooterReader:
                 columns=sizing.columns,
                 column_leaves=sizing.column_leaves,
                 leaves=leaves,
-                decode_threads=self.sizing_config.decode_threads,
+                decode_threads=self.decode_threads,
             )
             decoded += columns_decoded
             unestimated = {j for j in sizing.leaf_indices if j not in leaves}
@@ -598,13 +599,14 @@ class FooterReader:
             )
             floor = self.sizing_config.unestimated_min_bytes
             decoded += max(floor, charge)
-        peak = estimate_row_group_peak(
+        peak, fixed_peak = estimate_row_group_peak(
             row_group=row_group,
             leaf_indices=sizing.leaf_indices,
             row_group_work=decoded + buffers,
+            fixed_work=floor,
             file_size=sizing.file_size,
         )
-        return decoded, peak, floor
+        return _RowGroupSizes(decoded, peak, floor, fixed_peak)
 
     def _locate_filter_columns(
         self, schema: ParquetSchema, columns: Iterable[str] | None = None
@@ -874,29 +876,19 @@ class FooterReader:
             sizes: dict[int, tuple[int, int]] = {}
             for rg_idx in sized:
                 row_group = metadata.row_group(rg_idx)
-                decoded, peak, floor = self._row_group_sizes(
+                row_group_sizes = self._row_group_sizes(
                     row_group=row_group,
                     sizing=sizing,
                     size_stats=None if size_stats is None else size_stats[rg_idx],
                 )
-                sizes[rg_idx] = decoded, peak
+                sizes[rg_idx] = row_group_sizes.decoded, row_group_sizes.peak
                 if scaled:
                     rates.add(
                         row_group=row_group,
                         uncompressed=_row_group_uncompressed_size(
                             row_group, sizing.leaf_indices
                         ),
-                        decoded=decoded,
-                        peak=peak,
-                        fixed_decoded=floor,
-                        # The footer read, the holes and the floor.
-                        fixed_peak=estimate_row_group_peak(
-                            row_group=row_group,
-                            leaf_indices=sizing.leaf_indices,
-                            row_group_work=floor,
-                            file_size=sizing.file_size,
-                            count_stored_bytes=False,
-                        ),
+                        sizes=row_group_sizes,
                     )
             for rg_idx in rg_ids:
                 row_group = metadata.row_group(rg_idx)

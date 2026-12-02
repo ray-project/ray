@@ -561,11 +561,7 @@ class DeltaFileIndexer(_DeltaLogListing, FooterFileIndexer):
         """Each file's partition values from the log: its path needn't hold them."""
         if len(self._partition_schema) == 0:
             return None
-        return {
-            file.path: self._partition_values_by_path[file.path]
-            for file in files
-            if file.path in self._partition_values_by_path
-        }
+        return {file.path: self._partition_values_by_path[file.path] for file in files}
 
     @override
     def as_whole_file_indexer(self) -> "DeltaWholeFileIndexer":

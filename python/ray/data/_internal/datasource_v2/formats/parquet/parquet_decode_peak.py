@@ -58,30 +58,31 @@ def estimate_row_group_peak(
     row_group: RowGroupMetaData,
     leaf_indices: Sequence[int],
     row_group_work: int,
+    fixed_work: int,
     file_size: int | None,
-    count_stored_bytes: bool = True,
-) -> int:
-    """Peak bytes reading ``leaf_indices`` of ``row_group``, given
-    ``row_group_work``: its decoded bytes, cast included, and its buffers.
-    ``file_size`` is ``None`` when the filesystem can't size the file. Without
-    ``count_stored_bytes`` the leaves' stored bytes are left out, which gives the
-    part of the peak a row group pays whatever its rows."""
+) -> tuple[int, int]:
+    """Peak bytes reading ``leaf_indices`` of ``row_group``, and the part of them it
+    pays whatever its rows. ``row_group_work`` is its decoded bytes, cast included,
+    and its buffers; ``fixed_work``, the part of those it pays whatever its rows.
+    ``file_size`` is ``None`` when the filesystem can't size the file."""
+    stored = 0
     if file_size is not None and file_size < _SMALL_FILE_BYTES:
         # The footer read took the whole file. 512 bytes and 256 a leaf are the
         # least slack that covered the measured peaks.
-        read = file_size + 512 + 256 * len(leaf_indices)
+        fixed = file_size + 512 + 256 * len(leaf_indices)
     else:
-        compressed = sum(
+        stored = sum(
             row_group.column(leaf_idx).total_compressed_size
             for leaf_idx in leaf_indices
-            if count_stored_bytes
         )
         # A hole holds a skipped leaf and sits before a leaf read: no more of them
         # than of either.
         skipped = row_group.num_columns - len(leaf_indices)
-        holes = _HOLE_BYTES * max(min(skipped, len(leaf_indices)), 0)
-        read = _FOOTER_BYTES + compressed + holes
-    return int(_SAFETY_FACTOR * (read + row_group_work))
+        fixed = _FOOTER_BYTES + _HOLE_BYTES * max(min(skipped, len(leaf_indices)), 0)
+    return (
+        int(_SAFETY_FACTOR * (fixed + stored + row_group_work)),
+        int(_SAFETY_FACTOR * (fixed + fixed_work)),
+    )
 
 
 def estimate_row_group_work(
