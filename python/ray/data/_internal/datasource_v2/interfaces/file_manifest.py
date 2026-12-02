@@ -1,6 +1,6 @@
 from dataclasses import asdict, dataclass
 from functools import cached_property
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -28,8 +28,8 @@ class FileChunk:
     pairwise-disjoint unit ids — a single run for a file listed once, one run
     per copy when the user lists the same path repeatedly. The
     packer only sums ``size_bytes`` against its budget; the indexer decides
-    what the number measures (Parquet records the projection-scoped
-    uncompressed size from the footer).
+    what the number measures (Parquet records the run's decoded Arrow size,
+    estimated from the footer).
     """
 
     unit_ids: Tuple[int, ...]
@@ -42,6 +42,9 @@ class FileChunk:
     # one unit, so a partitioner can split the run at exact boundaries.
     unit_sizes: Tuple[int, ...] = ()
     unit_rows: Tuple[int, ...] = ()
+    # The most memory decoding the run holds at once, or ``None`` when the indexer
+    # makes no estimate. Parquet records PyArrow's peak, estimated from the footer.
+    peak_decoded_memory_bytes: Optional[int] = None
 
     def __post_init__(self):
         for name in ("unit_sizes", "unit_rows"):
@@ -64,7 +67,24 @@ class FileChunk:
             fully_matched=bool(metadata["fully_matched"]),
             unit_sizes=tuple(metadata["unit_sizes"]),
             unit_rows=tuple(metadata["unit_rows"]),
+            # A null among the rows makes Arrow return the others as floats.
+            peak_decoded_memory_bytes=(
+                None
+                if metadata["peak_decoded_memory_bytes"] is None
+                else int(metadata["peak_decoded_memory_bytes"])
+            ),
         )
+
+
+def sum_peak_decoded_memory_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
+    """The chunks' ``peak_decoded_memory_bytes`` summed; ``None`` unless every one has
+    an estimate."""
+    total = 0
+    for chunk in chunks:
+        if chunk.peak_decoded_memory_bytes is None:
+            return None
+        total += chunk.peak_decoded_memory_bytes
+    return total
 
 
 # File manifest column names
