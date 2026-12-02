@@ -191,6 +191,7 @@ class ThreadedMetadataFetcher(MetadataFetcher):
         get_objects: Optional[Callable] = None,
         wait_for_objects: Optional[Callable] = None,
         get_object_locations: Optional[Callable] = None,
+        on_results: Optional[Callable[[], None]] = None,
     ):
         """Create a ThreadedMetadataFetcher.
 
@@ -202,7 +203,10 @@ class ThreadedMetadataFetcher(MetadataFetcher):
                 ``ray.wait`` (called with ``fetch_local=True``).
             get_object_locations: Returns per-ref location info (including
                 ``object_size``), like ``get_local_object_locations``.
+            on_results: Called on the fetch thread after it publishes
+                results, so a scheduling loop waiting for work can emit them.
         """
+        self._on_results = on_results
         self._get_objects: Callable = get_objects or ray.get
         self._wait_for_objects: Callable = wait_for_objects or ray.wait
         self._get_object_locations: Callable = (
@@ -502,12 +506,25 @@ class ThreadedMetadataFetcher(MetadataFetcher):
         if results:
             with self._results_lock:
                 self._results.update(results)
+            if self._on_results is not None:
+                self._on_results()
         return not_ready + retry
 
 
-def make_metadata_fetcher() -> MetadataFetcher:
+def make_metadata_fetcher(
+    on_results: Optional[Callable[[], None]] = None,
+) -> MetadataFetcher:
     """Build the metadata fetcher for the configured mode (see module
-    docstring)."""
+    docstring).
+
+    Args:
+        on_results: Called when the threaded fetcher publishes results. The
+            inline fetcher resolves metadata on the caller's thread and never
+            calls it.
+
+    Returns:
+        The metadata fetcher.
+    """
     if _PREFETCH_ON_THREAD:
-        return ThreadedMetadataFetcher()
+        return ThreadedMetadataFetcher(on_results=on_results)
     return InlineMetadataFetcher()
