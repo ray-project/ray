@@ -178,6 +178,11 @@ class VLLMEngineConfig(BaseModelExtended):
             if env_var in os.environ:
                 env_vars[env_var] = os.getenv(env_var)
 
+        # The vLLM engine core runs in a subprocess that Ray does not set up, so a native
+        # crash there (a CUDA kernel or NCCL) leaves no traceback unless Python's fault
+        # handler is enabled through the environment it inherits.
+        env_vars.setdefault("PYTHONFAULTHANDLER", "1")
+
         if "VLLM_RAY_PER_WORKER_GPUS" not in env_vars:
             fractional_gpu = self._detect_fractional_gpu_from_pg(
                 self.placement_group_config

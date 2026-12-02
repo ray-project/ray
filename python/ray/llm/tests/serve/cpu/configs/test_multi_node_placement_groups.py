@@ -262,6 +262,29 @@ def test_fractional_gpu_env_inferred_from_pg():
     assert runtime_env["env_vars"]["VLLM_RAY_PER_WORKER_GPUS"] == "0.49"
 
 
+@pytest.mark.parametrize(
+    "user_env_vars,expected",
+    [
+        ({}, "1"),
+        ({"PYTHONFAULTHANDLER": ""}, ""),
+    ],
+)
+def test_faulthandler_enabled_unless_user_sets_it(user_env_vars, expected):
+    """Engine subprocesses inherit PYTHONFAULTHANDLER=1 unless the user sets it."""
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(
+            model_id="test_model",
+            model_source="facebook/opt-125m",
+        ),
+        runtime_env=dict(env_vars=user_env_vars),
+    )
+
+    engine_config = VLLMEngineConfig.from_llm_config(llm_config)
+    runtime_env = engine_config.get_runtime_env_with_local_env_vars()
+
+    assert runtime_env["env_vars"]["PYTHONFAULTHANDLER"] == expected
+
+
 def test_fractional_gpu_env_var_override_preserved():
     """User-provided env var should be preserved when set."""
     llm_config = LLMConfig(
