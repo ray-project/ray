@@ -1229,7 +1229,7 @@ decord==0.6.0 \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   -r python/requirements/ml/data-test-requirements.txt
-defusedxml==0.7.1; python_full_version < "3.12" \
+defusedxml==0.7.1; python_full_version < "3.11" \
     --hash=sha256:1bb3032db185915b62d7c6209c5a8792be6a32ab2fedacc84e01b52c51aa3e69 \
     --hash=sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61
 # via
@@ -1312,7 +1312,6 @@ dm-tree==0.1.10 \
     --hash=sha256:f395390d6acfb5d39c564c8bbcaf35352a81eb2f0d34d449739039b2ef786e14
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-#   ray
 #   tensorflow-datasets
 #   tensorflow-probability
 docker==7.1.0 \
@@ -2934,7 +2933,7 @@ numcodecs==0.13.1; python_full_version < "3.11" \
 # via
 #   -r python/requirements/ml/data-test-requirements.txt
 #   zarr
-numexpr==2.14.1; python_full_version < "3.12" \
+numexpr==2.14.1; python_full_version < "3.11" \
     --hash=sha256:03130afa04edf83a7b590d207444f05a00363c9b9ea5d81c0f53b1ea13fad55a \
     --hash=sha256:05f9366d23a2e991fd5a8b5e61a17558f028ba86158a4552f8f239b005cdf83c \
     --hash=sha256:06855053de7a3a8425429bd996e8ae3c50b57637ad3e757e0fa0602a7874be30 \
@@ -3160,7 +3159,7 @@ opt-einsum==3.4.0 \
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   jax
 #   tensorflow
-optree==0.19.0; python_full_version < "3.14" \
+optree==0.19.0 \
     --hash=sha256:0230ed9ba60fbe97ee23c000850c54308009ba51a129a1060137f329f460e42e \
     --hash=sha256:045cf112adaebc76c9c7cabde857c01babfc9fae8aa0a28d48f7c565fadf0cb9 \
     --hash=sha256:0461f796b4ade3fab519d821b0fa521f07e2af70206b76aac75fcfdc2e051fca \
@@ -3262,6 +3261,7 @@ optree==0.19.0; python_full_version < "3.14" \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   keras
+#   ray
 ormsgpack==1.12.2 \
     --hash=sha256:0b39e629fd2e1c5b2f46f99778450b59454d1f901bc507963168985e79f09c5d \
     --hash=sha256:118576ea6006893aea811b17429bfc561b4778fad393f5f538c84af70b01260c \
@@ -4147,7 +4147,7 @@ pyjwt==2.12.1 \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   -r python/requirements/ml/data-test-requirements.txt
-pymars==0.10.0; python_full_version < "3.12" \
+pymars==0.10.0; python_full_version < "3.11" \
     --hash=sha256:00457464432670a76e0691242f58ee6d7287bcb9051556565d222534a41860e1 \
     --hash=sha256:017f8fffbc33a1323d20e1c975a479789bfe08970e532d7d2ab49f83d90c1542 \
     --hash=sha256:0ca3b970a70e9b10ece343eed1d1950e40d666e1be9c594096be2456b8cf32c5 \
@@ -4171,9 +4171,7 @@ pymars==0.10.0; python_full_version < "3.12" \
     --hash=sha256:c786871aa5e827e436186b80f616a75e4e98b058b2fe50be224ba4e5506d94c8 \
     --hash=sha256:d7bba5df19403eac9cb6570ddda4527bd9a19086dbcd811708b3cd876ab37421 \
     --hash=sha256:f0d68b2b3ffa9402c8411c18144b3067cfe0dd190a885f519816b712a8085c9e
-# via
-#   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-#   -r python/requirements/ml/data-requirements.txt
+# via -r python/requirements/ml/data-requirements.txt
 pyopenssl==25.1.0 \
     --hash=sha256:2b11f239acc47ac2e5aca04fd7fa829800aeee22a2eb30d744572a157bd8a1ab \
     --hash=sha256:8d031884482e0c67ee92bf9a4d8cceb08d92aba7136432ffb0703c5280fc205b
@@ -5260,7 +5258,7 @@ uvicorn==0.53.0 \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   ray
-uvloop==0.22.1; (python_full_version < "3.12" and platform_python_implementation == "PyPy" and sys_platform != "win32") or (python_full_version < "3.12" and sys_platform == "cygwin") or (platform_python_implementation != "PyPy" and sys_platform != "cygwin" and sys_platform != "win32") \
+uvloop==0.22.1; (python_full_version < "3.11" and platform_python_implementation == "PyPy" and sys_platform != "win32") or (python_full_version < "3.11" and sys_platform == "cygwin") or (platform_python_implementation != "PyPy" and sys_platform != "cygwin" and sys_platform != "win32") \
     --hash=sha256:017bd46f9e7b78e81606329d07141d3da446f8798c6baeec124260e22c262772 \
     --hash=sha256:0530a5fbad9c9e4ee3f2b33b148c6a64d47bbad8000ea63704fa8260f4cf728e \
     --hash=sha256:05e4b5f86e621cf3927631789999e697e58f0d2d32675b67d9ca9eb0bca55743 \
@@ -5311,7 +5309,6 @@ uvloop==0.22.1; (python_full_version < "3.12" and platform_python_implementation
     --hash=sha256:ef6f0d4cc8a9fa1f6a910230cd53545d9a14479311e87e3cb225495952eb672c \
     --hash=sha256:fe94b4564e865d968414598eea1a6de60adba0c040ba4ed05ac1300de402cd42
 # via
-#   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   pymars
 #   uvicorn
 vine==5.1.0 \

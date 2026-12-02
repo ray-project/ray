@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 import pyarrow as pa
 import pyarrow.dataset as pds
+from typing_extensions import override
 
 from ray.data._internal.datasource_v2.common.file_reader import FileFormat
 from ray.data._internal.datasource_v2.common.listing_utils import sample_files
@@ -845,6 +846,7 @@ class _HiveFileIndexer(FileIndexer):
         self._filesystem = source.filesystem
         self._retained = retained
 
+    @override
     def with_read_schema(self, schema: pa.Schema) -> "_HiveFileIndexer":
         """A copy whose wrapped indexer sizes files as cast to ``schema``."""
         indexer = copy.copy(self)
