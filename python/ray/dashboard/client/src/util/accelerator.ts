@@ -45,8 +45,10 @@ export const normalizeAccelerators = (
         index: gpu.index,
         type: "GPU",
         utilization: gpu.utilizationGpu,
-        memoryUsed: gpu.memoryUsed,
-        memoryTotal: gpu.memoryTotal,
+        // null when the GPU reports no separate memory pool (e.g. unified-memory
+        // parts); normalize to NaN like the NPU branch so "unknown" renders N/A.
+        memoryUsed: gpu.memoryUsed ?? Number.NaN,
+        memoryTotal: gpu.memoryTotal ?? Number.NaN,
         processesPids: gpu.processesPids?.map((p: ProcessGPUUsage) => ({
           pid: p.pid,
           memoryUsage: p.gpuMemoryUsage,
