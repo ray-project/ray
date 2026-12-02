@@ -11,8 +11,9 @@ import re
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List
 
+import numpy as np
 import pytest
 
 import ray
@@ -34,6 +35,14 @@ class Slow:
     def __call__(self, batch: Batch) -> Batch:
         time.sleep(0.05)
         return batch
+
+
+class FanOut:
+    """Yields many blocks per input row, like a read task over many files."""
+
+    def __call__(self, batch: Batch) -> Iterator[Batch]:
+        for i in range(50):
+            yield {"item": [i], "pad": [np.zeros(20_000, dtype=np.uint8)]}
 
 
 # Pytest imports this module under a name the Ray workers can't import (the
@@ -155,6 +164,28 @@ def test_limit_then_output_splitter_runs_e2e(
         _output_capped_map(100).limit(80).streaming_split(2, equal=True)
     )
     assert sorted(lengths) == [40, 40], lengths
+
+
+def test_map_then_limit_finishes_with_tasks_in_flight(
+    ray_start_10_cpus_shared: "BaseContext", restore_data_context
+) -> None:
+    """map -> limit -> map, where each map task yields many blocks: the limit
+    is reached while the map's tasks are still running and its unread outputs
+    sit queued for the limit. The limit drops those queued outputs, which must
+    free the map's output budget so its tasks can finish."""
+    restore_data_context.target_max_block_size = 10_000
+    restore_data_context.execution_no_progress_timeout_s = 60
+    ds = (
+        _items(8)
+        .map_batches(
+            FanOut,
+            batch_size=1,
+            compute=ActorPoolStrategy(size=2, max_num_outputs_per_actor=20),
+        )
+        .limit(3)
+        .map(lambda row: {"item": row["item"]})
+    )
+    assert len(ds.take_all()) == 3
 
 
 def test_mix_output_capped_input_runs_e2e(

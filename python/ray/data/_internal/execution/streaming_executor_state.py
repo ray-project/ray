@@ -44,6 +44,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
 )
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
+    clear_and_release_blocks,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
@@ -354,9 +355,15 @@ class OpBufferQueue:
         except IndexError:
             return None
 
-    def clear(self):
+    def clear(self, resource_bank: Optional["ResourceBankBase"] = None):
+        """Clear every split's queue.
+
+        Args:
+            resource_bank: If set, each dropped block is reported to it as
+                consumed, so its producer's output budget is freed.
+        """
         for q in self._queues:
-            q.clear()
+            clear_and_release_blocks(q, resource_bank)
 
     def _get_queue_for(self, output_split_idx: Optional[int]) -> ThreadSafeBundleQueue:
         assert output_split_idx is not None or len(self._queues) == 1, (
@@ -1333,8 +1340,10 @@ def update_operator_states(topology: Topology) -> None:
         # is called manually.
         if op.has_execution_finished():
             for input_queue in op_state.input_queues:
-                # Drain input queue
-                input_queue.clear()
+                # Drain input queue. Release the dropped blocks, or their
+                # producers keep them charged against their output budgets
+                # and their in-flight tasks stall.
+                input_queue.clear(resource_bank=op._resource_bank)
 
 
 def get_eligible_operators(

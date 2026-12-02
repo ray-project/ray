@@ -41,10 +41,15 @@ class LimitOperator(PhysicalOperator):
         assert not self.has_completed()
         assert input_index == 0, input_index
         if self._limit_reached():
+            # Dropped: release the blocks so their producers' output budgets
+            # are freed.
+            if self._resource_bank is not None:
+                for ref in refs.block_refs:
+                    self._resource_bank.on_block_consumed(input_ref=ref)
             return
         out_blocks: List[ObjectRef[Block]] = []
         out_metadata: List[BlockMetadata] = []
-        for entry in refs.blocks:
+        for i, entry in enumerate(refs.blocks):
             block = entry.ref
             metadata = entry.metadata
             num_rows = metadata.num_rows
@@ -98,8 +103,10 @@ class LimitOperator(PhysicalOperator):
                         ref=sliced_block,
                         bm=sliced_metadata,
                     )
-                    # Now remove the old block from tracking
-                    self._resource_bank.on_block_consumed(input_ref=block)
+                    # Now remove the old block from tracking, and the blocks
+                    # after it, which are past the limit.
+                    for dropped in refs.blocks[i:]:
+                        self._resource_bank.on_block_consumed(input_ref=dropped.ref)
                 # Slicing creates a new block; register it for memory tracking.
                 self._block_ref_counter.on_block_produced(
                     sliced_block, sliced_metadata.size_bytes or 0, self.id

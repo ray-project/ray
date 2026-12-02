@@ -5,6 +5,7 @@ from typing import List, Optional
 from typing_extensions import override
 
 from ray.data._internal.execution.bundle_queue import BaseBundleQueue, FIFOBundleQueue
+from ray.data._internal.execution.bundle_queue.base import BundleQueue
 from ray.data._internal.execution.interfaces import (
     AllToAllTransformFn,
     PhysicalOperator,
@@ -16,7 +17,38 @@ from ray.data._internal.stats import StatsDict
 from ray.data.context import DataContext
 
 if typing.TYPE_CHECKING:
+    from ray.data._internal.execution.resource_bank import ResourceBankBase
     from ray.data._internal.progress.base_progress import BaseProgressBar
+
+
+def clear_and_release_blocks(
+    queue: BundleQueue,
+    resource_bank: Optional["ResourceBankBase"],
+):
+    """Clear ``queue``, reporting each dropped block to ``resource_bank`` as
+    consumed.
+
+    The bank frees a block's charge against its producing actor only when the
+    block is consumed. A dropped block that isn't reported keeps that actor's
+    output budget used up, so the executor never reads the actor's in-flight
+    tasks and they never finish.
+
+    Args:
+        queue: The queue to clear. Only bundles that ``get_next()`` can return
+            are reported, so a queue holding bundles it can't return yet, such
+            as a ``RebundleQueue`` with pending bundles, must be finalized
+            first.
+        resource_bank: The executor's resource bank, or ``None`` if the
+            backend doesn't track live blocks.
+    """
+    if resource_bank is not None:
+        while queue.has_next():
+            for ref in queue.get_next().block_refs:
+                resource_bank.on_block_consumed(input_ref=ref)
+    else:
+        queue.clear()
+
+    assert queue.num_bundles() == 0
 
 
 class InternalQueueOperatorMixin(PhysicalOperator, abc.ABC):
@@ -53,14 +85,14 @@ class InternalQueueOperatorMixin(PhysicalOperator, abc.ABC):
         )
 
     def clear_internal_input_queue(self) -> None:
-        """Clear internal input queue(s)."""
+        """Clear internal input queue(s), releasing the dropped blocks."""
         for input_buffer in self._input_queues:
-            input_buffer.clear()
+            clear_and_release_blocks(input_buffer, self._resource_bank)
 
     def clear_internal_output_queue(self) -> None:
-        """Clear internal output queue(s)."""
+        """Clear internal output queue(s), releasing the dropped blocks."""
         for output_buffer in self._output_queues:
-            output_buffer.clear()
+            clear_and_release_blocks(output_buffer, self._resource_bank)
 
     def mark_execution_finished(self) -> None:
         """Mark execution as finished and clear internal queues.
