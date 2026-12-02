@@ -247,6 +247,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             small_shuffle_chunk_size=(
                 DataContext.get_current().small_shuffle_chunk_size
             ),
+            synthesized_columns=[c.name for c in self._synthesized_columns],
         )
 
     def get_file_partitioner(
@@ -254,7 +255,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
     ) -> "OnlineBinPacker":
         # The footer-read listing emits one row per row-group run with exact
         # sizes, as for Parquet.
-        return make_row_group_bin_packer(self._shuffle_config)
+        return make_row_group_bin_packer(self._shuffle_config, hints=hints)
 
     @override
     def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
