@@ -32,10 +32,27 @@ import numpy as np
 import pyarrow as pa
 
 import ray
+from ray._private.authentication.authentication_constants import (
+    AUTHORIZATION_HEADER_NAME,
+    RAY_AUTHORIZATION_HEADER_NAME,
+    TOKEN_AUTH_ERROR_MESSAGE,
+    TOKEN_INVALID_ERROR_MESSAGE,
+)
+from ray._private.authentication.authentication_utils import (
+    is_token_auth_enabled,
+    validate_request_token,
+)
+from ray._private.authentication.http_token_authentication import (
+    get_auth_headers_if_auth_enabled,
+)
 from ray.data._internal.arrow_ops import transform_pyarrow
 from ray.data._internal.util import GiB, MiB
 from ray.data._internal.utils.transform_pyarrow import _is_pa_extension_type
-from ray.exceptions import ActorDiedError, ActorUnschedulableError
+from ray.exceptions import (
+    ActorDiedError,
+    ActorUnschedulableError,
+    AuthenticationError,
+)
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 logger = logging.getLogger(__name__)
@@ -547,6 +564,22 @@ def _make_flight_server(host: str, base_dir: str):
     """
     import pyarrow.flight as flight
 
+    auth_enabled = is_token_auth_enabled()
+
+    class _TokenAuthMiddlewareFactory(flight.ServerMiddlewareFactory):
+        def start_call(self, info, headers):
+            # ``headers`` maps each lowercase header name to a list of values.
+            auth_values = headers.get(AUTHORIZATION_HEADER_NAME, [])
+            if auth_enabled:
+                token = auth_values[0] if auth_values else ""
+                if not validate_request_token(token):
+                    raise flight.FlightUnauthenticatedError(TOKEN_INVALID_ERROR_MESSAGE)
+                return
+
+            ray_auth_values = headers.get(RAY_AUTHORIZATION_HEADER_NAME, [])
+            if any(auth_values) or any(ray_auth_values):
+                raise flight.FlightUnauthenticatedError(TOKEN_AUTH_ERROR_MESSAGE)
+
     class _ShuffleFlightServer(flight.FlightServerBase):
         def do_action(self, context, action):
             req = json.loads(action.body.to_pybytes())
@@ -582,7 +615,10 @@ def _make_flight_server(host: str, base_dir: str):
             if out:
                 yield flight.Result(pa.py_buffer(bytes(out)))
 
-    return _ShuffleFlightServer(_grpc_location(host, 0))
+    return _ShuffleFlightServer(
+        _grpc_location(host, 0),
+        middleware={"ray_token_auth": _TokenAuthMiddlewareFactory()},
+    )
 
 
 @ray.remote(num_cpus=0, max_restarts=-1, max_task_retries=-1)
@@ -752,8 +788,12 @@ def _stream_members_flight(
     host, port, _incarnation = endpoint
     sources = [(m.path, m.ranges) for m in members]
     body = json.dumps({"s": sources}).encode("utf-8")
+    headers = get_auth_headers_if_auth_enabled({})
+    options = flight.FlightCallOptions(
+        headers=[(k.encode(), v.encode()) for k, v in headers.items()]
+    )
     with flight.connect(_grpc_location(host, port)) as client:
-        for result in client.do_action(flight.Action("fetch", body)):
+        for result in client.do_action(flight.Action("fetch", body), options):
             sink.write(result.body)
 
 
@@ -778,6 +818,9 @@ def _fetch_from_file_server(
       * ``FlightInternalError`` and any other transport ``FlightError``.
 
     Terminal (propagate without retry):
+      * ``flight.FlightUnauthenticatedError`` -- the server rejected the token,
+        or has token auth off and refused a call that carried one.
+        Raised as ``AuthenticationError``; an auth rejection is final.
       * ``flight.FlightServerError`` -- server alive but refused the request
         (missing/unreadable file, server-side OSError, or bug). It IS a
         FlightError, so it is re-raised ahead of the broad catch.
@@ -841,6 +884,10 @@ def _fetch_from_file_server(
         try:
             _stream_members_flight(endpoint, members, out_file_obj)
             return
+        except flight.FlightUnauthenticatedError as e:
+            # Pass the server's reason through: a wrong token, or auth off on
+            # the server.
+            raise AuthenticationError(str(e)) from e
         except flight.FlightServerError:
             raise  # terminal: server alive, refused the request (see docstring)
         except flight.FlightError as e:
