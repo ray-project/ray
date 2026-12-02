@@ -19,6 +19,11 @@ loop's dispatch model:
 - **Deadlock escape hatch.** ``relieve_output_limit_deadlock`` runs on an
   adaptive interval and raises one stuck operator's output limit (see
   ``output_limit_escape_hatch``).
+- **No busy-spin.** Like the standard loop, a step that had nothing to wait on
+  and read, launched nothing and left nothing to pull ends with a bounded wait
+  on ``_scheduler_wakeup``, which consumer activity and shutdown cut short.
+  An escape-hatch upgrade counts as progress. Changes nothing signals (sizer
+  ticks, cluster resources) are picked up when the wait times out.
 """
 
 from __future__ import annotations
@@ -37,7 +42,11 @@ from ray.data._internal.cluster_autoscaler.resource_utilization_gauge import (
     RollingLogicalUtilizationGauge,
 )
 from ray.data._internal.execution.streaming_executor import StreamingExecutor
-from ray.data._internal.execution.streaming_executor_state import OpState, Topology
+from ray.data._internal.execution.streaming_executor_state import (
+    CompletedTasks,
+    OpState,
+    Topology,
+)
 from ray.data._internal.experimental.execution.actor_only_metrics import (
     ActorOnlyMetrics,
 )
@@ -80,6 +89,8 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
     # Set (under ``_shutdown_lock``) by the one shutdown call that runs the
     # final metrics flush and bank finalize.
     _finalize_claimed: bool = False
+    # Whether this step's escape hatch raised an output limit.
+    _escape_hatch_relieved: bool = False
 
     @override
     def _create_cluster_autoscaler(self) -> ClusterAutoscaler:
@@ -141,6 +152,11 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         assert self._sizer is not None
         assert self._actor_only_metrics is not None
 
+        # Clear before anything reads consumer state (consumed blocks, output
+        # queues), so consumer activity from here on cuts the end-of-step wait
+        # short.
+        self._scheduler_wakeup.clear()
+
         # One cluster read for this whole step, shared by the bank and the
         # sizer, so they never disagree about capacity within a step.
         cluster_view = self._resource_reporter.get_cluster_view(
@@ -149,16 +165,16 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._resource_bank.set_node_view(node_view=cluster_view.reserved_by_node)
         self._resource_bank.drain_consumed_blocks()
 
-        num_errored_blocks = process_completed_tasks(
+        completed = process_completed_tasks(
             topology=topology,
             max_errored_blocks=self._max_errored_blocks,
             metadata_fetcher=self._metadata_fetcher,
         )
         if self._max_errored_blocks > 0:
-            self._max_errored_blocks -= num_errored_blocks
-        self._num_errored_blocks += num_errored_blocks
+            self._max_errored_blocks -= completed.num_errored_blocks
+        self._num_errored_blocks += completed.num_errored_blocks
 
-        self._maybe_run_escape_hatch()
+        self._escape_hatch_relieved = self._maybe_run_escape_hatch()
 
         self._sizer.perform_sizing_decision(
             cluster_view=cluster_view,
@@ -169,7 +185,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         self._expire_pending_actors(topology)
 
         self._resource_bank.drain_consumed_blocks()
-        self._launch_tasks()
+        num_launched = self._launch_tasks()
         self._sample_output_backpressure(topology)
 
         self._actor_only_metrics.maybe_update(
@@ -180,7 +196,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         # Node-level autoscaling only; actor-pool sizing belongs to the sizer.
         self._cluster_autoscaler.try_trigger_scaling()
 
-        return self._finalize_scheduling_loop_step(topology)
+        return self._finalize_scheduling_loop_step(topology, completed, num_launched)
 
     @staticmethod
     def _expire_pending_actors(topology: Topology) -> None:
@@ -198,10 +214,25 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
             ):
                 op.actor_pool.release_expired_pending_actors()
 
-    def _maybe_run_escape_hatch(self) -> None:
+    @override
+    def _made_no_progress(
+        self, topology: Topology, completed: CompletedTasks, num_dispatched: int
+    ) -> bool:
+        """Like the standard loop's check, and false after an escape-hatch
+        upgrade: the raised output limit lets the next step read at once."""
+        return not self._escape_hatch_relieved and super()._made_no_progress(
+            topology, completed, num_dispatched
+        )
+
+    def _maybe_run_escape_hatch(self) -> bool:
+        """Relieve one output-limit deadlock if the hatch is due.
+
+        Returns:
+            Whether the hatch raised an operator's output limit.
+        """
         now = time.perf_counter()
         if now - self._last_detection_timestamp < self._idle_detection_interval_s:
-            return
+            return False
         assert self._output_node is not None
         assert self._resource_bank is not None
         assert self._topology is not None
@@ -221,15 +252,19 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                 self.MAX_IDLE_DETECTION_INTERVAL_S, self._idle_detection_interval_s * 2
             )
         self._last_detection_timestamp = now
+        return upgraded_op is not None
 
-    def _launch_tasks(self) -> None:
-        """Launch on every actor-pool operator until each declines."""
+    def _launch_tasks(self) -> int:
+        """Launch on every actor-pool operator until each declines. Returns
+        the number of tasks launched."""
         assert self._topology is not None
+        num_launched = 0
         for op in self._topology:
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue
             while op.can_submit_task():
                 op.launch_task()
+                num_launched += 1
                 now = time.perf_counter()
                 if (
                     now - self._last_progress_refresh_timestamp
@@ -245,6 +280,8 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                 op.has_queued_bundle() and op.actor_pool.num_running_actors() > 0,
                 "ActorAdmission",
             )
+
+        return num_launched
 
     def _sample_output_backpressure(self, topology: Topology) -> None:
         """Classic per-op output-backpressure metric, kept for backwards
