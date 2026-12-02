@@ -181,6 +181,13 @@ def test_delegating_block_builder_converts_mixed_block_types(first):
     expected_ids = [0, 1, 2, 3] if first == "arrow" else [2, 3, 0, 1]
     assert BlockAccessor.for_block(result).to_pandas()["id"].tolist() == expected_ids
 
+    # Blocks passed to `build` directly are converted the same way.
+    builder = DelegatingBlockBuilder()
+    builder.add_block(blocks[0])
+    result = builder.build(additional_blocks=[blocks[1]])
+    assert isinstance(result, expected_type)
+    assert BlockAccessor.for_block(result).to_pandas()["id"].tolist() == expected_ids
+
 
 if __name__ == "__main__":
     import sys

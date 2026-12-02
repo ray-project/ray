@@ -75,6 +75,13 @@ class DelegatingBlockBuilder(BlockBuilder):
                 self._builder.add_block(self._empty_block)
             else:
                 self._builder = ArrowBlockBuilder()
+        block_type = self._inferred_block_type
+        additional_blocks = [
+            block
+            if BlockAccessor.for_block(block).block_type() == block_type
+            else TableBlockAccessor.try_convert_block_type(block, block_type)
+            for block in additional_blocks
+        ]
         return self._builder.build(additional_blocks=additional_blocks)
 
     def num_rows(self) -> int:
