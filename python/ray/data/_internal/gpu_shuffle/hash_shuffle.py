@@ -590,6 +590,7 @@ class GPUShuffleOperator(PhysicalOperator, SubProgressBarMixin):
                 bundle.blocks,
                 schema=bundle.schema.with_metadata(clean_meta or None),
                 owns_blocks=bundle.owns_blocks,
+                _shared_allocation_leases=bundle._shared_allocation_leases,
             )
 
             # Add to the reordering queue keyed by partition_id so output is

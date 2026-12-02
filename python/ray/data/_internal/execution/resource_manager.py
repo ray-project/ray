@@ -12,6 +12,7 @@ from typing import (
     Optional,
 )
 
+import ray
 from ray._common.utils import env_bool, env_float
 from ray.data._internal.execution import create_resource_allocator
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
@@ -88,6 +89,50 @@ class ResourceManager:
     # when `OpResourceAllocator` is not enabled.
     DEFAULT_OBJECT_STORE_MEMORY_LIMIT_FRACTION_NO_RESERVATION = 0.25
 
+    @classmethod
+    def get_retained_input_limit(
+        cls, data_context: DataContext, max_bytes: int, max_fraction: float
+    ) -> int:
+        if not ray.is_initialized():
+            return 0
+        fraction = data_context.override_object_store_memory_limit_fraction
+        if fraction is None:
+            fraction = (
+                cls.DEFAULT_OBJECT_STORE_MEMORY_LIMIT_FRACTION
+                if data_context.op_resource_reservation_enabled
+                else cls.DEFAULT_OBJECT_STORE_MEMORY_LIMIT_FRACTION_NO_RESERVATION
+            )
+        limits = cls._compute_global_limits(
+            data_context.execution_options,
+            ExecutionResources(
+                object_store_memory=ray.cluster_resources().get(
+                    "object_store_memory", 0
+                )
+            ),
+            fraction,
+        )
+        budget = limits.object_store_memory
+        if not math.isfinite(budget) or budget <= 0:
+            return 0
+        return min(max_bytes, int(budget * max_fraction))
+
+    @staticmethod
+    def _compute_global_limits(
+        options: ExecutionOptions,
+        total_resources: ExecutionResources,
+        object_store_fraction: float,
+    ) -> ExecutionResources:
+        total_resources = total_resources.copy(
+            object_store_memory=(
+                total_resources.object_store_memory * object_store_fraction
+            )
+        )
+        return (
+            options.resource_limits.min(total_resources)
+            .subtract(options.exclude_resources)
+            .max(ExecutionResources.zero())
+        )
+
     def __init__(
         self,
         topology: "Topology",
@@ -95,6 +140,9 @@ class ResourceManager:
         get_total_resources: Callable[[], ExecutionResources],
         data_context: DataContext,
         block_ref_counter: BlockRefCounter,
+        *,
+        retained_input_bytes: int = 0,
+        max_retained_input_fraction: float = 0.25,
     ):
         self._topology = topology
         self._options = options
@@ -128,6 +176,9 @@ class ResourceManager:
         self._output_operator = terminal_operator_from_topology(topology)
 
         self._block_ref_counter = block_ref_counter
+        self._retained_input_bytes = retained_input_bytes
+        self._max_retained_input_fraction = max_retained_input_fraction
+        self._retained_budget_initialized = False
 
         self._op_resource_allocator: Optional[
             "OpResourceAllocator"
@@ -293,23 +344,31 @@ class ResourceManager:
         ):
             return self._global_limits
 
-        self._global_limits_last_update_time = time.time()
-        default_limits = self._options.resource_limits
-        exclude = self._options.exclude_resources
-        total_resources = self._get_total_resources()
-        default_mem_fraction = self._object_store_memory_limit_fraction
-        total_resources = total_resources.copy(
-            object_store_memory=total_resources.object_store_memory
-            * default_mem_fraction
-        )
         # Clamp to non-negative because exclude_resources (e.g., training worker
         # CPUs) can exceed the total resources reported by the cluster autoscaler,
         # such as when Ray Train reserves more CPUs than are visible to Ray Data.
-        self._global_limits = (
-            default_limits.min(total_resources)
-            .subtract(exclude)
-            .max(ExecutionResources.zero())
+        limits = self._compute_global_limits(
+            self._options,
+            self._get_total_resources(),
+            self._object_store_memory_limit_fraction,
         )
+        if self._retained_input_bytes:
+            budget = limits.object_store_memory
+            # The coordinator's first async reservation poll returns an empty cache.
+            if (budget > 0 or self._retained_budget_initialized) and (
+                self._retained_input_bytes > budget * self._max_retained_input_fraction
+            ):
+                raise RuntimeError(
+                    f"Retained input ({self._retained_input_bytes} bytes) "
+                    f"exceeds the object-store budget ({budget} bytes) "
+                    "available with consumer working headroom"
+                )
+            self._retained_budget_initialized |= budget > 0
+            limits = limits.copy(
+                object_store_memory=max(0, budget - self._retained_input_bytes)
+            )
+        self._global_limits = limits
+        self._global_limits_last_update_time = time.time()
         return self._global_limits
 
     def get_op_usage(
@@ -453,10 +512,17 @@ class ResourceManager:
           - "cur_map->downstream_map" will return an empty list.
           - "cur_map->limit1->limit2->downstream_map" will return [limit1, limit2].
         """
-        for next_op in op.output_dependencies:
-            if not self.is_op_eligible(next_op):
+        seen = {op}
+
+        def visit(current):
+            for next_op in current.output_dependencies:
+                if next_op in seen or self.is_op_eligible(next_op):
+                    continue
+                seen.add(next_op)
                 yield next_op
-                yield from self._get_downstream_ineligible_ops(next_op)
+                yield from visit(next_op)
+
+        yield from visit(op)
 
     def get_downstream_eligible_ops(
         self, op: PhysicalOperator
@@ -468,11 +534,19 @@ class ResourceManager:
           - "cur_map->downstream_map" will return [downstream_map].
           - "cur_map->limit1->limit2->downstream_map" will return [downstream_map].
         """
-        for next_op in op.output_dependencies:
-            if self.is_op_eligible(next_op):
-                yield next_op
-            else:
-                yield from self.get_downstream_eligible_ops(next_op)
+        seen = {op}
+
+        def visit(current):
+            for next_op in current.output_dependencies:
+                if next_op in seen:
+                    continue
+                seen.add(next_op)
+                if self.is_op_eligible(next_op):
+                    yield next_op
+                else:
+                    yield from visit(next_op)
+
+        yield from visit(op)
 
     def max_task_output_bytes_to_read(self, op: PhysicalOperator) -> Optional[int]:
         if self._op_resource_allocator is not None:
@@ -506,10 +580,8 @@ class ResourceManager:
         for op in last_completed_ops:
             ops_to_exclude.extend(list(self._get_downstream_ineligible_ops(op)))
             ops_to_exclude.append(op)
-
-        completed_ops = list(set(ops_to_exclude))
         completed_ops_usage = ExecutionResources.combine_sum(
-            self.get_op_usage(op) for op in completed_ops
+            self.get_op_usage(op) for op in set(ops_to_exclude)
         )
 
         return completed_ops_usage
@@ -748,15 +820,16 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
         # Reserve `reservation_ratio * global_limits / num_ops` resources for each
         # operator.
-        default_reserved = limits.scale(self._reservation_ratio / (len(eligible_ops)))
+        default_reserved = limits.scale(self._reservation_ratio / len(eligible_ops))
         for index, op in enumerate(eligible_ops):
             # Reserve at least half of the default reserved resources for the outputs.
             # This makes sure that we will have enough budget to pull blocks from the
             # op.
             reserved_for_outputs = ExecutionResources(
-                0, 0, max(default_reserved.object_store_memory / 2, 1)
+                0,
+                0,
+                max(default_reserved.object_store_memory / 2, 1),
             )
-
             reserved_for_tasks = default_reserved.subtract(reserved_for_outputs)
 
             min_resource_usage, max_resource_usage = op.min_max_resource_requirements()

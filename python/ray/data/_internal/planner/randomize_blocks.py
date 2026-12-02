@@ -53,6 +53,7 @@ def generate_randomize_blocks_fn(
                         [BlockEntry(block, meta)],
                         owns_blocks=input_owned,
                         schema=index_to_schema[i],
+                        _shared_allocation_leases=refs[i]._shared_allocation_leases,
                     )
                 )
             return output, {op.name: stats_list}

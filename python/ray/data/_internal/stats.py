@@ -4,7 +4,7 @@ import logging
 import time
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field as dataclass_field, fields
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -21,6 +21,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from ray.data._internal.execution.interfaces import PhysicalOperator
     from ray.data._internal.scheduling_overhead import BucketedSchedulingOverhead
 from uuid import uuid4
 
@@ -43,6 +44,7 @@ from ray.data._internal.execution.interfaces.op_runtime_metrics import (
 from ray.data._internal.metadata_exporter import (
     DataContextMetadata,
     DatasetMetadata,
+    Operator as OperatorMetadata,
     Topology,
     get_dataset_metadata_exporter,
 )
@@ -71,6 +73,151 @@ PrometheusMetricValue = Union[
     DistributionStats,
     None,
 ]
+
+
+@dataclass
+class ExecutionStatsSnapshot:
+    topology: Topology
+    operator_states: Dict[str, Dict[str, Any]]
+    operator_metrics: Dict[str, Dict[str, Any]]
+    per_node_metrics: Optional[Mapping[str, Mapping[str, int | float]]]
+
+    @classmethod
+    def capture(
+        cls,
+        topology: Topology,
+        operator_states: Dict[str, Dict[str, Any]],
+        operators: List["PhysicalOperator"],
+        tags: List[str],
+    ) -> "ExecutionStatsSnapshot":
+        snapshots = {}
+        metrics = []
+        for op, tag in zip(operators, tags):
+            for name, metric in (
+                (tag, op.metrics),
+                *(
+                    (f"{tag}/{phase}", metric)
+                    for phase, metric in op.get_phase_metrics().items()
+                ),
+            ):
+                snapshot = metric.as_dict(include_resource_usage=False)
+                snapshot["obj_store_mem_used"] = 0
+                snapshots[name] = snapshot
+                metrics.append(metric)
+        return cls(
+            topology,
+            operator_states,
+            snapshots,
+            _StatsManager._aggregate_per_node_metrics(metrics),
+        )
+
+
+@dataclass
+class ExecutionStatsContext:
+    """Compose completed phases with the metrics of one active physical plan."""
+
+    phase: Optional[str] = None
+    operator_id_prefix: str = ""
+    start_time: Optional[float] = None
+    elapsed_start_time: Optional[float] = None
+    is_final_phase: bool = True
+    completed: Optional[ExecutionStatsSnapshot] = None
+    input_dependencies: Dict[str, List[str]] = dataclass_field(default_factory=dict)
+    extra_metrics: Dict[str, Any] = dataclass_field(default_factory=dict)
+
+    def compose_topology(self, current: Topology) -> Topology:
+        if self.completed is None:
+            return current
+        for op in current.operators:
+            if op.uuid in self.input_dependencies:
+                op.input_dependencies = self.input_dependencies[op.uuid]
+        return Topology([*self.completed.topology.operators, *current.operators])
+
+    def compose_state(self, current: Dict[str, Any]) -> Dict[str, Any]:
+        if self.completed is not None:
+            current["operators"] = {
+                **self.completed.operator_states,
+                **current["operators"],
+            }
+        return current
+
+    def update_stats(self, stats: "DatasetStats") -> "DatasetStats":
+        if self.elapsed_start_time is not None:
+            stats.time_total_s = time.perf_counter() - self.elapsed_start_time
+        stats.extra_metrics.update(self.extra_metrics)
+        return stats
+
+    def release_completed_resources(self) -> None:
+        if self.completed is not None:
+            for metrics in self.completed.operator_metrics.values():
+                metrics["obj_store_mem_used"] = 0
+
+
+def report_failed_action(stats: "DatasetStats", start_time: float) -> None:
+    from ray.data._internal.stats_summary_actor import report_stats_summary
+
+    stats.time_total_s = time.perf_counter() - start_time
+    report_stats_summary(stats.to_summary())
+
+
+def create_materialization_stats(
+    preparation_stats: "DatasetStats",
+    snapshot: ExecutionStatsSnapshot,
+    *,
+    action_start_time: float,
+    action_start_wall_time: float,
+    preparation_end_time: float,
+    preparation_end_monotonic: float,
+    retained_bytes: int,
+    metadata_entries: int,
+    reader_edges: int,
+    materialized_rows: int,
+    reader_ids: List[str],
+) -> Tuple["DatasetStats", ExecutionStatsContext]:
+    name = f"SharedMaterialization({reader_edges} edges)"
+    stats = DatasetStats(metadata={name: []}, parent=preparation_stats, base_name=name)
+    preparation_time = preparation_end_monotonic - action_start_time
+    stats.extra_metrics = {
+        "preparation_time_s": preparation_time,
+        "retained_bytes": retained_bytes,
+        "metadata_entries": metadata_entries,
+        "reader_edges": reader_edges,
+        "active_reader_edges": len(reader_ids),
+        "materialized_rows": materialized_rows,
+    }
+    for op in snapshot.topology.operators:
+        op.state = DatasetState.FINISHED.name
+    boundary = OperatorMetadata(
+        name=name,
+        id="materialization_boundary",
+        uuid=uuid4().hex,
+        input_dependencies=[snapshot.topology.operators[-1].id],
+        execution_start_time=action_start_wall_time,
+        execution_end_time=preparation_end_time,
+        state=DatasetState.FINISHED.name,
+        args=dict(stats.extra_metrics),
+    )
+    snapshot.topology.operators.append(boundary)
+    snapshot.operator_states[boundary.id] = {
+        "name": name,
+        "state": DatasetState.FINISHED.name,
+        "progress": 1,
+        "total": 1,
+        "total_rows": materialized_rows,
+        "queued_blocks": 0,
+    }
+    snapshot.operator_metrics[boundary.id] = {
+        "obj_store_mem_used": retained_bytes,
+        "row_outputs_taken": materialized_rows,
+    }
+    return stats, ExecutionStatsContext(
+        phase="consumer",
+        start_time=action_start_wall_time,
+        elapsed_start_time=action_start_time,
+        completed=snapshot,
+        input_dependencies={reader_id: [boundary.id] for reader_id in reader_ids},
+        extra_metrics={"action_preparation_time_s": preparation_time},
+    )
 
 
 def _create_prometheus_metric(
@@ -894,8 +1041,11 @@ class _StatsActor:
         operator_tags: List[str],
         topology: Topology,
         data_context: DataContextMetadata,
+        start_time: Optional[float] = None,
     ):
-        start_time = time.time()
+        preserve_execution_start = start_time is not None
+        if start_time is None:
+            start_time = time.time()
         self.datasets[dataset_tag] = {
             "job_id": job_id,
             "state": DatasetState.PENDING.name,
@@ -914,6 +1064,8 @@ class _StatsActor:
                 for operator in operator_tags
             },
         }
+        if preserve_execution_start:
+            self.datasets[dataset_tag]["_preserve_execution_start"] = True
         if self._metadata_exporter is not None:
             self.dataset_metadatas[dataset_tag] = DatasetMetadata(
                 job_id=job_id,
@@ -1001,7 +1153,11 @@ class _StatsActor:
         updated_dataset_metadata = copy.deepcopy(dataset_metadata)
         updated_dataset_metadata.state = new_state
         if new_state == DatasetState.RUNNING.name:
-            updated_dataset_metadata.execution_start_time = update_time
+            updated_dataset_metadata.execution_start_time = (
+                dataset_metadata.start_time
+                if self.datasets.get(dataset_id, {}).get("_preserve_execution_start")
+                else update_time
+            )
         elif new_state in (DatasetState.FINISHED.name, DatasetState.FAILED.name):
             updated_dataset_metadata.execution_end_time = update_time
             # Update metadata of running operators
@@ -1154,6 +1310,10 @@ class _StatsManager:
         operator_tags: List[str],
         state: Dict[str, Any],
         phase_metrics: Optional[Dict[str, Dict[str, OpRuntimeMetrics]]] = None,
+        extra_operator_metrics: Optional[Mapping[str, Dict[str, Any]]] = None,
+        extra_per_node_metrics: Optional[
+            Mapping[str, Mapping[str, int | float]]
+        ] = None,
     ):
         """Push operator metrics, plus per-phase metrics keyed by operator tag
         then phase name, to the stats actor."""
@@ -1170,6 +1330,16 @@ class _StatsManager:
                 op_metrics_dicts.append(phase.as_dict(include_resource_usage=False))
                 tags.append(f"{tag}/{name}")
         per_node_metrics = _StatsManager._aggregate_per_node_metrics(per_node_sources)
+        for tag, metrics in (extra_operator_metrics or {}).items():
+            op_metrics_dicts.append(metrics)
+            tags.append(tag)
+        if extra_per_node_metrics:
+            combined = defaultdict(lambda: defaultdict(int))
+            for source in (per_node_metrics or {}, extra_per_node_metrics):
+                for node_id, metrics in source.items():
+                    for key, value in metrics.items():
+                        combined[node_id][key] += value
+            per_node_metrics = combined
         args = (
             dataset_tag,
             op_metrics_dicts,
@@ -1205,6 +1375,7 @@ class _StatsManager:
         operator_tags: List[str],
         topology: Topology,
         data_context: DataContext,
+        start_time: Optional[float] = None,
     ):
         """Register a dataset with the stats actor.
 
@@ -1213,17 +1384,20 @@ class _StatsManager:
             operator_tags: List of operator tags
             topology: Optional Topology representing the DAG structure to export
             data_context: The DataContext attached to the dataset
+            start_time: Optional action start time shared by sequential executions.
         """
         # Convert DataContext to DataContextMetadata before serialization to avoid
         # module dependency issues during Ray's cloudpickle serialization.
         data_context = DataContextMetadata.from_data_context(data_context)
 
+        kwargs = {} if start_time is None else {"start_time": start_time}
         get_or_create_stats_actor().register_dataset.remote(
             ray.get_runtime_context().get_job_id(),
             dataset_tag,
             operator_tags,
             topology,
             data_context,
+            **kwargs,
         )
 
     @staticmethod

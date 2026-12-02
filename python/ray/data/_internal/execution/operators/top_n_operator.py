@@ -246,7 +246,16 @@ class TopNMergeOperator(InternalQueueOperatorMixin, PhysicalOperator):
             )
             self._metrics.on_task_submitted(
                 task_index,
-                RefBundle(tuple(entries), owns_blocks=False, schema=None),
+                RefBundle(
+                    tuple(entries),
+                    owns_blocks=False,
+                    schema=None,
+                    _shared_allocation_leases=tuple(
+                        lease
+                        for bundle in self._merge.inputs
+                        for lease in bundle._shared_allocation_leases
+                    ),
+                ),
                 task_id=self._merge.task.get_task_id(),
             )
             self._next_task_index += 1

@@ -102,6 +102,7 @@ def plan_input_data_op(
     return InputDataBuffer(
         data_context,
         input_data=logical_op.input_data,
+        name=logical_op._name or "Input",
     )
 
 

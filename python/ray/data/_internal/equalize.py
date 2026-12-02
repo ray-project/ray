@@ -55,10 +55,16 @@ def _equalize(
     # phase 2: based on the num rows needed for each shaved split, split the leftovers
     # in the shape that exactly matches the rows needed.
     schema = _take_first_non_empty_schema(bundle.schema for bundle in per_split_bundles)
+    leases = tuple(
+        lease
+        for bundle in per_split_bundles
+        for lease in bundle._shared_allocation_leases
+    )
     leftover_bundle = RefBundle(
         [BlockEntry(b, m) for b, m in leftovers],
         owns_blocks=owned_by_consumer,
         schema=schema,
+        _shared_allocation_leases=leases,
     )
     leftover_splits = _split_leftovers(leftover_bundle, per_split_needed_rows)
 
@@ -78,6 +84,7 @@ def _equalize(
                 [BlockEntry(b, m) for b, m in split],
                 owns_blocks=owned_by_consumer,
                 schema=schema,
+                _shared_allocation_leases=leases,
             )
         )
     return equalized_ref_bundles

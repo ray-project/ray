@@ -487,6 +487,10 @@ class ReadFiles(
         return Filter(predicate_expr=residual_unpushed, input_dependencies=[new_op])
 
 
+def _no_file_shuffle():
+    return None
+
+
 @dataclass(frozen=True, repr=False, eq=False)
 class ListFiles(LogicalOperator, SourceOperator):
     """Logical source op that lists files and yields ``FileManifest`` blocks.
@@ -513,8 +517,10 @@ class ListFiles(LogicalOperator, SourceOperator):
     # A factory (not a stored config) so the shuffle seed is re-sampled
     # per execution when the config asks for it.
     shuffle_config_factory: Callable[[], Optional["FileShuffleConfig"]] = field(
-        default=lambda: None
+        default=_no_file_shuffle
     )
+    # None means that the listing's shuffle behavior is unknown.
+    has_file_shuffle: Optional[bool] = None
     # Pushed-down read constraints, populated by the optimizer rules
     # (``predicate_pushdown`` / ``projection_pushdown`` / ``limit_pushdown``).
     # A metadata-aware indexer (the Parquet ``FooterFileIndexer``) uses them to
