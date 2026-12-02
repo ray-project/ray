@@ -157,6 +157,8 @@ class _PendingActorInfo:
     target_node_id: Optional[NodeIdStr]
     # When the actor was added as pending; drives the expiry watchdog.
     created_at: float = field(default_factory=time.time)
+    # Last expiry check that found the worker running __init__; restarts the clock.
+    last_seen_initializing: Optional[float] = None
 
 
 @dataclass

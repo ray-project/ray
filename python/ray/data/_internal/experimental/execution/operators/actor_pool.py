@@ -42,6 +42,7 @@ import time
 from collections import Counter, defaultdict
 from typing import (
     AbstractSet,
+    Any,
     Callable,
     DefaultDict,
     Dict,
@@ -55,6 +56,7 @@ from typing import (
 from typing_extensions import override
 
 import ray
+import ray._private.state
 from ray import ObjectRef
 from ray.actor import ActorHandle
 from ray.data._internal.actor_autoscaler import AutoscalingActorPool
@@ -108,6 +110,19 @@ from ray.util.scheduling_strategies import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _actor_is_initializing(actor_id: ActorId) -> bool:
+    """Whether a pending actor's worker process has started and is running
+    ``__init__``. GCS reports ``PENDING_CREATION`` both before and during
+    ``__init__``; only a started worker has a pid."""
+    try:
+        info: Dict[str, Any] = ray._private.state.state.actor_table(actor_id)
+    except Exception:
+        # A failed lookup must not fail the dataset; the actor expires as before.
+        logger.debug("GCS lookup for pending actor %s failed", actor_id, exc_info=True)
+        return False
+    return info.get("State") == "PENDING_CREATION" and int(info.get("Pid") or 0) > 0
 
 
 class _ExperimentalActorPool(AutoscalingActorPool):
@@ -915,7 +930,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         del self._actor_to_id[actor]
 
     def release_expired_pending_actors(
-        self, expiry_s: float = PENDING_ACTOR_EXPIRY_S, now: Optional[float] = None
+        self,
+        expiry_s: Optional[float] = None,
+        now: Optional[float] = None,
+        is_initializing: Callable[[ActorId], bool] = _actor_is_initializing,
     ) -> int:
         """Release pending actors older than ``expiry_s``, returning the count.
 
@@ -925,13 +943,25 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         The handle is force-killed: a never-ready actor cannot be gracefully
         released. The freed claim lets the caller re-place the actor with
         current cluster information.
+
+        An actor whose worker is still running ``__init__`` (a large model
+        load) is not stuck, so it gets another ``expiry_s`` instead.
         """
+        expiry_s = PENDING_ACTOR_EXPIRY_S if expiry_s is None else expiry_s
         now = time.time() if now is None else now
-        expired = [
-            ready_ref
-            for ready_ref, info in self._pending_actor_info.items()
-            if now - info.created_at > expiry_s
-        ]
+        expired = []
+        for ready_ref, info in self._pending_actor_info.items():
+            clock_start = (
+                info.created_at
+                if info.last_seen_initializing is None
+                else info.last_seen_initializing
+            )
+            if now - clock_start <= expiry_s:
+                continue
+            if is_initializing(info.actor_id):
+                info.last_seen_initializing = now
+                continue
+            expired.append(ready_ref)
         for ready_ref in expired:
             actor = self._pending_actors.pop(ready_ref)
             info = self._pending_actor_info.pop(ready_ref)

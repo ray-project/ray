@@ -226,26 +226,12 @@ def test_output_backpressure_does_not_busy_spin(
     assert sorted(ids) == list(range(100))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="A pending actor expires on a clock started at creation, so an "
-    "autoscaled actor whose __init__ outlasts the expiry is re-placed forever. "
-    "The pool then always has a pending actor, which turns off the backpressure "
-    "hatch, and the running actor's blocked tasks never finish.",
-)
 def test_autoscaled_actor_whose_init_outlasts_pending_expiry_is_not_killed(
     ray_start_10_cpus_shared: "BaseContext", monkeypatch, caplog, propagate_logs
 ) -> None:
-    from ray.data._internal.experimental.execution.operators.actor_pool import (
-        _ExperimentalActorPool,
-    )
+    from ray.data._internal.experimental.execution.operators import actor_pool
 
-    # The expiry is bound as a default argument at import, so shorten it there.
-    monkeypatch.setattr(
-        _ExperimentalActorPool.release_expired_pending_actors,
-        "__defaults__",
-        (1.0, None),
-    )
+    monkeypatch.setattr(actor_pool, "PENDING_ACTOR_EXPIRY_S", 1.0)
     # Startup waits for the min actor before the scheduling loop runs, so only
     # the actor the sizer adds afterwards is exposed to the expiry.
     ds = _items(20).map_batches(
