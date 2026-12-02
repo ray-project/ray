@@ -1199,6 +1199,19 @@
           runtime_env:
             RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
 
+    # Output consumed as it is produced instead of materialized, so the
+    # reduce runs as wide as the cluster allows.
+    - __suffix__: disk_streaming
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+      run:
+        timeout: 10800
+        script: >
+          python random_shuffle_benchmark.py --sort --consume
+          --num-partitions=1000 --partition-size=1e9
+
 
 #######################
 # Batch inference tests
