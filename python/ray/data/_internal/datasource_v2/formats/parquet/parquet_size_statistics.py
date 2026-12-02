@@ -386,48 +386,22 @@ class _CompactReader:
         finally:
             self._pos = start
 
-    def _jump(self, footer: bytes, metadata: "FileMetaData", row_group: int) -> None:
-        """Move to where ``row_group`` starts, from anywhere before it.
-
-        A row group's bytes don't say how long they are, so the walk can't step
-        over one. But the row group before ends with its total_byte_size and its
-        num_rows, which PyArrow reports too: search for those, and take the first
-        place followed by a row group whose first leaf starts at the right offset.
-        """
-        before = metadata.row_group(row_group - 1)
-        ending = (
-            _NEXT_FIELD_I64
-            + _zigzag_varint(before.total_byte_size)
-            + _NEXT_FIELD_I64
-            + _zigzag_varint(before.num_rows)
-        )
-        first_page = metadata.row_group(row_group).column(0).data_page_offset
-        found = self._pos
-        while True:
-            found = footer.find(ending, found)
-            if found < 0:
-                raise _ThriftDesync(f"row group {row_group} not found")
-            self._pos = found + len(ending)
-            try:
-                # The rest of the row group before, then the one wanted.
-                self._skip_struct()
-                if self._first_data_page_offset() == first_page:
-                    return
-            except (IndexError, _ThriftDesync):
-                pass
-            found += 1
-
     def _row_groups(
-        self, metadata: "FileMetaData", count: int, wanted: Collection[int]
+        self, metadata: "FileMetaData", count: int, rg_ids_to_read: Collection[int]
     ) -> List[List[Optional[LeafSizeStats]]]:
-        """``wanted``'s row groups of the ``count`` starting here; the others are
-        left empty."""
+        """The row groups ``rg_ids_to_read`` of the ``count`` starting here; the
+        others are left empty."""
         stats: List[List[Optional[LeafSizeStats]]] = [[] for _ in range(count)]
         footer = bytes(self._buf)
         here = 0  # the row group the reader stands at the start of
-        for row_group in sorted(wanted):
+        for row_group in sorted(rg_ids_to_read):
             if row_group != here:
-                self._jump(footer, metadata, row_group)
+                self._pos = _find_row_group(
+                    footer=footer,
+                    start=self._pos,
+                    metadata=metadata,
+                    row_group=row_group,
+                )
             stats[row_group] = self._row_group()
             here = row_group + 1
         return stats
@@ -435,18 +409,19 @@ class _CompactReader:
     def read(
         self,
         metadata: Optional["FileMetaData"] = None,
-        wanted: Optional[Collection[int]] = None,
+        rg_ids_to_read: Optional[Collection[int]] = None,
     ) -> List[List[Optional[LeafSizeStats]]]:
-        """``SizeStatistics`` by ``[row_group][leaf]``. Given ``wanted`` row groups
-        of ``metadata``, only theirs: the others are empty and aren't walked."""
+        """``SizeStatistics`` by ``[row_group][leaf]``. Given ``rg_ids_to_read``,
+        row groups of ``metadata``, only theirs: the others are empty and aren't
+        walked."""
         stats: List[List[Optional[LeafSizeStats]]] = []
         for field in self._fields():
             if field.id == _FILE_META_ROW_GROUPS and field.type == _LIST:
                 count = self._list_header().count
-                if wanted is not None and metadata is not None:
+                if rg_ids_to_read is not None and metadata is not None:
                     start = self._pos
                     try:
-                        return self._row_groups(metadata, count, wanted)
+                        return self._row_groups(metadata, count, rg_ids_to_read)
                     except (IndexError, _ThriftDesync):
                         # A row group wasn't found: walk them all.
                         self._pos = start
@@ -458,6 +433,42 @@ class _CompactReader:
         if self._pos != len(self._buf):
             raise _ThriftDesync("bytes left after the footer")
         return stats
+
+
+def _find_row_group(
+    footer: bytes, start: int, metadata: "FileMetaData", row_group: int
+) -> int:
+    """The position in ``footer`` where ``row_group`` starts, searched for from
+    ``start``, anywhere before it.
+
+    A row group's bytes don't say how long they are, so the walk can't step
+    over one. But the row group before ends with its total_byte_size and its
+    num_rows, which PyArrow reports too: search for those, and take the first
+    place followed by a row group whose first leaf starts at the right offset.
+    """
+    before = metadata.row_group(row_group - 1)
+    ending = (
+        _NEXT_FIELD_I64
+        + _zigzag_varint(before.total_byte_size)
+        + _NEXT_FIELD_I64
+        + _zigzag_varint(before.num_rows)
+    )
+    first_page = metadata.row_group(row_group).column(0).data_page_offset
+    reader = _CompactReader(footer)
+    found = start
+    while True:
+        found = footer.find(ending, found)
+        if found < 0:
+            raise _ThriftDesync(f"row group {row_group} not found")
+        reader._pos = found + len(ending)
+        try:
+            # The rest of the row group before, then the one searched for.
+            reader._skip_struct()
+            if reader._first_data_page_offset() == first_page:
+                return reader._pos
+        except (IndexError, _ThriftDesync):
+            pass
+        found += 1
 
 
 def footer_bytes(metadata: "FileMetaData") -> Optional[memoryview]:
@@ -479,16 +490,16 @@ def footer_bytes(metadata: "FileMetaData") -> Optional[memoryview]:
 
 
 def read_footer_stats(
-    metadata: "FileMetaData", row_groups: Optional[Collection[int]] = None
+    metadata: "FileMetaData", rg_ids_to_read: Optional[Collection[int]] = None
 ) -> Optional[List[List[Optional[LeafSizeStats]]]]:
     """Each leaf's ``SizeStatistics`` by ``[row_group][leaf]``, or ``None`` when the
     footer can't be read or its row-group or leaf counts come out wrong. Given
-    ``row_groups``, the other row groups may be empty."""
+    ``rg_ids_to_read``, the other row groups may be empty."""
     buf = footer_bytes(metadata)
     if buf is None:
         return None
     try:
-        stats = _CompactReader(buf).read(metadata, row_groups)
+        stats = _CompactReader(buf).read(metadata, rg_ids_to_read)
         num_columns = metadata.num_columns
         num_row_groups = metadata.num_row_groups
     except Exception as exc:
@@ -503,7 +514,7 @@ def read_footer_stats(
 
     if len(stats) != num_row_groups:
         return None
-    read = range(num_row_groups) if row_groups is None else row_groups
-    if any(len(stats[row_group]) != num_columns for row_group in read):
+    rg_ids = range(num_row_groups) if rg_ids_to_read is None else rg_ids_to_read
+    if any(len(stats[rg_id]) != num_columns for rg_id in rg_ids):
         return None
     return stats

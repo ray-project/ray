@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -22,6 +22,7 @@ import pyarrow.fs as pafs
 from pyarrow.parquet import ColumnSchema, FileMetaData, ParquetSchema, RowGroupMetaData
 
 import ray
+from ray._common.utils import env_float, env_integer
 from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
@@ -87,23 +88,6 @@ class ChunkedFile:
     row_groups: Tuple[FileChunk, ...]
 
 
-def _get_prefix_matches(path: str, names: set[str]) -> set[str]:
-    """Return the names that ``path`` equals or is nested under.
-
-    A leaf matches a name outright (a flat column, whose *name* may itself
-    contain dots -- ``sepal.length`` is a real one), or as a descendant of it
-    (``outer.a`` under ``outer``). Splitting the leaf on ``.`` and comparing the
-    first segment gets the nested case right and the dotted-flat-name case
-    silently wrong, so match the whole path first.
-    """
-    return {n for n in names if path == n or path.startswith(f"{n}.")}
-
-
-def _leaf_matches(leaf_path: str, names: set[str]) -> bool:
-    """Whether a Parquet leaf belongs to any of ``names``."""
-    return bool(_get_prefix_matches(leaf_path, names))
-
-
 def _column_leaves(
     columns: list[ColumnSchema], names: Iterable[str]
 ) -> dict[str, list[int]]:
@@ -112,6 +96,8 @@ def _column_leaves(
     for leaf_idx, column in enumerate(columns):
         # A leaf belongs to the longest of its path's dotted prefixes in ``names``,
         # once: a flat ``user.id`` beside a ``user`` column is ``user.id``'s alone.
+        # A flat column's name may itself hold dots (``sepal.length``), so the
+        # whole path is tried first.
         parts = column.path.split(".")
         for end in range(len(parts), 0, -1):
             indices = leaves.get(".".join(parts[:end]))
@@ -144,7 +130,7 @@ def _names_in_file(
 class _FileSizing(NamedTuple):
     """What sizing a file's row groups needs, resolved once per file."""
 
-    size: int  # of the file on disk
+    file_size: int | None  # the file's bytes on disk, if the filesystem knows
     columns: list[ColumnSchema]  # every leaf, by leaf index
     leaf_indices: list[int]  # the leaves a read task decodes
     column_leaves: list[list[int]]  # each column read, in PyArrow's order, as leaves
@@ -160,42 +146,78 @@ class _FileSizing(NamedTuple):
     read: Read  # the columns it appends
 
 
-# What a row group's leaves the estimator doesn't model add to its decoded size,
-# and so to its peak: this many times their uncompressed bytes, and never less
-# than the floor.
-_UNMODELLED_RATIO = 4
-_UNMODELLED_MIN_BYTES = 12 << 20
+@dataclass(frozen=True)
+class RowGroupSizingConfig:
+    """The knobs of sizing a file's row groups from its footer. Each defaults to its
+    environment variable, read where the config is built: on the driver."""
 
-# Sizing a row group from the footer takes about 10 microseconds a leaf. A file
-# with more column chunks to size than this has only its first, middle and last
-# row groups sized, and the rest scaled from those three.
-_MAX_SIZED_COLUMN_CHUNKS = 1000
-# A scaled row group may hold longer values than the sized ones, so it leans high.
-_SCALED_FACTOR = 1.25
+    # What a row group's unestimated leaves, those the estimator doesn't model, add
+    # to its decoded size, and so to its peak: this many times their uncompressed
+    # bytes, and never less than the floor.
+    unestimated_ratio: float = dataclass_field(
+        default_factory=lambda: env_float("RAY_DATA_PARQUET_UNESTIMATED_RATIO", 4.0)
+    )
+    unestimated_min_bytes: int = dataclass_field(
+        default_factory=lambda: env_integer(
+            "RAY_DATA_PARQUET_UNESTIMATED_MIN_BYTES", 12 << 20
+        )
+    )
+    # Sizing a row group from the footer takes about 10 microseconds a leaf. A file
+    # with more column chunks to size than this has only its first, middle and last
+    # row groups sized, and the rest scaled from those three.
+    max_sized_column_chunks: int = dataclass_field(
+        default_factory=lambda: env_integer(
+            "RAY_DATA_PARQUET_MAX_SIZED_COLUMN_CHUNKS", 1000
+        )
+    )
+    # A scaled row group may hold longer values than the sized ones, so it leans high.
+    scaled_size_factor: float = dataclass_field(
+        default_factory=lambda: env_float("RAY_DATA_PARQUET_SCALED_SIZE_FACTOR", 1.25)
+    )
 
 
-def _row_groups_to_size(rg_ids: list[int], num_leaves: int) -> list[int]:
+class _RowGroupSizes(NamedTuple):
+    """A row group's estimated decoded and peak bytes, and the part of each it pays
+    whatever its rows."""
+
+    decoded: int
+    peak: int
+    fixed_decoded: int
+    fixed_peak: int
+
+
+def _row_groups_to_size(
+    rg_ids: list[int], num_leaves: int, max_sized_column_chunks: int
+) -> list[int]:
     """The row groups sized from the footer; the others are scaled from them."""
-    if num_leaves * len(rg_ids) <= _MAX_SIZED_COLUMN_CHUNKS:
+    if num_leaves * len(rg_ids) <= max_sized_column_chunks:
         return rg_ids
     return sorted({rg_ids[0], rg_ids[(len(rg_ids) - 1) // 2], rg_ids[-1]})
 
 
 class _SizedRates:
     """The most a file's sized row groups decode to and peak at, per row and per
-    stored byte, and the least any peaks above its decoded bytes."""
+    stored byte, and the least any peaks above its decoded bytes. The rates leave
+    out the fixed part of the sizes, which a row group pays whatever its rows."""
 
-    def __init__(self):
+    def __init__(self, scaled_size_factor: float):
+        self._scaled_size_factor = scaled_size_factor
         self._decoded_per_row = self._decoded_per_byte = 0.0
         self._peak_per_row = self._peak_per_byte = 0.0
+        self._fixed_decoded = self._fixed_peak = 0
         self._least_overhead = math.inf
 
     def add(
-        self, row_group: RowGroupMetaData, uncompressed: int, decoded: int, peak: int
+        self, row_group: RowGroupMetaData, uncompressed: int, sizes: _RowGroupSizes
     ) -> None:
         """Count a sized row group, whose read leaves are ``uncompressed`` bytes."""
         rows = max(row_group.num_rows, 1)
         stored = max(row_group.total_byte_size, 1)
+        self._least_overhead = min(self._least_overhead, sizes.peak - sizes.decoded)
+        self._fixed_decoded = max(self._fixed_decoded, sizes.fixed_decoded)
+        self._fixed_peak = max(self._fixed_peak, sizes.fixed_peak)
+        decoded = sizes.decoded - sizes.fixed_decoded
+        peak = sizes.peak - sizes.fixed_peak
         self._decoded_per_row = max(self._decoded_per_row, decoded / rows)
         # No less than the uncompressed bytes, so a scaled row group isn't sized
         # under them either.
@@ -204,31 +226,32 @@ class _SizedRates:
         )
         self._peak_per_row = max(self._peak_per_row, peak / rows)
         self._peak_per_byte = max(self._peak_per_byte, peak / stored)
-        self._least_overhead = min(self._least_overhead, peak - decoded)
 
     def sizes(self, row_group: RowGroupMetaData) -> tuple[int, int]:
-        """The decoded and peak bytes of a row group not sized itself: the larger
-        of what its rows and its stored bytes give at the sized row groups' rates.
-        A peak's fixed part doesn't shrink with the row group."""
+        """The decoded and peak bytes of a row group not sized itself."""
         rows, stored = row_group.num_rows, row_group.total_byte_size
-        decoded = math.ceil(
-            _SCALED_FACTOR
+        decoded = self._fixed_decoded + math.ceil(
+            self._scaled_size_factor
             * max(self._decoded_per_row * rows, self._decoded_per_byte * stored)
         )
-        peak = _SCALED_FACTOR * max(
+        peak = self._fixed_peak + self._scaled_size_factor * max(
             self._peak_per_row * rows, self._peak_per_byte * stored
         )
         return decoded, math.ceil(max(peak, decoded + self._least_overhead))
 
 
-def _unmodelled_bytes(
-    row_group: RowGroupMetaData, leaf_indices: Collection[int]
-) -> int:
-    """The charge for ``leaf_indices``, the leaves of ``row_group`` left unsized."""
-    uncompressed = sum(
-        row_group.column(leaf_idx).total_uncompressed_size for leaf_idx in leaf_indices
-    )
-    return max(_UNMODELLED_MIN_BYTES, _UNMODELLED_RATIO * uncompressed)
+# The files' leaf profiles a reader keeps: a dataset's files mostly share a schema.
+_MAX_KEPT_PROFILES = 8
+
+
+class _KeptProfiles(NamedTuple):
+    """What ``build_leaf_profiles`` returned for these arguments."""
+
+    parquet_schema: ParquetSchema
+    created_by: str
+    pinned_schema: pa.Schema | None
+    format_kwargs: dict
+    profiles: list[LeafProfile | None] | None
 
 
 # Half floats are the odd one out: they ride on FIXED_LEN_BYTE_ARRAY, which
@@ -288,6 +311,8 @@ class FooterReader:
         format_kwargs: dict | None = None,
         read_schema: pa.Schema | None = None,
         synthesized_columns: Collection[str] = (),
+        sizing_config: RowGroupSizingConfig | None = None,
+        decode_threads: int = READER_CPU_COUNT,
         column_field_ids: Mapping[str, int] | None = None,
     ):
         from ray.data.context import DEFAULT_RETRIED_IO_ERRORS
@@ -362,6 +387,9 @@ class FooterReader:
         # synthesize. They append its columns a file lacks.
         self.read_schema = read_schema
         self.synthesized_columns = frozenset(synthesized_columns)
+        self.sizing_config = sizing_config or RowGroupSizingConfig()
+        # The CPU threads a read task decodes on; 0 or less is a thread a column.
+        self.decode_threads = decode_threads
         # The Parquet field id of each column read. When given, a file's columns
         # are matched to the read's by id, so a file written before a column was
         # renamed is still sized. The predicate's columns aren't matched this way.
@@ -374,6 +402,9 @@ class FooterReader:
             tuple[frozenset[str], tuple[str, ...] | None],
             tuple[pa.Schema | None, dict],
         ] = {}
+        # The last few ``_leaf_profiles``. The footer threads only ever swap in a
+        # new list, so they need no lock.
+        self._kept_profiles: list[_KeptProfiles] = []
 
     def _partition_values(self, path: str) -> dict[str, Any]:
         """``path``'s partition values, as the read tasks parse them."""
@@ -386,11 +417,12 @@ class FooterReader:
     ) -> tuple[pa.Schema | None, dict]:
         """The schema a read task casts a file's batches to, ``None`` if to none, and
         the ``ParquetFileFormat`` kwargs it passes, for a file with these values."""
-        partition_keys: frozenset[str] = frozenset()
-        if self.partitioning is not None:
-            partition_keys = frozenset(
-                self.partitioning.field_names or partition_values
-            )
+        # A layout that names no fields, or a listing that brought the values
+        # itself, has the file's own keys.
+        field_names = (
+            None if self.partitioning is None else self.partitioning.field_names
+        )
+        partition_keys = frozenset(field_names or partition_values)
         key = (
             partition_keys,
             None if read_schema is None else tuple(read_schema.names),
@@ -402,21 +434,53 @@ class FooterReader:
                 partition_keys=partition_keys,
                 synthesized_columns=self.synthesized_columns,
             )
-            kwargs = read_format_kwargs(
-                kwargs=self.format_kwargs, casts=schema is not None
-            )
+            kwargs = read_format_kwargs(kwargs=self.format_kwargs, pinned_schema=schema)
             pin = self._pins[key] = schema, kwargs
         return pin
 
+    def _leaf_profiles(
+        self,
+        metadata: FileMetaData,
+        pinned_schema: pa.Schema | None,
+        format_kwargs: dict,
+    ) -> list[LeafProfile | None] | None:
+        """``build_leaf_profiles`` for a file, kept for the files that share its
+        schema and writer. ``pinned_schema`` and ``format_kwargs`` are ``_pin``'s
+        own objects, so they compare by identity."""
+        schema, created_by = metadata.schema, metadata.created_by or ""
+        for kept in self._kept_profiles:
+            if (
+                kept.pinned_schema is pinned_schema
+                and kept.format_kwargs is format_kwargs
+                and kept.created_by == created_by
+                and kept.parquet_schema.equals(schema)
+            ):
+                return kept.profiles
+        profiles = build_leaf_profiles(
+            parquet_schema=schema,
+            pinned_schema=pinned_schema,
+            format_kwargs=format_kwargs,
+            file_metadata=metadata,
+        )
+        kept = _KeptProfiles(schema, created_by, pinned_schema, format_kwargs, profiles)
+        self._kept_profiles = [*self._kept_profiles[1 - _MAX_KEPT_PROFILES :], kept]
+        return profiles
+
     def _file_sizing(
-        self, file: FileInfo, fragment: pds.ParquetFileFragment, metadata: FileMetaData
+        self,
+        file: FileInfo,
+        fragment: pds.ParquetFileFragment,
+        metadata: FileMetaData,
+        partition_values: Mapping[str, Any] | None = None,
     ) -> _FileSizing:
-        """Resolve what sizing ``file``'s row groups needs, once per file."""
+        """Resolve what sizing ``file``'s row groups needs, once per file.
+        ``partition_values`` are the file's when the listing brought them; ``None``
+        parses them from its path."""
         path = file.path
-        size = file.size
-        if size is None:
+        file_size = file.size
+        if file_size is None:
             # Ray's listing sizes every file; a row built without one looks it up.
-            size = call_with_retry(
+            file_size = call_with_retry(
                 lambda: self.filesystem.get_file_info(path).size,
                 description=f"size {path}",
                 match=self.retried_io_errors,
@@ -466,17 +530,16 @@ class FooterReader:
         if not leaf_indices:
             leaf_indices = list(range(len(columns)))
 
-        partition_values = self._partition_values(path)
+        if partition_values is None:
+            partition_values = self._partition_values(path)
         pinned, format_kwargs = self._pin(partition_values, read_schema)
         profiles = cast_profiles = None
         cast_leaves: dict[str, list[int]] = {}
         if file_schema is not None:
             # With a pin the reader drops ``format_kwargs``' type options, so
             # these are the file's own types, which the cast below retypes.
-            profiles = build_leaf_profiles(
-                parquet_schema=schema,
-                format_kwargs=format_kwargs,
-                file_metadata=metadata,
+            profiles = self._leaf_profiles(
+                metadata=metadata, pinned_schema=None, format_kwargs=format_kwargs
             )
         if profiles is not None and pinned is not None:
             assert file_schema is not None
@@ -488,17 +551,14 @@ class FooterReader:
                 and file_schema.field(name).type != pinned.field(name).type
             }
             if cast_leaves:
-                cast_profiles = build_leaf_profiles(
-                    parquet_schema=schema,
-                    pinned_schema=pinned,
-                    format_kwargs=format_kwargs,
-                    file_metadata=metadata,
+                cast_profiles = self._leaf_profiles(
+                    metadata=metadata, pinned_schema=pinned, format_kwargs=format_kwargs
                 )
                 if cast_profiles is None:
-                    # A cast the estimator doesn't model: charge every leaf as unmodelled.
+                    # A cast the estimator doesn't model: charge every leaf as unestimated.
                     profiles = None
         return _FileSizing(
-            size=size,
+            file_size=file_size,
             columns=columns,
             leaf_indices=leaf_indices,
             column_leaves=column_leaves,
@@ -521,15 +581,14 @@ class FooterReader:
         row_group: RowGroupMetaData,
         sizing: _FileSizing,
         size_stats: list[LeafSizeStats | None] | None,
-    ) -> tuple[int, int]:
-        """``row_group``'s estimated decoded bytes, and PyArrow's estimated peak
-        bytes decoding it as a read task does. Both lean high: a read task over its
-        estimate is what runs a node out of memory."""
-        buffers = 0
-        # The columns Ray appends count for every file, modelled or not.
+    ) -> _RowGroupSizes:
+        """``row_group``'s sizes as a read task decodes it. They lean high: a read
+        task over its estimate is what runs a node out of memory."""
+        buffers = floor = 0
+        # The columns Ray appends count for every file, estimated or not.
         decoded = estimate_added_columns(row_group=row_group, read=sizing.read)
         if sizing.profiles is None:
-            unmodelled = set(sizing.leaf_indices)
+            unestimated = set(sizing.leaf_indices)
         else:
             leaves = leaf_chunks(
                 row_group=row_group,
@@ -542,41 +601,58 @@ class FooterReader:
                 columns=sizing.columns,
                 column_leaves=sizing.column_leaves,
                 leaves=leaves,
-                decode_threads=READER_CPU_COUNT,
+                decode_threads=self.decode_threads,
             )
             decoded += columns_decoded
-            unmodelled = {j for j in sizing.leaf_indices if j not in leaves}
-            if sizing.pinned_schema is not None:
-                assert sizing.file_schema is not None
-                # Here ``cast_leaves`` is empty unless ``cast_profiles`` was built.
+            unestimated = {j for j in sizing.leaf_indices if j not in leaves}
+            if sizing.cast_leaves:
+                # ``_file_sizing`` resolved all three for the columns the pin retypes.
+                assert (
+                    sizing.cast_profiles is not None
+                    and sizing.file_schema is not None
+                    and sizing.pinned_schema is not None
+                )
                 cast_leaves = {}
                 for name, indices in sizing.cast_leaves.items():
                     cast_leaves[name] = leaf_chunks(
                         row_group=row_group,
-                        leaf_profiles=sizing.cast_profiles or [],
+                        leaf_profiles=sizing.cast_profiles,
                         leaf_indices=indices,
                         size_stats=size_stats,
                     )
                     # A leaf unsized both as stored and as cast is charged once.
-                    unmodelled.update(j for j in indices if j not in cast_leaves[name])
-                decoded += estimate_cast(
+                    unestimated.update(j for j in indices if j not in cast_leaves[name])
+                allocated, added = estimate_cast(
                     row_group=row_group,
                     cast_leaves=cast_leaves,
+                    stored_leaves=leaves,
                     file_schema=sizing.file_schema,
                     pinned_schema=sizing.pinned_schema,
                 )
-        if unmodelled:
+                # The block holds each column once, as pinned; the peak holds it
+                # as stored and as cast.
+                decoded += added
+                buffers += allocated - added
+        if unestimated:
             # A leaf or cast the estimator doesn't model, such as a dictionary-encoded
             # string with neither SizeStatistics nor a min and max, a view or a struct
             # gaining a field.
-            decoded += _unmodelled_bytes(row_group=row_group, leaf_indices=unmodelled)
-        peak = estimate_row_group_peak(
+            charge = math.ceil(
+                self.sizing_config.unestimated_ratio
+                * _row_group_uncompressed_size(
+                    rg_meta=row_group, column_indices=unestimated
+                )
+            )
+            floor = self.sizing_config.unestimated_min_bytes
+            decoded += max(floor, charge)
+        peak, fixed_peak = estimate_row_group_peak(
             row_group=row_group,
             leaf_indices=sizing.leaf_indices,
             row_group_work=decoded + buffers,
-            file_size=sizing.size,
+            fixed_work=floor,
+            file_size=sizing.file_size,
         )
-        return decoded, peak
+        return _RowGroupSizes(decoded, peak, floor, fixed_peak)
 
     def _locate_filter_columns(
         self, schema: ParquetSchema, columns: Iterable[str] | None = None
@@ -593,17 +669,11 @@ class FooterReader:
         if not columns:
             return _FilterLeaves([], True)
         wanted = set(columns)
-        indices: list[int] = []
-        matched: set[str] = set()
-        has_float_leaf = False
-        for j in range(len(schema)):
-            column = schema.column(j)
-            hits = _get_prefix_matches(column.path, wanted)
-            if hits:
-                matched.update(hits)
-                indices.append(j)
-                has_float_leaf = has_float_leaf or _is_float_leaf(column)
-        return _FilterLeaves(indices, matched == wanted, has_float_leaf)
+        leaf_columns = [schema.column(j) for j in range(len(schema))]
+        leaves = _column_leaves(columns=leaf_columns, names=wanted)
+        indices = sorted(j for found in leaves.values() for j in found)
+        has_float_leaf = any(_is_float_leaf(leaf_columns[j]) for j in indices)
+        return _FilterLeaves(indices, len(leaves) == len(wanted), has_float_leaf)
 
     def _filter_for_file(
         self, path: str, schema: ParquetSchema
@@ -613,11 +683,7 @@ class FooterReader:
             self.partitioning is None and self.logical_schema is None
         ):
             return self.filter, set(self.filter_columns), True
-        values = (
-            self._partition_value_parser(path)
-            if self._partition_value_parser is not None
-            else {}
-        )
+        values = self._partition_values(path)
         split = _split_predicate_by_columns(self._predicate, set(values))
         complete = split.residual_predicate is None
         if split.partition_predicate is not None:
@@ -744,7 +810,9 @@ class FooterReader:
                 added.append(field)
         return added_bytes(added=added, path=path, partition_values=partition_values)
 
-    def _read_and_chunk(self, file: FileInfo) -> ChunkedFile:
+    def _read_and_chunk(
+        self, file: FileInfo, partition_values: Mapping[str, Any] | None = None
+    ) -> ChunkedFile:
         path = file.path
         # The listing's size spares the open a request for it (a HEAD on S3).
         fragment = self.file_format.make_fragment(
@@ -836,30 +904,39 @@ class FooterReader:
             # ``__reduce__`` re-serializes the footer, so skip it when every row
             # group was pruned.
             rg_ids = list(rg_indices)
-            sized = _row_groups_to_size(rg_ids, num_leaves=metadata.num_columns)
+            sized = _row_groups_to_size(
+                rg_ids,
+                num_leaves=metadata.num_columns,
+                max_sized_column_chunks=self.sizing_config.max_sized_column_chunks,
+            )
             scaled = len(sized) < len(rg_ids)
             size_stats = read_footer_stats(
                 metadata,
-                row_groups=None if len(sized) == metadata.num_row_groups else sized,
+                rg_ids_to_read=None if len(sized) == metadata.num_row_groups else sized,
             )
-            sizing = self._file_sizing(file=file, fragment=fragment, metadata=metadata)
-            rates = _SizedRates()
+            sizing = self._file_sizing(
+                file=file,
+                fragment=fragment,
+                metadata=metadata,
+                partition_values=partition_values,
+            )
+            rates = _SizedRates(self.sizing_config.scaled_size_factor)
             sizes: dict[int, tuple[int, int]] = {}
             for rg_idx in sized:
                 row_group = metadata.row_group(rg_idx)
-                decoded, peak = sizes[rg_idx] = self._row_group_sizes(
+                row_group_sizes = self._row_group_sizes(
                     row_group=row_group,
                     sizing=sizing,
                     size_stats=None if size_stats is None else size_stats[rg_idx],
                 )
+                sizes[rg_idx] = row_group_sizes.decoded, row_group_sizes.peak
                 if scaled:
                     rates.add(
                         row_group=row_group,
                         uncompressed=_row_group_uncompressed_size(
                             row_group, sizing.leaf_indices
                         ),
-                        decoded=decoded,
-                        peak=peak,
+                        sizes=row_group_sizes,
                     )
             for rg_idx in rg_ids:
                 row_group = metadata.row_group(rg_idx)
@@ -869,7 +946,7 @@ class FooterReader:
                         unit_ids=(rg_idx,),
                         num_rows=row_group.num_rows,
                         size_bytes=decoded,
-                        memory_bytes=peak,
+                        peak_decoded_memory_bytes=peak,
                         fully_matched=fully_by_idx.get(rg_idx, True),
                     )
                 )
@@ -885,8 +962,13 @@ class FooterReader:
         files: list[FileInfo],
         *,
         result_batch_size: int = 1,
+        partition_values: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> Iterator[list[ChunkedFile]]:
         """Read the footers of ``files`` concurrently, yielding ``ChunkedFile``.
+
+        ``partition_values`` holds, by path, the partition values of the files
+        whose listing brought them, such as a Delta log's; the others' are parsed
+        from their paths.
 
         Yields lists of ``ChunkedFile`` (not single results): each list the driver
         receives costs one object-store fetch, so batching cuts driver-side
@@ -903,7 +985,13 @@ class FooterReader:
         position. The reads are all submitted up front, so this delays only the
         yield of a footer that landed behind a slower one, never the read itself.
         """
-        futures = [self.pool.submit(self._read_and_chunk, file) for file in files]
+        partition_values = partition_values or {}
+        futures = [
+            self.pool.submit(
+                self._read_and_chunk, file, partition_values.get(file.path)
+            )
+            for file in files
+        ]
         buffer: list[ChunkedFile] = []
         total_row_groups = 0
         for future in futures:

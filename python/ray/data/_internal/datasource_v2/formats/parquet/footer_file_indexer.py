@@ -7,9 +7,11 @@ from typing import (
     AbstractSet,
     Any,
     Collection,
+    Dict,
     Iterable,
     Iterator,
     List,
+    Mapping,
     Optional,
 )
 
@@ -35,6 +37,7 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     ChunkedFile,
     FooterReaderActor,
+    RowGroupSizingConfig,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_CHUNK_METADATA_COLUMN_NAME,
@@ -229,6 +232,9 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         self._max_inflight_batches = (
             _inflight if _inflight is not None else self._num_actors * 2
         )
+        # Reads its environment variables here, on the driver, for the footer
+        # readers to size with.
+        self._sizing_config = RowGroupSizingConfig()
 
     @override
     def with_read_schema(self, schema: pa.Schema) -> "FooterFileIndexer":
@@ -356,6 +362,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             format_kwargs=self._format_kwargs,
             read_schema=self._read_schema,
             synthesized_columns=self._synthesized_columns,
+            sizing_config=self._sizing_config,
         ) as pool:
             manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:
@@ -379,6 +386,9 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             return pool.next_actor().read_footers.remote(
                 batch,
                 result_batch_size=self._result_batch_size,  # pyrefly: ignore[unexpected-keyword]
+                partition_values=self._listed_partition_values(
+                    batch
+                ),  # pyrefly: ignore[unexpected-keyword]
             )
 
         delivered_fully_matched_rows = 0
@@ -403,6 +413,13 @@ class FooterFileIndexer(NonSamplingFileIndexer):
                     # Stop listing; abandoned in-flight generators are
                     # cancelled when the pool is killed.
                     return
+
+    def _listed_partition_values(
+        self, files: List[FileInfo]
+    ) -> Optional[Dict[str, Mapping[str, Any]]]:
+        """The partition values of ``files`` by path, for a listing that brings them
+        itself; ``None`` when the footer readers parse them from the paths."""
+        return None
 
     def _batches(self, file_infos: "Iterable[FileInfo]") -> Iterator[List[FileInfo]]:
         # A file of unknown size stays in: its footer read either works (the
