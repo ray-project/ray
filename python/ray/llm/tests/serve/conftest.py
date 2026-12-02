@@ -17,6 +17,7 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     CompletionRequest,
     DetokenizeRequest,
     EmbeddingCompletionRequest,
+    RerankRequest,
     ScoreRequest,
     TokenizeCompletionRequest,
     TranscriptionRequest,
@@ -149,6 +150,16 @@ def mock_score_request():
         model=MOCK_MODEL_ID,
         text_1="What is the capital of France?",
         text_2="The capital of France is Paris.",
+    )
+
+
+@pytest.fixture
+def mock_rerank_request():
+    """Fixture for creating rerank requests for mock testing."""
+    return RerankRequest(
+        model=MOCK_MODEL_ID,
+        query="What is the capital of France?",
+        documents=["Berlin is in Germany.", "The capital of France is Paris."],
     )
 
 
