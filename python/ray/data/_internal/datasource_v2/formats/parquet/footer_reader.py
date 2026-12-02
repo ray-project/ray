@@ -427,7 +427,9 @@ class FooterReader:
         partition_keys = frozenset(field_names or partition_values)
         key = (
             partition_keys,
-            None if read_schema is self.read_schema else tuple(read_schema.names),
+            None
+            if read_schema is None or read_schema is self.read_schema
+            else tuple(read_schema.names),
         )
         pin = self._pins.get(key)
         if pin is None:
