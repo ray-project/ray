@@ -155,6 +155,8 @@ COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 :::{tab-item} Dockerfile (vLLM-TorchTPU)
 
 ```dockerfile
+# Pin the latest published stable release tag (upgrade to v0.34.0 once
+# published, or use nightly to match Ray nightly's vLLM 0.34.0 pin).
 FROM vllm/vllm-torchtpu:v0.33.0
 
 USER root
