@@ -292,6 +292,8 @@ class InstanceManager:
             instance.node_kind = update.node_kind
             instance.instance_type = update.instance_type
             instance.node_id = update.ray_node_id
+            if update.launch_request_id:
+                instance.launch_request_id = update.launch_request_id
         elif update.new_instance_status == Instance.RAY_RUNNING:
             assert update.ray_node_id, "RAY_RUNNING update must have ray_node_id"
             instance.node_id = update.ray_node_id

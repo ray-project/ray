@@ -2290,7 +2290,7 @@ opt-einsum==3.4.0 ; python_full_version < '3.14' \
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   -r python/deplocks/ci/serve_ci_depset_py3.10.lock
     #   tensorflow
-optree==0.19.0 ; python_full_version < '3.14' \
+optree==0.19.0 \
     --hash=sha256:0230ed9ba60fbe97ee23c000850c54308009ba51a129a1060137f329f460e42e \
     --hash=sha256:045cf112adaebc76c9c7cabde857c01babfc9fae8aa0a28d48f7c565fadf0cb9 \
     --hash=sha256:0461f796b4ade3fab519d821b0fa521f07e2af70206b76aac75fcfdc2e051fca \
