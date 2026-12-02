@@ -7,6 +7,9 @@ from ray.actor import _ActorClassMethodMetadata
 from ray.core.generated import common_pb2
 from ray.data import TaskPoolStrategy
 from ray.data._internal import remote_fn
+from ray.data._internal.cluster_autoscaler import (
+    get_or_create_autoscaling_coordinator,
+)
 from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.task_pool_map_operator import (
@@ -211,6 +214,9 @@ def test_repeated_executions_do_not_grow_driver_caches(
         else:
             ds.take_all()
 
+    # The coordinator is created lazily on the first (throttled) resource request, so
+    # create it here instead of relying on the warm-up run to reach it.
+    get_or_create_autoscaling_coordinator()
     run()
     sizes = (len(remote_fn.CACHED_FUNCTIONS), len(_ActorClassMethodMetadata._cache))
     for _ in range(5):
