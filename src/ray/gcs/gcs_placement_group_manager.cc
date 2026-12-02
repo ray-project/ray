@@ -813,12 +813,19 @@ void GcsPlacementGroupManager::CleanPlacementGroupIfNeededWhenActorDead(
 
   for (const auto &it : registered_placement_groups_) {
     auto &placement_group = it.second;
-    if (placement_group->GetCreatorActorId() != actor_id) {
+    if (placement_group->GetCreatorActorId() != actor_id ||
+        placement_group->GetPlacementGroupTableData().creator_actor_dead()) {
       continue;
     }
     placement_group->MarkCreatorActorDead();
     if (placement_group->IsPlacementGroupLifetimeDone()) {
       groups_to_remove.push_back(placement_group->GetPlacementGroupID());
+    } else if (!placement_group->IsDetached()) {
+      // The job is still alive. Keep the actor's death across GCS restarts.
+      gcs_table_storage_->PlacementGroupTable().Put(
+          placement_group->GetPlacementGroupID(),
+          placement_group->GetPlacementGroupTableData(),
+          {[](Status status) { RAY_CHECK_OK(status); }, io_context_});
     }
   }
 
@@ -928,6 +935,33 @@ void GcsPlacementGroupManager::Initialize(const GcsInitData &gcs_init_data) {
       named_placement_groups_[placement_group->GetRayNamespace()].emplace(
           placement_group->GetName(), pg_id);
     }
+    // Reconcile ownership before retaining bundles or starting a recovered commit.
+    const auto actor_id = placement_group->GetCreatorActorId();
+    bool inferred_actor_death = false;
+    if (!actor_id.IsNil() && !item.second.creator_actor_dead()) {
+      const auto &actors = gcs_init_data.Actors();
+      auto actor_it = actors.find(actor_id);
+      if (actor_it == actors.end() ||
+          actor_it->second.state() == rpc::ActorTableData::DEAD) {
+        placement_group->MarkCreatorActorDead();
+        inferred_actor_death = true;
+      }
+    }
+    auto job_iter = jobs.find(placement_group->GetCreatorJobId());
+    if (job_iter == jobs.end() || job_iter->second.is_dead()) {
+      placement_group->MarkCreatorJobDead();
+    }
+    if (placement_group->IsPlacementGroupLifetimeDone()) {
+      groups_to_remove.push_back(pg_id);
+      continue;
+    }
+    if (inferred_actor_death && !placement_group->IsDetached()) {
+      // Lineage reconstruction can make the actor ALIVE again before the next restart.
+      gcs_table_storage_->PlacementGroupTable().Put(
+          pg_id,
+          placement_group->GetPlacementGroupTableData(),
+          {[](Status status) { RAY_CHECK_OK(status); }, io_context_});
+    }
     if (state == rpc::PlacementGroupTableData::PREPARED) {
       RAY_CHECK(!placement_group->HasUnplacedBundles());
       // The PG is PREPARED. Add to `bundles_in_use` and `prepared_pgs`.
@@ -958,16 +992,6 @@ void GcsPlacementGroupManager::Initialize(const GcsInitData &gcs_init_data) {
                                bundle.bundle_id().placement_group_id())]
               .emplace_back(std::make_shared<BundleSpecification>(bundle));
         }
-      }
-    }
-
-    auto job_iter = jobs.find(placement_group->GetCreatorJobId());
-    auto is_job_dead = (job_iter == jobs.end() || job_iter->second.is_dead());
-    if (is_job_dead) {
-      placement_group->MarkCreatorJobDead();
-      if (placement_group->IsPlacementGroupLifetimeDone()) {
-        groups_to_remove.push_back(placement_group->GetPlacementGroupID());
-        continue;
       }
     }
 
