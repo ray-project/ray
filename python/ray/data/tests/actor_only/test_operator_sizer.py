@@ -2227,10 +2227,8 @@ def test_room_held_until_first_input_goes_to_its_op():
     ops["gen"].metrics.num_task_outputs_generated = 1
     gpu.pending_first_input = False
     request = _tick(sizer)
-    assert (request[gpu].delta, request[gpu].reason) == (
-        8,
-        "room held until its first input",
-    )
+    # The GPU op is fixed at 8, so its min size claims the room it held.
+    assert (request[gpu].delta, request[gpu].reason) == (8, "below min size")
     assert _held(sizer, write).by_node == write_held
 
     # The 8 pending actors expired without starting: the pool is still empty.

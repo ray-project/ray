@@ -507,7 +507,8 @@ class OperatorSizer:
         1. Room an op held until it left ``Held`` this tick is kept out of the
            free map until the ops still held have packed theirs, then given
            back, so the policy grants it to that op first
-           (``OpRule.UPSCALE_TO_HELD_ROOM``). Otherwise a held op could take it
+           (``OpRule.UPSCALE_TO_WARMUP_SHARE``, ranked right after min sizes on
+           the tick an op leaves ``Held``). Otherwise a held op could take it
            the moment it frees: in backpressure_heterogeneous_memory_nodes, a
            held Write took the CPUs of the GPU nodes the GPU op had held, and
            the GPU op never placed an actor.
@@ -539,7 +540,7 @@ class OperatorSizer:
                          free = {c0: 0, c1: 0, g1: 0, g2: 0}
             4. top up:   Write lacks 8, nothing free; holds 2 of 10
             1-2. return: free = {c0: 0, c1: 0, g1: 4, g2: 4}
-            policy:      GPU UPSCALE_TO_HELD_ROOM +8 -> g1, g2
+            policy:      GPU UPSCALE_TO_MIN +8 -> g1, g2 (fixed 8)
 
         Without step 1, Write's top-up takes g1's and g2's 8 CPUs, and GPU,
         needing 1 CPU per actor, never places one. If GPU's pending actors
