@@ -247,6 +247,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             small_shuffle_chunk_size=(
                 DataContext.get_current().small_shuffle_chunk_size
             ),
+            synthesized_columns=[c.name for c in self._synthesized_columns],
         )
 
     def get_file_partitioner(
