@@ -110,7 +110,8 @@ def _column_leaves(
 def _names_in_file(
     file_schema: pa.Schema, column_field_ids: Mapping[str, int]
 ) -> dict[str, str]:
-    """The name ``file_schema`` gives each read column, matched by Parquet field id."""
+    """The name ``file_schema`` gives each read column it names differently,
+    matched by Parquet field id."""
     by_id = {}
     for field in file_schema:
         field_id = (field.metadata or {}).get(b"PARQUET:field_id")
@@ -120,7 +121,8 @@ def _names_in_file(
     names = {}
     for name, field_id in column_field_ids.items():
         if field_id in by_id:
-            names[name] = by_id[field_id]
+            if by_id[field_id] != name:
+                names[name] = by_id[field_id]
         elif name in taken:
             # The file's column of this name is another column; this one is absent.
             names[name] = f"{name}#{field_id}"
@@ -397,7 +399,7 @@ class FooterReader:
             raise ValueError("column_field_ids can't be combined with a predicate")
         self.column_field_ids = column_field_ids
         # ``_pin`` by partition keys, which a hive layout names per path, and by
-        # the read schema's names, which ``column_field_ids`` changes per file.
+        # the read schema's names when ``column_field_ids`` renamed them for a file.
         self._pins: dict[
             tuple[frozenset[str], tuple[str, ...] | None],
             tuple[pa.Schema | None, dict],
@@ -425,7 +427,7 @@ class FooterReader:
         partition_keys = frozenset(field_names or partition_values)
         key = (
             partition_keys,
-            None if read_schema is None else tuple(read_schema.names),
+            None if read_schema is self.read_schema else tuple(read_schema.names),
         )
         pin = self._pins.get(key)
         if pin is None:
@@ -503,9 +505,9 @@ class FooterReader:
         if self.column_field_ids is not None and file_schema is not None:
             # From here on the read's columns go by this file's names for them.
             in_file = _names_in_file(file_schema, self.column_field_ids)
-            if read_order is not None:
+            if in_file and read_order is not None:
                 read_order = [in_file.get(name, name) for name in read_order]
-            if read_schema is not None:
+            if in_file and read_schema is not None:
                 read_schema = pa.schema(
                     [f.with_name(in_file.get(f.name, f.name)) for f in read_schema]
                 )
