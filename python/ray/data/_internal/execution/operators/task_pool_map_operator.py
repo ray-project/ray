@@ -1,4 +1,5 @@
 import copy
+import math
 import warnings
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
@@ -32,6 +33,7 @@ from ray.data._internal.remote_fn import (
 )
 from ray.data._internal.utils.cached_ray_internals import (
     get_local_ongoing_lineage_reconstruction_tasks,
+    get_max_single_node_memory,
 )
 from ray.data.context import DataContext
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -100,7 +102,12 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             memory_from_input_estimate: If ``True``, each task requests as its
                 logical ``memory`` the estimate its input blocks carry in
                 ``BlockMetadata.consumer_memory_bytes``, capped at the safe
-                default. A ``memory`` in ``ray_remote_args`` wins over the estimate.
+                default and at the largest node's memory. A ``memory`` in
+                ``ray_remote_args`` wins over the estimate; the estimate wins
+                over the default logical memory and over a ``memory`` from
+                ``ray_remote_args_fn``, which on a read is only
+                ``ConfigureMapTaskMemoryRule``'s. The resource manager still
+                admits tasks on the static ``memory``.
         """
         super().__init__(
             map_transformer,
@@ -219,17 +226,26 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
 
     def _input_memory_estimate(self, bundle: RefBundle) -> Optional[int]:
         """The memory to request for the task consuming ``bundle``: its blocks'
-        estimates summed, capped at the safe default. ``None`` when a block carries
-        no estimate.
+        estimates summed, a sliced block's by its share of the rows, capped at the
+        safe default and at the largest node's memory. ``None`` when a block
+        carries no estimate.
         """
         if not bundle.metadata:
             return None
-        total = 0
-        for metadata in bundle.metadata:
-            if metadata.consumer_memory_bytes is None:
+        total = 0.0
+        for metadata, block_slice in zip(bundle.metadata, bundle.slices):
+            memory = metadata.consumer_memory_bytes
+            if memory is None:
                 return None
-            total += metadata.consumer_memory_bytes
-        return min(total, get_safe_default_logical_memory(self._ray_remote_args))
+            if block_slice is not None and metadata.num_rows:
+                memory *= block_slice.num_rows / metadata.num_rows
+            total += memory
+        cap = get_safe_default_logical_memory(self._ray_remote_args)
+        # A task asking for more than any node holds would never schedule.
+        max_node_memory = get_max_single_node_memory()
+        if max_node_memory is not None:
+            cap = min(cap, max_node_memory)
+        return min(math.ceil(total), cap)
 
     def _try_schedule_task(self, bundle: RefBundle, strict: bool):
         # Notify first input for deferred initialization (e.g., Iceberg schema evolution).
