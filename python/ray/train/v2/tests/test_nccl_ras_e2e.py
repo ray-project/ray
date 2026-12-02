@@ -7,6 +7,11 @@ the detector's whole-job behavior: query RAS on each node -> parse -> classify
 per communicator -> capture diagnostics (per-rank stack traces and PyTorch
 Flight Recorder dumps plus per-node `nvidia-smi` snapshots) -> reattempt the
 run, which fails it with a ``HealthCheckError``.
+
+The scenarios run with a shorter process group timeout. A hang RAS can't see,
+or one that happens while RAS isn't running, must instead be caught by the
+detector's check of PyTorch's NCCL watchdog timeout, which captures the same
+diagnostics in the ~60s before torch tears the workers down.
 """
 import os
 import shutil
@@ -58,6 +63,21 @@ HANG_STEP = 3
 STEPS = 16
 STEP_SLEEP_S = 1.0
 EXPERIMENT_NAME = "nccl_ras_hang_detector_e2e"
+
+# The scenarios' process group timeout, instead of Ray Train's 30-minute
+# default, so a hang RAS can't see fails the run through PyTorch's NCCL
+# watchdog. It must leave RAS well ahead of the watchdog on the hangs RAS can
+# see: op_count_skew and collective_mismatch only freeze, and so are only
+# confirmed, once the loop has launched every collective.
+TORCH_TIMEOUT_S = 180
+# The pytest timeout of the scenarios: the process group timeout, then the
+# diagnostics (up to 35s), the teardown and the run's start-up.
+TORCH_TIMEOUT_TEST_TIMEOUT_S = TORCH_TIMEOUT_S + 240
+
+# How each check opens the reason of the HealthCheckError, so a test can tell
+# which one caught the hang.
+RAS_HANG_MESSAGE = "NCCL hang detected by the Ray Train NCCL hang detector!"
+TORCH_TIMEOUT_MESSAGE = "PyTorch's NCCL watchdog timed out a collective"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -159,8 +179,13 @@ def collective_mismatch_train_fn(config):
 def shape_mismatch_train_fn(config):
     """Same collective, different tensor size per rank -> shape mismatch.
 
-    Undetectable by RAS (op type/count are identical), so this only checks the
-    detector does not spuriously fail a run.
+    Mirrors e.g. all-reducing per-rank metrics over uneven data shards, then
+    reporting them as a training loop reports its loss. Every rank launches
+    the same collectives, so RAS sees matching op counts and can't detect it.
+    ``.item()`` blocks rank 0 on its oversized all_reduce, which never
+    completes, and ``report``'s cross-rank barrier holds the other rank, so no
+    rank launches another collective and only PyTorch's NCCL watchdog can time
+    the hang out.
     """
     import time
 
@@ -169,8 +194,9 @@ def shape_mismatch_train_fn(config):
     tensor_shape = config["tensor_shape"]
     for step in range(STEPS):
         size = 2 * tensor_shape if (step >= HANG_STEP and rank == 0) else tensor_shape
-        dist.all_reduce(torch.ones(size, device=device))
-        ray.train.report({"step": step})
+        metrics = torch.ones(size, device=device)
+        dist.all_reduce(metrics)
+        ray.train.report({"step": step, "metric": metrics[0].item()})
         time.sleep(STEP_SLEEP_S)
 
 
@@ -248,13 +274,23 @@ def multicomm_subset_train_fn(config):
 
 
 def run_train_fn(
-    train_func, num_workers, tensor_shape=64 * 1024 * 1024, storage_path=None
+    train_func,
+    num_workers,
+    tensor_shape=64 * 1024 * 1024,
+    storage_path=None,
+    torch_timeout_s=None,
 ):
     """Run ``train_func`` with the hang detector; return the raised error or None.
 
     Passing ``storage_path`` pins the run's experiment directory, so a test can
-    read the hang diagnostics the detector uploaded under it.
+    read the hang diagnostics the detector uploaded under it. ``torch_timeout_s``
+    is the process group timeout, Ray Train's default if unset.
     """
+    torch_config = (
+        TorchConfig(backend="nccl")
+        if torch_timeout_s is None
+        else TorchConfig(backend="nccl", timeout_s=torch_timeout_s)
+    )
     run_config = (
         RunConfig(storage_path=str(storage_path), name=EXPERIMENT_NAME)
         if storage_path is not None
@@ -263,7 +299,7 @@ def run_train_fn(
     trainer = TorchTrainer(
         train_func,
         train_loop_config={"tensor_shape": tensor_shape},
-        torch_config=TorchConfig(backend="nccl"),
+        torch_config=torch_config,
         scaling_config=ScalingConfig(num_workers=num_workers, use_gpu=True),
         run_config=run_config,
     )
@@ -282,6 +318,16 @@ def ray_start_4_cpus_2_gpus(nccl_ras_env):
 
 
 @pytest.fixture
+def ray_start_4_cpus_2_gpus_without_ras(nccl_ras_env):
+    """A cluster whose NCCL runs no RAS, as with NCCL < 2.24: ``ncclras``
+    can't reach it, so the RAS check never confirms a hang."""
+    env_vars = {**nccl_ras_env.get("env_vars", {}), "NCCL_RAS_ENABLE": "0"}
+    ray.init(num_cpus=4, num_gpus=2, runtime_env={**nccl_ras_env, "env_vars": env_vars})
+    yield
+    ray.shutdown()
+
+
+@pytest.fixture
 def ray_start_4_cpus_4_gpus(nccl_ras_env):
     ray.init(num_cpus=4, num_gpus=4, runtime_env=nccl_ras_env)
     yield
@@ -295,28 +341,37 @@ def test_healthy_run_does_not_fail(ray_start_4_cpus_2_gpus, tmp_path):
     assert not (Path(tmp_path) / EXPERIMENT_NAME / "hang_detector").exists()
 
 
-HANG, FAIL, MAYBE = "hang", "fail", "maybe"
-# "hang"  -> a communicator deadlocks with a frozen straggler rank; the
-#            detector must fail the run with a HealthCheckError.
-# "fail"  -> a dead rank; that Ray's own worker health check fails the run
-#            with a WorkerGroupError. RAS can detect these missing ranks but
-#            we don't act on it quickly enough by default.
-# "maybe" -> size-dependent or RAS-undetectable. On small tensors these often
-#            keep advancing; on large tensors they may truly deadlock and
-#            fail the run with a HealthCheckError.
+HANG, TORCH_TIMEOUT, FAIL, MAYBE = "hang", "torch_timeout", "fail", "maybe"
+# "hang"          -> a communicator deadlocks with a frozen straggler rank;
+#                    RAS must confirm it and fail the run with a
+#                    HealthCheckError.
+# "torch_timeout" -> a deadlock RAS can't see, as every rank launched the same
+#                    collectives; the detector must fail the run with a
+#                    HealthCheckError once PyTorch's NCCL watchdog times the
+#                    collective out.
+# "fail"          -> a dead rank; that Ray's own worker health check fails the
+#                    run with a WorkerGroupError. RAS can detect these missing
+#                    ranks but we don't act on it quickly enough by default.
+# "maybe"         -> size-dependent. On small tensors these often keep
+#                    advancing; on large tensors they may truly deadlock and
+#                    fail the run with a HealthCheckError.
 
 TWO_WORKER_SCENARIOS = [
     pytest.param(straggler_train_fn, HANG, id="straggler"),
     pytest.param(dead_rank_train, FAIL, id="dead_rank"),
     pytest.param(op_count_skew_train_fn, MAYBE, id="op_count_skew"),
     pytest.param(collective_mismatch_train_fn, MAYBE, id="collective_mismatch"),
-    pytest.param(shape_mismatch_train_fn, MAYBE, id="shape_mismatch"),
+    pytest.param(shape_mismatch_train_fn, TORCH_TIMEOUT, id="shape_mismatch"),
 ]
 
 
 def _assert_outcome(err, expectation):
     if expectation == HANG:
         assert isinstance(err, HealthCheckError), f"expected a hang, got {err!r}"
+        assert RAS_HANG_MESSAGE in str(err), f"expected RAS to catch it, got {err!r}"
+    elif expectation == TORCH_TIMEOUT:
+        assert isinstance(err, HealthCheckError), f"expected a hang, got {err!r}"
+        assert TORCH_TIMEOUT_MESSAGE in str(err), f"expected a timeout, got {err!r}"
     elif expectation == FAIL:
         assert isinstance(err, WorkerGroupError), f"expected a failure, got {err!r}"
     else:  # MAYBE
@@ -349,13 +404,53 @@ def assert_hang_diagnostics(err, storage_path, num_workers):
     }
 
 
+def assert_torch_timeout_diagnosed(err, storage_path, train_func, num_workers):
+    """The timeout check, not RAS, caught the hang, and captured every rank's
+    diagnostics before torch tore the workers down."""
+    _assert_outcome(err, TORCH_TIMEOUT)
+    assert RAS_HANG_MESSAGE not in str(err)
+    assert_hang_diagnostics(err, storage_path, num_workers)
+
+    process_group_nccl = getattr(torch._C._distributed_c10d, "ProcessGroupNCCL", None)
+    if hasattr(process_group_nccl, "get_error"):  # torch >= 2.7
+        # A rank's own watchdog reported the timeout, not only the store key.
+        assert "in process group(s)" in str(err)
+    # A rank torch already tore down would hold the dump's error instead.
+    for rank in range(num_workers):
+        stack_trace = diagnostics_dir(storage_path, "stack_traces") / f"rank_{rank}.log"
+        assert train_func.__name__ in stack_trace.read_text()
+
+
+@pytest.mark.timeout(TORCH_TIMEOUT_TEST_TIMEOUT_S)
 @pytest.mark.parametrize("train_func, expectation", TWO_WORKER_SCENARIOS)
 def test_hang_scenarios(train_func, expectation, ray_start_4_cpus_2_gpus, tmp_path):
-    err = run_train_fn(train_func, num_workers=2, storage_path=tmp_path)
+    err = run_train_fn(
+        train_func,
+        num_workers=2,
+        storage_path=tmp_path,
+        torch_timeout_s=TORCH_TIMEOUT_S,
+    )
+    if expectation == TORCH_TIMEOUT:
+        assert_torch_timeout_diagnosed(err, tmp_path, train_func, num_workers=2)
+        return
     _assert_outcome(err, expectation)
 
     if isinstance(err, HealthCheckError):
         assert_hang_diagnostics(err, tmp_path, num_workers=2)
+
+
+@pytest.mark.timeout(TORCH_TIMEOUT_TEST_TIMEOUT_S)
+def test_torch_timeout_without_ras(ray_start_4_cpus_2_gpus_without_ras, tmp_path):
+    # The straggler scenario, which RAS would confirm, but RAS isn't running.
+    # Rank 0 times out in the all_reduce; rank 1 never enters it, so it only
+    # sees the store key.
+    err = run_train_fn(
+        straggler_train_fn,
+        num_workers=2,
+        storage_path=tmp_path,
+        torch_timeout_s=TORCH_TIMEOUT_S,
+    )
+    assert_torch_timeout_diagnosed(err, tmp_path, straggler_train_fn, num_workers=2)
 
 
 @pytest.mark.skipif(
