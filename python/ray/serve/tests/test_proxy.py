@@ -105,6 +105,7 @@ def test_websocket_message_size_limit(ray_shutdown):
         websocket.send(b"x" * 65)
         with pytest.raises(ConnectionClosed) as exc:
             websocket.recv()
+        assert exc.value.rcvd is not None, "Expected a WebSocket close frame"
         assert exc.value.rcvd.code == 1009
 
 
