@@ -1229,7 +1229,7 @@ class TestExperimentalActorPool(unittest.TestCase):
                     assert pool.block_bytes(limit) == pytest.approx(expected)
 
     def test_reset_output_limit_gives_back_only_upgrade_grants(self):
-        """The output-limit hatch's bumps reset when the op has pending actors;
+        """The output-limit hatch's bumps are given back on release;
         withheld-output grants stay until their withheld outputs are released."""
         pool = self._create_pool()
         cast(_RecordingResourceBank, pool.resource_bank).free_bytes_by_node[
@@ -1256,6 +1256,30 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert self._cap(pool, actor) == default + 200
         assert pool.holds_headroom(actor_id, HeadroomReason.WITHHELD_DEADLOCK)
         assert not pool.holds_headroom(actor_id, HeadroomReason.BACKPRESSURE_DEADLOCK)
+
+    def test_hatch_grant_is_given_back_when_a_new_actor_is_ready(self):
+        """A starting actor brings its own output budget only once it is ready,
+        so the hatch's grant stays while it starts and is given back then."""
+        pool = self._create_pool()
+        cast(_RecordingResourceBank, pool.resource_bank).free_bytes_by_node[
+            "node1"
+        ] = 10_000
+        actor = self._add_ready_actor(pool, node_id="node1")
+        actor_id = pool.get_actor_logical_id(actor)
+        default = self._cap(pool, actor)
+        pool.grant_output_headroom(
+            actor_id,
+            reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+            num_bytes=100,
+            num_outputs=1,
+        )
+
+        _, ready_ref = self._add_pending_actor(pool, node_id="node1")
+        assert self._cap(pool, actor) == default + 100
+
+        ray.get(ready_ref)
+        pool.pending_to_running(ready_ref)
+        assert self._cap(pool, actor) == default
 
     def test_drain_metrics_cancelled_on_reclaim(self):
         metrics = self._drain_metrics()
@@ -2109,13 +2133,38 @@ def test_user_custom_scheduling_strategy_is_rejected():
         user_op.validate_ray_remote_args()
 
 
-def test_is_output_backpressured_counts_blocked_tasks_not_actors():
+def test_refresh_state_keeps_hatch_grants_while_an_actor_starts(monkeypatch):
+    # A starting actor brings no output budget until it is ready, so refreshing
+    # the op must not give back the hatch's grants (pending_to_running does).
+    from ray.data._internal.execution.operators.actor_pool_map_operator import (
+        ActorPoolMapOperator,
+    )
+    from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
+        ExperimentalActorPoolMapOperator,
+    )
+
+    monkeypatch.setattr(ActorPoolMapOperator, "refresh_state", lambda self: None)
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    op._actor_pool = mock.MagicMock(spec=_ExperimentalActorPool)
+    op.get_actor_info = lambda: mock.MagicMock(running=1, pending=1)
+    op._sync_draining_priorities = lambda: None
+
+    op.refresh_state()
+
+    op._actor_pool.release_backpressure_deadlock_headroom.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "pending", [pytest.param(0, id="no_pending"), pytest.param(3, id="pending")]
+)
+def test_is_output_backpressured_counts_blocked_tasks_not_actors(pending: int):
     # is_output_backpressured() is the deadlock hatch's trigger and asks "is
     # every task that is running blocked on its output budget?". It must count
     # TASKS: at the pipeline tail 2 tasks are blocked on a 38-actor pool that
     # is otherwise idle, so (blocked, active) = (2, 2) over tasks reads True,
     # while the actor-denominated (2, 38) would read False and switch the
-    # hatch off in exactly the state it exists for.
+    # hatch off in exactly the state it exists for. Starting actors don't
+    # matter: they bring no budget until they are ready.
     from types import SimpleNamespace
 
     from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
@@ -2123,7 +2172,7 @@ def test_is_output_backpressured_counts_blocked_tasks_not_actors():
     )
 
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
-    op.get_actor_info = lambda: SimpleNamespace(running=38, pending=0)
+    op.get_actor_info = lambda: SimpleNamespace(running=38, pending=pending)
     op._data_tasks = {0: object(), 1: object()}
     op.output_backpressured_fraction = lambda: (2, 2)
     op.output_backpressured_actors = lambda: (2, 38)
