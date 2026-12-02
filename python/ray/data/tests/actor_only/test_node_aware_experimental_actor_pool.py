@@ -253,7 +253,7 @@ class TestNodeAwareExperimentalActorPoolNodeDraining(unittest.TestCase):
         assert pool.num_draining_actors() == 1
         # The actor on the draining node no longer counts as capacity the sizer
         # can use, so it gets replaced on a node we keep.
-        assert pool.num_running_actors() == 1
+        assert pool.num_serving_actors() == 1
         # Never reclaimed: reclaim finds no eligible victim.
         assert pool.num_reclaimable_draining_actors() == 0
         assert pool.reclaim_draining_actors(limit=1) == 0

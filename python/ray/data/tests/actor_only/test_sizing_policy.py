@@ -64,7 +64,7 @@ class _Pool:
         self.pending = 0
         self.draining = 0
 
-    def serving_size(self):
+    def committed_size(self):
         return self.current
 
     def min_size(self):
@@ -176,7 +176,10 @@ def _bottleneck_snapshot(
     return Snapshot(
         shares={
             op: OpShareBreakdown(
-                busy=busy, obp=obp, starved=starved, actors=op.actor_pool.serving_size()
+                busy=busy,
+                obp=obp,
+                starved=starved,
+                actors=op.actor_pool.committed_size(),
             )
             for op, (busy, obp, starved) in shares.items()
         },

@@ -250,8 +250,8 @@ class _FakePool:
     def total_size(self):
         return self.running + self.pending
 
-    def serving_size(self):
-        # The fake has no draining actors, so serving == current.
+    def committed_size(self):
+        # The fake has no draining actors, so committed == total.
         return self.running + self.pending
 
     def min_size(self):
@@ -269,10 +269,13 @@ class _FakePool:
         return self.pending
 
     def num_draining_actors(self):
-        # The fake has no draining actors (see serving_size).
+        # The fake has no draining actors (see committed_size).
         return 0
 
     def num_running_actors(self):
+        return self.running
+
+    def num_serving_actors(self):
         return self.running
 
     def per_actor_resource_usage(self):
@@ -445,7 +448,7 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
     def slot_usage(self):
         # From the same knobs the other accessors read: blocked actors are
         # output-backpressured; the fake keeps no slot integrals.
-        serving = self._pool.num_running_actors()
+        serving = self._pool.num_serving_actors()
         conc = self._pool.max_actor_concurrency()
         blocked = min(serving, self.out_backpressure[0])
         return SlotUsage(
