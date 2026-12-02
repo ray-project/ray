@@ -8,6 +8,7 @@ from typing import (
     Optional,
 )
 
+import pyarrow as pa
 from pyarrow.fs import FileSystem
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
@@ -15,8 +16,6 @@ from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data.block import BlockColumn
 
 if TYPE_CHECKING:
-    import pyarrow as pa
-
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
     from ray.data.expressions import Expr
 
@@ -47,13 +46,12 @@ class FileIndexer(ABC):
         """
         return None
 
-    def with_read_schema(self, schema: "pa.Schema") -> "FileIndexer":
-        """Return an indexer that knows the schema the files are read with.
+    def with_read_schema(self, schema: pa.Schema) -> "FileIndexer":
+        """An indexer that knows the schema the read casts to; ``self`` if unused.
 
-        The default returns ``self``. Override this when listing skips files by
-        evaluating the filter on file metadata. Parquet does: on a row group's
-        min/max, int8 ``x * x`` wraps where a read that widens ``x`` to int64
-        doesn't, so it skips only files stored at the read's types.
+        The schema is inferred from a sample this indexer lists, so it can't be a
+        constructor argument. Any format has one; an indexer that sizes files as
+        they decode, such as Parquet's, overrides this.
         """
         return self
 
