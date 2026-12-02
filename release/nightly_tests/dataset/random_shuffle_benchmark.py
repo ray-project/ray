@@ -104,6 +104,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Sort by the int64 key instead of random shuffling.",
     )
+    parser.add_argument(
+        "--consume",
+        action="store_true",
+        help="Iterate over the output and drop it instead of materializing it, "
+        "so blocks are freed as they are produced, as a streaming consumer would.",
+    )
 
     args = parser.parse_args()
 
@@ -138,7 +144,12 @@ if __name__ == "__main__":
 
         ds = ds.sort("c_0") if args.sort else ds.random_shuffle()
         try:
-            holder["ds"] = ds.materialize()
+            if args.consume:
+                for _ in ds.iter_internal_ref_bundles():
+                    pass
+                holder["ds"] = ds
+            else:
+                holder["ds"] = ds.materialize()
         except Exception as e:
             holder["exc"] = e
             holder["ds"] = ds
