@@ -2,7 +2,7 @@
 
 import copy
 from codecs import BOM_UTF8
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 import pyarrow.csv as pcsv
@@ -297,10 +297,10 @@ class CsvFileReader(LineChunkableFileReader):
     @override
     def _read_chunk_lines(
         self, fragment_to_read: ReadUnitFragment
-    ) -> Optional[memoryview]:
-        lines, reaches_eof = self._read_chunk_lines_with_eof(fragment_to_read)
+    ) -> Tuple[memoryview, bool]:
+        lines, reaches_eof = super()._read_chunk_lines(fragment_to_read)
         if not lines:
-            return None
+            return lines, reaches_eof
         scan_lines = lines
         if lines[: len(BOM_UTF8)] == BOM_UTF8:
             if fragment_to_read.unit.index == 0:
@@ -318,7 +318,7 @@ class CsvFileReader(LineChunkableFileReader):
                 f"A chunk of CSV file {fragment_to_read.unit.source!r} ends inside "
                 f"a quoted value. {_MULTILINE_CSV_HINT}"
             )
-        return lines
+        return lines, reaches_eof
 
     @override
     def _make_chunk_fragment(

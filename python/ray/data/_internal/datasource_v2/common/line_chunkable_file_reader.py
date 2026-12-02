@@ -291,13 +291,6 @@ class LineChunkableFileReader(FileReader):
 
     def _read_chunk_lines(
         self, fragment_to_read: ReadUnitFragment
-    ) -> Optional[memoryview]:
-        """Fetch a chunk unit's whole lines; ``None`` when it holds no rows."""
-        lines, _ = self._read_chunk_lines_with_eof(fragment_to_read)
-        return lines or None
-
-    def _read_chunk_lines_with_eof(
-        self, fragment_to_read: ReadUnitFragment
     ) -> Tuple[memoryview, bool]:
         """Fetch a chunk's whole lines and whether they reach the end of its file."""
         unit = fragment_to_read.unit
@@ -312,8 +305,8 @@ class LineChunkableFileReader(FileReader):
         self, fragment_to_read: ReadUnitFragment
     ) -> Optional[pds.Fragment]:
         """Fetch a chunk unit's whole lines as a fragment; ``None`` when it holds no rows."""
-        lines = self._read_chunk_lines(fragment_to_read)
-        if lines is None:
+        lines, _ = self._read_chunk_lines(fragment_to_read)
+        if not lines:
             return None
         unit = fragment_to_read.unit
         return self._make_chunk_fragment(
