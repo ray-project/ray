@@ -299,6 +299,7 @@ class _FakeWorkingDirPlugin:
         (["gcs://a.zip", "gcs://b.zip"], ["gcs://a.zip", "gcs://b.zip"]),
     ],
 )
+@pytest.mark.asyncio
 async def test_create_for_plugin_if_needed_concurrent(uris, expected_creates):
     plugin = _FakeWorkingDirPlugin()
     cache = URICache(debug_mode=True)

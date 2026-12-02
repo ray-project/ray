@@ -64,7 +64,9 @@ class URICache:
             The lock for this URI. It's the same lock on every call until the
             URI is evicted from the cache.
         """
-        return self._create_locks.setdefault(uri, asyncio.Lock())
+        if uri not in self._create_locks:
+            self._create_locks[uri] = asyncio.Lock()
+        return self._create_locks[uri]
 
     def mark_unused(self, uri: str, logger: logging.Logger = default_logger):
         """Mark a URI as unused and okay to be deleted."""
