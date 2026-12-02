@@ -27,7 +27,7 @@ def _run(
         fully_matched=fully_matched,
         unit_sizes=unit_sizes,
         unit_rows=unit_rows,
-        memory_bytes=memory,
+        peak_decoded_memory_bytes=memory,
     ).to_metadata()
 
 
@@ -357,6 +357,22 @@ def test_bin_without_memory_estimates_requests_nothing() -> None:
         assert bins == [None]
 
 
+def test_concat_drops_memory_estimate() -> None:
+    """Neither manifest's estimate describes the merged rows."""
+    manifests = [
+        FileManifest.construct_manifest(
+            paths=[path],
+            sizes=[40],
+            chunk_metadatas=[None],
+            consumer_memory_bytes=memory,
+        )
+        for path, memory in (("a", 100), ("b", 200))
+    ]
+    merged = FileManifest.concat(manifests)
+    assert list(merged.paths) == ["a", "b"]
+    assert _consumer_memory_bytes(merged) is None
+
+
 def _with_extra(manifest: FileManifest, values: list[str]) -> FileManifest:
     """``manifest`` plus a source-specific column, one value per row."""
     import pyarrow as pa
@@ -465,8 +481,8 @@ def test_packed_runs_carry_their_memory_estimates(split_coalesced: bool) -> None
     chunks = []
     while packer.has_partition():
         chunks.extend(packer.next_partition().file_chunk_metadatas)
-    assert all(c["memory_bytes"] == 2 * c["size_bytes"] for c in chunks)
-    assert sum(c["memory_bytes"] for c in chunks) == 220
+    assert all(c["peak_decoded_memory_bytes"] == 2 * c["size_bytes"] for c in chunks)
+    assert sum(c["peak_decoded_memory_bytes"] for c in chunks) == 220
 
 
 if __name__ == "__main__":

@@ -72,9 +72,13 @@ class LeafChunk:
                 self._null_count = statistics.null_count
         # The values' bytes without their length prefixes: SizeStatistics', or from
         # the footer a guess for a string chunk with a dictionary page and a bound
-        # for one without.
+        # for one without. Either needs the chunk's levels.
         self.string_bytes = self.size_statistics_bytes
-        if self.string_bytes is None and profile.nodes[-1].kind == _BINARY:
+        if (
+            self.string_bytes is None
+            and profile.nodes[-1].kind == _BINARY
+            and self.levels_known()
+        ):
             self.string_bytes = (
                 self._dictionary_string_bytes()
                 if chunk.has_dictionary_page
@@ -94,8 +98,6 @@ class LeafChunk:
         chunk = self.chunk
         if not set(chunk.encodings) <= _PLAIN_STRING_ENCODINGS:
             return None
-        if not self.levels_known():
-            return None
         # PLAIN stores each value as a 4-byte length and its bytes; the levels and
         # page headers also in the uncompressed size only raise the bound.
         bound = chunk.total_uncompressed_size
@@ -107,8 +109,6 @@ class LeafChunk:
         """A guess at the values' bytes of a string chunk with a dictionary page,
         from its footer: low when its min and max are shorter than most values."""
         chunk = self.chunk
-        if not self.levels_known():
-            return None
         values = chunk.num_values - self._below(self._max_def)
         if values <= 0:
             return 0
