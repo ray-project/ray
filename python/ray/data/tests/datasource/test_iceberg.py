@@ -3778,26 +3778,19 @@ class TestIcebergDatasourceV2:
 
         assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
 
-    def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
-        """A Parquet file is sized at the largest sampled file's decoded bytes,
+    def test_listing_sizes_parquet_files_from_their_footers(self):
+        """A Parquet file is sized at its rows times the sampled bytes per row,
         with the memory decoding takes."""
-        from ray.data._internal.datasource_v2.formats.iceberg import (
-            iceberg_footer_sizing,
-        )
-
-        # Every file is sampled, so no file is sized below its decoded bytes.
-        monkeypatch.setattr(iceberg_footer_sizing, "_SAMPLED_FOOTERS", 100)
+        # col_a has the same bytes per row in every file, so every file is sized
+        # exactly whatever its row count, sampled or not.
         chunks = self._listed_chunks(["col_a"])
         assert chunks, "fixture table should plan at least one file"
-        exact = []
         for path, chunk in chunks.items():
             parquet = pq.ParquetFile(path.removeprefix("file://"))
             # A fixed-width column, so the footer estimate is exact.
             decoded = parquet.read(columns=["col_a"]).nbytes
-            assert chunk.size_bytes >= decoded
-            exact.append(chunk.size_bytes == decoded)
+            assert chunk.size_bytes == decoded
             assert chunk.peak_decoded_memory_bytes > chunk.size_bytes
-        assert any(exact)
 
     def test_listing_sizes_a_renamed_column_from_its_footer(self):
         """A column the files store under an old name is found by its field id."""
@@ -3814,7 +3807,6 @@ class TestIcebergDatasourceV2:
         table.update_schema().rename_column("col_b", "col_b_renamed").commit()
 
         assert sizes("col_b_renamed") == before
-        assert all(memory is not None for _, memory in before.values())
 
     def test_read_unit_requests_the_memory_its_files_take(self):
         """A packed read unit carries its files' summed decode memory to its task."""

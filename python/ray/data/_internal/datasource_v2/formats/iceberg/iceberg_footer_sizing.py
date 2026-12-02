@@ -5,16 +5,16 @@ Iceberg's manifests record each column's compressed bytes on disk
 a string column of repeated text decodes to over 100 times its compressed
 bytes. Ray's Parquet decoded-size estimator reads a file's decoded bytes from
 its footer, so a read reads the footers of up to ``_SAMPLED_FOOTERS`` of its
-files, spread over the plan, and sizes every Parquet file as the largest of
-them:
+files, spread over the plan, and sizes every Parquet file as its own
+``record_count`` times the most decoded bytes per row among them:
 
     plan_files() -> FileScanTasks -> FooterReader on up to 8 of them, in the
-        listing task (each file's decoded bytes)
-        -> the largest -> every Parquet file's FileChunk.size_bytes
+        listing task (each file's decoded bytes per row)
+        -> the largest x each file's record_count -> FileChunk.size_bytes
         -> OnlineBinPacker (bins of ~128 MiB decoded)
 
 Listing reads a fixed number of footers however large the table is. A file
-larger than every sampled one is undersized.
+whose rows are wider than every sampled file's is undersized.
 
 A read is sampled when the table's ``FileIO`` is ``PyArrowFileIO``, it reads at
 least one column, the table has no name mapping (its files may lack field
@@ -32,6 +32,7 @@ not sized.
 
 from __future__ import annotations
 
+from fractions import Fraction
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -138,15 +139,15 @@ class IcebergFooterSizing:
             return None
         return path
 
-    def sample(self, tasks: Sequence["FileScanTask"]) -> Optional[int]:
+    def sample(self, tasks: Sequence["FileScanTask"]) -> Optional[Fraction]:
         """Read a few of ``tasks``' footers.
 
         Args:
             tasks: The read's planned scan tasks.
 
         Returns:
-            The largest decoded size among up to ``_SAMPLED_FOOTERS`` files
-            spread over ``tasks``, or ``None`` if none could be sampled.
+            The most decoded bytes per row among up to ``_SAMPLED_FOOTERS``
+            files spread over ``tasks``, or ``None`` if none could be sampled.
         """
         from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
             FooterReader,
@@ -168,7 +169,8 @@ class IcebergFooterSizing:
             read_schema=self._read_schema,
             column_field_ids=self._column_field_ids,
         )
-        sizes: List[int] = []
+        # Exact, so the widest sampled file is sized at exactly its decoded bytes.
+        bytes_per_row: List[Fraction] = []
         try:
             # ``@ray.method`` types the plain call as an actor method.
             # pyrefly: ignore[not-callable]
@@ -177,10 +179,13 @@ class IcebergFooterSizing:
                 result_batch_size=_SAMPLED_FOOTERS,
             ):
                 for chunked in chunked_files:
-                    sizes.append(sum(run.size_bytes for run in chunked.row_groups))
+                    rows = sum(run.num_rows for run in chunked.row_groups)
+                    if rows > 0:
+                        size = sum(run.size_bytes for run in chunked.row_groups)
+                        bytes_per_row.append(Fraction(size, rows))
         finally:
             reader.pool.shutdown()
-        return max(sizes) if sizes else None
+        return max(bytes_per_row) if bytes_per_row else None
 
 
 def _nested_names_stable(table_metadata: "TableMetadata", field_ids: Set[int]) -> bool:

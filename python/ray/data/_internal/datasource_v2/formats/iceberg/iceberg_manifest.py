@@ -8,10 +8,10 @@ one that called ``plan_files()``) has seen.
 
 Each row's chunk metadata is the whole file as one ``FileChunk``, which is what
 ``OnlineBinPacker`` budgets on, as it does Parquet's row groups. Every Parquet
-file is sized as the largest decoded size among a few sampled footers
-(``iceberg_footer_sizing``); any other file, or every file when none was
-sampled, at its bytes on disk. Each row requests ``_MEMORY_PER_DECODED_BYTE``
-times its size as memory.
+file is sized as its ``record_count`` times the most decoded bytes per row
+among a few sampled footers (``iceberg_footer_sizing``); any other file, or
+every file when none was sampled, at its bytes on disk. Each row requests
+``_MEMORY_PER_DECODED_BYTE`` times its size as memory.
 
 Each manifest row also carries the planned PyIceberg ``FileScanTask``
 itself, pickled with Ray's ``cloudpickle`` as V1's read tasks are, and the
@@ -27,6 +27,7 @@ same delete files and each row carries its own copy.
 
 from __future__ import annotations
 
+import math
 import zlib
 from typing import (
     TYPE_CHECKING,
@@ -47,6 +48,8 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
 )
 
 if TYPE_CHECKING:
+    from fractions import Fraction
+
     from pyiceberg.table import FileScanTask
 
 # The planned ``FileScanTask``, pickled.
@@ -59,16 +62,16 @@ _MEMORY_PER_DECODED_BYTE = 3
 def manifest_from_scan_tasks(
     tasks: Sequence["FileScanTask"],
     *,
-    sampled_size: Optional[int] = None,
+    sampled_bytes_per_row: Optional["Fraction"] = None,
 ) -> FileManifest:
     """Encode PyIceberg scan tasks as one manifest block, one row per task.
 
     Args:
         tasks: The planned scan tasks, one per data file.
-        sampled_size: The largest decoded size among a few sampled Parquet
-            footers (``iceberg_footer_sizing``), which sizes every Parquet
-            file. Without it, or for any other file, the file's bytes on disk
-            stand.
+        sampled_bytes_per_row: The most decoded bytes per row among a few
+            sampled Parquet footers (``iceberg_footer_sizing``); each Parquet
+            file is sized as that times its ``record_count``. Without it, or
+            for any other file, the file's bytes on disk stand.
 
     Returns:
         A manifest with one row per task, in order.
@@ -78,8 +81,11 @@ def manifest_from_scan_tasks(
     pickled_tasks = [zlib.compress(cloudpickle.dumps(task), 1) for task in tasks]
     chunks: List[Optional[Dict[str, Any]]] = []
     for task in tasks:
-        if sampled_size is not None and task.file.file_format == FileFormat.PARQUET:
-            size_bytes = sampled_size
+        if (
+            sampled_bytes_per_row is not None
+            and task.file.file_format == FileFormat.PARQUET
+        ):
+            size_bytes = math.ceil(sampled_bytes_per_row * task.file.record_count)
         else:
             size_bytes = task.file.file_size_in_bytes
         # One unit per file: an Iceberg read unit is a whole file.
