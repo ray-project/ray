@@ -261,12 +261,13 @@ class ParquetDatasourceV2(FileDataSourceV2):
             synthesized_columns=[c.name for c in self._synthesized_columns],
         )
 
-    def get_file_partitioner(self, **kwargs):
+    @override
+    def get_file_partitioner(
+        self, *, hints: Optional["PartitionHints"] = None
+    ) -> "OnlineBinPacker":
         # Listing rows carry per-row-group stats, so bin-pack them into read
         # units instead of size-estimating whole files.
-        return make_row_group_bin_packer(
-            shuffle=self._shuffle, hints=kwargs.get("hints")
-        )
+        return make_row_group_bin_packer(shuffle=self._shuffle, hints=hints)
 
     @override
     def resolve_partitioning(

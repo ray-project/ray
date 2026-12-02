@@ -60,6 +60,9 @@ from ray.data._internal.output_buffer import BlockOutputBuffer, OutputBlockSizeO
 from ray.data._internal.stats import OpRuntimeMetrics
 from ray.data._internal.table_block import TableBlockAccessor
 from ray.data._internal.util import GiB, MiB
+from ray.data._internal.utils.cached_ray_internals import (
+    get_max_single_node_memory,
+)
 from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.block import (
     Block,
@@ -1468,7 +1471,7 @@ class HashShufflingOperatorBase(PhysicalOperator, SubProgressBarMixin):
             # memory. In that case clamp it: aggregators hold shuffle data in the
             # (spillable) object store, so reserving more heap ``memory`` than a
             # node has would only make the actor unschedulable, not faster.
-            max_node_memory = _get_max_single_node_memory()
+            max_node_memory = get_max_single_node_memory()
             if (
                 max_node_memory is not None
                 and estimated_aggregator_memory_required > max_node_memory
@@ -2209,26 +2212,6 @@ def _get_total_cluster_resources() -> ExecutionResources:
         ray._private.state.state.get_max_resources_from_cluster_config()
         or ray.cluster_resources()
     )
-
-
-def _get_max_single_node_memory() -> Optional[int]:
-    """Largest ``memory`` capacity available on any single node, or ``None`` if
-    it can't be determined.
-
-    A per-actor ``memory`` request must fit on a single node, so this is the
-    ceiling for an individual aggregator's memory reservation: requesting more
-    than the largest node has makes the actor unschedulable.
-    """
-    try:
-        per_node_resources = ray._private.state.total_resources_per_node()
-    except Exception:
-        return None
-
-    max_node_memory = max(
-        (res.get("memory", 0) for res in per_node_resources.values()),
-        default=0,
-    )
-    return int(max_node_memory) if max_node_memory > 0 else None
 
 
 # TODO rebase on generic operator output estimation
