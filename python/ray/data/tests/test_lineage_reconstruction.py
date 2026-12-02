@@ -563,7 +563,9 @@ def test_shared_child_is_batched_until_it_is_submitted(
     assert released == first_seed.block_refs
     assert dropped == second_seed_b.block_refs
     assert not set(first_seed.block_refs) & set(dropped)
+    # Submission clears the queued task's bookkeeping.
     assert consumer._batched_plans == {}
+    assert consumer._queued_input_block_ids == {}
     (child_task,) = consumer._data_tasks.values()
     assert child_task.reconstruction_plan_ids == frozenset({plan_a, plan_b})
 
