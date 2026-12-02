@@ -1406,8 +1406,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         tears down fully-drained ones (and, on a node-aware pool, starts
         draining actors on draining nodes); priorities are synced afterwards
         so the output queue serves the draining set as of this refresh."""
-        info = self.get_actor_info()
-        if info.pending > 0:
+        if self.actor_pool.num_pending_actors() > 0:
             self.actor_pool.release_backpressure_deadlock_headroom()
         result = super().refresh_state()
         self._sync_draining_priorities()
@@ -1780,10 +1779,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         to physically produce more outputs, but because Ray Data wants to avoid
         spilling, we intentionally do not pull outputs from the actor's
         streaming generators."""
-        info = self.get_actor_info()
-        # Draining actors count: once the op launches no more tasks its whole
-        # pool drains, and the tasks still in flight need their outputs pulled.
-        if info.running + info.draining == 0 or info.pending > 0:
+        pool = self.actor_pool
+        # ``num_running_actors`` counts draining actors: once the op launches
+        # no more tasks its whole pool drains, and the tasks still in flight
+        # need their outputs pulled.
+        if pool.num_running_actors() == 0 or pool.num_pending_actors() > 0:
             return False
         if not self._data_tasks:
             return False
@@ -1875,17 +1875,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
 
     def output_backpressured_actors(self) -> Tuple[int, int]:
-        """(blocked, running) ACTOR counts for output backpressure.
+        """(blocked, serving) ACTOR counts for output backpressure.
 
         An actor is blocked when its remaining pull budget is exhausted in any
         field. Unlike ``output_backpressured_fraction`` the denominator is the
-        whole running pool, so idle actors count as unblocked capacity rather
+        whole serving pool, so idle actors count as unblocked capacity rather
         than vanishing from the ratio. An idle actor with an exhausted budget
         (consumed by prebuffered / still-unconsumed outputs) counts as blocked:
         dispatching to it produces blocks it cannot emit.
 
         Both counts cover the same population, the serving (IDLE / ACTIVE)
-        actors, so ``blocked == running`` means every serving actor is stuck.
+        actors, so ``blocked == serving`` means every serving actor is stuck.
         Draining and restarting actors are excluded from both: they take no
         new work, and a stuck drain shows up in the drain metrics instead.
 
@@ -1895,7 +1895,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         values (idle detection, the sizer) call this method and thereby keep
         the cache fresh.
         """
-        info = self.get_actor_info()
         zeros = TaskPullRequest.zero()
         blocked = 0
         for states in self.actor_pool.alive_actor_states_by_node().values():
@@ -1904,7 +1903,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                     continue
                 if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
                     blocked += 1
-        result = (blocked, info.running)
+        result = (blocked, self.actor_pool.num_serving_actors())
         self._output_backpressured_actors_cache = result
         self._output_backpressured_actors_cache_ts = time.monotonic()
         return result

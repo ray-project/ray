@@ -222,7 +222,7 @@ class SizingPolicy:
                     )
             decisions[op] = decision
             if decision.rule in STEP_RULE_DIRECTION and decision.request is not None:
-                size = op.actor_pool.serving_size()
+                size = op.actor_pool.committed_size()
                 delta = decision.request.delta
                 if delta > 0:
                     self._statuses.start_cooling(op=op, now=ctx.now, upscale_from=size)
@@ -263,12 +263,12 @@ class SizingPolicy:
         pool = op.actor_pool
         match self._statuses.status(op):
             case Completed():
-                if pool.serving_size() == 0:
+                if pool.committed_size() == 0:
                     return OpDecision(OpRule.NONE)
                 return OpDecision(
                     rule=OpRule.RELEASE_POOL,
                     request=ActorPoolScalingRequest.downscale(
-                        delta=-pool.serving_size(),
+                        delta=-pool.committed_size(),
                         # Release pending and running actors alike. Running
                         # actors drain first, so in-flight work still finishes.
                         force=True,
@@ -406,12 +406,12 @@ class SizingPolicy:
         )
         direction = STEP_RULE_DIRECTION[rule]
         pool = op.actor_pool
-        cur_size = pool.serving_size()
+        cur_size = pool.committed_size()
         delta = self.steps.delta(op=op, direction=direction, size=cur_size)
         match direction:
             case Direction.UP:
                 target = cur_size + delta
-                delta = target - op.actor_pool.serving_size()
+                delta = target - op.actor_pool.committed_size()
                 if delta <= 0:
                     return OpDecision(OpRule.NONE)
                 want = _cap_at_ceiling(
@@ -443,7 +443,7 @@ class SizingPolicy:
         """An upscale to min size when ``op`` is below it (min size is a floor
         the user set, so the upscale ceiling does not cut it)."""
         pool = op.actor_pool
-        below_min = pool.min_size() - pool.serving_size()
+        below_min = pool.min_size() - pool.committed_size()
         if below_min <= 0:
             return None
         return OpDecision(
@@ -463,7 +463,7 @@ class SizingPolicy:
             return None
         pool = op.actor_pool
         delta = sum(held.values())
-        room = pool.max_size() - pool.serving_size()
+        room = pool.max_size() - pool.committed_size()
         if room < delta:
             delta = int(room)
         if delta <= 0:
@@ -634,7 +634,7 @@ def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -
     For example, 10 actors with ``wasted = 0.5`` floor at 6 actors, each
     about 83% busy. At 5, they would be fully busy and upscale again.
     """
-    size = op.actor_pool.serving_size()
+    size = op.actor_pool.committed_size()
     return math.ceil(size * (1.0 - wasted) / _UPSCALE_BUSY_SHARE)
 
 
@@ -649,7 +649,7 @@ def _cap_at_ceiling(
         return want
     allowed = (
         upscale_ceiling(op=op, op_state=ctx.topology.get(op))
-        - op.actor_pool.serving_size()
+        - op.actor_pool.committed_size()
     )
     if allowed <= 0:
         return None
