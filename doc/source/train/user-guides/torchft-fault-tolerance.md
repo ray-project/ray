@@ -37,7 +37,7 @@ The following figure shows these components during normal training:
 Ray Train with torchft during normal training.
 ```
 
-When a worker fails mid-step, torchft discards that step on the surviving workers instead of committing a partial update. If at least `min_replicas` replica groups survive, they keep training without the failed one. Meanwhile, Ray Train starts a replacement worker. The replacement's Manager joins the quorum and *heals*: it copies the current model and optimizer state from a live peer over the network, then trains as a full member. If fewer than `min_replicas` replica groups survive, training waits until the replacement joins.
+When a worker fails mid-step, torchft discards that step on the surviving workers instead of committing a partial update. If at least `min_replicas` replica groups survive, they keep training without the failed one. Meanwhile, Ray Train starts a replacement worker. The replacement's Manager joins the quorum and *heals*: it copies the current model and optimizer state from a live peer over the network, then trains as a full member. If fewer than `min_replicas` replica groups survive, each surviving worker's Manager waits up to its `quorum_timeout`, 60 seconds by default, for the replacement to join. If the replacement doesn't join in time, the surviving workers fail too, and Ray Train handles that as another worker failure.
 
 The following figure shows the four steps of recovering from a worker failure:
 
