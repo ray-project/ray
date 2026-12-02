@@ -45,8 +45,6 @@
 # experimental-queue test.
 .rayciversion
 .buildkite/windows.rayci.yml
-.buildkite/hooks/pre-command
-ci/pipeline/fix-windows-host-gateway.ps1
 ci/ray_ci/windows/build_base.sh
 @ windows
 ;

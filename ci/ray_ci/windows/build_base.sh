@@ -13,12 +13,12 @@ conda init
 # Conda 26.3.1 crashes on Windows when it tries to clean up a locked exe during
 # a build-variant swap. Preventing self-update avoids that code path.
 conda config --set auto_update_conda false
-# TEMPORARY (experimental-queue test): the Server 2022 AMI's base image has
-# Miniconda py39 24.1.2, whose default solver is libmamba. Installing
-# python 3.10 below moves libmambapy to 2.x, which conda-libmamba-solver 24.1.0
-# cannot load, and every later conda command fails. The production base image
-# has conda 4.10.3, which only has the classic solver.
-conda config --set solver classic
+# TEMPORARY (experimental-queue test): prefer IPv4 over IPv6 when resolving
+# names such as "localhost". On Server 2022 a connect to "localhost" tries ::1
+# first and takes 2s to fall back to 127.0.0.1 when the listener is IPv4-only
+# (1s on Server 2019), which times out test_redeploy_single_replica.
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' netsh interface ipv6 set prefixpolicy ::ffff:0:0/96 60 4
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' netsh interface ipv6 show prefixpolicies
 conda install -q -y python="${PYTHON_FULL_VERSION}" requests=2.32.3 pyopenssl=23.2.0
 # Force CA trust stack to the newest versions available at build time.
 conda update --freeze-installed -c conda-forge -q -y ca-certificates certifi
