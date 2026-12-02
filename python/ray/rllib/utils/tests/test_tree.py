@@ -180,9 +180,63 @@ def test_register_mapping_class():
     assert tree.flatten(Registered(b=1, a=2)) == [2, 1]
 
 
-def test_an_ordered_dict_keeps_insertion_order():
-    # Unlike dm_tree, which sorted its keys.
-    assert tree.flatten(collections.OrderedDict(b=1, a=2)) == [1, 2]
+def test_a_registered_class_getitem_is_bypassed_as_in_dm_tree():
+    # SampleBatch.__getitem__ converts values and records the access, and
+    # dm_tree only went through it in the functions listed last here.
+    @tree.register_mapping_class
+    class Intercepting(dict):
+        def __getitem__(self, key):
+            return "intercepted"
+
+    batch = Intercepting(b=1, a=2)
+    assert tree.flatten(batch) == [2, 1]
+    assert (
+        dict.items(tree.map_structure(lambda x: x, batch)) == {"b": 1, "a": 2}.items()
+    )
+    assert (
+        dict.items(tree.map_structure(lambda x, y: x + y, batch, batch))
+        == {
+            "b": 2,
+            "a": 4,
+        }.items()
+    )
+    assert (
+        dict.items(tree.map_structure(lambda x: x, {"z": batch})["z"])
+        == {
+            "b": 1,
+            "a": 2,
+        }.items()
+    )
+
+    intercepted = {"b": "intercepted", "a": "intercepted"}.items()
+    assert tree.flatten_with_path(batch) == [
+        (("a",), "intercepted"),
+        (("b",), "intercepted"),
+    ]
+    assert (
+        dict.items(tree.map_structure_with_path(lambda _, x: x, batch)) == intercepted
+    )
+    assert (
+        dict.items(tree.map_structure_up_to(batch, lambda x: x, batch)) == intercepted
+    )
+    assert dict.items(tree.traverse(lambda x: None, batch)) == intercepted
+
+
+def test_an_ordered_dict_is_visited_in_sorted_key_order():
+    # As in dm_tree. optree itself uses the insertion order.
+    ordered = collections.OrderedDict(b=1, a=2)
+    assert tree.flatten(ordered) == [2, 1]
+    assert tree.flatten_with_path(ordered) == [(("a",), 2), (("b",), 1)]
+    assert tree.flatten({"x": [ordered, 3]}) == [2, 1, 3]
+
+    packed = tree.unflatten_as(ordered, [7, 8])
+    assert list(packed.items()) == [("b", 8), ("a", 7)]
+    # Leaves from a dict land under the same keys of an OrderedDict.
+    weights = {"a": "A", "b": "B"}
+    assert tree.unflatten_as(ordered, tree.flatten(weights)) == weights
+
+    mapped = tree.map_structure(lambda x, y: (x, y), ordered, weights)
+    assert list(mapped.items()) == [("b", (1, "B")), ("a", (2, "A"))]
 
 
 if __name__ == "__main__":
