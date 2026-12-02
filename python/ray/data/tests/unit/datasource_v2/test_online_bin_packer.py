@@ -357,6 +357,22 @@ def test_bin_without_memory_estimates_requests_nothing() -> None:
         assert bins == [None]
 
 
+def test_concat_drops_memory_estimate() -> None:
+    """Neither manifest's estimate describes the merged rows."""
+    manifests = [
+        FileManifest.construct_manifest(
+            paths=[path],
+            sizes=[40],
+            chunk_metadatas=[None],
+            consumer_memory_bytes=memory,
+        )
+        for path, memory in (("a", 100), ("b", 200))
+    ]
+    merged = FileManifest.concat(manifests)
+    assert list(merged.paths) == ["a", "b"]
+    assert _consumer_memory_bytes(merged) is None
+
+
 def _with_extra(manifest: FileManifest, values: list[str]) -> FileManifest:
     """``manifest`` plus a source-specific column, one value per row."""
     import pyarrow as pa

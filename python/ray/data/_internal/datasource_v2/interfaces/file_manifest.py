@@ -233,6 +233,11 @@ class FileManifest:
                 for manifest in manifests
             ]
         )
+        # ``concat_tables`` keeps the first manifest's memory estimate, which
+        # doesn't describe the merged rows.
+        metadata = dict(merged.schema.metadata or {})
+        if metadata.pop(CONSUMER_MEMORY_BYTES_METADATA_KEY, None) is not None:
+            merged = merged.replace_schema_metadata(metadata)
         return cls(merged)
 
     def shuffle(self, seed: Optional[int]) -> "FileManifest":
@@ -316,6 +321,9 @@ class FileManifest:
         if consumer_memory_bytes is not None:
             value = str(consumer_memory_bytes).encode()
             block = block.replace_schema_metadata(
-                {CONSUMER_MEMORY_BYTES_METADATA_KEY: value}
+                {
+                    **(block.schema.metadata or {}),
+                    CONSUMER_MEMORY_BYTES_METADATA_KEY: value,
+                }
             )
         return cls(block)
