@@ -259,6 +259,10 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
 
     - __suffix__: disk
       cluster:
@@ -290,6 +294,10 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
 
     - __suffix__: disk
       cluster:
@@ -324,6 +332,10 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
 
     - __suffix__: disk
       cluster:
@@ -357,6 +369,10 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
 
     - __suffix__: disk
       cluster:
@@ -389,6 +405,7 @@
       cluster:
         byod:
           runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
             # Footer read tuning. The disk variant leaves this at the
             # 128 MiB default.
             RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
@@ -424,6 +441,7 @@
       cluster:
         byod:
           runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
             # Footer read tuning. The disk variant leaves this at the
             # 128 MiB default.
             RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
@@ -465,6 +483,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
@@ -1441,6 +1460,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
@@ -1464,6 +1484,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.

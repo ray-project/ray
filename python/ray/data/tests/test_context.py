@@ -120,7 +120,13 @@ def test_use_external_hash_shuffle_alias(monkeypatch):
         assert ctx.use_external_hash_shuffle is False
     assert record[0].filename == __file__
 
-    # Deprecated env var is still honored, but the current one wins
+    # Disk shuffle is on unless an env var turns it off. The deprecated env
+    # var is still honored, but the current one wins.
+    monkeypatch.delenv("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", raising=False)
+    monkeypatch.delenv("RAY_DATA_ENABLE_DISK_SHUFFLE", raising=False)
+    assert _deduce_default_enable_disk_shuffle() is True
+    monkeypatch.setenv("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", "0")
+    assert _deduce_default_enable_disk_shuffle() is False
     monkeypatch.setenv("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", "1")
     assert _deduce_default_enable_disk_shuffle() is True
     monkeypatch.setenv("RAY_DATA_ENABLE_DISK_SHUFFLE", "0")

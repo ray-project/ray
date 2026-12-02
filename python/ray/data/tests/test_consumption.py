@@ -445,7 +445,11 @@ def test_dataset_repr_gap(ray_start_regular_shared, restore_data_context):
     )
 
 
-def test_dataset_explain(ray_start_regular_shared, capsys):
+def test_dataset_explain(ray_start_regular_shared, restore_data_context, capsys):
+    # The disk-based random shuffle (the default) names its partition count,
+    # which depends on the cluster size, so pin the object-store path to keep
+    # the expected plan text deterministic.
+    restore_data_context.use_disk_based_hash_shuffle = False
     ds = ray.data.range(10, override_num_blocks=10)
     ds = ds.map(lambda x: x)
 
