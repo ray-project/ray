@@ -88,22 +88,26 @@ class ExternalConsumerTasks:
     def on_output_taken(
         self, bundle: RefBundle, output_split_idx: Optional[int] = None
     ) -> None:
-        """Called by the executor when an external consumer takes an output.
+        """Called by the executor when the external consumer task takes an output.
 
-        Keeps the executor alive until an external task is submitted for each
-        of the output's blocks, or until the split that took it finishes.
+        Keeps the executor alive until the consumer submits an external task for
+        each of the output's blocks, or until the consumer's split finishes.
 
         Args:
-            bundle: The output taken.
-            output_split_idx: The output split that took it, if the executor's
-                output is split.
+            bundle: The output the consumer took.
+            output_split_idx: The split the consumer reads, if the executor
+                splits its output.
         """
-        # A re-produced bundle is the whole input of the one external task that
-        # retries the failed one. More blocks would make several tasks claim
-        # its lineage task.
-        assert bundle.reconstruction_stamp is None or len(bundle.blocks) == 1, bundle
+        # The push-based split submits one external task per block. A fresh
+        # output can hold any number of blocks. A reconstructed output is the
+        # input of one failed external task, so it holds exactly one block.
+        # More blocks would make several tasks retry the same failed task.
+        is_reconstruction = bundle.reconstruction_stamp is not None
+        if is_reconstruction:
+            assert len(bundle.blocks) == 1, bundle
         with self._lock:
-            # A split that already finished never submits a task for it.
+            # The consumer of a finished split never submits tasks for these
+            # blocks, so don't wait on them.
             if output_split_idx in self._finished_splits:
                 return
             for entry in bundle.blocks:
