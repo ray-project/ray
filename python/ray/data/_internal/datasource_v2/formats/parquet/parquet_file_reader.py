@@ -293,8 +293,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
     @override
     def _make_format(self) -> pds.ParquetFileFormat:
-        casts = self._file_dataset_schema is not None
-        kwargs = read_format_kwargs(kwargs=self._parquet_format_kwargs, casts=casts)
+        kwargs = read_format_kwargs(
+            kwargs=self._parquet_format_kwargs, pinned_schema=self._file_dataset_schema
+        )
         return pds.ParquetFileFormat(**kwargs)
 
     @override

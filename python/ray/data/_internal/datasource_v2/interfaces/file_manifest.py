@@ -42,9 +42,9 @@ class FileChunk:
     # one unit, so a partitioner can split the run at exact boundaries.
     unit_sizes: Tuple[int, ...] = ()
     unit_rows: Tuple[int, ...] = ()
-    # The memory reading the run takes, or ``None`` when the indexer makes no
-    # estimate. Parquet records PyArrow's decode peak, estimated from the footer.
-    memory_bytes: Optional[int] = None
+    # The most memory decoding the run holds at once, or ``None`` when the indexer
+    # makes no estimate. Parquet records PyArrow's peak, estimated from the footer.
+    peak_decoded_memory_bytes: Optional[int] = None
 
     def __post_init__(self):
         for name in ("unit_sizes", "unit_rows"):
@@ -68,21 +68,22 @@ class FileChunk:
             unit_sizes=tuple(metadata["unit_sizes"]),
             unit_rows=tuple(metadata["unit_rows"]),
             # A null among the rows makes Arrow return the others as floats.
-            memory_bytes=(
+            peak_decoded_memory_bytes=(
                 None
-                if metadata["memory_bytes"] is None
-                else int(metadata["memory_bytes"])
+                if metadata["peak_decoded_memory_bytes"] is None
+                else int(metadata["peak_decoded_memory_bytes"])
             ),
         )
 
 
-def sum_memory_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
-    """The chunks' ``memory_bytes`` summed; ``None`` unless every one has an estimate."""
+def sum_peak_decoded_memory_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
+    """The chunks' ``peak_decoded_memory_bytes`` summed; ``None`` unless every one has
+    an estimate."""
     total = 0
     for chunk in chunks:
-        if chunk.memory_bytes is None:
+        if chunk.peak_decoded_memory_bytes is None:
             return None
-        total += chunk.memory_bytes
+        total += chunk.peak_decoded_memory_bytes
     return total
 
 

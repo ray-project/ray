@@ -23,6 +23,7 @@ from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
+    Collection,
     Dict,
     Iterable,
     Iterator,
@@ -537,12 +538,14 @@ class DeltaFileIndexer(_DeltaLogListing, FooterFileIndexer):
         shuffle_config: Optional["FileShuffleConfig"] = None,
         coalesce_bytes: int = 0,
         small_shuffle_chunk_size: int = 0,
+        synthesized_columns: Collection[str] = (),
     ):
         FooterFileIndexer.__init__(
             self,
             ignore_missing_paths=False,
             coalesce_bytes=coalesce_bytes,
             small_shuffle_chunk_size=small_shuffle_chunk_size,
+            synthesized_columns=synthesized_columns,
         )
         self._init_delta_listing(
             snapshot=snapshot,
@@ -550,6 +553,19 @@ class DeltaFileIndexer(_DeltaLogListing, FooterFileIndexer):
             partition_schema=partition_schema,
             shuffle_config=shuffle_config,
         )
+
+    @override
+    def _listed_partition_values(
+        self, files: List[FileInfo]
+    ) -> Optional[Dict[str, Mapping[str, Any]]]:
+        """Each file's partition values from the log: its path needn't hold them."""
+        if len(self._partition_schema) == 0:
+            return None
+        return {
+            file.path: self._partition_values_by_path[file.path]
+            for file in files
+            if file.path in self._partition_values_by_path
+        }
 
     @override
     def as_whole_file_indexer(self) -> "DeltaWholeFileIndexer":

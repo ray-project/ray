@@ -14,17 +14,26 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyarrow.fs import LocalFileSystem
 from pyarrow.parquet import ColumnChunkMetaData
 
 from ray.data._internal.datasource_v2.formats.parquet.decoded_size import (
     build_leaf_profiles,
     leaf_chunks,
 )
+from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
+    FooterReader,
+    RowGroupSizingConfig,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_decode_peak import (
     _SAFETY_FACTOR,
     _dictionary_bytes,
     estimate_cast,
+    estimate_row_group_peak,
 )
+from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
+from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+from ray.data.expressions import col
 
 N = 200_000
 
@@ -73,26 +82,20 @@ def _peak(path, rows, columns=None, threads=1):
     return peak
 
 
-def _read_and_chunk(path, **kwargs):
-    from pyarrow.fs import LocalFileSystem
-
-    from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
-        FooterReader,
-    )
-    from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
-
+def _read_and_chunk(path, partition_values=None, **kwargs):
     return FooterReader(LocalFileSystem(), **kwargs)._read_and_chunk(
-        FileInfo(path=str(path), size=os.path.getsize(path))
+        FileInfo(path=str(path), size=os.path.getsize(path)),
+        partition_values=partition_values,
     )
 
 
 def _peaks(path, **kwargs):
-    """Each row group's ``memory_bytes``, the estimated decode peak, as the footer
-    reader lists it."""
+    """Each row group's ``peak_decoded_memory_bytes``, the estimated decode peak,
+    as the footer reader lists it."""
     peaks = []
     for run in _read_and_chunk(path, **kwargs).row_groups:
-        assert run.memory_bytes is not None
-        peaks.append(run.memory_bytes)
+        assert run.peak_decoded_memory_bytes is not None
+        peaks.append(run.peak_decoded_memory_bytes)
     return peaks
 
 
@@ -237,29 +240,42 @@ def _write(tmp_path, label):
 
 
 @pytest.mark.parametrize("label", list(_CASES))
-def test_estimate_bounds_measured_peak(tmp_path, monkeypatch, label):
-    import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
-
+def test_estimate_bounds_measured_peak(tmp_path, label):
     case = _CASES[label]
     path = _write(tmp_path, label)
-    monkeypatch.setattr(reader, "READER_CPU_COUNT", case.threads)
+    config = RowGroupSizingConfig(decode_threads=case.threads)
     # A read task's estimate is the sum of its row groups'.
-    estimate = sum(_peaks(path, projected_cols=case.columns))
+    estimate = sum(_peaks(path, projected_cols=case.columns, sizing_config=config))
     peak = _peak(path=path, rows=case.rows, columns=case.columns, threads=case.threads)
     # The estimate carries a flat safety factor over the pool's peak.
     ratio = estimate / (_SAFETY_FACTOR * peak)
     assert 1.0 <= ratio <= case.high, ratio
 
 
-def test_no_thread_count_charges_every_columns_buffers(tmp_path, monkeypatch):
-    import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
-
+def test_no_thread_count_charges_every_columns_buffers(tmp_path):
     path = _write(tmp_path, "similar-lists")
-    peaks = []
-    for threads in (1, 8, 0):
-        monkeypatch.setattr(reader, "READER_CPU_COUNT", threads)
-        peaks.extend(_peaks(path))
-    assert peaks[0] < peaks[1] == peaks[2]
+    one, eight, unset = (
+        _peaks(path, sizing_config=RowGroupSizingConfig(decode_threads=threads))
+        for threads in (1, 8, 0)
+    )
+    assert one < eight == unset
+
+
+def test_unknown_file_size_is_charged_as_a_large_file(tmp_path):
+    """A file the filesystem gives no size for isn't taken for a small one, which
+    the footer read holds whole and no more."""
+    path = _write(tmp_path, "small-file")
+    row_group = pq.read_metadata(path).row_group(0)
+    unknown, small, large = (
+        estimate_row_group_peak(
+            row_group=row_group,
+            leaf_indices=[0],
+            row_group_work=0,
+            file_size=file_size,
+        )
+        for file_size in (None, os.path.getsize(path), 1 << 30)
+    )
+    assert small < unknown == large
 
 
 def test_dictionary_page_without_an_offset_is_charged():
@@ -286,23 +302,28 @@ def test_cast_charges_the_columns_it_reallocates(tmp_path):
     path = tmp_path / "cast.parquet"
     pq.write_table(table, path)
     metadata = pq.read_metadata(str(path))
-    profiles = build_leaf_profiles(
-        parquet_schema=metadata.schema,
-        pinned_schema=pinned,
-        format_kwargs={},
-        file_metadata=metadata,
-    )
-    assert profiles is not None
     row_group = metadata.row_group(0)
-    leaves = leaf_chunks(
+
+    def leaves(pinned_schema):
+        profiles = build_leaf_profiles(
+            parquet_schema=metadata.schema,
+            pinned_schema=pinned_schema,
+            format_kwargs={},
+            file_metadata=metadata,
+        )
+        assert profiles is not None
+        return leaf_chunks(
+            row_group=row_group,
+            leaf_profiles=profiles,
+            leaf_indices=range(3),
+            size_stats=None,
+        )
+
+    cast = leaves(pinned)
+    estimate, added = estimate_cast(
         row_group=row_group,
-        leaf_profiles=profiles,
-        leaf_indices=range(3),
-        size_stats=None,
-    )
-    estimate = estimate_cast(
-        row_group=row_group,
-        cast_leaves={name: {j: leaves[j]} for j, name in enumerate(table.schema.names)},
+        cast_leaves={name: {j: cast[j]} for j, name in enumerate(table.schema.names)},
+        stored_leaves=leaves(None),
         file_schema=table.schema,
         pinned_schema=pinned,
     )
@@ -312,6 +333,8 @@ def test_cast_charges_the_columns_it_reallocates(tmp_path):
     assert retyped.schema == pinned
     # Only int32 to int64 allocates: 8 bytes a value, charged 1.5 times.
     assert 8 * N <= allocated <= estimate == int(1.5 * 8 * N)
+    # The block holds the column once: 8 bytes a value in place of the stored ones.
+    assert added == 8 * N - pq.read_table(path, columns=["i"]).nbytes
 
 
 # Rows per file here: enough for several row groups.
@@ -327,47 +350,47 @@ def _mixed():
     )
 
 
-def _assert_small_row_groups_pay_the_floor(path, **kwargs):
-    """Each of ``path``'s four small row groups is charged the floor, once."""
-    import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
-
-    charge = _SAFETY_FACTOR * reader._UNESTIMATED_MIN_BYTES
-    sizes = _peaks(path, **kwargs)
-    assert len(sizes) == 4
-    assert all(charge < size < charge + (1 << 20) for size in sizes), sizes
-
-
-def test_small_row_groups_of_an_unestimated_file_pay_the_floor(tmp_path):
-    """A read with an option the estimator doesn't model."""
-    path = tmp_path / "f.parquet"
-    pq.write_table(_mixed(), path, row_group_size=M // 4)
-    _assert_small_row_groups_pay_the_floor(
-        path, format_kwargs={"binary_type": pa.large_binary()}
+def _distinct_strings():
+    """Strings that share no prefix, so ``DELTA_BYTE_ARRAY`` stores each whole."""
+    return pa.table(
+        {
+            "i": pa.array(np.arange(N, dtype="int64")),
+            "s": pa.array([f"{i:024d}"[::-1] + "-distinct-value" for i in range(N)]),
+        }
     )
 
 
-def test_small_row_groups_with_unsized_strings_pay_the_floor(tmp_path, monkeypatch):
-    """Dictionary strings with neither SizeStatistics nor a min and max."""
-    import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
+# The footer of a ``DELTA_BYTE_ARRAY`` chunk doesn't give its strings' bytes.
+_DELTA_BYTE_ARRAY = dict(
+    use_dictionary=False, column_encoding={"s": "DELTA_BYTE_ARRAY"}
+)
 
-    # PyArrow has no option to leave SizeStatistics out, so hide them.
-    monkeypatch.setattr(reader, "read_footer_stats", lambda metadata, row_groups: None)
+
+@pytest.mark.parametrize(
+    "write_kwargs, read_kwargs",
+    [
+        pytest.param(
+            {},
+            {"format_kwargs": {"binary_type": pa.large_binary()}},
+            id="read_option_the_estimator_does_not_model",
+        ),
+        pytest.param(_DELTA_BYTE_ARRAY, {}, id="delta_byte_array_strings"),
+    ],
+)
+def test_small_unestimated_row_groups_pay_the_floor(
+    tmp_path, write_kwargs, read_kwargs
+):
+    """Each small row group's decoded size, and so its peak, is charged the floor
+    once."""
     path = tmp_path / "f.parquet"
-    pq.write_table(_mixed(), path, row_group_size=M // 4, write_statistics=["i"])
-    _assert_small_row_groups_pay_the_floor(path)
-
-
-def test_small_row_groups_with_a_delta_byte_array_leaf_pay_the_floor(tmp_path):
-    """An encoding whose footer doesn't give the strings' bytes."""
-    path = tmp_path / "f.parquet"
-    pq.write_table(
-        _mixed(),
-        path,
-        row_group_size=M // 4,
-        use_dictionary=False,
-        column_encoding={"s": "DELTA_BYTE_ARRAY"},
+    pq.write_table(_mixed(), path, row_group_size=M // 4, **write_kwargs)
+    floor = RowGroupSizingConfig().unestimated_min_bytes
+    sizes, peaks = _sizes(path, **read_kwargs), _peaks(path, **read_kwargs)
+    assert all(floor <= size < floor + (1 << 20) for size in sizes)
+    assert all(
+        _SAFETY_FACTOR * size < peak < _SAFETY_FACTOR * (size + (1 << 20))
+        for size, peak in zip(sizes, peaks)
     )
-    _assert_small_row_groups_pay_the_floor(path)
 
 
 @pytest.mark.parametrize(
@@ -380,43 +403,47 @@ def test_small_row_groups_with_a_delta_byte_array_leaf_pay_the_floor(tmp_path):
     ],
 )
 def test_large_unestimated_leaves_pay_by_their_uncompressed_bytes(
-    tmp_path, monkeypatch, read_schema
+    tmp_path, read_schema
 ):
     """Past the floor, the charge is a multiple of the unsized leaves' uncompressed
     bytes, once even when the read retypes them; the sized ``int64`` column isn't
     in it."""
-    import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
-
-    # PyArrow has no option to leave SizeStatistics out, so hide them.
-    monkeypatch.setattr(reader, "read_footer_stats", lambda metadata, row_groups: None)
     path = tmp_path / "f.parquet"
-    table = pa.table(
-        {
-            "i": pa.array(np.arange(N, dtype="int64")),
-            "s": pa.array([f"distinct-value-{i:024d}" for i in range(N)]),
-        }
-    )
-    # The dictionary outgrows its page and falls back to PLAIN; without a min and
-    # max its page still leaves the strings unsized.
-    pq.write_table(table, path, row_group_size=N, write_statistics=["i"])
+    pq.write_table(_distinct_strings(), path, row_group_size=N, **_DELTA_BYTE_ARRAY)
+    config = RowGroupSizingConfig()
     strings = pq.read_metadata(path).row_group(0).column(1).total_uncompressed_size
-    charge = _SAFETY_FACTOR * reader._UNESTIMATED_RATIO * strings
-    assert charge > _SAFETY_FACTOR * reader._UNESTIMATED_MIN_BYTES
-    (size,) = _peaks(path, read_schema=read_schema)
-    assert charge < size < charge + _SAFETY_FACTOR * (12 << 20), (size, charge)
+    charge = config.unestimated_ratio * strings
+    assert charge > config.unestimated_min_bytes
+    (size,) = _sizes(path, read_schema=read_schema)
+    (peak,) = _peaks(path, read_schema=read_schema)
+    assert charge + 8 * N <= size < charge + 9 * N
+    assert _SAFETY_FACTOR * size < peak < _SAFETY_FACTOR * (size + (12 << 20))
 
 
-def test_unestimated_file_counts_the_added_columns(tmp_path, monkeypatch):
-    """A file the estimator doesn't model still pays for a column Ray fills."""
-    import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
+def _hive_files(tmp_path, table, values=("2024", "20242024")):
+    """``table`` written once under each ``year=`` directory."""
+    paths = []
+    for value in values:
+        directory = tmp_path / f"year={value}"
+        directory.mkdir()
+        paths.append(directory / "data.parquet")
+        pq.write_table(table, paths[-1])
+    return paths
 
-    monkeypatch.setattr(reader, "build_leaf_profiles", lambda **kwargs: None)
-    path = tmp_path / "f.parquet"
-    table = _mixed()
-    pq.write_table(table, path, row_group_size=M // 4)
-    filled = table.schema.append(pa.field("notes", pa.string()))
-    plain = _peaks(path, read_schema=table.schema)
-    assert all(a > b for a, b in zip(_peaks(path, read_schema=filled), plain))
+
+def test_unestimated_file_counts_the_added_columns(tmp_path):
+    """A file the estimator doesn't model still pays for a column Ray appends: a
+    longer partition value sizes larger."""
+    short, long = _hive_files(tmp_path, _mixed())
+    read = dict(
+        read_schema=pa.schema([("year", pa.string())]),
+        partitioning=Partitioning(PartitionStyle.HIVE),
+        # A read of no stored column casts nothing, so it keeps its type
+        # options, and the estimator doesn't model this one.
+        format_kwargs={"binary_type": pa.large_binary()},
+    )
+    assert all(a < b for a, b in zip(_sizes(short, **read), _sizes(long, **read)))
+    assert all(a < b for a, b in zip(_peaks(short, **read), _peaks(long, **read)))
 
 
 def test_filtered_read_without_the_file_schema_sizes_every_column(
@@ -424,9 +451,8 @@ def test_filtered_read_without_the_file_schema_sizes_every_column(
 ):
     """When the file's Arrow schema can't be built, an unprojected read with a
     filter still sizes every column it decodes, not just the filter's."""
-    import ray.data._internal.datasource_v2.formats.parquet.footer_reader as reader
-    from ray.data.expressions import col
 
+    # PyArrow writes no file it can't build the schema of, so inject the failure.
     class _NoSchema:
         def __init__(self, fragment):
             self._fragment = fragment
@@ -435,22 +461,16 @@ def test_filtered_read_without_the_file_schema_sizes_every_column(
         def physical_schema(self):
             raise pa.ArrowInvalid("unsupported type")
 
-    sizing = reader.FooterReader._file_sizing
+    sizing = FooterReader._file_sizing
     monkeypatch.setattr(
-        reader.FooterReader,
+        FooterReader,
         "_file_sizing",
-        lambda self, file, fragment, metadata: sizing(
-            self, file=file, fragment=_NoSchema(fragment), metadata=metadata
+        lambda self, fragment, **kwargs: sizing(
+            self, fragment=_NoSchema(fragment), **kwargs
         ),
     )
     path = tmp_path / "f.parquet"
-    table = pa.table(
-        {
-            "i": pa.array(np.arange(N, dtype="int64")),
-            "s": pa.array([f"distinct-value-{i:024d}" for i in range(N)]),
-        }
-    )
-    pq.write_table(table, path, row_group_size=N, use_dictionary=False)
+    pq.write_table(_distinct_strings(), path, row_group_size=N, use_dictionary=False)
     assert _peaks(path, filter_expr=col("i") > 0) == _peaks(path)
 
 
@@ -461,67 +481,72 @@ def test_pinned_schema_adds_the_cast_and_the_added_columns(tmp_path):
     pq.write_table(
         pa.table({"a": pa.array(np.arange(M), pa.int32())}), path, row_group_size=M // 2
     )
-    plain = _peaks(path)
     widened = pa.schema([("a", pa.int64())])
     filled = pa.schema([("a", pa.int32()), ("notes", pa.string())])
 
+    plain = _peaks(path)
     for read_schema in (widened, filled):
-        sizes = _peaks(path, read_schema=read_schema)
-        assert len(sizes) == len(plain) == 2
-        assert all(size > plain_size for size, plain_size in zip(sizes, plain))
+        peaks = _peaks(path, read_schema=read_schema)
+        assert len(peaks) == len(plain) == 2
+        assert all(peak > plain_peak for peak, plain_peak in zip(peaks, plain))
+    # The block holds the widened column once: 8 bytes a value, not 4 and 8.
+    assert _sizes(path, read_schema=widened) == [8 * (M // 2)] * 2
 
 
-def test_pin_leaves_out_the_columns_the_reader_appends():
-    """The pin is the reader's: no partition key or synthesized column, and none at
-    all, type options kept, for a schema of nothing else."""
-    from pyarrow.fs import LocalFileSystem
-
-    from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
-        FooterReader,
-    )
-    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
-
-    x, year, path = (
-        pa.field("x", pa.int64()),
+def test_type_options_apply_only_to_a_read_that_casts_nothing(tmp_path):
+    """A read task that casts a stored column to the read schema drops
+    ``dictionary_columns``; one of only partition and synthesized columns casts
+    nothing and keeps them."""
+    table = pa.table({"x": pa.array([f"value-{i:08d}" for i in range(M)])})
+    (path,) = _hive_files(tmp_path, table, values=["2024"])
+    x, year, name = (
+        pa.field("x", pa.string()),
         pa.field("year", pa.string()),
         pa.field("path", pa.string()),
     )
-    options = {"dictionary_columns": ["x"]}
 
-    def pin(fields, partition_values):
-        reader = FooterReader(
-            LocalFileSystem(),
-            partitioning=Partitioning(PartitionStyle.HIVE),
+    def sizes(fields, **kwargs):
+        return _sizes(
+            path,
             read_schema=pa.schema(fields),
+            partitioning=Partitioning(PartitionStyle.HIVE),
             synthesized_columns=["path"],
-            format_kwargs=options,
+            **kwargs,
         )
-        return reader._pin(partition_values)
 
-    assert pin([x, year, path], {"year": "2024"}) == (pa.schema([x]), {})
-    assert pin([x, year, path], {}) == (pa.schema([x, year]), {})
-    assert pin([year, path], {"year": "2024"}) == (None, options)
+    options = {"dictionary_columns": ["x"]}
+    assert sizes([x, year, name], format_kwargs=options) == sizes([x, year, name])
+    assert sizes([year, name], format_kwargs=options) != sizes([year, name])
 
 
 def test_partition_column_is_sized_by_its_value(tmp_path):
     """A partition column's text is the path's value: a longer one sizes larger, and
     neither counts for a read without partitioning."""
-    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
-
     table = pa.table({"x": pa.array(np.arange(M, dtype="int64"))})
     schema = table.schema.append(pa.field("year", pa.string()))
-    paths = []
-    for value in ("2024", "20242024"):
-        directory = tmp_path / f"year={value}"
-        directory.mkdir()
-        paths.append(directory / "data.parquet")
-        pq.write_table(table, paths[-1])
+    paths = _hive_files(tmp_path, table)
     short, long = (
         _sizes(path, read_schema=schema, partitioning=Partitioning(PartitionStyle.HIVE))
         for path in paths
     )
     assert all(a < b for a, b in zip(short, long))
     assert _sizes(paths[0], read_schema=schema) == _sizes(paths[1], read_schema=schema)
+
+
+def test_partition_values_the_listing_brought_size_as_parsed_ones(tmp_path):
+    """A listing that knows a file's partition values, as a Delta log does, passes
+    them: the path needn't hold them."""
+    table = pa.table({"x": pa.array(np.arange(M, dtype="int64"))})
+    schema = table.schema.append(pa.field("year", pa.string()))
+    (hive,) = _hive_files(tmp_path, table, values=["2024"])
+    flat = tmp_path / "data.parquet"
+    pq.write_table(table, flat)
+
+    parsed = _sizes(
+        hive, read_schema=schema, partitioning=Partitioning(PartitionStyle.HIVE)
+    )
+    listed = _sizes(flat, read_schema=schema, partition_values={"year": "2024"})
+    assert listed == parsed > _sizes(flat, read_schema=schema)
 
 
 def test_dotted_column_beside_its_prefix_counts_once(tmp_path):
@@ -582,32 +607,70 @@ def test_size_is_the_decoded_size_under_the_peak(tmp_path):
     assert all(size < peak for size, peak in zip(sizes, peaks))
 
 
-@pytest.mark.parametrize("sampled", [False, True], ids=["at-the-limit", "over-it"])
+def _write_row_groups(path, lengths, rows):
+    """A row group per entry: strings of ``lengths[i]`` characters, ``rows[i]`` rows."""
+    schema = pa.schema([("a", pa.string()), ("b", pa.int64())])
+    with pq.ParquetWriter(path, schema) as writer:
+        for length, count in zip(lengths, rows):
+            columns = {"a": ["x" * length] * count, "b": list(range(count))}
+            writer.write_table(pa.table(columns, schema=schema))
+
+
+def _sizes_and_peaks(path, **kwargs):
+    return list(zip(_sizes(path, **kwargs), _peaks(path, **kwargs)))
+
+
+@pytest.mark.parametrize(
+    "max_sized_column_chunks, sized",
+    [
+        # 2 leaves in each of 9 row groups.
+        pytest.param(18, range(9), id="at_the_limit"),
+        pytest.param(17, (0, 4, 8), id="over_it"),
+    ],
+)
 def test_file_of_many_column_chunks_sizes_three_row_groups(
-    tmp_path, monkeypatch, sampled
+    tmp_path, max_sized_column_chunks, sized
 ):
     """Past the limit only the first, middle and last row groups are sized, and
     the others take the largest of the three's rates."""
-    from ray.data._internal.datasource_v2.formats.parquet import footer_reader
-
     path = tmp_path / "many.parquet"
-    schema = pa.schema([("a", pa.string()), ("b", pa.int64())])
-    with pq.ParquetWriter(path, schema) as writer:
-        # Each row group's strings are longer than the one before's.
-        for group in range(9):
-            columns = {"a": ["x" * (1 + 50 * group)] * 100, "b": list(range(100))}
-            writer.write_table(pa.table(columns, schema=schema))
-    every = list(zip(_sizes(path), _peaks(path)))
+    # Each row group's strings are longer than the one before's.
+    _write_row_groups(path, lengths=range(1, 451, 50), rows=[100] * 9)
+    every = _sizes_and_peaks(path)
 
-    limit = 2 * 9 - sampled
-    monkeypatch.setattr(footer_reader, "_MAX_SIZED_COLUMN_CHUNKS", limit)
-    listed = list(zip(_sizes(path), _peaks(path)))
+    config = RowGroupSizingConfig(max_sized_column_chunks=max_sized_column_chunks)
+    listed = _sizes_and_peaks(path, sizing_config=config)
 
-    sized = (0, 4, 8) if sampled else range(9)
     assert [listed[group] for group in sized] == [every[group] for group in sized]
     for group in set(range(9)) - set(sized):
         assert listed[group][0] > every[group][0]
         assert listed[group][1] >= every[group][1]
+
+
+@pytest.mark.parametrize(
+    "read_kwargs",
+    [
+        pytest.param({}, id="footer_read"),
+        pytest.param({"projected_cols": ["b"]}, id="hole"),
+        pytest.param({"format_kwargs": {"binary_type": pa.large_binary()}}, id="floor"),
+    ],
+)
+def test_short_last_row_group_does_not_scale_its_fixed_bytes(tmp_path, read_kwargs):
+    """A sized row group of a few rows is mostly fixed bytes: the footer read, a
+    hole over a skipped column and the unestimated floor. Scaling the others by
+    them would size each many times over."""
+    path = tmp_path / "runt.parquet"
+    # Alike row groups of 10,000 rows, and a last one of 50.
+    _write_row_groups(path, lengths=[8] * 9, rows=[10_000] * 8 + [50])
+    every = _sizes_and_peaks(path, **read_kwargs)
+
+    config = RowGroupSizingConfig(max_sized_column_chunks=17)
+    listed = _sizes_and_peaks(path, sizing_config=config, **read_kwargs)
+
+    assert listed[8] == every[8]
+    for group in (1, 2, 3, 5, 6, 7):
+        assert every[group][0] <= listed[group][0] <= 2 * every[group][0]
+        assert every[group][1] <= listed[group][1] <= 2 * every[group][1]
 
 
 if __name__ == "__main__":

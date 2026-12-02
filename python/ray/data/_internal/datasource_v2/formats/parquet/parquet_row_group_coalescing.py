@@ -4,7 +4,7 @@ from typing import List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
-    sum_memory_bytes,
+    sum_peak_decoded_memory_bytes,
 )
 
 __all__ = [
@@ -60,7 +60,7 @@ def coalesce_row_groups(per_rg: List[FileChunk], target: int) -> Tuple[FileChunk
                 unit_ids=cur.unit_ids + rg.unit_ids,
                 num_rows=cur.num_rows + rg.num_rows,
                 size_bytes=cur.size_bytes + rg.size_bytes,
-                memory_bytes=sum_memory_bytes((cur, rg)),
+                peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes((cur, rg)),
             )
             cur_sizes.append(rg.size_bytes)
             cur_rows.append(rg.num_rows)

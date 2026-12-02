@@ -58,11 +58,15 @@ def estimate_row_group_peak(
     row_group: RowGroupMetaData,
     leaf_indices: Sequence[int],
     row_group_work: int,
-    file_size: int,
+    file_size: int | None,
+    count_stored_bytes: bool = True,
 ) -> int:
     """Peak bytes reading ``leaf_indices`` of ``row_group``, given
-    ``row_group_work``: its decoded bytes, cast included, and its buffers."""
-    if file_size < _SMALL_FILE_BYTES:
+    ``row_group_work``: its decoded bytes, cast included, and its buffers.
+    ``file_size`` is ``None`` when the filesystem can't size the file. Without
+    ``count_stored_bytes`` the leaves' stored bytes are left out, which gives the
+    part of the peak a row group pays whatever its rows."""
+    if file_size is not None and file_size < _SMALL_FILE_BYTES:
         # The footer read took the whole file. 512 bytes and 256 a leaf are the
         # least slack that covered the measured peaks.
         read = file_size + 512 + 256 * len(leaf_indices)
@@ -70,6 +74,7 @@ def estimate_row_group_peak(
         compressed = sum(
             row_group.column(leaf_idx).total_compressed_size
             for leaf_idx in leaf_indices
+            if count_stored_bytes
         )
         # A hole holds a skipped leaf and sits before a leaf read: no more of them
         # than of either.
@@ -173,13 +178,15 @@ def estimate_leaf_buffers(
 def estimate_cast(
     row_group: RowGroupMetaData,
     cast_leaves: Mapping[str, Mapping[int, LeafChunk]],
+    stored_leaves: Mapping[int, LeafChunk],
     file_schema: pa.Schema,
     pinned_schema: pa.Schema,
-) -> int:
-    """What a pin's cast allocates for one row group, times 1.5 as a crude bound.
-    ``cast_leaves`` holds each column read as its leaves by index, profiled as
-    pinned."""
-    cast = 0
+) -> tuple[int, int]:
+    """What a pin's cast allocates for one row group, times 1.5 as a crude bound,
+    and what it adds to the row group's decoded bytes: its columns as pinned, less
+    as stored. ``cast_leaves`` holds each column read as its leaves by index,
+    profiled as pinned; ``stored_leaves``, the row group's leaves as stored."""
+    cast = replaced = 0
     for name, leaves in cast_leaves.items():
         stored, pinned = file_schema.field(name).type, pinned_schema.field(name).type
         if stored == pinned or _cast_reuses_buffers(stored=stored, pinned=pinned):
@@ -187,7 +194,13 @@ def estimate_cast(
         cast += estimate_row_group(
             row_group=row_group, leaves=leaves.values(), read=Read()
         )
-    return int(_CAST_FACTOR * cast)
+        # Only the leaves sized as pinned: the caller charges the others whole.
+        replaced += estimate_row_group(
+            row_group=row_group,
+            leaves=[stored_leaves[j] for j in leaves if j in stored_leaves],
+            read=Read(),
+        )
+    return int(_CAST_FACTOR * cast), cast - replaced
 
 
 def _cast_reuses_buffers(stored: pa.DataType, pinned: pa.DataType) -> bool:

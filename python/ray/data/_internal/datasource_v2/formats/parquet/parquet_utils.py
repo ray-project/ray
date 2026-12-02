@@ -38,12 +38,24 @@ READER_CPU_COUNT = env_integer("RAY_DATA_PARQUET_READER_CPU_COUNT", 1)
 _TYPE_OPTIONS = ("dictionary_columns", "binary_type", "list_type")
 
 
-def read_format_kwargs(kwargs: Dict[str, Any], casts: bool) -> Dict[str, Any]:
-    """The ``ParquetFileFormat`` kwargs a read task passes. A read that casts to the
-    schema drops the type options, which the cast undoes."""
-    if not casts:
+def read_format_kwargs(
+    kwargs: Dict[str, Any], pinned_schema: Optional[pa.Schema]
+) -> Dict[str, Any]:
+    """The ``ParquetFileFormat`` kwargs a read task passes. A read that casts to
+    ``pinned_schema`` drops the type options, which the cast undoes, but keeps the
+    ``dictionary_columns`` it pins as dictionaries."""
+    if pinned_schema is None:
         return dict(kwargs)
-    return {k: v for k, v in kwargs.items() if k not in _TYPE_OPTIONS}
+    read = {k: v for k, v in kwargs.items() if k not in _TYPE_OPTIONS}
+    dictionary_columns = [
+        name
+        for name in kwargs.get("dictionary_columns") or ()
+        if pinned_schema.get_field_index(name) >= 0
+        and pa.types.is_dictionary(pinned_schema.field(name).type)
+    ]
+    if dictionary_columns:
+        read["dictionary_columns"] = dictionary_columns
+    return read
 
 
 def check_for_legacy_tensor_type(schema: pa.Schema) -> None:

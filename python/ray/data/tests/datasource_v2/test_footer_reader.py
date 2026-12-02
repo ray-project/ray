@@ -309,7 +309,7 @@ class TestReadAndChunk:
             return sum(rg.size_bytes for rg in c.row_groups)
 
         def peak(c):
-            return sum(rg.memory_bytes for rg in c.row_groups)
+            return sum(rg.peak_decoded_memory_bytes for rg in c.row_groups)
 
         # Each projection sizes only its own column; its peak also carries the
         # file's I/O.
@@ -756,7 +756,10 @@ class TestSizingLeaves:
         fragment = reader.file_format.make_fragment(path, filesystem=reader.filesystem)
         metadata = pq.ParquetFile(path).metadata
         return reader._file_sizing(
-            file=FileInfo(path, size), fragment=fragment, metadata=metadata
+            file=FileInfo(path, size),
+            fragment=fragment,
+            metadata=metadata,
+            partition_values=None,
         )
 
     @staticmethod
@@ -880,9 +883,9 @@ class TestReadFootersBatching:
             for i, file in enumerate(three_files)
         }
 
-        def delayed_read_and_chunk(file):
+        def delayed_read_and_chunk(file, partition_values):
             time.sleep(delay_by_path[file.path])
-            return read_and_chunk(file)
+            return read_and_chunk(file, partition_values)
 
         monkeypatch.setattr(reader, "_read_and_chunk", delayed_read_and_chunk)
 

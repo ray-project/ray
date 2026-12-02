@@ -15,7 +15,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     ChunkMetadata,
     FileChunk,
     FileManifest,
-    sum_memory_bytes,
+    sum_peak_decoded_memory_bytes,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import FilePartitioner
 
@@ -103,7 +103,7 @@ def _slice_bin_item(item: BinItem, prefix_sums: List[int], a: int, b: int) -> Bi
     assert run is not None
     size_bytes = prefix_sums[b] - prefix_sums[a]
     rows = run.unit_rows[a:b]
-    memory = run.memory_bytes
+    memory = run.peak_decoded_memory_bytes
     if memory is not None:
         # No per-unit breakdown: the slice's share, by its bytes.
         memory = math.ceil(memory * size_bytes / max(run.size_bytes, 1))
@@ -111,7 +111,7 @@ def _slice_bin_item(item: BinItem, prefix_sums: List[int], a: int, b: int) -> Bi
         unit_ids=run.unit_ids[a:b],
         num_rows=sum(rows),
         size_bytes=size_bytes,
-        memory_bytes=memory,
+        peak_decoded_memory_bytes=memory,
         fully_matched=run.fully_matched,
         unit_sizes=run.unit_sizes[a:b] if b - a > 1 else (),
         unit_rows=rows if b - a > 1 else (),
@@ -518,7 +518,9 @@ class OnlineBinPacker(FilePartitioner):
                     ),
                     num_rows=sum(run.num_rows for run in disjoint_runs),
                     size_bytes=sum(run.size_bytes for run in disjoint_runs),
-                    memory_bytes=sum_memory_bytes(disjoint_runs),
+                    peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes(
+                        disjoint_runs
+                    ),
                     fully_matched=all(run.fully_matched for run in disjoint_runs),
                 )
                 files.append(file)
