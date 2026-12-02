@@ -47,7 +47,12 @@ class FileIndexer(ABC):
         return None
 
     def with_read_schema(self, schema: pa.Schema) -> "FileIndexer":
-        """An indexer that knows the schema the read casts to; ``self`` if unused."""
+        """An indexer that knows the schema the read casts to; ``self`` if unused.
+
+        The schema is inferred from a sample this indexer lists, so it can't be a
+        constructor argument. Any format has one; an indexer that sizes files as
+        they decode, such as Parquet's, overrides this.
+        """
         return self
 
     @abstractmethod

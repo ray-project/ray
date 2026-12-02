@@ -436,6 +436,10 @@ DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED = env_bool(
     "RAY_DATA_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED", False
 )
 
+DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED = env_bool(
+    "RAY_DATA_READ_TASK_MEMORY_ESTIMATE_ENABLED", True
+)
+
 DEFAULT_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S = env_integer(
     "RAY_DATA_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S", 300
 )
@@ -1062,6 +1066,10 @@ class DataContext:
             otherwise, the system launches map tasks and actors with no logical
             ``memory``. Enabling this flag can avoid OOMs when you specify ``memory``
             for some APIs but not others. Defaults to ``False``.
+        read_task_memory_estimate_enabled: If ``True``, a DataSource V2 read task
+            whose input carries a memory estimate, such as a Parquet read's
+            estimated decode peak, requests it as its logical ``memory``, unless
+            you specified ``memory`` for the read. Defaults to ``True``.
         enable_ray_data_reconstruction: Whether Ray Data reconstructs lost objects
             itself rather than relying on Ray Core lineage reconstruction.
             This parameter should only be set using the job config. Explicitly setting
@@ -1314,6 +1322,8 @@ class DataContext:
     default_map_logical_memory_enabled: bool = (
         DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED
     )
+
+    read_task_memory_estimate_enabled: bool = DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED
 
     _enable_ray_data_reconstruction: Optional[bool] = None
 
