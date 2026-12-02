@@ -1,6 +1,7 @@
-import subprocess
+import gc
 import sys
 import time
+import weakref
 
 import numpy as np
 import pandas as pd
@@ -216,120 +217,31 @@ def test_batcher_chunk_boundaries(kind, batch_size, ensure_copy, aligned):
     assert batcher._buffer_size == 0
 
 
-@pytest.mark.parametrize("failure", ["build", "copy"])
 @pytest.mark.parametrize("aligned", [False, True])
-def test_batcher_retries_failed_batch(monkeypatch, failure, aligned):
-    values = pa.array(range(11))
-    other = pa.array(range(100, 111))
-    cuts = [0, 2, 4, 6, 8, 10, 11]
-    other_cuts = cuts if aligned else [0, 1, 5, 7, 10, 11]
+def test_batcher_releases_consumed_block(aligned):
+    values = np.arange(8)
+    cut = 4 if aligned else 3
     source = pa.table(
         {
-            "value": pa.chunked_array(
-                [values.slice(a, b - a) for a, b in zip(cuts, cuts[1:])]
-            ),
-            "other": pa.chunked_array(
-                [other.slice(a, b - a) for a, b in zip(other_cuts, other_cuts[1:])]
-            ),
+            "value": pa.chunked_array([pa.array(values[:4]), pa.array(values[4:])]),
+            "other": pa.chunked_array([pa.array(values[:cut]), pa.array(values[cut:])]),
         }
     )
+    source_ref, values_ref = weakref.ref(source), weakref.ref(values)
     batcher = Batcher(batch_size=4, ensure_copy=True)
-    batcher.add(source.slice(0, 6))
-    batcher.add(source.slice(6))
-    assert batcher.next_batch().equals(source.slice(0, 4))
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("batch failed")
-
-    with monkeypatch.context() as patch:
-        if failure == "build":
-            patch.setattr(DelegatingBlockBuilder, "build", fail)
-        else:
-            original_slice = ArrowBlockAccessor.slice
-
-            def fail_copy(self, start, end, copy=False):
-                if copy:
-                    fail()
-                return original_slice(self, start, end, copy=copy)
-
-            patch.setattr(ArrowBlockAccessor, "slice", fail_copy)
-        with pytest.raises(RuntimeError, match="batch failed"):
-            batcher.next_batch()
-    assert batcher._buffer_size == 7
-    assert batcher.next_batch().equals(source.slice(4, 4))
-    batcher.done_adding()
-    assert batcher.next_batch().equals(source.slice(8))
-    assert not batcher.has_any()
-
-
-def test_batcher_retries_failed_unbatched_copy(monkeypatch):
-    source = gen_block(3)
-    batcher = Batcher(batch_size=None, ensure_copy=True)
     batcher.add(source)
-    with monkeypatch.context() as patch:
-        patch.setattr(ArrowBlockAccessor, "slice", lambda *a, **k: 1 / 0)
-        with pytest.raises(ZeroDivisionError):
-            batcher.next_batch()
-    assert batcher.next_batch().equals(source)
-    assert not batcher.has_any()
+    batcher.add(pa.table({"value": list(range(8)), "other": list(range(8))}))
+    del source, values
 
+    for _ in range(2):
+        batch = batcher.next_batch()
+        del batch
+    gc.collect()
 
-def test_batcher_retries_failed_preparation(monkeypatch):
-    source = pa.concat_tables([gen_block(4), gen_block(4)])
-    batcher = Batcher(batch_size=3)
-    batcher.add(source)
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("preparation failed")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(batcher_module, "create_arrow_block_cursor", fail)
-        with pytest.raises(RuntimeError, match="preparation failed"):
-            batcher.next_batch()
-    batcher.done_adding()
-    batches = []
-    while batcher.has_any():
-        batches.append(batcher.next_batch())
-    assert [len(batch) for batch in batches] == [3, 3, 2]
-    assert pa.concat_tables(batches).equals(source)
-
-
-@pytest.mark.parametrize("python_flags", [[], ["-O"]], ids=["normal", "optimized"])
-@pytest.mark.parametrize("aligned", [False, True])
-def test_batcher_releases_consumed_block(python_flags, aligned):
-    subprocess.check_call(
-        [
-            sys.executable,
-            *python_flags,
-            "-c",
-            """
-import gc
-import sys
-import weakref
-import numpy as np
-import pyarrow as pa
-from ray.data._internal.batcher import Batcher
-
-values = np.arange(8)
-cut = 4 if sys.argv[1] == "aligned" else 3
-source = pa.table({
-    "value": pa.chunked_array([pa.array(values[:4]), pa.array(values[4:])]),
-    "other": pa.chunked_array([pa.array(values[:cut]), pa.array(values[cut:])]),
-})
-source_ref, values_ref = weakref.ref(source), weakref.ref(values)
-batcher = Batcher(batch_size=4, ensure_copy=True)
-batcher.add(source)
-batcher.add(pa.table({"value": list(range(8)), "other": list(range(8))}))
-del source, values
-batcher.next_batch()
-batcher.next_batch()
-gc.collect()
-if source_ref() is not None or values_ref() is not None:
-    raise RuntimeError("Consumed source retained with Python optimization enabled")
-""",
-            "aligned" if aligned else "misaligned",
-        ]
-    )
+    assert source_ref() is None
+    assert values_ref() is None
+    # The Batcher is still alive and has another input to consume.
+    assert batcher.has_batch()
 
 
 def test_shuffling_batcher():

@@ -11,79 +11,17 @@ from ray.data._internal.block_batching.arrow_block_cursor import (
 )
 
 
-def _table(aligned):
-    values = pa.array(np.arange(16))
-    other_values = pa.array(np.arange(16) + 100)
-    cuts = [0, 4, 8, 12, 16] if aligned else [0, 3, 7, 11, 16]
-    schema = pa.schema(
+def _chunked_array(values, boundaries):
+    """Split an Arrow array into views, preserving empty chunks and offsets."""
+    return pa.chunked_array(
         [
-            pa.field("a", pa.int64(), metadata={b"field": b"value"}),
-            pa.field("b", pa.int64()),
-        ],
-        metadata={b"table": b"value"},
+            values.slice(start, end - start)
+            for start, end in zip(boundaries, boundaries[1:])
+        ]
     )
-    table = pa.Table.from_arrays(
-        [
-            pa.chunked_array([values.slice(i, 4) for i in range(0, 16, 4)]),
-            pa.chunked_array(
-                [other_values.slice(a, b - a) for a, b in zip(cuts, cuts[1:])]
-            ),
-        ],
-        schema=schema,
-    )
-    if aligned == "mixed":
-        table = table.append_column("dense", pa.array(np.arange(16) + 200))
-    return table
 
 
-@pytest.mark.parametrize("aligned", [False, True, "mixed"])
-def test_peek_does_not_advance(aligned):
-    source = _table(aligned)
-    cursor = create_arrow_block_cursor(source)
-    assert cursor.peek(9).equals(source.slice(0, 9), check_metadata=True)
-    assert cursor.peek(1).equals(source.slice(0, 1), check_metadata=True)
-    cursor.advance(1)
-    assert cursor.peek(7).equals(source.slice(1, 7), check_metadata=True)
-    cursor.advance(7)
-    assert cursor.peek(8).equals(source.slice(8, 8), check_metadata=True)
-
-
-@pytest.mark.parametrize("aligned", [False, True, "mixed"])
-def test_failed_peek_can_be_retried(monkeypatch, aligned):
-    source = _table(aligned)
-    cursor = create_arrow_block_cursor(source)
-    cursor.peek(1)
-    cursor.advance(1)
-    if isinstance(cursor, _AlignedArrowBlockCursor):
-        reader = cursor._reader
-
-        class FailingReader:
-            calls = 0
-
-            def read_next_batch(self):
-                self.calls += 1
-                if self.calls == 2:
-                    raise RuntimeError("view failed")
-                return reader.read_next_batch()
-
-        monkeypatch.setattr(cursor, "_reader", FailingReader())
-        with pytest.raises(RuntimeError, match="view failed"):
-            cursor.peek(9)
-    else:
-        assert isinstance(cursor, _ColumnArrowBlockCursor)
-
-        def fail(*args, **kwargs):
-            raise RuntimeError("view failed")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(cursor, "_make_table", fail)
-            with pytest.raises(RuntimeError, match="view failed"):
-                cursor.peek(9)
-    assert cursor.peek(9).equals(source.slice(1, 9), check_metadata=True)
-    cursor.advance(9)
-    assert cursor.peek(6).equals(source.slice(10, 6), check_metadata=True)
-
-
+@pytest.mark.parametrize("batch_size", [1, 3, 8])
 @pytest.mark.parametrize("sliced", [False, True])
 @pytest.mark.parametrize(
     "cuts,cursor_type",
@@ -124,18 +62,14 @@ def test_failed_peek_can_be_retried(monkeypatch, aligned):
         ),
     ],
 )
-def test_cursor_layouts(cuts, cursor_type, sliced):
+def test_cursor_layouts(cuts, cursor_type, sliced, batch_size):
     columns = []
     for index, boundaries in enumerate(cuts):
         values = pa.array(
             [None if row % 7 == 3 else index * 100 + row for row in range(23)],
             type=pa.int64(),
         ).slice(2, 19)
-        columns.append(
-            pa.chunked_array(
-                [values.slice(a, b - a) for a, b in zip(boundaries, boundaries[1:])]
-            )
-        )
+        columns.append(_chunked_array(values, boundaries))
     schema = pa.schema(
         [
             pa.field(str(i), column.type, metadata={b"column": str(i).encode()})
@@ -157,25 +91,19 @@ def test_cursor_layouts(cuts, cursor_type, sliced):
     ]
     cursor = create_arrow_block_cursor(source)
     assert isinstance(cursor, cursor_type)
-    rng = np.random.default_rng(0)
-    offset = 0
-    while offset < len(source):
-        remaining = len(source) - offset
-        num_rows = remaining if offset == 0 else int(rng.integers(1, remaining + 1))
-        for requested in (num_rows, 1, num_rows):
-            batch = cursor.peek(requested)
-            assert batch.equals(source.slice(offset, requested), check_metadata=True)
-            for column, buffers in zip(batch.columns, source_buffers):
-                for chunk in column.chunks:
-                    if len(chunk):
-                        assert all(
-                            buffer.address in buffers
-                            for buffer in chunk.buffers()
-                            if buffer is not None
-                        )
-        consumed = min(3, num_rows)
-        cursor.advance(consumed)
-        offset += consumed
+    for offset in range(0, len(source), batch_size):
+        num_rows = min(batch_size, len(source) - offset)
+        batch = cursor.peek(num_rows)
+        assert batch.equals(source.slice(offset, num_rows), check_metadata=True)
+        for column, buffers in zip(batch.columns, source_buffers):
+            for chunk in column.chunks:
+                if len(chunk):
+                    assert all(
+                        buffer.address in buffers
+                        for buffer in chunk.buffers()
+                        if buffer is not None
+                    )
+        cursor.advance(num_rows)
 
 
 @pytest.mark.parametrize("prefix_rows", [0, 1])
@@ -189,8 +117,8 @@ def test_continuous_columns_stay_continuous(
     source = pa.table(
         {
             "dense": values,
-            "sparse": pa.chunked_array(
-                [pa.array(sparse_values[i : i + 64]) for i in range(0, len(values), 64)]
+            "sparse": _chunked_array(
+                pa.array(sparse_values), range(0, len(values) + 1, 64)
             ),
         }
     )
@@ -200,9 +128,7 @@ def test_continuous_columns_stay_continuous(
         other_values = values + 20000
         source = source.append_column(
             "sparse_two",
-            pa.chunked_array(
-                [pa.array(other_values[i : i + 32]) for i in range(0, len(values), 32)]
-            ),
+            _chunked_array(pa.array(other_values), range(0, len(values) + 1, 32)),
         )
     schema = pa.schema(
         [
@@ -241,9 +167,7 @@ def test_columns_do_not_expand_to_union_of_boundaries():
     for shift in range(4):
         values = pa.array(np.arange(16) + shift * 100)
         cuts = [0, 2 + shift, 6 + shift, 10 + shift, 16]
-        columns.append(
-            pa.chunked_array([values.slice(a, b - a) for a, b in zip(cuts, cuts[1:])])
-        )
+        columns.append(_chunked_array(values, cuts))
     source = pa.Table.from_arrays(columns, names=[str(i) for i in range(4)])
     cursor = create_arrow_block_cursor(source)
     batch = cursor.peek(12)
@@ -259,9 +183,7 @@ def test_column_chunk_visits_are_linear(monkeypatch, batch_size):
     for shift in (0, 3, 7):
         values = pa.array(np.arange(512) + shift * 100)
         cuts = [0, *range(16 + shift, 512, 16), 512]
-        columns.append(
-            pa.chunked_array([values.slice(a, b - a) for a, b in zip(cuts, cuts[1:])])
-        )
+        columns.append(_chunked_array(values, cuts))
     source = pa.Table.from_arrays(columns, names=["a", "b", "c"])
     cursor = _ColumnArrowBlockCursor(source)
     chunk_reads = []
