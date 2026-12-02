@@ -89,36 +89,45 @@ class ImageDatasource(FileBasedDatasource):
             ) from e
 
         with image:
-            array = self._page_to_array(image)
             if self.read_all_tiff_pages and image.format == "TIFF":
-                # Keep one row per file. Allocate the stack once and decode each
-                # subsequent page directly into its slot.
-                stack = np.empty((image.n_frames, *array.shape), dtype=array.dtype)
-                stack[0] = array
-                del array
-                for i in range(1, len(stack)):
-                    image.seek(i)
-                    page = self._page_to_array(image)
-                    if page.shape != stack.shape[1:] or page.dtype != stack.dtype:
-                        raise ValueError(
-                            f"TIFF page {i} in '{path}' has shape {page.shape} and "
-                            f"dtype {page.dtype}. Expected {stack.shape[1:]} and "
-                            f"{stack.dtype}. Set size and mode to align pages."
-                        )
-                    stack[i] = page
-                    del page
-                array = stack
+                array = self._read_tiff_pages(image, path)
+            else:
+                array = self._page_to_array(image)
 
         builder = DelegatingBlockBuilder()
         builder.add({"image": array})
         yield builder.build()
 
+    def _read_tiff_pages(self, image: "Image.Image", path: str) -> np.ndarray:
+        page = self._page_to_array(image)
+        num_pages = image.n_frames
+        if num_pages == 1:
+            return page[np.newaxis]
+
+        stack = np.empty((num_pages, *page.shape), dtype=page.dtype)
+        stack[0] = page
+        del page
+        for i in range(1, num_pages):
+            image.seek(i)
+            page = self._page_to_array(image)
+            if page.shape != stack.shape[1:] or page.dtype != stack.dtype:
+                raise ValueError(
+                    f"TIFF page {i} in '{path}' has shape {page.shape} and "
+                    f"dtype {page.dtype}. Expected {stack.shape[1:]} and "
+                    f"{stack.dtype}. Set size and mode to align pages."
+                )
+            stack[i] = page
+            del page
+        return stack
+
     def _page_to_array(self, image: "Image.Image") -> np.ndarray:
         from PIL import Image
 
-        if self.size is not None and image.size != tuple(reversed(self.size)):
+        if self.size is not None:
             height, width = self.size
-            image = image.resize((width, height), resample=Image.BILINEAR)
+            target_size = (width, height)
+            if image.size != target_size:
+                image = image.resize(target_size, resample=Image.BILINEAR)
         if self.mode is not None and image.mode != self.mode:
             image = image.convert(self.mode)
         return np.asarray(image)
