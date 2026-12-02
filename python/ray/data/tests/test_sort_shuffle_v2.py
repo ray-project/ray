@@ -1,3 +1,4 @@
+import os
 import random
 from unittest import mock
 
@@ -24,8 +25,10 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduc
     DiskRangeShuffleRegroupOp,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
-    _KeyRangeSources,
-    _read_ipc,
+    _decode_records,
+    _partition_input,
+    _run_chunk_ranges,
+    _RunTable,
     handle_to_block,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_tasks import (  # noqa: E501
@@ -316,22 +319,45 @@ def _write_sort_run(blocks, sort_key, out_dir, node_id="n", **kwargs):
         )
 
 
-def _read_chunks(handle, ranges):
-    with open(handle["path"], "rb") as f:
-        tables = []
-        for off, length in ranges:
-            f.seek(off)
-            tables.append(_read_ipc(f.read(length), handle["compression"]))
-    return tables
+def _read_chunks(handle, ranges, compression="lz4"):
+    """Decode the chunk records in ``ranges`` of the handle's run file."""
+    committed = {int(handle["map_id"]): int(handle["attempt_token"])}
+    fd = os.open(handle["path"], os.O_RDONLY)
+    try:
+        return [
+            table
+            for off, length in ranges
+            for _, table in _decode_records(fd, off, length, committed, compression)
+        ]
+    finally:
+        os.close(fd)
+
+
+def _fetch_tables(handle, sort_key, lower, upper):
+    """The tables a reducer for ``[lower, upper)`` gets from one run: the
+    regroup's cut of the chunk index, fetched and trimmed as the reducer does."""
+    boundaries = [b for b in (lower, upper) if b is not None]
+    partition_id = 1 if lower is not None else 0
+    ranges = _run_chunk_ranges(
+        handle["chunk_index"], handle["chunk_first_keys"], boundaries, sort_key
+    )
+    table = _RunTable(
+        ranges_by_run={},
+        committed_token_by_map_id={},
+        schema=handle["schema"],
+        sort_key=sort_key,
+        boundaries=boundaries,
+    )
+    key_range = _partition_input(table, partition_id).key_range
+    offset, length = ranges[partition_id]
+    return key_range.trim(_read_chunks(handle, [(offset, length)]) if length else [])
 
 
 def _fetch_range(handle, sort_key, lower, upper):
-    """The keys a reducer for ``[lower, upper)`` gets from one mapper file."""
-    selector = _KeyRangeSources(sort_key, lower, upper)
-    tables = selector.trim(_read_chunks(handle, selector.ranges_for(handle)))
+    """The keys a reducer for ``[lower, upper)`` gets from one run."""
     return [
         k
-        for table in tables
+        for table in _fetch_tables(handle, sort_key, lower, upper)
         for k in table.column(sort_key.get_columns()[0]).to_pylist()
     ]
 
@@ -359,7 +385,7 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     other = _write_sort_run(blocks, sort_key, str(tmp_path), sample_rows=4, map_id=1)
     assert other["key_sample"].column("k").to_pylist() != sample
     assert handle["run_num_rows"] == 8
-    assert handle["total_bytes"] == int(handle["chunk_index"][-1].sum())
+    assert os.path.getsize(handle["path"]) == int(handle["chunk_index"][-1].sum())
     assert handle["schema"] == blocks[0].schema
 
 
@@ -402,22 +428,26 @@ def test_key_range_sources_fetch_overlapping_chunks_and_trim(
     ]
     with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
         handle = _write_sort_run(blocks, sort_key, str(tmp_path))
-    num_chunks = len(handle["chunk_index"])
-    assert num_chunks == 6
+    chunk_index = handle["chunk_index"]
+    assert len(chunk_index) == 6
+    file_size = int(chunk_index[-1].sum())
 
-    below = _KeyRangeSources(sort_key, None, (boundary,))
-    above = _KeyRangeSources(sort_key, (boundary,), None)
+    ranges = _run_chunk_ranges(
+        chunk_index, handle["chunk_first_keys"], [(boundary,)], sort_key
+    )
     # Only the chunks that can hold the range are read, and the chunk
     # holding the boundary is read by both sides.
-    assert len(below.ranges_for(handle)) < num_chunks
-    assert len(above.ranges_for(handle)) < num_chunks
-    assert len(below.ranges_for(handle)) + len(above.ranges_for(handle)) >= num_chunks
+    assert ranges[0, 1] < file_size and ranges[1, 1] < file_size
+    assert ranges[0, 1] + ranges[1, 1] >= file_size
 
     assert _fetch_range(handle, sort_key, None, (boundary,)) == expected[0]
     assert _fetch_range(handle, sort_key, (boundary,), None) == expected[1]
     assert _fetch_range(handle, sort_key, None, None) == expected[0] + expected[1]
     # Repeated boundaries: an empty range reads nothing.
-    assert _KeyRangeSources(sort_key, (boundary,), (boundary,)).ranges_for(handle) == []
+    repeated = _run_chunk_ranges(
+        chunk_index, handle["chunk_first_keys"], [(boundary,), (boundary,)], sort_key
+    )
+    assert repeated[1].tolist() == [0, 0]
 
 
 def test_key_range_sources_multi_column_and_nulls(tmp_path):
@@ -429,11 +459,7 @@ def test_key_range_sources_multi_column_and_nulls(tmp_path):
         handle = _write_sort_run([block], sort_key, str(tmp_path), num_partitions=3)
     rows = lambda lower, upper: [  # noqa: E731
         tuple(r.values())
-        for t in _KeyRangeSources(sort_key, lower, upper).trim(
-            _read_chunks(
-                handle, _KeyRangeSources(sort_key, lower, upper).ranges_for(handle)
-            )
-        )
+        for t in _fetch_tables(handle, sort_key, lower, upper)
         for r in t.to_pylist()
     ]
     # Nulls sort last in both columns; the boundary (2, 3) is in the run.
@@ -548,13 +574,13 @@ def test_disk_range_regroup_computes_boundaries_from_handles(
         bundles.append(regroup.get_next())
     assert [b.blocks[0].metadata.num_rows for b in bundles] == [10, 10, 10, 10]
     assert all(b.schema == handles[0]["schema"] for b in bundles)
-    selectors = [regroup.source_selector(p) for p in range(4)]
-    bounds = [
-        (s._lower, s._upper) for s in selectors if isinstance(s, _KeyRangeSources)
-    ]
-    assert len(bounds) == 4
-    assert bounds[1] == ((10,), (20,))
-    assert bounds[0][0] is None and bounds[3][1] is None
+    table = ray.get(bundles[0].blocks[0].ref)
+    assert table["boundaries"] == regroup.boundaries
+    inputs = [_partition_input(table, p) for p in range(4)]
+    # Every run overlaps every partition here, so each reducer reads both.
+    assert [len(inp.sources) for inp in inputs] == [2, 2, 2, 2]
+    assert (inputs[1].key_range._lower, inputs[1].key_range._upper) == ((10,), (20,))
+    assert inputs[0].key_range._lower is None and inputs[3].key_range._upper is None
     regroup.teardown()
 
 
