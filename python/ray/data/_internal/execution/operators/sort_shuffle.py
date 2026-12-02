@@ -55,7 +55,7 @@ def plan_range_partitions(
 ) -> Tuple[List[Tuple], np.ndarray, np.ndarray]:
     """Range boundaries and the estimated rows and bytes of each partition.
 
-    Each sample table holds sort-key rows drawn evenly from one sorted run;
+    Each sample table holds sort-key rows drawn at random from one sorted run;
     ``rows_per_sample[i]`` and ``bytes_per_sample[i]`` are the rows and
     decoded bytes of that run each of its sampled keys stands for. Unless
     ``boundaries`` is given, the boundaries are the weighted quantiles of the
