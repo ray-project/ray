@@ -323,10 +323,12 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
             if not isinstance(agg, AggregateFnV2):
                 return None
             target = agg.get_target_column()
-            if target is None and not isinstance(agg, Count):
-                return None
             if target is not None:
                 required.add(target)
+            elif not isinstance(agg, Count):
+                # An aggregation without a target column (e.g. a custom one
+                # with on=None) reads whole rows.
+                return None
         if not required:
             return None
         return [required]
