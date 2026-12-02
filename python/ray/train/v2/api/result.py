@@ -36,10 +36,6 @@ class Result(ResultV1):
     :meth:`ray.train.UserCallback.after_report`.
 
     Attributes:
-        latest_checkpoint_metrics: The metrics attached to the latest checkpoint
-            saved by the training function with :func:`ray.train.report`. These aren't
-            the metrics of the last ``ray.train.report`` call unless that call
-            saved a checkpoint. ``None`` if no checkpoint was saved.
         latest_checkpoint: The latest checkpoint saved by the training function
             with :func:`ray.train.report`. ``None`` if no checkpoint was saved.
         metrics: Same as ``latest_checkpoint_metrics``.
