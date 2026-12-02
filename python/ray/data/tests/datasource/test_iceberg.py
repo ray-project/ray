@@ -1,8 +1,10 @@
 import json
+import math
 import os
 import random
 import sys
 import threading
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Dict, Generator, List, Tuple, Type
@@ -3858,18 +3860,28 @@ class TestIcebergDatasourceV2:
             for file in files
         }
 
-    def test_listing_sizes_parquet_files_from_their_footers(self):
-        """A Parquet file is sized at its rows times the sampled bytes per row,
-        with the memory decoding takes."""
-        # col_a has the same bytes per row in every file, so every file is sized
-        # exactly whatever its row count, sampled or not.
+    def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
+        """A Parquet file is sized at its rows times the most decoded bytes per row
+        among the sampled files, with the memory decoding takes."""
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_footer_sizing,
+        )
+
+        monkeypatch.setattr(iceberg_footer_sizing, "_SAMPLED_FOOTERS", 100)
         chunks = self._listed_chunks(["col_a"])
         assert chunks, "fixture table should plan at least one file"
-        for path, chunk in chunks.items():
-            parquet = pq.ParquetFile(path.removeprefix("file://"))
-            # A fixed-width column, so the footer estimate is exact.
-            decoded = parquet.read(columns=["col_a"]).nbytes
-            assert chunk.size_bytes == decoded
+        # A fixed-width column, so the footer estimate is exact.
+        bytes_per_row = max(
+            Fraction(
+                pq.ParquetFile(path.removeprefix("file://"))
+                .read(columns=["col_a"])
+                .nbytes,
+                chunk.num_rows,
+            )
+            for path, chunk in chunks.items()
+        )
+        for chunk in chunks.values():
+            assert chunk.size_bytes == math.ceil(bytes_per_row * chunk.num_rows)
             assert chunk.peak_decoded_memory_bytes > chunk.size_bytes
 
     def test_listing_sizes_a_renamed_column_from_its_footer(self):
