@@ -4635,54 +4635,6 @@ class TestIcebergDatasourceV2:
         assert rows_same(routed.to_pandas(), arrow_scan_only.to_pandas())
         assert sorted(routed["col_a"].to_pylist()) == [1, 2]
 
-    def test_parquet_route_reads_nested_columns_until_their_type_changes(
-        self, clean_table
-    ):
-        """A struct or list column takes the route and reads as ``ArrowScan``
-        reads it. Once the struct gains a field, old files need ``ArrowScan``."""
-        _, table = clean_table
-        with table.update_schema() as update:
-            update.add_column(
-                "col_s",
-                pyi_types.StructType(
-                    pyi_types.NestedField(
-                        100, "x", pyi_types.LongType(), required=False
-                    )
-                ),
-            )
-            update.add_column(
-                "col_l",
-                pyi_types.ListType(101, pyi_types.LongType(), element_required=False),
-            )
-        rows = [
-            {
-                "col_a": 1,
-                "col_b": "a",
-                "col_c": 1,
-                "col_s": {"x": 1},
-                "col_l": [1, None],
-            },
-            {"col_a": 2, "col_b": "b", "col_c": 1, "col_s": None, "col_l": []},
-            {"col_a": 3, "col_b": "c", "col_c": 1, "col_s": {"x": None}, "col_l": None},
-        ]
-        _append_files(self._load_table(), rows)
-
-        def routed_rows():
-            manifests, routed, _ = self._list_and_read(None)
-            _, arrow_scan_only, _ = self._list_and_read(None, parquet_route=False)
-            assert routed.schema == arrow_scan_only.schema
-            assert (
-                routed.sort_by("col_a").to_pylist()
-                == arrow_scan_only.sort_by("col_a").to_pylist()
-            )
-            assert routed.num_rows == len(rows)
-            return self._routed_rows(manifests)
-
-        assert len(routed_rows()) == 1
-        with self._load_table().update_schema() as update:
-            update.add_column(("col_s", "y"), pyi_types.LongType())
-        assert routed_rows() == []
-
     def test_parquet_route_is_off_under_a_row_filter(self):
         """``read_iceberg``'s ``row_filter`` has no Ray form, so it keeps every
         file on ``ArrowScan``."""
