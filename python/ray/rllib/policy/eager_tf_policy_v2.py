@@ -9,7 +9,6 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import gymnasium as gym
-import tree  # pip install dm_tree
 
 from ray.rllib.models.catalog import ModelCatalog
 from ray.rllib.models.modelv2 import ModelV2
@@ -23,7 +22,7 @@ from ray.rllib.policy.eager_tf_policy import (
 from ray.rllib.policy.policy import Policy, PolicyState
 from ray.rllib.policy.rnn_sequencing import pad_batch_to_sequences_of_same_size
 from ray.rllib.policy.sample_batch import SampleBatch
-from ray.rllib.utils import force_list
+from ray.rllib.utils import force_list, tree
 from ray.rllib.utils.annotations import (
     OldAPIStack,
     OverrideToImplementCustomLogic,

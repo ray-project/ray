@@ -294,19 +294,13 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         Every slot count and slot integral uses this."""
         return max(1, self.max_actor_concurrency())
 
-    def _num_serving_actors(self) -> int:
-        return (
-            self._status_counts[ActorStatus.IDLE]
-            + self._status_counts[ActorStatus.ACTIVE]
-        )
-
     def _advance_slot_clock(self) -> None:
         """Bring both slot integrals up to now. Call before any change to
         ``_busy_slots_now`` or the serving actors' status counts."""
         now = self._slot_clock()
         dt = now - self._slot_clock_t
         self._busy_slot_seconds += self._busy_slots_now * dt
-        self._slot_seconds += self._num_serving_actors() * self.slots_per_actor() * dt
+        self._slot_seconds += self.num_serving_actors() * self.slots_per_actor() * dt
         self._slot_clock_t = now
 
     def _update_busy_slots(self, state: _ExperimentalActorState) -> None:
@@ -460,10 +454,16 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     @override
     def num_running_actors(self) -> int:
-        # NOTE: Draining actors are excluded -- they no longer accept work
-        # and are counted separately via ``num_draining_actors`` so sizing
-        # decisions see them as "going away but still holding resources".
-        return len(self._running_actors) - self.num_draining_actors()
+        """Serving actors plus draining actors."""
+        return len(self._running_actors)
+
+    @override
+    def num_serving_actors(self) -> int:
+        """IDLE and ACTIVE actors; DRAINING ones take no new tasks."""
+        return (
+            self._status_counts[ActorStatus.IDLE]
+            + self._status_counts[ActorStatus.ACTIVE]
+        )
 
     @override
     def num_draining_actors(self) -> int:

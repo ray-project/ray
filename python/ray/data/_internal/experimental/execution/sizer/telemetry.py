@@ -143,7 +143,7 @@ class SizerTelemetry:
                 not nodes
                 and not constraint.is_pg_managed
                 and not op.has_completed()
-                and op.actor_pool.serving_size() == 0
+                and op.actor_pool.committed_size() == 0
                 and topology[op].total_enqueued_input_blocks() > 0
             )
             if not stuck:
