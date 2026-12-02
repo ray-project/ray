@@ -94,12 +94,12 @@ def get_docker_image(docker_override: str):
         applicable.
     """
     if docker_override == "latest":
-        return "rayproject/ray:latest-py310"
+        return "rayproject/ray:latest-py311"
     elif docker_override == "nightly":
-        return "rayproject/ray:nightly-py310"
+        return "rayproject/ray:nightly-py311"
     elif docker_override == "commit":
         if re.match("^[0-9]+.[0-9]+.[0-9]+$", ray.__version__):
-            return f"rayproject/ray:{ray.__version__}.{ray.__commit__[:6]}-py310"
+            return f"rayproject/ray:{ray.__version__}.{ray.__commit__[:6]}-py311"
         else:
             print(
                 "Error: docker image is only available for "
