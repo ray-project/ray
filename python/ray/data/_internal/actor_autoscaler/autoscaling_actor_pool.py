@@ -115,8 +115,15 @@ class AutoscalingActorPool(ABC):
 
     @abstractmethod
     def num_running_actors(self) -> int:
-        """Number of running actors."""
+        """Number of running actors: serving actors plus draining actors."""
         ...
+
+    def num_serving_actors(self) -> int:
+        """Number of running actors that take new tasks (idle or active).
+
+        Leaves out draining actors.
+        """
+        return self.num_running_actors() - self.num_draining_actors()
 
     @abstractmethod
     def num_restarting_actors(self) -> int:
@@ -128,7 +135,8 @@ class AutoscalingActorPool(ABC):
         """Number of actors draining prior to release.
 
         These actors still hold their resources but accept no new tasks, so
-        they count towards ``total_size`` but not ``serving_size``.
+        they count towards ``num_running_actors`` and ``total_size`` but not
+        ``num_serving_actors`` or ``committed_size``.
         """
         ...
 
@@ -274,7 +282,10 @@ class AutoscalingActorPool(ABC):
             pool_util = self._DEFAULT_POOL_UTILIZATION
 
         return ActorPoolInfo(
-            running=self.num_alive_actors(),
+            # ``ActorPoolInfo`` splits actors into disjoint buckets, and
+            # ``draining`` has its own, so ``running`` here leaves draining
+            # actors out.
+            running=self.num_serving_actors() - self.num_restarting_actors(),
             pending=self.num_pending_actors(),
             restarting=self.num_restarting_actors(),
             draining=self.num_draining_actors(),
@@ -324,20 +335,20 @@ class AutoscalingActorPool(ABC):
         anything reasoning about *resource footprint* -- cluster capacity,
         placement, PG accounting -- must count them.
 
-        Sizing decisions want :meth:`serving_size` instead.
-        """
-        return self.serving_size() + self.num_draining_actors()
-
-    def serving_size(self) -> int:
-        """Actors that can serve work, now or shortly.
-
-        Pending actors count (they are on their way to serving); draining
-        actors do not (they will never take another task).
-        This is the number sizing decisions want: ``scale()`` only ever adds to
-        or removes from this set, so clamping a delta against ``total_size``
-        would let already-dying actors crowd out live ones.
+        Sizing decisions want :meth:`committed_size` instead.
         """
         return self.num_pending_actors() + self.num_running_actors()
+
+    def committed_size(self) -> int:
+        """Actors committed to serving work: serving actors plus pending ones.
+
+        Pending actors count because they will serve once they start. Draining
+        actors don't count because they never take another task.
+        Sizing decisions want this number: ``scale()`` only adds to or removes
+        from this set, so clamping a delta against ``total_size`` would let
+        draining actors crowd out serving ones.
+        """
+        return self.num_pending_actors() + self.num_serving_actors()
 
     def min_size(self) -> int:
         """Min size of the actor pool."""
@@ -357,10 +368,10 @@ class AutoscalingActorPool(ABC):
         """Calculate the utilization of the given actor pool."""
 
         # If there are no serving actors, we set the utilization to indicate that the pool should be scaled up immediately.
-        # NOTE: This is deliberately `serving_size`: a pool whose actors are all
+        # NOTE: This is deliberately `committed_size`: a pool whose actors are all
         #       draining has no capacity to run the work it is holding, and must
         #       read as saturated so it gets replenished.
-        if self.serving_size() == 0:
+        if self.committed_size() == 0:
             return float("inf")
         else:
             # We compute utilization as a ratio of
@@ -371,5 +382,5 @@ class AutoscalingActorPool(ABC):
             # to queue tasks (to pipeline task execution by overlapping block
             # fetching with the execution of the previous task)
             return self.num_tasks_in_flight() / (
-                self.max_actor_concurrency() * self.serving_size()
+                self.max_actor_concurrency() * self.committed_size()
             )

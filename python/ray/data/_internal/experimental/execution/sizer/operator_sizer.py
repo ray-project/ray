@@ -571,7 +571,7 @@ class OperatorSizer:
             pool = op.actor_pool
             below_min = (
                 pool.min_size()
-                - pool.serving_size()
+                - pool.committed_size()
                 - sum(released.get(op, {}).values())
             )
             if below_min <= 0:
@@ -603,9 +603,9 @@ class OperatorSizer:
             )
             if target is None:
                 target = pool.min_size()
-            num_to_hold = target - pool.serving_size()
+            num_to_hold = target - pool.committed_size()
             if num_to_hold <= 0:
-                self._statuses.set_reserved(op=op, n=pool.serving_size())
+                self._statuses.set_reserved(op=op, n=pool.committed_size())
                 continue
             to_hold[op] = num_to_hold
 
@@ -642,7 +642,7 @@ class OperatorSizer:
                     held[node_id] = held.get(node_id, 0) + 1
             num_held = sum(held.values())
             self._statuses.set_reserved(
-                op=op, n=op.actor_pool.serving_size() + num_held, by_node=held
+                op=op, n=op.actor_pool.committed_size() + num_held, by_node=held
             )
             logger.debug(
                 "OperatorSizer: holding %d/%d actor(s) for %s until its first "

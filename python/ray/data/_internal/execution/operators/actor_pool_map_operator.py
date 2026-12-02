@@ -1140,7 +1140,7 @@ class _ActorPool(AutoscalingActorPool):
     @override
     def num_draining_actors(self) -> int:
         """Always 0: this pool kills actors outright rather than draining them,
-        so ``serving_size`` and ``total_size`` always agree here."""
+        so ``committed_size`` and ``total_size`` always agree here."""
         return 0
 
     @override

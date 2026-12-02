@@ -450,9 +450,10 @@ def test_drain_one_actor_pool_keeps_serving(two_node_cluster):
         assert pool.num_draining_actors() == 1
         assert pool._running_actors[a].status == ActorStatus.DRAINING
         # `a` is excluded from the serving count (out of the scheduling heaps,
-        # accepts no new work) but is still physically present, holding its
-        # node's resources until it actually dies.
-        assert pool.num_running_actors() == 1
+        # accepts no new work) but is still running, holding its node's
+        # resources until it actually dies.
+        assert pool.num_serving_actors() == 1
+        assert pool.num_running_actors() == 2
         assert a in pool._running_actors
 
         # Every selection goes to the survivor `b`; the draining actor `a` never
@@ -486,9 +487,10 @@ def test_drain_waits_for_inflight_tasks(two_node_cluster):
         assert pool.has_actor(id_a)
         assert pool.num_draining_actors() == 1
         # Draining with work in flight: still ACTIVE (a pure runtime metric),
-        # excluded from the running count, and idle never goes negative.
+        # excluded from the serving count, and idle never goes negative.
         assert pool.num_active_actors() == 1
-        assert pool.num_running_actors() == 0
+        assert pool.num_serving_actors() == 0
+        assert pool.num_running_actors() == 1
         assert pool.num_idle_actors() == 0
 
         # Task completes and no outputs are outstanding -> fully drained -> killed.

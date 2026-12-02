@@ -228,7 +228,7 @@ class OpStatusMachine:
                     if pool.num_pending_actors() == 0:
                         assert status.upscale_from is not None
                         landed[op] = SizeChange(
-                            before=status.upscale_from, after=pool.serving_size()
+                            before=status.upscale_from, after=pool.committed_size()
                         )
                         self._transition(
                             op=op, to=Cooling(until=now + self._cooldown_s)

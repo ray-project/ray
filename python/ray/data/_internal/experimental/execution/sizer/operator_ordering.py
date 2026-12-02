@@ -72,7 +72,7 @@ class OpOrderingSignals:
             is_gpu=per_actor.gpu > 0,
             is_fixed_concurrency=pool.min_size() == pool.max_size(),
             is_large_memory=per_actor.memory > per_actor.cpu * MEMORY_PER_CPU_BYTES,
-            below_min_size=pool.serving_size() < pool.min_size(),
+            below_min_size=pool.committed_size() < pool.min_size(),
             num_schedulable_nodes=num_schedulable_nodes,
         )
 
