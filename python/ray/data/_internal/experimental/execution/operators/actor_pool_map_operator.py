@@ -824,6 +824,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # evolution).
         self._notify_first_input(bundled_input)
 
+    def has_queued_bundle(self) -> bool:
+        """Whether a bundle is ready to dispatch (it may still wait on an
+        actor)."""
+        return self._bundle_queue.peek_next() is not None
+
     def _pick_next_actor(self) -> Tuple[ActorHandle, RefBundle] | None:
         bundle = self._bundle_queue.peek_next()
         if bundle is None:
@@ -1167,6 +1172,14 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # read the exact bytes from a streaming generator.
         return self._actor_pull_budget(actor_id)
 
+    def remaining_pull_bytes(self) -> float:
+        """Bytes still pullable across this op's actors: the sum of their
+        remaining per-actor pull budgets."""
+        return sum(
+            self._actor_pull_budget(actor_id).bytes_to_read
+            for actor_id in self.actor_pool.running_actor_ids()
+        )
+
     def _actor_pull_budget(self, actor_id: LogicalActorId) -> TaskPullRequest:
         """Remaining per-actor pull budget: limit minus pulled and prebuffered
         outputs, clamped at zero. All tasks on an actor share it."""
@@ -1281,18 +1294,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         the cache fresh.
         """
         info = self.get_actor_info()
-        if info.running == 0 or info.pending > 0:
-            result = (0, 0)
-        else:
-            zeros = TaskPullRequest.zero()
-            blocked = 0
-            for states in self.actor_pool.alive_actor_states_by_node().values():
-                for actor_id, state in states.items():
-                    if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
-                        continue
-                    if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
-                        blocked += 1
-            result = (blocked, info.running)
+        zeros = TaskPullRequest.zero()
+        blocked = 0
+        for states in self.actor_pool.alive_actor_states_by_node().values():
+            for actor_id, state in states.items():
+                if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
+                    continue
+                if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
+                    blocked += 1
+        result = (blocked, info.running)
         self._output_backpressured_actors_cache = result
         self._output_backpressured_actors_cache_ts = time.monotonic()
         return result
