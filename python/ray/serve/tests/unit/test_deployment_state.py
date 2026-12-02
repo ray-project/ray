@@ -1574,6 +1574,64 @@ def test_moved_replica_runs_until_its_replacement_does(mock_deployment_state_man
     }
 
 
+def test_surge_rollout_keeps_capacity_under_a_required_zone_floor(
+    mock_deployment_state_manager,
+):
+    create_dsm, _, cluster_node_info_cache, _ = mock_deployment_state_manager
+    zone = "ray.io/availability-zone"
+    a1, b1 = NodeID.from_random().hex(), NodeID.from_random().hex()
+    cluster_node_info_cache.add_node(a1, {"CPU": 2}, {zone: "a"})
+    cluster_node_info_cache.add_node(b1, {"CPU": 1}, {zone: "b"})
+    dsm: DeploymentStateManager = create_dsm()
+    replica_config = ReplicaConfig.create(
+        lambda x: x,
+        ray_actor_options={"num_cpus": 1},
+        topology_spread=[{"label_key": zone, "min_domains": 2, "required": True}],
+    )
+    start = MockReplicaActorWrapper.start
+
+    def start_with_one_cpu(self, *args, **kwargs):
+        request = start(self, *args, **kwargs)
+        request.actor_resources = {"CPU": 1}
+        return request
+
+    def deploy(version):
+        info, _ = deployment_info(
+            num_replicas=2,
+            version=version,
+            replica_config=replica_config,
+            max_surge_percent=50,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+
+    def step():
+        dsm.update()
+        launching = dsm._deployment_scheduler._launching_replicas[TEST_DEPLOYMENT_ID]
+        for replica in ds._replicas.get([ReplicaState.STARTING]):
+            if replica.replica_id in launching:
+                node_id = launching[replica.replica_id].target_node_id
+                replica._actor.set_node_id(node_id)
+                replica._actor.set_ready()
+        for replica in ds._replicas.get([ReplicaState.STOPPING]):
+            replica._actor.set_done_stopping()
+        return ds._replicas.get([ReplicaState.RUNNING])
+
+    with patch.object(MockReplicaActorWrapper, "start", start_with_one_cpu):
+        deploy("1")
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        for _ in range(3):
+            running = step()
+        assert {r.actor_node_id for r in running} == {a1, b1}
+
+        deploy("2")
+        for _ in range(10):
+            running = step()
+            assert len(running) >= 2
+
+    assert {r.version.code_version for r in running} == {"2"}
+    assert {r.actor_node_id for r in running} == {a1, b1}
+
+
 def test_cancelled_move_never_launches_its_replacement(mock_deployment_state_manager):
     create_dsm, _, _, _ = mock_deployment_state_manager
     dsm: DeploymentStateManager = create_dsm()

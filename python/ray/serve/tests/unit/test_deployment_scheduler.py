@@ -5103,6 +5103,39 @@ class TestRebalancePlan:
         )
         for i, node_id in enumerate((w1, w2, w3, w1)):
             scheduler.on_replica_running(ReplicaID(f"r{i}", d_id), node_id)
+        with mock.patch.object(scheduler, "_select_node_in_tiers") as select:
+            assert scheduler.plan_rebalance_move(d_id) is None
+        select.assert_not_called()
+
+    def test_builds_one_context_per_scan(self):
+        w1, w2, w3 = _hex(1), _hex(2), _hex(3)
+        scheduler, d_id = _rules_scheduler(
+            {w1: (4, {}), w2: (4, {}), w3: (4, {})},
+            [MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 3)],
+        )
+        for i, node_id in enumerate((w1, w2, w1, w2)):
+            scheduler.on_replica_running(ReplicaID(f"r{i}", d_id), node_id)
+        with mock.patch.object(
+            scheduler, "_context_for", wraps=scheduler._context_for
+        ) as context_for:
+            assert scheduler.plan_rebalance_move(d_id) is not None
+        assert context_for.call_count == 1
+
+    def test_placement_group_deployments_never_move(self):
+        w1, w2 = _hex(1), _hex(2)
+        scheduler, d_id = _rules_scheduler({w1: (4, {}), w2: (4, {})}, [])
+        scheduler.on_deployment_deployed(
+            d_id,
+            rconfig(
+                placement_group_bundles=[{"CPU": 1}],
+                placement_group_strategy="STRICT_PACK",
+            ),
+        )
+        scheduler._deployments[d_id].rules = (
+            MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 2),
+        )
+        scheduler.on_replica_running(ReplicaID("r1", d_id), w1)
+        scheduler.on_replica_running(ReplicaID("r2", d_id), w1)
         assert scheduler.plan_rebalance_move(d_id) is None
 
     def test_never_trades_an_earlier_rule_for_a_later_one(self):
@@ -5230,6 +5263,37 @@ class TestRebalanceMoves:
             assert scheduler.get_replicas_to_move() == {}
             assert scheduler._next_move_timestamp_s[d_id] == timer.time() + 2
 
+    @pytest.mark.parametrize("running", [False, True])
+    def test_timed_out_move_stops_its_unready_replacement(self, running):
+        timer = MockTimer(0)
+        with mock.patch("time.time", new=timer.time):
+            scheduler, d_id, move = self._two_node_move()
+            scheduler.start_rebalance_move(move)
+            replacement_id = ReplicaID("r3", d_id)
+            scheduler.schedule(
+                upscales={d_id: [_request(replacement_id)]}, downscales={}
+            )
+            if running:
+                scheduler.on_replica_running(replacement_id, move.target_node_id)
+            timer.advance(RAY_SERVE_COMPACTION_TIMEOUT_S)
+            stops = scheduler.schedule(upscales={}, downscales={})
+
+            assert stops == ({} if running else {d_id: {replacement_id}})
+            assert scheduler.get_replicas_to_move() == {}
+
+    def test_replacement_on_another_node_fails_the_move(self):
+        scheduler, d_id, move = self._two_node_move()
+        scheduler.start_rebalance_move(move)
+        scheduler.schedule(
+            upscales={d_id: [_request(ReplicaID("r3", d_id))]}, downscales={}
+        )
+        scheduler.on_replica_running(ReplicaID("r3", d_id), move.source_node_id)
+        scheduler.on_replica_stopping(move.replica_id)
+
+        assert scheduler.get_replicas_to_move() == {}
+        assert scheduler._num_failed_moves[d_id] == 1
+        assert scheduler._next_move_timestamp_s[d_id] > 0
+
     def test_replacement_stopping_first_cancels_the_move(self):
         scheduler, d_id, move = self._two_node_move()
         scheduler.start_rebalance_move(move)
@@ -5338,38 +5402,36 @@ def test_held_replicas_dont_hold_back_compaction():
     assert scheduler.get_node_to_compact(allow_new_compaction=True) is not None
 
 
-def test_outdated_replica_in_a_needed_domain_stops_first():
-    a1, b1, b2 = _hex(1), _hex(2), _hex(3)
+def test_rollout_prefers_outdated_replicas_in_uncovered_domains():
+    a1, a2, b1, b2 = _hex(1), _hex(2), _hex(3), _hex(4)
     scheduler, d_id = _rules_scheduler(
-        {a1: (4, {ZONE: "a"}), b1: (1, {ZONE: "b"}), b2: (1, {ZONE: "b"})},
+        {
+            a1: (4, {ZONE: "a"}),
+            a2: (4, {ZONE: "a"}),
+            b1: (1, {ZONE: "b"}),
+            b2: (1, {ZONE: "b"}),
+        },
         [MinTopologyDomainsConstraint(ZONE, 2, required=True)],
     )
-    cache = scheduler._cluster_node_info_cache
     scheduler.on_replica_running(ReplicaID("new_a", d_id), a1)
-    scheduler.on_replica_running(ReplicaID("old_b", d_id), b1)
-    scheduler.on_replica_running(ReplicaID("old_b2", d_id), b2)
+    for name, node_id in (("old_a", a2), ("old_b", b1), ("old_b2", b2)):
+        scheduler.on_replica_running(ReplicaID(name, d_id), node_id)
     scheduler.on_replicas_outdated(
-        d_id, {ReplicaID("old_b", d_id), ReplicaID("old_b2", d_id)}
+        d_id, {ReplicaID(name, d_id) for name in ("old_a", "old_b", "old_b2")}
     )
 
-    request = _request(ReplicaID("new_b", d_id))
-    scheduler.schedule(upscales={d_id: [request]}, downscales={})
-    assert not request.on_scheduled.called
-    assert scheduler.get_outdated_replicas_to_stop() == {
-        d_id: {ReplicaID("old_b", d_id)}
-    }
+    scheduler.schedule(upscales={}, downscales={})
+    assert scheduler.get_outdated_replicas_to_prefer(d_id) == {ReplicaID("old_b", d_id)}
 
     scheduler.on_replica_stopping(ReplicaID("old_b", d_id))
-    cache.set_available_resources_per_node(b1, {"CPU": 0})
-    cache.set_available_resources_per_node(b2, {"CPU": 0})
     scheduler.schedule(upscales={}, downscales={})
-    assert not request.on_scheduled.called
-    assert scheduler.get_outdated_replicas_to_stop() == {}
+    assert scheduler.get_outdated_replicas_to_prefer(d_id) == {
+        ReplicaID("old_b2", d_id)
+    }
 
-    cache.set_available_resources_per_node(b1, {"CPU": 1})
+    scheduler.on_replica_running(ReplicaID("new_b", d_id), b1)
     scheduler.schedule(upscales={}, downscales={})
-    assert _target_node(request) == b1
-    assert scheduler.get_outdated_replicas_to_stop() == {}
+    assert scheduler.get_outdated_replicas_to_prefer(d_id) == set()
 
 
 if __name__ == "__main__":

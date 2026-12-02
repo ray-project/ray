@@ -4537,6 +4537,14 @@ class DeploymentState:
             # All gang replicas that require actor restart and fit within the max_to_stop budget have already been stopped.
             replicas_to_update = remaining
 
+        preferred = self._deployment_scheduler.get_outdated_replicas_to_prefer(self._id)
+        if preferred:
+            replicas_to_update = sorted(
+                replicas_to_update,
+                key=lambda replica: replica.actor_details.state == ReplicaState.RUNNING
+                and replica.replica_id not in preferred,
+            )
+
         # Per-replica restart/reconfigure handling
         for replica in replicas_to_update:
             if (code_version_changes + reconfigure_changes) >= max_to_stop:
@@ -4681,9 +4689,10 @@ class DeploymentState:
     def _surge_replicas_to_stop(self) -> List[DeploymentReplica]:
         """Select a rollout batch without reducing running capacity below target.
 
-        Prefer starting replicas, keep gangs intact, and leave draining replicas
-        to migration. After terminal failure, keep successful replacements and
-        stop old replicas only when their running count exceeds the target.
+        Prefer starting replicas, then the ones the scheduler nominates, keep
+        gangs intact, and leave draining replicas to migration. After terminal
+        failure, keep successful replacements and stop old replicas only when
+        their running count exceeds the target.
         """
         target = self._target_state.target_num_replicas
         target_version = self._target_state.version
@@ -4719,8 +4728,15 @@ class DeploymentState:
             surplus = self._replicas.count(states=[ReplicaState.RUNNING]) - target
         surplus = max(surplus, 0)
         remaining_batch = self._rollout_size()
+        preferred = self._deployment_scheduler.get_outdated_replicas_to_prefer(self._id)
         selected: List[DeploymentReplica] = []
-        for group in sorted(groups, key=running_members):
+        for group in sorted(
+            groups,
+            key=lambda group: (
+                running_members(group),
+                not any(replica.replica_id in preferred for replica in group),
+            ),
+        ):
             running_count = running_members(group)
             if running_count > surplus or len(group) > remaining_batch:
                 continue
@@ -7655,17 +7671,6 @@ class DeploymentStateManager:
         )
         for deployment_id, replicas_to_stop in deployment_to_replicas_to_stop.items():
             self._deployment_states[deployment_id].stop_replicas(replicas_to_stop)
-        for (
-            deployment_id,
-            outdated_to_stop,
-        ) in self._deployment_scheduler.get_outdated_replicas_to_stop().items():
-            if deployment_id in self._deployment_states:
-                logger.info(
-                    f"Stopping outdated replicas {sorted(map(str, outdated_to_stop))} "
-                    "first, because new replicas of the deployment need the "
-                    "domains they fill."
-                )
-                self._deployment_states[deployment_id].stop_replicas(outdated_to_stop)
         for deployment_id, deployment_state in self._deployment_states.items():
             deployment_state.update_unmet_rules_message(
                 self._deployment_scheduler.get_unmet_rules(deployment_id)
