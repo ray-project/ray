@@ -95,8 +95,8 @@ from ray.serve._private.usage import ServeUsageTag
 from ray.serve._private.utils import (
     call_function_from_import_path,
     decompress_metric_report,
-    get_all_live_placement_group_names,
     get_head_node_id,
+    get_live_placement_group_names_by_id,
     is_grpc_enabled,
 )
 from ray.serve.config import HTTPOptions, ProxyLocation, gRPCOptions
@@ -311,7 +311,7 @@ class ServeController:
             self.kv_store,
             self.long_poll_host,
             all_serve_actor_names,
-            get_all_live_placement_group_names(),
+            get_live_placement_group_names_by_id(),
             self.cluster_node_info_cache,
             self.autoscaling_state_manager,
         )
