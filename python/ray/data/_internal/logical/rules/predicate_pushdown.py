@@ -4,9 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
-    combine_predicate_chain,
     combine_predicates,
-    flatten_predicate_chain,
 )
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
@@ -37,6 +35,10 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data.expressions import BinaryExpr, Expr, Operation, col
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_predicate_chain,
+)
 
 __all__ = [
     "PredicatePushdown",
@@ -276,17 +278,20 @@ class PredicatePushdown(Rule):
 
     @classmethod
     def _split_by_convertibility(cls, predicate: Expr) -> _ConvertibilitySplit:
-        """Split the top level ``AND`` chain into PyArrow-convertible conjuncts and the rest."""
+        """Split the top level ``AND`` chain into PyArrow-convertible conjuncts and the rest.
+
+        A conjunct with ``/`` stays, since PyArrow would truncate integer division.
+        """
         convertible: List[Expr] = []
         residual: List[Expr] = []
-        for conjunct in flatten_predicate_chain(predicate, Operation.AND):
-            if conjunct._is_pyarrow_convertible():
+        for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
+            if conjunct._is_pyarrow_convertible() and not conjunct._has_division():
                 convertible.append(conjunct)
             else:
                 residual.append(conjunct)
         return _ConvertibilitySplit(
-            convertible=combine_predicate_chain(convertible, Operation.AND),
-            residual=combine_predicate_chain(residual, Operation.AND),
+            convertible=_combine_predicate_chain(convertible, Operation.AND),
+            residual=_combine_predicate_chain(residual, Operation.AND),
         )
 
     @classmethod
@@ -444,7 +449,7 @@ class PredicatePushdown(Rule):
         # Step 2: Sort the AND conjuncts. A side that can evaluate one as is
         # takes it and the rest stays above the join, but each side still gets the
         # weaker predicate such a conjunct implies about that side alone.
-        for conjunct in flatten_predicate_chain(
+        for conjunct in _flatten_predicate_chain(
             filter_op.predicate_expr, Operation.AND
         ):
             movable = any(
@@ -479,7 +484,7 @@ class PredicatePushdown(Rule):
                 continue
             branch_filter = cls._rebind_filter(
                 filter_op,
-                predicate_expr=combine_predicate_chain(conjuncts, Operation.AND),
+                predicate_expr=_combine_predicate_chain(conjuncts, Operation.AND),
                 input_op=new_inputs[branch_idx],
             )
             branch_filter = cls._try_fuse_filters(branch_filter)
@@ -488,7 +493,7 @@ class PredicatePushdown(Rule):
         # Step 4: Rebuild the join; the residual stays above it, marked as
         # processed so no later pass derives from it again.
         new_op = cls._clone_op_with_new_inputs(conditional_op, new_inputs)
-        residual_predicate = combine_predicate_chain(residual, Operation.AND)
+        residual_predicate = _combine_predicate_chain(residual, Operation.AND)
         if residual_predicate is None:
             return new_op
         return replace(
@@ -559,22 +564,22 @@ class PredicatePushdown(Rule):
                 cls._derive_one_sided_predicate(
                     conjunct, join, output_to_input_by_side, side
                 )
-                for conjunct in flatten_predicate_chain(predicate, Operation.AND)
+                for conjunct in _flatten_predicate_chain(predicate, Operation.AND)
             ]
-            return combine_predicate_chain(
+            return _combine_predicate_chain(
                 [d for d in derived_conjuncts if d is not None], Operation.AND
             )
 
         if predicate.op == Operation.OR:
             derived_branches: List[Expr] = []
-            for branch in flatten_predicate_chain(predicate, Operation.OR):
+            for branch in _flatten_predicate_chain(predicate, Operation.OR):
                 derived_branch = cls._derive_one_sided_predicate(
                     branch, join, output_to_input_by_side, side
                 )
                 if derived_branch is None:
                     return None
                 append_unique_predicate(derived_branches, derived_branch)
-            return combine_predicate_chain(derived_branches, Operation.OR)
+            return _combine_predicate_chain(derived_branches, Operation.OR)
 
         return None
 
