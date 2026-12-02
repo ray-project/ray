@@ -607,7 +607,9 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             return False
         if refs.blocks[0].metadata.num_rows:
             return False
-        if not self.input_dependencies[0].partition_sizes_exact:
+        regroup_op = self.input_dependencies[0]
+        assert isinstance(regroup_op, DiskHashShuffleRegroupOp)
+        if not regroup_op.partition_sizes_exact:
             return False
         self._on_empty_partition()
         if self._emit_empty_partitions:

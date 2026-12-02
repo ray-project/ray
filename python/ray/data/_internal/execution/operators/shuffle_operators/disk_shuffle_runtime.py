@@ -165,6 +165,15 @@ class ShuffleHandle(TypedDict, total=False):
     node_id: str
     # First schema the task saw; types an empty partition's output.
     schema: Optional["pa.Schema"]
+    # Disk sort runs only: the chunk records as [C, 2] (offset, length) with
+    # their first keys and sizes, the key sample, and the run's totals.
+    chunk_index: "np.ndarray"
+    chunk_first_keys: "pa.Table"
+    chunk_num_rows: "np.ndarray"
+    chunk_decoded_bytes: "np.ndarray"
+    key_sample: "pa.Table"
+    run_num_rows: int
+    run_decoded_bytes: int
 
 
 class _NodeFile(NamedTuple):

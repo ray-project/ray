@@ -349,6 +349,7 @@ def _fetch_tables(handle, sort_key, lower, upper):
         boundaries=boundaries,
     )
     key_range = _partition_input(table, partition_id).key_range
+    assert key_range is not None
     offset, length = ranges[partition_id]
     return key_range.trim(_read_chunks(handle, [(offset, length)]) if length else [])
 
@@ -574,13 +575,17 @@ def test_disk_range_regroup_computes_boundaries_from_handles(
         bundles.append(regroup.get_next())
     assert [b.blocks[0].metadata.num_rows for b in bundles] == [10, 10, 10, 10]
     assert all(b.schema == handles[0]["schema"] for b in bundles)
-    table = ray.get(bundles[0].blocks[0].ref)
+    table = ray.get(bundles[0].blocks[0].ref)  # pyrefly: ignore[no-matching-overload]
     assert table["boundaries"] == regroup.boundaries
     inputs = [_partition_input(table, p) for p in range(4)]
     # Every run overlaps every partition here, so each reducer reads both.
     assert [len(inp.sources) for inp in inputs] == [2, 2, 2, 2]
-    assert (inputs[1].key_range._lower, inputs[1].key_range._upper) == ((10,), (20,))
-    assert inputs[0].key_range._lower is None and inputs[3].key_range._upper is None
+    bounds = [
+        (inp.key_range._lower, inp.key_range._upper) for inp in inputs if inp.key_range
+    ]
+    assert len(bounds) == 4
+    assert bounds[1] == ((10,), (20,))
+    assert bounds[0][0] is None and bounds[3][1] is None
     regroup.teardown()
 
 
