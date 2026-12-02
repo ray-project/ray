@@ -12,10 +12,11 @@ protocol:
   ``task_pull_request``s that bound how much generator output the executor may
   pull per actor.
 
-- **Draining**: the pool owns the drain lifecycle; the operator keeps the
-  output queue in sync (``_sync_draining_priorities`` prioritizes draining
-  actors' blocks so the outputs the ResourceBank still counts against them are
-  consumed sooner) and tags each queued output with its producing actor.
+- **Draining**: the pool owns the drain lifecycle. Downstream, the operator
+  dispatches the input bundles holding a draining upstream actor's outputs
+  first, earliest node deadline first (``_sync_draining_priorities``), so the
+  outputs the ResourceBank still counts against that actor are consumed and
+  the actor is released sooner.
 
 - **ResourceBank**: the operator reports task/output/consumption events into
   the per-execution ``ResourceBank`` and reads back live per-actor/per-node
@@ -68,7 +69,6 @@ from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
 )
 from ray.data._internal.compute import ActorPoolStrategy
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
-from ray.data._internal.execution.bundle_queue import BaseBundleQueue
 from ray.data._internal.execution.execution_flags import (
     BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO,
     BUDGET_BASED_BLOCK_SIZING,
@@ -111,13 +111,15 @@ from ray.data._internal.experimental.execution.actor_only_op_metrics import (
     _ActorOnlyOpMetrics,
 )
 from ray.data._internal.experimental.execution.bundle_queue import (
-    DrainingActorPriorityBundleQueue,
+    PriorityBundleQueue,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool import (
     _ExperimentalActorPool,
     _NodeAwareExperimentalActorPool,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
+    NOT_DRAINING,
+    DrainPriority,
     HeadroomFunding,
     HeadroomReason,
 )
@@ -340,9 +342,16 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Set when the first bundle is queued for dispatch (the same point
         # ``on_start`` runs). Until then the sizer starts no actors for this op.
         self._first_bundle_queued: bool = False
-        # Pool draining-generation last reconciled into the output queue's
-        # prioritized set. -1 forces the first sync. See _sync_draining_priorities.
-        self._last_synced_draining_generation: int = -1
+        # Dispatch order: bundles holding a draining upstream actor's outputs
+        # first (see ``_drain_priority``). Replaces the base FIFO queue.
+        # TODO(Justin): preserve_order not supported in actor-only backend yet.
+        # Later, we'll need to switch the queues to preserve the order.
+        self._bundle_queue = PriorityBundleQueue(priority_fn=self._drain_priority)
+        # Drain priority of each draining upstream actor, and the upstream
+        # pools' draining generations it was built from. See
+        # ``_sync_draining_priorities``.
+        self._upstream_drain_priorities: Dict[ActorId, DrainPriority] = {}
+        self._upstream_draining_generations: Tuple[int, ...] = ()
         # Ray task ids by task index, for ResourceBank attribution.
         self._task_ray_id: Dict[int, ray.TaskID] = {}
         # Actor-only metrics, injected by the streaming executor (see
@@ -789,29 +798,43 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     # operator never resizes itself (see ``_scale_to_initial_size``).
 
     def _sync_draining_priorities(self) -> None:
-        """Sync the output queue's prioritized set with the pool's draining
-        set, so a draining actor's already-queued blocks are served first and
-        it reaches "fully drained" (and is released) sooner.
+        """Re-rank the queued input bundles when an upstream actor starts or
+        stops draining, or gains a deadline.
 
-        Newly-draining actors are prioritized (their queued blocks jump the
-        line); reclaimed/released actors are deprioritized. The sync is skipped
-        entirely unless the pool's draining set changed since the last call.
+        An upstream actor is released only once its outputs are consumed, which
+        happens when this operator dispatches the bundles holding them. Ranking
+        those bundles first releases the actor sooner. Skipped unless an
+        upstream pool's draining generation changed since the last call.
         """
-        queue = self._output_queue
-        generation = self.actor_pool.draining_generation
-        if (
-            isinstance(queue, DrainingActorPriorityBundleQueue)
-            and generation != self._last_synced_draining_generation
-        ):
-            self._last_synced_draining_generation = generation
-            draining = self.actor_pool.draining_actor_ids()
-            prioritized = queue.priority_actors()
-            # Only newly-draining actors trigger the O(queue) prioritize scan;
-            # reclaimed/gone actors are dropped in O(1).
-            for actor_id in draining - prioritized:
-                queue.prioritize_actor(actor_id)
-            for actor_id in prioritized - draining:
-                queue.deprioritize_actor(actor_id)
+        upstream = prev_actor_pool_ops(self)
+        generations = tuple(op.actor_pool.draining_generation for op in upstream)
+        if generations == self._upstream_draining_generations:
+            return
+        self._upstream_draining_generations = generations
+        self._upstream_drain_priorities = {
+            actor_id: priority
+            for op in upstream
+            for actor_id, priority in op.actor_pool.drain_priorities().items()
+        }
+        assert isinstance(self._bundle_queue, PriorityBundleQueue)
+        self._bundle_queue.reprioritize()
+
+    def _drain_priority(self, bundle: RefBundle) -> DrainPriority:
+        """The most urgent drain priority among the actors that produced
+        ``bundle``'s blocks. A bundle mixing a draining actor's blocks with
+        others' is as urgent as that actor: dispatching it is what consumes
+        them."""
+        if not self._upstream_drain_priorities:
+            return NOT_DRAINING
+        priority = NOT_DRAINING
+        for ref in bundle.block_refs:
+            producer = self.resource_bank.producer_actor_id(ref=ref)
+            if producer is not None:
+                priority = min(
+                    priority,
+                    self._upstream_drain_priorities.get(producer, NOT_DRAINING),
+                )
+        return priority
 
     def placement_constraint(self) -> PlacementConstraint:
         """This op's scheduling constraints as a label_selector (+ optional
@@ -849,21 +872,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             mints_pg_per_actor=self._user_set_ray_remote_args_fn,
         )
         return self._placement_constraint
-
-    @override
-    def _create_output_queue(self, preserve_order: bool) -> BaseBundleQueue:
-        # Serve a draining actor's outputs first so it can be released sooner.
-        # ``preserve_order`` is not honored: the executor's topology validation
-        # (``topology_validation``) rejects it right after the operators start,
-        # i.e. after this call, so asserting on it here would pre-empt that
-        # error with an AssertionError.
-        return DrainingActorPriorityBundleQueue()
-
-    @override
-    def _output_add_kwargs(self, task_index: int) -> Dict[str, Any]:
-        # Tag the bundle with its producing actor so the queue can serve
-        # draining actors' outputs first.
-        return {"key": self._actor_id_for_task(task_index)}
 
     @override
     def _on_output_withheld(
@@ -1419,8 +1427,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def refresh_state(self):
         """Updates internal state. The pool refresh releases dead actors and
         tears down fully-drained ones (and, on a node-aware pool, starts
-        draining actors on draining nodes); priorities are synced afterwards
-        so the output queue serves the draining set as of this refresh."""
+        draining actors on draining nodes). Then the queued inputs are
+        re-ranked if an upstream actor's drain changed."""
         info = self.get_actor_info()
         if info.pending > 0:
             self.actor_pool.release_backpressure_deadlock_headroom()

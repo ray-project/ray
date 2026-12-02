@@ -550,16 +550,10 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
         )
         # Create output queue with desired ordering semantics.
-        self._output_queue = self._create_output_queue(options.preserve_order)
+        self._output_queue: BaseBundleQueue = (
+            ReorderingBundleQueue() if options.preserve_order else FIFOBundleQueue()
+        )
         self._apply_additional_block_split()
-
-    def _create_output_queue(self, preserve_order: bool) -> BaseBundleQueue:
-        """Build the operator's output queue. Overridable so a backend can pick a
-        different implementation (e.g. the actor-only backend uses a priority
-        queue that serves draining actors' outputs first)."""
-        if preserve_order:
-            return ReorderingBundleQueue()
-        return FIFOBundleQueue()
 
     def _apply_additional_block_split(self) -> None:
         map_transformer = self._map_transformer
@@ -693,7 +687,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         return None
 
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
-        self._output_queue.add(bundle, **self._output_add_kwargs(task_index))
+        self._output_queue.add(bundle, key=task_index)
         self._metrics.on_output_queued(bundle)
 
     def _on_output_withheld(
@@ -858,9 +852,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                     lineage_tracker.register_block_queued(lineage_task_id, output_index)
 
             # Notify output queue that the task has produced an new output.
-            # ``_output_add_kwargs`` lets subclasses tag the bundle differently
-            # (e.g. the actor-only backend keys by producing actor id).
-            self._output_queue.add(output, **self._output_add_kwargs(task_index))
+            self._output_queue.add(output, key=task_index)
             self._metrics.on_output_queued(output)
 
             if task_output_ready_callback:
@@ -1022,9 +1014,6 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
     def _record_output_dequeued(self, bundle: RefBundle) -> None:
         self._metrics.on_output_dequeued(bundle)
         self._output_blocks_stats.extend(to_stats(bundle.metadata))
-
-    def _output_add_kwargs(self, task_index: int) -> Dict[str, Any]:
-        return {"key": task_index}
 
     @abstractmethod
     def progress_str(self) -> str:
