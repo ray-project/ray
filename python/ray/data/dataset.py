@@ -1067,7 +1067,7 @@ class Dataset:
             input_dependencies=[self._logical_plan.dag],
             batch_size=batch_size,
             drop_last=drop_last,
-            can_modify_num_rows=udf_modifying_row_count or drop_last,
+            can_modify_num_rows=True if drop_last else udf_modifying_row_count,
             batch_format=batch_format,
             zero_copy_batch=zero_copy_batch,
             min_rows_per_bundled_input=min_rows_per_bundled_input,
