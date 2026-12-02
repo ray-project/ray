@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <thread>
 
 #include "gtest/gtest.h"
+#include "ray/common/ray_config.h"
 #include "ray/rpc/grpc_client.h"
 #include "ray/rpc/grpc_server.h"
 #include "ray/rpc/tests/grpc_test_common.h"
@@ -24,6 +26,21 @@
 
 namespace ray {
 namespace rpc {
+
+namespace {
+// Polls `predicate` every 100ms until it returns true or `timeout` elapses.
+// Mirrors the WaitUntil helper in gcs_client_reconnection_test.cc.
+bool WaitUntil(const std::function<bool()> &predicate, std::chrono::nanoseconds timeout) {
+  const auto start = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - start <= timeout) {
+    if (predicate()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return false;
+}
+}  // namespace
 
 class TestGrpcServerClientFixture : public ::testing::Test {
  public:
@@ -305,6 +322,94 @@ TEST_F(TestGrpcServerClientFixture, TestTimeoutMacro) {
   while (test_service_handler_.reply_failure_count <= 0) {
     RAY_LOG(INFO) << "Waiting for reply failure";
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+  }
+}
+
+TEST_F(TestGrpcServerClientFixture, TestIdleConnectionNotClosedWithDefaultConfigs) {
+  // The server-side connection-lifecycle configs must default to disabled so
+  // that out-of-the-box behavior is identical to before they existed
+  // (rollback-safe): the server never closes an idle connection on its own.
+  ASSERT_EQ(RayConfig::instance().grpc_server_max_connection_idle_ms(), -1);
+  ASSERT_EQ(RayConfig::instance().grpc_server_max_connection_age_ms(), -1);
+  ASSERT_EQ(RayConfig::instance().grpc_server_max_connection_age_grace_ms(), -1);
+  ASSERT_FALSE(RayConfig::instance().grpc_server_keepalive_permit_without_calls());
+
+  // Do one RPC so the channel reaches READY; afterwards it stays idle.
+  PingRequest request;
+  std::atomic<bool> done(false);
+  Ping(request, [&done](const Status &status, const PingReply &reply) {
+    RAY_LOG(INFO) << "replied, status=" << status;
+    done = true;
+  });
+  while (!done) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+
+  auto channel = grpc_client_->Channel();
+  ASSERT_EQ(GRPC_CHANNEL_READY, channel->GetState(false));
+
+  // Stay idle for 3s (3x the idle timeout used in the enabled-case test
+  // below): with default configs the server must not close the connection.
+  ASSERT_FALSE(WaitUntil(
+      [channel]() { return channel->GetState(false) != GRPC_CHANNEL_READY; },
+      std::chrono::seconds(3)))
+      << "Server closed an idle connection with default configs";
+}
+
+// Fixture variant that starts the server with
+// grpc_server_max_connection_idle_ms=1000. RayConfig must be initialized
+// before the server starts because GrpcServer::Run() reads
+// RayConfig::instance() when building the server. TearDown resets RayConfig
+// to defaults so other tests in this process are unaffected.
+class TestGrpcServerMaxConnectionIdleFixture : public TestGrpcServerClientFixture {
+ public:
+  void SetUp() override {
+    RayConfig::instance().initialize(R"({"grpc_server_max_connection_idle_ms": 1000})");
+    TestGrpcServerClientFixture::SetUp();
+  }
+
+  void TearDown() override {
+    TestGrpcServerClientFixture::TearDown();
+    // Reset all configs to their defaults/env vars.
+    RayConfig::instance().initialize("");
+  }
+};
+
+TEST_F(TestGrpcServerMaxConnectionIdleFixture, TestServerClosesIdleConnection) {
+  // Sanity check: the override applied before server startup took effect.
+  ASSERT_EQ(RayConfig::instance().grpc_server_max_connection_idle_ms(), 1000);
+
+  // Do one RPC so the channel reaches READY; afterwards the connection is idle.
+  PingRequest request;
+  std::atomic<bool> done(false);
+  Ping(request, [&done](const Status &status, const PingReply &reply) {
+    RAY_LOG(INFO) << "replied, status=" << status;
+    done = true;
+  });
+  while (!done) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+
+  auto channel = grpc_client_->Channel();
+  ASSERT_EQ(GRPC_CHANNEL_READY, channel->GetState(false));
+
+  // With grpc_server_max_connection_idle_ms=1000 the server sends GOAWAY and
+  // closes the connection about 1s after the last RPC finishes. The client
+  // channel must leave READY (IDLE on graceful GOAWAY, TRANSIENT_FAILURE on
+  // abrupt close) well within 10s.
+  ASSERT_TRUE(WaitUntil(
+      [channel]() { return channel->GetState(false) != GRPC_CHANNEL_READY; },
+      std::chrono::seconds(10)))
+      << "Server did not close the idle connection within 10s";
+
+  // A new RPC makes the channel reconnect automatically and should succeed.
+  done = false;
+  Ping(request, [&done](const Status &status, const PingReply &reply) {
+    RAY_LOG(INFO) << "replied after reconnect, status=" << status;
+    done = true;
+  });
+  while (!done) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 }
 
