@@ -559,7 +559,7 @@ def _grpc_frontend_section(cfg: str) -> str:
 
 
 @pytest.mark.parametrize("client_fin_ms", [100, 0])
-def test_generate_config_grpc_timeout_client_fin(haproxy_api_cleanup, client_fin_ms):
+def test_generate_config_grpc_timeout_client_fin(client_fin_ms):
     """`timeout client-fin` is rendered in the gRPC frontend only, and omitted at 0."""
     with tempfile.TemporaryDirectory() as temp_dir:
         config_file_path = os.path.join(temp_dir, "haproxy.cfg")
