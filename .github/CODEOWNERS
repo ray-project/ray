@@ -84,6 +84,11 @@
 # Ray AIR
 /python/ray/air/ @ray-project/ray-train
 
+# Ray Sandbox
+/python/ray/experimental/sandbox/ @andrewsykim @pcmoritz @xyuzh
+/doc/source/core/sandboxes.md @andrewsykim @pcmoritz @xyuzh @ray-project/ray-docs @ray-project/ray-docs-reviewers
+/doc/source/core/api/sandboxes.md @andrewsykim @pcmoritz @xyuzh @ray-project/ray-docs @ray-project/ray-docs-reviewers
+
 # Ray Serve
 /python/ray/serve/ @ray-project/ray-serve
 /java/serve/ @ray-project/ray-serve
