@@ -1,4 +1,5 @@
 import abc
+import copy
 import time
 import warnings
 from typing import (
@@ -117,6 +118,8 @@ class DataIterator(abc.ABC):
     # Set by `_enable_checkpointing`. Declared at the class level so that
     # every subclass has it.
     _checkpointer: Optional["DataIteratorCheckpointer"] = None
+    # Replicas must yield batches in shard order even when formatting is parallel.
+    _preserve_batch_order: bool = False
 
     @abc.abstractmethod
     def _to_ref_bundle_iterator(
@@ -280,6 +283,10 @@ class DataIterator(abc.ABC):
             **kwargs,
         )
 
+    def _to_batch_ref_bundle_iterator(self):
+        """Return blocks for batching; subclasses can omit empty deliveries."""
+        return self._to_ref_bundle_iterator()
+
     def _create_batch_source(self, **batch_iterator_kwargs) -> _BatchSource:
         """Start a pass over this iterator's data and wrap it in a
         BatchIterator.
@@ -288,7 +295,7 @@ class DataIterator(abc.ABC):
         Iterators whose data doesn't arrive as RefBundles override this
         instead.
         """
-        ref_bundles_iterator, stats, executor = self._to_ref_bundle_iterator()
+        ref_bundles_iterator, stats, executor = self._to_batch_ref_bundle_iterator()
 
         dataset_tags = self._get_dataset_tag()
 
@@ -346,7 +353,8 @@ class DataIterator(abc.ABC):
                 shuffle_buffer_min_size=local_shuffle_buffer_size,
                 shuffle_seed=local_shuffle_seed,
                 prefetch_batches=prefetch_batches,
-                preserve_order=self.get_context().execution_options.preserve_order,
+                preserve_order=self._preserve_batch_order
+                or self.get_context().execution_options.preserve_order,
             )
 
             if stats:
@@ -1366,13 +1374,15 @@ class DataIterator(abc.ABC):
         ref_bundles = []
         for ref_bundle in ref_bundles_iter:
             stats.iter_prefetched_bytes += ref_bundle.size_bytes()
+            stats.iter_rows_total += ref_bundle.num_rows() or 0
             ref_bundles.append(ref_bundle)
         context = self.get_context()
         logical_plan = LogicalPlan(
             InputData(input_data=ref_bundles),
             context,
         )
-        return MaterializedDataset(logical_plan, context, stats)
+        # Reads of this dataset can overlap the source iterator's next epoch.
+        return MaterializedDataset(logical_plan, context, copy.copy(stats))
 
 
 # Backwards compatibility alias.

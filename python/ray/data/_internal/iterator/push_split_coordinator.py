@@ -54,10 +54,24 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Set, Tuple, Union
+from functools import partial
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Deque,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import ray
+from ray.data._internal.logical.operators.streaming_split_operator import StreamingSplit
 from ray.data._internal.stats import DatasetStats
+from ray.data._internal.util import byte_ranges_size
 from ray.data.context import DataContext
 
 if TYPE_CHECKING:
@@ -113,11 +127,18 @@ class _SplitFlow:
     pins the object anyway.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        epoch_id: int = -1,
+        record_progress: Optional[Callable[[int, int], None]] = None,
+    ):
+        self.epoch_id = epoch_id
+        self._record_progress = record_progress
         self.cond = threading.Condition()
         self.target_rows = 0
         self.rows_pushed = 0
         self.rows_consumed = 0
+        self.rows_yielded = 0
         self.bytes_pushed = 0
         self.bytes_consumed = 0
         self.finished = False
@@ -132,7 +153,13 @@ class _SplitFlow:
         self.wait_demand_s = 0.0
         self.wait_output_s = 0.0
 
-    def report(self, target_rows: int, consumed_rows: int, consumed_bytes: int):
+    def report(
+        self,
+        target_rows: int,
+        consumed_rows: int,
+        consumed_bytes: int,
+        rows_yielded: int = 0,
+    ):
         with self.cond:
             # Reports are fire-and-forget, so one sent before the consumer
             # finished can arrive after finish(); it must not reopen the
@@ -143,6 +170,11 @@ class _SplitFlow:
             self.rows_consumed += consumed_rows
             self.bytes_consumed += consumed_bytes
             self._release_consumed_refs()
+            if self._record_progress is not None:
+                # Reports can arrive out of order. Rows entering the batcher
+                # are distinct from rows in batches yielded to the application.
+                self.rows_yielded = max(self.rows_yielded, rows_yielded)
+                self._record_progress(self.rows_yielded, self.rows_pushed)
             self.cond.notify()
 
     def _release_consumed_refs(self) -> None:
@@ -220,6 +252,9 @@ class PushSplitCoordinator:
 
         self._base_dataset = dataset
         self._n = n
+        split_op = dataset._logical_plan.dag
+        assert isinstance(split_op, StreamingSplit)
+        self._consumers_per_split = split_op.consumers_per_split
 
         # Guards epoch/barrier/finished-splits state.
         self._lock = threading.RLock()
@@ -229,9 +264,9 @@ class PushSplitCoordinator:
         self._schema = None
 
         self._current_executor = None
+        self._shutdown_error: Optional[str] = None
         self._output_iterator = None
         self._cur_epoch = -1
-        self._num_unarrived_splits_at_barrier = n
         # Barrier waiters wait until the last arrival's teardown completes.
         self._teardown_complete_for: Optional[int] = None
         self._finished_splits: Set[int] = set()
@@ -240,8 +275,8 @@ class PushSplitCoordinator:
         # fails for every split, as SplitCoordinator does.
         self._teardown_error: Optional[Exception] = None
 
-        # split_idx -> (consumer actor handle, receiver key); see
-        # register_consumer().
+        # Freeze the next epoch's receiver mapping when every distinct slot joins.
+        self._next_consumers: Dict[int, Tuple[ray.actor.ActorHandle, ReceiverKey]] = {}
         self._consumers: Dict[int, Tuple[ray.actor.ActorHandle, ReceiverKey]] = {}
         self._pusher_threads: List[threading.Thread] = []
         self._pusher_stop_events: Dict[int, threading.Event] = {}
@@ -262,15 +297,13 @@ class PushSplitCoordinator:
     # Control plane (actor tasks).
     # ------------------------------------------------------------------
 
-    def register_consumer(
+    def start_epoch(
         self,
         split_idx: int,
         consumer: ray.actor.ActorHandle,
         key: ReceiverKey,
-    ) -> None:
-        """Register the consumer actor for a split (called once per epoch;
-        re-registering is fine). The actor class must mix in
-        ``PushSplitReceiverMixin``."""
+    ) -> int:
+        """Register the receiver and wait for every distinct slot in this epoch."""
         self._check_split_idx(split_idx)
         # Without the mixin, deliveries and error reports can't reach the
         # consumer, which would wait forever; fail fast instead.
@@ -280,14 +313,7 @@ class PushSplitCoordinator:
                 "the push receiver methods. Mix PushSplitReceiverMixin into "
                 "the actor class that hosts the PushBasedDataIterator."
             )
-        with self._lock:
-            self._consumers[split_idx] = (consumer, key)
-        logger.debug(f"Registered consumer for split {split_idx}.")
-
-    def start_epoch(self, split_idx: int) -> int:
-        """Barrier: blocks until all n splits arrive, then starts the epoch."""
-        self._check_split_idx(split_idx)
-        return self._barrier(split_idx)
+        return self._barrier(split_idx, consumer, key)
 
     def request_rows(
         self,
@@ -296,6 +322,7 @@ class PushSplitCoordinator:
         target_rows: int,
         consumed_rows: int,
         consumed_bytes: int,
+        rows_yielded: int = 0,
     ) -> None:
         """Fire-and-forget consumer report: "my prefetch window is
         ``target_rows`` rows, and I consumed ``consumed_rows`` more rows
@@ -310,13 +337,17 @@ class PushSplitCoordinator:
         downstream capacity, never less.
         """
         start_time = time.perf_counter()
+        if self._shutdown_error is not None:
+            # The initial window can arrive after shutdown, once the receiver
+            # is ready to accept messages for this epoch.
+            consumer, key = self._consumers[split_idx]
+            consumer._push_split_deliver_error.remote(
+                key, epoch_id, _ExecutorError(RuntimeError(self._shutdown_error))
+            )
+            return
         flow = self._flows[split_idx]
-        with flow.cond:
-            # Checked under the cond: the epoch bump precedes replacing the
-            # flows, so a report either sees the new epoch and is dropped, or
-            # lands on the old epoch's discarded state.
-            if epoch_id == self._cur_epoch:
-                flow.report(target_rows, consumed_rows, consumed_bytes)
+        if flow.epoch_id == epoch_id:
+            flow.report(target_rows, consumed_rows, consumed_bytes, rows_yielded)
         self._coordinator_overhead_s += time.perf_counter() - start_time
 
     def notify_split_finished(self, epoch_id: int, split_idx: int) -> None:
@@ -378,12 +409,25 @@ class PushSplitCoordinator:
 
     def shutdown_executor(self):
         with self._lock:
-            stop_events = list(self._pusher_stop_events.values())
+            replicated = self._consumers_per_split > 1
+            for event in self._pusher_stop_events.values():
+                event.set()
+            if replicated and self._shutdown_error is None:
+                self._shutdown_error = "Owner closed the replicated streaming split"
+                self._next_consumers.clear()
+                self._barrier_cond.notify_all()
+                for idx, flow in self._flows.items():
+                    flow.finish()
+                    if idx in self._consumers and idx not in self._finished_splits:
+                        consumer, key = self._consumers[idx]
+                        consumer._push_split_deliver_error.remote(
+                            key,
+                            self._cur_epoch,
+                            _ExecutorError(RuntimeError(self._shutdown_error)),
+                        )
             executor = self._current_executor
-        for event in stop_events:
-            event.set()
         if executor is not None:
-            executor.shutdown(force=False)
+            executor.shutdown(force=replicated)
 
     def _check_split_idx(self, split_idx: int) -> None:
         if not 0 <= split_idx < self._n:
@@ -401,7 +445,9 @@ class PushSplitCoordinator:
     # Epoch lifecycle.
     # ------------------------------------------------------------------
 
-    def _barrier(self, split_idx: int) -> int:
+    def _barrier(
+        self, split_idx: int, consumer: ray.actor.ActorHandle, key: ReceiverKey
+    ) -> int:
         """Arrive and block until the start of the next epoch."""
         with self._lock:
             logger.debug(
@@ -409,8 +455,12 @@ class PushSplitCoordinator:
                 f"{self._cur_epoch + 1}."
             )
             starting_epoch = self._cur_epoch
-            self._num_unarrived_splits_at_barrier -= 1
-            is_last_arrival = self._num_unarrived_splits_at_barrier == 0
+            if self._shutdown_error is not None:
+                raise RuntimeError(self._shutdown_error)
+            if split_idx in self._next_consumers:
+                raise ValueError(f"Reader {split_idx} already joined this epoch")
+            self._next_consumers[split_idx] = (consumer, key)
+            is_last_arrival = len(self._next_consumers) == self._n
 
         if is_last_arrival:
             # The last arrival tears down the previous epoch before the
@@ -432,9 +482,13 @@ class PushSplitCoordinator:
                     self._barrier_cond.notify_all()
 
         def released() -> bool:
-            return self._cur_epoch != starting_epoch or (
-                self._num_unarrived_splits_at_barrier == 0
-                and self._teardown_complete_for == starting_epoch
+            return (
+                self._shutdown_error is not None
+                or self._cur_epoch != starting_epoch
+                or (
+                    len(self._next_consumers) == self._n
+                    and self._teardown_complete_for == starting_epoch
+                )
             )
 
         with self._barrier_cond:
@@ -489,8 +543,9 @@ class PushSplitCoordinator:
 
     def _try_start_new_epoch(self, starting_epoch: int) -> None:
         with self._lock:
-            # Start the epoch exactly once. The bump must precede
-            # _reset_state (see request_rows).
+            if self._shutdown_error is not None:
+                raise RuntimeError(self._shutdown_error)
+            # All waiters reach here after the previous epoch has been torn down.
             if self._cur_epoch == starting_epoch:
                 self._cur_epoch += 1
                 self._reset_state()
@@ -499,9 +554,20 @@ class PushSplitCoordinator:
                         raise self._teardown_error
                     ds = self._base_dataset
                     self._current_executor = ds._create_executor()
+                    if self._consumers_per_split > 1:
+                        self._current_executor.batch_readers = set(range(self._n))
                     self._output_iterator = ds._build_bundle_iterator(
                         self._current_executor
                     )
+                    self._flows = {
+                        i: _SplitFlow(
+                            self._cur_epoch,
+                            partial(self._current_executor.record_split_progress, i)
+                            if self._consumers_per_split > 1
+                            else None,
+                        )
+                        for i in range(self._n)
+                    }
                     # Register the external consumers with the resource
                     # manager.
                     self._current_executor.set_external_consumer_bytes(0)
@@ -520,10 +586,9 @@ class PushSplitCoordinator:
             raise self._gen_epoch_error
 
     def _reset_state(self) -> None:
-        self._num_unarrived_splits_at_barrier = self._n
+        self._consumers, self._next_consumers = self._next_consumers, {}
         self._finished_splits.clear()
         self._gen_epoch_error = None
-        self._flows = {i: _SplitFlow() for i in range(self._n)}
 
     # ------------------------------------------------------------------
     # Pushers (plain threads, one per split per epoch).
@@ -636,6 +701,8 @@ class PushSplitCoordinator:
                 f"{flow.rows_pushed} rows, {flow.rows_consumed} consumed."
             )
             flow.finish()
+            if self._consumers_per_split > 1 and self._current_executor is not None:
+                self._current_executor.discard_output_split(split_idx)
             if (
                 len(self._finished_splits) == self._n
                 and self._current_executor is not None
@@ -660,7 +727,19 @@ class PushSplitCoordinator:
         if executor is None:
             return
         with self._pacing_lock:
-            total = sum(flow.in_flight_bytes() for flow in self._flows.values())
+            k = self._consumers_per_split
+            if k == 1:
+                total = sum(flow.in_flight_bytes() for flow in self._flows.values())
+            else:
+                # Replicas of a shard receive the same ordered byte stream.
+                total = 0
+                for first in range(0, self._n, k):
+                    windows = []
+                    for slot in range(first, first + k):
+                        flow = self._flows[slot]
+                        with flow.cond:
+                            windows.append((flow.bytes_consumed, flow.bytes_pushed))
+                    total += byte_ranges_size(windows)
             try:
                 executor.set_external_consumer_bytes(total)
             except Exception:

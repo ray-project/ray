@@ -61,6 +61,7 @@ def streaming_split_push_based(
     dataset: "Dataset",
     n: int,
     *,
+    consumers_per_split: int = 1,
     equal: bool = False,
     locality_hints: Optional[List["NodeIdStr"]] = None,
 ) -> List["PushBasedDataIterator"]:
@@ -73,9 +74,15 @@ def streaming_split_push_based(
     # TODO(push-split): move this into dataset.py as the implementation of
     # Dataset.streaming_split, replacing the pull-based split.
     split_dataset = create_streaming_split_dataset(
-        dataset, n, equal=equal, locality_hints=locality_hints
+        dataset,
+        n,
+        equal=equal,
+        locality_hints=locality_hints,
+        consumers_per_split=consumers_per_split,
     )
-    return PushBasedDataIterator.create(split_dataset, n)
+    return PushBasedDataIterator.create(
+        split_dataset, n, consumers_per_split=consumers_per_split
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -234,22 +241,28 @@ class PushBasedDataIterator(DataIterator):
     def create(
         split_dataset: "Dataset",
         n: int,
+        *,
+        consumers_per_split: int = 1,
     ) -> List["PushBasedDataIterator"]:
         """Create the coordinator and one iterator per split.
 
         ``split_dataset`` must already be wrapped in a ``StreamingSplit``
         logical op (see ``create_streaming_split_dataset``).
         """
+        num_readers = n * consumers_per_split
         # pyrefly: ignore[missing-attribute]  # @ray.remote hides ActorClass.options
         coord_actor = PushSplitCoordinator.options(
-            # n barrier-blocked start_epoch calls + headroom for other RPCs.
-            max_concurrency=n + 2,
+            # All readers can be blocked at the epoch barrier concurrently.
+            max_concurrency=num_readers + 2,
             label_selector={
                 # pyrefly: ignore[missing-attribute]  # constant lives in the Cython ext
                 ray._raylet.RAY_NODE_ID_KEY: ray.get_runtime_context().get_node_id()
             },
-        ).remote(split_dataset, n)
-        return [PushBasedDataIterator(coord_actor, i) for i in range(n)]
+        ).remote(split_dataset, num_readers)
+        readers = [PushBasedDataIterator(coord_actor, i) for i in range(num_readers)]
+        for reader in readers:
+            reader._preserve_batch_order = consumers_per_split > 1
+        return readers
 
     def __init__(
         self,
@@ -314,6 +327,7 @@ class PushBasedDataIterator(DataIterator):
     def _iter_blocks(self) -> Iterator[ResolvedBlock]:
         """Join the next epoch and yield the blocks pushed to this split."""
         receiver, epoch = self._join_epoch()
+        initial_rows = self._iter_stats.iter_rows_total
         target_rows = self._prefetch_window_rows()
         pending_consumed_bytes = 0
         self._update_flow_window(epoch, target_rows, 0, 0)
@@ -339,7 +353,11 @@ class PushBasedDataIterator(DataIterator):
                 raise item.error
             assert isinstance(item, _BlockDelivery)
             self._update_flow_window(
-                epoch, target_rows, item.num_rows, pending_consumed_bytes
+                epoch,
+                target_rows,
+                item.num_rows,
+                pending_consumed_bytes,
+                self._iter_stats.iter_rows_total - initial_rows,
             )
             pending_consumed_bytes = item.size_bytes
             yield ResolvedBlock(block=item.block)
@@ -359,19 +377,17 @@ class PushBasedDataIterator(DataIterator):
             ) from e
 
         key = self._receiver_key()
-        receiver = _get_or_create_receiver(key)
-        # Reset receiver state before the barrier; re-registering every
-        # epoch is fine (idempotent overwrite).
-        receiver.reset()
-        ray.get(
-            self._coord_actor.register_consumer.remote(
-                self._output_split_idx, self_handle, key=key
-            )
-        )
         epoch = cast(
             int,
-            ray.get(self._coord_actor.start_epoch.remote(self._output_split_idx)),
+            ray.get(
+                self._coord_actor.start_epoch.remote(
+                    self._output_split_idx, self_handle, key
+                )
+            ),
         )
+        # Blocks cannot arrive until this slot advertises its first row window.
+        receiver = _get_or_create_receiver(key)
+        receiver.reset()
         self._active_epoch = epoch
         receiver.begin_epoch(epoch)
         return receiver, epoch
@@ -396,6 +412,7 @@ class PushBasedDataIterator(DataIterator):
         target_rows: int,
         consumed_rows: int,
         consumed_bytes: int,
+        rows_yielded: int = 0,
     ) -> None:
         """One RPC per consumed block: reports what was consumed and
         re-declares the row window, which frees room for more rows.
@@ -410,6 +427,7 @@ class PushBasedDataIterator(DataIterator):
             target_rows,
             consumed_rows,
             consumed_bytes,
+            rows_yielded,
         )
 
     def _on_iteration_end(self, executor) -> None:

@@ -2173,12 +2173,27 @@ def explain_plan(logical_plan: "LogicalPlan") -> str:
     return "".join(sections)
 
 
+def byte_ranges_size(ranges: List[Tuple[int, int]]) -> int:
+    """Return the number of distinct bytes covered by half-open stream offsets."""
+    size = covered_end = 0
+    for start, end in sorted(ranges):
+        size += max(0, end - max(start, covered_end))
+        covered_end = max(covered_end, end)
+    return size
+
+
+def validate_consumers_per_split(consumers_per_split: int) -> None:
+    if type(consumers_per_split) is not int or consumers_per_split < 1:
+        raise ValueError("consumers_per_split must be a positive integer")
+
+
 def create_streaming_split_dataset(
     dataset: "Dataset",
     n: int,
     *,
     equal: bool = False,
     locality_hints: Optional[List["NodeIdStr"]] = None,
+    consumers_per_split: int = 1,
 ) -> "Dataset":
     """Wrap ``dataset`` in a ``StreamingSplit`` logical op, as
     :meth:`Dataset.streaming_split` does."""
@@ -2186,8 +2201,10 @@ def create_streaming_split_dataset(
     from ray.data._internal.logical.operators import StreamingSplit
     from ray.data.dataset import Dataset
 
+    validate_consumers_per_split(consumers_per_split)
     op = StreamingSplit(
         num_splits=n,
+        consumers_per_split=consumers_per_split,
         equal=equal,
         input_dependencies=[dataset._logical_plan.dag],
         locality_hints=locality_hints,
