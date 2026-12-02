@@ -28,7 +28,10 @@ from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import
     FooterFileIndexer,
     _chunked_file_to_manifest,
 )
-from ray.data._internal.datasource_v2.formats.parquet.footer_reader import FooterReader
+from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
+    FooterReader,
+    RowGroupSizingConfig,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _row_group_unit_id,
 )
@@ -251,6 +254,7 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
             "format_kwargs": {},
             "read_schema": None,
             "synthesized_columns": frozenset(),
+            "sizing_config": RowGroupSizingConfig(),
         }
     ]
     assert footer_batches == [[FileInfo(path_b, size_b)]]

@@ -600,9 +600,8 @@ doctest_each(
 )
 
 doctest_each(
-    # TODO: [V2] Migrate
     env = {
-        "RAY_TRAIN_V2_ENABLED": "0",
+        "RAY_TRAIN_V2_ENABLED": "1",
         "TF_USE_LEGACY_KERAS": "1",
     },
     # Not listed: the GPU pages in doctest[train-gpu] below.
@@ -620,7 +619,7 @@ doctest_each(
 
 doctest(
     name = "doctest[train-gpu]",
-    env = {"RAY_TRAIN_V2_ENABLED": "0"},
+    env = {"RAY_TRAIN_V2_ENABLED": "1"},
     files = [
         "source/train/user-guides/data-loading-preprocessing.md",
         "source/train/user-guides/using-accelerators.md",
