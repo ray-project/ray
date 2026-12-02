@@ -8,14 +8,9 @@ import pytest
 
 from ray.data._internal.execution.callbacks.resource_allocator_prometheus_callback import (  # noqa: E501
     ResourceAllocatorPrometheusCallback,
-    _actor_only_budget,
 )
 from ray.data._internal.execution.interfaces import ExecutionResources
-from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.execution.streaming_executor import StreamingExecutor
-from ray.data._internal.experimental.execution.operators.actor_pool import (
-    _ExperimentalActorPool,
-)
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
     ExperimentalActorPoolMapOperator,
 )
@@ -24,17 +19,11 @@ from ray.data._internal.experimental.execution.streaming_executor import (
 )
 
 
-def _actor_pool_op(*, total_size=3, output_limit=300.0, pull_bytes=40.0):
+def _actor_pool_op(*, pull_bytes=40.0):
     op = MagicMock(spec=ExperimentalActorPoolMapOperator)
     op.metrics = MagicMock()
     op.has_completed.return_value = False
     op.remaining_pull_bytes.return_value = pull_bytes
-    pool = op.actor_pool
-    pool.total_size.return_value = total_size
-    pool.per_actor_resource_usage.return_value = ExecutionResources(
-        cpu=2, gpu=1, memory=1000
-    )
-    pool.total_output_bytes_limit.return_value = output_limit
     return op
 
 
@@ -79,33 +68,6 @@ def test_stats_export_fills_classic_metrics(
     assert op_state.refresh_actor_metrics.called == fills
 
 
-def test_actor_only_budget_is_held_actors_times_shape():
-    # Every actor holding resources counts (total_size includes pending and
-    # draining ones); the object store budget is their summed output limits.
-    budget = _actor_only_budget(_actor_pool_op(total_size=3))
-    assert budget is not None
-    assert (budget.cpu, budget.gpu, budget.memory) == (6, 3, 3000)
-    assert budget.object_store_memory == 300.0
-    # Ops without an actor pool have no budget, as under the classic backend.
-    assert _actor_only_budget(MagicMock()) is None
-
-
-def test_total_output_bytes_limit_counts_draining_actors():
-    def actor(status, limit):
-        return SimpleNamespace(status=status, max_num_output_bytes=limit)
-
-    pool = SimpleNamespace(
-        _running_actors={
-            "a": actor(ActorStatus.ACTIVE, 100),
-            "b": actor(ActorStatus.IDLE, 50),
-            "c": actor(ActorStatus.DRAINING, 1000),
-        }
-    )
-    # Draining actors keep their outputs until consumed, so they count.
-    # pyrefly: ignore[bad-argument-type]  # partial test double
-    assert _ExperimentalActorPool.total_output_bytes_limit(pool) == 1150
-
-
 def test_remaining_pull_bytes_sums_per_actor_budgets():
     op = SimpleNamespace(
         actor_pool=SimpleNamespace(running_actor_ids=lambda: ["a", "b"]),
@@ -120,11 +82,11 @@ def test_remaining_pull_bytes_sums_per_actor_budgets():
 @pytest.mark.parametrize("actor_only", [True, False])
 def test_budget_callback_picks_the_budget_source(actor_only):
     callback = ResourceAllocatorPrometheusCallback()
-    cpu_gauge = MagicMock()
+    cpu_gauge, bytes_gauge = MagicMock(), MagicMock()
     for gauge in ("_cpu", "_gpu", "_memory", "_osm"):
         setattr(callback, f"{gauge}_budget_gauge", MagicMock())
     callback._cpu_budget_gauge = cpu_gauge
-    callback._max_bytes_to_read_gauge = MagicMock()
+    callback._max_bytes_to_read_gauge = bytes_gauge
     op = _actor_pool_op()
     op_state = MagicMock()
     op_state.op_tag.return_value = "Map"
@@ -138,15 +100,16 @@ def test_budget_callback_picks_the_budget_source(actor_only):
 
     callback.on_execution_step(executor)
 
-    cpu = cpu_gauge.set.call_args.args[0]
-    assert cpu == (6 if actor_only else 7)
-    assert executor._resource_manager.get_budget.called != actor_only
     if actor_only:
+        # No resource budgets: the usage gauges cover what the op holds.
+        assert not executor._resource_manager.get_budget.called
+        assert not cpu_gauge.set.called
         # The op's remaining pull budget, summed over its actors.
-        assert callback._max_bytes_to_read_gauge.set.call_args.args[0] == 40.0
+        assert bytes_gauge.set.call_args.args[0] == 40.0
     else:
+        assert cpu_gauge.set.call_args.args[0] == 7
         # The classic allocator reports no output budget here: left unset.
-        assert not callback._max_bytes_to_read_gauge.set.called
+        assert not bytes_gauge.set.called
 
 
 @pytest.mark.parametrize(
