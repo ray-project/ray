@@ -88,7 +88,7 @@ def manifest_from_scan_tasks(
                 unit_ids=(),
                 num_rows=task.file.record_count,
                 size_bytes=size_bytes,
-                memory_bytes=size_bytes * _MEMORY_PER_DECODED_BYTE,
+                peak_decoded_memory_bytes=size_bytes * _MEMORY_PER_DECODED_BYTE,
                 fully_matched=False,
             ).to_metadata()
         )
