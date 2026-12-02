@@ -78,10 +78,11 @@ class _TorchftBackend(_TorchBackend):
         # Store reference so the actor lives as long as the backend/controller.
         self.lighthouse_actor = LighthouseServerActor.options(
             # Schedule lightweight lighthouse actor on head node
+            num_cpus=0,
             scheduling_strategy=NodeAffinitySchedulingStrategy(
                 node_id=ray.get_runtime_context().get_node_id(),
                 soft=False,
-            )
+            ),
         ).remote(lighthouse_kwargs=lighthouse_kwargs)
         lighthouse_address = ray.get(self.lighthouse_actor.address.remote())
         logger.info(f"Created torchft lighthouse at {lighthouse_address}")

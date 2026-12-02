@@ -7,7 +7,7 @@ import pytest
 import ray
 from ray.core.generated import common_pb2
 from ray.data._internal.execution.interfaces import ExecutionResources, RefBundle
-from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry
+from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, BlockSlice
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_operator import (
     get_safe_default_logical_memory,
@@ -221,18 +221,21 @@ def test_extra_resource_usage_ignores_other_operators(
         assert op.extra_resource_usage() == ExecutionResources(cpu=2, gpu=0)
 
 
-def _bundle(*estimates):
-    """A bundle with one block per argument, each carrying that estimate."""
+def _bundle(*estimates, num_rows=1, slices=None):
+    """A bundle with one block of ``num_rows`` rows per estimate, carrying it."""
     blocks = tuple(
         BlockEntry(
-            ref=cast(ObjectRef[Block], ray.put(pa.table({"id": [1]}))),
+            ref=cast(ObjectRef[Block], ray.put(pa.table({"id": [1] * num_rows}))),
             metadata=BlockMetadata(
-                num_rows=1, size_bytes=1, exec_stats=None, consumer_memory_bytes=e
+                num_rows=num_rows,
+                size_bytes=1,
+                exec_stats=None,
+                consumer_memory_bytes=e,
             ),
         )
         for e in estimates
     )
-    return RefBundle(blocks=blocks, owns_blocks=True, schema=None)
+    return RefBundle(blocks=blocks, owns_blocks=True, schema=None, slices=slices)
 
 
 def _memory_estimating_op(data_context, ray_remote_args=None, **kwargs):
@@ -247,9 +250,9 @@ def _memory_estimating_op(data_context, ray_remote_args=None, **kwargs):
 
 
 def test_memory_from_input_estimate(ray_start_regular_shared, restore_data_context):
-    """A task asks for its input blocks' estimates summed, capped at the safe default,
-    in place of the default memory; a memory the caller set wins, and a task in a
-    placement group asks for none."""
+    """A task asks for its input blocks' estimates summed, capped at the safe default
+    and at the node's memory, in place of the default memory; a memory the caller
+    set wins, and a task in a placement group asks for none."""
     data_context = ray.data.DataContext.get_current()
 
     def memory(op, *estimates):
@@ -257,9 +260,20 @@ def test_memory_from_input_estimate(ray_start_regular_shared, restore_data_conte
         return op._get_dynamic_ray_remote_args(input_bundle=bundle).get("memory")
 
     op = _memory_estimating_op(data_context)
-    cap = get_safe_default_logical_memory(op._ray_remote_args)
+    node_memory = int(ray.cluster_resources()["memory"])
+    cap = min(get_safe_default_logical_memory(op._ray_remote_args), node_memory)
     assert [memory(op, 100), memory(op, 50, 60)] == [100, 110]
     assert memory(op, 10 * cap) == cap
+    # A safe default past the node's memory leaves the node's as the cap.
+    many_cpus_op = _memory_estimating_op(
+        data_context, ray_remote_args={"num_cpus": 10_000}
+    )
+    assert memory(many_cpus_op, 10 * node_memory) == node_memory
+    # A sliced block asks for its share of the rows.
+    sliced = _bundle(
+        100, num_rows=4, slices=(BlockSlice(start_offset=0, end_offset=1),)
+    )
+    assert op._get_dynamic_ray_remote_args(input_bundle=sliced)["memory"] == 25
     # Without an estimate on every block, or without a bundle, the static args stand.
     assert memory(op, 50, None) is None
     assert memory(op) is None
