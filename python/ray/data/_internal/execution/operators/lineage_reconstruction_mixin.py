@@ -10,6 +10,7 @@ from ray.data._internal.execution.interfaces import RefBundle
 from ray.data._internal.execution.interfaces.common import TaskIndex
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.lineage_tracker import (
+    BlockId,
     LineageTaskId,
     LineageTracker,
     ParentBlockOutput,
@@ -58,12 +59,13 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         self._batched_plans: Dict[LineageTaskId, Set[ReconstructionPlanId]] = {}
         # Reconstruction tasks that finished successfully.
         self._num_reconstruction_tasks_finished = 0
-        # Mapping of child lineage task ID -> refs of the input bundle this
-        # operator released for that child's reconstruction task. Plans that
-        # share a parent re-run withhold the same ref, so when a later plan
-        # joins the queued task, its popped refs can already be in that queued
-        # input: they are still needed, not dropped.
-        self._queued_child_input_refs: Dict[LineageTaskId, Set[str]] = {}
+        # Mapping of lineage task ID -> block IDs of the input bundle the parent
+        # operator released for this operator's queued reconstruction task. Like
+        # `_batched_plans`, an entry exists only while the task is queued. Plans
+        # that share a parent re-run withhold the same block, so when a later
+        # plan joins the queued task, the parent's popped blocks can already be
+        # in that queued input: they are still needed, not dropped.
+        self._queued_input_block_ids: Dict[LineageTaskId, FrozenSet[BlockId]] = {}
         super().__init__(*args, **kwargs)
 
     @abc.abstractmethod
@@ -172,6 +174,8 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                     f"Task {stamp.lineage_task_id} was submitted as a "
                     "reconstruction task, but no reconstruction task for it was queued."
                 )
+            # Absent for a seed task, whose input no parent released.
+            self._queued_input_block_ids.pop(stamp.lineage_task_id, None)
             reconstruction_plan_ids = stamp.reconstruction_plan_ids
             if batched_plan_ids:
                 # Add the batched plans to the plans on the reconstruction stamp
@@ -216,13 +220,25 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             ),
         )
 
-    def _queue_reconstruction_task(self, lineage_task_id: LineageTaskId) -> None:
+    def _queue_reconstruction_task(
+        self,
+        lineage_task_id: LineageTaskId,
+        input_block_ids: FrozenSet[BlockId] = frozenset(),
+    ) -> None:
         """Record that a stamped input for ``lineage_task_id`` was queued, so plans can
-        be batched into that reconstruction task until it is submitted."""
+        be batched into that reconstruction task until it is submitted.
+
+        Args:
+            lineage_task_id: The lineage task ID of the reconstruction task.
+            input_block_ids: The block IDs of the queued input bundle that a parent
+                operator released from its withheld outputs.
+        """
         assert lineage_task_id not in self._batched_plans, lineage_task_id
         # The stamp holds the plans the input was queued with. Plans batched in later
         # go to `_batched_plans` until submission.
         self._batched_plans[lineage_task_id] = set()
+        if input_block_ids:
+            self._queued_input_block_ids[lineage_task_id] = input_block_ids
 
     def join_queued_reconstruction_task(
         self,
@@ -420,7 +436,9 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             if consumer.join_queued_reconstruction_task(child_task_id, ready_plan_ids):
                 self._drop_withheld_outputs(
                     blocks_per_plan,
-                    queued=self._queued_child_input_refs.get(child_task_id, set()),
+                    queued=consumer._queued_input_block_ids.get(
+                        child_task_id, frozenset()
+                    ),
                 )
                 continue
             self._drop_withheld_outputs(blocks_per_plan[1:], kept=blocks_per_plan[0])
@@ -433,11 +451,13 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                     reconstruction_plan_ids=frozenset(ready_plan_ids),
                 ),
             )
-            consumer._queue_reconstruction_task(child_task_id)
-            self._queued_child_input_refs[child_task_id] = {
-                ref.hex()  # pyrefly: ignore[missing-attribute]
-                for ref in inputs.block_refs
-            }
+            consumer._queue_reconstruction_task(
+                child_task_id,
+                frozenset(
+                    ref.hex()  # pyrefly: ignore[missing-attribute]
+                    for ref in inputs.block_refs
+                ),
+            )
             # Add to the output queue of the current task
             self._enqueue_reconstruction_output(inputs, task_index)
 
@@ -445,7 +465,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         self,
         blocks_per_plan: List[List[RefBundle]],
         kept: Optional[List[RefBundle]] = None,
-        queued: Optional[Set[str]] = None,
+        queued: Optional[FrozenSet[BlockId]] = None,
     ) -> None:
         """Report popped withheld outputs that no consumer will read: not in
         ``kept`` (the bundle being released) and not still withheld by another
@@ -459,8 +479,8 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             )
             for ref in bundle.block_refs
         }
-        dropped: Dict[str, ObjectRef[Block]] = {}
-        released: Dict[str, ObjectRef[Block]] = {}
+        dropped: Dict[BlockId, ObjectRef[Block]] = {}
+        released: Dict[BlockId, ObjectRef[Block]] = {}
         for bundles in blocks_per_plan:
             for bundle in bundles:
                 for ref in bundle.block_refs:
@@ -501,4 +521,4 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         super().clear_internal_output_queue()
         self._reconstruction_outputs.clear()
         self._batched_plans.clear()
-        self._queued_child_input_refs.clear()
+        self._queued_input_block_ids.clear()

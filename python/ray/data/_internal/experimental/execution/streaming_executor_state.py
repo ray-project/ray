@@ -10,6 +10,9 @@ Differences from the standard ``process_completed_tasks``:
   ``DataOpTask``s, so a block-level abort cannot leave pending actors stranded.
 - Inputs are moved from an operator's inqueue into the operator eagerly here
   (the operator only enqueues; dispatch happens in the executor's launch phase).
+- A data task whose operator quotes it a zero pull budget is left out of
+  ``ray.wait``, as the standard loop leaves out a task whose operator has no
+  output budget, so the loop doesn't busy-spin under backpressure.
 """
 
 from __future__ import annotations
@@ -23,11 +26,13 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     MetadataOpTask,
     OpTask,
+    TaskPullResponse,
     Waitable,
 )
 from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
 from ray.data._internal.execution.streaming_executor_state import (
     WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
+    CompletedTasks,
     OpState,
     Topology,
     recover_or_count_lost_output,
@@ -52,7 +57,7 @@ def process_completed_tasks(
     max_errored_blocks: int,
     metadata_fetcher: MetadataFetcher,
     lineage_tracker: Optional["LineageTracker"] = None,
-) -> int:
+) -> CompletedTasks:
     """Process newly completed tasks and move queued inputs into operators.
     Call ``update_operator_states()`` afterwards.
 
@@ -67,7 +72,8 @@ def process_completed_tasks(
             counting an errored block.
 
     Returns:
-        The number of errored blocks.
+        The number of errored blocks, and whether the call was idle: no task
+        could be waited on and no task output was read.
     """
     # All active tasks, keyed by their waitables.
     active_tasks: Dict[Waitable, Tuple[OpState, OpTask]] = {}
@@ -76,13 +82,31 @@ def process_completed_tasks(
             active_tasks[task.get_waitable()] = (state, task)
 
     num_errored_blocks = 0
+    waitables: List[Waitable] = []
+    num_blocks_read = 0.0
     if active_tasks:
-        ready, _ = ray.wait(
-            list(active_tasks.keys()),
-            num_returns=len(active_tasks),
-            fetch_local=False,
-            timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
-        )
+        # A data task whose operator quotes it a zero pull budget can't be
+        # read, yet its streaming generator usually has its next output ready,
+        # so waiting on it would return at once and busy-spin the scheduling
+        # loop. Wait only on the other tasks; if there are none, the loop waits
+        # at the end of its step instead. Still process the zero-budget tasks
+        # below so ``on_data_ready`` keeps tracking their backpressure time.
+        output_backpressured: List[Waitable] = []
+        for waitable, (state, task) in active_tasks.items():
+            if isinstance(task, DataOpTask) and _has_zero_pull_budget(state, task):
+                output_backpressured.append(waitable)
+            else:
+                waitables.append(waitable)
+
+        ready: List[Waitable] = []
+        if waitables:
+            ready, _ = ray.wait(
+                waitables,
+                num_returns=len(waitables),
+                fetch_local=False,
+                timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
+            )
+        ready += output_backpressured
 
         ready_tasks_by_op: DefaultDict[OpState, List[OpTask]] = defaultdict(list)
         for ref in ready:
@@ -123,13 +147,14 @@ def process_completed_tasks(
                     if not isinstance(task, DataOpTask):
                         continue
                     try:
-                        task.on_data_ready(
+                        response = task.on_data_ready(
                             max_to_read=op.task_pull_request(
                                 task_idx=task.task_index()
                             ),
                             metadata_fetcher=metadata_fetcher,
                         )
                         op_data_tasks.append(task)
+                        num_blocks_read += response.blocks_read
                     except Exception as e:
                         num_errored_blocks, _ = recover_or_count_lost_output(
                             topology=topology,
@@ -170,4 +195,17 @@ def process_completed_tasks(
             while op_state.has_pending_input_bundles():
                 op_state.move_input_into_op()
 
-    return num_errored_blocks
+    return CompletedTasks(
+        num_errored_blocks, idle=not waitables and num_blocks_read == 0
+    )
+
+
+def _has_zero_pull_budget(state: OpState, task: DataOpTask) -> bool:
+    """Whether ``task``'s operator would let it read nothing this step: its
+    pull budget has no bytes or no blocks left."""
+    op = state.op
+    assert isinstance(op, ExperimentalActorPoolMapOperator), op
+    budget = op.task_pull_request(task_idx=task.task_index())
+    # ``on_data_ready`` reads while the response is below the budget in both
+    # fields, so an empty response not below it means nothing is read.
+    return not TaskPullResponse().all_fields_lt(budget)
