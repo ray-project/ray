@@ -11,7 +11,11 @@ from packaging.version import Version
 import ray
 from ray._common.network_utils import build_address
 from ray._private import ray_constants
-from ray._private.accelerators.tpu import DEFAULT_MEGASCALE_PORT
+from ray._private.accelerators.tpu import (
+    DEFAULT_MEGASCALE_PORT,
+    TPU_VISIBLE_DEVICES_ENV_VAR,
+    wait_for_tpu_vfio_ready,
+)
 from ray.air._internal.device_manager import register_custom_torch_dist_backend
 from ray.exceptions import GetTimeoutError
 from ray.train._internal.base_worker_group import BaseWorkerGroup
@@ -47,7 +51,7 @@ class TorchConfigContextManager:
 class TorchConfig(BackendConfig):
     """Configuration for torch process group setup.
 
-    See https://pytorch.org/docs/stable/distributed.html for more info.
+    See https://docs.pytorch.org/docs/stable/distributed.html for more info.
 
     Args:
         backend: The backend to use for training.
@@ -142,6 +146,12 @@ def _setup_torch_process_group(
             )
             os.environ[TORCH_NCCL_ASYNC_ERROR_HANDLING_ENV_VAR] = "1"
     elif backend in ("hccl", "tpu_dist"):
+        if backend == "tpu_dist":
+            # TorchTPU opens the single device in TPU_VISIBLE_DEVICES, else LOCAL_RANK.
+            device = os.environ.get(TPU_VISIBLE_DEVICES_ENV_VAR, "")
+            if not device.isdecimal():
+                device = os.environ.get("LOCAL_RANK", "")
+            wait_for_tpu_vfio_ready(visible_devices=device)
         register_custom_torch_dist_backend(backend)
 
     dist.init_process_group(
@@ -168,7 +178,7 @@ def _shutdown_torch(destroy_process_group=False):
 
 def _set_torch_distributed_env_vars():
     # Same env vars as in
-    # https://pytorch.org/docs/stable/elastic/run.html#environment-variables
+    # https://docs.pytorch.org/docs/stable/elastic/run.html#environment-variables
     from ray.train.torch import get_device
 
     context = ray.train.get_context()
@@ -299,7 +309,7 @@ class _TorchBackend(Backend):
                     self._setup_tpu_multislice(worker_group, master_addr, num_slices)
 
             # PyTorch distributed backends require LOCAL_RANK and other env vars
-            # before init_process_group. See https://pytorch.org/docs/stable/distributed.html
+            # before init_process_group. See https://docs.pytorch.org/docs/stable/distributed.html
             if not isinstance(worker_group, V1WorkerGroup):
                 worker_group.execute(_set_torch_distributed_env_vars)
 

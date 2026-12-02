@@ -208,6 +208,7 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
   case StorageType::REDIS_PERSIST: {
     auto redis_store_client = std::make_shared<RedisStoreClient>(
         io_context, GetRedisClientOptions(), clock_, MakeRedisMetrics(metrics_));
+    redis_tables_client_ = redis_store_client.get();
     // Health check Redis periodically and crash if it becomes unavailable.
     // NOTE: periodical_runner_ must run on the same IO context as the Redis client.
     periodical_runner_->RunFnPeriodically(
@@ -221,7 +222,13 @@ GcsServer::GcsServer(const ray::gcs::GcsServerConfig &config,
         RayConfig::instance().gcs_redis_heartbeat_interval_milliseconds(),
         "GCSServer.redis_health_check");
 
-    store_client = redis_store_client;
+    // The health check above keeps its own pointer, so its PINGs are not
+    // counted as storage operations.
+    store_client = MaybeObserve(std::move(redis_store_client),
+                                RayConfig::instance().gcs_redis_storage_metrics_enabled(),
+                                metrics_.storage_operation_latency_in_ms_histogram,
+                                metrics_.storage_operation_count_counter,
+                                clock_);
     break;
   }
 #if defined(__linux__)
@@ -295,6 +302,7 @@ void GcsServer::Start() {
   InitKVManager();
 
   if (!config_.enable_gcs_leader_election) {
+    EnableRedisWriteWatermarks();
     // Load gcs tables data asynchronously.
     auto gcs_init_data = std::make_shared<GcsInitData>(*gcs_table_storage_);
     gcs_init_data->AsyncLoad({[this, gcs_init_data] {
@@ -520,6 +528,9 @@ void GcsServer::PromoteToLeader() {
   if (IsLeader() || promotion_started_) {
     return;
   }
+  // A passive GCS writes nothing to Redis, the watermark included, and it shares
+  // the watermark's fields with the leader; it takes them over from here.
+  EnableRedisWriteWatermarks();
   if (!is_started_) {
     // Start() is still resolving the cluster ID. Becoming the leader here also
     // releases that wait (a leader generates the cluster ID instead of waiting for
@@ -1004,10 +1015,21 @@ void GcsServer::InitKVManager() {
   auto &io_context = io_context_provider_.GetIOContext<GcsInternalKVManager>();
   std::unique_ptr<StoreClient> store_client;
   switch (storage_type_) {
-  case (StorageType::REDIS_PERSIST):
-    store_client = std::make_unique<RedisStoreClient>(
+  case (StorageType::REDIS_PERSIST): {
+    auto redis_store_client = std::make_unique<RedisStoreClient>(
         io_context, GetRedisClientOptions(), clock_, MakeRedisMetrics(metrics_));
+    redis_kv_client_ = redis_store_client.get();
+    if (RayConfig::instance().gcs_redis_storage_metrics_enabled()) {
+      store_client = std::make_unique<ObservableStoreClient>(
+          std::move(redis_store_client),
+          metrics_.storage_operation_latency_in_ms_histogram,
+          metrics_.storage_operation_count_counter,
+          clock_);
+    } else {
+      store_client = std::move(redis_store_client);
+    }
     break;
+  }
   case (StorageType::IN_MEMORY):
     store_client = std::make_unique<ObservableStoreClient>(
         std::make_unique<InMemoryStoreClient>(),
@@ -1335,6 +1357,17 @@ RedisClientOptions GcsServer::GetRedisClientOptions() {
                             config_.redis_username,
                             config_.redis_password,
                             config_.enable_redis_ssl};
+}
+
+void GcsServer::EnableRedisWriteWatermarks() {
+  // Field names are fixed per client, so the watermark hash stays at two fields
+  // across restarts.
+  if (redis_tables_client_ != nullptr) {
+    redis_tables_client_->EnableWriteWatermark("gcs_tables");
+  }
+  if (redis_kv_client_ != nullptr) {
+    redis_kv_client_->EnableWriteWatermark("gcs_internal_kv");
+  }
 }
 
 void GcsServer::InitMetricsExporter(int metrics_agent_port) {

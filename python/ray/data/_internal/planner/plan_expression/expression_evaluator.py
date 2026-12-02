@@ -41,14 +41,46 @@ logger = logging.getLogger(__name__)
 def _pa_is_in(left: Any, right: Any) -> Any:
     if not isinstance(right, (pa.Array, pa.ChunkedArray)):
         right = pa.array(right.as_py() if isinstance(right, pa.Scalar) else right)
+    if isinstance(left, (pa.Array, pa.ChunkedArray)) and pa.types.is_null(left.type):
+        # An all-None pandas column converts to a null-typed Arrow array, and
+        # `pc.is_in` rejects a null-typed array against a non-null value set.
+        # Casting nulls to the value set's type doesn't change the result.
+        left = left.cast(right.type)
     return pc.is_in(left, right)
 
 
+def _recast_via_widening(value: Any, other: Any) -> Any:
+    """Widen a narrow NumPy column used with a Python number to 64 bits.
+
+    Arrow blocks treat a Python number as 64-bit, so int8 ``x + 100`` is 200
+    there, while NumPy keeps int8 and wraps to -56.
+    """
+    if not isinstance(value, pd.Series) or not isinstance(value.dtype, np.dtype):
+        return value
+    if value.dtype.itemsize >= 8 or isinstance(other, bool):
+        return value
+    if isinstance(other, int) and value.dtype.kind in "iu":
+        return value.astype(np.int64)
+    if isinstance(other, float) and value.dtype.kind == "f":
+        return value.astype(np.float64)
+    return value
+
+
+def _pd_arithmetic(op: Callable[[Any, Any], Any]) -> Callable[[Any, Any], Any]:
+    def apply(left: Any, right: Any) -> Any:
+        return op(
+            _recast_via_widening(value=left, other=right),
+            _recast_via_widening(value=right, other=left),
+        )
+
+    return apply
+
+
 _PANDAS_EXPR_OPS_MAP: Dict[Operation, Callable[..., Any]] = {
-    Operation.ADD: operator.add,
-    Operation.SUB: operator.sub,
-    Operation.MUL: operator.mul,
-    Operation.DIV: operator.truediv,
+    Operation.ADD: _pd_arithmetic(op=operator.add),
+    Operation.SUB: _pd_arithmetic(op=operator.sub),
+    Operation.MUL: _pd_arithmetic(op=operator.mul),
+    Operation.DIV: _pd_arithmetic(op=operator.truediv),
     Operation.MOD: operator.mod,
     Operation.FLOORDIV: operator.floordiv,
     Operation.GT: operator.gt,
@@ -133,17 +165,81 @@ def _pa_add_or_concat(left: Any, right: Any) -> Any:
     return pc.add(left, right)
 
 
+def _is_integer_operand(x: Any) -> bool:
+    """Whether ``x`` is a Python int or an Arrow integer array / scalar."""
+    if isinstance(x, (pa.Array, pa.ChunkedArray, pa.Scalar)):
+        return pa.types.is_integer(x.type)
+    return isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_))
+
+
+def _to_arrow(x: Any) -> Any:
+    if isinstance(x, (pa.Array, pa.ChunkedArray, pa.Scalar)):
+        return x
+    return pa.scalar(x)
+
+
+def _as_float64(x: Any) -> Any:
+    if isinstance(x, pc.Expression):
+        return x.cast(pa.float64())
+    return pc.cast(_to_arrow(x), pa.float64())
+
+
+def _pa_floor_divide(left: Any, right: Any) -> Any:
+    """Floor division (``//``) with Python semantics.
+
+    ``pc.divide`` truncates toward zero for integers, so ``pc.floor`` of that
+    result rounds ``-7 // 2`` to ``-3`` instead of ``-4``. For two integer
+    operands, subtract one whenever the division was inexact and the operands
+    have opposite signs. Division by zero still raises, as ``pc.divide`` does.
+
+    ``pc.Expression`` operands (predicate pushdown) have no type until they are
+    bound to a schema, so the integer check can't be made. They are divided in
+    float64 instead, which floors correctly for integers below 2**53 and is a
+    no-op for floats. Unlike the integer path, this doesn't raise on a zero
+    divisor.
+    """
+    if isinstance(left, pc.Expression) or isinstance(right, pc.Expression):
+        return pc.floor(pc.divide(_as_float64(left), _as_float64(right)))
+    quotient = pc.divide(left, right)
+    if _is_integer_operand(left) and _is_integer_operand(right):
+        left_arrow, right_arrow = _to_arrow(left), _to_arrow(right)
+        remainder = pc.subtract(left_arrow, pc.multiply(quotient, right_arrow))
+        needs_adjust = pc.and_(
+            pc.not_equal(remainder, 0),
+            pc.not_equal(pc.less(left_arrow, 0), pc.less(right_arrow, 0)),
+        )
+        quotient = pc.subtract(quotient, pc.cast(needs_adjust, quotient.type))
+    return pc.floor(quotient)
+
+
+def _pa_true_divide(left: Any, right: Any) -> Any:
+    # Python's ``/`` divides integers as floats; PyArrow truncates them.
+    # Pushed filters pass PyArrow expressions, which this doesn't cast.
+    if _is_integer_operand(left) and _is_integer_operand(right):
+        # ``safe=False`` rounds integers above 2**53 instead of raising.
+        left, right = (
+            side.cast(pa.float64(), safe=False)
+            if isinstance(side, (pa.Array, pa.ChunkedArray, pa.Scalar))
+            else float(side)
+            for side in (left, right)
+        )
+        # Checked, so integer division by zero still raises.
+        return pc.divide_checked(left, right)
+    # Unchecked, so float division by zero stays inf or NaN, as on pandas blocks.
+    return pc.divide(left, right)
+
+
 _ARROW_EXPR_OPS_MAP: Dict[Operation, Callable[..., Any]] = {
     Operation.ADD: _pa_add_or_concat,
     Operation.SUB: pc.subtract,
     Operation.MUL: pc.multiply,
-    Operation.DIV: pc.divide,
+    Operation.DIV: _pa_true_divide,
     Operation.MOD: lambda left, right: (
         # Modulo op is essentially:
         #   r = N - floor(N/M) * M
-        pc.subtract(left, pc.multiply(pc.floor(pc.divide(left, right)), right))
+        pc.subtract(left, pc.multiply(_pa_floor_divide(left, right), right))
     ),
-    Operation.FLOORDIV: lambda left, right: pc.floor(pc.divide(left, right)),
+    Operation.FLOORDIV: _pa_floor_divide,
     Operation.GT: pc.greater,
     Operation.LT: pc.less,
     Operation.GE: pc.greater_equal,
@@ -822,8 +918,7 @@ def eval_expr(expr: Expr, block: Block) -> Union[BlockColumn, ScalarType]:
 
 
 def _eval_projection_without_cse(projection_exprs: List[Expr], block: Block) -> Block:
-    """
-    Evaluate a projection (list of expressions) against a block.
+    """Evaluate a projection (list of expressions) against a block.
 
     Handles projection semantics including:
     - Empty projections
@@ -917,13 +1012,21 @@ def eval_projection(
     *,
     common_sub_exprs: Optional[List[Expr]] = None,
 ) -> Block:
-    """
-    Evaluate a projection (list of expressions) against a block.
+    """Evaluate a projection (list of expressions) against a block.
 
     If CSE common expressions are provided, they are evaluated first into
     temporary columns on a working block. Visible projection expressions are
     then evaluated against that working block.
     """
+    block_accessor = BlockAccessor.for_block(block)
+
+    # Skip projection only for schema-less empty blocks. Evaluating the CSE
+    # common expressions against such a block would raise a KeyError (there
+    # are no columns to resolve against), so short-circuit before the CSE
+    # branch, mirroring the guard in ``_eval_projection_without_cse``.
+    if block_accessor.num_rows() == 0 and len(block_accessor.column_names()) == 0:
+        return block
+
     if not common_sub_exprs:
         return _eval_projection_without_cse(projection_exprs, block)
 

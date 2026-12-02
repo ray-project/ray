@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/synchronization/mutex.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/id.h"
 #include "ray/common/status.h"
@@ -29,6 +31,7 @@
 #include "ray/object_manager/common.h"
 #include "ray/object_manager/object_buffer_pool.h"
 #include "ray/object_manager/object_directory.h"
+#include "ray/object_manager/object_manager_interface.h"
 #include "ray/object_manager/pull_manager.h"
 #include "ray/object_manager/push_manager.h"
 #include "ray/object_manager_rpc_client/object_manager_client_interface.h"
@@ -95,42 +98,6 @@ class ObjectStoreRunner {
 
  private:
   std::thread store_thread_;
-};
-
-class ObjectManagerInterface {
- public:
-  virtual uint64_t Pull(const std::vector<rpc::ObjectReference> &object_refs,
-                        BundlePriority prio,
-                        const TaskMetricsKey &task_key) = 0;
-  virtual void CancelPull(uint64_t request_id) = 0;
-  /// Mark the specified object as failed with the given error type.
-  ///
-  /// \param object_id The object id to store error message into.
-  /// \param error_type The type of the error that caused this task to fail.
-  virtual void MarkObjectFailed(const ObjectID &object_id, rpc::ErrorType error_type) = 0;
-  virtual bool PullRequestActiveOrWaitingForMetadata(uint64_t request_id) const = 0;
-  virtual int64_t PullManagerNumInactivePullsByTaskName(
-      const TaskMetricsKey &task_key) const = 0;
-  virtual int GetServerPort() const = 0;
-  virtual void FreeObjects(const std::vector<ObjectID> &object_ids) = 0;
-  virtual void HandleNodeRemoved(const NodeID &node_id) = 0;
-  virtual std::vector<ObjectID> GetLocalObjectsOwnedBy(
-      const WorkerID &worker_id) const = 0;
-  virtual std::vector<ObjectID> GetLocalObjectsOwnedByOwnersOn(
-      const NodeID &node_id) const = 0;
-  virtual bool IsPlasmaObjectSpillable(const ObjectID &object_id) = 0;
-  virtual int64_t GetUsedMemory() const = 0;
-  virtual bool PullManagerHasPullsQueued() const = 0;
-  virtual int64_t GetMemoryCapacity() const = 0;
-  virtual std::string DebugString() const = 0;
-  virtual void FillObjectStoreStats(rpc::GetNodeStatsReply *repOly) const = 0;
-  virtual double GetUsedMemoryPercentage() const = 0;
-  virtual void Stop() = 0;
-  virtual void RecordMetrics() = 0;
-  virtual void HandleObjectAdded(const ObjectInfo &object_info) = 0;
-  virtual void HandleObjectDeleted(const ObjectID &object_id) = 0;
-
-  virtual ~ObjectManagerInterface() = default;
 };
 
 // TODO(hme): Add success/failure callbacks for push and pull.
@@ -233,6 +200,22 @@ class ObjectManager : public ObjectManagerInterface,
   ///
   /// \param pull_request_id The request to cancel.
   void CancelPull(uint64_t pull_request_id) override;
+
+  /// Record that the pull in flight for `object_id` consumes the object (the
+  /// requesting actor task's TaskArg.is_move is set). The record is erased when
+  /// the last pull that needs the object is cancelled. Called on the main service.
+  ///
+  /// \param object_id The object being pulled as a move.
+  void MarkMovePull(const ObjectID &object_id) override
+      ABSL_LOCKS_EXCLUDED(move_pull_mutex_);
+
+  /// Whether the pull in flight for `object_id` consumes the object. Safe to call
+  /// from any thread; ReceiveObjectChunk reads it on the rpc service.
+  ///
+  /// \param object_id The object to look up.
+  /// \return True if a move record exists for the object.
+  bool IsMovePull(const ObjectID &object_id) const override
+      ABSL_LOCKS_EXCLUDED(move_pull_mutex_);
 
   void MarkObjectFailed(const ObjectID &object_id, rpc::ErrorType error_type) override;
 
@@ -447,6 +430,13 @@ class ObjectManager : public ObjectManagerInterface,
   /// add/delete notifications, so an entry may briefly remain after the object
   /// has already left plasma (eviction or spill).
   absl::flat_hash_map<ObjectID, LocalObjectInfo> local_plasma_objects_;
+
+  /// Objects whose in-flight pull consumes the object (the requesting actor task's
+  /// TaskArg.is_move). Written on the main service (MarkMovePull, CancelPull), read
+  /// on the rpc service through IsMovePull from ReceiveObjectChunk, once per received
+  /// chunk.
+  mutable absl::Mutex move_pull_mutex_;
+  absl::flat_hash_set<ObjectID> move_pull_object_ids_ ABSL_GUARDED_BY(move_pull_mutex_);
 
   /// This is used as the callback identifier in Pull for
   /// SubscribeObjectLocations. We only need one identifier because we never need to

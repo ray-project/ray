@@ -232,12 +232,18 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// Get the port of the node manager rpc server.
   int GetServerPort() const { return node_manager_server_.GetPort(); }
 
-  // Consume a RaySyncer sync message from another Raylet.
+  // Consume a batch of RaySyncer sync messages of one type from other Raylets.
   //
   // The two types of messages that are received are:
   //   - RESOURCE_VIEW: an update of the resources available on another Raylet.
   //   - COMMANDS: a request to run the Python garbage collector globally across Raylets.
-  void ConsumeSyncMessage(std::shared_ptr<const syncer::RaySyncMessage> message) override;
+  //
+  // \param message_type The type every message in `messages` has.
+  // \param messages The messages received together. For RESOURCE_VIEW, the whole batch
+  //     is applied first, then scheduling runs once.
+  void ConsumeSyncMessages(
+      syncer::MessageType message_type,
+      std::vector<std::shared_ptr<const syncer::RaySyncMessage>> messages) override;
 
   // Generate a RaySyncer sync message to be sent to other Raylets.
   //
@@ -301,6 +307,16 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// \return Whether the request was successful.
   bool GetObjectsFromPlasma(const std::vector<ObjectID> &object_ids,
                             std::vector<std::unique_ptr<RayObject>> *results);
+
+  /// Pin a received moved object as its primary copy and report the new primary
+  /// to the owner. Called from HandleObjectLocal for an object with a move record.
+  ///
+  /// \param object_id The moved object, sealed in the local store.
+  /// \param owner_address The address of the object's owner.
+  /// \return False if the object is not in the store, is pending deletion, or its
+  /// owner is known to be dead; the object is then left unpinned.
+  bool PinAndReportMovedObject(const ObjectID &object_id,
+                               const rpc::Address &owner_address);
 
   /// Get the local drain request.
   std::optional<rpc::DrainRayletRequest> GetLocalDrainRequest() const {
@@ -413,16 +429,8 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   bool ResourceCreateUpdated(const NodeID &node_id,
                              const ResourceRequest &createUpdatedResources);
 
-  /// Evaluates the local infeasible queue to check if any tasks can be scheduled.
-  /// This is called whenever there's an update to the resources on the local node.
-  void TryLocalInfeasibleTaskScheduling();
-
   /// Write out debug state to a file.
   void DumpDebugState() const;
-
-  /// Flush objects that are out of scope in the application. This will attempt
-  /// to eagerly evict all plasma copies of the object from the cluster.
-  void FlushObjectsToFree();
 
   /// Handler for a resource usage notification from the GCS.
   ///
@@ -450,8 +458,11 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   ///
   /// \param client The client that is requesting the objects.
   /// \param object_refs The objects that are requested.
+  /// \param is_move Parallel to `object_refs`, or empty: whether the requesting
+  /// actor task consumes the object (TaskArg.is_move).
   void AsyncWait(const std::shared_ptr<ClientConnection> &client,
-                 const std::vector<rpc::ObjectReference> &object_refs);
+                 const std::vector<rpc::ObjectReference> &object_refs,
+                 const std::vector<bool> &is_move);
 
   /// Start a get request for the requested objects.
   ///
@@ -723,26 +734,6 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// unable to schedule new tasks or actors at all.
   void WarnAndGCStuckActors();
 
-  /// Dispatch tasks to available workers.
-  void DispatchScheduledTasksToWorkers();
-
-  /// Whether a task is an actor creation task.
-  bool IsActorCreationTask(const TaskID &task_id);
-
-  /// Return back all the bundle resource.
-  ///
-  /// \param bundle_spec: Specification of bundle whose resources will be returned.
-  /// \return Whether the resource is returned successfully.
-  bool ReturnBundleResources(const BundleSpecification &bundle_spec);
-
-  /// Populate the relevant parts of the heartbeat table. This is intended for
-  /// sending raylet <-> gcs heartbeats. In particular, this should fill in
-  /// resource_load and resource_load_by_shape.
-  ///
-  /// \param Output parameter. `resource_load` and `resource_load_by_shape` are the only
-  /// fields used.
-  void FillResourceUsage(rpc::ResourcesData &data);
-
   /// Disconnect a client.
   ///
   /// \param client The client that sent the message.
@@ -840,14 +831,14 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// Garbage-collects CancelWorkerLease tombstones past their TTL.
   void GCCancelledLeaseTombstones();
 
-  /// Creates a AgentManager that creates and manages a dashboard agent.
+  /// Creates an AgentManager that creates and manages a dashboard agent.
   std::unique_ptr<AgentManager> CreateDashboardAgentManager(
       const NodeID &self_node_id, const NodeManagerConfig &config);
 
   std::tuple<int, int, int> WaitForDashboardAgentPorts(const NodeID &self_node_id,
                                                        const NodeManagerConfig &config);
 
-  /// Creates a AgentManager that creates and manages a runtime env agent.
+  /// Creates an AgentManager that creates and manages a runtime env agent.
   std::unique_ptr<AgentManager> CreateRuntimeEnvAgentManager(
       const NodeID &self_node_id, const NodeManagerConfig &config);
 
@@ -1014,12 +1005,24 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   /// The number of workers killed not by memory above threshold since last report.
   uint64_t number_workers_killed_ = 0;
 
+  /// Received moves pinned as the primary copy, and received moves that were not
+  /// pinned: the owner is missing or dead, the copy left the store, or it is pending
+  /// deletion.
+  uint64_t num_moved_objects_pinned_ = 0;
+  uint64_t num_moved_objects_pin_failed_ = 0;
+
   /// Managers all bundle-related operations.
   PlacementGroupResourceManager &placement_group_resource_manager_;
 
   /// `version` for the RaySyncer COMMANDS channel. Monotonically incremented each time
   /// we issue a GC command so that none of the messages are dropped.
   int64_t gc_command_sync_version_ = 0;
+
+  // Controls the lifecycle of the CgroupManager. Declared before
+  // `worker_killing_policy_`, `add_process_to_system_cgroup_hook_`, and
+  // `memory_monitors_` so all objects that hold/call references to the manager
+  // are destroyed before the manager itself is torn down.
+  std::unique_ptr<CgroupManagerInterface> cgroup_manager_;
 
   /// The Policy for selecting the worker to kill when the node runs out of memory.
   std::unique_ptr<WorkerKillingPolicyInterface> worker_killing_policy_;
@@ -1031,14 +1034,11 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
   bool worker_killing_in_progress_ ABSL_GUARDED_BY(worker_killing_in_progress_mutex_) =
       false;
 
-  /// Monitors node memory usage and triggers kill callbacks when pressure is detected.
-  std::vector<std::unique_ptr<MemoryMonitorInterface>> memory_monitors_;
-
   /// Used to move the dashboard and runtime_env agents into the system cgroup.
   AddProcessToCgroupHook add_process_to_system_cgroup_hook_;
 
-  // Controls the lifecycle of the CgroupManager.
-  std::unique_ptr<CgroupManagerInterface> cgroup_manager_;
+  /// Monitors node memory usage and triggers kill callbacks when pressure is detected.
+  std::vector<std::unique_ptr<MemoryMonitorInterface>> memory_monitors_;
 
   std::atomic_bool &shutting_down_;
 
