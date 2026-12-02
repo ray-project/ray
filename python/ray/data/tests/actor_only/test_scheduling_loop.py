@@ -1,5 +1,5 @@
-"""Unit tests for the actor-only scheduling loop's wiring: executor selection
-and shutdown ordering."""
+"""Unit tests for the actor-only scheduling loop's wiring: executor selection,
+shutdown ordering, and when a step waits instead of spinning."""
 import sys
 import threading
 from types import SimpleNamespace
@@ -12,11 +12,25 @@ from ray.data._internal.execution.interfaces import (
     ExecutionResources,
     PhysicalOperator,
 )
+from ray.data._internal.execution.interfaces.physical_operator import (
+    DataOpTask,
+    TaskPullRequest,
+    TaskPullResponse,
+)
+from ray.data._internal.execution.metadata_fetcher import ThreadedMetadataFetcher
 from ray.data._internal.execution.resource_bank import ResourceBankBase
 from ray.data._internal.execution.resource_manager import ResourceManager
 from ray.data._internal.execution.streaming_executor import (
     StreamingExecutor,
     get_streaming_executor_cls,
+)
+from ray.data._internal.execution.streaming_executor_state import (
+    CompletedTasks,
+    Topology,
+)
+from ray.data._internal.experimental.execution import (
+    streaming_executor as executor_mod,
+    streaming_executor_state as state_mod,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
     ExperimentalActorPoolMapOperator,
@@ -112,6 +126,13 @@ def _executor_with(**private_fields: Any) -> ExperimentalStreamingExecutor:
     for name, value in private_fields.items():
         setattr(executor, f"_{name}", value)
     return executor
+
+
+def _finalize_step(
+    topology: Topology, completed: CompletedTasks, num_dispatched: int
+) -> bool:
+    """Stands in for the shared end of a step: keep running."""
+    return True
 
 
 class _Recorder:
@@ -255,9 +276,10 @@ def test_bottleneck_observer_samples_after_tasks_launch():
         # Not due: the escape hatch returns at once.
         last_detection_timestamp=float("inf"),
         idle_detection_interval_s=0.0,
-        launch_tasks=lambda: calls.append("launch"),
+        launch_tasks=lambda: calls.append("launch") or 0,
         report_current_usage=lambda: None,
-        finalize_scheduling_loop_step=lambda topology: True,
+        finalize_scheduling_loop_step=_finalize_step,
+        scheduler_wakeup=threading.Event(),
     )
 
     executor._scheduling_loop_step({})
@@ -327,7 +349,11 @@ def test_rejected_placement_refreshes_the_cluster_view(
         streaming_executor as executor_mod,
     )
 
-    monkeypatch.setattr(executor_mod, "process_completed_tasks", lambda **kwargs: 0)
+    monkeypatch.setattr(
+        executor_mod,
+        "process_completed_tasks",
+        lambda **kwargs: CompletedTasks(num_errored_blocks=0, idle=False),
+    )
     op = _PlacementFailedOp(placement_failed)
     reporter = _TwoViewReporter()
     sink = _ViewSink()
@@ -350,9 +376,10 @@ def test_rejected_placement_refreshes_the_cluster_view(
         expire_pending_actors=lambda topology: None,
         release_drained_actors_of_completed_ops=lambda topology: None,
         sample_output_backpressure=lambda topology: None,
-        launch_tasks=lambda: None,
+        launch_tasks=lambda: 0,
         report_current_usage=lambda: None,
-        finalize_scheduling_loop_step=lambda topology: True,
+        finalize_scheduling_loop_step=_finalize_step,
+        scheduler_wakeup=threading.Event(),
     )
     topology: Any = {op: None}
 
@@ -417,6 +444,129 @@ def test_actors_marked_draining_after_completion_are_released():
 
     assert fake.num_draining == 0
     assert fake.num_process_calls == 3
+
+
+def _one_task_topology(pull_budget: TaskPullRequest):
+    """A one-operator topology whose single data task has ``pull_budget``
+    and reads nothing."""
+    op = MagicMock(spec=ExperimentalActorPoolMapOperator)
+    task = MagicMock(spec=DataOpTask)
+    task.get_waitable.return_value = "waitable"
+    task.task_index.return_value = 0
+    task.on_data_ready.return_value = TaskPullResponse()
+    op.get_active_tasks.return_value = [task]
+    op.task_pull_request.return_value = pull_budget
+    op.has_next.return_value = False
+    op.has_completed.return_value = True
+    state = MagicMock()
+    state.op = op
+    return {op: state}, task
+
+
+@pytest.mark.parametrize(
+    "pull_budget, waits_on_task",
+    [
+        pytest.param(
+            TaskPullRequest(bytes_to_read=0, blocks_to_read=0), False, id="no_budget"
+        ),
+        pytest.param(
+            TaskPullRequest(bytes_to_read=0, blocks_to_read=4), False, id="no_bytes"
+        ),
+        pytest.param(
+            TaskPullRequest(bytes_to_read=1024, blocks_to_read=0), False, id="no_blocks"
+        ),
+        pytest.param(
+            TaskPullRequest(bytes_to_read=1024, blocks_to_read=4), True, id="budget"
+        ),
+    ],
+)
+def test_zero_budget_task_is_not_waited_on(monkeypatch, pull_budget, waits_on_task):
+    """A task its operator can't read is left out of ``ray.wait``, since its
+    generator usually has output ready and the wait would return at once. It
+    is still offered to ``on_data_ready`` so its backpressure time is
+    tracked, and a call that waited on and read nothing is idle."""
+    waited: List[list] = []
+
+    def fake_wait(waitables, **kwargs):
+        waited.append(list(waitables))
+        return [], list(waitables)
+
+    monkeypatch.setattr(state_mod.ray, "wait", fake_wait)
+    topology, task = _one_task_topology(pull_budget)
+    fetcher = MagicMock()
+    fetcher.emit_ready_and_fire_done_callbacks.return_value = []
+
+    completed = state_mod.process_completed_tasks(
+        topology=topology, max_errored_blocks=0, metadata_fetcher=fetcher
+    )
+
+    assert waited == ([["waitable"]] if waits_on_task else [])
+    assert completed.idle is not waits_on_task
+    if not waits_on_task:
+        task.on_data_ready.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "idle, num_dispatched, relieved, shutdown, waits",
+    [
+        pytest.param(True, 0, False, False, True, id="idle"),
+        pytest.param(False, 0, False, False, False, id="read_or_waited"),
+        pytest.param(True, 1, False, False, False, id="launched"),
+        pytest.param(True, 0, True, False, False, id="escape_hatch_relieved"),
+        pytest.param(True, 0, False, True, False, id="shutting_down"),
+    ],
+)
+def test_step_waits_only_when_it_made_no_progress(
+    idle, num_dispatched, relieved, shutdown, waits
+):
+    """A step that waited on and read nothing, launched nothing and got no
+    escape-hatch upgrade would repeat itself, so it waits for a wakeup."""
+    executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
+    executor._shutdown = shutdown
+    executor._escape_hatch_relieved = relieved
+
+    made_no_progress = executor._made_no_progress(
+        {}, CompletedTasks(num_errored_blocks=0, idle=idle), num_dispatched
+    )
+
+    assert made_no_progress is waits
+
+
+@pytest.mark.parametrize("upgraded_op", [None, object()])
+def test_escape_hatch_reports_whether_it_relieved(monkeypatch, upgraded_op):
+    monkeypatch.setattr(
+        executor_mod, "relieve_output_deadlock", lambda **kwargs: upgraded_op
+    )
+    executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
+    executor._last_detection_timestamp = 0.0
+    executor._idle_detection_interval_s = 0.0
+    executor._output_node = (MagicMock(), MagicMock())
+    executor._resource_bank = MagicMock()
+    executor._topology = MagicMock()
+    executor._actor_only_metrics = MagicMock()
+
+    assert executor._maybe_run_escape_hatch() is (upgraded_op is not None)
+
+
+@pytest.mark.parametrize("num_ready", [0, 1])
+def test_metadata_fetcher_wakes_the_loop_when_it_publishes(num_ready):
+    """The fetch thread calls ``on_results`` after publishing, so a loop waiting
+    at the end of its step emits the new bundles at once. A pass that
+    publishes nothing doesn't wake it."""
+    woken: List[bool] = []
+    refs: List = ["meta_ref"]  # Stands in for an ObjectRef.
+    fetcher = ThreadedMetadataFetcher(
+        wait_for_objects=lambda pending, **kwargs: (
+            pending[:num_ready],
+            pending[num_ready:],
+        ),
+        get_objects=lambda ready, timeout: [b"meta"] * len(ready),
+        on_results=lambda: woken.append(True),
+    )
+
+    fetcher._fetch(refs)
+
+    assert woken == ([True] if num_ready else [])
 
 
 if __name__ == "__main__":
