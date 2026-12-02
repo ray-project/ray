@@ -3952,7 +3952,7 @@ class TestIcebergDatasourceV2:
             decoded = parquet.read(columns=["col_a"]).nbytes
             assert chunk.size_bytes >= decoded
             exact.append(chunk.size_bytes == decoded)
-            assert chunk.memory_bytes > chunk.size_bytes
+            assert chunk.peak_decoded_memory_bytes > chunk.size_bytes
         assert all(exact) if routed else any(exact)
 
     def test_listing_sizes_a_renamed_column_from_its_footer(self):
@@ -3962,7 +3962,7 @@ class TestIcebergDatasourceV2:
             # A row filter keeps every file on ``ArrowScan``, renamed or not.
             chunks = self._listed_chunks([column], row_filter=pyi_expr.NotNull("col_a"))
             return {
-                path: (chunk.size_bytes, chunk.memory_bytes)
+                path: (chunk.size_bytes, chunk.peak_decoded_memory_bytes)
                 for path, chunk in chunks.items()
             }
 
@@ -3992,7 +3992,8 @@ class TestIcebergDatasourceV2:
 
         metadata = read_unit.as_block().schema.metadata
         memory = sum(
-            chunk.memory_bytes for chunk in self._listed_chunks(["col_a"]).values()
+            chunk.peak_decoded_memory_bytes
+            for chunk in self._listed_chunks(["col_a"]).values()
         )
         assert int(metadata[CONSUMER_MEMORY_BYTES_METADATA_KEY]) == memory
 

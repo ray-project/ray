@@ -94,11 +94,11 @@ def test_read_map_chain_operator_fusion(ray_start_regular_shared_2_cpus):
     assert physical_op._logical_operators == [read_op, map1, map2, map3, map4]
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_fused_with_map_requests_memory_estimate(
-    tmp_path, ray_start_regular_shared_2_cpus, restore_data_context
+    tmp_path, ray_start_regular_shared_2_cpus, datasource_v2
 ):
     """A DSv2 read fused with the map after it still requests its input's estimate."""
-    DataContext.get_current().use_datasource_v2 = True
     pq.write_table(pa.table({"a": [1]}), str(tmp_path / "data.parquet"))
     ds = ray.data.read_parquet(str(tmp_path)).map_batches(lambda batch: batch)
 

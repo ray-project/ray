@@ -1,6 +1,6 @@
 from dataclasses import asdict, dataclass
 from functools import cached_property
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -47,9 +47,9 @@ class FileChunk:
     # one unit, so a partitioner can split the run at exact boundaries.
     unit_sizes: Tuple[int, ...] = ()
     unit_rows: Tuple[int, ...] = ()
-    # The memory reading the run takes, or ``None`` when the indexer makes no
-    # estimate. Parquet records PyArrow's decode peak, estimated from the footer.
-    memory_bytes: Optional[int] = None
+    # The most memory decoding the run holds at once, or ``None`` when the indexer
+    # makes no estimate. Parquet records PyArrow's peak, estimated from the footer.
+    peak_decoded_memory_bytes: Optional[int] = None
 
     def __post_init__(self):
         for name in ("unit_sizes", "unit_rows"):
@@ -73,12 +73,23 @@ class FileChunk:
             unit_sizes=tuple(metadata["unit_sizes"]),
             unit_rows=tuple(metadata["unit_rows"]),
             # A null among the rows makes Arrow return the others as floats.
-            memory_bytes=(
+            peak_decoded_memory_bytes=(
                 None
-                if metadata["memory_bytes"] is None
-                else int(metadata["memory_bytes"])
+                if metadata["peak_decoded_memory_bytes"] is None
+                else int(metadata["peak_decoded_memory_bytes"])
             ),
         )
+
+
+def sum_peak_decoded_memory_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
+    """The chunks' ``peak_decoded_memory_bytes`` summed; ``None`` unless every one has
+    an estimate."""
+    total = 0
+    for chunk in chunks:
+        if chunk.peak_decoded_memory_bytes is None:
+            return None
+        total += chunk.peak_decoded_memory_bytes
+    return total
 
 
 # File manifest column names
@@ -222,6 +233,11 @@ class FileManifest:
                 for manifest in manifests
             ]
         )
+        # ``concat_tables`` keeps the first manifest's memory estimate, which
+        # doesn't describe the merged rows.
+        metadata = dict(merged.schema.metadata or {})
+        if metadata.pop(CONSUMER_MEMORY_BYTES_METADATA_KEY, None) is not None:
+            merged = merged.replace_schema_metadata(metadata)
         return cls(merged)
 
     def shuffle(self, seed: Optional[int]) -> "FileManifest":
@@ -305,6 +321,9 @@ class FileManifest:
         if consumer_memory_bytes is not None:
             value = str(consumer_memory_bytes).encode()
             block = block.replace_schema_metadata(
-                {CONSUMER_MEMORY_BYTES_METADATA_KEY: value}
+                {
+                    **(block.schema.metadata or {}),
+                    CONSUMER_MEMORY_BYTES_METADATA_KEY: value,
+                }
             )
         return cls(block)
