@@ -9,17 +9,30 @@ rule (``OpRule``):
     Completed   actors left                               RELEASE_POOL
     Held        -                                         NONE (room reserved)
     Cooling     below min size                            UPSCALE_TO_MIN
-    Active      below min size                            UPSCALE_TO_MIN
-    Active      left Held this tick, room held for it     UPSCALE_TO_HELD_ROOM
-                (the larger of the two when both apply)
-    Active      fixed-size pool                           NONE
-    Active      warmup                                    UPSCALE_WARMUP
+    Active      below min size, not left Held this tick   UPSCALE_TO_MIN
+    Active      fixed-size pool                           UPSCALE_TO_MIN or NONE
+    Active      warmup, or left Held this tick            UPSCALE_TO_WARMUP_SHARE
+                (an op that left Held this tick takes the larger of this and
+                UPSCALE_TO_MIN)
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
     Active      blocked by its consumer some of the time,
                 and a short upscaler fits where it frees  DOWNSCALE_BLOCKED
     Active      idle some of the time                     DOWNSCALE_IDLE
     otherwise                                             NONE
+
+UPSCALE_TO_WARMUP_SHARE asks for the op's warmup share minus its committed
+size, recomputed every tick and cut to the upscale ceiling. Every op starts
+Held with that share reserved (``OperatorSizer._reserve_for_held_ops``), so
+on the tick an op leaves Held the rule pays out the hold. Because the delta
+is recomputed every tick, an op that falls short keeps asking: a hold that
+reserved less than the share, a grant cut short, pending actors that
+expired, a static-PG op (it holds no room), or an allocation that grew.
+
+On the tick an op leaves Held, the rule also fires after warmup (a release
+after the warmup timeout), and it ranks right after min sizes, ahead of
+every other upscale: the room the op held is handed back to the free map
+that tick, and another op must not take it first.
 
 After warmup, the policy does not predict an op's right size. It steps the
 op toward it (``steps.StepSizes``) and lets the bottleneck snapshot say, a
@@ -30,8 +43,8 @@ the op stays below the busy share that upscales it, so it does not turn
 straight back into an upscale.
 
 ``SizingPolicy.decide`` runs ``decide_op`` for every op, then grants upscales
-free capacity in priority order: min sizes first, then bottlenecks, most
-severe first, then busy ops, then warmup shares. So the op that limits the
+free capacity in priority order: min sizes first, then ops leaving Held this
+tick, then bottlenecks, most severe first, then busy ops, then warmup shares. So the op that limits the
 pipeline gets free capacity before any other op, including the room a
 downscale frees.
 """
@@ -118,11 +131,13 @@ _CONSUMER_STARVED_MAX = 0.05
 # further ordered by severity, and every rank by the tick's op order.
 _UPSCALE_RANK = {
     OpRule.UPSCALE_TO_MIN: 0,
-    OpRule.UPSCALE_TO_HELD_ROOM: 0,
-    OpRule.UPSCALE_BOTTLENECK: 1,
-    OpRule.UPSCALE_BUSY: 2,
-    OpRule.UPSCALE_WARMUP: 3,
+    OpRule.UPSCALE_BOTTLENECK: 2,
+    OpRule.UPSCALE_BUSY: 3,
+    OpRule.UPSCALE_TO_WARMUP_SHARE: 4,
 }
+# An UPSCALE_TO_WARMUP_SHARE for an op that left Held this tick: after min
+# sizes, before everything else, so the room it held goes to it.
+_RELEASED_HOLD_RANK = 1
 
 
 class SizingPolicy:
@@ -172,6 +187,7 @@ class SizingPolicy:
             if ctx.bottleneck_snapshot is not None
             else {}
         )
+        released_holds = self._statuses.released_holds()
 
         def priority(op: "ExperimentalActorPoolMapOperator") -> Tuple[int, float, int]:
             """During each tick, an operator has to compete with other operators
@@ -179,13 +195,17 @@ class SizingPolicy:
             the priority rank for which operator gets higher scheduling priority. A lower
             value is a higher priority. Here's the rank tuple:
 
-                1. Type of action (See `_UPSCALE_RANK`)
+                1. Type of action (See `_UPSCALE_RANK` and
+                   `_RELEASED_HOLD_RANK`)
                 2. How severe of a bottleneck it is
                 3. Index in topological order.
 
             """
             decision = wanted[op]
-            rank = _UPSCALE_RANK.get(decision.rule, len(_UPSCALE_RANK))
+            if decision.rule is OpRule.UPSCALE_TO_WARMUP_SHARE and op in released_holds:
+                rank = _RELEASED_HOLD_RANK
+            else:
+                rank = _UPSCALE_RANK.get(decision.rule, len(_UPSCALE_RANK) + 1)
             return (rank, -severity.get(op, 0.0), order[op])
 
         decisions: OpDecisions = {}
@@ -291,28 +311,24 @@ class SizingPolicy:
     ) -> OpDecision:
         pool = op.actor_pool
         to_min = self._upscale_to_min(op)
-        to_held_room = self._upscale_to_held_room(op)
-        if to_min is not None or to_held_room is not None:
-            # Both claim room before any other upscale; take the larger, and
-            # the held room on a tie.
-            return max(
-                (d for d in (to_held_room, to_min) if d is not None),
-                key=lambda d: d.request.delta if d.request is not None else 0,
-            )
+        released = op in self._statuses.released_holds()
+        if to_min is not None and not released:
+            return to_min
         if pool.min_size() == pool.max_size():
-            return OpDecision(OpRule.NONE)
-        if ctx.phase is SizerPhase.WARMUP:
-            # We special case the warmup phase to go
-            # to the warmup target size.
-            want = self.warmup.upscale(
-                op=op,
-                cluster_capacity=ctx.snapshot.get_global_limits(),
-                pg_slots=ctx.snapshot.pg_slots,
-            )
-            want = _cap_at_ceiling(op=op, want=want, ctx=ctx)
-            if want is None:
+            return to_min or OpDecision(OpRule.NONE)
+        if ctx.phase is SizerPhase.WARMUP or released:
+            # No bottleneck window yet to step from (or the op just left Held):
+            # grow toward the op's warmup share.
+            upscales = [
+                d
+                for d in (to_min, self._upscale_to_warmup_share(op=op, ctx=ctx))
+                if d is not None
+            ]
+            if upscales:
+                # Take the larger; min size on a tie, since it ranks first.
+                return max(upscales, key=_upscale_delta)
+            if ctx.phase is SizerPhase.WARMUP:
                 return OpDecision(OpRule.NONE)
-            return OpDecision(OpRule.UPSCALE_WARMUP, want)
 
         bottleneck_snapshot = ctx.bottleneck_snapshot
         shares = (
@@ -451,29 +467,24 @@ class SizingPolicy:
             ActorPoolScalingRequest.upscale(delta=below_min, reason="below min size"),
         )
 
-    def _upscale_to_held_room(
-        self, op: "ExperimentalActorPoolMapOperator"
+    def _upscale_to_warmup_share(
+        self, *, op: "ExperimentalActorPoolMapOperator", ctx: DecisionContext
     ) -> Optional[OpDecision]:
-        """An upscale into the room ``op`` held until its first input arrived
-        this tick (``OpStatusMachine.released_holds``). That room is free again
-        only after every op still held has packed its own, and this upscale
-        ranks first, so ``op`` gets it before anything else can take it."""
-        held = self._statuses.released_holds().get(op)
-        if not held:
-            return None
-        pool = op.actor_pool
-        delta = sum(held.values())
-        room = pool.max_size() - pool.committed_size()
-        if room < delta:
-            delta = int(room)
-        if delta <= 0:
-            return None
-        return OpDecision(
-            OpRule.UPSCALE_TO_HELD_ROOM,
-            ActorPoolScalingRequest.upscale(
-                delta=delta, reason="room held until its first input"
-            ),
+        """An upscale toward ``op``'s warmup share, cut to its upscale
+        ceiling, or None if it is there."""
+        want = self.warmup.upscale(
+            op=op,
+            cluster_capacity=ctx.snapshot.get_global_limits(),
+            pg_slots=ctx.snapshot.pg_slots,
         )
+        want = _cap_at_ceiling(op=op, want=want, ctx=ctx)
+        if want is None:
+            return None
+        if op in self._statuses.released_holds():
+            want = ActorPoolScalingRequest.upscale(
+                delta=want.delta, reason="room held until its first input"
+            )
+        return OpDecision(OpRule.UPSCALE_TO_WARMUP_SHARE, want)
 
     # --- signals ----------------------------------------------------------------
 
@@ -636,6 +647,10 @@ def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -
     """
     size = op.actor_pool.committed_size()
     return math.ceil(size * (1.0 - wasted) / _UPSCALE_BUSY_SHARE)
+
+
+def _upscale_delta(decision: OpDecision) -> int:
+    return decision.request.delta if decision.request is not None else 0
 
 
 def _cap_at_ceiling(

@@ -510,7 +510,74 @@ def test_decide_op_upscales_to_the_warmup_share_in_warmup():
     op = _op("op", current=1)
     policy, _ = _policy([op])
     decision = policy.decide_op(op=op, ctx=_ctx([op], phase=SizerPhase.WARMUP))
-    assert (decision.rule, _delta(decision)) == (OpRule.UPSCALE_WARMUP, 78)
+    assert (decision.rule, _delta(decision)) == (OpRule.UPSCALE_TO_WARMUP_SHARE, 78)
+
+
+def _release(statuses: OpStatusMachine, op, *, held: int) -> None:
+    """``op`` held ``held`` actors' worth on "node", then its first input
+    arrives: the next tick releases its hold."""
+    statuses.set_reserved(op=op, n=held, by_node={"node": held})
+    op.pending_first_input = False
+    statuses.on_tick(now=0.0)
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        pytest.param(SizerPhase.WARMUP, id="warmup"),
+        # Released after the warmup timeout: still grows to its share once.
+        pytest.param(SizerPhase.STEADY, id="steady"),
+    ],
+)
+def test_decide_op_grows_a_released_op_to_its_warmup_share(phase):
+    """On one 100-CPU node the share is 79 actors (see above). The hold
+    reserved only 10, but the op asks for its whole share."""
+    op = _op("op", current=1, held=True)
+    policy, statuses = _policy([op])
+    _release(statuses, op, held=10)
+    decision = policy.decide_op(op=op, ctx=_ctx([op], phase=phase))
+    assert decision.rule is OpRule.UPSCALE_TO_WARMUP_SHARE
+    assert decision.request == ActorPoolScalingRequest.upscale(
+        delta=78, reason="room held until its first input"
+    )
+
+
+@pytest.mark.parametrize(
+    "phase, expected_delta",
+    [
+        # Warmup recomputes the share every tick, so it asks again.
+        pytest.param(SizerPhase.WARMUP, 78, id="warmup"),
+        # After warmup the release paid out once; bottleneck steps take over.
+        pytest.param(SizerPhase.STEADY, 0, id="steady"),
+    ],
+)
+def test_decide_op_after_a_released_ops_pending_actors_expire(phase, expected_delta):
+    op = _op("op", current=1, held=True)
+    policy, statuses = _policy([op])
+    _release(statuses, op, held=10)
+    # The payout's pending actors expired without starting, and the next tick
+    # no longer reports the release.
+    statuses.on_tick(now=1.0)
+    decision = policy.decide_op(op=op, ctx=_ctx([op], phase=phase))
+    assert _delta(decision) == expected_delta
+
+
+def test_decide_grants_a_released_op_after_min_sizes_before_other_upscales():
+    """The room a released op held is handed back to the free map on its
+    release tick, so it must not lose that room to an op earlier in the tick's
+    order that wants its warmup share."""
+    grows = _op("grows", current=1)
+    released = _op("released", current=0, held=True)
+    below_min = _op("below_min", current=0, min_size=2)
+    ops = [grows, released, below_min]
+    policy, statuses = _policy(ops)
+    _release(statuses, released, held=10)
+    decisions = policy.decide(ctx=_ctx(ops, phase=SizerPhase.WARMUP))
+    assert [(op, decisions[op].rule) for op in decisions] == [
+        (below_min, OpRule.UPSCALE_TO_MIN),
+        (released, OpRule.UPSCALE_TO_WARMUP_SHARE),
+        (grows, OpRule.UPSCALE_TO_WARMUP_SHARE),
+    ]
 
 
 @pytest.mark.parametrize(
