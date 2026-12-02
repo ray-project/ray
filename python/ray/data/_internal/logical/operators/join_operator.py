@@ -310,12 +310,12 @@ class Join(
             return None
         left_columns = set(left_schema.names)
         right_columns = set(right_schema.names)
-        from ray.data._internal.datasource_v2.common.pushdown_utils import (
-            combine_predicate_chain,
-            flatten_predicate_chain,
-        )
         from ray.data._internal.planner.plan_expression.expression_visitors import (
             get_column_references,
+        )
+        from ray.data.util.expression_utils import (
+            _combine_predicate_chain,
+            _flatten_predicate_chain,
         )
 
         for name in get_column_references(condition):
@@ -329,7 +329,7 @@ class Join(
         pairs = set(zip(self.left_key_columns, self.right_key_columns))
         pairs.update(zip(left_keys, right_keys))
         residual: List[Expr] = []
-        for conjunct in flatten_predicate_chain(condition, Operation.AND):
+        for conjunct in _flatten_predicate_chain(condition, Operation.AND):
             pair = _as_cross_side_equality(conjunct, left_columns, right_columns)
             if pair is None:
                 residual.append(conjunct)
@@ -354,7 +354,7 @@ class Join(
         return ResolvedJoinCondition(
             tuple(left_keys),
             tuple(right_keys),
-            combine_predicate_chain(residual, Operation.AND),
+            _combine_predicate_chain(residual, Operation.AND),
         )
 
     def predicate_passthrough_behavior(self) -> PredicatePassThroughBehavior:
