@@ -1172,7 +1172,6 @@ cloudpickle==3.1.1 \
     #   gymnasium
     #   hyperopt
     #   mlflow-skinny
-    #   pymars
     #   statsforecast
     #   tensordict
     #   tensorflow-probability
@@ -1660,7 +1659,6 @@ defusedxml==0.7.1 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   nbconvert
-    #   pymars
 deprecated==1.3.1 \
     --hash=sha256:597bfef186b6f60181535a29fbe44865ce137a5079f295b479886c82729d5f3f \
     --hash=sha256:b1b50e0ff0c1fddaa5708a2c6b0a6588bb09b892825ab2b214ac9ea9d92a5223
@@ -4800,7 +4798,6 @@ numexpr==2.14.1 \
     #   -r python/requirements/ml/rllib-test-requirements.txt
     #   -r python/requirements/ml/train-requirements.txt
     #   -r python/requirements/test-requirements.txt
-    #   pymars
 numpy==2.1.3 \
     --hash=sha256:016d0f6f5e77b0f0d45d77387ffa4bb89816b57c835580c3ce8e099ef830befe \
     --hash=sha256:02135ade8b8a84011cbb67dc44e07c58f28575cf9ecf8ab304e51c05528c19f0 \
@@ -4916,7 +4913,6 @@ numpy==2.1.3 \
     #   patsy
     #   pettingzoo
     #   prophet
-    #   pymars
     #   pymoo
     #   pyro-ppl
     #   ray
@@ -5703,7 +5699,6 @@ pandas==2.3.3 \
     #   modin
     #   nevergrad
     #   prophet
-    #   pymars
     #   ray
     #   statsforecast
     #   statsmodels
@@ -6164,7 +6159,6 @@ psutil==5.9.8 \
     #   distributed
     #   ipykernel
     #   modin
-    #   pymars
     #   torch-geometric
 ptyprocess==0.7.0 \
     --hash=sha256:4b41f3967fce3af57cc7e94b888626c18bf37a083e3651ca8feeb66d492fef35 \
@@ -6539,33 +6533,6 @@ pylibcudf-cu12==26.4.0 ; sys_platform != 'darwin' \
     --hash=sha256:1d0b191096b574cff4d709bb0880d2f0a346120493090cc8103098de9abead71 \
     --hash=sha256:89d3d4e27a536e2ed5e409c96875e0d7e9dbad96b15f5f3df5db6ab94bfd22ca
     # via cudf-cu12
-pymars==0.10.0 ; python_full_version < '3.12' \
-    --hash=sha256:00457464432670a76e0691242f58ee6d7287bcb9051556565d222534a41860e1 \
-    --hash=sha256:017f8fffbc33a1323d20e1c975a479789bfe08970e532d7d2ab49f83d90c1542 \
-    --hash=sha256:0ca3b970a70e9b10ece343eed1d1950e40d666e1be9c594096be2456b8cf32c5 \
-    --hash=sha256:13fb46ae5c9a4321a8031fcf9488178cf64835e7f53ce7529caa1abba5ef9395 \
-    --hash=sha256:1c871284f36217566ebdb7fa47bc64deafb5a2fbcfdb98a868b06922ca214024 \
-    --hash=sha256:3fa21b672653fe187e137e5b257103772daedc0467d1c17be5e30bf1f550be27 \
-    --hash=sha256:4a7e96c8df22213614455e655cea47d1223f1967a6acb5eb2f53e54b1929e2eb \
-    --hash=sha256:4f95439dd3efbdab6861c7ccc384f2707258fb96eb65c22514613c4ae536732f \
-    --hash=sha256:5254d314a46e30028a2dbf4a1de789a60b94678d5d99e8f9f9fade99ec74e700 \
-    --hash=sha256:61068c9297d6ecca717b4eda29a22ac2f98b2c1d010b5f8e3f0e45a0dd41e8af \
-    --hash=sha256:6f9d7f1ae43e95f04018dcbf5901877105325715c40125715b00379f6b7aac55 \
-    --hash=sha256:73ddd897ff68de732d42b630ead0329229754bcf396b931b3e9c3f76678062c0 \
-    --hash=sha256:76eab5d8009b53fec9178b6c7cb59ffad33900ef89e6eaf3efac8187a0b651a5 \
-    --hash=sha256:7a97524f19b6f864f76818a1d2930fd86b56d949a2be736206d9ad94563063f7 \
-    --hash=sha256:7f338fe04998b352a4550bd419ed4c26888b6f31e08fe493fd72db1d8fa6eda6 \
-    --hash=sha256:8d77de3b49dd170d8a9bb2c5ca6ac5812a73673eed7559efdbb2259fd3958022 \
-    --hash=sha256:8f87a682de82eb0f073e865aadf685238d857c0413e276c3689fca081847ff30 \
-    --hash=sha256:94eca2a9cabd8a3c00253bf0ad06815b466ac7230bcac88b985dc1242d3163af \
-    --hash=sha256:9e2714d19f58160165e0d6b767e07f3195e375d3543037587712f34a4cc64b17 \
-    --hash=sha256:c1493f7042247fbf2b08f87d56e8d665f7048f104380018ee7e9f6885295fec0 \
-    --hash=sha256:c786871aa5e827e436186b80f616a75e4e98b058b2fe50be224ba4e5506d94c8 \
-    --hash=sha256:d7bba5df19403eac9cb6570ddda4527bd9a19086dbcd811708b3cd876ab37421 \
-    --hash=sha256:f0d68b2b3ffa9402c8411c18144b3067cfe0dd190a885f519816b712a8085c9e
-    # via
-    #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-    #   -r python/requirements/ml/data-requirements.txt
 pymongo==4.3.2 ; python_full_version < '3.14' \
     --hash=sha256:006799ddba1f2e73ce27689f016791ab80e51876c52ae2265d8c76016baaa10e \
     --hash=sha256:02140c1a9f2107a16c074c9e558a556faafb0dc3c2e9332c6685c5506823ab9d \
@@ -7097,7 +7064,6 @@ pyyaml==6.0.3 \
     #   mosaicml
     #   moto
     #   optuna
-    #   pymars
     #   pytorch-lightning
     #   ray
     #   responses
@@ -7755,7 +7721,6 @@ scikit-learn==1.7.2 \
     #   bayesian-optimization
     #   gpytorch
     #   mlflow
-    #   pymars
     #   skops
     #   torch-geometric
 scipy==1.17.1 \
@@ -7838,7 +7803,6 @@ scipy==1.17.1 \
     #   linear-operator
     #   mlflow
     #   open-spiel
-    #   pymars
     #   pymoo
     #   ray
     #   scikit-learn
@@ -8180,7 +8144,6 @@ sqlalchemy==2.0.49 \
     #   alembic
     #   mlflow
     #   optuna
-    #   pymars
 sqlparse==0.5.5 \
     --hash=sha256:12a08b3bf3eec877c519589833aed092e2444e68240a3577e8e26148acc7b1ba \
     --hash=sha256:e20d4a9b0b8585fdf63b10d30066c7c94c5d7a7ec47c889a2d83a3caa93ff28e
@@ -8654,7 +8617,6 @@ tornado==6.5.5 \
     #   jupyter-client
     #   jupyter-server
     #   jupyterlab
-    #   pymars
     #   terminado
 tqdm==4.67.1 \
     --hash=sha256:26445eca388f82e72884e0d580d5464cd801a3ea01e63e5601bdff9ba6a48de2 \
@@ -8676,7 +8638,6 @@ tqdm==4.67.1 \
     #   optuna
     #   proglog
     #   prophet
-    #   pymars
     #   pyro-ppl
     #   pytorch-lightning
     #   statsforecast
@@ -8900,7 +8861,7 @@ uvicorn==0.53.0 \
     #   gradio
     #   mlflow-skinny
     #   ray
-uvloop==0.22.1 ; (python_full_version < '3.12' and platform_python_implementation == 'PyPy' and sys_platform != 'win32') or (python_full_version < '3.12' and sys_platform == 'cygwin') or (platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32') \
+uvloop==0.22.1 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32' \
     --hash=sha256:017bd46f9e7b78e81606329d07141d3da446f8798c6baeec124260e22c262772 \
     --hash=sha256:0530a5fbad9c9e4ee3f2b33b148c6a64d47bbad8000ea63704fa8260f4cf728e \
     --hash=sha256:05e4b5f86e621cf3927631789999e697e58f0d2d32675b67d9ca9eb0bca55743 \
@@ -8950,10 +8911,7 @@ uvloop==0.22.1 ; (python_full_version < '3.12' and platform_python_implementatio
     --hash=sha256:ea721dd3203b809039fcc2983f14608dae82b212288b346e0bfe46ec2fab0b7c \
     --hash=sha256:ef6f0d4cc8a9fa1f6a910230cd53545d9a14479311e87e3cb225495952eb672c \
     --hash=sha256:fe94b4564e865d968414598eea1a6de60adba0c040ba4ed05ac1300de402cd42
-    # via
-    #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-    #   pymars
-    #   uvicorn
+    # via uvicorn
 vine==5.1.0 \
     --hash=sha256:40fdf3c48b2cfe1c38a49e9ae2da6fda88e4794c810050a728bd7413811fb1dc \
     --hash=sha256:8b62e981d35c41049211cf62a0a1242d8c1ee9bd15bb196ce38aefd6799e61e0
