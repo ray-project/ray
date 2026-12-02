@@ -270,6 +270,9 @@ class PredicatePushdown(Rule):
             # stay as a Filter. Split the top level AND chain so the convertible
             # conjuncts can still be pushed while the residual ones are kept as
             # a Filter above the read.
+            if not predicate_expr.is_idempotent():
+                # Pushing any conjunct changes the rows the others see.
+                return filter_op
             split = cls._split_by_convertibility(predicate_expr)
 
             if split.convertible is None:

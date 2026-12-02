@@ -402,18 +402,21 @@ class ReadFiles(
         )
         return combine_predicates(predicate, partition_predicate)
 
-    def can_push_predicate_before_block_udf(self, predicate_expr: Expr) -> bool:
-        """Whether the block UDF preserves all columns used by the predicate."""
-        return self.block_udf is None or (
-            self.block_udf_modified_columns is not None
-            and self.block_udf_modified_columns.isdisjoint(
-                get_column_references(predicate_expr)
-            )
-        )
-
     def apply_predicate(self, predicate_expr: Expr) -> LogicalOperator:
-        if not self.can_push_predicate_before_block_udf(predicate_expr):
-            return self
+        if self.block_udf is not None:
+            if self.block_udf_modified_columns is None:
+                # The transform's effects are unknown; keep every predicate
+                # above it, including callers that skip the capability check.
+                return self
+
+            if (
+                set(get_column_references(predicate_expr))
+                & self.block_udf_modified_columns
+            ):
+                # Predicates on transformed fields must observe post-UDF values.
+                # Keep mixed predicates intact too; splitting them could change
+                # the result when the expression contains OR or other nesting.
+                return self
 
         pushes_filters = isinstance(self.scanner, SupportsFilterPushdown)
         partition_cols: Set[str] = (
@@ -441,12 +444,6 @@ class ReadFiles(
         # columns: partition-only, data-only, and mixed (bindable by neither).
         split = _split_predicate_by_columns(predicate_expr, partition_cols)
 
-        if split.data_predicate is None and split.partition_predicate is None:
-            # Entire predicate is residual (e.g. a single mixed-column
-            # ``OR``); nothing safe to push. Returning ``self`` tells
-            # ``PredicatePushdown`` to keep the ``Filter`` above us.
-            return self
-
         new_scanner = self.scanner
         # Only an ``AND`` chain is splittable: each conjunct must hold on its
         # own, so where each one is applied doesn't change the result.
@@ -464,6 +461,9 @@ class ReadFiles(
                 # above the read, and only the partition ones move.
                 declined = split.data_predicate
             residual_unpushed = combine_predicates(residual_unpushed, declined)
+        if split.residual_predicate is not None and pushes_filters:
+            # Mixed conjuncts stay in the ``Filter``; listing may still prune by them.
+            new_scanner = new_scanner.push_prune_predicate(split.residual_predicate)
 
         if new_scanner is self.scanner:
             # Nothing was pushed (e.g. a data-only predicate on a scanner that

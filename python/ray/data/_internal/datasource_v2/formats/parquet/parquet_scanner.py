@@ -9,9 +9,11 @@ from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
+    append_unique_predicate,
     combine_predicates,
     float_column_names,
-    is_parquet_pushdown_safe,
+    has_column_arithmetic,
+    is_statistics_safe,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import (
     ParquetFileReader,
@@ -53,6 +55,9 @@ class ParquetScanner(ArrowFileScanner):
     # ``pre_buffer``, ``dictionary_columns``). Carries the deprecated
     # ``dataset_kwargs`` payload from ``read_parquet`` to the worker.
     parquet_format_kwargs: Dict[str, Any] = field(default_factory=dict)
+    # Conjuncts listing prunes row groups by but the reader doesn't apply; a
+    # ``Filter`` above the read does.
+    prune_predicate: Optional[Expr] = None
     # The reader ``create_reader`` builds; a format whose files are Parquet
     # can substitute a subclass.
     reader_class: ClassVar[Type[ParquetFileReader]] = ParquetFileReader
@@ -64,9 +69,9 @@ class ParquetScanner(ArrowFileScanner):
         unsafe: List[Expr] = []
         float_columns = float_column_names(self.schema)
         for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
-            if is_parquet_pushdown_safe(
+            if is_statistics_safe(
                 predicate=conjunct, float_columns=float_columns
-            ):
+            ) and not has_column_arithmetic(expr=conjunct):
                 safe.append(conjunct)
             else:
                 unsafe.append(conjunct)
@@ -76,6 +81,32 @@ class ParquetScanner(ArrowFileScanner):
             return self, unsafe_predicate
         scanner, residual = super().push_filters(predicate=safe_predicate)
         return scanner, combine_predicates(residual, unsafe_predicate)
+
+    @override
+    def push_prune_predicate(self, predicate: Expr) -> "ParquetScanner":
+        # Keep what ``push_filters`` would accept, so pruning gets its checks.
+        accepted = (
+            replace(self, predicate=None).push_filters(predicate=predicate)[0].predicate
+        )
+        if accepted is None:
+            return self
+        conjuncts = (
+            list(_flatten_predicate_chain(self.prune_predicate, Operation.AND))
+            if self.prune_predicate is not None
+            else []
+        )
+        count = len(conjuncts)
+        for conjunct in _flatten_predicate_chain(accepted, Operation.AND):
+            append_unique_predicate(conjuncts, conjunct)
+        if len(conjuncts) == count:
+            return self
+        return replace(
+            self, prune_predicate=_combine_predicate_chain(conjuncts, Operation.AND)
+        )
+
+    @override
+    def pushed_prune_predicate(self) -> Optional[Expr]:
+        return self.prune_predicate
 
     @override
     def prune_partitions(self, predicate: Expr) -> "ParquetScanner":

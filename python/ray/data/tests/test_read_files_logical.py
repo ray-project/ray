@@ -186,11 +186,19 @@ def test_apply_predicate_splits_data_and_partition(
 def test_apply_predicate_mixed_or_keeps_filter_above(tmp_path):
     op = _mk_partitioned_read_files(tmp_path)
 
-    # Mixed-column ``OR`` can't be safely split — neither bucket is
-    # populated, so ``apply_predicate`` returns ``self`` and the rule
-    # leaves the ``Filter`` above ``ReadFiles`` untouched.
-    result = op.apply_predicate((col("a") > 0) | (col("country") == "US"))
-    assert result is op
+    predicate = (col("a") > 0) | (col("country") == "US")
+    result = op.apply_predicate(predicate)
+
+    assert isinstance(result, Filter)
+    _assert_pred_equals(result.predicate_expr, predicate)
+    new_read = result.input_dependencies[0]
+    assert isinstance(new_read, ReadFiles)
+    scanner = new_read.scanner
+    assert isinstance(scanner, ParquetScanner)
+    _assert_pred_equals(scanner.pushed_prune_predicate(), predicate)
+    assert scanner.pushed_predicate() is None
+    # Repeated optimizer passes must not accumulate the same pruning hint.
+    assert new_read.apply_predicate(predicate) is new_read
 
 
 def test_apply_predicate_mixed_and_with_unsplittable_residual(tmp_path):

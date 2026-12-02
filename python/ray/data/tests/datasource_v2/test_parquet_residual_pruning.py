@@ -16,6 +16,10 @@ from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.datatype import DataType
 from ray.data.expressions import col, monotonically_increasing_id, udf
 
+pytestmark = pytest.mark.parametrize(
+    "datasource_v2", [pytest.param(True, id="v2")], indirect=True
+)
+
 
 @pytest.fixture(scope="module")
 def ray_with_scan_observer():
@@ -49,12 +53,11 @@ def ray_with_scan_observer():
 
 
 @pytest.fixture
-def scanned_groups(tmp_path, monkeypatch, ray_with_scan_observer, restore_data_context):
+def scanned_groups(tmp_path, monkeypatch, ray_with_scan_observer, datasource_v2):
     log_dir = tmp_path / "scans"
     log_dir.mkdir()
     monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "1")
     context = DataContext.get_current()
-    context.use_datasource_v2 = True
     # Each read task carries its test's directory, even when workers are reused.
     context.set_config("test_scan_log_dir", log_dir)
 
@@ -214,6 +217,22 @@ def test_limit_before_filter_disables_pruning(
     assert len(scanned_groups()) == 4
 
 
+def test_limit_after_filter_keeps_matching_rows(partitioned_data, scanned_groups):
+    root, table = partitioned_data
+    DataContext.get_current().execution_options.preserve_order = True
+    predicate = (col("p") == "absent") | (col("x") >= 25)
+    expected = ArrowBlockAccessor(table).filter((col("p") == "b") & predicate)
+
+    rows = (
+        _read_partitioned(root / "p=b", table.schema)
+        .filter(expr=predicate)
+        .limit(10)
+        .take_all()
+    )
+    assert rows == expected.slice(0, 10).to_pylist()
+    assert len(scanned_groups()) == 2
+
+
 @pytest.mark.parametrize(
     "values,predicate,row_group_size,expected_ids,schema",
     [
@@ -293,13 +312,16 @@ def test_safe_conjunct_still_prunes(
     assert scanned_groups() == {(str(file), i) for i in range(6, 10)}
 
 
-def test_non_idempotent_residual_keeps_row_positions(tmp_path, scanned_groups):
+@pytest.mark.parametrize(
+    "predicate",
+    [col("y") > 5, (col("p") == "keep") | (col("y") > 5)],
+    ids=["data_only", "mixed_partition_data"],
+)
+def test_non_idempotent_filter_keeps_row_positions(tmp_path, scanned_groups, predicate):
     file = tmp_path / "p=other" / "data.parquet"
     file.parent.mkdir()
     pq.write_table(pa.table({"y": range(10)}), file, row_group_size=1)
-    predicate = ((col("p") == "keep") | (col("y") > 5)) & (
-        monotonically_increasing_id() >= 6
-    )
+    predicate = predicate & (monotonically_increasing_id() >= 6)
     # This small file fits in one read task, so IDs match the row positions.
     rows = ray.data.read_parquet(str(tmp_path)).filter(expr=predicate).take_all()
     assert sorted(row["y"] for row in rows) == [6, 7, 8, 9]

@@ -137,6 +137,30 @@ def test_filters_match_v1(partitioned_table, predicate):
     _assert_matches_v1(partitioned_table, lambda ds: ds.filter(expr=predicate))
 
 
+def test_mixed_filter_preserves_null_partition(tmp_path):
+    path = str(tmp_path / "table")
+    deltalake.write_deltalake(
+        path,
+        pa.table(
+            {
+                "p": [None] * 25 + ["a"] * 25,
+                "x": list(range(25)) + list(range(100, 125)),
+            }
+        ),
+        partition_by=["p"],
+        writer_properties=deltalake.WriterProperties(max_row_group_size=5),
+    )
+
+    rows = (
+        ray.data.read_delta(path)
+        .filter(expr=col("p").is_null() | (col("x") < 10))
+        .take_all()
+    )
+    assert sorted(rows, key=lambda row: row["x"]) == [
+        {"p": None, "x": x} for x in range(25)
+    ]
+
+
 def test_columns_match_v1(partitioned_table):
     _assert_matches_v1(partitioned_table, columns=["num", "id"])
 

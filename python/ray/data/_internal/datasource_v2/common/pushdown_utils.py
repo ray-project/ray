@@ -78,6 +78,9 @@ def derive_list_files_pushdown(
             # path), where listing still must not stop early: failing safe
             # costs a footer sweep, failing open loses rows.
             limit = None
+    if isinstance(scanner, SupportsFilterPushdown):
+        # Conjuncts a ``Filter`` above the read applies; listing only prunes.
+        predicate = combine_predicates(predicate, scanner.pushed_prune_predicate())
     return ListFilesPushdown(
         predicate=predicate,
         projected_columns=projected_columns,
@@ -125,13 +128,6 @@ _STATISTICS_SAFE_FLOAT_COMPARISONS = frozenset(
 def float_column_names(schema: pa.Schema) -> Set[str]:
     """Names of the float columns in ``schema``, for :func:`is_statistics_safe`."""
     return {field.name for field in schema if pa.types.is_floating(field.type)}
-
-
-def is_parquet_pushdown_safe(predicate: Expr, float_columns: AbstractSet[str]) -> bool:
-    """Check float statistics and column arithmetic before Parquet pushdown."""
-    return is_statistics_safe(
-        predicate=predicate, float_columns=float_columns
-    ) and not has_column_arithmetic(expr=predicate)
 
 
 def is_statistics_safe(predicate: Expr, float_columns: AbstractSet[str]) -> bool:

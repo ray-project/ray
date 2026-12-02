@@ -5651,7 +5651,6 @@ uvloop==0.22.1 ; platform_python_implementation != 'PyPy' and sys_platform != 'c
     --hash=sha256:ef6f0d4cc8a9fa1f6a910230cd53545d9a14479311e87e3cb225495952eb672c \
     --hash=sha256:fe94b4564e865d968414598eea1a6de60adba0c040ba4ed05ac1300de402cd42
     # via
-    #   -c /tmp/ray-deps/requirements_compiled_py3.11.txt
     #   -c python/deplocks/ray-torch/ray-torch-cu128_base_py3.11.lock
     #   uvicorn
 validators==0.36.0 \

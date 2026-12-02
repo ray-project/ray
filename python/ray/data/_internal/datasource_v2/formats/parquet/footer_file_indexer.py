@@ -2,10 +2,22 @@ from __future__ import annotations
 
 import copy
 import logging
-from typing import TYPE_CHECKING, AbstractSet, Any, Iterable, Iterator, List, Optional
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Any,
+    Collection,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+)
 
 import numpy as np
 import pyarrow as pa
+from typing_extensions import override
 
 import ray
 from ray._common.utils import env_integer
@@ -22,14 +34,10 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
     _shuffle_file_infos,
 )
-from ray.data._internal.datasource_v2.common.pushdown_utils import (
-    float_column_names,
-    is_parquet_pushdown_safe,
-)
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     ChunkedFile,
     FooterReaderActor,
-    ResidualPruning,
+    RowGroupSizingConfig,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_CHUNK_METADATA_COLUMN_NAME,
@@ -37,24 +45,16 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     PATH_COLUMN_NAME,
     FileManifest,
 )
-from ray.data._internal.planner.plan_expression.expression_visitors import (
-    get_column_references,
-)
-from ray.data.expressions import Expr, Operation
-from ray.data.util.expression_utils import (
-    _combine_predicate_chain,
-    _flatten_predicate_chain,
-)
 
 if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
 
     from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
     from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
-    from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
     from ray.data.block import BlockColumn
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
     from ray.data.datasource.partitioning import Partitioning
+    from ray.data.expressions import Expr
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +84,8 @@ _DEFAULT_MAX_INFLIGHT_BATCHES: Optional[int] = env_integer(
 def _chunked_file_to_manifest(chunked_file: ChunkedFile) -> FileManifest:
     """One listing row per row-group run of a file.
 
-    The row is the run's ``FileChunk`` with its exact footer stats (``size_bytes``
-    is the projection-scoped uncompressed size), so a downstream partitioner
+    The row is the run's ``FileChunk`` with its footer stats (``size_bytes`` is the
+    footer reader's estimate of the decoded size), so a downstream partitioner
     can group runs into read tasks -- and split them at row-group boundaries --
     without re-reading the footer. Grouping is deliberately *not* done here:
     listing discovers, the partitioner groups.
@@ -165,6 +165,9 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         max_paths_per_output: Optional[int] = None,
         coalesce_bytes: int = 0,
         small_shuffle_chunk_size: int = 0,
+        format_kwargs: Optional[dict] = None,
+        read_schema: Optional[pa.Schema] = None,
+        synthesized_columns: Collection[str] = (),
         io_concurrency: Optional[int] = None,
         footer_batch_size: Optional[int] = None,
         result_batch_size: Optional[int] = None,
@@ -185,6 +188,11 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         # row-group shuffle, so the shuffle unit is a ~chunk-sized run rather
         # than a single, possibly tiny, row group.
         self._small_shuffle_chunk_size = small_shuffle_chunk_size
+        # For the footer readers' size estimate: the read tasks' ``ParquetFileFormat``
+        # kwargs, the dataset schema they cast to, and the columns they synthesize.
+        self._format_kwargs = dict(format_kwargs or {})
+        self._read_schema = read_schema
+        self._synthesized_columns = frozenset(synthesized_columns)
         # Every knob is re-read here rather than taken from the module-level
         # constant, so ``monkeypatch.setenv`` and release-test env overrides work
         # after this module has already been imported. An explicit ctor argument
@@ -224,48 +232,16 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         self._max_inflight_batches = (
             _inflight if _inflight is not None else self._num_actors * 2
         )
-        self._residual_pruning: ResidualPruning | None = None
+        # Reads its environment variables here, on the driver, for the footer
+        # readers to size with.
+        self._sizing_config = RowGroupSizingConfig()
 
-    def with_residual_pruning(
-        self, scanner: Scanner | None = None, residual: Expr | None = None
-    ) -> FooterFileIndexer:
-        from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
-            ParquetScanner,
-        )
-
-        if residual is None and self._residual_pruning is None:
-            return self
-        configured = copy.copy(self)
-        configured._residual_pruning = None
-        # Pruning must not change the input rows of non-idempotent expressions.
-        if (
-            residual is not None
-            and residual.is_idempotent()
-            and isinstance(scanner, ParquetScanner)
-            and scanner.limit is None
-            and scanner.partitioning is not None
-        ):
-            synthesized_columns = scanner._synthesized_column_names()
-            float_columns = float_column_names(scanner.schema)
-            safe_predicate = _combine_predicate_chain(
-                [
-                    conjunct
-                    for conjunct in _flatten_predicate_chain(residual, Operation.AND)
-                    if conjunct._is_pyarrow_convertible()
-                    and synthesized_columns.isdisjoint(get_column_references(conjunct))
-                    and is_parquet_pushdown_safe(
-                        predicate=conjunct, float_columns=float_columns
-                    )
-                ],
-                Operation.AND,
-            )
-            if safe_predicate is not None:
-                configured._residual_pruning = ResidualPruning(
-                    predicate=safe_predicate,
-                    partitioning=scanner.partitioning,
-                    schema=scanner.schema,
-                )
-        return configured
+    @override
+    def with_read_schema(self, schema: pa.Schema) -> "FooterFileIndexer":
+        """A copy whose footer readers size files as cast to ``schema``."""
+        indexer = copy.copy(self)
+        indexer._read_schema = schema
+        return indexer
 
     def list_files(
         self,
@@ -383,7 +359,10 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             partitioning=self._partitioning,
             partition_pruner=partition_pruner,
             logical_schema=self._logical_schema,
-            residual_pruning=self._residual_pruning,
+            format_kwargs=self._format_kwargs,
+            read_schema=self._read_schema,
+            synthesized_columns=self._synthesized_columns,
+            sizing_config=self._sizing_config,
         ) as pool:
             manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:
@@ -407,6 +386,9 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             return pool.next_actor().read_footers.remote(
                 batch,
                 result_batch_size=self._result_batch_size,  # pyrefly: ignore[unexpected-keyword]
+                partition_values=self._listed_partition_values(
+                    batch
+                ),  # pyrefly: ignore[unexpected-keyword]
             )
 
         delivered_fully_matched_rows = 0
@@ -431,6 +413,13 @@ class FooterFileIndexer(NonSamplingFileIndexer):
                     # Stop listing; abandoned in-flight generators are
                     # cancelled when the pool is killed.
                     return
+
+    def _listed_partition_values(
+        self, files: List[FileInfo]
+    ) -> Optional[Dict[str, Mapping[str, Any]]]:
+        """The partition values of ``files`` by path, for a listing that brings them
+        itself; ``None`` when the footer readers parse them from the paths."""
+        return None
 
     def _batches(self, file_infos: "Iterable[FileInfo]") -> Iterator[List[FileInfo]]:
         # A file of unknown size stays in: its footer read either works (the

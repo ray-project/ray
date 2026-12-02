@@ -8,6 +8,7 @@ from typing import (
     Optional,
 )
 
+import pyarrow as pa
 from pyarrow.fs import FileSystem
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
@@ -15,7 +16,6 @@ from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data.block import BlockColumn
 
 if TYPE_CHECKING:
-    from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
     from ray.data.expressions import Expr
 
@@ -46,24 +46,12 @@ class FileIndexer(ABC):
         """
         return None
 
-    def with_residual_pruning(
-        self, scanner: Optional["Scanner"] = None, residual: Optional["Expr"] = None
-    ) -> "FileIndexer":
-        """Configure optional metadata pruning using a retained residual filter.
+    def with_read_schema(self, schema: pa.Schema) -> "FileIndexer":
+        """An indexer that knows the schema the read casts to; ``self`` if unused.
 
-        Implementations may skip only data that cannot match ``residual`` under
-        the scanner's read semantics. The ``Filter`` above the read still
-        evaluates the predicate on the rows the reader produces.
-
-        Args:
-            scanner: Downstream scanner supplying the read schema and options
-                needed to determine whether metadata pruning is safe.
-            residual: Predicate evaluated after reading, or ``None`` to clear
-                a previous pruning hint.
-
-        Returns:
-            An indexer configured with the hint. Implementations may decline
-            pruning; the default returns ``self`` unchanged.
+        The schema is inferred from a sample this indexer lists, so it can't be a
+        constructor argument. Any format has one; an indexer that sizes files as
+        they decode, such as Parquet's, overrides this.
         """
         return self
 
