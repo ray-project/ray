@@ -437,17 +437,24 @@ def _cleanup_shuffle_dir(
     """
     import shutil
 
-    # Completion refs may contain cancellation errors. Wait for readiness
-    # instead of fetching their values.
+    # Remove existing directories before waiting, since the cleanup task
+    # may be terminated if the driver exits while the wait is pending.
+    shutil.rmtree(map_dir, ignore_errors=True)
+    shutil.rmtree(reduce_dir, ignore_errors=True)
+
     if completion_refs:
+        # Completion refs may contain cancellation errors. Wait for readiness
+        # instead of fetching their values.
         ray.wait(
             list(completion_refs),
             num_returns=len(completion_refs),
             fetch_local=False,
         )
 
-    shutil.rmtree(map_dir, ignore_errors=True)
-    shutil.rmtree(reduce_dir, ignore_errors=True)
+        # Remove directories that may have been created after the initial
+        # cleanup by tasks still completing cancellation.
+        shutil.rmtree(map_dir, ignore_errors=True)
+        shutil.rmtree(reduce_dir, ignore_errors=True)
 
 
 def teardown_disk_shuffle(
@@ -456,9 +463,10 @@ def teardown_disk_shuffle(
 ) -> None:
     """Remove the shuffle directories on their respective nodes.
 
-    Cleanup tasks wait for in-flight shuffle tasks to terminate before
-    removing directories. The driver uses a bounded ray.wait() so pending
-    cleanup tasks can continue asynchronously after teardown returns.
+    Cleanup tasks remove existing directories immediately and repeat the
+    cleanup after in-flight shuffle tasks terminate. The driver uses a
+    bounded ray.wait() so pending cleanup tasks can continue asynchronously
+    after teardown returns.
     """
     cleanup_refs = []
 

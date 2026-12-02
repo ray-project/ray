@@ -1152,7 +1152,7 @@ def test_disk_shuffle_teardown_cleans_nodes_without_mapper_handles():
         cleanup.assert_called_once_with(set(), completion_refs=())
 
 
-def test_disk_shuffle_cleanup_waits_for_task_completion(tmp_path):
+def test_disk_shuffle_cleanup_before_and_after_task_completion(tmp_path):
     from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (
         _cleanup_shuffle_dir,
     )
@@ -1169,10 +1169,18 @@ def test_disk_shuffle_cleanup_waits_for_task_completion(tmp_path):
     completion_refs = (MagicMock(), MagicMock())
 
     def wait_for_completion(refs, **kwargs):
-        # Neither directory should be removed before all
-        # in-flight shuffle tasks have completed.
-        assert map_dir.exists()
-        assert reduce_dir.exists()
+        # Existing directories must already be removed before waiting,
+        # since the driver may exit while cleanup is still pending.
+        assert not map_dir.exists()
+        assert not reduce_dir.exists()
+
+        # Simulate in-flight tasks recreating directories while
+        # cancellation is still in progress.
+        map_dir.mkdir()
+        reduce_dir.mkdir()
+
+        (map_dir / "late_map.shf").touch()
+        (reduce_dir / "late_reduce.bin").touch()
 
         return refs, []
 
@@ -1193,6 +1201,7 @@ def test_disk_shuffle_cleanup_waits_for_task_completion(tmp_path):
         fetch_local=False,
     )
 
+    # Directories recreated during cancellation must also be removed.
     assert not map_dir.exists()
     assert not reduce_dir.exists()
 
