@@ -35,6 +35,17 @@ class Slow:
         return batch
 
 
+class SlowInit:
+    """Stands in for a UDF that loads a large model in its constructor."""
+
+    def __init__(self):
+        time.sleep(5)
+
+    def __call__(self, batch: Batch) -> Batch:
+        time.sleep(0.5)
+        return batch
+
+
 # Pytest imports this module under a name the Ray workers can't import (the
 # test dir is not an importable top-level package from a worker's cwd), so the
 # UDF classes would fail to deserialize by reference. Force them to pickle by
@@ -213,6 +224,46 @@ def test_output_backpressure_does_not_busy_spin(
 
     ids.extend(row["item"] for row in it)
     assert sorted(ids) == list(range(100))
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="A pending actor expires on a clock started at creation, so an "
+    "autoscaled actor whose __init__ outlasts the expiry is re-placed forever. "
+    "The pool then always has a pending actor, which turns off the backpressure "
+    "hatch, and the running actor's blocked tasks never finish.",
+)
+def test_autoscaled_actor_whose_init_outlasts_pending_expiry_is_not_killed(
+    ray_start_10_cpus_shared: "BaseContext", monkeypatch, caplog, propagate_logs
+) -> None:
+    from ray.data._internal.experimental.execution.operators.actor_pool import (
+        _ExperimentalActorPool,
+    )
+
+    # The expiry is bound as a default argument at import, so shorten it there.
+    monkeypatch.setattr(
+        _ExperimentalActorPool.release_expired_pending_actors,
+        "__defaults__",
+        (1.0, None),
+    )
+    # Startup waits for the min actor before the scheduling loop runs, so only
+    # the actor the sizer adds afterwards is exposed to the expiry.
+    ds = _items(20).map_batches(
+        SlowInit, batch_size=1, compute=ActorPoolStrategy(min_size=1, max_size=2)
+    )
+    rows: List[Any] = []
+    # Run in a thread so a hang fails in a minute instead of the suite timeout.
+    runner = threading.Thread(target=lambda: rows.extend(ds.take_all()), daemon=True)
+    with caplog.at_level(logging.WARNING, logger="ray.data"):
+        runner.start()
+        runner.join(timeout=60)
+
+    expiries = [
+        m
+        for m in (r.getMessage() for r in caplog.records)
+        if "Releasing pending actor" in m
+    ]
+    assert (runner.is_alive(), len(rows), expiries) == (False, 20, [])
 
 
 if __name__ == "__main__":
