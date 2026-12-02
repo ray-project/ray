@@ -7,7 +7,7 @@ directly, like the MCAP reader. Line semantics match V1 ``TextDatasource``:
 
 import io
 from functools import partial
-from typing import Any, Iterator, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
 from pyarrow.fs import FileSystem, HadoopFileSystem, LocalFileSystem
@@ -63,6 +63,7 @@ class TextReader(Reader[FileManifest]):
         partition_predicate: Optional[Expr] = None,
         synthesized_columns: Sequence[SynthesizedColumn] = (),
         schema: Optional[pa.Schema] = None,
+        open_stream_args: Optional[Dict[str, Any]] = None,
     ):
         """Initialize the reader.
 
@@ -79,6 +80,8 @@ class TextReader(Reader[FileManifest]):
             synthesized_columns: Columns appended to every table rather than
                 read, e.g. ``PathColumn`` for ``include_paths``.
             schema: Dataset schema, used to type partition columns.
+            open_stream_args: Arguments for ``open_input_stream``. A
+                ``compression`` given here wins over the file extension.
         """
         self._encoding = encoding
         self._drop_empty_lines = drop_empty_lines
@@ -93,6 +96,7 @@ class TextReader(Reader[FileManifest]):
             synthesized_columns
         )
         self._schema = schema
+        self._open_stream_args = open_stream_args or {}
 
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
         """Read the files named by ``input_split``, one table per file."""
@@ -144,25 +148,30 @@ class TextReader(Reader[FileManifest]):
         yield self._finish(table, path)
 
     def _read_bytes(self, path: str) -> bytes:
-        """Return the file's decompressed bytes, inferring the codec from its name."""
+        """Return the file's decompressed bytes.
+
+        The codec comes from ``open_stream_args``, else from the file's name.
+        """
         from ray.data.context import DataContext
 
         filesystem = self._filesystem or LocalFileSystem()
-        compression = infer_compression(path)
+        open_args = dict(self._open_stream_args)
+        compression = open_args.get("compression")
+        if compression is None:
+            compression = infer_compression(path)
         # Read in blocks of this size, as the V1 reader does. An HTTP server
         # without range requests (such as ``python -m http.server``) then
         # returns a file up to this size in one request; fsspec's own 5 MiB
         # blocks would need a range request for anything larger.
-        buffer_size = DataContext.get_current().streaming_read_buffer_size
-        if compression == "snappy":
-            # Arrow's own codec detection raises on ``.snappy``; open raw.
-            with filesystem.open_input_stream(
-                path, compression=None, buffer_size=buffer_size
-            ) as f:
+        if open_args.get("buffer_size") is None:
+            ctx = DataContext.get_current()
+            open_args["buffer_size"] = ctx.streaming_read_buffer_size
+        # Arrow can't stream-decompress Snappy; open raw and decompress here.
+        is_snappy = compression == "snappy"
+        open_args["compression"] = None if is_snappy else compression
+        with filesystem.open_input_stream(path, **open_args) as f:
+            if is_snappy:
                 return _decompress_snappy(f, filesystem)
-        with filesystem.open_input_stream(
-            path, compression=compression, buffer_size=buffer_size
-        ) as f:
             return f.readall()
 
     def _partition_matches(self, path: str) -> bool:

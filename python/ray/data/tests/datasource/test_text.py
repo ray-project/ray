@@ -164,6 +164,22 @@ def test_read_text_compressed(ray_start_regular_shared, tmp_path, text_reader_ve
     assert sorted(_to_lines(ds.take_all())) == ["hello", "world"]
 
 
+def test_read_text_compression_from_open_stream_args(
+    ray_start_regular_shared, tmp_path, text_reader_version
+):
+    import gzip
+
+    with gzip.open(os.path.join(tmp_path, "data.txt"), "wt") as f:
+        f.write("hello\nworld\n")
+
+    ds = ray.data.read_text(
+        str(tmp_path), arrow_open_stream_args={"compression": "gzip"}
+    )
+
+    assert isinstance(ds._logical_plan.dag, ReadFiles) == text_reader_version
+    assert sorted(_to_lines(ds.take_all())) == ["hello", "world"]
+
+
 def test_read_text_remote_args(ray_start_cluster, tmp_path, text_reader_version):
     cluster = ray_start_cluster
     cluster.add_node(
