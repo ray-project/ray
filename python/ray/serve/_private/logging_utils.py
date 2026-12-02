@@ -2,6 +2,7 @@ import builtins
 import logging
 import os
 import sys
+import threading
 import traceback
 from typing import Any, Optional
 
@@ -12,6 +13,7 @@ from ray._common.ray_constants import LOGGING_ROTATE_BACKUP_COUNT, LOGGING_ROTAT
 from ray.serve._private.common import ServeComponentType
 from ray.serve._private.constants import (
     RAY_SERVE_ENABLE_MEMORY_PROFILING,
+    RAY_SERVE_LOG_BUFFER_FLUSH_INTERVAL_S,
     RAY_SERVE_LOG_CLIENT_ADDRESS,
     RAY_SERVE_LOG_TO_STDERR,
     SERVE_LOG_APPLICATION,
@@ -335,6 +337,40 @@ def redirected_print(*objects, sep=" ", end="\n", file=None, flush=False):
     serve_logger.log(logging.INFO, message, stacklevel=2)
 
 
+class TimedFlushMemoryHandler(logging.handlers.MemoryHandler):
+    """MemoryHandler that also flushes its buffer every `flush_interval_s` seconds.
+
+    Records below `flushLevel` otherwise stay in memory until the buffer fills, so a
+    replica that is killed loses them, including stdout and stderr redirected to the
+    Serve logger at INFO.
+    """
+
+    def __init__(
+        self,
+        capacity: int,
+        target: logging.Handler,
+        flushLevel: int,
+        flush_interval_s: float,
+    ):
+        super().__init__(capacity, flushLevel=flushLevel, target=target)
+        self._closed = threading.Event()
+        self._flush_thread = threading.Thread(
+            target=self._flush_periodically,
+            args=(flush_interval_s,),
+            name="serve-log-flush",
+            daemon=True,
+        )
+        self._flush_thread.start()
+
+    def _flush_periodically(self, flush_interval_s: float):
+        while not self._closed.wait(flush_interval_s):
+            self.flush()
+
+    def close(self):
+        self._closed.set()
+        super().close()
+
+
 def configure_component_logger(
     *,
     component_name: str,
@@ -356,6 +392,9 @@ def configure_component_logger(
     logger = logging.getLogger(SERVE_LOGGER_NAME)
     logger.propagate = False
     logger.setLevel(logging_config.log_level)
+    # Closing flushes what a replaced buffered handler still holds and stops its flush thread.
+    for handler in logger.handlers:
+        handler.close()
     logger.handlers.clear()
 
     serve_formatter = ServeFormatter(component_name, component_id)
@@ -412,11 +451,20 @@ def configure_component_logger(
     # Create a memory handler that buffers log records and flushes to file handler
     # Buffer capacity: buffer_size records
     # Flush triggers: buffer full, ERROR messages, or explicit flush
-    memory_handler = logging.handlers.MemoryHandler(
-        capacity=buffer_size,
-        target=file_handler,
-        flushLevel=logging.ERROR,  # Auto-flush on ERROR/CRITICAL
-    )
+    memory_handler: logging.handlers.MemoryHandler
+    if buffer_size > 1 and RAY_SERVE_LOG_BUFFER_FLUSH_INTERVAL_S > 0:
+        memory_handler = TimedFlushMemoryHandler(
+            capacity=buffer_size,
+            target=file_handler,
+            flushLevel=logging.ERROR,  # Auto-flush on ERROR/CRITICAL
+            flush_interval_s=RAY_SERVE_LOG_BUFFER_FLUSH_INTERVAL_S,
+        )
+    else:
+        memory_handler = logging.handlers.MemoryHandler(
+            capacity=buffer_size,
+            target=file_handler,
+            flushLevel=logging.ERROR,  # Auto-flush on ERROR/CRITICAL
+        )
     # Add filters directly to the memory handler effective for both buffered and non buffered cases
     if logging_config.encoding == EncodingType.JSON:
         memory_handler.addFilter(ServeCoreContextFilter())
