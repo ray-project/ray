@@ -344,11 +344,11 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                     self._refresh_progress_manager(self._topology)
                     self._last_progress_refresh_timestamp = now
             # Classic metric, kept for backwards compatibility: a ready bundle
-            # no running actor will take is this backend's submission
-            # backpressure. While no actor is running yet the op is starting
+            # no serving actor will take is this backend's submission
+            # backpressure. While no actor is serving yet the op is starting
             # up, not backpressured (matching the output-backpressure sample).
             op.notify_in_task_submission_backpressure(
-                op.has_queued_bundle() and op.actor_pool.num_running_actors() > 0,
+                op.has_queued_bundle() and op.actor_pool.num_serving_actors() > 0,
                 "ActorAdmission",
             )
 
@@ -356,14 +356,14 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
 
     def _sample_output_backpressure(self, topology: Topology) -> None:
         """Classic per-op output-backpressure metric, kept for backwards
-        compatibility: an op is backpressured when all its running actors are
+        compatibility: an op is backpressured when all its serving actors are
         blocked on their output budget."""
         for op in topology:
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue
-            blocked, running = op.cached_output_backpressured_actors()
+            blocked, serving = op.cached_output_backpressured_actors()
             op.notify_in_task_output_backpressure(
-                not op.has_completed() and running > 0 and blocked == running,
+                not op.has_completed() and serving > 0 and blocked == serving,
                 "Output",
             )
 

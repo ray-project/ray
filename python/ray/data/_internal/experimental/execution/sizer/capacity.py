@@ -110,7 +110,7 @@ def unknown_pg_headroom(
     """How many more actors each op whose PG capacity is unknown may add
     under its cap.
 
-    Counts ``total_size``, not ``serving_size``: a draining actor keeps its
+    Counts ``total_size``, not ``committed_size``: a draining actor keeps its
     PG until it is actually dead.
     """
     return {

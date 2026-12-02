@@ -56,7 +56,7 @@ class WarmupShares:
         what the ledger has free per node / bundle.
 
         Upscale only: a smaller share just stops further upscales, and the
-        delta self-zeroes because serving_size() counts pendings.
+        delta self-zeroes because committed_size() counts pendings.
         """
         pool = op.actor_pool
         target = self.warmup_target(
@@ -64,7 +64,7 @@ class WarmupShares:
         )
         if target is None:
             return None
-        delta = target - pool.serving_size()
+        delta = target - pool.committed_size()
         if delta > 0:
             return ActorPoolScalingRequest.upscale(
                 delta=delta, reason="warmup equal-share"
@@ -107,7 +107,7 @@ class WarmupShares:
             op.name,
             share,
             target,
-            pool.serving_size(),
+            pool.committed_size(),
         )
         return target
 
