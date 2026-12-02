@@ -44,6 +44,8 @@ from ray.data._internal.execution.resource_manager import (
     ResourceManager,
 )
 from ray.data._internal.execution.streaming_executor_state import (
+    WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
+    CompletedTasks,
     OpState,
     OutputBackpressureGuard,
     Topology,
@@ -204,6 +206,10 @@ class StreamingExecutor(Executor, threading.Thread):
         self._shutdown_lock = threading.RLock()
         self._execution_started = False
         self._shutdown = False
+        # Wakes the scheduling loop from its end-of-step wait. Set by consumer
+        # activity, by the metadata fetcher publishing results, and by
+        # shutdown().
+        self._scheduler_wakeup = threading.Event()
 
         # Internal execution state shared across thread boundaries. We run the control
         # loop on a separate thread so that it doesn't become stalled between
@@ -250,7 +256,11 @@ class StreamingExecutor(Executor, threading.Thread):
         # The threaded fetcher (default) fetches metadata on a background thread
         # so the scheduling loop never blocks on ``ray.get(meta_refs)``; the
         # inline fetcher reproduces the synchronous, master-identical path.
-        self._metadata_fetcher = make_metadata_fetcher()
+        # Its published results wake the end-of-step wait, so they're emitted
+        # without waiting out the timeout.
+        self._metadata_fetcher = make_metadata_fetcher(
+            on_results=self._scheduler_wakeup.set
+        )
 
         Executor.__init__(self, self._data_context.execution_options)
         thread_name = f"StreamingExecutor-{self._dataset_id}"
@@ -454,6 +464,7 @@ class StreamingExecutor(Executor, threading.Thread):
 
             _num_shutdown += 1
             self._shutdown = True
+            self._scheduler_wakeup.set()
             # Give the scheduling loop some time to finish processing.
             self.join(timeout=2.0)
             # Stop the metadata fetcher (after the loop thread that feeds it has
@@ -600,7 +611,13 @@ class StreamingExecutor(Executor, threading.Thread):
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
         """Set the bytes buffered by external consumers."""
         if self._resource_manager is not None:
+            # Iterators report after every batch, usually with an unchanged
+            # count. Only a decrease can free output budget, so only it wakes
+            # the scheduling loop.
+            freed = num_bytes < self._resource_manager.get_external_consumer_bytes()
             self._resource_manager.set_external_consumer_bytes(num_bytes)
+            if freed:
+                self._scheduler_wakeup.set()
 
     def _generate_stats(self) -> DatasetStats:
         """Create a new stats object reflecting execution status so far."""
@@ -637,11 +654,14 @@ class StreamingExecutor(Executor, threading.Thread):
         Returns:
             True if we should continue running the scheduling loop.
         """
+        # Clear before update_usages() reads the output queue and consumer state,
+        # so any consumer activity from here on cuts the end-of-step wait short.
+        self._scheduler_wakeup.clear()
         self._resource_manager.update_usages()
         # Note: calling process_completed_tasks() is expensive since it incurs
         # ray.wait() overhead, so make sure to allow multiple dispatch per call for
         # greater parallelism.
-        num_errored_blocks = process_completed_tasks(
+        completed = process_completed_tasks(
             topology,
             self._backpressure_policies,
             self._max_errored_blocks,
@@ -650,8 +670,8 @@ class StreamingExecutor(Executor, threading.Thread):
             metadata_fetcher=self._metadata_fetcher,
         )
         if self._max_errored_blocks > 0:
-            self._max_errored_blocks -= num_errored_blocks
-        self._num_errored_blocks += num_errored_blocks
+            self._max_errored_blocks -= completed.num_errored_blocks
+        self._num_errored_blocks += completed.num_errored_blocks
 
         self._resource_manager.update_usages()
         # Dispatch as many operators as we can for completed tasks.
@@ -684,9 +704,14 @@ class StreamingExecutor(Executor, threading.Thread):
         self._cluster_autoscaler.try_trigger_scaling()
         self._actor_autoscaler.try_trigger_scaling()
 
-        return self._finalize_scheduling_loop_step(topology)
+        return self._finalize_scheduling_loop_step(topology, completed, i)
 
-    def _finalize_scheduling_loop_step(self, topology: Topology) -> bool:
+    def _finalize_scheduling_loop_step(
+        self,
+        topology: Topology,
+        completed: CompletedTasks,
+        num_dispatched: int,
+    ) -> bool:
         """Shared tail of a scheduling-loop step.
 
         Updates operator states, refreshes progress/stats,
@@ -727,10 +752,34 @@ class StreamingExecutor(Executor, threading.Thread):
         # Check until all oprators have completed.
         should_continue = not all(op.has_completed() for op in topology)
         self._no_progress_guard.check()
+
+        if should_continue and self._made_no_progress(
+            topology, completed, num_dispatched
+        ):
+            self._scheduler_wakeup.wait(WAIT_FOR_TASK_COMPLETION_TIMEOUT_S)
         return should_continue
 
     def _get_operator_progress_extra(self, op_state: OpState) -> str:
         return ""
+
+    def _made_no_progress(
+        self, topology: Topology, completed: CompletedTasks, num_dispatched: int
+    ) -> bool:
+        """Whether this step had nothing to wait on and read, dispatched and
+        pulled nothing, so running the next step right away would spin.
+
+        Consumer activity and shutdown end the wait early. Changes nothing
+        signals, such as cluster resources, actor restarts or the liveness
+        guard's release interval, are picked up when the wait times out.
+        Checking ``_shutdown`` here covers a shutdown whose wakeup landed before
+        this step cleared it.
+        """
+        return (
+            completed.idle
+            and num_dispatched == 0
+            and not self._shutdown
+            and not any(op.has_next() for op in topology)
+        )
 
     def _refresh_progress_manager(self, topology: Topology):
         # Update the progress manager to reflect scheduling decisions.
@@ -971,7 +1020,9 @@ class _ClosingIterator(OutputIterator):
     def get_next(self, output_split_idx: Optional[int] = None) -> RefBundle:
         try:
             op, state = self._executor._output_node
-            bundle = state.get_output_blocking(output_split_idx)
+            bundle = state.get_output_blocking(
+                output_split_idx, self._executor._scheduler_wakeup
+            )
 
             # Update progress-bars
             if self._executor._progress_manager:
