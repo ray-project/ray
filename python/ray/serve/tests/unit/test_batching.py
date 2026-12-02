@@ -11,14 +11,14 @@ from unittest.mock import call, patch
 import pytest
 
 import ray
-from ray import serve
+from ray import cloudpickle, serve
 from ray._common.utils import get_or_create_event_loop
 from ray.serve._private.common import DeploymentID, ReplicaID
 from ray.serve._private.config import DeploymentConfig
 from ray.serve._private.constants import SERVE_LOGGER_NAME
 from ray.serve._private.test_utils import passthrough_decorator
 from ray.serve._private.utils import extract_self_if_method_call
-from ray.serve.batching import _BatchQueue
+from ray.serve.batching import _BatchQueue, _LazyBatchQueueWrapper, _SingleRequest
 from ray.serve.exceptions import RayServeException
 
 # Setup the global replica context for the test.
@@ -317,6 +317,60 @@ async def test_batch_size_multiple_long_timeout(use_class):
         t2.result()
     with pytest.raises(ZeroDivisionError):
         t3.result()
+
+
+@pytest.mark.asyncio
+async def test_initialized_batched_function_can_be_serialized():
+    @serve.batch(max_batch_size=3, batch_wait_timeout_s=0, batch_size_fn=len)
+    async def echo(items):
+        return items
+
+    assert await echo("before") == "before"
+    restored = cloudpickle.loads(cloudpickle.dumps(echo))
+    assert restored._get_max_batch_size() == 3
+    assert await restored("after") == "after"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_requests", [False, True], ids=["idle", "active"])
+async def test_batch_workers_stop_when_wrapper_is_released(has_requests):
+    async def handle(receiver, items):
+        return items
+
+    wrapper = _LazyBatchQueueWrapper(handle_batch_func=handle)
+    if has_requests:
+        for receiver in (object(), object()):
+            wrapper.put(
+                _SingleRequest(
+                    self_arg=receiver,
+                    flattened_args=[],
+                    future=asyncio.get_running_loop().create_future(),
+                    request_context=serve.context._get_serve_request_context(),
+                    trace_context=None,
+                )
+            )
+    else:
+        assert await wrapper._is_batching_task_alive()
+
+    workers = [queue._handle_batch_task for queue in wrapper._queues()]
+    wrapper_ref = weakref.ref(wrapper)
+    try:
+        del wrapper
+        gc.collect()
+        assert wrapper_ref() is None
+        await asyncio.sleep(0)
+        assert all(worker.cancelled() for worker in workers)
+    finally:
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_batch_wrapper_without_handler_has_no_worker():
+    wrapper = _LazyBatchQueueWrapper()
+    assert not await wrapper._is_batching_task_alive()
+    assert await wrapper._get_handling_task_stack() == ""
 
 
 @pytest.mark.asyncio

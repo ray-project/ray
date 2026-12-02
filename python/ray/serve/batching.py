@@ -2,6 +2,7 @@ import asyncio
 import io
 import logging
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from functools import wraps
@@ -684,17 +685,13 @@ class _BatchQueue:
             else:
                 logger.exception("Task failed unexpectedly")
 
-    def __del__(self):
-        if (
-            self._handle_batch_task is None
-            or not get_or_create_event_loop().is_running()
-        ):
-            return
+    def _cancel_batch_task(self) -> None:
+        task = getattr(self, "_handle_batch_task", None)
+        if task is not None and not task.get_loop().is_closed():
+            task.cancel()
 
-        # TODO(edoakes): although we try to gracefully shutdown here, it still
-        # causes some errors when the process exits due to the asyncio loop
-        # already being destroyed.
-        self._handle_batch_task.cancel()
+    def __del__(self):
+        self._cancel_batch_task()
 
 
 class _LazyBatchQueueWrapper:
@@ -734,6 +731,15 @@ class _LazyBatchQueueWrapper:
             queue_length=self._queue_length,
         )
 
+    def __getstate__(self):
+        return {
+            "max_batch_size": self.max_batch_size,
+            "batch_wait_timeout_s": self.batch_wait_timeout_s,
+            "max_concurrent_batches": self.max_concurrent_batches,
+            "handle_batch_func": self.handle_batch_func,
+            "batch_size_fn": self.batch_size_fn,
+        }
+
     def __setstate__(self, state):
         # A deserialized deployment's decorator may predate per-instance queues.
         # Only its configuration is serializable; workers are created locally.
@@ -758,7 +764,14 @@ class _LazyBatchQueueWrapper:
             queue = self._idle_queue or self._new_queue()
             self._idle_queue = None
             self._active_queues[key] = queue
-            queue.on_idle = lambda: self._release_queue(key)
+            wrapper_ref = weakref.ref(self)
+
+            def on_idle():
+                wrapper = wrapper_ref()
+                if wrapper is not None:
+                    wrapper._release_queue(key)
+
+            queue.on_idle = on_idle
 
         self._active_queues[key].put(request)
 
@@ -768,12 +781,12 @@ class _LazyBatchQueueWrapper:
         if self._idle_queue is None:
             self._idle_queue = queue
         else:
-            queue._handle_batch_task.cancel()
+            queue._cancel_batch_task()
 
     def __del__(self):
-        queue = self._idle_queue
-        if queue is not None and not queue._loop.is_closed():
-            queue._handle_batch_task.cancel()
+        if hasattr(self, "_idle_queue"):
+            for queue in self._queues():
+                queue._cancel_batch_task()
 
     def _queues(self) -> List[_BatchQueue]:
         queues = list(self._active_queues.values())
@@ -815,14 +828,18 @@ class _LazyBatchQueueWrapper:
         """Whether the batch workers are alive, including before the first request."""
         if not self._queues():
             self._idle_queue = self._new_queue()
-        return all(not queue._handle_batch_task.done() for queue in self._queues())
+        return all(
+            queue._handle_batch_task is not None and not queue._handle_batch_task.done()
+            for queue in self._queues()
+        )
 
     async def _get_handling_task_stack(self) -> Optional[str]:
         if not self._queues():
             self._idle_queue = self._new_queue()
         str_buffer = io.StringIO()
         for queue in self._queues():
-            queue._handle_batch_task.print_stack(file=str_buffer)
+            if queue._handle_batch_task is not None:
+                queue._handle_batch_task.print_stack(file=str_buffer)
         return str_buffer.getvalue()
 
 
