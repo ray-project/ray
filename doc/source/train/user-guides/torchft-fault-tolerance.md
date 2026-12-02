@@ -9,7 +9,7 @@ myst:
 # Fault-tolerant training with torchft
 
 :::{warning}
-This integration is in alpha. The API may change, and {ref}`several limitations <train-torchft-limitations>` apply. It requires Ray 2.56.0 or later.
+This integration is in alpha. The API may change, and {ref}`several limitations <train-torchft-limitations>` apply. It requires Ray 2.62.0 or later, or a {ref}`nightly build <install-nightlies>`.
 :::
 
 [torchft](https://github.com/meta-pytorch/torchft) is a PyTorch library that introduces primitives for fault-tolerant training. The Ray Train integration brings torchft to Ray Train by using these primitives so that training keeps running through a worker failure. The surviving workers continue, Ray Train replaces only the failed worker, and the replacement recovers model and optimizer state from a live peer over the network instead of loading a checkpoint.
@@ -49,9 +49,13 @@ Recovering from a worker failure.
 
 ## Requirements
 
-- Ray 2.56.0 or later.
+- Ray 2.62.0 or later, or a {ref}`nightly build <install-nightlies>`.
 - torchft installed on every node, with a PyTorch version that your torchft version supports. The APIs this guide uses are available in torchft 0.2.0 and later.
 - A training function written for DDP. See {ref}`the limitations <train-torchft-limitations>` for what the integration doesn't support.
+
+:::{note}
+Ray 2.56 through 2.61 include an earlier version of this integration that fails to start when the head node has no logical CPUs, which is common on production clusters.
+:::
 
 ## Quick start
 
