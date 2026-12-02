@@ -15,6 +15,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     ChunkMetadata,
     FileChunk,
     FileManifest,
+    sum_peak_decoded_memory_bytes,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import FilePartitioner
 
@@ -94,47 +95,37 @@ def _fit_at_least_one(prefix_sums: List[int], start: int, capacity_left: int) ->
     return max(_largest_prefix_fit(prefix_sums, start, capacity_left), start + 1)
 
 
-def _sum_memory(runs: List[FileChunk]) -> Optional[int]:
-    # ``None`` unless every run carries an estimate.
-    total = 0
-    for run in runs:
-        if run.memory_bytes is None:
-            return None
-        total += run.memory_bytes
-    return total
-
-
-def _slice_bin_item(item: BinItem, a: int, b: int) -> BinItem:
+def _slice_bin_item(item: BinItem, prefix_sums: List[int], a: int, b: int) -> BinItem:
     # Units [a, b) of a multi-unit item as a new BinItem. Uses the exact
     # per-unit sizes/rows so num_rows stays an exact survivor count for the
-    # limit push-down.
+    # limit push-down. ``prefix_sums`` is of the run's ``unit_sizes``.
     run = item.run
     assert run is not None
-    sizes = run.unit_sizes[a:b]
+    size_bytes = prefix_sums[b] - prefix_sums[a]
     rows = run.unit_rows[a:b]
-    memory = run.memory_bytes
+    memory = run.peak_decoded_memory_bytes
     if memory is not None:
         # No per-unit breakdown: the slice's share, by its bytes.
-        memory = math.ceil(memory * sum(sizes) / max(run.size_bytes, 1))
+        memory = math.ceil(memory * size_bytes / max(run.size_bytes, 1))
     piece = FileChunk(
         unit_ids=run.unit_ids[a:b],
         num_rows=sum(rows),
-        size_bytes=sum(sizes),
-        memory_bytes=memory,
+        size_bytes=size_bytes,
+        peak_decoded_memory_bytes=memory,
         fully_matched=run.fully_matched,
-        unit_sizes=sizes if b - a > 1 else (),
+        unit_sizes=run.unit_sizes[a:b] if b - a > 1 else (),
         unit_rows=rows if b - a > 1 else (),
     )
     return BinItem(file=item.file, run=piece, extra_columns=item.extra_columns)
 
 
-def _subitem(item: BinItem, num_units: int, start: int, end: int) -> BinItem:
+def _subitem(item: BinItem, prefix_sums: List[int], start: int, end: int) -> BinItem:
     # The item covering units [start, end). When that is the whole item, return it
     # unchanged (so a non-split item keeps its original run); otherwise carve
     # out the unit range -- only reached for splittable runs.
-    if start == 0 and end == num_units:
+    if start == 0 and end == len(prefix_sums) - 1:
         return item
-    return _slice_bin_item(item, start, end)
+    return _slice_bin_item(item=item, prefix_sums=prefix_sums, a=start, b=end)
 
 
 def _best_open_bin(
@@ -461,7 +452,7 @@ class OnlineBinPacker(FilePartitioner):
         start = 0
         while start < len(units):
             bin_, end = pool.acquire(prefix_sums, start)
-            bin_.add(_subitem(item, len(units), start, end))
+            bin_.add(_subitem(item=item, prefix_sums=prefix_sums, start=start, end=end))
             pool.after_add(bin_)
             start = end
 
@@ -529,7 +520,9 @@ class OnlineBinPacker(FilePartitioner):
                     ),
                     num_rows=sum(run.num_rows for run in disjoint_runs),
                     size_bytes=sum(run.size_bytes for run in disjoint_runs),
-                    memory_bytes=_sum_memory(disjoint_runs),
+                    peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes(
+                        disjoint_runs
+                    ),
                     fully_matched=all(run.fully_matched for run in disjoint_runs),
                 )
                 files.append(file)
@@ -539,7 +532,9 @@ class OnlineBinPacker(FilePartitioner):
         # when the bin holds a whole file or a run without an estimate.
         runs = [item.run for item in bin_.items if item.run is not None]
         consumer_memory_bytes = (
-            _sum_memory(runs) if len(runs) == len(bin_.items) else None
+            sum_peak_decoded_memory_bytes(runs)
+            if len(runs) == len(bin_.items)
+            else None
         )
         return FileManifest.construct_manifest(
             paths=[file.path for file in files],
