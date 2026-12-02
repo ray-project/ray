@@ -18,9 +18,8 @@ each rank launched.
 - RAS misses some hangs, such as when every rank is stuck in the same
   collective. PyTorch's NCCL watchdog then times out the collective, and
   tears the workers down about a minute later. ``TorchNCCLTimeoutProbe``
-  reads that timeout on each worker every
-  ``RAY_TRAIN_NCCL_TIMEOUT_PROBE_INTERVAL_S``, and ``TorchNCCLTimeoutEvaluator``
-  captures the same diagnostics in that window, unless RAS already diagnoses
+  reads that timeout on each worker every 2 seconds, and
+  ``TorchNCCLTimeoutEvaluator`` captures the same diagnostics in that window, unless RAS already diagnoses
   the hang. It works without RAS.
 
 Warning: RAS only knows about the ranks it can reach through its mesh, and the

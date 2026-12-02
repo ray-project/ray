@@ -133,12 +133,6 @@ DEFAULT_NCCL_RAS_MIN_POLL_INTERVAL_S: float = 15.0
 NCCL_RAS_CONFIRM_DURATION_S_ENV_VAR = "RAY_TRAIN_NCCL_RAS_CONFIRM_DURATION_S"
 DEFAULT_NCCL_RAS_CONFIRM_DURATION_S: float = 10 * 60
 
-# How often (seconds) each worker reads whether PyTorch's NCCL watchdog timed
-# out. Torch tears the workers down about a minute after a timeout, which
-# bounds how late the hang's diagnostics can start.
-NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR = "RAY_TRAIN_NCCL_TIMEOUT_PROBE_INTERVAL_S"
-DEFAULT_NCCL_TIMEOUT_PROBE_INTERVAL_S: float = 2.0
-
 # Action to take on a confirmed hang
 NCCL_RAS_ACTION_ENV_VAR = "RAY_TRAIN_NCCL_RAS_ACTION"
 NCCL_RAS_ACTION_FAIL = "fail"  # reattempts the run through the failure policy
@@ -169,7 +163,6 @@ ENV_VARS_TO_PROPAGATE = {
     ENABLE_NCCL_HANG_DETECTOR_ENV_VAR,
     NCCL_RAS_MIN_POLL_INTERVAL_S_ENV_VAR,
     NCCL_RAS_CONFIRM_DURATION_S_ENV_VAR,
-    NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR,
     NCCL_RAS_ACTION_ENV_VAR,
 }
 

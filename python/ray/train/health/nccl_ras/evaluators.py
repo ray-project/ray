@@ -88,12 +88,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def hang_diagnostic_probes(include_ras_text: bool = True) -> List[Probe]:
+def hang_diagnostic_probes() -> List[Probe]:
     """The probes that capture a hang's diagnostics, for a
-    ``ConfirmedHangEvaluator``.
-
-    Args:
-        include_ras_text: Fetch NCCL's ``ncclras`` text report.
+    ``ConfirmedHangEvaluator``: the same for a hang RAS confirmed and for a
+    PyTorch NCCL watchdog timeout. Without RAS, ``NCCLRASTextProbe`` fails
+    fast, and its timeout is shorter than the other probes', so it doesn't
+    delay the diagnostics.
 
     Returns:
         The probes. ``FlightRecorderProbe`` only with
@@ -103,10 +103,7 @@ def hang_diagnostic_probes(include_ras_text: bool = True) -> List[Probe]:
     probes: List[Probe] = (
         [FlightRecorderProbe()] if TORCH_FR_BUFFER_SIZE_ENV_VAR in os.environ else []
     )
-    probes.append(NvidiaSmiProbe())
-    if include_ras_text:
-        probes.append(NCCLRASTextProbe())
-    probes.append(StackTraceProbe())
+    probes.extend([NvidiaSmiProbe(), NCCLRASTextProbe(), StackTraceProbe()])
     return probes
 
 
@@ -141,6 +138,8 @@ class NCCLHangEvaluator(Evaluator):
             diagnostics.
         get_worker_group: Returns the attempt's worker group, whose workers
             name the ranks.
+        diagnostic_probes: Returns the probes that capture a confirmed
+            hang's diagnostics.
     """
 
     def __init__(
@@ -150,8 +149,10 @@ class NCCLHangEvaluator(Evaluator):
         action: str,
         train_run_context: "TrainRunContext",
         get_worker_group: Callable[[], Optional["WorkerGroup"]],
+        diagnostic_probes: Callable[[], List[Probe]] = hang_diagnostic_probes,
     ):
         self._poll_interval_s = poll_interval_s
+        self._diagnostic_probes = diagnostic_probes
         self._confirm_duration_s = confirm_duration_s
         self._action = action
         self._storage_context = train_run_context.run_config.storage_context
@@ -220,11 +221,6 @@ class NCCLHangEvaluator(Evaluator):
         self._fatal_error_logged = False
         # Disabled for the rest of the run, such as after a missing binary.
         self._is_ras_degraded = False
-
-    @property
-    def is_degraded(self) -> bool:
-        """Whether the detector is disabled for the rest of the run."""
-        return self._is_ras_degraded
 
     @property
     def is_diagnosing_hang(self) -> bool:
@@ -496,7 +492,7 @@ class NCCLHangEvaluator(Evaluator):
             "early, ranks launching collectives in a different order or with "
             "mismatched shapes or dtypes, or a GPU or network failure.\n"
         )
-        probes = hang_diagnostic_probes()
+        probes = self._diagnostic_probes()
         diagnostics = ConfirmedHangEvaluator(
             self._storage_context,
             {w.metadata.node_id: w.metadata.node_ip for w in self._workers()},
@@ -694,6 +690,8 @@ class TorchNCCLTimeoutEvaluator(Evaluator):
             name the ``nvidia-smi`` files.
         ras_evaluator: The run's ``NCCLHangEvaluator``, whose RAS history is
             saved with the diagnostics, if the run has one.
+        diagnostic_probes: Returns the probes that capture the timeout's
+            diagnostics.
     """
 
     def __init__(
@@ -702,8 +700,10 @@ class TorchNCCLTimeoutEvaluator(Evaluator):
         train_run_context: "TrainRunContext",
         get_worker_group: Callable[[], Optional["WorkerGroup"]],
         ras_evaluator: Optional[NCCLHangEvaluator] = None,
+        diagnostic_probes: Callable[[], List[Probe]] = hang_diagnostic_probes,
     ):
         self._action = action
+        self._diagnostic_probes = diagnostic_probes
         self._storage_context = train_run_context.run_config.storage_context
         self._get_worker_group = get_worker_group
         self._ras_evaluator = ras_evaluator
@@ -785,7 +785,6 @@ class TorchNCCLTimeoutEvaluator(Evaluator):
             "inside the same collective (e.g. a network or GPU failure, or a "
             "shape/dtype mismatch) or when NCCL RAS is unavailable.\n"
         )
-        ras_available = ras is not None and not ras.is_degraded
         worker_group = self._get_worker_group()
         workers = worker_group.get_workers() if worker_group else []
         diagnostics = ConfirmedHangEvaluator(
@@ -796,7 +795,7 @@ class TorchNCCLTimeoutEvaluator(Evaluator):
             self._action,
             on_done=self._on_diagnosed,
         )
-        probes = hang_diagnostic_probes(include_ras_text=ras_available)
+        probes = self._diagnostic_probes()
         self._pending_diagnose = Diagnose(
             reason=(
                 "PyTorch's NCCL watchdog timed out a collective; capturing the "

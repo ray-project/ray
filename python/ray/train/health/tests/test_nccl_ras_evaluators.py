@@ -18,7 +18,7 @@ from ray.train.health import (
     Reattempt,
 )
 from ray.train.health.nccl_ras import evaluators as nccl_ras, utils
-from ray.train.health.nccl_ras.check import nccl_hang_check, nccl_hang_checks
+from ray.train.health.nccl_ras.check import nccl_hang_checks
 from ray.train.health.nccl_ras.constants import (
     GRAFANA_STALL_DURATION_S,
     GRAFANA_STATE,
@@ -40,7 +40,6 @@ from ray.train.v2._internal.constants import (
     NCCL_RAS_ACTION_OBSERVE,
     NCCL_RAS_CONFIRM_DURATION_S_ENV_VAR,
     NCCL_RAS_MIN_POLL_INTERVAL_S_ENV_VAR,
-    NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR,
     TORCH_FR_BUFFER_SIZE_ENV_VAR,
 )
 from ray.train.v2._internal.metrics import base as metrics_base
@@ -644,7 +643,7 @@ def make_detector(
     worker_group.get_workers.return_value = (
         _DEFAULT_WORKERS if workers is None else workers
     )
-    check = nccl_hang_check(make_run_context(), lambda: worker_group)
+    check, _ = nccl_hang_checks(make_run_context(), lambda: worker_group)
     detector = Detector(check, worker_group)
     assert detector.evaluator._confirm_poll_counts == confirm_count
     return detector
@@ -1272,7 +1271,7 @@ def test_invalid_config_fails_fast(monkeypatch, env):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     with pytest.raises(ValueError, match=next(iter(env))):
-        nccl_hang_check(make_run_context(), lambda: None)
+        nccl_hang_checks(make_run_context(), lambda: None)
 
 
 @pytest.mark.parametrize(
@@ -1299,7 +1298,7 @@ def test_config_from_env_vars(monkeypatch, duration_s, interval_s, expected_poll
     if interval_s is not None:
         monkeypatch.setenv(NCCL_RAS_MIN_POLL_INTERVAL_S_ENV_VAR, interval_s)
 
-    check = nccl_hang_check(make_run_context(), lambda: None)
+    check, _ = nccl_hang_checks(make_run_context(), lambda: None)
     (evaluator,) = check.evaluator_creator()
     assert evaluator._confirm_poll_counts == expected_polls
     assert check.poll_interval_s == float(interval_s or 15)
@@ -1723,7 +1722,7 @@ def test_workers_come_from_the_worker_group():
     worker_group = MagicMock()
     worker_group.get_workers.return_value = [worker]
     current = [worker_group]
-    check = nccl_hang_check(make_run_context(), lambda: current[0])
+    check, _ = nccl_hang_checks(make_run_context(), lambda: current[0])
     (evaluator,) = check.evaluator_creator()
     assert evaluator._workers() == [worker]
 
@@ -1872,10 +1871,9 @@ def make_timeout_detector(
     return TimeoutDetector(detector, timeout_evaluator)
 
 
-def test_nccl_hang_checks_share_the_ras_evaluator(monkeypatch):
+def test_nccl_hang_checks_share_the_ras_evaluator():
     # The RAS evaluator runs first, so the timeout check sees what it decided
     # on the same tick.
-    monkeypatch.setenv(NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR, "3")
     ras_check, timeout_check = nccl_hang_checks(make_run_context(), lambda: None)
     (ras_evaluator,) = ras_check.evaluator_creator()
     assert ras_check.evaluator_creator() == [ras_evaluator]
@@ -1885,14 +1883,34 @@ def test_nccl_hang_checks_share_the_ras_evaluator(monkeypatch):
     assert [p.probe_name() for p in timeout_check.probe_creator()] == [
         "TorchNCCLTimeoutProbe"
     ]
+    assert timeout_check.poll_interval_s == 2.0
+
+
+def test_nccl_hang_checks_config():
+    # The timeout's poll interval and the diagnostic probes are arguments, and
+    # both checks diagnose with the same probes.
+    def diagnostic_probes():
+        return [nccl_ras.StackTraceProbe()]
+
+    ras_check, timeout_check = nccl_hang_checks(
+        make_run_context(),
+        lambda: None,
+        timeout_poll_interval_s=3.0,
+        diagnostic_probes=diagnostic_probes,
+    )
     assert timeout_check.poll_interval_s == 3.0
+    (ras_evaluator,) = ras_check.evaluator_creator()
+    (timeout_evaluator,) = timeout_check.evaluator_creator()
+    assert ras_evaluator._diagnostic_probes is diagnostic_probes
+    assert timeout_evaluator._diagnostic_probes is diagnostic_probes
 
 
-@pytest.mark.parametrize("interval_s", ["0", "-2"])
-def test_invalid_timeout_poll_interval_fails_fast(monkeypatch, interval_s):
-    monkeypatch.setenv(NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR, interval_s)
-    with pytest.raises(ValueError, match=NCCL_TIMEOUT_PROBE_INTERVAL_S_ENV_VAR):
-        nccl_hang_checks(make_run_context(), lambda: None)
+@pytest.mark.parametrize("interval_s", [0.0, -2.0])
+def test_invalid_timeout_poll_interval_fails_fast(interval_s):
+    with pytest.raises(ValueError, match="poll_interval_s must be positive"):
+        nccl_hang_checks(
+            make_run_context(), lambda: None, timeout_poll_interval_s=interval_s
+        )
 
 
 def test_no_timeout_is_noop(monkeypatch, uploads):
@@ -2002,17 +2020,19 @@ def test_timeout_while_ras_confirms_the_hang_is_diagnosed_once(monkeypatch, uplo
 
 
 def test_timeout_is_diagnosed_once_ras_is_degraded(monkeypatch, uploads):
-    # The timeout needs no RAS: without it, NCCL's text report isn't fetched.
+    # The timeout needs no RAS: its diagnostics use the same probes, and
+    # NCCL's text report fails without it.
     detector = make_timeout_detector(monkeypatch, NCCL_RAS_ACTION_FAIL)
     fatal = RASQueryError("binary_not_found", "no ncclras", fatal=True)
     detector.tick(timeout_readings(), ras_poll=fatal)
-    assert detector.ras.evaluator.is_degraded
+    assert detector.ras.evaluator._is_ras_degraded
+    detector.ras.results["NCCLRASTextProbe"] = {_NODE: ProbeResult(error=fatal)}
 
     decision = detector.tick(timeout_readings(timed_out={0: "pg"}))
 
     assert isinstance(decision, Reattempt)
     assert detector.ras.diagnoses == [
-        ["FlightRecorderProbe", "NvidiaSmiProbe", "StackTraceProbe"]
+        ["FlightRecorderProbe", "NvidiaSmiProbe", "NCCLRASTextProbe", "StackTraceProbe"]
     ]
     assert uploaded_tools(uploads) == [
         nccl_ras.FLIGHT_RECORDER_TOOL,
