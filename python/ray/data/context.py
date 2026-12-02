@@ -743,8 +743,9 @@ class DataContext:
             ``ray.data.read_webdataset()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
-        small_shuffle_chunk_size: Target uncompressed size in bytes of the row-group
-            runs that ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
+        small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
+            to Arrow, of the row-group runs that
+            ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
             Contiguous row groups are coalesced up to this size; a single row group
             larger than it is shuffled on its own.
         enable_tensor_extension_casting: Whether to automatically cast NumPy ndarray
@@ -1199,6 +1200,9 @@ class DataContext:
     # Temporary: routes ``read_delta()`` through DataSourceV2 while the Delta
     # reader lands. Deleted when V2 becomes the default for Delta.
     _use_delta_datasource_v2: bool = False
+    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
+    # Iceberg DSv2 [7/15], which makes V2 the default.
+    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(

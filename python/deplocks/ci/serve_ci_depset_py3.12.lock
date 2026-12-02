@@ -794,7 +794,6 @@ dm-tree==0.1.10; python_full_version < "3.15" \
     --hash=sha256:f395390d6acfb5d39c564c8bbcaf35352a81eb2f0d34d449739039b2ef786e14
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-#   ray
 #   tensorflow-probability
 farama-notifications==0.0.4 \
     --hash=sha256:13fceff2d14314cf80703c8266462ebf3733c7d165336eee998fc58e545efd18 \
@@ -2204,7 +2203,7 @@ opt-einsum==3.4.0; python_full_version < "3.14" \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   tensorflow
-optree==0.19.0; python_full_version < "3.14" \
+optree==0.19.0 \
     --hash=sha256:0230ed9ba60fbe97ee23c000850c54308009ba51a129a1060137f329f460e42e \
     --hash=sha256:045cf112adaebc76c9c7cabde857c01babfc9fae8aa0a28d48f7c565fadf0cb9 \
     --hash=sha256:0461f796b4ade3fab519d821b0fa521f07e2af70206b76aac75fcfdc2e051fca \
@@ -2306,6 +2305,7 @@ optree==0.19.0; python_full_version < "3.14" \
 # via
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   keras
+#   ray
 orjson==3.11.8; python_full_version < "3.15" and sys_platform != "win32" \
     --hash=sha256:0022bb50f90da04b009ce32c512dc1885910daa7cb10b7b0cba4505b16db82a8 \
     --hash=sha256:003646067cc48b7fcab2ae0c562491c9b5d2cbd43f1e5f16d98fd118c5522d34 \
@@ -3934,9 +3934,7 @@ uvicorn==0.53.0 \
 #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
 #   gradio
 #   ray
-# via
-#   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-#   uvicorn
+# via uvicorn
 vine==5.1.0 \
     --hash=sha256:40fdf3c48b2cfe1c38a49e9ae2da6fda88e4794c810050a728bd7413811fb1dc \
     --hash=sha256:8b62e981d35c41049211cf62a0a1242d8c1ee9bd15bb196ce38aefd6799e61e0

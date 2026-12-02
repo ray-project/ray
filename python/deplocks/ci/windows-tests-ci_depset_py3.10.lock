@@ -974,7 +974,6 @@ dm-tree==0.1.10 ; python_full_version < '3.15' \
     --hash=sha256:f395390d6acfb5d39c564c8bbcaf35352a81eb2f0d34d449739039b2ef786e14
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
-    #   -r python/requirements.txt
     #   tensorflow-probability
 dnspython==2.8.0 ; python_full_version < '3.14' \
     --hash=sha256:01d9bbc4a2d76bf0db7c1f729812ded6d912bd318d3b1cf81d30c0f845dbf3af \
@@ -3346,7 +3345,7 @@ opt-einsum==3.4.0 ; (python_full_version < '3.14' and sys_platform != 'darwin') 
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   jax
     #   tensorflow
-optree==0.19.0 ; python_full_version < '3.12' \
+optree==0.19.0 \
     --hash=sha256:0230ed9ba60fbe97ee23c000850c54308009ba51a129a1060137f329f460e42e \
     --hash=sha256:045cf112adaebc76c9c7cabde857c01babfc9fae8aa0a28d48f7c565fadf0cb9 \
     --hash=sha256:0461f796b4ade3fab519d821b0fa521f07e2af70206b76aac75fcfdc2e051fca \
@@ -3447,6 +3446,7 @@ optree==0.19.0 ; python_full_version < '3.12' \
     --hash=sha256:ff773c852122cef6dcae68b5e252a20aaf5d2986f78e278d747e226e7829d44e
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
+    #   -r python/requirements.txt
     #   keras
 orjson==3.11.8 ; python_full_version < '3.13' and sys_platform != 'darwin' \
     --hash=sha256:0022bb50f90da04b009ce32c512dc1885910daa7cb10b7b0cba4505b16db82a8 \
@@ -4577,9 +4577,9 @@ pytest-httpserver==1.1.3 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   -r python/requirements/test-requirements.txt
-pytest-lazy-fixtures==1.1.2 \
-    --hash=sha256:14ba4154dab52066c1c4d6547cc40bbf60726445cb16f1d2dcc9485cdf38964d \
-    --hash=sha256:e04c164d2caa5a6b9c846fa7559aad2ce0980a944daf4b75579f39920ae961e4
+pytest-lazy-fixtures==1.4.1 \
+    --hash=sha256:42213af5859ea4a3c7ec86a7f9dbb43efa9b02547460bddad041e846cdcf921d \
+    --hash=sha256:8684abfd4914ea01f1e2f7b24524739344421d8f3f12286fb3100fb5681e1181
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   -r python/requirements/test-requirements.txt

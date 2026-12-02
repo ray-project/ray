@@ -1178,6 +1178,8 @@ opentelemetry-util-http==0.66b2
     #   opentelemetry-instrumentation-fastapi
 opt-einsum==3.4.0
     # via jax
+optree==0.20.0
+    # via -r python/requirements.txt
 optuna==4.1.0
     # via -r python/requirements/ml/tune-requirements.txt
 ormsgpack==1.13.0
@@ -1501,7 +1503,7 @@ pytest-forked==1.4.0
     # via -r python/requirements/test-requirements.txt
 pytest-httpserver==1.1.3
     # via -r python/requirements/test-requirements.txt
-pytest-lazy-fixtures==1.1.2
+pytest-lazy-fixtures==1.4.1
     # via -r python/requirements/test-requirements.txt
 pytest-mock==3.14.0
     # via
@@ -2019,6 +2021,7 @@ typing-extensions==4.16.0
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
+    #   optree
     #   pydantic
     #   pydantic-core
     #   pyright
