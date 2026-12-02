@@ -158,6 +158,30 @@ def test_find_partitions_duplicates():
     assert partitions[3].to_pydict() == {"value": []}  # >=3
 
 
+@pytest.mark.parametrize("first", ["arrow", "pandas"])
+def test_delegating_block_builder_converts_mixed_block_types(first):
+    import pandas as pd
+
+    from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
+
+    arrow_block = pa.table({"id": [0, 1]})
+    pandas_block = pd.DataFrame({"id": [2, 3]})
+    blocks = (
+        [arrow_block, pandas_block] if first == "arrow" else [pandas_block, arrow_block]
+    )
+
+    builder = DelegatingBlockBuilder()
+    for block in blocks:
+        builder.add_block(block)
+    result = builder.build()
+
+    # The output keeps the type of the first block added.
+    expected_type = pa.Table if first == "arrow" else pd.DataFrame
+    assert isinstance(result, expected_type)
+    expected_ids = [0, 1, 2, 3] if first == "arrow" else [2, 3, 0, 1]
+    assert BlockAccessor.for_block(result).to_pandas()["id"].tolist() == expected_ids
+
+
 if __name__ == "__main__":
     import sys
 

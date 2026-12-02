@@ -3,6 +3,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ray.data._internal.arrow_block import ArrowBlockBuilder
 from ray.data._internal.block_builder import BlockBuilder
+from ray.data._internal.table_block import TableBlockAccessor
 from ray.data.block import Block, BlockAccessor, BlockType, DataBatch
 
 
@@ -44,12 +45,14 @@ class DelegatingBlockBuilder(BlockBuilder):
             return
         if self._builder is None:
             self._builder = accessor.builder()
-        else:
-            block_type = accessor.block_type()
-            assert block_type == self._inferred_block_type, (
-                block_type,
-                self._inferred_block_type,
+        elif accessor.block_type() != self._inferred_block_type:
+            # A dataset can mix block types, e.g. after a union of
+            # `from_pandas` (Pandas blocks) with Arrow-backed data. Convert the
+            # block to the type of the blocks already added.
+            block = TableBlockAccessor.try_convert_block_type(
+                block, self._inferred_block_type
             )
+            accessor = BlockAccessor.for_block(block)
 
         self._builder.add_block(accessor.to_block())
 
