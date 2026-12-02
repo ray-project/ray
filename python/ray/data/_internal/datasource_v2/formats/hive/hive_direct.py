@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 import pyarrow as pa
 import pyarrow.dataset as pds
 
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.datasource_v2.common.file_reader import FileFormat
 from ray.data._internal.datasource_v2.common.listing_utils import sample_files
 from ray.data._internal.datasource_v2.common.schema_inference import (
@@ -723,16 +724,11 @@ class _HiveOrcFileReader(OrcFileReader):
         # The physical scan doesn't yet expose the Hive names used by predicates.
         kwargs.update(columns=projection, filter=None)
         scanner = fragment.scanner(schema=pa.schema(fields), **kwargs)
-        predicate = (
-            self._predicate.to_pyarrow(schema=schema)
-            if self._predicate is not None
-            else None
-        )
         for tagged in scanner.scan_batches():
             table = pa.Table.from_batches([tagged.record_batch])
             raise_on_pickle_object_columns(table)
-            if predicate is not None:
-                table = table.filter(predicate)
+            if self._predicate is not None:
+                table = ArrowBlockAccessor(table).filter(self._predicate)
             yield table
 
 

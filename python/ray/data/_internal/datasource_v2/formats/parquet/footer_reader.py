@@ -92,9 +92,11 @@ _FLOAT16_LOGICAL_TYPE = "FLOAT16"
 
 
 def _is_stored_as_read(
-    expr: "Expr", physical_schema: pa.Schema, read_schema: pa.Schema
+    expr: "Expr", physical_schema: pa.Schema, read_schema: pa.Schema | None
 ) -> bool:
     """Whether the file stores every column of ``expr`` at the read's type."""
+    if read_schema is None:
+        return False
     return all(
         physical_schema.get_field_index(name) != -1
         and read_schema.get_field_index(name) != -1
@@ -324,13 +326,7 @@ class FooterReader:
                 )
         physical = split.data_predicate
         logical_schema = self.logical_schema
-        read_schema = self._read_schema
-        physical_schema = (
-            schema.to_arrow_schema()
-            if logical_schema is not None
-            or (self._has_arithmetic and read_schema is not None)
-            else None
-        )
+        physical_schema = schema.to_arrow_schema()
         if physical is not None and self._has_arithmetic:
             # Arithmetic prunes a file only when the file stores the columns at
             # the types the read computes with: a wider read changes the result.
@@ -340,23 +336,17 @@ class FooterReader:
                 for conjunct in conjuncts
                 if not has_column_arithmetic(expr=conjunct)
                 or (
-                    physical_schema is not None
-                    and read_schema is not None
-                    and _is_stored_as_read(
+                    _is_stored_as_read(
                         expr=conjunct,
                         physical_schema=physical_schema,
-                        read_schema=read_schema,
+                        read_schema=self._read_schema,
                     )
                     and conjunct._is_pyarrow_convertible(schema=physical_schema)
                 )
             ]
             complete = complete and len(typed) == len(conjuncts)
             physical = _combine_predicate_chain(typed, Operation.AND)
-        if (
-            physical is not None
-            and logical_schema is not None
-            and physical_schema is not None
-        ):
+        if physical is not None and logical_schema is not None:
             unsafe = {
                 name
                 for name in get_column_references(physical)

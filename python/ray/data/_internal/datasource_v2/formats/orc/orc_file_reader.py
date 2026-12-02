@@ -12,6 +12,9 @@ from ray.data._internal.datasource_v2.common.file_reader import (
     FileFormat,
     FileReader,
 )
+from ray.data._internal.datasource_v2.common.partitioning_utils import (
+    _evaluate_path_predicate,
+)
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
 )
@@ -176,38 +179,26 @@ class OrcFileReader(FileReader):
 
         data_predicate = self._predicate
         residual_predicate = None
-        partition_matches = True
         if self._predicate is not None:
             split = _split_predicate_by_columns(self._predicate, set(partitions))
             data_predicate = split.data_predicate
             residual_predicate = split.residual_predicate
-            if split.partition_predicate is not None:
-                # Compare the same typed values that will appear in the output.
-                # A missing directory key stays a data predicate, so root-file
-                # values and logical nulls cannot be pruned by a path guess.
-                partition_columns = set(
-                    get_column_references(split.partition_predicate)
+            # Compare the same typed values that will appear in the output.
+            # A missing directory key stays a data predicate, so root-file
+            # values and logical nulls cannot be pruned by a path guess.
+            if split.partition_predicate is not None and (
+                _evaluate_path_predicate(
+                    split.partition_predicate,
+                    partitions,
+                    self._schema,
+                    path=fragment.path,
                 )
-                partition_table = pa.table(
-                    {
-                        name: self._broadcast_partition_value(name, value, 1)
-                        for name, value in partitions.items()
-                        if name in partition_columns
-                    }
-                )
-                # Ray's evaluator, so ``/`` divides integers as floats.
-                partition_matches = (
-                    ArrowBlockAccessor(partition_table)
-                    .filter(split.partition_predicate)
-                    .num_rows
-                    > 0
-                )
+                is False
+            ):
+                return
 
         # The shared kwargs are also used by concurrent fragment reads.
         scan_kwargs = dict(scanner_kwargs)
-
-        if not partition_matches:
-            return
 
         required_names = set(required_columns)
         # Partition fields come from the path, so only read physical columns.
@@ -231,18 +222,13 @@ class OrcFileReader(FileReader):
         )
         raise_on_pickle_object_columns(pa.Table.from_batches([], schema=decoded_schema))
         scanner = fragment.scanner(**scan_kwargs, schema=file_schema)
-        residual_filter = (
-            residual_predicate.to_pyarrow(schema=schema)
-            if residual_predicate is not None
-            else None
-        )
         for tagged in scanner.scan_batches():
             table = pa.Table.from_batches([tagged.record_batch])
             table = self._apply_partition_values(
                 table, partitions, required_columns=required_names
             )
-            if residual_filter is not None:
-                table = table.filter(residual_filter)
+            if residual_predicate is not None:
+                table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
 
     @override
