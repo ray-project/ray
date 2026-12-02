@@ -14,7 +14,6 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import (
-    Any,
     Dict,
     Iterable,
     Iterator,
@@ -173,6 +172,22 @@ class _NodeFile(NamedTuple):
     prefix: str
 
 
+class _NodeTable(TypedDict):
+    """One input's node files and committed attempts, folded from its map
+    handles by the regroup. One object per input, shared by every reducer of
+    the input; ``_partition_input`` picks one partition out of it."""
+
+    # Node file -> [P] sizes of its partition files: the end of the last
+    # committed record in ``{prefix}_p{p}.shf``, 0 when it has none.
+    sizes_by_node: Dict[_NodeFile, "np.ndarray"]
+    # map id -> attempt token of the attempt whose handle arrived; the
+    # reducer keeps only records carrying it.
+    committed_token_by_map_id: Dict[int, int]
+    # Schema from the lowest map id that saw rows; types an empty
+    # partition's output. None when no map task saw a row.
+    schema: Optional["pa.Schema"]
+
+
 class _Endpoint(NamedTuple):
     """A file server's Flight endpoint. ``host``/``port`` are where to connect;
     ``incarnation`` identifies the server process so a restart is detectable."""
@@ -292,7 +307,9 @@ def _append_record(
     finally:
         os.close(fd)
     if written != size:
-        raise RuntimeError(f"short write to {path}: {written} of {size} bytes")
+        raise RuntimeError(
+            f"short write to {path}: {written} of {size} bytes (disk full?)"
+        )
     return end - size, size
 
 
@@ -309,14 +326,17 @@ def _decode_records(
     - A record is kept iff ``committed_token_by_map_id[map_id]`` equals its
       attempt token. A committed record is whole: its writer's ``writev``
       returned in full before the handle reached the driver.
-    - Any other record is a dead attempt's and is skipped. Its header is
-      trusted only if a record header (or the region end) sits where it
-      says the record ends; otherwise the writer was killed mid-append and
-      the next record is found by scanning for the magic, so a torn record
-      costs one scan of its bytes and nothing else.
-    - A committed record running past the region, a position that holds no
-      header, or a torn record with nothing after it raises: the file is
-      corrupt beyond what a dead attempt explains.
+    - Everything else is a dead attempt's record, whole or cut at any byte
+      by a kill, header included. Its header is never trusted (a cut
+      record's claimed end can land on a later header by coincidence and
+      hide a committed record behind it), so the next header is found by
+      scanning for the magic from the next byte on; a dead record costs
+      one scan of its bytes and nothing else.
+    - A committed record running past the region, or bytes with no header
+      after them, raise: the file is corrupt beyond what a dead attempt
+      explains. Bytes that start no header are read as a cut record, so a
+      committed record whose header was overwritten is skipped, not
+      reported.
     """
     out: List[Tuple[int, pa.Table]] = []
     pos, end = base, base + size
@@ -327,10 +347,11 @@ def _decode_records(
         magic, length, map_id, attempt_token = _RECORD_HEADER.unpack(
             os.pread(fd, header_size, pos)
         )
-        if magic != _RECORD_MAGIC:
-            raise RuntimeError(f"no record header at {pos}")
-        record_end = pos + header_size + length
-        if committed_token_by_map_id.get(map_id) == attempt_token:
+        if (
+            magic == _RECORD_MAGIC
+            and committed_token_by_map_id.get(map_id) == attempt_token
+        ):
+            record_end = pos + header_size + length
             if record_end > end:
                 raise RuntimeError(
                     f"torn record at {pos}: {length} bytes run past region end {end}"
@@ -338,34 +359,22 @@ def _decode_records(
             ipc_buf = os.pread(fd, length, pos + header_size)
             out.append((map_id, _read_ipc(ipc_buf, compression)))
             pos = record_end
-        elif _is_record_boundary(fd, record_end, end):
-            pos = record_end
-        else:
-            next_pos = _scan_for_header(fd, pos + header_size, end)
-            if next_pos is None:
-                raise RuntimeError(
-                    f"torn record at {pos}: no record follows it before {end}"
-                )
-            pos = next_pos
+            continue
+        next_pos = _scan_for_header(fd, pos + 1, end)
+        if next_pos is None:
+            raise RuntimeError(
+                f"torn record at {pos}: no record follows it before {end}"
+            )
+        pos = next_pos
     return out
 
 
-def _is_record_boundary(fd: int, pos: int, end: int) -> bool:
-    """Return True if ``pos`` is the region end or starts a record header."""
-    if pos == end:
-        return True
-    if pos > end:
-        return False
-    return os.pread(fd, len(_RECORD_MAGIC), pos) == _RECORD_MAGIC
-
-
 def _scan_for_header(fd: int, start: int, end: int) -> Optional[int]:
-    """Return the offset of the first record header in ``[start, end)``, or
-    None.
+    """Return the offset of the first magic in ``[start, end)`` with room
+    for a whole header after it, or None.
 
-    A hit counts only if the record it starts ends at another header or at
-    the region end, so a magic that happens to occur inside a torn record's
-    payload (or a second torn record) is passed over.
+    A magic inside a dead record's payload is returned too: the caller
+    reads a garbage header there, finds it uncommitted, and scans on.
     """
     magic_len = len(_RECORD_MAGIC)
     header_size = _RECORD_HEADER.size
@@ -373,15 +382,9 @@ def _scan_for_header(fd: int, start: int, end: int) -> Optional[int]:
     while pos + header_size <= end:
         chunk = os.pread(fd, min(_SCAN_CHUNK, end - pos), pos)
         hit = chunk.find(_RECORD_MAGIC)
-        while hit >= 0:
+        if hit >= 0:
             candidate = pos + hit
-            if candidate + header_size <= end:
-                _, length, _, _ = _RECORD_HEADER.unpack(
-                    os.pread(fd, header_size, candidate)
-                )
-                if _is_record_boundary(fd, candidate + header_size + length, end):
-                    return candidate
-            hit = chunk.find(_RECORD_MAGIC, hit + 1)
+            return candidate if candidate + header_size <= end else None
         if len(chunk) < magic_len:
             break
         # Overlap so a magic straddling two reads is still found.
@@ -906,17 +909,10 @@ class _PartitionInput(NamedTuple):
     schema: Optional[pa.Schema]
 
 
-def _partition_input(table: Dict[str, Any], partition_id: int) -> _PartitionInput:
-    """Pick ``partition_id`` out of an input's node table: its sources,
-    committed attempts and schema.
-
-    The table is one object per input, shared by every partition.
-    ``sizes_by_node`` maps each node's ``_NodeFile`` to a ``[P]`` array, the
-    size of its ``{prefix}_p{p}.shf`` up to the last committed record;
-    ``committed_token_by_map_id`` maps map id to the committed attempt
-    token. A node whose size for ``p`` is 0 wrote nothing for it and gets
-    no source.
-    """
+def _partition_input(table: _NodeTable, partition_id: int) -> _PartitionInput:
+    """Pick ``partition_id`` out of an input's node table: one source per
+    node whose file for the partition is non-empty (read whole, up to the
+    committed size), the committed attempt tokens and the schema."""
     sources: List[_SourceRef] = []
     for node, sizes in table["sizes_by_node"].items():
         size = int(sizes[partition_id])
@@ -931,9 +927,7 @@ def _partition_input(table: Dict[str, Any], partition_id: int) -> _PartitionInpu
                 ),
             )
         )
-    return _PartitionInput(
-        sources, table["committed_token_by_map_id"], table.get("schema")
-    )
+    return _PartitionInput(sources, table["committed_token_by_map_id"], table["schema"])
 
 
 def _group_by_server(sources: List[_SourceRef]) -> List[_NodeGroup]:

@@ -32,6 +32,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     ShuffleHandle,
     _file_server_name,
     _NodeFile,
+    _NodeTable,
     disk_shuffle_dirs,
     handle_from_block,
     teardown_disk_shuffle,
@@ -244,11 +245,11 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         """
         tables = [
             ray.put(
-                {
-                    "sizes_by_node": sizes_by_node,
-                    "committed_token_by_map_id": committed_token_by_map_id,
-                    "schema": schema,
-                }
+                _NodeTable(
+                    sizes_by_node=sizes_by_node,
+                    committed_token_by_map_id=committed_token_by_map_id,
+                    schema=schema,
+                )
             )
             for sizes_by_node, committed_token_by_map_id, schema in zip(
                 self._sizes_by_node_by_input,
@@ -479,8 +480,8 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         return True
 
     def _submit_reduce_task(self, partition_id: int, refs: RefBundle) -> None:
-        # One entry per input, each a ref to that input's handle list.
-        handles_refs = [entry.ref for entry in refs.blocks]
+        # One entry per input, each a ref to that input's node table.
+        table_refs = [entry.ref for entry in refs.blocks]
         estimated_bytes = sum((m.size_bytes or 0) for m in refs.metadata)
         reduce_options = self._reduce_task_remote_args(
             int(estimated_bytes * self._peak_memory_multiplier)
@@ -506,7 +507,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             map_task_context.kwargs.update(self._fused_output_map_task_kwargs)
 
         block_gen = _disk_shuffle_reduce_task.options(**reduce_options).remote(
-            *handles_refs,  # pyrefly: ignore[bad-argument-type]
+            *table_refs,  # pyrefly: ignore[bad-argument-type]
             partition_id=partition_id,
             reduce_fn=self._reduce_fn,
             fetch_threads=self._fetch_threads,

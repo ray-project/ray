@@ -39,6 +39,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _make_flight_server,
     _NodeFile,
     _NodeGroup,
+    _NodeTable,
     _order_by_map_id,
     _partition_input,
     _PartitionWriter,
@@ -740,12 +741,14 @@ def test_decode_records_never_reads_partial_record_past_committed_end(tmp_path):
         os.close(fd)
 
 
-def test_decode_records_skips_torn_record_in_the_middle(tmp_path):
-    """A writer killed mid-append leaves a record whose header claims the
-    full length but whose payload stops short, with later records appended
-    after it. The reducer must not trust that header: it scans for the next
-    magic, passing over a magic that occurs inside the torn payload, and a
-    dead attempt's whole record is skipped by its header alone."""
+@pytest.mark.parametrize("header_cut", [1, 7, 8, 20, 31])
+def test_decode_records_skips_torn_record_in_the_middle(tmp_path, header_cut):
+    """A writer killed mid-append leaves a prefix of its record, cut inside
+    the payload or inside the 32-byte header itself, with later records
+    appended after it. The reducer must not trust what it reads there: it
+    scans for the next magic from the next byte on, passing over a magic
+    that occurs inside a torn payload, and skips a dead attempt's whole
+    record the same way. No committed record may be skipped."""
     import pyarrow as pa
 
     path = str(tmp_path / "node_p0.shf")
@@ -756,11 +759,14 @@ def test_decode_records_skips_torn_record_in_the_middle(tmp_path):
         )
 
     record(0, 10, "a")
-    # Map 1, attempt 20: killed mid-write. Uncompressed so the magic planted
-    # in the payload lands in the file verbatim, as a false lead for the scan.
+    # Map 1, attempt 19: killed ``header_cut`` bytes into its header.
     frame = _encode_shard(
         pa.table({"v": [_RECORD_MAGIC.decode("latin-1") * 4]}), "none"
     )
+    with open(path, "ab") as f:
+        f.write(_RECORD_HEADER.pack(_RECORD_MAGIC, frame.size, 1, 19)[:header_cut])
+    # Map 1, attempt 20: killed mid-payload. Uncompressed so the magic planted
+    # in the payload lands in the file verbatim, as a false lead for the scan.
     with open(path, "ab") as f:
         f.write(_RECORD_HEADER.pack(_RECORD_MAGIC, frame.size, 1, 20))
         f.write(frame.to_pybytes()[: frame.size - 16])
@@ -781,23 +787,55 @@ def test_decode_records_skips_torn_record_in_the_middle(tmp_path):
     ]
 
 
+def test_decode_records_does_not_trust_dead_record_length(tmp_path):
+    """A cut dead record whose header claims a length that, by coincidence,
+    ends exactly where a later record starts must not be skipped by that
+    length: the committed record between would be lost. The reader scans
+    from the next byte instead."""
+    import pyarrow as pa
+
+    path = str(tmp_path / "node_p0.shf")
+    frame_b = _encode_shard(pa.table({"v": ["b"]}), "none")
+    cut_payload = 100
+    # Dead attempt of map 0: header + 100 payload bytes, claiming a length
+    # that lands on the start of map 0's retry, right after map 1's record.
+    claimed = cut_payload + _RECORD_HEADER.size + frame_b.size
+    with open(path, "ab") as f:
+        f.write(_RECORD_HEADER.pack(_RECORD_MAGIC, claimed, 0, 10))
+        f.write(b"x" * cut_payload)
+    _append_record(path, 1, 20, frame_b)
+    _append_record(path, 0, 11, _encode_shard(pa.table({"v": ["a"]}), "none"))
+
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        records = _decode_records(fd, 0, os.path.getsize(path), {0: 11, 1: 20}, "none")
+    finally:
+        os.close(fd)
+    assert [(m, t.column("v").to_pylist()) for m, t in records] == [
+        (1, ["b"]),
+        (0, ["a"]),
+    ]
+
+
 def test_partition_input():
     """One source per node with records for this partition, naming the node
     file of that partition and its whole size; empty files are skipped."""
     import numpy as np
+    import pyarrow as pa
 
     sizes_a = np.zeros(8, dtype=np.int64)
     sizes_a[7] = 26
-    table = {
-        "sizes_by_node": {
+    schema = pa.schema([("v", pa.int64())])
+    table = _NodeTable(
+        sizes_by_node={
             _NodeFile("s", "node-1", "/a/node"): sizes_a,
             _NodeFile("s", "node-2", "/b/node"): np.zeros(8, dtype=np.int64),
         },
-        "committed_token_by_map_id": {0: 5, 1: 6},
-        "schema": "schema",
-    }
+        committed_token_by_map_id={0: 5, 1: 6},
+        schema=schema,
+    )
     inp = _partition_input(table, partition_id=7)
-    assert inp.schema == "schema"
+    assert inp.schema == schema
     assert inp.committed_token_by_map_id == {0: 5, 1: 6}
     assert [(s.node_id, s.file.path, s.file.ranges) for s in inp.sources] == [
         ("node-1", "/a/node_p7.shf", [(0, 26)]),

@@ -6,7 +6,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import (
     Any,
-    Dict,
     Generator,
     Iterable,
     Iterator,
@@ -33,6 +32,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _fetch_from_file_server,
     _group_by_server,
     _is_disk_exhausted,
+    _NodeTable,
     _order_by_map_id,
     _partition_input,
     _PartitionWriter,
@@ -224,7 +224,7 @@ class DiskShuffleWriteFn:
 
 @ray.remote  # pyrefly: ignore[no-matching-overload]
 def _disk_shuffle_reduce_task(
-    *tables_by_input: Dict[str, Any],
+    *tables_by_input: _NodeTable,
     partition_id: int,
     reduce_fn: ReduceFn,
     fetch_threads: int,
