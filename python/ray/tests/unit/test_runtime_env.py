@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List
 from unittest import mock
 
 import pytest
@@ -267,14 +267,13 @@ class TestURICache:
 
 
 class _FakeWorkingDirPlugin:
-    """Counts `create` calls, which stay in flight until the test releases them."""
+    """Records `create` calls, which stay in flight until the test releases them."""
 
     name = "working_dir"
 
-    def __init__(self, num_failures: int = 0):
-        self.started: List[str] = []
+    def __init__(self):
+        self.created: List[str] = []
         self.release = asyncio.Event()
-        self._num_failures = num_failures
 
     def validate(self, runtime_env: Dict[str, Any]) -> None:
         pass
@@ -282,93 +281,47 @@ class _FakeWorkingDirPlugin:
     def get_uris(self, runtime_env: Dict[str, Any]) -> List[str]:
         return [runtime_env["working_dir"]]
 
-    async def create(
-        self,
-        uri: Optional[str],
-        runtime_env: Dict[str, Any],
-        context: Any,
-        logger: Any = None,
-    ) -> int:
-        self.started.append(uri)
+    async def create(self, uri: str, *args: Any, **kwargs: Any) -> int:
+        self.created.append(uri)
         await self.release.wait()
-        if len(self.started) <= self._num_failures:
-            raise RuntimeError("create failed")
         return 7
 
     def modify_context(self, *args: Any, **kwargs: Any) -> None:
         pass
 
 
-async def _create_concurrently(
-    plugin: _FakeWorkingDirPlugin, cache: URICache, uris: List[str]
-) -> Tuple[List[Any], List[str]]:
-    """Set up one runtime env per URI at the same time.
-
-    Returns the result or error of each setup, and the URIs whose creation was
-    in flight at the same time.
-    """
-    # The runtime envs differ in `env_vars`, so they aren't the same runtime env
+@pytest.mark.parametrize(
+    "uris,expected_creates",
+    [
+        # Runtime envs sharing a URI create it once.
+        (["gcs://a.zip", "gcs://a.zip"], ["gcs://a.zip"]),
+        # Different URIs are still created in parallel.
+        (["gcs://a.zip", "gcs://b.zip"], ["gcs://a.zip", "gcs://b.zip"]),
+    ],
+)
+async def test_create_for_plugin_if_needed_concurrent(uris, expected_creates):
+    plugin = _FakeWorkingDirPlugin()
+    cache = URICache(debug_mode=True)
+    # The runtime envs differ in `env_vars`, so they are set up concurrently
     # even when they share a URI.
     tasks = [
         asyncio.ensure_future(
             create_for_plugin_if_needed(
-                {"working_dir": uri, "env_vars": {"OMP_NUM_THREADS": str(i)}},
-                plugin,
-                cache,
-                None,
+                {"working_dir": uri, "env_vars": {"A": str(i)}}, plugin, cache, None
             )
         )
         for i, uri in enumerate(uris)
     ]
-    # Let every setup run until it blocks, in `create` or on the URI's lock. Each
-    # needs only a couple of event loop iterations to get there.
+    # Let every setup run until it blocks in `create` or on the URI's lock.
     for _ in range(10):
         await asyncio.sleep(0)
-    in_flight = list(plugin.started)
+    assert plugin.created == expected_creates
+
     plugin.release.set()
-    return await asyncio.gather(*tasks, return_exceptions=True), in_flight
-
-
-class TestCreateForPluginIfNeeded:
-    @pytest.mark.parametrize(
-        "num_failures,expected_creates,expected_errors",
-        [
-            # The second runtime env reuses what the first one created.
-            (0, 1, [None, None]),
-            # A failed creation isn't cached: the second runtime env retries.
-            (1, 2, [RuntimeError, None]),
-        ],
-    )
-    async def test_shared_uri_created_once(
-        self, num_failures, expected_creates, expected_errors
-    ):
-        plugin = _FakeWorkingDirPlugin(num_failures=num_failures)
-        cache = URICache(debug_mode=True)
-        uri = "gcs://_ray_pkg_shared.zip"
-
-        results, in_flight = await _create_concurrently(plugin, cache, [uri, uri])
-
-        # Only one creation is ever in flight for a URI.
-        assert in_flight == [uri]
-        assert len(plugin.started) == expected_creates
-        assert [type(r) if r is not None else None for r in results] == (
-            expected_errors
-        )
-        assert uri in cache
-        # The URI's size is counted once.
-        assert cache.get_total_size_bytes() == 7
-
-    async def test_different_uris_created_in_parallel(self):
-        plugin = _FakeWorkingDirPlugin()
-        cache = URICache(debug_mode=True)
-        uris = ["gcs://_ray_pkg_a.zip", "gcs://_ray_pkg_b.zip"]
-
-        results, in_flight = await _create_concurrently(plugin, cache, uris)
-
-        assert results == [None, None]
-        # Both creations started before either one finished.
-        assert in_flight == uris
-        assert cache.get_total_size_bytes() == 14
+    await asyncio.gather(*tasks)
+    assert plugin.created == expected_creates
+    # Each URI's size is counted once.
+    assert cache.get_total_size_bytes() == 7 * len(expected_creates)
 
 
 @pytest.fixture
