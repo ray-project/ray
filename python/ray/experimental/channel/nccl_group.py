@@ -205,35 +205,19 @@ class _NcclGroup(Communicator):
         assert allocator is not None, "NCCL group requires a tensor allocator"
         buf = allocator(shape, dtype)
 
-        if self._use_communication_streams:
-            # We observed that if all recv/compute/send operations run on GPU,
-            # since there is no synchronization, the CPU execution loop may be
-            # far ahead of the GPU operations and lead to runtime failures.
-            # To avoid that, we synchronize on the recv stream.
-            # TODO(rui): find a better approach
-            self._recv_stream.synchronize()
+        self._comm.recv(
+            self.nccl_util.get_tensor_ptr(buf),
+            buf.numel(),
+            self.nccl_util.get_nccl_tensor_dtype(buf),
+            peer_rank,
+            self._recv_stream.cuda_stream,
+        )
 
-            self._comm.recv(
-                self.nccl_util.get_tensor_ptr(buf),
-                buf.numel(),
-                self.nccl_util.get_nccl_tensor_dtype(buf),
-                peer_rank,
-                self._recv_stream.cuda_stream,
-            )
-        else:
-            self._comm.recv(
-                self.nccl_util.get_tensor_ptr(buf),
-                buf.numel(),
-                self.nccl_util.get_nccl_tensor_dtype(buf),
-                peer_rank,
-                self._recv_stream.cuda_stream,
-            )
-
-            # Buffer values are undefined if NCCL ops are aborted. Therefore, we
-            # need to synchronize here and check that the channel is still open to
-            # ensure that the receive buffer is valid.
-            # TODO(swang): Avoid CUDA synchronization.
-            self._cuda_stream.synchronize()
+        # Buffer values are undefined if NCCL ops are aborted. Therefore, we
+        # need to synchronize here and check that the channel is still open to
+        # ensure that the receive buffer is valid.
+        # TODO(swang): Avoid CUDA synchronization.
+        self._recv_stream.synchronize()
 
         if self._closed:
             raise RayChannelError("NCCL group has been destroyed.")

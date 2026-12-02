@@ -9,11 +9,13 @@ import torch
 import ray
 import ray.cluster_utils
 from ray._private.test_utils import get_actor_node_id
+from ray.experimental.channel.accelerator_context import AcceleratorContext
 from ray.experimental.channel.conftest import (
     Barrier,
     TracedChannel,
     start_nccl_mock,
 )
+from ray.experimental.channel.nccl_group import _NcclGroup
 from ray.experimental.channel.torch_tensor_accelerator_channel import (
     _init_communicator,
 )
@@ -514,6 +516,134 @@ def test_direct_return_with_cpu_data_channel(ray_start_cluster):
         AssertionError, match="CPU channel should be None if direct return is enabled"
     ):
         ray.get(chan_ref)
+
+
+@ray.remote(num_cpus=0, num_gpus=1)
+class NcclGroupWorker:
+    def __init__(self):
+        self.nccl_group = None
+
+    def init_group(
+        self,
+        world_size: int,
+        comm_id: tuple,
+        rank: int,
+        actor_handles: List[ray.actor.ActorHandle],
+        use_communication_streams: bool,
+    ):
+        device = AcceleratorContext.get().get_accelerator_devices()[0]
+        torch.cuda.set_device(device)
+        self.nccl_group = _NcclGroup(
+            world_size=world_size,
+            comm_id=comm_id,
+            rank=rank,
+            actor_handles=actor_handles,
+            cuda_stream=torch.cuda.current_stream(),
+            use_communication_streams=use_communication_streams,
+        )
+
+    def send(self, val: float, shape: Tuple[int, ...], peer_rank: int):
+        device = AcceleratorContext.get().get_accelerator_devices()[0]
+        tensor = torch.full(shape, val, dtype=torch.float32, device=device)
+        self.nccl_group.send(tensor, peer_rank)
+
+    def recv_and_consume(
+        self,
+        shape: Tuple[int, ...],
+        peer_rank: int,
+        expected_val: float = 33.0,
+        canary_val: float = -1.0,
+    ) -> bool:
+        device = AcceleratorContext.get().get_accelerator_devices()[0]
+
+        # Allocate buffer pre-populated with a canary value.
+        # If recv returns before NCCL completion, reading the buffer
+        # will yield the stale canary value.
+        def canary_allocator(alloc_shape, alloc_dtype):
+            buf = torch.full(
+                alloc_shape,
+                canary_val,
+                dtype=alloc_dtype,
+                device=device,
+            )
+            torch.cuda.current_stream().synchronize()
+            return buf
+
+        buf = self.nccl_group.recv(
+            shape=shape,
+            dtype=torch.float32,
+            peer_rank=peer_rank,
+            allocator=canary_allocator,
+        )
+        # Immediately consume/clone the buffer on the caller's current stream
+        consumed = buf.clone()
+        return bool(torch.all(consumed == expected_val).item())
+
+    def destroy(self):
+        if self.nccl_group is not None:
+            self.nccl_group.destroy()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+    reason="Requires at least 2 CUDA GPUs",
+)
+@pytest.mark.parametrize("use_communication_streams", [True, False])
+@pytest.mark.parametrize(
+    "ray_start_cluster",
+    [
+        {
+            "num_cpus": 2,
+            "num_gpus": 2,
+            "num_nodes": 1,
+        }
+    ],
+    indirect=True,
+)
+def test_nccl_group_recv_synchronization(ray_start_cluster, use_communication_streams):
+    """
+    Test that _NcclGroup.recv() properly synchronizes the receive stream so that
+    immediately consuming the returned buffer on the caller's stream reads fresh data
+    rather than stale buffer contents, both with and without communication streams.
+    """
+    sender = NcclGroupWorker.remote()
+    receiver = NcclGroupWorker.remote()
+    actors = [sender, receiver]
+
+    comm_id = _NcclGroup.generate_communicator_id()
+
+    try:
+        ray.get(
+            [
+                sender.init_group.remote(
+                    2, comm_id, 0, actors, use_communication_streams
+                ),
+                receiver.init_group.remote(
+                    2, comm_id, 1, actors, use_communication_streams
+                ),
+            ]
+        )
+
+        shape = (1000, 1000)
+        expected_values = [33.0, 34.0, 35.0, 36.0, 37.0]
+        canary_values = [-1.0, -2.0, -3.0, -4.0, -5.0]
+
+        for expected_val, canary_val in zip(expected_values, canary_values):
+            send_ref = sender.send.remote(expected_val, shape, peer_rank=1)
+            recv_ref = receiver.recv_and_consume.remote(
+                shape,
+                peer_rank=0,
+                expected_val=expected_val,
+                canary_val=canary_val,
+            )
+
+            success = ray.get(recv_ref)
+            ray.get(send_ref)
+            assert (
+                success
+            ), f"Stale buffer read detected for expected value {expected_val}: buffer was consumed before receive finished"
+    finally:
+        ray.get([sender.destroy.remote(), receiver.destroy.remote()])
 
 
 if __name__ == "__main__":
