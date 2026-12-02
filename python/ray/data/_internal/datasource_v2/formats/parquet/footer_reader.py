@@ -246,7 +246,7 @@ _FLOAT_PHYSICAL_TYPES = frozenset({"FLOAT", "DOUBLE"})
 _FLOAT16_LOGICAL_TYPE = "FLOAT16"
 
 
-def _is_stored_as_read(
+def _read_schema_matches_physical_schema(
     expr: "Expr", physical_schema: pa.Schema, read_schema: pa.Schema | None
 ) -> bool:
     """Whether the file stores every column of ``expr`` at the read's type."""
@@ -697,7 +697,7 @@ class FooterReader:
                 for conjunct in conjuncts
                 if not has_column_arithmetic(expr=conjunct)
                 or (
-                    _is_stored_as_read(
+                    _read_schema_matches_physical_schema(
                         expr=conjunct,
                         physical_schema=physical_schema,
                         read_schema=self._arithmetic_schema,
