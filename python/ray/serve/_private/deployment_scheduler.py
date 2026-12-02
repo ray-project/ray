@@ -2290,12 +2290,8 @@ class DeploymentScheduler:
             scheduling_request,
             default_scheduling_strategy="DEFAULT",
             target_node_id=info.target_node_id,
-            label_selector_chain=(
-                None
-                if scheduling_request.placement_group_bundles is not None
-                else self._pinned_selector_chain(
-                    scheduling_request, info.target_node_id
-                )
+            label_selector_chain=self._pinned_selector_chain(
+                scheduling_request, info.target_node_id
             ),
         ):
             return True, None
@@ -2306,12 +2302,17 @@ class DeploymentScheduler:
     def _pinned_selector_chain(
         scheduling_request: ReplicaSchedulingRequest, node_id: str
     ) -> List[Dict[str, str]]:
-        """The replica's selector and fallbacks, each pinned to one node."""
-        options = scheduling_request.actor_options
-        own_selectors = [options.get("label_selector") or {}] + [
-            fallback.get("label_selector") or {}
-            for fallback in options.get("fallback_strategy") or []
-        ]
+        """The replica's selectors, or a group's bundle 0 one, pinned to one node."""
+        if scheduling_request.placement_group_bundles is not None:
+            own_selectors = [
+                (scheduling_request.placement_group_bundle_label_selector or [{}])[0]
+            ]
+        else:
+            options = scheduling_request.actor_options
+            own_selectors = [options.get("label_selector") or {}] + [
+                fallback.get("label_selector") or {}
+                for fallback in options.get("fallback_strategy") or []
+            ]
         chain: List[Dict[str, str]] = []
         for own_selector in own_selectors:
             selector = merge_selectors([own_selector, {RAY_NODE_ID_LABEL: node_id}])
@@ -2387,7 +2388,7 @@ class DeploymentScheduler:
             not info.rules
             or info.is_gang
             or info.pins_replicas
-            or info.placement_group_bundles is not None
+            or info.is_non_strict_pack_pg()
         ):
             return None
         placement_candidates = self._get_deployment_placement_candidates(info)
@@ -2634,11 +2635,14 @@ class DeploymentScheduler:
     def get_node_to_compact(
         self, allow_new_compaction: bool
     ) -> Optional[Tuple[str, float]]:
-        if not self._use_pack_strategy():
+        if not self._use_pack_strategy() or any(
+            d.is_non_strict_pack_pg() for d in self._deployments.values()
+        ):
             if self._compacting_node:
                 logger.info(
                     f"Canceling compaction of {self._compacting_node.target_node_id} "
-                    "because pack scheduling is no longer in effect."
+                    "because pack scheduling is off or a deployment uses a "
+                    "placement group other than STRICT_PACK."
                 )
                 self._compacting_node = None
             return None
@@ -2688,8 +2692,6 @@ class DeploymentScheduler:
         `view` must already leave the replica out of its deployment's layout.
         """
         deployment = self._deployments[replica_id.deployment_id]
-        if deployment.is_non_strict_pack_pg():
-            return None
         placement_candidates = self._get_deployment_placement_candidates(deployment)
         if placement_candidates is None:
             return None

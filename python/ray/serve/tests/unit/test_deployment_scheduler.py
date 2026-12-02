@@ -3621,7 +3621,7 @@ def test_tie_break_ignores_node_labels_and_memory_jitter():
 @pytest.mark.skipif(
     not RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY, reason="Needs pack strategy."
 )
-def test_loose_placement_groups_keep_pack_and_compaction_on():
+def test_loose_placement_groups_keep_pack_on_and_compaction_off():
     d_id = DeploymentID(name="deployment1")
     pg_id = DeploymentID(name="pg")
     cluster_node_info_cache = MockClusterNodeInfoCache()
@@ -3639,14 +3639,16 @@ def test_loose_placement_groups_keep_pack_and_compaction_on():
         pg_id,
         rconfig(
             ray_actor_options={"num_cpus": 0},
-            placement_group_bundles=[{"CPU": 1}],
-            placement_group_strategy="PACK",
+            placement_group_bundles=[{"CPU": 1}, {"CPU": 1}],
+            placement_group_strategy="STRICT_SPREAD",
         ),
     )
     scheduler.on_replica_running(ReplicaID("pg0", pg_id), "node1")
+    cluster_node_info_cache.set_available_resources_per_node("node1", {"CPU": 1})
+    cluster_node_info_cache.set_available_resources_per_node("node2", {"CPU": 1})
     assert scheduler._use_pack_strategy()
 
-    assert scheduler.get_node_to_compact(allow_new_compaction=True)[0] == "node2"
+    assert scheduler.get_node_to_compact(allow_new_compaction=True) is None
 
 
 def _two_node_compaction_scheduler(cache, d_id, big="node1", small="node2"):
@@ -5121,14 +5123,14 @@ class TestRebalancePlan:
             assert scheduler.plan_rebalance_move(d_id) is not None
         assert context_for.call_count == 1
 
-    def test_placement_group_deployments_never_move(self):
+    def test_loose_placement_group_deployments_never_move(self):
         w1, w2 = _hex(1), _hex(2)
         scheduler, d_id = _rules_scheduler({w1: (4, {}), w2: (4, {})}, [])
         scheduler.on_deployment_deployed(
             d_id,
             rconfig(
                 placement_group_bundles=[{"CPU": 1}],
-                placement_group_strategy="STRICT_PACK",
+                placement_group_strategy="SPREAD",
             ),
         )
         scheduler._deployments[d_id].rules = (
@@ -5529,6 +5531,50 @@ class TestPlacementGroupRules:
         assert pg_request.target_node_id == b1
         assert pg_request.bundle_label_selector == [{ZONE: "exists(),!in(a)"}, {}]
         assert pg_request.fallback_strategy == [{"bundle_label_selector": [{}, {}]}]
+
+    def test_strict_pack_move_replacement_is_pinned_to_the_planned_node(self):
+        requests = []
+
+        def create_pg(request):
+            requests.append(request)
+            return MockPlacementGroup(request)
+
+        w1, w2 = _hex(1), _hex(2)
+        cache = MockClusterNodeInfoCache()
+        cache.add_node(w1, {"CPU": 4})
+        cache.add_node(w2, {"CPU": 4})
+        scheduler = default_impl.create_deployment_scheduler(
+            cache,
+            head_node_id_override="fake-head-node-id",
+            create_placement_group_fn_override=create_pg,
+        )
+        scheduler._create_domain_probe_fn = FakeProbe
+        d_id = DeploymentID(name="pg")
+        bundles = [{"CPU": 1}, {"CPU": 1}]
+        scheduler.on_deployment_created(d_id, SpreadDeploymentSchedulingPolicy())
+        scheduler.on_deployment_deployed(
+            d_id,
+            rconfig(
+                placement_group_bundles=bundles,
+                placement_group_strategy="STRICT_PACK",
+                topology_spread=[{"label_key": RAY_NODE_ID_LABEL, "min_domains": 2}],
+            ),
+        )
+        scheduler.on_replica_running(ReplicaID("r0", d_id), w1)
+        scheduler.on_replica_running(ReplicaID("r1", d_id), w1)
+        move = scheduler.plan_rebalance_move(d_id)
+        assert move.target_node_id == w2
+        scheduler.start_rebalance_move(move)
+
+        replacement = _request(ReplicaID("r2", d_id))
+        replacement.placement_group_bundles = bundles
+        replacement.placement_group_strategy = "STRICT_PACK"
+        replacement.actor_options = {"name": "r2"}
+        scheduler.schedule(upscales={d_id: [replacement]}, downscales={})
+
+        (pg_request,) = requests
+        assert pg_request.bundle_label_selector == [{RAY_NODE_ID_LABEL: w2}, {}]
+        assert pg_request.fallback_strategy is None
 
 
 if __name__ == "__main__":
