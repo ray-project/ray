@@ -1,15 +1,13 @@
-from typing import TYPE_CHECKING, Callable, Iterable, Optional, cast
+from typing import Callable, Iterable, List, Optional
 
 from ray.data._internal.datasource.sql_datasource import Connection, _connect
 from ray.data._internal.execution.interfaces import TaskContext
+from ray.data._internal.table_block import TableBlockAccessor
 from ray.data.block import Block, BlockAccessor
 from ray.data.datasource.datasink import Datasink, WriteResult
 
-if TYPE_CHECKING:
-    from ray.data._internal.table_block import TableBlockAccessor
 
-
-class SQLDatasink(Datasink[Optional[list[str]]]):
+class SQLDatasink(Datasink[Optional[List[str]]]):
 
     _MAX_ROWS_PER_WRITE = 128
 
@@ -17,7 +15,7 @@ class SQLDatasink(Datasink[Optional[list[str]]]):
         self,
         sql: str,
         connection_factory: Callable[[], Connection],
-        column_names: Optional[list[str]],
+        column_names: Optional[List[str]],
     ):
         self.sql = sql
         self.connection_factory = connection_factory
@@ -27,13 +25,12 @@ class SQLDatasink(Datasink[Optional[list[str]]]):
         self,
         blocks: Iterable[Block],
         ctx: TaskContext,
-    ) -> Optional[list[str]]:
+    ) -> Optional[List[str]]:
         column_names = self.column_names
         with _connect(self.connection_factory) as cursor:
             for block in blocks:
-                block_accessor = cast(
-                    "TableBlockAccessor", BlockAccessor.for_block(block)
-                )
+                block_accessor = BlockAccessor.for_block(block)
+                assert isinstance(block_accessor, TableBlockAccessor)
                 if not block_accessor.num_rows():
                     continue
                 actual = block_accessor.column_names()
@@ -55,14 +52,14 @@ class SQLDatasink(Datasink[Optional[list[str]]]):
 
         return column_names if self.column_names is None else None
 
-    def on_write_complete(self, write_result: WriteResult[Optional[list[str]]]) -> None:
+    def on_write_complete(self, write_result: WriteResult[Optional[List[str]]]) -> None:
         orders = (order for order in write_result.write_returns if order is not None)
         first = next(orders, None)
         if first is not None:
             for order in orders:
                 self._validate_columns(first, order)
 
-    def _validate_columns(self, expected: list[str], actual: list[str]) -> None:
+    def _validate_columns(self, expected: List[str], actual: List[str]) -> None:
         if actual == expected:
             return
         missing = sorted(set(expected) - set(actual))

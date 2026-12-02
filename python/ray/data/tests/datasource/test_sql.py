@@ -157,6 +157,8 @@ def test_write_sql_unknown_order_runs_udf_once(temp_database):
         db.execute("CREATE TABLE output(a, b)")
         db.execute("CREATE TABLE calls(marker)")
 
+    # Record each UDF call. The column order is unknown before execution, so a
+    # write_sql that fetched the schema to get it would run the UDF an extra time.
     def counted(batch):
         with sqlite3.connect(temp_database) as db:
             db.execute("INSERT INTO calls VALUES (?)", (int(batch["a"][0]),))
