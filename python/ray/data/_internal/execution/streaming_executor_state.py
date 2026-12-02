@@ -9,7 +9,16 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, DefaultDict, Dict, List, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    DefaultDict,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+)
 
 import ray
 from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import ActorPoolInfo
@@ -65,6 +74,15 @@ Topology = Dict[PhysicalOperator, "OpState"]
 
 # Maximum time `process_completed_tasks` will block in `ray.wait()` waiting for tasks to complete.
 WAIT_FOR_TASK_COMPLETION_TIMEOUT_S = 0.1
+
+
+class CompletedTasks(NamedTuple):
+    """What one ``process_completed_tasks`` call did."""
+
+    num_errored_blocks: int
+    # No task could be waited on and no task output was read, so the call
+    # couldn't have freed anything for the scheduler.
+    idle: bool
 
 
 class IdleDetector:
@@ -546,7 +564,9 @@ class OpState:
         """Move a bundle from the operator inqueue to the operator itself."""
         self.move_input_into_op()
 
-    def get_output_blocking(self, output_split_idx: Optional[int]) -> RefBundle:
+    def get_output_blocking(
+        self, output_split_idx: Optional[int], scheduler_wakeup: threading.Event
+    ) -> RefBundle:
         """Get an item from this node's output queue, blocking as needed.
 
         This method must be thread-safe.
@@ -554,6 +574,9 @@ class OpState:
         Args:
             output_split_idx: Optional output split index for streaming-split
                 consumers; ``None`` reads from the default output queue.
+            scheduler_wakeup: Set when this consumer takes output or starts
+                waiting for it, either of which can free capacity for the
+                scheduling loop.
 
         Returns:
             The RefBundle from the output queue, or an error / end of stream indicator.
@@ -586,11 +609,13 @@ class OpState:
                         if self.op._resource_bank is not None:
                             for br in ref.block_refs:
                                 self.op._resource_bank.on_block_consumed(input_ref=br)
+                    scheduler_wakeup.set()
                     return ref
                 if not starving:
                     # Queue is empty — mark this consumer as starving.
                     with self._output_lock:
                         self._num_waiting_consumers += 1
+                    scheduler_wakeup.set()
                     starving = True
                 time.sleep(0.01)
         finally:
@@ -910,7 +935,7 @@ def process_completed_tasks(
     output_backpressure_guard: OutputBackpressureGuard,
     metadata_fetcher: "MetadataFetcher",
     lineage_tracker: Optional["LineageTracker"] = None,
-) -> int:
+) -> CompletedTasks:
     """Process any newly completed tasks. To update operator
     states, call `update_operator_states()` afterwards.
 
@@ -931,7 +956,7 @@ def process_completed_tasks(
             of counting as an errored block. ``None`` disables reconstruction.
 
     Returns:
-        The number of errored blocks.
+        The number of errored blocks, and whether the call was idle.
     """
     # All active tasks, keyed by their waitables.
     active_tasks: Dict[Waitable, Tuple[OpState, OpTask]] = {}
@@ -982,14 +1007,34 @@ def process_completed_tasks(
 
     # Process completed Ray tasks and notify operators.
     num_errored_blocks = 0
+    waitables: List[Waitable] = []
+    num_bytes_read = 0
 
     if active_tasks:
-        ready, _ = ray.wait(
-            list(active_tasks.keys()),
-            num_returns=len(active_tasks),
-            fetch_local=False,
-            timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
-        )
+        # A task whose operator may read 0 bytes this iteration can't make
+        # progress, yet its streaming generator usually has its next output
+        # ready, so waiting on it would return immediately and busy-spin the
+        # scheduling loop. Wait only on the other tasks. If there are none, the
+        # scheduling loop waits at the end of its step instead. Still process
+        # the output-backpressured tasks below so `on_data_ready(0)` keeps
+        # tracking their backpressure time and drained tasks still reach the
+        # fetcher.
+        output_backpressured: List[Waitable] = []
+        for waitable, (state, task) in active_tasks.items():
+            if isinstance(task, DataOpTask) and remaining_output_budget.get(state) == 0:
+                output_backpressured.append(waitable)
+            else:
+                waitables.append(waitable)
+
+        ready = []
+        if waitables:
+            ready, _ = ray.wait(
+                waitables,
+                num_returns=len(waitables),
+                fetch_local=False,
+                timeout=WAIT_FOR_TASK_COMPLETION_TIMEOUT_S,
+            )
+        ready += output_backpressured
 
         # Organize tasks by the operator they belong to, and sort them by task index.
         # So that we'll process them in a deterministic order.
@@ -1029,6 +1074,7 @@ def process_completed_tasks(
                                 max_to_read=soft_upper_bound,
                                 metadata_fetcher=metadata_fetcher,
                             )
+                            num_bytes_read += response.bytes_read
                             if (
                                 response.bytes_read > 0
                                 and state.op in guard_released_ops
@@ -1121,7 +1167,9 @@ def process_completed_tasks(
         while op.has_next():
             op_state.add_output(op.get_next())
 
-    return num_errored_blocks
+    return CompletedTasks(
+        num_errored_blocks, idle=not waitables and num_bytes_read == 0
+    )
 
 
 def update_operator_states(topology: Topology) -> None:
