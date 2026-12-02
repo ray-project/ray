@@ -72,11 +72,13 @@ def test_coalesce(
 
 def test_coalesced_run_sums_memory_estimates():
     per_rg = [
-        FileChunk(unit_ids=(i,), size_bytes=10, num_rows=1, memory_bytes=25)
+        FileChunk(
+            unit_ids=(i,), size_bytes=10, num_rows=1, peak_decoded_memory_bytes=25
+        )
         for i in range(3)
     ]
     (run,) = coalesce_row_groups(per_rg, target=100)
-    assert run.memory_bytes == 75
+    assert run.peak_decoded_memory_bytes == 75
 
 
 if __name__ == "__main__":

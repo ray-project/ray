@@ -2,9 +2,9 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, DefaultDict, List, Optional, Set
 
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray.rllib.policy.sample_batch import DEFAULT_POLICY_ID, SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI
 from ray.util.debug import Suspect, _test_some_code_for_memory_leaks
 
