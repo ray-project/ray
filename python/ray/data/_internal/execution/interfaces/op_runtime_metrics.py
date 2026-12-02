@@ -1032,7 +1032,9 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
         """Callback when an output is taken from the operator."""
         self.num_outputs_taken += 1
         self.block_outputs_taken += len(output)
-        self.row_outputs_taken += output.num_rows() or 0
+        # Rows are the rows the output represents (a stand-in block can report
+        # more than it holds); bytes are object store bytes.
+        self.row_outputs_taken += output.reported_num_rows() or 0
         self.bytes_outputs_taken += output.size_bytes()
 
     def on_task_submitted(
@@ -1063,8 +1065,11 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
     def on_task_output_generated(self, task_index: int, output: RefBundle):
         """Callback when a new task generates an output."""
         num_outputs = len(output)
+        # Bytes are object store bytes, which resource accounting reads. Rows
+        # are the rows the output represents (a stand-in block can report more
+        # than it holds), which only progress and estimates read.
         output_bytes = output.size_bytes()
-        num_rows_produced = output.num_rows()
+        num_rows_produced = output.reported_num_rows() or 0
 
         self.num_task_outputs_generated += num_outputs
         self.bytes_task_outputs_generated += output_bytes
@@ -1072,8 +1077,8 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
         for block in output.metadata:
             if block.size_bytes is not None:
                 self.block_size_bytes.observe(block.size_bytes)
-            if block.num_rows is not None:
-                self.block_size_rows.observe(block.num_rows)
+            if block.reported_num_rows is not None:
+                self.block_size_rows.observe(block.reported_num_rows)
 
         task_info = self._running_tasks[task_index]
 

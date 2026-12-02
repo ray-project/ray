@@ -23,6 +23,10 @@ from ray._raylet import (
 )
 from ray.data._internal.arrow_ops import transform_pyarrow
 from ray.data._internal.execution.interfaces.task_context import TaskContext
+from ray.data._internal.execution.operators.map_transformer import (
+    CustomOpStatsReportFn,
+    _noop_report_custom_op_stats,
+)
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E402,E501
     ShuffleDiskError,
     ShuffleHandle,
@@ -63,6 +67,7 @@ from ray.data.block import (
     BlockAccessor,
     BlockExecStats,
     BlockMetadataWithSchema,
+    BlockStatsOverride,
     BlockType,
     TaskExecWorkerStats,
 )
@@ -182,6 +187,12 @@ class DiskShuffleWriteFn:
     """Block transform that closes a disk-shuffle map task: partition the
     task's blocks, append them to the node's per-partition files, and yield
     the handle block (``handle_to_block``).
+
+    The handle block is a one-row stand-in for the rows written to the files,
+    so the writer reports those rows and their decoded bytes as the block's
+    ``BlockStatsOverride``. Stats, progress bars and row estimates then
+    describe the shuffled data, while object store accounting still sees the
+    small handle.
     """
 
     def __init__(
@@ -205,7 +216,12 @@ class DiskShuffleWriteFn:
         self._compression = compression
         self._block_transformer = block_transformer
 
-    def __call__(self, blocks: Iterable[Block], ctx: "TaskContext") -> Iterator[Block]:
+    def __call__(
+        self,
+        blocks: Iterable[Block],
+        ctx: "TaskContext",
+        report_custom_op_stats: CustomOpStatsReportFn = _noop_report_custom_op_stats,
+    ) -> Iterator[Block]:
         # Set in the task, not through a runtime env, which would make the
         # writer unfusable with the upstream read or map.
         cap_polars_threads()
@@ -218,6 +234,15 @@ class DiskShuffleWriteFn:
             shuffle_id=self._shuffle_id,
             compression=self._compression,
             block_transformer=self._block_transformer,
+        )
+        # Rows written, after any map-side combiner, and their decoded (not
+        # on-disk) bytes, the unit every other block's size is measured in.
+        # int(): the handle holds numpy sums, and BlockStats requires ints.
+        report_custom_op_stats(
+            BlockStatsOverride(
+                num_rows=int(handle["num_rows"].sum()),
+                size_bytes=int(handle["decoded_bytes"].sum()),
+            )
         )
         yield handle_to_block(handle)
 

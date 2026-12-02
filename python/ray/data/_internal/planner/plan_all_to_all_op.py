@@ -104,7 +104,9 @@ def plan_disk_hash_shuffle_map(
 ) -> MapOperator:
     """Plan the disk-shuffle map stage: a task-pool ``MapOperator`` whose
     transform partitions each input bundle into one local file and yields a
-    one-row handle block for ``DiskHashShuffleRegroupOp``.
+    one-row handle block for ``DiskHashShuffleRegroupOp``. The handle reports
+    the rows and bytes written as its stats, so the stage's stats and progress
+    describe the shuffled data.
 
     Being a plain task-pool map tagged with its own ``DiskShuffleMap`` logical
     op, the upstream read or map fuses into it through the generic map-fusion
@@ -146,7 +148,15 @@ def plan_disk_hash_shuffle_map(
     user_args = {k: v for k, v in (ray_remote_args or {}).items() if v is not None}
     remote_args: Dict[str, Any] = {"num_cpus": map_cpus, **user_args}
     map_op = MapOperator.create(
-        MapTransformer([BlockMapTransformFn(write_fn, disable_block_shaping=True)]),
+        MapTransformer(
+            [
+                BlockMapTransformFn(
+                    write_fn,
+                    disable_block_shaping=True,
+                    should_report_custom_op_stats=True,
+                )
+            ]
+        ),
         input_op,
         data_context,
         name=name,
