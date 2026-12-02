@@ -1153,7 +1153,6 @@ dm-tree==0.1.10 \
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   dm-control
     #   dm-env
-    #   ray
     #   tensorflow-datasets
     #   tensorflow-probability
 docstring-parser==0.15 ; python_full_version < '3.12' \
@@ -3795,7 +3794,7 @@ opt-einsum==3.4.0 \
     #   jax
     #   pyro-ppl
     #   tensorflow
-optree==0.19.0 ; python_full_version < '3.12' \
+optree==0.19.0 \
     --hash=sha256:0230ed9ba60fbe97ee23c000850c54308009ba51a129a1060137f329f460e42e \
     --hash=sha256:045cf112adaebc76c9c7cabde857c01babfc9fae8aa0a28d48f7c565fadf0cb9 \
     --hash=sha256:0461f796b4ade3fab519d821b0fa521f07e2af70206b76aac75fcfdc2e051fca \
@@ -3897,6 +3896,7 @@ optree==0.19.0 ; python_full_version < '3.12' \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.13.txt
     #   keras
+    #   ray
 optuna==4.1.0 \
     --hash=sha256:1763856b01c9238594d9d21db92611aac9980e9a6300bd658a7c6464712c704e \
     --hash=sha256:b364e87a2038f9946c5e2770c130597538aac528b4a82c1cab5267f337ea7679
