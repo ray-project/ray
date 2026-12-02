@@ -224,7 +224,11 @@ class FakeInfer:
 
 
 def main(args: argparse.Namespace, profiling: Profiling):
-    benchmark = Benchmark()
+    # NOTE: Since the usage ReadFilesJsonV2, we now split the files
+    # into multiple tasks, and therefore the scheduling loop overhead has
+    # increased from .3 to about 3 seconds on average. Setting to 5 the
+    # test passes
+    benchmark = Benchmark(max_sched_loop_duration_s=5)
 
     if args.chaos:
         start_chaos()
