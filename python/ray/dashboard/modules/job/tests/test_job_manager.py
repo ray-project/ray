@@ -1707,4 +1707,4 @@ async def test_no_task_events_exported(shared_ray_instance, tmp_path):
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main(["-v", __file__]))
+    sys.exit(pytest.main(["-v", "-o", "faulthandler_timeout=170", __file__]))

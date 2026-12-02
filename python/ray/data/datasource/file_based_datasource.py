@@ -97,8 +97,9 @@ class FileShuffleConfig:
         small_chunks_shuffle: If True, shuffle runs of Parquet row groups instead of
             whole files, so each read task mixes rows from many files. Contiguous
             row groups are coalesced into runs of about
-            ``DataContext.small_shuffle_chunk_size`` uncompressed bytes before the
-            shuffle. Row groups are never split, so the effective shuffle unit is
+            ``DataContext.small_shuffle_chunk_size`` bytes, as estimated once
+            decoded to Arrow, before the shuffle. Row groups are never split, so
+            the effective shuffle unit is
             ``max(row_group_size, small_shuffle_chunk_size)``. Only supported by
             ``read_parquet`` with ``DataContext.use_datasource_v2`` enabled;
             other readers ignore it and shuffle whole files. Defaults to False.
@@ -425,17 +426,8 @@ class FileBasedDatasource(Datasource):
         filesystem: "RetryingPyFileSystem",
     ) -> "pyarrow.PythonFile":
         import pyarrow as pa
-        import snappy
-        from pyarrow.fs import HadoopFileSystem
 
-        stream = io.BytesIO()
-        if isinstance(filesystem.unwrap(), HadoopFileSystem):
-            snappy.hadoop_snappy.stream_decompress(src=file, dst=stream)
-        else:
-            snappy.stream_decompress(src=file, dst=stream)
-        stream.seek(0)
-
-        return pa.PythonFile(stream, mode="r")
+        return pa.PythonFile(_decompress_snappy(file, filesystem.unwrap()), mode="r")
 
     def _open_input_source(
         self,
@@ -485,6 +477,27 @@ class FileBasedDatasource(Datasource):
     @property
     def supports_distributed_reads(self) -> bool:
         return self._supports_distributed_reads
+
+
+def _decompress_snappy(
+    file: "pyarrow.NativeFile", filesystem: "pyarrow.fs.FileSystem"
+) -> io.BytesIO:
+    """Decompress a whole Snappy file into memory, positioned at its start.
+
+    Arrow can't stream Snappy, since the C++ Snappy library has no streaming
+    decompression, so this uses python-snappy. HDFS files use Hadoop's
+    framing.
+    """
+    import snappy
+    from pyarrow.fs import HadoopFileSystem
+
+    stream = io.BytesIO()
+    if isinstance(filesystem, HadoopFileSystem):
+        snappy.hadoop_snappy.stream_decompress(src=file, dst=stream)
+    else:
+        snappy.stream_decompress(src=file, dst=stream)
+    stream.seek(0)
+    return stream
 
 
 def _add_partitions(

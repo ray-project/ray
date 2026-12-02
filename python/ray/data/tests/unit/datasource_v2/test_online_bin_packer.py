@@ -17,6 +17,7 @@ def _run(
     fully_matched: bool = True,
     unit_sizes: tuple[int, ...] = (),
     unit_rows: tuple[int, ...] = (),
+    memory: Optional[int] = None,
 ) -> ChunkMetadata:
     return FileChunk(
         unit_ids=ids,
@@ -25,6 +26,7 @@ def _run(
         fully_matched=fully_matched,
         unit_sizes=unit_sizes,
         unit_rows=unit_rows,
+        peak_decoded_memory_bytes=memory,
     ).to_metadata()
 
 
@@ -232,14 +234,21 @@ def test_oversize_coalesced_run_fills_shared_bin() -> None:
 def test_whole_file_rows_pack_by_file_size() -> None:
     # Rows with no chunk metadata (a plain listing) are indivisible items
     # sized by the file, and come out of the packer as whole-file rows again.
-    def whole(path: str, size: int) -> FileManifest:
+    # A file of unknown size (e.g. HTTP without ``Content-Length``) gets a bin
+    # of its own.
+    def whole(path: str, size: Optional[int]) -> FileManifest:
         return FileManifest.construct_manifest(
             paths=[path], sizes=[size], chunk_metadatas=[None]
         )
 
     packer = OnlineBinPacker(max_bin_bytes=100)
     bins = []
-    for manifest in [whole("big", 150), whole("a", 60), whole("b", 30)]:
+    for manifest in [
+        whole("big", 150),
+        whole("a", 60),
+        whole("unknown", None),
+        whole("b", 30),
+    ]:
         packer.add_input(manifest)
         while packer.has_partition():
             bins.append(packer.next_partition())
@@ -249,9 +258,11 @@ def test_whole_file_rows_pack_by_file_size() -> None:
 
     assert [_manifest_map(b) for b in bins] == [
         {"big": None},
+        {"unknown": None},
         {"a": None, "b": None},
     ]
-    assert dict(zip(bins[1].paths, bins[1].file_sizes)) == {"a": 60, "b": 30}
+    assert bins[1].known_file_sizes == [None]
+    assert dict(zip(bins[2].paths, bins[2].file_sizes)) == {"a": 60, "b": 30}
 
 
 def test_packed_run_rows_keep_on_disk_file_size() -> None:
@@ -386,6 +397,23 @@ def test_manifest_without_source_columns_is_unchanged() -> None:
 
     manifest = packer.next_partition()
     assert manifest.extra_columns is None
+
+
+@pytest.mark.parametrize("split_coalesced", [False, True])
+def test_packed_runs_carry_their_memory_estimates(split_coalesced: bool) -> None:
+    # A bin's run sums its pieces' memory estimates, and a split coalesced run's
+    # pieces share its estimate by their bytes; here memory is twice the bytes.
+    coalesced = _run(
+        (0, 1, 2), 90, unit_sizes=(30, 30, 30), unit_rows=(3, 3, 4), memory=180
+    )
+    packer = OnlineBinPacker(max_bin_bytes=50, split_coalesced=split_coalesced)
+    packer.add_input(_file("a", 1000, [coalesced, _run((3,), 20, memory=40)]))
+    packer.finalize()
+    chunks = []
+    while packer.has_partition():
+        chunks.extend(packer.next_partition().file_chunk_metadatas)
+    assert all(c["peak_decoded_memory_bytes"] == 2 * c["size_bytes"] for c in chunks)
+    assert sum(c["peak_decoded_memory_bytes"] for c in chunks) == 220
 
 
 if __name__ == "__main__":

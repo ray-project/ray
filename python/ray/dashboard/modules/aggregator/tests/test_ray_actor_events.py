@@ -1,8 +1,10 @@
 import base64
 import json
 import sys
+from typing import List
 
 import pytest
+from pytest_httpserver import HTTPServer
 
 import ray
 from ray._private.test_utils import (
@@ -17,6 +19,21 @@ _ACTOR_EVENT_PORT = 12346
 @pytest.fixture(scope="session")
 def httpserver_listen_address():
     return ("127.0.0.1", _ACTOR_EVENT_PORT)
+
+
+def _logged_events(httpserver: HTTPServer) -> List[dict]:
+    return [
+        event for request, _ in httpserver.log for event in json.loads(request.data)
+    ]
+
+
+def _has_actor_state(httpserver: HTTPServer, state: str) -> bool:
+    return any(
+        transition["state"] == state
+        for event in _logged_events(httpserver)
+        if "actorLifecycleEvent" in event
+        for transition in event["actorLifecycleEvent"].get("stateTransitions", [])
+    )
 
 
 def test_ray_actor_events(ray_start_cluster, httpserver):
@@ -40,27 +57,26 @@ def test_ray_actor_events(ray_start_cluster, httpserver):
 
     ray.init(address=cluster.address)
     wait_for_dashboard_agent_available(cluster)
+    httpserver.expect_request("/", method="POST").respond_with_data("", status=200)
 
     # Create an actor to trigger definition + lifecycle events
     a = ray.remote(A).options(name="actor-test").remote()
     ray.get(a.ping.remote())
 
-    # Check that an actor definition and a lifecycle event are published.
-    httpserver.expect_request("/", method="POST").respond_with_data("", status=200)
-    wait_for_condition(lambda: len(httpserver.log) >= 1)
-    req, _ = httpserver.log[0]
-    req_json = json.loads(req.data)
-    # We expect batched events containing definition then lifecycle
-    assert len(req_json) >= 2
+    # GCS flushes events every second, so the transitions can span several batches.
+    wait_for_condition(lambda: _has_actor_state(httpserver, "ALIVE"))
+    events = _logged_events(httpserver)
+    # We expect the definition first, then lifecycle events
+    assert len(events) >= 2
     # Verify event types and IDs exist
     assert (
-        base64.b64decode(req_json[0]["actorDefinitionEvent"]["actorId"]).hex()
+        base64.b64decode(events[0]["actorDefinitionEvent"]["actorId"]).hex()
         == a._actor_id.hex()
     )
-    assert base64.b64decode(req_json[0]["nodeId"]).hex() == head_node_id
+    assert base64.b64decode(events[0]["nodeId"]).hex() == head_node_id
     # Verify ActorId and state for ActorLifecycleEvents
     has_alive_state = False
-    for actorLifeCycleEvent in req_json[1:]:
+    for actorLifeCycleEvent in events[1:]:
         assert base64.b64decode(actorLifeCycleEvent["nodeId"]).hex() == head_node_id
         assert (
             base64.b64decode(
@@ -90,20 +106,7 @@ def test_ray_actor_events(ray_start_cluster, httpserver):
     ray.kill(a)
 
     # Wait for the death event to be published.
-    httpserver.expect_request("/", method="POST").respond_with_data("", status=200)
-    wait_for_condition(
-        lambda: any(
-            any(
-                transition.get("state") == "DEAD"
-                for transition in event["actorLifecycleEvent"].get(
-                    "stateTransitions", []
-                )
-            )
-            for request, _ in httpserver.log
-            for event in json.loads(request.data)
-            if "actorLifecycleEvent" in event
-        )
-    )
+    wait_for_condition(lambda: _has_actor_state(httpserver, "DEAD"))
 
     has_dead_state = False
     for death_req, _ in httpserver.log:
