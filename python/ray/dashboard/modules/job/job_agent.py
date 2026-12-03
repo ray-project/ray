@@ -205,7 +205,20 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
         return self._job_manager
 
     async def run(self, server):
-        pass
+        # The JobManager schedules recovery of non-terminal jobs in its
+        # constructor. Create it when the head dashboard agent starts, so a
+        # restarted agent resumes monitoring existing jobs instead of waiting
+        # for the next Job API request. Worker agents keep the lazy path.
+        if not self._dashboard_agent.is_head:
+            return
+        try:
+            optional_utils.init_ray(self)
+            self.get_job_manager()
+        except Exception:
+            logger.exception(
+                "Failed to initialize the job manager at startup; job recovery "
+                "will be retried on the first Job API request."
+            )
 
     @staticmethod
     def is_minimal_module():

@@ -208,6 +208,36 @@ def get_browser_request_middleware(
     return browser_request_middleware
 
 
+def init_ray(module: Union[DashboardAgentModule, DashboardHeadModule]) -> None:
+    """Connect the dashboard process to Ray if it is not connected yet.
+
+    Startup code that needs to create Ray actors, like the job manager, can
+    call this directly instead of going through the request decorator.
+    """
+    if ray.is_initialized():
+        return
+
+    try:
+        address = module.gcs_address
+        logger.info(f"Connecting to ray with address={address}")
+        # Set the gcs rpc timeout to shorter
+        os.environ["RAY_gcs_server_request_timeout_seconds"] = str(
+            dashboard_consts.GCS_RPC_TIMEOUT_SECONDS
+        )
+        # Init ray without logging to driver
+        # to avoid infinite logging issue.
+        ray.init(
+            address=address,
+            log_to_driver=False,
+            configure_logging=False,
+            namespace=RAY_INTERNAL_DASHBOARD_NAMESPACE,
+            _skip_env_hook=True,
+        )
+    except Exception:
+        ray.shutdown()
+        raise
+
+
 def init_ray_and_catch_exceptions() -> Callable:
     """Decorator to be used on methods that require being connected to Ray."""
 
@@ -217,26 +247,7 @@ def init_ray_and_catch_exceptions() -> Callable:
             self: Union[DashboardAgentModule, DashboardHeadModule], *args, **kwargs
         ):
             try:
-                if not ray.is_initialized():
-                    try:
-                        address = self.gcs_address
-                        logger.info(f"Connecting to ray with address={address}")
-                        # Set the gcs rpc timeout to shorter
-                        os.environ["RAY_gcs_server_request_timeout_seconds"] = str(
-                            dashboard_consts.GCS_RPC_TIMEOUT_SECONDS
-                        )
-                        # Init ray without logging to driver
-                        # to avoid infinite logging issue.
-                        ray.init(
-                            address=address,
-                            log_to_driver=False,
-                            configure_logging=False,
-                            namespace=RAY_INTERNAL_DASHBOARD_NAMESPACE,
-                            _skip_env_hook=True,
-                        )
-                    except Exception as e:
-                        ray.shutdown()
-                        raise e from None
+                init_ray(self)
                 return await f(self, *args, **kwargs)
             except Exception as e:
                 logger.exception(f"Unexpected error in handler: {e}")
