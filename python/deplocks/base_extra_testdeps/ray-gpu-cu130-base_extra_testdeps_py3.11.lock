@@ -1714,7 +1714,7 @@ linkify-it-py==2.1.0 ; sys_platform != 'win32' \
     #   -c /tmp/ray-deps/requirements_compiled_py3.11.txt
     #   -r python/deplocks/ray_img/ray_img_cu130_py311.lock
     #   markdown-it-py
-lz4==4.4.5 \
+lz4==4.4.5 ; python_full_version < '3.15' \
     --hash=sha256:0846e6e78f374156ccf21c631de80967e03cc3c01c373c665789dc0c5431e7fc \
     --hash=sha256:0bba042ec5a61fa77c7e380351a61cb768277801240249841defd2ff0a10742f \
     --hash=sha256:12233624f1bc2cebc414f9efb3113a03e89acce3ab6f72035577bc61b270d24d \
