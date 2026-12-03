@@ -189,15 +189,8 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
     def get_file_partitioner(
         self, *, hints: Optional[PartitionHints] = None
     ) -> OnlineBinPacker:
-        # Every listing row carries the file's estimated size (see
-        # ``_BIN_PACKING_BYTES``), so pack against a byte budget rather than
-        # estimate sizes from a sample. ``hints`` are sizing advice for an
-        # estimator and have nothing to add here; ``PartitionHints`` documents
-        # that a partitioner sizing from its own metadata ignores them.
-        #
-        # One Iceberg listing row is one whole file, a single read unit, so the
-        # packer never splits a file: each bin is a set of whole files whose
-        # estimated sizes sum to about the budget.
+        # Each row is one whole file with its estimated size, so pack whole
+        # files to the byte budget; ``hints`` only help a packer that estimates.
         return OnlineBinPacker(max_bin_bytes=self._bin_packing_bytes)
 
     def create_scanner(
