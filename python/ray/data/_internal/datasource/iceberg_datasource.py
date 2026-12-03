@@ -8,7 +8,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import pyarrow as pa
-from packaging import version
 
 import ray
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
@@ -18,8 +17,10 @@ from ray.data._internal.datasource.parquet_datasource import (
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     _get_empty_projection_schema,
     _IcebergExpressionVisitor,
+    check_pyiceberg_version,
 )
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import _check_import
 from ray.data.block import Block, BlockAccessor, BlockMetadata
 from ray.data.datasource.datasource import Datasource, ReadTask
@@ -85,7 +86,9 @@ class _IcebergReadTaskSharedState:
 def _resolve_shared_read_state(
     state_ref: "ray.ObjectRef",
 ) -> _IcebergReadTaskSharedState:
-    return ray.get(state_ref)
+    # Ray's own object, so it may be unpickled inside the guard.
+    with allow_unsafe_unpickling():
+        return ray.get(state_ref)
 
 
 def _get_read_task(
@@ -99,72 +102,48 @@ def _get_read_task(
     empty_projection: bool = False,
     read_file_tasks_sequentially: bool = True,
 ) -> Iterable[Block]:
-    # Determine the PyIceberg version to handle backward compatibility
-    import pyiceberg
-
     def _generate_tables() -> Iterable[pa.Table]:
-        if version.parse(pyiceberg.__version__) >= version.parse("0.9.0"):
-            # Modern implementation using ArrowScan (PyIceberg 0.9.0+)
-            from pyiceberg.io.pyarrow import ArrowScan, schema_to_pyarrow
+        from pyiceberg.io.pyarrow import ArrowScan, schema_to_pyarrow
 
-            def _create_scanner(scan_limit: Optional[int]) -> ArrowScan:
-                return ArrowScan(
-                    table_metadata=table_metadata,
-                    io=table_io,
-                    row_filter=row_filter,
-                    projected_schema=schema,
-                    case_sensitive=case_sensitive,
-                    limit=scan_limit,
-                )
-
-            if not read_file_tasks_sequentially:
-                result_table = _create_scanner(limit).to_table(tasks=tasks)
-                for batch in result_table.to_batches():
-                    yield pa.Table.from_batches([batch])
-                return
-
-            target_schema = schema_to_pyarrow(schema, include_field_ids=False)
-            rows_remaining = limit
-            scanner = _create_scanner(None) if rows_remaining is None else None
-            for task in tasks:
-                if rows_remaining is not None and rows_remaining <= 0:
-                    break
-
-                # Scan one file at a time. ArrowScan.to_record_batches() materializes
-                # all batches for each FileScanTask in its thread pool, so passing the
-                # full task chunk can retain several files before yielding any output.
-                # Singleton calls can reread delete files shared by multiple data
-                # files, but avoid relying on PyIceberg's private scan APIs.
-                if rows_remaining is not None:
-                    scanner = _create_scanner(rows_remaining)
-                assert scanner is not None
-                for batch in scanner.to_record_batches(tasks=(task,)):
-                    if rows_remaining is not None:
-                        rows_remaining -= len(batch)
-                    yield pa.Table.from_batches([batch.cast(target_schema)])
-
-        else:
-            # Legacy implementation using project_table (PyIceberg <0.9.0)
-            from pyiceberg.io import pyarrow as pyi_pa_io
-
-            # Use the PyIceberg API to read only a single task (specifically, a
-            # FileScanTask) - note that this is not as simple as reading a single
-            # parquet file, as there might be delete files, etc. associated, so we
-            # must use the PyIceberg API for the projection.
-            table = pyi_pa_io.project_table(
-                tasks=tasks,
+        def _create_scanner(scan_limit: Optional[int]) -> ArrowScan:
+            return ArrowScan(
                 table_metadata=table_metadata,
                 io=table_io,
                 row_filter=row_filter,
                 projected_schema=schema,
                 case_sensitive=case_sensitive,
-                limit=limit,
+                limit=scan_limit,
             )
-            yield table
+
+        if not read_file_tasks_sequentially:
+            result_table = _create_scanner(limit).to_table(tasks=tasks)
+            for batch in result_table.to_batches():
+                yield pa.Table.from_batches([batch])
+            return
+
+        target_schema = schema_to_pyarrow(schema, include_field_ids=False)
+        rows_remaining = limit
+        scanner = _create_scanner(None) if rows_remaining is None else None
+        for task in tasks:
+            if rows_remaining is not None and rows_remaining <= 0:
+                break
+
+            # Scan one file at a time. ArrowScan.to_record_batches() materializes
+            # all batches for each FileScanTask in its thread pool, so passing the
+            # full task chunk can retain several files before yielding any output.
+            # Singleton calls can reread delete files shared by multiple data
+            # files, but avoid relying on PyIceberg's private scan APIs.
+            if rows_remaining is not None:
+                scanner = _create_scanner(rows_remaining)
+            assert scanner is not None
+            for batch in scanner.to_record_batches(tasks=(task,)):
+                if rows_remaining is not None:
+                    rows_remaining -= len(batch)
+                yield pa.Table.from_batches([batch.cast(target_schema)])
 
     for table in _generate_tables():
-        # Unpickling untrusted data can execute arbitrary code. Reject object
-        # columns unless the user has explicitly opted in.
+        # PyIceberg decodes files on its own threads, which run without the
+        # unpickling guard, so check each table on this guarded thread.
         raise_on_pickle_object_columns(table)
         if empty_projection:
             # The scan read a boolean-typed stub, see
@@ -228,6 +207,7 @@ class IcebergDatasource(Datasource):
         super().__init__()
 
         _check_import(self, module="pyiceberg", package="pyiceberg")
+        check_pyiceberg_version()
         from pyiceberg.expressions import AlwaysTrue
 
         # Copy both dicts: we pop ``name`` from the catalog kwargs and write
