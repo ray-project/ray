@@ -59,6 +59,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
 )
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 
 if TYPE_CHECKING:
     from fractions import Fraction
@@ -155,7 +156,14 @@ def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]
 def scan_tasks_by_row(manifest: FileManifest) -> Iterator[Optional["FileScanTask"]]:
     """Each row's scan task, ``None`` for a row-group run without deletes."""
     for data in manifest.as_block()[SCAN_TASK_COLUMN_NAME].to_pylist():
-        yield None if data is None else cloudpickle.loads(zlib.decompress(data))
+        if data is None:
+            yield None
+            continue
+        # Ray pickled these on the driver, so they may be unpickled inside the
+        # read's guard. Yield outside the block so the consumer stays guarded.
+        with allow_unsafe_unpickling():
+            task = cloudpickle.loads(zlib.decompress(data))
+        yield task
 
 
 # The ``DataFile`` fields listing reads and the reader never does.
