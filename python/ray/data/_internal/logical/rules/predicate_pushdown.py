@@ -27,9 +27,17 @@ from ray.data._internal.logical.operators import (
 )
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     _ColumnSubstitutionVisitor,
+    _ExprVisitorBase,
     get_column_references,
 )
-from ray.data.expressions import BinaryExpr, Expr, Operation, col
+from ray.data.expressions import (
+    BinaryExpr,
+    ColumnExpr,
+    Expr,
+    MonotonicallyIncreasingIdExpr,
+    Operation,
+    col,
+)
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
     _flatten_predicate_chain,
@@ -53,6 +61,21 @@ class _ConvertibilitySplit:
 
     convertible: Optional[Expr]
     residual: Optional[Expr]
+
+
+class _MonotonicIdVisitor(_ExprVisitorBase):
+    """Find row IDs whose values would change if read pushdown removed rows."""
+
+    def __init__(self):
+        self.found = False
+
+    def visit_column(self, expr: ColumnExpr) -> None:
+        pass
+
+    def visit_monotonically_increasing_id(
+        self, expr: MonotonicallyIncreasingIdExpr
+    ) -> None:
+        self.found = True
 
 
 class PredicatePushdown(Rule):
@@ -270,8 +293,10 @@ class PredicatePushdown(Rule):
             # stay as a Filter. Split the top level AND chain so the convertible
             # conjuncts can still be pushed while the residual ones are kept as
             # a Filter above the read.
-            if not predicate_expr.is_idempotent():
-                # Pushing any conjunct changes the rows the others see.
+            row_ids = _MonotonicIdVisitor()
+            row_ids.visit(predicate_expr)
+            if row_ids.found:
+                # Pushing any conjunct changes the remaining rows' IDs.
                 return filter_op
             split = cls._split_by_convertibility(predicate_expr)
 
@@ -291,8 +316,8 @@ class PredicatePushdown(Rule):
                 return result_op
             return Filter(predicate_expr=split.residual, input_dependencies=[result_op])
 
-        # Datasource pushdown (Case 1) only lowers PyArrow-convertible (hence
-        # idempotent) conjuncts. Beyond that, do not relocate a filter whose predicate
+        # Datasource pushdown (Case 1) leaves random/uuid expressions above the read.
+        # Beyond that, do not relocate a filter whose predicate
         # is non-idempotent (random/uuid/monotonically_increasing_id): pushing it
         # through a pass-through operator, into Union branches, or to a Join side
         # changes the row set / position the expression is evaluated over.

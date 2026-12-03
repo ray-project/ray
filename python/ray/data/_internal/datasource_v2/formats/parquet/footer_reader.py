@@ -322,8 +322,6 @@ class FooterReader:
         self.logical_schema = (
             partition_pruner.schema if partition_pruner is not None else logical_schema
         )
-        if self.logical_schema is None:
-            self.logical_schema = read_schema
         self._predicate = combine_predicates(
             filter_expr,
             partition_pruner.predicate if partition_pruner is not None else None,
@@ -642,7 +640,9 @@ class FooterReader:
     ) -> tuple[pc.Expression | None, set[str], bool]:
         """Select safe physical conditions and whether they cover the full filter."""
         if self._predicate is None or (
-            self.partitioning is None and self.logical_schema is None
+            self.partitioning is None
+            and self.logical_schema is None
+            and partition_values is None
         ):
             return self.filter, set(self.filter_columns), True
         # A catalog's partition values take precedence over directory names.
@@ -703,11 +703,12 @@ class FooterReader:
         """``predicate`` with each partition column replaced by this file's value."""
         names = [name for name in get_column_references(predicate) if name in values]
         values = {name: values[name] for name in names}
-        if self.logical_schema is not None:
+        schema = self.logical_schema or self.read_schema
+        if schema is not None:
             # Type the values as the reader does; without a schema the parser's
             # ``field_types`` already did.
-            row = _partition_table(values, self.logical_schema)
-            values = {name: row[name][0].as_py() for name in names}
+            row = _partition_table(values, schema)
+            values = {name: row[name][0] for name in names}
         return _ColumnSubstitutionVisitor(
             {name: lit(value) for name, value in values.items()}
         ).visit(predicate)

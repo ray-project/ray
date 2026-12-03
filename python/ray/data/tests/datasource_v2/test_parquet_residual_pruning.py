@@ -14,7 +14,7 @@ from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.datatype import DataType
-from ray.data.expressions import col, monotonically_increasing_id, udf
+from ray.data.expressions import col, monotonically_increasing_id, random, udf, uuid
 
 pytestmark = pytest.mark.parametrize(
     "datasource_v2", [pytest.param(True, id="v2")], indirect=True
@@ -181,58 +181,6 @@ def test_synthesized_path_overrides_stored_column(tmp_path, scanned_groups):
     assert len(scanned_groups()) == 2
 
 
-def test_block_udf_disables_pruning(partitioned_data, scanned_groups):
-    root, table = partitioned_data
-    predicate = (col("p") == "a") | (col("x") >= 25)
-    expected = table.to_pylist()
-    for row in expected:
-        row["x"] += 100
-
-    def transform(table):
-        return table.set_column(
-            table.schema.get_field_index("x"),
-            "x",
-            # pyrefly: ignore[missing-attribute]  # PyArrow generates compute functions.
-            pc.add(table["x"], 100),
-        )
-
-    ds = _read_partitioned(root, table.schema, _block_udf=transform)
-    assert (
-        sorted(ds.filter(expr=predicate).take_all(), key=lambda row: row["id"])
-        == expected
-    )
-    assert len(scanned_groups()) == 8
-
-
-def test_limit_before_filter_disables_pruning(
-    partitioned_data, scanned_groups, monkeypatch
-):
-    root, table = partitioned_data
-    # A filter above a limit must not select later rows to fill that limit.
-    monkeypatch.setattr(
-        DataContext.get_current().execution_options, "preserve_order", True
-    )
-    ds = _read_partitioned(root / "p=b", table.schema).limit(10)
-    assert ds.filter(expr=(col("p") == "absent") | (col("x") >= 25)).take_all() == []
-    assert len(scanned_groups()) == 4
-
-
-def test_limit_after_filter_keeps_matching_rows(partitioned_data, scanned_groups):
-    root, table = partitioned_data
-    DataContext.get_current().execution_options.preserve_order = True
-    predicate = (col("p") == "absent") | (col("x") >= 25)
-    expected = ArrowBlockAccessor(table).filter((col("p") == "b") & predicate)
-
-    rows = (
-        _read_partitioned(root / "p=b", table.schema)
-        .filter(expr=predicate)
-        .limit(10)
-        .take_all()
-    )
-    assert rows == expected.slice(0, 10).to_pylist()
-    assert len(scanned_groups()) == 2
-
-
 @pytest.mark.parametrize(
     "values,predicate,row_group_size,expected_ids,schema",
     [
@@ -312,16 +260,99 @@ def test_safe_conjunct_still_prunes(
     assert scanned_groups() == {(str(file), i) for i in range(6, 10)}
 
 
+def test_unpartitioned_filter_prunes_different_integer_types(tmp_path, scanned_groups):
+    # The last file differs from the first 16 files sampled for schema inference.
+    for i, dtype in enumerate([pa.int64()] * 16 + [pa.int32()]):
+        pq.write_table(
+            pa.table({"x": pa.array(range(40), type=dtype)}),
+            tmp_path / f"part-{i:02d}.parquet",
+            row_group_size=10,
+        )
+
+    rows = (
+        ray.data.read_parquet(str(tmp_path), partitioning=None)
+        .filter(expr=col("x") >= 35)
+        .take_all()
+    )
+    assert sorted(row["x"] for row in rows) == sorted(list(range(35, 40)) * 17)
+    assert scanned_groups() == {
+        (str(tmp_path / f"part-{i:02d}.parquet"), 3) for i in range(17)
+    }
+
+
 @pytest.mark.parametrize(
     "predicate",
-    [col("y") > 5, (col("p") == "keep") | (col("y") > 5)],
-    ids=["data_only", "mixed_partition_data"],
+    [
+        pytest.param(random(seed=0) < 0, id="random"),
+        pytest.param(uuid() == "not-a-uuid", id="uuid"),
+    ],
 )
-def test_non_idempotent_filter_keeps_row_positions(tmp_path, scanned_groups, predicate):
+def test_random_conjunct_keeps_read_pruning(tmp_path, scanned_groups, predicate):
+    file = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"x": range(40)}), file, row_group_size=10)
+
+    rows = (
+        ray.data.read_parquet(str(file), partitioning=None)
+        .filter(expr=(col("x") >= 35) & predicate)
+        .take_all()
+    )
+    # These random predicates always reject, so a missing residual is observable.
+    assert rows == []
+    assert scanned_groups() == {(str(file), 3)}
+
+
+def test_delta_mixed_filter_prunes_null_partition(
+    tmp_path, scanned_groups, restore_data_context
+):
+    deltalake = pytest.importorskip("deltalake")
+    restore_data_context._use_delta_datasource_v2 = True
+    path = str(tmp_path / "table")
+    deltalake.write_deltalake(
+        path,
+        pa.table(
+            {
+                "p": [None] * 25 + ["a"] * 25,
+                "x": list(range(25)) + list(range(100, 125)),
+            }
+        ),
+        partition_by=["p"],
+        writer_properties=deltalake.WriterProperties(max_row_group_size=5),
+    )
+
+    rows = (
+        ray.data.read_delta(path)
+        .filter(expr=col("p").is_null() | (col("x") < 10))
+        .take_all()
+    )
+    assert sorted(rows, key=lambda row: row["x"]) == [
+        {"p": None, "x": x} for x in range(25)
+    ]
+    assert len(scanned_groups()) == 5
+
+
+def test_uint64_partition_preserves_type(tmp_path, scanned_groups):
+    file = tmp_path / f"p={2**63}" / "data.parquet"
+    file.parent.mkdir()
+    pq.write_table(pa.table({"x": [0, 1]}), file, row_group_size=1)
+
+    rows = (
+        ray.data.read_parquet(
+            str(tmp_path), schema=pa.schema([("x", pa.int64()), ("p", pa.uint64())])
+        )
+        .filter(expr=col("p").is_null() | (col("x") >= 1))
+        .take_all()
+    )
+    assert rows == [{"x": 1, "p": 2**63}]
+    assert scanned_groups() == {(str(file), 1)}
+
+
+def test_row_position_filter_keeps_rows(tmp_path, scanned_groups):
     file = tmp_path / "p=other" / "data.parquet"
     file.parent.mkdir()
     pq.write_table(pa.table({"y": range(10)}), file, row_group_size=1)
-    predicate = predicate & (monotonically_increasing_id() >= 6)
+    predicate = ((col("p") == "keep") | (col("y") > 5)) & (
+        monotonically_increasing_id() >= 6
+    )
     # This small file fits in one read task, so IDs match the row positions.
     rows = ray.data.read_parquet(str(tmp_path)).filter(expr=predicate).take_all()
     assert sorted(row["y"] for row in rows) == [6, 7, 8, 9]

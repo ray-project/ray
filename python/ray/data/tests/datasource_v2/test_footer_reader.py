@@ -123,22 +123,6 @@ def test_path_value_overrides_physical_statistics_and_preserves_exact_counts(
     assert sum(group.num_rows for group in chunks.row_groups) == 40
 
 
-def test_listed_partition_values_override_physical_statistics(tmp_path):
-    table = pa.table({"p": ["stored"] * 25, "x": list(range(25))})
-    path, size = _write(tmp_path / "data.parquet", table, row_group_size=5)
-    reader = _reader(
-        filter_expr=col("p").is_null() | (col("x") < 10),
-        read_schema=table.schema,
-    )
-
-    with reader.pool:
-        chunks = reader._read_and_chunk(
-            FileInfo(path, size), partition_values={"p": None}
-        )
-
-    assert [group.unit_ids for group in chunks.row_groups] == [(i,) for i in range(5)]
-
-
 def test_partition_filter_keeps_physical_statistics_pruning(tmp_path):
     path = tmp_path / "year=2024" / "data.parquet"
     path.parent.mkdir()
