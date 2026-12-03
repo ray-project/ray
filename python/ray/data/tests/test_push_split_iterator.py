@@ -20,6 +20,7 @@ from ray.data._internal.iterator.push_split_iterator import (
     _PushReceiver,
     streaming_split_push_based,
 )
+from ray.job_config import JobConfig
 
 # ---------------------------------------------------------------------------
 # _PushReceiver unit tests (no Ray involved).
@@ -173,6 +174,10 @@ def _make_consumers(iterators) -> List[Any]:
 def _run_epochs(consumers, kwargs_list=None, timeout_s: float = 120.0):
     kwargs_list = kwargs_list or [{}] * len(consumers)
     ray.get([c.start_epoch.remote(**kw) for c, kw in zip(consumers, kwargs_list)])
+    return _wait_for_epoch_results(consumers, timeout_s)
+
+
+def _wait_for_epoch_results(consumers, timeout_s: float = 120.0):
     results = []
     for consumer in consumers:
         deadline = time.monotonic() + timeout_s
@@ -307,6 +312,40 @@ def test_push_split_rejects_actor_task_thread(ray_start_regular_shared):
     consumer = _TaskThreadConsumer.remote()  # pyrefly: ignore[missing-attribute]
     with pytest.raises(Exception, match="background thread"):
         ray.get(consumer.iterate.remote(iterators[0]), timeout=60)
+
+
+@pytest.mark.parametrize(
+    "ray_start_regular_shared",
+    [{"job_config": JobConfig(_disable_job_level_lineage_reconstruction=True)}],
+    indirect=True,
+    ids=["data_reconstruction_on"],
+)
+def test_push_split_dead_consumer_does_not_block_other_splits(
+    ray_start_regular_shared,
+):
+    """With lineage reconstruction on, the executor stays alive until every
+    split finishes. A consumer that dies never finishes its split, so its
+    pusher finishes it, and the other split still gets its end of epoch."""
+    ds = ray.data.range(4000, override_num_blocks=40)
+    iterators = streaming_split_push_based(ds, 2, equal=True)
+    coordinator = iterators[0]._coord_actor
+    healthy, dying = _make_consumers(iterators)
+    ray.get(healthy.start_epoch.remote())
+    # Slow enough that the dying consumer's window stays full.
+    ray.get(dying.start_epoch.remote(delay_s=60))
+
+    def dying_split_parked_with_rows_left() -> bool:
+        state: Any = ray.get(coordinator.debug_state.remote())
+        target = state["target_rows"][1]
+        in_flight = state["rows_pushed"][1] - state["rows_consumed"][1]
+        return 0 < target <= in_flight and state["rows_pushed"][1] < 2000
+
+    # Its pusher is parked and its split still has output in the executor, so
+    # nothing but the consumer's death can finish the split.
+    wait_for_condition(dying_split_parked_with_rows_left)
+    ray.kill(dying)
+
+    assert _wait_for_epoch_results([healthy], timeout_s=60) == [{"rows": 2000}]
 
 
 if __name__ == "__main__":

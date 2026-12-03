@@ -635,6 +635,8 @@ class PushSplitCoordinator:
     def _pusher_loop(
         self, epoch_id: int, split_idx: int, stop: threading.Event
     ) -> None:
+        from ray.exceptions import ActorUnavailableError, RayActorError
+
         consumer, key = self._consumers[split_idx]
         output_iterator = self._output_iterator
         assert output_iterator is not None
@@ -643,6 +645,8 @@ class PushSplitCoordinator:
         flow = self._flows[split_idx]
         # Deliveries carry a sequence number; the receiver reorders them.
         seq = 0
+        # Checks whether the consumer is alive while this thread is parked.
+        liveness_probe: Optional[ray.ObjectRef] = None
         try:
             while not stop.is_set():
                 # Wait for room in the window; a report wakes this
@@ -653,7 +657,34 @@ class PushSplitCoordinator:
                 has_room = flow.wait_for_room(self.DEMAND_WAIT_TIMEOUT_S)
                 if not has_room:
                     flow.wait_demand_s += time.monotonic() - t0
+                    # With external tasks tracked, the executor stays alive
+                    # until every split finishes, and a dead consumer never
+                    # finishes its split. Finish it here, so the other splits
+                    # still get their end of epoch. Errors are classified like
+                    # Serve's actor health checks. A consumer that restarts
+                    # (max_restarts > 0) passes this check but loses its
+                    # receiver, so its split stays parked. Ray Train workers
+                    # don't restart individually.
+                    if external_tasks is not None:
+                        if liveness_probe is None:
+                            liveness_probe = consumer.__ray_ready__.remote()
+                        elif ray.wait([liveness_probe], timeout=0)[0]:
+                            try:
+                                ray.get(liveness_probe)
+                            except ActorUnavailableError:
+                                # Possibly restarting. Probe again on the
+                                # next wait.
+                                pass
+                            except RayActorError:
+                                logger.warning(
+                                    f"Consumer of split {split_idx} died; "
+                                    f"finishing the split for epoch {epoch_id}."
+                                )
+                                self._finish_split(epoch_id, split_idx)
+                                return
+                            liveness_probe = None
                     continue
+                liveness_probe = None
 
                 # Blocks in the executor's output queue, registering this
                 # thread as a waiting consumer (preserving the executor's
@@ -833,6 +864,10 @@ class PushSplitCoordinator:
             # into epoch e + 1. The barrier already tore epoch e down, so
             # there is nothing left to finish.
             if epoch_id != self._cur_epoch:
+                return
+            # The consumer can notify that it finished and then die before its
+            # pusher sees the death.
+            if split_idx in self._finished_splits:
                 return
             self._finished_splits.add(split_idx)
             if self._external_consumer_tasks is not None:
