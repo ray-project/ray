@@ -1,5 +1,5 @@
+import functools
 import logging
-from typing import Optional
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
@@ -45,21 +45,18 @@ class RoundRobinPartitioner(FilePartitioner):
     ):
         self._in_memory_size_estimator = in_memory_size_estimator
         self._hints = hints
+
+    @functools.cached_property
+    def _partitioner(self) -> WeightedRoundRobinPartitioner:
         # Built on first use, in the listing task, so it sees the dataset's
         # execution options rather than those current when the read was created.
-        self._lazy_partitioner: Optional[WeightedRoundRobinPartitioner] = None
-
-    @property
-    def _partitioner(self) -> WeightedRoundRobinPartitioner:
-        if self._lazy_partitioner is None:
-            preserve_order = DataContext.get_current().execution_options.preserve_order
-            # One bucket fills in listing order; several deal files round-robin.
-            self._lazy_partitioner = WeightedRoundRobinPartitioner(
-                min_bucket_size=self._hints.min_bucket_size,
-                max_bucket_size=self._hints.max_bucket_size,
-                num_buckets=1 if preserve_order else self._hints.num_buckets,
-            )
-        return self._lazy_partitioner
+        preserve_order = DataContext.get_current().execution_options.preserve_order
+        # One bucket fills in listing order; several deal files round-robin.
+        return WeightedRoundRobinPartitioner(
+            min_bucket_size=self._hints.min_bucket_size,
+            max_bucket_size=self._hints.max_bucket_size,
+            num_buckets=1 if preserve_order else self._hints.num_buckets,
+        )
 
     def add_input(self, input_manifest: FileManifest):
         # ``next_partition`` rebuilds rows from the three required columns only.
