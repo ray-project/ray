@@ -40,6 +40,23 @@ class WindowsContainer(Container):
             stderr=sys.stderr,
         )
 
+    def get_run_command(self, script: List[str], *args, **kwargs) -> List[str]:
+        # TEMPORARY (experimental-queue test): prefer IPv4 over IPv6 inside the
+        # test container. On Server 2022 a connect to "localhost" tries ::1
+        # first and takes 2s to fall back to 127.0.0.1 when the listener is
+        # IPv4-only (1s on Server 2019). The setting does not carry over from
+        # the image build, so set it when the container starts, then time one
+        # localhost connect to show whether it took effect.
+        prefer_ipv4 = [
+            "MSYS2_ARG_CONV_EXCL='*' netsh interface ipv6 set prefixpolicy "
+            "::ffff:0:0/96 60 4 || true",
+            'python -c "import socket,time;s=socket.socket();'
+            "s.bind(('127.0.0.1',0));s.listen();t=time.time();"
+            "socket.create_connection(('localhost',s.getsockname()[1]));"
+            "print('localhost connect seconds: %.2f' % (time.time()-t))\" || true",
+        ]
+        return super().get_run_command(prefer_ipv4 + script, *args, **kwargs)
+
     def get_run_command_shell(self) -> List[str]:
         return ["bash", "-c"]
 
