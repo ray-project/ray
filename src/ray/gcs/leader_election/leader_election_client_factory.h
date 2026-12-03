@@ -27,7 +27,8 @@ class LeaderLeaseClientFactory {
   /**
    * @brief Creates a client for the Kubernetes Lease the GCS heads compete for.
    *
-   * Crashes if the lease name or its namespace can't be determined.
+   * Crashes if the lease name or its namespace can't be determined or is not a valid
+   * Kubernetes name, or if the in-cluster Kubernetes client can't be configured.
    *
    * @param lease_namespace Namespace of the Lease. Resolved with
    *        ResolveLeaseNamespace().

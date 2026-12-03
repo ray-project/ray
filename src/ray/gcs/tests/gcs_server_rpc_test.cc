@@ -22,6 +22,8 @@
 #include <thread>
 #include <vector>
 
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
@@ -863,6 +865,75 @@ TEST_F(GcsServerTest, TestPassiveServerReadiness) {
   passive.Stop();
 }
 
+namespace {
+// Runs one command against the test Redis on a connection of its own.
+std::string RedisCommandText(const std::vector<std::string> &args) {
+  redisContext *redis = redisConnect("127.0.0.1", TEST_REDIS_SERVER_PORTS.front());
+  RAY_CHECK(redis != nullptr && redis->err == 0);
+  std::vector<const char *> argv;
+  std::vector<size_t> argvlen;
+  for (const auto &arg : args) {
+    argv.push_back(arg.data());
+    argvlen.push_back(arg.size());
+  }
+  auto *reply = static_cast<redisReply *>(
+      redisCommandArgv(redis, args.size(), argv.data(), argvlen.data()));
+  RAY_CHECK(reply != nullptr);
+  std::string text =
+      reply->type == REDIS_REPLY_STRING || reply->type == REDIS_REPLY_STATUS
+          ? std::string(reply->str, reply->len)
+      : reply->type == REDIS_REPLY_INTEGER ? std::to_string(reply->integer)
+                                           : "";
+  freeReplyObject(reply);
+  redisFree(redis);
+  return text;
+}
+
+// Records the commands the test Redis runs, from construction on.
+class RedisCommandMonitor {
+ public:
+  RedisCommandMonitor() {
+    redis_ = redisConnect("127.0.0.1", TEST_REDIS_SERVER_PORTS.front());
+    RAY_CHECK(redis_ != nullptr && redis_->err == 0);
+    auto *reply = static_cast<redisReply *>(redisCommand(redis_, "MONITOR"));
+    RAY_CHECK(reply != nullptr && reply->type == REDIS_REPLY_STATUS);
+    freeReplyObject(reply);
+  }
+
+  ~RedisCommandMonitor() { redisFree(redis_); }
+
+  // The commands run so far, read until Redis has been quiet for a second. Call it
+  // once: the read that times out leaves the connection unusable.
+  std::vector<std::string> Drain() {
+    const timeval quiet{1, 0};
+    RAY_CHECK(redisSetTimeout(redis_, quiet) == REDIS_OK);
+    std::vector<std::string> commands;
+    void *raw_reply = nullptr;
+    while (redisGetReply(redis_, &raw_reply) == REDIS_OK) {
+      auto *reply = static_cast<redisReply *>(raw_reply);
+      if (reply->type == REDIS_REPLY_STATUS || reply->type == REDIS_REPLY_STRING) {
+        commands.emplace_back(reply->str, reply->len);
+      }
+      freeReplyObject(reply);
+    }
+    return commands;
+  }
+
+ private:
+  redisContext *redis_;
+};
+
+// The incarnation that last wrote a client's watermark field, or "" if none.
+std::string WatermarkIncarnation(const std::string &field = "gcs_tables") {
+  const std::string value = RedisCommandText(
+      {"HGET",
+       absl::StrCat(
+           "RAY", RayConfig::instance().external_storage_namespace(), "@WriteWatermark"),
+       field});
+  return value.substr(0, value.find(':'));
+}
+}  // namespace
+
 // Starts no GCS of its own, so storage is empty and nothing has claimed leadership.
 // Holds the helpers the active-passive tests share.
 class GcsLeaderElectionTestBase : public GcsServerTest {
@@ -1142,6 +1213,8 @@ TEST_F(GcsLeaderElectionTestBase, TestStoppedLeaderHandsOverToStandby) {
   auto lease = std::make_shared<InMemoryLeaseClient>();
   auto leader = MakePassiveServer("MockedLeaderGcsServer", lease);
   ASSERT_TRUE(WaitForLeader(*leader, std::chrono::seconds(30)));
+  // Client() caches the port, which is only bound once startup finishes.
+  ASSERT_TRUE(leader->WaitForStarted(std::chrono::seconds(30)));
   const std::string leader_holder = lease->Holder();
 
   // Both heads run in this process, so their real pids match; a sentinel makes the
@@ -1229,6 +1302,8 @@ TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringPromotionAbortsIt) {
         auto lease = std::make_shared<InMemoryLeaseClient>();
         lease->TakeOver("another-head");
         auto passive = StartPassiveServer("MockedPassiveGcsServer", lease);
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
 
         // Hold the exit on lease loss until the aborted promotion has been checked.
         std::promise<void> lost;
@@ -1266,6 +1341,10 @@ TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringPromotionAbortsIt) {
         release.set_value();
         RAY_CHECK(!WaitForLeader(*passive, std::chrono::seconds(3)));
         RAY_CHECK(StorageGet("", kGcsPidKey) == "leader-pid");
+        // Taking the watermark over would make the real leader's next Redis reconnect
+        // report lost writes.
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
         std::cerr << "Promotion aborted after lease loss." << std::endl;
         checked.set_value();
         std::this_thread::sleep_for(std::chrono::seconds(10));
@@ -1327,6 +1406,94 @@ TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringStartupPromotionAbortsIt) {
         std::this_thread::sleep_for(std::chrono::seconds(10));
       },
       "Startup promotion aborted after lease loss");
+}
+
+// The same when the lease is lost while the promotion is loading tables: the load's
+// continuation must not finish the promotion or take the write watermark over.
+TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringTableLoadAbortsPromotion) {
+  EXPECT_DEATH(
+      {
+        PutInStorage("cluster", kClusterIdKey, ClusterID::FromRandom().Binary());
+        PutInStorage("", kGcsPidKey, "leader-pid");
+        // Faster acquire and renew attempts; this runs in the forked child only.
+        RayConfig::instance().gcs_leader_election_retry_period_s() = 1;
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        auto passive = StartPassiveServer("MockedPassiveGcsServer", lease);
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+
+        // Hold the exit on lease loss until the aborted promotion has been checked.
+        std::promise<void> lost;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&lost, checked_future](const std::string &, const std::string &) {
+              lost.set_value();
+              checked_future.wait();
+            }});
+
+        // Start the table load once the lease is won, then hold the io context so the
+        // load's continuation cannot run until the lease is lost.
+        std::promise<void> won;
+        std::promise<void> loading;
+        std::promise<void> release;
+        auto won_future = won.get_future();
+        auto release_future = release.get_future();
+        passive->io_service().post(
+            [&passive, &won_future, &loading, &release_future] {
+              won_future.wait();
+              passive->server().PromoteToLeader();
+              loading.set_value();
+              release_future.wait();
+            },
+            "test.PromoteThenBlockIoContext");
+
+        lease->Release("another-head");
+        RAY_CHECK(WaitForCondition(
+            [&lease]() {
+              auto holder = lease->Holder();
+              return !holder.empty() && holder != "another-head";
+            },
+            /*timeout_ms=*/10000));
+        won.set_value();
+        loading.get_future().wait();
+        lease->TakeOver("another-head");
+        RAY_CHECK(lost.get_future().wait_for(std::chrono::seconds(10)) ==
+                  std::future_status::ready);
+
+        release.set_value();
+        RAY_CHECK(!WaitForLeader(*passive, std::chrono::seconds(3)));
+        RAY_CHECK(StorageGet("", kGcsPidKey) == "leader-pid");
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        std::cerr << "Promotion aborted after lease loss during the table load."
+                  << std::endl;
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "Promotion aborted after lease loss during the table load");
+}
+
+// A head that wins the lease on a cold start writes the active-only keys once. A second
+// write would overwrite the first, which the pid write logs as a failure.
+TEST_F(GcsLeaderElectionTestBase, TestColdStartWritesActiveOnlyKeysOnce) {
+  RedisCommandMonitor monitor;
+  auto lease = std::make_shared<InMemoryLeaseClient>();
+  auto leader = MakePassiveServer("MockedLeaderGcsServer", lease);
+  ASSERT_TRUE(WaitForLeader(*leader, std::chrono::seconds(30)));
+  ASSERT_TRUE(leader->WaitForStarted(std::chrono::seconds(30)));
+  // A running leader keeps writing to Redis, so the monitor would never go quiet.
+  leader->Stop();
+
+  int pid_writes = 0;
+  for (const auto &command : monitor.Drain()) {
+    if (absl::StrContains(absl::AsciiStrToUpper(command), "\"HSET\"") &&
+        absl::StrContains(command, kGcsPidKey)) {
+      ++pid_writes;
+    }
+  }
+  EXPECT_EQ(pid_writes, 1);
 }
 
 // A promotion that arrives after Stop() released the lease must not make a GCS that never
@@ -1604,41 +1771,6 @@ TEST_F(GcsLeaderElectionTest, TestPromotionRewritesActiveOnlyKeys) {
 
   passive->Stop();
 }
-
-namespace {
-// Runs one command against the test Redis on a connection of its own.
-std::string RedisCommandText(const std::vector<std::string> &args) {
-  redisContext *redis = redisConnect("127.0.0.1", TEST_REDIS_SERVER_PORTS.front());
-  RAY_CHECK(redis != nullptr && redis->err == 0);
-  std::vector<const char *> argv;
-  std::vector<size_t> argvlen;
-  for (const auto &arg : args) {
-    argv.push_back(arg.data());
-    argvlen.push_back(arg.size());
-  }
-  auto *reply = static_cast<redisReply *>(
-      redisCommandArgv(redis, args.size(), argv.data(), argvlen.data()));
-  RAY_CHECK(reply != nullptr);
-  std::string text =
-      reply->type == REDIS_REPLY_STRING || reply->type == REDIS_REPLY_STATUS
-          ? std::string(reply->str, reply->len)
-      : reply->type == REDIS_REPLY_INTEGER ? std::to_string(reply->integer)
-                                           : "";
-  freeReplyObject(reply);
-  redisFree(redis);
-  return text;
-}
-
-// The incarnation that last wrote a client's watermark field, or "" if none.
-std::string WatermarkIncarnation(const std::string &field = "gcs_tables") {
-  const std::string value = RedisCommandText(
-      {"HGET",
-       absl::StrCat(
-           "RAY", RayConfig::instance().external_storage_namespace(), "@WriteWatermark"),
-       field});
-  return value.substr(0, value.find(':'));
-}
-}  // namespace
 
 // A passive GCS writes nothing to Redis, its write watermark included. It shares
 // the watermark's fields with the leader, so writing its own incarnation there would

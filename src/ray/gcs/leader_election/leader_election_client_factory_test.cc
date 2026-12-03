@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "ray/util/env.h"
@@ -57,8 +58,43 @@ class LeaderLeaseClientFactoryTest : public ::testing::Test {
   std::optional<std::string> saved_cluster_namespace_;
 };
 
-TEST_F(LeaderLeaseClientFactoryTest, CreatesClientForConfiguredNamespace) {
-  EXPECT_NE(LeaderLeaseClientFactory::Create("ray-system", "gcs-leader-lock"), nullptr);
+// Outside a pod there is no in-cluster Kubernetes config, so a valid lease name and
+// namespace pass every other check and fail on that one.
+TEST_F(LeaderLeaseClientFactoryTest, ValidNamesNeedKubernetesClientConfig) {
+  if (HasServiceAccountNamespaceFile()) {
+    GTEST_SKIP() << "Running in a pod with a service account.";
+  }
+  EXPECT_DEATH(LeaderLeaseClientFactory::Create("ray-system", "gcs-leader-lock"),
+               "could not configure the in-cluster Kubernetes client");
+  EXPECT_DEATH(LeaderLeaseClientFactory::Create("ray-system", "  gcs.leader-lock.v2\n"),
+               "could not configure the in-cluster Kubernetes client");
+}
+
+TEST_F(LeaderLeaseClientFactoryTest, InvalidLeaseKeyCrashes) {
+  const std::vector<std::string> keys = {"INVALID_UPPERCASE",
+                                         "bad/path",
+                                         "bad?query=1",
+                                         "bad#fragment",
+                                         "bad name",
+                                         "-leading-dash",
+                                         "trailing-dash-",
+                                         "empty..label",
+                                         std::string(254, 'a')};
+  for (const std::string &key : keys) {
+    EXPECT_DEATH(LeaderLeaseClientFactory::Create("ray-system", key),
+                 "is not a valid Kubernetes resource name")
+        << key;
+  }
+}
+
+TEST_F(LeaderLeaseClientFactoryTest, InvalidNamespaceCrashes) {
+  const std::vector<std::string> namespaces = {
+      "Ray-System", "bad/path", "bad?query=1", "dotted.name", std::string(64, 'a')};
+  for (const std::string &lease_namespace : namespaces) {
+    EXPECT_DEATH(LeaderLeaseClientFactory::Create(lease_namespace, "gcs-leader-lock"),
+                 "is not a valid Kubernetes namespace")
+        << lease_namespace;
+  }
 }
 
 TEST_F(LeaderLeaseClientFactoryTest, UsesConfiguredNamespace) {
@@ -83,11 +119,6 @@ TEST_F(LeaderLeaseClientFactoryTest, EmptyLeaseKeyCrashes) {
 TEST_F(LeaderLeaseClientFactoryTest, WhitespaceLeaseKeyCrashes) {
   EXPECT_DEATH(LeaderLeaseClientFactory::Create("ray-system", " \t\n"),
                "gcs_leader_election_lease_name must be set");
-}
-
-TEST_F(LeaderLeaseClientFactoryTest, CreatesClientForPaddedLeaseKey) {
-  EXPECT_NE(LeaderLeaseClientFactory::Create("ray-system", "  gcs-leader-lock\n"),
-            nullptr);
 }
 
 TEST_F(LeaderLeaseClientFactoryTest, FallsBackToClusterNamespace) {

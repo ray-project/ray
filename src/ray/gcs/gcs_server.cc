@@ -549,6 +549,10 @@ void GcsServer::DoStart(const GcsInitData &gcs_init_data) {
 }
 
 void GcsServer::WriteActiveOnlyKeys() {
+  if (active_only_keys_written_) {
+    return;
+  }
+  active_only_keys_written_ = true;
   WriteAutoscalerV2Flag();
   WriteGcsPid();
 }
@@ -595,8 +599,9 @@ void GcsServer::PromoteToLeader() {
 
   // The lease is released in Stop(), so promoting afterwards could overlap the next
   // leader.
-  if (is_stopped_) {
-    RAY_LOG(INFO) << "Ignoring GCS promotion because the server is stopped.";
+  if (is_stopped_ || lease_lost_) {
+    RAY_LOG(INFO) << "Ignoring GCS promotion because the server is stopped or has lost "
+                     "the leader lease.";
     return;
   }
 
@@ -610,10 +615,10 @@ void GcsServer::PromoteToLeader() {
   if (IsLeader() || promotion_started_) {
     return;
   }
-  // A passive GCS writes nothing to Redis, the watermark included, and it shares
-  // the watermark's fields with the leader; it takes them over from here.
-  EnableRedisWriteWatermarks();
   if (!is_started_) {
+    // A passive GCS writes nothing to Redis, the watermark included, and it shares
+    // the watermark's fields with the leader; it takes them over from here.
+    EnableRedisWriteWatermarks();
     // Start() is still resolving the cluster ID. Becoming the leader here also
     // releases that wait (a leader generates the cluster ID instead of waiting for
     // one), and its continuation then boots active with the tables loaded.
@@ -632,6 +637,7 @@ void GcsServer::PromoteToLeader() {
                                                     "loading tables. Not promoting.";
                                 return;
                               }
+                              EnableRedisWriteWatermarks();
                               // Hydrate before opening the gate, so no mutating RPC is
                               // served against half-loaded state, and before promoting
                               // the node manager, so the head node registration retires

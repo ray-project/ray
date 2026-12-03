@@ -421,6 +421,7 @@ class GcsServer {
   /// io context, so a plain bool is correct; making it atomic would imply the rest of
   /// that function is safe to call from another thread, and it is not.
   bool promotion_started_ = false;
+  bool active_only_keys_written_ = false;
   /// The Redis store clients, for EnableRedisWriteWatermarks(). Null unless
   /// storage is Redis; owned by the table storage and the KV manager.
   RedisStoreClient *redis_tables_client_ = nullptr;
