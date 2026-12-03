@@ -67,7 +67,10 @@ $HOME/anaconda3/bin/pip --no-cache-dir install \
 # locks carry no cupy, so the only one present is ray[all]'s cupy-cuda12x);
 # ray-llm flows through this same Dockerfile but manages cupy via its own llm
 # locks, so leave it untouched.
-if [[ ("${IMAGE_TYPE}" == "ray" || "${IMAGE_TYPE}" == "ray-torch") && "${PLATFORM}" == cu13* ]]; then
+# Skipped on py3.15: no cupy release has a cp315 wheel yet, so ray[all] installs
+# no cupy-cuda12x there and there is nothing to swap.
+if [[ ("${IMAGE_TYPE}" == "ray" || "${IMAGE_TYPE}" == "ray-torch") && "${PLATFORM}" == cu13* \
+    && "${PYTHON_VERSION}" != "3.15" ]]; then
     # cupy-cuda13x 13.6.0 ships wheels only up to cp313, so py3.14 needs 14.0.1
     # (the first cu13 build with a cp314 wheel). Keep py3.10-3.13 on 13.6.0.
     if [[ "${PYTHON_VERSION}" == "3.14" ]]; then

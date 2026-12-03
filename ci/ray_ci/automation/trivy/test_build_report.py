@@ -147,7 +147,7 @@ def test_the_scan_steps_cover_exactly_what_the_push_steps_publish():
         (i.image_type, i.python_version, i.platform, i.architecture)
         for i in expected_images(real_pipeline())
     }
-    assert len(published) == 184
+    assert len(published) == 207
     assert scanned == published
 
 
@@ -165,7 +165,7 @@ def test_only_the_known_pipeline_files_publish_images():
 def test_the_pipeline_asks_for_every_published_image_once():
     images = expected_images(real_pipeline())
     names = [image.name for image in images]
-    assert len(names) == 184
+    assert len(names) == 207
     assert len(set(names)) == len(names)
     for image in images:
         RayImage(
