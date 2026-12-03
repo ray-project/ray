@@ -36,6 +36,7 @@ from ray._private.authentication.authentication_constants import (
     AUTHORIZATION_HEADER_NAME,
     RAY_AUTHORIZATION_HEADER_NAME,
     TOKEN_AUTH_ERROR_MESSAGE,
+    TOKEN_AUTH_FIX_MESSAGE,
     TOKEN_INVALID_ERROR_MESSAGE,
 )
 from ray._private.authentication.authentication_utils import (
@@ -885,9 +886,10 @@ def _fetch_from_file_server(
             _stream_members_flight(endpoint, members, out_file_obj)
             return
         except flight.FlightUnauthenticatedError as e:
-            # Pass the server's reason through: a wrong token, or auth off on
-            # the server.
-            raise AuthenticationError(str(e)) from e
+            raise AuthenticationError(
+                f"The shuffle file server on node {node_id} rejected this "
+                f"worker's auth token. {TOKEN_AUTH_FIX_MESSAGE}"
+            ) from e
         except flight.FlightServerError:
             raise  # terminal: server alive, refused the request (see docstring)
         except flight.FlightError as e:

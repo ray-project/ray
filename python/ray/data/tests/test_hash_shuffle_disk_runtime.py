@@ -543,7 +543,10 @@ def test_fetch_auth_rejection_is_terminal(tmp_path, token_auth):
                     ),
                     patch.object(_runtime.ray, "get_actor", get_actor),
                 ):
-                    with pytest.raises(AuthenticationError, match="token is invalid"):
+                    with pytest.raises(
+                        AuthenticationError,
+                        match="shuffle file server on node node-1 rejected",
+                    ):
                         _fetch_from_file_server(
                             sink,
                             shuffle_id,
