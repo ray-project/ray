@@ -54,8 +54,8 @@ class ExternalConsumerTasks:
     """Records the external tasks that consumer threads report, and applies them
     to the lineage tracker on the executor thread.
 
-    Every method is thread-safe except ``update_lineage`` and
-    ``pop_lost_inputs``, which only the executor thread calls, in that order.
+    Every method is thread-safe except ``update_lineage``, which only the
+    executor thread calls.
     """
 
     def __init__(self):
@@ -81,9 +81,6 @@ class ExternalConsumerTasks:
         # Executor thread only. The lineage task and reconstruction plans each
         # registered external task runs as.
         self._lineage_ids: Dict[ExternalTaskHandle, Tuple[str, FrozenSet[str]]] = {}
-        # Executor thread only. Lost inputs set aside by `update_lineage` for
-        # `pop_lost_inputs`.
-        self._lost_inputs_to_pop: List[ExternalTaskLostInput] = []
 
     def track_output_awaiting_submission(
         self, bundle: RefBundle, output_split_idx: Optional[int] = None
@@ -198,20 +195,24 @@ class ExternalConsumerTasks:
                 or self._abandoned
             )
 
-    def update_lineage(self, lineage_tracker: Optional["LineageTracker"]) -> None:
+    def update_lineage(
+        self, lineage_tracker: Optional["LineageTracker"]
+    ) -> List[ExternalTaskLostInput]:
         """Update the lineage external consumer task status since the last call.
         Executor thread only.
 
         Registers submitted tasks and completes completed ones with
         ``lineage_tracker``, if there is one, which garbage collects them. Drops
-        abandoned ones without telling the tracker. Sets the
-        lost inputs reported with them aside for ``pop_lost_inputs``. Their
-        tasks are registered by then, since a task is always submitted before
-        its input can be reported lost.
+        abandoned ones without telling the tracker. Returns the lost inputs
+        reported with them. Their tasks are registered by then, since a task is
+        always submitted before its input can be reported lost.
 
         Args:
             lineage_tracker: The executor's lineage tracker, or None if lineage
                 reconstruction is disabled.
+
+        Returns:
+            The tasks whose input was lost, for the executor to reconstruct.
         """
         with self._lock:
             submitted, self._submitted = self._submitted, []
@@ -257,20 +258,7 @@ class ExternalConsumerTasks:
         for handle in abandoned:
             del self._lineage_ids[handle]
 
-        self._lost_inputs_to_pop.extend(
+        return [
             ExternalTaskLostInput(*self._lineage_ids.pop(handle), error)
             for handle, error in lost_inputs
-        )
-
-    def pop_lost_inputs(self) -> List[ExternalTaskLostInput]:
-        """Return the lost inputs set aside by ``update_lineage``, and forget
-        them. Executor thread only.
-
-        A loss reported after the last ``update_lineage`` isn't returned until
-        the next one registers its task.
-
-        Returns:
-            The tasks whose input was lost, for the executor to reconstruct.
-        """
-        lost_inputs, self._lost_inputs_to_pop = self._lost_inputs_to_pop, []
-        return lost_inputs
+        ]

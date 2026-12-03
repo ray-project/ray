@@ -1171,8 +1171,7 @@ def process_completed_tasks(
     # Register the external tasks consumers reported. One whose input was lost
     # is reconstructed like a task inside the executor.
     if external_consumer_tasks is not None:
-        external_consumer_tasks.update_lineage(lineage_tracker)
-        for lost in external_consumer_tasks.pop_lost_inputs():
+        for lost in external_consumer_tasks.update_lineage(lineage_tracker):
             if lineage_tracker is None:
                 _record_errored_block(lost.error, _EXTERNAL_CONSUMER_NAME)
                 continue
