@@ -72,6 +72,8 @@ std::string RayLog::logger_name_ = "ray_log_sink";  // NOLINT
 bool RayLog::is_failure_signal_handler_installed_ = false;
 #ifndef _WIN32
 std::vector<RayLog::SavedSignalAction> RayLog::saved_signal_actions_;  // NOLINT
+std::vector<RayLog::SavedSignalAction> RayLog::absl_signal_actions_;   // NOLINT
+bool RayLog::absl_handler_may_be_chained_ = false;
 #endif
 std::atomic<bool> RayLog::initialized_ = false;
 
@@ -515,6 +517,10 @@ void RayLog::UninstallSignalAction() {
     if (!IsSameSignalAction(current, entry.installed)) {
       RAY_LOG(DEBUG) << "Not uninstalling handler for signal " << entry.signal_num
                      << "; it was replaced after Ray installed its own.";
+      // Whatever replaced absl's handler may forward to it. From now on absl's
+      // table of previous actions must not be overwritten; see
+      // InstallFailureSignalHandler.
+      absl_handler_may_be_chained_ = true;
       continue;
     }
     RAY_CHECK(sigaction(entry.signal_num, &entry.previous, NULL) == 0);
@@ -574,6 +580,23 @@ void RayLog::InstallFailureSignalHandler(const char *argv0, bool call_previous_h
   // there is a API to determine if it has already been called, and is only
   // needed to provide better stack traces on crashes. So do not call it here.
   absl::InitializeSymbolizer(argv0);
+  if (absl_handler_may_be_chained_) {
+    // An earlier UninstallSignalAction left absl's handler A underneath a
+    // handler H that replaced it, and H may forward to A. Calling
+    // absl::InstallFailureSignalHandler again now would make absl overwrite the
+    // "previous action" it chains to -- a static per-signal table -- with H,
+    // giving A -> H -> A -> ...: a cycle in which the original handler is never
+    // reached. Abseil also advises against installing its handler more than once.
+    //
+    // Instead put A back on the signals we restored on uninstall. absl's table
+    // still chains those to what was there before absl's last install, so the
+    // chain is the same as after that install. Signals that someone else now
+    // owns are left alone, exactly as UninstallSignalAction leaves them. The
+    // FailureSignalHandlerOptions of absl's last install stay in effect.
+    ReinstallAbslSignalActions();
+    is_failure_signal_handler_installed_ = true;
+    return;
+  }
 #endif
   absl::FailureSignalHandlerOptions options;
   options.call_previous_handler = call_previous_handler;
@@ -599,9 +622,38 @@ void RayLog::InstallFailureSignalHandler(const char *argv0, bool call_previous_h
     memset(&entry.installed, 0, sizeof(entry.installed));
     RAY_CHECK(sigaction(entry.signal_num, NULL, &entry.installed) == 0);
   }
+  // Remember what absl's table now chains to; see above.
+  absl_signal_actions_ = saved_signal_actions_;
 #endif
   is_failure_signal_handler_installed_ = true;
 }
+
+#ifndef _WIN32
+void RayLog::ReinstallAbslSignalActions() {
+  saved_signal_actions_.clear();
+  for (const auto &entry : absl_signal_actions_) {
+    struct sigaction current;
+    memset(&current, 0, sizeof(current));
+    RAY_CHECK(sigaction(entry.signal_num, NULL, &current) == 0);
+    if (IsSameSignalAction(current, entry.installed)) {
+      // absl's handler is already in place, e.g. because the handler that
+      // replaced it has since uninstalled itself and restored absl's.
+    } else if (IsSameSignalAction(current, entry.previous)) {
+      // UninstallSignalAction restored the pre-absl disposition. absl's table
+      // still chains to that same disposition, so putting its handler back
+      // recreates the original chain.
+      RAY_CHECK(sigaction(entry.signal_num, &entry.installed, NULL) == 0);
+    } else {
+      // Someone else owns the signal now. It may still forward to absl's
+      // handler; either way it is not ours to replace.
+      RAY_LOG(DEBUG) << "Not reinstalling handler for signal " << entry.signal_num
+                     << "; it is owned by another handler.";
+      continue;
+    }
+    saved_signal_actions_.push_back(entry);
+  }
+}
+#endif
 
 void RayLog::InstallTerminateHandler() { std::set_terminate(TerminateHandler); }
 

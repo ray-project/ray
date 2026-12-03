@@ -503,6 +503,94 @@ TEST_P(SignalActionTest, TestUninstallSignalActionLeavesLaterHandlerAlone) {
   EXPECT_EQ(dummy_handler_calls, 1);
 }
 
+// Exit codes for TestReinitDoesNotChainAbslHandlerToItself's child process.
+constexpr int kReachedOriginalHandler = 42;
+constexpr int kRestoredSignalNotCovered = 43;
+constexpr int kLaterHandlerReplaced = 44;
+
+static struct sigaction chaining_handler_previous;
+
+// The original handler P that was in place before Ray's first install.
+static void ExitFromOriginalHandler(int /*signum*/) { _exit(kReachedOriginalHandler); }
+
+// A handler H that, like a JVM's or a crash reporter's, is installed on top of
+// Ray's and forwards to whatever it replaced by calling it directly.
+static void ChainingSignalHandler(int signum, siginfo_t *info, void *ucontext) {
+  if ((chaining_handler_previous.sa_flags & SA_SIGINFO) != 0) {
+    chaining_handler_previous.sa_sigaction(signum, info, ucontext);
+  } else if (chaining_handler_previous.sa_handler != SIG_DFL &&
+             chaining_handler_previous.sa_handler != SIG_IGN) {
+    chaining_handler_previous.sa_handler(signum);
+  }
+}
+
+static void RunReinitWithChainingHandler(int signal_num) {
+  // Another failure signal that nothing replaces, so Ray restores it on shutdown.
+  const int other_signal = SIGILL;
+  ray::RayLog::UninstallSignalAction();
+  ResetSignalToDefault(other_signal);
+
+  struct sigaction original;
+  memset(&original, 0, sizeof(original));
+  sigemptyset(&original.sa_mask);
+  original.sa_handler = ExitFromOriginalHandler;
+  RAY_CHECK(sigaction(signal_num, &original, NULL) == 0);
+
+  // ray.init(): Ray installs absl's handler A, which chains to P.
+  ray::RayLog::InstallFailureSignalHandler(nullptr, /*call_previous_handler=*/true);
+  struct sigaction absl_action;
+  memset(&absl_action, 0, sizeof(absl_action));
+  RAY_CHECK(sigaction(other_signal, NULL, &absl_action) == 0);
+
+  // H is installed over A and saves A as its previous handler.
+  struct sigaction chaining;
+  memset(&chaining, 0, sizeof(chaining));
+  sigemptyset(&chaining.sa_mask);
+  chaining.sa_sigaction = ChainingSignalHandler;
+  chaining.sa_flags = SA_SIGINFO;
+  RAY_CHECK(sigaction(signal_num, &chaining, &chaining_handler_previous) == 0);
+
+  // ray.shutdown() leaves H in place; ray.init() runs again.
+  ray::RayLog::UninstallSignalAction();
+  ray::RayLog::InstallFailureSignalHandler(nullptr, /*call_previous_handler=*/true);
+
+  struct sigaction current;
+  memset(&current, 0, sizeof(current));
+  RAY_CHECK(sigaction(signal_num, NULL, &current) == 0);
+  if ((current.sa_flags & SA_SIGINFO) == 0 ||
+      current.sa_sigaction != ChainingSignalHandler) {
+    _exit(kLaterHandlerReplaced);
+  }
+  memset(&current, 0, sizeof(current));
+  RAY_CHECK(sigaction(other_signal, NULL, &current) == 0);
+  if ((current.sa_flags & SA_SIGINFO) != (absl_action.sa_flags & SA_SIGINFO) ||
+      current.sa_sigaction != absl_action.sa_sigaction) {
+    _exit(kRestoredSignalNotCovered);
+  }
+
+  // H -> A must still end in P. Had absl been installed a second time, its
+  // previous action for this signal would be H, giving H -> A -> H -> ... and P
+  // would never run.
+  raise(signal_num);
+  _exit(0);
+}
+
+// https://github.com/ray-project/ray/issues/68711: a handler installed after Ray's
+// that forwards to Ray's must not end up in a cycle with it across
+// ray.shutdown() / ray.init(). Runs in a child process because absl's state is
+// process-wide and cannot be reset.
+TEST_P(SignalActionTest, TestReinitDoesNotChainAbslHandlerToItself) {
+  const int signal_num = GetParam();
+  // Re-execute the test binary for the child rather than forking: earlier tests
+  // in this suite leave a handler over absl's, which this test must not inherit.
+  const std::string saved_style = ::testing::FLAGS_gtest_death_test_style;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(RunReinitWithChainingHandler(signal_num),
+              ::testing::ExitedWithCode(kReachedOriginalHandler),
+              "");
+  ::testing::FLAGS_gtest_death_test_style = saved_style;
+}
+
 INSTANTIATE_TEST_SUITE_P(PrintLogTest,
                          SignalActionTest,
                          ::testing::Values(SIGSEGV, SIGBUS, SIGTRAP));
