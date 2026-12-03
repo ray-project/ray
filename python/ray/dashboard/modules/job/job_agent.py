@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import json
 import logging
@@ -11,6 +12,7 @@ import ray.dashboard.optional_utils as optional_utils
 import ray.dashboard.utils as dashboard_utils
 from ray.dashboard.modules.job.common import (
     JobDeleteResponse,
+    JobInfoStorageClient,
     JobLogsResponse,
     JobStopResponse,
     JobSubmitRequest,
@@ -22,6 +24,11 @@ from ray.dashboard.modules.job.utils import find_job_by_ids, parse_and_validate_
 
 routes = optional_utils.DashboardAgentRouteTable
 logger = logging.getLogger(__name__)
+
+# Bounded exponential backoff for the startup recovery check. The dashboard
+# agent can start before GCS is ready to answer, so retry a few times; after
+# that the lazy path in the request handlers remains available.
+JOB_MANAGER_STARTUP_RETRY_DELAYS_S = (1, 2, 4, 8, 16)
 
 
 class JobAgent(dashboard_utils.DashboardAgentModule):
@@ -204,6 +211,21 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
             )
         return self._job_manager
 
+    async def _has_jobs_to_recover(self) -> bool:
+        """Whether the internal KV store contains a non-terminal job.
+
+        Reading the job store does not require an initialized Ray connection,
+        so an idle cluster does not need to start an extra driver during
+        dashboard startup.
+        """
+        job_info_client = JobInfoStorageClient(
+            self._dashboard_agent.gcs_client,
+            self._dashboard_agent.log_dir,
+            session_name=self._dashboard_agent.session_name,
+        )
+        all_jobs = await job_info_client.get_all_jobs()
+        return any(not job_info.status.is_terminal() for job_info in all_jobs.values())
+
     async def run(self, server):
         # The JobManager schedules recovery of non-terminal jobs in its
         # constructor. Create it when the head dashboard agent starts, so a
@@ -211,14 +233,33 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
         # for the next Job API request. Worker agents keep the lazy path.
         if not self._dashboard_agent.is_head:
             return
-        try:
-            optional_utils.init_ray(self)
-            self.get_job_manager()
-        except Exception:
-            logger.exception(
-                "Failed to initialize the job manager at startup; job recovery "
-                "will be retried on the first Job API request."
-            )
+
+        delays = (0, *JOB_MANAGER_STARTUP_RETRY_DELAYS_S)
+        for attempt, delay in enumerate(delays):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                if not await self._has_jobs_to_recover():
+                    return
+                # ray.init() blocks until the driver is connected (bounded by
+                # the GCS RPC timeout); keep that off the dashboard event loop.
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, optional_utils.init_ray, self)
+                self.get_job_manager()
+                return
+            except Exception:
+                if attempt == len(delays) - 1:
+                    logger.exception(
+                        "Failed to initialize the job manager at startup; "
+                        "job recovery will be retried on the first Job API request."
+                    )
+                else:
+                    logger.warning(
+                        "Failed to initialize the job manager at startup; "
+                        "retrying in %ss.",
+                        delays[attempt + 1],
+                        exc_info=True,
+                    )
 
     @staticmethod
     def is_minimal_module():

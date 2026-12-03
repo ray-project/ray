@@ -7,6 +7,7 @@ import time
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -690,20 +691,74 @@ async def test_non_default_dashboard_agent_http_port(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "statuses, expected",
+    [
+        ([JobStatus.PENDING], True),
+        ([JobStatus.RUNNING, JobStatus.SUCCEEDED], True),
+        ([JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.STOPPED], False),
+        ([], False),
+    ],
+)
+async def test_job_agent_reads_job_store_without_ray(monkeypatch, statuses, expected):
+    """Recovery eligibility is read from the job store without connecting to Ray."""
+    from ray.dashboard.modules.job import job_agent as job_agent_module
+
+    created_clients = []
+
+    class FakeJobInfoStorageClient:
+        def __init__(self, gcs_client, log_dir, session_name=""):
+            created_clients.append(
+                {
+                    "gcs_client": gcs_client,
+                    "log_dir": log_dir,
+                    "session_name": session_name,
+                }
+            )
+
+        async def get_all_jobs(self):
+            return {
+                f"job-{index}": SimpleNamespace(status=status)
+                for index, status in enumerate(statuses)
+            }
+
+    monkeypatch.setattr(
+        job_agent_module, "JobInfoStorageClient", FakeJobInfoStorageClient
+    )
+
+    agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
+    agent._dashboard_agent = SimpleNamespace(
+        gcs_client=object(),
+        log_dir="logdir",
+        session_name="session",
+    )
+
+    assert await agent._has_jobs_to_recover() is expected
+    assert len(created_clients) == 1
+    assert created_clients[0]["gcs_client"] is agent._dashboard_agent.gcs_client
+    assert created_clients[0]["log_dir"] == "logdir"
+    assert created_clients[0]["session_name"] == "session"
+
+
+@pytest.mark.asyncio
 async def test_job_agent_creates_job_manager_at_head_startup(monkeypatch):
-    """The head agent schedules job recovery when it starts, not lazily."""
+    """The head agent connects to Ray before scheduling job recovery."""
     from ray.dashboard.modules.job import job_agent as job_agent_module
     from ray.dashboard.modules.job.job_agent import optional_utils
 
-    created_managers = []
+    events = []
 
     class FakeJobManager:
         def __init__(self, *args, **kwargs):
-            created_managers.append((args, kwargs))
+            events.append("create_job_manager")
+
+    def fake_init_ray(module):
+        assert module is agent
+        events.append("init_ray")
 
     monkeypatch.setattr(job_agent_module, "JobManager", FakeJobManager)
-    monkeypatch.setattr(optional_utils.ray, "is_initialized", lambda: False)
-    monkeypatch.setattr(optional_utils.ray, "init", lambda **kwargs: None)
+    monkeypatch.setattr(optional_utils, "init_ray", fake_init_ray)
+    monkeypatch.setattr(job_agent_module, "JOB_MANAGER_STARTUP_RETRY_DELAYS_S", ())
 
     agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
     agent._job_manager = None
@@ -714,16 +769,46 @@ async def test_job_agent_creates_job_manager_at_head_startup(monkeypatch):
         log_dir=tempfile.gettempdir(),
         session_name="session",
     )
+    agent._has_jobs_to_recover = AsyncMock(return_value=True)
 
     await agent.run(server=None)
 
-    assert len(created_managers) == 1
+    assert events == ["init_ray", "create_job_manager"]
     assert agent._job_manager is not None
 
 
 @pytest.mark.asyncio
+async def test_job_agent_skips_startup_without_jobs_to_recover(monkeypatch):
+    """An idle cluster does not start an extra Ray driver during startup."""
+    from ray.dashboard.modules.job import job_agent as job_agent_module
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    monkeypatch.setattr(
+        optional_utils,
+        "init_ray",
+        lambda module: pytest.fail("ray.init called without jobs to recover"),
+    )
+    monkeypatch.setattr(job_agent_module, "JOB_MANAGER_STARTUP_RETRY_DELAYS_S", ())
+
+    agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
+    agent._job_manager = None
+    agent._dashboard_agent = SimpleNamespace(
+        is_head=True,
+        gcs_client=object(),
+        gcs_address="gcs://127.0.0.1:6379",
+        log_dir=tempfile.gettempdir(),
+        session_name="session",
+    )
+    agent._has_jobs_to_recover = AsyncMock(return_value=False)
+
+    await agent.run(server=None)
+
+    assert agent._job_manager is None
+
+
+@pytest.mark.asyncio
 async def test_job_agent_keeps_lazy_startup_on_worker(monkeypatch):
-    """Worker agents do not create a JobManager during startup."""
+    """Worker agents do not touch Ray or the job store during startup."""
     from ray.dashboard.modules.job import job_agent as job_agent_module
     from ray.dashboard.modules.job.job_agent import optional_utils
 
@@ -735,9 +820,9 @@ async def test_job_agent_keeps_lazy_startup_on_worker(monkeypatch):
 
     monkeypatch.setattr(job_agent_module, "JobManager", FakeJobManager)
     monkeypatch.setattr(
-        optional_utils.ray,
-        "init",
-        lambda **kwargs: pytest.fail("ray.init called on a worker agent"),
+        optional_utils,
+        "init_ray",
+        lambda module: pytest.fail("ray.init called on a worker agent"),
     )
 
     agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
@@ -749,25 +834,39 @@ async def test_job_agent_keeps_lazy_startup_on_worker(monkeypatch):
         log_dir=tempfile.gettempdir(),
         session_name="session",
     )
+    agent._has_jobs_to_recover = AsyncMock(return_value=True)
 
     await agent.run(server=None)
 
     assert created_managers == []
     assert agent._job_manager is None
+    assert not agent._has_jobs_to_recover.called
 
 
 @pytest.mark.asyncio
-async def test_job_agent_survives_job_manager_startup_failure(monkeypatch):
-    """A failed startup connection leaves the lazy recovery path in place."""
+async def test_job_agent_retries_and_keeps_lazy_path_on_startup_failure(monkeypatch):
+    """Startup retries are bounded and leave the lazy recovery path intact."""
     from ray.dashboard.modules.job import job_agent as job_agent_module
     from ray.dashboard.modules.job.job_agent import optional_utils
 
+    init_calls = []
+    shutdown_calls = []
+
     def fail_init(**kwargs):
+        init_calls.append(1)
         raise RuntimeError("cannot connect to ray")
 
+    class FakeJobManager:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(job_agent_module, "JobManager", FakeJobManager)
     monkeypatch.setattr(optional_utils.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(optional_utils.ray, "init", fail_init)
-    monkeypatch.setattr(optional_utils.ray, "shutdown", lambda: None)
+    monkeypatch.setattr(
+        optional_utils.ray, "shutdown", lambda: shutdown_calls.append(1)
+    )
+    monkeypatch.setattr(job_agent_module, "JOB_MANAGER_STARTUP_RETRY_DELAYS_S", (0, 0))
 
     agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
     agent._job_manager = None
@@ -778,10 +877,19 @@ async def test_job_agent_survives_job_manager_startup_failure(monkeypatch):
         log_dir=tempfile.gettempdir(),
         session_name="session",
     )
+    agent._has_jobs_to_recover = AsyncMock(return_value=True)
 
     await agent.run(server=None)
 
+    # Initial attempt plus two retries, each cleaning up the partial driver.
+    assert len(init_calls) == 3
+    assert len(shutdown_calls) == 3
+    assert agent._has_jobs_to_recover.await_count == 3
     assert agent._job_manager is None
+
+    # The lazy request path still creates the manager after startup gives up.
+    agent.get_job_manager()
+    assert agent._job_manager is not None
 
 
 if __name__ == "__main__":
