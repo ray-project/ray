@@ -2154,6 +2154,28 @@ def test_refresh_state_keeps_hatch_grants_while_an_actor_starts(monkeypatch):
     op._actor_pool.release_backpressure_deadlock_headroom.assert_not_called()
 
 
+def test_pull_budget_subtracts_held_bytes_not_just_pulled():
+    # Handed-on outputs Core hasn't freed still fill the object store, so the
+    # byte budget charges the bank's held bytes, not only the pulled ones.
+    from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
+        ExperimentalActorPoolMapOperator,
+    )
+
+    class _HeldBank(_RecordingResourceBank):
+        def held_output_bytes(self, *, actor_id: str) -> int:
+            return 300
+
+    bank = _HeldBank()
+    bank.live_by_actor["a"] = LiveObjStore(
+        num_pulled_output_bytes=100, num_prebuffered_output_bytes=200
+    )
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    op._resource_bank = bank
+    op.max_output_bytes_for_actor = lambda actor_id: 1000
+    op.max_outputs_for_actor = lambda actor_id: 10
+    assert op._actor_pull_budget("a").bytes_to_read == 1000 - 300 - 200
+
+
 @pytest.mark.parametrize(
     "pending", [pytest.param(0, id="no_pending"), pytest.param(3, id="pending")]
 )

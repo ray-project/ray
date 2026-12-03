@@ -1107,6 +1107,10 @@ class ResourceBankBase(ABC):
     def resident_output_bytes(self, *, actor_id: ActorId) -> int:
         raise NotImplementedError
 
+    def held_output_bytes(self, *, actor_id: ActorId) -> int:
+        """Output bytes charged to ``actor_id``'s pull budget."""
+        return self.live_object_store(actor_id=actor_id).num_pulled_output_bytes
+
     def on_output_withheld(self, *, ref: ObjectRef[Block]) -> None:
         raise NotImplementedError
 
@@ -1199,6 +1203,8 @@ class ResourceBank(ResourceBankBase):
         self._add_object_out_of_scope_callback = add_object_out_of_scope_callback
         # See ``resident_output_bytes``.
         self._resident_bytes_by_actor: Dict[ActorId, int] = {}
+        # See ``held_output_bytes``.
+        self._handed_on_resident_bytes_by_actor: Dict[ActorId, int] = {}
         # To have 1 source of truth of the shape of the cluster, we set this value
         # at the start of each scheduling loop.
         self._node_view: Optional[Dict[NodeIdStr, ExecutionResources]] = None
@@ -1341,6 +1347,15 @@ class ResourceBank(ResourceBankBase):
         return self._resident_bytes_by_actor.get(actor_id, 0)
 
     @override
+    def held_output_bytes(self, *, actor_id: ActorId) -> int:
+        """Pulled bytes plus bytes handed on that Ray Core hasn't freed yet.
+        Refs Core can't watch are dropped at hand-on, so each byte counts once."""
+        if not actor_only_backend_enabled():
+            raise NotImplementedError
+        pulled = self.live_object_store(actor_id=actor_id).num_pulled_output_bytes
+        return pulled + self._handed_on_resident_bytes_by_actor.get(actor_id, 0)
+
+    @override
     def on_output_withheld(self, *, ref: ObjectRef[Block]) -> None:
         """Mark an already-registered output as withheld by lineage
         reconstruction. It stays counted as pulled (the bytes are still in the
@@ -1436,7 +1451,9 @@ class ResourceBank(ResourceBankBase):
             op=unique_bm.op,
             task_id=unique_bm.task_id,
         )
-        if not unique_bm.resident:
+        if unique_bm.resident:
+            self._add_handed_on_resident(unique_bm=unique_bm, sign=1)
+        else:
             del self.live_block_refs[ref_key]
 
     def _apply_freed_ref(self, *, ref_key: str) -> None:
@@ -1447,6 +1464,7 @@ class ResourceBank(ResourceBankBase):
             return
         self._set_resident(unique_bm=unique_bm, resident=False)
         if unique_bm.budget_released:
+            self._add_handed_on_resident(unique_bm=unique_bm, sign=-1)
             del self.live_block_refs[ref_key]
 
     def _register_freed_callback(self, *, ref: ObjectRef[Block]) -> bool:
@@ -1472,6 +1490,18 @@ class ResourceBank(ResourceBankBase):
         only queues the report for the executor thread."""
         with self._consumed_refs_lock:
             self._freed_refs.append(id_bytes.hex())
+
+    def _add_handed_on_resident(
+        self, *, unique_bm: UniqueBlockMetadata, sign: int
+    ) -> None:
+        actor_id = unique_bm.actor_id
+        assert actor_id is not None, "only outputs of an actor are resident"
+        counts = self._handed_on_resident_bytes_by_actor
+        remaining = counts.get(actor_id, 0) + sign * (unique_bm.bm.size_bytes or 0)
+        if remaining:
+            counts[actor_id] = remaining
+        else:
+            counts.pop(actor_id, None)
 
     def _set_resident(self, *, unique_bm: UniqueBlockMetadata, resident: bool):
         unique_bm.resident = resident
@@ -1634,6 +1664,7 @@ class ResourceBank(ResourceBankBase):
         self.live_block_refs = {}
         self._reserved_headroom_bytes = {}
         self._resident_bytes_by_actor = {}
+        self._handed_on_resident_bytes_by_actor = {}
         # Drop any reports that arrived after the drain above (e.g. a straggler
         # consumer); they reference now-released refs and would otherwise
         # accumulate unbounded across executions.
