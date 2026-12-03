@@ -30,6 +30,7 @@ from ray.data._internal.datasource_v2.common.line_chunkable_datasource_v2 import
     LineChunkableDatasourceV2,
 )
 from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
+    open_buffered_stream,
     read_snappy_buffer,
 )
 from ray.data._internal.datasource_v2.common.listing_utils import batch_file_infos
@@ -314,9 +315,20 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
         file_format = csv_file_format(
             self._read_options, self._parse_options, self._convert_options
         )
+        compression = infer_compression(path)
         try:
-            if infer_compression(path) == "snappy":
+            if compression == "snappy":
                 return file_format.inspect(read_snappy_buffer(path, self._filesystem))
+            if compression is not None:
+                # The dataset format decodes by its own extension table, which
+                # lacks ".zst", ".br" and upper-case names.
+                with open_buffered_stream(path, self._filesystem) as file:
+                    return pcsv.open_csv(
+                        file,
+                        read_options=self._read_options,
+                        parse_options=self._parse_options,
+                        convert_options=self._convert_options,
+                    ).schema
             return file_format.inspect(path, filesystem=self._filesystem)
         except pa.ArrowInvalid as e:
             raise invalid_csv_error(path, e) from e
