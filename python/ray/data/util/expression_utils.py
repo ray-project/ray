@@ -1,9 +1,12 @@
 """Utility functions for expression-based operations."""
 
 import functools
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Hashable, Iterable, List, Optional
 
 if TYPE_CHECKING:
+    import pyarrow
+
     from ray.data.expressions import (
         AliasExpr,
         BinaryExpr,
@@ -291,3 +294,36 @@ def _combine_predicate_chain(
     if not predicates:
         return None
     return functools.reduce(lambda left, right: BinaryExpr(op, left, right), predicates)
+
+
+@dataclass
+class _TypingSplit:
+    """A predicate's conjuncts ``to_pyarrow(schema)`` can type, and the rest."""
+
+    typed: Optional["Expr"]
+    untyped: Optional["Expr"]
+
+
+def _split_predicate_by_typing(
+    predicate: Optional["Expr"], schema: "pyarrow.Schema"
+) -> _TypingSplit:
+    """Split ``predicate``'s ``AND`` chain by whether PyArrow can type each conjunct.
+
+    The untyped part, like a partition column's ``abs() * 2``, needs Ray's evaluator.
+    """
+    from ray.data.expressions import Operation
+
+    typed: List["Expr"] = []
+    untyped: List["Expr"] = []
+    if predicate is not None:
+        for conjunct in _flatten_and_split_predicate_chain(
+            predicate=predicate, op=Operation.AND
+        ):
+            if conjunct._is_pyarrow_convertible(schema=schema):
+                typed.append(conjunct)
+            else:
+                untyped.append(conjunct)
+    return _TypingSplit(
+        typed=_combine_predicate_chain(predicates=typed, op=Operation.AND),
+        untyped=_combine_predicate_chain(predicates=untyped, op=Operation.AND),
+    )

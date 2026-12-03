@@ -19,11 +19,8 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsFilterPushdown,
     SupportsLimitPushdown,
 )
-from ray.data.expressions import Expr, Operation
-from ray.data.util.expression_utils import (
-    _combine_predicate_chain,
-    _flatten_and_split_predicate_chain,
-)
+from ray.data.expressions import Expr
+from ray.data.util.expression_utils import _split_predicate_by_typing
 from ray.util.annotations import DeveloperAPI
 
 
@@ -135,20 +132,14 @@ class ArrowFileScanner(
             return self, residual
 
         # The reader types arithmetic with this schema to compute Ray's answer.
-        typed: List[Expr] = []
-        for conjunct in _flatten_and_split_predicate_chain(
-            split.data_predicate, Operation.AND
-        ):
-            if conjunct._is_pyarrow_convertible(schema=self.schema):
-                typed.append(conjunct)
-            else:
-                residual = combine_predicates(residual, conjunct)
-        if not typed:
+        typing_split = _split_predicate_by_typing(
+            predicate=split.data_predicate, schema=self.schema
+        )
+        residual = combine_predicates(left=residual, right=typing_split.untyped)
+        if typing_split.typed is None:
             return self, residual
 
-        combined = combine_predicates(
-            self.predicate, _combine_predicate_chain(typed, Operation.AND)
-        )
+        combined = combine_predicates(left=self.predicate, right=typing_split.typed)
         return replace(self, predicate=combined), residual
 
     @override

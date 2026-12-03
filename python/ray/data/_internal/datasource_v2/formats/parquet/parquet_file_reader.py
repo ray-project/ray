@@ -71,6 +71,7 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
 from ray.data._internal.util import MiB
 from ray.data.block import BlockMetadata
 from ray.data.expressions import Expr
+from ray.data.util.expression_utils import _split_predicate_by_typing
 from ray.util.annotations import DeveloperAPI
 from ray.util.debug import log_once
 
@@ -486,6 +487,15 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                         split.partition_predicate, split.residual_predicate
                     ),
                 )
+        # Conditions ``schema`` can't type, like ``col("part").abs() * 2``, filter
+        # after the read.
+        typing_split = _split_predicate_by_typing(
+            predicate=physical_predicate, schema=schema
+        )
+        physical_predicate = typing_split.typed
+        residual_predicate = combine_predicates(
+            left=residual_predicate, right=typing_split.untyped
+        )
         columns = scanner_kwargs.get("columns")
         residual_columns = (
             set(get_column_references(residual_predicate))
