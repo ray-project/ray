@@ -1058,5 +1058,101 @@ TEST(UnorderedActorTaskExecutionQueueTest, AsyncioArgsReadyAfterStopCancelsTask)
   ASSERT_FALSE(queue.CancelTaskIfFound(task_spec.TaskId()));
 }
 
+TEST(UnorderedActorTaskExecutionQueueTest,
+     ThreadedArgsReadyAfterStopWithDefaultExecutorCancelsTask) {
+  // A threaded actor task that becomes runnable after Stop() used to be posted to a
+  // stopped pool, which drops the handler silently, so it was never answered.
+  instrumented_io_context io_service;
+  FakeWaiter waiter;
+  FakeTaskEventBuffer task_event_buffer;
+  [[maybe_unused]] ray::observability::FakeRayEventRecorder ray_task_event_recorder;
+
+  int n_executed = 0;
+  int n_canceled = 0;
+  auto execute_task = [&n_executed](TaskToExecute &task) { n_executed++; };
+  auto cancel_task = [&n_canceled](const TaskToExecute &task, const Status &status) {
+    ASSERT_TRUE(status.IsSchedulingCancelled());
+    n_canceled++;
+  };
+
+  auto pool_manager = std::make_shared<ConcurrencyGroupManager<BoundedExecutor>>(
+      std::vector<ConcurrencyGroup>(),
+      /*max_concurrency_for_default_concurrency_group=*/100);
+  UnorderedActorTaskExecutionQueue queue(io_service,
+                                         waiter,
+                                         task_event_buffer,
+                                         ray_task_event_recorder,
+                                         pool_manager,
+                                         /*fiber_state_manager=*/nullptr,
+                                         /*is_asyncio=*/false,
+                                         /*fiber_max_concurrency=*/1,
+                                         /*concurrency_groups=*/{},
+                                         execute_task,
+                                         cancel_task);
+
+  TaskSpecification task_spec;
+  task_spec.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
+  task_spec.GetMutableMessage().set_task_id(
+      TaskID::FromRandom(JobID::FromInt(1)).Binary());
+  task_spec.GetMutableMessage().add_args()->mutable_object_ref()->set_object_id(
+      ObjectID::FromRandom().Binary());
+  EnqueueWithFetch(queue, waiter, -1, -1, MakeTaskToExecute(task_spec));
+
+  queue.Stop();
+  waiter.Complete(0);
+
+  ASSERT_EQ(n_executed, 0);
+  ASSERT_EQ(n_canceled, 1);
+  ASSERT_FALSE(queue.CancelTaskIfFound(task_spec.TaskId()));
+}
+
+TEST(UnorderedActorTaskExecutionQueueTest,
+     ThreadedArgsReadyAfterStopWithoutDefaultExecutorCancelsTask) {
+  // Without a thread pool the task used to run on the thread that completed the
+  // args fetch, which is the main thread during shutdown.
+  instrumented_io_context io_service;
+  FakeWaiter waiter;
+  FakeTaskEventBuffer task_event_buffer;
+  [[maybe_unused]] ray::observability::FakeRayEventRecorder ray_task_event_recorder;
+
+  int n_executed = 0;
+  int n_canceled = 0;
+  auto execute_task = [&n_executed](TaskToExecute &task) { n_executed++; };
+  auto cancel_task = [&n_canceled](const TaskToExecute &task, const Status &status) {
+    ASSERT_TRUE(status.IsSchedulingCancelled());
+    n_canceled++;
+  };
+
+  auto pool_manager = std::make_shared<ConcurrencyGroupManager<BoundedExecutor>>(
+      std::vector<ConcurrencyGroup>(),
+      /*max_concurrency_for_default_concurrency_group=*/1);
+  UnorderedActorTaskExecutionQueue queue(io_service,
+                                         waiter,
+                                         task_event_buffer,
+                                         ray_task_event_recorder,
+                                         pool_manager,
+                                         /*fiber_state_manager=*/nullptr,
+                                         /*is_asyncio=*/false,
+                                         /*fiber_max_concurrency=*/1,
+                                         /*concurrency_groups=*/{},
+                                         execute_task,
+                                         cancel_task);
+
+  TaskSpecification task_spec;
+  task_spec.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
+  task_spec.GetMutableMessage().set_task_id(
+      TaskID::FromRandom(JobID::FromInt(1)).Binary());
+  task_spec.GetMutableMessage().add_args()->mutable_object_ref()->set_object_id(
+      ObjectID::FromRandom().Binary());
+  EnqueueWithFetch(queue, waiter, -1, -1, MakeTaskToExecute(task_spec));
+
+  queue.Stop();
+  waiter.Complete(0);
+
+  ASSERT_EQ(n_executed, 0);
+  ASSERT_EQ(n_canceled, 1);
+  ASSERT_FALSE(queue.CancelTaskIfFound(task_spec.TaskId()));
+}
+
 }  // namespace core
 }  // namespace ray
