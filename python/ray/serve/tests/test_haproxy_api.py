@@ -379,9 +379,12 @@ frontend http_frontend
     # the healthz metric with should_record_access_log=False.
     http-request set-log-level debug if healthcheck
     http-request set-var-fmt(txn.serve_route) "/-/healthz" if healthcheck
-    # 200 if any backend has at least one server UP
-    acl backend_api_backend_server_up nbsrv(api_backend) ge 1
-    acl backend_web_backend_server_up nbsrv(web_backend) ge 1
+    # 200 if any backend has at least one replica server UP. The fallback proxy is a
+    # backup server that stays UP while every replica is down, so it only counts when
+    # the backend lists no replica servers.
+    acl backend_api_backend_server_up srv_is_up(api_backend/api_server1)
+    acl backend_api_backend_server_up srv_is_up(api_backend/api_server2)
+    acl backend_web_backend_server_up srv_is_up(web_backend/web_server1)
     # Any backend with a server UP passes the health check (OR logic)
     http-request return status 200 content-type text/plain string "success" if healthcheck backend_api_backend_server_up
     http-request return status 200 content-type text/plain string "success" if healthcheck backend_web_backend_server_up
@@ -4044,6 +4047,61 @@ def test_ingress_router_fallback_yaml(ray_shutdown):
         )
         assert response.status_code == 200
         assert response.json() == {"request": i}
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_ignores_fallback_when_replicas_down(haproxy_api_cleanup):
+    """Health is 503 when every replica server is down, even with the fallback proxy UP."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        replica_port = 9994
+        fallback_port = 9995
+        config = HAProxyConfig(
+            http_options=HTTPOptions(host="127.0.0.1", port=8000),
+            stats_port=8404,
+            socket_path=os.path.join(temp_dir, "admin.sock"),
+            has_received_routes=True,
+            has_received_servers=True,
+        )
+        backend = BackendConfig(
+            name="backend",
+            path_prefix="/",
+            servers=[ServerConfig(name="replica", host="127.0.0.1", port=replica_port)],
+            fallback_server=ServerConfig(
+                name="fallback", host="127.0.0.1", port=fallback_port
+            ),
+            health_check_fall=1,
+            health_check_rise=1,
+            health_check_inter="1s",
+        )
+        replica_server, replica_thread = create_test_backend_server(replica_port)
+        fallback_server, fallback_thread = create_test_backend_server(fallback_port)
+        try:
+            api = HAProxyApi(
+                cfg=config,
+                backend_configs={backend.name: backend},
+                config_file_path=os.path.join(temp_dir, "haproxy.cfg"),
+            )
+            await api.start()
+            haproxy_api_cleanup(api)
+
+            def health_status(status_code):
+                resp = requests.get(
+                    f"http://127.0.0.1:{config.frontend_port}{config.health_check_endpoint}",
+                    timeout=5,
+                )
+                return resp.status_code == status_code
+
+            wait_for_condition(health_status, timeout=10, status_code=200)
+
+            replica_server.should_exit = True
+            replica_thread.join(timeout=5)
+
+            wait_for_condition(health_status, timeout=10, status_code=503)
+        finally:
+            replica_server.should_exit = True
+            fallback_server.should_exit = True
+            replica_thread.join(timeout=5)
+            fallback_thread.join(timeout=5)
 
 
 if __name__ == "__main__":
