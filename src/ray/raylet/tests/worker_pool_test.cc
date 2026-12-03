@@ -129,12 +129,21 @@ static int GetReferenceCount(const std::string &serialized_runtime_env) {
   return it == runtime_env_reference.end() ? 0 : it->second;
 }
 
+// When true, FakeRuntimeEnvAgentClient never answers GetOrCreateRuntimeEnv, like a
+// runtime env agent that hasn't answered yet, and counts the requests instead.
+static bool hold_runtime_env_replies = false;
+static int num_held_runtime_env_requests = 0;
+
 class FakeRuntimeEnvAgentClient : public RuntimeEnvAgentClient {
  public:
   void GetOrCreateRuntimeEnv(const JobID &job_id,
                              const std::string &serialized_runtime_env,
                              const rpc::RuntimeEnvConfig &runtime_env_config,
                              GetOrCreateRuntimeEnvCallback callback) override {
+    if (hold_runtime_env_replies) {
+      num_held_runtime_env_requests++;
+      return;
+    }
     if (serialized_runtime_env == kBadRuntimeEnv) {
       callback(false, "", std::string(kBadRuntimeEnvErrorMsg));
     } else {
@@ -471,6 +480,8 @@ class WorkerPoolTest : public ::testing::Test {
     thread_io_service_->join();
     AssertNoLeaks();
     runtime_env_reference.clear();
+    hold_runtime_env_replies = false;
+    num_held_runtime_env_requests = 0;
     worker_pool_->all_jobs_.clear();
   }
 
@@ -735,6 +746,24 @@ TEST_F(WorkerPoolDriverRegisteredTest, TestPrestartingWorkersWithRuntimeEnv) {
   // Capped by soft limit.
   worker_pool_->PrestartWorkers(lease_spec, 20);
   ASSERT_EQ(worker_pool_->NumWorkersStarting(), POOL_SIZE_SOFT_LIMIT);
+}
+
+TEST_F(WorkerPoolDriverRegisteredTest,
+       TestPrestartingWorkersCountsWorkersPendingRuntimeEnv) {
+  LeaseSpecification lease_spec = ExampleLeaseSpec();
+  lease_spec.GetMutableMessage().mutable_runtime_env_info()->set_serialized_runtime_env(
+      "{\"env_vars\": {\"FOO\": \"bar\"}}");
+  hold_runtime_env_replies = true;
+  // Prestarts 2 workers. They wait for the agent and have no process yet.
+  worker_pool_->PrestartWorkers(lease_spec, 2);
+  ASSERT_EQ(num_held_runtime_env_requests, 2);
+  ASSERT_EQ(worker_pool_->NumWorkersStarting(), 0);
+  // More lease requests arrive before the agent answers. The 2 prestarts that wait
+  // for the agent count, so a backlog of 2 needs no more and a backlog of 3 needs 1.
+  worker_pool_->PrestartWorkers(lease_spec, 2);
+  ASSERT_EQ(num_held_runtime_env_requests, 2);
+  worker_pool_->PrestartWorkers(lease_spec, 3);
+  ASSERT_EQ(num_held_runtime_env_requests, 3);
 }
 
 TEST_F(WorkerPoolDriverRegisteredTest, HandleWorkerPushPop) {

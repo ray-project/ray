@@ -19,8 +19,8 @@ a byte range of a text file. For each chunk the reader:
 
 A whole-file row of an uncompressed file of known size, at most ``chunk_size``
 bytes, is read with one request and scanned like a chunk. Larger, compressed
-and unknown-size files take the plain ``FileReader`` path, which streams them
-and lets pyarrow decompress them by extension.
+and unknown-size files are streamed by ``_iter_streamed_unit_tables``, which each
+format's subclass implements.
 
 Design decisions:
 
@@ -73,9 +73,6 @@ import pyarrow.dataset as pds
 from typing_extensions import override
 
 from ray.data._internal.datasource_v2.common.file_reader import FileFormat, FileReader
-from ray.data._internal.datasource_v2.common.line_chunk_file_indexer import (
-    _is_compressed,
-)
 from ray.data._internal.datasource_v2.common.line_chunking import (
     line_chunk_byte_range,
     read_line_aligned,
@@ -89,7 +86,8 @@ from ray.data._internal.datasource_v2.interfaces.read_units import (
     ReadUnitFragment,
 )
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
-from ray.data._internal.util import NumBytes, RetryingPyFileSystem
+from ray.data._internal.util import NumBytes, RetryingPyFileSystem, infer_compression
+from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import _decompress_snappy
 
 if TYPE_CHECKING:
@@ -104,6 +102,20 @@ def read_snappy_buffer(path: str, filesystem: "FileSystem") -> pa.Buffer:
         filesystem = filesystem.unwrap()
     with filesystem.open_input_stream(path, compression=None) as file:
         return pa.py_buffer(_decompress_snappy(file, filesystem).getbuffer())
+
+
+def open_buffered_stream(path: str, filesystem: "FileSystem") -> pa.NativeFile:
+    """Open a file for reading its decompressed bytes, except a Snappy file's.
+
+    The codec comes from the file's extension. Reads go in blocks of
+    ``streaming_read_buffer_size``, as the V1 reader does, so an HTTP server
+    without range requests returns a file up to that size in one request.
+    """
+    return filesystem.open_input_stream(
+        path,
+        compression=infer_compression(path),
+        buffer_size=DataContext.get_current().streaming_read_buffer_size,
+    )
 
 
 # pyarrow's ``ReadOptions.block_size`` is a 32-bit int.
@@ -211,7 +223,7 @@ class LineChunkableFileReader(FileReader):
         Runs inside the retry loop and the scan threads, so the range read is
         retried and chunks download in parallel. An uncompressed whole file that
         fits in one chunk is read the same way, in one request; other whole
-        files take the plain ``FileReader`` path.
+        files are streamed by ``_iter_streamed_unit_tables``.
 
         Args:
             fragment_to_read: The unit to read and its whole-file fragment.
@@ -224,7 +236,9 @@ class LineChunkableFileReader(FileReader):
         if unit.id == unit.source:
             data = self._read_whole_file(fragment_to_read)
             if data is None:
-                yield from super()._iter_unit_tables(fragment_to_read, scanner_kwargs)
+                yield from self._iter_streamed_unit_tables(
+                    fragment_to_read, scanner_kwargs
+                )
                 return
             fragment = self._make_chunk_fragment(
                 data, starts_at_file_start=True, path=unit.source
@@ -236,6 +250,20 @@ class LineChunkableFileReader(FileReader):
                 fragment=fragment, scanner_kwargs=scanner_kwargs
             )
 
+    def _iter_streamed_unit_tables(
+        self,
+        fragment_to_read: ReadUnitFragment,
+        scanner_kwargs: dict,
+    ) -> Iterator[pa.Table]:
+        """Stream a whole-file unit that can't be read into one chunk.
+
+        That is a compressed file, a file of unknown size, and a file larger than
+        a chunk that can't be split. Each format's subclass implements it, since
+        pyarrow's dataset scan of a stream reads ahead of the consumer without
+        bound and doesn't know every codec.
+        """
+        raise NotImplementedError
+
     def _read_whole_file(
         self, fragment_to_read: ReadUnitFragment
     ) -> Optional[memoryview]:
@@ -244,7 +272,7 @@ class LineChunkableFileReader(FileReader):
         Runs once per whole-file unit, so a task with several files reads each
         file in its own scan thread. A compressed file, a file larger than
         ``chunk_size`` and a file of unknown size return ``None`` and are
-        streamed by the plain ``FileReader`` path instead.
+        streamed by ``_iter_streamed_unit_tables`` instead.
 
         The size comes from the listing, so a file of unknown size, such as an
         HTTP file without ``Content-Length``, is never opened for its size,
@@ -252,7 +280,11 @@ class LineChunkableFileReader(FileReader):
         """
         path = fragment_to_read.unit.source
         size = self._file_sizes[path]
-        if _is_compressed(path) or size is None or size > self._chunk_size:
+        if (
+            infer_compression(path) is not None
+            or size is None
+            or size > self._chunk_size
+        ):
             return None
         with fragment_to_read.fragment.open() as file:
             return memoryview(file.read_buffer())
@@ -288,18 +320,31 @@ class LineChunkableFileReader(FileReader):
     ) -> Iterator[pa.Table]:
         columns = scanner_kwargs.get("columns")
         if columns is not None:
-            # ``columns`` leaves out partition keys, so a file column named like
-            # one is read here for ``_apply_partition_values`` to check.
-            file_names = set(fragment.physical_schema.names)
-            columns = columns + [
-                name
-                for name in self._columns or []
-                if name in self._partition_keys
-                and name in file_names
-                and name not in columns
-            ]
-            scanner_kwargs = {**scanner_kwargs, "columns": columns}
+            scanner_kwargs = {
+                **scanner_kwargs,
+                "columns": self._with_file_partition_keys(
+                    columns, fragment.physical_schema.names
+                ),
+            }
         yield from super()._iter_fragment_tables(fragment, scanner_kwargs)
+
+    def _with_file_partition_keys(
+        self, columns: List[str], file_names: List[str]
+    ) -> List[str]:
+        """Add the file columns named like a requested partition key to ``columns``.
+
+        ``columns`` leaves out partition keys, so a file column named like one is
+        read for ``_apply_partition_values`` to check against the path value.
+        """
+        file_names_set = set(file_names)
+        columns_set = set(columns)
+        return columns + [
+            name
+            for name in self._columns or []
+            if name in self._partition_keys
+            and name in file_names_set
+            and name not in columns_set
+        ]
 
     @override
     def _on_disk_column_names(self, dataset: pds.Dataset) -> Set[str]:
