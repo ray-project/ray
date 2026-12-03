@@ -25,6 +25,14 @@ def gen_block(num_rows):
     return pa.table({"foo": [1] * num_rows})
 
 
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_batcher_rejects_non_positive_batch_size(batch_size):
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        Batcher(batch_size)
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        ShufflingBatcher(batch_size=batch_size, shuffle_buffer_min_size=4)
+
+
 @pytest.mark.parametrize("ensure_copy", [False, True])
 @pytest.mark.parametrize("max_chunksize", [None, 2])
 @pytest.mark.parametrize("prefix_rows", [0, 1])
