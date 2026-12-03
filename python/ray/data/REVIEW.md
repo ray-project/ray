@@ -1,9 +1,41 @@
-# Review instructions: Ray Data
+## Component Design Principles
+
+### API (`dataset.py`, `read_api.py`, `grouped_data.py`, `iterator.py`)
+- **Owns:** the public surface users program against.
+- **Pattern:** a dataset is an immutable description of a computation. Each
+  transform returns a new dataset, and nothing runs until the dataset is
+  consumed.
+- **Lives by:** public behavior changes only through deprecation.
+
+### `DataContext` (`context.py`)
+- **Owns:** all configuration.
+- **Pattern:** one place for every knob. A dataset captures its configuration
+  when it is created, and that snapshot travels with the work.
+- **Lives by:** configuration is explicit and reproducible; changing global
+  settings later doesn't alter existing datasets.
+
+### Blocks (`block.py`, `_internal/arrow_block.py`, `_internal/pandas_block.py`, `_internal/table_block.py`, `_internal/output_buffer.py`, `_internal/tensor_extensions/`)
+- **Owns:** the unit of data and the operations on it.
+- **Pattern:** a columnar format is the default. Other representations sit
+  behind one accessor interface, so callers don't branch on block type.
+- **Lives by:** blocks are sized to balance per-block overhead against memory.
+  Slice instead of copying. Falling back to opaque serialized objects is an
+  explicit opt-in and a security boundary.
+
+### Observability (`_internal/stats.py`, `_internal/execution/interfaces/op_runtime_metrics.py`, `_internal/progress/`, `_internal/issue_detection/`, `_internal/*_exporter.py`)
+- **Owns:** telling users and operators what a pipeline is doing.
+- **Pattern:** metrics are declared next to the components that produce them
+  and exported through Ray's shared metrics pipeline. Reporters and detectors
+  are pluggable.
+- **Lives by:** observability never fails a pipeline and stays off its hot
+  paths.
+
+## Review instructions: Ray Data
 
 Checks for changes under `python/ray/data/`. Subsystem-specific rules live in
 `REVIEW.md` files next to the code (`_internal/execution/`, `_internal/logical/`,
 `_internal/planner/`, `_internal/datasource/`, `_internal/datasource_v2/`,
-`datasource/`).
+`_internal/iterator/`, `datasource/`).
 
 ## What Important means here
 
