@@ -10,7 +10,6 @@ Aesthetic & structure modeled after modern benchmark dashboards:
 """
 
 import json
-import os
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -18,14 +17,16 @@ RAW_TRIALS_PATH = REPO_ROOT / "results" / "raw_trials.json"
 REPORT_OUTPUT_PATH = REPO_ROOT / "results" / "report.html"
 DOCS_OUTPUT_PATH = REPO_ROOT / "docs" / "report.html"
 
+
 def load_data():
     with open(RAW_TRIALS_PATH, "r", encoding="utf-8") as f:
         data = json.load(f)
     return data
 
+
 def build_html_report():
     data = load_data()
-    meta = data["benchmark_metadata"]
+    data["benchmark_metadata"]
     trials = data["trials"]
 
     # Phase 2 Aggregate Stats
@@ -65,7 +66,7 @@ def build_html_report():
             "booster": median_of(haproxy_trials, "pure_booster_predict_p50_ms"),
             "server_total": median_of(haproxy_trials, "server_total_p50_ms"),
             "transit": median_of(haproxy_trials, "network_transit_p50_ms"),
-        }
+        },
     }
 
     # Phase 3 GPU Embedding Data (strictly from repo's results/phase3-gpu-embeddings-report.md)
@@ -80,14 +81,14 @@ def build_html_report():
     gpu_ray_p95 = [13.57, 15.34, 17.54, 21.75, 28.41, 58.38]
     gpu_ray_p99 = [15.75, 17.70, 21.22, 26.18, 37.50, 69.04]
 
-    html_content = f"""<!doctype html>
+    html_content = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ray Serve Model Serving Benchmark Report</title>
   <style>
-    :root {{
+    :root {
       --bg: #ffffff;
       --fg: #1c2530;
       --mut: #66727f;
@@ -97,9 +98,9 @@ def build_html_report():
       --pass: #0e8a16;
       --fail: #d73a4a;
       --warn: #e36209;
-    }}
-    @media (prefers-color-scheme: dark) {{
-      :root {{
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
         --bg: #14181d;
         --fg: #e6ebf0;
         --mut: #98a4b0;
@@ -109,29 +110,29 @@ def build_html_report():
         --pass: #34d058;
         --fail: #f85149;
         --warn: #f0883e;
-      }}
-    }}
-    body {{
+      }
+    }
+    body {
       margin: 0;
       background: var(--bg);
       color: var(--fg);
       font: 15px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }}
-    header {{
+    }
+    header {
       padding: 32px 32px 12px;
       border-bottom: 1px solid var(--line);
-    }}
-    header h1 {{
+    }
+    header h1 {
       margin: 0 0 6px;
       font-size: 26px;
       font-weight: 700;
-    }}
-    .subtitle {{
+    }
+    .subtitle {
       color: var(--mut);
       font-size: 15px;
       margin: 0;
-    }}
-    nav {{
+    }
+    nav {
       position: sticky;
       top: 0;
       background: var(--bg);
@@ -141,77 +142,77 @@ def build_html_report():
       display: flex;
       flex-wrap: wrap;
       gap: 8px 24px;
-    }}
-    nav a {{
+    }
+    nav a {
       color: var(--acc);
       text-decoration: none;
       font-size: 14px;
       font-weight: 500;
-    }}
-    nav a:hover {{
+    }
+    nav a:hover {
       text-decoration: underline;
-    }}
-    main {{
+    }
+    main {
       max-width: 1200px;
       margin: 0 auto;
       padding: 0 32px 80px;
-    }}
-    section {{
+    }
+    section {
       padding-top: 36px;
-    }}
-    h2 {{
+    }
+    h2 {
       border-bottom: 1px solid var(--line);
       padding-bottom: 8px;
       font-size: 20px;
       margin-bottom: 16px;
-    }}
-    h3 {{
+    }
+    h3 {
       margin: 24px 0 10px;
       font-size: 16px;
-    }}
-    .intro, .muted {{
+    }
+    .intro, .muted {
       color: var(--mut);
-    }}
-    .cards {{
+    }
+    .cards {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
       gap: 14px;
       margin: 20px 0;
-    }}
-    .card {{
+    }
+    .card {
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 8px;
       padding: 14px 16px;
-    }}
-    .ct {{
+    }
+    .ct {
       font-size: 12px;
       color: var(--mut);
       text-transform: uppercase;
       letter-spacing: 0.5px;
       font-weight: 600;
-    }}
-    .cv {{
+    }
+    .cv {
       font-size: 22px;
       font-weight: 700;
       margin: 4px 0;
       color: var(--fg);
-    }}
-    .cs {{
+    }
+    .cs {
       font-size: 12px;
       color: var(--mut);
-    }}
-    .badge {{
+    }
+    .badge {
       display: inline-block;
       padding: 2px 8px;
       border-radius: 12px;
       font-size: 11px;
       font-weight: 600;
-    }}
-    .badge-pass {{ background: rgba(14, 138, 22, 0.15); color: var(--pass); }}
-    .badge-fail {{ background: rgba(215, 58, 74, 0.15); color: var(--fail); }}
-    .badge-neutral {{ background: var(--card); color: var(--mut); border: 1px solid var(--line); }}
-    .note {{
+    }
+    .badge-pass { background: rgba(14, 138, 22, 0.15); color: var(--pass); }
+    .badge-fail { background: rgba(215, 58, 74, 0.15); color: var(--fail); }
+    .badge-neutral { background: var(--card); color: var(--mut); border: 1px solid var(--line); }
+    .note {
       background: rgba(227, 98, 9, 0.08);
       color: var(--fg);
       border-left: 4px solid var(--warn);
@@ -219,65 +220,65 @@ def build_html_report():
       padding: 12px 16px;
       margin: 16px 0;
       font-size: 14px;
-    }}
-    .note-info {{
+    }
+    .note-info {
       background: rgba(47, 111, 179, 0.08);
       border-left-color: var(--acc);
-    }}
-    .tw {{
+    }
+    .tw {
       overflow-x: auto;
       margin: 14px 0;
       border: 1px solid var(--line);
       border-radius: 8px;
-    }}
-    table {{
+    }
+    table {
       border-collapse: collapse;
       font-size: 13px;
       width: 100%;
-    }}
-    th, td {{
+    }
+    th, td {
       border-bottom: 1px solid var(--line);
       padding: 8px 12px;
       text-align: left;
       white-space: nowrap;
-    }}
-    th {{
+    }
+    th {
       background: var(--card);
       font-weight: 600;
       color: var(--mut);
-    }}
-    tr:last-child td {{
+    }
+    tr:last-child td {
       border-bottom: none;
-    }}
-    .sortable th {{
+    }
+    .sortable th {
       cursor: pointer;
       user-select: none;
-    }}
-    .sortable th:hover {{
+    }
+    .sortable th:hover {
       color: var(--acc);
-    }}
-    .fig {{
+    }
+    .fig {
       margin: 20px 0;
       min-height: 420px;
       border: 1px solid var(--line);
       border-radius: 8px;
       background: var(--card);
       padding: 8px;
-    }}
-    pre {{
+    }
+    pre {
       background: var(--card);
       padding: 12px;
       border-radius: 6px;
       border: 1px solid var(--line);
       overflow-x: auto;
       font-size: 13px;
-    }}
-    @media (max-width: 640px) {{
-      main, header, nav {{
+    }
+    @media (max-width: 640px) {
+      main, header, nav {
         padding-left: 16px;
         padding-right: 16px;
-      }}
-    }}
+      }
+    }
   </style>
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 </head>
@@ -392,16 +393,16 @@ def build_html_report():
 
     for t in trials:
         html_content += f"""          <tr>
-            <td><strong>{t['architecture']}</strong></td>
-            <td>{t['trial_number']}</td>
-            <td>{t['total_requests']:,}</td>
-            <td>{t['goodput_rps']:.2f}</td>
-            <td>{t['p50_ms']:.3f}</td>
-            <td>{t['p90_ms']:.3f}</td>
-            <td>{t['p95_ms']:.3f}</td>
-            <td>{t['p99_ms']:.3f}</td>
-            <td>{t['max_ms']:.2f}</td>
-            <td>{t['network_transit_p50_ms']:.3f}</td>
+            <td><strong>{t["architecture"]}</strong></td>
+            <td>{t["trial_number"]}</td>
+            <td>{t["total_requests"]:,}</td>
+            <td>{t["goodput_rps"]:.2f}</td>
+            <td>{t["p50_ms"]:.3f}</td>
+            <td>{t["p90_ms"]:.3f}</td>
+            <td>{t["p95_ms"]:.3f}</td>
+            <td>{t["p99_ms"]:.3f}</td>
+            <td>{t["max_ms"]:.2f}</td>
+            <td>{t["network_transit_p50_ms"]:.3f}</td>
           </tr>
 """
 
@@ -508,7 +509,7 @@ def build_html_report():
         const rows = Array.from(tbody.rows);
         const dir = th.dataset.dir === 'asc' ? 'desc' : 'asc';
         th.dataset.dir = dir;
-        
+
         rows.sort((a, b) => {{
           const cellA = a.cells[idx].textContent.replace(/[, %]/g, '').trim();
           const cellB = b.cells[idx].textContent.replace(/[, %]/g, '').trim();
@@ -519,7 +520,7 @@ def build_html_report():
           }}
           return dir === 'asc' ? cellA.localeCompare(cellB) : cellB.localeCompare(cellA);
         }});
-        
+
         rows.forEach(r => tbody.appendChild(r));
       }};
     }});
@@ -534,21 +535,21 @@ def build_html_report():
   // Chart 1: CPU Percentiles
   const traceDirect = {{
     x: ['p50', 'p90', 'p95', 'p99'],
-    y: [{p2_stats['direct']['p50']}, {p2_stats['direct']['p90']}, {p2_stats['direct']['p95']}, {p2_stats['direct']['p99']}],
+    y: [{p2_stats["direct"]["p50"]}, {p2_stats["direct"]["p90"]}, {p2_stats["direct"]["p95"]}, {p2_stats["direct"]["p99"]}],
     name: 'Direct Serving (Uvicorn)',
     type: 'bar',
     marker: {{ color: '#2b8a3e' }}
   }};
   const tracePython = {{
     x: ['p50', 'p90', 'p95', 'p99'],
-    y: [{p2_stats['python_proxy']['p50']}, {p2_stats['python_proxy']['p90']}, {p2_stats['python_proxy']['p95']}, {p2_stats['python_proxy']['p99']}],
+    y: [{p2_stats["python_proxy"]["p50"]}, {p2_stats["python_proxy"]["p90"]}, {p2_stats["python_proxy"]["p95"]}, {p2_stats["python_proxy"]["p99"]}],
     name: 'Ray Serve (Head Python Proxy)',
     type: 'bar',
     marker: {{ color: '#e03131' }}
   }};
   const traceHAProxy = {{
     x: ['p50', 'p90', 'p95', 'p99'],
-    y: [{p2_stats['haproxy']['p50']}, {p2_stats['haproxy']['p90']}, {p2_stats['haproxy']['p95']}, {p2_stats['haproxy']['p99']}],
+    y: [{p2_stats["haproxy"]["p50"]}, {p2_stats["haproxy"]["p90"]}, {p2_stats["haproxy"]["p95"]}, {p2_stats["haproxy"]["p99"]}],
     name: 'Ray Serve (Worker HAProxy :30000)',
     type: 'bar',
     marker: {{ color: '#1971c2' }}
@@ -568,7 +569,7 @@ def build_html_report():
   // Chart 2: Per-Hop Transit Breakdown
   const traceBooster = {{
     x: ['Direct Serving', 'Ray Python Proxy', 'Ray Worker HAProxy'],
-    y: [{p2_stats['direct']['booster']}, {p2_stats['python_proxy']['booster']}, {p2_stats['haproxy']['booster']}],
+    y: [{p2_stats["direct"]["booster"]}, {p2_stats["python_proxy"]["booster"]}, {p2_stats["haproxy"]["booster"]}],
     name: 'Pure Booster Predict',
     type: 'bar',
     marker: {{ color: '#0ca678' }}
@@ -576,9 +577,9 @@ def build_html_report():
   const traceJSON = {{
     x: ['Direct Serving', 'Ray Python Proxy', 'Ray Worker HAProxy'],
     y: [
-      {p2_stats['direct']['server_total'] - p2_stats['direct']['booster']},
-      {p2_stats['python_proxy']['server_total'] - p2_stats['python_proxy']['booster']},
-      {p2_stats['haproxy']['server_total'] - p2_stats['haproxy']['booster']}
+      {p2_stats["direct"]["server_total"] - p2_stats["direct"]["booster"]},
+      {p2_stats["python_proxy"]["server_total"] - p2_stats["python_proxy"]["booster"]},
+      {p2_stats["haproxy"]["server_total"] - p2_stats["haproxy"]["booster"]}
     ],
     name: 'JSON Serialization (orjson)',
     type: 'bar',
@@ -586,7 +587,7 @@ def build_html_report():
   }};
   const traceTransit = {{
     x: ['Direct Serving', 'Ray Python Proxy', 'Ray Worker HAProxy'],
-    y: [{p2_stats['direct']['transit']}, {p2_stats['python_proxy']['transit']}, {p2_stats['haproxy']['transit']}],
+    y: [{p2_stats["direct"]["transit"]}, {p2_stats["python_proxy"]["transit"]}, {p2_stats["haproxy"]["transit"]}],
     name: 'Network, Socket & Proxy Transit',
     type: 'bar',
     marker: {{ color: '#339af0' }}
@@ -681,6 +682,7 @@ def build_html_report():
     DOCS_OUTPUT_PATH.write_text(html_content, encoding="utf-8")
     print(f"Generated visual report at: {REPORT_OUTPUT_PATH}")
     print(f"Copied visual report to: {DOCS_OUTPUT_PATH}")
+
 
 if __name__ == "__main__":
     build_html_report()

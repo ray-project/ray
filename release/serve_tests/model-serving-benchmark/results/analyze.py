@@ -14,7 +14,7 @@ import json
 import math
 import os
 import random
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -39,15 +39,17 @@ def fmt_signed(value: float, decimals: int = 3) -> str:
     return f"{rounded:+.{decimals}f}"
 
 
-def _ordered_unique(values: List[Any]) -> List[Any]:
-    out: List[Any] = []
+def _ordered_unique(values: list[Any]) -> list[Any]:
+    out: list[Any] = []
     for v in values:
         if v not in out:
             out.append(v)
     return out
 
 
-def bootstrap_median_ci(vals: List[float], n_bootstraps: int = 10000, alpha: float = 0.05, seed: int = 42) -> Tuple[float, float]:
+def bootstrap_median_ci(
+    vals: list[float], n_bootstraps: int = 10000, alpha: float = 0.05, seed: int = 42
+) -> tuple[float, float]:
     """Compute empirical percentile bootstrap confidence interval for the sample median."""
     if not vals:
         return 0.0, 0.0
@@ -57,7 +59,11 @@ def bootstrap_median_ci(vals: List[float], n_bootstraps: int = 10000, alpha: flo
     for _ in range(n_bootstraps):
         sample = [vals[rng.randrange(n)] for _ in range(n)]
         sample.sort()
-        med = sample[n // 2] if n % 2 == 1 else (sample[n // 2 - 1] + sample[n // 2]) / 2.0
+        med = (
+            sample[n // 2]
+            if n % 2 == 1
+            else (sample[n // 2 - 1] + sample[n // 2]) / 2.0
+        )
         boot_medians.append(med)
     boot_medians.sort()
     low_idx = int((alpha / 2.0) * n_bootstraps)
@@ -65,7 +71,13 @@ def bootstrap_median_ci(vals: List[float], n_bootstraps: int = 10000, alpha: flo
     return round(boot_medians[low_idx], 3), round(boot_medians[high_idx], 3)
 
 
-def bootstrap_median_diff_ci(vals_a: List[float], vals_b: List[float], n_bootstraps: int = 10000, alpha: float = 0.05, seed: int = 42) -> Tuple[float, float]:
+def bootstrap_median_diff_ci(
+    vals_a: list[float],
+    vals_b: list[float],
+    n_bootstraps: int = 10000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> tuple[float, float]:
     """Compute empirical percentile bootstrap CI for the difference of medians (b - a)."""
     if not vals_a or not vals_b:
         return 0.0, 0.0
@@ -76,8 +88,16 @@ def bootstrap_median_diff_ci(vals_a: List[float], vals_b: List[float], n_bootstr
     for _ in range(n_bootstraps):
         sample_a = sorted([vals_a[rng.randrange(n_a)] for _ in range(n_a)])
         sample_b = sorted([vals_b[rng.randrange(n_b)] for _ in range(n_b)])
-        med_a = sample_a[n_a // 2] if n_a % 2 == 1 else (sample_a[n_a // 2 - 1] + sample_a[n_a // 2]) / 2.0
-        med_b = sample_b[n_b // 2] if n_b % 2 == 1 else (sample_b[n_b // 2 - 1] + sample_b[n_b // 2]) / 2.0
+        med_a = (
+            sample_a[n_a // 2]
+            if n_a % 2 == 1
+            else (sample_a[n_a // 2 - 1] + sample_a[n_a // 2]) / 2.0
+        )
+        med_b = (
+            sample_b[n_b // 2]
+            if n_b % 2 == 1
+            else (sample_b[n_b // 2 - 1] + sample_b[n_b // 2]) / 2.0
+        )
         boot_diffs.append(med_b - med_a)
     boot_diffs.sort()
     low_idx = int((alpha / 2.0) * n_bootstraps)
@@ -85,13 +105,18 @@ def bootstrap_median_diff_ci(vals_a: List[float], vals_b: List[float], n_bootstr
     return round(boot_diffs[low_idx], 3), round(boot_diffs[high_idx], 3)
 
 
-def compute_sample_stats(values: List[float]) -> Dict[str, Any]:
+def compute_sample_stats(values: list[float]) -> dict[str, Any]:
     """Compute comprehensive parametric (mean CI) and non-parametric (median, IQR, bootstrap CI) statistics."""
     if not values:
         return {
-            "median": 0.0, "iqr": 0.0, "min": 0.0, "max": 0.0,
+            "median": 0.0,
+            "iqr": 0.0,
+            "min": 0.0,
+            "max": 0.0,
             "boot_ci95": (0.0, 0.0),
-            "mean": 0.0, "std": 0.0, "mean_ci95": 0.0,
+            "mean": 0.0,
+            "std": 0.0,
+            "mean_ci95": 0.0,
         }
 
     n = len(values)
@@ -135,14 +160,18 @@ def compute_sample_stats(values: List[float]) -> Dict[str, Any]:
     }
 
 
-def load_raw_data(data_path: str) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]:
+def load_raw_data(
+    data_path: str,
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     resolved_path = data_path
     if not os.path.exists(resolved_path):
         candidate = os.path.join(SCRIPT_DIR, data_path)
         if os.path.exists(candidate):
             resolved_path = candidate
         else:
-            raise FileNotFoundError(f"Raw data file not found: {data_path} (checked {resolved_path} and {candidate})")
+            raise FileNotFoundError(
+                f"Raw data file not found: {data_path} (checked {resolved_path} and {candidate})"
+            )
 
     with open(resolved_path, "r", encoding="utf-8") as f:
         payload = json.load(f)
@@ -150,7 +179,7 @@ def load_raw_data(data_path: str) -> Tuple[Dict[str, Any], Dict[str, List[Dict[s
     meta = payload.get("benchmark_metadata", {})
     trials = payload.get("trials", [])
 
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for t in trials:
         arch = t["architecture"]
         grouped.setdefault(arch, []).append(t)
@@ -158,7 +187,9 @@ def load_raw_data(data_path: str) -> Tuple[Dict[str, Any], Dict[str, List[Dict[s
     return meta, grouped
 
 
-def baseline_for(arch: str, runs: List[Dict[str, Any]], grouped: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+def baseline_for(
+    arch: str, runs: list[dict[str, Any]], grouped: dict[str, list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
     """Return the Direct-baseline trials belonging to the same block as ``runs``.
 
     Trials without an explicit ``block`` field default to ``"legacy"`` (the
@@ -167,14 +198,14 @@ def baseline_for(arch: str, runs: List[Dict[str, Any]], grouped: Dict[str, List[
     """
     if not runs:
         return []
-    block_counts: Dict[str, int] = {}
+    block_counts: dict[str, int] = {}
     for t in runs:
         block = t.get("block", "legacy")
         block_counts[block] = block_counts.get(block, 0) + 1
     # Modal block; ties resolve to the first block encountered (dicts preserve order).
     block = max(block_counts.items(), key=lambda kv: kv[1])[0]
 
-    baseline: List[Dict[str, Any]] = []
+    baseline: list[dict[str, Any]] = []
     for other_runs in grouped.values():
         for t in other_runs:
             if t.get("target_key") == "direct" and t.get("block", "legacy") == block:
@@ -182,16 +213,20 @@ def baseline_for(arch: str, runs: List[Dict[str, Any]], grouped: Dict[str, List[
     return baseline
 
 
-def _arm_runs(runs: List[Dict[str, Any]], target_key: str) -> List[Dict[str, Any]]:
+def _arm_runs(runs: list[dict[str, Any]], target_key: str) -> list[dict[str, Any]]:
     return [t for t in runs if t.get("target_key", "") == target_key]
 
 
-def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]]]) -> str:
+def generate_tables(
+    meta: dict[str, Any], grouped: dict[str, list[dict[str, Any]]]
+) -> str:
     lines = []
     lines.append("# Statistical Benchmark Summary Report\n")
     lines.append(f"- **Workload:** {meta.get('workload', 'XGBoost CPU Tabular')}")
     lines.append(f"- **Hardware:** {meta.get('hardware', 'c6i.2xlarge')}")
-    lines.append(f"- **Co-Location:** {meta.get('co_location', 'Single Availability Zone')}")
+    lines.append(
+        f"- **Co-Location:** {meta.get('co_location', 'Single Availability Zone')}"
+    )
     # Counts are always computed from the trial records themselves; benchmark
     # metadata may carry stale or template values.
     all_trials = [t for runs in grouped.values() for t in runs]
@@ -206,18 +241,23 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
     lines.append(f"- **Trials per Architecture:** {arch_summary}")
     if has_blocks:
         block_totals = ", ".join(
-            f"{b}: {sum(1 for t in all_trials if t.get('block', 'legacy') == b)}" for b in blocks
+            f"{b}: {sum(1 for t in all_trials if t.get('block', 'legacy') == b)}"
+            for b in blocks
         )
         lines.append(f"- **Trials per Block:** {block_totals}")
         runs_per_arm = []
         for b in blocks:
-            counts: Dict[str, int] = {}
+            counts: dict[str, int] = {}
             for t in all_trials:
                 if t.get("block", "legacy") == b:
                     key = t.get("target_key", t.get("architecture", ""))
                     counts[key] = counts.get(key, 0) + 1
             distinct = sorted(set(counts.values()))
-            label = str(distinct[0]) if len(distinct) == 1 else f"{distinct[0]}-{distinct[-1]}"
+            label = (
+                str(distinct[0])
+                if len(distinct) == 1
+                else f"{distinct[0]}-{distinct[-1]}"
+            )
             runs_per_arm.append(f"{b}: {label}")
         lines.append(f"- **Runs per Arm per Block:** {', '.join(runs_per_arm)}")
     lines.append("")
@@ -233,7 +273,9 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
         "Local-control arms whose block has no Direct baseline are skipped here and "
         "reported in the HAProxy-only control table below.\n"
     )
-    lines.append("| Arm | Block | Metric | Direct-serving baseline (median) | Arm (median) | Absolute delta [Bootstrap 95% CI] | Relative delta | Absolute Gate (<= 3.0 ms) | Relative Gate (<= 10%) |")
+    lines.append(
+        "| Arm | Block | Metric | Direct-serving baseline (median) | Arm (median) | Absolute delta [Bootstrap 95% CI] | Relative delta | Absolute Gate (<= 3.0 ms) | Relative Gate (<= 10%) |"
+    )
     lines.append("|---|---|---|---|---|---|---|---|---|")
 
     metrics_eval = ["p50", "p90", "p95", "p99"]
@@ -257,8 +299,12 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
             arm_block = key_runs[0].get("block", "legacy")
             for label in metrics_eval:
                 metric_key = f"{label}_ms"
-                d_val = compute_sample_stats([t[metric_key] for t in baseline_runs])["median"]
-                h_val = compute_sample_stats([t[metric_key] for t in key_runs])["median"]
+                d_val = compute_sample_stats([t[metric_key] for t in baseline_runs])[
+                    "median"
+                ]
+                h_val = compute_sample_stats([t[metric_key] for t in key_runs])[
+                    "median"
+                ]
                 abs_diff = h_val - d_val
                 rel_pct = (abs_diff / d_val) * 100.0 if d_val != 0 else 0.0
                 abs_pass = "PASS" if abs_diff <= 3.0 else "FAIL"
@@ -275,16 +321,20 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
             arms_emitted += 1
 
     if arms_emitted == 0:
-        lines.append("| _No Ray arm with a same-block Direct baseline found._ | | | | | | | | |")
+        lines.append(
+            "| _No Ray arm with a same-block Direct baseline found._ | | | | | | | | |"
+        )
 
     # 2. HAProxy-only control table (local control, no Direct baseline in block)
-    lines.append("\n## 2. HAProxy-only control (HAProxy local vs. Direct-Ingress local)\n")
+    lines.append(
+        "\n## 2. HAProxy-only control (HAProxy local vs. Direct-Ingress local)\n"
+    )
     lines.append(
         "Isolates the HAProxy routing overhead within the local-control block: "
         "`ray_haproxy_local` minus `ray_direct_local`, both served from the same worker node.\n"
     )
-    haproxy_local_runs: List[Dict[str, Any]] = []
-    direct_local_runs: List[Dict[str, Any]] = []
+    haproxy_local_runs: list[dict[str, Any]] = []
+    direct_local_runs: list[dict[str, Any]] = []
     for runs in grouped.values():
         for t in runs:
             key = t.get("target_key", "")
@@ -294,12 +344,18 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
                 direct_local_runs.append(t)
 
     if haproxy_local_runs and direct_local_runs:
-        lines.append("| Metric | Direct Ingress local control (median) | HAProxy local control (median) | Absolute delta [Bootstrap 95% CI] |")
+        lines.append(
+            "| Metric | Direct Ingress local control (median) | HAProxy local control (median) | Absolute delta [Bootstrap 95% CI] |"
+        )
         lines.append("|---|---|---|---|")
         for label in metrics_eval:
             metric_key = f"{label}_ms"
-            dl_val = compute_sample_stats([t[metric_key] for t in direct_local_runs])["median"]
-            hl_val = compute_sample_stats([t[metric_key] for t in haproxy_local_runs])["median"]
+            dl_val = compute_sample_stats([t[metric_key] for t in direct_local_runs])[
+                "median"
+            ]
+            hl_val = compute_sample_stats([t[metric_key] for t in haproxy_local_runs])[
+                "median"
+            ]
             abs_diff = hl_val - dl_val
             dl_list = [t[metric_key] for t in direct_local_runs]
             hl_list = [t[metric_key] for t in haproxy_local_runs]
@@ -309,7 +365,9 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
                 f"**{fmt_signed(abs_diff)} ms** [{fmt_signed(b_low)}, {fmt_signed(b_high)}] |"
             )
     else:
-        lines.append("_No complete local-control pair (`ray_haproxy_local` vs `ray_direct_local`) found in this dataset._")
+        lines.append(
+            "_No complete local-control pair (`ray_haproxy_local` vs `ray_direct_local`) found in this dataset._"
+        )
 
     # 3. Main Aggregate Summary Table with Separate Median and Mean CI
     lines.append("\n## 3. Aggregate Latency & Goodput Across Independent Trials\n")
@@ -327,7 +385,9 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
         "- Each row pools an architecture's trials across every block it ran in; "
         "the H1 deltas in Section 1 use same-block Direct baselines only.\n"
     )
-    lines.append("| Architecture | Goodput (req/s) | p50 Median [IQR] (ms) | p50 Mean ± 95% CI (ms) | p90 Median (ms) | p95 Median [IQR] (ms) | p95 Mean ± 95% CI (ms) | p99 Median [IQR] (ms) | p99 Mean ± 95% CI (ms) | Failure Rate |")
+    lines.append(
+        "| Architecture | Goodput (req/s) | p50 Median [IQR] (ms) | p50 Mean ± 95% CI (ms) | p90 Median (ms) | p95 Median [IQR] (ms) | p95 Mean ± 95% CI (ms) | p99 Median [IQR] (ms) | p99 Mean ± 95% CI (ms) | Failure Rate |"
+    )
     lines.append("|---|---|---|---|---|---|---|---|---|---|")
 
     for arch, runs in grouped.items():
@@ -351,18 +411,32 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
 
     # 4. Server Compute vs. Network Transit Breakdown
     lines.append("\n## 4. Server Compute vs. Network Transit Breakdown (Median ms)\n")
-    lines.append("| Architecture | Pure Booster Predict (p50) | Server Total incl. JSON (p50) | Network & Proxy Transit Overhead (p50) |")
+    lines.append(
+        "| Architecture | Pure Booster Predict (p50) | Server Total incl. JSON (p50) | Network & Proxy Transit Overhead (p50) |"
+    )
     lines.append("|---|---|---|---|")
 
     for arch, runs in grouped.items():
-        pure_p50 = compute_sample_stats([t["pure_booster_predict_p50_ms"] for t in runs])["median"]
-        srv_p50 = compute_sample_stats([t["server_total_p50_ms"] for t in runs])["median"]
-        net_p50 = compute_sample_stats([t["network_transit_p50_ms"] for t in runs])["median"]
-        lines.append(f"| **{arch}** | {pure_p50:.3f} ms | {srv_p50:.3f} ms | {net_p50:.3f} ms |")
+        pure_p50 = compute_sample_stats(
+            [t["pure_booster_predict_p50_ms"] for t in runs]
+        )["median"]
+        srv_p50 = compute_sample_stats([t["server_total_p50_ms"] for t in runs])[
+            "median"
+        ]
+        net_p50 = compute_sample_stats([t["network_transit_p50_ms"] for t in runs])[
+            "median"
+        ]
+        lines.append(
+            f"| **{arch}** | {pure_p50:.3f} ms | {srv_p50:.3f} ms | {net_p50:.3f} ms |"
+        )
 
     # 5. Individual Trial Measurements Table
-    lines.append(f"\n## 5. Complete Individual Trial Measurements ({len(all_trials)} Trials)\n")
-    lines.append("| Architecture | Block | Trial # | Reqs | Goodput (req/s) | p50 (ms) | p90 (ms) | p95 (ms) | p99 (ms) | Max (ms) |")
+    lines.append(
+        f"\n## 5. Complete Individual Trial Measurements ({len(all_trials)} Trials)\n"
+    )
+    lines.append(
+        "| Architecture | Block | Trial # | Reqs | Goodput (req/s) | p50 (ms) | p90 (ms) | p95 (ms) | p99 (ms) | Max (ms) |"
+    )
     lines.append("|---|---|---|---|---|---|---|---|---|---|")
 
     for arch, runs in grouped.items():
@@ -376,11 +450,17 @@ def generate_tables(meta: Dict[str, Any], grouped: Dict[str, List[Dict[str, Any]
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Analyze benchmark results and regenerate statistical tables.")
+    parser = argparse.ArgumentParser(
+        description="Analyze benchmark results and regenerate statistical tables."
+    )
     # Both paths are required so a bare invocation can never overwrite a
     # historical dataset's summary (e.g. the October results/summary_report.md).
-    parser.add_argument("--data", required=True, help="Path to the raw_trials.json to analyze")
-    parser.add_argument("--output", required=True, help="Path of the markdown summary to write")
+    parser.add_argument(
+        "--data", required=True, help="Path to the raw_trials.json to analyze"
+    )
+    parser.add_argument(
+        "--output", required=True, help="Path of the markdown summary to write"
+    )
     args = parser.parse_args()
 
     meta, grouped = load_raw_data(args.data)

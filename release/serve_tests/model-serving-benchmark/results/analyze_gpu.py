@@ -32,7 +32,7 @@ import json
 import math
 import os
 import random
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -77,15 +77,17 @@ def fmt_signed(value: float, decimals: int = 3) -> str:
     return f"{rounded:+.{decimals}f}"
 
 
-def _ordered_unique(values: List[Any]) -> List[Any]:
-    out: List[Any] = []
+def _ordered_unique(values: list[Any]) -> list[Any]:
+    out: list[Any] = []
     for v in values:
         if v not in out:
             out.append(v)
     return out
 
 
-def bootstrap_median_ci(vals: List[float], n_bootstraps: int = 10000, alpha: float = 0.05, seed: int = 42) -> Tuple[float, float]:
+def bootstrap_median_ci(
+    vals: list[float], n_bootstraps: int = 10000, alpha: float = 0.05, seed: int = 42
+) -> tuple[float, float]:
     """Compute empirical percentile bootstrap confidence interval for the sample median."""
     if not vals:
         return 0.0, 0.0
@@ -95,7 +97,11 @@ def bootstrap_median_ci(vals: List[float], n_bootstraps: int = 10000, alpha: flo
     for _ in range(n_bootstraps):
         sample = [vals[rng.randrange(n)] for _ in range(n)]
         sample.sort()
-        med = sample[n // 2] if n % 2 == 1 else (sample[n // 2 - 1] + sample[n // 2]) / 2.0
+        med = (
+            sample[n // 2]
+            if n % 2 == 1
+            else (sample[n // 2 - 1] + sample[n // 2]) / 2.0
+        )
         boot_medians.append(med)
     boot_medians.sort()
     low_idx = int((alpha / 2.0) * n_bootstraps)
@@ -103,7 +109,13 @@ def bootstrap_median_ci(vals: List[float], n_bootstraps: int = 10000, alpha: flo
     return round(boot_medians[low_idx], 3), round(boot_medians[high_idx], 3)
 
 
-def bootstrap_median_diff_ci(vals_a: List[float], vals_b: List[float], n_bootstraps: int = 10000, alpha: float = 0.05, seed: int = 42) -> Tuple[float, float]:
+def bootstrap_median_diff_ci(
+    vals_a: list[float],
+    vals_b: list[float],
+    n_bootstraps: int = 10000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> tuple[float, float]:
     """Compute empirical percentile bootstrap CI for the difference of medians (b - a)."""
     if not vals_a or not vals_b:
         return 0.0, 0.0
@@ -114,8 +126,16 @@ def bootstrap_median_diff_ci(vals_a: List[float], vals_b: List[float], n_bootstr
     for _ in range(n_bootstraps):
         sample_a = sorted([vals_a[rng.randrange(n_a)] for _ in range(n_a)])
         sample_b = sorted([vals_b[rng.randrange(n_b)] for _ in range(n_b)])
-        med_a = sample_a[n_a // 2] if n_a % 2 == 1 else (sample_a[n_a // 2 - 1] + sample_a[n_a // 2]) / 2.0
-        med_b = sample_b[n_b // 2] if n_b % 2 == 1 else (sample_b[n_b // 2 - 1] + sample_b[n_b // 2]) / 2.0
+        med_a = (
+            sample_a[n_a // 2]
+            if n_a % 2 == 1
+            else (sample_a[n_a // 2 - 1] + sample_a[n_a // 2]) / 2.0
+        )
+        med_b = (
+            sample_b[n_b // 2]
+            if n_b % 2 == 1
+            else (sample_b[n_b // 2 - 1] + sample_b[n_b // 2]) / 2.0
+        )
         boot_diffs.append(med_b - med_a)
     boot_diffs.sort()
     low_idx = int((alpha / 2.0) * n_bootstraps)
@@ -123,12 +143,17 @@ def bootstrap_median_diff_ci(vals_a: List[float], vals_b: List[float], n_bootstr
     return round(boot_diffs[low_idx], 3), round(boot_diffs[high_idx], 3)
 
 
-def compute_sample_stats(values: List[float]) -> Dict[str, Any]:
+def compute_sample_stats(values: list[float]) -> dict[str, Any]:
     """Compute parametric (mean t-CI) and non-parametric (median, IQR) statistics."""
     if not values:
         return {
-            "median": 0.0, "iqr": 0.0, "min": 0.0, "max": 0.0,
-            "mean": 0.0, "std": 0.0, "mean_ci95": 0.0,
+            "median": 0.0,
+            "iqr": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "mean": 0.0,
+            "std": 0.0,
+            "mean_ci95": 0.0,
         }
 
     n = len(values)
@@ -165,7 +190,9 @@ def compute_sample_stats(values: List[float]) -> Dict[str, Any]:
     }
 
 
-def load_raw_data(data_path: str) -> Tuple[Dict[str, Any], Dict[Tuple[str, int], List[Dict[str, Any]]]]:
+def load_raw_data(
+    data_path: str,
+) -> tuple[dict[str, Any], dict[tuple[str, int], list[dict[str, Any]]]]:
     """Load the raw trials JSON and group records per (target_key, concurrency)."""
     resolved_path = data_path
     if not os.path.exists(resolved_path):
@@ -173,7 +200,9 @@ def load_raw_data(data_path: str) -> Tuple[Dict[str, Any], Dict[Tuple[str, int],
         if os.path.exists(candidate):
             resolved_path = candidate
         else:
-            raise FileNotFoundError(f"Raw data file not found: {data_path} (checked {resolved_path} and {candidate})")
+            raise FileNotFoundError(
+                f"Raw data file not found: {data_path} (checked {resolved_path} and {candidate})"
+            )
 
     with open(resolved_path, "r", encoding="utf-8") as f:
         payload = json.load(f)
@@ -181,7 +210,7 @@ def load_raw_data(data_path: str) -> Tuple[Dict[str, Any], Dict[Tuple[str, int],
     meta = payload.get("benchmark_metadata", {})
     trials = payload.get("trials", [])
 
-    grouped: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+    grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for t in trials:
         key = (t.get("target_key", ""), t.get("concurrency"))
         grouped.setdefault(key, []).append(t)
@@ -189,21 +218,21 @@ def load_raw_data(data_path: str) -> Tuple[Dict[str, Any], Dict[Tuple[str, int],
     return meta, grouped
 
 
-def _arm_arch(runs: List[Dict[str, Any]], target_key: str) -> str:
+def _arm_arch(runs: list[dict[str, Any]], target_key: str) -> str:
     for t in runs:
         if t.get("target_key") == target_key and t.get("architecture"):
             return str(t["architecture"])
     return ARCH_NAMES.get(target_key, target_key)
 
 
-def _levels(grouped: Dict[Tuple[str, int], List[Dict[str, Any]]]) -> List[int]:
+def _levels(grouped: dict[tuple[str, int], list[dict[str, Any]]]) -> list[int]:
     levels = set()
     for _key, _arm, level, _runs in _iter_groups(grouped):
         levels.add(level)
     return sorted(levels)
 
 
-def _iter_groups(grouped: Dict[Tuple[str, int], List[Dict[str, Any]]]):
+def _iter_groups(grouped: dict[tuple[str, int], list[dict[str, Any]]]):
     for key, runs in grouped.items():
         target_key = key[0] if isinstance(key, tuple) and len(key) >= 2 else ""
         try:
@@ -213,18 +242,20 @@ def _iter_groups(grouped: Dict[Tuple[str, int], List[Dict[str, Any]]]):
         yield key, target_key, level, runs
 
 
-def _runs_for(grouped: Dict[Any, List[Dict[str, Any]]], target_key: str, level: int) -> List[Dict[str, Any]]:
+def _runs_for(
+    grouped: dict[Any, list[dict[str, Any]]], target_key: str, level: int
+) -> list[dict[str, Any]]:
     for key, arm, lvl, runs in _iter_groups(grouped):
         if arm == target_key and lvl == level:
             return runs
     return []
 
 
-def _metric_stats(runs: List[Dict[str, Any]], metric_key: str) -> Dict[str, Any]:
+def _metric_stats(runs: list[dict[str, Any]], metric_key: str) -> dict[str, Any]:
     return compute_sample_stats([float(t.get(metric_key, 0.0)) for t in runs])
 
 
-def gate_low_load(rows: Dict[Any, List[Dict[str, Any]]]) -> str:
+def gate_low_load(rows: dict[Any, list[dict[str, Any]]]) -> str:
     """Low-load overhead gate: at C=1 and C=4, PASS if median Δp95 <= 3.0 ms (absolute)
     OR Δp95 <= 10% of the direct p95 (relative).
 
@@ -234,7 +265,7 @@ def gate_low_load(rows: Dict[Any, List[Dict[str, Any]]]) -> str:
     evaluated, the gate is reported as SKIPPED (never an exception).
     """
     severity = {"PASS (absolute)": 0, "PASS (relative)": 1, "FAIL": 2}
-    evaluated: List[Dict[str, Any]] = []
+    evaluated: list[dict[str, Any]] = []
     for level in GATE_LOW_LOAD_LEVELS:
         d_runs = _runs_for(rows, "direct", level)
         r_runs = _runs_for(rows, "ray_ha", level)
@@ -243,15 +274,27 @@ def gate_low_load(rows: Dict[Any, List[Dict[str, Any]]]) -> str:
         d_med = _metric_stats(d_runs, "p95_ms")["median"]
         r_med = _metric_stats(r_runs, "p95_ms")["median"]
         delta = r_med - d_med
-        rel_pct = (delta / d_med * 100.0) if d_med != 0 else (0.0 if delta == 0 else float("inf"))
+        rel_pct = (
+            (delta / d_med * 100.0)
+            if d_med != 0
+            else (0.0 if delta == 0 else float("inf"))
+        )
         if delta <= LOW_LOAD_ABS_MS:
             verdict = "PASS (absolute)"
         elif rel_pct <= LOW_LOAD_REL_PCT:
             verdict = "PASS (relative)"
         else:
             verdict = "FAIL"
-        evaluated.append({"level": level, "verdict": verdict, "d_med": d_med,
-                          "r_med": r_med, "delta": delta, "rel_pct": rel_pct})
+        evaluated.append(
+            {
+                "level": level,
+                "verdict": verdict,
+                "d_med": d_med,
+                "r_med": r_med,
+                "delta": delta,
+                "rel_pct": rel_pct,
+            }
+        )
 
     if not evaluated:
         return "SKIPPED (no C=1/C=4 level with complete direct + ray_ha data)"
@@ -267,27 +310,37 @@ def gate_low_load(rows: Dict[Any, List[Dict[str, Any]]]) -> str:
         # Both levels' detail rows still render in the Gate 1 table.
         return worst["verdict"]
     # A level genuinely failed: report the worse verdict with the failing level's numbers.
-    return (f"FAIL (C={worst['level']}: Δp95={worst['delta']:.3f} ms = "
-            f"{fmt_signed(worst['rel_pct'], 1)}% exceeds both gates)")
+    return (
+        f"FAIL (C={worst['level']}: Δp95={worst['delta']:.3f} ms = "
+        f"{fmt_signed(worst['rel_pct'], 1)}% exceeds both gates)"
+    )
 
 
-def _render_low_load_gate(grouped: Dict[Any, List[Dict[str, Any]]]) -> List[str]:
-    lines: List[str] = []
+def _render_low_load_gate(grouped: dict[Any, list[dict[str, Any]]]) -> list[str]:
+    lines: list[str] = []
     verdict = gate_low_load(grouped)
     lines.append(f"**Verdict: {verdict}**")
     lines.append("")
-    lines.append("| Level | Direct p95 (median, ms) | ray_ha p95 (median, ms) | Δp95 (ms) | Δp95 (relative) | Absolute Gate (<= 3.0 ms) | Relative Gate (<= 10%) |")
+    lines.append(
+        "| Level | Direct p95 (median, ms) | ray_ha p95 (median, ms) | Δp95 (ms) | Δp95 (relative) | Absolute Gate (<= 3.0 ms) | Relative Gate (<= 10%) |"
+    )
     lines.append("|---|---|---|---|---|---|---|")
     for level in GATE_LOW_LOAD_LEVELS:
         d_runs = _runs_for(grouped, "direct", level)
         r_runs = _runs_for(grouped, "ray_ha", level)
         if not d_runs or not r_runs:
-            lines.append(f"| C={level} | {_missing_cell(d_runs)} | {_missing_cell(r_runs)} | — | — | SKIPPED | SKIPPED |")
+            lines.append(
+                f"| C={level} | {_missing_cell(d_runs)} | {_missing_cell(r_runs)} | — | — | SKIPPED | SKIPPED |"
+            )
             continue
         d_med = _metric_stats(d_runs, "p95_ms")["median"]
         r_med = _metric_stats(r_runs, "p95_ms")["median"]
         delta = r_med - d_med
-        rel_pct = (delta / d_med * 100.0) if d_med != 0 else (0.0 if delta == 0 else float("inf"))
+        rel_pct = (
+            (delta / d_med * 100.0)
+            if d_med != 0
+            else (0.0 if delta == 0 else float("inf"))
+        )
         abs_pass = "PASS" if delta <= LOW_LOAD_ABS_MS else "FAIL"
         rel_pass = "PASS" if rel_pct <= LOW_LOAD_REL_PCT else "FAIL"
         lines.append(
@@ -297,13 +350,15 @@ def _render_low_load_gate(grouped: Dict[Any, List[Dict[str, Any]]]) -> List[str]
     return lines
 
 
-def _missing_cell(runs: Optional[List[Dict[str, Any]]]) -> str:
+def _missing_cell(runs: list[dict[str, Any]] | None) -> str:
     return f"missing ({len(runs)} trials)" if runs else "missing"
 
 
-def _render_goodput_gate(grouped: Dict[Any, List[Dict[str, Any]]], levels: List[int]) -> List[str]:
-    lines: List[str] = []
-    per_level: List[Tuple[int, str, Optional[float]]] = []
+def _render_goodput_gate(
+    grouped: dict[Any, list[dict[str, Any]]], levels: list[int]
+) -> list[str]:
+    lines: list[str] = []
+    per_level: list[tuple[int, str, float | None]] = []
     any_fail = False
     any_evaluated = False
     for level in levels:
@@ -314,11 +369,21 @@ def _render_goodput_gate(grouped: Dict[Any, List[Dict[str, Any]]], levels: List[
             continue
         d_mean = _metric_stats(d_runs, "throughput_rps")["mean"]
         r_mean = _metric_stats(r_runs, "throughput_rps")["mean"]
-        pct = (r_mean / d_mean * 100.0) if d_mean != 0 else (100.0 if r_mean == 0 else 0.0)
+        pct = (
+            (r_mean / d_mean * 100.0)
+            if d_mean != 0
+            else (100.0 if r_mean == 0 else 0.0)
+        )
         verdict = "PASS" if pct >= GOODPUT_RETENTION_PCT else "FAIL"
         any_fail = any_fail or verdict == "FAIL"
         any_evaluated = True
-        per_level.append((level, f"{verdict} (ray_ha {r_mean:.2f} req/s = {pct:.2f}% of direct {d_mean:.2f} req/s; gate >= 95%)", pct))
+        per_level.append(
+            (
+                level,
+                f"{verdict} (ray_ha {r_mean:.2f} req/s = {pct:.2f}% of direct {d_mean:.2f} req/s; gate >= 95%)",
+                pct,
+            )
+        )
     lines.append("| Level | Verdict |")
     lines.append("|---|---|")
     for level, note, _pct in per_level:
@@ -334,8 +399,8 @@ def _render_goodput_gate(grouped: Dict[Any, List[Dict[str, Any]]], levels: List[
     return lines
 
 
-def _render_batch_scaling_gate(grouped: Dict[Any, List[Dict[str, Any]]]) -> List[str]:
-    lines: List[str] = []
+def _render_batch_scaling_gate(grouped: dict[Any, list[dict[str, Any]]]) -> list[str]:
+    lines: list[str] = []
     base_runs = _runs_for(grouped, "ray_ha", 1)
     scaled_runs = _runs_for(grouped, "ray_ha", 32)
     if not base_runs or not scaled_runs:
@@ -358,16 +423,26 @@ def _render_batch_scaling_gate(grouped: Dict[Any, List[Dict[str, Any]]]) -> List
     return lines
 
 
-def _render_saturation_gate(grouped: Dict[Any, List[Dict[str, Any]]]) -> List[str]:
-    lines: List[str] = []
+def _render_saturation_gate(grouped: dict[Any, list[dict[str, Any]]]) -> list[str]:
+    lines: list[str] = []
     d_runs = _runs_for(grouped, "direct", 64)
     r_runs = _runs_for(grouped, "ray_ha", 64)
     if not d_runs or not r_runs:
-        lines.append("_SKIPPED (missing direct and/or ray_ha data at C=64); both p99s printed below when available._")
+        lines.append(
+            "_SKIPPED (missing direct and/or ray_ha data at C=64); both p99s printed below when available._"
+        )
     d_p99 = _metric_stats(d_runs, "p99_ms")["median"] if d_runs else None
     r_p99 = _metric_stats(r_runs, "p99_ms")["median"] if r_runs else None
-    lines.append(f"- direct p99 median at C=64: **{d_p99:.3f} ms**" if d_p99 is not None else "- direct p99 median at C=64: _missing_")
-    lines.append(f"- ray_ha p99 median at C=64: **{r_p99:.3f} ms**" if r_p99 is not None else "- ray_ha p99 median at C=64: _missing_")
+    lines.append(
+        f"- direct p99 median at C=64: **{d_p99:.3f} ms**"
+        if d_p99 is not None
+        else "- direct p99 median at C=64: _missing_"
+    )
+    lines.append(
+        f"- ray_ha p99 median at C=64: **{r_p99:.3f} ms**"
+        if r_p99 is not None
+        else "- ray_ha p99 median at C=64: _missing_"
+    )
     if d_p99 is not None and r_p99 is not None:
         delta = r_p99 - d_p99
         verdict = "PASS" if delta <= SATURATION_P99_TOLERANCE_MS else "FAIL"
@@ -379,58 +454,85 @@ def _render_saturation_gate(grouped: Dict[Any, List[Dict[str, Any]]]) -> List[st
     return lines
 
 
-def generate_gpu_tables(meta: Dict[str, Any], grouped: Dict[Tuple[str, int], List[Dict[str, Any]]]) -> str:
+def generate_gpu_tables(
+    meta: dict[str, Any], grouped: dict[tuple[str, int], list[dict[str, Any]]]
+) -> str:
     """Render the full Phase 3 GPU markdown summary (header, per-arm tables,
     delta table, gate verdicts) from trials grouped per (target_key, concurrency)."""
-    lines: List[str] = []
+    lines: list[str] = []
     all_trials = [t for runs in grouped.values() for t in runs]
     levels = _levels(grouped)
 
-    arch_by_arm: Dict[str, str] = {}
-    arm_counts: Dict[str, int] = {arm: 0 for arm in SUPPORT_ARMS}
+    arch_by_arm: dict[str, str] = {}
+    arm_counts: dict[str, int] = dict.fromkeys(SUPPORT_ARMS, 0)
     for key, arm, level, runs in _iter_groups(grouped):
         if runs and arm in arm_counts:
             arm_counts[arm] += len(runs)
-            arch_by_arm[arm] = runs[0].get("architecture") or arch_by_arm.get(arm) or ARCH_NAMES.get(arm, arm)
+            arch_by_arm[arm] = (
+                runs[0].get("architecture")
+                or arch_by_arm.get(arm)
+                or ARCH_NAMES.get(arm, arm)
+            )
 
     # 0. Header (counts always computed from the trial records).
     lines.append("# Phase 3 GPU Rerun — Statistical Summary (gblock1)\n")
-    lines.append(f"- **Model:** {meta.get('model', 'sentence-transformers/all-MiniLM-L6-v2')}")
+    lines.append(
+        f"- **Model:** {meta.get('model', 'sentence-transformers/all-MiniLM-L6-v2')}"
+    )
     lines.append(
         f"- **Batching:** max_batch_size={meta.get('max_batch_size', 32)}, "
         f"batch_wait_timeout_s={meta.get('batch_wait_timeout_s', 0.005)}, "
         f"max_concurrent_batches={meta.get('max_concurrent_batches', 1)}"
     )
-    lines.append(f"- **Co-Location:** {meta.get('co_location', 'Single Availability Zone (us-west-2a), zero cross-AZ transit')}")
+    lines.append(
+        f"- **Co-Location:** {meta.get('co_location', 'Single Availability Zone (us-west-2a), zero cross-AZ transit')}"
+    )
     lines.append(f"- **Total Trials (reconciled):** {len(all_trials)}")
-    lines.append(f"- **Concurrency Levels:** {', '.join(f'C={l}' for l in levels) if levels else '_none_'}")
-    counts_note = ", ".join(f"{arch_by_arm.get(arm, ARCH_NAMES.get(arm, arm))}: {arm_counts[arm]}" for arm in SUPPORT_ARMS)
+    lines.append(
+        f"- **Concurrency Levels:** {', '.join(f'C={l}' for l in levels) if levels else '_none_'}"
+    )
+    counts_note = ", ".join(
+        f"{arch_by_arm.get(arm, ARCH_NAMES.get(arm, arm))}: {arm_counts[arm]}"
+        for arm in SUPPORT_ARMS
+    )
     lines.append(f"- **Trials per Arm:** {counts_note}")
     per_level_counts = []
     for arm in SUPPORT_ARMS:
         n_values = {len(_runs_for(grouped, arm, level)) for level in levels}
         label = ", ".join(str(n) for n in sorted(n_values))
-        per_level_counts.append(f"{arch_by_arm.get(arm, ARCH_NAMES.get(arm, arm))}: {label or '0'}")
+        per_level_counts.append(
+            f"{arch_by_arm.get(arm, ARCH_NAMES.get(arm, arm))}: {label or '0'}"
+        )
     lines.append(f"- **Trials per (Arm x Level):** {'; '.join(per_level_counts)}")
     lines.append("")
 
     # 1. Per-arm x level latency & goodput table.
-    lines.append("## 1. Per-Arm × Level Latency & Goodput (Median [IQR] / Mean ± 95% CI)\n")
-    lines.append("Median [IQR] is non-parametric; mean ± 95% CI uses Student's t with df = n − 1 per (arm, level) group.\n")
-    lines.append("| Arm | Level | n | p50 (ms) | p95 (ms) | p99 (ms) | Goodput mean (req/s) | Failed | Flags |")
+    lines.append(
+        "## 1. Per-Arm × Level Latency & Goodput (Median [IQR] / Mean ± 95% CI)\n"
+    )
+    lines.append(
+        "Median [IQR] is non-parametric; mean ± 95% CI uses Student's t with df = n − 1 per (arm, level) group.\n"
+    )
+    lines.append(
+        "| Arm | Level | n | p50 (ms) | p95 (ms) | p99 (ms) | Goodput mean (req/s) | Failed | Flags |"
+    )
     lines.append("|---|---|---|---|---|---|---|---|---|")
     for arm in SUPPORT_ARMS:
         arch = arch_by_arm.get(arm, ARCH_NAMES.get(arm, arm))
         for level in levels:
             runs = _runs_for(grouped, arm, level)
             if not runs:
-                lines.append(f"| **{arch}** | C={level} | 0 | missing | missing | missing | missing | — | — |")
+                lines.append(
+                    f"| **{arch}** | C={level} | 0 | missing | missing | missing | missing | — | — |"
+                )
                 continue
             n = len(runs)
             cells = []
             for metric in ("p50_ms", "p95_ms", "p99_ms"):
                 st = _metric_stats(runs, metric)
-                cells.append(f"{st['median']:.3f} [{st['iqr']:.3f}] / {st['mean']:.3f} ± {st['mean_ci95']:.3f}")
+                cells.append(
+                    f"{st['median']:.3f} [{st['iqr']:.3f}] / {st['mean']:.3f} ± {st['mean_ci95']:.3f}"
+                )
             tp = _metric_stats(runs, "throughput_rps")
             failed = sum(int(t.get("failed_requests", 0)) for t in runs)
             breached = sum(1 for t in runs if t.get("threshold_breached"))
@@ -446,8 +548,12 @@ def generate_gpu_tables(meta: Dict[str, Any], grouped: Dict[Tuple[str, int], Lis
     lines.append("")
 
     # 2. Delta table: ray_ha - direct per level, bootstrap 95% CI of the median difference.
-    lines.append("## 2. Delta Table (ray_ha − Direct per Level, Bootstrap 95% CI of Median Difference)\n")
-    lines.append("Deltas are median differences; CIs are seeded percentile bootstrap (10,000 resamples, seed 42), same algorithm as the Phase 2 analyzer.\n")
+    lines.append(
+        "## 2. Delta Table (ray_ha − Direct per Level, Bootstrap 95% CI of Median Difference)\n"
+    )
+    lines.append(
+        "Deltas are median differences; CIs are seeded percentile bootstrap (10,000 resamples, seed 42), same algorithm as the Phase 2 analyzer.\n"
+    )
     lines.append("| Level | Δp50 (ms) | Δp95 (ms) | Δp99 (ms) |")
     lines.append("|---|---|---|---|")
     for level in levels:
@@ -463,16 +569,22 @@ def generate_gpu_tables(meta: Dict[str, Any], grouped: Dict[Tuple[str, int], Lis
             d_med = compute_sample_stats(d_vals)["median"]
             r_med = compute_sample_stats(r_vals)["median"]
             b_low, b_high = bootstrap_median_diff_ci(d_vals, r_vals)
-            cells.append(f"{fmt_signed(r_med - d_med)} ms [{fmt_signed(b_low)}, {fmt_signed(b_high)}]")
+            cells.append(
+                f"{fmt_signed(r_med - d_med)} ms [{fmt_signed(b_low)}, {fmt_signed(b_high)}]"
+            )
         lines.append(f"| C={level} | {cells[0]} | {cells[1]} | {cells[2]} |")
     lines.append("")
 
     # 3. Gate verdicts.
     lines.append("## 3. Gate Verdicts\n")
-    lines.append("### Gate 1: Low-Load Overhead (C=1 and C=4, Δp95 <= 3.0 ms OR <= 10%)\n")
+    lines.append(
+        "### Gate 1: Low-Load Overhead (C=1 and C=4, Δp95 <= 3.0 ms OR <= 10%)\n"
+    )
     lines.extend(_render_low_load_gate(grouped))
 
-    lines.append("\n### Gate 2: Goodput Retention (ray_ha >= 95% of direct mean throughput per level)\n")
+    lines.append(
+        "\n### Gate 2: Goodput Retention (ray_ha >= 95% of direct mean throughput per level)\n"
+    )
     lines.extend(_render_goodput_gate(grouped, levels))
 
     lines.append("\n### Gate 3: Batch Scaling (ray arm, C=32 vs C=1)\n")
@@ -494,8 +606,12 @@ def main() -> None:
     )
     # Both paths are required so a bare invocation can never fall back into
     # (and overwrite) a historical dataset's summary.
-    parser.add_argument("--data", required=True, help="Path to the raw_trials.json to analyze")
-    parser.add_argument("--output", required=True, help="Path of the markdown summary to write")
+    parser.add_argument(
+        "--data", required=True, help="Path to the raw_trials.json to analyze"
+    )
+    parser.add_argument(
+        "--output", required=True, help="Path of the markdown summary to write"
+    )
     args = parser.parse_args()
 
     meta, grouped = load_raw_data(args.data)

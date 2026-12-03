@@ -34,7 +34,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 # Test-suite compat shim: the pinned tests/test_gpu_runner.py fakes return
 # `subprocess.SimpleNamespace(...)`. That re-export does not exist on the
@@ -69,17 +69,32 @@ BLOCKS = {
 
 # Exact trial-record schema consumed by results/analyze_gpu.py (Task 4).
 RECORD_KEYS = [
-    "block", "target_key", "architecture", "concurrency", "trial_number",
-    "seed", "started_at_utc", "total_requests", "successful_requests",
-    "failed_requests", "threshold_breached", "throughput_rps",
-    "p50_ms", "p90_ms", "p95_ms", "p99_ms", "max_ms",
-    "server_model_p50_ms", "server_total_p50_ms", "network_transit_p50_ms",
+    "block",
+    "target_key",
+    "architecture",
+    "concurrency",
+    "trial_number",
+    "seed",
+    "started_at_utc",
+    "total_requests",
+    "successful_requests",
+    "failed_requests",
+    "threshold_breached",
+    "throughput_rps",
+    "p50_ms",
+    "p90_ms",
+    "p95_ms",
+    "p99_ms",
+    "max_ms",
+    "server_model_p50_ms",
+    "server_total_p50_ms",
+    "network_transit_p50_ms",
 ]
 
 # Run parameters mirrored into the exported benchmark_metadata block.
 # export_raw_trials() reads these; main_with_args refreshes them from the
 # CLI so the metadata always reflects the run that produced the file.
-RUN_META: Dict[str, Any] = {
+RUN_META: dict[str, Any] = {
     "az": "us-west-2a",
     "seed": 42,
     "warmup_duration": "15s",
@@ -88,7 +103,7 @@ RUN_META: Dict[str, Any] = {
 }
 
 
-def resolve_targets(block: str, override: Optional[str] = None) -> List[str]:
+def resolve_targets(block: str, override: str | None = None) -> list[str]:
     """Return the target keys for a block, optionally narrowed to a comma-separated override."""
     if block not in BLOCKS:
         raise ValueError(f"Unknown block: {block!r}. Expected one of {sorted(BLOCKS)}")
@@ -99,18 +114,20 @@ def resolve_targets(block: str, override: Optional[str] = None) -> List[str]:
     selected = [name.strip() for name in override.split(",")]
     for name in selected:
         if name not in allowed:
-            raise ValueError(f"Target {name!r} is not part of {block}; choose from {allowed}")
+            raise ValueError(
+                f"Target {name!r} is not part of {block}; choose from {allowed}"
+            )
     return selected
 
 
-def parse_concurrencies(spec: str) -> List[int]:
+def parse_concurrencies(spec: str) -> list[int]:
     levels = [int(level.strip()) for level in spec.split(",") if level.strip()]
     if not levels:
         raise ValueError("At least one concurrency level is required")
     return levels
 
 
-def parse_k6_metrics(summary_path: str) -> Dict[str, Any]:
+def parse_k6_metrics(summary_path: str) -> dict[str, Any]:
     """Extract the trial metrics from a k6 --summary-export JSON file.
 
     Metric names mirror k6_embed.js: http_reqs (count + rate),
@@ -119,7 +136,7 @@ def parse_k6_metrics(summary_path: str) -> Dict[str, Any]:
     Missing file or metric yields zeros; the summary export path is the
     single source of truth for a trial's numbers.
     """
-    metrics: Dict[str, Any] = {}
+    metrics: dict[str, Any] = {}
     if summary_path and os.path.exists(summary_path):
         try:
             with open(summary_path, "r", encoding="utf-8") as f:
@@ -168,7 +185,9 @@ def parse_k6_metrics(summary_path: str) -> Dict[str, Any]:
         "successful_requests": success_cnt,
         "failed_requests": failed_cnt,
         "throughput_rps": round(float(rate), 2),
-        "p50_ms": round(stat("http_req_duration", "med") or stat("http_req_duration", "p(50)"), 3),
+        "p50_ms": round(
+            stat("http_req_duration", "med") or stat("http_req_duration", "p(50)"), 3
+        ),
         "p90_ms": round(stat("http_req_duration", "p(90)"), 3),
         "p95_ms": round(stat("http_req_duration", "p(95)"), 3),
         "p99_ms": round(stat("http_req_duration", "p(99)"), 3),
@@ -188,10 +207,10 @@ def run_k6_trial(
     trial_num: int,
     k6_script_path: str = DEFAULT_K6_SCRIPT,
     block: str = "gblock1",
-    seed: Optional[int] = None,
+    seed: int | None = None,
     is_warmup: bool = False,
     cooldown_s: int = 0,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Run one k6 invocation and return its trial record.
 
     Exit 99 (k6 threshold breach) records the trial with
@@ -205,20 +224,32 @@ def run_k6_trial(
     struggling server right after a threshold breach.
     """
     cmd = [
-        "k6", "run",
-        "-e", f"TARGET_HOST={target_url}",
-        "-e", "EMBED_PATH=/embed",
-        "-e", f"CONCURRENCY={concurrency}",
-        "-e", f"STAGE_DURATION={duration}",
-        "-e", "TEST_PROFILE=concurrency",
-        "--summary-trend-stats", "min,avg,med,max,p(90),p(95),p(99)",
-        "--summary-export", output_json,
+        "k6",
+        "run",
+        "-e",
+        f"TARGET_HOST={target_url}",
+        "-e",
+        "EMBED_PATH=/embed",
+        "-e",
+        f"CONCURRENCY={concurrency}",
+        "-e",
+        f"STAGE_DURATION={duration}",
+        "-e",
+        "TEST_PROFILE=concurrency",
+        "--summary-trend-stats",
+        "min,avg,med,max,p(90),p(95),p(99)",
+        "--summary-export",
+        output_json,
         k6_script_path,
     ]
     label = "[WARMUP]" if is_warmup else f"[TRIAL #{trial_num}]"
     print(f"\n{label} Running {target_key} (C={concurrency}, duration={duration})...")
-    started_at_utc = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
-    completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    started_at_utc = datetime.datetime.now(datetime.timezone.utc).isoformat(
+        timespec="milliseconds"
+    )
+    completed = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False
+    )
     threshold_breached = completed.returncode == K6_THRESHOLD_EXIT_CODE
     if completed.returncode not in (0, K6_THRESHOLD_EXIT_CODE):
         print(completed.stdout)
@@ -233,15 +264,19 @@ def run_k6_trial(
 
     if is_warmup:
         if threshold_breached:
-            print(f"[WARN] k6 thresholds crossed during {target_key} warmup (run kept warming, not recorded)")
+            print(
+                f"[WARN] k6 thresholds crossed during {target_key} warmup (run kept warming, not recorded)"
+            )
         print(f"--> Warmup complete for {target_key} at C={concurrency}")
         return {}
 
     if threshold_breached:
-        print(f"[WARN] k6 thresholds crossed for {target_key} (C={concurrency}); "
-              f"recording trial with threshold_breached=true")
+        print(
+            f"[WARN] k6 thresholds crossed for {target_key} (C={concurrency}); "
+            f"recording trial with threshold_breached=true"
+        )
 
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "block": block,
         "target_key": target_key,
         "architecture": TARGETS[target_key]["name"],
@@ -256,7 +291,7 @@ def run_k6_trial(
 
 
 def export_raw_trials(
-    trials: List[Dict[str, Any]],
+    trials: list[dict[str, Any]],
     output_json: str,
     output_csv: str,
     append: bool = False,
@@ -271,7 +306,7 @@ def export_raw_trials(
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
 
-    merged_trials: List[Dict[str, Any]] = list(trials)
+    merged_trials: list[dict[str, Any]] = list(trials)
     if append and os.path.exists(output_json):
         try:
             with open(output_json, "r", encoding="utf-8") as f:
@@ -280,7 +315,7 @@ def export_raw_trials(
         except (OSError, ValueError) as exc:
             print(f"[WARN] Could not merge existing raw JSON ({exc}); rewriting it")
 
-    trials_by_key: Dict[Tuple[str, str, Any, Any], Dict[str, Any]] = {}
+    trials_by_key: dict[tuple[str, str, Any, Any], dict[str, Any]] = {}
     for trial in merged_trials:
         key = (
             trial.get("block", "gblock1"),
@@ -289,7 +324,9 @@ def export_raw_trials(
             trial.get("trial_number"),
         )
         trials_by_key[key] = trial
-    sorted_trials = [trials_by_key[key] for key in sorted(trials_by_key, key=_dedupe_sort_key)]
+    sorted_trials = [
+        trials_by_key[key] for key in sorted(trials_by_key, key=_dedupe_sort_key)
+    ]
 
     metadata = {
         "model": "sentence-transformers/all-MiniLM-L6-v2",
@@ -305,7 +342,9 @@ def export_raw_trials(
     }
 
     with open(output_json, "w", encoding="utf-8") as f:
-        json.dump({"benchmark_metadata": metadata, "trials": sorted_trials}, f, indent=2)
+        json.dump(
+            {"benchmark_metadata": metadata, "trials": sorted_trials}, f, indent=2
+        )
     print(f"[OK] Exported raw JSON results to: {output_json}")
 
     with open(output_csv, "w", newline="", encoding="utf-8") as f:
@@ -316,7 +355,7 @@ def export_raw_trials(
     print(f"[OK] Exported raw CSV results to: {output_csv}")
 
 
-def _dedupe_sort_key(key: Tuple[str, str, Any, Any]) -> Tuple[str, str, int, int]:
+def _dedupe_sort_key(key: tuple[str, str, Any, Any]) -> tuple[str, str, int, int]:
     block, target_key, concurrency, trial_number = key
     return (
         str(block),
@@ -330,37 +369,76 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run the hardened Phase 3 GPU concurrency matrix (gblock1)."
     )
-    parser.add_argument("--block", default="gblock1", choices=list(BLOCKS.keys()),
-                        help="Benchmark block to run (default: gblock1)")
-    parser.add_argument("--targets", default=None,
-                        help="Comma-separated subset of the block's target keys")
-    parser.add_argument("--concurrencies", default="1,4,8,16,32,64",
-                        help="Comma-separated closed-loop concurrency levels")
-    parser.add_argument("--trials", type=int, default=5,
-                        help="Number of independent trials per arm per concurrency level")
-    parser.add_argument("--duration", default="30s", help="Measurement duration per trial")
-    parser.add_argument("--warmup-duration", default="15s",
-                        help="Unrecorded per-(arm, level) warmup duration")
-    parser.add_argument("--skip-warmup", action="store_true", help="Skip all warmup runs")
-    parser.add_argument("--inter-trial-cooldown", type=int, default=0,
-                        help="Seconds to sleep after every k6 invocation (warmup and trial) "
-                             "so back-to-back GPU stages drain thermally; 0 disables sleeping")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed for execution order")
-    parser.add_argument("--az", default="us-west-2a",
-                        help="Availability zone the cluster runs in (recorded in metadata)")
-    parser.add_argument("--k6-script", default=DEFAULT_K6_SCRIPT, help="Path to the k6 script")
-    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR,
-                        help="Directory for per-trial k6 summary JSONs and the run log")
+    parser.add_argument(
+        "--block",
+        default="gblock1",
+        choices=list(BLOCKS.keys()),
+        help="Benchmark block to run (default: gblock1)",
+    )
+    parser.add_argument(
+        "--targets",
+        default=None,
+        help="Comma-separated subset of the block's target keys",
+    )
+    parser.add_argument(
+        "--concurrencies",
+        default="1,4,8,16,32,64",
+        help="Comma-separated closed-loop concurrency levels",
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=5,
+        help="Number of independent trials per arm per concurrency level",
+    )
+    parser.add_argument(
+        "--duration", default="30s", help="Measurement duration per trial"
+    )
+    parser.add_argument(
+        "--warmup-duration",
+        default="15s",
+        help="Unrecorded per-(arm, level) warmup duration",
+    )
+    parser.add_argument(
+        "--skip-warmup", action="store_true", help="Skip all warmup runs"
+    )
+    parser.add_argument(
+        "--inter-trial-cooldown",
+        type=int,
+        default=0,
+        help="Seconds to sleep after every k6 invocation (warmup and trial) "
+        "so back-to-back GPU stages drain thermally; 0 disables sleeping",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Random seed for execution order"
+    )
+    parser.add_argument(
+        "--az",
+        default="us-west-2a",
+        help="Availability zone the cluster runs in (recorded in metadata)",
+    )
+    parser.add_argument(
+        "--k6-script", default=DEFAULT_K6_SCRIPT, help="Path to the k6 script"
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=DEFAULT_OUTPUT_DIR,
+        help="Directory for per-trial k6 summary JSONs and the run log",
+    )
     # Required: no default, so a run can never overwrite a historical dataset
     # such as the October results/gpu_embed/ raw files.
-    parser.add_argument("--output-raw-json", required=True,
-                        help="Path for the aggregated raw trials JSON")
-    parser.add_argument("--output-raw-csv", required=True,
-                        help="Path for the aggregated raw trials CSV")
+    parser.add_argument(
+        "--output-raw-json",
+        required=True,
+        help="Path for the aggregated raw trials JSON",
+    )
+    parser.add_argument(
+        "--output-raw-csv", required=True, help="Path for the aggregated raw trials CSV"
+    )
     return parser
 
 
-def main_with_args(argv: List[str]) -> int:
+def main_with_args(argv: list[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -392,7 +470,7 @@ def main_with_args(argv: List[str]) -> int:
     pairs = [(target_key, level) for level in levels for target_key in target_keys]
     random.shuffle(pairs)
 
-    queue: List[Tuple[str, str, int, int]] = []
+    queue: list[tuple[str, str, int, int]] = []
     for target_key, level in pairs:
         if not args.skip_warmup:
             queue.append(("warmup", target_key, level, 0))
@@ -402,15 +480,21 @@ def main_with_args(argv: List[str]) -> int:
             queue.append(("trial", target_key, level, trial_num))
 
     print("=" * 72)
-    print(f" Phase 3 GPU Matrix ({args.block}): "
-          f"{len(levels)} level(s) x {len(target_keys)} arm(s) x {args.trials} trial(s)")
+    print(
+        f" Phase 3 GPU Matrix ({args.block}): "
+        f"{len(levels)} level(s) x {len(target_keys)} arm(s) x {args.trials} trial(s)"
+    )
     print(f" Concurrency levels: {levels}")
-    print(f" Warmups: {'skipped' if args.skip_warmup else f'{len(pairs)} interleaved (arm x level)'}"
-          f" | Duration: {args.duration} | Seed: {args.seed}"
-          f" | Inter-trial cooldown: {args.inter_trial_cooldown}s")
+    print(
+        f" Warmups: {'skipped' if args.skip_warmup else f'{len(pairs)} interleaved (arm x level)'}"
+        f" | Duration: {args.duration} | Seed: {args.seed}"
+        f" | Inter-trial cooldown: {args.inter_trial_cooldown}s"
+    )
     print("=" * 72)
-    print(f" Random order: "
-          f"{[f'{kind}:{target_key}/C{level}/n{n}' for kind, target_key, level, n in queue]}")
+    print(
+        f" Random order: "
+        f"{[f'{kind}:{target_key}/C{level}/n{n}' for kind, target_key, level, n in queue]}"
+    )
 
     log_path = os.path.join(args.output_dir, "run_order.txt")
     with open(log_path, "w", encoding="utf-8") as f:
@@ -421,13 +505,15 @@ def main_with_args(argv: List[str]) -> int:
             f.write(f"{kind}\t{target_key}\t{level}\t{n}\n")
     print(f"[OK] Run order logged to {log_path}")
 
-    all_trials: List[Dict[str, Any]] = []
+    all_trials: list[dict[str, Any]] = []
     skipped_pairs = set()
 
     for kind, target_key, level, trial_num in queue:
         target_url = TARGETS[target_key]["url"]
         if kind == "warmup":
-            warmup_file = os.path.join(args.output_dir, f"warmup_{target_key}_c{level}.json")
+            warmup_file = os.path.join(
+                args.output_dir, f"warmup_{target_key}_c{level}.json"
+            )
             try:
                 run_k6_trial(
                     target_key,
@@ -446,14 +532,18 @@ def main_with_args(argv: List[str]) -> int:
                 # A target whose warmup fails is skipped for its trials so we
                 # never record cold-start-contaminated data; the other pairs
                 # continue and remain individually attributable.
-                print(f"[WARN] Warmup failed for {target_key} at C={level}: {exc}; "
-                      f"skipping its trials")
+                print(
+                    f"[WARN] Warmup failed for {target_key} at C={level}: {exc}; "
+                    f"skipping its trials"
+                )
                 skipped_pairs.add((target_key, level))
             continue
 
         if (target_key, level) in skipped_pairs:
             continue
-        trial_file = os.path.join(args.output_dir, f"{target_key}_c{level}_trial_{trial_num}.json")
+        trial_file = os.path.join(
+            args.output_dir, f"{target_key}_c{level}_trial_{trial_num}.json"
+        )
         record = run_k6_trial(
             target_key,
             target_url,
@@ -467,16 +557,22 @@ def main_with_args(argv: List[str]) -> int:
             cooldown_s=args.inter_trial_cooldown,
         )
         all_trials.append(record)
-        print(f"--> Recorded {target_key} C={level} trial #{trial_num}: "
-              f"p50={record['p50_ms']}ms, p95={record['p95_ms']}ms, "
-              f"throughput={record['throughput_rps']} req/s")
+        print(
+            f"--> Recorded {target_key} C={level} trial #{trial_num}: "
+            f"p50={record['p50_ms']}ms, p95={record['p95_ms']}ms, "
+            f"throughput={record['throughput_rps']} req/s"
+        )
         # Export after every recorded trial (append + dedupe: this run wins its
         # own slots) so an abort never discards completed trials.
-        export_raw_trials(all_trials, args.output_raw_json, args.output_raw_csv, append=True)
+        export_raw_trials(
+            all_trials, args.output_raw_json, args.output_raw_csv, append=True
+        )
 
     if skipped_pairs:
         print(f"[WARN] Skipped pairs with failed warmups: {sorted(skipped_pairs)}")
-    print(f"\nRun complete: {len(all_trials)} trial(s) recorded -> {args.output_raw_json}")
+    print(
+        f"\nRun complete: {len(all_trials)} trial(s) recorded -> {args.output_raw_json}"
+    )
     return 0
 
 

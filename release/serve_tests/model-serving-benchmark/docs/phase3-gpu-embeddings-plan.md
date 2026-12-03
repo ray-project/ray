@@ -75,18 +75,23 @@ Both GPU architectures run in the same zone using Karpenter on AWS. The driver i
     @serve.deployment(
         name="EmbeddingDeployment",
         ray_actor_options={"num_gpus": 1, "num_cpus": 2},
-        max_ongoing_requests=100
+        max_ongoing_requests=100,
     )
     class EmbeddingDeployment:
         def __init__(self):
             from sentence_transformers import SentenceTransformer
-            self.model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cuda:0")
+
+            self.model = SentenceTransformer(
+                "sentence-transformers/all-MiniLM-L6-v2", device="cuda:0"
+            )
             self.model.half()
 
         @serve.batch(max_batch_size=32, batch_wait_timeout_s=0.005)
         async def batch_embed(self, texts: list[str]) -> list[list[float]]:
             with torch.inference_mode():
-                embeddings = self.model.encode(texts, batch_size=len(texts), convert_to_numpy=True)
+                embeddings = self.model.encode(
+                    texts, batch_size=len(texts), convert_to_numpy=True
+                )
             return embeddings.tolist()
     ```
   - `benchmarks/gpu-embed/ray/rayservice-embed.yaml`: KubeRay `RayService` CRD configured with:

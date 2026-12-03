@@ -92,8 +92,10 @@ from pathlib import Path
 
 INFRA = Path(__file__).parents[1] / "infra/phase3-gpu-rerun"
 
+
 def load_config():
     return yaml.safe_load((INFRA / "eksctl-cluster.yaml").read_text())
+
 
 def test_cluster_identity():
     c = load_config()
@@ -101,6 +103,7 @@ def test_cluster_identity():
     assert c["metadata"]["region"] == "us-west-2"
     assert c["metadata"]["version"] == "1.34"
     assert c["availabilityZones"] == ["us-west-2a", "us-west-2b"]
+
 
 def test_nodegroups():
     c = load_config()
@@ -120,6 +123,7 @@ def test_nodegroups():
         assert groups[name]["labels"]["bench-role"] == "gpu"
     assert groups["gpu-w1"]["labels"]["bench-slot"] == "gpu1"
     assert groups["gpu-w2"]["labels"]["bench-slot"] == "gpu2"
+
 
 def test_device_plugin_manifest():
     d = yaml.safe_load((INFRA / "nvidia-device-plugin.yaml").read_text())
@@ -185,14 +189,18 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1] / "benchmarks/phase3-gpu-rerun"
 APP = Path(__file__).parents[1] / "benchmarks/gpu-embed"
 
+
 def docs(name):
     return [d for d in yaml.safe_load_all((ROOT / name).read_text()) if d]
+
 
 def env(container):
     return {e["name"]: e.get("value") for e in container.get("env", [])}
 
+
 def rayservice():
     return [d for d in docs("02-ray-ha.yaml") if d["kind"] == "RayService"][0]
+
 
 def test_ray_version_images_and_flags():
     rs = rayservice()
@@ -209,6 +217,7 @@ def test_ray_version_images_and_flags():
     for c in (head, worker):
         assert "RAY_IGNORE_VERSION_CHECK" not in env(c)
 
+
 def test_serve_config_and_app_pins():
     rs = rayservice()
     app = yaml.safe_load(rs["spec"]["serveConfigV2"])["applications"][0]
@@ -223,9 +232,12 @@ def test_serve_config_and_app_pins():
     assert "max_batch_size=32" in text
     assert "batch_wait_timeout_s=0.005" in text
     assert "max_concurrent_batches=1" in text
-    assert "max_ongoing_requests=100" not in text.replace("max_ongoing_requests=1000", "")
+    assert "max_ongoing_requests=100" not in text.replace(
+        "max_ongoing_requests=1000", ""
+    )
     runtime_pip = app["runtime_env"]["pip"]
     assert not any("ray-haproxy" in p for p in runtime_pip)
+
 
 def test_worker_resource_contract_and_no_version_override():
     rs = rayservice()
@@ -238,6 +250,7 @@ def test_worker_resource_contract_and_no_version_override():
     assert tmpl["nodeSelector"]["bench-slot"] == "gpu2"
     assert tmpl["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 1
 
+
 def test_service_targets():
     expected = {"ray-ha-svc": 8000, "direct-gpu-embed-svc": 8000}
     found = {}
@@ -246,6 +259,7 @@ def test_service_targets():
             if d["kind"] == "Service":
                 found[d["metadata"]["name"]] = d["spec"]["ports"][0]["targetPort"]
     assert found == expected
+
 
 def test_direct_pinned_to_gpu1_and_batch_env():
     d = [d for d in docs("01-direct-gpu.yaml") if d["kind"] == "Deployment"][0]
@@ -256,6 +270,7 @@ def test_direct_pinned_to_gpu1_and_batch_env():
     assert e["MAX_BATCH_SIZE"] == "32"
     assert e["BATCH_WAIT_TIMEOUT_S"] == "0.005"
     assert c["resources"]["limits"]["nvidia.com/gpu"] == 1
+
 
 def test_driver_manifest():
     d = [d for d in docs("03-loadgen-driver.yaml") if d["kind"] == "Deployment"][0]
@@ -328,6 +343,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "benchmarks/phase3-gpu-rerun/loadgen"))
 import run_gpu_matrix as rg
 
+
 def test_targets_and_blocks():
     assert rg.resolve_targets("gblock1") == ["direct", "ray_ha"]
     assert rg.TARGETS["direct"]["name"] == "Direct Serving (GPU)"
@@ -340,56 +356,127 @@ def test_targets_and_blocks():
     else:
         raise AssertionError("expected ValueError")
 
+
 def test_exit_99_recorded_other_exits_abort(monkeypatch, tmp_path):
     calls = iter([0, 0, 99, 1])
+
     def fake_run(cmd, **kw):
         return subprocess.SimpleNamespace(returncode=next(calls), stdout="")
+
     monkeypatch.setattr(rg.subprocess, "run", fake_run)
-    rg.main_with_args(["--concurrencies", "4", "--trials", "2", "--duration", "30s",
-                       "--warmup-duration", "1s", "--seed", "7", "--az", "us-west-2a",
-                       "--output-dir", str(tmp_path),
-                       "--output-raw-json", str(tmp_path / "raw.json"),
-                       "--output-raw-csv", str(tmp_path / "raw.csv")])
+    rg.main_with_args(
+        [
+            "--concurrencies",
+            "4",
+            "--trials",
+            "2",
+            "--duration",
+            "30s",
+            "--warmup-duration",
+            "1s",
+            "--seed",
+            "7",
+            "--az",
+            "us-west-2a",
+            "--output-dir",
+            str(tmp_path),
+            "--output-raw-json",
+            str(tmp_path / "raw.json"),
+            "--output-raw-csv",
+            str(tmp_path / "raw.csv"),
+        ]
+    )
     d = json.loads((tmp_path / "raw.json").read_text())
     flagged = [t for t in d["trials"] if t["threshold_breached"]]
     assert len(d["trials"]) == 2 and len(flagged) == 1
 
+
 def test_incremental_export_survives_abort(monkeypatch, tmp_path):
     codes = iter([0, 0, 1])  # trial1 ok, trial2 ok, trial3 aborts
-    monkeypatch.setattr(rg.subprocess, "run",
-                        lambda cmd, **kw: subprocess.SimpleNamespace(returncode=next(codes), stdout=""))
+    monkeypatch.setattr(
+        rg.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.SimpleNamespace(returncode=next(codes), stdout=""),
+    )
     try:
-        rg.main_with_args(["--concurrencies", "4", "--trials", "3", "--duration", "30s",
-                           "--skip-warmup", "--seed", "7", "--az", "us-west-2a",
-                           "--output-dir", str(tmp_path),
-                           "--output-raw-json", str(tmp_path / "raw.json"),
-                           "--output-raw-csv", str(tmp_path / "raw.csv")])
+        rg.main_with_args(
+            [
+                "--concurrencies",
+                "4",
+                "--trials",
+                "3",
+                "--duration",
+                "30s",
+                "--skip-warmup",
+                "--seed",
+                "7",
+                "--az",
+                "us-west-2a",
+                "--output-dir",
+                str(tmp_path),
+                "--output-raw-json",
+                str(tmp_path / "raw.json"),
+                "--output-raw-csv",
+                str(tmp_path / "raw.csv"),
+            ]
+        )
     except RuntimeError:
         pass
     else:
         raise AssertionError("expected abort")
     assert len(json.loads((tmp_path / "raw.json").read_text())["trials"]) == 2
 
+
 def test_append_dedupes_on_concurrency(tmp_path):
-    base = {"block": "gblock1", "target_key": "ray_ha", "architecture": "Ray Serve (HAProxy :8000)",
-            "concurrency": 8, "trial_number": 1, "seed": 7, "started_at_utc": "2026-11-19T00:00:00Z",
-            "total_requests": 1, "successful_requests": 1, "failed_requests": 0,
-            "threshold_breached": False, "throughput_rps": 50.0, "p50_ms": 1.0,
-            "p90_ms": 1.0, "p95_ms": 1.0, "p99_ms": 1.0, "max_ms": 1.0,
-            "server_model_p50_ms": 0.5, "server_total_p50_ms": 0.6, "network_transit_p50_ms": 0.4}
-    rg.export_raw_trials([base], tmp_path / "raw.json", tmp_path / "raw.csv", append=False)
-    rg.export_raw_trials([base], tmp_path / "raw.json", tmp_path / "raw.csv", append=True)
+    base = {
+        "block": "gblock1",
+        "target_key": "ray_ha",
+        "architecture": "Ray Serve (HAProxy :8000)",
+        "concurrency": 8,
+        "trial_number": 1,
+        "seed": 7,
+        "started_at_utc": "2026-11-19T00:00:00Z",
+        "total_requests": 1,
+        "successful_requests": 1,
+        "failed_requests": 0,
+        "threshold_breached": False,
+        "throughput_rps": 50.0,
+        "p50_ms": 1.0,
+        "p90_ms": 1.0,
+        "p95_ms": 1.0,
+        "p99_ms": 1.0,
+        "max_ms": 1.0,
+        "server_model_p50_ms": 0.5,
+        "server_total_p50_ms": 0.6,
+        "network_transit_p50_ms": 0.4,
+    }
+    rg.export_raw_trials(
+        [base], tmp_path / "raw.json", tmp_path / "raw.csv", append=False
+    )
+    rg.export_raw_trials(
+        [base], tmp_path / "raw.json", tmp_path / "raw.csv", append=True
+    )
     other = dict(base, concurrency=16)
-    rg.export_raw_trials([other], tmp_path / "raw.json", tmp_path / "raw.csv", append=True)
+    rg.export_raw_trials(
+        [other], tmp_path / "raw.json", tmp_path / "raw.csv", append=True
+    )
     d = json.loads((tmp_path / "raw.json").read_text())
     assert len(d["trials"]) == 2
-    assert d["benchmark_metadata"]["co_location"].startswith("Single Availability Zone (us-west-2a)")
+    assert d["benchmark_metadata"]["co_location"].startswith(
+        "Single Availability Zone (us-west-2a)"
+    )
+
 
 def test_cli_requires_output_paths(tmp_path, capsys):
-    for extra in ([], ["--output-raw-json", str(tmp_path / "a.json")],
-                  ["--output-raw-csv", str(tmp_path / "a.csv")]):
+    for extra in (
+        [],
+        ["--output-raw-json", str(tmp_path / "a.json")],
+        ["--output-raw-csv", str(tmp_path / "a.csv")],
+    ):
         try:
-            rg.main_with_args(["--concurrencies", "4", "--trials", "1", "--skip-warmup"] + extra)
+            rg.main_with_args(
+                ["--concurrencies", "4", "--trials", "1", "--skip-warmup"] + extra
+            )
         except SystemExit as e:
             assert e.code == 2
         else:
@@ -445,50 +532,88 @@ git commit -m "feat: add hardened Phase 3 GPU matrix runner"
 # tests/test_phase3_analysis.py
 import sys
 from pathlib import Path
+
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "results"))
 import analyze_gpu as ag
 
+
 def trial(key, arch, conc, p50, p95, p99, tp):
-    return {"block": "gblock1", "target_key": key, "architecture": arch,
-            "concurrency": conc, "trial_number": 1, "seed": 7,
-            "started_at_utc": "2026-11-19T00:00:00Z",
-            "total_requests": 1500, "successful_requests": 1500,
-            "failed_requests": 0, "threshold_breached": False,
-            "throughput_rps": tp, "p50_ms": p50, "p90_ms": p95,
-            "p95_ms": p95, "p99_ms": p99, "max_ms": p99,
-            "server_model_p50_ms": 5.0, "server_total_p50_ms": 6.0,
-            "network_transit_p50_ms": 1.0}
+    return {
+        "block": "gblock1",
+        "target_key": key,
+        "architecture": arch,
+        "concurrency": conc,
+        "trial_number": 1,
+        "seed": 7,
+        "started_at_utc": "2026-11-19T00:00:00Z",
+        "total_requests": 1500,
+        "successful_requests": 1500,
+        "failed_requests": 0,
+        "threshold_breached": False,
+        "throughput_rps": tp,
+        "p50_ms": p50,
+        "p90_ms": p95,
+        "p95_ms": p95,
+        "p99_ms": p99,
+        "max_ms": p99,
+        "server_model_p50_ms": 5.0,
+        "server_total_p50_ms": 6.0,
+        "network_transit_p50_ms": 1.0,
+    }
+
 
 def test_tables_and_gate_verdicts():
     trials = []
-    for key, arch in (("direct", "Direct Serving (GPU)"), ("ray_ha", "Ray Serve (HAProxy :8000)")):
+    for key, arch in (
+        ("direct", "Direct Serving (GPU)"),
+        ("ray_ha", "Ray Serve (HAProxy :8000)"),
+    ):
         for conc in (1, 4, 8, 16, 32, 64):
             for i in range(5):
-                p50, p95, p99, tp = (10.0 + i * 0.01, 11.0, 12.0, 90.0 + conc) if key == "direct" \
+                p50, p95, p99, tp = (
+                    (10.0 + i * 0.01, 11.0, 12.0, 90.0 + conc)
+                    if key == "direct"
                     else (12.0, 13.5, 14.0, 80.0 + conc)
+                )
                 trials.append(trial(key, arch, conc, p50, p95, p99, tp))
     grouped = {}
     for t in trials:
         grouped.setdefault((t["target_key"], t["concurrency"]), []).append(t)
     md = ag.generate_gpu_tables({}, grouped)
     assert "Direct Serving (GPU)" in md and "Ray Serve (HAProxy :8000)" in md
-    assert "+2.000 ms" in md            # ray_ha − direct p50 delta at every level
-    assert "FAIL" in md                 # goodput 80+x vs 90+x < 95% at least somewhere
+    assert "+2.000 ms" in md  # ray_ha − direct p50 delta at every level
+    assert "FAIL" in md  # goodput 80+x vs 90+x < 95% at least somewhere
     assert "Batch Scaling" in md
-    assert "C=64" in md                 # saturation gate section
+    assert "C=64" in md  # saturation gate section
     assert ag.SUPPORT_ARMS == ["direct", "ray_ha"]
+
 
 def test_gate1_either_passes():
     # 2.9 ms absolute delta at 100% relative — absolute passes, relative fails
-    rows = {("direct", 1): [trial("direct", "Direct Serving (GPU)", 1, 1.0, 1.0, 1.1, 90.0)],
-            ("ray_ha", 1): [trial("ray_ha", "Ray Serve (HAProxy :8000)", 1, 3.9, 3.9, 4.0, 90.0)]}
+    rows = {
+        ("direct", 1): [
+            trial("direct", "Direct Serving (GPU)", 1, 1.0, 1.0, 1.1, 90.0)
+        ],
+        ("ray_ha", 1): [
+            trial("ray_ha", "Ray Serve (HAProxy :8000)", 1, 3.9, 3.9, 4.0, 90.0)
+        ],
+    }
     verdict = ag.gate_low_load(rows)
     assert verdict == "PASS (absolute)"
 
+
 def test_threshold_flag_rendered():
-    rows = {("ray_ha", 32): [dict(trial("ray_ha", "Ray Serve (HAProxy :8000)", 32, 15.0, 17.0, 18.0, 1400.0),
-                                   threshold_breached=True)]}
+    rows = {
+        ("ray_ha", 32): [
+            dict(
+                trial(
+                    "ray_ha", "Ray Serve (HAProxy :8000)", 32, 15.0, 17.0, 18.0, 1400.0
+                ),
+                threshold_breached=True,
+            )
+        ]
+    }
     md = ag.generate_gpu_tables({}, rows)
     assert "threshold" in md.lower()
 ```

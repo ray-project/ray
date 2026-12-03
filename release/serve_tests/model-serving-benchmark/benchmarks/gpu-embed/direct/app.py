@@ -11,7 +11,6 @@ Features:
 import asyncio
 import os
 import time
-from typing import List, Tuple
 import orjson
 import torch
 from fastapi import FastAPI, Request, Response, status
@@ -24,24 +23,28 @@ MAX_BATCH_SIZE = int(os.environ.get("MAX_BATCH_SIZE", "32"))
 BATCH_WAIT_TIMEOUT_S = float(os.environ.get("BATCH_WAIT_TIMEOUT_S", "0.005"))
 
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
-print(f"[Direct GPU] Loading {MODEL_NAME} on {device} (FP16={torch.cuda.is_available()})...")
+print(
+    f"[Direct GPU] Loading {MODEL_NAME} on {device} (FP16={torch.cuda.is_available()})..."
+)
 
 model = SentenceTransformer(MODEL_NAME, device=device)
 if torch.cuda.is_available():
     model.half()
 
 # Async request queue: (text, Future)
-request_queue: asyncio.Queue[Tuple[str, asyncio.Future]] = asyncio.Queue()
+request_queue: asyncio.Queue[tuple[str, asyncio.Future]] = asyncio.Queue()
 
 
 async def batch_worker():
     """Background consumer accumulating requests into dynamic batches."""
-    print(f"[Direct GPU] Started batch worker (max_batch={MAX_BATCH_SIZE}, wait={BATCH_WAIT_TIMEOUT_S}s)")
+    print(
+        f"[Direct GPU] Started batch worker (max_batch={MAX_BATCH_SIZE}, wait={BATCH_WAIT_TIMEOUT_S}s)"
+    )
     while True:
         try:
             # Wait for first item
             first_text, first_fut = await request_queue.get()
-            batch: List[Tuple[str, asyncio.Future]] = [(first_text, first_fut)]
+            batch: list[tuple[str, asyncio.Future]] = [(first_text, first_fut)]
             deadline = time.monotonic() + BATCH_WAIT_TIMEOUT_S
 
             # Collect subsequent arrivals up to MAX_BATCH_SIZE or deadline
@@ -58,10 +61,12 @@ async def batch_worker():
             texts = [item[0] for item in batch]
             futures = [item[1] for item in batch]
 
-            def _encode_batch(batch_texts: List[str]):
+            def _encode_batch(batch_texts: list[str]):
                 t0_inf = time.perf_counter()
                 with torch.inference_mode():
-                    embs = model.encode(batch_texts, batch_size=len(batch_texts), convert_to_numpy=True)
+                    embs = model.encode(
+                        batch_texts, batch_size=len(batch_texts), convert_to_numpy=True
+                    )
                 t1_inf = time.perf_counter()
                 return embs, (t1_inf - t0_inf) * 1000.0
 
@@ -74,7 +79,7 @@ async def batch_worker():
                 if not fut.done():
                     fut.set_result((embeddings[i].tolist(), model_ms))
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             print(f"[Direct GPU] Error in batch worker: {exc}")
             for _, fut in batch:
                 if not fut.done():
@@ -87,7 +92,9 @@ async def startup_event():
 
 
 _READINESS_RESP = Response(
-    orjson.dumps({"status": "ready", "cuda": torch.cuda.is_available(), "device": device}),
+    orjson.dumps(
+        {"status": "ready", "cuda": torch.cuda.is_available(), "device": device}
+    ),
     media_type="application/json",
 )
 
@@ -109,8 +116,8 @@ async def embed(request: Request) -> Response:
     try:
         payload = orjson.loads(raw)
         if not isinstance(payload, dict):
-            raise ValueError("Expected a JSON object")
-    except Exception as exc:
+            raise TypeError("Expected a JSON object")
+    except Exception as exc:  # noqa: BLE001
         return Response(
             orjson.dumps({"detail": f"Invalid JSON body: {exc}"}),
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -127,7 +134,7 @@ async def embed(request: Request) -> Response:
 
     try:
         embedding, model_ms = await fut
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return Response(
             orjson.dumps({"detail": f"Inference failed: {exc}"}),
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -139,17 +146,20 @@ async def embed(request: Request) -> Response:
     batch_wait_ms = max(0.0, total_ms - model_ms)
 
     return Response(
-        orjson.dumps({
-            "id": req_id,
-            "embedding": embedding,
-            "model_latency_ms": round(model_ms, 3),
-            "batch_wait_ms": round(batch_wait_ms, 3),
-            "total_latency_ms": round(total_ms, 3),
-        }),
+        orjson.dumps(
+            {
+                "id": req_id,
+                "embedding": embedding,
+                "model_latency_ms": round(model_ms, 3),
+                "batch_wait_ms": round(batch_wait_ms, 3),
+                "total_latency_ms": round(total_ms, 3),
+            }
+        ),
         media_type="application/json",
     )
 
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run("app:app", host="0.0.0.0", port=8000, workers=1, access_log=False)

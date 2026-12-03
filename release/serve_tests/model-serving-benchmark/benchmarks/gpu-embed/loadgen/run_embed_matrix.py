@@ -17,9 +17,8 @@ import os
 import random
 import statistics
 import subprocess
-import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 TARGETS = {
     "direct": {
@@ -30,7 +29,9 @@ TARGETS = {
     # which is Ray Serve direct ingress, not HAProxy.
     "ray_haproxy": {
         "name": "Ray Serve (@serve.batch + Direct Ingress :30000)",
-        "url": os.environ.get("RAY_URL", "http://rayservice-gpu-embed-haproxy-svc:8000"),
+        "url": os.environ.get(
+            "RAY_URL", "http://rayservice-gpu-embed-haproxy-svc:8000"
+        ),
     },
 }
 
@@ -44,33 +45,50 @@ def run_k6_trial(
     k6_script: str,
     profile: str = "concurrency",
     is_warmup: bool = False,
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     cmd = [
-        "k6", "run",
-        "-e", f"TARGET_HOST={target_url}",
-        "-e", "EMBED_PATH=/embed",
-        "-e", f"CONCURRENCY={concurrency}",
-        "-e", f"STAGE_DURATION={duration}",
-        "-e", f"TEST_PROFILE={profile}",
-        "--summary-trend-stats", "min,avg,med,max,p(90),p(95),p(99)",
-        "--summary-export", output_json,
+        "k6",
+        "run",
+        "-e",
+        f"TARGET_HOST={target_url}",
+        "-e",
+        "EMBED_PATH=/embed",
+        "-e",
+        f"CONCURRENCY={concurrency}",
+        "-e",
+        f"STAGE_DURATION={duration}",
+        "-e",
+        f"TEST_PROFILE={profile}",
+        "--summary-trend-stats",
+        "min,avg,med,max,p(90),p(95),p(99)",
+        "--summary-export",
+        output_json,
         k6_script,
     ]
-    label = f"[WARMUP]" if is_warmup else f"[TRIAL]"
-    print(f"\n{label} Running {target_key} (C={concurrency}, duration={duration}, profile={profile})...")
+    label = "[WARMUP]" if is_warmup else "[TRIAL]"
+    print(
+        f"\n{label} Running {target_key} (C={concurrency}, duration={duration}, profile={profile})..."
+    )
 
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    res = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False
+    )
     if res.returncode != 0:
-        print(f"[ERROR] k6 exited with non-zero exit code {res.returncode}: " + res.stdout[-500:])
+        print(
+            f"[ERROR] k6 exited with non-zero exit code {res.returncode}: "
+            + res.stdout[-500:]
+        )
         return None
     if not os.path.exists(output_json):
-        print(f"[ERROR] Output not found at {output_json}\nOutput was:\n{res.stdout[-500:]}")
+        print(
+            f"[ERROR] Output not found at {output_json}\nOutput was:\n{res.stdout[-500:]}"
+        )
         return None
 
     try:
         with open(output_json, "r", encoding="utf-8") as f:
             d = json.load(f)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         print(f"[ERROR] Failed to parse JSON export {output_json}: {exc}")
         return None
 
@@ -109,8 +127,12 @@ def run_k6_trial(
     p99 = get_stat("http_req_duration", "p(99)")
     avg_dur = get_stat("http_req_duration", "avg")
 
-    model_ms = get_stat("server_model_latency_ms", "med") or get_stat("server_model_latency_ms", "p(50)")
-    tot_ms = get_stat("server_total_latency_ms", "med") or get_stat("server_total_latency_ms", "p(50)")
+    model_ms = get_stat("server_model_latency_ms", "med") or get_stat(
+        "server_model_latency_ms", "p(50)"
+    )
+    tot_ms = get_stat("server_total_latency_ms", "med") or get_stat(
+        "server_total_latency_ms", "p(50)"
+    )
 
     return {
         "target_key": target_key,
@@ -129,16 +151,32 @@ def run_k6_trial(
     }
 
 
-def compute_statistics(values: List[float]) -> Dict[str, float]:
+def compute_statistics(values: list[float]) -> dict[str, float]:
     if not values:
-        return {"median": 0.0, "mean": 0.0, "min": 0.0, "max": 0.0, "std": 0.0, "ci95": 0.0}
+        return {
+            "median": 0.0,
+            "mean": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "ci95": 0.0,
+        }
     n = len(values)
     med = float(statistics.median(values))
     mean = float(statistics.mean(values))
     min_v = float(min(values))
     max_v = float(max(values))
     std = float(statistics.stdev(values)) if n > 1 else 0.0
-    t_crit_table = {1: 12.71, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306}
+    t_crit_table = {
+        1: 12.71,
+        2: 4.303,
+        3: 3.182,
+        4: 2.776,
+        5: 2.571,
+        6: 2.447,
+        7: 2.365,
+        8: 2.306,
+    }
     t_crit = t_crit_table.get(n - 1, 1.96)
     ci95 = (t_crit * std / math.sqrt(n)) if n > 1 else 0.0
     return {
@@ -152,15 +190,47 @@ def compute_statistics(values: List[float]) -> Dict[str, float]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Multi-trial rigorous GPU dynamic batching benchmark.")
-    parser.add_argument("--concurrencies", default="1,4,8,16,32,64", help="Comma-separated concurrency levels")
-    parser.add_argument("--trials", type=int, default=5, help="Number of independent trials per concurrency level")
-    parser.add_argument("--duration", default="30s", help="Measurement duration per trial stage (default: 30s)")
-    parser.add_argument("--warmup-duration", default="15s", help="Duration of pre-benchmark warmup run")
-    parser.add_argument("--profile", default="concurrency", choices=["concurrency", "steady", "sweep"], help="k6 load profile")
-    parser.add_argument("--output-dir", default="results/gpu_embed", help="Directory to save raw k6 JSONs and summaries")
-    parser.add_argument("--k6-script", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "k6_embed.js"), help="Path to k6 script")
-    parser.add_argument("--skip-warmup", action="store_true", help="Skip the initial warmup phase")
+    parser = argparse.ArgumentParser(
+        description="Multi-trial rigorous GPU dynamic batching benchmark."
+    )
+    parser.add_argument(
+        "--concurrencies",
+        default="1,4,8,16,32,64",
+        help="Comma-separated concurrency levels",
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=5,
+        help="Number of independent trials per concurrency level",
+    )
+    parser.add_argument(
+        "--duration",
+        default="30s",
+        help="Measurement duration per trial stage (default: 30s)",
+    )
+    parser.add_argument(
+        "--warmup-duration", default="15s", help="Duration of pre-benchmark warmup run"
+    )
+    parser.add_argument(
+        "--profile",
+        default="concurrency",
+        choices=["concurrency", "steady", "sweep"],
+        help="k6 load profile",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="results/gpu_embed",
+        help="Directory to save raw k6 JSONs and summaries",
+    )
+    parser.add_argument(
+        "--k6-script",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "k6_embed.js"),
+        help="Path to k6 script",
+    )
+    parser.add_argument(
+        "--skip-warmup", action="store_true", help="Skip the initial warmup phase"
+    )
     args = parser.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -172,7 +242,9 @@ def main():
     # 1. Warmup Stage
     if not args.skip_warmup and args.warmup_duration:
         print("=" * 60)
-        print("STAGE 0: Warmup Phase (Warming up CUDA context, PyTorch kernels & Ray Actor)")
+        print(
+            "STAGE 0: Warmup Phase (Warming up CUDA context, PyTorch kernels & Ray Actor)"
+        )
         print("=" * 60)
         for target_key, target_info in TARGETS.items():
             warmup_file = os.path.join(raw_dir, f"warmup_{target_key}.json")
@@ -189,11 +261,13 @@ def main():
             time.sleep(2)
 
     # 2. Benchmark Execution Matrix
-    results_by_conc = {conc: {k: [] for k in TARGETS.keys()} for conc in levels}
+    results_by_conc = {conc: {k: [] for k in TARGETS} for conc in levels}
     all_trials_log = []
 
     print("\n" + "=" * 60)
-    print(f"STAGE 1: Executing Matrix ({len(levels)} levels x {len(TARGETS)} targets x {args.trials} trials)")
+    print(
+        f"STAGE 1: Executing Matrix ({len(levels)} levels x {len(TARGETS)} targets x {args.trials} trials)"
+    )
     print("=" * 60)
 
     for conc in levels:
@@ -207,7 +281,9 @@ def main():
 
             for target_key in target_keys:
                 target_info = TARGETS[target_key]
-                trial_file = os.path.join(raw_dir, f"{target_key}_c{conc}_trial{trial_idx}.json")
+                trial_file = os.path.join(
+                    raw_dir, f"{target_key}_c{conc}_trial{trial_idx}.json"
+                )
                 res = run_k6_trial(
                     target_key=target_key,
                     target_url=target_info["url"],
@@ -222,22 +298,36 @@ def main():
                     res["trial"] = trial_idx
                     results_by_conc[conc][target_key].append(res)
                     all_trials_log.append(res)
-                    print(f"  [C={conc} Trial {trial_idx}/{args.trials}] {target_key}: "
-                          f"{res['throughput_rps']} req/s | p50={res['p50_ms']}ms | "
-                          f"p95={res['p95_ms']}ms | p99={res['p99_ms']}ms")
+                    print(
+                        f"  [C={conc} Trial {trial_idx}/{args.trials}] {target_key}: "
+                        f"{res['throughput_rps']} req/s | p50={res['p50_ms']}ms | "
+                        f"p95={res['p95_ms']}ms | p99={res['p99_ms']}ms"
+                    )
                 time.sleep(2)
 
     # 3. Generate Rigorous Statistical Summary
     summary_md = os.path.join(args.output_dir, "statistical_summary_concurrency.md")
     with open(summary_md, "w", encoding="utf-8") as f:
-        f.write("# Rigorous Statistical GPU Embedding Benchmark: Concurrency Scaling Matrix\n\n")
-        f.write(f"- **Methodology:** Closed-Loop Concurrency Scaling (`constant-vus`) across C in [{', '.join(str(c) for c in levels)}]\n")
-        f.write(f"- **Independent Trials:** {args.trials} per level per architecture (Alternating Execution Order)\n")
-        f.write(f"- **Duration per Trial:** {args.duration} (+ {args.warmup_duration} warmup)\n")
-        f.write(f"- **Workload:** `all-MiniLM-L6-v2` FP16 on NVIDIA L4 (Max batch: 32, Wait: 5 ms)\n\n")
+        f.write(
+            "# Rigorous Statistical GPU Embedding Benchmark: Concurrency Scaling Matrix\n\n"
+        )
+        f.write(
+            f"- **Methodology:** Closed-Loop Concurrency Scaling (`constant-vus`) across C in [{', '.join(str(c) for c in levels)}]\n"
+        )
+        f.write(
+            f"- **Independent Trials:** {args.trials} per level per architecture (Alternating Execution Order)\n"
+        )
+        f.write(
+            f"- **Duration per Trial:** {args.duration} (+ {args.warmup_duration} warmup)\n"
+        )
+        f.write(
+            "- **Workload:** `all-MiniLM-L6-v2` FP16 on NVIDIA L4 (Max batch: 32, Wait: 5 ms)\n\n"
+        )
 
         f.write("## 1. Aggregate Latency & Throughput Matrix across Trials\n\n")
-        f.write("| Architecture | Concurrency | Goodput (req/s) [Mean ± 95% CI] | p50 Median [IQR] (ms) | p90 Median (ms) | p95 Median [IQR] (ms) | p99 Median [IQR] (ms) | Pure Model GPU p50 (ms) |\n")
+        f.write(
+            "| Architecture | Concurrency | Goodput (req/s) [Mean ± 95% CI] | p50 Median [IQR] (ms) | p90 Median (ms) | p95 Median [IQR] (ms) | p99 Median [IQR] (ms) | Pure Model GPU p50 (ms) |\n"
+        )
         f.write("|---|---|---|---|---|---|---|---|\n")
 
         for conc in levels:
@@ -271,11 +361,17 @@ def main():
                 )
 
         f.write("\n## 2. Individual Trial Measurements\n\n")
-        f.write("| Concurrency | Trial # | Architecture | Total Reqs | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Pure Model (ms) |\n")
+        f.write(
+            "| Concurrency | Trial # | Architecture | Total Reqs | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Pure Model (ms) |\n"
+        )
         f.write("|---|---|---|---|---|---|---|---|---|\n")
         for row in all_trials_log:
-            arch_name = TARGETS.get(row["target_key"], {}).get("name", row["target_key"])
-            f.write(f"| {row['concurrency']} | {row.get('trial', 1)} | {arch_name} | {row['total_requests']} | {row['throughput_rps']} | {row['p50_ms']} | {row['p95_ms']} | {row['p99_ms']} | {row['server_model_p50_ms']} |\n")
+            arch_name = TARGETS.get(row["target_key"], {}).get(
+                "name", row["target_key"]
+            )
+            f.write(
+                f"| {row['concurrency']} | {row.get('trial', 1)} | {arch_name} | {row['total_requests']} | {row['throughput_rps']} | {row['p50_ms']} | {row['p95_ms']} | {row['p99_ms']} | {row['server_model_p50_ms']} |\n"
+            )
 
     print("\n" + "=" * 60)
     with open(summary_md, "r", encoding="utf-8") as f:

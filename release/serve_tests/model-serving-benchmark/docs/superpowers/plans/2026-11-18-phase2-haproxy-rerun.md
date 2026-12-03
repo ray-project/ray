@@ -93,14 +93,17 @@ from pathlib import Path
 
 CONFIG = Path(__file__).parents[1] / "infra/phase2-rerun/eksctl-cluster.yaml"
 
+
 def load_config():
     return yaml.safe_load(CONFIG.read_text())
+
 
 def test_cluster_identity():
     c = load_config()
     assert c["metadata"]["name"] == "ray-serve-phase2-rerun"
     assert c["metadata"]["region"] == "us-west-2"
     assert c["metadata"]["version"] == "1.34"
+
 
 def test_four_single_node_groups_in_one_az():
     c = load_config()
@@ -110,6 +113,7 @@ def test_four_single_node_groups_in_one_az():
         assert g["instanceType"] == "c6i.2xlarge"
         assert g["desiredCapacity"] == 1
         assert g["availabilityZones"] == ["us-west-2a"]
+
 
 def test_worker_slot_labels():
     c = load_config()
@@ -232,19 +236,25 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
 
+
 def function(tree, cls, name):
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == cls:
             for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == name:
+                if (
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and item.name == name
+                ):
                     return item
     raise AssertionError(f"{cls}.{name} not found")
+
 
 def first_line(node, predicate):
     for child in ast.walk(node):
         if predicate(child):
             return child.lineno
     return None
+
 
 def test_direct_samples_before_body_read():
     tree = ast.parse((ROOT / "k8s/app/direct_app.py").read_text())
@@ -253,21 +263,42 @@ def test_direct_samples_before_body_read():
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "infer":
             fn = node
     assert fn is not None
-    t0 = first_line(fn, lambda n: isinstance(n, ast.Assign)
-                    and any(isinstance(t, ast.Name) and t.id == "t0" for t in n.targets))
-    body = first_line(fn, lambda n: isinstance(n, ast.Await)
-                      and isinstance(n.value, ast.Call)
-                      and getattr(n.value.func, "attr", "") == "body")
+    t0 = first_line(
+        fn,
+        lambda n: (
+            isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "t0" for t in n.targets)
+        ),
+    )
+    body = first_line(
+        fn,
+        lambda n: (
+            isinstance(n, ast.Await)
+            and isinstance(n.value, ast.Call)
+            and getattr(n.value.func, "attr", "") == "body"
+        ),
+    )
     assert t0 < body
+
 
 def test_ray_samples_before_body_read():
     tree = ast.parse((ROOT / "k8s/app/ray_serve_app.py").read_text())
     fn = function(tree, "XGBoostDeployment", "__call__")
-    t0 = first_line(fn, lambda n: isinstance(n, ast.Assign)
-                    and any(isinstance(t, ast.Name) and t.id == "t0" for t in n.targets))
-    body = first_line(fn, lambda n: isinstance(n, ast.Await)
-                      and isinstance(n.value, ast.Call)
-                      and getattr(n.value.func, "attr", "") == "body")
+    t0 = first_line(
+        fn,
+        lambda n: (
+            isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "t0" for t in n.targets)
+        ),
+    )
+    body = first_line(
+        fn,
+        lambda n: (
+            isinstance(n, ast.Await)
+            and isinstance(n.value, ast.Call)
+            and getattr(n.value.func, "attr", "") == "body"
+        ),
+    )
     assert t0 is not None and body is not None and t0 < body
 ```
 
@@ -325,41 +356,67 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[1] / "benchmarks/phase2-cpu-rerun"
 
+
 def docs(name):
     return [d for d in yaml.safe_load_all((ROOT / name).read_text()) if d]
+
 
 def rayservice(name):
     return [d for d in docs(name) if d["kind"] == "RayService"][0]
 
+
 def env(container):
     return {e["name"]: e.get("value") for e in container.get("env", [])}
 
+
 def test_ray_version_and_image():
-    for name in ["02-ray-python-proxy.yaml", "03-ray-haproxy.yaml", "03b-ray-haproxy-local.yaml"]:
+    for name in [
+        "02-ray-python-proxy.yaml",
+        "03-ray-haproxy.yaml",
+        "03b-ray-haproxy-local.yaml",
+    ]:
         rs = rayservice(name)
         assert rs["spec"]["rayClusterConfig"]["rayVersion"] == "2.60.0"
-        head = rs["spec"]["rayClusterConfig"]["headGroupSpec"]["template"]["spec"]["containers"][0]
+        head = rs["spec"]["rayClusterConfig"]["headGroupSpec"]["template"]["spec"][
+            "containers"
+        ][0]
         assert "rayproject/ray:2.60.0-py311" == head["image"]
 
+
 def test_haproxy_and_python_proxy_flags():
-    hap = env(rayservice("03-ray-haproxy.yaml")["spec"]["rayClusterConfig"]["workerGroupSpecs"][0]["template"]["spec"]["containers"][0])
-    py = env(rayservice("02-ray-python-proxy.yaml")["spec"]["rayClusterConfig"]["workerGroupSpecs"][0]["template"]["spec"]["containers"][0])
+    hap = env(
+        rayservice("03-ray-haproxy.yaml")["spec"]["rayClusterConfig"][
+            "workerGroupSpecs"
+        ][0]["template"]["spec"]["containers"][0]
+    )
+    py = env(
+        rayservice("02-ray-python-proxy.yaml")["spec"]["rayClusterConfig"][
+            "workerGroupSpecs"
+        ][0]["template"]["spec"]["containers"][0]
+    )
     assert hap["RAY_SERVE_ENABLE_HA_PROXY"] == "1"
-    assert "RAY_SERVE_ENABLE_DIRECT_INGRESS" not in hap or hap["RAY_SERVE_ENABLE_DIRECT_INGRESS"] == "1"
+    assert (
+        "RAY_SERVE_ENABLE_DIRECT_INGRESS" not in hap
+        or hap["RAY_SERVE_ENABLE_DIRECT_INGRESS"] == "1"
+    )
     assert py["RAY_SERVE_ENABLE_HA_PROXY"] == "0"
     assert py["RAY_SERVE_ENABLE_DIRECT_INGRESS"] == "0"
     for c in (hap, py):
         assert c["RAY_SERVE_THROUGHPUT_OPTIMIZED"] == "1"
+
 
 def test_max_ongoing_and_worker_cpu():
     rs = rayservice("03-ray-haproxy.yaml")
     app = yaml.safe_load(rs["spec"]["serveConfigV2"])["applications"][0]
     dep = app["deployments"][0]
     assert dep["max_ongoing_requests"] == 1000
-    worker = rs["spec"]["rayClusterConfig"]["workerGroupSpecs"][0]["template"]["spec"]["containers"][0]
+    worker = rs["spec"]["rayClusterConfig"]["workerGroupSpecs"][0]["template"]["spec"][
+        "containers"
+    ][0]
     assert worker["resources"]["limits"]["cpu"] == "2"
     app_src = (ROOT.parents[1] / "k8s/app/ray_serve_app.py").read_text()
     assert "max_ongoing_requests=1000" in app_src
+
 
 def test_services_target_correct_ports():
     expected = {
@@ -376,6 +433,7 @@ def test_services_target_correct_ports():
             if d and d["kind"] == "Service":
                 found[d["metadata"]["name"]] = d["spec"]["ports"][0]["targetPort"]
     assert {k: found[k] for k in expected} == expected
+
 
 def test_no_redundant_haproxy_pip_or_version_override():
     for f in ROOT.glob("0*.yaml"):
@@ -506,10 +564,12 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "loadtest"))
 import run_matrix as rm
 
+
 def test_blocks_resolve():
     assert rm.resolve_targets("block1") == ["direct", "ray_haproxy", "ray_direct"]
     assert rm.resolve_targets("block2") == ["direct", "ray_python"]
     assert rm.resolve_targets("block3") == ["ray_haproxy_local", "ray_direct_local"]
+
 
 def test_override_must_belong_to_block():
     assert rm.resolve_targets("block1", "direct") == ["direct"]
@@ -520,29 +580,53 @@ def test_override_must_belong_to_block():
     else:
         raise AssertionError("expected ValueError")
 
+
 def test_parse_k6_json_reads_metrics(tmp_path):
-    payload = {"metrics": {
-        "http_reqs": {"count": 1500, "rate": 50.0},
-        "http_req_duration": {"med": 1.2, "p(90)": 1.5, "p(95)": 1.8, "p(99)": 2.4, "max": 9.0},
-        "server_model_latency_ms": {"med": 0.5},
-        "server_total_latency_ms": {"med": 0.6},
-        "network_roundtrip_latency_ms": {"med": 0.6},
-        "successful_requests": {"count": 1500},
-        "failed_requests": {"count": 0},
-    }}
-    p = tmp_path / "t.json"; p.write_text(json.dumps(payload))
+    payload = {
+        "metrics": {
+            "http_reqs": {"count": 1500, "rate": 50.0},
+            "http_req_duration": {
+                "med": 1.2,
+                "p(90)": 1.5,
+                "p(95)": 1.8,
+                "p(99)": 2.4,
+                "max": 9.0,
+            },
+            "server_model_latency_ms": {"med": 0.5},
+            "server_total_latency_ms": {"med": 0.6},
+            "network_roundtrip_latency_ms": {"med": 0.6},
+            "successful_requests": {"count": 1500},
+            "failed_requests": {"count": 0},
+        }
+    }
+    p = tmp_path / "t.json"
+    p.write_text(json.dumps(payload))
     r = rm.parse_k6_json(str(p), "direct", "50rps", 1, "block1")
     assert r["p50_ms"] == 1.2 and r["p99_ms"] == 2.4
     assert r["block"] == "block1" and r["target_key"] == "direct"
 
+
 def test_append_deduplicates(tmp_path):
-    raw = tmp_path / "raw.json"; csv = tmp_path / "raw.csv"
-    t = {"architecture": "Direct Serving (Uvicorn)", "target_key": "direct",
-         "trial_number": 1, "total_requests": 1, "successful_requests": 1,
-         "failed_requests": 0, "goodput_rps": 1.0, "p50_ms": 1.0, "p90_ms": 1.0,
-         "p95_ms": 1.0, "p99_ms": 1.0, "max_ms": 1.0,
-         "pure_booster_predict_p50_ms": 0.5, "server_total_p50_ms": 0.6,
-         "network_transit_p50_ms": 0.4, "block": "block1"}
+    raw = tmp_path / "raw.json"
+    csv = tmp_path / "raw.csv"
+    t = {
+        "architecture": "Direct Serving (Uvicorn)",
+        "target_key": "direct",
+        "trial_number": 1,
+        "total_requests": 1,
+        "successful_requests": 1,
+        "failed_requests": 0,
+        "goodput_rps": 1.0,
+        "p50_ms": 1.0,
+        "p90_ms": 1.0,
+        "p95_ms": 1.0,
+        "p99_ms": 1.0,
+        "max_ms": 1.0,
+        "pure_booster_predict_p50_ms": 0.5,
+        "server_total_p50_ms": 0.6,
+        "network_transit_p50_ms": 0.4,
+        "block": "block1",
+    }
     rm.export_raw_trials_schema([t], str(raw), str(csv), 50, "30s", 5, append=False)
     rm.export_raw_trials_schema([t], str(raw), str(csv), 50, "30s", 5, append=True)
     assert len(json.loads(raw.read_text())["trials"]) == 1
@@ -587,17 +671,32 @@ git commit -m "feat: add block-aware matrix runner"
 # tests/test_analyze.py
 import sys
 from pathlib import Path
+
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "results"))
 import analyze
 
+
 def trial(arch, key, block, p50):
-    return {"architecture": arch, "target_key": key, "block": block,
-            "trial_number": 1, "total_requests": 1, "successful_requests": 1,
-            "failed_requests": 0, "goodput_rps": 50.0, "p50_ms": p50,
-            "p90_ms": p50, "p95_ms": p50, "p99_ms": p50, "max_ms": p50,
-            "pure_booster_predict_p50_ms": 0.5, "server_total_p50_ms": 0.6,
-            "network_transit_p50_ms": 0.4}
+    return {
+        "architecture": arch,
+        "target_key": key,
+        "block": block,
+        "trial_number": 1,
+        "total_requests": 1,
+        "successful_requests": 1,
+        "failed_requests": 0,
+        "goodput_rps": 50.0,
+        "p50_ms": p50,
+        "p90_ms": p50,
+        "p95_ms": p50,
+        "p99_ms": p50,
+        "max_ms": p50,
+        "pure_booster_predict_p50_ms": 0.5,
+        "server_total_p50_ms": 0.6,
+        "network_transit_p50_ms": 0.4,
+    }
+
 
 def test_h1_uses_block_baseline():
     trials = [
@@ -606,7 +705,12 @@ def test_h1_uses_block_baseline():
         trial("Direct Serving (Uvicorn)", "direct", "block2", 2.0),
         trial("Ray Serve (Default Python Proxy :8000)", "ray_python", "block2", 2.5),
         trial("Ray Serve (HAProxy local control)", "ray_haproxy_local", "block3", 1.1),
-        trial("Ray Serve (Direct Ingress local control)", "ray_direct_local", "block3", 1.0),
+        trial(
+            "Ray Serve (Direct Ingress local control)",
+            "ray_direct_local",
+            "block3",
+            1.0,
+        ),
     ]
     grouped = {}
     for t in trials:

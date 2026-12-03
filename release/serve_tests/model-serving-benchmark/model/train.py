@@ -19,7 +19,9 @@ import xgboost as xgb
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_OUTPUT_MODEL = os.path.join(SCRIPT_DIR, "artifacts", "model.json")
-DEFAULT_OUTPUT_FIXTURES = os.path.join(SCRIPT_DIR, "..", "loadtest", "fixtures", "sample_payloads.jsonl")
+DEFAULT_OUTPUT_FIXTURES = os.path.join(
+    SCRIPT_DIR, "..", "loadtest", "fixtures", "sample_payloads.jsonl"
+)
 
 
 def train_and_export(
@@ -35,9 +37,13 @@ def train_and_export(
     # Ensure destination directories exist
     os.makedirs(os.path.dirname(os.path.abspath(output_model_path)), exist_ok=True)
     if output_fixtures_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_fixtures_path)), exist_ok=True)
+        os.makedirs(
+            os.path.dirname(os.path.abspath(output_fixtures_path)), exist_ok=True
+        )
 
-    print(f"[1/4] Generating synthetic training dataset: {n_samples} samples, {n_features} features (seed={seed})...")
+    print(
+        f"[1/4] Generating synthetic training dataset: {n_samples} samples, {n_features} features (seed={seed})..."
+    )
     np.random.seed(seed)
     rng = random.Random(seed)
     X = np.random.randn(n_samples, n_features).astype(np.float32)
@@ -64,7 +70,9 @@ def train_and_export(
         "nthread": 2,
     }
 
-    print(f"[2/4] Training XGBoost booster ({n_estimators} rounds, max_depth={max_depth})...")
+    print(
+        f"[2/4] Training XGBoost booster ({n_estimators} rounds, max_depth={max_depth})..."
+    )
     booster = xgb.train(params, dtrain, num_boost_round=n_estimators)
 
     booster.save_model(output_model_path)
@@ -80,7 +88,9 @@ def train_and_export(
 
     # Generate test fixtures if requested
     if output_fixtures_path and n_test_payloads > 0:
-        print(f"[4/4] Generating {n_test_payloads} test fixtures to {output_fixtures_path} (seeded IDs)...")
+        print(
+            f"[4/4] Generating {n_test_payloads} test fixtures to {output_fixtures_path} (seeded IDs)..."
+        )
         test_vectors = np.random.randn(n_test_payloads, n_features).astype(np.float32)
 
         with open(output_fixtures_path, "w", encoding="utf-8") as f:
@@ -94,19 +104,45 @@ def train_and_export(
                 f.write(json.dumps(record) + "\n")
 
         fixtures_size_kb = os.path.getsize(output_fixtures_path) / 1024.0
-        print(f"      Exported {n_test_payloads} deterministic fixtures ({fixtures_size_kb:.1f} KB)")
+        print(
+            f"      Exported {n_test_payloads} deterministic fixtures ({fixtures_size_kb:.1f} KB)"
+        )
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train and export synthetic XGBoost model and benchmark fixtures.")
-    parser.add_argument("--n-samples", type=int, default=5000, help="Number of synthetic training rows")
-    parser.add_argument("--n-features", type=int, default=50, help="Number of float input features")
-    parser.add_argument("--n-estimators", type=int, default=100, help="Number of boosting rounds (trees)")
+    parser = argparse.ArgumentParser(
+        description="Train and export synthetic XGBoost model and benchmark fixtures."
+    )
+    parser.add_argument(
+        "--n-samples", type=int, default=5000, help="Number of synthetic training rows"
+    )
+    parser.add_argument(
+        "--n-features", type=int, default=50, help="Number of float input features"
+    )
+    parser.add_argument(
+        "--n-estimators",
+        type=int,
+        default=100,
+        help="Number of boosting rounds (trees)",
+    )
     parser.add_argument("--max-depth", type=int, default=6, help="Maximum tree depth")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
-    parser.add_argument("--output-model", default=DEFAULT_OUTPUT_MODEL, help="Path to export model.json")
-    parser.add_argument("--output-fixtures", default=DEFAULT_OUTPUT_FIXTURES, help="Path to export fixtures")
-    parser.add_argument("--n-test-payloads", type=int, default=1000, help="Number of test JSON payload lines")
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Random seed for reproducibility"
+    )
+    parser.add_argument(
+        "--output-model", default=DEFAULT_OUTPUT_MODEL, help="Path to export model.json"
+    )
+    parser.add_argument(
+        "--output-fixtures",
+        default=DEFAULT_OUTPUT_FIXTURES,
+        help="Path to export fixtures",
+    )
+    parser.add_argument(
+        "--n-test-payloads",
+        type=int,
+        default=1000,
+        help="Number of test JSON payload lines",
+    )
     args = parser.parse_args()
 
     train_and_export(

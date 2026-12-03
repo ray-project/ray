@@ -15,13 +15,12 @@ import argparse
 import csv
 import datetime
 import json
-import math
 import os
 import random
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_K6_SCRIPT = os.path.join(SCRIPT_DIR, "k6_benchmark.js")
@@ -66,7 +65,7 @@ BLOCKS = {
 }
 
 
-def resolve_targets(block: str, override: Optional[str] = None) -> List[str]:
+def resolve_targets(block: str, override: str | None = None) -> list[str]:
     """Return the target keys for a block, optionally narrowed to a comma-separated override."""
     if block not in BLOCKS:
         raise ValueError(f"Unknown block: {block!r}. Expected one of {sorted(BLOCKS)}")
@@ -77,7 +76,9 @@ def resolve_targets(block: str, override: Optional[str] = None) -> List[str]:
     selected = [name.strip() for name in override.split(",")]
     for name in selected:
         if name not in allowed:
-            raise ValueError(f"Target {name!r} is not part of {block}; choose from {allowed}")
+            raise ValueError(
+                f"Target {name!r} is not part of {block}; choose from {allowed}"
+            )
     return selected
 
 
@@ -87,7 +88,7 @@ def parse_k6_json(
     profile: str,
     trial_num: int,
     block: str = "legacy",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     if not os.path.exists(json_path):
         return {}
     with open(json_path, "r", encoding="utf-8") as f:
@@ -172,21 +173,32 @@ def run_k6_trial(
     trial_num: int,
     k6_script_path: str = DEFAULT_K6_SCRIPT,
     block: str = "legacy",
-    seed: Optional[int] = None,
-) -> Dict[str, Any]:
+    seed: int | None = None,
+) -> dict[str, Any]:
     cmd = [
-        "k6", "run",
-        "-e", f"TARGET_HOST={target_url}",
-        "-e", "INFER_PATH=/infer",
-        "-e", f"RATE_RPS={rate_rps}",
-        "-e", f"STAGE_DURATION={duration}",
-        "--summary-trend-stats", "min,avg,med,max,p(90),p(95),p(99)",
-        "--summary-export", output_json,
+        "k6",
+        "run",
+        "-e",
+        f"TARGET_HOST={target_url}",
+        "-e",
+        "INFER_PATH=/infer",
+        "-e",
+        f"RATE_RPS={rate_rps}",
+        "-e",
+        f"STAGE_DURATION={duration}",
+        "--summary-trend-stats",
+        "min,avg,med,max,p(90),p(95),p(99)",
+        "--summary-export",
+        output_json,
         k6_script_path,
     ]
     print(f"\n[EXEC] Running {target_key} ({rate_rps} RPS, {duration})...")
-    started_at_utc = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
-    completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    started_at_utc = datetime.datetime.now(datetime.timezone.utc).isoformat(
+        timespec="milliseconds"
+    )
+    completed = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False
+    )
     threshold_breached = completed.returncode == K6_THRESHOLD_EXIT_CODE
     if completed.returncode not in (0, K6_THRESHOLD_EXIT_CODE):
         print(completed.stdout)
@@ -194,7 +206,9 @@ def run_k6_trial(
             f"k6 exited with code {completed.returncode} for {target_key} ({duration})"
         )
     if threshold_breached:
-        print(f"[WARN] k6 thresholds crossed for {target_key} ({duration}); recording trial with threshold_breached=true")
+        print(
+            f"[WARN] k6 thresholds crossed for {target_key} ({duration}); recording trial with threshold_breached=true"
+        )
     result = parse_k6_json(output_json, target_key, f"{rate_rps}rps", trial_num, block)
     if result:
         result["threshold_breached"] = threshold_breached
@@ -204,7 +218,7 @@ def run_k6_trial(
 
 
 def export_raw_trials_schema(
-    all_trials: List[Dict[str, Any]],
+    all_trials: list[dict[str, Any]],
     output_json: str,
     output_csv: str,
     rate_rps: int,
@@ -216,7 +230,7 @@ def export_raw_trials_schema(
     os.makedirs(os.path.dirname(os.path.abspath(output_json)), exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(output_csv)), exist_ok=True)
 
-    merged_trials: List[Dict[str, Any]] = list(all_trials)
+    merged_trials: list[dict[str, Any]] = list(all_trials)
     if append and os.path.exists(output_json):
         with open(output_json, "r", encoding="utf-8") as f:
             existing_payload = json.load(f)
@@ -224,7 +238,7 @@ def export_raw_trials_schema(
 
     # Deduplicate by (block, target_key, trial_number); a newer run replaces an
     # earlier result for the same slot so reruns are idempotent.
-    trials_by_key: Dict[Tuple[str, str, Any], Dict[str, Any]] = {}
+    trials_by_key: dict[tuple[str, str, Any], dict[str, Any]] = {}
     for trial in merged_trials:
         key = (
             trial.get("block", "legacy"),
@@ -236,7 +250,7 @@ def export_raw_trials_schema(
 
     # Note: this counts distinct trial numbers per block, i.e. runs per arm per
     # block, not total trial records in the block.
-    trial_numbers_by_block: Dict[str, set] = {}
+    trial_numbers_by_block: dict[str, set] = {}
     for trial in sorted_trials:
         trial_numbers_by_block.setdefault(trial.get("block", "legacy"), set()).add(
             trial.get("trial_number")
@@ -270,11 +284,25 @@ def export_raw_trials_schema(
     print(f"[OK] Exported raw JSON results in analyze.py schema to: {output_json}")
 
     fieldnames = [
-        "architecture", "target_key", "block", "trial_number", "total_requests",
-        "successful_requests", "failed_requests", "goodput_rps",
-        "p50_ms", "p90_ms", "p95_ms", "p99_ms", "max_ms",
-        "pure_booster_predict_p50_ms", "server_total_p50_ms", "network_transit_p50_ms",
-        "threshold_breached", "seed", "started_at_utc",
+        "architecture",
+        "target_key",
+        "block",
+        "trial_number",
+        "total_requests",
+        "successful_requests",
+        "failed_requests",
+        "goodput_rps",
+        "p50_ms",
+        "p90_ms",
+        "p95_ms",
+        "p99_ms",
+        "max_ms",
+        "pure_booster_predict_p50_ms",
+        "server_total_p50_ms",
+        "network_transit_p50_ms",
+        "threshold_breached",
+        "seed",
+        "started_at_utc",
     ]
     with open(output_csv, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -285,22 +313,64 @@ def export_raw_trials_schema(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run randomized matrix benchmark across serving architectures.")
-    parser.add_argument("--block", required=True, choices=list(BLOCKS.keys()), help="Benchmark block to run")
-    parser.add_argument("--targets", default=None, help="Comma-separated subset of the block's target keys")
-    parser.add_argument("--trials", type=int, default=5, help="Number of independent trials per architecture")
-    parser.add_argument("--rate-rps", type=int, default=50, help="Target constant arrival rate in req/s")
+    parser = argparse.ArgumentParser(
+        description="Run randomized matrix benchmark across serving architectures."
+    )
+    parser.add_argument(
+        "--block",
+        required=True,
+        choices=list(BLOCKS.keys()),
+        help="Benchmark block to run",
+    )
+    parser.add_argument(
+        "--targets",
+        default=None,
+        help="Comma-separated subset of the block's target keys",
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=5,
+        help="Number of independent trials per architecture",
+    )
+    parser.add_argument(
+        "--rate-rps", type=int, default=50, help="Target constant arrival rate in req/s"
+    )
     parser.add_argument("--duration", default="30s", help="Duration per test trial")
-    parser.add_argument("--az", default="us-west-2a", help="Availability zone the cluster runs in (recorded in benchmark metadata)")
-    parser.add_argument("--warmup-duration", default="15s", help="Unrecorded warmup duration per target before trials")
-    parser.add_argument("--append", action="store_true", help="Merge these trials into an existing raw results file")
-    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="Directory for individual trial JSON files")
+    parser.add_argument(
+        "--az",
+        default="us-west-2a",
+        help="Availability zone the cluster runs in (recorded in benchmark metadata)",
+    )
+    parser.add_argument(
+        "--warmup-duration",
+        default="15s",
+        help="Unrecorded warmup duration per target before trials",
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="Merge these trials into an existing raw results file",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=DEFAULT_OUTPUT_DIR,
+        help="Directory for individual trial JSON files",
+    )
     # Required: there is no default so a run can never overwrite a historical
     # dataset (e.g. the October results/raw_trials.{json,csv}).
-    parser.add_argument("--output-raw-json", required=True, help="Path for aggregated raw_trials.json")
-    parser.add_argument("--output-raw-csv", required=True, help="Path for aggregated raw_trials.csv")
-    parser.add_argument("--k6-script", default=DEFAULT_K6_SCRIPT, help="Path to k6 script")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed for trial execution order")
+    parser.add_argument(
+        "--output-raw-json", required=True, help="Path for aggregated raw_trials.json"
+    )
+    parser.add_argument(
+        "--output-raw-csv", required=True, help="Path for aggregated raw_trials.csv"
+    )
+    parser.add_argument(
+        "--k6-script", default=DEFAULT_K6_SCRIPT, help="Path to k6 script"
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Random seed for trial execution order"
+    )
     args = parser.parse_args()
 
     try:
@@ -338,20 +408,28 @@ def main():
             trial_queue.append((target_key, i + 1))
     random.shuffle(trial_queue)
 
-    print(f"================================================================")
-    print(f" Matrix Benchmark ({args.block}): {len(trial_queue)} Total Randomized Trials")
+    print("================================================================")
+    print(
+        f" Matrix Benchmark ({args.block}): {len(trial_queue)} Total Randomized Trials"
+    )
     print(f" Rate: {args.rate_rps} req/s | Duration: {args.duration} per trial")
-    print(f" Targets: {[TARGETS[t[0]]['name'] for t in trial_queue[:len(target_keys)]]}")
+    print(
+        f" Targets: {[TARGETS[t[0]]['name'] for t in trial_queue[: len(target_keys)]]}"
+    )
     print(f" Random Order: {[t[0] + '#' + str(t[1]) for t in trial_queue]}")
-    print(f"================================================================")
+    print("================================================================")
 
-    all_trials: List[Dict[str, Any]] = []
+    all_trials: list[dict[str, Any]] = []
 
     try:
         for step, (target_key, trial_num) in enumerate(trial_queue, 1):
             target_info = TARGETS[target_key]
-            json_file = os.path.join(args.output_dir, f"{target_key}_trial_{trial_num}.json")
-            print(f"\n[{step}/{len(trial_queue)}] Starting Trial #{trial_num} for {target_info['name']}...")
+            json_file = os.path.join(
+                args.output_dir, f"{target_key}_trial_{trial_num}.json"
+            )
+            print(
+                f"\n[{step}/{len(trial_queue)}] Starting Trial #{trial_num} for {target_info['name']}..."
+            )
             trial_res = run_k6_trial(
                 target_key,
                 target_info["url"],
@@ -365,7 +443,9 @@ def main():
             )
             if trial_res:
                 all_trials.append(trial_res)
-                print(f"--> Result: p50={trial_res.get('p50_ms')}ms, p95={trial_res.get('p95_ms')}ms, Goodput={trial_res.get('goodput_rps')} req/s")
+                print(
+                    f"--> Result: p50={trial_res.get('p50_ms')}ms, p95={trial_res.get('p95_ms')}ms, Goodput={trial_res.get('goodput_rps')} req/s"
+                )
                 # Export after every recorded trial (same merge/dedupe semantics as a
                 # single end-of-block export) so an abort never discards completed trials.
                 export_raw_trials_schema(
@@ -382,7 +462,10 @@ def main():
     except RuntimeError as exc:
         print(f"[ERROR] Trial failed: {exc}", file=sys.stderr)
         if all_trials:
-            print(f"[INFO] {len(all_trials)} completed trial(s) already exported to {args.output_raw_json}", file=sys.stderr)
+            print(
+                f"[INFO] {len(all_trials)} completed trial(s) already exported to {args.output_raw_json}",
+                file=sys.stderr,
+            )
         sys.exit(1)
 
     print("\nBenchmark matrix run complete.")

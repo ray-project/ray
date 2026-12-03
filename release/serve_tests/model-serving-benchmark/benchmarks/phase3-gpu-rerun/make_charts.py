@@ -46,19 +46,30 @@ FONT_STACK = "system-ui, -apple-system, 'Segoe UI', sans-serif"
 
 # Light-mode palette steps (dataviz reference palette slots 1-2 + ink tokens).
 LIGHT = {
-    "surface": "#fcfcfb", "ink": "#0b0b0b", "ink2": "#52514e",
-    "muted": "#898781", "grid": "#e1e0d9", "axis": "#c3c2b7",
-    "s1": "#2a78d6", "s2": "#eb6834",
+    "surface": "#fcfcfb",
+    "ink": "#0b0b0b",
+    "ink2": "#52514e",
+    "muted": "#898781",
+    "grid": "#e1e0d9",
+    "axis": "#c3c2b7",
+    "s1": "#2a78d6",
+    "s2": "#eb6834",
 }
 # Dark-mode steps: the same two hues stepped for the dark surface.
 DARK = {
-    "surface": "#1a1a19", "ink": "#f0efec", "ink2": "#c3c2b7",
-    "muted": "#898781", "grid": "#2c2c2a", "axis": "#383835",
-    "s1": "#3987e5", "s2": "#d95926",
+    "surface": "#1a1a19",
+    "ink": "#f0efec",
+    "ink2": "#c3c2b7",
+    "muted": "#898781",
+    "grid": "#2c2c2a",
+    "axis": "#383835",
+    "s1": "#3987e5",
+    "s2": "#d95926",
 }
 
 
 # ---------------------------------------------------------------- data
+
 
 def load_trials(path):
     with open(path, "r", encoding="utf-8") as fh:
@@ -68,16 +79,20 @@ def load_trials(path):
     for arm_key, _, _, _ in ARMS:
         for level in LEVELS:
             rows = sorted(
-                (r for r in trials
-                 if r["target_key"] == arm_key and r["concurrency"] == level),
-                key=lambda r: r["trial_number"])
+                (
+                    r
+                    for r in trials
+                    if r["target_key"] == arm_key and r["concurrency"] == level
+                ),
+                key=lambda r: r["trial_number"],
+            )
             if len(rows) != 5:
                 raise SystemExit(
-                    "expected 5 trials for arm=%s C=%d, found %d"
-                    % (arm_key, level, len(rows)))
+                    f"expected 5 trials for arm={arm_key} C={level}, found {len(rows)}"
+                )
             cells[(arm_key, level)] = rows
     if len(cells) * 5 != 60:
-        raise SystemExit("expected 60 trials total, found %d" % (len(cells) * 5))
+        raise SystemExit(f"expected 60 trials total, found {len(cells) * 5}")
     return cells
 
 
@@ -90,11 +105,15 @@ def cell_stats(rows, field):
 
 
 def arm_stats(cells, field):
-    return {(arm, level): cell_stats(cells[(arm, level)], field)
-            for arm, _, _, _ in ARMS for level in LEVELS}
+    return {
+        (arm, level): cell_stats(cells[(arm, level)], field)
+        for arm, _, _, _ in ARMS
+        for level in LEVELS
+    }
 
 
 # ---------------------------------------------------------------- scales
+
 
 def nice_ticks(data_max, target):
     if data_max <= 0:
@@ -107,21 +126,23 @@ def nice_ticks(data_max, target):
         if step >= step0:
             break
     top = math.ceil(data_max / step) * step
-    count = int(round(top / step))
+    count = round(top / step)
     return top, [step * k for k in range(count + 1)]
 
 
 def fmt_thousands(value):
-    return "{:,}".format(int(round(value)))
+    return f"{round(value):,}"
 
 
 # ---------------------------------------------------------------- drawing
 
+
 class Panel:
     """One plotting frame on a log2 x-scale (concurrency 1..64)."""
 
-    def __init__(self, x0, x1, top, bottom, ymax, ticks, tick_fmt,
-                 x_title, y_title, y_title_gap):
+    def __init__(
+        self, x0, x1, top, bottom, ymax, ticks, tick_fmt, x_title, y_title, y_title_gap
+    ):
         self.x0, self.x1 = x0, x1
         self.top, self.bottom = top, bottom
         self.ymax = ymax
@@ -150,28 +171,28 @@ class Panel:
             y = self.py(tick)
             if tick != 0:
                 parts.append(
-                    '<line class="grid" x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f"/>'
-                    % (self.x0, y, self.x1, y))
+                    f'<line class="grid" x1="{self.x0:.2f}" y1="{y:.2f}" x2="{self.x1:.2f}" y2="{y:.2f}"/>'
+                )
             parts.append(
-                '<text class="tick" x="%.2f" y="%.2f" text-anchor="end">%s</text>'
-                % (self.x0 - 8, y + 4, self.tick_fmt(tick)))
+                f'<text class="tick" x="{self.x0 - 8:.2f}" y="{y + 4:.2f}" text-anchor="end">{self.tick_fmt(tick)}</text>'
+            )
         parts.append(
-            '<line class="axis" x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f"/>'
-            % (self.x0, self.bottom, self.x1, self.bottom))
+            f'<line class="axis" x1="{self.x0:.2f}" y1="{self.bottom:.2f}" x2="{self.x1:.2f}" y2="{self.bottom:.2f}"/>'
+        )
         for level in LEVELS:
             parts.append(
-                '<text class="tick" x="%.2f" y="%.2f" text-anchor="middle">%d</text>'
-                % (self.px(level), self.bottom + 18, level))
+                f'<text class="tick" x="{self.px(level):.2f}" y="{self.bottom + 18:.2f}" text-anchor="middle">{level}</text>'
+            )
         parts.append(
-            '<text class="axtitle" x="%.2f" y="%.2f" text-anchor="middle">%s</text>'
-            % ((self.x0 + self.x1) / 2.0, self.bottom + 40, self.x_title))
+            f'<text class="axtitle" x="{(self.x0 + self.x1) / 2.0:.2f}" y="{self.bottom + 40:.2f}" text-anchor="middle">{self.x_title}</text>'
+        )
         if self.y_title:
             cx = self.x0 - self.y_title_gap
             cy = (self.top + self.bottom) / 2.0
             parts.append(
-                '<text class="axtitle" transform="rotate(-90 %.2f %.2f)" '
-                'x="%.2f" y="%.2f" text-anchor="middle">%s</text>'
-                % (cx, cy, cx, cy, self.y_title))
+                f'<text class="axtitle" transform="rotate(-90 {cx:.2f} {cy:.2f})" '
+                f'x="{cx:.2f}" y="{cy:.2f}" text-anchor="middle">{self.y_title}</text>'
+            )
         return "".join(parts)
 
     def scatter(self, stats, arm_index):
@@ -184,41 +205,46 @@ class Panel:
             for value in values:
                 x = self.px(level) + sign * rand.uniform(6.0, 22.0)
                 parts.append(
-                    '<circle class="pt %s" cx="%.2f" cy="%.2f" r="4"/>'
-                    % (css, x, self.py(value)))
+                    f'<circle class="pt {css}" cx="{x:.2f}" cy="{self.py(value):.2f}" r="4"/>'
+                )
         return "".join(parts)
 
     def mean_line(self, stats, arm_index):
         arm_key, _, css, _ = ARMS[arm_index]
         pts = " ".join(
-            "%.2f,%.2f" % (self.px(level), self.py(stats[(arm_key, level)][1]))
-            for level in LEVELS)
-        return ('<polyline class="line %s" points="%s"/>' % (css, pts))
+            f"{self.px(level):.2f},{self.py(stats[(arm_key, level)][1]):.2f}"
+            for level in LEVELS
+        )
+        return f'<polyline class="line {css}" points="{pts}"/>'
 
     def ci_band(self, stats, arm_index):
         arm_key, _, css, _ = ARMS[arm_index]
         upper = " ".join(
-            "%.2f,%.2f" % (self.px(level), self.py(stats[(arm_key, level)][2][1]))
-            for level in LEVELS)
+            f"{self.px(level):.2f},{self.py(stats[(arm_key, level)][2][1]):.2f}"
+            for level in LEVELS
+        )
         lower = " ".join(
-            "%.2f,%.2f" % (self.px(level), self.py(stats[(arm_key, level)][2][0]))
-            for level in reversed(LEVELS))
-        return ('<polygon class="band %s" points="%s %s"/>' % (css, upper, lower))
+            f"{self.px(level):.2f},{self.py(stats[(arm_key, level)][2][0]):.2f}"
+            for level in reversed(LEVELS)
+        )
+        return f'<polygon class="band {css}" points="{upper} {lower}"/>'
 
     def value_labels(self, points):
         """points: list of (level, value, offset_y, text, x_shift)."""
         parts = []
         for level, value, dy, text, dx in points:
             parts.append(
-                '<text class="endlabel" x="%.2f" y="%.2f">%s</text>'
-                % (self.px(level) + dx, self.py(value) + dy, text))
+                f'<text class="endlabel" x="{self.px(level) + dx:.2f}" y="{self.py(value) + dy:.2f}">{text}</text>'
+            )
         return "".join(parts)
 
     def arm_layers(self, stats):
         """Bands, then mean lines, then dots, for both arms."""
-        return ("".join(self.ci_band(stats, i) for i in range(len(ARMS)))
-                + "".join(self.mean_line(stats, i) for i in range(len(ARMS)))
-                + "".join(self.scatter(stats, i) for i in range(len(ARMS))))
+        return (
+            "".join(self.ci_band(stats, i) for i in range(len(ARMS)))
+            + "".join(self.mean_line(stats, i) for i in range(len(ARMS)))
+            + "".join(self.scatter(stats, i) for i in range(len(ARMS)))
+        )
 
 
 def legend_row(items):
@@ -226,12 +252,10 @@ def legend_row(items):
     lx = 26
     for label, css in items:
         parts.append(
-            '<line class="line %s" x1="%d" y1="73" x2="%d" y2="73"/>'
-            % (css, lx, lx + 18))
-        parts.append(
-            '<circle class="pt %s" cx="%.2f" cy="73" r="4"/>' % (css, lx + 9))
-        parts.append(
-            '<text class="legend" x="%d" y="77">%s</text>' % (lx + 24, label))
+            f'<line class="line {css}" x1="{lx}" y1="73" x2="{lx + 18}" y2="73"/>'
+        )
+        parts.append(f'<circle class="pt {css}" cx="{lx + 9:.2f}" cy="73" r="4"/>')
+        parts.append(f'<text class="legend" x="{lx + 24}" y="77">{label}</text>')
         lx += 24 + int(len(label) * 6.4) + 34
     return "".join(parts)
 
@@ -268,8 +292,12 @@ ROLE_STATIC = {
     "subtitle": {"font-size": "12"},
     "legend": {"font-size": "12"},
     "endlabel": {"font-size": "11.5"},
-    "line": {"fill": "none", "stroke-width": "2", "stroke-linecap": "round",
-             "stroke-linejoin": "round"},
+    "line": {
+        "fill": "none",
+        "stroke-width": "2",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+    },
     "band": {"fill-opacity": "0.12", "stroke": "none"},
     "pt": {"stroke-width": "2"},
 }
@@ -296,10 +324,9 @@ def paint(body):
         attrs = {}
         for cls in classes:
             attrs.update(ROLE_STATIC.get(cls, {}))
-        attrs.update({prop: LIGHT[tok]
-                      for prop, tok in role_colors(classes).items()})
-        rendered = " ".join('%s="%s"' % (k, v) for k, v in sorted(attrs.items()))
-        return 'class="%s" %s' % (match.group(1), rendered)
+        attrs.update({prop: LIGHT[tok] for prop, tok in role_colors(classes).items()})
+        rendered = " ".join(f'{k}="{v}"' for k, v in sorted(attrs.items()))
+        return f'class="{match.group(1)}" {rendered}'
 
     return re.sub(r'class="([^"]+)"', repl, body), combos
 
@@ -311,37 +338,39 @@ def dark_rules(combos):
         if not colors:
             continue
         selector = "." + ".".join(classes)
-        decl = " ".join("%s: %s;" % (p, DARK[t]) for p, t in sorted(colors.items()))
-        rules.append("      %s { %s }" % (selector, decl))
+        decl = " ".join(f"{p}: {DARK[t]};" for p, t in sorted(colors.items()))
+        rules.append(f"      {selector} {{ {decl} }}")
     return rules
 
 
 def svg_shell(width, height, title, subtitle, body):
-    body = ('<rect class="surface" x="0" y="0" width="%d" height="%d"/>'
-            % (width, height)
-            + '<text class="title" x="26" y="30">%s</text>' % title
-            + '<text class="subtitle" x="26" y="50">%s</text>' % subtitle
-            + body)
+    body = (
+        f'<rect class="surface" x="0" y="0" width="{width}" height="{height}"/>'
+        + f'<text class="title" x="26" y="30">{title}</text>'
+        + f'<text class="subtitle" x="26" y="50">{subtitle}</text>'
+        + body
+    )
     body, combos = paint(body)
     parts = []
     parts.append('<?xml version="1.0" encoding="UTF-8"?>')
     parts.append(
-        '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
-        'viewBox="0 0 %d %d" role="img" aria-label="%s" font-family="%s">'
-        % (width, height, width, height, title, FONT_STACK))
-    parts.append('  <title>%s</title>' % title)
-    parts.append('  <desc>%s</desc>' % subtitle)
-    parts.append('  <style>')
-    parts.append('    @media (prefers-color-scheme: dark) {')
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" role="img" aria-label="{title}" font-family="{FONT_STACK}">'
+    )
+    parts.append(f"  <title>{title}</title>")
+    parts.append(f"  <desc>{subtitle}</desc>")
+    parts.append("  <style>")
+    parts.append("    @media (prefers-color-scheme: dark) {")
     parts.extend(dark_rules(combos))
-    parts.append('    }')
-    parts.append('  </style>')
-    parts.append('  ' + body.replace("><", ">\n  <"))
-    parts.append('</svg>')
+    parts.append("    }")
+    parts.append("  </style>")
+    parts.append("  " + body.replace("><", ">\n  <"))
+    parts.append("</svg>")
     return "\n".join(parts) + "\n"
 
 
 # ---------------------------------------------------------------- charts
+
 
 def build_throughput_chart(cells):
     stats = arm_stats(cells, "throughput_rps")
@@ -349,25 +378,39 @@ def build_throughput_chart(cells):
     ymax, ticks = nice_ticks(data_max, target=7)
 
     width, height = 760, 470
-    panel = Panel(72, width - 24, 100, height - 56, ymax, ticks,
-                  fmt_thousands, "Concurrency (virtual users)",
-                  "Throughput (requests/s)", 56)
+    panel = Panel(
+        72,
+        width - 24,
+        100,
+        height - 56,
+        ymax,
+        ticks,
+        fmt_thousands,
+        "Concurrency (virtual users)",
+        "Throughput (requests/s)",
+        56,
+    )
 
     direct_c64 = stats[("direct", 64)][1]
     ray_c64 = stats[("ray_ha", 64)][1]
     direct_c32 = stats[("direct", 32)][1]
-    labels = panel.value_labels([
-        (64, direct_c64, 4, fmt_thousands(direct_c64), 28),
-        (64, ray_c64, 4, fmt_thousands(ray_c64), 28),
-        (32, direct_c32, -12, fmt_thousands(direct_c32), -14),
-    ])
+    labels = panel.value_labels(
+        [
+            (64, direct_c64, 4, fmt_thousands(direct_c64), 28),
+            (64, ray_c64, 4, fmt_thousands(ray_c64), 28),
+            (32, direct_c32, -12, fmt_thousands(direct_c32), -14),
+        ]
+    )
     body = legend_row([(name, css) for _, name, css, _ in ARMS])
     body += panel.frame() + panel.arm_layers(stats) + labels
-    return svg_shell(width, height,
-                     "Throughput vs concurrency (GPU rerun, gblock1)",
-                     "Mean line with 95% CI band; points are individual trials"
-                     " (n=5 per arm per level)",
-                     body)
+    return svg_shell(
+        width,
+        height,
+        "Throughput vs concurrency (GPU rerun, gblock1)",
+        "Mean line with 95% CI band; points are individual trials"
+        " (n=5 per arm per level)",
+        body,
+    )
 
 
 def build_latency_chart(cells):
@@ -380,53 +423,96 @@ def build_latency_chart(cells):
     panel_w = 500
     gap = 96
     top = 132
-    p1 = Panel(64, 64 + panel_w, top, height - 56, ymax, ticks,
-               lambda v: "%d" % v, "Concurrency (virtual users)",
-               "p95 latency (ms)", 46)
-    p2 = Panel(64 + panel_w + gap, 64 + 2 * panel_w + gap, top, height - 56,
-               ymax, ticks, lambda v: "%d" % v,
-               "Concurrency (virtual users)", "p99 latency (ms)", 46)
+    p1 = Panel(
+        64,
+        64 + panel_w,
+        top,
+        height - 56,
+        ymax,
+        ticks,
+        lambda v: f"{int(v)}",
+        "Concurrency (virtual users)",
+        "p95 latency (ms)",
+        46,
+    )
+    p2 = Panel(
+        64 + panel_w + gap,
+        64 + 2 * panel_w + gap,
+        top,
+        height - 56,
+        ymax,
+        ticks,
+        lambda v: f"{int(v)}",
+        "Concurrency (virtual users)",
+        "p99 latency (ms)",
+        46,
+    )
 
     # Selective value labels: the C=64 endpoints per arm per panel (right of
     # the dots), plus Direct's p99 spike at C=32.
     def labels_for(panel, stats, spike=False):
-        points = [(64, stats[("direct", 64)][1], 4,
-                   "%.1f" % stats[("direct", 64)][1], 28),
-                  (64, stats[("ray_ha", 64)][1], 4,
-                   "%.1f" % stats[("ray_ha", 64)][1], 28)]
+        points = [
+            (
+                64,
+                stats[("direct", 64)][1],
+                4,
+                "{:.1f}".format(stats[("direct", 64)][1]),
+                28,
+            ),
+            (
+                64,
+                stats[("ray_ha", 64)][1],
+                4,
+                "{:.1f}".format(stats[("ray_ha", 64)][1]),
+                28,
+            ),
+        ]
         if spike:
-            points.append((32, stats[("direct", 32)][1], -12,
-                           "%.0f" % stats[("direct", 32)][1], -12))
+            points.append(
+                (
+                    32,
+                    stats[("direct", 32)][1],
+                    -12,
+                    "{:.0f}".format(stats[("direct", 32)][1]),
+                    -12,
+                )
+            )
         return panel.value_labels(points)
 
     body = legend_row([(name, css) for _, name, css, _ in ARMS])
-    body += ('<text class="ptitle" x="%.2f" y="116" text-anchor="middle">p95</text>'
-             % ((p1.x0 + p1.x1) / 2.0))
-    body += ('<text class="ptitle" x="%.2f" y="116" text-anchor="middle">p99</text>'
-             % ((p2.x0 + p2.x1) / 2.0))
-    body += (p1.frame() + p1.arm_layers(p95) + labels_for(p1, p95))
-    body += (p2.frame() + p2.arm_layers(p99) + labels_for(p2, p99, spike=True))
+    body += '<text class="ptitle" x="%.2f" y="116" text-anchor="middle">p95</text>' % (
+        (p1.x0 + p1.x1) / 2.0
+    )
+    body += '<text class="ptitle" x="%.2f" y="116" text-anchor="middle">p99</text>' % (
+        (p2.x0 + p2.x1) / 2.0
+    )
+    body += p1.frame() + p1.arm_layers(p95) + labels_for(p1, p95)
+    body += p2.frame() + p2.arm_layers(p99) + labels_for(p2, p99, spike=True)
 
-    return svg_shell(width, height,
-                     "Tail latency vs concurrency (p95 and p99, GPU rerun, gblock1)",
-                     "Mean lines with 95% CI bands; points are individual trials"
-                     " (n=5 per arm per level)",
-                     body)
+    return svg_shell(
+        width,
+        height,
+        "Tail latency vs concurrency (p95 and p99, GPU rerun, gblock1)",
+        "Mean lines with 95% CI bands; points are individual trials"
+        " (n=5 per arm per level)",
+        body,
+    )
 
 
 def write_file(path, svg):
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(svg)
-    print("[OK] wrote %s" % path)
+    print(f"[OK] wrote {path}")
 
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Generate the Phase 3 GPU rerun SVG charts.")
-    ap.add_argument("--data", required=True,
-                    help="path to phase3-raw.json (60 trial records)")
-    ap.add_argument("--output-throughput",
-                    default=DEFAULT_OUTPUTS["throughput"])
+        description="Generate the Phase 3 GPU rerun SVG charts."
+    )
+    ap.add_argument(
+        "--data", required=True, help="path to phase3-raw.json (60 trial records)"
+    )
+    ap.add_argument("--output-throughput", default=DEFAULT_OUTPUTS["throughput"])
     ap.add_argument("--output-latency", default=DEFAULT_OUTPUTS["latency"])
     args = ap.parse_args()
 

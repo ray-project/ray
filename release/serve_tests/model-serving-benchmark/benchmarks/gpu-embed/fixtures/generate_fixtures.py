@@ -13,23 +13,52 @@ import uuid
 
 
 CATEGORIES = [
-    "fresh organic produce", "cold pressed fruit juice", "artisan sourdough bread",
-    "gluten free almond flour", "extra virgin olive oil", "whole bean espresso coffee",
-    "unsweetened oat milk", "aged white cheddar cheese", "grass fed beef ribeye steak",
-    "wild caught atlantic salmon", "organic baby spinach salad", "zero sugar greek yogurt",
-    "sparkling natural mineral water", "dark chocolate sea salt bar", "plant based protein bar"
+    "fresh organic produce",
+    "cold pressed fruit juice",
+    "artisan sourdough bread",
+    "gluten free almond flour",
+    "extra virgin olive oil",
+    "whole bean espresso coffee",
+    "unsweetened oat milk",
+    "aged white cheddar cheese",
+    "grass fed beef ribeye steak",
+    "wild caught atlantic salmon",
+    "organic baby spinach salad",
+    "zero sugar greek yogurt",
+    "sparkling natural mineral water",
+    "dark chocolate sea salt bar",
+    "plant based protein bar",
 ]
 
 ATTRIBUTES = [
-    "organic", "gluten-free", "vegan", "sugar-free", "non-gmo", "locally sourced",
-    "imported from italy", "family pack", "premium reserve", "freshly baked",
-    "cold-pressed", "low-sodium", "dairy-free", "keto-friendly", "fair-trade"
+    "organic",
+    "gluten-free",
+    "vegan",
+    "sugar-free",
+    "non-gmo",
+    "locally sourced",
+    "imported from italy",
+    "family pack",
+    "premium reserve",
+    "freshly baked",
+    "cold-pressed",
+    "low-sodium",
+    "dairy-free",
+    "keto-friendly",
+    "fair-trade",
 ]
 
 MODIFIERS = [
-    "500g bag", "1 liter bottle", "pack of 6", "single origin 250g", "sliced 400g",
-    "bulk savings 2kg", "snack size 50g", "chilled delivery ready to eat",
-    "sustainable eco packaging recyclable", "discounted offer fast delivery"
+    "500g bag",
+    "1 liter bottle",
+    "pack of 6",
+    "single origin 250g",
+    "sliced 400g",
+    "bulk savings 2kg",
+    "snack size 50g",
+    "chilled delivery ready to eat",
+    "sustainable eco packaging recyclable",
+    "discounted offer fast delivery",
 ]
 
 INTENT_TEMPLATES = [
@@ -42,7 +71,9 @@ INTENT_TEMPLATES = [
 ]
 
 
-def generate_queries(count: int = 2000, output_path: str = "fixtures/queries.jsonl") -> None:
+def generate_queries(
+    count: int = 2000, output_path: str = "fixtures/queries.jsonl"
+) -> None:
     dir_name = os.path.dirname(output_path)
     if dir_name:
         os.makedirs(dir_name, exist_ok=True)
@@ -58,7 +89,9 @@ def generate_queries(count: int = 2000, output_path: str = "fixtures/queries.jso
 
             # Occasionally append additional context to create realistic sequence lengths
             if random.random() < 0.3:
-                query_text += f" {random.choice(ATTRIBUTES)} {random.choice(CATEGORIES)}"
+                query_text += (
+                    f" {random.choice(ATTRIBUTES)} {random.choice(CATEGORIES)}"
+                )
 
             record = {
                 "id": str(uuid.uuid4()),

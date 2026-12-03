@@ -43,8 +43,8 @@ async def infer(request: Request) -> Response:
     try:
         payload = orjson.loads(raw)
         if not isinstance(payload, dict):
-            raise ValueError("Expected a JSON object")
-    except Exception as exc:
+            raise TypeError("Expected a JSON object")
+    except Exception as exc:  # noqa: BLE001
         return Response(
             orjson.dumps({"detail": f"Invalid JSON body: {exc}"}),
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -64,15 +64,20 @@ async def infer(request: Request) -> Response:
     preds = booster.predict(dmat)
     t2 = time.perf_counter()
 
-    body = orjson.dumps({
-        "request_id": payload.get("request_id"),
-        "prediction": float(preds[0]),
-        "total_latency_ms": round((t2 - t0) * 1000.0, 3),
-        "model_latency_ms": round((t2 - t1) * 1000.0, 3),
-    })
+    body = orjson.dumps(
+        {
+            "request_id": payload.get("request_id"),
+            "prediction": float(preds[0]),
+            "total_latency_ms": round((t2 - t0) * 1000.0, 3),
+            "model_latency_ms": round((t2 - t1) * 1000.0, 3),
+        }
+    )
     return Response(body, media_type="application/json")
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("direct_app:app", host="0.0.0.0", port=8000, workers=1, access_log=False)
+
+    uvicorn.run(
+        "direct_app:app", host="0.0.0.0", port=8000, workers=1, access_log=False
+    )

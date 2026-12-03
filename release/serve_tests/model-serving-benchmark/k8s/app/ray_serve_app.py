@@ -18,8 +18,12 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 _READINESS_RESP = Response(b'{"status":"ok"}', media_type="application/json")
-_NOT_FOUND_RESP = Response(b'{"detail":"Not Found"}', status_code=404, media_type="application/json")
-_METHOD_NOT_ALLOWED_RESP = Response(b'{"detail":"Method Not Allowed"}', status_code=405, media_type="application/json")
+_NOT_FOUND_RESP = Response(
+    b'{"detail":"Not Found"}', status_code=404, media_type="application/json"
+)
+_METHOD_NOT_ALLOWED_RESP = Response(
+    b'{"detail":"Method Not Allowed"}', status_code=405, media_type="application/json"
+)
 
 
 @serve.deployment(
@@ -30,6 +34,7 @@ _METHOD_NOT_ALLOWED_RESP = Response(b'{"detail":"Method Not Allowed"}', status_c
 class XGBoostDeployment:
     def __init__(self) -> None:
         import xgboost as xgb
+
         self._xgb = xgb
 
         model_path = os.environ.get("MODEL_PATH", "/models/model.json")
@@ -73,8 +78,8 @@ class XGBoostDeployment:
         try:
             payload = orjson.loads(raw)
             if not isinstance(payload, dict):
-                raise ValueError("Expected a JSON object")
-        except Exception as exc:
+                raise TypeError("Expected a JSON object")
+        except Exception as exc:  # noqa: BLE001
             return Response(
                 orjson.dumps({"detail": f"Invalid JSON body: {exc}"}),
                 status_code=400,
@@ -94,12 +99,14 @@ class XGBoostDeployment:
         preds = self.booster.predict(dmat)
         t2 = time.perf_counter()
 
-        body = orjson.dumps({
-            "request_id": payload.get("request_id"),
-            "prediction": float(preds[0]),
-            "total_latency_ms": round((t2 - t0) * 1000.0, 3),
-            "model_latency_ms": round((t2 - t1) * 1000.0, 3),
-        })
+        body = orjson.dumps(
+            {
+                "request_id": payload.get("request_id"),
+                "prediction": float(preds[0]),
+                "total_latency_ms": round((t2 - t0) * 1000.0, 3),
+                "model_latency_ms": round((t2 - t1) * 1000.0, 3),
+            }
+        )
         t3 = time.perf_counter()
 
         total_ms = (t3 - t0) * 1000.0

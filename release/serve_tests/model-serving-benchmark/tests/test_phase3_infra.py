@@ -4,8 +4,10 @@ from pathlib import Path
 
 INFRA = Path(__file__).parents[1] / "infra/phase3-gpu-rerun"
 
+
 def load_config():
     return yaml.safe_load((INFRA / "eksctl-cluster.yaml").read_text())
+
 
 def test_cluster_identity():
     c = load_config()
@@ -13,6 +15,7 @@ def test_cluster_identity():
     assert c["metadata"]["region"] == "us-west-2"
     assert c["metadata"]["version"] == "1.34"
     assert c["availabilityZones"] == ["us-west-2a", "us-west-2b"]
+
 
 def test_nodegroups():
     c = load_config()
@@ -32,6 +35,7 @@ def test_nodegroups():
         assert groups[name]["labels"]["bench-role"] == "gpu"
     assert groups["gpu-w1"]["labels"]["bench-slot"] == "gpu1"
     assert groups["gpu-w2"]["labels"]["bench-slot"] == "gpu2"
+
 
 def test_device_plugin_manifest():
     d = yaml.safe_load((INFRA / "nvidia-device-plugin.yaml").read_text())
