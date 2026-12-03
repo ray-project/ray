@@ -81,6 +81,17 @@ class TestReadImages:
         ds = ray.data.read_images("example://image-datasets/different-modes", mode=mode)
         assert all([record["image"].shape == expected_shape for record in ds.take()])
 
+    def test_animated_gif_first_frame(self, ray_start_regular_shared, tmp_path):
+        gif_path = tmp_path / "animated.gif"
+        first_frame = Image.new("RGB", (2, 2), "red")
+        second_frame = Image.new("RGB", (2, 2), "blue")
+        first_frame.save(gif_path, save_all=True, append_images=[second_frame])
+        with Image.open(gif_path) as gif:
+            assert gif.n_frames == 2
+
+        (row,) = ray.data.read_images(str(gif_path), mode="RGB").take_all()
+        np.testing.assert_array_equal(row["image"], np.asarray(first_frame))
+
     def test_e2e_prediction(self, shutdown_only):
         import torch
         from torchvision import transforms

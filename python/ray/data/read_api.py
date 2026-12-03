@@ -2167,6 +2167,9 @@ def read_images(
 
     The column name defaults to "image".
 
+    Each animated GIF produces one row with only its first frame.
+    Set ``mode="RGB"`` to convert that frame to RGB pixels.
+
     Examples:
         >>> import ray
         >>> path = "s3://anonymous@ray-example-data/batoidea/JPEGImages/"
