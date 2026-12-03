@@ -196,7 +196,8 @@ TEST_F(RedisStoreClientTest, BasicSimple) {
 
 TEST_F(RedisStoreClientTest, AsyncMultiGetWithDuplicateKeysCompletes) {
   // A key listed twice in one request must not stall that request or the later
-  // requests on the same key.
+  // requests on the same key. The put is issued first, so the request usually
+  // takes the queued path.
   std::atomic<int> callbacks{0};
   store_client_->AsyncPut("T",
                           "dup",
@@ -225,6 +226,20 @@ TEST_F(RedisStoreClientTest, AsyncMultiGetWithDuplicateKeysCompletes) {
                            },
                            *io_service_pool_->Get()});
   ASSERT_TRUE(WaitForCondition([&callbacks]() { return callbacks == 3; }, 5000));
+}
+
+TEST_F(RedisStoreClientTest, AsyncMultiGetWithDuplicateIdleKeysCompletes) {
+  // No request is in flight for the key, so this covers the immediate-send path.
+  std::atomic<int> callbacks{0};
+  store_client_->AsyncMultiGet(
+      "T",
+      {"idle", "idle"},
+      {[&callbacks](absl::flat_hash_map<std::string, std::string> m) {
+         ASSERT_TRUE(m.empty());
+         callbacks++;
+       },
+       *io_service_pool_->Get()});
+  ASSERT_TRUE(WaitForCondition([&callbacks]() { return callbacks == 1; }, 5000));
 }
 
 TEST_F(RedisStoreClientTest, Complicated) {
