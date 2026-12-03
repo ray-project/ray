@@ -58,7 +58,9 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     manifest_from_scan_tasks,
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    filter_fields,
     scan_projection,
+    with_fields,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileIndexer,
@@ -242,9 +244,6 @@ class IcebergFileIndexer(FileIndexer):
     ) -> Optional["Schema"]:
         """The columns the read returns plus those its filters use, which
         ``ArrowScan`` decodes too; ``None`` for ``count()`` or no column."""
-        from pyiceberg.expressions.visitors import bind, extract_field_ids
-        from pyiceberg.schema import Schema, prune_columns
-
         if projected_columns == []:
             # ``count()`` sizes whole files: at zero, one task would get them all.
             return None
@@ -254,23 +253,18 @@ class IcebergFileIndexer(FileIndexer):
                 *projected_columns, case_sensitive=scan.case_sensitive
             )
         schema = self._table_metadata.schema()
-        names = get_column_references(predicate) if predicate is not None else []
-        filter_ids = extract_field_ids(
-            bind(schema, self._row_filter, case_sensitive=scan.case_sensitive)
-        ) | {
-            schema.find_field(name, case_sensitive=scan.case_sensitive).field_id
-            for name in names
-        }
-        read_ids = {field.field_id for field in projection.fields}
-        extra = [
-            field
-            for field in prune_columns(schema, filter_ids).fields
-            if field.field_id not in read_ids
-        ]
-        if not extra:
-            # No column at all sizes whole files too, as ``count()`` does.
-            return projection if projection.fields else None
-        return Schema(*projection.fields, *extra, schema_id=projection.schema_id)
+        fields = filter_fields(
+            schema, self._row_filter, case_sensitive=scan.case_sensitive
+        )
+        if predicate is not None:
+            # The reader decodes the pushed predicate's columns too.
+            fields += [
+                schema.find_field(name, case_sensitive=scan.case_sensitive)
+                for name in get_column_references(predicate)
+            ]
+        decoded = with_fields(projection, fields)
+        # No column at all sizes whole files too, as ``count()`` does.
+        return decoded if decoded.fields else None
 
     def _sampled_bytes_per_row(
         self, projection: Optional["Schema"], tasks: List["FileScanTask"]
