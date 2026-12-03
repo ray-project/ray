@@ -722,11 +722,11 @@ class _HiveOrcFileReader(OrcFileReader):
                 projection[field.name] = pds.field(index)
         # A reader can scan fragments concurrently. Keep schema and kwargs local.
         kwargs: Dict[str, Any] = dict(scanner_kwargs)
-        kwargs.update(columns=projection)
+        # The physical scan doesn't yet expose the Hive names used by predicates.
+        kwargs.update(columns=projection, filter=None)
         scanner = fragment.scanner(schema=pa.schema(fields), **kwargs)
         for tagged in scanner.scan_batches():
             table = pa.Table.from_batches([tagged.record_batch])
-            # The physical scan doesn't yet expose the Hive names used by predicates.
             if self._predicate is not None:
                 table = ArrowBlockAccessor(table).filter(self._predicate)
             yield table
