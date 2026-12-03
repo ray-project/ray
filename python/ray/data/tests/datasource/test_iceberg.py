@@ -3939,32 +3939,31 @@ class TestIcebergDatasourceV2:
 
     def test_listing_sizes_a_renamed_column_from_its_footer(self):
         """A column the files store under an old name is found by its field id."""
-
-        def sizes(column):
-            # A row filter keeps every file on ``ArrowScan``, renamed or not.
-            chunks = self._listed_chunks([column], row_filter=pyi_expr.NotNull("col_a"))
-            return {
-                path: (chunk.size_bytes, chunk.peak_decoded_memory_bytes)
-                for path, chunk in chunks.items()
-            }
-
-        before = sizes("col_b")
+        # A row filter keeps every file on ``ArrowScan``, renamed or not.
+        row_filter = pyi_expr.NotNull("col_a")
+        before = self._listed_chunks(["col_b"], row_filter=row_filter)
         table = self._load_table()
         table.update_schema().rename_column("col_b", "col_b_renamed").commit()
 
-        assert sizes("col_b_renamed") == before
+        assert self._listed_chunks(["col_b_renamed"], row_filter=row_filter) == before
 
     def test_read_unit_requests_the_memory_its_files_take(self):
         """A packed read unit carries its files' summed decode memory to its task."""
         from ray.data._internal.datasource_v2.common.online_bin_packer import (
             OnlineBinPacker,
         )
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
         from ray.data.block import CONSUMER_MEMORY_BYTES_METADATA_KEY
 
+        manifests = list(
+            self._indexer(reads_footers=True).list_files(
+                None, filesystem=None, projected_columns=["col_a"]
+            )
+        )
         packer = OnlineBinPacker(max_bin_bytes=1 << 30)
-        for manifest in self._indexer(reads_footers=True).list_files(
-            None, filesystem=None, projected_columns=["col_a"]
-        ):
+        for manifest in manifests:
             packer.add_input(manifest)
         packer.finalize()
         (read_unit,) = [
@@ -3973,8 +3972,9 @@ class TestIcebergDatasourceV2:
 
         metadata = read_unit.as_block().schema.metadata
         memory = sum(
-            chunk.peak_decoded_memory_bytes
-            for chunk in self._listed_chunks(["col_a"]).values()
+            FileChunk.from_metadata(chunk).peak_decoded_memory_bytes
+            for manifest in manifests
+            for chunk in manifest.file_chunk_metadatas
         )
         assert int(metadata[CONSUMER_MEMORY_BYTES_METADATA_KEY]) == memory
 
