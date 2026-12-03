@@ -118,6 +118,8 @@ def test_lost_re_push_retries_the_same_plan():
     tracker.register_task_submission("seed", [])
     push_ids = _emit_and_push(tracker, "seed", num_outputs=2)
     _, plan_id = tracker.register_task_failed(push_ids[1])
+    # The seed re-runs for the plan, the way the executor reports it.
+    tracker.register_task_submission("seed", [], plan_id)
     tracker.register_block_queued("seed", 1, plan_id)
     tracker.register_task_submission(
         push_ids[1],

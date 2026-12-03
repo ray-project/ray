@@ -253,9 +253,9 @@ class ExternalConsumerTasks:
         """Apply one event to ``_registered_tasks`` and to ``lineage_tracker``, if
         there is one. Executor thread only.
 
-        A submitted task is recorded in the tracker as a child of the task that
-        produced its block. A completed one is completed in the tracker, which
-        garbage collects it. An abandoned one is dropped without telling the
+        A submitted task is registered in the tracker as a child of the task that
+        produced its block. A completed one is registered as complete in the tracker, and
+        can be garbage collected. An abandoned one is dropped without telling the
         tracker.
 
         Args:

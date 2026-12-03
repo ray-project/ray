@@ -115,7 +115,12 @@ def test_reproduced_block_resubmits_under_its_stamp():
     external_tasks.report_lost_input(handle, _lost_error())
     [lost] = external_tasks.update_lineage(tracker)
     _, plan_id = tracker.register_task_failed(lost.lineage_task_id)
+    # The seed re-runs for the plan, the way the executor reports it.
+    tracker.register_task_submission("seed", [], plan_id)
     tracker.register_block_queued("seed", 0, plan_id)
+    tracker.register_task_complete(
+        "seed", num_outputs=1, reconstruction_plan_id=plan_id
+    )
 
     reproduced = _ref("seed/block0-retry")
     stamp = ReconstructionStamp(lost.lineage_task_id, frozenset({plan_id}))
