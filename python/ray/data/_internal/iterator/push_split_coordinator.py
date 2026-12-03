@@ -51,7 +51,6 @@ consumer replacement.
 
 import collections
 import logging
-import os
 import queue as queue_module
 import threading
 import time
@@ -78,10 +77,6 @@ BLOCKED_CLIENT_WARN_TIMEOUT = 30
 # consumer's PushBasedDataIterator builds it and registers it with the
 # coordinator, which sends it with every delivery.
 ReceiverKey = str
-
-# Set to 0 to push without tracking, as #66466 did. Untracked pushes aren't
-# covered by lineage reconstruction.
-_TRACK_PUSHES = os.environ.get("RAY_DATA_PUSH_SPLIT_TRACK_PUSHES", "1") == "1"
 
 
 @dataclass
@@ -576,7 +571,7 @@ class PushSplitCoordinator:
                     self._current_executor = ds._create_executor()
                     self._external_consumer_tasks = (
                         self._current_executor.enable_external_consumer_tasks()
-                        if _TRACK_PUSHES
+                        if self._data_context.enable_ray_data_reconstruction
                         else None
                     )
                     self._output_iterator = ds._build_bundle_iterator(
