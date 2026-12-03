@@ -21,9 +21,9 @@ __all__ = [
 class DeriveListFilesPushdown(Rule):
     """Sync each ``ListFiles``' listing constraints from its consuming scanner.
 
-    Listing-time prune (predicate / projected columns / limit) is only sound if
-    it is no stronger than what the downstream ``ReadFiles`` applies. This rule
-    derives that state from the scanner once, after the optimize loop, instead
+    Listing constraints must preserve what the downstream ``ReadFiles`` and
+    any retained ``Filter`` return. This rule derives the accepted constraints
+    from the scanner once, after the optimize loop, instead
     of having every pushdown rule mirror onto ``ListFiles``. Non-``ReadFiles``
     consumers clear the constraints -- unless the ``ListFiles`` says
     ``pushdown_is_final``, which is how a rule that rewrote the consumer keeps
@@ -41,8 +41,8 @@ class DeriveListFilesPushdown(Rule):
             if not any(isinstance(input_op, ListFiles) for input_op in inputs):
                 return node
 
-            # ``ReadFiles`` is the only consumer that applies these constraints
-            # downstream; for anything else they must be dropped.
+            # ``ReadFiles`` supplies the scanner's accepted constraints;
+            # for any other consumer they must be dropped.
             scanner = node.scanner if isinstance(node, ReadFiles) else None
             pushdown = derive_list_files_pushdown(scanner)
 

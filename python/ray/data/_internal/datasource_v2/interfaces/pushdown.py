@@ -55,6 +55,25 @@ class SupportsFilterPushdown(ABC):
         """
         return None
 
+    def push_prune_predicate(self, predicate: "Expr") -> "Scanner":
+        """Let listing skip data that can't match ``predicate``, without applying it.
+
+        For conjuncts a ``Filter`` above the read keeps, such as an ``OR`` over
+        partition and data columns. The default declines.
+
+        Args:
+            predicate: Condition the retained ``Filter`` evaluates after the read.
+
+        Returns:
+            A scanner carrying the accepted pruning condition, or this scanner
+            if no part of the condition is accepted.
+        """
+        return self  # type: ignore[return-value]
+
+    def pushed_prune_predicate(self) -> Optional["Expr"]:
+        """The predicate :meth:`push_prune_predicate` accepted, if any."""
+        return None
+
 
 @DeveloperAPI
 @dataclass(frozen=True)

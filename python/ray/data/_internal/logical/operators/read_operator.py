@@ -444,12 +444,6 @@ class ReadFiles(
         # columns: partition-only, data-only, and mixed (bindable by neither).
         split = _split_predicate_by_columns(predicate_expr, partition_cols)
 
-        if split.data_predicate is None and split.partition_predicate is None:
-            # Entire predicate is residual (e.g. a single mixed-column
-            # ``OR``); nothing safe to push. Returning ``self`` tells
-            # ``PredicatePushdown`` to keep the ``Filter`` above us.
-            return self
-
         new_scanner = self.scanner
         # Only an ``AND`` chain is splittable: each conjunct must hold on its
         # own, so where each one is applied doesn't change the result.
@@ -467,6 +461,9 @@ class ReadFiles(
                 # above the read, and only the partition ones move.
                 declined = split.data_predicate
             residual_unpushed = combine_predicates(residual_unpushed, declined)
+        if split.residual_predicate is not None and pushes_filters:
+            # Mixed conjuncts stay in the ``Filter``; listing may still prune by them.
+            new_scanner = new_scanner.push_prune_predicate(split.residual_predicate)
 
         if new_scanner is self.scanner:
             # Nothing was pushed (e.g. a data-only predicate on a scanner that

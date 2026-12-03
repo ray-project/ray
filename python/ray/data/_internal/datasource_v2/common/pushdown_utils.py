@@ -78,6 +78,9 @@ def derive_list_files_pushdown(
             # path), where listing still must not stop early: failing safe
             # costs a footer sweep, failing open loses rows.
             limit = None
+    if isinstance(scanner, SupportsFilterPushdown):
+        # Conjuncts a ``Filter`` above the read applies; listing only prunes.
+        predicate = combine_predicates(predicate, scanner.pushed_prune_predicate())
     return ListFilesPushdown(
         predicate=predicate,
         projected_columns=projected_columns,
