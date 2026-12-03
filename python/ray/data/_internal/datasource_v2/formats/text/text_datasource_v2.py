@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from typing import TYPE_CHECKING, Iterable, List, Literal, Optional, Union
 
 import numpy as np
@@ -187,9 +186,6 @@ class TextDatasourceV2(FileDataSourceV2):
     ) -> Optional[FilePartitioner]:
         if hints is None:
             return None
-        if DataContext.get_current().execution_options.preserve_order:
-            # One bucket fills in listing order; several deal files round-robin.
-            hints = dataclasses.replace(hints, num_buckets=1)
         return RoundRobinPartitioner(_OnDiskSizeEstimator(), hints=hints)
 
     @property

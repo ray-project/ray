@@ -18,7 +18,6 @@ shared:
 
 from __future__ import annotations
 
-import dataclasses
 from typing import TYPE_CHECKING, List, Literal, Optional, Union
 
 import pyarrow as pa
@@ -164,10 +163,6 @@ class LineChunkableDatasourceV2(FileDataSourceV2):
     ) -> Optional[FilePartitioner]:
         if hints is None:
             return None
-        if DataContext.get_current().execution_options.preserve_order:
-            # A single bucket fills in listing order, so read tasks keep each
-            # file's chunks in order instead of dealing them round-robin.
-            hints = dataclasses.replace(hints, num_buckets=1)
         return RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
 
     @property

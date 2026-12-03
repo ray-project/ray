@@ -8643,13 +8643,14 @@ class Dataset:
 
         record_operators_usage(self._logical_plan.dag)
 
+        # Enforce ordering for plans that require it (Zip, Sort). Do this before
+        # planning: planners read it, e.g. ListFiles sorts nested listings.
+        if preserve_order or self._logical_plan.require_preserve_order():
+            executor._options.preserve_order = True
+
         physical_plan, callbacks = get_execution_plan(self._logical_plan)
         dag = physical_plan.dag
         stats = self._initial_stats()
-
-        # Enforce ordering for plans that require it (Zip, Sort).
-        if preserve_order or self._logical_plan.require_preserve_order():
-            executor._options.preserve_order = True
 
         return executor.execute(dag, initial_stats=stats, callbacks=callbacks)
 
