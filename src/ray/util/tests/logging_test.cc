@@ -591,6 +591,54 @@ TEST_P(SignalActionTest, TestReinitDoesNotChainAbslHandlerToItself) {
   ::testing::FLAGS_gtest_death_test_style = saved_style;
 }
 
+static void RunReinitThenLaterHandlerRestoresAbsl(int signal_num) {
+  ray::RayLog::UninstallSignalAction();
+  ResetSignalToDefault(signal_num);
+
+  ray::RayLog::InstallFailureSignalHandler(nullptr);
+
+  // A later handler takes over the signal and remembers absl's handler.
+  struct sigaction later;
+  memset(&later, 0, sizeof(later));
+  sigemptyset(&later.sa_mask);
+  later.sa_handler = DummySignalHandler;
+  struct sigaction absl_action;
+  memset(&absl_action, 0, sizeof(absl_action));
+  RAY_CHECK(sigaction(signal_num, &later, &absl_action) == 0);
+
+  // ray.shutdown() leaves it in place; ray.init() runs again and must leave it
+  // in place too.
+  ray::RayLog::UninstallSignalAction();
+  ray::RayLog::InstallFailureSignalHandler(nullptr);
+
+  // The later handler uninstalls itself while Ray is running, handing the signal
+  // back to absl. The next ray.shutdown() must then restore the default.
+  RAY_CHECK(sigaction(signal_num, &absl_action, NULL) == 0);
+  ray::RayLog::UninstallSignalAction();
+
+  struct sigaction after_uninstall;
+  memset(&after_uninstall, 0, sizeof(after_uninstall));
+  RAY_CHECK(sigaction(signal_num, NULL, &after_uninstall) == 0);
+  if ((after_uninstall.sa_flags & SA_SIGINFO) != 0 ||
+      after_uninstall.sa_handler != SIG_DFL) {
+    _exit(1);
+  }
+  _exit(0);
+}
+
+// A handler that owned a signal across ray.shutdown() / ray.init() and later gives
+// it back to absl's handler: Ray's next shutdown must not leave absl's handler
+// installed.
+TEST_P(SignalActionTest, TestShutdownAfterLaterHandlerRestoresAbsl) {
+  const int signal_num = GetParam();
+  const std::string saved_style = ::testing::FLAGS_gtest_death_test_style;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(RunReinitThenLaterHandlerRestoresAbsl(signal_num),
+              ::testing::ExitedWithCode(0),
+              "");
+  ::testing::FLAGS_gtest_death_test_style = saved_style;
+}
+
 INSTANTIATE_TEST_SUITE_P(PrintLogTest,
                          SignalActionTest,
                          ::testing::Values(SIGSEGV, SIGBUS, SIGTRAP));

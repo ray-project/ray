@@ -648,8 +648,11 @@ void RayLog::ReinstallAbslSignalActions() {
       // handler; either way it is not ours to replace.
       RAY_LOG(DEBUG) << "Not reinstalling handler for signal " << entry.signal_num
                      << "; it is owned by another handler.";
-      continue;
     }
+    // Track every signal, including ones owned by someone else: if that owner
+    // later uninstalls itself and puts absl's handler back, UninstallSignalAction
+    // must still restore the pre-absl disposition. If the owner is still there at
+    // that point, UninstallSignalAction leaves it alone as usual.
     saved_signal_actions_.push_back(entry);
   }
 }

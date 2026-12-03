@@ -436,8 +436,10 @@ class RayLog {
   /// and InstallFailureSignalHandler uses ReinstallAbslSignalActions instead.
   static bool absl_handler_may_be_chained_;
   /// Put absl's handler back on each failure signal whose disposition is still
-  /// the one absl originally chained to, and record those in
-  /// saved_signal_actions_. Signals owned by another handler are left alone.
+  /// the one absl originally chained to. Signals owned by another handler are
+  /// left alone. All signals are recorded in saved_signal_actions_ so that
+  /// UninstallSignalAction can still restore one whose owner later hands it back
+  /// to absl.
   static void ReinstallAbslSignalActions();
 #endif
   /// Whether emit json logs.
