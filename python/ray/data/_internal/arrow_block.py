@@ -310,8 +310,16 @@ class ArrowBlockAccessor(TableBlockAccessor):
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "ArrowBlockAccessor":
-        reader = pyarrow.ipc.open_stream(data)
-        return cls(reader.read_all())
+        # Only reached for user-supplied Arrow IPC bytes (``from_arrow(bytes)``,
+        # ``from_arrow_refs``); Ray moves its own blocks as tables. Decode with
+        # the forbid flag set so a stream declaring a pickled-object column is
+        # refused before any row exists.
+        from ray.data._internal.untrusted_unpickling import (
+            forbid_untrusted_unpickling,
+        )
+
+        with forbid_untrusted_unpickling():
+            return cls(pyarrow.ipc.open_stream(data).read_all())
 
     @staticmethod
     def _build_tensor_row(row: ArrowRow, row_idx: int, col_name: str) -> np.ndarray:
