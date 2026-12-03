@@ -201,9 +201,9 @@ class IcebergFileIndexer(FileIndexer):
         file. ``projected_columns`` and the row filter's columns size each row
         from ``column_sizes``, or with ``reads_footers`` every Parquet file as
         its rows times the most bytes per row in a few sampled footers.
-        ``limit`` is applied by the
-        reader; stopping listing early from Iceberg's per-file row counts is a
-        follow-up. The other arguments don't apply and are ignored.
+        ``limit`` is applied by the reader; stopping listing early from
+        Iceberg's per-file row counts is a follow-up. The other arguments don't
+        apply and are ignored.
         """
         scan = self._data_scan()
         decoded = self._decoded_projection(scan, projected_columns)
