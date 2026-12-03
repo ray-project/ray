@@ -1,4 +1,12 @@
-# Review instructions: datasources (v1 internal — DEPRECATED)
+## Component Design Principles
+
+- **Owns:** legacy read implementations, kept working until their DSv2
+  replacement lands. It also hosts the built-in datasink implementations,
+  which are not deprecated (see `python/ray/data/datasource/REVIEW.md`).
+- **Lives by:** the design is frozen. No new patterns or capabilities are
+  added here; changes are fixes.
+
+## Review instructions: datasources (v1 internal — DEPRECATED)
 
 Checks for changes under `python/ray/data/_internal/datasource/` (legacy v1
 read/write implementations), in addition to `python/ray/data/REVIEW.md`.
