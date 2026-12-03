@@ -727,7 +727,6 @@ class _HiveOrcFileReader(OrcFileReader):
         scanner = fragment.scanner(schema=pa.schema(fields), **kwargs)
         for tagged in scanner.scan_batches():
             table = pa.Table.from_batches([tagged.record_batch])
-            raise_on_pickle_object_columns(table)
             if self._predicate is not None:
                 table = ArrowBlockAccessor(table).filter(self._predicate)
             yield table
