@@ -474,8 +474,8 @@ def test_repartition_with_sort_produces_sorted_partitions(
 def test_reduce_peak_memory_multipliers(ray_start_regular_shared_2_cpus, use_disk):
     """Sorted reduces request 3x their input (sort_by materializes a sorted
     copy on top of the concatenated shards); plain concat reduces keep the
-    2x default; join reduces request 3x (4x on disk). ``isinstance`` doubles
-    as the flag routing check."""
+    2x default; join reduces request 4x. ``isinstance`` doubles as the flag
+    routing check."""
     reduce_cls = DiskHashShuffleReduceOp if use_disk else ShuffleReduceOp
 
     sorted_dag = get_execution_plan(
@@ -502,7 +502,7 @@ def test_reduce_peak_memory_multipliers(ray_start_regular_shared_2_cpus, use_dis
         ._logical_plan
     )[0].dag
     assert isinstance(join_dag, reduce_cls)
-    assert join_dag._peak_memory_multiplier == (4 if use_disk else 3)
+    assert join_dag._peak_memory_multiplier == 4
 
 
 def test_get_shard_batch_no_timeout(ray_start_regular_shared_2_cpus):

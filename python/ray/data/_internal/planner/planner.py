@@ -148,11 +148,11 @@ def plan_count_op(logical_op, physical_children, data_context):
 
 # A join reduce task holds both sides' shards, the joined output, and Polars'
 # working copies, so it needs more than the 2x default
-# (SHUFFLE_PEAK_MEMORY_MULTIPLIER). At SF1000 with full-width rows, in-memory
-# reduces used up to 1.4x their 2x request and disk reduces up to 1.2x their 3x
-# request. The memory monitor then killed them.
-_JOIN_REDUCE_PEAK_MEMORY_MULTIPLIER = 3
-_DISK_JOIN_REDUCE_PEAK_MEMORY_MULTIPLIER = 4
+# (SHUFFLE_PEAK_MEMORY_MULTIPLIER). At SF1000 with full-width rows, reduces
+# used up to 1.4x a 2x request and 1.2x a 3x request, and the memory monitor
+# killed them. At 3x, in-memory reduces stayed under their request, but their
+# shards in the object store still pushed nodes over the kill threshold.
+_JOIN_REDUCE_PEAK_MEMORY_MULTIPLIER = 4
 
 
 def _join_output_partitioning(
@@ -231,11 +231,6 @@ def _plan_join_shuffle_v2(
         left_schema=logical_op.input_dependencies[0].infer_schema(),
         right_schema=logical_op.input_dependencies[1].infer_schema(),
     )
-    peak_memory_multiplier = (
-        _DISK_JOIN_REDUCE_PEAK_MEMORY_MULTIPLIER
-        if data_context.use_disk_based_hash_shuffle
-        else _JOIN_REDUCE_PEAK_MEMORY_MULTIPLIER
-    )
     return reduce_cls(
         [left_map, right_map],
         data_context,
@@ -250,7 +245,7 @@ def _plan_join_shuffle_v2(
             num_partitions,
             has_condition_keys=bool(logical_op.left_condition_key_columns),
         ),
-        peak_memory_multiplier=peak_memory_multiplier,
+        peak_memory_multiplier=_JOIN_REDUCE_PEAK_MEMORY_MULTIPLIER,
     )
 
 
