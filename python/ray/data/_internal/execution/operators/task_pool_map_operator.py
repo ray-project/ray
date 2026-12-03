@@ -55,6 +55,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         on_start: Optional[Callable[[Optional["pa.Schema"]], None]] = None,
         isolate_workers: bool = False,
         default_logical_memory_enabled: bool = False,
+        generator_backpressure_disabled: bool = False,
     ):
         """Create an TaskPoolMapOperator instance.
 
@@ -91,6 +92,8 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             default_logical_memory_enabled: If ``True``, the operator launches tasks
                 with a default logical ``memory``. The method for choosing the
                 default is an implementation detail.
+            generator_backpressure_disabled: If ``True``, apply no
+                streaming-generator backpressure to this operator's tasks.
         """
         super().__init__(
             map_transformer,
@@ -106,6 +109,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             ray_remote_args,
             on_start,
             default_logical_memory_enabled,
+            generator_backpressure_disabled,
         )
 
         self._isolate_workers = isolate_workers
@@ -119,19 +123,14 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         # NOTE: Unlike static Ray remote args, dynamic arguments extracted from the
         #       blocks themselves are going to be passed inside `fn.options(...)`
         #       invocation
+        #
+        # Static args are part of the `cached_remote_fn` cache key, so per-operator
+        # values (the operator id label and the isolation `runtime_env`) are set in
+        # `_get_dynamic_ray_remote_args` instead.
         ray_remote_static_args = {
             **(self._ray_remote_args or {}),
             "num_returns": "streaming",
-            "_labels": {self._OPERATOR_ID_LABEL_KEY: self.id},
         }
-
-        # Ray Core doesn't share workers for tasks with different `runtime_env`s. We use
-        # this property to implicitly ensure that this operator's tasks run on isolated
-        # workers.
-        if self._isolate_workers:
-            ray_remote_static_args = self._add_unique_runtime_env(
-                ray_remote_static_args
-            )
 
         self._map_task = cached_remote_fn(_map_task, **ray_remote_static_args)
 
@@ -143,8 +142,9 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         """
         ray_remote_args = copy.deepcopy(ray_remote_args)
 
-        runtime_env = ray_remote_args.get("runtime_env", {})
-        env_vars = ray_remote_args.get("env_vars", {})
+        runtime_env = ray_remote_args.get("runtime_env") or {}
+        # Env vars live under `runtime_env`; keep the user's and add the operator id.
+        env_vars = runtime_env.get("env_vars") or {}
         env_vars["__RAY_DATA_OPERATOR_ID"] = self.id
         runtime_env["env_vars"] = env_vars
 
@@ -182,6 +182,11 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
             **(ray_remote_args.pop("_labels", None) or {}),
             self._OPERATOR_ID_LABEL_KEY: self.id,
         }
+        # Ray Core doesn't share workers for tasks with different `runtime_env`s. We
+        # use this property to implicitly ensure that this operator's tasks run on
+        # isolated workers.
+        if self._isolate_workers:
+            ray_remote_args = self._add_unique_runtime_env(ray_remote_args)
         return ray_remote_args
 
     def _try_schedule_task(self, bundle: RefBundle, strict: bool):
@@ -190,7 +195,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         # Submit the task as a normal Ray task.
         dynamic_ray_remote_args = self._get_dynamic_ray_remote_args(input_bundle=bundle)
         ctx = TaskContext(
-            task_idx=self._next_data_task_idx,
+            task_idx=self._context_task_idx(bundle),
             op_name=self.name,
             target_max_block_size_override=self.target_max_block_size_override,
             rerun_policy=_task_rerun_policy(dynamic_ray_remote_args),
@@ -200,7 +205,8 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         resource_request = task_resource_dict(dynamic_ray_remote_args)
 
         if (
-            "_generator_backpressure_num_objects" not in dynamic_ray_remote_args
+            not self._generator_backpressure_disabled
+            and "_generator_backpressure_num_objects" not in dynamic_ray_remote_args
             and self.data_context._max_num_blocks_in_streaming_gen_buffer is not None
         ):
             # The `_generator_backpressure_num_objects` parameter should be
@@ -221,7 +227,9 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
 
         self._current_logical_usage = self._current_logical_usage.add(logical_usage)
 
-        def task_done_callback():
+        def task_done_callback(
+            inputs: RefBundle, task_index: int, exception: Optional[Exception]
+        ) -> None:
             self._current_logical_usage = self._current_logical_usage.subtract(
                 logical_usage
             )
@@ -273,7 +281,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
 
     def _num_lineage_reconstruction_tasks(self) -> int:
         # Reconstruction tasks inherit the labels of the task they replay, so
-        # they carry the `_OPERATOR_ID_LABEL_KEY` attached in `__init__`.
+        # they carry the `_OPERATOR_ID_LABEL_KEY` set in `_get_dynamic_ray_remote_args`.
         task_infos = get_local_ongoing_lineage_reconstruction_tasks()
         return sum(
             num_tasks

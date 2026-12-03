@@ -8,13 +8,14 @@ import pytest
 
 from ray.data._internal.datasource.lerobot_datasource import (
     _LeRobotRoot,
-    _raise_on_pickle_object_meta_parquet,
+    _prepare_delta_segment,
     _read_lerobot_segment,
 )
 from ray.data._internal.object_extensions.arrow import (
     AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR,
     ArrowPythonObjectArray,
 )
+from ray.data._internal.untrusted_unpickling import guard_iterator
 
 N_ROWS = 3
 
@@ -60,9 +61,14 @@ def _make_root(tmp_path) -> _LeRobotRoot:
 
 
 def _read_segment(root, shard):
-    # ``ep_slice`` is only consulted for video or delta reads.
+    # ``ep_slice`` is only consulted for video or delta reads. Run the read the
+    # way the read operator does: under the untrusted-unpickling guard.
     return list(
-        _read_lerobot_segment(root, 0, N_ROWS, 0, [str(shard)], pa.table({}), 1 << 20)
+        guard_iterator(
+            lambda: _read_lerobot_segment(
+                root, 0, N_ROWS, 0, [str(shard)], pa.table({}), 1 << 20
+            )
+        )
     )
 
 
@@ -108,53 +114,51 @@ def test_read_lerobot_segment_allows_pickle_object_columns_with_env_var(
     assert tables[0].column("obj").to_pylist() == [{"key": "value"}] * N_ROWS
 
 
-def _write_clean_meta(meta_dir):
-    pq.write_table(
-        pa.table({"task_index": [0], "task": ["test_task"]}),
-        meta_dir / "tasks.parquet",
-    )
-    ep_dir = meta_dir / "episodes" / "chunk-000"
-    ep_dir.mkdir(parents=True)
-    pq.write_table(
-        pa.table({"episode_index": [0], "length": [N_ROWS]}),
-        ep_dir / "episodes-000.parquet",
-    )
-
-
 @pytest.mark.parametrize(
-    "victim", ["tasks.parquet", "episodes/chunk-000/episodes-000.parquet"]
+    "indices,row_episodes,ep_ids,ep_from,ep_to,exc_type,match",
+    [
+        # Interior duplicate/gap with matching first/last index.
+        (
+            [0, 1, 1, 3],
+            [0, 0, 0, 0],
+            [0],
+            [0],
+            [4],
+            RuntimeError,
+            "contiguous whole-episode",
+        ),
+        # Duplicate episode_index rows in ep_slice.
+        (
+            [0, 1, 2, 3],
+            [0, 0, 1, 1],
+            [0, 1, 1],
+            [0, 2, 99],
+            [2, 4, 101],
+            ValueError,
+            "duplicate episode_index",
+        ),
+    ],
 )
-def test_raise_on_pickle_object_meta_parquet_rejects(tmp_path, victim):
-    """lerobot parses these files itself with pandas / HF datasets, so they are
-    checked before they are handed over."""
-    marker = tmp_path / "exploit_marker"
-    meta_dir = tmp_path / "meta"
-    meta_dir.mkdir()
-    _write_clean_meta(meta_dir)
-    path = meta_dir / victim
-    original = pq.read_table(path)
-    pq.write_table(
-        original.append_column("evil", _exploit_column(marker, original.num_rows)),
-        path,
+def test_prepare_delta_segment_rejects_invalid_inputs(
+    tmp_path, indices, row_episodes, ep_ids, ep_from, ep_to, exc_type, match
+):
+    root = _make_root(tmp_path)._replace(delta_steps={"state": [-1, 0, 1]})
+    full = pa.table(
+        {
+            "index": pa.array(indices, pa.int64()),
+            "episode_index": pa.array(row_episodes, pa.int64()),
+            "state": pa.array([1.0, 2.0, 3.0, 4.0], pa.float32()),
+        }
     )
-
-    with pytest.raises(ValueError, match="arrow_pickled_object") as exc_info:
-        _raise_on_pickle_object_meta_parquet(str(meta_dir), "s3://bucket/ds")
-
-    assert f"meta/{victim}" in str(exc_info.value)
-    assert not marker.exists(), "pickle.load executed attacker code"
-
-
-def test_raise_on_pickle_object_meta_parquet_allows_clean(tmp_path):
-    meta_dir = tmp_path / "meta"
-    meta_dir.mkdir()
-    _write_clean_meta(meta_dir)
-
-    _raise_on_pickle_object_meta_parquet(str(meta_dir), "s3://bucket/ds")
-
-    empty = tmp_path / "empty_meta"
-    empty.mkdir()
-    _raise_on_pickle_object_meta_parquet(str(empty), "s3://bucket/ds")
+    ep_slice = pa.table(
+        {
+            "episode_index": pa.array(ep_ids, pa.int64()),
+            "_global_from_index": pa.array(ep_from, pa.int64()),
+            "_global_to_index": pa.array(ep_to, pa.int64()),
+        }
+    )
+    with pytest.raises(exc_type, match=match):
+        _prepare_delta_segment(root, full, ep_slice)
 
 
 if __name__ == "__main__":

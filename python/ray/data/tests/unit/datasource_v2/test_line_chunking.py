@@ -1,4 +1,5 @@
 """Unit tests for byte-range line chunking of CSV and JSONL on DataSourceV2."""
+
 import json
 import random
 from unittest import mock
@@ -11,7 +12,7 @@ import pytest
 from pyarrow.fs import FSSpecHandler, LocalFileSystem, PyFileSystem
 
 from ray.data._internal.datasource_v2.common import line_chunking
-from ray.data._internal.datasource_v2.common.file_reader import FileFormat
+from ray.data._internal.datasource_v2.common.file_reader import FileFormat, FileReader
 from ray.data._internal.datasource_v2.common.line_chunk_file_indexer import (
     LineChunkFileIndexer,
 )
@@ -20,6 +21,7 @@ from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
     one_block_size,
 )
 from ray.data._internal.datasource_v2.common.line_chunking import (
+    iter_line_pieces,
     line_chunk_byte_range,
     read_line_aligned,
     split_into_line_chunks,
@@ -86,9 +88,12 @@ def test_indexer_splits_only_uncompressed_files(path, expected_rows):
         assert [c.size_bytes for c in chunks] == [10, 10, 10, 5]
 
 
-def test_indexer_keeps_a_file_that_fits_in_one_chunk_whole():
+@pytest.mark.parametrize("size", [10, None], ids=["fits", "unknown_size"])
+def test_indexer_keeps_a_file_that_fits_in_one_chunk_whole(size):
+    # A file of unknown size (e.g. HTTP without ``Content-Length``) can't be cut
+    # into byte ranges, so it's read whole too.
     indexer = LineChunkFileIndexer(chunk_size=10, ignore_missing_paths=False)
-    assert indexer._chunk_metadatas_of_file(FileInfo(path="a.csv", size=10)) == [None]
+    assert indexer._chunk_metadatas_of_file(FileInfo(path="a.csv", size=size)) == [None]
 
 
 @pytest.mark.parametrize(
@@ -103,6 +108,9 @@ def test_one_block_size_is_the_buffer_length_within_pyarrow_bounds(size, expecte
 
 
 class _JsonlReader(LineChunkableFileReader):
+    def _iter_streamed_unit_tables(self, fragment_to_read, scanner_kwargs):
+        yield from FileReader._iter_unit_tables(self, fragment_to_read, scanner_kwargs)
+
     def _make_chunk_fragment(self, lines, *, starts_at_file_start, path):
         if not bytes(lines).strip():
             return None
@@ -279,6 +287,92 @@ def test_chunk_units_name_their_byte_offset(tmp_path):
     units = reader._get_fragments_to_read(dataset, manifest)
     assert [u.unit.id for u in units] == [f"{path}#chunk{i}" for i in range(len(units))]
     assert [u.unit_start_row for u in units] == [50 * i for i in range(len(units))]
+
+
+@pytest.mark.parametrize(
+    "text, piece_size, expected",
+    [
+        (b"a\nb\nc\n", 100, [b"a\nb\nc\n"]),
+        (b"aa\nbb\ncc\ndd\n", 5, [b"aa\nbb\n", b"cc\ndd\n"]),
+        (b"aa\nbb\ncc", 5, [b"aa\nbb\n", b"cc"]),
+        (b"a very long line\nb\n", 4, [b"a very long line\n", b"b\n"]),
+        (b"", 4, []),
+        (b"a\nbbbbbbbbbb\nc\n", 4, [b"a\n", b"bbbbbbbbbb\nc\n"]),
+        (b"aaa\nbbb\n", 4, [b"aaa\n", b"bbb\n"]),
+        (b"\n\n\n\n\n", 2, [b"\n\n", b"\n\n", b"\n"]),
+        (b"abcdefghij", 4, [b"abcdefghij"]),
+    ],
+    ids=[
+        "one_piece",
+        "cut_at_a_newline",
+        "no_final_newline",
+        "long_line",
+        "empty",
+        "newline_before_the_piece_fills",
+        "newline_at_a_read_boundary",
+        "only_newlines",
+        "no_newline",
+    ],
+)
+def test_iter_line_pieces_cuts_a_stream_at_newlines(text, piece_size, expected):
+    with mock.patch.object(line_chunking, "_STREAM_READ_BYTES", 3):
+        pieces = list(iter_line_pieces(pa.BufferReader(text), piece_size))
+
+    assert pieces == expected
+
+
+@pytest.mark.parametrize(
+    "data, piece_size, ln_delimiter, expected",
+    [
+        (b"aa|bb|cc|", 4, b"|", [b"aa|bb|", b"cc|"]),
+        (b"aa\r\nbb\r\ncc", 3, b"\r\n", [b"aa\r\n", b"bb\r\n", b"cc"]),
+        (b"a\nb|c|", 2, b"|", [b"a\nb|", b"c|"]),
+    ],
+    ids=["one_byte", "straddles_a_read", "ignores_newlines"],
+)
+def test_iter_line_pieces_cuts_at_a_custom_delimiter(
+    data, piece_size, ln_delimiter, expected
+):
+    with mock.patch.object(line_chunking, "_STREAM_READ_BYTES", 3):
+        pieces = iter_line_pieces(
+            pa.BufferReader(data), piece_size, ln_delimiter=ln_delimiter
+        )
+
+        assert list(pieces) == expected
+
+
+def test_iter_line_pieces_pieces_stay_valid_while_iterating():
+    with mock.patch.object(line_chunking, "_STREAM_READ_BYTES", 3):
+        pieces = iter_line_pieces(pa.BufferReader(b"aa\nbb\ncc\ndd\n"), 5)
+        views = [memoryview(piece) for piece in pieces]
+
+    assert b"".join(bytes(view) for view in views) == b"aa\nbb\ncc\ndd\n"
+
+
+class _ShortReads:
+    """A stream whose ``read(n)`` returns between one and ``n`` bytes."""
+
+    def __init__(self, data: bytes, rng: random.Random):
+        self._data = data
+        self._pos = 0
+        self._rng = rng
+
+    def read(self, n: int) -> bytes:
+        size = self._rng.randint(1, n)
+        part = self._data[self._pos : self._pos + size]
+        self._pos += size
+        return part
+
+
+def test_iter_line_pieces_rejoins_to_the_stream():
+    rng = random.Random(0)
+    for _ in range(200):
+        data = bytes(rng.choice(b"ab\n") for _ in range(rng.randint(0, 60)))
+        pieces = list(iter_line_pieces(_ShortReads(data, rng), rng.randint(1, 12)))
+
+        assert b"".join(pieces) == data
+        assert all(pieces)
+        assert all(piece.endswith(b"\n") for piece in pieces[:-1])
 
 
 if __name__ == "__main__":

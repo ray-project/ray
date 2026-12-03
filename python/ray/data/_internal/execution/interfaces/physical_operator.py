@@ -46,7 +46,7 @@ from ray.data.block import (
     TaskExecWorkerStats,
 )
 from ray.data.context import DataContext
-from ray.exceptions import ObjectLostError
+from ray.exceptions import ActorUnavailableError, ObjectLostError, RayActorError
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
@@ -66,6 +66,53 @@ METADATA_GET_TIMEOUT_S = 1.0
 
 # TODO(hchen): Ray Core should have a common interface for these two types.
 Waitable = Union[ray.ObjectRef, ObjectRefGenerator]
+
+
+@dataclass(kw_only=True, slots=True, eq=False)
+class TaskPullRequest:
+    """A budget for pulling task outputs, in bytes and blocks.
+
+    Used by pull-based dispatch: an operator quotes how much output it can
+    absorb per actor (``ExperimentalActorPoolMapOperator.task_pull_request``),
+    and the streaming executor caps each generator read to that budget.
+    """
+
+    bytes_to_read: float
+    blocks_to_read: float
+
+    def max(self, other: "TaskPullRequest"):
+        return TaskPullRequest(
+            bytes_to_read=max(self.bytes_to_read, other.bytes_to_read),
+            blocks_to_read=max(self.blocks_to_read, other.blocks_to_read),
+        )
+
+    def all_fields_gt(self, other: "TaskPullRequest") -> bool:
+        return (
+            self.bytes_to_read > other.bytes_to_read
+            and self.blocks_to_read > other.blocks_to_read
+        )
+
+    @classmethod
+    def zero(cls) -> "TaskPullRequest":
+        return cls(bytes_to_read=0, blocks_to_read=0)
+
+    @classmethod
+    def inf(cls) -> "TaskPullRequest":
+        return cls(bytes_to_read=float("inf"), blocks_to_read=float("inf"))
+
+
+@dataclass
+class TaskPullResponse:
+    """What one ``on_data_ready`` pull actually consumed of its
+    ``TaskPullRequest`` budget, in bytes and blocks."""
+
+    bytes_read: float = 0
+    blocks_read: float = 0
+
+    def all_fields_lt(self, other: "TaskPullRequest"):
+        a = self.bytes_read < other.bytes_to_read
+        b = self.blocks_read < other.blocks_to_read
+        return a and b
 
 
 class OpTask(ABC):
@@ -167,6 +214,18 @@ class TaskGeneratorState(Enum):
     ACTIVE = auto()
     DRAINED = auto()
     FINISHED = auto()
+
+
+def is_data_lineage_recoverable_error(error: BaseException) -> bool:
+    """Whether Ray Data lineage reconstruction can recover from ``error``: a
+    lost object, or the death of the actor that was producing it (actors are
+    never restarted by Ray core under Data reconstruction). A temporarily
+    unavailable actor is neither: with ``max_task_retries=-1`` (the actor-only
+    default) core retries the task, and fails it with ``ActorDiedError`` once
+    the actor is declared dead, so a real death still lands here."""
+    if isinstance(error, ActorUnavailableError):
+        return False
+    return isinstance(error, (ObjectLostError, RayActorError))
 
 
 class DataOpTask(OpTask):
@@ -273,9 +332,10 @@ class DataOpTask(OpTask):
 
     def on_data_ready(
         self,
-        max_bytes_to_read: Optional[int],
+        *,
+        max_to_read: TaskPullRequest,
         metadata_fetcher: "MetadataFetcher",
-    ) -> int:
+    ) -> TaskPullResponse:
         """Pull ready ``(block_ref, meta_ref)`` pairs from the streaming
         generator and let ``metadata_fetcher`` turn each into an emitted
         ``RefBundle``.
@@ -309,24 +369,28 @@ class DataOpTask(OpTask):
         is postponed until the task's deferred pairs have emitted.
 
         Args:
-            max_bytes_to_read: Max bytes of blocks to read. If None, all
-                currently available pairs are drained.
+            max_to_read: Soft max bytes of blocks to read. Hard max on
+                the number of blocks to read (since we can pull 1 block at a
+                time). Will stop pulling from streaming generators when the
+                first limit is reached.
             metadata_fetcher: Strategy that fetches/emits each pulled pair.
 
         Returns:
-            The number of bytes accounted for (for the budget loop).
+            The number of bytes and blocks accounted for (for the budget loop).
         """
-        bytes_read = 0
 
-        self._track_task_output_backpressure(max_bytes_to_read)
+        response = TaskPullResponse()
+
+        self._track_task_output_backpressure(max_to_read)
 
         if self._state is not TaskGeneratorState.ACTIVE or self.has_pending_emits():
             # Already DRAINED, or earlier pairs still await their background
             # metadata fetch. Don't pull further output ahead of unfetched
             # metadata; retry once the pending pairs have emitted.
-            return 0
+            return response
 
-        while max_bytes_to_read is None or bytes_read < max_bytes_to_read:
+        while response.all_fields_lt(max_to_read):
+
             if self._pending_block_ref.is_nil():
                 assert self._pending_meta_ref.is_nil(), (
                     "This method expects streaming generators to yield blocks then "
@@ -385,7 +449,10 @@ class DataOpTask(OpTask):
                         # still live to abort it deliberately. Any other error,
                         # including an untracked task's loss, drains the task so
                         # its outputs already in flight still land.
-                        if isinstance(ex, ObjectLostError) and self.is_lineage_tracked:
+                        if (
+                            self.is_lineage_tracked
+                            and is_data_lineage_recoverable_error(ex)
+                        ):
                             raise
                         self._task_error = ex
                         self._state = TaskGeneratorState.DRAINED
@@ -412,7 +479,8 @@ class DataOpTask(OpTask):
             # object store). Not refunded on a later drop: the budget is
             # recomputed each scheduling iteration, so there's no balance to
             # restore.
-            bytes_read += object_size
+            response.bytes_read += object_size
+            response.blocks_read += 1
             self._pending_block_ref = ray.ObjectRef.nil()
             self._pending_meta_ref = ray.ObjectRef.nil()
 
@@ -422,16 +490,16 @@ class DataOpTask(OpTask):
         if self.is_drained():
             metadata_fetcher.in_data_ready_done(self)
 
-        return bytes_read
+        return response
 
-    def _track_task_output_backpressure(self, max_bytes_to_read: Optional[int]):
+    def _track_task_output_backpressure(self, max_to_read: TaskPullRequest):
         has_unread_output = (
             not self._pending_block_ref.is_nil()
             or not self._pending_meta_ref.is_nil()
             or not self._streaming_gen._stream_exhausted()
         )
 
-        if max_bytes_to_read == 0 and has_unread_output:
+        if not max_to_read.all_fields_gt(TaskPullRequest.zero()) and has_unread_output:
             # A zero read budget counts as output backpressure only while the
             # task still has output to consume.
             if self._start_output_backpressure_s is None:
@@ -450,6 +518,11 @@ class DataOpTask(OpTask):
         None if untracked. Branch on ``is_lineage_tracked`` rather than on this.
         """
         return self._lineage_task_id
+
+    @property
+    def producer_id(self) -> str:
+        """The id of the operator that produced this task."""
+        return self._producer_id
 
     @property
     def is_lineage_tracked(self) -> bool:
@@ -991,6 +1064,12 @@ class PhysicalOperator(Operator):
         """
         return ""
 
+    def lineage_reconstruction_progress_str(self) -> str:
+        """Return the object-loss reconstruction status to be displayed in the
+        operator progress bar, or "" if this operator has no reconstruction
+        activity."""
+        return ""
+
     def num_outputs_total(self) -> Optional[int]:
         """Returns the total number of output bundles of this operator,
         or ``None`` if unable to provide a reasonable estimate (for example,
@@ -1053,6 +1132,13 @@ class PhysicalOperator(Operator):
         backpressure (e.g., waiting for internal actors to be created).
         """
         return True
+
+    def launch_task(self):
+        """Launch one queued task, for operators that opt into pull-based
+        dispatch (they also define ``can_submit_task()``, which must have
+        returned True). The streaming executor drives both; the default is a
+        no-op for push-dispatched operators."""
+        return None
 
     def add_input(self, refs: RefBundle, input_index: int) -> None:
         """Called when an upstream result is available.
@@ -1284,6 +1370,26 @@ class PhysicalOperator(Operator):
         """Whether submitting new tasks for this operator is currently blocked."""
         return self._in_task_submission_backpressure
 
+    def backpressure_progress_str(self) -> str:
+        """Progress-bar tag describing active backpressure, or "" if none.
+
+        Overridable so an operator can report a more informative quantity than
+        the policy name that tripped: an actor pool, for instance, knows what
+        share of its actors is actually blocked.
+        """
+        backpressure_types = []
+        if self._in_task_submission_backpressure:
+            # The op is backpressured from submitting new tasks.
+            policy = self._task_submission_backpressure_policy or ""
+            backpressure_types.append(f"tasks({policy})")
+        if self._in_task_output_backpressure:
+            # The op is backpressured from producing new outputs.
+            policy = self._task_output_backpressure_policy or ""
+            backpressure_types.append(f"outputs({policy})")
+        if not backpressure_types:
+            return ""
+        return f"[backpressured:{','.join(backpressure_types)}]"
+
     def get_autoscaling_actor_pools(self) -> List[AutoscalingActorPool]:
         """Return a list of `AutoscalingActorPool`s managed by this operator."""
         return []
@@ -1339,6 +1445,7 @@ class PhysicalOperator(Operator):
             restarting=0,
             pending=0,
             active=0,
+            draining=0,
             idle=0,
             pool_utilization=0,
             tasks_in_flight=0,
