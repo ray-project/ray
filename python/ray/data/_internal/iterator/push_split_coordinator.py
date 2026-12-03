@@ -115,7 +115,7 @@ class _PendingPush:
 
     split_idx: int
     seq: int
-    # From ``ExternalConsumerTasks.submit``. The watcher reports whether the
+    # From ``ExternalConsumerTasks.report_submission``. The watcher reports whether the
     # push delivered its block with it.
     external_task: "ExternalTaskHandle"
     # The pushed block, held by the split's flow until consumed.
@@ -677,10 +677,6 @@ class PushSplitCoordinator:
                     # Record before sending, so a fast consumer's report can
                     # never make consumed exceed pushed.
                     flow.record_push(num_rows, size_bytes, entry.ref)
-                    if external_tasks is not None:
-                        external_task = external_tasks.submit(
-                            entry.ref, bundle.reconstruction_stamp
-                        )
                     # entry.ref is a top-level arg, so Ray resolves it and
                     # the consumer receives the Block by value — no
                     # ObjectRef crosses the wire. The return ref resolves
@@ -690,6 +686,9 @@ class PushSplitCoordinator:
                         key, epoch_id, seq, _BlockPush(size_bytes, num_rows), entry.ref
                     )
                     if external_tasks is not None:
+                        external_task = external_tasks.report_submission(
+                            entry.ref, bundle.reconstruction_stamp
+                        )
                         pending_push_q.put(
                             (
                                 push_ref,
@@ -746,7 +745,8 @@ class PushSplitCoordinator:
         Delivered: the external task completes. Input lost: the receiver gets a
         placeholder for the seq, the split's window is un-counted, and the lost
         input is reported, so the executor re-produces the block. Any other
-        error, e.g. the consumer died: the external task is abandoned.
+        error, e.g. the consumer died: the external task's failure is reported,
+        and the block isn't re-produced.
 
         TODO(push-split): a push whose input dies mid-fetch can hang without
         resolving. It needs a deadline plus a location check.
@@ -808,12 +808,12 @@ class PushSplitCoordinator:
                 except Exception:
                     logger.warning(
                         f"Push to split {push.split_idx} (seq {push.seq}) "
-                        "failed; abandoning it.",
+                        "failed; not retrying it.",
                         exc_info=True,
                     )
-                    external_tasks.abandon(push.external_task)
+                    external_tasks.report_other_failure(push.external_task)
                 else:
-                    external_tasks.complete(push.external_task)
+                    external_tasks.report_completion(push.external_task)
             if ready:
                 self._update_external_consumer_bytes()
 

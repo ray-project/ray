@@ -36,7 +36,7 @@ from ray.types import ObjectRef
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
 
-# Identifies one external task. Returned by ``ExternalConsumerTasks.submit`` and
+# Identifies one external task. Returned by ``ExternalConsumerTasks.report_submission`` and
 # passed back to report the task's outcome.
 ExternalTaskHandle = int
 
@@ -55,7 +55,7 @@ class _ExternalTaskEventType(enum.Enum):
     SUBMITTED = enum.auto()
     COMPLETED = enum.auto()
     INPUT_LOST = enum.auto()
-    ABANDONED = enum.auto()
+    FAILED = enum.auto()
 
 
 class _ExternalTaskEvent(NamedTuple):
@@ -127,10 +127,11 @@ class ExternalConsumerTasks:
             for entry in bundle.blocks:
                 self._outputs_awaiting_submission[entry.ref] = output_split_idx
 
-    def submit(
+    def report_submission(
         self, block_ref: ObjectRef, stamp: Optional[ReconstructionStamp]
     ) -> ExternalTaskHandle:
-        """Submit an external task that consumes a block the executor handed out.
+        """The consumer submitted an external task that consumes a block the
+        executor handed out.
 
         Args:
             block_ref: The block the task consumes. It must have been handed out
@@ -157,7 +158,7 @@ class ExternalConsumerTasks:
             )
             return handle
 
-    def complete(self, handle: ExternalTaskHandle) -> None:
+    def report_completion(self, handle: ExternalTaskHandle) -> None:
         """The external task received its input."""
         self._enqueue_event(
             _ExternalTaskEvent(_ExternalTaskEventType.COMPLETED, handle)
@@ -170,19 +171,17 @@ class ExternalConsumerTasks:
         executor re-produces it and hands it out again, possibly to a different
         split.
 
-        Only for a lost input. Abandon a task that failed for any other reason,
-        since reconstruction can't help it.
+        Only for a lost input. Report any other failure with
+        ``report_other_failure``, since reconstruction can't help it.
         """
         self._enqueue_event(
             _ExternalTaskEvent(_ExternalTaskEventType.INPUT_LOST, handle, error=error)
         )
 
-    def abandon(self, handle: ExternalTaskHandle) -> None:
-        """The external task ended without its input for a reason other than
-        data loss, e.g. its consumer died. The input isn't re-produced."""
-        self._enqueue_event(
-            _ExternalTaskEvent(_ExternalTaskEventType.ABANDONED, handle)
-        )
+    def report_other_failure(self, handle: ExternalTaskHandle) -> None:
+        """The external task failed for a reason other than a lost input, e.g.
+        its consumer died. The input isn't re-produced."""
+        self._enqueue_event(_ExternalTaskEvent(_ExternalTaskEventType.FAILED, handle))
 
     def _enqueue_event(self, event: _ExternalTaskEvent) -> None:
         with self._lock:
@@ -226,7 +225,7 @@ class ExternalConsumerTasks:
 
         Registers submitted tasks and completes completed ones with
         ``lineage_tracker``, if there is one, which garbage collects them. Drops
-        abandoned ones without telling the tracker. Returns the lost inputs
+        failed ones without telling the tracker. Returns the lost inputs
         reported with them. Their tasks are registered by then, since a task is
         always submitted before its input can be reported lost.
 
@@ -255,7 +254,7 @@ class ExternalConsumerTasks:
 
         A submitted task is registered in the tracker as a child of the task that
         produced its block. A completed one is registered as complete in the tracker, and
-        can be garbage collected. An abandoned one is dropped without telling the
+        can be garbage collected. A failed one is dropped without telling the
         tracker.
 
         Args:

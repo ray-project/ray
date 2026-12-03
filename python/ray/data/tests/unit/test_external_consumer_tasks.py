@@ -75,7 +75,7 @@ def _lost_error() -> ObjectLostError:
 
 def _take_and_submit(external_tasks: ExternalConsumerTasks, ref, stamp=None) -> int:
     external_tasks.track_output_awaiting_submission(_bundle([ref], stamp))
-    return external_tasks.submit(ref, stamp)
+    return external_tasks.report_submission(ref, stamp)
 
 
 def test_submit_and_lost_input_in_one_drain_registers_first():
@@ -125,7 +125,7 @@ def test_reproduced_block_resubmits_under_its_stamp():
     reproduced = _ref("seed/block0-retry")
     stamp = ReconstructionStamp(lost.lineage_task_id, frozenset({plan_id}))
     retry = _take_and_submit(external_tasks, reproduced, stamp)
-    external_tasks.complete(retry)
+    external_tasks.report_completion(retry)
 
     assert external_tasks.update_lineage(tracker) == []
     assert not external_tasks.has_unresolved()
@@ -139,25 +139,25 @@ def test_unresolved_until_the_drain_applies_the_outcome():
 
     external_tasks.track_output_awaiting_submission(_bundle([ref]))
     assert external_tasks.has_unresolved()
-    handle = external_tasks.submit(ref, None)
-    external_tasks.complete(handle)
+    handle = external_tasks.report_submission(ref, None)
+    external_tasks.report_completion(handle)
     assert external_tasks.has_unresolved()
 
     external_tasks.update_lineage(None)
     assert not external_tasks.has_unresolved()
 
 
-def test_abandoned_task_is_not_reconstructed():
+def test_failed_task_is_not_reconstructed():
     tracker = LineageTracker()
     [ref] = _produce(tracker, "seed", 1)
     external_tasks = ExternalConsumerTasks()
 
     handle = _take_and_submit(external_tasks, ref)
-    external_tasks.abandon(handle)
+    external_tasks.report_other_failure(handle)
 
     assert external_tasks.update_lineage(tracker) == []
     assert not external_tasks.has_unresolved()
-    # An abandoned task never completes, so its lineage is kept.
+    # A failed task never completes, so its lineage is kept.
     assert _task_ids(tracker) == ["consumer:0", "seed"]
 
 
@@ -199,12 +199,12 @@ def test_completed_external_tasks_garbage_collect_their_lineage():
     external_tasks = ExternalConsumerTasks()
     handles = [_take_and_submit(external_tasks, ref) for ref in map_refs]
 
-    external_tasks.complete(handles[0])
+    external_tasks.report_completion(handles[0])
     external_tasks.update_lineage(tracker)
     # The map's other output can still be lost, so its lineage is kept.
     assert _task_ids(tracker) == [f"consumer:{handles[1]}", "map", "seed"]
 
-    external_tasks.complete(handles[1])
+    external_tasks.report_completion(handles[1])
     external_tasks.update_lineage(tracker)
     assert _task_ids(tracker) == []
 
@@ -215,13 +215,13 @@ def test_output_awaiting_submission_keeps_its_lineage():
     external_tasks = ExternalConsumerTasks()
     external_tasks.track_output_awaiting_submission(_bundle(refs))
 
-    external_tasks.complete(external_tasks.submit(refs[0], None))
+    external_tasks.report_completion(external_tasks.report_submission(refs[0], None))
     external_tasks.update_lineage(tracker)
     assert _task_ids(tracker) == ["seed"]
 
     # The task for the other output resolves its producer, which is still
     # registered, so its input can be reconstructed.
-    handle = external_tasks.submit(refs[1], None)
+    handle = external_tasks.report_submission(refs[1], None)
     external_tasks.report_lost_input(handle, _lost_error())
     [lost] = external_tasks.update_lineage(tracker)
     seeds, _ = tracker.register_task_failed(lost.lineage_task_id)
@@ -245,7 +245,9 @@ def test_finished_split_releases_outputs_it_never_submitted():
     assert external_tasks.has_unresolved()
 
     external_tasks.update_lineage(None)
-    external_tasks.complete(external_tasks.submit(running_ref, None))
+    external_tasks.report_completion(
+        external_tasks.report_submission(running_ref, None)
+    )
     external_tasks.update_lineage(None)
     assert not external_tasks.has_unresolved()
 
