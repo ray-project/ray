@@ -39,18 +39,6 @@ def get_actor_locations(logical_actor_ids: Tuple[str, ...]) -> Dict[str, str]:
     )
 
 
-@timed_cache(ttl=5)
-def get_alive_node_labels() -> Dict[NodeIdStr, Dict[str, str]]:
-    """Node labels (``ray.nodes()[...]["Labels"]``) per alive node, keyed by
-    node id. Resolves label-selector eligibility for actor placement."""
-    node_labels: Dict[NodeIdStr, Dict[str, str]] = {}
-    for node_info in ray.nodes():
-        if not node_info["alive"]:
-            continue
-        node_labels[node_info["NodeID"]] = node_info.get("Labels") or {}
-    return node_labels
-
-
 # Node sizes change only as nodes join or leave.
 @timed_cache(ttl=10)
 def get_max_single_node_memory() -> Optional[int]:
@@ -67,3 +55,15 @@ def get_max_single_node_memory() -> Optional[int]:
         default=0,
     )
     return int(max_node_memory) if max_node_memory > 0 else None
+
+
+@timed_cache(ttl=5)
+def get_alive_node_labels() -> Dict[NodeIdStr, Dict[str, str]]:
+    """Node labels (``ray.nodes()[...]["Labels"]``) per alive node, keyed by
+    node id. Resolves label-selector eligibility for actor placement."""
+    node_labels: Dict[NodeIdStr, Dict[str, str]] = {}
+    for node_info in ray.nodes():
+        if not node_info["alive"]:
+            continue
+        node_labels[node_info["NodeID"]] = node_info.get("Labels") or {}
+    return node_labels
