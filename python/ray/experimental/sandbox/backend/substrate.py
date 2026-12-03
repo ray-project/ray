@@ -535,13 +535,17 @@ def _init_process_state() -> None:
     # Set in a child of os.fork() whose parent had clients (see below).
     _forked_with_clients = False
     # Config of the sandboxes this process knows, for execs and checkpoints.
-    _meta = _BoundedDict()
+    _meta = _BoundedDict(
+        name="sandbox configs (later commands on those sandboxes use defaults)"
+    )
     # Ids checkpointed with leave_running=False: their checkpoint owns them.
     _retired = _BoundedDict(
         _RETIRED_CAP, name="checkpointed sandboxes (delete() of one now deletes it)"
     )
     # substrate:// handles used up in this process: "resumed" or "deleted".
-    _used_handles = _BoundedDict()
+    _used_handles = _BoundedDict(
+        name="used-up substrate:// handles (they could be restored again)"
+    )
     # Clients whose SDK and server were checked for ForkEnvironment.
     _fork_checked = weakref.WeakSet()
     # Locks of the substrate:// handles of this process, while in use.
@@ -1196,18 +1200,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     # The helpers below run on the event loop thread, so they take the client
     # from their caller: looking it up there could wait on the loop itself.
 
-    def _delete_in_background(self, env_id: str, atespace: Optional[str] = None):
-        client = self.client
-        atespace = atespace or self.settings.atespace
-
-        async def _delete():
-            try:
-                await client.delete(env_id, atespace=atespace)
-            except Exception:
-                pass
-
-        return _submit(_delete())
-
     @staticmethod
     async def _delete_until_gone(
         client: Any, env_id: str, atespace: str, budget: float
@@ -1350,8 +1342,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 timeout=timeout if timeout and timeout > 0 else None,
             )
         except SandboxTimeoutError as err:
-            # The server may still finish the create; don't leak it.
-            self._delete_in_background(env_id)
+            # The server may still finish the create, after a first delete
+            # would have found nothing: keep deleting until it's gone.
+            self._delete_eventually([env_id], self.settings.atespace)
             raise SandboxCreationError(
                 f"Substrate create of {env_id} timed out after {timeout}s"
             ) from err

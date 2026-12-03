@@ -9,7 +9,9 @@ share one ate-env-api, and logs every call to ``ops.log`` there. Commands run
 with the host's /bin/sh, with ``/tmp/`` rewritten to the environment's own
 directory, so copies don't see each other's writes. A fork holds an operation
 lock on its source, so a concurrent fork of it fails with ABORTED, as on
-Substrate (the backend retries). ``SUBSTRATE_FAKE_LATENCY_S`` adds a sleep to every fork.
+Substrate (the backend retries). ``SUBSTRATE_FAKE_LATENCY_S`` adds a sleep to every fork, and
+``SUBSTRATE_FAKE_CREATE_LATENCY_S`` one to every create (which, as on Substrate,
+still finishes when the client gives up).
 
 As on Substrate, an environment starts SUSPENDED and any guest call wakes it;
 a guest call on a deleted one fails with UNIMPLEMENTED ("actor ... not
@@ -232,9 +234,17 @@ class FakeClient:
         if "@sha256:" not in rootfs_image:
             raise RpcError("image is not pinned by digest", "INVALID_ARGUMENT")
         d = self._dir(atespace, env_id)
-        os.makedirs(os.path.join(d, "fs", "tmp"))
-        # Born suspended, with no snapshot of its own until it first wakes.
-        _write_json(os.path.join(d, "meta.json"), {"status": SUSPENDED})
+
+        async def _make():
+            delay = float(os.environ.get("SUBSTRATE_FAKE_CREATE_LATENCY_S", "0"))
+            if delay:
+                await asyncio.sleep(delay)
+            os.makedirs(os.path.join(d, "fs", "tmp"))
+            # Born suspended, with no snapshot of its own until it first wakes.
+            _write_json(os.path.join(d, "meta.json"), {"status": SUSPENDED})
+
+        # As on Substrate, a create the client gives up on still finishes.
+        await asyncio.shield(asyncio.ensure_future(_make()))
         return self.env(env_id, atespace=atespace)
 
     async def get(self, env_id, *, atespace):

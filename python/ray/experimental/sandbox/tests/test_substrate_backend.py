@@ -784,6 +784,19 @@ def test_fork_timeout_deletes_the_late_copy(fake, tmp_path, monkeypatch):
     assert rt.restore(ck) not in fork["ids"]
 
 
+def test_create_timeout_deletes_the_late_environment(fake, monkeypatch):
+    monkeypatch.setenv("SUBSTRATE_FAKE_CREATE_LATENCY_S", "1.0")
+    monkeypatch.setattr(sb, "_EVENTUAL_DELETE_FIRST_S", 0.25)
+    rt = SandboxRuntime()
+    with pytest.raises(SandboxCreationError, match="timed out"):
+        rt.create(image=IMAGE, timeout_seconds=0.2)  # the client gives up
+    (create,) = fake.ops("create")
+    # The server still makes the environment after a first delete found
+    # nothing; the backend keeps deleting until it is gone.
+    _wait_for(lambda: create["id"] in fake.live(), 5)
+    _wait_for(lambda: fake.live() == set(), 15)
+
+
 def test_recheckpoint_during_copy(fake, tmp_path, monkeypatch):
     monkeypatch.setenv("SUBSTRATE_FAKE_LATENCY_S", "0.8")
     rt = SandboxRuntime()
