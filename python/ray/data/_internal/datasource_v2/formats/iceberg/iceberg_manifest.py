@@ -53,6 +53,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
 )
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 
 if TYPE_CHECKING:
     from fractions import Fraction
@@ -138,4 +139,8 @@ def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]
     for data in manifest.as_block()[SCAN_TASK_COLUMN_NAME].to_pylist():
         # Rows ``iceberg_parquet_route`` listed carry none.
         assert data is not None, "a row-group run has no scan task"
-        yield cloudpickle.loads(zlib.decompress(data))
+        # Ray pickled these on the driver, so they may be unpickled inside the
+        # read's guard. Yield outside the block so the consumer stays guarded.
+        with allow_unsafe_unpickling():
+            task = cloudpickle.loads(zlib.decompress(data))
+        yield task
