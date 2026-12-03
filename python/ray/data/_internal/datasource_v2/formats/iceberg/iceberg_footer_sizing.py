@@ -95,7 +95,7 @@ class IcebergFooterSizing:
         Args:
             table_metadata: The table's metadata.
             io: The table's ``FileIO``.
-            projection: The Iceberg schema of the columns the read returns.
+            projection: The Iceberg schema of the columns the read decodes, never empty.
 
         Returns:
             The sizing, or ``None``.
@@ -104,7 +104,6 @@ class IcebergFooterSizing:
 
         if (
             not isinstance(io, PyArrowFileIO)
-            or len(projection.fields) == 0
             or table_metadata.name_mapping() is not None
         ):
             return None
@@ -192,21 +191,16 @@ class IcebergFooterSizing:
 def _nested_names_stable(table_metadata: "TableMetadata", field_ids: Set[int]) -> bool:
     """Whether every schema the table has had names the fields nested in the
     top-level columns ``field_ids`` alike."""
-    from pyiceberg.schema import index_by_id, index_name_by_id
+    from pyiceberg.schema import index_name_by_id
 
     paths: Dict[int, str] = {}
     owners: Dict[Tuple[int, str], int] = {}
     for schema in table_metadata.schemas:
-        # Built once per schema, and only if a column read has nested fields.
-        names: Optional[Dict[int, str]] = None
         for column in schema.columns:
             if column.field_id not in field_ids:
                 continue
-            for nested_id in index_by_id(column.field_type):
-                if names is None:
-                    names = index_name_by_id(schema)
-                # The path below the column, whose own name the footer reader ignores.
-                path = names[nested_id][len(column.name) + 1 :]
+            # Paths below the column, whose own name the footer reader ignores.
+            for nested_id, path in index_name_by_id(column.field_type).items():
                 if paths.setdefault(nested_id, path) != path:
                     return False
                 if owners.setdefault((column.field_id, path), nested_id) != nested_id:
