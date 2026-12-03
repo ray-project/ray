@@ -733,6 +733,9 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         self._op_budgets: Dict[PhysicalOperator, ExecutionResources] = {}
         # Remaining memory budget for generating new task outputs, per operator.
         self._output_budgets: Dict[PhysicalOperator, float] = {}
+        # Shared resources that no op is using. Reconstruction tasks of reopened ops
+        # are admitted against these. Recomputed in `update_budgets`.
+        self._reconstruction_budget = ExecutionResources.zero()
         # Whether each operator has reserved the minimum resources to run
         # at least one task.
         # This is used to avoid edge cases where the entire resource limits are not
@@ -843,23 +846,15 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         """Whether a reopened op can submit its next reconstruction task.
 
         A reopened op has no reservation and no budget. Each task is admitted
-        against the resources that are free right now, so reconstruction never
-        takes resources the other ops are using. Object store memory isn't checked,
-        since it can be oversubscribed. With no task running, one task is always
-        admitted, so a busy cluster can't stall reconstruction.
+        against the shared resources that no op is using, so reconstruction never
+        takes another op's reservation, even an idle one. Object store memory isn't
+        checked, since it can be oversubscribed. With no task running, one task is
+        always admitted, so a busy cluster can't stall reconstruction.
         """
         if op.num_active_tasks() == 0:
             return True
-        # Usage can exceed the limits, e.g., actors on a dead node still count. Flooring
-        # each resource at zero keeps an overused resource from blocking a task that
-        # doesn't need it, as the regular budgets do.
-        free = (
-            self._resource_manager.get_global_limits()
-            .subtract(self._resource_manager.get_global_usage())
-            .max(ExecutionResources.zero())
-        )
         return op.incremental_resource_usage().satisfies_limit(
-            free, ignore_object_store_memory=True
+            self._reconstruction_budget, ignore_object_store_memory=True
         )
 
     def can_submit_new_task(self, op: PhysicalOperator) -> bool:
@@ -1033,18 +1028,28 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
         self._op_budgets.clear()
         eligible_ops = self._get_eligible_ops()
+        reopened_usage = ExecutionResources.zero()
+        for op in self._topology:
+            if self._is_reopened(op):
+                reopened_usage = reopened_usage.add(
+                    self._resource_manager.get_op_usage(op)
+                )
         if len(eligible_ops) == 0:
+            # Nothing is reserved, so every resource the reopened ops aren't using
+            # is shared. Usage can exceed the limits, e.g., actors on a dead node
+            # still count, so each resource is floored at zero.
+            self._reconstruction_budget = limits.subtract(reopened_usage).max(
+                ExecutionResources.zero()
+            )
             return
 
         # Remaining of shared resources.
         remaining_shared = self._total_shared
         # A reopened op takes no reservation, but its reconstruction tasks still use
         # resources, so their usage comes out of the shared resources too.
-        for op in self._topology:
-            if self._is_reopened(op):
-                remaining_shared = remaining_shared.subtract(
-                    self._resource_manager.get_op_usage(op)
-                ).max(ExecutionResources.zero())
+        remaining_shared = remaining_shared.subtract(reopened_usage).max(
+            ExecutionResources.zero()
+        )
         for op in eligible_ops:
             # Calculate the memory usage of the operator.
             op_mem_usage = 0
@@ -1077,6 +1082,9 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
             remaining_shared = remaining_shared.subtract(op_reserved_exceeded)
 
         remaining_shared = remaining_shared.max(ExecutionResources.zero())
+        # What's left of the shared resources after every op's usage. Reconstruction
+        # tasks are admitted against this only, never against a reservation.
+        self._reconstruction_budget = remaining_shared
 
         # Throttled ops don't participate in the object-store shared reservation,
         # but still share CPU/GPU/memory, so the object-store split needs its own

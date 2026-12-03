@@ -618,35 +618,51 @@ class TestResourceManager:
         assert allocator._get_eligible_ops() == [second, third]
 
     @pytest.mark.parametrize(
-        "active_tasks, cpus_in_use, gpus_in_use, expected",
+        "active_tasks, third_usage, all_reopened, expected",
         [
-            pytest.param(0, 8, 0, True, id="idle_op_always_admitted"),
-            pytest.param(1, 7, 0, True, id="one_cpu_free"),
-            pytest.param(1, 8, 0, False, id="no_cpu_free"),
+            pytest.param(0, ExecutionResources(cpu=8), False, True, id="idle_op_always_admitted"),
+            pytest.param(1, ExecutionResources(), False, True, id="shared_resources_free"),
+            # `third` spills 4 CPUs past its reservation and uses up the shared
+            # resources. `second` keeps its 2 reserved CPUs idle, but those stay its own.
+            pytest.param(
+                1,
+                ExecutionResources(cpu=6),
+                False,
+                False,
+                id="shared_used_up_idle_reservation_not_taken",
+            ),
             # Actors on a dead node still count, so GPU usage can exceed the limit.
             # The task needs no GPU, so that doesn't block it.
-            pytest.param(1, 7, 3, True, id="unneeded_gpu_overused"),
+            pytest.param(1, ExecutionResources(gpu=3), False, True, id="unneeded_gpu_overused"),
+            # Every op still running is reopened, so nothing is reserved and the whole
+            # limit not used by reconstruction is available.
+            pytest.param(1, ExecutionResources(cpu=6), True, True, id="no_op_left_eligible"),
         ],
     )
-    def test_reopened_op_admits_reconstruction_tasks_against_free_resources(
-        self, restore_data_context, active_tasks, cpus_in_use, gpus_in_use, expected
+    def test_reopened_op_admits_reconstruction_tasks_against_unused_shared_resources(
+        self, restore_data_context, active_tasks, third_usage, all_reopened, expected
     ):
-        """A reopened op has no reservation, but each reconstruction task still has
-        to fit in the resources free right now."""
-        resource_manager, topo, (first, _) = _build_reservation_allocator(
-            2, ray_remote_args={"num_cpus": 1}
+        """A reopened op has no reservation. Each reconstruction task has to fit in
+        the shared resources no op is using, never in another op's reservation."""
+        resource_manager, topo, (first, second, third) = _build_reservation_allocator(
+            3, ray_remote_args={"num_cpus": 1}
         )
         allocator = resource_manager.op_resource_allocator
-        first.mark_execution_finished()
+        for op in (first, second, third) if all_reopened else (first,):
+            op.mark_execution_finished()
         allocator._get_eligible_ops()
         _clear_downstream_completion_state(topo, first)
 
         first.num_active_tasks = MagicMock(return_value=active_tasks)
-        resource_manager.get_global_limits = MagicMock(
-            return_value=ExecutionResources(cpu=8, gpu=2)
+        usage = {first: ExecutionResources(cpu=active_tasks), third: third_usage}
+        resource_manager.get_op_usage = MagicMock(
+            side_effect=lambda op, **_: usage.get(op, ExecutionResources.zero())
         )
-        resource_manager.get_global_usage = MagicMock(
-            return_value=ExecutionResources(cpu=cpus_in_use, gpu=gpus_in_use)
+        resource_manager.get_mem_op_internal = MagicMock(return_value=0)
+        resource_manager.get_mem_op_outputs = MagicMock(return_value=0)
+        # 8 CPUs: with `second` and `third` eligible, each reserves 2 and 4 are shared.
+        allocator.update_budgets(
+            limits=ExecutionResources(cpu=8, gpu=2, object_store_memory=1000)
         )
 
         assert allocator.can_submit_new_task(first) == expected
