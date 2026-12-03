@@ -22,7 +22,7 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
 from ray.data.expressions import Expr, Operation
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
-    _flatten_predicate_chain,
+    _flatten_and_split_predicate_chain,
 )
 from ray.util.annotations import DeveloperAPI
 
@@ -136,7 +136,9 @@ class ArrowFileScanner(
 
         # The reader types arithmetic with this schema to compute Ray's answer.
         typed: List[Expr] = []
-        for conjunct in _flatten_predicate_chain(split.data_predicate, Operation.AND):
+        for conjunct in _flatten_and_split_predicate_chain(
+            split.data_predicate, Operation.AND
+        ):
             if conjunct._is_pyarrow_convertible(schema=self.schema):
                 typed.append(conjunct)
             else:

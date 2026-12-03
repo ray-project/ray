@@ -25,7 +25,7 @@ from ray.data.expressions import (
 )
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
-    _flatten_predicate_chain,
+    _flatten_and_split_predicate_chain,
 )
 
 if TYPE_CHECKING:
@@ -317,7 +317,7 @@ def _split_predicate_by_columns(
     data: List[Expr] = []
     partition: List[Expr] = []
     residual: List[Expr] = []
-    for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
+    for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
         referenced_cols = set(get_column_references(conjunct))
         if not (referenced_cols & partition_columns):
             # Pure data conjunct (or no column refs).

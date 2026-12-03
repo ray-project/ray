@@ -33,7 +33,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 from ray.data.expressions import BinaryExpr, Expr, Operation, col
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
-    _flatten_predicate_chain,
+    _flatten_and_split_predicate_chain,
 )
 
 __all__ = [
@@ -241,7 +241,7 @@ class PredicatePushdown(Rule):
         """
         convertible: List[Expr] = []
         residual: List[Expr] = []
-        for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
+        for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
             if conjunct._is_pyarrow_convertible() and (
                 pushes_arithmetic or not has_arithmetic(expr=conjunct)
             ):
@@ -399,7 +399,7 @@ class PredicatePushdown(Rule):
         # Step 2: Sort the AND conjuncts. A side that can evaluate one as is
         # takes it and the rest stays above the join, but each side still gets the
         # weaker predicate such a conjunct implies about that side alone.
-        for conjunct in _flatten_predicate_chain(
+        for conjunct in _flatten_and_split_predicate_chain(
             filter_op.predicate_expr, Operation.AND
         ):
             movable = any(
@@ -518,7 +518,9 @@ class PredicatePushdown(Rule):
                 cls._derive_one_sided_predicate(
                     conjunct, join, output_to_input_by_side, side
                 )
-                for conjunct in _flatten_predicate_chain(predicate, Operation.AND)
+                for conjunct in _flatten_and_split_predicate_chain(
+                    predicate, Operation.AND
+                )
             ]
             return _combine_predicate_chain(
                 [d for d in derived_conjuncts if d is not None], Operation.AND
@@ -526,7 +528,7 @@ class PredicatePushdown(Rule):
 
         if predicate.op == Operation.OR:
             derived_branches: List[Expr] = []
-            for branch in _flatten_predicate_chain(predicate, Operation.OR):
+            for branch in _flatten_and_split_predicate_chain(predicate, Operation.OR):
                 derived_branch = cls._derive_one_sided_predicate(
                     branch, join, output_to_input_by_side, side
                 )

@@ -75,7 +75,7 @@ from ray.data.datasource.partitioning import Partitioning
 from ray.data.expressions import Operation
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
-    _flatten_predicate_chain,
+    _flatten_and_split_predicate_chain,
 )
 
 if TYPE_CHECKING:
@@ -689,7 +689,9 @@ class FooterReader:
         if physical is not None and has_arithmetic(expr=physical):
             # Arithmetic prunes a file only when the file stores the columns at
             # the types the read computes with: a wider read changes the result.
-            conjuncts = list(_flatten_predicate_chain(physical, Operation.AND))
+            conjuncts = list(
+                _flatten_and_split_predicate_chain(physical, Operation.AND)
+            )
             typed = [
                 conjunct
                 for conjunct in conjuncts

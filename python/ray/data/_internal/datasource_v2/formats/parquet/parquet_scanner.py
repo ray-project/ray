@@ -26,7 +26,7 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
 from ray.data.expressions import Expr, Operation
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
-    _flatten_predicate_chain,
+    _flatten_and_split_predicate_chain,
 )
 from ray.util.annotations import DeveloperAPI
 
@@ -63,7 +63,7 @@ class ParquetScanner(ArrowFileScanner):
         safe: List[Expr] = []
         unsafe: List[Expr] = []
         float_columns = float_column_names(self.schema)
-        for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
+        for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
             if is_statistics_safe(predicate=conjunct, float_columns=float_columns):
                 safe.append(conjunct)
             else:
