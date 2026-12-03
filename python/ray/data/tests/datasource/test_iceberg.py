@@ -3499,14 +3499,17 @@ class TestIcebergDatasourceV2:
         )
 
         table = cls._load_table()
-        return IcebergFileIndexer(
+        indexer = IcebergFileIndexer(
             table_metadata=table.metadata,
             io=table.io,
             scan_kwargs={},
             snapshot_id=None,
             row_filter=pyi_expr.AlwaysTrue(),
-            reads_footers=reads_footers,
         )
+        if not reads_footers:
+            # Size files from Iceberg's metadata alone.
+            indexer._sampled_bytes_per_row = lambda *args: None
+        return indexer
 
     @classmethod
     def _listed_chunks(cls, columns, reads_footers=True):
