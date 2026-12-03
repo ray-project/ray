@@ -2,7 +2,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, AbstractSet, List, Optional, Set
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     ListFilesPushdown,
@@ -123,6 +122,12 @@ _STATISTICS_SAFE_FLOAT_COMPARISONS = frozenset(
 )
 # A float divisor tells -0.0 from 0.0, which statistics don't: 1 / f is -inf or inf.
 _DIVISIONS = frozenset({Operation.DIV, Operation.FLOORDIV, Operation.MOD})
+# Arithmetic checked to be safe over float terms, divisions only without a float divisor.
+_STATISTICS_SAFE_FLOAT_ARITHMETIC = _DIVISIONS | {
+    Operation.ADD,
+    Operation.SUB,
+    Operation.MUL,
+}
 
 
 def float_column_names(schema: pa.Schema) -> Set[str]:
@@ -169,7 +174,10 @@ def _is_safe_float_term(expr: Expr, float_columns: AbstractSet[str]) -> bool:
     """A column, a literal, or arithmetic over them with no float column in a divisor."""
     if isinstance(expr, (ColumnExpr, LiteralExpr)):
         return True
-    if not isinstance(expr, BinaryExpr) or expr.op not in _ARITHMETIC_OPERATIONS:
+    if (
+        not isinstance(expr, BinaryExpr)
+        or expr.op not in _STATISTICS_SAFE_FLOAT_ARITHMETIC
+    ):
         return False
     if expr.op in _DIVISIONS and not float_columns.isdisjoint(
         get_column_references(expr.right)
@@ -198,29 +206,27 @@ def _is_safe_float_binary(expr: BinaryExpr, float_columns: AbstractSet[str]) -> 
     )
 
 
-def has_column_arithmetic(expr: Expr) -> bool:
-    """Whether ``expr`` does arithmetic on a column.
+def has_arithmetic(expr: Expr) -> bool:
+    """Whether ``expr`` does arithmetic.
 
-    Without a schema, PyArrow evaluates a pushed filter's arithmetic in the
-    column's type, so int8 ``x + 100`` wraps to -56, while Ray's row filter
-    widens it first. V2 file reads pass their schema to ``Expr.to_pyarrow()``;
+    Without a schema, PyArrow computes a pushed filter's arithmetic differently
+    from Ray's row filter: int8 ``x + 100`` wraps to -56 and ``7 / 2``
+    truncates to 3. V2 file reads pass their schema to ``Expr.to_pyarrow()``;
     V1 reads don't, so their arithmetic filters stay above the read.
-    ``power`` is the only compute method that takes a second operand.
     """
     expr = expr._unalias()
     if isinstance(expr, BinaryExpr):
-        if expr.op in _ARITHMETIC_OPERATIONS:
-            return bool(get_column_references(expr))
-        return has_column_arithmetic(expr=expr.left) or has_column_arithmetic(
-            expr=expr.right
+        return (
+            expr.op in _ARITHMETIC_OPERATIONS
+            or has_arithmetic(expr=expr.left)
+            or has_arithmetic(expr=expr.right)
         )
     if isinstance(expr, UnaryExpr):
-        return has_column_arithmetic(expr=expr.operand)
+        return has_arithmetic(expr=expr.operand)
     if isinstance(expr, PyArrowComputeUDFExpr):
-        # pyrefly: ignore[missing-attribute]  # PyArrow generates it at import time
-        if expr.pc_func is pc.power:
-            return bool(get_column_references(expr))
-        return any(has_column_arithmetic(expr=arg) for arg in expr.args)
+        return expr.pc_positional_operands or any(
+            has_arithmetic(expr=arg) for arg in expr.args
+        )
     return False
 
 

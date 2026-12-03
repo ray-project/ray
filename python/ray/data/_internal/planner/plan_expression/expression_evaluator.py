@@ -261,10 +261,20 @@ def _pa_true_divide(left: Any, right: Any, types: Optional[_Types] = None) -> An
     return pc.divide(left, right)
 
 
+# PyArrow picks the result type itself once the literals are typed, so these
+# take ``types`` only to share one signature with the other arithmetic.
+def _pa_subtract(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
+    return pc.subtract(left, right)
+
+
+def _pa_multiply(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
+    return pc.multiply(left, right)
+
+
 _ARROW_EXPR_OPS_MAP: Dict[Operation, Callable[..., Any]] = {
     Operation.ADD: _pa_add_or_concat,
-    Operation.SUB: pc.subtract,
-    Operation.MUL: pc.multiply,
+    Operation.SUB: _pa_subtract,
+    Operation.MUL: _pa_multiply,
     Operation.DIV: _pa_true_divide,
     Operation.MOD: _pa_mod,
     Operation.FLOORDIV: _pa_floor_divide,

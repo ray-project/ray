@@ -210,6 +210,8 @@ def _typed_literal(value: Any) -> "pyarrow.compute.Expression":
     wraps to -56, while Ray's row filter computes it in int64.
     """
     scalar = pyarrow.scalar(value)
+    # PyArrow narrows even an int64 literal; a cast to its own type is not a
+    # literal, so it keeps that type.
     return pc.scalar(scalar).cast(scalar.type)
 
 
@@ -241,11 +243,7 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
             else self.visit(side)
             for side in (expr.left._unalias(), expr.right._unalias())
         )
-        operation = _ARROW_EXPR_OPS_MAP[expr.op]
-        if expr.op in (Operation.SUB, Operation.MUL):
-            # PyArrow picks the result type itself once the literals are typed.
-            return operation(left, right)
-        return operation(left, right, types=(left_type, right_type))
+        return _ARROW_EXPR_OPS_MAP[expr.op](left, right, types=(left_type, right_type))
 
     def visit_column(self, expr: "ColumnExpr") -> "pyarrow.compute.Expression":
         return pc.field(expr.name)
@@ -303,9 +301,8 @@ class _PyArrowExpressionVisitor(_ExprVisitor["pyarrow.compute.Expression"]):
         if isinstance(expr, PyArrowComputeUDFExpr):
             args = [self.visit(a) for a in expr.args]
             positional = expr.pc_positional
-            # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
-            if self._schema is not None and expr.pc_func is pc.power:
-                # The exponent is an operand, so PyArrow would narrow it too.
+            if self._schema is not None and expr.pc_positional_operands:
+                # PyArrow would narrow these literals to the column's type too.
                 positional = [_typed_literal(value) for value in positional]
             return expr.pc_func(*args, *positional, **expr.pc_kwargs)
         raise TypeError("UDF expressions cannot be converted to PyArrow expressions")
@@ -849,7 +846,9 @@ class Expr(ABC):
             >>> ds = ds.with_column("x_cubed", col("x").power(3))
             >>> # Result: x_cubed = [8, 27]
         """
-        return _create_pyarrow_compute_udf(pc.power)(self, exponent)
+        return _create_pyarrow_compute_udf(pc.power, positional_operands=True)(
+            self, exponent
+        )
 
     def abs(self) -> "UDFExpr":
         """Compute the absolute value of the expression.
@@ -1565,6 +1564,9 @@ class PyArrowComputeUDFExpr(UDFExpr):
     pc_func: Callable[..., pyarrow.Array] = field(default=None)  # type: ignore[assignment]
     pc_positional: Tuple[Any, ...] = field(default=())
     pc_kwargs: Dict[str, Any] = field(default_factory=dict)
+    # Whether ``pc_positional`` holds operands, like ``power``'s exponent,
+    # rather than options, so the pushed filter types them.
+    pc_positional_operands: bool = False
 
     def structurally_equals(self, other: Any) -> bool:
         if not isinstance(other, PyArrowComputeUDFExpr):
@@ -1574,6 +1576,7 @@ class PyArrowComputeUDFExpr(UDFExpr):
             self.pc_func is other.pc_func
             and self.pc_positional == other.pc_positional
             and self.pc_kwargs == other.pc_kwargs
+            and self.pc_positional_operands == other.pc_positional_operands
             and len(self.args) == len(other.args)
             and all(a.structurally_equals(b) for a, b in zip(self.args, other.args))
             and self.kwargs.keys() == other.kwargs.keys()
@@ -1837,6 +1840,7 @@ def pyarrow_udf(return_dtype: DataType) -> Callable[..., UDFExpr]:
 def _create_pyarrow_compute_udf(
     pc_func: Callable[..., pyarrow.Array],
     return_dtype: DataType | None = None,
+    positional_operands: bool = False,
 ) -> Callable[..., "PyArrowComputeUDFExpr"]:
     """Create an expression UDF that is a direct 1:1 wrapper around a ``pc.*`` function.
 
@@ -1847,6 +1851,8 @@ def _create_pyarrow_compute_udf(
 
     Use this for operations like ``starts_with``, ``match_regex``, ``ceil``, ``abs``,
     etc., where the semantics map exactly to a single PyArrow compute call.
+    Set ``positional_operands`` when the positional values are operands, like
+    ``power``'s exponent, rather than options.
     """
 
     def wrapper(
@@ -1865,6 +1871,7 @@ def _create_pyarrow_compute_udf(
             pc_func=pc_func,
             pc_positional=positional,
             pc_kwargs=kwargs,
+            pc_positional_operands=positional_operands,
         )
 
     return wrapper

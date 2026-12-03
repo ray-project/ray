@@ -34,7 +34,7 @@ from ray.data._internal.datasource_v2.common.partitioning_utils import (
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
-    has_column_arithmetic,
+    has_arithmetic,
 )
 from ray.data._internal.datasource_v2.formats.parquet.decoded_size import (
     LeafProfile,
@@ -359,14 +359,12 @@ class FooterReader:
         pa.set_io_thread_count(io_concurrency)
         # Lower the Ray Data predicate to a native PyArrow compute expression once
         # (per actor) so it can be pushed into split_by_row_group for row-group
-        # pruning. ``None`` means "no predicate" -> keep every row group.
+        # pruning. ``None`` without a predicate, or when it has arithmetic,
+        # which ``_filter_for_file`` types per file.
         self.filter: "pc.Expression" | None = (
-            filter_expr.to_pyarrow() if filter_expr is not None else None
-        )
-        # Arithmetic depends on the column types, so ``_filter_for_file``
-        # builds it per file instead of using ``filter``.
-        self._has_arithmetic = filter_expr is not None and has_column_arithmetic(
-            expr=filter_expr
+            filter_expr.to_pyarrow()
+            if filter_expr is not None and not has_arithmetic(expr=filter_expr)
+            else None
         )
         # Top-level columns the predicate reads. A row group whose value in any
         # of them may be a null or a NaN cannot be an exact-survivor count --
@@ -665,7 +663,7 @@ class FooterReader:
         if self._predicate is None or (
             self.partitioning is None
             and self.logical_schema is None
-            and not self._has_arithmetic
+            and self.filter is not None
         ):
             return self.filter, set(self.filter_columns), True
         values = self._partition_values(path)
@@ -688,14 +686,14 @@ class FooterReader:
         physical = split.data_predicate
         logical_schema = self.logical_schema
         physical_schema = schema.to_arrow_schema()
-        if physical is not None and self._has_arithmetic:
+        if physical is not None and has_arithmetic(expr=physical):
             # Arithmetic prunes a file only when the file stores the columns at
             # the types the read computes with: a wider read changes the result.
             conjuncts = list(_flatten_predicate_chain(physical, Operation.AND))
             typed = [
                 conjunct
                 for conjunct in conjuncts
-                if not has_column_arithmetic(expr=conjunct)
+                if not has_arithmetic(expr=conjunct)
                 or (
                     _read_schema_matches_physical_schema(
                         expr=conjunct,
@@ -726,7 +724,7 @@ class FooterReader:
             return None, set(), complete
         expression = (
             self.filter
-            if physical is self._predicate and not self._has_arithmetic
+            if physical is self._predicate and self.filter is not None
             else physical.to_pyarrow(schema=physical_schema)
         )
         return expression, set(get_column_references(physical)), complete

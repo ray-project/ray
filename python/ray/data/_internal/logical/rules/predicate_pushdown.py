@@ -4,7 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
-    has_column_arithmetic,
+    has_arithmetic,
 )
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
@@ -23,7 +23,6 @@ from ray.data._internal.logical.operators import (
     Limit,
     Project,
     RandomShuffle,
-    ReadFiles,
     Repartition,
     Union,
 )
@@ -244,7 +243,7 @@ class PredicatePushdown(Rule):
         residual: List[Expr] = []
         for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
             if conjunct._is_pyarrow_convertible() and (
-                pushes_arithmetic or not has_column_arithmetic(expr=conjunct)
+                pushes_arithmetic or not has_arithmetic(expr=conjunct)
             ):
                 convertible.append(conjunct)
             else:
@@ -279,7 +278,7 @@ class PredicatePushdown(Rule):
             # a Filter above the read.
             split = cls._split_by_convertibility(
                 predicate=predicate_expr,
-                pushes_arithmetic=isinstance(input_op, ReadFiles),
+                pushes_arithmetic=input_op.supports_arithmetic_pushdown(),
             )
 
             if split.convertible is None:
