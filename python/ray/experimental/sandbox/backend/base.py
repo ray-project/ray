@@ -38,6 +38,12 @@ def validate_checkpoint_dir(path: str) -> str:
     ``sandbox_id``, and a ``state`` directory. ``/``, the home directory and
     the working directory are refused whatever they hold.
 
+    Args:
+        path: The directory to check.
+
+    Returns:
+        The directory's real path.
+
     Raises:
         SandboxError: ``path`` isn't a checkpoint directory.
     """
@@ -211,6 +217,32 @@ class BaseSandboxBackend(ABC):
             Current SandboxStatus value.
         """
         pass
+
+    def get_termination_reason(self, sandbox_id: str) -> Optional[str]:
+        """Report why a sandbox stopped unexpectedly.
+
+        The default reports nothing; a backend that can tell overrides it.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            Why the sandbox stopped unexpectedly, or None.
+        """
+        return None
+
+    def get_config(self, sandbox_id: str) -> SandboxConfig:
+        """Return the configuration of a sandbox the backend tracks.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            The sandbox's SandboxConfig.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not report sandbox configurations"
+        )
 
     def set_egress_allowlist(self, sandbox_id: str, cidrs: List[str]) -> None:
         """Replace the egress allowlist of a running sandbox.

@@ -10,6 +10,13 @@ with the host's /bin/sh, with ``/tmp/`` rewritten to the environment's own
 directory, so copies don't see each other's writes. A fork holds an operation
 lock on its source, so a concurrent fork of it fails with ABORTED, as on
 Substrate (the backend retries). ``SUBSTRATE_FAKE_LATENCY_S`` adds a sleep to every fork.
+
+As on Substrate, an environment starts SUSPENDED and any guest call wakes it;
+a guest call on a deleted one fails with UNIMPLEMENTED ("actor ... not
+found", what the router answers), and a missing file with NotFound. With
+``SUBSTRATE_FAKE_NO_GOLDEN`` set, a fork of an environment that never woke
+fails with FailedPrecondition ("holds no external snapshot"), as on a
+template without a ready golden snapshot.
 """
 
 import asyncio
@@ -26,6 +33,10 @@ class NotFoundError(Exception):
     """Named like ate_env_rl.NotFoundError, which the backend matches by name."""
 
 
+class FailedPreconditionError(Exception):
+    """Named like ate_env_rl.FailedPreconditionError."""
+
+
 class RpcError(Exception):
     def __init__(self, message, code):
         super().__init__(message)
@@ -39,6 +50,61 @@ def _write_json(path, data):
     os.replace(tmp, path)
 
 
+class FakeProcess:
+    """A process started by FakeEnv.start_process, like ate_env_rl.Process."""
+
+    def __init__(self, proc, timeout):
+        self._proc = proc
+        self._timeout = timeout
+
+    async def output(self, *, follow=False):
+        assert follow, "the backend follows the output to the end"
+        queue = asyncio.Queue()
+
+        async def pump(name, stream):
+            while True:
+                data = await stream.read(65536)
+                if not data:
+                    break
+                await queue.put(SimpleNamespace(**{name: data}))
+            await queue.put(None)
+
+        pumps = [
+            asyncio.ensure_future(pump("stdout", self._proc.stdout)),
+            asyncio.ensure_future(pump("stderr", self._proc.stderr)),
+        ]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout if self._timeout else None
+        timed_out, open_streams = False, 2
+        try:
+            while open_streams:
+                left = None if deadline is None else max(deadline - loop.time(), 0)
+                try:
+                    item = await asyncio.wait_for(queue.get(), left)
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    self._proc.kill()
+                    break
+                if item is None:
+                    open_streams -= 1
+                    continue
+                yield SimpleNamespace(
+                    stdout=getattr(item, "stdout", None),
+                    stderr=getattr(item, "stderr", None),
+                    exit=None,
+                )
+            await self._proc.wait()
+        finally:
+            for p in pumps:
+                p.cancel()
+        code = 137 if timed_out else self._proc.returncode
+        yield SimpleNamespace(
+            stdout=None,
+            stderr=None,
+            exit=SimpleNamespace(exit_code=code, timed_out=timed_out),
+        )
+
+
 class FakeEnv:
     def __init__(self, client, env_id, atespace):
         self._client = client
@@ -46,43 +112,47 @@ class FakeEnv:
         self.atespace = atespace
 
     def _fs(self):
-        meta = self._client._meta(self.atespace, self.id)
+        try:
+            meta = self._client._meta(self.atespace, self.id)
+        except NotFoundError:
+            # What the router answers for a deleted environment.
+            raise RpcError(
+                f"actor {self.atespace}/{self.id} not found", "UNIMPLEMENTED"
+            ) from None
         if meta["status"] != RUNNING:  # any guest call wakes it, as on Substrate
-            self._client._set_status(self.atespace, self.id, RUNNING)
+            meta.update(status=RUNNING, snapshot=True)
+            _write_json(
+                os.path.join(self._client._dir(self.atespace, self.id), "meta.json"),
+                meta,
+            )
         return os.path.join(self._client._dir(self.atespace, self.id), "fs")
 
-    async def shell(self, command_line, *, cwd="", env=None, timeout=None):
-        self._client._log("shell", id=self.id, line=command_line)
+    async def start_process(self, command, *, cwd="", env=None, timeout=None):
+        self._client._log("start_process", id=self.id, argv=list(command))
         fs = self._fs()
-        proc = await asyncio.create_subprocess_exec(
-            "/bin/sh",
-            "-c",
-            command_line.replace("/tmp/", f"{fs}/tmp/"),
-            cwd=os.path.join(fs, cwd.lstrip("/")) if cwd else fs,
-            env={**os.environ, **dict(env or {})},
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        argv = [str(a).replace("/tmp/", f"{fs}/tmp/") for a in command]
+        host_cwd = os.path.join(fs, cwd.lstrip("/")) if cwd else fs
+        if not os.path.isdir(host_cwd):
+            raise RpcError(f"chdir {cwd}: no such file or directory", "UNKNOWN")
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return SimpleNamespace(stdout="", stderr="", exit_code=137, timed_out=True)
-        return SimpleNamespace(
-            stdout=out.decode(),
-            stderr=err.decode(),
-            exit_code=proc.returncode,
-            timed_out=False,
-        )
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=host_cwd,
+                env={**os.environ, **dict(env or {})},
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except (FileNotFoundError, PermissionError) as err:
+            raise RpcError(f"fork/exec {argv[0]}: {err.strerror.lower()}", "UNKNOWN")
+        return FakeProcess(proc, timeout)
 
     async def read_file_bytes(self, path):
         try:
             with open(os.path.join(self._fs(), path.lstrip("/")), "rb") as f:
                 return f.read()
         except FileNotFoundError:
-            raise NotFoundError(f"open {path}: no such file or directory") from None
+            raise NotFoundError(f'file "{path}" not found') from None
 
     async def write_file(self, path, data, *, mode=0o644, seek_offset=0):
         host = os.path.join(self._fs(), path.lstrip("/"))
@@ -163,7 +233,8 @@ class FakeClient:
             raise RpcError("image is not pinned by digest", "INVALID_ARGUMENT")
         d = self._dir(atespace, env_id)
         os.makedirs(os.path.join(d, "fs", "tmp"))
-        _write_json(os.path.join(d, "meta.json"), {"status": RUNNING})
+        # Born suspended, with no snapshot of its own until it first wakes.
+        _write_json(os.path.join(d, "meta.json"), {"status": SUSPENDED})
         return self.env(env_id, atespace=atespace)
 
     async def get(self, env_id, *, atespace):
@@ -190,7 +261,14 @@ class FakeClient:
         shutil.rmtree(gone, ignore_errors=True)
 
     async def fork(self, env_id, count, *, atespace, ids, worker_selector=None):
-        self._meta(atespace, env_id)
+        meta = self._meta(atespace, env_id)
+        if os.environ.get("SUBSTRATE_FAKE_NO_GOLDEN") and not meta.get("snapshot"):
+            self._log("fork_no_snapshot", id=env_id)
+            raise FailedPreconditionError(
+                f'ate: tagging "{env_id}" as "fork-x": rpc error: code = '
+                f"FailedPrecondition desc = Actor {atespace}/{env_id} holds no "
+                "external snapshot to tag"
+            )
         op = self._dir(atespace, env_id) + ".op"
         try:
             os.close(os.open(op, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -217,7 +295,7 @@ class FakeClient:
                 shutil.copytree(src, os.path.join(self._dir(atespace, i), "fs"))
                 _write_json(
                     os.path.join(self._dir(atespace, i), "meta.json"),
-                    {"status": SUSPENDED},
+                    {"status": SUSPENDED, "snapshot": True},
                 )
             return [self.env(i, atespace=atespace) for i in ids]
         finally:

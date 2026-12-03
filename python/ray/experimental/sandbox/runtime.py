@@ -10,8 +10,8 @@ from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
+    check_local_resources,
 )
-from ray.experimental.sandbox.backend.base import check_local_resources
 from ray.experimental.sandbox.backend.registry import (
     needs_image_manager,
     registered_backends,

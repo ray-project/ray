@@ -12,6 +12,7 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     load_checkpoint_manifest,
 )
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.experimental.sandbox.backend.registry import checkpoint_handle_info
 from ray.experimental.sandbox.config import (
     ALLOW_ALL_CIDRS,
     DEFAULT_PUBLIC_ALLOWLIST,
@@ -204,23 +205,35 @@ def restore(
         manifest_remote = checkpoint_path.remote
         target_node_id = checkpoint_path.node_id
 
-    # When this process can read the manifest, it's authoritative: a later
-    # checkpoint at the same path may have replaced the one that a
-    # CheckpointPath describes. A manifest this process can't read (missing,
-    # or owned by another user on shared storage) leaves the CheckpointPath's
-    # metadata in force.
-    try:
-        manifest, _ = load_checkpoint_manifest(str(checkpoint_path))
-        unreadable = None
-    except (SandboxError, OSError) as err:
-        manifest, unreadable = None, err
+    # A backend's URL handle (such as substrate://...) has no manifest: it
+    # restores on any node and carries the sandbox's cpu and memory.
+    handle = checkpoint_handle_info(str(checkpoint_path))
+    if handle is not None:
+        manifest, unreadable = None, None
+        if recorded_cpu is None:
+            recorded_cpu = handle.get("cpu")
+        if recorded_memory is None:
+            recorded_memory = handle.get("memory")
+        manifest_remote = bool(handle.get("remote", True))
+        target_node_id = None
+    else:
+        # When this process can read the manifest, it's authoritative: a
+        # later checkpoint at the same path may have replaced the one that a
+        # CheckpointPath describes. A manifest this process can't read
+        # (missing, or owned by another user on shared storage) leaves the
+        # CheckpointPath's metadata in force.
+        try:
+            manifest, _ = load_checkpoint_manifest(str(checkpoint_path))
+            unreadable = None
+        except (SandboxError, OSError) as err:
+            manifest, unreadable = None, err
     if manifest is not None:
         recorded_config = manifest.get("config", {})
         recorded_cpu = recorded_config.get("cpu", recorded_cpu)
         recorded_memory = recorded_config.get("memory", recorded_memory)
         manifest_remote = bool(manifest.get("remote", manifest_remote))
         target_node_id = manifest.get("node_id", target_node_id)
-    elif not isinstance(checkpoint_path, CheckpointPath):
+    elif handle is None and not isinstance(checkpoint_path, CheckpointPath):
         if remote is not True:
             raise SandboxError(
                 f"Can't read the checkpoint at '{checkpoint_path}' from this "
