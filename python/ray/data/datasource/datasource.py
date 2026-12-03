@@ -1,8 +1,10 @@
+import abc
 import copy
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, final
 
 import numpy as np
 
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import _check_pyarrow_version
 from ray.data.block import Block, BlockMetadata, Schema
 from ray.data.datasource.util import _iter_sliced_blocks
@@ -146,8 +148,26 @@ class _DatasourcePredicatePushdownMixin:
         return clone
 
 
+class _GuardedConstructionMeta(abc.ABCMeta):
+    """Constructs every datasource with unpickling of untrusted bytes refused.
+
+    Datasource constructors often list, sample or open the files they read, so
+    ``SomeDatasource(...)`` runs under the same guard as ``get_read_tasks``.
+    Based on ``ABCMeta`` so subclasses that also inherit ``ABC`` don't conflict.
+    Unpickling a datasource doesn't call the class, so it isn't affected.
+    """
+
+    def __call__(cls, *args, **kwargs):
+        with forbid_untrusted_unpickling():
+            return super().__call__(*args, **kwargs)
+
+
 @PublicAPI
-class Datasource(_DatasourceProjectionPushdownMixin, _DatasourcePredicatePushdownMixin):
+class Datasource(
+    _DatasourceProjectionPushdownMixin,
+    _DatasourcePredicatePushdownMixin,
+    metaclass=_GuardedConstructionMeta,
+):
     """Interface for defining a custom :class:`~ray.data.Dataset` datasource.
 
     User may subclass this class to implement a custom datasource. The subclass should
@@ -155,6 +175,11 @@ class Datasource(_DatasourceProjectionPushdownMixin, _DatasourcePredicatePushdow
     :meth:`.estimate_inmemory_data_size` to read the data and estimate the in-memory data size, respectively.
 
     To read a datasource into a dataset, use :meth:`~ray.data.read_datasource`.
+
+    ``Datasource`` has a metaclass that constructs instances with unpickling
+    forbidden. A subclass that also inherits from a class with another
+    metaclass needs a metaclass derived from both, for example
+    ``class Meta(type(Datasource), type(Other))``.
 
     Example:
         >>> from ray.data.context import DataContext
@@ -192,6 +217,43 @@ class Datasource(_DatasourceProjectionPushdownMixin, _DatasourcePredicatePushdow
     def __init__(self):
         """Initialize the datasource and its mixins."""
         _DatasourcePredicatePushdownMixin.__init__(self)
+
+    @final
+    def guarded_get_read_tasks(
+        self, parallelism: int, **kwargs: Any
+    ) -> List["ReadTask"]:
+        """Call :meth:`~ray.data.Datasource.get_read_tasks` with unpickling refused.
+
+        Ray Data plans reads through this method, never ``get_read_tasks``
+        directly, so datasource code that parses external bytes can't unpickle
+        them. Implement :meth:`~ray.data.Datasource.get_read_tasks`; don't override
+        this method.
+
+        Args:
+            parallelism: The requested read parallelism.
+            **kwargs: Passed through to :meth:`~ray.data.Datasource.get_read_tasks`.
+
+        Returns:
+            The read tasks returned by :meth:`~ray.data.Datasource.get_read_tasks`.
+        """
+        with forbid_untrusted_unpickling():
+            return self.get_read_tasks(parallelism, **kwargs)
+
+    @final
+    def guarded_estimate_inmemory_data_size(self) -> Optional[int]:
+        """Estimate the in-memory data size with unpickling refused.
+
+        Ray Data calls this method, never ``estimate_inmemory_data_size``
+        directly. Implement
+        :meth:`~ray.data.Datasource.estimate_inmemory_data_size`; don't override
+        this method.
+
+        Returns:
+            The estimate returned by
+            :meth:`~ray.data.Datasource.estimate_inmemory_data_size`.
+        """
+        with forbid_untrusted_unpickling():
+            return self.estimate_inmemory_data_size()
 
     @Deprecated
     def create_reader(self, **read_args) -> "Reader":
@@ -282,6 +344,19 @@ class Reader:
     in-memory size of the read prior to executing it.
     """
 
+    # See ``Datasource.guarded_get_read_tasks``.
+    @final
+    def guarded_get_read_tasks(
+        self, parallelism: int, **kwargs: Any
+    ) -> List["ReadTask"]:
+        with forbid_untrusted_unpickling():
+            return self.get_read_tasks(parallelism, **kwargs)
+
+    @final
+    def guarded_estimate_inmemory_data_size(self) -> Optional[int]:
+        with forbid_untrusted_unpickling():
+            return self.estimate_inmemory_data_size()
+
     def estimate_inmemory_data_size(self) -> Optional[int]:
         """Return an estimate of the in-memory data size, or None if unknown.
 
@@ -301,6 +376,29 @@ class Reader:
             datasource in parallel.
         """
         raise NotImplementedError
+
+
+class _DuckTypedReader(Reader):
+    """Gives a legacy reader that doesn't subclass ``Reader`` the guarded entry points.
+
+    Deprecated ``Datasource.create_reader`` implementations may return any object
+    with ``get_read_tasks`` and ``estimate_inmemory_data_size``.
+    """
+
+    def __init__(self, reader: Any):
+        self._reader = reader
+
+    def estimate_inmemory_data_size(self) -> Optional[int]:
+        return self._reader.estimate_inmemory_data_size()
+
+    def get_read_tasks(self, parallelism: int, **kwargs: Any) -> List["ReadTask"]:
+        return self._reader.get_read_tasks(parallelism, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "_reader":
+            # Not set yet, e.g. while unpickling.
+            raise AttributeError(name)
+        return getattr(self._reader, name)
 
 
 class _LegacyDatasourceReader(Reader):
