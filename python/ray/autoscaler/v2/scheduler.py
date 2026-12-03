@@ -13,6 +13,7 @@ from typing import (
     FrozenSet,
     Iterable,
     List,
+    NamedTuple,
     Optional,
     Tuple,
 )
@@ -21,6 +22,7 @@ from ray._private.protobuf_compat import message_to_dict
 from ray._raylet import IMPLICIT_RESOURCE_PREFIX
 from ray.autoscaler._private.constants import AUTOSCALER_CONSERVE_GPU_NODES
 from ray.autoscaler._private.resource_demand_scheduler import (
+    UtilizationScore,
     _fits,
     _inplace_subtract,
 )
@@ -292,7 +294,7 @@ class SchedulingNode:
     A scheduling node is expected to be used as:
 
         node  = SchedulingNode.new(instance, node_configs)
-        remaining, score = node.try_schedule(requests)
+        remaining, score, scheduled_constrained = node.try_schedule(requests)
 
         .... do something with the score ....
 
@@ -607,7 +609,7 @@ class SchedulingNode:
         shape_keys: Optional[Dict[int, bytes]] = None,
         active_selectors: Optional[Dict[bytes, int]] = None,
         precomputed_matches: Optional[Dict[bytes, Tuple[int, bool]]] = None,
-    ) -> Tuple[List[ResourceRequest], Tuple[int, bool, int, float, float]]:
+    ) -> Tuple[List[ResourceRequest], UtilizationScore, bool]:
         """Try to schedule the resource requests on this node.
 
         This modifies the node's available resources if the requests are schedulable.
@@ -634,7 +636,9 @@ class SchedulingNode:
             A tuple of:
                 - list of remaining requests that cannot be scheduled on this node.
                 - the utilization score for this node with respect to the current
-                resource requests being scheduled.
+                  resource requests being scheduled.
+                - whether at least one request matching a constrained active label
+                  selector was scheduled in this call.
         """
 
         pending = [(r, _shape_key(r, shape_keys)) for r in requests]
@@ -642,7 +646,6 @@ class SchedulingNode:
         available_resources = self.get_available_resources(resource_request_source)
         initial_num_labels = len(self.labels)
         scheduled_constrained = False
-        roles: Dict[bytes, Optional[int]] = {}
 
         def role(sk: bytes, ms: Optional[Tuple[int, bool]]) -> Optional[int]:
             if ms is None:
@@ -709,36 +712,32 @@ class SchedulingNode:
                 break
 
         unschedulable_requests = [r for r, _ in pending]
-        return unschedulable_requests, self._compute_score(
-            resource_request_source, int(scheduled_constrained)
+        return (
+            unschedulable_requests,
+            self._compute_score(resource_request_source),
+            scheduled_constrained,
         )
 
     def _compute_score(
         self,
         resource_request_source: ResourceRequestSource,
-        label_score: int,
-    ) -> Tuple[int, bool, int, float, float]:
+    ) -> UtilizationScore:
         """Compute the utilization score for this node with respect to the current resource
         request being scheduled.
 
         A "higher" score means that this node is more suitable for scheduling the
         current scheduled resource requests.
 
-        The score is a tuple of 5 values:
-            1. Whether this node scheduled any constrained label_selector request
-                in the current `try_schedule` pass:
-                    0: if no constrained label selector was matched in this pass.
-                    1: if at least one request matching a constrained active label
-                       selector was scheduled in this pass.
-            2. Whether this node is a GPU node and the current resource request has
+        The score is a tuple of 4 values:
+            1. Whether this node is a GPU node and the current resource request has
                 GPU requirements:
                     0: if this node is a GPU node and the current resource request
                     placed onto the node has no GPU requirements.
                     1: if this node is not a GPU node or the current resource request
                     placed onto the node has GPU requirements.
-            3. The number of resource types being scheduled.
-            4. The minimum utilization rate across all resource types.
-            5. The average utilization rate across all resource types.
+            2. The number of resource types being scheduled.
+            3. The minimum utilization rate across all resource types.
+            4. The average utilization rate across all resource types.
 
         NOTE:
             This function is adapted from  _resource_based_utilization_scorer from
@@ -749,8 +748,6 @@ class SchedulingNode:
         Args:
             resource_request_source: The resource request source to score
                 against.
-            label_score: 1 if the current `try_schedule` pass scheduled at least
-                one constrained label-selector request, else 0.
 
         Returns:
             A utilization score for this node.
@@ -798,7 +795,6 @@ class SchedulingNode:
         # then prioritize using all resources,
         # then prioritize overall balance of multiple resources.
         return (
-            label_score,
             gpu_ok,
             num_matching_resource_types,
             min(util_by_resources) if util_by_resources else 0,
@@ -1030,7 +1026,7 @@ class _NodeAttempt:
     fallback_blockers: FrozenSet[bytes] = frozenset()
     node: Optional[SchedulingNode] = None
     scheduled_requests: List[ResourceRequest] = field(default_factory=list)
-    score: Tuple = ()
+    score: Optional[UtilizationScore] = None
 
     @classmethod
     def from_matched(cls, matched: Dict[bytes, Tuple[int, bool]]) -> "_NodeAttempt":
@@ -1072,7 +1068,7 @@ class _NodeAttempt:
         active_selectors: Dict[bytes, int],
         node_copy: SchedulingNode,
         new_sched: List[ResourceRequest],
-        score: Tuple,
+        score: UtilizationScore,
         stream_for: Callable[
             [Tuple[Tuple[bytes, int], ...]], Tuple[Tuple[bytes, int], ...]
         ],
@@ -1110,6 +1106,14 @@ class _NodeAttempt:
             scheduled_requests=new_sched,
             score=score,
         )
+
+
+class _ScheduleResult(NamedTuple):
+    idx: int
+    node: SchedulingNode
+    scheduled_requests: List[ResourceRequest]
+    score: UtilizationScore
+    scheduled_constrained: bool
 
 
 class ResourceDemandScheduler(IResourceScheduler):
@@ -2047,9 +2051,10 @@ class ResourceDemandScheduler(IResourceScheduler):
                 # No existing nodes can schedule any more requests.
                 break
 
-            # Keep a node that may still host deferred fallback or unconstrained work.
+            # Keep a node that may still host deferred fallback or unconstrained work
+            # ahead of identical untouched pending nodes for NodeStateCache.
             if _can_host_more(best_node):
-                existing_nodes.append(best_node)
+                existing_nodes.insert(0, best_node)
             else:
                 target_nodes.append(best_node)
 
@@ -2231,13 +2236,15 @@ class ResourceDemandScheduler(IResourceScheduler):
         """Schedule the requests on the best node.
         A simple greedy algorithm is used to schedule the requests:
             1. Try to schedule the requests on each node.
-            2. Sort the nodes by a multi-level score:
-                2.1. UtilizationScore: to maximize resource utilization.
-                2.2. Recoverable Availability: prioritize node types that have
+            2. Keep only candidates that scheduled a constrained active label
+               selector when any did, then pick the best node by:
+                2.1. Committed capacity (`idx < num_committed`).
+                2.2. UtilizationScore: to maximize resource utilization.
+                2.3. Recoverable Availability: prioritize node types that have
                 never failed or have recovered from failures.
-                2.3. Priority: prioritize node types with higher user-defined
+                2.4. Priority: prioritize node types with higher user-defined
                 priority.
-                2.4. Cloud resource availabilities: prioritize node types with
+                2.5. Cloud resource availabilities: prioritize node types with
                 the most available cloud resources, in order to minimize allocation
                 failures.
             3. Return the node with the highest score.
@@ -2270,7 +2277,8 @@ class ResourceDemandScheduler(IResourceScheduler):
                 label or `attempts` is None, every candidate node is simulated.
             num_committed: Prefix length of `nodes` representing already-committed
                 capacity (e.g., already-launched nodes or already-resized IPPR pods)
-                preferred over uncommitted candidates at equal `score[0]`.
+                preferred over uncommitted candidates after constrained-selector
+                filtering.
 
         Returns:
             best_node: The best node to schedule the requests.
@@ -2285,7 +2293,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         for pos, (k, c) in enumerate(runs):
             runs_by_key[k].append((pos, c))
         requests_by_key = dict(zip(keys, requests))
-        results = []
+        results: List[_ScheduleResult] = []
 
         node_cache = NodeStateCache(resource_request_source)
         candidates = [
@@ -2339,7 +2347,8 @@ class ResourceDemandScheduler(IResourceScheduler):
             stream_cache[sub_matched] = out
             return out
 
-        # Prune score[0] == 0 candidates early when a score[0] == 1 candidate exists.
+        # Prune unconstrained-only candidates early when any candidate can take a
+        # constrained request.
         pass_has_constrained = use_attempt_cache and any(
             cache[id(n)].has_constrained(active_selectors) for _, n in candidates
         )
@@ -2352,8 +2361,16 @@ class ResourceDemandScheduler(IResourceScheduler):
                 ):
                     continue
                 if result.matches(stream_for, active_selectors):
-                    if result.node is not None:
-                        results.append((idx, result.node, result))
+                    if result.node is not None and result.score is not None:
+                        results.append(
+                            _ScheduleResult(
+                                idx,
+                                result.node,
+                                result.scheduled_requests,
+                                result.score,
+                                bool(result.c_prefix),
+                            )
+                        )
                     continue
 
             node_requests = (
@@ -2370,7 +2387,7 @@ class ResourceDemandScheduler(IResourceScheduler):
 
             node_copy = copy.deepcopy(node)
             num_sched = len(node_copy.get_sched_requests(resource_request_source))
-            _, score = node_copy.try_schedule(
+            _, score, scheduled_constrained = node_copy.try_schedule(
                 node_requests,
                 resource_request_source,
                 shape_keys,
@@ -2384,7 +2401,7 @@ class ResourceDemandScheduler(IResourceScheduler):
                 continue
 
             if use_attempt_cache:
-                attempt = result.with_schedule(
+                cache[id(node)] = result.with_schedule(
                     active_selectors,
                     node_copy,
                     new_sched,
@@ -2394,15 +2411,9 @@ class ResourceDemandScheduler(IResourceScheduler):
                     requests_by_key,
                     resource_request_source,
                 )
-                cache[id(node)] = attempt
-            else:
-                attempt = _NodeAttempt(
-                    matched=result.matched,
-                    node=node_copy,
-                    scheduled_requests=new_sched,
-                    score=score,
-                )
-            results.append((idx, node_copy, attempt))
+            results.append(
+                _ScheduleResult(idx, node_copy, new_sched, score, scheduled_constrained)
+            )
 
         # No nodes can schedule any of the requests.
         if len(results) == 0:
@@ -2414,21 +2425,22 @@ class ResourceDemandScheduler(IResourceScheduler):
                 )
             return None, requests, nodes
 
+        # Prefer nodes that scheduled at least one constrained label-selector request.
+        constrained_results = [r for r in results if r.scheduled_constrained]
         # Pick the result with the best score. Like a stable sort, max keeps the
         # first of equally scored results.
-        best_idx, best_node, best_result = max(
-            results,
-            key=lambda item: (
-                item[2].score[0],
-                item[0] < num_committed,
-                item[2].score[1:],
-                recoverable_resource_availabilities.get(item[1].node_type, 1.0),
-                item[1].priority,
-                cloud_resource_availabilities.get(item[1].node_type, 1.0),
+        best_result = max(
+            constrained_results or results,
+            key=lambda r: (
+                r.idx < num_committed,
+                r.score,
+                recoverable_resource_availabilities.get(r.node.node_type, 1.0),
+                r.node.priority,
+                cloud_resource_availabilities.get(r.node.node_type, 1.0),
             ),
         )
         # Remove the best node from the nodes.
-        cache.pop(id(nodes.pop(best_idx)), None)
+        cache.pop(id(nodes.pop(best_result.idx)), None)
 
         # Keep the requests that the best node did not schedule, in order.
         to_drop = Counter(
@@ -2445,12 +2457,12 @@ class ResourceDemandScheduler(IResourceScheduler):
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "Best node: {}, score: {}, remaining requests: {}".format(
-                    best_node,
+                    best_result.node,
                     best_result.score,
                     ResourceRequestUtil.to_dict_list(infeasible),
                 )
             )
-        return best_node, infeasible, nodes
+        return best_result.node, infeasible, nodes
 
     @staticmethod
     def _terminate_outdated_nodes(

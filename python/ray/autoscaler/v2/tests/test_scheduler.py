@@ -2300,70 +2300,71 @@ def test_node_schedule_score(source):
             node_kind=NodeKind.WORKER,
         )
         requests = [ResourceRequestUtil.make(r) for r in requests]
-        infeasible, score = node.try_schedule(requests, source)
+        infeasible, score, scheduled_constrained = node.try_schedule(requests, source)
+        assert scheduled_constrained is False
         return ResourceRequestUtil.to_resource_maps(infeasible), score
 
-    assert try_schedule({"CPU": 1}, [{"CPU": 1}]) == ([], (0, True, 1, 1.0, 1.0))
+    assert try_schedule({"CPU": 1}, [{"CPU": 1}]) == ([], (True, 1, 1.0, 1.0))
 
-    assert try_schedule({"GPU": 4}, [{"GPU": 2}]) == ([], (0, True, 1, 0.5, 0.5))
+    assert try_schedule({"GPU": 4}, [{"GPU": 2}]) == ([], (True, 1, 0.5, 0.5))
     assert try_schedule({"GPU": 4}, [{"GPU": 1}, {"GPU": 1}]) == (
         [],
-        (0, True, 1, 0.5, 0.5),
+        (True, 1, 0.5, 0.5),
     )
-    assert try_schedule({"GPU": 2}, [{"GPU": 2}]) == ([], (0, True, 1, 2, 2))
+    assert try_schedule({"GPU": 2}, [{"GPU": 2}]) == ([], (True, 1, 2, 2))
     assert try_schedule({"GPU": 2}, [{"GPU": 1}, {"GPU": 1}]) == (
         [],
-        (0, True, 1, 2, 2),
+        (True, 1, 2, 2),
     )
     assert try_schedule({"GPU": 1}, [{"GPU": 1, "CPU": 1}, {"GPU": 1}]) == (
         [{"GPU": 1, "CPU": 1}],
-        (0, True, 1, 1, 1),
+        (True, 1, 1, 1),
     )
     assert try_schedule({"GPU": 1, "CPU": 1}, [{"GPU": 1, "CPU": 1}, {"GPU": 1}]) == (
         [{"GPU": 1}],
-        (0, True, 2, 1, 1),
+        (True, 2, 1, 1),
     )
-    assert try_schedule({"GPU": 2, "TPU": 1}, [{"GPU": 2}]) == ([], (0, True, 1, 0, 1))
-    assert try_schedule({"CPU": 64}, [{"CPU": 64}]) == ([], (0, True, 1, 64, 64))
-    assert try_schedule({"CPU": 64}, [{"CPU": 32}]) == ([], (0, True, 1, 8, 8))
+    assert try_schedule({"GPU": 2, "TPU": 1}, [{"GPU": 2}]) == ([], (True, 1, 0, 1))
+    assert try_schedule({"CPU": 64}, [{"CPU": 64}]) == ([], (True, 1, 64, 64))
+    assert try_schedule({"CPU": 64}, [{"CPU": 32}]) == ([], (True, 1, 8, 8))
     assert try_schedule({"CPU": 64}, [{"CPU": 16}, {"CPU": 16}]) == (
         [],
-        (0, True, 1, 8, 8),
+        (True, 1, 8, 8),
     )
 
     # GPU Scores
     assert try_schedule({"GPU": 1, "CPU": 1}, [{"CPU": 1}]) == (
         [],
-        (0, False, 1, 0.0, 0.5),
+        (False, 1, 0.0, 0.5),
     )
     assert try_schedule({"GPU": 1, "CPU": 1}, [{"CPU": 1, "GPU": 1}]) == (
         [],
-        (0, True, 2, 1.0, 1.0),
+        (True, 2, 1.0, 1.0),
     )
     assert try_schedule({"GPU": 1, "CPU": 1}, [{"GPU": 1}]) == (
         [],
-        (0, True, 1, 0.0, 0.5),
+        (True, 1, 0.0, 0.5),
     )
 
     # Zero resources
     assert try_schedule({"CPU": 0, "custom": 1}, [{"custom": 1}]) == (
         [],
-        (0, True, 1, 1, 1),
+        (True, 1, 1, 1),
     )
     assert try_schedule({"CPU": 0, "custom": 1}, [{"CPU": 1}]) == (
         [{"CPU": 1}],
-        (0, True, 0, 0.0, 0.0),
+        (True, 0, 0.0, 0.0),
     )
 
     # Implicit resources
     implicit_resource = ray._raylet.IMPLICIT_RESOURCE_PREFIX + "a"
     assert try_schedule({"CPU": 1}, [{implicit_resource: 1}]) == (
         [],
-        (0, True, 0, 0.0, 0.0),
+        (True, 0, 0.0, 0.0),
     )
     assert try_schedule({"CPU": 1}, [{implicit_resource: 1}] * 2) == (
         [{implicit_resource: 1}],
-        (0, True, 0, 0.0, 0.0),
+        (True, 0, 0.0, 0.0),
     )
 
 
@@ -2394,8 +2395,12 @@ def test_node_schedule_label_selector_score(source):
             node_kind=NodeKind.WORKER,
         )
         req = ResourceRequestUtil.make({"CPU": 1}, label_selectors=selectors)
-        infeasible, score = node.try_schedule([req], source)
-        return ResourceRequestUtil.to_resource_maps(infeasible), score
+        infeasible, score, scheduled_constrained = node.try_schedule([req], source)
+        return (
+            ResourceRequestUtil.to_resource_maps(infeasible),
+            score,
+            scheduled_constrained,
+        )
 
     labels = {"ray.io/accelerator-type": "A100"}
 
@@ -2425,31 +2430,35 @@ def test_node_schedule_label_selector_score(source):
     ]
     assert try_schedule_ls({"CPU": 1}, labels, label_selector_1) == (
         [],
-        (1, True, 1, 1.0, 1.0),
+        (True, 1, 1.0, 1.0),
+        True,
     )
 
-    # Matching a constrained fallback selector (index 1 of 3) yields binary score 1.
+    # Matching a constrained fallback selector (index 1 of 3) sets scheduled_constrained.
     assert try_schedule_ls(
         {"CPU": 1}, {"ray.io/accelerator-type": "B200"}, label_selector_1
     ) == (
         [],
-        (1, True, 1, 1.0, 1.0),
+        (True, 1, 1.0, 1.0),
+        True,
     )
 
-    # Matching the first selector (index 0) yields binary score 1,
+    # Matching the first selector (index 0) sets scheduled_constrained,
     # regardless of how many fallback selectors follow.
     assert try_schedule_ls(
         {"CPU": 1}, {"ray.io/accelerator-type": "TPU-v6e"}, label_selector_1
     ) == (
         [],
-        (1, True, 1, 1.0, 1.0),
+        (True, 1, 1.0, 1.0),
+        True,
     )
     single_selector = [
         [("ray.io/accelerator-type", LabelSelectorOperator.LABEL_OPERATOR_IN, ["A100"])]
     ]
     assert try_schedule_ls({"CPU": 1}, labels, single_selector) == (
         [],
-        (1, True, 1, 1.0, 1.0),
+        (True, 1, 1.0, 1.0),
+        True,
     )
 
     # 2) A non‑matching label selector should be infeasible
@@ -2458,11 +2467,12 @@ def test_node_schedule_label_selector_score(source):
     ]
     assert try_schedule_ls({"CPU": 1}, labels, label_selector_2) == (
         [{"CPU": 1.0}],
-        (0, True, 0, 0.0, 0.0),
+        (True, 0, 0.0, 0.0),
+        False,
     )
 
-    # 3) Requests scheduled in an earlier pass must not contaminate the
-    # binary label score of requests scheduled in a subsequent pass.
+    # 3) Requests scheduled in an earlier pass must not contaminate
+    # scheduled_constrained for requests scheduled in a subsequent pass.
     cfg = NodeTypeConfig(
         name="type_1",
         resources={"CPU": 3},
@@ -2476,21 +2486,21 @@ def test_node_schedule_label_selector_score(source):
         node_kind=NodeKind.WORKER,
     )
     req_primary = ResourceRequestUtil.make({"CPU": 1}, label_selectors=single_selector)
-    infeasible, score_1 = node.try_schedule([req_primary], source)
+    infeasible, score_1, constrained_1 = node.try_schedule([req_primary], source)
     assert infeasible == []
-    assert score_1[0] == 1
+    assert len(score_1) == 4 and constrained_1 is True
 
     req_fallback = ResourceRequestUtil.make(
         {"CPU": 1}, label_selectors=label_selector_1
     )
-    infeasible, score_2 = node.try_schedule([req_fallback], source)
+    infeasible, score_2, constrained_2 = node.try_schedule([req_fallback], source)
     assert infeasible == []
-    assert score_2[0] == 1
+    assert len(score_2) == 4 and constrained_2 is True
 
     req_unlabeled = ResourceRequestUtil.make({"CPU": 1})
-    infeasible, score_3 = node.try_schedule([req_unlabeled], source)
+    infeasible, score_3, constrained_3 = node.try_schedule([req_unlabeled], source)
     assert infeasible == []
-    assert score_3[0] == 0
+    assert len(score_3) == 4 and constrained_3 is False
 
 
 def test_get_nodes_packing_heuristic():
@@ -4345,19 +4355,20 @@ class TestPrecomputeSerializeKeys:
         import copy
 
         node_copy1 = copy.deepcopy(node)
-        remaining1, score1 = node_copy1.try_schedule(
+        remaining1, score1, constrained1 = node_copy1.try_schedule(
             requests, ResourceRequestSource.PENDING_DEMAND
         )
 
         # Run with precomputed shape_keys.
         shape_keys = {id(r): r.SerializeToString(deterministic=True) for r in requests}
         node_copy2 = copy.deepcopy(node)
-        remaining2, score2 = node_copy2.try_schedule(
+        remaining2, score2, constrained2 = node_copy2.try_schedule(
             requests, ResourceRequestSource.PENDING_DEMAND, shape_keys
         )
 
         assert len(remaining1) == len(remaining2)
         assert score1 == score2
+        assert constrained1 is False and constrained2 is False
         # 4 CPU node fits 4 requests, 2 remain.
         assert len(remaining1) == 2
 
@@ -4384,12 +4395,13 @@ class TestPrecomputeSerializeKeys:
         import copy
 
         node_copy = copy.deepcopy(node)
-        remaining, score = node_copy.try_schedule(
+        remaining, score, constrained = node_copy.try_schedule(
             requests, ResourceRequestSource.PENDING_DEMAND, shape_keys
         )
 
         # Should still work via fallback: 2 CPU fits 2 requests, 1 remains.
         assert len(remaining) == 1
+        assert len(score) == 4 and constrained is False
 
     def test_precomputed_keys_with_duplicate_objects(self):
         """Duplicate request objects (same id) work correctly with shape_keys."""
@@ -4419,12 +4431,13 @@ class TestPrecomputeSerializeKeys:
         import copy
 
         node_copy = copy.deepcopy(node)
-        remaining, score = node_copy.try_schedule(
+        remaining, score, constrained = node_copy.try_schedule(
             requests, ResourceRequestSource.PENDING_DEMAND, shape_keys
         )
 
         # 2 CPU node fits 2 requests, 3 remain.
         assert len(remaining) == 3
+        assert len(score) == 4 and constrained is False
 
     def test_precomputed_keys_end_to_end_scheduling(self):
         """Full scheduling round with precomputed keys produces correct launch decisions."""
@@ -4654,34 +4667,54 @@ def _run_best_node_rounds(
     use_cache: bool,
     monkeypatch=None,
     spy_node_id: Optional[str] = None,
+    num_committed: int = 0,
 ):
     src = ResourceRequestSource.PENDING_DEMAND
     ns = copy.deepcopy(nodes)
+    committed = ns[:num_committed]
+    uncommitted = ns[num_committed:]
     rs = list(requests)
     shape_keys = {id(r): r.SerializeToString(deterministic=True) for r in rs}
     attempts = {} if use_cache else None
     placements = []
 
     def drive():
-        nonlocal ns, rs
-        while rs and ns:
-            best, rs, ns = ResourceDemandScheduler._sched_best_node(
-                rs, ns, src, {}, {}, shape_keys, attempts
+        nonlocal committed, uncommitted, rs
+        while rs and (committed or uncommitted):
+            n_com = len(committed)
+            best, rs, remaining = ResourceDemandScheduler._sched_best_node(
+                rs,
+                committed + uncommitted,
+                src,
+                {},
+                {},
+                shape_keys,
+                attempts,
+                num_committed=n_com,
             )
             if best is None:
                 break
             placements.append(
                 (
-                    best.ray_node_id,
+                    best.ray_node_id or best.im_instance_id,
                     [
                         r.SerializeToString(deterministic=True)
                         for r in best.get_sched_requests(src)
                     ],
                 )
             )
+            picked_committed = n_com > 0 and (
+                not uncommitted or remaining[n_com - 1] is uncommitted[0]
+            )
+            split = n_com - 1 if picked_committed else n_com
+            committed = remaining[:split]
+            uncommitted = remaining[split:]
             avail = best.get_available_resources(src)
             if any(best._schedulable_selector(r, avail) is not None for r in rs):
-                ns.append(best)
+                if num_committed > 0:
+                    committed.append(best)
+                else:
+                    uncommitted.insert(0, best)
 
     if monkeypatch is not None and spy_node_id is not None:
         with _spy_deepcopy(monkeypatch, spy_node_id) as copies:
@@ -5127,21 +5160,21 @@ def test_label_selector_empty_and_operator_semantics():
     )
 
     empty_req = ResourceRequest()
-    rem_zero, score_zero = copy.deepcopy(node_u).try_schedule(
+    rem_zero, score_zero, constrained_zero = copy.deepcopy(node_u).try_schedule(
         [empty_req], src, {id(empty_req): b""}
     )
-    assert not rem_zero and score_zero[0] == 0
+    assert not rem_zero and len(score_zero) == 4 and constrained_zero is False
 
-    for req, node, expected_score in [
-        (_req(1, ""), node_u, 0),
-        (_req(1, "", ""), node_u, 0),
-        (_req(1, "A", ""), node_a, 1),
-        (_req(1, "A", ""), node_u, 0),
-        (_req(1, "", "A"), node_a, 0),
-        (_req(1, "", "A"), node_u, 0),
+    for req, node, expected_constrained in [
+        (_req(1, ""), node_u, False),
+        (_req(1, "", ""), node_u, False),
+        (_req(1, "A", ""), node_a, True),
+        (_req(1, "A", ""), node_u, False),
+        (_req(1, "", "A"), node_a, False),
+        (_req(1, "", "A"), node_u, False),
     ]:
-        rem, score = copy.deepcopy(node).try_schedule([req], src)
-        assert not rem and score[0] == expected_score
+        rem, score, constrained = copy.deepcopy(node).try_schedule([req], src)
+        assert not rem and len(score) == 4 and constrained is expected_constrained
 
     nodes = {
         k: SchedulingNode.from_node_config(
@@ -5293,16 +5326,16 @@ def test_label_selector_dynamic_anti_affinity_overlap():
         node = SchedulingNode.from_node_config(
             cfg, SchedulingNodeStatus.SCHEDULABLE, NodeKind.WORKER
         )
-        rem, score = node.try_schedule([first, mut, req_u], src)
-        assert rem == expected_rem and score[0] == 1
+        rem, score, constrained = node.try_schedule([first, mut, req_u], src)
+        assert rem == expected_rem and len(score) == 4 and constrained is True
 
-    # NOT_IN evaluated before anti-affinity label mutation still scores 1.
+    # NOT_IN evaluated before anti-affinity label mutation still flags constrained.
     node_notin = SchedulingNode.from_node_config(
         _nt("t", {"CPU": 4}, max_workers=2),
         SchedulingNodeStatus.TO_LAUNCH,
         NodeKind.WORKER,
     )
-    rem_ni, score_ni = node_notin.try_schedule(
+    rem_ni, score_ni, constrained_ni = node_notin.try_schedule(
         [
             _req(
                 1,
@@ -5312,7 +5345,7 @@ def test_label_selector_dynamic_anti_affinity_overlap():
         ],
         src,
     )
-    assert not rem_ni and score_ni[0] == 1
+    assert not rem_ni and len(score_ni) == 4 and constrained_ni is True
 
     # Per-node placement across running r-0 (1 CPU, pg=1) and r-1 (4 CPU): each hosts 1.
     cfg_t = _nt("t", {"CPU": 4}, max_workers=2)
@@ -5586,6 +5619,91 @@ def test_label_selector_pending_node_dedup_and_shared_fallback_latency(monkeypat
     assert 0 < mock_first.call_count <= num_nodes * (num_nodes + 1) // 2 + num_nodes
 
 
+def test_phase1_zero_resource_queued_node_stays_packed():
+    """A QUEUED node kept in Phase 1 after taking a zero-resource constrained request
+    must stay ahead of identical untouched QUEUED nodes so NodeStateCache does not
+    split follow-up work onto a second pending node and block idle termination."""
+    src = ResourceRequestSource.PENDING_DEMAND
+    cfgs = _nts(
+        ("gpu_b", {"CPU": 1, "GPU": 1}, {"accel": "B"}, 1),
+        ("cpu_a", {"CPU": 2}, {"accel": "A"}, 2),
+    )
+    instances = [
+        _make_running_instance(
+            "r0", "gpu_b", {"CPU": 1, "GPU": 1}, labels={"accel": "B"}
+        ),
+        make_autoscaler_instance(
+            im_instance=Instance(
+                instance_id="p0",
+                instance_type="cpu_a",
+                status=Instance.QUEUED,
+            ),
+            cloud_instance_id="c-p0",
+        ),
+        make_autoscaler_instance(
+            im_instance=Instance(
+                instance_id="p1",
+                instance_type="cpu_a",
+                status=Instance.QUEUED,
+            ),
+            cloud_instance_id="c-p1",
+        ),
+    ]
+    r_zero = ResourceRequestUtil.make({}, label_selectors=[[("accel", _IN, ["A"])]])
+    r_ba = _req(1, "B", "A")
+    r_u = _req(1)
+    requests = [r_zero, r_ba, r_u]
+
+    ctx = ResourceDemandScheduler.ScheduleContext.from_schedule_request(
+        sched_request(cfgs, instances=instances, disable_launch_config_check=True)
+    )
+    out_nodes, infeasible = ResourceDemandScheduler._try_schedule(ctx, requests, src)
+    assert not infeasible
+    assert {n.im_instance_id: len(n.get_sched_requests(src)) for n in out_nodes} == {
+        "i-r0": 1,
+        "p0": 2,
+        "p1": 0,
+    }
+
+    # End-to-end: p1 stays unused and is idle-terminated after pending_idle_timeout_s.
+    scheduler = ResourceDemandScheduler(event_logger)
+    req = sched_request(
+        cfgs,
+        resource_requests=requests,
+        instances=instances,
+        idle_timeout_s=60,
+        pending_idle_timeout_s=1,
+        disable_launch_config_check=True,
+    )
+    with patch("time.monotonic", return_value=100.0):
+        reply_0 = scheduler.schedule(req)
+    assert _launch_and_terminate(reply_0) == ({}, [])
+    with patch("time.monotonic", return_value=102.0):
+        reply_1 = scheduler.schedule(req)
+    assert _launch_and_terminate(reply_1) == (
+        {},
+        [("p1", "", TerminationRequest.Cause.IDLE)],
+    )
+    assert not reply_1.infeasible_resource_requests
+
+    # Counter-case: when unconstrained demand exceeds p0's 2 CPUs, p1 is needed and kept.
+    scheduler_busy = ResourceDemandScheduler(event_logger)
+    req_busy = sched_request(
+        cfgs,
+        resource_requests=[r_zero, r_ba, _req(2), r_u],
+        instances=instances,
+        idle_timeout_s=60,
+        pending_idle_timeout_s=1,
+        disable_launch_config_check=True,
+    )
+    with patch("time.monotonic", return_value=100.0):
+        scheduler_busy.schedule(req_busy)
+    with patch("time.monotonic", return_value=102.0):
+        reply_busy = scheduler_busy.schedule(req_busy)
+    assert _launch_and_terminate(reply_busy) == ({}, [])
+    assert not reply_busy.infeasible_resource_requests
+
+
 def test_selected_node_leaves_attempt_cache():
     """Evicting the selected node from `attempts` prevents CPython id() reuse from
     inheriting a stale _NodeAttempt."""
@@ -5804,42 +5922,142 @@ def test_label_selector_attempt_cache_invalidation_and_blockers(monkeypatch):
     assert not inf_prune and prune_copies[0] == 1
 
 
-def _random_scenario(rng: random.Random):
-    accels = ["A", "B", "C"]
-    use_dyn_overlap = rng.random() < 0.2
-    nodes = [
-        _make_running_node(
-            f"n{i}",
-            {"CPU": 4.0},
-            {"CPU": float(rng.randint(1, 4))},
-            {"accel": rng.choice(accels)} if rng.random() < 0.85 else {},
+def test_sched_best_node_filters_scheduled_constrained():
+    """_sched_best_node filters on scheduled_constrained before max even when
+    attempts is None or dynamic anti-affinity overlap disables candidate pruning,
+    and falls back to all results when no candidate schedules a constrained request."""
+    src = ResourceRequestSource.PENDING_DEMAND
+    req_a = _req(1, "A")
+    req_u = _req(1)
+
+    # 1) attempts=None: low-utilization constrained GPU node beats full CPU node.
+    n_con = _make_running_node("n_con", {"CPU": 2, "GPU": 1}, labels={"accel": "A"})
+    n_un = _make_running_node("n_un", {"CPU": 1})
+    best, rem, _ = ResourceDemandScheduler._sched_best_node(
+        [req_a, req_u], [n_un, n_con], src, {}, {}, attempts=None
+    )
+    assert best is not None and best.ray_node_id == "n_con" and rem == []
+
+    # 2) dynamic_overlap=True (pass_has_constrained=False): constrained still wins.
+    req_dyn = _req(
+        1,
+        constraints=[(_ANTI, "pg", "1")],
+        selectors=[[("pg", _NOT_IN, ["1"])]],
+    )
+    n_dyn_con = _make_running_node("n_dyn_con", {"CPU": 2, "GPU": 1})
+    n_dyn_un = _make_running_node("n_dyn_un", {"CPU": 1}, labels={"pg": "1"})
+    best_dyn, rem_dyn, _ = ResourceDemandScheduler._sched_best_node(
+        [req_dyn, req_u], [n_dyn_un, n_dyn_con], src, {}, {}, attempts={}
+    )
+    assert best_dyn is not None and best_dyn.ray_node_id == "n_dyn_con"
+    assert rem_dyn == []
+
+    # 3) Counter-case: no constrained match falls back to highest utilization.
+    for attempts_arg in (None, {}):
+        n_low = _make_running_node("n_low", {"CPU": 4})
+        n_high = _make_running_node("n_high", {"CPU": 1})
+        best_fb, rem_fb, _ = ResourceDemandScheduler._sched_best_node(
+            [req_u], [n_low, n_high], src, {}, {}, attempts=attempts_arg
         )
-        for i in range(rng.randint(2, 6))
-    ]
+        assert best_fb is not None and best_fb.ray_node_id == "n_high"
+        assert rem_fb == []
+
+    # 4) Precedence with num_committed: constrained beats committed unconstrained,
+    # while committed beats uncommitted when neither schedules a constrained request.
+    n_com_un = _make_running_node("n_com_un", {"CPU": 4})
+    n_uncom_con = _make_running_node(
+        "n_uncom_con", {"CPU": 2, "GPU": 1}, labels={"accel": "A"}
+    )
+    best_prec, _, _ = ResourceDemandScheduler._sched_best_node(
+        [req_a, req_u],
+        [n_com_un, n_uncom_con],
+        src,
+        {},
+        {},
+        attempts=None,
+        num_committed=1,
+    )
+    assert best_prec is not None and best_prec.ray_node_id == "n_uncom_con"
+
+    n_com_low = _make_running_node("n_com_low", {"CPU": 4})
+    n_uncom_high = _make_running_node("n_uncom_high", {"CPU": 1})
+    best_com, _, _ = ResourceDemandScheduler._sched_best_node(
+        [req_u],
+        [n_com_low, n_uncom_high],
+        src,
+        {},
+        {},
+        attempts=None,
+        num_committed=1,
+    )
+    assert best_com is not None and best_com.ray_node_id == "n_com_low"
+
+
+def _random_scenario(rng: random.Random):
+    accels = ["A", "B", "C", ""]
+    use_dyn_overlap = rng.random() < 0.2
+    nodes = []
+    num_nodes = rng.randint(2, 6)
+    for i in range(num_nodes):
+        has_gpu = rng.random() < 0.35
+        tot = {"CPU": 4.0, **({"GPU": 2.0} if has_gpu else {})}
+        labels = {"accel": rng.choice(accels)} if rng.random() < 0.8 else {}
+        if rng.random() < 0.35:
+            # Pending QUEUED node to exercise NodeStateCache deduplication.
+            ntype = f"q_{'g' if has_gpu else 'c'}_{labels.get('accel', 'none')}"
+            nodes.append(
+                SchedulingNode(
+                    node_type=ntype,
+                    total_resources=dict(tot),
+                    available_resources=dict(tot),
+                    labels=labels,
+                    status=SchedulingNodeStatus.SCHEDULABLE,
+                    im_instance_id=f"p{i}",
+                    im_instance_status=Instance.QUEUED,
+                )
+            )
+        else:
+            avail = {
+                "CPU": float(rng.randint(1, 4)),
+                **({"GPU": float(rng.randint(0, 2))} if has_gpu else {}),
+            }
+            nodes.append(_make_running_node(f"n{i}", tot, avail, labels))
     requests = []
     for _ in range(rng.randint(2, 6)):
-        selectors = [
-            []
-            if rng.random() < 0.2
-            else [("_PG_1", _IN, ["v1"])]
-            if (use_dyn_overlap and rng.random() < 0.35)
-            else [("accel", _IN, [rng.choice(accels)])]
-            for _ in range(rng.randint(0, 3))
-        ]
+        selectors = []
+        for _ in range(rng.randint(0, 3)):
+            r = rng.random()
+            if r < 0.2:
+                selectors.append([])
+            elif use_dyn_overlap and r < 0.5:
+                op = _NOT_IN if rng.random() < 0.4 else _IN
+                selectors.append([("_PG_1", op, ["v1"])])
+            else:
+                op = _NOT_IN if rng.random() < 0.35 else _IN
+                selectors.append([("accel", op, [rng.choice(accels)])])
         constraints = [(_ANTI, "_PG_1", "v1")] if rng.random() < 0.25 else None
-        requests += [
-            _req(rng.choice([1, 1, 2]), constraints=constraints, selectors=selectors)
-        ] * rng.randint(1, 4)
+        cpu = rng.choice([0, 1, 1, 2])
+        extra = {"GPU": 1} if rng.random() < 0.25 else None
+        if cpu == 0 and extra is None:
+            req = ResourceRequestUtil.make(
+                {}, constraints=constraints, label_selectors=selectors
+            )
+        else:
+            req = _req(cpu, extra=extra, constraints=constraints, selectors=selectors)
+        requests += [req] * rng.randint(1, 4)
     rng.shuffle(requests)
-    return nodes, requests
+    num_committed = rng.randint(0, len(nodes) // 2) if rng.random() < 0.5 else 0
+    return nodes, requests, num_committed
 
 
 @pytest.mark.parametrize("seed", range(300))
 def test_attempt_cache_matches_uncached_scheduling(seed):
-    nodes, requests = _random_scenario(random.Random(seed))
+    nodes, requests, num_committed = _random_scenario(random.Random(seed))
     assert (
-        _run_best_node_rounds(nodes, requests, True)[:2]
-        == _run_best_node_rounds(nodes, requests, False)[:2]
+        _run_best_node_rounds(nodes, requests, True, num_committed=num_committed)[:2]
+        == _run_best_node_rounds(nodes, requests, False, num_committed=num_committed)[
+            :2
+        ]
     )
 
 
