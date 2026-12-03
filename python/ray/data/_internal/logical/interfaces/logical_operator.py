@@ -242,6 +242,21 @@ class LogicalOperatorSupportsPredicatePushdown(LogicalOperator):
         self,
         predicate_expr: Expr,
     ) -> LogicalOperator:
+        """Apply predicate pushdown and return the replacement subtree.
+
+        Args:
+            predicate_expr: Predicate offered for pushdown.
+
+        Returns:
+            ``self`` when no pushdown is applied, so the caller keeps the original
+            Filter. Otherwise, a replacement subtree that applies the full
+            predicate, including any unpushed conjuncts.
+
+            A top-level expression Filter must represent only the residual
+            predicate. The caller may combine it with other residuals and rebind
+            it using the original filter's execution options. This residual
+            wrapper must not require independent execution options.
+        """
         return self
 
 

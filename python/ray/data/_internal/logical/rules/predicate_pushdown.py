@@ -329,9 +329,9 @@ class PredicatePushdown(Rule):
             if result_op is input_op:
                 return filter_op
 
-            # The datasource may also return a Filter for convertible conjuncts
-            # its scanner declined. Keep both residuals in one Filter carrying
-            # the original execution options, rather than the datasource defaults.
+            # By apply_predicate's contract, a returned expression Filter wraps
+            # the unpushed predicate. Merge it with the non-convertible residual
+            # and use the original filter's execution options for both.
             scanner_residual = None
             if cls._is_valid_filter_operator(result_op):
                 scanner_residual = result_op.predicate_expr
