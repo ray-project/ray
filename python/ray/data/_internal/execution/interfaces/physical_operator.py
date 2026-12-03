@@ -46,7 +46,13 @@ from ray.data.block import (
     TaskExecWorkerStats,
 )
 from ray.data.context import DataContext
-from ray.exceptions import ActorUnavailableError, ObjectLostError, RayActorError
+from ray.exceptions import (
+    ActorUnavailableError,
+    ObjectLostError,
+    OutOfMemoryError,
+    RayActorError,
+    RayTaskError,
+)
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
@@ -217,15 +223,82 @@ class TaskGeneratorState(Enum):
 
 
 def is_data_lineage_recoverable_error(error: BaseException) -> bool:
-    """Whether Ray Data lineage reconstruction can recover from ``error``: a
-    lost object, or the death of the actor that was producing it (actors are
-    never restarted by Ray core under Data reconstruction). A temporarily
-    unavailable actor is neither: with ``max_task_retries=-1`` (the actor-only
-    default) core retries the task, and fails it with ``ActorDiedError`` once
-    the actor is declared dead, so a real death still lands here."""
+    """Whether Ray Data lineage reconstruction can recover from ``error``.
+
+    Recoverable, wrapped in ``RayTaskError`` or not:
+
+    - ``ObjectLostError``: an object the task read or produced is lost.
+    - Any actor death (see ``is_actor_death``): the actor that ran the task,
+      or the producer of one of its inputs. ``is_own_actor_death`` tells the
+      two apart, which decides where the reconstruction restarts.
+
+    Not recoverable:
+
+    - ``ActorUnavailableError``: the actor is only temporarily unreachable.
+      With ``max_task_retries=-1`` (the actor-only default) core retries the
+      task, and fails it with ``ActorDiedError`` once the actor is declared
+      dead, so a real death still lands here.
+    - Anything else, such as a ``RayTaskError`` wrapping a user exception.
+    """
+    return isinstance(error, ObjectLostError) or is_actor_death(error)
+
+
+def is_actor_death(error: BaseException) -> bool:
+    """Whether ``error`` is the death of some actor or worker -- not
+    necessarily the one that ran the task (see ``is_own_actor_death``).
+
+    True for ``RayActorError`` (e.g. ``ActorDiedError``) and
+    ``OutOfMemoryError`` (the memory monitor fails an OOM-killed worker's
+    tasks with it rather than ``ActorDiedError``), whether raised plainly or
+    wrapped in ``RayTaskError``. A wrapped one is an actor death too: Ray core
+    wraps an error from inside the task with
+    ``RayTaskError.as_instanceof_cause``, whose result subclasses both
+    ``RayTaskError`` and the cause, so ``RayTaskError(ActorDiedError)`` is also
+    an ``ActorDiedError``. It means an input's producer died.
+
+    False for ``ActorUnavailableError``: the actor may come back.
+    """
     if isinstance(error, ActorUnavailableError):
         return False
-    return isinstance(error, (ObjectLostError, RayActorError))
+    return isinstance(error, (RayActorError, OutOfMemoryError))
+
+
+def is_own_actor_death(error: BaseException, actor_id: Optional[str]) -> bool:
+    """Whether ``error`` is the death of the actor the task ran on.
+
+    The caller then releases that actor, and reconstruction may re-run the
+    task on its own input, which is still valid. When another actor died --
+    the producer of one of the task's inputs, whose output Ray core failed
+    (e.g. a streaming generator's already-reported refs when its actor died
+    mid-stream) -- the task's actor is healthy and its input holds the error:
+    re-running the task on that input fails the same way forever, so
+    reconstruction must restart from the input's producer.
+
+    Decided, in order:
+
+    1. Not an actor death (``is_actor_death``): False.
+    2. A ``RayActorError`` naming its actor: True iff that is ``actor_id``.
+    3. Otherwise -- ``OutOfMemoryError``, which names no actor, or a
+       ``RayActorError`` without a death context -- by how the error arrived.
+       Ray core raises the death of the task's own actor or worker plainly,
+       and wraps an error from inside the task (e.g. an input holding it) in
+       ``RayTaskError``. So True iff not a ``RayTaskError``.
+
+    Args:
+        error: The error the task failed with.
+        actor_id: The hex ID of the actor the task ran on, or None for a task
+            not run on an actor (its own worker's death is then decided by
+            step 3).
+
+    Returns:
+        Whether the task's own actor (or worker) died.
+    """
+    if not is_actor_death(error):
+        return False
+    died_actor_id = error.actor_id if isinstance(error, RayActorError) else None
+    if died_actor_id is not None:
+        return died_actor_id == actor_id
+    return not isinstance(error, RayTaskError)
 
 
 class DataOpTask(OpTask):
@@ -253,6 +326,8 @@ class DataOpTask(OpTask):
         operator_name: str = "Unknown",
         lineage_task_id: Optional[str] = None,
         reconstruction_plan_ids: FrozenSet[str] = frozenset(),
+        cancel_callback: Optional[Callable[[], None]] = None,
+        actor_id: Optional[str] = None,
     ):
         """Create a DataOpTask
         Args:
@@ -281,6 +356,11 @@ class DataOpTask(OpTask):
             reconstruction_plan_ids: The reconstruction plans this attempt serves; empty
                 for a fresh attempt. Carried here because the output and completion
                 callbacks need them after submission.
+            cancel_callback: Stops the Ray task when it is aborted. Defaults to
+                cancelling ``streaming_gen``. This is exposed as a seam for testing.
+            actor_id: The hex ID of the actor the task runs on, or None for a task
+                not run on an actor. Tells whether a failure was this actor's
+                death or an input producer's (see ``is_own_actor_death``).
         """
         super().__init__(task_index, task_resource_bundle, task_resource_request)
         # TODO(hchen): Right now, the streaming generator is required to yield a Block
@@ -298,6 +378,15 @@ class DataOpTask(OpTask):
         self._producer_id: str = producer_id
         self._lineage_task_id = lineage_task_id
         self._reconstruction_plan_ids: FrozenSet[str] = reconstruction_plan_ids
+        # Store only an injected callback. Defaulting to a lambda that
+        # captures ``self`` would make every task a reference cycle, keeping
+        # finished tasks (and the input block refs their callbacks capture)
+        # alive until the cyclic GC runs.
+        self._cancel_callback: Optional[Callable[[], None]] = cancel_callback
+        self._actor_id: Optional[str] = actor_id
+        # Whether this task's Ray task has been cancelled (e.g. by an
+        # operator's shutdown), so ``mark_aborted`` doesn't cancel it again.
+        self._cancelled = False
 
         # If the generator hasn't produced block metadata yet, or if the block metadata
         # object isn't available after we get a reference, we need store the pending
@@ -326,6 +415,10 @@ class DataOpTask(OpTask):
 
         self._start_output_backpressure_s: Optional[float] = None
         self._total_output_backpressure_s: float = 0
+
+    def _cancel(self, force: bool) -> None:
+        self._cancelled = True
+        super()._cancel(force)
 
     def get_waitable(self) -> ObjectRefGenerator:
         return self._streaming_gen
@@ -535,6 +628,11 @@ class DataOpTask(OpTask):
         return self._lineage_task_id is not None
 
     @property
+    def actor_id(self) -> Optional[str]:
+        """The hex ID of the actor the task runs on; None if not on an actor."""
+        return self._actor_id
+
+    @property
     def reconstruction_plan_ids(self) -> FrozenSet[str]:
         """The reconstruction plans this attempt serves; empty if fresh."""
         return self._reconstruction_plan_ids
@@ -636,6 +734,12 @@ class DataOpTask(OpTask):
         ``aborted=True`` and the operator doesn't count the task as finished or
         failed: the re-run task is counted instead.
 
+        Cancels the Ray task, which may still be running: Ray core retries a
+        task whose node died, and nothing reads the retry's stream once it is
+        aborted, so it would hold its resources on generator backpressure
+        while the operator has already released them. A task already
+        cancelled (e.g. by its operator's shutdown) isn't cancelled again.
+
         Transitions the task to FINISHED and runs the normal done-callback
         so the owning operator releases every resource the task reserved --
         running-task metrics, logical CPU/GPU/memory usage, actor-pool slot, and
@@ -652,6 +756,11 @@ class DataOpTask(OpTask):
         # Only lineage reconstruction re-runs a task, so only a lineage-tracked
         # task can be aborted for it.
         assert not aborted_for_reconstruction or self.is_lineage_tracked
+        if not self._cancelled:
+            if self._cancel_callback is not None:
+                self._cancel_callback()
+            else:
+                self._cancel(force=False)
         self._task_done_callback(
             exception,
             None,  # TaskExecStats

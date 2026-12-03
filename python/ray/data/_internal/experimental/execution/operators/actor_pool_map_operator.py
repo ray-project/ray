@@ -76,7 +76,10 @@ from ray.data._internal.execution.interfaces import (
     TaskContext,
 )
 from ray.data._internal.execution.interfaces.common import ActorId, ActorStatus
-from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
+from ray.data._internal.execution.interfaces.physical_operator import (
+    TaskPullRequest,
+    is_own_actor_death,
+)
 from ray.data._internal.execution.operators.actor_pool_map_operator import (
     ActorPoolMapOperator,
 )
@@ -112,7 +115,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ActorUnavailableError, GetTimeoutError, RayActorError
+from ray.exceptions import GetTimeoutError, RayActorError
 from ray.util.debug import log_once
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -1114,6 +1117,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             task_done_callback=functools.partial(
                 self._on_task_done, actor_to_return=actor
             ),
+            actor_id=actor._actor_id.hex(),
         )
         data_task = self._data_tasks[task_index]
         ray_task_id = data_task.get_task_id()
@@ -1265,8 +1269,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             # Reconstruction couldn't start and aborted the task with this
             # wrapper; the actor's death is the wrapped error.
             exception = exception.lost_error
-        if isinstance(exception, RayActorError) and not isinstance(
-            exception, ActorUnavailableError
+        # Release the actor only if it is the one that died. A
+        # ``RayTaskError(ActorDiedError)`` from an input whose producer died
+        # leaves this actor healthy.
+        if exception is not None and is_own_actor_death(
+            exception, actor_to_return._actor_id.hex()
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
