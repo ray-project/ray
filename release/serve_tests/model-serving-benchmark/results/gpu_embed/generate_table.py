@@ -26,9 +26,11 @@ def parse_json(fpath):
         "p90": round(dur.get("p(90)", 0.0), 2),
         "p95": round(dur.get("p(95)", 0.0), 2),
         "p99": round(dur.get("p(99)", 0.0), 2),
-        "failure_rate": "0.00%"
-        if failed == 0
-        else f"{(failed / m.get('http_reqs', {}).get('count', 1)) * 100:.2f}%",
+        "failure_rate": (
+            "0.00%"
+            if failed == 0
+            else f"{(failed / m.get('http_reqs', {}).get('count', 1)) * 100:.2f}%"
+        ),
     }
 
 

@@ -129,7 +129,7 @@ info "head proxy is present but is not a Service endpoint (ray-ha-svc selects ra
 step "Ray version"
 ray_version=$("$KUBECTL" -n "$NS" exec "$head_pod" -c ray-head -- ray --version 2>&1) \
   || die "ray --version failed in $head_pod: $ray_version"
-printf '%s\n' "$ray_version" | grep -q '2\.60\.0' \
+printf '%s\n' "$ray_version" | grep >/dev/null '2\.60\.0' \
   || die "expected Ray 2.60.0, got: $ray_version"
 info "$ray_version"
 ok "Ray 2.60.0"
@@ -161,7 +161,7 @@ cuda_torch_probe() {
 
 accept_gpu_name() {
   local pod=$1 gpu_name=$2
-  printf '%s\n' "$gpu_name" | grep -q 'NVIDIA L4' \
+  printf '%s\n' "$gpu_name" | grep >/dev/null 'NVIDIA L4' \
     || die "unexpected GPU in $pod (expected NVIDIA L4): $gpu_name"
   printf '%s\n' "$gpu_name"
 }
@@ -199,7 +199,7 @@ if [ -z "$worker_gpu" ]; then
     nvidia-smi --query-gpu=name --format=csv,noheader 2>&1) \
     || die "no interpreter in $worker_pod could import torch and nvidia-smi failed: $smi"
   smi=$(printf '%s\n' "$smi" | sed '/^[[:space:]]*$/d' | tail -n1)
-  printf '%s\n' "$smi" | grep -q 'NVIDIA L4' \
+  printf '%s\n' "$smi" | grep >/dev/null 'NVIDIA L4' \
     || die "no torch-capable interpreter in $worker_pod and nvidia-smi reports '$smi' (expected NVIDIA L4)"
   readiness_cuda=$("$KUBECTL" -n "$NS" exec "$worker_pod" -c ray-gpu-worker -- \
     python3 -c '
@@ -246,7 +246,7 @@ for pod in "$head_pod" "$worker_pod"; do
     || die "could not resolve the haproxy binary path in $pod; HAProxy arm is invalid, stop and escalate"
   haproxy_version=$("$KUBECTL" -n "$NS" exec "$pod" -c "$pod_container" -- "$haproxy_bin" -v 2>&1) \
     || die "haproxy -v failed in $pod at $haproxy_bin: $haproxy_version"
-  printf '%s\n' "$haproxy_version" | grep -q 'HAProxy version 2\.8\.' \
+  printf '%s\n' "$haproxy_version" | grep >/dev/null 'HAProxy version 2\.8\.' \
     || die "expected HAProxy 2.8.x in $pod, got: $haproxy_version"
   info "$pod ($pod_container): $haproxy_bin -> $(printf '%s\n' "$haproxy_version" | head -n1)"
 done
@@ -384,7 +384,7 @@ require_endpoints() {
   [ "$count" -eq "$want" ] \
     || die "Service $svc has $count endpoints, expected $want: ${eps:-<none>}"
   for ep in $eps; do
-    printf '%s\n' "$expected_names" | grep -qx "$ep" \
+    printf '%s\n' "$expected_names" | grep -x >/dev/null "$ep" \
       || die "Service $svc endpoint $ep is not one of the expected pods"
   done
   info "$svc endpoints ($count): $(printf '%s\n' "$eps" | tr '\n' ' ' | sed 's/ *$//')"
@@ -401,13 +401,13 @@ step "Serve configuration and replica health"
 serve_config=$("$KUBECTL" -n "$NS" get rayservice "$RAYSERVICE" \
   -o jsonpath='{.spec.serveConfigV2}') \
   || die "could not read RayService $RAYSERVICE"
-printf '%s\n' "$serve_config" | grep -q 'max_ongoing_requests: 1000' \
+printf '%s\n' "$serve_config" | grep >/dev/null 'max_ongoing_requests: 1000' \
   || die "RayService $RAYSERVICE serveConfigV2 does not set max_ongoing_requests: 1000"
 info "serveConfigV2 sets max_ongoing_requests: 1000"
 
 serve_status=$("$KUBECTL" -n "$NS" exec "$head_pod" -c ray-head -- ray serve status 2>&1) \
   || die "ray serve status failed in $head_pod: $serve_status"
-printf '%s\n' "$serve_status" | grep -q 'EmbeddingDeployment' \
+printf '%s\n' "$serve_status" | grep >/dev/null 'EmbeddingDeployment' \
   || die "ray serve status does not report EmbeddingDeployment"
 deployment_healthy=$(printf '%s\n' "$serve_status" | awk '
   function indent(line,    copy) {
@@ -432,7 +432,7 @@ deployment_healthy=$(printf '%s\n' "$serve_status" | awk '
 ')
 [ "$deployment_healthy" -eq 1 ] \
   || die "ray serve status does not report EmbeddingDeployment as HEALTHY"
-printf '%s\n' "$serve_status" | grep -q 'status: RUNNING' \
+printf '%s\n' "$serve_status" | grep >/dev/null 'status: RUNNING' \
   || die "ray serve status does not report a RUNNING application"
 running_replicas=$(printf '%s\n' "$serve_status" | awk '
   /replica_states:/ { in_states = 1; next }

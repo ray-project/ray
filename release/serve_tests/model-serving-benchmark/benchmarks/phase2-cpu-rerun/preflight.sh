@@ -122,7 +122,7 @@ direct_count=$(count_lines "$direct_pods")
 head_pod=$(printf '%s\n' "$head_pods" | head -n1)
 direct_pod=$(printf '%s\n' "$direct_pods" | head -n1)
 info "head: $head_pod"
-info "workers:$(printf ' %s' $worker_pods)"
+info "workers:$(printf ' %s' "$worker_pods")"
 info "direct client pod: $direct_pod"
 ok "RayService $RAYSERVICE pods and Direct baseline pods are present"
 info "head proxy is present but is not a Service endpoint (Services select ray.io/node-type=worker)"
@@ -131,7 +131,7 @@ info "head proxy is present but is not a Service endpoint (Services select ray.i
 step "Ray version"
 ray_version=$("$KUBECTL" -n "$NS" exec "$head_pod" -c ray-head -- ray --version 2>&1) \
   || die "ray --version failed in $head_pod: $ray_version"
-printf '%s\n' "$ray_version" | grep -q '2\.60\.0' \
+printf '%s\n' "$ray_version" | grep >/dev/null '2\.60\.0' \
   || die "expected Ray 2.60.0, got: $ray_version"
 info "$ray_version"
 ok "Ray 2.60.0"
@@ -157,7 +157,7 @@ if [ "$CHECK_HAPROXY_BINARY" -eq 1 ]; then
       || die "could not resolve the haproxy binary path in $pod"
     haproxy_version=$("$KUBECTL" -n "$NS" exec "$pod" -c "$pod_container" -- "$haproxy_bin" -v 2>&1) \
       || die "haproxy -v failed in $pod at $haproxy_bin: $haproxy_version"
-    printf '%s\n' "$haproxy_version" | grep -q 'HAProxy version 2\.8\.' \
+    printf '%s\n' "$haproxy_version" | grep >/dev/null 'HAProxy version 2\.8\.' \
       || die "expected HAProxy 2.8.x in $pod, got: $haproxy_version"
     info "$pod: $haproxy_bin -> $(printf '%s\n' "$haproxy_version" | head -n1)"
   done
@@ -257,7 +257,7 @@ require_endpoints() {
   [ "$count" -eq "$want" ] \
     || die "Service $svc has $count endpoints, expected $want: ${eps:-<none>}"
   for ep in $eps; do
-    printf '%s\n' "$expected_names" | grep -qx "$ep" \
+    printf '%s\n' "$expected_names" | grep -x >/dev/null "$ep" \
       || die "Service $svc endpoint $ep is not one of the expected worker pods"
   done
   info "$svc endpoints ($count): $(printf '%s\n' "$eps" | tr '\n' ' ' | sed 's/ *$//')"
@@ -291,13 +291,13 @@ step "Serve configuration and replica health"
 serve_config=$("$KUBECTL" -n "$NS" get rayservice "$RAYSERVICE" \
   -o jsonpath='{.spec.serveConfigV2}') \
   || die "could not read RayService $RAYSERVICE"
-printf '%s\n' "$serve_config" | grep -q 'max_ongoing_requests: 1000' \
+printf '%s\n' "$serve_config" | grep >/dev/null 'max_ongoing_requests: 1000' \
   || die "RayService $RAYSERVICE serveConfigV2 does not set max_ongoing_requests: 1000"
 info "serveConfigV2 sets max_ongoing_requests: 1000"
 
 serve_status=$("$KUBECTL" -n "$NS" exec "$head_pod" -c ray-head -- ray serve status 2>&1) \
   || die "ray serve status failed in $head_pod: $serve_status"
-printf '%s\n' "$serve_status" | grep -q 'XGBoostDeployment' \
+printf '%s\n' "$serve_status" | grep >/dev/null 'XGBoostDeployment' \
   || die "ray serve status does not report XGBoostDeployment"
 deployment_healthy=$(printf '%s\n' "$serve_status" | awk '
   function indent(line,    copy) {
@@ -322,7 +322,7 @@ deployment_healthy=$(printf '%s\n' "$serve_status" | awk '
 ')
 [ "$deployment_healthy" -eq 1 ] \
   || die "ray serve status does not report XGBoostDeployment as HEALTHY"
-printf '%s\n' "$serve_status" | grep -q 'status: RUNNING' \
+printf '%s\n' "$serve_status" | grep >/dev/null 'status: RUNNING' \
   || die "ray serve status does not report a RUNNING application"
 running_replicas=$(printf '%s\n' "$serve_status" | awk '
   /replica_states:/ { in_states = 1; next }
