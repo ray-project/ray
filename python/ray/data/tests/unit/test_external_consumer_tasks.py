@@ -3,7 +3,7 @@ report to the lineage tracker on the executor thread."""
 
 import sys
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, cast
 
 import pytest
 
@@ -11,9 +11,13 @@ from ray.data._internal.execution.external_consumer_tasks import (
     ExternalConsumerTasks,
     ExternalTaskLostInput,
 )
-from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
+from ray.data._internal.execution.interfaces.ref_bundle import (
+    ReconstructionStamp,
+    RefBundle,
+)
 from ray.data._internal.execution.lineage_tracker import LineageTracker
 from ray.exceptions import ObjectLostError
+from ray.types import ObjectRef
 
 
 @dataclass(frozen=True)
@@ -26,7 +30,7 @@ class _FakeRef:
 
 @dataclass
 class _FakeEntry:
-    ref: _FakeRef
+    ref: ObjectRef
 
 
 @dataclass
@@ -35,16 +39,27 @@ class _FakeBundle:
     reconstruction_stamp: Optional[ReconstructionStamp] = None
 
 
+def _ref(ref_id: str) -> ObjectRef:
+    return cast(ObjectRef, _FakeRef(ref_id))
+
+
+def _bundle(
+    refs: List[ObjectRef], stamp: Optional[ReconstructionStamp] = None
+) -> RefBundle:
+    """An output bundle holding ``refs``."""
+    return cast(RefBundle, _FakeBundle([_FakeEntry(ref) for ref in refs], stamp))
+
+
 def _produce(tracker: LineageTracker, producer: str, num_outputs: int):
     """Register ``producer`` and queue its outputs, the way the executor does.
     Returns the refs of the outputs."""
     tracker.register_task_submission(producer, [])
     refs = []
     for output_index in range(num_outputs):
-        ref = _FakeRef(f"{producer}/block{output_index}")
-        tracker.register_block_output(producer, ref.hex(), output_index)
+        block_id = f"{producer}/block{output_index}"
+        tracker.register_block_output(producer, block_id, output_index)
         tracker.register_block_queued(producer, output_index)
-        refs.append(ref)
+        refs.append(_ref(block_id))
     tracker.register_task_complete(producer, num_outputs=num_outputs)
     return refs
 
@@ -65,7 +80,7 @@ def _update_and_pop(external_tasks: ExternalConsumerTasks, tracker):
 
 
 def _take_and_submit(external_tasks: ExternalConsumerTasks, ref, stamp=None) -> int:
-    external_tasks.on_output_taken(_FakeBundle([_FakeEntry(ref)], stamp))
+    external_tasks.track_output_awaiting_submission(_bundle([ref], stamp))
     return external_tasks.submit(ref, stamp)
 
 
@@ -90,7 +105,7 @@ def test_lost_input_without_lineage_tracker_is_returned():
     external_tasks = ExternalConsumerTasks()
     error = _lost_error()
 
-    handle = _take_and_submit(external_tasks, _FakeRef("block"))
+    handle = _take_and_submit(external_tasks, _ref("block"))
     external_tasks.report_lost_input(handle, error)
 
     assert _update_and_pop(external_tasks, None) == [
@@ -108,7 +123,7 @@ def test_reproduced_block_resubmits_under_its_stamp():
     _, plan_id = tracker.register_task_failed(lost.lineage_task_id)
     tracker.register_block_queued("seed", 0, plan_id)
 
-    reproduced = _FakeRef("seed/block0-retry")
+    reproduced = _ref("seed/block0-retry")
     stamp = ReconstructionStamp(lost.lineage_task_id, frozenset({plan_id}))
     retry = _take_and_submit(external_tasks, reproduced, stamp)
     external_tasks.complete(retry)
@@ -121,9 +136,9 @@ def test_reproduced_block_resubmits_under_its_stamp():
 
 def test_unresolved_until_the_drain_applies_the_outcome():
     external_tasks = ExternalConsumerTasks()
-    ref = _FakeRef("block")
+    ref = _ref("block")
 
-    external_tasks.on_output_taken(_FakeBundle([_FakeEntry(ref)]))
+    external_tasks.track_output_awaiting_submission(_bundle([ref]))
     assert external_tasks.has_unresolved()
     handle = external_tasks.submit(ref, None)
     external_tasks.complete(handle)
@@ -171,17 +186,17 @@ def test_completed_external_tasks_garbage_collect_their_lineage():
     """Once every output of a task is consumed by a completed external task,
     its lineage is collected, through to the seed and its retained input."""
     tracker = LineageTracker()
-    [seed_ref] = _produce(tracker, "seed", 1)
-    tracker.register_seed_input("seed", object())
+    _produce(tracker, "seed", 1)
+    tracker.register_seed_input("seed", cast(RefBundle, object()))
     tracker.register_task_submission(
-        "map", tracker.resolve_dependencies([seed_ref.hex()])
+        "map", tracker.resolve_dependencies(["seed/block0"])
     )
     map_refs = []
     for output_index in range(2):
-        ref = _FakeRef(f"map/block{output_index}")
-        tracker.register_block_output("map", ref.hex(), output_index)
+        block_id = f"map/block{output_index}"
+        tracker.register_block_output("map", block_id, output_index)
         tracker.register_block_queued("map", output_index)
-        map_refs.append(ref)
+        map_refs.append(_ref(block_id))
     tracker.register_task_complete("map", num_outputs=2)
     external_tasks = ExternalConsumerTasks()
     handles = [_take_and_submit(external_tasks, ref) for ref in map_refs]
@@ -200,7 +215,7 @@ def test_output_awaiting_submission_keeps_its_lineage():
     tracker = LineageTracker()
     refs = _produce(tracker, "seed", 2)
     external_tasks = ExternalConsumerTasks()
-    external_tasks.on_output_taken(_FakeBundle([_FakeEntry(ref) for ref in refs]))
+    external_tasks.track_output_awaiting_submission(_bundle(refs))
 
     external_tasks.complete(external_tasks.submit(refs[0], None))
     _update_and_pop(external_tasks, tracker)
@@ -224,9 +239,9 @@ def test_finished_split_releases_outputs_it_never_submitted():
     it. Finishing the split stops that output from holding the executor, without
     releasing the other split's."""
     external_tasks = ExternalConsumerTasks()
-    stopped_ref, running_ref = _FakeRef("stopped"), _FakeRef("running")
-    external_tasks.on_output_taken(_FakeBundle([_FakeEntry(stopped_ref)]), 0)
-    external_tasks.on_output_taken(_FakeBundle([_FakeEntry(running_ref)]), 1)
+    stopped_ref, running_ref = _ref("stopped"), _ref("running")
+    external_tasks.track_output_awaiting_submission(_bundle([stopped_ref]), 0)
+    external_tasks.track_output_awaiting_submission(_bundle([running_ref]), 1)
 
     external_tasks.finish_split(0)
     assert external_tasks.has_unresolved()
@@ -237,5 +252,5 @@ def test_finished_split_releases_outputs_it_never_submitted():
     assert not external_tasks.has_unresolved()
 
     # An output a finished split takes afterwards never holds the executor.
-    external_tasks.on_output_taken(_FakeBundle([_FakeEntry(_FakeRef("late"))]), 0)
+    external_tasks.track_output_awaiting_submission(_bundle([_ref("late")]), 0)
     assert not external_tasks.has_unresolved()

@@ -85,7 +85,7 @@ class ExternalConsumerTasks:
         # `pop_lost_inputs`.
         self._lost_inputs_to_pop: List[ExternalTaskLostInput] = []
 
-    def on_output_taken(
+    def track_output_awaiting_submission(
         self, bundle: RefBundle, output_split_idx: Optional[int] = None
     ) -> None:
         """Called by the executor when the external consumer task takes an output.
@@ -227,7 +227,9 @@ class ExternalConsumerTasks:
                 lineage_task_id, plan_ids = f"consumer:{handle}", frozenset()
             self._lineage_ids[handle] = (lineage_task_id, plan_ids)
             if lineage_tracker is not None:
-                dependencies = lineage_tracker.resolve_dependencies([block_ref.hex()])
+                dependencies = lineage_tracker.resolve_dependencies(
+                    [block_ref.hex()]  # pyrefly: ignore[missing-attribute]
+                )
                 if plan_ids:
                     for plan_id in sorted(plan_ids):
                         lineage_tracker.register_task_submission(

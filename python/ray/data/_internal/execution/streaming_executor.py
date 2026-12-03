@@ -1050,8 +1050,9 @@ class _ClosingIterator(OutputIterator):
             bundle = state.get_output_blocking(
                 output_split_idx, self._executor._scheduler_wakeup
             )
-            if self._executor._external_consumer_tasks is not None:
-                self._executor._external_consumer_tasks.on_output_taken(
+            external_tasks = self._executor._external_consumer_tasks
+            if external_tasks is not None:
+                external_tasks.track_output_awaiting_submission(
                     bundle, output_split_idx
                 )
 
