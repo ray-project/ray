@@ -162,6 +162,18 @@ def test_mix_stop_on_longest_starts_before_other_inputs(
         pytest.param([[10] * 10, [20]], [1, 1], {0: 30, 1: 20}, id="fast_shorter_last"),
         pytest.param([[20], [10] * 20], [0.2, 0.8], {0: 20, 1: 90}, id="coarse_block"),
         pytest.param([[63], [1] * 100], [0.7, 0.3], {0: 63, 1: 27}, id="decimal_tie"),
+        pytest.param(
+            [[7], [1] * 4],
+            [np.float32(0.7), np.float32(0.3)],
+            {0: 7, 1: 3},
+            id="numpy_float32_decimal_tie",
+        ),
+        pytest.param(
+            [[1], [1] * 3],
+            [np.float32(0.5), np.nextafter(np.float32(0.5), np.float32(1))],
+            {0: 1, 1: 2},
+            id="numpy_float32_distinct_weights",
+        ),
         pytest.param([[30], [1] * 100], [0.1, 0.2], {0: 30, 1: 61}, id="unnormalized"),
         pytest.param([[30], [1] * 100], [1, 2], {0: 30, 1: 61}, id="integer_weights"),
         pytest.param(
@@ -231,6 +243,13 @@ def test_mix_stop_on_shortest_block_boundaries(
         pytest.param(
             [[63], [1] * 100], [0.7, 0.3], [1], {0: 63, 1: 27}, id="decimal_tie"
         ),
+        pytest.param(
+            [[7], [1] * 4],
+            [np.float32(0.7), np.float32(0.3)],
+            [1],
+            {0: 7, 1: 3},
+            id="numpy_float32_decimal_tie",
+        ),
     ],
 )
 def test_mix_stop_on_shortest_task_inputs(
@@ -245,6 +264,19 @@ def test_mix_stop_on_shortest_task_inputs(
         stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
     )
     assert Counter(row["source"] for row in mixed.take_all()) == expected
+
+
+def test_mix_stop_on_longest_numpy_float32_tie(make_mix_input):
+    mixed = make_mix_input(0, [7, 7]).mix(
+        make_mix_input(1, [1] * 4),
+        weights=[np.float32(0.7), np.float32(0.3)],
+        stopping_condition=MixStoppingCondition.STOP_ON_LONGEST_DROP,
+    )
+    # At 7:3, prefer the higher-weight input; longest mode still drains both.
+    assert [
+        (int(batch["source"][0]), len(batch["source"]))
+        for batch in mixed.iter_batches(batch_size=None, prefetch_batches=0)
+    ] == [(0, 7), (1, 1), (1, 1), (1, 1), (0, 7), (1, 1)]
 
 
 @pytest.mark.parametrize(

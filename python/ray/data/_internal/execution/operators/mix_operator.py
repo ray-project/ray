@@ -3,6 +3,7 @@ import numbers
 from fractions import Fraction
 from typing import List, Optional, Union, cast
 
+import numpy as np
 from typing_extensions import override
 
 import ray
@@ -62,10 +63,12 @@ class MixOperator(InternalQueueOperatorMixin, NAryOperator):
         ):
             # Preserve decimal float weights and rational weights exactly so
             # rounding cannot change deficit ties, even at large row counts.
+            # Stringify NumPy floats before widening them to Python floats;
+            # float32(0.7), for example, should retain the decimal weight 0.7.
             exact_weights = [
                 (Fraction(int(w)) if isinstance(w, numbers.Integral) else Fraction(w))
                 if isinstance(w, (numbers.Integral, Fraction))
-                else Fraction(str(float(w)))
+                else Fraction(str(w) if isinstance(w, np.floating) else str(float(w)))
                 for w in weights
             ]
             exact_total = sum(exact_weights)
