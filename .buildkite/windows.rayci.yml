@@ -25,7 +25,8 @@ steps:
   # TEMPORARY (experimental-queue test): the same micro-benchmarks on a
   # Server 2019 host and a Server 2022 host.
   - label: ":stopwatch: windows host bench (2019)"
-    tags: windows
+    tags:
+      - windows
     job_env: WINDOWS
     instance_type: windows
     commands:
@@ -33,7 +34,8 @@ steps:
     depends_on: []
 
   - label: ":stopwatch: windows host bench (2022)"
-    tags: windows
+    tags:
+      - windows
     job_env: WINDOWS
     instance_type: windows-experimental
     commands:
