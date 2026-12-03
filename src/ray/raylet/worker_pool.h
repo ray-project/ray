@@ -196,8 +196,13 @@ class WorkerPool : public WorkerPoolInterface {
   ///
   /// \param job_id ID of the started job.
   /// \param job_config The config of the started job.
-
-  void HandleJobStarted(const JobID &job_id, const rpc::JobConfig &job_config) override;
+  /// \param is_dead Whether the job has already finished, e.g. when the job table
+  /// is replayed to a node that started after the job finished. The job config of a
+  /// dead job is still recorded because its detached actors need it, but its runtime
+  /// env isn't eagerly installed.
+  void HandleJobStarted(const JobID &job_id,
+                        const rpc::JobConfig &job_config,
+                        bool is_dead) override;
 
   /// Handles the event that a job is finished.
   ///
@@ -637,8 +642,8 @@ class WorkerPool : public WorkerPoolInterface {
   /// actual ref counting happens in runtime env agent.
   /// We increase or decrease runtime env reference in the cases below:
   /// For the job with an eager installed runtime env:
-  /// - Increase reference when job started.
-  /// - Decrease reference when job finished.
+  /// - Increase reference when job started, unless the job is already dead.
+  /// - Decrease reference when job finished, if the reference was increased.
   /// For the worker process with a valid runtime env:
   /// - Increase reference before worker process started.
   /// - Decrease reference when the worker process is invalid in following cases:
@@ -755,6 +760,11 @@ class WorkerPool : public WorkerPoolInterface {
 
   /// Set of jobs whose drivers have exited.
   absl::flat_hash_set<JobID> finished_jobs_;
+
+  /// Set of jobs that hold a job level reference to their eagerly installed runtime
+  /// env, i.e. the reference was added in `HandleJobStarted` and hasn't been removed
+  /// by `HandleJobFinished` yet.
+  absl::flat_hash_set<JobID> jobs_with_eager_runtime_env_ref_;
 
   /// A map of idle workers that are pending exit.
   absl::flat_hash_map<WorkerID, std::shared_ptr<WorkerInterface>>

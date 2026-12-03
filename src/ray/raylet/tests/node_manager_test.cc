@@ -649,6 +649,49 @@ TEST_F(NodeManagerTest, TestRegisterGcsAndCheckSelfAlive) {
   EXPECT_GE(fake_gcs_client_->fake_node_accessor->async_check_alive_calls.size(), 1u);
 }
 
+TEST_F(NodeManagerTest, TestJobNotificationTellsWorkerPoolWhetherJobIsDead) {
+  // The job subscribe callback is captured by the fake job accessor and used to
+  // publish job notifications later.
+  auto &publish_job_callback =
+      fake_gcs_client_->fake_job_accessor->async_subscribe_all_subscribe;
+  node_manager_->RegisterGcs();
+  while (!publish_job_callback) {
+    io_service_.run_one();
+  }
+
+  // A job that finished before this node started is still registered in the worker
+  // pool, but as a dead job, and it's finished right away.
+  const auto dead_job_id = JobID::FromInt(1);
+  rpc::JobTableData dead_job_data;
+  dead_job_data.set_job_id(dead_job_id.Binary());
+  dead_job_data.set_is_dead(true);
+  publish_job_callback(dead_job_id, std::move(dead_job_data));
+  EXPECT_EQ(fake_worker_pool_.started_jobs, std::vector<JobID>({dead_job_id}));
+  EXPECT_EQ(fake_worker_pool_.started_jobs_is_dead, std::vector<bool>({true}));
+  EXPECT_EQ(fake_worker_pool_.finished_jobs, std::vector<JobID>({dead_job_id}));
+
+  // A running job is registered as alive and isn't finished.
+  const auto live_job_id = JobID::FromInt(2);
+  rpc::JobTableData live_job_data;
+  live_job_data.set_job_id(live_job_id.Binary());
+  live_job_data.set_is_dead(false);
+  publish_job_callback(live_job_id, rpc::JobTableData(live_job_data));
+  EXPECT_EQ(fake_worker_pool_.started_jobs,
+            std::vector<JobID>({dead_job_id, live_job_id}));
+  EXPECT_EQ(fake_worker_pool_.started_jobs_is_dead, std::vector<bool>({true, false}));
+  EXPECT_EQ(fake_worker_pool_.finished_jobs, std::vector<JobID>({dead_job_id}));
+
+  // The running job finishes.
+  live_job_data.set_is_dead(true);
+  publish_job_callback(live_job_id, std::move(live_job_data));
+  EXPECT_EQ(fake_worker_pool_.started_jobs,
+            std::vector<JobID>({dead_job_id, live_job_id, live_job_id}));
+  EXPECT_EQ(fake_worker_pool_.started_jobs_is_dead,
+            std::vector<bool>({true, false, true}));
+  EXPECT_EQ(fake_worker_pool_.finished_jobs,
+            std::vector<JobID>({dead_job_id, live_job_id}));
+}
+
 TEST_F(NodeManagerTest, TestDetachedWorkerIsKilledByFailedWorker) {
   // GetAllRegisteredWorkers/Drivers return empty and AllAliveWorkersAreActors returns
   // false by the fake worker pool's defaults.

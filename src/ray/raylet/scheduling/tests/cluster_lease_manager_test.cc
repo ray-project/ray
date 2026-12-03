@@ -139,7 +139,9 @@ class FakeWorkerPool : public WorkerPoolInterface {
     return nullptr;
   }
 
-  void HandleJobStarted(const JobID &job_id, const rpc::JobConfig &job_config) override {
+  void HandleJobStarted(const JobID &job_id,
+                        const rpc::JobConfig &job_config,
+                        bool is_dead) override {
     RAY_CHECK(false) << "Not used.";
   }
 
