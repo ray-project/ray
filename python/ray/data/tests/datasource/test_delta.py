@@ -11,7 +11,6 @@ import ray
 from ray.data import Schema
 from ray.data._internal.object_extensions.arrow import (
     ArrowPythonObjectArray,
-    _contains_pickle_object_type,
 )
 from ray.data._internal.util import rows_same
 from ray.data.tests.conftest import *  # noqa
@@ -199,8 +198,8 @@ def test_delta_read_uses_v1_without_datasource_v2(tmp_path):
 
 def test_delta_read_does_not_unpickle_a_tampered_data_file(tmp_path):
     """A data file swapped for one with a pickled-object column must not run
-    its pickle. Both readers read data files with the log's schema, so the
-    column comes back as plain bytes."""
+    its pickle. Both readers parse the file's own schema, so the read is
+    refused before any row is decoded."""
     from deltalake import DeltaTable, write_deltalake
 
     marker = tmp_path / "exploit_marker"
@@ -231,11 +230,9 @@ def test_delta_read_does_not_unpickle_a_tampered_data_file(tmp_path):
     with open(log_path, "w") as f:
         f.write("".join(json.dumps(action) + "\n" for action in actions))
 
-    batches = list(ray.data.read_delta(path).iter_batches(batch_format="pyarrow"))
+    with pytest.raises(Exception, match="arrow_pickled_object"):
+        ray.data.read_delta(path).materialize()
 
-    assert sum(batch.num_rows for batch in batches) == 2
-    for batch in batches:
-        assert not _contains_pickle_object_type(batch.schema.field("obj").type)
     assert not marker.exists(), "pickle.load executed attacker code"
 
 

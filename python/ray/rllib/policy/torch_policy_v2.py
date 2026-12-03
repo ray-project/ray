@@ -9,7 +9,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Type, Union
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from packaging import version
 
 import ray
@@ -21,7 +20,7 @@ from ray.rllib.policy.policy import Policy
 from ray.rllib.policy.rnn_sequencing import pad_batch_to_sequences_of_same_size
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.torch_policy import _directStepOptimizerSingleton
-from ray.rllib.utils import NullContextManager, force_list
+from ray.rllib.utils import NullContextManager, force_list, tree
 from ray.rllib.utils.annotations import (
     OldAPIStack,
     OverrideToImplementCustomLogic,
