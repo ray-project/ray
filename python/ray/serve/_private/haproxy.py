@@ -99,7 +99,10 @@ from ray.serve._private.haproxy_templates import (
     HAPROXY_GRPC_HEALTHZ_RULES_TEMPLATE,
     HAPROXY_HEALTHZ_RULES_TEMPLATE,
 )
-from ray.serve._private.logging_utils import get_component_logger_file_path
+from ray.serve._private.logging_utils import (
+    get_component_logger_absolute_file_path,
+    get_component_logger_file_path,
+)
 from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
 from ray.serve._private.proxy import (
     ProxyActorInterface,
@@ -2315,14 +2318,7 @@ class HAProxyManager(ProxyActorInterface):
 
     def _get_logging_config(self) -> Optional[str]:
         """Get the logging configuration (for testing purposes)."""
-        log_file_path = None
-        for handler in logger.handlers:
-            if isinstance(handler, logging.handlers.MemoryHandler) and isinstance(
-                handler.target, logging.FileHandler
-            ):
-                log_file_path = handler.target.baseFilename
-
-        return log_file_path
+        return get_component_logger_absolute_file_path()
 
     def _generate_server_name(self, target: Target) -> str:
         # The server name is derived from the replica's actor name, with the

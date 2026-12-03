@@ -49,6 +49,7 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
 from ray.data._internal.logical.operators import Filter, Project, Read
 from ray.data._internal.logical.optimizers import LogicalOptimizer
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
 from ray.data.expressions import col
@@ -341,13 +342,18 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
     poisoned = pa.table(
         {"value": [1, 2], "evil": ArrowPythonObjectArray.from_objects([Exploit()] * 2)}
     )
+    # pyiceberg reads data files with pyarrow. Mimic that by reading a real
+    # parquet file inside the scan so the pickled-object type is rebuilt during
+    # the read, where it is refused.
+    path = tmp_path / "data.parquet"
+    pq.write_table(poisoned, path)
 
     class FakeArrowScan:
         def __init__(self, **kwargs):
             pass
 
         def to_table(self, tasks):
-            return poisoned
+            return pq.read_table(path)
 
     monkeypatch.setattr(pyi_pa_io, "ArrowScan", FakeArrowScan)
 
@@ -357,19 +363,21 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
         )
     )
 
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(
-            _get_read_task(
-                tasks=("file-1",),
-                table_io=object(),
-                table_metadata=object(),
-                row_filter=object(),
-                case_sensitive=True,
-                limit=None,
-                schema=schema,
-                read_file_tasks_sequentially=False,
-            )
+    def read():
+        return _get_read_task(
+            tasks=("file-1",),
+            table_io=object(),
+            table_metadata=object(),
+            row_filter=object(),
+            case_sensitive=True,
+            limit=None,
+            schema=schema,
+            read_file_tasks_sequentially=False,
         )
+
+    # Run the read function the way the read operator does: under the guard.
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        list(guard_iterator(read))
 
     assert not marker.exists(), "pickle.load executed attacker code"
 
@@ -3658,7 +3666,7 @@ class TestIcebergDatasourceV2:
             row_filter=pyi_expr.AlwaysTrue(),
         )
         with pytest.raises(ValueError, match="arrow_pickled_object"):
-            list(reader.read(manifest))
+            list(guard_iterator(lambda: reader.read(manifest)))
         assert not marker.exists()
 
     def test_listing_skips_excluded_read_units(self):
