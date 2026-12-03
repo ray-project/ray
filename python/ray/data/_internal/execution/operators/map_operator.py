@@ -406,6 +406,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         generator_backpressure_disabled: bool = False,
         is_read_op: bool = False,
         output_partitioning: Optional[HashPartitioning] = None,
+        memory_from_input_estimate: bool = False,
     ) -> "MapOperator":
         """Create a MapOperator.
 
@@ -452,6 +453,10 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                 that default backpressure would starve downstream of inputs.
             is_read_op: Whether this op reads from a datasource.
             output_partitioning: See ``PhysicalOperator.output_partitioning``.
+            memory_from_input_estimate: If ``True``, each task requests as its
+                logical ``memory`` the estimate its input blocks carry in
+                ``BlockMetadata.consumer_memory_bytes``. Task pools only, since an
+                actor's memory is fixed when it is created.
 
         Returns:
             A ``MapOperator`` instance whose concrete subclass depends on the
@@ -502,6 +507,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                 isolate_workers=isolate_workers,
                 default_logical_memory_enabled=data_context.default_map_logical_memory_enabled,
                 generator_backpressure_disabled=generator_backpressure_disabled,
+                memory_from_input_estimate=memory_from_input_estimate,
             )
             op.is_read_op = is_read_op
         elif isinstance(compute_strategy, ActorPoolStrategy):
@@ -515,7 +521,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                     "`ActorPoolStrategy` because actors are already isolated."
                 )
 
-            ActorPoolMapOperator = get_actor_pool_map_operator_cls()
+            ActorPoolMapOperator = get_actor_pool_map_operator_cls(data_context)
             op = ActorPoolMapOperator(
                 map_transformer,
                 input_op,
@@ -684,8 +690,15 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
 
     @override
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
-        self._output_queue.add(bundle, key=task_index)
+        self._output_queue.add(bundle, **self._output_add_kwargs(task_index))
         self._metrics.on_output_queued(bundle)
+
+    def _on_output_withheld(
+        self, task_index: int, output: RefBundle, displaced: Optional[RefBundle]
+    ) -> None:
+        """Hook: ``output`` of ``task_index`` is withheld for a reconstruction
+        child. ``displaced`` is an earlier copy of the same slot it replaced
+        (a re-run re-produced it), which no consumer will read."""
 
     def _context_task_idx(self, inputs: Optional[RefBundle]) -> int:
         """The ``TaskContext.task_idx`` of the task about to be submitted on ``inputs``.
@@ -796,14 +809,16 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                         # (`_release_reconstruction_blocks_to_child`). Emitting now would run the
                         # child reconstruction task against part of its input.
                         if status is ObjectReuseStatus.OBJECT_REUSED:
-                            self._reconstruction_outputs.setdefault(
+                            held = self._reconstruction_outputs.setdefault(
                                 reconstruction_plan_id, {}
-                            )[
-                                ParentBlockOutput(
-                                    parent_lineage_task_id=lineage_task_id,
-                                    output_index=output_index,
-                                )
-                            ] = output
+                            )
+                            slot = ParentBlockOutput(
+                                parent_lineage_task_id=lineage_task_id,
+                                output_index=output_index,
+                            )
+                            displaced = held.get(slot)
+                            held[slot] = output
+                            self._on_output_withheld(task_index, output, displaced)
                         # NEW: no earlier attempt delivered this output, so queue it now.
                         # Only the plan this task is the target of returns NEW, so this
                         # runs at most once per output. An output is never both NEW and
@@ -813,6 +828,8 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                                 lineage_task_id, output_index, reconstruction_plan_id
                             )
                             self._enqueue_reconstruction_output(output, task_index)
+                            if task_output_ready_callback:
+                                task_output_ready_callback(output)
                     # Outputs arrive in index order. So once the last withheld output
                     # is produced, every output this task withholds is held, and the
                     # child reconstruction tasks whose whole input set is held are released now instead

@@ -28,6 +28,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     PATH_COLUMN_NAME,
     FileManifest,
 )
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 
 if TYPE_CHECKING:
     from pyiceberg.table import FileScanTask
@@ -59,4 +60,8 @@ def manifest_from_scan_tasks(tasks: Sequence["FileScanTask"]) -> FileManifest:
 def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]:
     """Unpickle each manifest row's scan task, in row order."""
     for data in manifest.as_block()[SCAN_TASK_COLUMN_NAME].to_pylist():
-        yield cloudpickle.loads(data)
+        # Ray pickled these on the driver, so they may be unpickled inside the
+        # read's guard. Yield outside the block so the consumer stays guarded.
+        with allow_unsafe_unpickling():
+            task = cloudpickle.loads(data)
+        yield task
