@@ -6917,6 +6917,9 @@ def read_delta(
             of the inner ANDs (this form needs ``deltalake`` 1.6.6 or later).
             Every column must be a partition column, so the result is exact. To
             filter on other columns, use :meth:`~ray.data.Dataset.filter`.
+            Write values in the column type's standard form, for example
+            ``'2024-01-02'`` for a date and ``'2024-01-02 03:04:05'`` for a
+            timestamp in UTC; ``''`` stands for null. NaN isn't supported.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
         num_gpus: The number of GPUs to reserve for each parallel read worker. For
@@ -7031,7 +7034,7 @@ def read_delta(
         if unsupported_reason is None:
             if partition_filters is not None:
                 # Rejects what the V1 reader rejects; the V2 listing then
-                # selects the files by deltalake's rules.
+                # selects the files the V1 reader would read.
                 _delta_partition_filter_kwargs(checked_table, partition_filters)
             datasource_v2 = DeltaDatasourceV2(
                 checked_table,

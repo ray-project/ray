@@ -3,32 +3,34 @@
 The V1 reader hands ``partition_filters`` to ``deltalake``, which selects the
 data files. The V2 reader turns them into a Ray expression and evaluates it
 once over the typed partition values of the ``add`` actions
-(``partition.<col>`` in ``DeltaTable.get_add_actions(flatten=True)``), so it
-follows the rules ``deltalake`` 1.5 applies:
+(``partition.<col>`` in ``DeltaTable.get_add_actions(flatten=True)``), and
+selects the files ``deltalake`` selects:
 
-- A value is read as the column's type, as ``deltalake`` reads it: ``'07'``
-  is the integer 7, ``'2024-1-2'`` a date, ``'2024-01-02 03:04:05'`` a UTC
-  timestamp, and a decimal takes exactly its scale's digits (``'1.50'`` for
-  ``decimal(5, 2)``). Non-string values are turned into strings first, as
-  ``deltalake`` does (``True`` is ``'true'``).
+- A value is cast from a string to the column's type by PyArrow: ``'07'`` is
+  the integer 7, ``'2024-01-02'`` a date and ``'1.5'`` the ``decimal(5, 2)``
+  1.50. A timestamp without a UTC offset is in UTC, as the log writes them
+  (``'2024-01-02 03:04:05'``); one with an offset is converted to UTC, as
+  ``deltalake`` 1.6.6 does. Non-string values are turned into strings first,
+  as ``deltalake`` does (``True`` is ``'true'``).
 - ``''`` stands for null. ``= ''`` matches the null partitions and ``!= ''``
   the others. In an ``in`` list ``''`` matches nothing, and in a ``not in``
   list it makes the condition match nothing, as SQL's ``NOT IN (NULL, ...)``
   does. No other condition matches a null partition, ``not in`` included.
 
-A value ``deltalake`` can't read raises a ``ValueError``, as it does. So do two
-values it reads in a way that silently picks other files: a timestamp with a
-non-zero UTC offset, whose offset it ignores, and NaN, which it treats as
-equal to every number.
+A value PyArrow can't cast raises a ``ValueError``, including a few spellings
+``deltalake`` reads, such as the unpadded date ``'2024-1-2'``. NaN raises too:
+``deltalake`` treats it as equal to NaN and greater than every number (1.5:
+equal to every number), while Ray's expressions follow IEEE, so they'd select
+different files. One difference remains: ``deltalake`` 1.6.6 keeps a NaN
+partition for ``>`` and ``>=``, and this module doesn't
+(https://github.com/ray-project/ray/issues/68779).
 """
 
 from __future__ import annotations
 
 import datetime
-import decimal
 import math
 import operator
-import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import pyarrow as pa
@@ -44,13 +46,6 @@ _COMPARISONS: Dict[str, Callable[[Any, Any], "Expr"]] = {
     ">": operator.gt,
     ">=": operator.ge,
 }
-
-_INTEGER = re.compile(r"[+-]?[0-9]+")
-_DECIMAL = re.compile(r"[+-]?[0-9]+(?:\.([0-9]*))?")
-_DATE = r"\s*\+?([0-9]+)-([0-9]{1,2})-([0-9]{1,2})"
-_TIME = r"([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})(?:\.([0-9]+))?"
-_TIMESTAMP = re.compile(_DATE + r"([ T])" + _TIME + r"(Z|[+-][0-9]{2}:[0-9]{2})?")
-_UTC_OFFSETS = {"Z", "+00:00", "-00:00"}
 
 
 def partition_filters_to_expr(
@@ -70,8 +65,8 @@ def partition_filters_to_expr(
         for the files to leave out.
 
     Raises:
-        ValueError: For an operator ``deltalake`` doesn't support, or a value
-            it can't read as its column's type.
+        ValueError: For an operator ``deltalake`` doesn't support, a value
+            that can't be cast to its column's type, or NaN.
     """
     is_dnf = all(isinstance(group, list) for group in partition_filters)
     groups = partition_filters if is_dnf else [partition_filters]
@@ -181,79 +176,44 @@ def _as_text(value: Any) -> str:
 
 
 def _parse(field: pa.Field, text: str) -> pa.Scalar:
-    """``text`` as a value of ``field``'s type, read as ``deltalake`` reads it."""
+    """``text`` cast to a value of ``field``'s type; see the module docstring."""
+    from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
+        is_supported_partition_type,
+    )
+
     data_type = field.type
+    if not is_supported_partition_type(data_type):
+        raise ValueError(
+            f"`partition_filters` doesn't support column {field.name!r} of type "
+            f"{data_type}."
+        )
     try:
-        if pa.types.is_string(data_type) or pa.types.is_large_string(data_type):
-            return pa.scalar(text, data_type)
-        if pa.types.is_integer(data_type):
-            if not _INTEGER.fullmatch(text):
-                raise ValueError("not an integer")
-            return pa.scalar(int(text), data_type)
-        if pa.types.is_floating(data_type):
-            if text != text.strip() or "_" in text:
-                raise ValueError("not a number")
-            number = float(text)
-            if math.isnan(number):
-                raise ValueError("deltalake treats NaN as equal to every number")
-            return pa.scalar(number, data_type)
-        if pa.types.is_boolean(data_type):
-            if text.lower() not in ("true", "false"):
-                raise ValueError("not 'true' or 'false'")
-            return pa.scalar(text.lower() == "true", data_type)
+        value = _cast(text, data_type)
+    except pa.ArrowException as e:
+        hint = ""
         if pa.types.is_date(data_type):
-            match = re.fullmatch(_DATE, text)
-            if not match:
-                raise ValueError("not a YYYY-MM-DD date")
-            year, month, day = (int(part) for part in match.groups())
-            return pa.scalar(datetime.date(year, month, day), data_type)
-        if pa.types.is_timestamp(data_type):
-            return pa.scalar(_parse_timestamp(text, data_type), data_type)
-        if pa.types.is_decimal(data_type):
-            match = _DECIMAL.fullmatch(text)
-            if not match or len(match.group(1) or "") != data_type.scale:
-                raise ValueError(f"not a decimal with {data_type.scale} decimal places")
-            return pa.scalar(decimal.Decimal(text), data_type)
-    except (
-        ValueError,
-        OverflowError,
-        decimal.InvalidOperation,
-        pa.ArrowException,
-    ) as e:
+            hint = " Write a date as YYYY-MM-DD."
+        elif pa.types.is_timestamp(data_type):
+            hint = " Write a timestamp as YYYY-MM-DD HH:MM:SS[.ffffff]."
         raise ValueError(
             f"Can't read the partition filter value {text!r} as a value of "
-            f"column {field.name!r} ({data_type}): {e}."
+            f"column {field.name!r} ({data_type}): {e}.{hint}"
         ) from e
-    raise ValueError(
-        f"`partition_filters` doesn't support column {field.name!r} of type "
-        f"{data_type}."
-    )
-
-
-def _parse_timestamp(text: str, data_type: pa.TimestampType) -> datetime.datetime:
-    """``text`` as ``deltalake`` reads a timestamp: ``YYYY-MM-DD HH:MM:SS[.f]``,
-    in UTC for a timestamp with a time zone. Digits beyond microseconds are
-    dropped."""
-    match = _TIMESTAMP.fullmatch(text)
-    if not match:
-        raise ValueError("not a YYYY-MM-DD HH:MM:SS[.ffffff] timestamp")
-    year, month, day, separator, hour, minute, second, fraction, zone = match.groups()
-    if data_type.tz is None:
-        if separator != " " or zone is not None:
-            raise ValueError("a timestamp without a time zone takes no 'T' or offset")
-    elif zone is None and separator == "T":
-        raise ValueError("a 'T' timestamp needs a UTC offset")
-    elif zone is not None and zone not in _UTC_OFFSETS:
+    if pa.types.is_floating(data_type) and math.isnan(value.as_py()):
         raise ValueError(
-            "deltalake ignores the UTC offset, so give the time in UTC instead"
+            f"`partition_filters` can't compare column {field.name!r} with NaN: "
+            "deltalake orders NaN differently from Ray, so the V1 and V2 readers "
+            "would read different files."
         )
-    return datetime.datetime(
-        int(year),
-        int(month),
-        int(day),
-        int(hour),
-        int(minute),
-        int(second),
-        int(((fraction or "") + "000000")[:6]),
-        tzinfo=None if data_type.tz is None else datetime.timezone.utc,
-    )
+    return value
+
+
+def _cast(text: str, data_type: pa.DataType) -> pa.Scalar:
+    strings = pa.array([text], pa.string())
+    if pa.types.is_timestamp(data_type) and data_type.tz is not None:
+        try:
+            return strings.cast(data_type)[0]
+        except pa.ArrowInvalid:
+            # No UTC offset, as in the log's form: the time is in UTC.
+            return strings.cast(pa.timestamp(data_type.unit)).cast(data_type)[0]
+    return strings.cast(data_type)[0]

@@ -173,13 +173,12 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             version_pinned_by_caller: Whether the caller chose the version
                 ``table`` is opened at, rather than the latest one.
             partition_filters: ``read_delta``'s ``partition_filters``, already
-                checked. The listing reads only the files they select,
-                following ``deltalake``'s rules, as the V1 reader does (see
-                ``delta_partition_filters``).
+                checked. The listing reads only the files they select, the
+                files the V1 reader reads (see ``delta_partition_filters``).
 
         Raises:
-            ValueError: For a ``partition_filters`` value that can't be read
-                as its column's type.
+            ValueError: For a ``partition_filters`` value that can't be cast
+                to its column's type, or NaN.
         """
         super().__init__(name="DeltaV2", category=DatasourceCategory.DATA_LAKE)
         # Pinned here so every listing task, retry and re-execution reads the

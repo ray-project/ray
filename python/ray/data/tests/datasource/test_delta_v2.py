@@ -554,7 +554,7 @@ def typed_partitions_table(tmp_path) -> str:
         ("partitioned_table", [("grp", "not in", ["", "x"])]),
         ("partitioned_table", [("num", "!=", "")]),
         ("partitioned_table", [("num", "<", "10")]),
-        ("typed_partitions_table", [("day", "=", "2024-1-2")]),
+        ("typed_partitions_table", [("day", "=", "2024-01-02")]),
         ("typed_partitions_table", [("day", "not in", [datetime.date(2024, 1, 2)])]),
         ("typed_partitions_table", [("ts", "=", "2024-01-02 03:04:05")]),
         ("typed_partitions_table", [("ts", ">", "2024-01-02T03:04:05Z")]),
@@ -571,7 +571,7 @@ def typed_partitions_table(tmp_path) -> str:
         "not-in-with-null",
         "not-null",
         "int-not-string-order",
-        "unpadded-date",
+        "date",
         "date-not-in",
         "timestamp-in-log-form",
         "timestamp-utc",
@@ -590,21 +590,32 @@ def test_partition_filters_match_v1(request, table, partition_filters):
 @pytest.mark.parametrize(
     "partition_filters, match",
     [
-        ([("dec", "=", "1.5")], "2 decimal places"),
-        ([("flag", "=", "1")], "not 'true' or 'false'"),
-        ([("day", "in", ["2024/01/02"])], "not a YYYY-MM-DD date"),
-        ([("ts", "=", "2024-01-02 04:04:05+01:00")], "UTC offset"),
+        ([("dec", "=", "1.505")], "value '1.505' as a value of column 'dec'"),
+        ([("flag", "=", "yes")], "value 'yes' as a value of column 'flag'"),
+        ([("day", "in", ["2024-1-2"])], "Write a date as YYYY-MM-DD"),
         ([("score", "!=", "nan")], "NaN"),
     ],
-    ids=["decimal-scale", "boolean", "date", "utc-offset", "nan"],
+    ids=["decimal-scale", "boolean", "unpadded-date", "nan"],
 )
 def test_partition_filters_reject_unreadable_values(
     typed_partitions_table, partition_filters, match
 ):
-    """``read_delta`` raises for a value ``deltalake`` can't read, and for two
-    it misreads: it ignores a UTC offset and takes NaN as equal to anything."""
+    """``read_delta`` raises for a value PyArrow can't cast to the column's
+    type, and for NaN, which ``deltalake`` and Ray order differently."""
     with pytest.raises(ValueError, match=match):
         _read(typed_partitions_table, partition_filters=partition_filters)
+
+
+def test_partition_filters_convert_utc_offset(typed_partitions_table):
+    """A timestamp with a UTC offset selects the partition at that instant, as
+    ``deltalake`` 1.6.6 reads it (1.5 ignores the offset)."""
+    ds = _read(
+        typed_partitions_table,
+        partition_filters=[("ts", "=", "2024-01-02 04:04:05+01:00")],
+    )
+
+    assert _uses_v2(ds)
+    assert [row["id"] for row in ds.take_all()] == [1]
 
 
 def _random_prefix_table(path: str) -> None:
