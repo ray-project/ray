@@ -414,6 +414,8 @@ class _AutoscalingCoordinatorActor:
     This actor is responsible for:
     * Merging received requests and dispatching them to Ray Autoscaler.
     * Reserving cluster resources to the requesters.
+    * Reserving placement-group bundles on the nodes Ray Core placed them on, so it
+      doesn't give that capacity to another requester.
     """
 
     TICK_INTERVAL_S = 20
@@ -497,10 +499,41 @@ class _AutoscalingCoordinatorActor:
     ) -> None:
         """See ``AutoscalingCoordinator.request_resources``.
 
-        ``resources`` includes the bundles of placement groups registered with
-        ``register_placement_groups``; registering only says where they are.
-        ``subcluster_selector`` limits the requester to the nodes of one
-        subcluster, for both its bundles and its leftover share
+        Args:
+            requester_id: The requester making the request. A new request with
+                the same ID replaces the previous one.
+            resources: The full set of bundles the requester needs, not an
+                increment. The placement group bundles registered via
+                ``register_placement_groups`` must be last. The coordinator
+                doesn't know which bundles a group holds: it adds up the
+                resources of the requester's created groups, then walks this
+                list from the end and counts each bundle that still fits as
+                held by a group, stopping at the first one that doesn't. The
+                bundles before that point are packed; the groups are reserved
+                where Ray placed them.
+            expire_after_s: Seconds until the request expires. Each call sets
+                the expiry to now plus this value, so the requester must renew
+                the request before then. An expired request is purged: it is no
+                longer sent to the autoscaler, and its reserved resources go to
+                other requesters. Bundles of registered placement groups stay
+                reserved until the groups are removed.
+            request_remaining: Resource types for which the requester also gets
+                a share of each node's capacity left after all bundles are
+                reserved. Requesters asking for the same type split it equally.
+                ``None`` or an empty list means no leftovers.
+            priority: Higher-priority requests are reserved first; among equal
+                priorities, the earlier first request goes first. A bundle that
+                no longer fits is skipped. Leftovers from ``request_remaining``
+                are split equally, regardless of priority.
+            label_selectors: Optional per-bundle label selectors, one per entry
+                in ``resources``. Sent to the autoscaler as
+                ``bundle_label_selectors``.
+            subcluster_selector: Limits the requester to the nodes of one
+                subcluster, for both its bundles and its leftover share.
+            strategy: How to spread the requester's bundles over nodes when
+                reserving, like a placement group strategy. PACK uses as few
+                nodes as possible; STRICT_PACK reserves all bundles on one node
+                or none. Cannot be changed on an ongoing request.
         """
         share_leftover_resource_types = frozenset(request_remaining or ())
         logger.debug(
@@ -614,6 +647,28 @@ class _AutoscalingCoordinatorActor:
         placement_group_ids: Iterable[PlacementGroupIdStr],
     ) -> None:
         """Reserve the requester's bundles where its placement groups put them.
+
+        The coordinator's reservations are bookkeeping: it splits capacity among
+        requesters, but Ray Core places the placement group. Until the group is
+        registered, the coordinator assumes where the bundles go, and that
+        assumption can differ from where Ray puts them. Registering the group
+        makes the coordinator read the group's actual nodes and take those
+        bundles out of capacity before it reserves for anyone else.
+
+        Example, with 2 nodes of 8 CPUs, and Train and Data as requesters:
+
+        1. Train requests [{"CPU": 4}, {"CPU": 4}] with PACK. The coordinator
+           reserves {"node1": {"CPU": 8}} for Train.
+        2. Train creates a PACK placement group of those bundles through Ray
+           Core, and Ray places it on node2.
+        3. Data requests the leftover CPUs. Without registration, the
+           coordinator still has Train on node1, so it reserves
+           {"node2": {"CPU": 8}} for Data.
+        4. Data schedules on node2, which the placement group fills, so Data's
+           work stays pending while node1's 8 CPUs sit idle.
+
+        With the group registered, the coordinator reserves
+        {"node2": {"CPU": 8}} for Train, and Data gets node1.
 
         Replaces the requester's registered groups; an empty set unregisters
         them. Adds nothing to the request: the groups' bundles must already be

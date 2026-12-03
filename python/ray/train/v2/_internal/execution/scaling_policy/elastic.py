@@ -4,6 +4,7 @@ from typing import Optional
 import ray
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
     ReservedResources,
+    SplitReservedResources,
 )
 from ray.train.v2._internal.execution.scaling_policy import (
     NoopDecision,
@@ -274,15 +275,16 @@ class ElasticScalingPolicy(ScalingPolicy):
         if time_since_last_call < self.GET_RESERVED_RESOURCES_INTERVAL_S:
             return self._latest_reserved_resources
 
-        reserved_resources = None
+        total_reserved_resources = None
         try:
-            # Workers fit in placement-group bundles and packed ones alike.
-            reserved_resources = ray.get(
+            pg_and_non_pg_reserved_resources: SplitReservedResources = ray.get(
                 self._autoscaling_coordinator.get_reserved_resources.remote(
                     self._requester_id
                 ),
                 timeout=AUTOSCALING_REQUESTS_GET_TIMEOUT_S,
-            ).total()
+            )
+            # Workers fit in placement-group bundles and packed ones alike.
+            total_reserved_resources = pg_and_non_pg_reserved_resources.total()
         except Exception:
             msg = (
                 f"Failed to get reserved resources for {self._requester_id}."
@@ -294,6 +296,6 @@ class ElasticScalingPolicy(ScalingPolicy):
             logger.warning(msg, exc_info=True)
         finally:
             self._latest_reserved_resources_query_time = time_monotonic()
-            self._latest_reserved_resources = reserved_resources
+            self._latest_reserved_resources = total_reserved_resources
 
         return self._latest_reserved_resources
