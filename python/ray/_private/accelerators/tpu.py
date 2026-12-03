@@ -1,6 +1,5 @@
 import errno
 import glob
-import itertools
 import logging
 import os
 import re
@@ -583,7 +582,7 @@ def _is_vfio_group_a_tpu(group: int) -> bool:
         closed because a false positive here would prevent the actual
         accelerators (e.g. NVIDIA GPUs) from being registered.
     """
-    return _tpu_vfio_bdf(group) is not None
+    return _tpu_vfio_device_path(group) is not None
 
 
 def _is_tpu_compute_function(device_path: str) -> bool:
@@ -603,8 +602,8 @@ def _is_tpu_compute_function(device_path: str) -> bool:
     return True
 
 
-def _tpu_vfio_bdf(group: int) -> Optional[str]:
-    """Return the sysfs PCI BDF name if VFIO ``group`` is a Google TPU, else None."""
+def _tpu_vfio_device_path(group: int) -> Optional[str]:
+    """Return the sysfs path of a Google TPU compute function in the VFIO group."""
     sysfs_root = f"{_IOMMU_GROUPS_PATH}/{group}/devices"
     try:
         devices = os.listdir(sysfs_root)
@@ -619,7 +618,7 @@ def _tpu_vfio_bdf(group: int) -> Optional[str]:
             if vendor.lower() == TPU_PCI_VENDOR_ID and _is_tpu_compute_function(
                 device_path
             ):
-                return device.lower()
+                return device_path
         except (OSError, UnicodeDecodeError) as e:
             logger.debug(
                 "Unable to identify PCI device for VFIO group %s at %s: %s",
@@ -630,29 +629,19 @@ def _tpu_vfio_bdf(group: int) -> Optional[str]:
     return None
 
 
-def _discover_tpu_vfio_devices() -> List[List[str]]:
-    """Return Google TPU ``/dev/vfio/<group>`` paths grouped by physical chip.
-
-    Chips, and the PCI functions within each chip, are in PCI address order.
-    A chip that exposes several functions, such as a TPU v7x chip, contributes
-    one path per function.
-    """
+def _discover_tpu_vfio_devices() -> List[Tuple[str, str]]:
+    """Return (PCI sysfs path, VFIO path) pairs in PCI address order."""
     try:
         entries = os.listdir("/dev/vfio")
     except OSError:
         return []
 
-    located = sorted(
-        (bdf, f"/dev/vfio/{entry}")
+    located = (
+        (device, f"/dev/vfio/{entry}")
         for entry in entries
-        if entry.isdigit() and (bdf := _tpu_vfio_bdf(int(entry))) is not None
+        if entry.isdigit() and (device := _tpu_vfio_device_path(int(entry))) is not None
     )
-    return [
-        [path for _, path in chip]
-        for _, chip in itertools.groupby(
-            located, key=lambda item: item[0].partition(".")[0]
-        )
-    ]
+    return sorted(located, key=lambda pair: os.path.basename(pair[0]).lower())
 
 
 def _parse_indices(raw: str) -> List[int]:
@@ -664,6 +653,9 @@ def get_current_process_tpu_vfio_devices(
 ) -> List[str]:
     """Return the TPU ``/dev/vfio/<group>`` paths that this process will open.
 
+    Chip IDs follow physical-function PCI address order on SR-IOV hosts and
+    PCI slot order when the physical functions are hidden.
+
     Args:
         visible_devices: Comma-separated device indices, counted over all TPU
             PCI functions on the host in PCI address order. If None, selects
@@ -674,14 +666,24 @@ def get_current_process_tpu_vfio_devices(
         The selected paths. Hosts without TPU VFIO groups, such as TPU v4 hosts
         that expose ``/dev/accel*``, return an empty list.
     """
-    chips = _discover_tpu_vfio_devices()
-    all_paths = [path for chip in chips for path in chip]
+    devices = _discover_tpu_vfio_devices()
+    all_paths = [path for _, path in devices]
     if visible_devices is not None:
         indices = _parse_indices(visible_devices)
         return [all_paths[i] for i in indices if i < len(all_paths)]
     mask = os.environ.get(TPU_VISIBLE_CHIPS_ENV_VAR)
     if mask is None:
         return all_paths
+    by_chip: Dict[str, List[str]] = {}
+    for device, path in devices:
+        try:
+            parent = os.path.realpath(os.path.join(device, "physfn"), strict=True)
+            chip = os.path.basename(parent).lower()
+        except OSError:
+            # VMs without a visible physical function use the PCI slot as before.
+            chip = os.path.basename(device).lower().partition(".")[0]
+        by_chip.setdefault(chip, []).append(path)
+    chips = [by_chip[chip] for chip in sorted(by_chip)]
     return [path for i in _parse_indices(mask) if i < len(chips) for path in chips[i]]
 
 

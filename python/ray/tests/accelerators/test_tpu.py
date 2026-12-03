@@ -213,13 +213,58 @@ def test_autodetect_sriov_tpu_functions(
         count.cache_clear()
         request.addfinalizer(count.cache_clear)
         assert count() == expected_count
-        assert tpu._discover_tpu_vfio_devices() == [
-            [f"/dev/vfio/{i}" for i in range(1, expected_count + 1)]
+        monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "0")
+        assert tpu.get_current_process_tpu_vfio_devices() == [
+            f"/dev/vfio/{i}" for i in range(1, expected_count + 1)
         ]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses PCI sysfs symlinks")
+def test_vfio_visible_chips_use_parent_function(tmp_path, monkeypatch):
+    # VF addresses interleave across two PFs and span multiple PCI device numbers.
+    groups = [
+        (4, "0000:04:00.7", "0000:03:00.1"),
+        (3, "0000:04:01.0", "0000:03:00.0"),
+        (1, "0000:04:02.0", "0000:03:00.1"),
+        (2, "0000:04:03.0", "0000:03:00.0"),
+    ]
+    for group, bdf, parent in groups:
+        pf = tmp_path / parent
+        pf.mkdir(exist_ok=True)
+        vf = tmp_path / bdf
+        vf.mkdir()
+        (vf / "vendor").write_text("0x1ae0\n")
+        (vf / "physfn").symlink_to(pf, target_is_directory=True)
+        devices = tmp_path / str(group) / "devices"
+        devices.mkdir(parents=True)
+        (devices / bdf).symlink_to(vf, target_is_directory=True)
+
+    monkeypatch.setattr(tpu, "_IOMMU_GROUPS_PATH", str(tmp_path))
+    listdir = os.listdir
+
+    def fake_listdir(path):
+        return [str(g) for g, _, _ in groups] if path == "/dev/vfio" else listdir(path)
+
+    monkeypatch.setattr(os, "listdir", fake_listdir)
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "0")
+    assert tpu.get_current_process_tpu_vfio_devices() == ["/dev/vfio/3", "/dev/vfio/2"]
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "1")
+    assert tpu.get_current_process_tpu_vfio_devices() == ["/dev/vfio/4", "/dev/vfio/1"]
+    # Explicit device indices follow VF PCI address order, independently of chip masks.
+    assert tpu.get_current_process_tpu_vfio_devices(visible_devices="1") == [
+        "/dev/vfio/3"
+    ]
+    monkeypatch.delenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR)
+    assert tpu.get_current_process_tpu_vfio_devices() == [
+        "/dev/vfio/4",
+        "/dev/vfio/3",
+        "/dev/vfio/1",
+        "/dev/vfio/2",
+    ]
+
+
 @pytest.fixture
-def vfio_sysfs(monkeypatch):
+def vfio_sysfs(monkeypatch, tmp_path):
     """Mock a tpu7x host with 4 dual-VF chips (8 non-monotonic VFIO groups) + 1 non-TPU group."""
     for var in (tpu.TPU_VISIBLE_CHIPS_ENV_VAR, tpu.TPU_VISIBLE_DEVICES_ENV_VAR):
         monkeypatch.delenv(var, raising=False)
@@ -237,10 +282,11 @@ def vfio_sysfs(monkeypatch):
         7: ("0000:c0:02.1", "0x1ae0"),  # Chip 3, VF 1 (device 7)
         96: ("0016:03:00.2", "0x15b3"),  # Non-TPU vfio-pci device
     }
+    monkeypatch.setattr(tpu, "_IOMMU_GROUPS_PATH", str(tmp_path))
     listdir_map = {"/dev/vfio": ["vfio"] + [str(g) for g in groups]}
     vendor_map = {}
     for group, (bdf, vendor) in groups.items():
-        sysfs_dir = f"/sys/kernel/iommu_groups/{group}/devices"
+        sysfs_dir = f"{tmp_path}/{group}/devices"
         listdir_map[sysfs_dir] = [bdf]
         vendor_map[os.path.join(sysfs_dir, bdf, "vendor")] = f"{vendor}\n"
 
