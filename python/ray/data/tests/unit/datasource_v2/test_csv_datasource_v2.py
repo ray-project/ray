@@ -58,7 +58,10 @@ def _write(path, text: str) -> str:
 
 
 def _read_tables(
-    datasource: CsvDatasourceV2, paths, columns: Optional[Tuple[str, ...]] = None
+    datasource: CsvDatasourceV2,
+    paths,
+    columns: Optional[Tuple[str, ...]] = None,
+    schema: Optional[pa.Schema] = None,
 ) -> List[pa.Table]:
     """List, plan and read ``paths`` in-process, as one read task."""
     sample = FileManifest.construct_manifest(
@@ -66,7 +69,7 @@ def _read_tables(
         sizes=[datasource.filesystem.get_file_info(p).size for p in paths],
         chunk_metadatas=[None] * len(paths),
     )
-    schema = datasource.infer_schema(sample)
+    schema = schema or datasource.infer_schema(sample)
     manifest = FileManifest.concat(
         list(
             datasource._get_file_indexer().list_files(
@@ -84,10 +87,13 @@ def _read_tables(
 
 
 def _read_all(
-    datasource: CsvDatasourceV2, paths, columns: Optional[Tuple[str, ...]] = None
+    datasource: CsvDatasourceV2,
+    paths,
+    columns: Optional[Tuple[str, ...]] = None,
+    schema: Optional[pa.Schema] = None,
 ) -> pa.Table:
     return pa.concat_tables(
-        _read_tables(datasource, paths, columns), promote_options="permissive"
+        _read_tables(datasource, paths, columns, schema), promote_options="permissive"
     )
 
 
@@ -431,12 +437,172 @@ def test_reads_only_the_included_columns(
     assert sorted(table.column(names[0]).to_pylist()) == list(range(100))
 
 
-def test_reads_compressed_files_whole(tmp_path, small_chunks):
-    path = str(tmp_path / "a.csv.gz")
+@pytest.mark.parametrize("name", ["a.csv", "a.csv.gz"], ids=["plain", "gzip"])
+def test_projects_a_column_outside_include_columns(tmp_path, name):
+    path = str(tmp_path / name)
+    text = b"id,name\n1,a\n"
     with open(path, "wb") as f:
-        f.write(gzip.compress(b"id\n" + b"".join(b"%d\n" % i for i in range(200))))
+        f.write(gzip.compress(text) if name.endswith(".gz") else text)
+    datasource = CsvDatasourceV2(
+        [path],
+        arrow_csv_args={"convert_options": pcsv.ConvertOptions(include_columns=["id"])},
+    )
+
+    table = _read_all(datasource, [path], columns=("id", "name"))
+
+    assert table.to_pylist() == [{"id": 1, "name": "a"}]
+
+
+@pytest.mark.parametrize("name", ["a.csv.gz", "a.CSV.GZ"])
+def test_checks_a_partition_column_outside_include_columns_in_a_gzip_file(
+    tmp_path, name
+):
+    partition_dir = tmp_path / "country=US"
+    partition_dir.mkdir()
+    path = str(partition_dir / name)
+    with open(path, "wb") as f:
+        f.write(gzip.compress(b"id,country\n1,CA\n"))
+    datasource = CsvDatasourceV2(
+        [path],
+        partitioning=Partitioning(PartitionStyle.HIVE),
+        arrow_csv_args={"convert_options": pcsv.ConvertOptions(include_columns=["id"])},
+    )
+
+    with pytest.raises(ValueError, match="Partition column country exists"):
+        _read_all(datasource, [path], columns=("country", "id"))
+
+
+@pytest.mark.parametrize(
+    "name,compress",
+    [
+        ("a.csv.gz", gzip.compress),
+        ("a.CSV.GZ", gzip.compress),
+        ("a.csv.br", pa.Codec("brotli").compress),
+        ("a.csv.zst", pa.Codec("zstd").compress),
+    ],
+)
+def test_reads_compressed_files_whole(tmp_path, small_chunks, name, compress):
+    path = str(tmp_path / name)
+    with open(path, "wb") as f:
+        f.write(compress(b"id\n" + b"".join(b"%d\n" % i for i in range(200))))
     table = _read_all(CsvDatasourceV2([path]), [path])
     assert sorted(table.column("id").to_pylist()) == list(range(200))
+
+
+def test_streams_a_compressed_file_with_projection_and_null_fill(tmp_path):
+    path = str(tmp_path / "a.csv.gz")
+    with open(path, "wb") as f:
+        f.write(gzip.compress(b"id,name\n0,n0\n1,n1\n"))
+
+    table = _read_all(
+        CsvDatasourceV2([path]),
+        [path],
+        columns=("name", "missing"),
+        schema=pa.schema([("id", pa.int64())]),
+    )
+
+    assert table.to_pylist() == [
+        {"name": "n0", "missing": None},
+        {"name": "n1", "missing": None},
+    ]
+
+
+class CountingStream:
+    closed = False
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.bytes_read = 0
+
+    def read(self, n=-1):
+        data = self._stream.read(n)
+        self.bytes_read += len(data)
+        return data
+
+
+@pytest.fixture
+def open_csv_calls(monkeypatch):
+    """The ``(stream, convert_options)`` of each ``pcsv.open_csv`` call."""
+    calls = []
+    open_csv = pcsv.open_csv
+
+    def spy_open_csv(stream, *args, **kwargs):
+        stream = CountingStream(stream)
+        calls.append((stream, kwargs["convert_options"]))
+        return open_csv(stream, *args, **kwargs)
+
+    monkeypatch.setattr(pcsv, "open_csv", spy_open_csv)
+    return calls
+
+
+@pytest.mark.parametrize("partitioned", [False, True], ids=["plain", "hive"])
+def test_streams_a_compressed_file_converting_only_the_projected_columns(
+    tmp_path, open_csv_calls, partitioned
+):
+    directory = tmp_path / "country=US" if partitioned else tmp_path
+    directory.mkdir(exist_ok=True)
+    path = str(directory / "a.csv.gz")
+    with open(path, "wb") as f:
+        f.write(gzip.compress(b"id,name,extra\n1,a,x\n"))
+    datasource = CsvDatasourceV2(
+        [path], partitioning=Partitioning(PartitionStyle.HIVE) if partitioned else None
+    )
+    columns = ("name", "missing") + (("country",) if partitioned else ())
+
+    table = _read_all(datasource, [path], columns=columns)
+
+    converted = [options.include_columns for _, options in open_csv_calls]
+    assert [columns for columns in converted if columns] == [["name", "missing"]]
+    expected = {"name": "a", "missing": None}
+    assert table.to_pylist() == [
+        {**expected, "country": "US"} if partitioned else expected
+    ]
+
+
+def test_streams_a_file_without_reading_it_all_before_the_first_table(
+    tmp_path, open_csv_calls
+):
+    path = str(tmp_path / "a.csv")
+    with open(path, "wb") as f:
+        f.write(b"id\n" + b"".join(b"%d\n" % i for i in range(200_000)))
+    file_size = (tmp_path / "a.csv").stat().st_size
+    datasource = CsvDatasourceV2(
+        [path],
+        arrow_csv_args={"read_options": pcsv.ReadOptions(block_size=1024)},
+    )
+    scanner = datasource.create_scanner(schema=pa.schema([("id", pa.int64())]))
+    # An unknown size sends the file down the streamed path.
+    manifest = FileManifest.construct_manifest(
+        paths=[path], sizes=[None], chunk_metadatas=[None]
+    )
+
+    next(scanner.create_reader().read(manifest))
+
+    assert len(open_csv_calls) == 1
+    assert open_csv_calls[0][0].bytes_read < file_size // 2
+
+
+def test_opens_a_streamed_file_with_the_streaming_read_buffer_size(
+    tmp_path, monkeypatch
+):
+    path = str(tmp_path / "a.csv.gz")
+    with open(path, "wb") as f:
+        f.write(gzip.compress(b"id\n1\n"))
+    buffer_sizes = []
+    open_input_stream = RetryingPyFileSystem.open_input_stream
+
+    def spy_open_input_stream(self, path, **kwargs):
+        buffer_sizes.append(kwargs.get("buffer_size"))
+        return open_input_stream(self, path, **kwargs)
+
+    monkeypatch.setattr(
+        RetryingPyFileSystem, "open_input_stream", spy_open_input_stream
+    )
+
+    _read_all(CsvDatasourceV2([path]), [path])
+
+    assert buffer_sizes
+    assert set(buffer_sizes) == {DataContext.get_current().streaming_read_buffer_size}
 
 
 def test_reads_snappy_files_whole(tmp_path):

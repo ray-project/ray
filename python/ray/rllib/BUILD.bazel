@@ -3097,6 +3097,17 @@ py_test(
 )
 
 py_test(
+    name = "test_tree",
+    size = "small",
+    srcs = ["utils/tests/test_tree.py"],
+    tags = [
+        "team:rllib",
+        "utils",
+    ],
+    deps = [":conftest"],
+)
+
+py_test(
     name = "test_torch_utils",
     size = "medium",
     srcs = ["utils/tests/test_torch_utils.py"],
