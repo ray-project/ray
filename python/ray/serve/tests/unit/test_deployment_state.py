@@ -51,6 +51,7 @@ from ray.serve._private.constants import (
     REPLICA_HEALTH_CHECK_UNHEALTHY_THRESHOLD,
 )
 from ray.serve._private.deployment_info import DeploymentInfo
+from ray.serve._private.deployment_scheduler import RebalanceMove
 from ray.serve._private.deployment_state import (
     ALL_REPLICA_STATES,
     CHECKPOINT_KEY,
@@ -75,6 +76,10 @@ from ray.serve._private.deployment_state import (
 from ray.serve._private.endpoint_state import EndpointState
 from ray.serve._private.exceptions import DeploymentIsBeingDeletedError
 from ray.serve._private.long_poll import LongPollNamespace
+from ray.serve._private.scheduling_rules import (
+    RAY_NODE_ID_LABEL,
+    MinTopologyDomainsConstraint,
+)
 from ray.serve._private.test_utils import (
     REMOVED_GANG_PG_NAMES,
     MockDeploymentActorWrapper,
@@ -1554,6 +1559,182 @@ def test_unmet_rules_message_keeps_other_messages(mock_deployment_state_manager)
 
     ds.update_unmet_rules_message(["topology_spread[ray.io/node-id>=2]"])
     assert ds.curr_status_info.message == "Something else."
+
+
+def test_moved_replica_runs_until_its_replacement_does(mock_deployment_state_manager):
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+    ds = _deploy_running(dsm, TEST_DEPLOYMENT_ID, num_replicas=2, version="1")
+    moving = ds._replicas.get(states=[ReplicaState.RUNNING])[0].replica_id
+
+    ds.migrate_replicas_on_draining_nodes({}, migrating_replicas={moving})
+    pending = ds._replicas.get(states=[ReplicaState.PENDING_MIGRATION])
+    assert [r.replica_id for r in pending] == [moving]
+
+    ds.migrate_replicas_on_draining_nodes({}, migrating_replicas=set())
+    assert moving in {
+        r.replica_id for r in ds._replicas.get(states=[ReplicaState.RUNNING])
+    }
+
+
+def test_surge_rollout_keeps_capacity_under_a_required_zone_floor(
+    mock_deployment_state_manager,
+):
+    create_dsm, _, cluster_node_info_cache, _ = mock_deployment_state_manager
+    zone = "ray.io/availability-zone"
+    a1, b1 = NodeID.from_random().hex(), NodeID.from_random().hex()
+    cluster_node_info_cache.add_node(a1, {"CPU": 2}, {zone: "a"})
+    cluster_node_info_cache.add_node(b1, {"CPU": 1}, {zone: "b"})
+    dsm: DeploymentStateManager = create_dsm()
+    replica_config = ReplicaConfig.create(
+        lambda x: x,
+        ray_actor_options={"num_cpus": 1},
+        topology_spread=[{"label_key": zone, "min_domains": 2, "required": True}],
+    )
+    start = MockReplicaActorWrapper.start
+
+    def start_with_one_cpu(self, *args, **kwargs):
+        request = start(self, *args, **kwargs)
+        request.actor_resources = {"CPU": 1}
+        return request
+
+    def deploy(version):
+        info, _ = deployment_info(
+            num_replicas=2,
+            version=version,
+            replica_config=replica_config,
+            max_surge_percent=50,
+        )
+        assert dsm.deploy(TEST_DEPLOYMENT_ID, info)
+
+    def step():
+        dsm.update()
+        launching = dsm._deployment_scheduler._launching_replicas[TEST_DEPLOYMENT_ID]
+        for replica in ds._replicas.get([ReplicaState.STARTING]):
+            if replica.replica_id in launching:
+                node_id = launching[replica.replica_id].target_node_id
+                replica._actor.set_node_id(node_id)
+                replica._actor.set_ready()
+        for replica in ds._replicas.get([ReplicaState.STOPPING]):
+            replica._actor.set_done_stopping()
+        return ds._replicas.get([ReplicaState.RUNNING])
+
+    with patch.object(MockReplicaActorWrapper, "start", start_with_one_cpu):
+        deploy("1")
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        for _ in range(3):
+            running = step()
+        assert {r.actor_node_id for r in running} == {a1, b1}
+
+        deploy("2")
+        for _ in range(10):
+            running = step()
+            assert len(running) >= 2
+
+    assert {r.version.code_version for r in running} == {"2"}
+    assert {r.actor_node_id for r in running} == {a1, b1}
+
+
+def test_cancelled_move_never_launches_its_replacement(mock_deployment_state_manager):
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+    ds = _deploy_running(dsm, TEST_DEPLOYMENT_ID, num_replicas=2, version="1")
+    scheduler = dsm._deployment_scheduler
+    scheduler._deployments[TEST_DEPLOYMENT_ID].rules = (
+        MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 2),
+    )
+    moving = ds._replicas.get(states=[ReplicaState.RUNNING])[0]
+    scheduler.start_rebalance_move(
+        RebalanceMove(
+            replica_id=moving.replica_id,
+            source_node_id=moving.actor_node_id,
+            target_node_id="full-node",
+            reason="a test",
+        )
+    )
+    launched = []
+    schedule_replica = scheduler._schedule_replica
+    scheduler._schedule_replica = lambda request, **kwargs: (
+        launched.append(request.replica_id) or schedule_replica(request, **kwargs)
+    )
+
+    dsm.update()
+    dsm.update()
+
+    assert launched == []
+    assert ds._replicas.count(states=[ReplicaState.STARTING]) == 0
+    assert moving.replica_id in {
+        r.replica_id for r in ds._replicas.get(states=[ReplicaState.RUNNING])
+    }
+
+
+class TestRebalanceGate:
+    @staticmethod
+    def _settled(mock_deployment_state_manager):
+        create_dsm, timer, _, _ = mock_deployment_state_manager
+        dsm: DeploymentStateManager = create_dsm()
+        _deploy_running(dsm, TEST_DEPLOYMENT_ID, num_replicas=1, version="1")
+        calls = []
+        dsm._deployment_scheduler.rebalance = lambda ids: calls.append(list(ids))
+        return dsm, timer, calls
+
+    def test_moves_wait_for_the_deployment_to_settle(
+        self, mock_deployment_state_manager
+    ):
+        dsm, timer, calls = self._settled(mock_deployment_state_manager)
+        dsm.update()
+        assert calls[-1] == []
+
+        timer.advance(RAY_SERVE_NODE_COMPACTION_DELAY_S)
+        dsm.update()
+        assert calls[-1] == [TEST_DEPLOYMENT_ID]
+
+    def test_a_deploy_restarts_the_wait(self, mock_deployment_state_manager):
+        dsm, timer, calls = self._settled(mock_deployment_state_manager)
+        dsm.update()
+        timer.advance(RAY_SERVE_NODE_COMPACTION_DELAY_S)
+
+        info_2, _ = deployment_info(num_replicas=1, version="2")
+        dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
+        dsm.update()
+        assert calls[-1] == []
+
+    def test_no_moves_while_a_node_drains(self, mock_deployment_state_manager):
+        dsm, timer, calls = self._settled(mock_deployment_state_manager)
+        dsm.update()
+        timer.advance(RAY_SERVE_NODE_COMPACTION_DELAY_S)
+        dsm._cluster_node_info_cache.get_draining_nodes = lambda: {"node": 0}
+        dsm.update()
+        assert calls == [[]]
+
+    def test_env_var_turns_moves_off(self, mock_deployment_state_manager):
+        dsm, timer, calls = self._settled(mock_deployment_state_manager)
+        timer.advance(RAY_SERVE_NODE_COMPACTION_DELAY_S)
+        with patch(
+            "ray.serve._private.deployment_state.RAY_SERVE_REBALANCE_RULES", False
+        ):
+            dsm.update()
+            dsm.update()
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    "status,running,total,held,settled",
+    [
+        (DeploymentStatus.HEALTHY, 3, 3, 0, True),
+        (DeploymentStatus.UPSCALING, 2, 3, 0, False),
+        (DeploymentStatus.UPSCALING, 2, 3, 1, True),
+        (DeploymentStatus.UPSCALING, 1, 3, 1, False),
+        (DeploymentStatus.UNHEALTHY, 2, 3, 1, False),
+    ],
+)
+def test_held_replicas_dont_unsettle_compaction(status, running, total, held, settled):
+    ds = Mock()
+    ds.curr_status_info.status = status
+    ds.target_num_replicas = 3
+    ds.get_num_running_replicas.return_value = running
+    ds._replicas.count.return_value = total
+    assert DeploymentStateManager._settled_for_compaction(ds, held) is settled
 
 
 def test_redeploy_different_num_replicas(mock_deployment_state_manager):

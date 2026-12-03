@@ -13,6 +13,7 @@ from typing import (
     Callable,
     DefaultDict,
     Dict,
+    Iterable,
     List,
     Optional,
     Sequence,
@@ -51,6 +52,7 @@ from ray.serve._private.scheduling_rules import (
     MinTopologyDomainsConstraint,
     SchedulingConstraint,
     SchedulingContext,
+    label_value,
     merge_selectors,
     replicas_to_keep,
     rule_tiers,
@@ -395,6 +397,25 @@ class LaunchingReplicaInfo:
     target_labels: Optional[Dict[str, Any]] = None
 
 
+@dataclass(frozen=True)
+class RebalanceMove:
+    """A planned move of a running replica to a node where it holds more rules."""
+
+    replica_id: ReplicaID
+    source_node_id: str
+    target_node_id: str
+    reason: str
+
+
+@dataclass
+class MoveInfo:
+    """A rebalance move in progress."""
+
+    target_node_id: str
+    start_timestamp_s: float
+    replacement_id: Optional[ReplicaID] = None
+
+
 @dataclass
 class CompactingNodeInfo:
     target_node_id: str
@@ -647,6 +668,11 @@ class DeploymentScheduler:
         self._create_domain_probe_fn = create_domain_probe_fn or DomainProbe
         self._probes: Dict[DeploymentID, Any] = {}
         self._unmet_rules: Dict[DeploymentID, List[str]] = {}
+        self._outdated_to_prefer: Dict[DeploymentID, Set[ReplicaID]] = {}
+        self._moves: Dict[ReplicaID, MoveInfo] = {}
+        self._cancelled_replacements: Set[ReplicaID] = set()
+        self._num_failed_moves: DefaultDict[DeploymentID, int] = defaultdict(int)
+        self._next_move_timestamp_s: Dict[DeploymentID, float] = {}
 
         # Not checkpointed: a restarted controller reconciles first, then
         # re-detects compaction opportunities.
@@ -760,7 +786,10 @@ class DeploymentScheduler:
         self._running_replicas.pop(deployment_id, None)
 
         self._outdated_replicas.pop(deployment_id, None)
+        self._num_failed_moves.pop(deployment_id, None)
+        self._next_move_timestamp_s.pop(deployment_id, None)
         self._held_replicas.pop(deployment_id, None)
+        self._outdated_to_prefer.pop(deployment_id, None)
         self._unmet_rules.pop(deployment_id, None)
         self._stop_probe(deployment_id)
 
@@ -776,6 +805,7 @@ class DeploymentScheduler:
         self._outdated_replicas[deployment_id].discard(replica_id)
         self._held_replicas[deployment_id].discard(replica_id)
         self._held_since.pop(replica_id, None)
+        self._on_move_replica_stopping(replica_id)
         self._logged_pack_placement_failures.discard(replica_id)
 
     def on_replicas_outdated(
@@ -1262,6 +1292,7 @@ class DeploymentScheduler:
                 stacklevel=2,
             )
 
+        self._update_moves()
         self._schedule_pending_replicas()
         self._update_rule_status()
 
@@ -1277,6 +1308,11 @@ class DeploymentScheduler:
                 replicas_by_gang_id=downscale.replicas_by_gang_id,
                 gang_size=downscale.gang_size,
             )
+        for replica_id in self._cancelled_replacements:
+            deployment_to_replicas_to_stop.setdefault(
+                replica_id.deployment_id, set()
+            ).add(replica_id)
+        self._cancelled_replacements.clear()
 
         return deployment_to_replicas_to_stop
 
@@ -1472,6 +1508,11 @@ class DeploymentScheduler:
     ) -> Optional[str]:
         """Places one replica. Returns its target node, or None if Serve picked none."""
         deployment_id = scheduling_request.replica_id.deployment_id
+        is_replacement, target_node = self._bind_move_replacement(
+            scheduling_request, view
+        )
+        if is_replacement:
+            return target_node
         rules = self._rules_for(deployment_id)
         placement_candidates = self._build_pack_placement_candidates(scheduling_request)
         ctx = self._context_for(deployment_id, placement_candidates, view)
@@ -1831,6 +1872,16 @@ class DeploymentScheduler:
         if probe is not None:
             probe.kill()
 
+    def get_outdated_replicas_to_prefer(
+        self, deployment_id: DeploymentID
+    ) -> Set[ReplicaID]:
+        """Outdated replicas a rollout stops first, as they fill uncovered domains."""
+        return set(self._outdated_to_prefer.get(deployment_id, ()))
+
+    def get_held_replicas(self) -> Dict[DeploymentID, Set[ReplicaID]]:
+        """Replicas held for required floors in the last update."""
+        return {d: set(ids) for d, ids in self._held_replicas.items() if ids}
+
     def get_unmet_rules(self, deployment_id: DeploymentID) -> List[str]:
         """The deployment's unmet topology rules as of the last update."""
         return list(self._unmet_rules.get(deployment_id, []))
@@ -1838,6 +1889,7 @@ class DeploymentScheduler:
     def _update_rule_status(self) -> None:
         """Records each deployment's unmet rules and keeps probes."""
         view: Optional[ClusterView] = None
+        self._outdated_to_prefer.clear()
         for deployment_id in sorted(self._deployments, key=str):
             info = self._deployments[deployment_id]
             floors = [
@@ -1868,10 +1920,12 @@ class DeploymentScheduler:
                     len(rule.covered_domains(ctx)), tags=tags
                 )
                 self._floor_domains_gauge.set(rule.effective_floor(ctx), tags=tags)
-            unmet = next(
-                (rule for rule in floors if rule.required and not rule.is_met(ctx)),
-                None,
-            )
+            required = [rule for rule in floors if rule.required]
+            if required and self._outdated_replicas.get(deployment_id):
+                self._outdated_to_prefer[
+                    deployment_id
+                ] = self._outdated_in_uncovered_domains(deployment_id, required, ctx)
+            unmet = next((rule for rule in required if not rule.is_met(ctx)), None)
             probe = self._probes.get(deployment_id)
             if unmet is None:
                 if probe is not None:
@@ -1942,6 +1996,28 @@ class DeploymentScheduler:
             ):
                 return False
         return True
+
+    def _outdated_in_uncovered_domains(
+        self,
+        deployment_id: DeploymentID,
+        rules: Sequence[MinTopologyDomainsConstraint],
+        ctx: SchedulingContext,
+    ) -> Set[ReplicaID]:
+        """One outdated replica per domain that current replicas don't cover."""
+        outdated = self._outdated_replicas.get(deployment_id, set())
+        chosen: Set[ReplicaID] = set()
+        for rule in rules:
+            covered = rule.covered_domains(ctx)
+            for replica_id in sorted(outdated, key=str):
+                node_id = self._running_replicas[deployment_id].get(replica_id)
+                if node_id is None:
+                    continue
+                domain = label_value(node_id, rule.label_key, ctx.node_labels)
+                if domain is None or domain in covered:
+                    continue
+                chosen.add(replica_id)
+                covered = covered | {domain}
+        return chosen
 
     @staticmethod
     def _unmet_required_floors(
@@ -2034,7 +2110,21 @@ class DeploymentScheduler:
         view: ClusterView,
     ) -> Optional[str]:
         """Picks a node under the strictest tier of rules some node passes."""
-        for tier in rule_tiers(rules):
+        chosen = self._select_node_in_tiers(
+            placement_candidates, rule_tiers(rules), ctx, scorer, view
+        )
+        return chosen[0] if chosen else None
+
+    def _select_node_in_tiers(
+        self,
+        placement_candidates: List[Tuple[RequestedResources, List[Dict[str, str]]]],
+        tiers: Sequence[Tuple[SchedulingConstraint, ...]],
+        ctx: SchedulingContext,
+        scorer: NodeScorer,
+        view: ClusterView,
+    ) -> Optional[Tuple[str, int]]:
+        """The node picked under the first tier some node passes, and that tier."""
+        for index, tier in enumerate(tiers):
             chosen = self._choose_node(
                 scorer,
                 placement_candidates,
@@ -2044,7 +2134,7 @@ class DeploymentScheduler:
                 view.node_to_assigned_replicas,
             )
             if chosen:
-                return chosen[0]
+                return chosen[0], index
         return None
 
     def _choose_node(
@@ -2069,6 +2159,254 @@ class DeploymentScheduler:
             if node_id:
                 return node_id, required_resources
         return None
+
+    @staticmethod
+    def _tier_of_node(
+        node_id: str,
+        tiers: Sequence[Tuple[SchedulingConstraint, ...]],
+        ctx: SchedulingContext,
+    ) -> int:
+        """The index of the strictest tier whose rules all allow the node."""
+        for index, tier in enumerate(tiers):
+            if all(rule.allowed_nodes({node_id}, ctx) for rule in tier):
+                return index
+        return len(tiers)
+
+    @staticmethod
+    def _coverage(
+        rules: Sequence[SchedulingConstraint], ctx: SchedulingContext
+    ) -> Tuple[int, ...]:
+        """Covered domains per floor, capped at the floor, required floors first."""
+        floors = [r for r in rules if isinstance(r, MinTopologyDomainsConstraint)]
+        ordered = [r for r in floors if r.required] + [
+            r for r in floors if not r.required
+        ]
+        return tuple(
+            min(len(rule.covered_domains(ctx)), rule.effective_floor(ctx))
+            for rule in ordered
+        )
+
+    def start_rebalance_move(self, move: RebalanceMove) -> None:
+        """Starts moving a replica to its planned node."""
+        self._moves[move.replica_id] = MoveInfo(
+            target_node_id=move.target_node_id, start_timestamp_s=time.time()
+        )
+        logger.info(
+            f"Moving {move.replica_id} from node {move.source_node_id} to node "
+            f"{move.target_node_id}, because {move.reason}. A replacement starts "
+            "there first, and the old replica stops once it runs."
+        )
+
+    def rebalance(self, deployment_ids: Iterable[DeploymentID]) -> None:
+        """Starts at most one move per settled deployment."""
+        now = time.time()
+        moving = {replica_id.deployment_id for replica_id in self._moves}
+        for deployment_id in sorted(deployment_ids, key=str):
+            if (
+                deployment_id in moving
+                or deployment_id not in self._deployments
+                or now < self._next_move_timestamp_s.get(deployment_id, 0)
+            ):
+                continue
+            move = self.plan_rebalance_move(deployment_id)
+            if move is None:
+                self._next_move_timestamp_s[deployment_id] = (
+                    now + COMPACTION_SCAN_INTERVAL_S
+                )
+                continue
+            self.start_rebalance_move(move)
+
+    def get_replicas_to_move(self) -> Dict[DeploymentID, Set[ReplicaID]]:
+        """Replicas with a move in progress."""
+        replicas: DefaultDict[DeploymentID, Set[ReplicaID]] = defaultdict(set)
+        for replica_id in self._moves:
+            replicas[replica_id.deployment_id].add(replica_id)
+        return dict(replicas)
+
+    def _bind_move_replacement(
+        self, scheduling_request: ReplicaSchedulingRequest, view: ClusterView
+    ) -> Tuple[bool, Optional[str]]:
+        """Binds a replacement to its move's planned node.
+
+        Returns whether the replica is a move's replacement, and its node once
+        launched. If the node has no room, cancels the move and stops the replica.
+        """
+        deployment_id = scheduling_request.replica_id.deployment_id
+        moving = next(
+            (
+                (replica_id, info)
+                for replica_id, info in sorted(
+                    self._moves.items(), key=lambda m: str(m[0])
+                )
+                if replica_id.deployment_id == deployment_id
+                and info.replacement_id is None
+            ),
+            None,
+        )
+        if moving is None:
+            return False, None
+        moving_id, info = moving
+        available = view.available_resources.get(info.target_node_id)
+        if available is None or not available.can_fit(
+            scheduling_request.requested_resources
+        ):
+            self._fail_move(moving_id, "the target node no longer has room")
+            self._cancelled_replacements.add(scheduling_request.replica_id)
+            return True, None
+        if not self._schedule_replica(
+            scheduling_request,
+            default_scheduling_strategy="DEFAULT",
+            target_node_id=info.target_node_id,
+            label_selector_chain=(
+                None
+                if scheduling_request.placement_group_bundles is not None
+                else self._pinned_selector_chain(
+                    scheduling_request, info.target_node_id
+                )
+            ),
+        ):
+            return True, None
+        info.replacement_id = scheduling_request.replica_id
+        return True, info.target_node_id
+
+    @staticmethod
+    def _pinned_selector_chain(
+        scheduling_request: ReplicaSchedulingRequest, node_id: str
+    ) -> List[Dict[str, str]]:
+        """The replica's selector and fallbacks, each pinned to one node."""
+        options = scheduling_request.actor_options
+        own_selectors = [options.get("label_selector") or {}] + [
+            fallback.get("label_selector") or {}
+            for fallback in options.get("fallback_strategy") or []
+        ]
+        chain: List[Dict[str, str]] = []
+        for own_selector in own_selectors:
+            selector = merge_selectors([own_selector, {RAY_NODE_ID_LABEL: node_id}])
+            if selector not in chain:
+                chain.append(selector)
+        return chain
+
+    def _on_move_replica_stopping(self, replica_id: ReplicaID) -> None:
+        info = self._moves.get(replica_id)
+        if info is not None:
+            landed = None
+            if info.replacement_id is not None:
+                landed = self._running_replicas[replica_id.deployment_id].get(
+                    info.replacement_id
+                )
+            if landed not in (None, info.target_node_id):
+                self._fail_move(
+                    replica_id, f"its replacement runs on node {landed} instead"
+                )
+                return
+            del self._moves[replica_id]
+            if landed is not None:
+                logger.info(f"Moved {replica_id} to node {info.target_node_id}.")
+                self._num_failed_moves.pop(replica_id.deployment_id, None)
+            return
+        for moving_id, info in list(self._moves.items()):
+            if info.replacement_id == replica_id:
+                self._fail_move(moving_id, f"its replacement {replica_id} stopped")
+
+    def _fail_move(self, replica_id: ReplicaID, reason: str) -> None:
+        info = self._moves.pop(replica_id, None)
+        if info is None:
+            return
+        deployment_id = replica_id.deployment_id
+        self._num_failed_moves[deployment_id] += 1
+        backoff_s = min(
+            2 ** self._num_failed_moves[deployment_id],
+            RAY_SERVE_COMPACTION_MAX_BACKOFF_TIME_S,
+        )
+        self._next_move_timestamp_s[deployment_id] = time.time() + backoff_s
+        logger.info(
+            f"Canceling the move of {replica_id} to node {info.target_node_id}, "
+            f"because {reason}. Moves of {deployment_id} resume in {backoff_s} "
+            "seconds."
+        )
+
+    def _update_moves(self) -> None:
+        """Fails moves whose replacement didn't run in time, and stops it."""
+        now = time.time()
+        for replica_id, info in list(self._moves.items()):
+            if now - info.start_timestamp_s >= RAY_SERVE_COMPACTION_TIMEOUT_S:
+                running = self._running_replicas[replica_id.deployment_id]
+                if (
+                    info.replacement_id is not None
+                    and info.replacement_id not in running
+                ):
+                    self._cancelled_replacements.add(info.replacement_id)
+                self._fail_move(
+                    replica_id,
+                    f"it didn't finish in {RAY_SERVE_COMPACTION_TIMEOUT_S} seconds",
+                )
+
+    def plan_rebalance_move(
+        self, deployment_id: DeploymentID
+    ) -> Optional[RebalanceMove]:
+        """The move that best raises the deployment's coverage, or None.
+
+        A replica only moves to a stricter tier than its node's, so it never
+        trades an earlier rule for a later one. None once every floor holds.
+        """
+        info = self._deployments[deployment_id]
+        if (
+            not info.rules
+            or info.is_gang
+            or info.pins_replicas
+            or info.placement_group_bundles is not None
+        ):
+            return None
+        placement_candidates = self._get_deployment_placement_candidates(info)
+        if placement_candidates is None:
+            return None
+
+        view = self._cluster_view()
+        layout = view.replicas_per_node[deployment_id]
+        ctx = self._context_for(deployment_id, placement_candidates, view)
+        if not any(
+            isinstance(rule, MinTopologyDomainsConstraint) and not rule.is_met(ctx)
+            for rule in info.rules
+        ):
+            return None
+        tiers = rule_tiers(self._rules_for(deployment_id))
+        scorer = self._node_scorer()
+        current = self._coverage(info.rules, ctx)
+        outdated = self._outdated_replicas.get(deployment_id, set())
+
+        best: Optional[Tuple[Tuple[int, ...], RebalanceMove]] = None
+        for replica_id, node_id in sorted(
+            self._running_replicas[deployment_id].items(), key=lambda r: str(r[0])
+        ):
+            if node_id not in view.available_resources or replica_id in outdated:
+                continue
+            layout[node_id] -= 1
+            source_tier = self._tier_of_node(node_id, tiers, ctx)
+            chosen = self._select_node_in_tiers(
+                placement_candidates, tiers[:source_tier], ctx, scorer, view
+            )
+            if chosen is not None:
+                target_node, target_tier = chosen
+                layout[target_node] += 1
+                coverage = self._coverage(info.rules, ctx)
+                layout[target_node] -= 1
+                if coverage > current and (best is None or coverage > best[0]):
+                    gained = [
+                        rule.describe()
+                        for rule in tiers[target_tier]
+                        if source_tier >= len(tiers) or rule not in tiers[source_tier]
+                    ]
+                    best = (
+                        coverage,
+                        RebalanceMove(
+                            replica_id=replica_id,
+                            source_node_id=node_id,
+                            target_node_id=target_node,
+                            reason=f"node {target_node} holds {gained}",
+                        ),
+                    )
+            layout[node_id] += 1
+        return best[1] if best else None
 
     def _filter_candidate_nodes(
         self,
@@ -2286,7 +2624,10 @@ class DeploymentScheduler:
         if (
             now < self._next_allowed_compaction_timestamp_s
             or now < self._next_compaction_scan_timestamp_s
-            or any(self._pending_replicas.values())
+            or any(
+                set(pending) - self._held_replicas.get(deployment_id, set())
+                for deployment_id, pending in self._pending_replicas.items()
+            )
             or any(self._launching_replicas.values())
             or any(self._recovering_replicas.values())
         ):
