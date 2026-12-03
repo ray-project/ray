@@ -7,6 +7,7 @@ pin each skip width PyArrow footers never exercise.
 import sys
 
 import pytest
+from hypothesis import given, settings, strategies as st
 from packaging.version import parse as parse_version
 
 import ray.data._internal.datasource_v2.formats.parquet.parquet_size_statistics as pss
@@ -225,6 +226,89 @@ def test_corrupt_footer_gives_none(tmp_path, monkeypatch, payload):
     buf = memoryview(bytes(payload)).cast("B")
     monkeypatch.setattr(pss, "footer_bytes", lambda md: buf)
     assert read_footer_stats(metadata) is None
+
+
+def _row_groups_metadata(lengths, rows):
+    """The footer of a file with a row group per entry: ``rows[i]`` rows of values
+    ``lengths[i]`` long."""
+    schema = pa.schema([("a", pa.string()), ("b", pa.list_(pa.int64()))])
+    sink = pa.BufferOutputStream()
+    with pq.ParquetWriter(sink, schema) as writer:
+        for length, count in zip(lengths, rows):
+            columns = {"a": ["x" * length] * count, "b": [[1] * length] * count}
+            writer.write_table(pa.table(columns, schema=schema))
+    return pq.read_metadata(pa.BufferReader(sink.getvalue()))
+
+
+# 60 row groups: each longer than the one before, or all the same.
+_DIFFERING = dict(lengths=range(1, 61), rows=range(20, 80))
+_ALIKE = dict(lengths=[1] * 60, rows=[20] * 60)
+
+
+@pytest.mark.parametrize("row_groups", [_DIFFERING, _ALIKE], ids=["differing", "alike"])
+@pytest.mark.parametrize(
+    "rg_ids_to_read",
+    [[0, 29, 59], [59], [3, 4, 40]],
+    ids=["spread", "last", "adjacent"],
+)
+def test_row_groups_to_read_match_the_full_walk(row_groups, rg_ids_to_read):
+    metadata = _row_groups_metadata(**row_groups)
+    every = read_footer_stats(metadata)
+    stats = read_footer_stats(metadata, rg_ids_to_read=rg_ids_to_read)
+
+    assert every is not None and stats is not None
+    assert stats == [
+        leaves if group in rg_ids_to_read else [] for group, leaves in enumerate(every)
+    ]
+
+
+def _footer(metadata):
+    footer = footer_bytes(metadata)
+    assert footer is not None
+    return bytes(footer)
+
+
+def _row_group_starts(footer):
+    """Where each row group starts in ``footer``, from walking them all."""
+    reader = pss._CompactReader(footer)
+    for field in reader._fields():
+        if field.id == pss._FILE_META_ROW_GROUPS:
+            starts = []
+            for _ in range(reader._list_header().count):
+                starts.append(reader._pos)
+                reader._row_group()
+            return starts
+        reader._skip(field.type)
+    raise AssertionError("The footer lists no row groups.")
+
+
+@settings(derandomize=True, deadline=None, max_examples=50)
+@given(
+    # Few distinct shapes, so row groups often end in the same bytes.
+    shapes=st.lists(
+        st.tuples(st.integers(1, 3), st.integers(1, 3)), min_size=2, max_size=10
+    )
+)
+def test_find_row_group_gives_where_the_walk_reaches_it(shapes):
+    """Searched for from the footer's start or from the row group before."""
+    lengths, rows = zip(*shapes)
+    metadata = _row_groups_metadata(lengths=lengths, rows=rows)
+    footer = _footer(metadata)
+    starts = _row_group_starts(footer)
+    for row_group in range(1, len(shapes)):
+        for start in (0, starts[row_group - 1]):
+            found = pss._find_row_group(
+                footer=footer, start=start, metadata=metadata, row_group=row_group
+            )
+            assert found == starts[row_group]
+
+
+def test_row_group_not_found_walks_them_all():
+    """Another file's row groups aren't in this footer."""
+    metadata, other = _row_groups_metadata(**_DIFFERING), _row_groups_metadata(**_ALIKE)
+    reader = pss._CompactReader(_footer(metadata))
+    stats = reader.read(metadata=other, rg_ids_to_read=[59])
+    assert stats == read_footer_stats(metadata)
 
 
 if __name__ == "__main__":
