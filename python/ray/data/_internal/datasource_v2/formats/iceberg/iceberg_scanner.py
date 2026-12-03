@@ -15,7 +15,7 @@ their columns are read too; the rest stay in a ``Filter`` above the read.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import pyarrow as pa
 from typing_extensions import override
@@ -30,6 +30,8 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_filter_pushdown im
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     _get_empty_projection_schema,
+    filter_fields,
+    with_fields,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
@@ -50,7 +52,6 @@ if TYPE_CHECKING:
     from pyiceberg.io import FileIO
     from pyiceberg.schema import Schema
     from pyiceberg.table.metadata import TableMetadata
-    from pyiceberg.types import NestedField
 
 
 @DeveloperAPI
@@ -143,10 +144,17 @@ class IcebergScanner(
             after_read = _combine_predicate_chain(parts.after_read, Operation.AND)
         # PyIceberg fills a column a file lacks from the file's partition only
         # when it is projected, so read the row filter's columns too.
-        read_schema = self._with_fields(pruned, self._filter_fields(row_filter))
+        read_schema = with_fields(
+            pruned,
+            filter_fields(
+                self.table_metadata.schema(),
+                row_filter,
+                case_sensitive=self.case_sensitive,
+            ),
+        )
         if after_read is not None:
             # Read the columns the after-read filter needs too.
-            read_schema = self._with_fields(
+            read_schema = with_fields(
                 read_schema,
                 [
                     self.projected_schema.find_field(
@@ -173,20 +181,3 @@ class IcebergScanner(
             after_read_filter=after_read,
             output_columns=output_columns if drop_filter_columns else None,
         )
-
-    def _filter_fields(self, row_filter: "BooleanExpression") -> List["NestedField"]:
-        from pyiceberg.expressions.visitors import bind, extract_field_ids
-        from pyiceberg.schema import prune_columns
-
-        schema = self.table_metadata.schema()
-        bound = bind(schema, row_filter, case_sensitive=self.case_sensitive)
-        return list(prune_columns(schema, extract_field_ids(bound)).fields)
-
-    def _with_fields(self, schema: "Schema", fields: List["NestedField"]) -> "Schema":
-        from pyiceberg.schema import Schema
-
-        have = {field.field_id for field in schema.fields}
-        extra = {f.field_id: f for f in fields if f.field_id not in have}
-        if not extra:
-            return schema
-        return Schema(*schema.fields, *extra.values(), schema_id=schema.schema_id)
