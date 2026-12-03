@@ -43,7 +43,9 @@ INTENT_TEMPLATES = [
 
 
 def generate_queries(count: int = 2000, output_path: str = "fixtures/queries.jsonl") -> None:
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    dir_name = os.path.dirname(output_path)
+    if dir_name:
+        os.makedirs(dir_name, exist_ok=True)
     random.seed(42)
 
     with open(output_path, "w", encoding="utf-8") as f:

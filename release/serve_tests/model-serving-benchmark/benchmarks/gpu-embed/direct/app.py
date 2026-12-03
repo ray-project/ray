@@ -42,11 +42,11 @@ async def batch_worker():
             # Wait for first item
             first_text, first_fut = await request_queue.get()
             batch: List[Tuple[str, asyncio.Future]] = [(first_text, first_fut)]
-            deadline = time.time() + BATCH_WAIT_TIMEOUT_S
+            deadline = time.monotonic() + BATCH_WAIT_TIMEOUT_S
 
             # Collect subsequent arrivals up to MAX_BATCH_SIZE or deadline
             while len(batch) < MAX_BATCH_SIZE:
-                timeout = deadline - time.time()
+                timeout = deadline - time.monotonic()
                 if timeout <= 0:
                     break
                 try:
@@ -108,6 +108,8 @@ async def embed(request: Request) -> Response:
     raw = await request.body()
     try:
         payload = orjson.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON object")
     except Exception as exc:
         return Response(
             orjson.dumps({"detail": f"Invalid JSON body: {exc}"}),

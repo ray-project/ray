@@ -128,19 +128,21 @@ def parse_k6_metrics(summary_path: str) -> Dict[str, Any]:
             print(f"[WARN] Could not read k6 summary {summary_path}: {exc}")
 
     def count(name: str) -> int:
-        m = metrics.get(name, {})
+        m = metrics.get(name) or {}
         if "count" in m:
             return int(m["count"])
-        if "values" in m and "count" in m["values"]:
-            return int(m["values"]["count"])
+        values = m.get("values") or {}
+        if "count" in values:
+            return int(values["count"])
         return 0
 
     def stat(name: str, stat_name: str) -> float:
-        m = metrics.get(name, {})
+        m = metrics.get(name) or {}
         if stat_name in m:
             return float(m[stat_name])
-        if "values" in m and stat_name in m["values"]:
-            return float(m["values"][stat_name])
+        values = m.get("values") or {}
+        if stat_name in values:
+            return float(values[stat_name])
         return 0.0
 
     http_reqs = count("http_reqs")

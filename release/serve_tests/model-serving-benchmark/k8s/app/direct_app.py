@@ -42,6 +42,8 @@ async def infer(request: Request) -> Response:
     raw = await request.body()
     try:
         payload = orjson.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON object")
     except Exception as exc:
         return Response(
             orjson.dumps({"detail": f"Invalid JSON body: {exc}"}),

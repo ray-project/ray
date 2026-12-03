@@ -72,6 +72,8 @@ class XGBoostDeployment:
     async def _handle_infer(self, t0: float, raw: bytes) -> Response:
         try:
             payload = orjson.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a JSON object")
         except Exception as exc:
             return Response(
                 orjson.dumps({"detail": f"Invalid JSON body: {exc}"}),

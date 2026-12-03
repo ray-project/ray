@@ -77,19 +77,21 @@ def run_k6_trial(
     metrics = d.get("metrics", {})
 
     def get_count(metric_name: str) -> int:
-        m = metrics.get(metric_name, {})
+        m = metrics.get(metric_name) or {}
         if "count" in m:
             return int(m["count"])
-        if "values" in m and "count" in m["values"]:
-            return int(m["values"]["count"])
+        values = m.get("values") or {}
+        if "count" in values:
+            return int(values["count"])
         return 0
 
     def get_stat(metric_name: str, stat_name: str) -> float:
-        m = metrics.get(metric_name, {})
+        m = metrics.get(metric_name) or {}
         if stat_name in m:
             return float(m[stat_name])
-        if "values" in m and stat_name in m["values"]:
-            return float(m["values"][stat_name])
+        values = m.get("values") or {}
+        if stat_name in values:
+            return float(values[stat_name])
         return 0.0
 
     reqs = get_count("http_reqs")

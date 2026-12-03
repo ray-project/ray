@@ -97,6 +97,8 @@ def arm_stats(cells, field):
 # ---------------------------------------------------------------- scales
 
 def nice_ticks(data_max, target):
+    if data_max <= 0:
+        return 1.0, [0.0, 1.0]
     step0 = data_max / target
     mag = 10 ** math.floor(math.log10(step0))
     step = 10 * mag
