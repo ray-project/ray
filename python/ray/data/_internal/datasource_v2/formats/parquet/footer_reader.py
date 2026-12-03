@@ -802,6 +802,7 @@ class FooterReader:
         as nulls, less those the projection drops; it never drops the checkpoint ID."""
         if read_schema is None or file_schema is None:
             return Read()
+        read_names = None if read_order is None else frozenset(read_order)
         added = []
         for field in read_schema:
             idx = file_schema.get_field_index(field.name)
@@ -809,7 +810,7 @@ class FooterReader:
                 idx >= 0 and not pa.types.is_null(file_schema.field(idx).type)
             ):
                 continue
-            projected = read_order is None or field.name in read_order
+            projected = read_names is None or field.name in read_names
             if projected or field.type == GENERATED_ID_COLUMN_TYPE:
                 added.append(field)
         return added_bytes(added=added, path=path, partition_values=partition_values)
