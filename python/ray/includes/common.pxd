@@ -289,6 +289,9 @@ cdef extern from "ray/common/scheduling/label_selector.h" namespace "ray":
         CLabelSelector() nogil except +
         void AddConstraint(const c_string& key, const c_string& value) nogil except +
 
+        @staticmethod
+        c_vector[c_string] SplitLabelSelectorValue(const c_string& value) except +
+
 cdef extern from "ray/common/scheduling/fallback_strategy.h" namespace "ray":
     cdef cppclass CFallbackOption "ray::FallbackOption":
         CLabelSelector label_selector
