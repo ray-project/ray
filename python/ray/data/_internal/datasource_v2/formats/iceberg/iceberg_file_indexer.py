@@ -167,7 +167,6 @@ class IcebergFileIndexer(FileIndexer):
         row_filter: "BooleanExpression",
         time_travel: bool = False,
         selected_fields: Tuple[str, ...] = ("*",),
-        reads_footers: bool = True,
         server_side_planning: Optional[ServerSidePlanning] = None,
     ):
         self._table_metadata = table_metadata
@@ -179,8 +178,6 @@ class IcebergFileIndexer(FileIndexer):
         self._time_travel = time_travel
         self._row_filter = row_filter
         self._server_side_planning = server_side_planning
-        # Whether listing may read Parquet footers.
-        self._reads_footers = reads_footers
 
     @override
     def list_files(
@@ -200,12 +197,12 @@ class IcebergFileIndexer(FileIndexer):
         """Plan the table and yield the surviving files, one row each.
 
         ``excluded_read_unit_ids`` are file paths, since a read unit is a whole
-        file. ``projected_columns`` and the row filter's columns size each row
-        from ``column_sizes``, or with ``reads_footers`` every Parquet file as
-        its rows times the most bytes per row in a few sampled footers.
-        ``limit`` is applied by the reader; stopping listing early from
-        Iceberg's per-file row counts is a follow-up. The other arguments don't
-        apply and are ignored.
+        file. ``projected_columns`` and the row filter's columns size every
+        Parquet file as its rows times the most bytes per row in a few sampled
+        footers, and any other file, or every file without a sample, from
+        ``column_sizes``. ``limit`` is applied by the reader; stopping listing
+        early from Iceberg's per-file row counts is a follow-up. The other
+        arguments don't apply and are ignored.
         """
         scan = self._data_scan()
         decoded = self._decoded_projection(scan, projected_columns)
@@ -257,7 +254,7 @@ class IcebergFileIndexer(FileIndexer):
         self, projection: Optional["Schema"], tasks: List["FileScanTask"]
     ) -> Optional["Fraction"]:
         """Decoded bytes per row for every Parquet file, from a few footers."""
-        if not self._reads_footers or projection is None:
+        if projection is None:
             # ``count()`` outputs no column, so needs no footer to size it.
             return None
         sizing = IcebergFooterSizing.create(
