@@ -9,11 +9,11 @@ to ``_FILES_PER_MANIFEST_BLOCK`` rows, one row per data file:
                  -> FileManifest blocks -> OnlineBinPacker -> read units
 
 Every Parquet file is sized as its ``record_count`` times the most decoded
-bytes per row among the footers of up to 8 of the read's files, for the columns
-the read decodes (``projected_columns``, else the scan's projection, plus the
-columns the row filter uses) (``iceberg_footer_sizing``). Any other file, or every file when
-none was sampled, is sized at its bytes on disk. A read of no columns
-(``count()``) samples no footer.
+bytes per row among the footers of up to 8 of the read's files
+(``iceberg_footer_sizing``), for the columns the read decodes:
+``projected_columns``, else the scan's projection, plus the columns the row
+filter uses. Any other file, or every file when none was sampled, is sized at
+its bytes on disk. A read of no columns (``count()``) samples no footer.
 
 Planning reads Iceberg metadata only. It prunes on ``read_iceberg``'s
 ``row_filter``; the scanner takes no Ray filters, so no predicate reaches
