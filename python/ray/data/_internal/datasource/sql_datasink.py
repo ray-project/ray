@@ -1,10 +1,12 @@
-from typing import Callable, Iterable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, cast
 
 from ray.data._internal.datasource.sql_datasource import Connection, _connect
 from ray.data._internal.execution.interfaces import TaskContext
-from ray.data._internal.table_block import TableBlockAccessor
 from ray.data.block import Block, BlockAccessor
 from ray.data.datasource.datasink import Datasink, WriteResult
+
+if TYPE_CHECKING:
+    from ray.data._internal.table_block import TableBlockAccessor
 
 
 class SQLDatasink(Datasink[Optional[List[str]]]):
@@ -26,18 +28,28 @@ class SQLDatasink(Datasink[Optional[List[str]]]):
         blocks: Iterable[Block],
         ctx: TaskContext,
     ) -> Optional[List[str]]:
+        """Insert the rows of ``blocks``, binding their values by column name.
+
+        If the dataset's column order wasn't known up front, the order of the
+        first nonempty block is used and returned, so that
+        ``on_write_complete`` can compare it across tasks.
+        """
         column_names = self.column_names
         with _connect(self.connection_factory) as cursor:
             for block in blocks:
-                block_accessor = BlockAccessor.for_block(block)
-                assert isinstance(block_accessor, TableBlockAccessor)
+                block_accessor = cast(
+                    "TableBlockAccessor", BlockAccessor.for_block(block)
+                )
+                # An empty block has no rows to insert and may have no columns.
                 if not block_accessor.num_rows():
                     continue
                 actual = block_accessor.column_names()
                 if column_names is None:
                     column_names = actual
                 else:
-                    self._validate_columns(column_names, actual)
+                    # Only this check sees every block: `on_write_complete` gets
+                    # one order per task, and only if the order wasn't known.
+                    self._validate_columns(expected=column_names, actual=actual)
 
                 values = []
                 for row in block_accessor.iter_rows(public_row_format=False):
@@ -53,13 +65,19 @@ class SQLDatasink(Datasink[Optional[List[str]]]):
         return column_names if self.column_names is None else None
 
     def on_write_complete(self, write_result: WriteResult[Optional[List[str]]]) -> None:
+        """Raise if the write tasks didn't all use the same column order."""
         orders = (order for order in write_result.write_returns if order is not None)
         first = next(orders, None)
         if first is not None:
             for order in orders:
-                self._validate_columns(first, order)
+                self._validate_columns(expected=first, actual=order)
 
     def _validate_columns(self, expected: List[str], actual: List[str]) -> None:
+        """Raise if ``actual`` doesn't have the same columns as ``expected``.
+
+        If the dataset's column order wasn't known up front, the order must
+        match too, because nothing says which order the SQL parameters follow.
+        """
         if actual == expected:
             return
         missing = sorted(set(expected) - set(actual))

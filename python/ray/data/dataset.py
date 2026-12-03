@@ -6308,6 +6308,7 @@ class Dataset:
         datasink = SQLDatasink(
             sql=sql,
             connection_factory=connection_factory,
+            # Fetching a missing schema would run part of the dataset an extra time.
             column_names=self.columns(fetch_if_missing=False),
         )
         self.write_datasink(
