@@ -1252,6 +1252,38 @@ def test_warmup_equal_share_targets():
     assert _tick(sizer, topo).request[gpu_op].delta == 4
 
 
+@pytest.mark.parametrize(
+    "upstream_completed,expected_delta",
+    [
+        # No more input can arrive: ceil(40 / 1.75) = 23 actors cover the
+        # backlog -> delta 3, not its full share of (100 - 1) * 0.8 = 79.
+        (True, 3),
+        # Upstream still producing: the warmup share, (100 - 2) * 0.8 / 2 =
+        # 39.2 -> target 39 -> delta 19.
+        (False, 19),
+    ],
+)
+def test_upscale_is_capped_at_remaining_work_once_upstream_completes(
+    upstream_completed, expected_delta
+):
+    upstream = _FakeOp(
+        "ListFiles",
+        _FakePool(min_size=1, max_size=200, cpu=1, running=1),
+        completed=upstream_completed,
+        execution_finished=upstream_completed,
+    )
+    # Past the upstream-output gate either way.
+    upstream.metrics.num_task_outputs_generated = 1
+    op = _FakeOp(
+        "MapBatches(count_rows)",
+        _FakePool(min_size=1, max_size=500, cpu=1, running=20),
+        inputs=(upstream,),
+    )
+    sizer, topo = _bootstrapped(upstream, op, enqueued=40, cpu=100.0, gpu=0.0)
+
+    assert _tick(sizer, topo).request[op].delta == expected_delta
+
+
 def test_warmup_share_survives_float_division():
     # (4.1 - 0.1) * 0.8 / 0.1 is 31.999... in floating point; truncating it
     # would leave the pool one actor short of its 32-actor share.
@@ -1286,6 +1318,9 @@ def test_warmup_pg_ops_share_their_placement_group():
         _FakePool(min_size=1, max_size=40, gpu=1, running=1),
         inputs=pg_ops[-1:],
     )
+    # Upstreams have output (no op held at min); plain keeps warmup going.
+    for op in pg_ops:
+        op.metrics.num_task_outputs_generated = 1
     sizer, _ = _bootstrapped(*pg_ops, plain, view=view)
     result = sizer.how_many()
     # (10 GPU - 2 floors) * 0.8 / 2 = 3.2 -> target 3 -> +2 each.

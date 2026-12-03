@@ -1500,12 +1500,14 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             f"running actors; pool has nodes={list(self._node_to_actor_states)}"
         )
 
-        alive = [
-            s for s in node_states.values() if s.status != ActorStatus.DRAINING
-        ] or list(node_states.values())
-        # Prefer actors with tasks in flight: they hold the stalled outputs, and
-        # raising an idle actor's caps relieves nothing.
-        candidate_states = [s for s in alive if s.num_tasks_in_flight > 0] or alive
+        # Prefer actors with tasks in flight, draining ones included: they hold
+        # the stalled outputs, and raising an idle actor's caps relieves
+        # nothing. Otherwise prefer actors that are not draining.
+        candidate_states = (
+            [s for s in node_states.values() if s.num_tasks_in_flight > 0]
+            or [s for s in node_states.values() if s.status != ActorStatus.DRAINING]
+            or list(node_states.values())
+        )
         best_state = min(
             candidate_states,
             key=lambda s: (s.max_num_output_bytes, s.max_num_outputs),

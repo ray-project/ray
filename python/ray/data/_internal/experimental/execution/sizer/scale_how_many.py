@@ -367,6 +367,19 @@ class OpSizingPolicy:
             return None, f"hold (at demand={demand})"
         return None, "hold (at max size)"
 
+    def remaining_work_cap(
+        self, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
+    ) -> Optional[int]:
+        """Most actors ``op`` can still use, or None while more input can come.
+
+        Once every upstream op has completed, the op's backlog (queued plus
+        in-flight inputs) is all the work it has left.
+        """
+        upstream = op.input_dependencies
+        if not upstream or not all(dep.has_completed() for dep in upstream):
+            return None
+        return max(op.actor_pool.min_size(), self.backlog_actor_target(op, op_state))
+
     def backlog_actor_target(
         self, op: "ExperimentalActorPoolMapOperator", op_state: "OpState"
     ) -> int:
