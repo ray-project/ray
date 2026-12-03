@@ -12,6 +12,7 @@ from pyarrow.fs import HadoopFileSystem, LocalFileSystem
 
 import ray.data.read_api as read_api
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
+from ray.data._internal.datasource_v2.common.open_stream import decompress_snappy
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.formats.text import text_reader as text_reader_mod
 from ray.data._internal.datasource_v2.formats.text.text_datasource_v2 import (
@@ -282,9 +283,9 @@ def test_decompress_snappy_uses_hadoop_framing_for_hdfs():
     )
     hdfs = Mock(spec=HadoopFileSystem)
 
-    assert (
-        text_reader_mod._decompress_snappy(io.BytesIO(framed.getvalue()), hdfs) == data
-    )
+    decompressed = decompress_snappy(io.BytesIO(framed.getvalue()), hdfs)
+
+    assert decompressed.to_pybytes() == data
 
 
 def test_reader_retries_transient_errors(tmp_path, monkeypatch):
