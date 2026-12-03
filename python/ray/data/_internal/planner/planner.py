@@ -47,6 +47,7 @@ from ray.data._internal.logical.operators import (
     Limit,
     ListFiles,
     Mix,
+    MixStoppingCondition,
     Project,
     Read,
     ReadFiles,
@@ -126,6 +127,11 @@ def plan_mix_op(logical_op, physical_children, data_context):
         *physical_children,
         weights=logical_op.weights,
         stopping_condition=logical_op.stopping_condition,
+        input_schemas=(
+            [op.infer_schema() for op in logical_op.input_dependencies]
+            if logical_op.stopping_condition == MixStoppingCondition.STOP_ON_SHORTEST
+            else None
+        ),
     )
 
 

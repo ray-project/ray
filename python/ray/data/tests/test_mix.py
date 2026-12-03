@@ -1,14 +1,18 @@
 import gc
 import weakref
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from fractions import Fraction
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
 import ray
-from ray._common.test_utils import SignalActor
+from ray._common.test_utils import SignalActor, wait_for_condition
+from ray.data._internal.execution.interfaces import ExecutionOptions
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.mix_operator import MixOperator
 from ray.data._internal.execution.util import make_ref_bundles
@@ -16,6 +20,8 @@ from ray.data._internal.logical.operators.n_ary_operator import (
     MixStoppingCondition,
     estimate_num_mix_outputs,
 )
+from ray.data.block import BlockAccessor
+from ray.data.tests.conftest import noop_counter
 
 
 def _make_ds(source_id, num_rows, rows_per_block):
@@ -47,14 +53,106 @@ def make_mix_input(ray_start_10_cpus_shared):
 
 
 @pytest.fixture
-def mix_operator(ray_start_10_cpus_shared):
+def mix_operator(ray_start_10_cpus_shared, request):
     context = ray.data.DataContext.get_current()
-    return MixOperator(
+    op = MixOperator(
         context,
         InputDataBuffer(context, input_data=[]),
         InputDataBuffer(context, input_data=[]),
         weights=[1, 1],
+        stopping_condition=getattr(
+            request, "param", MixStoppingCondition.STOP_ON_SHORTEST
+        ),
     )
+    op.start(ExecutionOptions(), noop_counter())
+    return op
+
+
+@pytest.fixture
+def mix_startup_bundles(make_mix_input):
+    return [
+        next(make_mix_input(i, [size]).iter_internal_ref_bundles())
+        for i, size in enumerate([10, 0])
+    ]
+
+
+@pytest.mark.parametrize(
+    "completion_order",
+    [
+        pytest.param([1, 0], id="empty_first"),
+        pytest.param([0, 1], id="empty_late"),
+    ],
+)
+def test_mix_stop_on_shortest_empty_completion_order(
+    mix_operator, mix_startup_bundles, completion_order
+):
+    op = mix_operator
+    output = []
+    for i in completion_order:
+        op.add_input(mix_startup_bundles[i], input_index=i)
+        op.input_done(i)
+        # Drain after each event so a later stop cannot hide leaked rows.
+        while op.has_next():
+            output.append(op.get_next())
+        if op.has_completed():
+            break
+
+    assert [bundle.num_rows() for bundle in output] == [0]
+    assert output[0].schema == mix_startup_bundles[1].schema
+
+
+def test_mix_stop_on_shortest_waits_past_empty_bundle(
+    mix_operator, mix_startup_bundles, make_mix_input
+):
+    op = mix_operator
+    op.add_input(mix_startup_bundles[0], input_index=0)
+    op.input_done(0)
+    assert not op.has_next()
+
+    op.add_input(mix_startup_bundles[1], input_index=1)
+    assert not op.has_next()
+    assert op.can_add_input()
+
+    # One row-bearing bundle is enough to start streaming; input 1 isn't done.
+    op.add_input(
+        next(make_mix_input(1, [10]).iter_internal_ref_bundles()), input_index=1
+    )
+    output = []
+    while op.has_next():
+        for block in ray.get(op.get_next().block_refs):
+            output.extend(block.to_pylist())
+    assert output == [
+        {"source": source, "id": i} for source in [0, 1] for i in range(10)
+    ]
+
+
+def test_mix_stop_on_shortest_rejects_unknown_row_counts(
+    mix_operator, mix_startup_bundles
+):
+    bundle = mix_startup_bundles[0]
+    unknown_rows = replace(
+        bundle,
+        blocks=tuple(
+            replace(entry, metadata=replace(entry.metadata, num_rows=None))
+            for entry in bundle.blocks
+        ),
+    )
+    with pytest.raises(AssertionError, match="MixOperator requires known row counts"):
+        mix_operator.add_input(unknown_rows, input_index=0)
+    assert mix_operator.internal_input_queue_num_blocks() == 0
+    assert not mix_operator.has_next()
+
+
+@pytest.mark.parametrize(
+    "mix_operator",
+    [pytest.param(MixStoppingCondition.STOP_ON_LONGEST_DROP, id="longest")],
+    indirect=True,
+)
+def test_mix_stop_on_longest_starts_before_other_inputs(
+    mix_operator, mix_startup_bundles
+):
+    mix_operator.add_input(mix_startup_bundles[0], input_index=0)
+    assert mix_operator.get_next().num_rows() == 10
 
 
 @pytest.mark.parametrize(
@@ -169,7 +267,10 @@ def test_mix_stop_on_shortest_gated_inputs(
     gate = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
 
     def gated_identity(batch):
-        ray.get(gate.wait.remote())
+        # Let every input deliver data, but hold its later blocks until the
+        # consumer receives the first output.
+        if batch["id"][0] > 0:
+            ray.get(gate.wait.remote())
         return batch
 
     inputs = [make_mix_input(i, sizes) for i, sizes in enumerate(block_sizes)]
@@ -182,8 +283,7 @@ def test_mix_stop_on_shortest_gated_inputs(
     )
     batches = iter(mixed.iter_batches(batch_size=None, prefetch_batches=0))
     try:
-        # The materialized input is fully dispatched and marked done before its
-        # output reaches the consumer. All other inputs are still gated.
+        # Startup needs data from each input, not completion of every input.
         first = next(batches)
         assert first["source"].tolist() == [fast_index] * block_sizes[fast_index][0]
         ray.get(gate.send.remote())
@@ -198,10 +298,70 @@ def test_mix_stop_on_shortest_gated_inputs(
 
 
 @pytest.mark.parametrize(
+    "num_rows,expected",
+    [
+        pytest.param(0, {}, id="slow_empty"),
+        pytest.param(10, {0: 10, 1: 10}, id="slow_nonempty"),
+    ],
+)
+def test_mix_stop_on_shortest_slow_startup(make_mix_input, num_rows, expected):
+    gate = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
+
+    def gated_batch(batch):
+        ray.get(gate.wait.remote())
+        return batch.slice(0, num_rows)
+
+    mixed = make_mix_input(0, [10]).mix(
+        make_mix_input(1, [10]).map_batches(
+            gated_batch, batch_size=None, batch_format="pyarrow"
+        ),
+        weights=[1, 1],
+        stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(mixed.to_pandas)
+        try:
+            # The slow input must remain schedulable while Mix waits for it.
+            wait_for_condition(lambda: ray.get(gate.cur_num_waiters.remote()) == 1)
+            ray.get(gate.send.remote())
+            df = result.result(timeout=30)
+            assert list(df.columns) == ["source", "id"]
+            assert Counter(df["source"]) == expected
+        finally:
+            ray.get(gate.send.remote())
+            ray.kill(gate)
+
+
+@pytest.mark.timeout(60)
+def test_mix_stop_on_shortest_startup_under_resource_limits(
+    make_mix_input, restore_data_context
+):
+    context = restore_data_context
+    context.execution_options.preserve_order = True
+    # Buffered rows exceed this budget before the other input delivers data.
+    # The executor must still schedule that input's remaining filter tasks.
+    context.execution_options.resource_limits = (
+        context.execution_options.resource_limits.copy(cpu=1, object_store_memory=1)
+    )
+    first = make_mix_input(0, [16] * 8).map_batches(
+        lambda batch: batch, batch_size=None
+    )
+    second = make_mix_input(1, [16] * 8).filter(lambda row: row["id"] >= 112)
+    mixed = first.mix(
+        second,
+        weights=[1, 1],
+        stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+    )
+    assert Counter(row["source"] for row in mixed.take_all()) == {0: 32, 1: 16}
+
+
+@pytest.mark.parametrize(
     "block_sizes,transform,input_order,expected",
     [
         pytest.param([0], lambda ds: ds, [0, 1], {}, id="empty_first"),
         pytest.param([0], lambda ds: ds, [1, 0], {}, id="empty_second"),
+        pytest.param([10], lambda ds: ds.limit(0), [0, 1], {}, id="empty_limit_first"),
+        pytest.param([10], lambda ds: ds.limit(0), [1, 0], {}, id="empty_limit_last"),
         pytest.param(
             [10], lambda ds: ds.filter(lambda row: False), [0, 1], {}, id="empty_filter"
         ),
@@ -230,6 +390,110 @@ def test_mix_stop_on_shortest_empty_blocks(
     df = mixed.to_pandas()
     assert list(df.columns) == ["source", "id"]
     assert Counter(df["source"]) == expected
+
+
+def test_mix_stop_on_shortest_limit_zero_schema(make_mix_input):
+    mixed = (
+        make_mix_input(0, [10])
+        .limit(0)
+        .mix(
+            make_mix_input(1, [10]),
+            weights=[1, 1],
+            stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+        )
+    )
+    df = mixed.to_pandas()
+    assert df.empty
+    assert list(df.columns) == ["source", "id"]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param(
+            pa.table({"id": pa.array([1], type=pa.int32())}).replace_schema_metadata(
+                {"source": "mix-test"}
+            ),
+            id="arrow",
+        ),
+        pytest.param(pd.DataFrame({"id": pd.Series([1], dtype="Int32")}), id="pandas"),
+    ],
+)
+def test_mix_stop_on_shortest_materializes_empty_schema(
+    ray_start_10_cpus_shared, block
+):
+    source = ray.data.from_blocks([block])
+    mixed = source.limit(0).mix(
+        source.map_batches(lambda batch: batch, batch_size=None),
+        weights=[1, 1],
+        stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+    )
+    result = mixed.materialize()
+    assert result.take_all() == []
+    # Check native types and Arrow schema metadata after materialization.
+    assert str(result.schema().base_schema) == str(
+        BlockAccessor.for_block(block).schema()
+    )
+
+
+def test_mix_stop_on_shortest_empty_input_without_schema(make_mix_input):
+    source = make_mix_input(1, [10])
+    result = (
+        ray.data.from_blocks([])
+        .mix(source, stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST)
+        .materialize()
+    )
+    assert result.take_all() == []
+    assert result.schema().base_schema == source.schema().base_schema
+
+
+def test_mix_stop_on_shortest_empty_schema_does_not_wait_for_udf(make_mix_input):
+    gate = SignalActor.remote()  # pyrefly: ignore[missing-attribute]
+
+    def gated_identity(batch):
+        ray.get(gate.wait.remote())
+        return batch
+
+    source = make_mix_input(0, [10])
+    mixed = source.limit(0).mix(
+        source.map_batches(gated_identity, batch_size=None),
+        stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(mixed.materialize)
+        try:
+            empty = result.result(timeout=30)
+            assert empty.take_all() == []
+            assert empty.schema().base_schema == source.schema().base_schema
+        finally:
+            ray.get(gate.send.remote())
+            ray.kill(gate)
+
+
+def test_mix_stop_on_shortest_without_any_known_schema(ray_start_10_cpus_shared):
+    result = (
+        ray.data.from_blocks([])
+        .mix(
+            ray.data.from_blocks([]),
+            stopping_condition=MixStoppingCondition.STOP_ON_SHORTEST,
+        )
+        .materialize()
+    )
+    assert result.take_all() == []
+    assert result.schema(fetch_if_missing=False) is None
+
+
+def test_mix_stop_on_shortest_preserves_buffered_schema(
+    mix_operator, mix_startup_bundles
+):
+    mix_operator.add_input(mix_startup_bundles[0], input_index=0)
+    # Input 1 finishes without delivering even an empty block.
+    mix_operator.input_done(1)
+    output = mix_operator.get_next()
+    assert output.num_rows() == 0
+    assert output.schema == mix_startup_bundles[0].schema
+    assert mix_operator.metrics.obj_store_mem_internal_inqueue_blocks == 0
+    assert mix_operator.metrics.obj_store_mem_internal_outqueue_blocks == 0
 
 
 def test_mix_stop_on_shortest_releases_discarded_inputs(mix_operator):
@@ -282,6 +546,29 @@ def test_mix_stop_on_shortest_releases_cancelled_buffers(mix_operator):
         op.metrics.obj_store_mem_internal_outqueue_blocks,
     ) == (0, 0, 0, 0)
     assert [ref() for ref in refs] == [None] * 4
+
+
+def test_mix_stop_on_shortest_releases_cancelled_startup(mix_operator):
+    bundles = make_ref_bundles([[0], [1]])
+    refs = [weakref.ref(bundle) for bundle in bundles]
+    for bundle in bundles:
+        mix_operator.add_input(bundle, input_index=0)
+    del bundle, bundles
+    assert not mix_operator.has_next()
+
+    # Cancel while the other input is still unknown, and repeat cleanup.
+    for _ in range(2):
+        mix_operator.mark_execution_finished()
+        mix_operator.clear_internal_input_queue()
+        mix_operator.clear_internal_output_queue()
+    gc.collect()
+    assert (
+        mix_operator.internal_input_queue_num_blocks(),
+        mix_operator.internal_output_queue_num_blocks(),
+        mix_operator.metrics.obj_store_mem_internal_inqueue_blocks,
+        mix_operator.metrics.obj_store_mem_internal_outqueue_blocks,
+    ) == (0, 0, 0, 0)
+    assert [ref() for ref in refs] == [None, None]
 
 
 @pytest.mark.parametrize("weights", [[1, 1], None])

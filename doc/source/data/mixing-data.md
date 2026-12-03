@@ -136,7 +136,7 @@ The stopping condition determines when the mixed pipeline ends. The following ta
 * - `STOP_ON_LONGEST_DROP`
   - The default. The pipeline ends when the longest dataset is exhausted. Each shorter dataset drops out when it's exhausted, and the remaining batches come from the datasets that are still active.
 * - `STOP_ON_SHORTEST`
-  - The pipeline ends when the shortest dataset is exhausted. The other datasets are truncated.
+  - The pipeline ends when the shortest dataset is exhausted. The other datasets are truncated. Output waits until every input has produced at least one row. If any input is empty, the result is empty and retains an available input schema, even if that input produces no blocks.
 ```
 
 For details, see {class}`~ray.data.MixStoppingCondition`.
