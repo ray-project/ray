@@ -122,12 +122,6 @@ _STATISTICS_SAFE_FLOAT_COMPARISONS = frozenset(
 )
 # A float divisor tells -0.0 from 0.0, which statistics don't: 1 / f is -inf or inf.
 _DIVISIONS = frozenset({Operation.DIV, Operation.FLOORDIV, Operation.MOD})
-# Arithmetic checked to be safe over float terms, divisions only without a float divisor.
-_STATISTICS_SAFE_FLOAT_ARITHMETIC = _DIVISIONS | {
-    Operation.ADD,
-    Operation.SUB,
-    Operation.MUL,
-}
 
 
 def float_column_names(schema: pa.Schema) -> Set[str]:
@@ -174,10 +168,7 @@ def _is_safe_float_term(expr: Expr, float_columns: AbstractSet[str]) -> bool:
     """A column, a literal, or arithmetic over them with no float column in a divisor."""
     if isinstance(expr, (ColumnExpr, LiteralExpr)):
         return True
-    if (
-        not isinstance(expr, BinaryExpr)
-        or expr.op not in _STATISTICS_SAFE_FLOAT_ARITHMETIC
-    ):
+    if not isinstance(expr, BinaryExpr) or expr.op not in _ARITHMETIC_OPERATIONS:
         return False
     if expr.op in _DIVISIONS and not float_columns.isdisjoint(
         get_column_references(expr.right)
@@ -241,8 +232,9 @@ class _SplitPredicateResult:
             (for partition pruning), or None if none could be extracted.
         residual_predicate: Conjuncts that mix partition and data columns
             and can't be split safely (e.g. an ``OR`` straddling both
-            kinds). The caller must keep these as a ``Filter`` above the
-            read; dropping them would over-include rows.
+            kinds), and data conjuncts ``schema`` can't type. The caller must
+            keep these as a ``Filter`` above the read; dropping them would
+            over-include rows.
     """
 
     data_predicate: Optional[Expr]
@@ -253,6 +245,7 @@ class _SplitPredicateResult:
 def _split_predicate_by_columns(
     predicate: Expr,
     partition_columns: set,
+    schema: Optional[pa.Schema] = None,
 ) -> _SplitPredicateResult:
     """Split a predicate into data, partition, and residual parts.
 
@@ -267,10 +260,13 @@ def _split_predicate_by_columns(
       both) → residual bucket; semantics-preserving splitting is
       impossible (e.g. ``data > 5 OR partition == "US"``), so the caller
       must keep these as a ``Filter`` above the read.
+    - With ``schema``, a data conjunct PyArrow can't type against it, like a
+      partition column's ``abs() * 2`` → residual bucket.
 
     Args:
         predicate: The predicate expression to analyze.
         partition_columns: Set of partition column names.
+        schema: Schema the pushed data predicate is typed with, if any.
 
     Returns:
         :class:`_SplitPredicateResult` with the three buckets. Combining
@@ -321,7 +317,10 @@ def _split_predicate_by_columns(
         referenced_cols = set(get_column_references(conjunct))
         if not (referenced_cols & partition_columns):
             # Pure data conjunct (or no column refs).
-            data.append(conjunct)
+            if schema is None or conjunct._is_pyarrow_convertible(schema=schema):
+                data.append(conjunct)
+            else:
+                residual.append(conjunct)
         elif referenced_cols <= partition_columns:
             partition.append(conjunct)
         else:

@@ -17,7 +17,6 @@ from ray.data._internal.datasource_v2.common.partitioning_utils import (
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
-    combine_predicates,
 )
 from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator import (
     estimate_batch_size,
@@ -31,7 +30,6 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 )
 from ray.data.datasource.partitioning import Partitioning
 from ray.data.expressions import Expr
-from ray.data.util.expression_utils import _split_predicate_by_typing
 from ray.util.annotations import DeveloperAPI
 
 
@@ -181,7 +179,11 @@ class OrcFileReader(FileReader):
         data_predicate = self._predicate
         residual_predicate = None
         if self._predicate is not None:
-            split = _split_predicate_by_columns(self._predicate, set(partitions))
+            split = _split_predicate_by_columns(
+                predicate=self._predicate,
+                partition_columns=set(partitions),
+                schema=schema,
+            )
             data_predicate = split.data_predicate
             residual_predicate = split.residual_predicate
             # Compare the same typed values that will appear in the output.
@@ -206,17 +208,7 @@ class OrcFileReader(FileReader):
         scan_kwargs["columns"] = [
             name for name in required_columns if name not in partitions
         ]
-        # Conditions ``schema`` can't type, like ``col("part").abs() * 2``, filter
-        # after the read.
-        typing_split = _split_predicate_by_typing(
-            predicate=data_predicate, schema=schema
-        )
-        data_predicate = typing_split.typed
-        residual_predicate = combine_predicates(
-            left=residual_predicate, right=typing_split.untyped
-        )
-        # After splitting, only the data part belongs in PyArrow; other parts
-        # are handled separately. Typed with the schema this file scans with.
+        # Only the data part goes to PyArrow, typed with this file's scan schema.
         scan_kwargs["filter"] = (
             data_predicate.to_pyarrow(schema=schema)
             if data_predicate is not None

@@ -27,7 +27,6 @@ from ray.data._internal.arrow_block import (
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     float_column_names,
-    has_arithmetic,
     is_statistics_safe,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
@@ -820,7 +819,7 @@ class ParquetDatasource(Datasource):
         """
         # Filters PyArrow would evaluate differently from Ray must stay in the
         # ``Filter`` above the read; returning ``self`` keeps it there.
-        if has_arithmetic(expr=predicate_expr) or not is_statistics_safe(
+        if not is_statistics_safe(
             predicate=predicate_expr,
             float_columns=float_column_names(self._file_schema),
         ):

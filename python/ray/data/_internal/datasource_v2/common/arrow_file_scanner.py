@@ -20,7 +20,6 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsLimitPushdown,
 )
 from ray.data.expressions import Expr
-from ray.data.util.expression_utils import _split_predicate_by_typing
 from ray.util.annotations import DeveloperAPI
 
 
@@ -124,22 +123,19 @@ class ArrowFileScanner(
             conjuncts requiring synthesized columns or using arithmetic the
             schema can't type, or ``None`` if all conjuncts were accepted.
         """
-        split = _split_predicate_by_columns(predicate, self._synthesized_column_names())
+        # The reader types the pushed arithmetic with this schema.
+        split = _split_predicate_by_columns(
+            predicate=predicate,
+            partition_columns=self._synthesized_column_names(),
+            schema=self.schema,
+        )
         residual = combine_predicates(
             split.partition_predicate, split.residual_predicate
         )
         if split.data_predicate is None:
             return self, residual
 
-        # The reader types arithmetic with this schema to compute Ray's answer.
-        typing_split = _split_predicate_by_typing(
-            predicate=split.data_predicate, schema=self.schema
-        )
-        residual = combine_predicates(left=residual, right=typing_split.untyped)
-        if typing_split.typed is None:
-            return self, residual
-
-        combined = combine_predicates(left=self.predicate, right=typing_split.typed)
+        combined = combine_predicates(self.predicate, split.data_predicate)
         return replace(self, predicate=combined), residual
 
     @override

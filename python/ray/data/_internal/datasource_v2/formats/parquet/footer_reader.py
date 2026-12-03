@@ -339,10 +339,6 @@ class FooterReader:
         self.logical_schema = (
             partition_pruner.schema if partition_pruner is not None else logical_schema
         )
-        # The column types the read computes arithmetic with.
-        self._arithmetic_schema = (
-            self.logical_schema if self.logical_schema is not None else read_schema
-        )
         self._predicate = combine_predicates(
             filter_expr,
             partition_pruner.predicate if partition_pruner is not None else None,
@@ -689,6 +685,9 @@ class FooterReader:
         if physical is not None and has_arithmetic(expr=physical):
             # Arithmetic prunes a file only when the file stores the columns at
             # the types the read computes with: a wider read changes the result.
+            arithmetic_schema = (
+                logical_schema if logical_schema is not None else self.read_schema
+            )
             conjuncts = list(
                 _flatten_and_split_predicate_chain(physical, Operation.AND)
             )
@@ -700,7 +699,7 @@ class FooterReader:
                     _read_schema_matches_physical_schema(
                         expr=conjunct,
                         physical_schema=physical_schema,
-                        read_schema=self._arithmetic_schema,
+                        read_schema=arithmetic_schema,
                     )
                     and conjunct._is_pyarrow_convertible(schema=physical_schema)
                 )
