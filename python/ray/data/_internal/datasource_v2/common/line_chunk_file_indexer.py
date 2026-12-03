@@ -88,7 +88,7 @@ class LineChunkFileIndexer(NonSamplingFileIndexer):
         return (
             file_info.size is not None
             and file_info.size > self._chunk_size
-            and not _is_compressed(file_info.path)
+            and infer_compression(file_info.path) is None
         )
 
     @override
@@ -104,9 +104,3 @@ class LineChunkFileIndexer(NonSamplingFileIndexer):
                 file_size=file_info.size, chunk_size=self._chunk_size
             )
         ]
-
-
-def _is_compressed(path: str) -> bool:
-    # ``infer_compression`` misses upper-case extensions and ``.br``.
-    lowered = path.lower()
-    return infer_compression(lowered) is not None or lowered.endswith(".br")
