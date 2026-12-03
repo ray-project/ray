@@ -22,6 +22,24 @@ steps:
         --test-env=USERPROFILE
     depends_on: windowsbuild
 
+  # TEMPORARY (experimental-queue test): the same micro-benchmarks on a
+  # Server 2019 host and a Server 2022 host.
+  - label: ":stopwatch: windows host bench (2019)"
+    tags: windows
+    job_env: WINDOWS
+    instance_type: windows
+    commands:
+      - python ci/pipeline/win_bench.py
+    depends_on: []
+
+  - label: ":stopwatch: windows host bench (2022)"
+    tags: windows
+    job_env: WINDOWS
+    instance_type: windows-experimental
+    commands:
+      - python ci/pipeline/win_bench.py
+    depends_on: []
+
   # block full test suite on premerge and microcheck
   - block: "run windows tests"
     key: block-windows-tests
