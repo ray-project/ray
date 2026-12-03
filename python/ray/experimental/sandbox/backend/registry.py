@@ -45,8 +45,16 @@ def _substrate_factory(image_manager: Optional[Any] = None) -> Any:
     return SubstrateSandboxBackend(image_manager=image_manager)
 
 
+def _substrate_handle_info(handle: str) -> Dict[str, Any]:
+    # The module imports without the SDK.
+    from ray.experimental.sandbox.backend.substrate import handle_info
+
+    return handle_info(handle)
+
+
 # Substrate pulls images itself: the runtime needn't build an ImageManager.
 _substrate_factory.needs_image_manager = False
+_substrate_factory.checkpoint_handle_info = _substrate_handle_info
 
 
 def register_backend(name: str, factory: Callable[..., Any]) -> None:
@@ -128,6 +136,29 @@ def resolve_backend_factory(name: Optional[str] = None) -> Callable[..., Any]:
 def needs_image_manager(factory: Callable[..., Any]) -> bool:
     """Whether ``factory`` builds a backend that uses an ``ImageManager``."""
     return bool(getattr(factory, "needs_image_manager", True))
+
+
+def checkpoint_handle_info(checkpoint: str) -> Optional[Dict[str, Any]]:
+    """Describe a ``<backend>://`` checkpoint handle, for scheduling a restore.
+
+    A backend whose checkpoints can be URL handles, rather than directories,
+    sets ``checkpoint_handle_info`` on its factory: a callable that takes the
+    handle and returns ``{"remote": ..., "cpu": ..., "memory": ...}``.
+
+    Args:
+        checkpoint: A checkpoint path or handle.
+
+    Returns:
+        The handle's description, or None if ``checkpoint`` isn't a handle
+        of a registered backend.
+    """
+    scheme, sep, _ = str(checkpoint).partition("://")
+    if not sep:
+        return None
+    with _lock:
+        factory = _factories.get(scheme.lower())
+    info = getattr(factory, "checkpoint_handle_info", None)
+    return info(str(checkpoint)) if info is not None else None
 
 
 def create_backend(name: Optional[str] = None, image_manager: Optional[Any] = None):
