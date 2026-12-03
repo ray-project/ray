@@ -350,9 +350,9 @@ TEST_F(TestGrpcServerClientFixture, TestIdleConnectionNotClosedWithDefaultConfig
 
   // Stay idle for 3s (3x the idle timeout used in the enabled-case test
   // below): with default configs the server must not close the connection.
-  ASSERT_FALSE(WaitUntil(
-      [channel]() { return channel->GetState(false) != GRPC_CHANNEL_READY; },
-      std::chrono::seconds(3)))
+  ASSERT_FALSE(
+      WaitUntil([channel]() { return channel->GetState(false) != GRPC_CHANNEL_READY; },
+                std::chrono::seconds(3)))
       << "Server closed an idle connection with default configs";
 }
 
@@ -397,9 +397,9 @@ TEST_F(TestGrpcServerMaxConnectionIdleFixture, TestServerClosesIdleConnection) {
   // closes the connection about 1s after the last RPC finishes. The client
   // channel must leave READY (IDLE on graceful GOAWAY, TRANSIENT_FAILURE on
   // abrupt close) well within 10s.
-  ASSERT_TRUE(WaitUntil(
-      [channel]() { return channel->GetState(false) != GRPC_CHANNEL_READY; },
-      std::chrono::seconds(10)))
+  ASSERT_TRUE(
+      WaitUntil([channel]() { return channel->GetState(false) != GRPC_CHANNEL_READY; },
+                std::chrono::seconds(10)))
       << "Server did not close the idle connection within 10s";
 
   // A new RPC makes the channel reconnect automatically and should succeed.
