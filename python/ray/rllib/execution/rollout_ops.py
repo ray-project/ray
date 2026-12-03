@@ -1,14 +1,13 @@
 import logging
 from typing import List, Optional, Union
 
-import tree
-
 from ray.rllib.env.env_runner_group import EnvRunnerGroup
 from ray.rllib.policy.sample_batch import (
     DEFAULT_POLICY_ID,
     SampleBatch,
     concat_samples,
 )
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import ExperimentalAPI, OldAPIStack
 from ray.rllib.utils.metrics import NUM_AGENT_STEPS_SAMPLED, NUM_ENV_STEPS_SAMPLED
 from ray.rllib.utils.sgd import standardized

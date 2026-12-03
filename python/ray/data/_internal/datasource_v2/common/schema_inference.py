@@ -16,6 +16,7 @@ from ray._common.utils import env_float, env_integer
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.execution.util import merge_label_selector
 from ray.data._internal.remote_fn import cached_remote_fn
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import unify_schemas_with_validation
 from ray.data.context import DataContext
 from ray.util.scheduling_strategies import (
@@ -315,7 +316,9 @@ def _infer_full_schema_on_workers(
             first_result = False
             ref = ready[0]
             offset = pending.pop(ref)
-            result = ray.get(ref)
+            # Ray task results, so they may be unpickled inside the guard.
+            with allow_unsafe_unpickling():
+                result = ray.get(ref)
             if total_rows is not None:
                 total_rows = (
                     total_rows + result.num_rows
