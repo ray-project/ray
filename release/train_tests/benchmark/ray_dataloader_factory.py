@@ -149,6 +149,7 @@ class RayDataLoaderFactory(BaseDataLoaderFactory):
 
             return PushBasedDataConfig(
                 enable_shard_locality=dataloader_config.enable_shard_locality,
+                equal=dataloader_config.ray_data_push_split_equal,
             )
         return ray.train.DataConfig(
             enable_shard_locality=dataloader_config.enable_shard_locality,

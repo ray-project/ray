@@ -58,6 +58,10 @@ class RayDataConfig(DataLoaderConfig):
     # Use the push-based streaming split (PushBasedDataConfig)
     # instead of the default pull-based streaming_split.
     ray_data_push_based_split: bool = False
+    # Whether the push-based split gives every worker the same number of rows.
+    # An equal split drops the remainder rows, and Ray Data lineage
+    # reconstruction only covers an unequal split.
+    ray_data_push_split_equal: bool = True
 
 
 class TorchConfig(DataLoaderConfig):
@@ -114,6 +118,11 @@ class BenchmarkConfig(BaseModel):
 
     # Logging
     log_metrics_every_n_steps: int = 512
+
+    # Ray Data lineage reconstruction. Starts the job with Ray Core lineage
+    # reconstruction off, so Ray Data rebuilds lost blocks itself. Needs the
+    # push-based split with ray_data_push_split_equal=False, and no row limit.
+    ray_data_lineage_reconstruction: bool = False
 
 
 def _is_pydantic_model(field_type) -> bool:

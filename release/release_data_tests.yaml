@@ -873,6 +873,30 @@
           --limit-batches-per-worker=300 --num-runs=3
           --compare-pull-push --min-throughput-ratio=0.9
 
+    # The job runs with Ray Data lineage reconstruction, so push splits unequally.
+    # An equal split slices blocks in tasks lineage reconstruction doesn't track.
+    - __suffix__: peak_object_store_memory.pull_vs_push.lineage_reconstruction
+      frequency: manual
+      run:
+        timeout: 3600
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=50 --step-sleep-s=2.0
+          --num-runs=3 --compare-pull-push --max-peak-object-store-ratio=1.1
+          --ray-data-lineage-reconstruction
+
+    - __suffix__: throughput.pull_vs_push.lineage_reconstruction
+      frequency: manual
+      run:
+        timeout: 7200
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=300 --num-runs=3
+          --compare-pull-push --min-throughput-ratio=0.9
+          --ray-data-lineage-reconstruction
+
 #################
 # Iteration tests
 #################
