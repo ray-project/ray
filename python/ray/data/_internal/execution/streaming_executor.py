@@ -18,7 +18,10 @@ from ray.data._internal.execution.backpressure_policy import (
     BackpressurePolicy,
     get_backpressure_policies,
 )
-from ray.data._internal.execution.block_ref_counter import BlockRefCounter
+from ray.data._internal.execution.block_ref_counter import (
+    BlockRefCounter,
+    NoOpBlockRefCounter,
+)
 from ray.data._internal.execution.bundle_queue import ExactMultipleSize
 from ray.data._internal.execution.dataset_state import DatasetState
 from ray.data._internal.execution.execution_callback import ExecutionCallback
@@ -336,7 +339,9 @@ class StreamingExecutor(Executor, threading.Thread):
             )
         ):
             self._lineage_tracker = LineageTracker()
-        self._block_ref_counter = BlockRefCounter()
+        self._block_ref_counter = (
+            NoOpBlockRefCounter() if self._actor_only_backend else BlockRefCounter()
+        )
         self._topology = build_streaming_topology(
             dag,
             self._options,

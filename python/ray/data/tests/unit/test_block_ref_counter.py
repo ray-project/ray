@@ -4,7 +4,10 @@ from typing import Callable, Dict
 import pytest
 
 import ray
-from ray.data._internal.execution.block_ref_counter import BlockRefCounter
+from ray.data._internal.execution.block_ref_counter import (
+    BlockRefCounter,
+    NoOpBlockRefCounter,
+)
 
 
 def _ref(uid: int) -> "ray.ObjectRef":
@@ -121,6 +124,12 @@ class TestBlockRefCounterThreadSafety:
             t.join()
 
         assert counter.get_object_store_memory_usage(producer_id) == 0
+
+
+def test_no_op_counter_tracks_nothing():
+    counter = NoOpBlockRefCounter()
+    counter.on_block_produced(_ref(1), size_bytes=100, producer_id="op")
+    assert counter.get_object_store_memory_usage("op") == 0
 
 
 if __name__ == "__main__":
