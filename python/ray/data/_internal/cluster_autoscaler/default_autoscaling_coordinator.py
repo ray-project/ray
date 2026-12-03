@@ -346,6 +346,18 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         self._cached_reserved_resources = SplitReservedResources({}, {})
         self._autoscaling_coordinator.cancel_request.remote(self._requester_id)
 
+    def register_placement_groups(
+        self, placement_group_ids: Iterable[PlacementGroupIdStr]
+    ) -> None:
+        """Fire-and-forget: register placement groups on the coordinator actor.
+
+        Actor-side errors are not surfaced to the caller.
+        """
+        self._autoscaling_coordinator.register_placement_groups.remote(
+            requester_id=self._requester_id,
+            placement_group_ids=frozenset(placement_group_ids),
+        )
+
     def get_reserved_resources(self) -> SplitReservedResources:
         """Return reserved resources without blocking.
 

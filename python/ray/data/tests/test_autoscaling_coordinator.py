@@ -1402,6 +1402,17 @@ def test_proxy_passes_caller_label_selectors_through():
     assert kwargs["subcluster_selector"] == {"ray-subcluster": "training"}
 
 
+def test_proxy_forwards_placement_group_registration():
+    mock_actor = Mock()
+    proxy = DefaultAutoscalingCoordinator(
+        requester_id="r", autoscaling_coordinator_actor=mock_actor
+    )
+    proxy.register_placement_groups(["pg1", "pg2"])
+    mock_actor.register_placement_groups.remote.assert_called_once_with(
+        requester_id="r", placement_group_ids=frozenset({"pg1", "pg2"})
+    )
+
+
 def _placement_group_table(state, bundles_to_node_id, bundle=None):
     return {
         "state": state,
