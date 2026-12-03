@@ -1,17 +1,17 @@
 # Phase 3 Benchmark Report: Lightweight GPU Embeddings (`all-MiniLM-L6-v2`)
 
-**Target Environment:** Kubernetes on AWS (EKS, `us-east-1`), namespace `model-serving-benchmark`  
-**Workload:** Hugging Face `sentence-transformers/all-MiniLM-L6-v2` in FP16 on NVIDIA L4 (384-dimensional dense embeddings)  
-**Hardware & Nodes:** AWS **`g6.xlarge` (NVIDIA L4 24GB Tensor Core GPU, 4 vCPUs, 16 GiB RAM)** in `us-east-1d`.  
-**Co-Location Standard:** Both GPU pods and the `k6-bench-gpu` driver ran in `us-east-1d` with zero cross-AZ hops. The driver's instance type was **not pinned** in the manifest, so its historical node is not recorded; it may have shared a node with a server. The Job now pins `c6i.2xlarge` for future runs.  
-**Parity Standard:** Exactly 1 GPU replica per architecture, 1x NVIDIA L4, Requests: 2000m CPU / 8 GiB RAM, Limits: 4000m CPU / 12 GiB RAM, PyTorch 2.2.0.  
-**Node Isolation:** Not enforced; instance type and zone only (no anti-affinity). See [Cluster Topology & Request Path](../docs/topology-and-request-path.md).  
-**Batching Configuration:** Max batch size = 32, Batch wait timeout = 5 ms (`0.005s`).  
+**Target Environment:** Kubernetes on AWS (EKS, `us-east-1`), namespace `model-serving-benchmark`
+**Workload:** Hugging Face `sentence-transformers/all-MiniLM-L6-v2` in FP16 on NVIDIA L4 (384-dimensional dense embeddings)
+**Hardware & Nodes:** AWS **`g6.xlarge` (NVIDIA L4 24GB Tensor Core GPU, 4 vCPUs, 16 GiB RAM)** in `us-east-1d`.
+**Co-Location Standard:** Both GPU pods and the `k6-bench-gpu` driver ran in `us-east-1d` with zero cross-AZ hops. The driver's instance type was **not pinned** in the manifest, so its historical node is not recorded; it may have shared a node with a server. The Job now pins `c6i.2xlarge` for future runs.
+**Parity Standard:** Exactly 1 GPU replica per architecture, 1x NVIDIA L4, Requests: 2000m CPU / 8 GiB RAM, Limits: 4000m CPU / 12 GiB RAM, PyTorch 2.2.0.
+**Node Isolation:** Not enforced; instance type and zone only (no anti-affinity). See [Cluster Topology & Request Path](../docs/topology-and-request-path.md).
+**Batching Configuration:** Max batch size = 32, Batch wait timeout = 5 ms (`0.005s`).
 **Load Methodology:** Closed-loop client concurrency scaling (`k6` `constant-vus`).
 
 > **Architecture Label Correction (2026-11-18):** The Ray arm previously called "HAProxy :30000" is **Ray Serve direct ingress**. In Ray 2.55.1, port 8000 is the HAProxy/Python ingress, and ports 30000–31000 are the direct-ingress HTTP servers inside Serve replicas. The benchmark Service maps `8000 → targetPort 30000`, so HAProxy is bypassed. Measurements are unchanged; the label and attribution are corrected. See [topology-and-request-path.md](../docs/topology-and-request-path.md).
 
-> **Exploratory Preliminary Baseline Notice (Pre-Event Loop Decoupling):**  
+> **Exploratory Preliminary Baseline Notice (Pre-Event Loop Decoupling):**
 > The measurements reported below reflect an initial exploratory single-run benchmark conducted prior to decoupling `model.encode()` from the asyncio event loop in Direct Serving (`asyncio.to_thread`). Because the initial Direct Serving baseline synchronously executed model inference on the event loop, its C=32 and C=64 tail latency (p99 = 111.65 ms and 138.18 ms) contains event loop starvation artifacts. In the codebase, Direct Serving has since been decoupled via `asyncio.to_thread` and manifest version parity pinned (`torch==2.2.0`). Verified multi-trial conclusions require executing the updated 5-trial matrix runner (`benchmarks/gpu-embed/loadgen/run_embed_matrix.py`).
 
 ---

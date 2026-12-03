@@ -13,7 +13,7 @@ This directory provides the open-loop benchmark harness using [k6](https://k6.io
 
 ## IMPORTANT: Network Topology Requirement
 
-> **Do NOT run load tests via `kubectl port-forward`.**  
+> **Do NOT run load tests via `kubectl port-forward`.**
 > Port-forwarding routes traffic through the Kubernetes API server control plane and workstation network interfaces, injecting multi-millisecond connection queuing and latency jitter. Tests must be run **in-cluster** (via `k8s/04-loadgen-job.yaml`) or from a host co-located in the same AWS Availability Zone as the serving pods (the 2026-11-18 rerun used `us-west-2a`).
 
 ## Prerequisites

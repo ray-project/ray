@@ -4,14 +4,14 @@
 2026-11-19 08:16:22 [ℹ]  deleted 0 Fargate profile(s)
 2026-11-19 08:16:22 [✔]  kubeconfig has been updated
 2026-11-19 08:16:22 [ℹ]  cleaning up AWS load balancers created by Kubernetes objects of Kind Service, Ingress, or Gateway
-2026-11-19 08:16:24 [ℹ]  
-4 sequential tasks: { 
-    4 parallel sub-tasks: { 
+2026-11-19 08:16:24 [ℹ]
+4 sequential tasks: {
+    4 parallel sub-tasks: {
         delete nodegroup "gpu-w2",
         delete nodegroup "loadgen",
         delete nodegroup "gpu-w1",
         delete nodegroup "head",
-    }, delete IAM OIDC provider, delete addon IAM "eksctl-ray-serve-phase3-rerun-addon-vpc-cni", delete cluster control plane "ray-serve-phase3-rerun" 
+    }, delete IAM OIDC provider, delete addon IAM "eksctl-ray-serve-phase3-rerun-addon-vpc-cni", delete cluster control plane "ray-serve-phase3-rerun"
 }
 2026-11-19 08:16:25 [ℹ]  will delete stack "eksctl-ray-serve-phase3-rerun-nodegroup-head"
 2026-11-19 08:16:25 [ℹ]  waiting for stack "eksctl-ray-serve-phase3-rerun-nodegroup-head" to get deleted

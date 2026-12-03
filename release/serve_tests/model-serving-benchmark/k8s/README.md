@@ -76,10 +76,10 @@ kubectl wait --for=condition=Ready rayservice/ray-serve-worker-haproxy -n model-
 
 ## CRITICAL: In-Cluster Benchmarking vs. Port-Forwarding
 
-> **Important Note on Network Topology:**  
-> **Do NOT run benchmark load tests through `kubectl port-forward`.**  
-> Port-forwarding tunnels all HTTP traffic through the Kubernetes API server and local workstation loopbacks. This introduces 2–10+ ms of socket proxy latency and arbitrary scheduling jitter that completely swamps sub-millisecond serving differences.  
-> 
+> **Important Note on Network Topology:**
+> **Do NOT run benchmark load tests through `kubectl port-forward`.**
+> Port-forwarding tunnels all HTTP traffic through the Kubernetes API server and local workstation loopbacks. This introduces 2–10+ ms of socket proxy latency and arbitrary scheduling jitter that completely swamps sub-millisecond serving differences.
+>
 > To obtain accurate measurements, execute tests **in-cluster** using the co-located load generator Job (`04-loadgen-job.yaml`) or from an EC2 instance in the exact same Availability Zone.
 
 ### Running In-Cluster via k6 Job

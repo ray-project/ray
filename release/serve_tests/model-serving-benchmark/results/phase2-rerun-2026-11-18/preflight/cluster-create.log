@@ -16,23 +16,23 @@
 2026-11-18 21:38:01 [ℹ]  CloudWatch logging will not be enabled for cluster "ray-serve-phase2-rerun" in "us-east-1"
 2026-11-18 21:38:01 [ℹ]  you can enable it with 'eksctl utils update-cluster-logging --enable-types={SPECIFY-YOUR-LOG-TYPES-HERE (e.g. all)} --region=us-east-1 --cluster=ray-serve-phase2-rerun'
 2026-11-18 21:38:01 [ℹ]  default addons metrics-server, vpc-cni, kube-proxy, coredns were not specified, will install them as EKS addons
-2026-11-18 21:38:01 [ℹ]  
-2 sequential tasks: { create cluster control plane "ray-serve-phase2-rerun", 
-    2 sequential sub-tasks: { 
-        5 sequential sub-tasks: { 
+2026-11-18 21:38:01 [ℹ]
+2 sequential tasks: { create cluster control plane "ray-serve-phase2-rerun",
+    2 sequential sub-tasks: {
+        5 sequential sub-tasks: {
             1 task: { create addons },
             wait for control plane to become ready,
             associate IAM OIDC provider,
             no tasks,
             update VPC CNI to use IRSA if required,
         },
-        4 parallel sub-tasks: { 
+        4 parallel sub-tasks: {
             create managed nodegroup "head",
             create managed nodegroup "worker-w1",
             create managed nodegroup "worker-w2",
             create managed nodegroup "loadgen",
         },
-    } 
+    }
 }
 2026-11-18 21:38:01 [ℹ]  building cluster stack "eksctl-ray-serve-phase2-rerun-cluster"
 2026-11-18 21:38:01 [ℹ]  deploying stack "eksctl-ray-serve-phase2-rerun-cluster"
@@ -69,23 +69,23 @@ Error: failed to create cluster "ray-serve-phase2-rerun"
 2026-11-18 21:52:50 [ℹ]  CloudWatch logging will not be enabled for cluster "ray-serve-phase2-rerun" in "us-west-2"
 2026-11-18 21:52:50 [ℹ]  you can enable it with 'eksctl utils update-cluster-logging --enable-types={SPECIFY-YOUR-LOG-TYPES-HERE (e.g. all)} --region=us-west-2 --cluster=ray-serve-phase2-rerun'
 2026-11-18 21:52:50 [ℹ]  default addons metrics-server, vpc-cni, kube-proxy, coredns were not specified, will install them as EKS addons
-2026-11-18 21:52:50 [ℹ]  
-2 sequential tasks: { create cluster control plane "ray-serve-phase2-rerun", 
-    2 sequential sub-tasks: { 
-        5 sequential sub-tasks: { 
+2026-11-18 21:52:50 [ℹ]
+2 sequential tasks: { create cluster control plane "ray-serve-phase2-rerun",
+    2 sequential sub-tasks: {
+        5 sequential sub-tasks: {
             1 task: { create addons },
             wait for control plane to become ready,
             associate IAM OIDC provider,
             no tasks,
             update VPC CNI to use IRSA if required,
         },
-        4 parallel sub-tasks: { 
+        4 parallel sub-tasks: {
             create managed nodegroup "head",
             create managed nodegroup "worker-w1",
             create managed nodegroup "worker-w2",
             create managed nodegroup "loadgen",
         },
-    } 
+    }
 }
 2026-11-18 21:52:50 [ℹ]  building cluster stack "eksctl-ray-serve-phase2-rerun-cluster"
 2026-11-18 21:52:50 [ℹ]  deploying stack "eksctl-ray-serve-phase2-rerun-cluster"

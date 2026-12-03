@@ -2,8 +2,8 @@
 
 ## Open-Source Workload Specification & Official Ray Serve Evaluation Methodology
 
-**Target Infrastructure:** Kubernetes on AWS (EKS, `us-east-1`), namespace `model-serving-benchmark`  
-**Node Architecture:** Pinned compute node pool on AWS `c6i.2xlarge` (Intel Xeon 8375C @ 2.90GHz, On-Demand) in `us-east-1d`, Karpenter node provisioning, Prometheus metrics pipeline. Instance type and zone are pinned, but nodes are not dedicated and no anti-affinity is configured.  
+**Target Infrastructure:** Kubernetes on AWS (EKS, `us-east-1`), namespace `model-serving-benchmark`
+**Node Architecture:** Pinned compute node pool on AWS `c6i.2xlarge` (Intel Xeon 8375C @ 2.90GHz, On-Demand) in `us-east-1d`, Karpenter node provisioning, Prometheus metrics pipeline. Instance type and zone are pinned, but nodes are not dedicated and no anti-affinity is configured.
 **Core Standard:** Zero proprietary dependencies; aligned with [Ray Serve Official Benchmarks](https://docs.ray.io/en/latest/serve/llm/benchmarks.html) and [`anyscale/ray-serve-llm-perf-examples`](https://github.com/anyscale/ray-serve-llm-perf-examples).
 
 ---

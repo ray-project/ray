@@ -97,4 +97,3 @@ direct-serving-svc       10.42.26.119:8000,10.42.5.152:8000   34m
 ray-haproxy-rerun-qg4hs-worker-worker-pfzkm: [8000, 8080, 8404, 9101, 15011, 18336, 18337, 30000, 30001, 33407, 43411, 44189, 44903, 44987, 45773, 52365]
 
 ray-haproxy-rerun-qg4hs-worker-worker-ddnkn: [8080, 33033, 39083, 40739, 41769, 52365]
-

@@ -3,14 +3,14 @@
 2026-11-18 23:47:20 [ℹ]  starting parallel draining, max in-flight of 1
 2026-11-18 23:47:20 [ℹ]  deleted 0 Fargate profile(s)
 2026-11-18 23:47:21 [ℹ]  cleaning up AWS load balancers created by Kubernetes objects of Kind Service, Ingress, or Gateway
-2026-11-18 23:47:23 [ℹ]  
-4 sequential tasks: { 
-    4 parallel sub-tasks: { 
+2026-11-18 23:47:23 [ℹ]
+4 sequential tasks: {
+    4 parallel sub-tasks: {
         delete nodegroup "head",
         delete nodegroup "worker-w2",
         delete nodegroup "loadgen",
         delete nodegroup "worker-w1",
-    }, delete IAM OIDC provider, delete addon IAM "eksctl-ray-serve-phase2-rerun-addon-vpc-cni", delete cluster control plane "ray-serve-phase2-rerun" 
+    }, delete IAM OIDC provider, delete addon IAM "eksctl-ray-serve-phase2-rerun-addon-vpc-cni", delete cluster control plane "ray-serve-phase2-rerun"
 }
 2026-11-18 23:47:23 [ℹ]  will delete stack "eksctl-ray-serve-phase2-rerun-nodegroup-worker-w1"
 2026-11-18 23:47:23 [ℹ]  waiting for stack "eksctl-ray-serve-phase2-rerun-nodegroup-worker-w1" to get deleted
@@ -43,8 +43,8 @@
 2026-11-19 01:21:09 [ℹ]  deleting EKS cluster "ray-serve-phase2-rerun"
 2026-11-19 01:21:10 [ℹ]  deleted 0 Fargate profile(s)
 2026-11-19 01:21:11 [ℹ]  cleaning up AWS load balancers created by Kubernetes objects of Kind Service, Ingress, or Gateway
-2026-11-19 01:21:12 [ℹ]  
-3 sequential tasks: { delete IAM OIDC provider, delete addon IAM "eksctl-ray-serve-phase2-rerun-addon-vpc-cni", delete cluster control plane "ray-serve-phase2-rerun" 
+2026-11-19 01:21:12 [ℹ]
+3 sequential tasks: { delete IAM OIDC provider, delete addon IAM "eksctl-ray-serve-phase2-rerun-addon-vpc-cni", delete cluster control plane "ray-serve-phase2-rerun"
 }
 2026-11-19 01:21:13 [ℹ]  will delete stack "eksctl-ray-serve-phase2-rerun-addon-vpc-cni"
 2026-11-19 01:21:13 [ℹ]  waiting for stack "eksctl-ray-serve-phase2-rerun-addon-vpc-cni" to get deleted

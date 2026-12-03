@@ -1,10 +1,10 @@
 # Phase 2 Benchmark Report: Matched Infrastructure & 3-Way Routing Architecture
 
-**Target Environment:** Kubernetes on AWS (EKS, `us-east-1`), namespace `model-serving-benchmark`  
-**Workload:** Open-Source CPU XGBoost Binary Classifier (50 numeric features, 100 trees, depth 6)  
-**Hardware & Nodes:** 100% matched on AWS `c6i.2xlarge` On-Demand nodes (Intel Xeon 8375C @ 2.90GHz, 8 vCPUs, 16 GiB RAM) in `us-east-1d`.  
-**Co-Location Standard:** All workloads (Direct Serving, Ray Serve, and Benchmark Loadgen) co-located in `us-east-1d` with **zero cross-AZ hops**.  
-**Parity Standard:** Exactly 2 active replicas per architecture, 1 vCPU / 2 GiB memory per replica, `OMP_NUM_THREADS=1`.  
+**Target Environment:** Kubernetes on AWS (EKS, `us-east-1`), namespace `model-serving-benchmark`
+**Workload:** Open-Source CPU XGBoost Binary Classifier (50 numeric features, 100 trees, depth 6)
+**Hardware & Nodes:** 100% matched on AWS `c6i.2xlarge` On-Demand nodes (Intel Xeon 8375C @ 2.90GHz, 8 vCPUs, 16 GiB RAM) in `us-east-1d`.
+**Co-Location Standard:** All workloads (Direct Serving, Ray Serve, and Benchmark Loadgen) co-located in `us-east-1d` with **zero cross-AZ hops**.
+**Parity Standard:** Exactly 2 active replicas per architecture, 1 vCPU / 2 GiB memory per replica, `OMP_NUM_THREADS=1`.
 **Node Isolation:** Not enforced. Manifests pin instance type and zone only; pod anti-affinity was not configured, so pods from different architectures could share a node. Actual node assignment was not recorded. See [Cluster Topology & Request Path](topology-and-request-path.md).
 
 > **Architecture Label Correction (2026-11-18):** The arm previously called "Worker HAProxy :30000" is **Ray Serve direct ingress**. In Ray 2.55.1, port 8000 is the Ray HTTP ingress (HAProxy when enabled); ports 30000–31000 are the direct-ingress HTTP servers inside Serve replicas. The benchmark Service maps `8000 → targetPort 30000`, so it bypasses HAProxy. Measurements are unchanged; the architectural attribution is corrected. See [topology-and-request-path.md](topology-and-request-path.md).

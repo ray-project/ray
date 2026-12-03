@@ -674,7 +674,7 @@
         const rows = Array.from(tbody.rows);
         const dir = th.dataset.dir === 'asc' ? 'desc' : 'asc';
         th.dataset.dir = dir;
-        
+
         rows.sort((a, b) => {
           const cellA = a.cells[idx].textContent.replace(/[, %]/g, '').trim();
           const cellB = b.cells[idx].textContent.replace(/[, %]/g, '').trim();
@@ -685,7 +685,7 @@
           }
           return dir === 'asc' ? cellA.localeCompare(cellB) : cellB.localeCompare(cellA);
         });
-        
+
         rows.forEach(r => tbody.appendChild(r));
       };
     });

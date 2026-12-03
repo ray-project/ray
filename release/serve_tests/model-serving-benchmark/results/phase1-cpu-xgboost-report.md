@@ -1,9 +1,9 @@
 # Phase 1 Benchmark Report: Initial Exploratory Discovery (CPU XGBoost)
 
-**Target Environment:** Kubernetes on AWS (EKS, us-east-1), namespace model-serving-benchmark  
-**Workload:** Open-Source CPU XGBoost Binary Classifier (50 numeric features, 100 trees, max depth 6)  
-**Execution Date:** 2026-10-12  
-**Driver:** In-cluster open-loop load generator (k6 constant arrival rate at 50 req/s)  
+**Target Environment:** Kubernetes on AWS (EKS, us-east-1), namespace model-serving-benchmark
+**Workload:** Open-Source CPU XGBoost Binary Classifier (50 numeric features, 100 trees, max depth 6)
+**Execution Date:** 2026-10-12
+**Driver:** In-cluster open-loop load generator (k6 constant arrival rate at 50 req/s)
 
 ---
 
