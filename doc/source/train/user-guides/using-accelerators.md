@@ -45,7 +45,7 @@ scaling_config = ScalingConfig(
 :sync: TPU
 To use TPUs, pass `use_tpu=True` to the {class}`~ray.train.ScalingConfig`. Also specify `topology` and `accelerator_type`.
 
-By default, each worker maps to one TPU VM host, which matches host-level trainers such as {class}`~ray.train.v2.jax.JaxTrainer`. Set `num_workers` to a multiple of the hosts in a single slice. For example, a TPU v6e slice with a `4x4` topology has 4 hosts, so valid values include `num_workers=4` for one slice or `num_workers=8` for two slices.
+By default, each worker maps to one TPU VM host, which matches host-level trainers such as {class}`~ray.train.jax.JaxTrainer`. Set `num_workers` to a multiple of the hosts in a single slice. For example, a TPU v6e slice with a `4x4` topology has 4 hosts, so valid values include `num_workers=4` for one slice or `num_workers=8` for two slices.
 
 For PyTorch workloads that use TorchTPU with {class}`~ray.train.torch.TorchTrainer`, set `resources_per_worker={"TPU": 1}` to launch one worker per logical TPU device, and set `num_workers` to a multiple of the logical TPU devices per slice. On TPU v6e `4x4` slices with 16 devices per slice, set `num_workers` to 16 for one slice or 32 for two slices.
 
@@ -202,15 +202,9 @@ trainer.fit()
 ```
 
 :::{note}
-On TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, each physical chip exposes two logical TPU cores with 96 GiB of HBM per core. See {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>`. An eight-chip `2x2x2` slice therefore runs 16 Ray Train workers with 96 GiB of HBM each instead of eight workers with 192 GiB.
+On TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, each physical chip exposes two logical TPU devices with 96 GiB of high-bandwidth memory (HBM) per device. See {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>`. An eight-chip `2x2x2` slice runs 16 Ray Train workers with 96 GiB of HBM each.
 
-`prepare_model` defaults to PyTorch Distributed Data Parallel (DDP), which replicates parameters, gradients, and optimizer states on every logical core. Models larger than roughly 6B parameters can run out of HBM under DDP, so shard model state across workers with `parallel_strategy="simple_fsdp"`.
-
-On large TPU7x hosts, include `--hugepage_text=false --hugepage_data=false` and any training recipe XLA flags in `LIBTPU_INIT_ARGS` if libtpu stalls during PJRT initialization. On Kubernetes, set this variable on both the `ray-head` and `ray-worker` containers, or pass it through `runtime_env`, so head-to-worker environment forwarding doesn't drop flags and PJRT initializes with them before your training function runs.
-
-Leave `TORCH_TPU_DEVICES_PER_HOST` unset when running TorchTPU under Ray with `RAY_TPU_RESOURCE_PER_CHIP=2`. TorchTPU keys `/dev/shm/torch_tpu_pg_store_<ppid>` on `getppid()`, which collides across raylet-spawned workers on the same host.
-
-For multi-slice TorchTPU runs on TPU7x with `RAY_TPU_RESOURCE_PER_CHIP=2`, configure distinct `MEGASCALE_PORT` and `MEGASCALE_DEBUG_PORT` values per local worker if MegaScale reports port conflicts.
+{func}`~ray.train.torch.prepare_model` defaults to PyTorch Distributed Data Parallel (DDP), which replicates parameters, gradients, and optimizer states on every logical device. If your model doesn't fit in per-device HBM under DDP, shard model state across workers with `parallel_strategy="simple_fsdp"`.
 :::
 
 (tpu-pytorch-simple-fsdp)=
@@ -269,10 +263,6 @@ def train_func():
 
     ray.train.report({"loss": loss.item()})
 ```
-
-:::{tip}
-When restoring large sharded checkpoints from remote storage on dual-core TPU7x hosts with eight workers per host, stream each rank's shard directly with `checkpoint.filesystem.open_input_file(...)` instead of calling `checkpoint.as_directory()`. Downloading the full checkpoint directory onto `/tmp` can fill root-disk ephemeral storage and, on Kubernetes, trigger kubelet `DiskPressure` eviction.
-:::
 ::::
 :::::
 
