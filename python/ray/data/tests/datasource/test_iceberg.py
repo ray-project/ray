@@ -3498,14 +3498,18 @@ class TestIcebergDatasourceV2:
         )
 
         table = cls._load_table()
-        return IcebergFileIndexer(
+        indexer = IcebergFileIndexer(
             table_metadata=table.metadata,
             io=table.io,
             scan_kwargs={},
             snapshot_id=None,
             row_filter=row_filter,
-            reads_footers=reads_footers,
         )
+        if not reads_footers:
+            # Size files from Iceberg's metadata alone and route none.
+            indexer._sampled_bytes_per_row = lambda *args: None
+            indexer._route = lambda *args: None
+        return indexer
 
     @classmethod
     def _listed_chunks(
@@ -4565,8 +4569,9 @@ class TestIcebergDatasourceV2:
             scanner, residual = scanner.push_filters(predicate)
             assert residual is None
         indexer = datasource._get_file_indexer()
-        # Without footer reads, the indexer routes no file.
-        indexer._reads_footers = parquet_route
+        if not parquet_route:
+            # Keep every file on ``ArrowScan``.
+            indexer._route = lambda *args: None
         manifests = list(indexer.list_files(None, filesystem=None, predicate=predicate))
         reader = scanner.create_reader()
         tables = [table for manifest in manifests for table in reader.read(manifest)]
