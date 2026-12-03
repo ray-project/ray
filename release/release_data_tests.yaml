@@ -469,6 +469,10 @@
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+        # Idle workers keep GBs of freed Arrow buffers in mimalloc's arenas
+        # (pyarrow 24+), and the full-width join then gets reduce tasks
+        # OOM-killed. Release freed memory on free, as random_shuffle does.
+        MIMALLOC_PURGE_DELAY: "0"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   matrix:
@@ -501,6 +505,8 @@
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+        # See the in-memory joins above.
+        MIMALLOC_PURGE_DELAY: "0"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   matrix:
