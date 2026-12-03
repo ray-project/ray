@@ -18,6 +18,7 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     check_pyiceberg_version,
 )
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import _check_import
 from ray.data.block import Block, BlockAccessor, BlockMetadata
 from ray.data.datasource.datasource import Datasource, ReadTask
@@ -53,7 +54,9 @@ class _IcebergReadTaskSharedState:
 def _resolve_shared_read_state(
     state_ref: "ray.ObjectRef",
 ) -> _IcebergReadTaskSharedState:
-    return ray.get(state_ref)
+    # Ray's own object, so it may be unpickled inside the guard.
+    with allow_unsafe_unpickling():
+        return ray.get(state_ref)
 
 
 def _get_read_task(
@@ -107,8 +110,8 @@ def _get_read_task(
                 yield pa.Table.from_batches([batch.cast(target_schema)])
 
     for table in _generate_tables():
-        # Unpickling untrusted data can execute arbitrary code. Reject object
-        # columns unless the user has explicitly opted in.
+        # PyIceberg decodes files on its own threads, which run without the
+        # unpickling guard, so check each table on this guarded thread.
         raise_on_pickle_object_columns(table)
         if empty_projection:
             # The scan read a boolean-typed stub, see
