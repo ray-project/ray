@@ -686,6 +686,8 @@ class PushSplitCoordinator:
                         key, epoch_id, seq, _BlockPush(size_bytes, num_rows), entry.ref
                     )
                     if external_tasks is not None:
+                        # Created with the external tasks for each epoch.
+                        assert pending_push_q is not None
                         external_task = external_tasks.report_submission(
                             entry.ref, bundle.reconstruction_stamp
                         )
@@ -789,7 +791,12 @@ class PushSplitCoordinator:
                     # A push whose input was lost raises the loss wrapped in
                     # RayTaskError. Unwrap it so reconstruction errors report the
                     # original loss.
-                    lost = e.cause if isinstance(e, RayTaskError) else e
+                    lost = (
+                        e.cause
+                        if isinstance(e, RayTaskError)
+                        and isinstance(e.cause, ObjectLostError)
+                        else e
+                    )
                     logger.warning(
                         f"Push to split {push.split_idx} (seq {push.seq}) lost "
                         "its input; reconstructing it."
