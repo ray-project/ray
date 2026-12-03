@@ -46,14 +46,15 @@ class WindowsContainer(Container):
         # first and takes 2s to fall back to 127.0.0.1 when the listener is
         # IPv4-only (1s on Server 2019). The setting does not carry over from
         # the image build, so set it when the container starts, then time one
-        # localhost connect to show whether it took effect.
+        # localhost connect to show whether it took effect. Both write to stderr:
+        # some callers parse the script's stdout.
         prefer_ipv4 = [
             "MSYS2_ARG_CONV_EXCL='*' netsh interface ipv6 set prefixpolicy "
-            "::ffff:0:0/96 60 4 || true",
+            "::ffff:0:0/96 60 4 >&2 || true",
             'python -c "import socket,time;s=socket.socket();'
             "s.bind(('127.0.0.1',0));s.listen();t=time.time();"
             "socket.create_connection(('localhost',s.getsockname()[1]));"
-            "print('localhost connect seconds: %.2f' % (time.time()-t))\" || true",
+            "print('localhost connect seconds: %.2f' % (time.time()-t))\" >&2 || true",
         ]
         return super().get_run_command(prefer_ipv4 + script, *args, **kwargs)
 
