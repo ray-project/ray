@@ -56,6 +56,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import infer_compression
 from ray.data.expressions import Expr
 from ray.util.annotations import DeveloperAPI
@@ -183,11 +184,12 @@ class CsvFileIndexer(LineChunkFileIndexer):
         for batch, headers in dispatch_batches(pool, batches, submit):
             if headers is not None:
                 with_headers, names_or_ref = headers
-                names_per_file = (
-                    ray.get(names_or_ref)
-                    if isinstance(names_or_ref, ray.ObjectRef)
-                    else names_or_ref
-                )
+                if isinstance(names_or_ref, ray.ObjectRef):
+                    # An actor's result, so it may be unpickled inside the guard.
+                    with allow_unsafe_unpickling():
+                        names_per_file = ray.get(names_or_ref)
+                else:
+                    names_per_file = names_or_ref
                 for info, names in zip(with_headers, names_per_file):
                     self._header_names[info.path] = names
             yield from batch
