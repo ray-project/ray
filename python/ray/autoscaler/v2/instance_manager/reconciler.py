@@ -461,14 +461,33 @@ class Reconciler:
 
         # Compute intermediate states.
 
+        if replica_sizes is None:
+            replica_sizes = (
+                Reconciler._get_multihost_replica_sizes(autoscaling_config)
+                if autoscaling_config is not None
+                else {}
+            )
+
         instances_with_launch_requests: List[IMInstance] = []
         for instance in im_instances:
-            if instance.status != IMInstance.REQUESTED:
+            # A single-host request can time out before its cloud instance is
+            # visible. Reuse that reservation even if launch throttling leaves
+            # it QUEUED; adopting a new instance would count the capacity twice.
+            retry_queued = (
+                instance.status == IMInstance.QUEUED
+                and instance.instance_type not in replica_sizes
+                and instance.launch_request_id
+                and instance_manager.get_status_transition_count(
+                    instance, IMInstance.REQUESTED
+                )
+                > 0
+            )
+            if instance.status != IMInstance.REQUESTED and not retry_queued:
                 continue
 
             assert (
                 instance.launch_request_id
-            ), "Instance in REQUESTED status should have launch_request_id set."
+            ), "An allocation candidate must have a previous launch request."
             instances_with_launch_requests.append(instance)
 
         if not instances_with_launch_requests:
@@ -481,12 +500,6 @@ class Reconciler:
             and instance.status
             not in [IMInstance.TERMINATED, IMInstance.ALLOCATION_FAILED]
         }
-        if replica_sizes is None:
-            replica_sizes = (
-                Reconciler._get_multihost_replica_sizes(autoscaling_config)
-                if autoscaling_config is not None
-                else {}
-            )
         # Preserve replica_id <-> launch_request_id affinity across concurrent
         # multi-host replica launches and prevent a batch from claiming a pod
         # belonging to an existing, draining, or tearing-down replica.
@@ -651,6 +664,11 @@ class Reconciler:
                     f"{unassigned_cloud_instance.cloud_instance_id}"
                 ),
             )
+
+        # A retry already returned to the launch queue. A stale launch error
+        # must not fail it or consume another REQUESTED instance's error budget.
+        if im_instance.status == IMInstance.QUEUED:
+            return None
 
         # Fail at most `count` instances for this (request id, type). The rest
         # stay REQUESTED so a partial cap can still bind later pods.
