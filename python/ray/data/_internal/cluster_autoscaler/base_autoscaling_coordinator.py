@@ -130,7 +130,7 @@ class AutoscalingCoordinator(abc.ABC):
         ...
 
     @abc.abstractmethod
-    def register_placement_groups(
+    def set_placement_groups(
         self, placement_group_ids: Iterable[PlacementGroupIdStr]
     ) -> None:
         """Tell the coordinator which placement groups this requester holds, so

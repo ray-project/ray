@@ -164,7 +164,7 @@ def _fake_pg(id_hex: str, bundle_specs=()) -> Any:
 def test_register_placement_groups(pg_ids, expected):
     coordinator = FakeAutoscalingCoordinator()
     reporter = ActorOnlyResourceReporter(_topology(), coordinator, _FakeResourceBank())
-    reporter.register_placement_groups([_fake_pg(pg_id) for pg_id in pg_ids])
+    reporter.set_placement_groups([_fake_pg(pg_id) for pg_id in pg_ids])
     assert coordinator.placement_group_ids == expected
 
 
@@ -175,9 +175,9 @@ class _RecordingCoordinator(FakeAutoscalingCoordinator):
         super().__init__()
         self.sent: List[FrozenSet[str]] = []
 
-    def register_placement_groups(self, placement_group_ids):
+    def set_placement_groups(self, placement_group_ids):
         self.sent.append(frozenset(placement_group_ids))
-        super().register_placement_groups(placement_group_ids)
+        super().set_placement_groups(placement_group_ids)
 
 
 def test_register_placement_groups_sends_only_changes():
@@ -186,9 +186,9 @@ def test_register_placement_groups_sends_only_changes():
     coordinator = _RecordingCoordinator()
     reporter = ActorOnlyResourceReporter(_topology(), coordinator, _FakeResourceBank())
 
-    reporter.register_placement_groups([_fake_pg("pg1")])
-    reporter.register_placement_groups([_fake_pg("pg1")])
-    reporter.register_placement_groups([_fake_pg("pg1"), _fake_pg("pg2")])
+    reporter.set_placement_groups([_fake_pg("pg1")])
+    reporter.set_placement_groups([_fake_pg("pg1")])
+    reporter.set_placement_groups([_fake_pg("pg1"), _fake_pg("pg2")])
     assert coordinator.sent == [frozenset({"pg1"}), frozenset({"pg1", "pg2"})]
 
 

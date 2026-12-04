@@ -564,7 +564,7 @@ class OperatorSizer:
             if pg is not None:
                 placement_groups.append(pg)
             placement_groups.extend(op.fn_placement_groups())
-        self._resource_reporter.register_placement_groups(placement_groups)
+        self._resource_reporter.set_placement_groups(placement_groups)
 
     @staticmethod
     def _validate_topology(topology: "Topology") -> None:

@@ -186,9 +186,7 @@ class ActorOnlyResourceReporter:
                 for bundle in pg.bundle_specs
             ]
 
-    def register_placement_groups(
-        self, placement_groups: List["PlacementGroup"]
-    ) -> None:
+    def set_placement_groups(self, placement_groups: List["PlacementGroup"]) -> None:
         """Register this dataset's placement groups with the coordinator, so
         other requesters are not handed the capacity they hold.
 
@@ -196,7 +194,7 @@ class ActorOnlyResourceReporter:
         """
         pg_ids = frozenset(pg.id.hex() for pg in placement_groups)
         if pg_ids != self._registered_pg_ids:
-            self._autoscaling_coordinator.register_placement_groups(pg_ids)
+            self._autoscaling_coordinator.set_placement_groups(pg_ids)
             self._registered_pg_ids = pg_ids
 
     def get_cluster_view(
