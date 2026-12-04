@@ -445,7 +445,7 @@ class _FakeReporter(ActorOnlyResourceReporter):
     def cache_pg_bundle_shapes(self, placement_groups):
         pass
 
-    def register_placement_groups(self, placement_groups):
+    def set_placement_groups(self, placement_groups):
         self.registered_placement_groups = list(placement_groups)
 
 
