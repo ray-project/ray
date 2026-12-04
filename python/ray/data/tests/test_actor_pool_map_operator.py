@@ -2027,6 +2027,30 @@ def test_actor_task_rerun_policy_follows_max_task_retries(
     assert policy.may_rerun(ValueError("bad input")) is reruns
 
 
+def test_repeated_executions_do_not_grow_actor_class_cache(
+    ray_start_regular_shared, restore_data_context
+):
+    """Regression test for #68527: rerunning the same ActorPoolStrategy
+    pipeline must not add an actor metadata cache entry per execution."""
+    from ray.actor import _ActorClassMethodMetadata
+
+    class AddOne:
+        def __call__(self, batch):
+            batch["x"] = batch["x"] + 1
+            return batch
+
+    def run():
+        ray.data.from_items([{"x": i} for i in range(4)]).map_batches(
+            AddOne, compute=ray.data.ActorPoolStrategy(size=1)
+        ).take_all()
+
+    run()  # First run registers the class once.
+    before = len(_ActorClassMethodMetadata._cache)
+    for _ in range(5):
+        run()
+    assert len(_ActorClassMethodMetadata._cache) == before
+
+
 if __name__ == "__main__":
     import sys
 
