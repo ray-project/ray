@@ -440,7 +440,12 @@ class DiskSortRunWriteFn:
         self._shuffle_id = shuffle_id
         self._compression = compression
 
-    def __call__(self, blocks: Iterable[Block], ctx: "TaskContext") -> Iterator[Block]:
+    def __call__(
+        self,
+        blocks: Iterable[Block],
+        ctx: "TaskContext",
+        report_custom_op_stats: CustomOpStatsReportFn = _noop_report_custom_op_stats,
+    ) -> Iterator[Block]:
         # Set in the task, not through a runtime env, which would make the
         # writer unfusable with the upstream read or map.
         cap_polars_threads()
@@ -454,6 +459,13 @@ class DiskSortRunWriteFn:
             map_id=ctx.task_idx,
             shuffle_id=self._shuffle_id,
             compression=self._compression,
+        )
+        # The handle stands in for the sorted run, as in ``DiskShuffleWriteFn``.
+        report_custom_op_stats(
+            BlockStatsOverride(
+                num_rows=int(handle["run_num_rows"]),
+                size_bytes=int(handle["run_decoded_bytes"]),
+            )
         )
         yield handle_to_block(handle)
 

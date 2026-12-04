@@ -868,6 +868,30 @@ def test_sort_reduce_fn_keeps_schema_for_empty_partition():
     assert outputs[0].schema == schema
 
 
+def test_disk_sort_map_reports_sorted_rows_and_bytes(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    """The sort writer yields a one-row handle per task; its stats and progress
+    row count must describe the sorted data instead."""
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = True
+    ds = ray.data.range(1000, override_num_blocks=4).sort("id").materialize()
+
+    stats = ds._raw_stats()
+    while "SortShuffleMap" not in stats.base_name:
+        assert len(stats.parents) == 1, f"no SortShuffleMap above {stats.base_name}"
+        (stats,) = stats.parents
+    block_stats = [bs for bss in stats.metadata.values() for bs in bss]
+    # 1000 int64 ids, no nulls: 8 decoded bytes per row.
+    assert (
+        sum(bs.num_rows for bs in block_stats),
+        sum(bs.size_bytes for bs in block_stats),
+        stats.extra_metrics["row_outputs_taken"],
+        stats.extra_metrics["rows_task_outputs_generated"],
+    ) == (1000, 8000, 1000, 1000)
+
+
 @pytest.mark.parametrize("use_disk", _USE_DISK)
 def test_sort_shuffle_v2_validates_sort_key(
     ray_start_regular_shared_2_cpus,
