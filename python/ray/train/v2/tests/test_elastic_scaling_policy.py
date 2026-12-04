@@ -199,8 +199,8 @@ def test_before_controller_abort():
 
 
 def test_worker_group_placement_group_registration():
-    """The policy registers the worker group's placement group on start and
-    unregisters it on shutdown, so a restarted run doesn't keep the old one."""
+    """The policy sets the worker group's placement group on start and
+    clears it on shutdown, so a restarted run doesn't keep the old one."""
     policy = ElasticScalingPolicy(ScalingConfig(num_workers=(2, 4)))
     _start_scaling_policy(policy)
     mock_coordinator = policy._autoscaling_coordinator
