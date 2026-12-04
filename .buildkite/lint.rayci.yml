@@ -147,3 +147,35 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # Lightweight GPU smoke check for lint-affecting changes.
+  - label: ":gpu: lint: gpu smoke check"
+    key: lint-gpu-smoke
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - |
+        set +e
+        smoke() {
+          echo "GPU_SMOKE_BEGIN sample=$1 job=${BUILDKITE_JOB_ID:-unknown} queue=${BUILDKITE_AGENT_META_DATA_QUEUE:-unknown}"
+          date -u
+          hostname
+          nvidia-smi -L 2>&1 | head -12
+          nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,mig.mode.current --format=csv,noheader 2>&1 | head -12
+          echo "COMPUTE_APPS_BEGIN"
+          nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>&1 | head -12
+          echo "COMPUTE_APPS_END"
+          echo "GPU_SMOKE_END sample=$1"
+        }
+        echo "CENSUS1_AT $(date -u +%FT%TZ)"
+        smoke 1
+        T0=$(date +%s)
+        sleep 252
+        echo "HELD=$(( $(date +%s) - T0 ))s"
+        echo "CENSUS2_AT $(date -u +%FT%TZ)"
+        smoke 2
