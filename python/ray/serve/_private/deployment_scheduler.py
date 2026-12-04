@@ -659,6 +659,7 @@ class DeploymentScheduler:
         self._probes: Dict[DeploymentID, Any] = {}
         self._landed_probes: Dict[DeploymentID, LandedProbe] = {}
         self._unmet_rules: Dict[DeploymentID, List[str]] = {}
+        self._rules_in_gauges: Dict[DeploymentID, Set[str]] = {}
 
         # Not checkpointed: a restarted controller reconciles first, then
         # re-detects compaction opportunities.
@@ -775,6 +776,7 @@ class DeploymentScheduler:
         self._held_replicas.pop(deployment_id, None)
         self._landed_probes.pop(deployment_id, None)
         self._unmet_rules.pop(deployment_id, None)
+        self._retire_rule_gauges(deployment_id, set())
         self._stop_probe(deployment_id)
 
         del self._deployments[deployment_id]
@@ -1867,6 +1869,23 @@ class DeploymentScheduler:
         if probe is not None:
             probe.kill()
 
+    @staticmethod
+    def _rule_gauge_tags(deployment_id: DeploymentID, rule: str) -> Dict[str, str]:
+        return {
+            "deployment": deployment_id.name,
+            "application": deployment_id.app_name,
+            "rule": rule,
+        }
+
+    def _retire_rule_gauges(self, deployment_id: DeploymentID, keep: Set[str]) -> None:
+        """Zeroes the rule gauges of rules the deployment no longer reports."""
+        for rule in self._rules_in_gauges.pop(deployment_id, set()) - keep:
+            tags = self._rule_gauge_tags(deployment_id, rule)
+            self._covered_domains_gauge.set(0, tags=tags)
+            self._floor_domains_gauge.set(0, tags=tags)
+        if keep:
+            self._rules_in_gauges[deployment_id] = keep
+
     def get_unmet_rules(self, deployment_id: DeploymentID) -> List[str]:
         """The deployment's unmet topology rules as of the last update."""
         return list(self._unmet_rules.get(deployment_id, []))
@@ -1886,6 +1905,7 @@ class DeploymentScheduler:
             )
             if not floors or placement_candidates is None:
                 self._unmet_rules.pop(deployment_id, None)
+                self._retire_rule_gauges(deployment_id, set())
                 self._stop_probe(deployment_id)
                 continue
 
@@ -1895,18 +1915,15 @@ class DeploymentScheduler:
                 rule.describe() for rule in floors if not rule.is_met(ctx)
             ]
             for rule in floors:
-                tags = {
-                    "deployment": deployment_id.name,
-                    "application": deployment_id.app_name,
-                    "rule": rule.describe(),
-                }
+                tags = self._rule_gauge_tags(deployment_id, rule.describe())
                 self._covered_domains_gauge.set(
                     len(rule.covered_domains(ctx)), tags=tags
                 )
                 self._floor_domains_gauge.set(rule.effective_floor(ctx), tags=tags)
-            unmet = [
-                rule for rule in floors if rule.required and not rule.is_met(ctx)
-            ]
+            self._retire_rule_gauges(
+                deployment_id, {rule.describe() for rule in floors}
+            )
+            unmet = [rule for rule in floors if rule.required and not rule.is_met(ctx)]
             probe = self._probes.get(deployment_id)
             if not unmet:
                 self._landed_probes.pop(deployment_id, None)

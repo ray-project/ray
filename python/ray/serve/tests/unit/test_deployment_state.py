@@ -1543,13 +1543,29 @@ def test_unmet_rules_message_on_a_healthy_deployment(mock_deployment_state_manag
     assert ds.curr_status_info.message == ""
 
 
-def test_unmet_rules_message_keeps_other_messages(mock_deployment_state_manager):
+@pytest.mark.parametrize(
+    "status",
+    [DeploymentStatus.HEALTHY, DeploymentStatus.UPDATING, DeploymentStatus.UNHEALTHY],
+)
+def test_unmet_rules_message_appends_to_other_messages(
+    mock_deployment_state_manager, status
+):
     create_dsm, _, _, _ = mock_deployment_state_manager
     dsm: DeploymentStateManager = create_dsm()
     ds = _deploy_running(dsm, TEST_DEPLOYMENT_ID, num_replicas=1, version="1")
-    ds._curr_status_info = ds._curr_status_info.update_message("Something else.")
+    ds._curr_status_info = ds._curr_status_info._updated_copy(
+        status=status, message="Something else."
+    )
 
-    ds.update_unmet_rules_message(["topology_spread[ray.io/node-id>=2]"])
+    rule = "topology_spread[ray.io/node-id>=2]"
+    ds.update_unmet_rules_message([rule])
+    ds.update_unmet_rules_message([rule])
+    assert ds.curr_status_info.status == status
+    assert ds.curr_status_info.message == (
+        f"Something else. Unmet placement rules: {rule}."
+    )
+
+    ds.update_unmet_rules_message([])
     assert ds.curr_status_info.message == "Something else."
 
 
