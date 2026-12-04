@@ -11,7 +11,6 @@ from typing_extensions import override
 import ray
 import ray.exceptions
 from ray.actor import ActorHandle
-from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
 from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import (
     AutoscalingActorConfig,
     AutoscalingActorPool,
@@ -23,6 +22,7 @@ from ray.data._internal.execution.execution_flags import (
 )
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
 from ray.data._internal.execution.interfaces.common import ActorStatus
+from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
 from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_transformer import (
@@ -42,16 +42,23 @@ from ray.data._internal.experimental.execution.operators.actor_pool_map_operator
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
     _ACTOR_STATE_ALIVE,
-    _ACTOR_STATE_RESTARTING,
-    ExperimentalActorPoolScalingRequest,
+    _ACTOR_STATE_DEAD,
+    DrainReason,
+    HeadroomFunding,
+    HeadroomReason,
+    ScaleDownRequest,
+    ScaleUpRequest,
 )
 from ray.data._internal.util import MiB
 from ray.data.block import UNKNOWN_NODE_ID, Block, BlockMetadata
 from ray.data.context import DataContext
+from ray.data.exceptions import LineageReconstructionError
 from ray.types import ObjectRef
 from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import (
+    In,
     NodeAffinitySchedulingStrategy,
+    NodeLabelSchedulingStrategy,
     PlacementGroupSchedulingStrategy,
 )
 
@@ -72,12 +79,33 @@ class _RecordingResourceBank(ResourceBankBase):
     """Minimal ``ResourceBankBase`` for the pool scheduling tests."""
 
     def __init__(self, node_resources: Optional[ExecutionResources] = None):
+        self.deregistered: List[str] = []
         self._node_resources = node_resources or ExecutionResources(
             cpu=4, object_store_memory=1024**3
         )
         # Per-actor live object store the drain gate reads; tests set an
         # actor's outstanding output blocks here.
         self.live_by_actor: Dict[str, LiveObjStore] = {}
+        # Free object store per node, for escape-hatch grants; reservations
+        # come out of it.
+        self.free_bytes_by_node: Dict[str, float] = {}
+
+    @override
+    def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
+        return self.free_bytes_by_node.get(node_id, 0)
+
+    @override
+    def reserve_headroom(self, *, node_id: NodeIdStr, num_bytes: int) -> int:
+        self.free_bytes_by_node[node_id] = (
+            self.free_bytes_by_node.get(node_id, 0) - num_bytes
+        )
+        return num_bytes
+
+    @override
+    def release_headroom(self, *, node_id: NodeIdStr, num_bytes: int) -> None:
+        self.free_bytes_by_node[node_id] = (
+            self.free_bytes_by_node.get(node_id, 0) + num_bytes
+        )
 
     @override
     def live_object_store(self, op=None, node_id=None, actor_id=None) -> LiveObjStore:
@@ -95,7 +123,7 @@ class _RecordingResourceBank(ResourceBankBase):
 
     @override
     def deregister_actor(self, actor_id: str) -> None:
-        pass
+        self.deregistered.append(actor_id)
 
 
 class _RecordingActorOnlyMetrics:
@@ -110,6 +138,41 @@ class _RecordingActorOnlyMetrics:
 
     def record_output_limit_overshoot(self, op_tag: str) -> None:
         self.events.append(("output_limit_overshoot", op_tag))
+
+    def record_backpressure_deadlock_grant(self, op_tag: str) -> None:
+        self.events.append(("backpressure_deadlock_grant", op_tag))
+
+    def record_withheld_deadlock_grant(self, op_tag: str) -> None:
+        self.events.append(("withheld_deadlock_grant", op_tag))
+
+    def record_withheld_deadlock_wait(self, op_tag: str) -> None:
+        self.events.append(("withheld_deadlock_wait", op_tag))
+
+    def record_loan_orphaned(self, op_tag: str, num_bytes: int) -> None:
+        self.events.append(("loan_orphaned", op_tag, num_bytes))
+
+    def record_loan_adopted(self, op_tag: str, num_bytes: int) -> None:
+        self.events.append(("loan_adopted", op_tag, num_bytes))
+
+    def record_headroom_grant(
+        self,
+        op_tag: str,
+        reason: str,
+        *,
+        bytes_from_free_space: int,
+        bytes_by_lender: int,
+        bytes_unbacked: int,
+    ) -> None:
+        self.events.append(
+            (
+                "headroom_grant",
+                op_tag,
+                reason,
+                bytes_from_free_space,
+                bytes_by_lender,
+                bytes_unbacked,
+            )
+        )
 
     def record_drain_started(self, op_tag: str, reason: str) -> None:
         self.events.append(("started", op_tag, reason))
@@ -231,7 +294,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         self, pool: _ExperimentalActorPool, node_id="node1"
     ) -> Tuple[ActorHandle, Any]:
         self._actor_node_id = node_id
-        num_actors = pool.scale(ActorPoolScalingRequest(delta=1, reason="test"))
+        num_actors = pool.scale(ScaleUpRequest.untargeted(1, reason="test"))
         assert num_actors == 1
         assert self._last_created_actor_and_ready_ref is not None
         actor, ready_ref = self._last_created_actor_and_ready_ref
@@ -551,103 +614,25 @@ class TestExperimentalActorPool(unittest.TestCase):
         assert a5 == actor1
         assert a6 == actor1
 
-    def test_evicting_restarting_actor_keeps_counters_consistent(self):
-        """Draining a RESTARTING victim (e.g. a sizer eviction during chaos)
-        must retire it from the restarting accounting: otherwise the
-        restarting count leaks forever and num_alive_actors goes negative."""
-        pool = self._create_pool()
-        actor = self._add_ready_actor(pool)
-
-        # GCS reports the actor RESTARTING (its node died).
-        with mock.patch.object(
-            ActorHandle, "_get_local_state", return_value=_ACTOR_STATE_RESTARTING
-        ):
-            pool.refresh_actor_state()
-        assert pool.num_restarting_actors() == 1
-        assert pool.pending_logical_usage() == ExecutionResources(cpu=1)
-
-        # The sizer picks it as an eviction victim.
-        pool.begin_draining(actor, reclaimable=False)
-
-        assert pool.num_restarting_actors() == 0
-        assert pool.num_alive_actors() == 0
-        assert pool.pending_logical_usage() == ExecutionResources.zero()
-
-        # Full release retires it without double-decrementing.
-        pool._release_running_actor(actor)
-        assert pool.num_restarting_actors() == 0
-        assert pool.num_alive_actors() == 0
-        assert pool.num_draining_actors() == 0
-
-    def test_relocated_actor_moves_node_keyed_bookkeeping(self):
-        """When an actor lands on a new node, everything keyed by its location
-        moves with it: the committed-usage ledger, the per-node actor index, and
-        the per-node count of actors with in-flight tasks."""
-        pool = self._create_pool()
-        actor = self._add_ready_actor(pool, node_id="node1")
-        pool.on_task_submitted(actor, _make_bundle(100))
-        state = pool._running_actors[actor]
-
-        assert set(pool.committed_usage_by_node) == {"node1"}
-        assert set(pool._node_to_actor_states) == {"node1"}
-        assert pool.active_nodes() == {"node1"}
-
-        pool._relocate_actor(actor, state, "node2")
-
-        assert set(pool.committed_usage_by_node) == {"node2"}
-        assert pool.committed_usage_by_node["node2"] == ExecutionResources(cpu=1)
-        assert set(pool._node_to_actor_states) == {"node2"}
-        assert pool.active_nodes() == {"node2"}
-        assert state.actor_location == "node2"
-        assert pool._node_to_active_actor_count == {"node2": 1}
-
-    def test_relocated_actor_leaves_no_residue_when_released(self):
-        """The bug this guards: release debits whichever node the actor lives on
-        now, so if the ledger wasn't moved the old node keeps a charge nothing
-        can ever clear -- a permanent overdraft the sizer evicts against forever.
-        """
-        pool = self._create_pool()
-        actor = self._add_ready_actor(pool, node_id="node1")
-        state = pool._running_actors[actor]
-
-        pool._relocate_actor(actor, state, "node2")
-        pool._release_running_actor(actor)
-
-        # Nothing charged to either node, and no empty-node residue.
-        assert pool.committed_usage_by_node == {}
-        assert pool._node_to_actor_states == {}
-        assert pool.active_nodes() == set()
-
-    def test_relocate_actor_is_noop_for_unchanged_location(self):
-        """Called on every refresh, so the common case must not churn counters."""
-        pool = self._create_pool()
-        actor = self._add_ready_actor(pool, node_id="node1")
-        pool.on_task_submitted(actor, _make_bundle(100))
-        state = pool._running_actors[actor]
-        before = dict(pool.committed_usage_by_node)
-
-        for _ in range(3):
-            pool._relocate_actor(actor, state, "node1")
-
-        assert pool.committed_usage_by_node == before
-        assert pool.active_nodes() == {"node1"}
-        assert pool._node_to_active_actor_count == {"node1": 1}
-
     @staticmethod
     def _drain_metrics() -> _RecordingActorOnlyMetrics:
         return _RecordingActorOnlyMetrics()
 
     def test_downscale_on_node_picks_cheapest_drain(self):
-        """A node-shaped downscale (victim_node) picks victims by drain cost:
-        fewest in-flight tasks first (each must run to completion and adds more
-        outstanding outputs when it finishes), then fewest output blocks the
-        ResourceBank still counts against the actor (queued blocks drain fast).
-        An actor with fewer outputs but MORE tasks in flight is the more
-        expensive drain."""
-        pool = self._create_pool(max_tasks_in_flight=4, max_size=4)
+        """A node-shaped downscale picks victims by drain cost: pendings
+        first (cancelled outright), then fewest in-flight tasks (each must run
+        to completion and adds more outstanding outputs when it finishes),
+        then fewest output blocks the ResourceBank still counts against the
+        actor (queued blocks drain fast). An actor with fewer outputs but MORE
+        tasks in flight is the more expensive drain."""
+        pool = self._create_pool(max_tasks_in_flight=4, max_size=5)
         idle = self._add_ready_actor(pool, node_id="node1")
         one_task_many_outputs = self._add_ready_actor(pool, node_id="node1")
         two_tasks_no_outputs = self._add_ready_actor(pool, node_id="node1")
+        # A pending actor targeted at node1 (the request path validates hex
+        # node ids, so register it directly).
+        pending, ready_ref, usage = pool._create_actor()
+        pool._add_pending_actor(pending, ready_ref, usage, target_node_id="node1")
 
         pool.on_task_submitted(one_task_many_outputs, _make_bundle(100))
         self._set_outstanding_outputs(pool, one_task_many_outputs, 5)
@@ -658,29 +643,82 @@ class TestExperimentalActorPool(unittest.TestCase):
             # force: bypass the post-upscale debounce (the capacity-transfer
             # donor path sets force=True for the same reason).
             return pool.scale(
-                ExperimentalActorPoolScalingRequest(
-                    delta=-1, force=True, reason="test", victim_node="node1"
-                )
+                ScaleDownRequest.on_nodes(("node1",), force=True, reason="test")
             )
 
         def _status(actor) -> ActorStatus:
             return pool._running_actors[actor].status
 
-        # 1st victim: the idle actor (0 tasks sorts first).
+        # 1st victim: the pending actor (cancelled, nothing to drain).
+        assert _downscale_one() == -1
+        assert pool.num_pending_actors() == 0
+        assert pool.num_draining_actors() == 0
+
+        # 2nd victim: the idle actor (0 tasks sorts first).
         assert _downscale_one() == -1
         assert _status(idle) == ActorStatus.DRAINING
 
-        # 2nd victim: one task in flight beats two, despite its queued outputs.
+        # 3rd victim: one task in flight beats two, despite its queued outputs.
         assert _downscale_one() == -1
         assert _status(one_task_many_outputs) == ActorStatus.DRAINING
         assert _status(two_tasks_no_outputs) != ActorStatus.DRAINING
+
+    def test_scale_down_cancels_untargeted_pendings_by_id(self):
+        """An untargeted pending (placement-group or initial-size actor) has no
+        node, so no node-shaped shed reaches it; ``pending_ids`` cancels it
+        directly, and the running actor is left alone."""
+        pool = self._create_pool(max_size=4)
+        running = self._add_ready_actor(pool, node_id="node1")
+        pending, ready_ref, usage = pool._create_actor()
+        pool._add_pending_actor(pending, ready_ref, usage, target_node_id=None)
+        (pending_id,) = pool.untargeted_pending_ids()
+
+        applied = pool.scale(
+            ScaleDownRequest.on_nodes((), pending_ids=(pending_id,), force=True)
+        )
+
+        assert applied == -1
+        assert pool.num_pending_actors() == 0
+        assert pool.untargeted_pending_ids() == []
+        assert pool._running_actors[running].status != ActorStatus.DRAINING
+
+    def test_scale_down_reports_node_shortfall(self):
+        """Asking a node for more actors than it holds sheds what is there;
+        the applied delta reports the shortfall (the next tick re-requests)."""
+        pool = self._create_pool(max_size=4)
+        self._add_ready_actor(pool, node_id="node1")
+        self._add_ready_actor(pool, node_id="node1")
+        self._add_ready_actor(pool, node_id="node2")
+
+        applied = pool.scale(
+            ScaleDownRequest.on_nodes(("node1",) * 3, force=True, reason="test")
+        )
+        assert applied == -2
+        assert pool.num_draining_actors() == 2
+        assert pool.num_running_actors() == 1
+
+    def test_reclaim_takes_busiest_draining_actor_first(self):
+        """A reclaim takes the busiest draining actor first: it rescues the
+        most in-flight work from a slow drain. ``reclaimable_node_ids`` reports
+        the same order so the sizer's placement view matches apply."""
+        pool = self._create_pool(max_tasks_in_flight=4, max_size=4)
+        idle = self._add_ready_actor(pool, node_id="node1")
+        busy = self._add_ready_actor(pool, node_id="node2")
+        pool.on_task_submitted(busy, _make_bundle(100))
+        pool.begin_draining(idle, reason=DrainReason.RESIZE)
+        pool.begin_draining(busy, reason=DrainReason.RESIZE)
+
+        assert pool.reclaimable_node_ids(limit=2) == ["node2", "node1"]
+        assert pool.reclaim_draining_actors(limit=1) == 1
+        assert pool._running_actors[busy].status == ActorStatus.ACTIVE
+        assert pool._running_actors[idle].status == ActorStatus.DRAINING
 
     def test_drain_metrics_graceful_completion(self):
         metrics = self._drain_metrics()
         pool = self._create_pool_with_metrics(metrics)
         actor = self._add_ready_actor(pool)
 
-        pool.begin_draining(actor, reclaimable=True)
+        pool.begin_draining(actor, reason=DrainReason.RESIZE)
         assert metrics.count("started") == 1
         assert metrics.events[0][1] == "Map"  # tagged with the operator
         assert pool.num_draining_actors() == 1
@@ -697,10 +735,12 @@ class TestExperimentalActorPool(unittest.TestCase):
         actor = self._add_ready_actor(pool)
         self._set_outstanding_outputs(pool, actor, 1)  # one outstanding block
 
-        pool.begin_draining(actor, reclaimable=False)
-        # DEAD (not RESTARTING): nothing is coming back to serve the work, so
-        # the drain is interrupted.
-        with mock.patch.object(ActorHandle, "_get_local_state", return_value=None):
+        pool.begin_draining(actor, reason=DrainReason.ALLOC_SHRINK)
+        # DEAD: nothing is coming back to serve the work, so the drain is
+        # interrupted.
+        with mock.patch.object(
+            ActorHandle, "_get_local_state", return_value=_ACTOR_STATE_DEAD
+        ):
             pool.refresh_actor_state()
 
         assert metrics.count("interrupted") == 1
@@ -712,40 +752,521 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool = self._create_pool_with_metrics(metrics)
         actor = self._add_ready_actor(pool)
 
-        pool.begin_draining(actor, reclaimable=False)
+        pool.begin_draining(actor, reason=DrainReason.ALLOC_SHRINK)
         # Fully drained when it died: this is the teardown the next pass would
         # have done anyway, so it counts as a completed drain, not a loss.
-        with mock.patch.object(ActorHandle, "_get_local_state", return_value=None):
+        with mock.patch.object(
+            ActorHandle, "_get_local_state", return_value=_ACTOR_STATE_DEAD
+        ):
             pool.refresh_actor_state()
 
         assert metrics.count("completed") == 1
         assert metrics.count("interrupted") == 0
         assert pool.num_draining_actors() == 0
 
-    def test_drain_metrics_cancelled_on_reclaim_and_restart(self):
+    def test_dead_running_actor_is_released(self):
+        """An actor that dies while serving (not draining) is released, not
+        left in the pool: it leaves the heaps, the status counts and the
+        committed usage, and is deregistered from the bank, so the sizer sees
+        the capacity gone and places a replacement."""
+        pool = self._create_pool(max_tasks_in_flight=4)
+        dead = self._add_ready_actor(pool, node_id="node1")
+        alive = self._add_ready_actor(pool, node_id="node2")
+        dead_id = pool.get_actor_logical_id(dead)
+        pool.on_task_submitted(dead, _make_bundle(100, node_id="node1"))
+
+        def local_state(handle):
+            return _ACTOR_STATE_DEAD if handle is dead else _ACTOR_STATE_ALIVE
+
+        with mock.patch.object(
+            ActorHandle, "_get_local_state", autospec=True, side_effect=local_state
+        ):
+            pool.refresh_actor_state()
+
+        assert pool.num_running_actors() == 1
+        assert pool.num_active_actors() == 0
+        assert pool.num_tasks_in_flight() == 0
+        assert not pool.has_actor(dead_id)
+        assert "node1" not in pool.committed_usage_by_node
+        assert cast(_RecordingResourceBank, pool.resource_bank).deregistered == [
+            dead_id
+        ]
+        assert pool.select_actors() is alive
+
+    def test_unknown_actor_state_does_not_release(self):
+        """``_get_local_state`` returns None when the state is unknown
+        (possibly transiently); only a reported death releases the actor."""
+        pool = self._create_pool(max_tasks_in_flight=4)
+        actor = self._add_ready_actor(pool)
+
+        with mock.patch.object(ActorHandle, "_get_local_state", return_value=None):
+            pool.refresh_actor_state()
+
+        assert pool.num_running_actors() == 1
+        assert pool.has_actor(pool.get_actor_logical_id(actor))
+
+    def test_failed_task_on_released_dead_actor_is_a_noop(self):
+        """``release_dead_actor`` (called when a task fails with an actor-death
+        error) releases the actor at once; its other in-flight tasks complete
+        later and must not touch the pool or re-admit it to the heaps."""
+        pool = self._create_pool(max_tasks_in_flight=4)
+        actor = self._add_ready_actor(pool)
+        b1, b2 = _make_bundle(100), _make_bundle(100)
+        pool.on_task_submitted(actor, b1)
+        pool.on_task_submitted(actor, b2)
+
+        pool.release_dead_actor(actor)
+        pool.on_task_completed(actor, b1)
+        pool.release_dead_actor(actor)  # second failed task: idempotent
+        pool.on_task_completed(actor, b2)
+
+        assert pool.num_running_actors() == 0
+        assert pool.num_tasks_in_flight() == 0
+        assert pool.select_actors() is None
+
+    def _cap(self, pool: _ExperimentalActorPool, actor: ActorHandle) -> float:
+        return pool._running_actors[actor].max_num_output_bytes
+
+    def test_grant_takes_free_node_store_first_and_reserves_it(self):
+        """A grant comes out of the node's free object store first, and that
+        part is reserved, so the next grant can't count it again. Giving it
+        back lowers the cap and frees the reservation."""
+        pool = self._create_pool()
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+        bank.free_bytes_by_node["node1"] = 1000
+        actor = self._add_ready_actor(pool, node_id="node1")
+        actor_id = pool.get_actor_logical_id(actor)
+        default = self._cap(pool, actor)
+
+        granted = pool.grant_output_headroom(
+            actor_id,
+            reason=HeadroomReason.WITHHELD_DEADLOCK,
+            num_bytes=300,
+            num_outputs=2,
+        )
+
+        assert granted == 300
+        assert self._cap(pool, actor) == default + 300
+        assert bank.free_bytes_by_node["node1"] == 700
+        assert pool.holds_headroom(actor_id, HeadroomReason.WITHHELD_DEADLOCK)
+
+        pool.release_output_headroom(
+            actor_id, reason_filter=HeadroomReason.WITHHELD_DEADLOCK
+        )
+        assert self._cap(pool, actor) == default
+        assert bank.free_bytes_by_node["node1"] == 1000
+        assert not pool.holds_headroom(actor_id, HeadroomReason.WITHHELD_DEADLOCK)
+
+    def test_grant_borrows_unused_budget_from_node_peers(self):
+        """With no free store on the node, the grant borrows unused budget
+        from other actors on the same node, whose caps go down by the same
+        amount, so the node total is unchanged. Giving it back restores the
+        lender; a lender that died first is skipped."""
+        pool = self._create_pool()
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        lender = self._add_ready_actor(pool, node_id="node1")
+        other_node = self._add_ready_actor(pool, node_id="node2")
+        borrower_id = pool.get_actor_logical_id(borrower)
+        default = self._cap(pool, borrower)
+        node1_total = self._cap(pool, borrower) + self._cap(pool, lender)
+
+        granted = pool.grant_output_headroom(
+            borrower_id,
+            reason=HeadroomReason.WITHHELD_DEADLOCK,
+            num_bytes=300,
+            num_outputs=1,
+        )
+
+        assert granted == 300
+        assert self._cap(pool, borrower) == default + 300
+        assert self._cap(pool, lender) == default - 300
+        assert self._cap(pool, borrower) + self._cap(pool, lender) == node1_total
+        assert self._cap(pool, other_node) == default  # other nodes never lend
+
+        pool.release_output_headroom(borrower_id)
+        assert self._cap(pool, borrower) == default
+        assert self._cap(pool, lender) == default
+
+        # Alone on a full node: nothing to reserve or borrow, so the grant is
+        # unfunded rather than leaving the actor stuck.
+        other_id = pool.get_actor_logical_id(other_node)
+        assert (
+            pool.grant_output_headroom(
+                other_id,
+                reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+                num_bytes=300,
+                num_outputs=1,
+            )
+            == 300
+        )
+        assert self._cap(pool, other_node) == default + 300
+        pool.release_output_headroom(other_id)
+
+        # A lender that is released before the grant is given back.
+        pool.grant_output_headroom(
+            borrower_id,
+            reason=HeadroomReason.WITHHELD_DEADLOCK,
+            num_bytes=300,
+            num_outputs=1,
+        )
+        pool._release_running_actor(lender)
+        pool.release_output_headroom(borrower_id)
+        assert self._cap(pool, borrower) == default
+
+    def test_withheld_grant_waits_for_peers_before_oversubscribing(self):
+        """A withheld-output grant waits while a neighbour's budget is busy
+        but would cover the need once its outputs are consumed, and
+        oversubscribes the node only for a need beyond every neighbour's whole
+        budget."""
+        pool = self._create_pool()
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        lender = self._add_ready_actor(pool, node_id="node1")
+        borrower_id = pool.get_actor_logical_id(borrower)
+        lender_id = pool.get_actor_logical_id(lender)
+        default = int(self._cap(pool, borrower))
+
+        # The lender's whole budget is in use: wait, and change nothing.
+        bank.live_by_actor[lender_id] = LiveObjStore(num_pulled_output_bytes=default)
+        assert (
+            pool.grant_output_headroom(
+                borrower_id,
+                reason=HeadroomReason.WITHHELD_DEADLOCK,
+                num_bytes=300,
+                num_outputs=1,
+                funding=HeadroomFunding.WAIT_FOR_PEERS,
+            )
+            == 0
+        )
+        assert self._cap(pool, borrower) == default
+        assert self._cap(pool, lender) == default
+
+        # Its outputs are consumed: the grant is borrowed.
+        bank.live_by_actor[lender_id] = LiveObjStore()
+        assert (
+            pool.grant_output_headroom(
+                borrower_id,
+                reason=HeadroomReason.WITHHELD_DEADLOCK,
+                num_bytes=300,
+                num_outputs=1,
+                funding=HeadroomFunding.WAIT_FOR_PEERS,
+            )
+            == 300
+        )
+        assert self._cap(pool, lender) == default - 300
+        pool.release_output_headroom(borrower_id)
+
+        # More than the lender's whole budget: no amount of waiting covers it,
+        # so take what it has and oversubscribe the rest.
+        need = default + 300
+        assert (
+            pool.grant_output_headroom(
+                borrower_id,
+                reason=HeadroomReason.WITHHELD_DEADLOCK,
+                num_bytes=need,
+                num_outputs=1,
+                funding=HeadroomFunding.WAIT_FOR_PEERS,
+            )
+            == need
+        )
+        assert self._cap(pool, lender) == 0
+        assert self._cap(pool, borrower) == default + need
+
+    def test_withheld_grant_does_not_wait_on_deadlocked_peers(self):
+        """A neighbour in the same deadlock never frees its budget by waiting,
+        so the grant goes through instead of waiting on it."""
+        pool = self._create_pool()
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        lender = self._add_ready_actor(pool, node_id="node1")
+        borrower_id = pool.get_actor_logical_id(borrower)
+        lender_id = pool.get_actor_logical_id(lender)
+        default = int(self._cap(pool, borrower))
+        bank.live_by_actor[lender_id] = LiveObjStore(num_pulled_output_bytes=default)
+
+        def grant(stuck_peer_ids):
+            return pool.grant_output_headroom(
+                borrower_id,
+                reason=HeadroomReason.WITHHELD_DEADLOCK,
+                num_bytes=300,
+                num_outputs=1,
+                funding=HeadroomFunding.WAIT_FOR_PEERS,
+                stuck_peer_ids=stuck_peer_ids,
+            )
+
+        # A busy neighbour that will drain: wait.
+        assert grant(frozenset()) == 0
+        # The same neighbour, deadlocked: grant now, unfunded.
+        assert grant(frozenset({lender_id})) == 300
+        assert self._cap(pool, lender) == default
+        assert self._cap(pool, borrower) == default + 300
+
+    def test_withheld_grant_does_not_wait_on_pinned_peer_bytes(self):
+        """A neighbour's withheld blocks of a plan that won't complete never
+        free up by waiting, even when the neighbour still has budget left and
+        is not deadlocked itself. Those pinned bytes don't count toward what
+        it could lend later; withheld blocks of a plan that will complete do."""
+        pool = self._create_pool()
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        lender = self._add_ready_actor(pool, node_id="node1")
+        borrower_id = pool.get_actor_logical_id(borrower)
+        lender_id = pool.get_actor_logical_id(lender)
+        default = int(self._cap(pool, borrower))
+        bank.live_by_actor[lender_id] = LiveObjStore(
+            num_pulled_output_bytes=default,
+            num_withheld_output_bytes=default - 100,
+        )
+
+        def grant(num_bytes, pinned_bytes_by_peer):
+            return pool.grant_output_headroom(
+                borrower_id,
+                reason=HeadroomReason.WITHHELD_DEADLOCK,
+                num_bytes=num_bytes,
+                num_outputs=1,
+                funding=HeadroomFunding.WAIT_FOR_PEERS,
+                pinned_bytes_by_peer=pinned_bytes_by_peer,
+            )
+
+        # The withheld plan will complete: its bytes free up, so wait.
+        assert grant(300, {}) == 0
+        pinned = {lender_id: default - 100}
+        # Pinned, draining still frees 100 bytes: enough here, so wait.
+        assert grant(100, pinned) == 0
+        # Draining can never free 300: grant now, unfunded.
+        assert grant(300, pinned) == 300
+        assert self._cap(pool, lender) == default
+        assert self._cap(pool, borrower) == default + 300
+
+    def test_new_actor_takes_over_a_departed_lenders_loan(self):
+        """A lender that leaves can't be repaid. The next actor on its node
+        takes the loan over, starting with that much less budget, so the
+        node's total doesn't grow by the loan. Giving the grant back repays
+        the new lender."""
+        pool = self._create_pool()
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        lender = self._add_ready_actor(pool, node_id="node1")
+        borrower_id = pool.get_actor_logical_id(borrower)
+        default = int(self._cap(pool, borrower))
+        node1_total = 2 * default
+
+        assert (
+            pool.grant_output_headroom(
+                borrower_id,
+                reason=HeadroomReason.WITHHELD_DEADLOCK,
+                num_bytes=300,
+                num_outputs=1,
+            )
+            == 300
+        )
+        pool._release_running_actor(lender)
+        # The borrower keeps the room: its blocks may already be using it.
+        assert self._cap(pool, borrower) == default + 300
+        self._check_node_caps(pool, "node1")
+
+        # An actor on another node doesn't take it over.
+        other_node = self._add_ready_actor(pool, node_id="node2")
+        assert self._cap(pool, other_node) == default
+
+        replacement = self._add_ready_actor(pool, node_id="node1")
+        assert self._cap(pool, replacement) == default - 300
+        assert self._cap(pool, borrower) + self._cap(pool, replacement) == (node1_total)
+        self._check_node_caps(pool, "node1")
+
+        pool.release_output_headroom(borrower_id)
+        assert self._cap(pool, borrower) == default
+        assert self._cap(pool, replacement) == default
+
+    def _check_node_caps(self, pool: _ExperimentalActorPool, node_id: str) -> None:
+        """Loans cancel out: a node's caps add up to its actors' base caps plus
+        what grants took from free space, left unbacked, or lost to departed
+        lenders. Each actor's lent bytes match the grants that hold them."""
+        states = list(pool._node_to_actor_states.get(node_id, {}).values())
+        grants = [grant for state in states for grant in state.grants]
+        assert sum(state.max_num_output_bytes for state in states) == sum(
+            state.default_max_num_output_bytes for state in states
+        ) + sum(
+            grant.bytes_from_free_space + grant.bytes_unbacked + grant.bytes_orphaned
+            for grant in grants
+        )
+        for state in states:
+            assert state.lent_bytes == sum(
+                grant.bytes_by_lender.get(state.actor_id, 0) for grant in grants
+            )
+
+    def test_within_node_budget_grant_never_oversubscribes(self):
+        """A within-node-budget grant takes free space and peers' unused
+        budget, and grants nothing at all when those fall short."""
+        pool = self._create_pool()
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        lender = self._add_ready_actor(pool, node_id="node1")
+        borrower_id = pool.get_actor_logical_id(borrower)
+        lender_id = pool.get_actor_logical_id(lender)
+        default = int(self._cap(pool, borrower))
+        bank.free_bytes_by_node["node1"] = 100
+        bank.live_by_actor[lender_id] = LiveObjStore(
+            num_pulled_output_bytes=default - 100
+        )
+
+        def grant(num_bytes):
+            return pool.grant_output_headroom(
+                borrower_id,
+                reason=HeadroomReason.WITHHELD_DEADLOCK,
+                num_bytes=num_bytes,
+                num_outputs=1,
+                funding=HeadroomFunding.WITHIN_NODE_BUDGET,
+            )
+
+        # 100 free plus the peer's 100 unused don't cover 300: nothing changes.
+        assert grant(300) == 0
+        assert self._cap(pool, borrower) == default
+        assert self._cap(pool, lender) == default
+        assert bank.free_bytes_by_node["node1"] == 100
+        # They cover 200 exactly.
+        assert grant(200) == 200
+        assert self._cap(pool, borrower) == default + 200
+        assert self._cap(pool, lender) == default - 100
+        assert bank.free_bytes_by_node["node1"] == 0
+        self._check_node_caps(pool, "node1")
+
+    def test_draining_peer_lends_before_a_serving_one(self):
+        """A draining peer's budget is leaving the node anyway, so it lends
+        first even with less unused budget than a serving peer."""
+        pool = self._create_pool()
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        serving = self._add_ready_actor(pool, node_id="node1")
+        draining = self._add_ready_actor(pool, node_id="node1")
+        borrower_id = pool.get_actor_logical_id(borrower)
+        draining_id = pool.get_actor_logical_id(draining)
+        default = int(self._cap(pool, borrower))
+        bank.live_by_actor[draining_id] = LiveObjStore(
+            num_pulled_output_bytes=default - 100
+        )
+        pool.begin_draining(draining, reason=DrainReason.RESIZE)
+
+        assert (
+            pool.grant_output_headroom(
+                borrower_id,
+                reason=HeadroomReason.WITHHELD_DEADLOCK,
+                num_bytes=150,
+                num_outputs=1,
+            )
+            == 150
+        )
+        assert self._cap(pool, draining) == default - 100
+        assert self._cap(pool, serving) == default - 50
+        self._check_node_caps(pool, "node1")
+
+    def test_adoption_leaves_a_new_actor_the_floor(self):
+        """A new actor takes over orphaned loans only down to one block of
+        budget (its whole budget if a block is bigger), so it can always make
+        progress. The rest waits for the next arrival. The node's caps add up
+        either way."""
+        default = 10_000_000
+        # Target block size -> floor. Unknown target: budget-derived blocks.
+        cases = [
+            (None, int(default * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO)),
+            (1_000_000, 1_000_000),
+            (128 * MiB, default),
+        ]
+        for target, floor in cases:
+            with self.subTest(target=target):
+                pool = self._create_pool(max_num_output_bytes_per_actor=default)
+                pool._target_block_size_fn = lambda: target
+                borrower = self._add_ready_actor(pool, node_id="node1")
+                lender = self._add_ready_actor(pool, node_id="node1")
+                borrower_id = pool.get_actor_logical_id(borrower)
+
+                # Borrow the lender's whole budget, then lose the lender.
+                assert (
+                    pool.grant_output_headroom(
+                        borrower_id,
+                        reason=HeadroomReason.WITHHELD_DEADLOCK,
+                        num_bytes=default,
+                        num_outputs=1,
+                    )
+                    == default
+                )
+                assert self._cap(pool, lender) == 0
+                pool._release_running_actor(lender)
+                self._check_node_caps(pool, "node1")
+
+                first = self._add_ready_actor(pool, node_id="node1")
+                assert self._cap(pool, first) == floor
+                self._check_node_caps(pool, "node1")
+                second = self._add_ready_actor(pool, node_id="node1")
+                # The first adopted ``default - floor``; ``floor`` is left.
+                assert self._cap(pool, second) == default - min(floor, default - floor)
+                self._check_node_caps(pool, "node1")
+
+                pool.release_output_headroom(borrower_id)
+                for actor in (borrower, first, second):
+                    assert self._cap(pool, actor) == default
+                self._check_node_caps(pool, "node1")
+
+    def test_block_bytes_follows_the_real_block_size(self):
+        """Without budget-based sizing, a block is the operator's target
+        block size whatever the budget; with it, the smaller of the two. With
+        no known target, the budget-derived size is the guess."""
+        pool = self._create_pool()
+        limit = 64 * MiB
+        budget_based = limit * BLOCK_SIZE_TO_OUTPUT_BYTES_RATIO
+        cases = [
+            (None, False, budget_based),
+            (None, True, budget_based),
+            (128 * MiB, False, 128 * MiB),
+            (128 * MiB, True, budget_based),
+            (4 * MiB, True, 4 * MiB),
+        ]
+        for target, budget_sizing, expected in cases:
+            with self.subTest(target=target, budget_sizing=budget_sizing):
+                pool._target_block_size_fn = lambda: target
+                with mock.patch.object(
+                    pool_mod, "BUDGET_BASED_BLOCK_SIZING", budget_sizing
+                ):
+                    assert pool.block_bytes(limit) == pytest.approx(expected)
+
+    def test_reset_output_limit_gives_back_only_upgrade_grants(self):
+        """The output-limit hatch's bumps reset when the op has pending actors;
+        withheld-output grants stay until their withheld outputs are released."""
+        pool = self._create_pool()
+        cast(_RecordingResourceBank, pool.resource_bank).free_bytes_by_node[
+            "node1"
+        ] = 10_000
+        actor = self._add_ready_actor(pool, node_id="node1")
+        actor_id = pool.get_actor_logical_id(actor)
+        default = self._cap(pool, actor)
+        pool.grant_output_headroom(
+            actor_id,
+            reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+            num_bytes=100,
+            num_outputs=1,
+        )
+        pool.grant_output_headroom(
+            actor_id,
+            reason=HeadroomReason.WITHHELD_DEADLOCK,
+            num_bytes=200,
+            num_outputs=1,
+        )
+
+        pool.release_backpressure_deadlock_headroom()
+
+        assert self._cap(pool, actor) == default + 200
+        assert pool.holds_headroom(actor_id, HeadroomReason.WITHHELD_DEADLOCK)
+        assert not pool.holds_headroom(actor_id, HeadroomReason.BACKPRESSURE_DEADLOCK)
+
+    def test_drain_metrics_cancelled_on_reclaim(self):
         metrics = self._drain_metrics()
         pool = self._create_pool_with_metrics(metrics, max_tasks_in_flight=4)
 
-        # Sizer reclaim revives a draining actor: drain cancelled.
+        # Sizer reclaims a draining actor: drain cancelled.
         reclaimed = self._add_ready_actor(pool)
-        pool.begin_draining(reclaimed, reclaimable=True)
-        assert pool.reclaim_draining_actors(1) == 1
+        pool.begin_draining(reclaimed, reason=DrainReason.RESIZE)
+        assert pool.reclaim_draining_actors(limit=1) == 1
         assert metrics.count("cancelled") == 1
-        assert metrics.count("cancelled", "unknown", "reclaimed") == 1
-        assert pool.num_draining_actors() == 0
-
-        # A core restart of a draining actor that still owes work also
-        # cancels the drain (the actor comes back to serve it).
-        restarted = self._add_ready_actor(pool)
-        pool.on_task_submitted(restarted, _make_bundle(100))
-        pool.begin_draining(restarted, reclaimable=False)
-        with mock.patch.object(
-            ActorHandle, "_get_local_state", return_value=_ACTOR_STATE_RESTARTING
-        ):
-            pool.refresh_actor_state()
-        assert metrics.count("cancelled") == 2
-        assert metrics.count("cancelled", "unknown", "core_restart") == 1
-        assert metrics.count("started") == 2
+        assert metrics.count("cancelled", "resize", "reclaimed") == 1
         assert pool.num_draining_actors() == 0
         assert metrics.count("interrupted") == 0
 
@@ -753,20 +1274,30 @@ class TestExperimentalActorPool(unittest.TestCase):
         """Each drain entry point stamps its reason on the started counter,
         and the outcome inherits it."""
         cases = [
-            (lambda pool, actor: pool._try_remove_idle_actor(), "resize"),
             (
-                lambda pool, actor: pool._downscale_actor_by_id(
-                    pool.get_actor_logical_id(actor), reclaimable=True
+                lambda pool, actor: pool.scale(
+                    ScaleDownRequest.on_nodes(("node1",), force=True, reason="test")
                 ),
                 "resize",
             ),
             (
                 lambda pool, actor: pool._downscale_actor_by_id(
-                    pool.get_actor_logical_id(actor), reclaimable=False
+                    pool.get_actor_logical_id(actor), DrainReason.RESIZE
+                ),
+                "resize",
+            ),
+            (
+                lambda pool, actor: pool._downscale_actor_by_id(
+                    pool.get_actor_logical_id(actor), DrainReason.ALLOC_SHRINK
                 ),
                 "alloc_shrink",
             ),
-            (lambda pool, actor: pool.begin_draining(actor), "unknown"),
+            (
+                lambda pool, actor: pool.begin_draining(
+                    actor, reason=DrainReason.PREEMPTION
+                ),
+                "preemption",
+            ),
         ]
         for start_drain, expected_reason in cases:
             with self.subTest(expected_reason=expected_reason):
@@ -787,13 +1318,13 @@ class TestExperimentalActorPool(unittest.TestCase):
         """The ``num_*_actors`` views are served from the status histogram
         ``_status_counts``; after every lifecycle transition they must equal a
         brute-force scan of ``_running_actors``. IDLE means schedulable with
-        nothing in flight, so DRAINING and RESTARTING actors are never idle."""
+        nothing in flight, so DRAINING actors are never idle."""
 
         def oracle(pool: _ExperimentalActorPool) -> int:
             return sum(
                 1
                 for state in pool._running_actors.values()
-                if state.status not in (ActorStatus.DRAINING, ActorStatus.RESTARTING)
+                if state.status is not ActorStatus.DRAINING
                 and state.num_tasks_in_flight == 0
             )
 
@@ -805,9 +1336,7 @@ class TestExperimentalActorPool(unittest.TestCase):
             states = list(pool._running_actors.values())
             assert sum(pool._status_counts.values()) == len(states), label
             assert pool.num_draining_actors() == len(pool._draining_actors), label
-            assert pool.num_restarting_actors() == sum(
-                1 for st in states if st.status is ActorStatus.RESTARTING
-            ), label
+            assert pool.num_restarting_actors() == 0, label
             assert pool.num_active_actors() == sum(
                 1 for st in states if st.num_tasks_in_flight > 0
             ), label
@@ -836,23 +1365,10 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool.on_task_completed(actor1, b1)
         check(pool, 2, "actor1 drained")
 
-        # RESTARTING actors are not schedulable, so they leave the idle count
-        # and come back once ALIVE again.
-        with mock.patch.object(
-            ActorHandle, "_get_local_state", return_value=_ACTOR_STATE_RESTARTING
-        ):
-            pool.refresh_actor_state()
-        check(pool, 0, "both restarting")
-        with mock.patch.object(
-            ActorHandle, "_get_local_state", return_value=_ACTOR_STATE_ALIVE
-        ):
-            pool.refresh_actor_state()
-        check(pool, 2, "both recovered")
-
-        # Draining an idle actor, then reclaim revives it.
-        pool.begin_draining(actor1, reclaimable=True)
+        # Draining an idle actor, then reclaiming it.
+        pool.begin_draining(actor1, reason=DrainReason.RESIZE)
         check(pool, 1, "actor1 draining")
-        assert pool.reclaim_draining_actors(1) == 1
+        assert pool.reclaim_draining_actors(limit=1) == 1
         check(pool, 2, "actor1 reclaimed")
 
         # Draining an ACTIVE actor does not change the idle count, and a
@@ -860,13 +1376,13 @@ class TestExperimentalActorPool(unittest.TestCase):
         b3 = _make_bundle(100, node_id="node2")
         pool.on_task_submitted(actor2, b3)
         check(pool, 1, "actor2 active")
-        pool.begin_draining(actor2, reclaimable=True)
+        pool.begin_draining(actor2, reason=DrainReason.RESIZE)
         check(pool, 1, "actor2 draining while active")
         pool.on_task_completed(actor2, b3)
         check(pool, 1, "actor2 drained but draining")
 
         # Reclaiming the now-idle draining actor restores it.
-        assert pool.reclaim_draining_actors(1) == 1
+        assert pool.reclaim_draining_actors(limit=1) == 1
         check(pool, 2, "actor2 reclaimed")
 
         # Release of an idle actor decrements; release of an active actor
@@ -954,7 +1470,7 @@ class TestExperimentalActorPool(unittest.TestCase):
         # task completes.
         b6 = _make_bundle(100, node_id="node2")
         pool.on_task_submitted(actor2, b6)
-        pool.begin_draining(actor2, reclaimable=True)
+        pool.begin_draining(actor2, reason=DrainReason.RESIZE)
         check(pool, {"node2"}, "draining actor still active")
         pool.on_task_completed(actor2, b6)
         check(pool, set(), "draining actor drained")
@@ -1013,38 +1529,17 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool = self._create_pool(max_size=10)
         draining = self._add_ready_actor(pool, node_id="node1")
         self._add_ready_actor(pool, node_id="node1")
-        pool.begin_draining(draining, reclaimable=True)
+        pool.begin_draining(draining, reason=DrainReason.RESIZE)
 
         # Ask for 3 total: reclaim 2 (only 1 is reclaimable) + create 1.
         # NodeAffinitySchedulingStrategy validates hex node ids.
         target_node = ray.NodeID.from_random().hex()
         applied = pool.scale(
-            ExperimentalActorPoolScalingRequest(
-                delta=3,
-                num_to_reclaim=2,
-                target_nodes_to_scale_actors_on=(target_node,),
-                reason="test",
-            )
+            ScaleUpRequest.on_nodes((target_node,), num_to_reclaim=2, reason="test")
         )
         assert applied == 2
         assert pool.num_draining_actors() == 0
         assert pool.num_pending_actors() == 1
-
-    def test_refresh_disabled_still_reaps_dead_draining_actor(self):
-        """With RAY_DATA_REFRESH_ACTOR_STATE off, the pool skips the full
-        (expensive) per-actor refresh -- but draining actors must still be
-        observed, or a dead one holds its DRAINING slot and its node's
-        capacity accounting for the rest of the run."""
-        pool = self._create_pool()
-        actor = self._add_ready_actor(pool)
-        pool.begin_draining(actor, reclaimable=False)
-
-        with mock.patch.object(
-            pool_mod, "REFRESH_ACTOR_STATE", False
-        ), mock.patch.object(ActorHandle, "_get_local_state", return_value=None):
-            pool.refresh_actor_state()
-        assert actor not in pool._running_actors
-        assert pool.num_draining_actors() == 0
 
     def test_estimate_bytes_per_output_is_node_scoped(self):
         """The estimate only looks at the actors on the requested node (budgets
@@ -1084,6 +1579,7 @@ def _make_actor_op(
     ray_remote_args_fn=None,
     compute_strategy: Optional[ActorPoolStrategy] = None,
     generator_backpressure_disabled: bool = False,
+    is_read_op: bool = False,
 ) -> ExperimentalActorPoolMapOperator:
     """Build a real ExperimentalActorPoolMapOperator the way the planner does."""
     ctx = DataContext.get_current()
@@ -1100,7 +1596,16 @@ def _make_actor_op(
         ray_remote_args_fn=ray_remote_args_fn,
         name="Infer",
         generator_backpressure_disabled=generator_backpressure_disabled,
+        is_read_op=is_read_op,
     )
+
+
+@pytest.mark.parametrize("uses_fn", [False, True])
+def test_only_a_ray_remote_args_fn_mints_a_pg_per_actor(uses_fn):
+    """An op mints a PG per actor only when it has a ``ray_remote_args_fn``;
+    otherwise the sizer must place its actors itself."""
+    op = _make_actor_op({}, ray_remote_args_fn=(lambda: {}) if uses_fn else None)
+    assert op.placement_constraint().mints_pg_per_actor is uses_fn
 
 
 def test_system_output_bytes_limit_env_setting():
@@ -1300,14 +1805,56 @@ def test_wait_for_min_actors_aborts_on_stalled_startup(monkeypatch):
     assert clock["t"] < 30
 
 
-def test_create_task_context_clamps_block_size_to_configured_target(
-    restore_data_context,
+def test_create_task_context_ignores_budget_by_default(restore_data_context):
+    """By default a task's block size does not depend on its actor's budget,
+    so a lineage re-run on an actor with a different budget cuts the same
+    blocks as the original task."""
+    restore_data_context.target_max_block_size = 10 * MiB
+    op = _make_actor_op({"num_cpus": 1})
+    with mock.patch.object(op.actor_pool, "output_bytes_limit") as output_limit:
+        ctx = op._create_task_context(mock.Mock(name="actor"))
+    output_limit.assert_not_called()
+    assert ctx.target_max_block_size_override == op.target_max_block_size_override
+
+
+@pytest.mark.parametrize(
+    "budget_sizing, lineage_enabled, warns",
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_start_warns_on_budget_block_sizing_with_lineage(
+    monkeypatch, budget_sizing, lineage_enabled, warns
 ):
-    """``_create_task_context`` sizes blocks as
+    """Budget-based block sizing can cut a reconstructed task's rows into
+    different blocks than the original, so starting with it while lineage
+    reconstruction is on logs a warning."""
+    monkeypatch.setattr(op_mod, "BUDGET_BASED_BLOCK_SIZING", budget_sizing)
+    monkeypatch.setattr(op_mod, "log_once", lambda _key: True)
+    logger = mock.Mock()
+    monkeypatch.setattr(op_mod, "logger", logger)
+    op = _make_actor_op({"num_cpus": 1})
+    with (
+        mock.patch.object(op.actor_pool, "set_resource_bank"),
+        mock.patch.object(op_mod.ActorPoolMapOperator, "start"),
+    ):
+        op.start(
+            mock.Mock(),
+            mock.Mock(),
+            mock.Mock() if lineage_enabled else None,
+            resource_bank=mock.Mock(),
+        )
+    warnings = " ".join(str(c.args) for c in logger.warning.call_args_list)
+    assert ("BUDGET_BASED_BLOCK_SIZING" in warnings) == warns
+
+
+def test_create_task_context_clamps_block_size_to_configured_target(
+    restore_data_context, monkeypatch
+):
+    """With budget-based sizing on, ``_create_task_context`` sizes blocks as
     ``min(output_limit * ratio, configured target)``: the actor's output
     budget may shrink the target block size, but must not raise it above the
     configured DataContext / op override.
     """
+    monkeypatch.setattr(op_mod, "BUDGET_BASED_BLOCK_SIZING", True)
     configured = 10 * MiB
     restore_data_context.target_max_block_size = configured
     op = _make_actor_op({"num_cpus": 1})
@@ -1424,46 +1971,142 @@ def test_unsupported_config_error_redacts_runtime_env_env_vars():
     assert runtime_env["env_vars"]["API_TOKEN"] == "hunter2"
 
 
-def test_node_active_counter_follows_actor_relocation():
-    # Regression: the active-actor counter is keyed by actor_location, which
-    # changes when Ray core restarts the actor on another node. Decrementing
-    # the completion-time location raised KeyError (and leaked the dispatch
-    # node's count). _relocate_actor is the only writer of actor_location and
-    # must move the count with it, so the paired decrement finds the node
-    # that was incremented.
-    from ray.data._internal.experimental.execution.operators.actor_pool_models import (  # noqa: E501
-        _ExperimentalActorState,
+def test_actors_are_never_restarted_by_ray_core():
+    """Ray core never restarts actor-only actors (``max_restarts=0``): a dead
+    actor is replaced by the sizer and its work redone by Ray Data lineage
+    recovery. Core still retries tasks on a live actor, so
+    ``max_task_retries`` stays on unless the user set it. A
+    ``ray_remote_args_fn`` cannot turn restarts back on."""
+    op = _make_actor_op({"num_cpus": 1})
+    merged = op._merge_ray_remote_args()
+    assert merged["max_restarts"] == 0
+    assert merged["max_task_retries"] == -1
+
+    user_retries = _make_actor_op({"num_cpus": 1, "max_task_retries": 2})
+    assert user_retries._merge_ray_remote_args()["max_task_retries"] == 2
+
+    fn_restarts = _make_actor_op(
+        {"num_cpus": 1},
+        ray_remote_args_fn=lambda: {
+            "scheduling_strategy": PlacementGroupSchedulingStrategy(
+                placement_group=cast(PlacementGroup, object())
+            ),
+            "max_restarts": -1,
+        },
+    )
+    with pytest.raises(NotImplementedError, match="max_restarts"):
+        fn_restarts._merge_ray_remote_args()
+
+
+def test_init_death_budget_counts_only_init_failures(restore_data_context):
+    """``max_consecutive_actor_init_deaths`` is charged only when the actor's
+    ``__init__`` raised (a broken UDF). A process or node lost while starting
+    is not charged: the sizer just re-places the actor."""
+    restore_data_context.max_consecutive_actor_init_deaths = 0
+    op = _make_actor_op({"num_cpus": 1})
+
+    lost = ray.exceptions.RayActorError(actor_init_failed=False)
+    op._on_actor_init_death(lost)
+    assert op._consecutive_actor_init_deaths == 0
+
+    broken_udf = ray.exceptions.RayActorError(actor_init_failed=True)
+    with pytest.raises(ray.exceptions.RayActorError):
+        op._on_actor_init_death(broken_udf)
+
+
+def test_dead_actor_is_released_before_its_task_is_reversed():
+    """A draining actor that dies on its last task must record its drain as
+    interrupted: the pool decides that from the tasks still in flight, so the
+    actor is released before the finished task's in-flight count is reversed."""
+    op = _make_actor_op({"num_cpus": 1})
+    calls = mock.Mock()
+    pool = mock.create_autospec(_ExperimentalActorPool, instance=True)
+    pool.release_dead_actor.side_effect = lambda actor: calls("release")
+    pool.on_task_completed.side_effect = lambda actor, input_bundle: calls("complete")
+    op._actor_pool = pool
+    op._resource_bank = mock.Mock()
+    op._task_ray_id[0] = ray.TaskID.nil()
+
+    op._on_task_done(
+        _make_bundle(100),
+        task_index=0,
+        exception=ray.exceptions.RayActorError(),
+        actor_to_return=mock.Mock(name="actor"),
     )
 
-    pool = cast(Any, object.__new__(_ExperimentalActorPool))
-    pool._node_to_active_actor_count = {}
-    pool.committed_usage_by_node = {}
-    pool._actor_resource_usage = {}
-    pool._node_to_actor_states = {}
-    state = _ExperimentalActorState(
-        logical_id="la-1",
-        num_tasks_in_flight=1,
-        num_input_bytes_in_flight=0,
-        actor_location="nodeA",
-        max_num_outputs=float("inf"),
-        max_num_output_bytes=float("inf"),
-        max_tasks_in_flight=4,
-        latest_task_submission_ts=0.0,
-        status=ActorStatus.ACTIVE,
+    assert [c.args[0] for c in calls.call_args_list] == ["release", "complete"]
+
+
+def test_dead_actor_is_released_when_reconstruction_could_not_start():
+    """When lineage reconstruction can't start, the task is aborted with a
+    ``LineageReconstructionError`` wrapping the actor's death; the dead actor
+    is still released at once, so nothing else is dispatched to it."""
+    op = _make_actor_op({"num_cpus": 1})
+    pool = mock.create_autospec(_ExperimentalActorPool, instance=True)
+    op._actor_pool = pool
+    op._resource_bank = mock.Mock()
+    op._task_ray_id[0] = ray.TaskID.nil()
+    actor = mock.Mock(name="actor")
+
+    op._on_task_done(
+        _make_bundle(100),
+        task_index=0,
+        exception=LineageReconstructionError(
+            ray.exceptions.RayActorError(), "reconstruction is disabled"
+        ),
+        actor_to_return=actor,
     )
 
-    pool._mark_node_actor_active(state)
-    assert pool._node_to_active_actor_count == {"nodeA": 1}
+    pool.release_dead_actor.assert_called_once_with(actor)
 
-    # Actor restarts elsewhere while its task is still in flight: the count
-    # moves with it.
-    pool._relocate_actor(cast(ActorHandle, object()), state, "nodeB")
-    assert pool._node_to_active_actor_count == {"nodeB": 1}
 
-    # The completion-time decrement hits nodeB, not nodeA.
-    state.num_tasks_in_flight = 0
-    pool._mark_node_actor_inactive(state)
-    assert pool._node_to_active_actor_count == {}
+def test_init_death_budget_counts_runtime_env_failures(restore_data_context):
+    """A runtime_env that can't be set up (a bad pip package, a typo) fails
+    every replacement too, so it is charged like a broken ``__init__``. It
+    surfaces as ``RuntimeEnvSetupError``, which is not a ``RayActorError``."""
+    restore_data_context.max_consecutive_actor_init_deaths = 0
+    op = _make_actor_op({"num_cpus": 1})
+
+    with pytest.raises(ray.exceptions.RuntimeEnvSetupError):
+        op._on_actor_init_death(ray.exceptions.RuntimeEnvSetupError("bad pip"))
+
+
+def test_data_default_scheduling_strategy_never_reaches_actors():
+    """Under the actor-only backend the sizer owns placement, so Ray Data's own
+    default ``scheduling_strategy`` ("SPREAD", stamped by read_api on every
+    read) must never reach ``ray.remote`` -- neither on a sizer-targeted
+    creation nor on an untargeted one.
+    """
+    op = _make_actor_op(
+        {"num_cpus": 1, "scheduling_strategy": "SPREAD"}, is_read_op=True
+    )
+    assert op._user_set_ray_remote_args["scheduling_strategy"] == "SPREAD"
+    assert "scheduling_strategy" not in op._ray_remote_args
+    op.validate_ray_remote_args()  # Data's own stamp on a read: not rejected
+    # Untargeted creation: nothing leaks through.
+    assert "scheduling_strategy" not in op._merge_ray_remote_args()
+    # Sizer-targeted creation: the resolved placement is what ray.remote sees.
+    pin = NodeAffinitySchedulingStrategy(node_id="ab" * 28, soft=False)
+    assert (
+        op._merge_ray_remote_args(scheduling_strategy=pin)["scheduling_strategy"] is pin
+    )
+
+
+@pytest.mark.parametrize("strategy", ["SPREAD", "DEFAULT", "PACK"])
+def test_user_scheduling_strategy_string_is_rejected(strategy):
+    """The same string on a non-read op can only have come from the user, and
+    this backend does not honor it -- so say so instead of ignoring it."""
+    op = _make_actor_op({"num_cpus": 1, "scheduling_strategy": strategy})
+    with pytest.raises(NotImplementedError, match="scheduling_strategy"):
+        op.validate_ray_remote_args()
+
+
+def test_user_custom_scheduling_strategy_is_rejected():
+    custom = NodeLabelSchedulingStrategy(hard={"k": In("v")})
+    user_op = _make_actor_op({"num_cpus": 1, "scheduling_strategy": custom})
+    assert user_op._user_set_ray_remote_args["scheduling_strategy"] is custom
+    with pytest.raises(NotImplementedError, match="scheduling_strategy"):
+        user_op.validate_ray_remote_args()
 
 
 def test_is_output_backpressured_counts_blocked_tasks_not_actors():
@@ -1515,14 +2158,14 @@ def test_expired_pending_actor_is_released_and_killed(monkeypatch):
     pool._pending_actors = {ref: actor}
     pool._pending_actor_info = {
         ref: _PendingActorInfo(
-            logical_id="la-1", target_node_id="nodeA", created_at=1000.0
+            actor_id="la-1", target_node_id="nodeA", created_at=1000.0
         )
     }
     pool._actor_resource_usage = {actor: usage}
     pool._actor_resource_requests = {actor: {"CPU": 1, "GPU": 1}}
     pool._total_usage = usage
-    pool._pending_or_restarting_usage = usage
-    pool._actor_to_logical_id = {actor: "la-1"}
+    pool._pending_usage = usage
+    pool._actor_to_id = {actor: "la-1"}
     removed_committed = []
     pool._remove_committed_usage = lambda node, u: removed_committed.append((node, u))
 
@@ -1536,9 +2179,9 @@ def test_expired_pending_actor_is_released_and_killed(monkeypatch):
     assert killed == [actor]
     assert removed_committed == [("nodeA", usage)]
     assert pool._total_usage.cpu == 0
-    assert pool._pending_or_restarting_usage.cpu == 0
-    assert actor not in pool._actor_to_logical_id
-    assert pool.get_resource_requests() == []
+    assert not pool.get_resource_requests()
+    assert pool._pending_usage.cpu == 0
+    assert actor not in pool._actor_to_id
 
 
 def test_input_queue_bytes_by_node_tracks_queued_bundles():
@@ -1568,7 +2211,7 @@ def test_backpressure_progress_str_reports_blocked_share():
     op.output_backpressured_actors = lambda: (2, 5)
 
     class _Pool:
-        def current_size(self):
+        def total_size(self):
             return 5
 
     with mock.patch.object(
@@ -1598,7 +2241,7 @@ def test_backpressure_progress_str_reads_write_through_cache():
     )
 
     class _Pool:
-        def current_size(self):
+        def total_size(self):
             return 5
 
     with mock.patch.object(
@@ -1636,18 +2279,17 @@ def test_exact_resource_requests_lifecycle(pool_cls, removal, monkeypatch):
     pool.set_resource_bank(_RecordingResourceBank())
     if isinstance(pool, pool_mod._NodeAwareExperimentalActorPool):
         pool._get_draining_nodes = lambda: {}
-        pool._get_actor_locations = lambda ids: {}
     actor, ready_ref = mock.Mock(), mock.Mock()
     request = {"CPU": 1, "GPU": 0.5, "custom": 2}
     assert pool.get_resource_requests() == []
     # Mirrors the operator callback, which records before _add_pending_actor.
     pool.record_resource_request(actor, request)
-    pool._actor_to_logical_id[actor] = "actor1"
+    pool._actor_to_id[actor] = "actor1"
     pool._add_pending_actor(actor, ready_ref, ExecutionResources(cpu=1, gpu=0.5))
     assert pool.get_resource_requests() == [request]
     monkeypatch.setattr(ray, "kill", mock.Mock())
     if removal == "pending":
-        assert pool._try_remove_pending_actor()
+        assert pool._downscale_actor_by_id("actor1", pool_mod.DrainReason.RESIZE)
     elif removal == "all_pending":
         pool._release_pending_actors(force=True)
     elif removal == "expired":
@@ -1669,6 +2311,35 @@ def test_exact_resource_requests_lifecycle(pool_cls, removal, monkeypatch):
         else:
             pool._release_running_actor(actor)
     assert pool.get_resource_requests() == []
+
+
+def test_output_backpressured_actors_counts_serving_actors_only():
+    """``blocked`` and ``running`` cover the same actors: a draining or
+    restarting actor with an exhausted budget is not a stuck serving actor,
+    so it must not make ``blocked == running`` while a serving actor still
+    has budget."""
+    from types import SimpleNamespace
+
+    exhausted = {"draining", "restarting", "stuck"}
+    states = {
+        "free": SimpleNamespace(status=ActorStatus.ACTIVE),
+        "stuck": SimpleNamespace(status=ActorStatus.IDLE),
+        "draining": SimpleNamespace(status=ActorStatus.DRAINING),
+        "restarting": SimpleNamespace(status=ActorStatus.RESTARTING),
+    }
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    # ``running`` excludes draining and restarting actors.
+    op.get_actor_info = lambda: SimpleNamespace(running=2, pending=0)
+    op._actor_pull_budget = lambda actor_id: TaskPullRequest(
+        bytes_to_read=0 if actor_id in exhausted else 1,
+        blocks_to_read=0 if actor_id in exhausted else 1,
+    )
+    pool = SimpleNamespace(alive_actor_states_by_node=lambda: {"n1": states})
+
+    with mock.patch.object(
+        ExperimentalActorPoolMapOperator, "actor_pool", property(lambda self: pool)
+    ):
+        assert op.output_backpressured_actors() == (1, 2)
 
 
 if __name__ == "__main__":

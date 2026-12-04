@@ -39,6 +39,9 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.pushdown import SupportsLimitPushdown
+from ray.data._internal.execution.operators.map_operator import (
+    get_safe_default_logical_memory,
+)
 from ray.data._internal.logical.operators import ListFiles, ReadFiles
 from ray.data.context import DataContext
 from ray.data.datasource import FileShuffleConfig
@@ -993,6 +996,49 @@ def _write_row_groups(path, *, num_files, rows_per_file, row_group_size):
         )
 
 
+@pytest.fixture
+def tag_task_memory():
+    """A block udf adding the ``memory`` its read task was assigned as a column."""
+
+    def tag_memory(table):
+        # The planner probes the udf on the driver, where nothing is assigned.
+        try:
+            memory = ray.get_runtime_context().get_assigned_resources().get("memory")
+        except AssertionError:
+            memory = None
+        return table.append_column(
+            "memory", pa.array([memory] * len(table), type=pa.float64())
+        )
+
+    return tag_memory
+
+
+def test_read_task_requests_its_bin_estimate(
+    tmp_path, restore_ctx, monkeypatch, tag_task_memory
+):
+    """Each read task requests its bin's estimate as memory, below the safe default
+    it requested before; with a one-byte cap every row group is its own bin."""
+    _write_row_groups(tmp_path, num_files=2, rows_per_file=400, row_group_size=100)
+    monkeypatch.setenv("RAY_DATA_PARQUET_BIN_PACKING_BYTES", "1")
+    restore_ctx.use_datasource_v2 = True
+
+    ds = ray.data.read_parquet(str(tmp_path), _block_udf=tag_task_memory)
+    memory = [row["memory"] for row in ds.take_all()]
+    assert len(memory) == 800
+    safe_default = get_safe_default_logical_memory({"num_cpus": 1})
+    assert all(m is not None and 0 < m < safe_default for m in memory)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_task_memory_estimate_disabled(tmp_path, datasource_v2, tag_task_memory):
+    """With the flag off, a read task requests no memory."""
+    _write_row_groups(tmp_path, num_files=1, rows_per_file=100, row_group_size=100)
+    DataContext.get_current().read_task_memory_estimate_enabled = False
+
+    ds = ray.data.read_parquet(str(tmp_path), _block_udf=tag_task_memory)
+    assert [row["memory"] for row in ds.take_all()] == [None] * 100
+
+
 def _optimized_count_plan(ds):
     """The plan ``Dataset.count()`` executes, without executing it.
 
@@ -1049,6 +1095,58 @@ def test_count_pushdown_replaces_footer_indexer(tmp_path, restore_ctx):
     # indexer through before.
     assert type(list_files_op.file_indexer) is NonSamplingFileIndexer
     assert list_files_op.file_partitioner is None
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_count_pushdown_preserves_environment_and_placement(
+    tmp_path, ray_start_cluster, shutdown_only, datasource_v2
+):
+    from ray.data._internal.logical.operators.map_operator import MapBatches
+    from ray.util.placement_group import placement_group, remove_placement_group
+    from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+    ray.shutdown()
+    cluster = ray_start_cluster
+    cluster.add_node(num_cpus=0, object_store_memory=100_000_000, labels={"z": "1"})
+    cluster.add_node(num_cpus=2, object_store_memory=100_000_000)
+    cluster.wait_for_nodes()
+    ray.init(address=cluster.address)
+    driver_pid = os.getpid()
+
+    class TargetNodeHandler(FSSpecHandler):
+        def open_input_file(self, path):
+            if os.getpid() != driver_pid:
+                assert os.environ.get("COUNT_TEST") == "1"
+            return super().open_input_file(path)
+
+    _write(tmp_path / "data.parquet", pa.table({"a": [1, 2, 3]}))
+    path = str(tmp_path)
+    fs = PyFileSystem(TargetNodeHandler(fsspec.filesystem("file")))
+    env = {"env_vars": {"COUNT_TEST": "1"}}
+    pg = placement_group([{"CPU": 0.1}])
+    try:
+        ray.get(pg.ready(), timeout=20)
+        strategy = PlacementGroupSchedulingStrategy(pg, placement_group_bundle_index=0)
+        fallback = [{"label_selector": {"z": "1"}}]
+        location = {"label_selector": {"z": "missing"}, "fallback_strategy": fallback}
+        datasets = []
+        for cpu_args, expected_cpus, options in (
+            ({}, 0.5, {"scheduling_strategy": "SPREAD"}),
+            ({"num_cpus": None}, 0, location),
+            ({"num_cpus": 0.1}, 0.1, {"scheduling_strategy": strategy}),
+            ({"num_cpus": 1}, 0.5, {"scheduling_strategy": "SPREAD"}),
+        ):
+            opts = {**options, **cpu_args, "num_gpus": 1, "runtime_env": env}
+            dataset = ray.data.read_parquet(path, filesystem=fs, ray_remote_args=opts)
+            count_op = _optimized_count_plan(dataset).dag
+            assert isinstance(count_op, MapBatches)
+            expected = {**opts, "num_cpus": expected_cpus}
+            del expected["num_gpus"]
+            assert count_op.ray_remote_args == expected
+            datasets.append(dataset)
+        assert [dataset.count() for dataset in datasets[1:3]] == [3, 3]
+    finally:
+        remove_placement_group(pg)
 
 
 @pytest.mark.parametrize(

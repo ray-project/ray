@@ -18,7 +18,6 @@ from typing import (
 )
 
 import gymnasium as gym
-import tree
 from packaging import version
 from typing_extensions import Self
 
@@ -49,7 +48,7 @@ from ray.rllib.offline.input_reader import InputReader
 from ray.rllib.offline.io_context import IOContext
 from ray.rllib.policy.policy import Policy, PolicySpec
 from ray.rllib.policy.sample_batch import DEFAULT_POLICY_ID
-from ray.rllib.utils import deep_update, force_list, merge_dicts
+from ray.rllib.utils import deep_update, force_list, merge_dicts, tree
 from ray.rllib.utils.annotations import (
     OldAPIStack,
     OverrideToImplementCustomLogic_CallToSuperRecommended,
