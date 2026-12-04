@@ -701,8 +701,9 @@ def get_address_for_submission_client(address: Optional[str]) -> str:
     If None, it will try to auto-detect a running Ray instance, or look
     for local GCS process.
 
-    `address` is always overridden by the RAY_ADDRESS environment
-    variable, just like the `address` argument in `ray.init()`.
+    The environment variables only supply a default, like the `address`
+    argument in `ray.init()`: an explicitly passed `address` wins over
+    RAY_API_SERVER_ADDRESS, which wins over RAY_ADDRESS.
 
     Args:
         address: Ray cluster bootstrap address or Ray Client address.
@@ -711,15 +712,18 @@ def get_address_for_submission_client(address: Optional[str]) -> str:
     Returns:
         API server HTTP URL, e.g. "http://<head-node-ip>:8265".
     """
-    if api_server_address := os.environ.get(
-        ray_constants.RAY_API_SERVER_ADDRESS_ENVIRONMENT_VARIABLE
-    ):
-        address = api_server_address
-        logger.debug(f"Using RAY_API_SERVER_ADDRESS={address}")
-    # Fall back to RAY_ADDRESS if RAY_API_SERVER_ADDRESS not set
-    elif ray_address := os.environ.get(ray_constants.RAY_ADDRESS_ENVIRONMENT_VARIABLE):
-        address = ray_address
-        logger.debug(f"Using RAY_ADDRESS={address}")
+    if address is None or address == "auto":
+        if api_server_address := os.environ.get(
+            ray_constants.RAY_API_SERVER_ADDRESS_ENVIRONMENT_VARIABLE
+        ):
+            address = api_server_address
+            logger.debug(f"Using RAY_API_SERVER_ADDRESS={address}")
+        # Fall back to RAY_ADDRESS if RAY_API_SERVER_ADDRESS not set
+        elif ray_address := os.environ.get(
+            ray_constants.RAY_ADDRESS_ENVIRONMENT_VARIABLE
+        ):
+            address = ray_address
+            logger.debug(f"Using RAY_ADDRESS={address}")
 
     if address and "://" in address:
         module_string, _ = split_address(address)

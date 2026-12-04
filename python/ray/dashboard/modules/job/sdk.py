@@ -45,8 +45,10 @@ class JobSubmissionClient(SubmissionClient):
             In case (1) it must be specified as an address that can be passed to
             ray.init(), e.g. a Ray Client address (ray://<head_node_host>:10001),
             or "auto", or "localhost:<port>". If unspecified, will try to connect to
-            a running local Ray cluster. This argument is always overridden by the
-            RAY_API_SERVER_ADDRESS or RAY_ADDRESS environment variable.
+            a running local Ray cluster. When this argument is unspecified or
+            "auto", the RAY_API_SERVER_ADDRESS environment variable is used if
+            set, falling back to RAY_ADDRESS; an explicitly passed address takes
+            precedence over both.
         create_cluster_if_needed: Indicates whether the cluster at the specified
             address needs to already be running. Ray doesn't start a cluster
             before interacting with jobs, but third-party job managers may do so.
