@@ -39,8 +39,8 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     OpTask,
     TaskPullRequest,
     Waitable,
+    is_actor_death,
     is_data_lineage_recoverable_error,
-    is_own_actor_death,
 )
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
@@ -64,6 +64,7 @@ from ray.exceptions import (
     ObjectLostError,
     OutOfMemoryError,
     RayActorError,
+    RayTaskError,
     UserCodeException,
 )
 
@@ -798,14 +799,32 @@ def _reconstruct_lost_object(
             None,
         )
 
+    def own_input_is_intact() -> bool:
+        """Whether the failed task can re-run on its own input.
+
+        True when the task's own actor or worker died: its input is fine. False
+        when an input's producer died: the input holds that error, so re-running
+        on it fails the same way forever, and reconstruction must regenerate
+        the input instead.
+        """
+        # A task on an actor: its input is intact iff the actor that died is
+        # this task's own, not an input's producer (see ``is_actor_death``).
+        if task.actor_id is not None:
+            return is_actor_death(
+                error=lost_error,
+                actor_id=task.actor_id,
+            )
+        # A task not on an actor (the classic backend's task pool): only an
+        # OOM kill of its own worker leaves the input intact. Core raises that
+        # ``OutOfMemoryError`` plainly; a wrapped one came from an input.
+        return isinstance(lost_error, OutOfMemoryError) and not isinstance(
+            lost_error, RayTaskError
+        )
+
     def available_input(lineage_task_id: "LineageTaskId") -> Optional[RefBundle]:
-        # A lost object may be the failed task's own input, so that input is
-        # trusted only when the task's own actor died. When an input's producer
-        # died instead (``RayTaskError(ActorDiedError)``), the input holds the
-        # error and re-running on it fails forever (see ``is_own_actor_death``).
-        if lineage_task_id == task.lineage_task_id and not is_own_actor_death(
-            lost_error, task.actor_id
-        ):
+        # Reconstruction re-runs the failed task on its own input only if that
+        # input is intact; otherwise it walks up to the input's producers.
+        if lineage_task_id == task.lineage_task_id and not own_input_is_intact():
             return None
         op = owning_op(lineage_task_id)
         return op.available_task_inputs(lineage_task_id) if op else None

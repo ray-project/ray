@@ -722,11 +722,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         task_resource_request: Optional[Dict[str, float]] = None,
         actor_id: Optional[str] = None,
     ):
-        """Submit a new data-handling task.
-
-        ``actor_id`` is the hex ID of the actor the task runs on, or None for a
-        task not run on an actor; see ``DataOpTask``.
-        """
+        """Submit a new data-handling task."""
         # TODO(hchen):
         # 1. Move this to the base PhyscialOperator class.
         # 2. This method should only take a block-processing function as input,
