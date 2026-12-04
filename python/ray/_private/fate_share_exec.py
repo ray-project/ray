@@ -1,6 +1,6 @@
-"""Exec a command that the kernel kills when the process that spawned it dies.
+"""Exec a command that shares the spawning thread's lifetime on Linux.
 
-Usage: python -I -S fate_share_exec.py <parent pid> <command> [args...]
+Usage: python -I -S fate_share_exec.py <parent pid> <parent tid> <command> [args...]
 """
 import ctypes
 import os
@@ -15,7 +15,11 @@ if __name__ == "__main__":
     prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
     if prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
-    # A parent that died before the prctl took effect will never send it.
-    if os.getppid() != int(sys.argv[1]):
+    # PDEATHSIG follows the creating thread. If it died before prctl, the child
+    # may have been reparented to another thread with the same process PID.
+    parent_pid, parent_tid = int(sys.argv[1]), int(sys.argv[2])
+    if os.getppid() != parent_pid or not os.path.exists(
+        f"/proc/{parent_pid}/task/{parent_tid}"
+    ):
         sys.exit(1)
-    os.execvp(sys.argv[2], sys.argv[2:])
+    os.execvp(sys.argv[3], sys.argv[3:])
