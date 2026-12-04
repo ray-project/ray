@@ -1,12 +1,7 @@
 import functools
 import logging
-from collections import deque
-from typing import Optional
 
-from ray.data._internal.datasource_v2.interfaces.file_manifest import (
-    ChunkMetadata,
-    FileManifest,
-)
+from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     FilePartitioner,
     PartitionHints,
@@ -19,17 +14,33 @@ from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
 
-_MAX_UNKNOWN_FILES_PER_PARTITION = 64
-_ManifestRow = tuple[str, Optional[int], Optional[ChunkMetadata]]
+_DEFAULT_UNKNOWN_FILE_SIZE_BYTES = 64 * 1024**2
 
 
 class RoundRobinPartitioner(FilePartitioner):
-    """Group files with estimated in-memory sizes into weighted round-robin buckets.
+    """Partitions input paths into blocks based on the in-memory size of files.
 
-    Files without a size estimate start in batches of one. Each full batch
-    doubles the next batch size up to 64 files. Each input manifest emits its
-    remaining unknown files so reads can start while listing continues.
-    A single bucket groups only consecutive unknown files to preserve order.
+    This partitioning ensures read tasks effectively utilize the cluster and
+    produce appropriately-sized blocks
+
+    **Steps:**
+        1. Initialize empty buckets.
+        2. Iterate through input blocks and add paths to buckets. For each path:
+            - If the current bucket falls below `min_bucket_size`, add the path and don't move
+              to the next bucket.
+            - If the current bucket exceeds `min_bucket_size` but not `max_bucket_size`,
+              add the path and move to the next bucket.
+            - If the current bucket exceeds `max_bucket_size`, yield the paths as a block, clear
+              the bucket, and move to the next bucket.
+        3. Yield any remaining paths in the buckets as blocks.
+
+    An individual file can exceed the maximum, and a final bucket can be
+    smaller than the minimum. A read that preserves order uses one bucket.
+    Multiple buckets can reorder the input files.
+
+    When a decoded size estimate is missing, use the datasource's
+    ``default_unknown_file_size_bytes`` (64 MiB by default). An explicit
+    ``DataContext.unknown_file_size_estimate_bytes`` takes precedence.
     """
 
     def __init__(
@@ -37,11 +48,18 @@ class RoundRobinPartitioner(FilePartitioner):
         in_memory_size_estimator: InMemorySizeEstimator,
         *,
         hints: PartitionHints,
+        default_unknown_file_size_bytes: int = _DEFAULT_UNKNOWN_FILE_SIZE_BYTES,
     ):
         self._in_memory_size_estimator = in_memory_size_estimator
+        fallback = hints.unknown_file_size_estimate_bytes
+        if fallback is None:
+            fallback = default_unknown_file_size_bytes
+        if not isinstance(fallback, int) or isinstance(fallback, bool) or fallback <= 0:
+            raise ValueError(
+                "The unknown file size estimate must be a positive integer"
+            )
+        self._unknown_file_size_estimate_bytes = fallback
         self._hints = hints
-        self._ready: deque[list[_ManifestRow]] = deque()
-        self._unknown_batch_size = 1
 
     @functools.cached_property
     def _partitioner(self) -> WeightedRoundRobinPartitioner:
@@ -49,7 +67,7 @@ class RoundRobinPartitioner(FilePartitioner):
         # execution options rather than those current when the read was created.
         preserve_order = DataContext.get_current().execution_options.preserve_order
         # One bucket fills in listing order; several deal files round-robin.
-        return WeightedRoundRobinPartitioner[_ManifestRow](
+        return WeightedRoundRobinPartitioner(
             min_bucket_size=self._hints.min_bucket_size,
             max_bucket_size=self._hints.max_bucket_size,
             num_buckets=1 if preserve_order else self._hints.num_buckets,
@@ -64,55 +82,35 @@ class RoundRobinPartitioner(FilePartitioner):
         in_memory_size_estimates = (
             self._in_memory_size_estimator.estimate_in_memory_sizes(input_manifest)
         )
-        single_bucket = self.num_buckets == 1
-        unknown_files: list[_ManifestRow] = []
-        for path, size, chunk_metadata, estimate in zip(
+        for (
+            file_path,
+            file_size,
+            file_chunk_metadata,
+            in_memory_size_estimate,
+        ) in zip(
             input_manifest.paths,
             input_manifest.file_sizes,
             input_manifest.file_chunk_metadatas,
             in_memory_size_estimates,
         ):
-            row = (path, size, chunk_metadata)
-            # A missing estimate can be None or NaN.
-            if estimate is None or estimate != estimate:
-                if single_bucket and not unknown_files:
-                    # Any buffered known files precede this unknown batch.
-                    self._partitioner.finalize()
-                unknown_files.append(row)
-                if len(unknown_files) == self._unknown_batch_size:
-                    self._queue_unknown_batch(unknown_files)
-                    unknown_files = []
-                    self._unknown_batch_size = min(
-                        2 * self._unknown_batch_size, _MAX_UNKNOWN_FILES_PER_PARTITION
-                    )
-            else:
-                if unknown_files and single_bucket:
-                    self._queue_unknown_batch(unknown_files)
-                    unknown_files = []
-                self._partitioner.add_item(row, estimate)
-
-        # Let reads start even if the next listing manifest is delayed.
-        if unknown_files:
-            self._queue_unknown_batch(unknown_files)
-
-    def _queue_unknown_batch(self, files: list[_ManifestRow]) -> None:
-        # Weighted partitions already emitted precede this batch. Later ones
-        # stay in the weighted partitioner until the next batch or are read directly.
-        while self._partitioner.has_partition():
-            self._ready.append(self._partitioner.next_partition())
-        self._ready.append(files)
+            # A file of unknown size has a ``NaN`` (or ``None``) estimate.
+            self._partitioner.add_item(
+                (file_path, file_size, file_chunk_metadata),
+                self._unknown_file_size_estimate_bytes
+                if in_memory_size_estimate is None
+                or in_memory_size_estimate != in_memory_size_estimate
+                else in_memory_size_estimate,
+            )
 
     def has_partition(self) -> bool:
-        return bool(self._ready) or self._partitioner.has_partition()
+        return self._partitioner.has_partition()
 
     @property
     def num_buckets(self) -> int:
         return self._partitioner.num_buckets
 
     def next_partition(self) -> FileManifest:
-        partition = (
-            self._ready.popleft() if self._ready else self._partitioner.next_partition()
-        )
+        partition = self._partitioner.next_partition()
         paths, file_sizes, file_chunk_metadatas = zip(*partition)
         return FileManifest.construct_manifest(
             paths=list(paths),

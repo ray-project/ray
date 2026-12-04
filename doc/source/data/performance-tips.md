@@ -204,6 +204,20 @@ Operator 1 ReadCSV->Map(<lambda>): 1 tasks executed, 1 blocks produced in 0.01s
 ...
 ```
 
+### Estimate the size of files with missing metadata
+
+V2 readers that use round-robin partitioning group files by their estimated decoded
+size. If an estimate is missing, the reader uses 64 MiB per file unless the
+datasource supplies its own default. A larger estimate generally puts fewer files
+in each read task. To override the estimate, set a positive number of bytes before
+creating the Dataset. This example uses 8 MiB for files without a size estimate.
+
+```python
+from ray.data import DataContext
+
+DataContext.get_current().unknown_file_size_estimate_bytes = 8 * 1024**2
+```
+
 (tuning_read_resources)=
 
 ### Tune read resources
