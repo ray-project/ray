@@ -283,15 +283,24 @@ class PushBasedDataIterator(DataIterator):
         # Ray otherwise loads only when a dataset has a checkpoint config.
         from ray.data._internal.iterator.push_split_batch_iterator import (
             _MaterializedBatchIterator,
+            _MaterializedCheckpointingBatchIterator,
         )
 
-        batch_iterator = _MaterializedBatchIterator(
-            self._iter_blocks(),
-            checkpointer=self._checkpointer,
-            stats=self._iter_stats,
-            dataset_tags=dataset_tags,
-            **batch_iterator_kwargs,
-        )
+        if self._checkpointer is not None:
+            batch_iterator = _MaterializedCheckpointingBatchIterator(
+                self._iter_blocks(),
+                checkpointer=self._checkpointer,
+                stats=self._iter_stats,
+                dataset_tags=dataset_tags,
+                **batch_iterator_kwargs,
+            )
+        else:
+            batch_iterator = _MaterializedBatchIterator(
+                self._iter_blocks(),
+                stats=self._iter_stats,
+                dataset_tags=dataset_tags,
+                **batch_iterator_kwargs,
+            )
         return _BatchSource(batch_iterator, self._iter_stats, None, dataset_tags)
 
     def _iter_blocks(self) -> Iterator[ResolvedBlock]:
