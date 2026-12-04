@@ -14,6 +14,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import (
+    TYPE_CHECKING,
     Dict,
     Iterable,
     Iterator,
@@ -54,6 +55,9 @@ from ray.exceptions import (
     AuthenticationError,
 )
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+if TYPE_CHECKING:
+    from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +182,15 @@ class ShuffleHandle(TypedDict, total=False):
     node_id: str
     # First schema the task saw; types an empty partition's output.
     schema: Optional["pa.Schema"]
+    # Disk sort runs only: the chunk records as [C, 2] (offset, length) with
+    # their first keys and sizes, the key sample, and the run's totals.
+    chunk_index: "np.ndarray"
+    chunk_first_keys: "pa.Table"
+    chunk_num_rows: "np.ndarray"
+    chunk_decoded_bytes: "np.ndarray"
+    key_sample: "pa.Table"
+    run_num_rows: int
+    run_decoded_bytes: int
 
 
 class _NodeFile(NamedTuple):
@@ -948,20 +961,30 @@ def handle_from_block(block: pa.Table) -> "ShuffleHandle":
 
 
 class _PartitionInput(NamedTuple):
-    """One upstream input's share of a partition, from its node table."""
+    """One upstream input's share of a partition, from its node or run table."""
 
-    # One source per node with records for the partition: its whole file.
+    # One source per node (its whole partition file) or, for a run table, per
+    # sorted run (the chunks overlapping the partition's key range).
     sources: List[_SourceRef]
     # map_id -> attempt token the regroup committed; ``_decode_records``
     # keeps only records carrying it.
     committed_token_by_map_id: Mapping[int, int]
     schema: Optional[pa.Schema]
+    # Run table only: trims the decoded chunks to the partition's key range.
+    key_range: Optional["_KeyRange"] = None
 
 
-def _partition_input(table: _NodeTable, partition_id: int) -> _PartitionInput:
+def _partition_input(
+    table: Union[_NodeTable, "_RunTable"], partition_id: int
+) -> _PartitionInput:
     """Pick ``partition_id`` out of an input's node table: one source per
     node whose file for the partition is non-empty (read whole, up to the
-    committed size), the committed attempt tokens and the schema."""
+    committed size), the committed attempt tokens and the schema. A run
+    table (disk sort) gives one source per run instead, see
+    ``_run_partition_input``."""
+    if "ranges_by_run" in table:
+        return _run_partition_input(cast(_RunTable, table), partition_id)
+    table = cast(_NodeTable, table)
     sources: List[_SourceRef] = []
     for node, sizes in table["sizes_by_node"].items():
         size = int(sizes[partition_id])
@@ -977,6 +1000,163 @@ def _partition_input(table: _NodeTable, partition_id: int) -> _PartitionInput:
             )
         )
     return _PartitionInput(sources, table["committed_token_by_map_id"], table["schema"])
+
+
+# ------------------------------------------------------------- disk sort runs
+# A sort map task writes its sorted input whole, as chunk records, since the
+# boundaries come later; the regroup then cuts each run per partition.
+
+
+class _RunFile(NamedTuple):
+    """One sorted run file, written whole by one disk sort map task and served
+    by the ``ShuffleFileServer`` named by ``(shuffle_id, node_id)``."""
+
+    shuffle_id: str
+    node_id: str
+    path: str
+    map_id: int
+
+
+class _RunTable(TypedDict):
+    """The disk sort's counterpart of ``_NodeTable``: one object per sort,
+    shared by every reducer; ``_run_partition_input`` picks one partition
+    out of it."""
+
+    # Run file -> [P, 2] ``(offset, length)`` of the chunk records a reducer
+    # for partition ``p`` reads from the file, length 0 when none.
+    ranges_by_run: Dict[_RunFile, "np.ndarray"]
+    committed_token_by_map_id: Dict[int, int]
+    schema: Optional["pa.Schema"]
+    sort_key: "SortKey"
+    # The P - 1 range boundaries; partition ``p`` holds the keys in
+    # ``[boundaries[p - 1], boundaries[p])``.
+    boundaries: List[Tuple]
+
+
+def _run_partition_input(table: _RunTable, partition_id: int) -> _PartitionInput:
+    sources: List[_SourceRef] = []
+    for run, ranges in table["ranges_by_run"].items():
+        offset, length = (int(x) for x in ranges[partition_id])
+        if length == 0:
+            continue
+        sources.append(
+            _SourceRef(
+                shuffle_id=run.shuffle_id,
+                node_id=run.node_id,
+                file=_FileRanges(path=run.path, ranges=[(offset, length)]),
+            )
+        )
+    boundaries = table["boundaries"]
+    lower = boundaries[partition_id - 1] if partition_id > 0 else None
+    upper = boundaries[partition_id] if partition_id < len(boundaries) else None
+    return _PartitionInput(
+        sources,
+        table["committed_token_by_map_id"],
+        table["schema"],
+        _KeyRange(table["sort_key"], lower, upper),
+    )
+
+
+def _run_chunk_ranges(
+    chunk_index: "np.ndarray",
+    chunk_first_keys: pa.Table,
+    boundaries: List[Tuple],
+    sort_key: "SortKey",
+) -> "np.ndarray":
+    """Cut a run's chunk index into one byte range per partition.
+
+    ``chunk_index`` is ``[C, 2]`` ``(offset, length)`` of the run's chunk
+    records in file order and ``chunk_first_keys`` the first key of each.
+    Partition ``p`` may hold rows of the chunks whose first key is below
+    its upper boundary, from the last chunk whose first key is below its
+    lower boundary on (the lower boundary falls inside it), so its range
+    spans those chunks; the first and last of them straddle a boundary and
+    are trimmed by the reducer (``_KeyRange``). A repeated boundary makes
+    an empty partition, which reads nothing.
+    """
+    from ray.data.block import BlockAccessor
+
+    num_partitions = len(boundaries) + 1
+    out = np.zeros((num_partitions, 2), dtype=np.int64)
+    num_chunks = len(chunk_index)
+    if num_chunks == 0:
+        return out
+    if boundaries:
+        pieces = BlockAccessor.for_block(chunk_first_keys)._find_partitions_sorted(
+            boundaries, sort_key
+        )
+        # Number of chunks whose first key precedes each boundary.
+        cuts = np.cumsum([piece.num_rows for piece in pieces[:-1]])
+    else:
+        cuts = np.zeros(0, dtype=np.int64)
+    ends = np.append(cuts, num_chunks)
+    starts = np.concatenate(([0], np.maximum(0, cuts - 1)))
+    for p in range(num_partitions):
+        if 0 < p < num_partitions - 1 and boundaries[p - 1] == boundaries[p]:
+            continue
+        start, end = int(starts[p]), int(ends[p])
+        if start < end:
+            offset = int(chunk_index[start, 0])
+            out[p] = (offset, int(chunk_index[end - 1].sum()) - offset)
+    return out
+
+
+class _KeyRange:
+    """Trims decoded chunks of sorted runs to ``[lower, upper)`` (either end
+    ``None`` for an open range) with the same key comparison the mapper
+    sorted by. Of the chunks a reducer fetches from one run only the first
+    can hold rows below ``lower`` and only the last rows at or above
+    ``upper``."""
+
+    __slots__ = ("_sort_key", "_lower", "_upper")
+
+    def __init__(
+        self, sort_key: "SortKey", lower: Optional[Tuple], upper: Optional[Tuple]
+    ):
+        self._sort_key = sort_key
+        self._lower = lower
+        self._upper = upper
+
+    def trim(self, tables: List[pa.Table]) -> List[pa.Table]:
+        """Drop the rows outside the range from one run's consecutive chunks."""
+        if not tables:
+            return tables
+        tables = list(tables)
+        if self._lower is not None:
+            tables[0] = _split_sorted(tables[0], self._lower, self._sort_key)[1]
+        if self._upper is not None:
+            tables[-1] = _split_sorted(tables[-1], self._upper, self._sort_key)[0]
+        return [t for t in tables if t.num_rows > 0]
+
+    def trim_records(self, records: List[Tuple[int, pa.Table]]) -> List[pa.Table]:
+        """Trim decoded ``(map_id, chunk)`` records sorted by map id, run by
+        run, keeping their order."""
+        out: List[pa.Table] = []
+        run: List[pa.Table] = []
+        run_id: Optional[int] = None
+        for map_id, table in records:
+            if map_id != run_id and run:
+                out.extend(self.trim(run))
+                run = []
+            run_id = map_id
+            run.append(table)
+        out.extend(self.trim(run))
+        return out
+
+
+def _split_sorted(
+    table: pa.Table, boundary: Tuple, sort_key: "SortKey"
+) -> Tuple[pa.Table, pa.Table]:
+    """Split a table sorted by ``sort_key`` into the rows before ``boundary``
+    and the rows from it, with the range partitioner's own key comparison."""
+    from ray.data.block import BlockAccessor
+
+    if table.num_rows == 0:
+        return table, table
+    before, after = BlockAccessor.for_block(table)._find_partitions_sorted(
+        [boundary], sort_key
+    )
+    return before, after
 
 
 def _group_by_server(sources: List[_SourceRef]) -> List[_NodeGroup]:
