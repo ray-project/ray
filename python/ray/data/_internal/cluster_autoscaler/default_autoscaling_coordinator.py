@@ -17,11 +17,11 @@ from .base_autoscaling_coordinator import (
     NodeResources,
     RequesterId,
     ReservedResources,
+    ReservedResourcesBreakdown,
     ResourceDict,
     ResourceRequestPriority,
     ResourceRequestStrategy,
     ResourceType,
-    SplitReservedResources,
 )
 from ray._common.constants import HEAD_NODE_RESOURCE_NAME
 from ray._common.utils import env_bool
@@ -298,7 +298,7 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         # Label selector keyed by ``SUBCLUSTER_LABEL_KEY`` pinning this
         # requester to a single subcluster.
         self._subcluster_selector = subcluster_selector
-        self._cached_reserved_resources = SplitReservedResources({}, {})
+        self._cached_reserved_resources = ReservedResourcesBreakdown({}, {})
         # In-flight get_reserved_resources ref, or None if no request is pending.
         self._pending_reserved_resources: Optional[ray.ObjectRef] = None
         if autoscaling_coordinator_actor is not None:
@@ -343,10 +343,10 @@ class DefaultAutoscalingCoordinator(AutoscalingCoordinator):
         rather than stale data from a prior pipeline run.
         """
         self._pending_reserved_resources = None
-        self._cached_reserved_resources = SplitReservedResources({}, {})
+        self._cached_reserved_resources = ReservedResourcesBreakdown({}, {})
         self._autoscaling_coordinator.cancel_request.remote(self._requester_id)
 
-    def get_reserved_resources(self) -> SplitReservedResources:
+    def get_reserved_resources(self) -> ReservedResourcesBreakdown:
         """Return reserved resources without blocking.
 
         Submits an async RPC and immediately returns the last cached result.
@@ -653,22 +653,23 @@ class _AutoscalingCoordinatorActor:
         registered, the coordinator assumes where the bundles go, and that
         assumption can differ from where Ray puts them. Registering the group
         makes the coordinator read the group's actual nodes and take those
-        bundles out of capacity before it reserves for anyone else.
+        bundles out of capacity before it reserves for anyone else. Thus, it
+        is the responsibility of Ray Core and Ray Data to call this API
+        for any placement groups they own.
 
         Example, with 2 nodes of 8 CPUs, and Train and Data as requesters:
 
         1. Train requests [{"CPU": 4}, {"CPU": 4}] with PACK. The coordinator
-           reserves {"node1": {"CPU": 8}} for Train.
+           packs the bundles and reserves {"node1": {"CPU": 8}} for Train.
         2. Train creates a PACK placement group of those bundles through Ray
            Core, and Ray places it on node2.
-        3. Data requests the leftover CPUs. Without registration, the
-           coordinator still has Train on node1, so it reserves
-           {"node2": {"CPU": 8}} for Data.
-        4. Data schedules on node2, which the placement group fills, so Data's
-           work stays pending while node1's 8 CPUs sit idle.
-
-        With the group registered, the coordinator reserves
-        {"node2": {"CPU": 8}} for Train, and Data gets node1.
+        3. Train registers the group with this method. The coordinator reads
+           the group's nodes and moves Train's reservation to
+           {"node2": {"CPU": 8}}, in the ``placement_group`` part of
+           ``get_reserved_resources``.
+        4. Data requests the leftover CPUs. The coordinator reserves
+           {"node1": {"CPU": 8}} for Data, the node the placement group left
+           free.
 
         Replaces the requester's registered groups; an empty set unregisters
         them. Adds nothing to the request: the groups' bundles must already be
@@ -787,7 +788,7 @@ class _AutoscalingCoordinatorActor:
 
     def get_reserved_resources(
         self, requester_id: RequesterId, recompute: bool = False
-    ) -> SplitReservedResources:
+    ) -> ReservedResourcesBreakdown:
         """Everything assigned to the requester on each node, split by source.
 
         ``non_placement_group`` is its requested bundles the coordinator put on
@@ -815,9 +816,9 @@ class _AutoscalingCoordinatorActor:
                 # `self._lock` is reentrant, so ticking from in here is safe.
                 self._tick()
             if requester_id not in self._ongoing_reqs:
-                return SplitReservedResources({}, {})
+                return ReservedResourcesBreakdown({}, {})
             ongoing_req = self._ongoing_reqs[requester_id]
-            return SplitReservedResources(
+            return ReservedResourcesBreakdown(
                 non_placement_group=ongoing_req.reserved_resources,
                 placement_group=ongoing_req.placement_group_reserved_resources,
             )

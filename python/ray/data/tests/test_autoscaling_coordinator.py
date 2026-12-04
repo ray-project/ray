@@ -8,9 +8,9 @@ from ray._common.constants import HEAD_NODE_RESOURCE_NAME
 from ray.cluster_utils import Cluster
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
     STANDARD_RESOURCE_TYPES,
+    ReservedResourcesBreakdown,
     ResourceRequestPriority,
     ResourceRequestStrategy,
-    SplitReservedResources,
 )
 from ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator import (
     DefaultAutoscalingCoordinator,
@@ -470,7 +470,7 @@ def test_coordinator_actor_runs_on_the_head_node(cluster):
     cluster.remove_node(worker)
     assert ray.get(
         coordinator.get_reserved_resources.remote("r"), timeout=60
-    ) == SplitReservedResources({}, {})
+    ) == ReservedResourcesBreakdown({}, {})
 
 
 @pytest.fixture
@@ -1401,21 +1401,21 @@ def _placement_group_table(state, bundles_to_node_id, bundle=None):
         (
             [{"CPU": 1}] * 2,
             _placement_group_table("CREATED", {0: "n2", 1: "n2"}),
-            SplitReservedResources({}, {"n2": {"CPU": 2}}),
+            ReservedResourcesBreakdown({}, {"n2": {"CPU": 2}}),
             {"n1": {"CPU": 8}, "n2": {"CPU": 6}},
         ),
         # Until the group is created, its bundles are packed as before.
         (
             [{"CPU": 1}] * 2,
             _placement_group_table("PENDING", {0: "", 1: ""}),
-            SplitReservedResources({"n1": {"CPU": 2}}, {}),
+            ReservedResourcesBreakdown({"n1": {"CPU": 2}}, {}),
             {"n1": {"CPU": 6}, "n2": {"CPU": 8}},
         ),
         # A leading bundle the group doesn't hold is packed.
         (
             [{"CPU": 2}] + [{"CPU": 1}] * 2,
             _placement_group_table("CREATED", {0: "n2", 1: "n2"}),
-            SplitReservedResources({"n1": {"CPU": 2}}, {"n2": {"CPU": 2}}),
+            ReservedResourcesBreakdown({"n1": {"CPU": 2}}, {"n2": {"CPU": 2}}),
             {"n1": {"CPU": 6}, "n2": {"CPU": 6}},
         ),
         # Coverage is by resources, not bundle count: one {CPU: 4} bundle
@@ -1423,14 +1423,14 @@ def _placement_group_table(state, bundles_to_node_id, bundle=None):
         (
             [{"CPU": 1}] * 4,
             _placement_group_table("CREATED", {0: "n2"}, bundle={"CPU": 4}),
-            SplitReservedResources({}, {"n2": {"CPU": 4}}),
+            ReservedResourcesBreakdown({}, {"n2": {"CPU": 4}}),
             {"n1": {"CPU": 8}, "n2": {"CPU": 4}},
         ),
         # The other way round: 4 x {CPU: 1} cover one {CPU: 4} request.
         (
             [{"CPU": 4}],
             _placement_group_table("CREATED", {0: "n2", 1: "n2", 2: "n2", 3: "n2"}),
-            SplitReservedResources({}, {"n2": {"CPU": 4}}),
+            ReservedResourcesBreakdown({}, {"n2": {"CPU": 4}}),
             {"n1": {"CPU": 8}, "n2": {"CPU": 4}},
         ),
     ],
@@ -1468,7 +1468,7 @@ def test_placement_group_bundles_reserved_where_placed(
     )
 
     assert coordinator.get_reserved_resources("train") == expected_train
-    assert coordinator.get_reserved_resources("data") == SplitReservedResources(
+    assert coordinator.get_reserved_resources("data") == ReservedResourcesBreakdown(
         expected_data, {}
     )
 
@@ -1504,7 +1504,7 @@ def test_registered_placement_group_outlives_its_request():
     now[0] = 200
     assert coordinator.get_reserved_resources(
         "train", recompute=True
-    ) == SplitReservedResources({}, {})
+    ) == ReservedResourcesBreakdown({}, {})
     assert coordinator.get_reserved_resources("data").non_placement_group == {
         "n1": {"CPU": 8},
         "n2": {"CPU": 6},
@@ -1556,7 +1556,7 @@ def test_requester_with_several_placement_groups():
         requester_id="data_a", placement_group_ids=["pg_a", "pg_b"]
     )
     # The groups cover all three bundles, so nothing is packed.
-    assert coordinator.get_reserved_resources("data_a") == SplitReservedResources(
+    assert coordinator.get_reserved_resources("data_a") == ReservedResourcesBreakdown(
         {}, {"n1": {"CPU": 1}, "n2": {"CPU": 2}}
     )
     assert coordinator.get_reserved_resources("data_b").non_placement_group == {

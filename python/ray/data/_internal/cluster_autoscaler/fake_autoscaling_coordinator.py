@@ -5,11 +5,11 @@ from typing import Callable, Dict, FrozenSet, List, Optional
 from .base_autoscaling_coordinator import (
     AutoscalingCoordinator,
     LabelSelector,
+    ReservedResourcesBreakdown,
     ResourceDict,
     ResourceRequestPriority,
     ResourceRequestStrategy,
     ResourceType,
-    SplitReservedResources,
 )
 
 
@@ -97,14 +97,14 @@ class FakeAutoscalingCoordinator(AutoscalingCoordinator):
     def cancel_request(self) -> None:
         self._allocation = None
 
-    def get_reserved_resources(self) -> SplitReservedResources:
+    def get_reserved_resources(self) -> ReservedResourcesBreakdown:
         """Return the reserved resources if they haven't expired."""
         if self._allocation is None:
-            return SplitReservedResources({}, {})
+            return ReservedResourcesBreakdown({}, {})
 
         if self._allocation.expiration_time_s < self._get_time():
             self._allocation = None
-            return SplitReservedResources({}, {})
+            return ReservedResourcesBreakdown({}, {})
 
         placement_group = {
             n: r.copy() for n, r in self._placement_group_resources_by_node.items()
@@ -112,14 +112,14 @@ class FakeAutoscalingCoordinator(AutoscalingCoordinator):
         # An explicit per-node seed wins (its docstring promises exactly this);
         # otherwise synthesize one node per reserved bundle.
         if self._initial_cluster_resources_by_node:
-            return SplitReservedResources(
+            return ReservedResourcesBreakdown(
                 non_placement_group={
                     n: r.copy()
                     for n, r in self._initial_cluster_resources_by_node.items()
                 },
                 placement_group=placement_group,
             )
-        return SplitReservedResources(
+        return ReservedResourcesBreakdown(
             non_placement_group={
                 f"node_{i}": r.copy() for i, r in enumerate(self._allocation.resources)
             },
