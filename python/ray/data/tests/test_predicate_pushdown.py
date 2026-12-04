@@ -520,151 +520,108 @@ def _check_plan_with_flexible_read(
 @pytest.fixture
 def parquet_ds(ray_start_regular_shared):
     """Fixture to load the Parquet dataset for testing."""
-    ds = ray.data.read_parquet("example://iris.parquet")
-    assert ds.count() == 150
-    return ds
+    return ray.data.read_parquet("example://iris.parquet")
 
 
 @pytest.fixture
 def csv_ds(ray_start_regular_shared):
     """Fixture to load the CSV dataset for testing."""
-    ds = ray.data.read_csv("example://iris.csv")
-    assert ds.count() == 150
-    return ds
+    return ray.data.read_csv("example://iris.csv")
 
 
-def test_filter_with_udfs(parquet_ds):
-    """Test filtering with UDFs where predicate pushdown does not occur."""
-    filtered_udf_ds = parquet_ds.filter(lambda r: r["sepal.length"] > 5.0)
-    filtered_udf_data = filtered_udf_ds.take_all()
-    assert filtered_udf_ds.count() == 118
-    assert all(record["sepal.length"] > 5.0 for record in filtered_udf_data)
-    _check_plan_with_flexible_read(
-        filtered_udf_ds,
-        "Filter[Filter(<lambda>)]",  # UDF filter doesn't push down
-        filtered_udf_data,
-    )
+def test_udf_and_expression_filter_pushdown(parquet_ds):
+    """Expression filters push into the Read; UDF filters stay above it.
 
-
-def test_filter_with_expressions(parquet_ds):
-    """Test filtering with expressions where predicate pushdown occurs."""
-    filtered_udf_data = parquet_ds.filter(lambda r: r["sepal.length"] > 5.0).take_all()
-    filtered_expr_ds = parquet_ds.filter(expr="sepal.length > 5.0")
-    _check_plan_with_flexible_read(
-        filtered_expr_ds,
-        "",  # Pushed down to read, no additional operators
-        filtered_udf_data,
-    )
-
-
-def test_filter_with_udf_expression_not_pushed_down(parquet_ds):
-    """A UDF based filter expression must not be pushed into the datasource."""
+    The cases share one in-memory copy of the rows for their expected results,
+    so each case reads the file once.
+    """
 
     @udf(return_dtype=DataType.bool())
     def gt5(value: pa.Array) -> pa.Array:
         return pa.compute.greater(value, 5.0)
 
-    expected = parquet_ds.filter(lambda r: r["sepal.length"] > 5.0).take_all()
-    filtered_ds = parquet_ds.filter(expr=gt5(col("sepal.length")))
+    rows = parquet_ds.take_all()
+    assert len(rows) == 150
+    assert sum(row["sepal.length"] > 5.0 for row in rows) == 118
 
-    # The whole UDF predicate stays as a Filter above the Read
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter(gt5(col('sepal.length')))]",
-        expected,
+    udf_residual = "Filter[Filter(gt5(col('sepal.length')))]"
+    or_residual = (
+        "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]"
     )
-
-
-@pytest.mark.parametrize("udf_first", [True, False])
-def test_filter_mixed_udf_and_expression(parquet_ds, udf_first):
-    """Convertible conjuncts push down while the UDF stays as a Filter."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
-    udf_filter = gt5(col("sepal.length"))
-    expr_filter = col("sepal.width") > lit(3.0)
-
-    if udf_first:
-        filtered_ds = parquet_ds.filter(expr=udf_filter).filter(expr=expr_filter)
-    else:
-        filtered_ds = parquet_ds.filter(expr=expr_filter).filter(expr=udf_filter)
-
-    expected = parquet_ds.filter(
-        lambda r: r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0
-    ).take_all()
-
-    # The convertible ``sepal.width > 3.0`` conjunct is pushed into the Read
-    # and only the UDF conjunct survives as a residual Filter
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter(gt5(col('sepal.length')))]",
-        expected,
-    )
-
-
-def test_or_of_pyarrow_and_udf_not_pushed_down(parquet_ds):
-    """``pyarrow_expr | udf_expr`` must stay as a Filter above the Read."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
     or_predicate = (col("sepal.width") > 3.0) | gt5(col("sepal.length"))
-    filtered_ds = parquet_ds.filter(expr=or_predicate)
-    expected = parquet_ds.filter(
-        lambda r: r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0
-    ).take_all()
-
-    # The entire OR predicate stays as a single Filter above the Read
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]",
-        expected,
-    )
-
-
-def test_and_wrapping_or_with_udf_splits(parquet_ds):
-    """An AND of a convertible conjunct and a UDF containing OR splits correctly."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
-    or_conjunct = (col("sepal.width") > 3.0) | gt5(col("sepal.length"))
-    predicate = or_conjunct & (col("sepal.length") > 4.0)
-    filtered_ds = parquet_ds.filter(expr=predicate)
-    expected = parquet_ds.filter(
-        lambda r: (r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0)
-        and r["sepal.length"] > 4.0
-    ).take_all()
-
-    # ``sepal.length > 4.0`` is pushed into the Read and only the OR conjunct
-    # survives as a residual Filter
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]",
-        expected,
-    )
-
-
-def test_not_udf_not_pushed_down(parquet_ds):
-    """A negation of a UDF must stay as a Filter."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
-    filtered_ds = parquet_ds.filter(expr=~gt5(col("sepal.length")))
-    expected = parquet_ds.filter(lambda r: r["sepal.length"] <= 5.0).take_all()
-
-    # The negated UDF stays as a Filter above the Read
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter(~gt5(col('sepal.length')))]",
-        expected,
-    )
+    cases = [
+        # (case, filtered dataset, plan after the Read, rows it keeps)
+        (
+            "lambda_not_pushed",
+            parquet_ds.filter(lambda r: r["sepal.length"] > 5.0),
+            "Filter[Filter(<lambda>)]",
+            lambda r: r["sepal.length"] > 5.0,
+        ),
+        (
+            "string_expression_pushed",
+            parquet_ds.filter(expr="sepal.length > 5.0"),
+            "",
+            lambda r: r["sepal.length"] > 5.0,
+        ),
+        (
+            "chained_expressions_pushed",
+            parquet_ds.filter(expr=col("sepal.length") > 1.0)
+            .filter(expr=col("sepal.length") > 2.0)
+            .filter(expr=col("sepal.length") > 3.0)
+            .filter(expr=col("sepal.length") > 3.0)
+            .filter(expr=col("sepal.length") > 5.0),
+            "",
+            lambda r: r["sepal.length"] > 5.0,
+        ),
+        (
+            "udf_expression_not_pushed",
+            parquet_ds.filter(expr=gt5(col("sepal.length"))),
+            udf_residual,
+            lambda r: r["sepal.length"] > 5.0,
+        ),
+        # The ``sepal.width > 3.0`` conjunct pushes into the Read either way.
+        (
+            "udf_then_expression",
+            parquet_ds.filter(expr=gt5(col("sepal.length"))).filter(
+                expr=col("sepal.width") > lit(3.0)
+            ),
+            udf_residual,
+            lambda r: r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0,
+        ),
+        (
+            "expression_then_udf",
+            parquet_ds.filter(expr=col("sepal.width") > lit(3.0)).filter(
+                expr=gt5(col("sepal.length"))
+            ),
+            udf_residual,
+            lambda r: r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0,
+        ),
+        (
+            "or_with_udf_not_pushed",
+            parquet_ds.filter(expr=or_predicate),
+            or_residual,
+            lambda r: r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0,
+        ),
+        # ``sepal.length > 4.0`` pushes into the Read; the OR conjunct stays.
+        (
+            "and_wrapping_or_with_udf_splits",
+            parquet_ds.filter(expr=or_predicate & (col("sepal.length") > 4.0)),
+            or_residual,
+            lambda r: (r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0)
+            and r["sepal.length"] > 4.0,
+        ),
+        (
+            "negated_udf_not_pushed",
+            parquet_ds.filter(expr=~gt5(col("sepal.length"))),
+            "Filter[Filter(~gt5(col('sepal.length')))]",
+            lambda r: r["sepal.length"] <= 5.0,
+        ),
+    ]
+    for case, filtered_ds, plan_suffix, keep in cases:
+        print(f"Checking case {case}")
+        _check_plan_with_flexible_read(
+            filtered_ds, plan_suffix, [row for row in rows if keep(row)]
+        )
 
 
 def test_filter_pushdown_source_and_op(ray_start_regular_shared):
@@ -682,23 +639,6 @@ def test_filter_pushdown_source_and_op(ray_start_regular_shared):
         ds,
         "",  # Both filters pushed down to read
         result,
-    )
-
-
-def test_chained_filter_with_expressions(parquet_ds):
-    """Test chained filtering with expressions where combined pushdown occurs."""
-    filtered_expr_chained_ds = (
-        parquet_ds.filter(expr=col("sepal.length") > 1.0)
-        .filter(expr=col("sepal.length") > 2.0)
-        .filter(expr=col("sepal.length") > 3.0)
-        .filter(expr=col("sepal.length") > 3.0)
-        .filter(expr=col("sepal.length") > 5.0)
-    )
-    filtered_udf_data = parquet_ds.filter(lambda r: r["sepal.length"] > 5.0).take_all()
-    _check_plan_with_flexible_read(
-        filtered_expr_chained_ds,
-        "",  # All filters combined and pushed down to read
-        filtered_udf_data,
     )
 
 
