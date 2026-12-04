@@ -43,6 +43,7 @@ from ray.train.v2._internal.execution.worker_group import (
     WorkerGroup,
     WorkerGroupContext,
     WorkerGroupState,
+    WorkerStatus,
 )
 from ray.train.v2._internal.util import ObjectRefWrapper
 from ray.train.v2.api.config import RunConfig, ScalingConfig
@@ -600,6 +601,48 @@ def test_poll_status_healthcheck_timeout(monkeypatch):
         assert status.failing_replica_group_indices == {0, 1, 2, 3}
 
         wg.shutdown()
+
+
+def test_poll_status_hanging_poll_keeps_pending_checkpoint_uploads(monkeypatch):
+    """A rank whose poll hangs reports its last known count of in-flight
+    checkpoint uploads, so the controller keeps waiting for them."""
+
+    def poll_status_then_hang(worker_self):
+        if getattr(worker_self, "_polled", False):
+            time.sleep(60)
+        worker_self._polled = True
+        return WorkerStatus(
+            running=True,
+            error=None,
+            training_report=None,
+            num_pending_checkpoint_uploads=2,
+        )
+
+    monkeypatch.setattr(RayTrainWorker, "poll_status", poll_status_then_hang)
+
+    wg = _default_inactive_worker_group()
+    wg._start()
+
+    status = wg.poll_status()
+    assert all(
+        s.num_pending_checkpoint_uploads == 2 for s in status.worker_statuses.values()
+    )
+
+    status = wg.poll_status(timeout=0.01)
+    assert not status.errors
+    assert all(
+        s.num_pending_checkpoint_uploads == 2 for s in status.worker_statuses.values()
+    )
+
+    # A restarted group forgets the old counts.
+    wg.shutdown()
+    monkeypatch.setattr(
+        RayTrainWorker, "poll_status", lambda worker_self: time.sleep(60)
+    )
+    wg._start()
+    status = wg.poll_status(timeout=0.01)
+    assert not status.has_pending_checkpoint_uploads
+    wg.shutdown()
 
 
 @pytest.mark.parametrize("queue_backlog_length", [0, 1, 3])

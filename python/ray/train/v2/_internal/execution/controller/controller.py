@@ -513,15 +513,16 @@ class TrainController:
         rank fails while another's upload is in flight, acting at once drops
         that checkpoint and the retry resumes from an older one.
 
-        Doesn't wait if a worker has died or hung, since that checkpoint can no
-        longer complete, or for replica-group runs, whose surviving groups keep
-        checkpointing.
+        Still waits if a worker died: its report may already have been
+        collected, so the survivors' uploads can complete the checkpoint. A
+        dead worker counts no pending uploads, so this waits only for uploads
+        that are still progressing. Doesn't wait for replica-group runs, whose
+        surviving groups keep checkpointing.
         """
         if (
             self._manages_replica_groups
             or self._checkpoint_upload_drain_timeout_s <= 0
             or not worker_group_status.has_pending_checkpoint_uploads
-            or worker_group_status.has_dead_worker
         ):
             return self._execute_worker_group_failure(worker_group_status)
 
@@ -556,12 +557,7 @@ class TrainController:
     ) -> TrainControllerLoopIterationResult:
         worker_group_status: WorkerGroupPollStatus = await self._poll_workers()
 
-        if worker_group_status.has_dead_worker:
-            logger.info(
-                "A worker died while waiting for checkpoint uploads. Handling the "
-                "failure without waiting for the rest."
-            )
-        elif worker_group_status.has_pending_checkpoint_uploads:
+        if worker_group_status.has_pending_checkpoint_uploads:
             if time_monotonic() < controller_state.deadline_s:
                 return TrainControllerLoopIterationResult(
                     run_attempt_id=self._get_run_attempt_id(),

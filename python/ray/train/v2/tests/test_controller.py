@@ -259,36 +259,20 @@ async def test_failure_waits_for_pending_checkpoint_uploads(
 
 
 @pytest.mark.parametrize(
-    "error, dies_on_poll, expected_polls",
+    "error",
     [
-        # Dead actor: no wait.
-        (
-            WorkerHealthCheckFailedError("dead", failure=RayActorError()),
-            1,
-            1,
-        ),
-        # Hung worker: no wait.
-        (WorkerHealthCheckTimeoutError("hung"), 1, 1),
-        # Dies during the wait: stops at that poll.
-        (
-            WorkerHealthCheckFailedError("dead", failure=RayActorError()),
-            3,
-            3,
-        ),
-        # Live actor with a failed health check, e.g. serialization: waits.
-        (
-            WorkerHealthCheckFailedError("serialization", failure=ValueError()),
-            None,
-            None,
-        ),
+        WorkerHealthCheckFailedError("dead", failure=RayActorError()),
+        WorkerHealthCheckTimeoutError("hung"),
     ],
 )
+@pytest.mark.parametrize("dies_on_poll", [1, 2])
 @pytest.mark.asyncio
-async def test_failure_skips_checkpoint_upload_wait_for_dead_workers(
-    monkeypatch, error, dies_on_poll, expected_polls
+async def test_failure_waits_for_checkpoint_uploads_after_worker_dies(
+    monkeypatch, error, dies_on_poll
 ):
-    """No wait for async uploads once a worker has died or hung."""
-    monkeypatch.setenv(CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR, "0.5")
+    """A dead or hung worker doesn't end the wait: its report may already have
+    been collected, so a survivor's upload can still complete the checkpoint."""
+    monkeypatch.setenv(CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR, "60")
     scaling_policy = MockScalingPolicy(scaling_config=ScalingConfig())
     failure_policy = MockFailurePolicy(failure_config=None)
     controller = TrainController(
@@ -300,8 +284,8 @@ async def test_failure_skips_checkpoint_upload_wait_for_dead_workers(
     await _advance_to_running(controller, scaling_policy, num_workers=2)
 
     worker_group = controller.get_worker_group()
-    # Rank 1's upload never finishes. Rank 0 fails, then gets `error` on
-    # poll `dies_on_poll`.
+    # Rank 0 fails, then gets `error` on poll `dies_on_poll`. Rank 1's upload
+    # finishes on poll 3.
     worker_group._worker_statuses[1].num_pending_checkpoint_uploads = 1
     worker_group.error_worker(0)
 
@@ -311,8 +295,10 @@ async def test_failure_skips_checkpoint_upload_wait_for_dead_workers(
     def counting_poll_status(*args, **kwargs):
         nonlocal num_polls
         num_polls += 1
-        if num_polls == (dies_on_poll or 1):
+        if num_polls == dies_on_poll:
             worker_group._worker_statuses[0].error = error
+        if num_polls == 3:
+            worker_group._worker_statuses[1].num_pending_checkpoint_uploads = 0
         return poll_status(*args, **kwargs)
 
     monkeypatch.setattr(worker_group, "poll_status", counting_poll_status)
@@ -320,11 +306,7 @@ async def test_failure_skips_checkpoint_upload_wait_for_dead_workers(
     failure_policy.queue_decision(FailureDecision.RETRY)
     await _run_until_drained(controller)
     assert isinstance(controller.get_state(), RestartingState)
-    if expected_polls is not None:
-        assert num_polls == expected_polls
-    else:
-        # Kept polling until the 0.5s timeout.
-        assert num_polls > 3
+    assert num_polls == 3
 
 
 @pytest.mark.parametrize("entry", ["running", "preempting", "replica_groups"])

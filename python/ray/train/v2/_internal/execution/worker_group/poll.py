@@ -9,7 +9,6 @@ from ray.train.health.probe import ProbeResult
 from ray.train.v2._internal.exceptions import (
     UserExceptionWithTraceback,
     WorkerHealthCheckFailedError,
-    WorkerHealthCheckTimeoutError,
 )
 from ray.train.v2._internal.execution.preemption import PreemptionInfo
 from ray.train.v2._internal.execution.training_report import _TrainingReport
@@ -28,19 +27,6 @@ def _is_preempted_actor(error: Optional[Exception]) -> bool:
     if isinstance(error, WorkerHealthCheckFailedError):
         error = error.health_check_failure
     return isinstance(error, RayActorError) and error.preempted
-
-
-def _is_dead_worker(error: Optional[Exception]) -> bool:
-    """Whether a worker error means the worker process is gone or hung.
-
-    A failed health check wrapping anything but a RayActorError, such as a
-    serialization error, leaves the worker running.
-    """
-    if isinstance(error, WorkerHealthCheckTimeoutError):
-        return True
-    return isinstance(error, WorkerHealthCheckFailedError) and isinstance(
-        error.health_check_failure, RayActorError
-    )
 
 
 def _normalize_error_string(error_str: str) -> str:
@@ -136,13 +122,6 @@ class WorkerGroupPollStatus:
         return any(
             status.num_pending_checkpoint_uploads > 0
             for status in self.worker_statuses.values()
-        )
-
-    @property
-    def has_dead_worker(self) -> bool:
-        """Whether any worker's process has died or stopped responding."""
-        return any(
-            _is_dead_worker(status.error) for status in self.worker_statuses.values()
         )
 
     @property

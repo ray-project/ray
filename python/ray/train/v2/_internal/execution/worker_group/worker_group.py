@@ -181,6 +181,9 @@ class WorkerGroup(ExecutionGroup):
         self._worker_rank_to_replica_group_rank: Optional[Dict[int, int]] = None
         # Tracks ongoing poll tasks by world rank.
         self._world_rank_to_ongoing_poll: Dict[int, PollTask] = {}
+        # Each rank's count of in-flight async checkpoint uploads from its last
+        # completed poll, used while a later poll of the rank is still hanging.
+        self._world_rank_to_num_pending_checkpoint_uploads: Dict[int, int] = {}
         self._latest_poll_status: Optional[WorkerGroupPollStatus] = None
         # The on-demand probes that poll_probes_async() polls: their names, the
         # time their results are due, whether the workers were asked once more
@@ -711,6 +714,7 @@ class WorkerGroup(ExecutionGroup):
         self._replica_groups = None
         self._worker_rank_to_replica_group_rank = None
         self._world_rank_to_ongoing_poll.clear()
+        self._world_rank_to_num_pending_checkpoint_uploads.clear()
         self._world_rank_to_on_demand_poll.clear()
 
     def abort(self):
@@ -835,8 +839,17 @@ class WorkerGroup(ExecutionGroup):
                 )
                 error = WorkerHealthCheckTimeoutError(error_msg)
 
+            # A slow poll isn't evidence that the rank's uploads finished, so
+            # report its last known count rather than none.
             poll_task_to_result[hanging_poll] = WorkerStatus(
-                running=True, error=error, training_report=None
+                running=True,
+                error=error,
+                training_report=None,
+                num_pending_checkpoint_uploads=(
+                    self._world_rank_to_num_pending_checkpoint_uploads.get(
+                        hanging_rank, 0
+                    )
+                ),
             )
 
         for done_poll in done_polls:
@@ -847,7 +860,13 @@ class WorkerGroup(ExecutionGroup):
 
             try:
                 poll_result: WorkerStatus = ray.get(done_poll)
+                self._world_rank_to_num_pending_checkpoint_uploads[
+                    done_rank
+                ] = poll_result.num_pending_checkpoint_uploads
             except Exception as e:
+                # The count is unknown, and if the actor died its uploads died
+                # with it, so don't keep waiting on them.
+                self._world_rank_to_num_pending_checkpoint_uploads.pop(done_rank, None)
                 error_msg = (
                     "A worker health check failed.\n"
                     f"Worker info: {workers[done_rank]}"
@@ -1053,6 +1072,9 @@ class WorkerGroup(ExecutionGroup):
         for w in old_workers:
             if w.distributed_context is not None:
                 self._world_rank_to_ongoing_poll.pop(
+                    w.distributed_context.world_rank, None
+                )
+                self._world_rank_to_num_pending_checkpoint_uploads.pop(
                     w.distributed_context.world_rank, None
                 )
 
