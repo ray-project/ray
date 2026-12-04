@@ -398,6 +398,51 @@ def test_record_histogram_aggregated_batch(
     mock_logger_warning.assert_not_called()
 
 
+def test_dataset_histogram_expiration_preserves_running_datasets():
+    with patch(
+        "ray._private.telemetry.open_telemetry_metric_recorder.time.monotonic",
+        return_value=100,
+    ) as clock, _served_recorder() as recorder:
+        # The default reporting interval uses the one-minute retention floor.
+        ttl = 60
+        recorder.register_gauge_metric("data_dataset_state", "Dataset state")
+        recorder.record_histogram_aggregated_batch(
+            "data_task_completion_time",
+            "Task latency",
+            [
+                _histogram_dp({"dataset": "finished"}, [1, 0, 0, 0], 0.5),
+                _histogram_dp({"dataset": "running"}, [0, 2, 0, 0], 3.0),
+            ],
+        )
+        recorder.record_histogram_aggregated_batch(
+            "unrelated_histogram",
+            "Other histogram",
+            [_histogram_dp({"dataset": "finished"}, [1, 0, 0, 0], 0.5)],
+        )
+
+        clock.return_value = 100 + ttl / 2
+        recorder.set_metric_value("data_dataset_state", {"dataset": "running"}, 1)
+        clock.return_value = 101 + ttl
+        (family,) = _families("ray_data_task_completion_time")
+        assert family.type == "histogram"
+        assert {sample.labels["dataset"] for sample in family.samples} == {"running"}
+        assert _families("ray_unrelated_histogram")
+
+        recorder.record_histogram_aggregated_batch(
+            "data_task_completion_time",
+            "Task latency",
+            [_histogram_dp({"dataset": "running"}, [1, 0, 0, 0], 0.5)],
+        )
+        (family,) = _families("ray_data_task_completion_time")
+        values = {sample.name: sample.value for sample in family.samples}
+        assert values["ray_data_task_completion_time_count"] == 3
+        assert values["ray_data_task_completion_time_sum"] == 3.5
+
+        clock.return_value += ttl
+        assert not _families("ray_data_task_completion_time")
+        assert _families("ray_unrelated_histogram")
+
+
 @patch("opentelemetry.metrics.set_meter_provider")
 @patch("opentelemetry.metrics.get_meter")
 def test_record_histogram_aggregated_batch_mixed_label_sets(
