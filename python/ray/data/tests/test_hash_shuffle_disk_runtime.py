@@ -12,6 +12,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ray._private.authentication_test_utils import (
+    reset_auth_token_state,
+    set_auth_mode,
+    set_env_auth_token,
+)
 from ray.actor import ActorClass, ActorHandle
 from ray.data._internal.execution.operators.shuffle_operators import (
     disk_shuffle_runtime as _runtime,
@@ -50,6 +55,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _stream_members_flight,
 )
 from ray.data.tests.conftest import *  # noqa: F401, F403
+from ray.exceptions import AuthenticationError
 from ray.tests.conftest import *  # noqa: F401, F403
 
 
@@ -418,6 +424,129 @@ def test_fetch_server_error_is_terminal(tmp_path):
             finally:
                 with _ENDPOINT_CACHE_LOCK:
                     _ENDPOINT_CACHE.pop(key, None)
+    finally:
+        os.close(fd)
+
+
+@pytest.fixture
+def token_auth(cleanup_auth_token_env):
+    """Turn on token auth in this process with the token ``"a" * 32``."""
+    set_auth_mode("token")
+    set_env_auth_token("a" * 32)
+    reset_auth_token_state()
+
+
+@pytest.fixture
+def token_auth_disabled(cleanup_auth_token_env):
+    """Turn token auth off in this process."""
+    set_auth_mode("disabled")
+    reset_auth_token_state()
+
+
+@pytest.fixture
+def shard_dir(tmp_path):
+    """A directory holding ``s.bin``, 48 bytes of ``SHARD_`` for a fetch."""
+    (tmp_path / "s.bin").write_bytes(b"SHARD_" * 8)
+    return tmp_path
+
+
+def _flight_fetch(ep, headers):
+    """Send a raw ``fetch`` of ``s.bin`` with the given call headers."""
+    import pyarrow.flight as flight
+
+    body = b'{"s": [["s.bin", [[0, 48]]]]}'
+    with flight.connect(f"grpc://{ep.host}:{ep.port}") as client:
+        return b"".join(
+            r.body.to_pybytes()
+            for r in client.do_action(
+                flight.Action("fetch", body),
+                flight.FlightCallOptions(headers=headers),
+            )
+        )
+
+
+def test_flight_token_auth_accepts_cluster_token(shard_dir, token_auth):
+    # With token auth on, the server serves a fetch that carries the cluster
+    # token.
+    fd, sink = _open_sink(shard_dir)
+    try:
+        with _running_flight_server(shard_dir) as ep:
+            _stream_members_flight(
+                ep, [_FileRanges(path="s.bin", ranges=[(0, 48)])], sink=sink
+            )
+            assert os.pread(fd, 48, 0) == b"SHARD_" * 8
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [[], [(b"authorization", b"Bearer " + b"b" * 32)]],
+    ids=["no_token", "wrong_token"],
+)
+def test_flight_token_auth_rejects_bad_token(shard_dir, token_auth, headers):
+    # With token auth on, the server rejects a fetch with no token or a wrong
+    # token.
+    import pyarrow.flight as flight
+
+    with _running_flight_server(shard_dir) as ep:
+        with pytest.raises(flight.FlightUnauthenticatedError, match="token is invalid"):
+            _flight_fetch(ep, headers)
+
+
+def test_flight_auth_disabled_rejects_auth_header(shard_dir, token_auth_disabled):
+    # With token auth off, the server rejects a fetch that carries an auth
+    # header, like Ray's gRPC servers, so a token-mode client fails instead
+    # of fetching from a server that doesn't check its token.
+    import pyarrow.flight as flight
+
+    with _running_flight_server(shard_dir) as ep:
+        with pytest.raises(
+            flight.FlightUnauthenticatedError, match="token authentication disabled"
+        ):
+            _flight_fetch(ep, [(b"authorization", b"Bearer " + b"a" * 32)])
+
+
+def test_flight_auth_disabled_serves_without_header(shard_dir, token_auth_disabled):
+    # With token auth off, a fetch without an auth header is served.
+    with _running_flight_server(shard_dir) as ep:
+        assert _flight_fetch(ep, []) == b"SHARD_" * 8
+
+
+def test_fetch_auth_rejection_is_terminal(tmp_path, token_auth):
+    # A rejected token raises AuthenticationError at once: no re-resolve and
+    # no retry, since an auth rejection is final.
+    fd, sink = _open_sink(tmp_path)
+    shuffle_id, node_id = "shuffle-0", "node-1"
+    key = _file_server_name(shuffle_id, node_id)
+    get_actor = MagicMock()
+    try:
+        with _running_flight_server(tmp_path) as ep:
+            with _ENDPOINT_CACHE_LOCK:
+                _ENDPOINT_CACHE[key] = ep
+            try:
+                with (
+                    patch.object(
+                        _runtime,
+                        "get_auth_headers_if_auth_enabled",
+                        return_value={"authorization": "Bearer " + "b" * 32},
+                    ),
+                    patch.object(_runtime.ray, "get_actor", get_actor),
+                ):
+                    with pytest.raises(
+                        AuthenticationError,
+                        match="shuffle file server on node node-1 rejected",
+                    ):
+                        _fetch_from_file_server(
+                            sink,
+                            shuffle_id,
+                            node_id,
+                            [_FileRanges(path="s.bin", ranges=[(0, 4)])],
+                        )
+            finally:
+                with _ENDPOINT_CACHE_LOCK:
+                    _ENDPOINT_CACHE.pop(key, None)
+        get_actor.assert_not_called()
     finally:
         os.close(fd)
 
