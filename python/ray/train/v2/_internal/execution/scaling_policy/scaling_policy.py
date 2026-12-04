@@ -155,16 +155,16 @@ class ScalingPolicy(abc.ABC, ControllerCallback, WorkerGroupCallback):
     # --------------------------
 
     def after_worker_group_start(self, worker_group: WorkerGroup):
-        """Register the worker group's placement group with the coordinator."""
+        """Set the worker group's placement group on the coordinator."""
         assert self._coordinator_client is not None
         placement_group = (
             worker_group.get_worker_group_state().placement_group_handle.placement_group
         )
-        self._coordinator_client.register_placement_group(
+        self._coordinator_client.set_placement_group(
             placement_group_id=placement_group.id.hex()
         )
 
     def before_worker_group_shutdown(self, worker_group: WorkerGroup):
-        """Unregister the worker group's placement group from the coordinator."""
+        """Clear the worker group's placement group from the coordinator."""
         assert self._coordinator_client is not None
-        self._coordinator_client.register_placement_group(placement_group_id=None)
+        self._coordinator_client.set_placement_group(placement_group_id=None)
