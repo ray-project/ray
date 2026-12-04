@@ -9,9 +9,9 @@ from ray._common.constants import HEAD_NODE_RESOURCE_NAME
 from ray.cluster_utils import Cluster
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
     STANDARD_RESOURCE_TYPES,
+    ReservedResourcesBreakdown,
     ResourceRequestPriority,
     ResourceRequestStrategy,
-    SplitReservedResources,
 )
 from ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator import (
     DefaultAutoscalingCoordinator,
@@ -471,7 +471,7 @@ def test_coordinator_actor_runs_on_the_head_node(cluster):
     cluster.remove_node(worker)
     assert ray.get(
         coordinator.get_reserved_resources.remote("r"), timeout=60
-    ) == SplitReservedResources({}, {})
+    ) == ReservedResourcesBreakdown({}, {})
 
 
 @pytest.fixture
@@ -1392,8 +1392,8 @@ def test_proxy_forwards_placement_group_registration():
     proxy = DefaultAutoscalingCoordinator(
         requester_id="r", autoscaling_coordinator_actor=mock_actor
     )
-    proxy.register_placement_groups(["pg1", "pg2"])
-    mock_actor.register_placement_groups.remote.assert_called_once_with(
+    proxy.set_placement_groups(["pg1", "pg2"])
+    mock_actor.set_placement_groups.remote.assert_called_once_with(
         requester_id="r", placement_group_ids=frozenset({"pg1", "pg2"})
     )
 
@@ -1413,21 +1413,21 @@ def _placement_group_table(state, bundles_to_node_id, bundle=None):
         (
             [{"CPU": 1}] * 2,
             _placement_group_table("CREATED", {0: "n2", 1: "n2"}),
-            SplitReservedResources({}, {"n2": {"CPU": 2}}),
+            ReservedResourcesBreakdown({}, {"n2": {"CPU": 2}}),
             {"n1": {"CPU": 8}, "n2": {"CPU": 6}},
         ),
         # Until the group is created, its bundles are packed as before.
         (
             [{"CPU": 1}] * 2,
             _placement_group_table("PENDING", {0: "", 1: ""}),
-            SplitReservedResources({"n1": {"CPU": 2}}, {}),
+            ReservedResourcesBreakdown({"n1": {"CPU": 2}}, {}),
             {"n1": {"CPU": 6}, "n2": {"CPU": 8}},
         ),
         # A leading bundle the group doesn't hold is packed.
         (
             [{"CPU": 2}] + [{"CPU": 1}] * 2,
             _placement_group_table("CREATED", {0: "n2", 1: "n2"}),
-            SplitReservedResources({"n1": {"CPU": 2}}, {"n2": {"CPU": 2}}),
+            ReservedResourcesBreakdown({"n1": {"CPU": 2}}, {"n2": {"CPU": 2}}),
             {"n1": {"CPU": 6}, "n2": {"CPU": 6}},
         ),
         # Coverage is by resources, not bundle count: one {CPU: 4} bundle
@@ -1435,14 +1435,14 @@ def _placement_group_table(state, bundles_to_node_id, bundle=None):
         (
             [{"CPU": 1}] * 4,
             _placement_group_table("CREATED", {0: "n2"}, bundle={"CPU": 4}),
-            SplitReservedResources({}, {"n2": {"CPU": 4}}),
+            ReservedResourcesBreakdown({}, {"n2": {"CPU": 4}}),
             {"n1": {"CPU": 8}, "n2": {"CPU": 4}},
         ),
         # The other way round: 4 x {CPU: 1} cover one {CPU: 4} request.
         (
             [{"CPU": 4}],
             _placement_group_table("CREATED", {0: "n2", 1: "n2", 2: "n2", 3: "n2"}),
-            SplitReservedResources({}, {"n2": {"CPU": 4}}),
+            ReservedResourcesBreakdown({}, {"n2": {"CPU": 4}}),
             {"n1": {"CPU": 8}, "n2": {"CPU": 4}},
         ),
     ],
@@ -1475,12 +1475,10 @@ def test_placement_group_bundles_reserved_where_placed(
         request_remaining=["CPU"],
     )
 
-    coordinator.register_placement_groups(
-        requester_id="train", placement_group_ids=["pg"]
-    )
+    coordinator.set_placement_groups(requester_id="train", placement_group_ids=["pg"])
 
     assert coordinator.get_reserved_resources("train") == expected_train
-    assert coordinator.get_reserved_resources("data") == SplitReservedResources(
+    assert coordinator.get_reserved_resources("data") == ReservedResourcesBreakdown(
         expected_data, {}
     )
 
@@ -1508,15 +1506,13 @@ def test_registered_placement_group_outlives_its_request():
         expire_after_s=1000,
         request_remaining=["CPU"],
     )
-    coordinator.register_placement_groups(
-        requester_id="train", placement_group_ids=["pg"]
-    )
+    coordinator.set_placement_groups(requester_id="train", placement_group_ids=["pg"])
 
     # Train's request expires; the group still holds n2's CPUs.
     now[0] = 200
     assert coordinator.get_reserved_resources(
         "train", recompute=True
-    ) == SplitReservedResources({}, {})
+    ) == ReservedResourcesBreakdown({}, {})
     assert coordinator.get_reserved_resources("data").non_placement_group == {
         "n1": {"CPU": 8},
         "n2": {"CPU": 6},
@@ -1564,11 +1560,11 @@ def test_requester_with_several_placement_groups():
         request_remaining=["CPU"],
     )
 
-    coordinator.register_placement_groups(
+    coordinator.set_placement_groups(
         requester_id="data_a", placement_group_ids=["pg_a", "pg_b"]
     )
     # The groups cover all three bundles, so nothing is packed.
-    assert coordinator.get_reserved_resources("data_a") == SplitReservedResources(
+    assert coordinator.get_reserved_resources("data_a") == ReservedResourcesBreakdown(
         {}, {"n1": {"CPU": 1}, "n2": {"CPU": 2}}
     )
     assert coordinator.get_reserved_resources("data_b").non_placement_group == {
@@ -1588,7 +1584,7 @@ def test_requester_with_several_placement_groups():
     }
 
     # An empty set unregisters pg_b too.
-    coordinator.register_placement_groups(requester_id="data_a", placement_group_ids=[])
+    coordinator.set_placement_groups(requester_id="data_a", placement_group_ids=[])
     assert coordinator._placement_group_ids == {}
 
 
@@ -1599,9 +1595,9 @@ def test_forced_reservations_replace_pending_cache(monkeypatch):
         "test", autoscaling_coordinator_actor=actor
     )
     stale_ref, fresh_ref = Mock(), Mock()
-    fresh = SplitReservedResources({"new-node": {"CPU": 2}}, {})
+    fresh = ReservedResourcesBreakdown({"new-node": {"CPU": 2}}, {})
     coordinator._pending_reserved_resources = stale_ref
-    coordinator._cached_reserved_resources = SplitReservedResources(
+    coordinator._cached_reserved_resources = ReservedResourcesBreakdown(
         {"dead-node": {"CPU": 2}}, {}
     )
     actor.get_reserved_resources.remote.return_value = fresh_ref
