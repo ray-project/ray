@@ -46,6 +46,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S,
     RAY_SERVE_HAPROXY_CONFIG_FILE_LOC,
     RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH,
+    RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS,
     RAY_SERVE_HAPROXY_H2_BE_INITIAL_WINDOW_SIZE,
     RAY_SERVE_HAPROXY_H2_BE_MAX_CONCURRENT_STREAMS,
     RAY_SERVE_HAPROXY_H2_FE_INITIAL_WINDOW_SIZE,
@@ -99,7 +100,10 @@ from ray.serve._private.haproxy_templates import (
     HAPROXY_GRPC_HEALTHZ_RULES_TEMPLATE,
     HAPROXY_HEALTHZ_RULES_TEMPLATE,
 )
-from ray.serve._private.logging_utils import get_component_logger_file_path
+from ray.serve._private.logging_utils import (
+    get_component_logger_absolute_file_path,
+    get_component_logger_file_path,
+)
 from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
 from ray.serve._private.proxy import (
     ProxyActorInterface,
@@ -766,6 +770,8 @@ class HAProxyConfig:
     timeout_client_s: Optional[int] = RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S
     timeout_server_s: Optional[int] = RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S
     timeout_http_request_s: Optional[int] = None
+    # In ms. See RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS.
+    grpc_timeout_client_fin_ms: int = RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS
     hard_stop_after_s: Optional[int] = RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S
     # See RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S.
     close_spread_time_s: Optional[int] = RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S
@@ -2315,14 +2321,7 @@ class HAProxyManager(ProxyActorInterface):
 
     def _get_logging_config(self) -> Optional[str]:
         """Get the logging configuration (for testing purposes)."""
-        log_file_path = None
-        for handler in logger.handlers:
-            if isinstance(handler, logging.handlers.MemoryHandler) and isinstance(
-                handler.target, logging.FileHandler
-            ):
-                log_file_path = handler.target.baseFilename
-
-        return log_file_path
+        return get_component_logger_absolute_file_path()
 
     def _generate_server_name(self, target: Target) -> str:
         # The server name is derived from the replica's actor name, with the
