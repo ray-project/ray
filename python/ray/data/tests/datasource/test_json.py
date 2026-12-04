@@ -760,22 +760,51 @@ def test_read_json_uses_v2(ray_start_regular_shared, tmp_path, datasource_v2, li
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    "kwargs,match",
     [
-        pytest.param({"arrow_open_stream_args": {"compression": "gzip"}}, id="stream"),
-        pytest.param({"memory_pool": pa.default_memory_pool()}, id="memory_pool"),
+        pytest.param(
+            {"arrow_open_stream_args": {"buffer_size": 1024}},
+            r"arrow_open_stream_args \['buffer_size'\].*\['compression'\]",
+            id="stream",
+        ),
+        pytest.param(
+            {"memory_pool": pa.default_memory_pool()},
+            r"arrow_json_args \['memory_pool'\].*\['parse_options', 'read_options'\]",
+            id="memory_pool",
+        ),
+        pytest.param(
+            {"convert_options": object()},
+            r"arrow_json_args \['convert_options'\]",
+            id="convert_options",
+        ),
     ],
 )
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-def test_read_json_falls_back_to_v1_for_v1_only_args(
-    ray_start_regular_shared, tmp_path, datasource_v2, kwargs
-):
+def test_read_json_v2_rejects_unsupported_args(tmp_path, datasource_v2, kwargs, match):
+    # codexer:allow per-format twin of the read_csv test; supported args differ.
     path = tmp_path / "data.jsonl"
     path.write_text('{"id": 1}\n')
 
-    ds = ray.data.read_json(str(path), **kwargs)
+    with pytest.raises(ValueError, match=match):
+        ray.data.read_json(str(path), **kwargs)
 
-    assert not isinstance(ds._logical_plan.dag, ReadFiles)
+
+@pytest.mark.parametrize("filename", ["data.json", "data.jsonl"])
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_json_v2_decompresses_with_given_compression(
+    ray_start_regular_shared, tmp_path, datasource_v2, monkeypatch, filename
+):
+    # codexer:allow per-format twin of the read_csv test; JSON filters by extension.
+    # Small chunks, so a file read by its extension alone would be split.
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", "64")
+    path = tmp_path / filename
+    with gzip.open(path, "wt") as f:
+        f.writelines(json.dumps({"id": i}) + "\n" for i in range(100))
+
+    ds = ray.data.read_json(str(path), arrow_open_stream_args={"compression": "gzip"})
+
+    assert isinstance(ds._logical_plan.dag, ReadFiles)
+    assert sorted(row["id"] for row in ds.take_all()) == list(range(100))
 
 
 @pytest.mark.parametrize("datasource_v2", [False], indirect=True)
