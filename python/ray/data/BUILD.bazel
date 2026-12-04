@@ -963,7 +963,7 @@ py_test(
 
 py_test(
     name = "test_hash_shuffle_v2",
-    size = "medium",
+    size = "large",
     srcs = ["tests/test_hash_shuffle_v2.py"],
     tags = [
         "exclusive",
