@@ -161,7 +161,7 @@ def _fake_pg(id_hex: str, bundle_specs=()) -> Any:
         ([], set()),
     ],
 )
-def test_register_placement_groups(pg_ids, expected):
+def test_set_placement_groups(pg_ids, expected):
     coordinator = FakeAutoscalingCoordinator()
     reporter = ActorOnlyResourceReporter(_topology(), coordinator, _FakeResourceBank())
     reporter.set_placement_groups([_fake_pg(pg_id) for pg_id in pg_ids])
@@ -180,7 +180,7 @@ class _RecordingCoordinator(FakeAutoscalingCoordinator):
         super().set_placement_groups(placement_group_ids)
 
 
-def test_register_placement_groups_sends_only_changes():
+def test_set_placement_groups_sends_only_changes():
     """Re-registering the same set sends nothing; a new group sends the whole
     set again."""
     coordinator = _RecordingCoordinator()

@@ -1189,7 +1189,7 @@ def test_fn_placement_groups_are_registered():
 
     fn_pg = _FakePG("fn")
     embed._fn_placement_groups = {"fn": cast(Any, fn_pg)}
-    sizer._register_placement_groups()
+    sizer._set_placement_groups()
     assert sizer.reporter.registered_placement_groups == [static_pg, fn_pg]
 
 

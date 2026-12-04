@@ -220,7 +220,7 @@ class OperatorSizer:
         self._record_held_actors(ctx)
         # Picks up placement groups a ray_remote_args_fn created since the
         # last tick, so later views take their bundles out of the slice.
-        self._register_placement_groups()
+        self._set_placement_groups()
 
         self._cross_op_optimize(ctx, seconds_since_allocation_change)
         t2 = time.perf_counter()
@@ -544,7 +544,7 @@ class OperatorSizer:
             if (pg := op.placement_constraint().placement_group) is not None
         ]
         resource_reporter.cache_pg_bundle_shapes(placement_groups)
-        self._register_placement_groups()
+        self._set_placement_groups()
         view = resource_reporter.get_cluster_view(include_pg_bundles=True)
         pg_bundles = PlacementGroupBundles.measure(ops, view)
         unknown_pg_caps = {
@@ -555,8 +555,8 @@ class OperatorSizer:
         }
         return pg_bundles, unknown_pg_caps
 
-    def _register_placement_groups(self) -> None:
-        """Register every placement group the ops hold with the coordinator:
+    def _set_placement_groups(self) -> None:
+        """Set every placement group the ops hold on the coordinator:
         static ones, and those a ``ray_remote_args_fn`` created per actor."""
         placement_groups = []
         for op in self._profiles.actor_pool_ops:
