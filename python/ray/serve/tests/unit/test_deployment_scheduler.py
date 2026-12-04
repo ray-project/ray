@@ -5192,5 +5192,39 @@ def test_rule_metrics_report_covered_domains_next_to_the_floor():
     scheduler._floor_domains_gauge.set.assert_called_with(2, tags=tags)
 
 
+def test_rule_metrics_zero_rules_the_deployment_drops():
+    a1, b1 = _hex(1), _hex(2)
+    zone = MinTopologyDomainsConstraint(ZONE, 2)
+    nodes = MinTopologyDomainsConstraint(RAY_NODE_ID_LABEL, 2)
+    scheduler, d_id = _rules_scheduler(
+        {a1: (4, {ZONE: "a"}), b1: (4, {ZONE: "b"})}, [zone]
+    )
+    covered = scheduler._covered_domains_gauge = Mock()
+    floor = scheduler._floor_domains_gauge = Mock()
+    scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+    scheduler.schedule(upscales={}, downscales={})
+
+    def tags(rule):
+        return {
+            "deployment": d_id.name,
+            "application": d_id.app_name,
+            "rule": rule.describe(),
+        }
+
+    scheduler._deployments[d_id].rules = (nodes,)
+    scheduler.schedule(upscales={}, downscales={})
+    covered.set.assert_any_call(0, tags=tags(zone))
+    floor.set.assert_any_call(0, tags=tags(zone))
+
+    covered.reset_mock()
+    scheduler.schedule(upscales={}, downscales={})
+    assert mock.call(0, tags=tags(zone)) not in covered.set.call_args_list
+
+    scheduler.on_replica_stopping(ReplicaID("r0", d_id))
+    scheduler.on_deployment_deleted(d_id)
+    covered.set.assert_called_with(0, tags=tags(nodes))
+    floor.set.assert_called_with(0, tags=tags(nodes))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", "-s", __file__]))

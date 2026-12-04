@@ -710,26 +710,6 @@ def _allowed_label_values(value: str) -> Optional[Set[str]]:
     return None if allowed is None else allowed - excluded
 
 
-def validate_topology_spread_replicas(
-    topology_spread: Optional[List[Dict[str, Any]]],
-    deployment_config: "DeploymentConfig",
-) -> None:
-    """Rejects a required rule with more domains than the fewest replicas."""
-    autoscaling_config = deployment_config.autoscaling_config
-    if autoscaling_config is not None:
-        field, fewest = "min_replicas", autoscaling_config.min_replicas
-    else:
-        field, fewest = "num_replicas", deployment_config.num_replicas
-    for rule in topology_spread or []:
-        if rule.get("required") and rule["min_domains"] > fewest:
-            raise ValueError(
-                f"The required topology_spread rule on {rule['label_key']!r} "
-                f"needs {rule['min_domains']} domains, but {field} is {fewest}. "
-                f"Raise {field} to at least {rule['min_domains']}, or make the "
-                "rule best effort."
-            )
-
-
 def topology_spread_to_dicts(
     topology_spread: Optional[List[Union[TopologySpread, Dict[str, Any]]]],
 ) -> Optional[List[Dict[str, Any]]]:

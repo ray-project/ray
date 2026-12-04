@@ -4413,17 +4413,15 @@ class DeploymentState:
         return uncovered
 
     def update_unmet_rules_message(self, unmet_rules: List[str]) -> None:
-        """Names unmet topology rules in a HEALTHY deployment's message."""
-        if self._curr_status_info.status != DeploymentStatus.HEALTHY:
-            return
+        """Appends the unmet topology rules to the deployment's message."""
         current = self._curr_status_info.message
-        if current and not current.startswith(UNMET_RULES_MESSAGE_PREFIX):
-            return
-        message = (
+        base = current.split(UNMET_RULES_MESSAGE_PREFIX, 1)[0].rstrip()
+        suffix = (
             f"{UNMET_RULES_MESSAGE_PREFIX}{', '.join(unmet_rules)}."
             if unmet_rules
             else ""
         )
+        message = " ".join(part for part in (base, suffix) if part)
         if message != current:
             self._curr_status_info = self._curr_status_info.update_message(message)
 

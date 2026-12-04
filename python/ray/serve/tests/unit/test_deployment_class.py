@@ -264,15 +264,10 @@ class TestDeploymentOptions:
         with pytest.raises(ValueError, match="wait_timeout_s can only be set"):
             TopologySpread(label_key="ray.io/node-id", min_domains=2, wait_timeout_s=1)
 
-        with pytest.raises(ValueError, match="num_replicas is 1"):
-            f.options(num_replicas=1)
-        with pytest.raises(ValueError, match="min_replicas is 1"):
-            f.options(
-                num_replicas=None,
-                autoscaling_config={"min_replicas": 1, "max_replicas": 4},
-            )
+        f.options(num_replicas=1)
         f.options(
-            num_replicas=None, autoscaling_config={"min_replicas": 2, "max_replicas": 4}
+            num_replicas=None,
+            autoscaling_config={"min_replicas": 1, "max_replicas": 4},
         )
         f.options(
             num_replicas=1,
