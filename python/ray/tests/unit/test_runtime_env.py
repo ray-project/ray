@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import json
 import os
@@ -5,13 +6,14 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Dict, List
 from unittest import mock
 
 import pytest
 
 import ray
 import ray._private.ray_constants as ray_constants
+from ray._private.runtime_env.plugin import create_for_plugin_if_needed
 from ray._private.runtime_env.uri_cache import URICache
 from ray._private.runtime_env.utils import (
     SubprocessCalledProcessError,
@@ -262,6 +264,65 @@ class TestURICache:
         cache.mark_unused("d")
         # Total size is 20 > 10, so we delete "d".
         assert num_delete_fn_calls == 4
+
+
+class _FakeWorkingDirPlugin:
+    """Records `create` calls, which stay in flight until the test releases them."""
+
+    name = "working_dir"
+
+    def __init__(self):
+        self.created: List[str] = []
+        self.release = asyncio.Event()
+
+    def validate(self, runtime_env: Dict[str, Any]) -> None:
+        pass
+
+    def get_uris(self, runtime_env: Dict[str, Any]) -> List[str]:
+        return [runtime_env["working_dir"]]
+
+    async def create(self, uri: str, *args: Any, **kwargs: Any) -> int:
+        self.created.append(uri)
+        await self.release.wait()
+        return 7
+
+    def modify_context(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "uris,expected_creates",
+    [
+        # Runtime envs sharing a URI create it once.
+        (["gcs://a.zip", "gcs://a.zip"], ["gcs://a.zip"]),
+        # Different URIs are still created in parallel.
+        (["gcs://a.zip", "gcs://b.zip"], ["gcs://a.zip", "gcs://b.zip"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_create_for_plugin_if_needed_concurrent(uris, expected_creates):
+    plugin = _FakeWorkingDirPlugin()
+    cache = URICache(debug_mode=True)
+    # The runtime envs differ in `env_vars`, so they are set up concurrently
+    # even when they share a URI.
+    tasks = [
+        asyncio.ensure_future(
+            create_for_plugin_if_needed(
+                {"working_dir": uri, "env_vars": {"A": str(i)}}, plugin, cache, None
+            )
+        )
+        for i, uri in enumerate(uris)
+    ]
+    # Let every setup run until it blocks in `create` or on the URI's lock.
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert plugin.created == expected_creates
+
+    plugin.release.set()
+    await asyncio.gather(*tasks)
+    assert plugin.created == expected_creates
+    # Each URI's size is counted once.
+    assert cache.get_total_size_bytes() == 7 * len(expected_creates)
 
 
 @pytest.fixture

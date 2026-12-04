@@ -1,5 +1,6 @@
+import asyncio
 import logging
-from typing import Callable, Optional, Set
+from typing import Callable, Dict, Optional, Set
 
 default_logger = logging.getLogger(__name__)
 
@@ -46,6 +47,26 @@ class URICache:
 
         # Used in `self._check_valid()` for testing.
         self._debug_mode = debug_mode
+
+        # Serializes creation per URI. Runtime envs that share a URI otherwise
+        # all miss the cache and create it concurrently, and a plugin that
+        # replaces the existing contents (e.g. `working_dir`) then deletes them
+        # while workers of an earlier runtime env are starting in them.
+        self._create_locks: Dict[str, asyncio.Lock] = {}
+
+    def create_lock(self, uri: str) -> asyncio.Lock:
+        """Get the lock to hold while checking the cache for a URI and creating it.
+
+        Args:
+            uri: The URI about to be looked up and, on a cache miss, created.
+
+        Returns:
+            The lock for this URI. It's the same lock on every call until the
+            URI is evicted from the cache.
+        """
+        if uri not in self._create_locks:
+            self._create_locks[uri] = asyncio.Lock()
+        return self._create_locks[uri]
 
     def mark_unused(self, uri: str, logger: logging.Logger = default_logger):
         """Mark a URI as unused and okay to be deleted."""
@@ -98,6 +119,7 @@ class URICache:
             arbitrary_unused_uri = next(iter(self._unused_uris))
             self._unused_uris.remove(arbitrary_unused_uri)
             num_bytes_deleted = self._delete_fn(arbitrary_unused_uri, logger)
+            self._create_locks.pop(arbitrary_unused_uri, None)
             self._total_size_bytes -= num_bytes_deleted
             logger.info(
                 f"Deleted URI {arbitrary_unused_uri} with size " f"{num_bytes_deleted}."
