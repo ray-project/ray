@@ -2990,7 +2990,7 @@
 # before the CUDA copy has finished. torch-cu128 covers the CUDA 12 image and
 # torch-cu133 the CUDA 13 image. Manual: run it when bumping EFA_VERSION in
 # docker/base-extra/Dockerfile.
-- name: "rdt_efa_same_node_nixl_{{cluster}}_{{image}}"
+- name: "rdt_efa_same_node_nixl_{{image}}"
   python: "3.11"
   group: core-daily-test
   team: core
@@ -2998,8 +2998,6 @@
   working_dir: microbenchmark
   matrix:
     setup:
-      # g6_1x4: 1x g6.12xlarge (4x L4). p4d_1x8: 1x p4d.24xlarge (8x A100).
-      cluster: ["g6_1x4", "p4d_1x8"]
       image: ["torch-cu128", "torch-cu133"]
 
   cluster:
@@ -3007,7 +3005,7 @@
     byod:
       type: "{{image}}"
       post_build_script: byod_install_nixl.sh
-    cluster_compute: experimental/compute_efa_{{cluster}}_aws.yaml
+    cluster_compute: experimental/compute_efa_gpu_1x4_aws.yaml
 
   run:
     timeout: 1800

@@ -17,7 +17,7 @@ GPU, and fails unless:
 Every transfer uses a different fill value, so bytes left over from an earlier
 transfer never match.
 
-It needs a multi-GPU node with EFA attached, see compute_efa_p4d_1x8_aws.yaml.
+It needs a multi-GPU node with EFA attached, see compute_efa_gpu_1x4_aws.yaml.
 """
 import argparse
 import json
