@@ -1,6 +1,6 @@
 """Iceberg helpers shared by the V2 Iceberg scanner and by V1.
 
-Two pieces, both stateless:
+Stateless pieces, among them:
 
 - Filter translation. ``_IcebergExpressionVisitor`` turns a Ray ``Expr`` into a
   PyIceberg ``BooleanExpression`` by mapping each Ray operation to its Iceberg
@@ -9,6 +9,9 @@ Two pieces, both stateless:
   use it; V2 doesn't push filters yet.
 - ``_get_empty_projection_schema``, the stub field a read projects when it needs
   no columns, because PyIceberg returns zero rows for an empty projection.
+- ``filter_fields`` and ``with_fields``, which add the columns a row filter uses
+  to a projection, since ``ArrowScan`` reads those too. The scanner builds its
+  read schema with them and the indexer sizes files by the same columns.
 
 The visitor and the stub schema used to live in the legacy
 ``ray.data._internal.datasource.iceberg_datasource`` module. They moved here so
@@ -16,7 +19,7 @@ that ``datasource_v2`` doesn't depend on the legacy package; the legacy
 datasource and datasink import them from here instead.
 """
 
-from typing import TYPE_CHECKING, Callable, Dict
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.planner.plan_expression.expression_visitors import _ExprVisitor
@@ -76,11 +79,13 @@ try:
         Operation.NOT: Not,
     }
 except ImportError:
-    log_once("pyiceberg.expressions not found. Please install pyiceberg >= 0.9.0")
+    log_once("pyiceberg.expressions not found. Please install pyiceberg >= 0.11.0")
 
 if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
     from pyiceberg.schema import Schema
+    from pyiceberg.table import DataScan
+    from pyiceberg.types import NestedField
 
 
 # Field ID for the fabricated stub field, see ``_get_empty_projection_schema``.
@@ -91,6 +96,19 @@ if TYPE_CHECKING:
 # large will not collide; Iceberg reserves 2147483546 and above for metadata
 # columns, so stay below that.
 _STUB_FIELD_ID = 2147483000
+
+
+def check_pyiceberg_version() -> None:
+    """Raise if the installed PyIceberg is older than ``read_iceberg`` supports."""
+    import pyiceberg
+    from packaging.version import parse as parse_version
+
+    if parse_version(pyiceberg.__version__) < parse_version("0.11.0"):
+        raise ImportError(
+            "ray.data.read_iceberg requires pyiceberg >= 0.11.0, but "
+            f"{pyiceberg.__version__} is installed. Upgrade with "
+            '`pip install -U "pyiceberg>=0.11.0"`.'
+        )
 
 
 def _get_empty_projection_schema() -> "Schema":
@@ -121,6 +139,38 @@ def _get_empty_projection_schema() -> "Schema":
             required=False,
         )
     )
+
+
+def scan_projection(scan: "DataScan", *, time_travel: bool) -> "Schema":
+    """The schema ``scan`` reads: the snapshot's on time travel, else the
+    table's current one."""
+    if not time_travel:
+        # A scan with a snapshot id projects that snapshot's schema, which
+        # misses a schema change made after the last write.
+        scan = scan.update(snapshot_id=None)
+    return scan.projection()
+
+
+def filter_fields(
+    schema: "Schema", row_filter: "BooleanExpression", *, case_sensitive: bool
+) -> List["NestedField"]:
+    """The top-level columns of ``schema`` that ``row_filter`` uses."""
+    from pyiceberg.expressions.visitors import bind, extract_field_ids
+    from pyiceberg.schema import prune_columns
+
+    bound = bind(schema, row_filter, case_sensitive=case_sensitive)
+    return list(prune_columns(schema, extract_field_ids(bound)).fields)
+
+
+def with_fields(schema: "Schema", fields: Iterable["NestedField"]) -> "Schema":
+    """``schema`` plus those of ``fields`` it lacks, or ``schema`` itself if none."""
+    from pyiceberg.schema import Schema
+
+    have = {field.field_id for field in schema.fields}
+    extra = {f.field_id: f for f in fields if f.field_id not in have}
+    if not extra:
+        return schema
+    return Schema(*schema.fields, *extra.values(), schema_id=schema.schema_id)
 
 
 class _IcebergExpressionVisitor(
