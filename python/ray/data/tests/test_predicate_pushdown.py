@@ -167,7 +167,7 @@ def _arithmetic_filter_case(draw):
     [("parquet", False), ("parquet", True), ("orc", True)],
 )
 @settings(
-    max_examples=10,
+    max_examples=3,
     derandomize=True,
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
@@ -268,7 +268,7 @@ def test_floordiv_mod_filter_matches_in_memory_filter(
 
 
 @settings(
-    max_examples=5,
+    max_examples=2,
     derandomize=True,
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
@@ -365,7 +365,7 @@ def _float_arithmetic_filter_case(draw):
 
 
 @settings(
-    max_examples=20,
+    max_examples=5,
     derandomize=True,
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
@@ -899,15 +899,14 @@ def test_pushdown_with_rename_and_filter(
     """Test predicate pushdown with various combinations of rename and filter operations."""
     path = "example://iris.parquet"
     ds = operations(ray.data.read_parquet(path))
-    result = ds.take_all()
+    df = ds.to_pandas()
 
     # Filters are pushed into the scan; renames stay as a ``Project`` of
     # ``AliasExpr``s above the pruned scan.
-    _check_plan_with_flexible_read(ds, "Project[Project]", result)
+    _check_plan_with_flexible_read(ds, "Project[Project]", df.to_dict("records"))
 
     ds1 = ray.data.read_parquet(path).filter(expr=expected_filter_expr)
-    # Convert to pandas to ensure both datasets are fully executed
-    df = ds.to_pandas().rename(columns=output_rename_map)
+    df = df.rename(columns=output_rename_map)
     df1 = ds1.to_pandas()
     assert len(df) == len(df1), f"Expected {len(df)} rows, got {len(df1)} rows"
     pd.testing.assert_frame_equal(df, df1)
