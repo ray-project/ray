@@ -333,11 +333,11 @@ class ActorOnlyResourceReporter:
     def seconds_since_allocation_change(self) -> float:
         return time.monotonic() - self._reservation_changed_at
 
-    def _register_placement_groups(self):
-        """Register this dataset's placement groups with the coordinator, so
+    def _set_placement_groups(self):
+        """Set this dataset's placement groups on the coordinator, so
         other requesters are not handed the capacity they hold.
 
-        Replaces the registered set; sends nothing when it hasn't changed.
+        Replaces the set sent before; sends nothing when it hasn't changed.
         """
         # 1. Gather all placement groups per operator. Note that operators
         # can create placement groups on the fly, so that's why it can't be recomputed
@@ -377,7 +377,7 @@ class ActorOnlyResourceReporter:
             The dataset's reservation per node, with its placement-group part,
             node labels, draining nodes and placement-group slots.
         """
-        self._register_placement_groups()
+        self._set_placement_groups()
         reserved_by_node, pg_reserved_by_node = self._get_split_reserved_by_node(
             recompute=recompute
         )

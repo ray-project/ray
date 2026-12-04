@@ -98,7 +98,7 @@ class TrainAutoscalingCoordinatorClient:
             return
         self.send_resource_request(scaling_config, num_workers)
 
-    def register_placement_group(
+    def set_placement_group(
         self, placement_group_id: PlacementGroupIdStr | None
     ) -> None:
         """Tell the coordinator which placement group holds the worker bundles,
@@ -109,7 +109,7 @@ class TrainAutoscalingCoordinatorClient:
 
         Args:
             placement_group_id: The worker group's placement group. ``None``
-                unregisters the current one.
+                clears the current one.
         """
         try:
             ray.get(
@@ -123,7 +123,7 @@ class TrainAutoscalingCoordinatorClient:
             )
         except Exception:
             logger.warning(
-                f"Failed to register placement group {placement_group_id} for"
+                f"Failed to set placement group {placement_group_id} for"
                 f" {self._requester_id}. The coordinator keeps packing the worker"
                 " bundles, which may not match where they were placed.",
                 exc_info=True,
