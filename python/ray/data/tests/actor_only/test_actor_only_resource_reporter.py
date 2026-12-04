@@ -201,9 +201,9 @@ class _RecordingCoordinator(FakeAutoscalingCoordinator):
         super().__init__()
         self.sent: List[FrozenSet[str]] = []
 
-    def register_placement_groups(self, placement_group_ids):
+    def set_placement_groups(self, placement_group_ids):
         self.sent.append(frozenset(placement_group_ids))
-        super().register_placement_groups(placement_group_ids)
+        super().set_placement_groups(placement_group_ids)
 
 
 def test_fn_placement_groups_are_registered_as_they_appear():
