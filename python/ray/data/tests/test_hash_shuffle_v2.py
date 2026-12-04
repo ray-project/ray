@@ -782,6 +782,8 @@ def test_disk_shuffle_map_reports_shuffled_rows_and_bytes(
     stats = ds._raw_stats()
     while "HashShuffleMap" not in stats.base_name:
         assert len(stats.parents) == 1, f"no HashShuffleMap above {stats.base_name}"
+        if "Regroup" in stats.base_name:
+            regroup_rows_received = stats.extra_metrics["num_row_inputs_received"]
         (stats,) = stats.parents
     block_stats = [bs for bss in stats.metadata.values() for bs in bss]
     # 1000 int64 ids, no nulls: 8 decoded bytes per row.
@@ -790,7 +792,8 @@ def test_disk_shuffle_map_reports_shuffled_rows_and_bytes(
         sum(bs.size_bytes for bs in block_stats),
         stats.extra_metrics["row_outputs_taken"],
         stats.extra_metrics["rows_task_outputs_generated"],
-    ) == (1000, 8000, 1000, 1000)
+        regroup_rows_received,
+    ) == (1000, 8000, 1000, 1000, 1000)
 
 
 def test_disk_regroup_folds_handles_into_node_file_sizes(

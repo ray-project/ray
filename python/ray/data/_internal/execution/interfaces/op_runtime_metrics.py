@@ -972,7 +972,7 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
     def on_input_received(self, input: RefBundle):
         """Callback when the operator receives a new input."""
         self.num_inputs_received += 1
-        self.num_row_inputs_received += input.num_rows() or 0
+        self.num_row_inputs_received += input.reported_num_rows() or 0
         self.bytes_inputs_received += input.size_bytes()
 
     def on_input_queued(self, input: RefBundle, *, input_index: int):
@@ -1047,7 +1047,7 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
         self.num_tasks_submitted += 1
         self.num_tasks_running += 1
         self.bytes_inputs_of_submitted_tasks += inputs.size_bytes()
-        self.rows_inputs_of_submitted_tasks += inputs.num_rows() or 0
+        self.rows_inputs_of_submitted_tasks += inputs.reported_num_rows() or 0
         self._pending_task_inputs.add(inputs)
         input_node_ids = {entry.metadata.node_id for entry in inputs.blocks}
         self._running_tasks[task_index] = RunningTaskInfo(
