@@ -112,7 +112,7 @@ class PrefixTree:
         # or scanning the matching characters in Python.
         if text.startswith(edge, offset):
             return len(edge)
-        return len(os.path.commonprefix([edge, text[offset:]]))
+        return len(os.path.commonprefix([edge, text[offset : offset + len(edge)]]))
 
     def _get_lru_chain(self, tenant: str) -> List[Node]:
         """Get the LRU chain for a given tenant by traversing from the root to the oldest node.
