@@ -483,10 +483,10 @@ class OnlineBinPacker(FilePartitioner):
 
     @staticmethod
     def _bin_to_manifest(bin_: Bin) -> FileManifest:
-        # A whole-file item is one manifest row with no chunk metadata, as it
-        # came in; items repeating a path stay separate rows, one per listed
-        # copy. A file's runs are unioned into one row per group of
-        # pairwise-disjoint unit ranges: runs of a file listed once never
+        # A whole-file item (no chunk metadata, or a run naming no units) is one
+        # manifest row, as it came in; items repeating a path stay separate
+        # rows, one per listed copy. A file's runs are unioned into one row per
+        # group of pairwise-disjoint unit ranges: runs of a file listed once never
         # overlap, so they collapse to a single row, while a file the user
         # listed N times carries each unit id N times across its runs and
         # gets one row per copy — unioning those would silently drop the
@@ -502,9 +502,11 @@ class OnlineBinPacker(FilePartitioner):
         # across copies of a path listed more than once; keep the first.
         extra_columns_by_file: Dict[FileInfo, Optional[pa.Table]] = {}
         for item in bin_.items:
-            if item.run is None:
+            if item.run is None or not item.run.unit_ids:
                 files.append(item.file)
-                chunk_metadatas.append(None)
+                chunk_metadatas.append(
+                    None if item.run is None else item.run.to_metadata()
+                )
                 extra_columns.append(item.extra_columns)
             else:
                 runs_by_file[item.file].append(item.run)

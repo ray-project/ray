@@ -1,8 +1,10 @@
 import json
+import math
 import os
 import random
 import sys
 import threading
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Dict, Generator, List, Tuple, Type
@@ -3426,19 +3428,38 @@ class TestIcebergDatasourceV2:
         )
 
     @classmethod
-    def _indexer(cls):
+    def _indexer(cls, reads_footers=False):
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
             IcebergFileIndexer,
         )
 
         table = cls._load_table()
-        return IcebergFileIndexer(
+        indexer = IcebergFileIndexer(
             table_metadata=table.metadata,
             io=table.io,
             scan_kwargs={},
             snapshot_id=None,
             row_filter=pyi_expr.AlwaysTrue(),
         )
+        if not reads_footers:
+            # Size files from Iceberg's metadata alone.
+            indexer._sampled_bytes_per_row = lambda *args: None
+        return indexer
+
+    @classmethod
+    def _listed_chunks(cls, columns, reads_footers=True):
+        """Each listed file's ``FileChunk``, by path."""
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+
+        return {
+            path: FileChunk.from_metadata(metadata)
+            for manifest in cls._indexer(reads_footers=reads_footers).list_files(
+                None, filesystem=None, projected_columns=columns
+            )
+            for path, metadata in zip(manifest.paths, manifest.file_chunk_metadatas)
+        }
 
     def test_manifest_preserves_every_field_the_reader_uses(self):
         """A manifest round trip must return each scan task field-for-field."""
@@ -3761,6 +3782,69 @@ class TestIcebergDatasourceV2:
         residual = _residual_from_partition(scan, FileScanTask(data_file))
 
         assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
+
+    def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
+        """A Parquet file is sized at its rows times the most decoded bytes per row
+        among the sampled files, with the memory decoding takes."""
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_footer_sizing,
+        )
+
+        monkeypatch.setattr(iceberg_footer_sizing, "_SAMPLED_FOOTERS", 100)
+        chunks = self._listed_chunks(["col_a"])
+        assert chunks, "fixture table should plan at least one file"
+        # A fixed-width column, so the footer estimate is exact.
+        bytes_per_row = max(
+            Fraction(
+                pq.ParquetFile(path.removeprefix("file://"))
+                .read(columns=["col_a"])
+                .nbytes,
+                chunk.num_rows,
+            )
+            for path, chunk in chunks.items()
+        )
+        for chunk in chunks.values():
+            assert chunk.size_bytes == math.ceil(bytes_per_row * chunk.num_rows)
+            assert chunk.peak_decoded_memory_bytes > chunk.size_bytes
+
+    def test_listing_sizes_a_renamed_column_from_its_footer(self):
+        """A column the files store under an old name is found by its field id."""
+        before = self._listed_chunks(["col_b"])
+        table = self._load_table()
+        table.update_schema().rename_column("col_b", "col_b_renamed").commit()
+
+        assert self._listed_chunks(["col_b_renamed"]) == before
+
+    def test_read_unit_requests_the_memory_its_files_take(self):
+        """A packed read unit carries its files' summed decode memory to its task."""
+        from ray.data._internal.datasource_v2.common.online_bin_packer import (
+            OnlineBinPacker,
+        )
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+        from ray.data.block import CONSUMER_MEMORY_BYTES_METADATA_KEY
+
+        manifests = list(
+            self._indexer(reads_footers=True).list_files(
+                None, filesystem=None, projected_columns=["col_a"]
+            )
+        )
+        packer = OnlineBinPacker(max_bin_bytes=1 << 30)
+        for manifest in manifests:
+            packer.add_input(manifest)
+        packer.finalize()
+        (read_unit,) = [
+            packer.next_partition() for _ in iter(packer.has_partition, False)
+        ]
+
+        metadata = read_unit.as_block().schema.metadata
+        memory = sum(
+            FileChunk.from_metadata(chunk).peak_decoded_memory_bytes
+            for manifest in manifests
+            for chunk in manifest.file_chunk_metadatas
+        )
+        assert int(metadata[CONSUMER_MEMORY_BYTES_METADATA_KEY]) == memory
 
     def test_select_columns_keeps_the_requested_order(self, restore_data_context):
         """Rows come back in the order ``select_columns`` asked for.
