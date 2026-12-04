@@ -503,8 +503,8 @@ class _AutoscalingCoordinatorActor:
             requester_id: The requester making the request. A new request with
                 the same ID replaces the previous one.
             resources: The full set of bundles the requester needs, not an
-                increment. The placement group bundles registered via
-                ``register_placement_groups`` must be last. The coordinator
+                increment. The placement group bundles set via
+                ``set_placement_groups`` must be last. The coordinator
                 doesn't know which bundles a group holds: it adds up the
                 resources of the requester's created groups, then walks this
                 list from the end and counts each bundle that still fits as
@@ -641,21 +641,22 @@ class _AutoscalingCoordinatorActor:
             self._merge_and_send_requests()
             self._refresh_resource_reservations()
 
-    def register_placement_groups(
+    def set_placement_groups(
         self,
         requester_id: RequesterId,
         placement_group_ids: Iterable[PlacementGroupIdStr],
     ) -> None:
-        """Reserve the requester's bundles where its placement groups put them.
+        """Set the requester's placement groups, replacing those set before.
 
-        The coordinator's reservations are bookkeeping: it splits capacity among
+        The coordinator reserves the requester's bundles where these groups put
+        them. Its reservations are bookkeeping: it splits capacity among
         requesters, but Ray Core places the placement group. Until the group is
-        registered, the coordinator assumes where the bundles go, and that
-        assumption can differ from where Ray puts them. Registering the group
-        makes the coordinator read the group's actual nodes and take those
-        bundles out of capacity before it reserves for anyone else. Thus, it
-        is the responsibility of Ray Core and Ray Data to call this API
-        for any placement groups they own.
+        set, the coordinator assumes where the bundles go, and that assumption
+        can differ from where Ray puts them. Setting the group makes the
+        coordinator read the group's actual nodes and take those bundles out of
+        capacity before it reserves for anyone else. Thus, it is the
+        responsibility of Ray Train and Ray Data to call this API for any
+        placement groups they own.
 
         Example, with 2 nodes of 8 CPUs, and Train and Data as requesters:
 
@@ -663,7 +664,7 @@ class _AutoscalingCoordinatorActor:
            packs the bundles and reserves {"node1": {"CPU": 8}} for Train.
         2. Train creates a PACK placement group of those bundles through Ray
            Core, and Ray places it on node2.
-        3. Train registers the group with this method. The coordinator reads
+        3. Train sets the group with this method. The coordinator reads
            the group's nodes and moves Train's reservation to
            {"node2": {"CPU": 8}}, in the ``placement_group`` part of
            ``get_reserved_resources``.
@@ -671,8 +672,7 @@ class _AutoscalingCoordinatorActor:
            {"node1": {"CPU": 8}} for Data, the node the placement group left
            free.
 
-        Replaces the requester's registered groups; an empty set unregisters
-        them. Adds nothing to the request: the groups' bundles must already be
+        An empty set clears the requester's groups. Adds nothing to the request: the groups' bundles must already be
         among the trailing bundles of ``request_resources``, and those they
         cover are reserved where Ray placed them instead of packed. A group
         stays out of everyone else's capacity until removed, even if the

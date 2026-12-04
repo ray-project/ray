@@ -104,7 +104,7 @@ class TrainAutoscalingCoordinatorClient:
         """Tell the coordinator which placement group holds the worker bundles,
         so it reserves them on the nodes Ray actually placed them on.
 
-        See `_AutoscalingCoordinatorActor.register_placement_groups` for more detailed
+        See `_AutoscalingCoordinatorActor.set_placement_groups` for more detailed
         info on why we do this.
 
         Args:
@@ -113,7 +113,7 @@ class TrainAutoscalingCoordinatorClient:
         """
         try:
             ray.get(
-                self._autoscaling_coordinator.register_placement_groups.remote(
+                self._autoscaling_coordinator.set_placement_groups.remote(
                     requester_id=self._requester_id,
                     placement_group_ids=(
                         [] if placement_group_id is None else [placement_group_id]
