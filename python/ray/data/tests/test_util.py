@@ -1,3 +1,4 @@
+import pathlib
 import sys
 from typing import Any, Dict, List, Optional, Type
 
@@ -34,6 +35,7 @@ from ray.data._internal.util import (
     find_insertion_index,
     find_partition_index,
     get_max_task_capacity,
+    infer_compression,
     iterate_with_retry,
     merge_resources_to_ray_remote_args,
     rows_same,
@@ -60,6 +62,46 @@ def _check_usage_record(op_names: List[str], clear_after_check: Optional[bool] =
 
 # Utilities for structural logical plan inspection
 # These provide type-safe alternatives to string-based plan matching
+
+
+def assert_plans_structurally_equal(actual: LogicalPlan, expected: LogicalPlan) -> None:
+    """Assert the same operators in post order with structurally equal Filter and
+    read predicates (``dag_str`` omits scanner predicates and truncates).
+    """
+    from ray.data._internal.logical.interfaces import (
+        LogicalOperatorSupportsPredicatePushdown,
+    )
+    from ray.data._internal.logical.operators import Filter
+
+    actual_ops = list(actual.dag.post_order_iter())
+    expected_ops = list(expected.dag.post_order_iter())
+    assert len(actual_ops) == len(expected_ops), (
+        f"Different number of operators:\n{actual.dag.dag_str}\n"
+        f"{expected.dag.dag_str}"
+    )
+    for actual_op, expected_op in zip(actual_ops, expected_ops):
+        assert type(actual_op) is type(expected_op) and (
+            actual_op.name == expected_op.name
+        ), f"{actual_op} != {expected_op}"
+        if isinstance(actual_op, Filter) and actual_op.predicate_expr is not None:
+            assert expected_op.predicate_expr is not None
+            assert actual_op.predicate_expr.structurally_equals(
+                expected_op.predicate_expr
+            ), f"{actual_op.predicate_expr!r} != {expected_op.predicate_expr!r}"
+        if (
+            isinstance(actual_op, LogicalOperatorSupportsPredicatePushdown)
+            and actual_op.supports_predicate_pushdown()
+        ):
+            actual_pred = actual_op.get_current_predicate()
+            expected_pred = expected_op.get_current_predicate()
+            if actual_pred is None or expected_pred is None:
+                assert (
+                    actual_pred is None and expected_pred is None
+                ), f"{actual_pred!r} != {expected_pred!r}"
+            else:
+                assert actual_pred.structurally_equals(
+                    expected_pred
+                ), f"{actual_pred!r} != {expected_pred!r}"
 
 
 def plan_has_operator(plan: LogicalPlan, op_type: Type[LogicalOperator]) -> bool:
@@ -771,14 +813,19 @@ def test_execution_options_label_selector_field():
     assert options.label_selector == {"subcluster": "train"}
 
 
-def test_filesystem_for_sized_opens_unwraps_only_s3():
+@pytest.mark.parametrize("subtree", [False, True])
+def test_filesystem_for_sized_opens_unwraps_only_s3(subtree):
     s3 = pa_fs.S3FileSystem(anonymous=True, region="us-east-1")
+    local = pa_fs.LocalFileSystem()
+    if subtree:
+        s3 = pa_fs.SubTreeFileSystem("bucket/table", s3)
+        local = pa_fs.SubTreeFileSystem("/tmp", local)
     assert (
         filesystem_for_sized_opens(RetryingPyFileSystem.wrap(s3, retryable_errors=[]))
         is s3
     )
-    local = RetryingPyFileSystem.wrap(pa_fs.LocalFileSystem(), retryable_errors=[])
-    assert filesystem_for_sized_opens(local) is local
+    wrapped_local = RetryingPyFileSystem.wrap(local, retryable_errors=[])
+    assert filesystem_for_sized_opens(wrapped_local) is wrapped_local
 
 
 def test_filesystem_for_sized_opens_without_s3_support(monkeypatch):
@@ -786,6 +833,23 @@ def test_filesystem_for_sized_opens_without_s3_support(monkeypatch):
     monkeypatch.delattr(pa_fs, "S3FileSystem")
     local = RetryingPyFileSystem.wrap(pa_fs.LocalFileSystem(), retryable_errors=[])
     assert filesystem_for_sized_opens(local) is local
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("a.csv", None),
+        ("a.csv.gz", "gzip"),
+        ("a.CSV.GZ", "gzip"),
+        ("a.csv.br", "brotli"),
+        ("a.csv.BR", "brotli"),
+        ("a.csv.zst", "zstd"),
+        ("a.csv.snappy", "snappy"),
+        (pathlib.Path("a.CSV.GZ"), "gzip"),
+    ],
+)
+def test_infer_compression(path, expected):
+    assert infer_compression(path) == expected
 
 
 if __name__ == "__main__":

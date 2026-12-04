@@ -2,6 +2,7 @@ import pytest
 import torch
 
 import ray
+from ray.cluster_utils import Cluster
 from ray.train import RunConfig, ScalingConfig
 from ray.train.constants import TORCH_PROCESS_GROUP_SHUTDOWN_TIMEOUT_S
 from ray.train.examples.pytorch.torch_linear_example import (
@@ -13,13 +14,6 @@ from ray.train.v2._internal.constants import HEALTH_CHECK_INTERVAL_S_ENV_VAR
 from ray.train.v2.api.config import FailureConfig
 from ray.train.v2.api.exceptions import WorkerGroupError
 from ray.train.v2.torch.torchft_config import TorchftConfig
-
-
-@pytest.fixture(scope="module")
-def ray_start_4_cpus():
-    ray.init(num_cpus=4)
-    yield
-    ray.shutdown()
 
 
 @pytest.fixture(autouse=True)
@@ -232,6 +226,76 @@ def test_torchft_linear_replica_failure(
         assert result.error is None
     # Fewer train_fn calls indicate partial worker group restarts.
     assert ray.get(counter.get_count.remote()) == expected_train_fn_calls
+
+
+@pytest.fixture
+def zero_cpu_head_cluster():
+    """Yields a cluster whose head node has no CPUs and one 4-CPU worker node."""
+    cluster = Cluster(initialize_head=True, head_node_args={"num_cpus": 0})
+    cluster.add_node(num_cpus=4)
+    cluster.wait_for_nodes()
+    cluster.connect()
+    yield cluster
+    ray.shutdown()
+    cluster.shutdown()
+
+
+def test_torchft_lighthouse_on_zero_cpu_head_node(zero_cpu_head_cluster):
+    """Training starts when the controller runs on a node with no CPUs.
+
+    The Train controller runs on the driver's node and the Lighthouse actor is
+    pinned to the controller's node, so the Lighthouse must not reserve a CPU.
+    """
+    from ray.train.v2.examples.pytorch.torchft_linear_example import (
+        train_func as torchft_linear_train_func,
+    )
+
+    # The controller and Lighthouse run on the driver's node, which must be the
+    # zero-CPU head node for this test to cover the bug.
+    head_node_id = zero_cpu_head_cluster.head_node.node_id
+    assert ray.get_runtime_context().get_node_id() == head_node_id
+
+    trainer = TorchTrainer(
+        train_loop_per_worker=torchft_linear_train_func,
+        train_loop_config={"num_steps": 10},
+        scaling_config=ScalingConfig(num_workers=2),
+        torch_config=TorchftConfig(
+            backend="gloo", lighthouse_kwargs={"min_replicas": 2}
+        ),
+    )
+    assert trainer.fit().error is None
+
+
+def test_prepare_data_loader_custom_batch_sampler(ray_start_4_cpus):
+    """prepare_data_loader must not silently drop a custom batch_sampler."""
+
+    def train_func(config):
+        dataset = torch.utils.data.TensorDataset(torch.arange(16.0))
+        batch_sampler = [list(range(i, i + 4)) for i in range(0, 16, 4)]
+        data_loader = torch.utils.data.DataLoader(dataset, batch_sampler=batch_sampler)
+
+        if config["add_dist_sampler"]:
+            ray.train.torch.prepare_data_loader(data_loader)
+        else:
+            data_loader = ray.train.torch.prepare_data_loader(
+                data_loader, add_dist_sampler=False
+            )
+            assert [len(batch[0]) for batch in data_loader] == [4, 4, 4, 4]
+
+    trainer = TorchTrainer(
+        train_func,
+        train_loop_config={"add_dist_sampler": False},
+        scaling_config=ScalingConfig(num_workers=2),
+    )
+    trainer.fit()
+
+    trainer = TorchTrainer(
+        train_func,
+        train_loop_config={"add_dist_sampler": True},
+        scaling_config=ScalingConfig(num_workers=2),
+    )
+    with pytest.raises(WorkerGroupError, match="custom `batch_sampler`"):
+        trainer.fit()
 
 
 def test_is_backend_nccl():

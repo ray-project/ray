@@ -83,7 +83,7 @@ The following `validation_fn` uses a `TorchTrainer` to calculate average cross-e
 
 * You typically use `TorchTrainer` for training, but you can also use it for validation, as this example does. Training and validation can then have different resource requirements, such as A100 GPUs for training and A10G GPUs for validation.
 * The validation training function returns its metrics from worker 0, and `validation_fn` reads them from `result.return_value`. Returning metrics from the training function works starting in Ray 2.56. As with `ray.train.report`, the return value can't contain `torch` tensors, so convert them to Python objects first, for example with `.item()`.
-* You can also call `ray.train.report` in the validation training function and read the metrics from `result.metrics`. Ray Train keeps reported metrics only when they come with a checkpoint, so this approach needs a placeholder checkpoint reported with `ray.train.CheckpointUploadMode.NO_UPLOAD`. Returning the metrics avoids the placeholder checkpoint, so use `return_value`.
+* You can also call `ray.train.report` in the validation training function and read the metrics from `result.latest_checkpoint_metrics`. Ray Train keeps reported metrics only when they come with a checkpoint, so this approach needs a placeholder checkpoint reported with `ray.train.CheckpointUploadMode.NO_UPLOAD`. Returning the metrics avoids the placeholder checkpoint, so use `return_value`.
 
 ```{literalinclude} ../doc_code/asynchronous_validation.py
 :language: python
@@ -228,6 +228,36 @@ During the training loop, the following happens to your checkpoints and metrics:
 ```{figure} ../images/checkpoint_metrics_lifecycle.png
 How Ray Train populates checkpoint metrics during training and how you access them after training.
 ```
+
+(train-rank-checkpoints-by-validation-metric)=
+
+### Rank checkpoints by a validation metric
+
+To keep the best checkpoints by a metric that your `validation_fn` returns, set `checkpoint_score_attribute` in {class}`~ray.train.CheckpointConfig` to that metric's name:
+
+```python
+from ray.train import CheckpointConfig, RunConfig
+
+def validation_fn(checkpoint) -> dict:
+    ...
+    return {"val_loss": val_loss}
+
+run_config = RunConfig(
+    checkpoint_config=CheckpointConfig(
+        num_to_keep=2,
+        # `val_loss` is a key in the dictionary that `validation_fn` returns.
+        checkpoint_score_attribute="val_loss",
+        checkpoint_score_order="min",
+    ),
+)
+```
+
+A checkpoint doesn't have the metric until its validation finishes. Ray Train handles checkpoints without the metric as follows:
+
+* **Validation in progress**: The checkpoint ranks below every checkpoint that has the metric, but Ray Train doesn't delete it. When the validation finishes, Ray Train ranks the checkpoint by the returned metric and deletes it if it isn't among the best `num_to_keep` or the latest checkpoint.
+* **Validation failed or timed out**: The checkpoint never gets the metric, so it keeps the lowest rank. Once it's no longer the latest checkpoint, it's the first checkpoint that Ray Train deletes when more than `num_to_keep` checkpoints exist.
+
+While validations are in progress, the number of checkpoints on disk can exceed `num_to_keep`. It includes the best `num_to_keep` checkpoints, the latest checkpoint, and every checkpoint that's waiting for validation. Be aware that if training reports checkpoints faster than validation completes, checkpoints that wait for validation accumulate on disk.
 
 ## Experiment tracking
 

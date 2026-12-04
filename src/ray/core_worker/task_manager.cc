@@ -350,7 +350,17 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
     const rpc::Address &caller_address,
     const TaskSpecification &spec,
     const std::string &call_site,
-    int max_retries) {
+    int max_retries,
+    bool consume_once) {
+  // If consume_once is true, the task must be an actor task without a streaming
+  // generator or dynamic returns.
+  // TODO(karticam): Allow streaming generators in a follow-up PR. Dynamic returns stay
+  //  unsupported.
+  RAY_CHECK(!consume_once || (spec.IsActorTask() && !spec.IsStreamingGenerator() &&
+                              !spec.ReturnsDynamic()))
+      << absl::StrFormat(
+             "consume_once is only supported on non-generator actor tasks, got task %s",
+             spec.TaskId().Hex());
   int32_t max_oom_retries =
       (max_retries != 0) ? RayConfig::instance().task_oom_retries() : 0;
   RAY_LOG(DEBUG) << "Adding pending task " << spec.TaskId() << " with " << max_retries
@@ -383,6 +393,7 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
   std::vector<ObjectID> return_ids;
   return_ids.reserve(num_returns);
   auto tensor_transport = spec.TensorTransport();
+  const MoveState move_state = consume_once ? MoveState::MOVABLE : MoveState::NOT_MOVABLE;
   for (size_t i = 0; i < num_returns; i++) {
     auto return_id = spec.ReturnId(i);
     if (!spec.IsActorCreationTask()) {
@@ -409,7 +420,8 @@ std::vector<rpc::ObjectReference> TaskManager::AddPendingTask(
                                         lineage_eligibility,
                                         /*add_local_ref=*/true,
                                         /*pinned_at_node_id=*/std::optional<NodeID>(),
-                                        tensor_transport);
+                                        tensor_transport,
+                                        move_state);
     }
 
     return_ids.push_back(return_id);
@@ -489,22 +501,34 @@ std::optional<rpc::ErrorType> TaskManager::ResubmitTask(
       return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_TASK_CANCELLED;
     }
 
-    if (task_entry.spec_.IsStreamingGenerator() &&
-        task_entry.GetStatus() == rpc::TaskStatus::SUBMITTED_TO_WORKER) {
+    const bool is_running_streaming_generator =
+        task_entry.spec_.IsStreamingGenerator() &&
+        task_entry.GetStatus() == rpc::TaskStatus::SUBMITTED_TO_WORKER;
+    if (!is_running_streaming_generator &&
+        task_entry.GetStatus() != rpc::TaskStatus::FINISHED &&
+        task_entry.GetStatus() != rpc::TaskStatus::FAILED) {
+      // Assuming the task retry is already submitted / running.
+      RAY_LOG(DEBUG).WithField(task_id)
+          << "Task is already submitted/running, skipping resubmit";
+      return std::nullopt;
+    }
+
+    // Both paths below run the task again.
+    if (task_entry.spec_.UsesTensorTransport()) {
+      return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY;
+    }
+
+    if (is_running_streaming_generator) {
       if (task_entry.num_retries_left_ == 0) {
         // If the last attempt is in progress.
         return rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_MAX_ATTEMPTS_EXCEEDED;
       }
       // If the task is a running streaming generator, the object may have been created,
-      // deleted, and then needed again for recovery. When the task is finished / failed,
-      // ResubmitTask will be called again.
+      // deleted, and then needed again for recovery. When the current attempt ends, the
+      // submitter resubmits the task through MarkGeneratorFailedAndResubmit, which
+      // doesn't come back through here, so anything that must block the resubmit has to
+      // be checked above.
       should_queue_generator_resubmit = true;
-    } else if (task_entry.GetStatus() != rpc::TaskStatus::FINISHED &&
-               task_entry.GetStatus() != rpc::TaskStatus::FAILED) {
-      // Assuming the task retry is already submitted / running.
-      RAY_LOG(DEBUG).WithField(task_id)
-          << "Task is already submitted/running, skipping resubmit";
-      return std::nullopt;
     } else {
       // Going to resubmit the task now.
       SetupTaskEntryForResubmit(task_entry);

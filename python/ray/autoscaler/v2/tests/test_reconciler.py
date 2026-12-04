@@ -39,9 +39,12 @@ from ray.core.generated.autoscaler_pb2 import (
 )
 from ray.core.generated.instance_manager_pb2 import (
     Instance,
+    InstanceUpdateEvent,
     LaunchRequest,
     NodeKind,
+    StatusCode,
     TerminationRequest,
+    UpdateInstanceManagerStateRequest,
 )
 
 s_to_ns = 1 * 1_000_000_000
@@ -132,6 +135,24 @@ def setup():
 
 
 class TestReconciler:
+    @staticmethod
+    def _update_instance(instance_manager, instance_id, status):
+        reply = instance_manager.update_instance_manager_state(
+            UpdateInstanceManagerStateRequest(
+                expected_version=-1,
+                updates=[
+                    InstanceUpdateEvent(
+                        instance_id=instance_id,
+                        new_instance_status=status,
+                        instance_type="type-1",
+                        launch_request_id=f"{instance_id}-request",
+                        upsert=True,
+                    )
+                ],
+            )
+        )
+        assert reply.status.code == StatusCode.OK
+
     @staticmethod
     def _add_instances(instance_storage, instances):
         for instance in instances:
@@ -1181,6 +1202,121 @@ class TestReconciler:
                 == instances[event.instance_id].launch_request_id
             )
             assert event.instance_type == "type-1"
+
+    @staticmethod
+    @pytest.mark.parametrize("history_limit", [10, 200])
+    @mock.patch("time.time_ns")
+    def test_launch_oldest_queued_instance_after_many_retries(
+        mock_time_ns, history_limit, monkeypatch, setup
+    ):
+        instance_manager, instance_storage, _, _ = setup
+        monkeypatch.setattr(
+            "ray.autoscaler.v2.instance_manager.common.MAX_STATUS_HISTORY_LENGTH",
+            history_limit,
+        )
+        mock_time_ns.return_value = s_to_ns
+        TestReconciler._update_instance(instance_manager, "older", Instance.QUEUED)
+        mock_time_ns.return_value = 2 * s_to_ns
+        TestReconciler._update_instance(instance_manager, "newer", Instance.QUEUED)
+
+        # Exceed the history limit. The original queue time
+        # must still determine launch order after allocation retries.
+        for _ in range(100):
+            mock_time_ns.return_value += s_to_ns
+            TestReconciler._update_instance(
+                instance_manager, "older", Instance.REQUESTED
+            )
+            mock_time_ns.return_value += s_to_ns
+            TestReconciler._update_instance(instance_manager, "older", Instance.QUEUED)
+
+        Reconciler._handle_instances_launch(
+            instance_manager,
+            MockAutoscalingConfig(configs={"max_concurrent_launches": 1}),
+        )
+        instances, _ = instance_storage.get_instances()
+        assert instances["older"].status == Instance.REQUESTED
+        assert instances["newer"].status == Instance.QUEUED
+        assert len(instances["older"].status_history) == history_limit
+
+    @staticmethod
+    @pytest.mark.parametrize("history_limit", [10, 200])
+    @mock.patch("time.time_ns")
+    def test_allocate_oldest_requested_instance_after_many_retries(
+        mock_time_ns, history_limit, monkeypatch, setup
+    ):
+        instance_manager, instance_storage, _, _ = setup
+        monkeypatch.setattr(
+            "ray.autoscaler.v2.instance_manager.common.MAX_STATUS_HISTORY_LENGTH",
+            history_limit,
+        )
+        mock_time_ns.return_value = 0
+        TestReconciler._update_instance(instance_manager, "older", Instance.QUEUED)
+        mock_time_ns.return_value = s_to_ns
+        TestReconciler._update_instance(instance_manager, "older", Instance.REQUESTED)
+        mock_time_ns.return_value = 2 * s_to_ns
+        TestReconciler._update_instance(instance_manager, "newer", Instance.QUEUED)
+        TestReconciler._update_instance(instance_manager, "newer", Instance.REQUESTED)
+
+        for _ in range(100):
+            mock_time_ns.return_value += s_to_ns
+            TestReconciler._update_instance(instance_manager, "older", Instance.QUEUED)
+            mock_time_ns.return_value += s_to_ns
+            TestReconciler._update_instance(
+                instance_manager, "older", Instance.REQUESTED
+            )
+
+        Reconciler._handle_cloud_instance_allocation(
+            instance_manager,
+            non_terminated_cloud_instances={
+                "cloud-1": CloudInstance(
+                    cloud_instance_id="cloud-1",
+                    node_type="type-1",
+                    node_kind=NodeKind.WORKER,
+                    is_running=True,
+                )
+            },
+            cloud_provider_errors=[],
+        )
+        instances, _ = instance_storage.get_instances()
+        assert instances["older"].status == Instance.ALLOCATED
+        assert instances["newer"].status == Instance.REQUESTED
+        assert len(instances["older"].status_history) == history_limit
+
+    @staticmethod
+    @pytest.mark.parametrize("max_retries", [3, 100])
+    @pytest.mark.parametrize("history_limit", [10, 200])
+    @mock.patch("time.time_ns")
+    def test_stuck_requested_instance_retry_limit(
+        mock_time_ns, max_retries, history_limit, monkeypatch, setup
+    ):
+        instance_manager, instance_storage, _, _ = setup
+        monkeypatch.setattr(
+            "ray.autoscaler.v2.instance_manager.common.MAX_STATUS_HISTORY_LENGTH",
+            history_limit,
+        )
+        mock_time_ns.return_value = s_to_ns
+        TestReconciler._update_instance(instance_manager, "retry", Instance.QUEUED)
+        reconcile_config = InstanceReconcileConfig(
+            request_status_timeout_s=1,
+            max_num_retry_request_to_allocate=max_retries,
+        )
+
+        # Retry accounting must include requests already trimmed from history.
+        for attempt in range(max_retries + 1):
+            TestReconciler._update_instance(
+                instance_manager, "retry", Instance.REQUESTED
+            )
+            mock_time_ns.return_value += 2 * s_to_ns
+            Reconciler._handle_stuck_instances(
+                instance_manager, reconcile_config, logger
+            )
+            instances, _ = instance_storage.get_instances()
+            instance = instances["retry"]
+            expected_status = (
+                Instance.QUEUED if attempt < max_retries else Instance.ALLOCATION_FAILED
+            )
+            assert instance.status == expected_status
+            assert len(instance.status_history) <= history_limit
 
     @staticmethod
     @mock.patch("time.time_ns")
@@ -2509,6 +2645,74 @@ class TestReconciler:
 
         assert instances["i-0"].status == Instance.TERMINATING
         assert instances["i-1"].status == Instance.TERMINATING
+
+    @staticmethod
+    def test_terminate_ray_stopping_and_stale_stop_error(setup):
+        """TG8: TerminationRequest for a RAY_STOPPING row is skipped cleanly, and
+        a RayStopError whose ray node already vanished from GCS does not assert."""
+        instance_manager, instance_storage, _, cloud_resource_monitor = setup
+        TestReconciler._add_instances(
+            instance_storage,
+            [
+                create_instance(
+                    "head",
+                    Instance.RAY_RUNNING,
+                    instance_type="head",
+                    node_kind=NodeKind.HEAD,
+                    cloud_instance_id="c-head",
+                    ray_node_id=binary_to_hex(b"h0"),
+                ),
+                create_instance(
+                    "i-stopping",
+                    Instance.RAY_STOPPING,
+                    instance_type="type-1",
+                    cloud_instance_id="c-1",
+                    ray_node_id=binary_to_hex(b"r-1"),
+                ),
+                create_instance(
+                    "i-vanished-stop",
+                    Instance.RAY_STOP_REQUESTED,
+                    instance_type="type-1",
+                    cloud_instance_id="c-2",
+                    ray_node_id=binary_to_hex(b"r-vanished"),
+                ),
+            ],
+        )
+        ray_nodes = [
+            NodeState(node_id=b"h0", status=NodeStatus.RUNNING, instance_id="c-head"),
+            NodeState(node_id=b"r-1", status=NodeStatus.DRAINING, instance_id="c-1"),
+        ]
+        cloud_instances = {
+            "c-head": CloudInstance("c-head", "head", NodeKind.HEAD, True),
+            "c-1": CloudInstance("c-1", "type-1", NodeKind.WORKER, True),
+            "c-2": CloudInstance("c-2", "type-1", NodeKind.WORKER, True),
+        }
+        scheduler = MockScheduler(
+            to_terminate=[
+                TerminationRequest(
+                    id="t-stop",
+                    instance_id="i-stopping",
+                    instance_type="type-1",
+                    instance_status=Instance.RAY_STOPPING,
+                    cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+                )
+            ]
+        )
+        Reconciler.reconcile(
+            instance_manager=instance_manager,
+            scheduler=scheduler,
+            cloud_provider=MagicMock(),
+            cloud_resource_monitor=cloud_resource_monitor,
+            ray_cluster_resource_state=ClusterResourceState(node_states=ray_nodes),
+            non_terminated_cloud_instances=cloud_instances,
+            cloud_provider_errors=[],
+            ray_install_errors=[],
+            ray_stop_errors=[RayStopError(im_instance_id="i-vanished-stop")],
+            autoscaling_config=MockAutoscalingConfig(),
+        )
+        instances, _ = instance_storage.get_instances()
+        assert instances["i-stopping"].status == Instance.RAY_STOPPING
+        assert instances["i-vanished-stop"].status == Instance.TERMINATING
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ import sys
 from collections import defaultdict
 from copy import deepcopy
 from types import SimpleNamespace
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -29,6 +29,7 @@ from ray.serve._private.common import (
     ReplicaState,
     TargetCapacityDirection,
     TimeStampedValue,
+    gang_id_from_pg_name,
 )
 from ray.serve._private.config import DeploymentConfig, ReplicaConfig
 from ray.serve._private.constants import (
@@ -87,9 +88,11 @@ from ray.serve._private.test_utils import (
 )
 from ray.serve._private.utils import (
     get_capacity_adjusted_num_replicas,
+    get_live_placement_group_names_by_id,
     get_random_string,
 )
 from ray.serve.config import DeploymentActorConfig, GangSchedulingConfig
+from ray.serve.gang import GangContext
 from ray.serve.schema import LoggingConfig, ReplicaRank
 from ray.util.placement_group import validate_placement_group
 
@@ -1434,6 +1437,9 @@ def test_redeploy_new_version(mock_deployment_state_manager):
         total=2,
         by_state=[(ReplicaState.STOPPING, 1, v1), (ReplicaState.STARTING, 1, v2)],
     )
+    deployment_details = dsm.get_deployment_details(TEST_DEPLOYMENT_ID)
+    assert deployment_details.target_num_replicas == 1
+    assert deployment_details.num_running_replicas_at_target_version == 0
 
     # Mark old replica as stopped.
     ds._replicas.get(states=[ReplicaState.STOPPING])[0]._actor.set_done_stopping()
@@ -1444,6 +1450,8 @@ def test_redeploy_new_version(mock_deployment_state_manager):
     ds._replicas.get(states=[ReplicaState.STARTING])[0]._actor.set_ready()
     dsm.update()
     check_counts(ds, total=1, by_state=[(ReplicaState.RUNNING, 1, v2)])
+    deployment_details = dsm.get_deployment_details(TEST_DEPLOYMENT_ID)
+    assert deployment_details.num_running_replicas_at_target_version == 1
     assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
     assert (
         ds.curr_status_info.status_trigger
@@ -1458,6 +1466,10 @@ def test_redeploy_new_version(mock_deployment_state_manager):
         ds.curr_status_info.status_trigger
         == DeploymentStatusTrigger.CONFIG_UPDATE_STARTED
     )
+    # The old-version replica remains RUNNING until the next update.
+    check_counts(ds, total=1, by_state=[(ReplicaState.RUNNING, 1, v2)])
+    deployment_details = dsm.get_deployment_details(TEST_DEPLOYMENT_ID)
+    assert deployment_details.num_running_replicas_at_target_version == 0
 
     dsm.update()
     # New replica should start without waiting for old one to stop
@@ -4866,21 +4878,19 @@ def test_gang_pg_leak_detection_survives_state_api_failure(
 ):
     """The controller must still start when the state API is unreachable.
 
-    get_active_placement_group_ids() calls the dashboard, which Serve does not
+    get_serve_actor_placement_groups() calls the dashboard, which Serve does not
     otherwise need, so a failure there must not drop a live gang reservation.
     """
     create_deployment_state_manager, _, _, _ = mock_deployment_state_manager
     gang_pg_name = f"{GANG_PG_NAME_PREFIX}app_D_abc123"
-    pg_table = {"pg-id-1": {"name": gang_pg_name}}
-
-    with patch("ray.util.placement_group_table", return_value=pg_table), patch(
-        "ray.util.get_placement_group"
-    ), patch("ray.util.remove_placement_group") as mock_remove, patch.object(
+    with patch("ray.util.get_placement_group"), patch(
+        "ray.util.remove_placement_group"
+    ) as mock_remove, patch.object(
         ds_mod,
-        "get_active_placement_group_ids",
+        "get_serve_actor_placement_groups",
         side_effect=ConnectionError("state API unavailable"),
     ):
-        create_deployment_state_manager(placement_group_names=[gang_pg_name])
+        create_deployment_state_manager(live_pg_names_by_id={"pg-id-1": gang_pg_name})
 
     mock_remove.assert_not_called()
 
@@ -4889,16 +4899,223 @@ def test_gang_pg_leak_detection_removes_unoccupied_pg(mock_deployment_state_mana
     """Control for the test above: a gang PG with no live actors is still removed."""
     create_deployment_state_manager, _, _, _ = mock_deployment_state_manager
     gang_pg_name = f"{GANG_PG_NAME_PREFIX}app_D_abc123"
-    pg_table = {"pg-id-1": {"name": gang_pg_name}}
-
-    with patch("ray.util.placement_group_table", return_value=pg_table), patch(
-        "ray.util.get_placement_group"
-    ), patch("ray.util.remove_placement_group") as mock_remove, patch.object(
-        ds_mod, "get_active_placement_group_ids", return_value=set()
+    with patch("ray.util.get_placement_group"), patch(
+        "ray.util.remove_placement_group"
+    ) as mock_remove, patch.object(
+        ds_mod, "get_serve_actor_placement_groups", return_value=(set(), {})
     ):
-        create_deployment_state_manager(placement_group_names=[gang_pg_name])
+        create_deployment_state_manager(live_pg_names_by_id={"pg-id-1": gang_pg_name})
 
     mock_remove.assert_called_once()
+
+
+class TestRestoreGangReservations:
+    """A restarted controller reserves the gang PGs its recovering replicas run in.
+
+    The controller learns a recovering member's gang only once the member recovers.
+    Without restoring the reservation, a gang whose every member fails recovery is
+    covered by none, so its detached PG is never freed: the startup leak scan ran
+    while the members were still alive, and the replacement gang can't be placed on
+    the PG's resources.
+    """
+
+    @pytest.fixture
+    def restart_with_recovering_gang(
+        self, mock_deployment_state_manager
+    ) -> Tuple[Callable, List[str]]:
+        """Run a 2-member gang, then return restart(actor_pg_ids=...) that restarts
+        the controller with the PG APIs patched and returns (new_dsm, new_ds,
+        old_pg_name)."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm = create_dsm(create_placement_group_fn_override=MockPlacementGroup)
+        info, v1 = deployment_info(
+            version="1",
+            num_replicas=2,
+            gang_scheduling_config=GangSchedulingConfig(gang_size=2),
+        )
+        dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        dsm.save_checkpoint()
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        dsm.update()
+        for replica in ds._replicas.get():
+            replica._actor.set_ready()
+        dsm.update()
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, v1)])
+        (old_pg_name,) = [r.pg_name for r in ds._gang_reservations.values()]
+        actor_names = [r.replica_id.to_full_id_str() for r in ds._replicas.get()]
+        REMOVED_GANG_PG_NAMES.clear()
+
+        def restart(
+            actor_pg_ids: Callable[[], Dict[str, str]],
+        ) -> Tuple[DeploymentStateManager, DeploymentState, str]:
+            def list_placements():
+                # At least one live actor occupies the PG unless the lookup fails.
+                return {"pg-old"}, actor_pg_ids()
+
+            with patch(
+                "ray.util.placement_group_table",
+                return_value={"pg-old": {"name": old_pg_name}},
+            ) as mock_pg_table, patch("ray.util.get_placement_group"), patch(
+                "ray.util.remove_placement_group"
+            ) as mock_remove, patch.object(
+                ds_mod, "get_serve_actor_placement_groups", side_effect=list_placements
+            ) as mock_list_placements:
+                new_dsm = create_dsm(
+                    actor_names,
+                    live_pg_names_by_id=get_live_placement_group_names_by_id(),
+                    create_placement_group_fn_override=MockPlacementGroup,
+                )
+            mock_pg_table.assert_called_once_with()
+            mock_list_placements.assert_called_once_with()
+            mock_remove.assert_not_called()
+            new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+            check_counts(new_ds, total=2, by_state=[(ReplicaState.RECOVERING, 2, v1)])
+            return new_dsm, new_ds, old_pg_name
+
+        return restart, actor_names
+
+    @staticmethod
+    def _stop_all_recovering(
+        new_dsm: DeploymentStateManager, new_ds: DeploymentState
+    ) -> None:
+        for replica in new_ds._replicas.get():
+            replica._actor.set_failed_to_start()
+        new_dsm.update()
+        for replica in new_ds._replicas.get(states=[ReplicaState.STOPPING]):
+            replica._actor.set_done_stopping()
+        new_dsm.update()
+
+    def test_pg_freed_when_whole_gang_fails_recovery(
+        self, restart_with_recovering_gang
+    ):
+        restart, actor_names = restart_with_recovering_gang
+        new_dsm, new_ds, old_pg_name = restart(
+            lambda: {name: "pg-old" for name in actor_names}
+        )
+
+        self._stop_all_recovering(new_dsm, new_ds)
+
+        assert REMOVED_GANG_PG_NAMES == [old_pg_name]
+
+    @pytest.mark.parametrize("first_to_fail", [0, 1])
+    def test_pg_kept_until_last_recovering_member_stops(
+        self, restart_with_recovering_gang, first_to_fail
+    ):
+        restart, actor_names = restart_with_recovering_gang
+        new_dsm, new_ds, old_pg_name = restart(
+            lambda: {name: "pg-old" for name in actor_names}
+        )
+        replicas = new_ds._replicas.get()
+        failed, survivor = replicas[first_to_fail], replicas[1 - first_to_fail]
+
+        failed._actor.set_failed_to_start()
+        new_dsm.update()
+        failed._actor.set_done_stopping()
+        new_dsm.update()
+
+        assert failed not in new_ds._replicas.get()
+        assert survivor in new_ds._replicas.get(states=[ReplicaState.RECOVERING])
+        assert REMOVED_GANG_PG_NAMES == []
+
+        self._stop_all_recovering(new_dsm, new_ds)
+        assert REMOVED_GANG_PG_NAMES == [old_pg_name]
+
+    def test_registration_widens_restored_reservation(
+        self, restart_with_recovering_gang
+    ):
+        """A recovering member's registration widens the restored reservation to
+        the full gang, and leaves a colliding gang's reservation untouched."""
+        restart, actor_names = restart_with_recovering_gang
+        _, new_ds, old_pg_name = restart(lambda: {n: "pg-old" for n in actor_names})
+        gang_id = gang_id_from_pg_name(old_pg_name)
+        reservation = new_ds._gang_reservations[gang_id]
+        a, b = (replica.replica_id for replica in new_ds._replicas.get())
+        assert reservation.member_ids == {a, b}
+
+        # A gang member that wasn't recovering at restart (e.g., already gone).
+        missed = ReplicaID("missed", deployment_id=TEST_DEPLOYMENT_ID)
+        new_ds._register_gang_replica(
+            a,
+            GangContext(
+                gang_id=gang_id,
+                rank=0,
+                world_size=3,
+                member_replica_ids=[a.unique_id, b.unique_id, missed.unique_id],
+                pg_name=old_pg_name,
+            ),
+        )
+        assert reservation.member_ids == {a, b, missed}
+        assert new_ds._gang_id_by_member_id[missed] == gang_id
+
+        # Another gang whose ID collides doesn't touch this reservation.
+        other = ReplicaID("other", deployment_id=TEST_DEPLOYMENT_ID)
+        new_ds._register_gang_replica(
+            other,
+            GangContext(
+                gang_id=gang_id,
+                rank=0,
+                world_size=1,
+                member_replica_ids=[other.unique_id],
+                pg_name=f"{old_pg_name}_other",
+            ),
+        )
+        assert reservation.pg_name == old_pg_name
+        assert reservation.member_ids == {a, b, missed}
+        assert other not in new_ds._gang_id_by_member_id
+
+    def test_partial_lookup_keeps_pg_of_recovering_member(
+        self, restart_with_recovering_gang
+    ):
+        """A partial actor listing must not free the PG under a missed member.
+
+        The listing may omit a member (an actor not yet ALIVE, or a truncated
+        result). Reserving only the members found would free the PG as soon as
+        those stop, killing a missed member that is still recovering in it, so a
+        partial lookup restores nothing and the PG is kept.
+        """
+        restart, actor_names = restart_with_recovering_gang
+        new_dsm, new_ds, old_pg_name = restart(lambda: {actor_names[0]: "pg-old"})
+        replicas = new_ds._replicas.get()
+        listed = next(
+            r for r in replicas if r.replica_id.to_full_id_str() == actor_names[0]
+        )
+        missed = next(r for r in replicas if r is not listed)
+
+        # The listed member fails and stops while the missed one is still
+        # RECOVERING in the same PG.
+        listed._actor.set_failed_to_start()
+        new_dsm.update()
+        for replica in new_ds._replicas.get(states=[ReplicaState.STOPPING]):
+            replica._actor.set_done_stopping()
+        new_dsm.update()
+        assert missed in new_ds._replicas.get(states=[ReplicaState.RECOVERING])
+        assert REMOVED_GANG_PG_NAMES == []
+
+        # The missed member then recovers; its PG is still there.
+        missed._actor._gang_context = GangContext(
+            gang_id=gang_id_from_pg_name(old_pg_name),
+            rank=1,
+            world_size=2,
+            member_replica_ids=[r.replica_id.unique_id for r in (listed, missed)],
+            pg_name=old_pg_name,
+        )
+        missed._actor.set_ready()
+        new_dsm.update()
+        assert missed in new_ds._replicas.get(states=[ReplicaState.RUNNING])
+        assert REMOVED_GANG_PG_NAMES == []
+
+    def test_lookup_failure_does_not_block_recovery(self, restart_with_recovering_gang):
+        """If the PGs can't be looked up, recovery proceeds as before."""
+        restart, _ = restart_with_recovering_gang
+
+        def unavailable() -> Dict[str, str]:
+            raise ConnectionError("state API unavailable")
+
+        new_dsm, new_ds, _ = restart(unavailable)
+
+        assert new_ds._gang_reservations == {}
+        self._stop_all_recovering(new_dsm, new_ds)
+        assert REMOVED_GANG_PG_NAMES == []
 
 
 @pytest.fixture
@@ -8434,6 +8651,144 @@ class TestDeploymentRankManagerIntegrationE2E:
             2,
             3,
         ], f"Expected reassigned ranks [0, 1, 2, 3], got {ranks}"
+
+    def _recover_with_rank_gap(self, create_dsm):
+        """Recover two replicas with ranks {0, 5} so the next update reassigns 5 -> 1.
+
+        Returns the recovered deployment state manager, its deployment state, and
+        the ID of the replica whose rank is reassigned.
+        """
+        dsm: DeploymentStateManager = create_dsm()
+        info_1, _ = deployment_info(num_replicas=2, version="1")
+        dsm.deploy(TEST_DEPLOYMENT_ID, info_1)
+        dsm.save_checkpoint()
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        dsm.update()
+        self._set_replicas_ready(ds, [ReplicaState.STARTING])
+        dsm.update()
+        replica_ids = [r.replica_id for r in ds._replicas.get([ReplicaState.RUNNING])]
+
+        replica_rank_context.clear()
+        replica_rank_context[replica_ids[0].unique_id] = ReplicaRank(
+            rank=0, node_rank=0, local_rank=0
+        )
+        replica_rank_context[replica_ids[1].unique_id] = ReplicaRank(
+            rank=5, node_rank=0, local_rank=1
+        )
+        new_dsm: DeploymentStateManager = create_dsm(
+            [replica_id.to_full_id_str() for replica_id in replica_ids]
+        )
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        self._set_replicas_ready(new_ds, [ReplicaState.RECOVERING])
+        new_dsm.update()
+        assert new_ds.curr_status_info.status == DeploymentStatus.HEALTHY
+
+        # Reassigns rank 5 -> 1 and starts the reconfigure on that replica.
+        new_dsm.update()
+        assert list(new_ds._pending_rank_reconfigures) == [replica_ids[1]]
+        return new_dsm, new_ds, replica_ids[1]
+
+    def test_rank_reassignment_reconfigure_keeps_serving(
+        self, mock_deployment_state_manager, monkeypatch
+    ):
+        """The replica stays RUNNING while its rank reconfigure is in flight."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+        latencies = []
+        monkeypatch.setattr(
+            ds.replica_reconfigure_latency_histogram, "observe", latencies.append
+        )
+
+        for _ in range(3):
+            dsm.update()
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, None)])
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert reassigned_id in ds._pending_rank_reconfigures
+
+        # Once the reconfigure succeeds, its latency is recorded once and it's no
+        # longer tracked.
+        ds._replicas.get_by_id(reassigned_id)._actor.set_ready()
+        dsm.update()
+        dsm.update()
+        assert len(latencies) == 1
+        assert not ds._pending_rank_reconfigures
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, None)])
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert ds._replica_failure_count == 0
+
+    def test_rank_reassignment_reconfigure_failure_is_logged(
+        self, mock_deployment_state_manager, monkeypatch
+    ):
+        """A failed rank reconfigure is logged; the replica keeps serving."""
+        errors = []
+        monkeypatch.setattr(ds_mod.logger, "error", errors.append)
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+
+        ds._replicas.get_by_id(reassigned_id)._actor.set_failed_to_start()
+        dsm.update()
+
+        assert not ds._pending_rank_reconfigures
+        assert len(errors) == 1
+        assert str(reassigned_id) in errors[0]
+        assert "reconfigure failed" in errors[0]
+        # Not replaced: replacing it can churn replicas forever.
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, None)])
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert ds._replica_failure_count == 0
+
+    def test_rank_reassignment_reconfigure_slow_is_warned_once(
+        self, mock_deployment_state_manager, monkeypatch
+    ):
+        """A hanging rank reconfigure logs a single slow warning."""
+        warnings = []
+        monkeypatch.setattr(ds_mod.logger, "warning", warnings.append)
+        create_dsm, timer, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+
+        timer.advance(SLOW_STARTUP_WARNING_S + 1)
+        dsm.update()
+        dsm.update()
+
+        slow_warnings = [w for w in warnings if "has not finished reconfiguring" in w]
+        assert len(slow_warnings) == 1
+        assert str(reassigned_id) in slow_warnings[0]
+        assert reassigned_id in ds._pending_rank_reconfigures
+
+    def test_rank_reassignment_reconfigure_stopped_replica_is_dropped(
+        self, mock_deployment_state_manager
+    ):
+        """A replica stopped mid-reconfigure is no longer tracked."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+
+        ds._replicas.get_by_id(reassigned_id)._actor.set_unhealthy()
+        dsm.update()
+
+        assert ds._replicas.get_by_id(reassigned_id).actor_details.state == (
+            ReplicaState.STOPPING
+        )
+        assert reassigned_id not in ds._pending_rank_reconfigures
+
+    def test_rank_reconfigure_superseded_by_config_update(
+        self, mock_deployment_state_manager
+    ):
+        """A config update takes over observing the replica's reconfigure."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+
+        info_2, _ = deployment_info(num_replicas=2, version="1", user_config={"a": 1})
+        dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
+        for _ in range(6):
+            dsm.update()
+            for r in ds._replicas.get([ReplicaState.UPDATING]):
+                if r.replica_id != reassigned_id:
+                    r._actor.set_ready()
+            replica = ds._replicas.get_by_id(reassigned_id)
+            if replica.actor_details.state == ReplicaState.UPDATING:
+                break
+        assert replica.actor_details.state == ReplicaState.UPDATING
+        assert reassigned_id not in ds._pending_rank_reconfigures
 
     def test_rank_consistency_during_version_rollout(
         self, mock_deployment_state_manager

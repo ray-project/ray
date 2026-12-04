@@ -1,13 +1,17 @@
+import json
 import os
 import random
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Dict, Generator, List, Tuple, Type
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from pkg_resources import parse_version
 from pyiceberg import (
     catalog as pyi_catalog,
     expressions as pyi_expr,
@@ -15,10 +19,11 @@ from pyiceberg import (
     types as pyi_types,
 )
 from pyiceberg.catalog import Catalog
+from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.catalog.sql import SqlCatalog
-from pyiceberg.manifest import FileFormat
+from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
-from pyiceberg.table import Table
+from pyiceberg.table import FileScanTask, Table
 from pyiceberg.transforms import IdentityTransform
 
 import ray
@@ -35,8 +40,11 @@ from ray.data._internal.datasource.parquet_datasource import (
 from ray.data._internal.logical.operators import Filter, Project, Read
 from ray.data._internal.logical.optimizers import LogicalOptimizer
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
+)
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
-from ray.data._internal.utils.arrow_utils import get_pyarrow_version
 from ray.data.expressions import col
 from ray.data.tests.test_util import (
     get_operator_types as _get_operator_types,
@@ -129,6 +137,42 @@ def pyiceberg_table():
     table.delete(delete_filter=pyi_expr.GreaterThanOrEqual("col_a", 101))
 
 
+@pytest.fixture(
+    params=[(False, True), (True, True), (True, False)],
+    ids=["reader_v1", "reader_v2", "reader_v2_one_call_per_task"],
+)
+def both_iceberg_readers(request, restore_data_context):
+    """Run a read-path test against both the V1 and V2 Iceberg datasources.
+
+    V2 runs twice: one file per ``ArrowScan`` call (the default), and the whole
+    read task in one call (``read_file_tasks_sequentially = False``).
+    ``restore_data_context`` puts the context back afterwards. Every assertion
+    must hold for each, which is the parity bar.
+    """
+    reader_v2, one_file_per_call = request.param
+    restore_data_context._use_iceberg_datasource_v2 = reader_v2
+    restore_data_context.iceberg_config.read_file_tasks_sequentially = one_file_per_call
+    return reader_v2
+
+
+def _assert_filter_placement(plan, reader_v2: bool) -> None:
+    """V1 pushes a Ray filter into the read; V2 takes none yet, so it stays above."""
+    assert (
+        _has_operator_type(plan, Filter) == reader_v2
+    ), f"got operators: {_get_operator_types(plan)}"
+
+
+def _skip_v2_filter_on_dropped_column(reader_v2, selected, filter_expr) -> None:
+    """V2 filters after the select, so it can't see a column the select dropped."""
+    if (
+        reader_v2
+        and selected is not None
+        and filter_expr is not None
+        and not set(get_column_references(filter_expr)) <= set(selected)
+    ):
+        pytest.skip("needs filter pushdown, which V2 Iceberg doesn't have yet")
+
+
 @pytest.fixture
 def fast_retry_config():
     """Configure DataContext for fast retry testing."""
@@ -152,10 +196,6 @@ def fast_retry_config():
     ctx.retried_io_errors = original_errors
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_get_catalog():
 
     iceberg_ds = IcebergDatasource(
@@ -166,10 +206,6 @@ def test_get_catalog():
     assert catalog.name == _CATALOG_NAME
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_plan_files():
 
     iceberg_ds = IcebergDatasource(
@@ -180,10 +216,6 @@ def test_plan_files():
     assert len(plan_files) == 10
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_chunk_plan_files():
 
     iceberg_ds = IcebergDatasource(
@@ -201,10 +233,6 @@ def test_chunk_plan_files():
     ), chunks
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_get_read_tasks():
 
     iceberg_ds = IcebergDatasource(
@@ -318,13 +346,18 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
     poisoned = pa.table(
         {"value": [1, 2], "evil": ArrowPythonObjectArray.from_objects([Exploit()] * 2)}
     )
+    # pyiceberg reads data files with pyarrow. Mimic that by reading a real
+    # parquet file inside the scan so the pickled-object type is rebuilt during
+    # the read, where it is refused.
+    path = tmp_path / "data.parquet"
+    pq.write_table(poisoned, path)
 
     class FakeArrowScan:
         def __init__(self, **kwargs):
             pass
 
         def to_table(self, tasks):
-            return poisoned
+            return pq.read_table(path)
 
     monkeypatch.setattr(pyi_pa_io, "ArrowScan", FakeArrowScan)
 
@@ -334,19 +367,21 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
         )
     )
 
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(
-            _get_read_task(
-                tasks=("file-1",),
-                table_io=object(),
-                table_metadata=object(),
-                row_filter=object(),
-                case_sensitive=True,
-                limit=None,
-                schema=schema,
-                read_file_tasks_sequentially=False,
-            )
+    def read():
+        return _get_read_task(
+            tasks=("file-1",),
+            table_io=object(),
+            table_metadata=object(),
+            row_filter=object(),
+            case_sensitive=True,
+            limit=None,
+            schema=schema,
+            read_file_tasks_sequentially=False,
         )
+
+    # Run the read function the way the read operator does: under the guard.
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        list(guard_iterator(read))
 
     assert not marker.exists(), "pickle.load executed attacker code"
 
@@ -449,10 +484,6 @@ def test_estimate_inmemory_file_size(
     assert _estimate_inmemory_file_size(data_file, projected_field_ids) == expected_size
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_size_estimate_matches_read_task_metadata():
     iceberg_ds = IcebergDatasource(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -470,10 +501,6 @@ def test_size_estimate_matches_read_task_metadata():
     assert sum(task.metadata.size_bytes for task in read_tasks) == expected_size
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_default_size_estimate_uses_full_parquet_file_size():
     iceberg_ds = IcebergDatasource(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -486,10 +513,6 @@ def test_default_size_estimate_uses_full_parquet_file_size():
     )
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_projection_pushdown_updates_planner_size_estimate(monkeypatch):
     from ray._private import auto_init_hook
 
@@ -512,10 +535,6 @@ def test_projection_pushdown_updates_planner_size_estimate(monkeypatch):
     assert read_op.infer_metadata().size_bytes == expected_size
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_empty_projection_has_zero_size_estimate():
     iceberg_ds = IcebergDatasource(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -527,10 +546,6 @@ def test_empty_projection_has_zero_size_estimate():
     assert all(task.metadata.size_bytes == 0 for task in iceberg_ds.get_read_tasks(3))
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_read_task_remains_compact_with_large_table_metadata():
     shared_metadata = "x" * (1024 * 1024)
     catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
@@ -553,10 +568,6 @@ def test_read_task_remains_compact_with_large_table_metadata():
     assert sum(block.num_rows for block in read_task()) == 101
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_filtered_read():
 
     iceberg_ds = IcebergDatasource(
@@ -626,10 +637,6 @@ _COUNT_CASES = {
 }
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 @pytest.mark.parametrize("case", list(_COUNT_CASES), ids=list(_COUNT_CASES))
 def test_count_matches_rows_actually_produced(case):
     """``count()`` must agree with the number of rows the query yields.
@@ -642,10 +649,6 @@ def test_count_matches_rows_actually_produced(case):
     assert make_ds().count() == expected
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_empty_projection_preserves_row_count():
     """Selecting zero columns must yield N rows of no columns, not zero rows.
 
@@ -668,10 +671,6 @@ def test_empty_projection_preserves_row_count():
     assert rows_read == expected
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_empty_projection_reads_only_the_stub_column():
     """An empty projection must read no real column, only the stub.
 
@@ -696,10 +695,6 @@ def test_empty_projection_reads_only_the_stub_column():
         assert block.schema.equals(expected_schema), block.schema
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 @pytest.mark.parametrize(
     ("row_filter", "count_must_be_exact"),
     [
@@ -742,10 +737,6 @@ def test_reported_num_rows_matches_rows_read(row_filter, count_must_be_exact):
         assert sum(claimed) == actual
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_reported_num_rows_is_unknown_when_scan_stops_early():
     """A ``limit`` makes the read stop early, so no manifest count describes it.
 
@@ -771,10 +762,6 @@ def test_reported_num_rows_is_unknown_when_scan_stops_early():
     ), f"row counts cannot be exact under a limit, got {claimed}"
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_empty_projection_survives_schema_evolution_on_pinned_snapshot():
     """An empty projection must not depend on the table's current schema.
 
@@ -804,10 +791,6 @@ def test_empty_projection_survives_schema_evolution_on_pinned_snapshot():
     assert actual == expected_rows
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 @pytest.mark.parametrize(
     "push_down",
     [
@@ -856,10 +839,6 @@ def test_pushdown_does_not_inherit_stale_plan_files(push_down):
         ), "reported row count came from plan files that predate the predicate"
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_read_iceberg_does_not_mutate_caller_kwargs():
     """The caller's dicts belong to the caller.
 
@@ -897,10 +876,7 @@ def test_read_iceberg_does_not_mutate_caller_kwargs():
     assert second.count() == first.count()
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
+@pytest.mark.usefixtures("both_iceberg_readers")
 def test_read_basic():
 
     row_filter = pyi_expr.In("col_c", {1, 2, 3, 4, 5, 6, 7, 8})
@@ -934,10 +910,6 @@ def test_read_basic():
     pd.testing.assert_frame_equal(orig_table_p, table_p)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_write_basic():
 
     sql_catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
@@ -965,10 +937,6 @@ def test_write_basic():
     assert rows_same(table_p, orig_table_p)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_write_concurrency():
 
     sql_catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
@@ -997,11 +965,7 @@ def test_write_concurrency():
     assert df["col_a"].tolist() == [1, 2, 3, 4]
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
-def test_predicate_pushdown():
+def test_predicate_pushdown(both_iceberg_readers):
     """Test that predicate pushdown works correctly with Iceberg datasource."""
     # Read the table and apply filters using Ray Data expressions
     ds = ray.data.read_iceberg(
@@ -1017,11 +981,7 @@ def test_predicate_pushdown():
     logical_plan = filtered_ds._logical_plan
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
-    # The plan should only contain the Read operator, with no Filter operator
-    # This indicates the filter was pushed down to the datasource
-    assert not _has_operator_type(
-        optimized_plan, Filter
-    ), f"Filter should be pushed down to read, got operators: {_get_operator_types(optimized_plan)}"
+    _assert_filter_placement(optimized_plan, both_iceberg_readers)
 
     # Verify the results are correct
     result = filtered_ds.to_pandas()
@@ -1039,11 +999,7 @@ def test_predicate_pushdown():
     assert rows_same(result, expected_table)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
-def test_predicate_pushdown_with_initial_filter():
+def test_predicate_pushdown_with_initial_filter(both_iceberg_readers):
     """Test that predicate pushdown works when combined with initial row_filter."""
     # Read with an initial PyIceberg filter
     initial_filter = pyi_expr.LessThan("col_a", 50)
@@ -1063,10 +1019,7 @@ def test_predicate_pushdown_with_initial_filter():
     logical_plan = filtered_ds._logical_plan
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
-    # No Filter operator should remain in the plan
-    assert not _has_operator_type(
-        optimized_plan, Filter
-    ), f"Filters should be pushed down to read, got operators: {_get_operator_types(optimized_plan)}"
+    _assert_filter_placement(optimized_plan, both_iceberg_readers)
 
     # Verify the results satisfy both conditions
     result = filtered_ds.to_pandas()
@@ -1088,10 +1041,7 @@ def test_predicate_pushdown_with_initial_filter():
     assert rows_same(result, expected_table)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
+@pytest.mark.usefixtures("both_iceberg_readers")
 def test_projection_pushdown():
     """Test that projection pushdown works correctly with Iceberg datasource."""
     # Read the table and apply projection using select
@@ -1132,10 +1082,6 @@ def test_projection_pushdown():
     assert rows_same(result, expected_table)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 @pytest.mark.parametrize(
     "selected_cols,filter_expr,pyi_filter,expected_cols",
     [
@@ -1168,9 +1114,10 @@ def test_projection_pushdown():
     ],
 )
 def test_projection_and_predicate_pushdown(
-    selected_cols, filter_expr, pyi_filter, expected_cols
+    selected_cols, filter_expr, pyi_filter, expected_cols, both_iceberg_readers
 ):
     """Test that both projection and predicate pushdown work together."""
+    _skip_v2_filter_on_dropped_column(both_iceberg_readers, selected_cols, filter_expr)
     # Read the table
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -1190,10 +1137,8 @@ def test_projection_and_predicate_pushdown(
     logical_plan = filtered_ds._logical_plan
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
-    # Both Filter and Project should be pushed down
-    assert not _has_operator_type(
-        optimized_plan, Filter
-    ), f"Filter should be pushed down, got operators: {_get_operator_types(optimized_plan)}"
+    if filter_expr is not None:
+        _assert_filter_placement(optimized_plan, both_iceberg_readers)
     assert not _has_operator_type(
         optimized_plan, Project
     ), f"Projection should be pushed down, got operators: {_get_operator_types(optimized_plan)}"
@@ -1218,10 +1163,6 @@ def test_projection_and_predicate_pushdown(
     assert rows_same(result, expected_table)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 @pytest.mark.parametrize(
     "rename_map,select_cols,filter_expr,pyi_filter,expected_cols",
     [
@@ -1306,9 +1247,15 @@ def test_projection_and_predicate_pushdown(
     ],
 )
 def test_rename_select_filter_combinations(
-    rename_map, select_cols, filter_expr, pyi_filter, expected_cols
+    rename_map,
+    select_cols,
+    filter_expr,
+    pyi_filter,
+    expected_cols,
+    both_iceberg_readers,
 ):
     """Test all combinations of rename_columns, select_columns, and filter operations."""
+    _skip_v2_filter_on_dropped_column(both_iceberg_readers, select_cols, filter_expr)
     # Read the table
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -1331,11 +1278,8 @@ def test_rename_select_filter_combinations(
     logical_plan = ds._logical_plan
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
-    # Filter, when present, should always be pushed into the scan.
     if filter_expr is not None:
-        assert not _has_operator_type(
-            optimized_plan, Filter
-        ), f"Filter should be pushed down, got operators: {_get_operator_types(optimized_plan)}"
+        _assert_filter_placement(optimized_plan, both_iceberg_readers)
 
     # Pure column selection (no renames) is subsumed by the scan's column
     # pruning, so no ``Project`` remains. Renames stay as a ``Project`` of
@@ -1394,11 +1338,7 @@ def test_rename_select_filter_combinations(
     assert rows_same(result, expected_table)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
-def test_predicate_pushdown_complex_expression():
+def test_predicate_pushdown_complex_expression(both_iceberg_readers):
     """Test predicate pushdown with complex expressions."""
     # Apply a complex filter expression
     ds = ray.data.read_iceberg(
@@ -1420,9 +1360,7 @@ def test_predicate_pushdown_complex_expression():
     logical_plan = filtered_ds._logical_plan
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
-    assert not _has_operator_type(
-        optimized_plan, Filter
-    ), f"Filter should be pushed down, got operators: {_get_operator_types(optimized_plan)}"
+    _assert_filter_placement(optimized_plan, both_iceberg_readers)
     assert not _has_operator_type(
         optimized_plan, Project
     ), f"Projection should be pushed down, got operators: {_get_operator_types(optimized_plan)}"
@@ -1448,6 +1386,120 @@ def test_predicate_pushdown_complex_expression():
     )
 
     assert rows_same(result, expected_table)
+
+
+def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
+    """A predicate Iceberg cannot express must still be applied, above the read.
+
+    Iceberg's expression language has no arithmetic, so ``col_a * 2 <= 100``
+    has no equivalent to push. What must not happen is the predicate being
+    dropped: whatever the scanner declines to take has to come back as a
+    ``Filter``, or the read returns rows the user filtered out. V1 never receives
+    arithmetic, so both readers keep it as a ``Filter``.
+    """
+    ds = ray.data.read_iceberg(
+        table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+        catalog_kwargs=_CATALOG_KWARGS.copy(),
+    )
+    filtered_ds = ds.filter(expr=(col("col_c") >= 3) & (col("col_a") * 2 <= 100))
+
+    result = filtered_ds.to_pandas()
+
+    optimized_plan = LogicalOptimizer().optimize(filtered_ds._logical_plan)
+    assert _has_operator_type(optimized_plan, Filter), (
+        "the untranslatable conjunct has to survive as a Filter, got operators: "
+        f"{_get_operator_types(optimized_plan)}"
+    )
+
+    sql_catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    expected = sql_catalog.load_table(f"{_DB_NAME}.{_TABLE_NAME}").scan().to_pandas()
+    expected = expected[(expected["col_c"] >= 3) & (expected["col_a"] * 2 <= 100)]
+    assert len(expected) > 0, "fixture must leave rows on both sides of the filter"
+    assert rows_same(result, expected)
+
+
+@pytest.fixture
+def empty_iceberg_table():
+    """A table that exists and declares its schema but holds no data files."""
+    catalog = SqlCatalog(
+        _CATALOG_NAME,
+        **{
+            "uri": f"sqlite:///{_WAREHOUSE_PATH}/ray_pyiceberg_test_catalog.db",
+            "warehouse": f"file://{_WAREHOUSE_PATH}",
+        },
+    )
+    identifier = f"{_DB_NAME}.ray_empty"
+    if (_DB_NAME, "ray_empty") in catalog.list_tables(_DB_NAME):
+        catalog.drop_table(identifier)
+    catalog.create_table(
+        identifier,
+        schema=pyi_schema.Schema(
+            pyi_types.NestedField(
+                field_id=1,
+                name="col_a",
+                field_type=pyi_types.IntegerType(),
+                required=False,
+            ),
+            pyi_types.NestedField(
+                field_id=2,
+                name="col_b",
+                field_type=pyi_types.StringType(),
+                required=False,
+            ),
+        ),
+    )
+    yield identifier
+    catalog.drop_table(identifier)
+
+
+def test_read_table_with_no_data_files(both_iceberg_readers, empty_iceberg_table):
+    """A declared-but-empty table reads as an empty dataset with the right schema.
+
+    The catalog knows the columns exactly, so there is nothing to sample and
+    nothing to fail on -- which is what ``schema_needs_file_sample = False``
+    buys.
+
+    Not a parity test: V1 derives its schema from the files it read, of which
+    there are none, so it reports no schema at all. Pinned here for the same
+    reason as the residual test above.
+    """
+    ds = ray.data.read_iceberg(
+        table_identifier=empty_iceberg_table,
+        catalog_kwargs=_CATALOG_KWARGS.copy(),
+    )
+    if not both_iceberg_readers:
+        assert ds.schema() is None
+        assert ds.count() == 0
+        return
+
+    assert ds.schema().names == ["col_a", "col_b"]
+    assert ds.count() == 0
+    assert ds.take_all() == []
+
+
+@pytest.mark.usefixtures("both_iceberg_readers")
+def test_read_pins_the_snapshot_across_executions():
+    """Two executions of one ``Dataset`` see the same table version.
+
+    V2 lists files inside a task at execution time rather than on the driver at
+    plan time. That task must still plan against the snapshot the driver
+    resolved, or a write between two executions would change the answer -- and
+    so would a retried task.
+    """
+    ds = ray.data.read_iceberg(
+        table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+        catalog_kwargs=_CATALOG_KWARGS.copy(),
+    )
+    before = len(ds.take_all())
+
+    sql_catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    sql_catalog.load_table(f"{_DB_NAME}.{_TABLE_NAME}").append(create_pa_table())
+
+    after = len(ds.take_all())
+    assert before == after, (
+        "the second execution picked up rows written after the read was "
+        f"created ({before} -> {after})"
+    )
 
 
 # Helper functions and fixtures for schema evolution tests
@@ -1529,10 +1581,6 @@ def _verify_schema(expected_fields: Dict[str, Type[pyi_types.IcebergType]]) -> N
         )
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 class TestSchemaEvolution:
     """Test schema evolution during writes."""
 
@@ -1728,10 +1776,6 @@ def _append_files(table: Table, rows: List[Dict[str, Any]]) -> None:
     table.append(pa.Table.from_pylist([dict(row) for row in rows], schema=arrow_schema))
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 class TestOverwriteMode:
     """Test overwrite mode functionality."""
 
@@ -2131,10 +2175,6 @@ class TestOverwriteMode:
         assert rows_same(result, expected)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 class TestUpsertMode:
     """Test upsert mode functionality."""
 
@@ -2284,10 +2324,6 @@ class TestUpsertMode:
         assert rows_same(result, expected)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 class TestUpsertScanMerge:
     """Test the scan-merge upsert algorithm for correctness.
 
@@ -2851,10 +2887,6 @@ def table_with_identifier_fields() -> Generator[Tuple[Catalog, Table], None, Non
         sql_catalog.drop_table(f"{_DB_NAME}.{identifier_table_name}")
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 class TestUpsertWithIdentifierFields:
     """Test upsert using table's identifier fields."""
 
@@ -2950,10 +2982,6 @@ class TestUpsertWithIdentifierFields:
         assert rows_same(result, expected)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 class TestUpsertAndOverwriteMissingJoinCols:
     """Test error handling for upsert without join columns."""
 
@@ -2976,10 +3004,6 @@ class TestUpsertAndOverwriteMissingJoinCols:
             _write_to_iceberg(upsert_data, mode=SaveMode.UPSERT)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 class TestSchemaEvolutionWithModes:
     """Test schema evolution with different write modes."""
 
@@ -3104,10 +3128,6 @@ class TestSchemaEvolutionWithModes:
         assert rows_same(result, expected)
 
 
-@pytest.mark.skipif(
-    get_pyarrow_version() < parse_version("14.0.0"),
-    reason="PyIceberg 0.7.0 fails on pyarrow <= 14.0.0",
-)
 def test_write_retry_on_transient_error(pyiceberg_table, fast_retry_config):
     """Test that transient errors during file writes trigger retries."""
     from unittest.mock import patch
@@ -3162,7 +3182,848 @@ def test_write_retry_on_transient_error(pyiceberg_table, fast_retry_config):
     assert len(result.data_files) > 0, "Expected data files in result"
 
 
-if __name__ == "__main__":
-    import sys
+# Older PyIceberg releases have no way to turn server-side planning on.
+_requires_server_side_planning = pytest.mark.skipif(
+    not hasattr(RestCatalog, "supports_server_side_planning"),
+    reason="This PyIceberg can't plan scans on a REST server.",
+)
 
+# Turns server-side planning on: PyIceberg 0.11 reads the first key and 0.12
+# the second; each ignores the other.
+_SERVER_SIDE_PLANNING_ON = {
+    "rest-scan-planning-enabled": "true",
+    "scan-planning-mode": "server",
+}
+
+
+@pytest.fixture
+def fake_rest_catalog(pyiceberg_table):
+    """A minimal Iceberg REST catalog serving the fixture table.
+
+    It offers server-side scan planning and records every request. Its plan is
+    the table's first file only, unlike local planning, so the files a scan
+    lists show whose plan it used.
+    """
+    from pyiceberg.catalog.rest import DEFAULT_ENDPOINTS, Capability
+
+    table = pyi_catalog.load_catalog(**_CATALOG_KWARGS).load_table(
+        f"{_DB_NAME}.{_TABLE_NAME}"
+    )
+    with open(table.metadata_location.removeprefix("file://")) as f:
+        metadata = json.load(f)
+    planned = min(table.scan().plan_files(), key=lambda task: task.file.file_path)
+    endpoints = {str(e) for e in DEFAULT_ENDPOINTS}
+    endpoints.add(str(Capability.V1_SUBMIT_TABLE_SCAN_PLAN))
+    table_path = f"/v1/namespaces/{_DB_NAME}/tables/{_TABLE_NAME}"
+    responses = {
+        ("GET", "/v1/config"): {
+            "defaults": {},
+            "overrides": {},
+            "endpoints": sorted(endpoints),
+        },
+        ("GET", table_path): {
+            "metadata-location": table.metadata_location,
+            "metadata": metadata,
+            "config": {},
+        },
+        ("POST", f"{table_path}/plan"): {
+            "status": "completed",
+            "plan-id": "plan-1",
+            "file-scan-tasks": [
+                {
+                    "data-file": {
+                        "spec-id": planned.file.spec_id,
+                        "partition": list(planned.file.partition),
+                        "content": "data",
+                        "file-path": planned.file.file_path,
+                        "file-format": "PARQUET",
+                        "file-size-in-bytes": planned.file.file_size_in_bytes,
+                        "record-count": planned.file.record_count,
+                    }
+                }
+            ],
+            "delete-files": [],
+        },
+    }
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _respond(self, method):
+            path = self.path.split("?")[0]
+            length = int(self.headers.get("Content-Length") or 0)
+            requests.append((method, path, json.loads(self.rfile.read(length) or "{}")))
+            response = responses.get((method, path))
+            code = 200 if response is not None else 404
+            if response is None:
+                response = {
+                    "error": {"message": path, "type": "NotFound", "code": code}
+                }
+            body = json.dumps(response).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._respond("GET")
+
+        def do_POST(self):
+            self._respond("POST")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield SimpleNamespace(
+        uri=f"http://127.0.0.1:{server.server_address[1]}",
+        planned_path=planned.file.file_path,
+        requests=requests,
+    )
+    server.shutdown()
+    server.server_close()
+
+
+@_requires_server_side_planning
+@pytest.mark.usefixtures("both_iceberg_readers")
+def test_read_uses_the_rest_catalogs_plan(fake_rest_catalog):
+    """With server-side planning on, a read and a count cover the server's plan.
+
+    The server plans one of the table's files, so rows from any other file
+    would mean the reader planned the scan itself.
+    """
+    import pyarrow.parquet as pq
+
+    ds = ray.data.read_iceberg(
+        table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+        catalog_kwargs={
+            "name": "fake_rest",
+            "type": "rest",
+            "uri": fake_rest_catalog.uri,
+            **_SERVER_SIDE_PLANNING_ON,
+        },
+    )
+    rows = ds.take_all()
+    plans = [
+        path for _, path, _ in fake_rest_catalog.requests if path.endswith("/plan")
+    ]
+
+    planned = pq.ParquetFile(fake_rest_catalog.planned_path.removeprefix("file://"))
+    planned_col_a = planned.read(columns=["col_a"])["col_a"].to_pylist()
+    assert sorted(row["col_a"] for row in rows) == sorted(planned_col_a)
+    assert len(plans) == 1
+    assert ds.count() == len(planned_col_a)
+
+
+@pytest.mark.usefixtures("both_iceberg_readers")
+def test_count_and_empty_projection():
+    """``count()`` and a zero-column read must still see every row.
+
+    Both go through an empty projection, where a reader can silently return
+    zero-row blocks instead of zero-width ones.
+    """
+    sql_catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    expected = len(
+        sql_catalog.load_table(f"{_DB_NAME}.{_TABLE_NAME}").scan().to_arrow()
+    )
+
+    ds = ray.data.read_iceberg(
+        table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+        catalog_kwargs=_CATALOG_KWARGS.copy(),
+    )
+    assert ds.count() == expected
+    empty_projection = ds.select_columns([])
+    assert empty_projection.count() == expected
+    assert empty_projection.schema().names == []
+
+
+def test_read_orc_data_files(both_iceberg_readers, tmp_path):
+    """A table with ORC and Parquet data files reads the same as PyIceberg reads it.
+
+    PyIceberg only writes Parquet, so the ORC file is written with PyArrow
+    (PyIceberg's ORC reader finds columns by the ``iceberg.id`` field metadata)
+    and committed with a fast append.
+    """
+    import pyarrow.orc as orc
+    from pyiceberg.manifest import DataFileContent
+    from pyiceberg.typedef import Record
+
+    catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    identifier = f"{_DB_NAME}.ray_orc"
+    if (_DB_NAME, "ray_orc") in catalog.list_tables(_DB_NAME):
+        catalog.drop_table(identifier)
+    table = catalog.create_table(
+        identifier,
+        schema=pyi_schema.Schema(
+            pyi_types.NestedField(
+                field_id=1, name="id", field_type=pyi_types.LongType(), required=False
+            ),
+            pyi_types.NestedField(
+                field_id=2, name="x", field_type=pyi_types.DoubleType(), required=False
+            ),
+        ),
+    )
+    orc_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={b"iceberg.id": b"1"}),
+            pa.field("x", pa.float64(), metadata={b"iceberg.id": b"2"}),
+        ]
+    )
+    orc_path = str(tmp_path / "data.orc")
+    orc.write_table(
+        pa.table({"id": list(range(100)), "x": [0.5] * 100}, schema=orc_schema),
+        orc_path,
+    )
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=f"file://{orc_path}",
+        file_format=FileFormat.ORC,
+        partition=Record(),
+        record_count=100,
+        file_size_in_bytes=os.path.getsize(orc_path),
+    )
+    data_file.spec_id = 0
+    with table.transaction() as tx:
+        with tx.update_snapshot().fast_append() as append:
+            append.append_data_file(data_file)
+    table = catalog.load_table(identifier)
+    table.append(pa.table({"id": [1000, 1001], "x": [1.5, 2.5]}))
+    expected = table.scan().to_pandas()
+    assert len(expected) == 102
+
+    ds = read_iceberg(
+        table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+    )
+    assert rows_same(ds.to_pandas(), expected)
+    assert ds.count() == 102
+    filtered = ds.filter(expr=col("id") >= 50).select_columns(["id"])
+    assert rows_same(filtered.to_pandas(), expected[expected["id"] >= 50][["id"]])
+    assert ds.limit(5).count() == 5
+    catalog.drop_table(identifier)
+
+
+def _walk(op):
+    yield op
+    for child in op.input_dependencies:
+        yield from _walk(child)
+
+
+class TestIcebergDatasourceV2:
+    """Tests for the V2-only machinery, which has no V1 counterpart.
+
+    The parity tests above cover behavior shared with V1; these cover the three
+    pieces V2 adds: the manifest that carries per-file Iceberg state from the
+    listing task to the read tasks, the bin packing that decides how many read
+    tasks there are, and the ``count()`` that takes a file's row count from
+    that manifest instead of reading the file, when every row passes.
+    """
+
+    @staticmethod
+    def _load_table() -> Table:
+        return pyi_catalog.load_catalog(**_CATALOG_KWARGS).load_table(
+            f"{_DB_NAME}.{_TABLE_NAME}"
+        )
+
+    @classmethod
+    def _indexer(cls):
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
+            IcebergFileIndexer,
+        )
+
+        table = cls._load_table()
+        return IcebergFileIndexer(
+            table_metadata=table.metadata,
+            io=table.io,
+            scan_kwargs={},
+            snapshot_id=None,
+            row_filter=pyi_expr.AlwaysTrue(),
+        )
+
+    def test_manifest_preserves_every_field_the_reader_uses(self):
+        """A manifest round trip must return each scan task field-for-field."""
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+            scan_tasks_from_manifest,
+        )
+
+        table = self._load_table()
+        tasks = list(table.scan(row_filter="col_a >= 5").plan_files())
+        assert tasks, "fixture table should plan at least one file"
+
+        manifest = manifest_from_scan_tasks(tasks)
+        assert len(manifest) == len(tasks)
+
+        rebuilt = list(scan_tasks_from_manifest(manifest))
+        assert len(rebuilt) == len(tasks)
+        for original, copied in zip(tasks, rebuilt):
+            assert copied.file.file_path == original.file.file_path
+            assert copied.file.file_format == original.file.file_format
+            assert copied.file.spec_id == original.file.spec_id
+            assert copied.file.record_count == original.file.record_count
+            assert copied.file.file_size_in_bytes == original.file.file_size_in_bytes
+            assert copied.file.partition == original.file.partition
+            assert copied.residual == original.residual
+            assert copied.delete_files == original.delete_files
+
+    def test_manifest_carries_delete_files(self):
+        """Delete files attached to a task must survive the round trip.
+
+        Built by hand rather than from the fixture: PyIceberg 0.11.1 deletes
+        copy-on-write (it rewrites the data files), so no scan task it plans
+        ever carries one -- yet a table written by an engine that deletes
+        merge-on-read will, and dropping them would silently resurrect deleted
+        rows.
+        """
+        from pyiceberg.manifest import DataFileContent, FileFormat
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+            scan_tasks_from_manifest,
+        )
+
+        table = self._load_table()
+        task = list(table.scan().plan_files())[0]
+        delete_paths = [
+            "s3://bucket/deletes/b.parquet",
+            "s3://bucket/deletes/a.parquet",
+        ]
+        deletes = {
+            DataFile.from_args(
+                content=DataFileContent.POSITION_DELETES,
+                file_path=path,
+                file_format=FileFormat.PARQUET,
+                partition=task.file.partition,
+                record_count=1,
+                file_size_in_bytes=1,
+            )
+            for path in delete_paths
+        }
+        with_deletes = FileScanTask(task.file, delete_files=deletes)
+
+        (rebuilt,) = scan_tasks_from_manifest(manifest_from_scan_tasks([with_deletes]))
+        assert {f.file_path for f in rebuilt.delete_files} == set(delete_paths)
+        assert all(
+            f.content == DataFileContent.POSITION_DELETES for f in rebuilt.delete_files
+        )
+
+    def test_rebuilt_scan_tasks_decode_identically(self):
+        """The rebuilt tasks must read byte-for-byte what the originals do."""
+        from pyiceberg.io.pyarrow import ArrowScan
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+            scan_tasks_from_manifest,
+        )
+
+        table = self._load_table()
+        scan = table.scan()
+        tasks = list(scan.plan_files())
+        rebuilt = list(scan_tasks_from_manifest(manifest_from_scan_tasks(tasks)))
+
+        def read(scan_tasks):
+            return ArrowScan(
+                table_metadata=table.metadata,
+                io=table.io,
+                projected_schema=scan.projection(),
+                row_filter=pyi_expr.AlwaysTrue(),
+                case_sensitive=True,
+            ).to_table(scan_tasks)
+
+        assert read(rebuilt).equals(read(tasks))
+
+    def test_reader_rejects_pickle_object_columns(self, monkeypatch, tmp_path):
+        """A decoded batch with a pickled-object column is rejected unread.
+
+        The V2 counterpart of ``test_get_read_task_rejects_pickle_object_columns``.
+        The marker file shows nothing was unpickled.
+        """
+        from pyiceberg.io import pyarrow as pyi_pa_io
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+
+        marker = tmp_path / "exploit_marker"
+
+        class Exploit:
+            def __reduce__(self):
+                return (os.system, (f"touch {marker}",))
+
+        poisoned = pa.table(
+            {
+                "value": [1, 2],
+                "evil": ArrowPythonObjectArray.from_objects([Exploit()] * 2),
+            }
+        )
+
+        class FakeArrowScan:
+            def __init__(self, **kwargs):
+                pass
+
+            def to_record_batches(self, tasks):
+                yield from poisoned.to_batches()
+
+        monkeypatch.setattr(pyi_pa_io, "ArrowScan", FakeArrowScan)
+
+        table = self._load_table()
+        manifest = manifest_from_scan_tasks(list(table.scan().plan_files())[:1])
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=table.scan().projection(),
+            row_filter=pyi_expr.AlwaysTrue(),
+        )
+        with pytest.raises(ValueError, match="arrow_pickled_object"):
+            list(guard_iterator(lambda: reader.read(manifest)))
+        assert not marker.exists()
+
+    def test_listing_skips_excluded_read_units(self):
+        """A file whose path is an excluded read unit id is not listed again."""
+        indexer = self._indexer()
+        listed = [
+            path
+            for manifest in indexer.list_files(None, filesystem=None)
+            for path in manifest.paths.tolist()
+        ]
+        assert len(listed) > 1, "need more than one file to exclude one of them"
+
+        remaining = [
+            path
+            for manifest in indexer.list_files(
+                None, filesystem=None, excluded_read_unit_ids={listed[0]}
+            )
+            for path in manifest.paths.tolist()
+        ]
+        assert sorted(remaining) == sorted(listed[1:])
+
+    @staticmethod
+    def _rest_table(uri: str, **properties: str) -> Table:
+        return pyi_catalog.load_catalog(
+            "fake_rest", type="rest", uri=uri, **properties
+        ).load_table(f"{_DB_NAME}.{_TABLE_NAME}")
+
+    @_requires_server_side_planning
+    def test_listing_lists_the_rest_catalogs_plan(self, fake_rest_catalog):
+        """With server-side planning on, the listing task asks the server.
+
+        The indexer goes through a pickle round trip, as on its way to the
+        listing task, and the server gets the driver's snapshot and filter.
+        """
+        import cloudpickle
+        from pyiceberg.catalog.rest.scan_planning import PlanTableScanRequest
+        from pyiceberg.expressions.parser import parse
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
+            IcebergFileIndexer,
+            ServerSidePlanning,
+        )
+
+        table = self._rest_table(
+            fake_rest_catalog.uri, token="secret-token", **_SERVER_SIDE_PLANNING_ON
+        )
+        server_side_planning = ServerSidePlanning.for_table(table)
+        assert server_side_planning is not None
+        assert "secret-token" not in repr(server_side_planning)
+        snapshot_id = table.current_snapshot().snapshot_id
+        row_filter = parse("col_a >= 0")
+        indexer = cloudpickle.loads(
+            cloudpickle.dumps(
+                IcebergFileIndexer(
+                    table_metadata=table.metadata,
+                    io=table.io,
+                    scan_kwargs={},
+                    snapshot_id=snapshot_id,
+                    row_filter=row_filter,
+                    server_side_planning=server_side_planning,
+                )
+            )
+        )
+        fake_rest_catalog.requests.clear()
+
+        listed = [
+            path
+            for manifest in indexer.list_files(None, filesystem=None)
+            for path in manifest.paths.tolist()
+        ]
+
+        assert listed == [fake_rest_catalog.planned_path]
+        plans = [
+            PlanTableScanRequest.model_validate(body)
+            for method, path, body in fake_rest_catalog.requests
+            if method == "POST" and path.endswith("/plan")
+        ]
+        assert len(plans) == 1
+        assert plans[0].snapshot_id == snapshot_id
+        assert plans[0].filter == row_filter
+
+    @_requires_server_side_planning
+    def test_no_server_side_planning_unless_the_catalog_plans(self, fake_rest_catalog):
+        """Listing plans locally for a REST catalog with planning off, or a SQL one."""
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
+            ServerSidePlanning,
+        )
+
+        rest_table = self._rest_table(fake_rest_catalog.uri)
+        assert ServerSidePlanning.for_table(rest_table) is None
+        assert ServerSidePlanning.for_table(self._load_table()) is None
+
+    @_requires_server_side_planning
+    def test_count_matches_the_read_when_the_server_plans(
+        self, fake_rest_catalog, restore_data_context
+    ):
+        """A filtered ``count()`` agrees with the read when the server plans.
+
+        The fake server sends no residual, which PyIceberg reads as
+        ``AlwaysTrue``.
+        """
+        restore_data_context._use_iceberg_datasource_v2 = True
+        path = fake_rest_catalog.planned_path.removeprefix("file://")
+        values = sorted(
+            pq.ParquetFile(path).read(columns=["col_a"])["col_a"].to_pylist()
+        )
+        row_filter = pyi_expr.GreaterThanOrEqual("col_a", values[len(values) // 2])
+
+        def read():
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs={
+                    "name": "fake_rest",
+                    "type": "rest",
+                    "uri": fake_rest_catalog.uri,
+                    **_SERVER_SIDE_PLANNING_ON,
+                },
+                row_filter=row_filter,
+            )
+
+        # A fresh Dataset each time: one that has been read counts its rows.
+        assert read().count() == len(read().take_all())
+
+    @pytest.mark.parametrize(
+        "row_filter, day, every_row_matches",
+        [
+            ("ts >= '2026-11-02T12:00:00'", "2026-11-03", True),
+            ("ts >= '2026-11-02T12:00:00'", "2026-11-02", False),
+            ("ts != '2026-11-02T11:00:00'", "2026-11-02", False),
+        ],
+    )
+    def test_server_planned_residual_comes_from_the_partition(
+        self, row_filter, day, every_row_matches
+    ):
+        """A server-planned file's residual comes from its partition values.
+
+        The REST spec sends a ``day(ts)`` value as a string, which PyIceberg
+        compares as days since 1970.
+        """
+        from pyiceberg.expressions.parser import parse
+        from pyiceberg.io import load_file_io
+        from pyiceberg.manifest import DataFileContent
+        from pyiceberg.table import DataScan
+        from pyiceberg.table.metadata import new_table_metadata
+        from pyiceberg.table.sorting import UNSORTED_SORT_ORDER
+        from pyiceberg.transforms import DayTransform
+        from pyiceberg.typedef import Record
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
+            _residual_from_partition,
+        )
+
+        metadata = new_table_metadata(
+            pyi_schema.Schema(
+                pyi_types.NestedField(
+                    1, "ts", pyi_types.TimestampType(), required=False
+                )
+            ),
+            PartitionSpec(
+                PartitionField(
+                    source_id=1, field_id=1000, transform=DayTransform(), name="ts_day"
+                )
+            ),
+            UNSORTED_SORT_ORDER,
+            "file:///unused",
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path="file:///unused/f.parquet",
+            file_format=FileFormat.PARQUET,
+            partition=Record(day),
+            record_count=1,
+            file_size_in_bytes=1,
+        )
+        data_file.spec_id = metadata.default_spec_id
+        scan = DataScan(
+            table_metadata=metadata, io=load_file_io(), row_filter=parse(row_filter)
+        )
+
+        residual = _residual_from_partition(scan, FileScanTask(data_file))
+
+        assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
+
+    def test_select_columns_keeps_the_requested_order(self, restore_data_context):
+        """Rows come back in the order ``select_columns`` asked for.
+
+        V1 reports this order in the schema but returns rows in table order.
+        """
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        ).select_columns(["col_c", "col_a"])
+
+        assert ds.schema().names == ["col_c", "col_a"]
+        assert list(ds.take(1)[0]) == ["col_c", "col_a"]
+
+    def test_planning_samples_no_file(self, monkeypatch, restore_data_context):
+        """Plan time must not open -- or even list -- a single data file.
+
+        ``schema_needs_file_sample = False`` is what buys this: the catalog
+        already names every column, so ``_read_datasource_v2`` skips
+        ``sample_files`` outright. ``test_read_table_with_no_data_files``
+        covers the *consequence* (a table with no files still plans); this
+        covers the *mechanism*, by making any sampling attempt fail loudly
+        instead of merely being unnecessary.
+
+        ``sample_files`` is imported inside ``_read_datasource_v2``, so the
+        patch has to land on the module that defines it.
+        """
+        from ray.data._internal.datasource_v2.common import listing_utils
+
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        def explode(*args, **kwargs):
+            raise AssertionError("plan time sampled a file")
+
+        monkeypatch.setattr(listing_utils, "sample_files", explode)
+
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+        # ``schema()`` is what forces plan-time inference, so if anything were
+        # going to sample, it would happen here.
+        assert ds.schema().names == ["col_a", "col_b", "col_c"]
+
+    def test_schema_hooks_accept_a_missing_sample(self):
+        """The two ``Optional[FileManifest]`` hooks, called the way the planner
+        calls them for this source.
+
+        Passing ``None`` explicitly pins both halves of the no-sample contract:
+        the schema really does come from the catalog, and Iceberg claims no
+        path-derived partitioning. The second matters because Iceberg
+        partitioning is hidden behind transforms -- ``col_c`` is an identity
+        partition here, but a ``day(ts)`` column would leave a path component
+        that is not a column value at all, so there is nothing a path parser
+        should be handed.
+        """
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_datasource_v2 import (  # noqa: E501
+            IcebergDatasourceV2,
+        )
+
+        datasource = IcebergDatasourceV2(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+
+        assert datasource.schema_needs_file_sample is False
+        assert datasource.infer_schema(None).names == ["col_a", "col_b", "col_c"]
+        assert datasource.resolve_partitioning(None) is None
+
+    def test_count_opens_no_file_whose_rows_all_match(
+        self, restore_data_context, clean_table
+    ):
+        """``count()`` sums ``record_count`` for files every row of which passes.
+
+        Their data files are gone, so opening one would fail the count.
+        """
+        _, table = clean_table
+        _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
+        _append_files(table, [{"col_a": 3, "col_c": 2}])
+        for task in table.scan().plan_files():
+            os.remove(task.file.file_path.removeprefix("file://"))
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+            row_filter=pyi_expr.EqualTo("col_c", 1),
+        )
+
+        assert ds.count() == 2
+
+    def test_count_under_a_limit(self, restore_data_context):
+        """A limit caps the rows taken from ``record_count`` too."""
+        restore_data_context._use_iceberg_datasource_v2 = True
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        ).limit(7)
+
+        assert ds.count() == 7
+
+    @pytest.mark.parametrize(
+        "row_filter",
+        [
+            pyi_expr.NotEqualTo("col_c", 3),
+            pyi_expr.Not(pyi_expr.EqualTo("col_c", 3)),
+        ],
+        ids=["not_equal", "not_of_equal"],
+    )
+    def test_count_agrees_with_the_read_on_a_null_partition(
+        self, restore_data_context, clean_table, row_filter
+    ):
+        """``count()`` doesn't take ``record_count`` for a null partition under ``!=``.
+
+        Iceberg gives that file an ``AlwaysTrue`` residual, but ``ArrowScan``
+        drops its row, since ``null != 3`` is null in PyArrow.
+        """
+        _, table = clean_table
+        _append_files(
+            table,
+            [
+                {"col_a": 1, "col_b": "a", "col_c": 3},
+                {"col_a": 2, "col_b": "b", "col_c": None},
+                {"col_a": 3, "col_b": "c", "col_c": 4},
+            ],
+        )
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        def read():
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+                row_filter=row_filter,
+            )
+
+        assert len(read().take_all()) == 1
+        assert read().count() == 1
+
+    def test_file_without_its_partition_column(
+        self, restore_data_context, clean_table, tmp_path
+    ):
+        """A file lacking its identity-partition column filters on the partition value.
+
+        A table migrated from Hive keeps that value only in the partition, and
+        PyIceberg fills the column from it only when the column is read.
+        """
+        from pyiceberg.manifest import DataFileContent
+        from pyiceberg.typedef import Record
+
+        _, table = clean_table
+        path = tmp_path / "part-0.parquet"
+        pq.write_table(
+            pa.table(
+                {"col_a": [1, 2, 3], "col_b": ["x", "y", "z"]},
+                schema=pa.schema(
+                    [
+                        pa.field(
+                            "col_a", pa.int32(), metadata={"PARQUET:field_id": "1"}
+                        ),
+                        pa.field(
+                            "col_b", pa.string(), metadata={"PARQUET:field_id": "2"}
+                        ),
+                    ]
+                ),
+            ),
+            path,
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path=f"file://{path}",
+            file_format=FileFormat.PARQUET,
+            partition=Record(2),
+            record_count=3,
+            file_size_in_bytes=path.stat().st_size,
+        )
+        data_file.spec_id = table.metadata.default_spec_id
+        with table.transaction() as tx:
+            with tx.update_snapshot().fast_append() as append:
+                append.append_data_file(data_file)
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        def read(row_filter):
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+                row_filter=row_filter,
+            )
+
+        on_partition = pyi_expr.EqualTo("col_c", 2)
+        both = pyi_expr.And(on_partition, pyi_expr.GreaterThan("col_a", 1))
+        assert read(both).count() == 2
+        rows = read(on_partition).select_columns(["col_a"]).take_all()
+        assert sorted(row["col_a"] for row in rows) == [1, 2, 3]
+        assert all(set(row) == {"col_a"} for row in rows)
+
+    def test_count_subtracts_deleted_rows(self, tmp_path):
+        """A read of no columns applies a file's delete files.
+
+        ``record_count`` counts rows the file holds, including ones a delete
+        file removes, so the reader never takes it for such a file and decodes
+        the file instead.
+        """
+        from pyiceberg.manifest import DataFileContent
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+            scan_tasks_from_manifest,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            _get_empty_projection_schema,
+        )
+
+        table = self._load_table()
+        task = list(table.scan().plan_files())[0]
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=_get_empty_projection_schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+            drop_all_columns=True,
+        )
+
+        def count(scan_task) -> int:
+            manifest = manifest_from_scan_tasks([scan_task])
+            return sum(block.num_rows for block in reader.read(manifest))
+
+        clean_count = count(task)
+        assert clean_count == task.file.record_count
+
+        deleted_positions = [0, 2]
+        delete_path = tmp_path / "count-pos-deletes.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "file_path": pa.array(
+                        [task.file.file_path] * len(deleted_positions), pa.string()
+                    ),
+                    "pos": pa.array(deleted_positions, pa.int64()),
+                }
+            ),
+            delete_path,
+        )
+        delete_file = DataFile.from_args(
+            content=DataFileContent.POSITION_DELETES,
+            file_path=f"file://{delete_path}",
+            file_format=FileFormat.PARQUET,
+            partition=task.file.partition,
+            record_count=len(deleted_positions),
+            file_size_in_bytes=delete_path.stat().st_size,
+        )
+        dirty = FileScanTask(task.file, delete_files={delete_file})
+
+        assert count(dirty) == clean_count - len(deleted_positions)
+        # The carried task still has the pre-delete number, so the subtraction
+        # is the reader's doing, not the encoder's.
+        (carried,) = scan_tasks_from_manifest(manifest_from_scan_tasks([dirty]))
+        assert carried.file.record_count == clean_count
+
+
+if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

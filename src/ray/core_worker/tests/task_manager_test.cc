@@ -43,6 +43,8 @@
 namespace ray {
 namespace core {
 
+constexpr char kTestActorIdHex[] = "e4ce02420592ca68c1738a0d01000000";
+
 TaskSpecification CreateTaskHelper(uint64_t num_returns,
                                    std::vector<ObjectID> dependencies,
                                    bool dynamic_returns = false,
@@ -81,7 +83,7 @@ TaskSpecification CreateActorStreamingGeneratorTaskHelper(
   RAY_CHECK_GT(actor_generator_backpressure_num_objects, 0);
   TaskSpecification task;
   const JobID job_id = JobID::FromInt(1);
-  const ActorID actor_id = ActorID::FromHex("e4ce02420592ca68c1738a0d01000000");
+  const ActorID actor_id = ActorID::FromHex(kTestActorIdHex);
   const TaskID actor_creation_task_id = TaskID::ForActorCreationTask(actor_id);
   const ObjectID actor_creation_dummy_object_id =
       ObjectID::FromIndex(actor_creation_task_id, /*index=*/1);
@@ -100,6 +102,24 @@ TaskSpecification CreateActorStreamingGeneratorTaskHelper(
   actor_spec->set_actor_creation_dummy_object_id(actor_creation_dummy_object_id.Binary());
   actor_spec->set_actor_generator_backpressure_num_objects(
       actor_generator_backpressure_num_objects);
+  return task;
+}
+
+TaskSpecification CreateActorTaskHelper(uint64_t num_returns) {
+  TaskSpecification task;
+  const JobID job_id = JobID::FromInt(1);
+  const ActorID actor_id = ActorID::FromHex(kTestActorIdHex);
+  const TaskID actor_creation_task_id = TaskID::ForActorCreationTask(actor_id);
+  task.GetMutableMessage().set_task_id(
+      TaskID::ForActorTask(job_id, TaskID::Nil(), /*parent_counter=*/0, actor_id)
+          .Binary());
+  task.GetMutableMessage().set_job_id(job_id.Binary());
+  task.GetMutableMessage().set_num_returns(num_returns);
+  task.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
+  auto *actor_spec = task.GetMutableMessage().mutable_actor_task_spec();
+  actor_spec->set_actor_id(actor_id.Binary());
+  actor_spec->set_actor_creation_dummy_object_id(
+      ObjectID::FromIndex(actor_creation_task_id, /*index=*/1).Binary());
   return task;
 }
 
@@ -381,6 +401,22 @@ TEST_F(TaskManagerTest, TestRecordMetricsReEmitsAcrossTicksWithoutTransitions) {
     }
   }
   ASSERT_EQ(pending_args_avail, 0) << "gauge must be retracted to 0 after the task fails";
+}
+
+TEST_F(TaskManagerTest, TestConsumeOnceReturnsAreMovable) {
+  auto spec = CreateActorTaskHelper(/*num_returns=*/2);
+  manager_.AddPendingTask(
+      rpc::Address(), spec, "", /*max_retries=*/0, /*consume_once=*/true);
+  ASSERT_EQ(reference_counter_->GetMoveState(spec.ReturnId(0)), MoveState::MOVABLE);
+  ASSERT_EQ(reference_counter_->GetMoveState(spec.ReturnId(1)), MoveState::MOVABLE);
+  manager_.FailPendingTask(spec.TaskId(), rpc::ErrorType::WORKER_DIED);
+}
+
+TEST_F(TaskManagerTest, TestReturnsAreNotMovableByDefault) {
+  auto spec = CreateActorTaskHelper(/*num_returns=*/1);
+  manager_.AddPendingTask(rpc::Address(), spec, "");
+  ASSERT_EQ(reference_counter_->GetMoveState(spec.ReturnId(0)), MoveState::NOT_MOVABLE);
+  manager_.FailPendingTask(spec.TaskId(), rpc::ErrorType::WORKER_DIED);
 }
 
 TEST_F(TaskManagerTest, TestTaskSuccess) {
@@ -1122,12 +1158,10 @@ class TaskManagerLineageEvictionTest : public TaskManagerTest {
 // accumulator never advanced and the loop drained the whole queue.
 TEST_F(TaskManagerLineageEvictionTest, TestEvictLineageStopsAtTarget) {
   rpc::Address caller_address;
-  // Infinite retries, so that completed tasks stay reconstructable (ELIGIBLE).
-  const int max_retries = -1;
-
   auto add_and_complete_task = [this, &caller_address]() {
     auto spec = CreateTaskHelper(/*num_returns=*/1, /*dependencies=*/{});
-    manager_.AddPendingTask(caller_address, spec, "", max_retries);
+    // Infinite retries, so that completed tasks stay reconstructable (ELIGIBLE).
+    manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/-1);
     manager_.MarkDependenciesResolved(spec.TaskId());
     manager_.MarkTaskWaitingForExecution(
         spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
@@ -1417,6 +1451,82 @@ TEST_F(TaskManagerLineageTest, TestResubmitTask) {
   ASSERT_EQ(num_retries_, 1);
   ASSERT_EQ(RecordedRetrySubmissions(spec, "LINEAGE_RECONSTRUCTION"), 1);
   ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+}
+
+TEST_F(TaskManagerLineageTest, TestResubmitTaskWithTensorTransportFails) {
+  rpc::Address caller_address;
+  ObjectID dep = ObjectID::FromRandom();
+
+  auto assert_resubmit_fails = [&](TaskSpecification spec) {
+    ASSERT_TRUE(spec.UsesTensorTransport());
+    auto return_id = spec.ReturnId(0);
+    manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/3);
+    manager_.MarkDependenciesResolved(spec.TaskId());
+    manager_.MarkTaskWaitingForExecution(
+        spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+
+    rpc::PushTaskReply reply;
+    auto return_object = reply.add_return_objects();
+    return_object->set_object_id(return_id.Binary());
+    auto data = GenerateRandomBuffer();
+    return_object->set_data(data->Data(), data->Size());
+    return_object->set_in_plasma(true);
+    manager_.CompletePendingTask(spec.TaskId(), reply, rpc::Address(), false);
+
+    std::vector<ObjectID> resubmitted_task_deps;
+    ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &resubmitted_task_deps),
+              rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY);
+    ASSERT_TRUE(resubmitted_task_deps.empty());
+    ASSERT_EQ(num_retries_, 0);
+    reference_counter_->RemoveLocalReference(return_id, nullptr);
+  };
+
+  auto spec_with_rdt_ref_arg = CreateTaskHelper(/*num_returns=*/1, {dep});
+  spec_with_rdt_ref_arg.GetMutableMessage()
+      .mutable_args(0)
+      ->mutable_object_ref()
+      ->set_tensor_transport("random transport");
+  assert_resubmit_fails(spec_with_rdt_ref_arg);
+
+  auto spec_with_inlined_rdt_arg = CreateTaskHelper(/*num_returns=*/1, {dep});
+  spec_with_inlined_rdt_arg.GetMutableMessage().mutable_args(0)->set_tensor_transport(
+      "random transport");
+  assert_resubmit_fails(spec_with_inlined_rdt_arg);
+
+  auto spec_with_rdt_return = CreateTaskHelper(/*num_returns=*/1, {});
+  spec_with_rdt_return.GetMutableMessage().set_tensor_transport("random transport");
+  assert_resubmit_fails(spec_with_rdt_return);
+}
+
+// A running streaming generator's resubmit is queued, and the submitter later re-runs it
+// through MarkGeneratorFailedAndResubmit without calling ResubmitTask again. So a
+// generator that takes an RDT arg has to be rejected before its resubmit is queued.
+TEST_F(TaskManagerLineageTest, TestResubmitRunningGeneratorWithTensorTransportFails) {
+  rpc::Address caller_address;
+  // If the RDT check were skipped, queueing would succeed and ResubmitTask would
+  // return std::nullopt.
+  did_queue_generator_resubmit_ = true;
+  auto spec = CreateTaskHelper(/*num_returns=*/1,
+                               {ObjectID::FromRandom()},
+                               /*dynamic_returns=*/true,
+                               /*streaming_generator=*/true,
+                               /*generator_backpressure_num_objects=*/2);
+  spec.GetMutableMessage().mutable_args(0)->mutable_object_ref()->set_tensor_transport(
+      "random transport");
+  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/2);
+  manager_.MarkDependenciesResolved(spec.TaskId());
+  manager_.MarkTaskWaitingForExecution(
+      spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+
+  std::vector<ObjectID> task_deps;
+  ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &task_deps),
+            rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY);
+  ASSERT_TRUE(task_deps.empty());
+  ASSERT_TRUE(manager_.IsTaskWaitingForExecution(spec.TaskId()));
+  ASSERT_EQ(num_retries_, 0);
+
+  CompletePendingStreamingTask(
+      spec, caller_address, /*num_streaming_generator_returns=*/0);
 }
 
 // Test resubmission for a task that was successfully executed once and stored

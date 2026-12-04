@@ -3,9 +3,8 @@ from collections import deque
 from functools import partial
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import tree
-
 from ray._common.deprecation import deprecation_warning
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI, PublicAPI, override
 from ray.rllib.utils.filter import Filter
 from ray.rllib.utils.filter_manager import FilterManager
@@ -116,7 +115,7 @@ def flatten_dict(
         A flat dictionary where each key is a path of keys in the nested dict.
     """
     flat = {}
-    # `dm_tree.flatten_with_path`` returns a list of `(path, leaf)` tuples.
+    # `tree.flatten_with_path` returns a list of `(path, leaf)` tuples.
     for path, leaf in tree.flatten_with_path(nested):
         # Create a single string key from the path.
         key = sep.join(map(str, path))

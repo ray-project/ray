@@ -4,25 +4,31 @@ from unittest import mock
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from packaging.version import parse as parse_version
 
 import ray
 from ray.data import Schema
+from ray.data._internal.object_extensions.arrow import (
+    ArrowPythonObjectArray,
+)
 from ray.data._internal.util import rows_same
-from ray.data._internal.utils.arrow_utils import get_pyarrow_version
 from ray.data.tests.conftest import *  # noqa
+from ray.data.tests.delta_test_utils import write_column_mapped_table
 from ray.data.tests.mock_http_server import *  # noqa
 from ray.tests.conftest import *  # noqa
 
-# deltalake's write_deltalake requires pyarrow >= 15 for the Arrow C Stream interface.
-_pa_version = get_pyarrow_version()
-assert _pa_version is not None, "pyarrow must be installed to run these tests"
+# Every test runs with the V1 and the DataSourceV2 reader.
+pytestmark = pytest.mark.usefixtures("datasource_v2")
 
-pytestmark = pytest.mark.skipif(
-    _pa_version < parse_version("15.0.0"),
-    reason="deltalake write_deltalake requires pyarrow >= 15.0",
-)
+# For tests that take the V1 path with either reader.
+_V1_ONLY = pytest.mark.parametrize("datasource_v2", [False], indirect=True)
+
+
+@pytest.fixture(autouse=True)
+def _delta_follows_use_datasource_v2(restore_data_context):
+    """``read_delta`` picks its reader by ``use_datasource_v2`` alone."""
+    restore_data_context._use_delta_datasource_v2 = True
 
 
 @pytest.mark.parametrize(
@@ -152,16 +158,85 @@ def test_delta_read_storage_options(tmp_path, storage_options):
     assert rows_same(ds.to_pandas(), df)
 
 
-def test_delta_read_empty_table(tmp_path):
+def _write_empty_table(tmp_path) -> str:
     from deltalake import write_deltalake
 
     path = os.path.join(tmp_path, "tmp_test_delta_empty")
-    write_deltalake(path, pa.table({"x": pa.array([], type=pa.int64())}))
+    write_deltalake(
+        path, pa.schema([("x", pa.int64()), ("y", pa.string())]).empty_table()
+    )
+    return path
 
-    ds = ray.data.read_delta(path)
+
+def test_delta_read_empty_table(tmp_path):
+    ds = ray.data.read_delta(_write_empty_table(tmp_path))
+
     assert ds.count() == 0
+    assert ds.take_all() == []
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_delta_read_empty_table_takes_its_schema_from_the_log(tmp_path):
+    """The V1 reader takes the schema from the data files, and an empty table
+    has none."""
+    ds = ray.data.read_delta(_write_empty_table(tmp_path))
+
+    assert ds.schema().names == ["x", "y"]
+
+
+@_V1_ONLY
+def test_delta_read_uses_v1_without_datasource_v2(tmp_path):
+    from deltalake import write_deltalake
+
+    path = os.path.join(tmp_path, "tmp_test_delta_v1")
+    write_deltalake(path, pa.table({"x": [1]}))
+
+    ds = ray.data.read_delta(path).materialize()
+
+    assert "ReadFilesDeltaV2" not in ds.stats()
+
+
+def test_delta_read_does_not_unpickle_a_tampered_data_file(tmp_path):
+    """A data file swapped for one with a pickled-object column must not run
+    its pickle. Both readers parse the file's own schema, so the read is
+    refused before any row is decoded."""
+    from deltalake import DeltaTable, write_deltalake
+
+    marker = tmp_path / "exploit_marker"
+
+    class Exploit:
+        def __reduce__(self):
+            return (os.system, (f"touch {marker}",))
+
+    path = os.path.join(tmp_path, "tmp_test_delta_tampered")
+    write_deltalake(path, pa.table({"id": [1, 2], "obj": [b"a", b"b"]}))
+    (data_file,) = pa.table(DeltaTable(path).get_add_actions(flatten=True))[
+        "path"
+    ].to_pylist()
+    pq.write_table(
+        pa.table(
+            {"id": [1, 2], "obj": ArrowPythonObjectArray.from_objects([Exploit()] * 2)}
+        ),
+        os.path.join(path, data_file),
+    )
+    # Whoever can swap a data file can also change its size in the log, which
+    # readers trust when they open the file.
+    log_path = os.path.join(path, "_delta_log", f"{0:020d}.json")
+    with open(log_path) as f:
+        actions = [json.loads(line) for line in f]
+    for action in actions:
+        if "add" in action:
+            action["add"]["size"] = os.path.getsize(os.path.join(path, data_file))
+    with open(log_path, "w") as f:
+        f.write("".join(json.dumps(action) + "\n" for action in actions))
+
+    with pytest.raises(Exception, match="arrow_pickled_object"):
+        ray.data.read_delta(path).materialize()
+
+    assert not marker.exists(), "pickle.load executed attacker code"
+
+
+@_V1_ONLY
 def test_delta_read_rejects_multiple_paths():
     with pytest.raises(ValueError, match="Only a single Delta Lake table path"):
         ray.data.read_delta(["path1", "path2"])
@@ -176,11 +251,13 @@ def test_delta_read_deletion_vectors_message_is_actionable(tmp_path):
     has to point at the table property, not at a library upgrade.
 
     deltalake cannot *write* a table declaring the feature either, so the
-    protocol error is injected rather than provoked; what is under test is
-    Ray's translation of it.
+    feature and the protocol error are injected rather than provoked; what is
+    under test is Ray's translation of it. The DataSourceV2 reader leaves such
+    a table to the V1 reader, so both readers fail the same way.
     """
     from deltalake import write_deltalake
     from deltalake.exceptions import DeltaProtocolError
+    from deltalake.table import ProtocolVersions
 
     path = os.path.join(tmp_path, "tmp_test_delta_dv_message")
     write_deltalake(path, pa.table({"id": [1, 2, 3]}))
@@ -189,8 +266,11 @@ def test_delta_read_deletion_vectors_message_is_actionable(tmp_path):
         "The table has set these reader features: {'deletionVectors'} but these "
         "are not yet supported by the deltalake reader."
     )
+    dv_protocol = ProtocolVersions(3, 7, ["deletionVectors"], ["deletionVectors"])
 
     with mock.patch(
+        "deltalake.DeltaTable.protocol", return_value=dv_protocol
+    ), mock.patch(
         "deltalake.DeltaTable.to_pyarrow_dataset", side_effect=protocol_error
     ):
         with pytest.raises(RuntimeError) as excinfo:
@@ -213,65 +293,13 @@ def test_delta_read_deletion_vectors_message_is_actionable(tmp_path):
     assert "not yet supported by the deltalake reader" in message
 
 
-def _write_column_mapped_table(path: str, mode: str) -> None:
-    """Write a one-file reader 2 / writer 5 Delta table with column mapping.
-
-    deltalake can't write a column-mapped table: it stores the property but
-    keeps the column names in the data files and a reader 1 protocol. So the
-    log is written by hand, with the data file storing column ``id`` under the
-    physical name ``col-a1``, as Spark and Databricks write it.
-    """
-    import pyarrow.parquet as pq
-
-    os.makedirs(os.path.join(path, "_delta_log"))
-    data_file = os.path.join(path, "part-0.parquet")
-    pq.write_table(pa.table({"col-a1": pa.array([1, 2], pa.int64())}), data_file)
-
-    field = {
-        "name": "id",
-        "type": "long",
-        "nullable": True,
-        "metadata": {
-            "delta.columnMapping.id": 1,
-            "delta.columnMapping.physicalName": "col-a1",
-        },
-    }
-    actions = [
-        {"protocol": {"minReaderVersion": 2, "minWriterVersion": 5}},
-        {
-            "metaData": {
-                "id": "3c3a3d8e-0000-4000-8000-000000000000",
-                "format": {"provider": "parquet", "options": {}},
-                "schemaString": json.dumps({"type": "struct", "fields": [field]}),
-                "partitionColumns": [],
-                "configuration": {
-                    "delta.columnMapping.mode": mode,
-                    "delta.columnMapping.maxColumnId": "1",
-                },
-                "createdTime": 0,
-            }
-        },
-        {
-            "add": {
-                "path": "part-0.parquet",
-                "partitionValues": {},
-                "size": os.path.getsize(data_file),
-                "modificationTime": 0,
-                "dataChange": True,
-            }
-        },
-    ]
-    with open(os.path.join(path, "_delta_log", f"{0:020d}.json"), "w") as f:
-        f.write("\n".join(json.dumps(action) for action in actions) + "\n")
-
-
 # Reader 2 / writer 5 tables declare no reader features, so deltalake's own
 # protocol check passes and deltalake 1.6.4 to 1.6.6 returned nulls for every
 # mapped column.
 @pytest.mark.parametrize("mode", ["name", "id"])
 def test_delta_read_rejects_column_mapping(tmp_path, mode):
     path = os.path.join(tmp_path, "column_mapped")
-    _write_column_mapped_table(path, mode)
+    write_column_mapped_table(path, mode)
 
     with pytest.raises(NotImplementedError) as excinfo:
         ray.data.read_delta(path)
@@ -295,6 +323,181 @@ def test_delta_read_column_mapping_mode_none(tmp_path):
     ds = ray.data.read_delta(path)
 
     assert sorted(row["id"] for row in ds.take_all()) == [1, 2]
+
+
+_DATES = ["2026-01-01", "2026-01-02", "2026-01-03"]
+
+
+def _write_partitioned_table(path: str) -> None:
+    """Two files per date partition, so pruning is visible in the file list."""
+    from deltalake import write_deltalake
+
+    for i in range(2):
+        write_deltalake(
+            path,
+            pa.table({"date": _DATES, "x": [10 * i + d for d in range(3)]}),
+            partition_by=["date"],
+            mode="append",
+        )
+
+
+def _input_dates(ds) -> list:
+    """The partition dates of the files the read lists, without running it."""
+    return sorted(
+        part.split("=", 1)[1]
+        for file in ds.input_files()
+        for part in file.split("/")
+        if part.startswith("date=")
+    )
+
+
+def _supports_file_pruning_predicate() -> bool:
+    import inspect
+
+    from deltalake import DeltaTable
+
+    parameters = inspect.signature(DeltaTable.to_pyarrow_dataset).parameters
+    return "file_pruning_predicate" in parameters
+
+
+@pytest.mark.parametrize(
+    "partition_filters, dates",
+    [
+        ([("date", "=", "2026-01-02")], ["2026-01-02"]),
+        ([("date", "in", ["2026-01-01", "2026-01-03"])], ["2026-01-01", "2026-01-03"]),
+        ([("date", ">", "2026-01-01")], ["2026-01-02", "2026-01-03"]),
+        ([("date", ">=", "2026-01-02"), ("date", "<", "2026-01-03")], ["2026-01-02"]),
+    ],
+    ids=["eq", "in", "range", "and"],
+)
+@_V1_ONLY
+def test_delta_read_partition_filters(tmp_path, partition_filters, dates):
+    """Only the matching partitions' files are listed, and the rows are exact."""
+    path = os.path.join(tmp_path, "partitioned")
+    _write_partitioned_table(path)
+
+    ds = ray.data.read_delta(path, partition_filters=partition_filters)
+
+    assert _input_dates(ds) == sorted(dates * 2)
+    assert sorted(row["date"] for row in ds.take_all()) == sorted(dates * 2)
+
+
+@_V1_ONLY
+def test_delta_read_partition_filters_or_groups(tmp_path):
+    """An OR of AND groups needs deltalake's ``file_pruning_predicate`` (1.6.6+)."""
+    path = os.path.join(tmp_path, "partitioned")
+    _write_partitioned_table(path)
+    partition_filters = [[("date", "=", "2026-01-01")], [("date", "=", "2026-01-03")]]
+
+    if not _supports_file_pruning_predicate():
+        with pytest.raises(ValueError, match="needs deltalake 1.6.6 or later"):
+            ray.data.read_delta(path, partition_filters=partition_filters)
+        return
+
+    ds = ray.data.read_delta(path, partition_filters=partition_filters)
+
+    assert _input_dates(ds) == ["2026-01-01"] * 2 + ["2026-01-03"] * 2
+
+
+@pytest.mark.parametrize(
+    "partition_filters, match",
+    [
+        ([("x", "=", 1)], "can only use partition columns, but 'x'"),
+        ([], "non-empty list"),
+        ([("date", "=")], r"\(column, op, value\) tuple"),
+        ([[("date", "=", "2026-01-01")], []], "list of such lists"),
+    ],
+    ids=["data-column", "empty", "short-tuple", "empty-group"],
+)
+@_V1_ONLY
+def test_delta_read_partition_filters_rejects_invalid(
+    tmp_path, partition_filters, match
+):
+    path = os.path.join(tmp_path, "partitioned")
+    _write_partitioned_table(path)
+
+    with pytest.raises(ValueError, match=match):
+        ray.data.read_delta(path, partition_filters=partition_filters)
+
+
+@_V1_ONLY
+def test_read_unity_catalog_partition_filters(tmp_path):
+    """``partition_filters`` reaches ``read_delta`` through ``reader_kwargs``."""
+    from ray.data.catalog import DatabricksUnityCatalog, ResolvedSource
+
+    path = os.path.join(tmp_path, "partitioned")
+    _write_partitioned_table(path)
+
+    with mock.patch.object(
+        DatabricksUnityCatalog, "resolve", return_value=ResolvedSource(path=path)
+    ), pytest.warns(DeprecationWarning, match="read_unity_catalog"):
+        ds = ray.data.read_unity_catalog(
+            table="main.db.tbl",
+            url="https://h.databricks.com",
+            token="t",
+            data_format="delta",
+            reader_kwargs={"partition_filters": [("date", "=", "2026-01-02")]},
+        )
+
+    assert _input_dates(ds) == ["2026-01-02"] * 2
+
+
+def test_delta_read_takes_file_sizes_from_the_log(tmp_path):
+    """No reader asks the filesystem for a file's info; sizes come from the log.
+
+    Partition values with special characters check that the log's paths, which
+    are URL-encoded once more than the fragment paths, are decoded exactly once.
+    """
+    import fsspec.implementations.local
+    import pyarrow.fs as pafs
+    from deltalake import write_deltalake
+
+    path = os.path.join(tmp_path, "special")
+    write_deltalake(
+        path,
+        pa.table({"p": ["a b", "x/y", "100%", "plain"], "x": [1, 2, 3, 4]}),
+        partition_by=["p"],
+    )
+    calls = tmp_path / "get_file_info_calls"
+
+    class _RecordingHandler(pafs.FSSpecHandler):
+        # Listing and reads run in Ray tasks, so the calls go to a file.
+        def get_file_info(self, paths):
+            with open(calls, "a") as f:
+                f.writelines(f"{p}\n" for p in paths)
+            return super().get_file_info(paths)
+
+    local = fsspec.implementations.local.LocalFileSystem(skip_instance_cache=True)
+    filesystem = pafs.SubTreeFileSystem(
+        path, pafs.PyFileSystem(_RecordingHandler(local))
+    )
+
+    rows = ray.data.read_delta(path, filesystem=filesystem).take_all()
+
+    assert sorted(row["x"] for row in rows) == [1, 2, 3, 4]
+    assert not calls.exists(), calls.read_text()
+
+
+@_V1_ONLY
+def test_delta_file_sizes_match_the_files(tmp_path):
+    from deltalake import DeltaTable, write_deltalake
+
+    from ray.data.read_api import _delta_file_sizes
+
+    path = os.path.join(tmp_path, "special")
+    write_deltalake(
+        path,
+        pa.table({"p": ["a b", "x/y", "100%", None], "x": [1, 2, 3, 4]}),
+        partition_by=["p"],
+    )
+    dt = DeltaTable(path)
+
+    sizes = _delta_file_sizes(dt)
+
+    fragments = [f.path for f in dt.to_pyarrow_dataset().get_fragments()]
+    assert sorted(sizes) == sorted(fragments)
+    for fragment in fragments:
+        assert sizes[fragment] == os.path.getsize(os.path.join(path, fragment))
 
 
 if __name__ == "__main__":

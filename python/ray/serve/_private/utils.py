@@ -13,7 +13,7 @@ import zlib
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from functools import wraps
-from typing import Any, Callable, Dict, List, Optional, Set, TypeVar, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypeVar, Union, cast
 
 import requests  # type: ignore[import-untyped]
 
@@ -608,10 +608,17 @@ def extract_self_if_method_call(args: List[Any], func: Callable) -> Optional[obj
         The ``self`` object if it's a method call, else ``None``.
     """
     if len(args) > 0:
-        method = getattr(args[0], func.__name__, False)
+        method = getattr(args[0], func.__name__, None)
         if method:
-            wrapped = getattr(method, "__wrapped__", False)
-            if wrapped and wrapped == func:
+            # Follow the full ``__wrapped__`` chain set by ``functools.wraps``.
+            # The chain can be longer than one hop when ``@serve.batch`` is
+            # combined with other wrapping decorators, e.g.
+            # ``@other_decorator @serve.batch(...)``. See #47449.
+            # Stop at non-callables: ``DeploymentHandle`` fabricates ``__wrapped__``.
+            unwrapped = inspect.unwrap(
+                method, stop=lambda f: f is func or not callable(f)
+            )
+            if unwrapped is func:
                 return args[0]
 
     return None
@@ -680,30 +687,28 @@ def calculate_remaining_timeout(
 
 
 def get_all_live_placement_group_names() -> List[str]:
-    """Fetch and parse the Ray placement group table for live placement group names.
+    """Return the names of all live placement groups."""
+    return list(get_live_placement_group_names_by_id().values())
 
-    Placement groups are filtered based on their `scheduling_state`; any placement
-    group not in the "REMOVED" state is considered live.
-    """
-    placement_group_table = ray.util.placement_group_table()
 
-    live_pg_names = []
-    for entry in placement_group_table.values():
+def get_live_placement_group_names_by_id() -> Dict[str, str]:
+    """Map hex IDs to names for named placement groups that are still live."""
+    live_pg_names = {}
+    for pg_id, entry in ray.util.placement_group_table().items():
         pg_name = entry.get("name", "")
         if (
             pg_name
             and entry.get("stats", {}).get("scheduling_state", "UNKNOWN") != "REMOVED"
         ):
-            live_pg_names.append(pg_name)
+            live_pg_names[pg_id] = pg_name
 
     return live_pg_names
 
 
-def get_active_placement_group_ids() -> Set[str]:
-    """Retrieve the set of placement group IDs referenced by alive Serve actors.
+def get_serve_actor_placement_groups() -> Tuple[Set[str], Dict[str, str]]:
+    """Return occupied PG IDs and the PG ID of each named, alive Serve actor.
 
-    Returns:
-        The set of placement group IDs referenced by alive Serve actors.
+    An unnamed actor can still occupy a placement group.
     """
     # TODO (jeffreywang): Move the imports to the top of the file.
     # https://github.com/ray-project/ray/issues/61330
@@ -720,11 +725,14 @@ def get_active_placement_group_ids() -> Set[str]:
         raise_on_missing_output=False,
     )
 
-    return {
-        actor.placement_group_id
-        for actor in actors
-        if actor.placement_group_id is not None
-    }
+    occupied_pg_ids = set()
+    pg_ids_by_actor_name = {}
+    for actor in actors:
+        if actor.placement_group_id is not None:
+            occupied_pg_ids.add(actor.placement_group_id)
+            if actor.name:
+                pg_ids_by_actor_name[actor.name] = actor.placement_group_id
+    return occupied_pg_ids, pg_ids_by_actor_name
 
 
 def get_current_actor_id() -> str:

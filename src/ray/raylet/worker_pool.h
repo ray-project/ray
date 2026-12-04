@@ -527,6 +527,11 @@ class WorkerPool : public WorkerPoolInterface {
     /// FIFO queue of pending requests with workers NOT STARTED due to
     /// maximum_startup_concurrency_.
     std::deque<std::shared_ptr<PopWorkerRequest>> pending_start_requests;
+    /// Number of prestarted workers still waiting for the runtime env agent to
+    /// create their runtime env. They have no process yet, so `PrestartWorkers` counts
+    /// them separately; otherwise every lease request that arrives before the agent
+    /// replies would prestart the same workers again.
+    int64_t num_prestarts_pending_runtime_env = 0;
     /// We'll push a warning to the user every time a multiple of this many
     /// worker processes has been started.
     int multiple_for_warning;

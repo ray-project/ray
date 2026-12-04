@@ -1,6 +1,7 @@
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from ray.data.datasource.partitioning import Partitioning
 
 from ray._common.utils import env_integer
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
@@ -35,7 +37,9 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
 )
-from ray.data._internal.datasource_v2.formats.parquet.footer_reader import _leaf_matches
+from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
+    _column_leaves,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _fragments_from_row_group_ids,
     _with_io_retry,
@@ -44,11 +48,13 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_size_estimator imp
     PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
+    READER_CPU_COUNT,
     _get_safe_batch_size_for_nested_types,
     _needs_nested_type_fallback,
     _resolve_leaf_column_indices,
     _resolve_read_columns,
     _row_group_uncompressed_size,
+    read_format_kwargs,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import (
@@ -62,7 +68,6 @@ from ray.data._internal.datasource_v2.interfaces.supports_metadata import (
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import MiB
 from ray.data.block import BlockMetadata
 from ray.data.expressions import Expr
@@ -70,8 +75,6 @@ from ray.util.annotations import DeveloperAPI
 from ray.util.debug import log_once
 
 logger = logging.getLogger(__name__)
-
-_UNSET = object()
 
 # Per-stream read-ahead buffer for ``use_buffered_stream=True``. PyArrow's
 # default (~8 KiB) produces many tiny range requests on S3; 8 MiB
@@ -83,10 +86,8 @@ _PARQUET_FRAGMENT_BUFFER_SIZE = env_integer(
 # Arrow process-wide IO / CPU thread pools for the read task. Arrow's default
 # (~num cores, 8 IO threads) throttles the concurrent column/range fetches a
 # Parquet scan issues against S3, especially for row-group-scoped fragments.
-# The CPU pool is capped at 1 because each read task holds one Ray CPU; a
-# larger pool oversubscribes the node when many read tasks run concurrently.
+# The CPU pool's size, ``READER_CPU_COUNT``, is in ``parquet_utils``.
 _READER_IO_THREAD_COUNT = env_integer("RAY_DATA_PARQUET_READER_IO_THREAD_COUNT", 16)
-_READER_CPU_COUNT = env_integer("RAY_DATA_PARQUET_READER_CPU_COUNT", 1)
 
 
 def _estimate_batch_size_from_metadata(
@@ -138,14 +139,12 @@ def _estimate_batch_size_from_metadata(
     # (apache/arrow#48138).
     projected_leaf_indices: Optional[List[int]] = None
     if columns is not None:
-        projected_columns = set(columns)
-        projected_leaf_indices = [
-            col_idx
-            for col_idx in range(row_group_meta.num_columns)
-            if _leaf_matches(
-                row_group_meta.column(col_idx).path_in_schema, projected_columns
-            )
-        ]
+        parquet_schema = metadata.schema
+        leaves = _column_leaves(
+            columns=[parquet_schema.column(j) for j in range(len(parquet_schema))],
+            names=columns,
+        )
+        projected_leaf_indices = sorted(j for found in leaves.values() for j in found)
     row_group_uncompressed_size = _row_group_uncompressed_size(
         row_group_meta, projected_leaf_indices
     )
@@ -174,28 +173,22 @@ def _estimate_batch_size_from_metadata(
 
 
 def _estimate_batch_size_from_chunk_stats(
-    uncompressed_size: int,
+    size_bytes: int,
     num_rows: int,
     target_block_size: int,
 ) -> Optional[int]:
     """Estimate batch size from footer-derived chunk stats, without any I/O.
 
-    ``ListFiles`` already read each file's footer and recorded the
-    projection-scoped uncompressed byte size and row count of the row groups it
-    assigned to this chunk (the ``size_bytes`` and ``num_rows`` of its
-    :class:`FileChunk`). Sizing from
-    those avoids the extra footer read that
-    :func:`_estimate_batch_size_from_metadata` incurs. Mirrors that function's
-    math but over the whole chunk (its row-group average) rather than the first
-    row group; the estimate is refined from real data after the first batch.
+    ``ListFiles`` already read each file's footer and recorded the estimated
+    decoded size and the row count of the row groups it assigned to this chunk
+    (the ``size_bytes`` and ``num_rows`` of its :class:`FileChunk`). That avoids
+    the footer read :func:`_estimate_batch_size_from_metadata` incurs. Works over
+    the whole chunk (its row-group average); the estimate is refined after the
+    first batch.
     """
-    if num_rows <= 0 or uncompressed_size <= 0:
+    if num_rows <= 0 or size_bytes <= 0:
         return None
-    estimated_in_mem_row_size = (
-        uncompressed_size * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT / num_rows
-    )
-    if estimated_in_mem_row_size == 0:
-        return None
+    estimated_in_mem_row_size = size_bytes / num_rows
     # Never request more rows than the chunk actually contains.
     return min(math.ceil(target_block_size / estimated_in_mem_row_size), num_rows)
 
@@ -206,9 +199,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
     Extends :class:`FileReader` with:
 
-    - **Metadata-based batch size estimation**: Uses Parquet row group metadata
-      (uncompressed column sizes) to estimate an optimal batch size before
-      reading any data.
+    - **Metadata-based batch size estimation**: Uses the decoded size the listing
+      estimated from the footer, or a row group's uncompressed column sizes when
+      the manifest carries none, to estimate a batch size before reading any data.
     - **Adaptive refinement**: After reading each batch, refines the batch size
       estimate from actual in-memory sizes for subsequent reads.
 
@@ -286,20 +279,24 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         self._partition_parser = None
         self._target_block_size = target_block_size
         self._parquet_format_kwargs: Dict[str, Any] = parquet_format_kwargs or {}
-        self._sampled_batch_size: int | object = (
-            _UNSET  # pyrefly: ignore[bad-assignment]
-        )
+        # ``None`` until the first read sizes batches. Not an ``object()``
+        # sentinel: a reader pickled before its first read would get a copy
+        # that no longer compares identical to it.
+        self._sampled_batch_size: Optional[int] = None
         # Size Arrow's process-wide IO/CPU pools for the read task so a Parquet
         # scan can issue many concurrent column/range fetches against S3 instead
         # of being capped at Arrow's small default.
         if _READER_IO_THREAD_COUNT > 0:
             pa.set_io_thread_count(_READER_IO_THREAD_COUNT)
-        if _READER_CPU_COUNT > 0:
-            pa.set_cpu_count(_READER_CPU_COUNT)
+        if READER_CPU_COUNT > 0:
+            pa.set_cpu_count(READER_CPU_COUNT)
 
     @override
     def _make_format(self) -> pds.ParquetFileFormat:
-        return pds.ParquetFileFormat(**self._parquet_format_kwargs)
+        kwargs = read_format_kwargs(
+            kwargs=self._parquet_format_kwargs, pinned_schema=self._file_dataset_schema
+        )
+        return pds.ParquetFileFormat(**kwargs)
 
     @override
     def _resolve_batch_size(self, dataset: pds.Dataset, manifest: FileManifest) -> int:
@@ -307,7 +304,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
         Priority: explicit batch_size > sampled estimate > metadata estimate > default.
 
-        On the first call ``_sampled_batch_size`` is ``_UNSET``, so we fall
+        On the first call ``_sampled_batch_size`` is ``None``, so we fall
         through to the metadata estimate and seed ``_sampled_batch_size`` with
         the result.  ``_on_batch_read`` later refines it from actual data, and
         subsequent ``read()`` calls on the same instance use the refined value.
@@ -321,8 +318,8 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         if self._explicit_batch_size is not None:
             return self._explicit_batch_size
 
-        if self._sampled_batch_size is not _UNSET:
-            return self._sampled_batch_size  # pyrefly: ignore[bad-return]
+        if self._sampled_batch_size is not None:
+            return self._sampled_batch_size
 
         batch_size = _ARROW_DEFAULT_BATCH_SIZE
         if self._target_block_size is not None:
@@ -369,79 +366,68 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         row_size = table.nbytes / table.num_rows
         self._sampled_batch_size = max(math.ceil(self._target_block_size / row_size), 1)
 
-    @override
-    def _get_fragments_to_read(
-        self,
-        dataset: pds.Dataset,
-        manifest: FileManifest,
-    ) -> List[ReadUnitFragment]:
-        """Fan file fragments into read-level sub-fragments per manifest row.
+    @cached_property
+    def _per_row_group_offsets(self) -> bool:
+        """Whether a column's value depends on the row's position in its file.
 
-        For each manifest row, looks up the file's fragment by path and:
-
-        - If ``chunk_metadata`` is ``None`` (whole-file case), the file
-          fragment is yielded as-is, as a read unit named by its path with a
-          row offset of 0. When a synthesized column needs read unit
-          boundaries the unit also carries the file's row count, read from
-          the footer pyarrow opens to scan the file anyway.
-        - Otherwise the row carries a :class:`FileChunk` whose ``unit_ids``
-          are the exact physical row groups the bin assigned to this file
-          (predicate pruning + bin packing already happened in ``ListFiles``);
-          we slice the fragment via
-          :func:`~ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils._fragments_from_row_group_ids`.
-          When a synthesized column needs read unit boundaries
-          (``RowHashColumn``) it fans out one sub-fragment per row group,
-          each a :class:`ReadUnit` of its own paired with its cumulative
-          pre-filter row offset, so per-row values stay unique across
-          sub-fragments that share ``fragment.path``. Otherwise the groups
-          are scanned together as one unit named by the path.
-
-        Paths are deduped by :meth:`FileReader.read` before the dataset is
-        built, so the dataset has exactly one fragment per file. The
-        per-row chunk metadata drives the fan-out here, not the dataset
-        itself — multiple manifest rows can share a single path, either
-        with different row-group sets (chunking) or repeating the same
-        ones (the user listed the file more than once); each row is read.
+        Scans each row group on its own then (``RowHashColumn``); otherwise
+        pyarrow coalesces a file's groups into one scan.
         """
-        path_to_fragment = {
-            fragment.path: fragment for fragment in dataset.get_fragments()
-        }
-        # Scan each row group on its own when a column's value depends on
-        # the row's position in the file (``RowHashColumn``); otherwise let
-        # pyarrow coalesce a file's groups into one scan.
-        per_row_group_offsets = any(
-            c.requires_read_unit_boundaries for c in self._synthesized_columns
+        return any(c.requires_read_unit_boundaries for c in self._synthesized_columns)
+
+    @override
+    def _get_whole_file_fragment(self, fragment: pds.Fragment) -> ReadUnitFragment:
+        """Read the whole file as one unit named by its path, at row offset 0.
+
+        When a synthesized column needs read unit boundaries the unit also
+        carries the file's row count, read from the footer pyarrow opens to
+        scan the file anyway.
+        """
+        num_rows = None
+        if self._per_row_group_offsets:
+            # The whole file is the unit; a column that positions rows
+            # within their unit still needs its row count.
+            num_rows = _with_io_retry(
+                lambda: fragment.metadata.num_rows,
+                f"read Parquet footer for {fragment.path}",
+            )
+        return ReadUnitFragment(
+            fragment,
+            ReadUnit(
+                id=fragment.path, source=fragment.path, count=1, num_rows=num_rows
+            ),
         )
-        fragments: List[ReadUnitFragment] = []
-        for path, file_size, chunk_metadata in zip(
-            manifest.paths, manifest.known_file_sizes, manifest.file_chunk_metadatas
-        ):
-            fragment: pds.ParquetFileFragment = path_to_fragment[path]
-            if chunk_metadata is None:
-                num_rows = None
-                if per_row_group_offsets:
-                    # The whole file is the unit; a column that positions rows
-                    # within their unit still needs its row count.
-                    num_rows = _with_io_retry(
-                        lambda: fragment.metadata.num_rows,
-                        f"read Parquet footer for {path}",
-                    )
-                fragments.append(
-                    ReadUnitFragment(
-                        fragment,
-                        ReadUnit(id=path, source=path, count=1, num_rows=num_rows),
-                    )
-                )
-            else:
-                fragments.extend(
-                    _fragments_from_row_group_ids(
-                        fragment,
-                        chunk_metadata["unit_ids"],
-                        per_row_group_offsets=per_row_group_offsets,
-                        file_size=file_size,
-                    )
-                )
-        return fragments
+
+    @override
+    def _get_chunk_fragments(
+        self,
+        fragment: pds.Fragment,
+        chunk_metadata: Dict[str, Any],
+        file_size: Optional[int],
+    ) -> List[ReadUnitFragment]:
+        """Slice the file into the exact row groups the bin assigned to it.
+
+        ``chunk_metadata`` carries a :class:`FileChunk` whose ``unit_ids``
+        are those row groups (predicate pruning + bin packing already
+        happened in ``ListFiles``); we slice the fragment via
+        :func:`~ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils._fragments_from_row_group_ids`.
+        When a synthesized column needs read unit boundaries
+        (``RowHashColumn``) it fans out one sub-fragment per row group,
+        each a :class:`ReadUnit` of its own paired with its cumulative
+        pre-filter row offset, so per-row values stay unique across
+        sub-fragments that share ``fragment.path``. Otherwise the groups
+        are scanned together as one unit named by the path.
+
+        Multiple manifest rows can share a single path, either with
+        different row-group sets (chunking) or repeating the same ones (the
+        user listed the file more than once); each row is read.
+        """
+        return _fragments_from_row_group_ids(
+            fragment,
+            chunk_metadata["unit_ids"],
+            per_row_group_offsets=self._per_row_group_offsets,
+            file_size=file_size,
+        )
 
     @override
     def _get_partition_values(self, path: str) -> Dict[str, Any]:
@@ -472,7 +458,13 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         physical_predicate = self._predicate
         residual_predicate = None
         if self._predicate is not None:
-            split = _split_predicate_by_columns(self._predicate, set(values))
+            # Conditions ``schema`` can't type, like ``col("part").abs() * 2``,
+            # filter after the read.
+            split = _split_predicate_by_columns(
+                predicate=self._predicate,
+                partition_columns=set(values),
+                schema=schema,
+            )
             physical_predicate = split.data_predicate
             residual_predicate = split.residual_predicate
             if split.partition_predicate is not None and (
@@ -514,24 +506,22 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             )
             local_kwargs["columns"] = physical_columns
         local_kwargs["filter"] = (
-            physical_predicate.to_pyarrow() if physical_predicate is not None else None
+            physical_predicate.to_pyarrow(schema=schema)
+            if physical_predicate is not None
+            else None
         )
         needed = (
             None if self._columns is None else set(self._columns) | residual_columns
         )
-        for table in self._iter_fragment_tables_without_pickle_check(
+        for table in self._iter_physical_fragment_tables(
             fragment, local_kwargs, schema, physical_predicate
         ):
-            # When you unpickle untrusted data, attackers can execute arbitrary
-            # code. To avoid exposing our users, raise unless the user has
-            # explicitly opted in.
-            raise_on_pickle_object_columns(table)
             table = self._apply_partition_values(table, values, required_columns=needed)
             if residual_predicate is not None:
-                table = table.filter(residual_predicate.to_pyarrow())
+                table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
 
-    def _iter_fragment_tables_without_pickle_check(
+    def _iter_physical_fragment_tables(
         self,
         fragment: pds.Fragment,
         scanner_kwargs: dict,

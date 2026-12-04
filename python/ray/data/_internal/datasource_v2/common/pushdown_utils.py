@@ -1,5 +1,7 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, AbstractSet, List, Optional, Set
+
+import pyarrow as pa
 
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     ListFilesPushdown,
@@ -11,7 +13,20 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
-from ray.data.expressions import BinaryExpr, Expr, Operation
+from ray.data.expressions import (
+    _ARITHMETIC_OPERATIONS,
+    BinaryExpr,
+    ColumnExpr,
+    Expr,
+    LiteralExpr,
+    Operation,
+    PyArrowComputeUDFExpr,
+    UnaryExpr,
+)
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_and_split_predicate_chain,
+)
 
 if TYPE_CHECKING:
     from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
@@ -95,6 +110,117 @@ def combine_predicates(left: Optional[Expr], right: Optional[Expr]) -> Optional[
     return left & right
 
 
+def append_unique_predicate(predicates: List[Expr], predicate: Expr) -> None:
+    """Append ``predicate`` unless a structurally equal one is already listed."""
+    if not any(predicate.structurally_equals(existing) for existing in predicates):
+        predicates.append(predicate)
+
+
+# Comparisons that Parquet min/max statistics answer correctly for floats.
+_STATISTICS_SAFE_FLOAT_COMPARISONS = frozenset(
+    {Operation.LT, Operation.LE, Operation.GT, Operation.GE, Operation.EQ}
+)
+# A float divisor tells -0.0 from 0.0, which statistics don't: 1 / f is -inf or inf.
+_DIVISIONS = frozenset({Operation.DIV, Operation.FLOORDIV, Operation.MOD})
+
+
+def float_column_names(schema: pa.Schema) -> Set[str]:
+    """Names of the float columns in ``schema``, for :func:`is_statistics_safe`."""
+    return {field.name for field in schema if pa.types.is_floating(field.type)}
+
+
+def is_statistics_safe(predicate: Expr, float_columns: AbstractSet[str]) -> bool:
+    """Whether Parquet row-group pruning on ``predicate`` keeps every matching row.
+
+    Parquet min/max statistics skip NaN and do not tell -0.0 from 0.0, so PyArrow
+    can drop matching rows when it prunes on a float column. Only ``<``, ``<=``,
+    ``>``, ``>=``, ``==`` and null checks are safe, plus ``is_in`` with no NaN or
+    zero in its list. A comparison's sides may be columns, literals, or
+    ``+ - * / // %`` over them with no float column in a divisor.
+
+    TODO: Remove once PyArrow fixes NaN (apache/arrow#50807) and signed zero
+    (apache/arrow#54915) in statistics.
+    """
+    if isinstance(predicate, BinaryExpr) and predicate.op in (
+        Operation.AND,
+        Operation.OR,
+    ):
+        return is_statistics_safe(
+            predicate=predicate.left, float_columns=float_columns
+        ) and is_statistics_safe(predicate=predicate.right, float_columns=float_columns)
+    if float_columns.isdisjoint(get_column_references(predicate)):
+        return True
+    if isinstance(predicate, UnaryExpr):
+        return _is_safe_float_unary(expr=predicate)
+    if isinstance(predicate, BinaryExpr):
+        return _is_safe_float_binary(expr=predicate, float_columns=float_columns)
+    return False
+
+
+def _is_safe_float_unary(expr: UnaryExpr) -> bool:
+    """Only null checks are safe on a float column; ``~`` can match NaN."""
+    return expr.op in (Operation.IS_NULL, Operation.IS_NOT_NULL) and isinstance(
+        expr.operand, ColumnExpr
+    )
+
+
+def _is_safe_float_term(expr: Expr, float_columns: AbstractSet[str]) -> bool:
+    """A column, a literal, or arithmetic over them with no float column in a divisor."""
+    if isinstance(expr, (ColumnExpr, LiteralExpr)):
+        return True
+    if not isinstance(expr, BinaryExpr) or expr.op not in _ARITHMETIC_OPERATIONS:
+        return False
+    if expr.op in _DIVISIONS and not float_columns.isdisjoint(
+        get_column_references(expr.right)
+    ):
+        return False
+    return _is_safe_float_term(
+        expr=expr.left, float_columns=float_columns
+    ) and _is_safe_float_term(expr=expr.right, float_columns=float_columns)
+
+
+def _is_safe_float_binary(expr: BinaryExpr, float_columns: AbstractSet[str]) -> bool:
+    """Comparisons between safe terms, or ``is_in`` without NaN or zero."""
+    if (
+        expr.op == Operation.IN
+        and isinstance(expr.left, ColumnExpr)
+        and isinstance(expr.right, LiteralExpr)
+    ):
+        values = expr.right.value
+        values = values if isinstance(values, list) else [values]
+        # ``value == value`` is false only for NaN; ``value != 0`` also rejects -0.0.
+        return all(value == value and value != 0 for value in values)
+    return (
+        expr.op in _STATISTICS_SAFE_FLOAT_COMPARISONS
+        and _is_safe_float_term(expr=expr.left, float_columns=float_columns)
+        and _is_safe_float_term(expr=expr.right, float_columns=float_columns)
+    )
+
+
+def has_arithmetic(expr: Expr) -> bool:
+    """Whether ``expr`` does arithmetic.
+
+    Without a schema, PyArrow computes a pushed filter's arithmetic differently
+    from Ray's row filter: int8 ``x + 100`` wraps to -56 and ``7 / 2``
+    truncates to 3. V2 file reads pass their schema to ``Expr.to_pyarrow()``;
+    V1 reads don't, so their arithmetic filters stay above the read.
+    """
+    expr = expr._unalias()
+    if isinstance(expr, BinaryExpr):
+        return (
+            expr.op in _ARITHMETIC_OPERATIONS
+            or has_arithmetic(expr=expr.left)
+            or has_arithmetic(expr=expr.right)
+        )
+    if isinstance(expr, UnaryExpr):
+        return has_arithmetic(expr=expr.operand)
+    if isinstance(expr, PyArrowComputeUDFExpr):
+        return expr.pc_positional_operands or any(
+            has_arithmetic(expr=arg) for arg in expr.args
+        )
+    return False
+
+
 @dataclass
 class _SplitPredicateResult:
     """Result of splitting a predicate by column type.
@@ -106,8 +232,9 @@ class _SplitPredicateResult:
             (for partition pruning), or None if none could be extracted.
         residual_predicate: Conjuncts that mix partition and data columns
             and can't be split safely (e.g. an ``OR`` straddling both
-            kinds). The caller must keep these as a ``Filter`` above the
-            read; dropping them would over-include rows.
+            kinds), and data conjuncts ``schema`` can't type. The caller must
+            keep these as a ``Filter`` above the read; dropping them would
+            over-include rows.
     """
 
     data_predicate: Optional[Expr]
@@ -118,6 +245,7 @@ class _SplitPredicateResult:
 def _split_predicate_by_columns(
     predicate: Expr,
     partition_columns: set,
+    schema: Optional[pa.Schema] = None,
 ) -> _SplitPredicateResult:
     """Split a predicate into data, partition, and residual parts.
 
@@ -132,10 +260,13 @@ def _split_predicate_by_columns(
       both) → residual bucket; semantics-preserving splitting is
       impossible (e.g. ``data > 5 OR partition == "US"``), so the caller
       must keep these as a ``Filter`` above the read.
+    - With ``schema``, a data conjunct PyArrow can't type against it, like a
+      partition column's ``abs() * 2`` → residual bucket.
 
     Args:
         predicate: The predicate expression to analyze.
         partition_columns: Set of partition column names.
+        schema: Schema the pushed data predicate is typed with, if any.
 
     Returns:
         :class:`_SplitPredicateResult` with the three buckets. Combining
@@ -179,50 +310,24 @@ def _split_predicate_by_columns(
         >>> result.residual_predicate is not None
         True
     """
-    referenced_cols = set(get_column_references(predicate))
-    data_cols = referenced_cols - partition_columns
-    partition_cols_in_predicate = referenced_cols & partition_columns
-
-    if not partition_cols_in_predicate:
-        # Pure data predicate (or no column refs).
-        return _SplitPredicateResult(
-            data_predicate=predicate,
-            partition_predicate=None,
-            residual_predicate=None,
-        )
-
-    if not data_cols:
-        # Pure partition predicate.
-        return _SplitPredicateResult(
-            data_predicate=None,
-            partition_predicate=predicate,
-            residual_predicate=None,
-        )
-
-    # Mixed predicate - keep splitting if it's an AND chain.
-    if isinstance(predicate, BinaryExpr) and predicate.op == Operation.AND:
-        left_result = _split_predicate_by_columns(predicate.left, partition_columns)
-        right_result = _split_predicate_by_columns(predicate.right, partition_columns)
-
-        return _SplitPredicateResult(
-            data_predicate=combine_predicates(
-                left_result.data_predicate, right_result.data_predicate
-            ),
-            partition_predicate=combine_predicates(
-                left_result.partition_predicate, right_result.partition_predicate
-            ),
-            residual_predicate=combine_predicates(
-                left_result.residual_predicate, right_result.residual_predicate
-            ),
-        )
-
-    # ``OR``/``NOT``/etc. straddling both column kinds — not safely
-    # splittable. Surface as residual so the caller doesn't silently drop
-    # it (the prior version returned ``(None, None)`` here, which let the
-    # surrounding ``AND`` chain push partial conjuncts and over-include
-    # rows that should have been filtered by this one).
+    data: List[Expr] = []
+    partition: List[Expr] = []
+    residual: List[Expr] = []
+    for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
+        referenced_cols = set(get_column_references(conjunct))
+        if not (referenced_cols & partition_columns):
+            # Pure data conjunct (or no column refs).
+            if schema is None or conjunct._is_pyarrow_convertible(schema=schema):
+                data.append(conjunct)
+            else:
+                residual.append(conjunct)
+        elif referenced_cols <= partition_columns:
+            partition.append(conjunct)
+        else:
+            # Straddles both kinds (e.g. an ``OR``): must stay a Filter above.
+            residual.append(conjunct)
     return _SplitPredicateResult(
-        data_predicate=None,
-        partition_predicate=None,
-        residual_predicate=predicate,
+        data_predicate=_combine_predicate_chain(data, Operation.AND),
+        partition_predicate=_combine_predicate_chain(partition, Operation.AND),
+        residual_predicate=_combine_predicate_chain(residual, Operation.AND),
     )
