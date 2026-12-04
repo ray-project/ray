@@ -895,15 +895,14 @@ The `substrate` backend runs each sandbox as an Agent Substrate environment thro
 | Variable | Meaning |
 | --- | --- |
 | `RAY_SUBSTRATE_ENDPOINT` | ate-env-api `host:port`. Defaults to `ate-env-api.ate-env.svc:7777`. |
-| `RAY_SUBSTRATE_AUTH_TOKEN_FILE`, `RAY_SUBSTRATE_AUTH_TOKEN`, or `SUBSTRATE_ENV_AUTH_TOKEN` | Bearer token for ate-env-api: a file that holds it, or the token. Surrounding whitespace is stripped. |
+| `RAY_SUBSTRATE_AUTH_TOKEN_FILE` or `RAY_SUBSTRATE_AUTH_TOKEN` | Bearer token for ate-env-api: a file that holds it, or the token. Surrounding whitespace is stripped, and a blank value counts as unset. |
 | `RAY_SUBSTRATE_ATESPACE` | Atespace of the environments. Defaults to `ate-env`. |
-| `RAY_SUBSTRATE_TEMPLATE`, `RAY_SUBSTRATE_TEMPLATE_BY_DOMAIN` | Base template, and per placement domain templates such as `0-65:c3-tmpl,66-120:n2d-tmpl`. |
-| `NODE_NAME`, `RAY_SUBSTRATE_DOMAIN_BY_NODE` (or `..._FILE`) | The pod's Kubernetes node, and a `node=dK` map, so that a sandbox runs on the node of the worker that creates it, with the worker selector `ate-env/domain=dK`. |
-| `RAY_SUBSTRATE_DOMAIN`, `RAY_SUBSTRATE_WORKER_SELECTOR` | A fixed domain, or a fixed worker selector `k=v,...`, for every sandbox the process creates. |
-| `RAY_SUBSTRATE_RESTORE_MODE` | `copy` (default) or `resume`: what `restore()` does when the call doesn't say. |
+| `RAY_SUBSTRATE_TEMPLATE` | Template of the environments that the process creates. Unset, the server's default template. |
+| `RAY_SUBSTRATE_WORKER_SELECTOR` | Worker selector `k=v,...` of the environments that the process creates and copies, such as `ate-env/domain=d3`. Unset, none. |
 | `RAY_SUBSTRATE_SUSPEND_MODE` | `local` (default) or `durable` snapshots. |
 | `RAY_SUBSTRATE_RPC_TIMEOUT_S` | Deadline of a control call (create, suspend, delete, status, files) without a timeout of its own. Defaults to 300. `exec()` without `timeout` has no deadline, as on gVisor. |
-| `RAY_SUBSTRATE_ID_PREFIX` | Prefix of the environment IDs. Defaults to `rsb`. |
+
+To run each sandbox on the node of the Ray worker that creates it, set `RAY_SUBSTRATE_WORKER_SELECTOR` in each worker's environment to its node's placement domain (such as `ate-env/domain=d3`), and `RAY_SUBSTRATE_TEMPLATE` to a template for that node's CPU family. The backend reads them when it starts in the worker process.
 
 The Substrate template decides resources, network, and isolation:
 
@@ -926,7 +925,7 @@ Checkpoints are suspended Substrate environments that belong to the checkpoint:
 | `delete(copy)` | Deletes that sandbox only. |
 | `SandboxRuntime.delete_checkpoint(checkpoint)` | Deletes the checkpoint's environment and files, but not the files of a new checkpoint written at the same path meanwhile. A new checkpoint at the same path also replaces the old one. |
 
-Each checkpoint holds a suspended environment until it's deleted, resumed in place, or replaced, so flows that copy should call `delete_checkpoint()` on checkpoints they no longer need. A loop that checkpoints and restores once per step should restore with `resume_in_place=True` (or set `RAY_SUBSTRATE_RESTORE_MODE=resume`): each step then reuses the one environment instead of leaving a checkpoint environment behind. With the `local` suspend mode, a snapshot reaches object storage in the background, and losing the Substrate node before then loses the checkpoint. A checkpoint's state (its environment, and whether it was resumed or deleted) lives in a lock file in `checkpoint_path`, read and written under an `flock` on that file: writes, resumes in place, and deletes lock it exclusively, and copies lock it shared before and after their fork. So they work across the processes of one node, or on shared storage with POSIX locks, such as NFS, whose cached directory entries the lock bypasses. A checkpoint of a sandbox that never ran, on a template without a ready golden snapshot, has no snapshot to copy: the backend wakes it with one short command and forks again. A string command runs with the sandbox's shell, and a list command runs as is, without a shell. Output is raw bytes, and `combine_output` keeps the order in which the guest streams it. A missing file raises `SandboxError`, and `SandboxNotFoundError` means that the sandbox itself is gone. `exec(user=...)` isn't supported, and `pause()` suspends the sandbox.
+Each checkpoint holds a suspended environment until it's deleted, resumed in place, or replaced, so flows that copy should call `delete_checkpoint()` on checkpoints they no longer need. A loop that checkpoints and restores once per step should restore with `resume_in_place=True`: each step then reuses the one environment instead of leaving a checkpoint environment behind. With the `local` suspend mode, a snapshot reaches object storage in the background, and losing the Substrate node before then loses the checkpoint. A checkpoint's state (its environment, and whether it was resumed or deleted) lives in a lock file in `checkpoint_path`, read and written under an `flock` on that file: writes, resumes in place, and deletes lock it exclusively, and copies lock it shared before and after their fork. So they work across the processes of one node, or on shared storage with POSIX locks, such as NFS, whose cached directory entries the lock bypasses. A checkpoint of a sandbox that never ran, on a template without a ready golden snapshot, has no snapshot to copy: the backend wakes it with one short command and forks again. A string command runs with the sandbox's shell, and a list command runs as is, without a shell. Output is raw bytes, and `combine_output` keeps the order in which the guest streams it. A missing file raises `SandboxError`, and `SandboxNotFoundError` means that the sandbox itself is gone. `exec(user=...)` isn't supported, and `pause()` suspends the sandbox.
 
 ## Architecture
 

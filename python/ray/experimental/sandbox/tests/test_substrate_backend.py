@@ -48,20 +48,18 @@ fake_mod = _load_fake()
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     for k in list(os.environ):
-        if k.startswith("RAY_SUBSTRATE_") or k.startswith("SUBSTRATE_"):
+        if k.lstrip("_").startswith(("RAY_SUBSTRATE_", "SUBSTRATE_")):
             monkeypatch.delenv(k)
     # The backend shares one client per process; give each test a fresh one.
     sb.shutdown()
     sb._init_process_state()
     root = tmp_path / "fake"
     monkeypatch.setenv("SUBSTRATE_FAKE_ROOT", str(root))
-    monkeypatch.setenv("RAY_SUBSTRATE_CLIENT_FACTORY", FACTORY)
+    monkeypatch.setenv(sb._CLIENT_FACTORY_ENV, FACTORY)
     monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "substrate")
-    monkeypatch.setenv("NODE_NAME", "node-b")
-    monkeypatch.setenv("RAY_SUBSTRATE_DOMAIN_BY_NODE", "node-a=d0,node-b=d70")
-    monkeypatch.setenv(
-        "RAY_SUBSTRATE_TEMPLATE_BY_DOMAIN", "0-65:tmpl-c3,66-74:tmpl-n2,75-120:tmpl-n2d"
-    )
+    # What a deployment sets per worker group: its node's domain and template.
+    monkeypatch.setenv("RAY_SUBSTRATE_WORKER_SELECTOR", "ate-env/domain=d70")
+    monkeypatch.setenv("RAY_SUBSTRATE_TEMPLATE", "tmpl-n2")
     yield fake_mod.FakeClient(root)
     sb.shutdown()
 
@@ -84,59 +82,66 @@ def _checkpointed(rt, tmp_path, leave_running=False):
 # --- configuration ---
 
 
-def test_parse_template_by_domain():
-    table = sb.parse_template_by_domain("0-65:a,66-74:b,75-120:c")
-    assert table == [(0, 65, "a"), (66, 74, "b"), (75, 120, "c")]
-    assert sb.template_for_domain(table, "d66", "x") == "b"
-    assert sb.template_for_domain(table, "d121", "x") == "x"
-
-
-def test_parse_domain_by_node(tmp_path):
-    assert sb.parse_domain_by_node("a=d0, b=d1") == {"a": "d0", "b": "d1"}
-    assert sb.parse_domain_by_node('{"a": "d0"}') == {"a": "d0"}
-    f = tmp_path / "map.txt"
-    f.write_text("# comment\nnode-x=d5\nnode-y=d6\n")
-    assert sb.parse_domain_by_node(f"@{f}") == {"node-x": "d5", "node-y": "d6"}
-    s = sb.SubstrateSettings.from_env(
-        {"RAY_SUBSTRATE_DOMAIN_BY_NODE_FILE": str(f), "NODE_NAME": "node-y"}
-    )
-    assert s.placement() == ({"ate-env/domain": "d6"}, None)
-    with pytest.raises(ValueError):
-        sb.parse_domain_by_node("nonsense")
-
-
 def test_placement():
-    env = {
-        "NODE_NAME": "n2",
-        "RAY_SUBSTRATE_DOMAIN_BY_NODE": "n1=d3,n2=d80",
-        "RAY_SUBSTRATE_TEMPLATE_BY_DOMAIN": "0-65:c3,66-120:n2d",
-        "RAY_SUBSTRATE_TEMPLATE": "fallback",
-    }
     from_env = sb.SubstrateSettings.from_env
-    assert from_env(env).placement() == ({"ate-env/domain": "d80"}, "n2d")
-    assert from_env({**env, "RAY_SUBSTRATE_DOMAIN": "d1"}).placement() == (
-        {"ate-env/domain": "d1"},
-        "c3",
-    )
-    assert from_env({**env, "RAY_SUBSTRATE_WORKER_SELECTOR": "p=x"}).placement() == (
-        {"p": "x"},
-        "fallback",
-    )
     assert from_env({}).placement() == (None, None)
-    with pytest.raises(SandboxCreationError, match="not in"):
-        from_env({**env, "NODE_NAME": "n9"}).placement()
-    with pytest.raises(SandboxCreationError, match="NODE_NAME"):
-        from_env({k: v for k, v in env.items() if k != "NODE_NAME"}).placement()
+    env = {"RAY_SUBSTRATE_WORKER_SELECTOR": "ate-env/domain=d3, p=x"}
+    assert from_env(env).placement() == ({"ate-env/domain": "d3", "p": "x"}, None)
+    env = {"RAY_SUBSTRATE_WORKER_SELECTOR": '{"a": "b"}', "RAY_SUBSTRATE_TEMPLATE": "t"}
+    assert from_env(env).placement() == ({"a": "b"}, "t")
+    with pytest.raises(ValueError):
+        from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": "nonsense"})
+
+
+# Settings that earlier versions of the backend read: all ignored now.
+REMOVED_SETTINGS = {
+    "SUBSTRATE_ENV_AUTH_TOKEN": "t1",
+    "RAY_SUBSTRATE_TEMPLATE_BY_DOMAIN": "0-120:t",
+    "RAY_SUBSTRATE_DOMAIN": "d1",
+    "RAY_SUBSTRATE_DOMAIN_BY_NODE": "n=d2",
+    "RAY_SUBSTRATE_DOMAIN_BY_NODE_FILE": "/nonexistent",
+    "NODE_NAME": "n",
+    "RAY_SUBSTRATE_RESTORE_MODE": "resume",
+    "RAY_SUBSTRATE_ID_PREFIX": "xyz",
+    "RAY_SUBSTRATE_CLIENT_FACTORY": "nope:nope",
+}
+
+
+def test_defaults_and_removed_settings_are_ignored():
+    for env in ({}, REMOVED_SETTINGS):
+        s = sb.SubstrateSettings.from_env(env)
+        assert (s.endpoint, s.atespace) == (sb.DEFAULT_ENDPOINT, sb.DEFAULT_ATESPACE)
+        assert s.auth_token is None and s.client_factory is None
+        assert s.placement() == (None, None)
+
+
+def test_create_with_no_settings_sends_no_template_or_selector(
+    fake, tmp_path, monkeypatch
+):
+    for k in (
+        "RAY_SUBSTRATE_WORKER_SELECTOR",
+        "RAY_SUBSTRATE_TEMPLATE",
+    ):
+        monkeypatch.delenv(k)
+    for k, v in REMOVED_SETTINGS.items():
+        monkeypatch.setenv(k, v)  # all ignored
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    (create,) = fake.ops("create")
+    assert create["template"] is None and create["selector"] == {}
+    assert sid.startswith("rsb-")
+    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+    assert rt.restore(ck) != sid  # copies: no restore-mode setting any more
+    assert fake.ops("fork")[0]["selector"] == {}
 
 
 def test_settings_tokens_and_modes(tmp_path):
     from_env = sb.SubstrateSettings.from_env
-    tokens = {"SUBSTRATE_ENV_AUTH_TOKEN": "t1", "RAY_SUBSTRATE_AUTH_TOKEN": "t0"}
+    tokens = {"RAY_SUBSTRATE_AUTH_TOKEN": "t0"}
     assert from_env(tokens).auth_token == "t0"
     # Stripped, as from a Secret; blank after stripping counts as unset.
     assert from_env({"RAY_SUBSTRATE_AUTH_TOKEN": "t0\n"}).auth_token == "t0"
-    blank = {"RAY_SUBSTRATE_AUTH_TOKEN": " \n", "SUBSTRATE_ENV_AUTH_TOKEN": "t1\n"}
-    assert from_env(blank).auth_token == "t1"
+    assert from_env({"RAY_SUBSTRATE_AUTH_TOKEN": " \n"}).auth_token is None
     assert from_env({"RAY_SUBSTRATE_AUTH_TOKEN": "\n"}).auth_token is None
     f = tmp_path / "token"
     f.write_text("from-file\n")
@@ -144,10 +149,6 @@ def test_settings_tokens_and_modes(tmp_path):
         from_env({**tokens, "RAY_SUBSTRATE_AUTH_TOKEN_FILE": str(f)}).auth_token
         == "from-file"
     )
-    assert from_env({}).restore_mode == "copy"
-    assert from_env({"RAY_SUBSTRATE_RESTORE_MODE": "RESUME"}).restore_mode == "resume"
-    with pytest.raises(ValueError, match="RESTORE_MODE"):
-        from_env({"RAY_SUBSTRATE_RESTORE_MODE": "fork"})
     with pytest.raises(ValueError, match="SUSPEND_MODE"):
         from_env({"RAY_SUBSTRATE_SUSPEND_MODE": "async"})
     assert from_env({"RAY_SUBSTRATE_RPC_TIMEOUT_S": "7"}).rpc_timeout == 7.0
@@ -202,7 +203,7 @@ def test_env_var_selects_substrate_without_an_image_manager(fake, monkeypatch):
 
 
 def test_sdk_missing_is_a_clear_error(monkeypatch):
-    monkeypatch.delenv("RAY_SUBSTRATE_CLIENT_FACTORY", raising=False)
+    monkeypatch.delenv(sb._CLIENT_FACTORY_ENV, raising=False)
     monkeypatch.setattr(sb.importlib.util, "find_spec", lambda name: None)
     with pytest.raises(ImportError, match="pip install ate-env-rl"):
         SandboxRuntime(backend="substrate")
@@ -408,14 +409,6 @@ def test_resume_in_place_is_single_use_and_rpc_free(fake, tmp_path):
     assert rt.get_status(sid) == SandboxStatus.TERMINATED
 
 
-def test_restore_mode_setting(fake, tmp_path, monkeypatch):
-    monkeypatch.setenv("RAY_SUBSTRATE_RESTORE_MODE", "resume")
-    rt = SandboxRuntime()
-    sid, ck = _checkpointed(rt, tmp_path)
-    assert rt.restore(ck) == sid
-    assert not fake.ops("fork")
-
-
 def test_new_checkpoint_at_a_path_replaces_the_old(fake, tmp_path):
     rt = SandboxRuntime()
     first, ck = _checkpointed(rt, tmp_path)
@@ -512,12 +505,6 @@ def test_files_env_timeout_and_errors(fake):
         rt.exec(sid, "true")
     with pytest.raises(SandboxCreationError, match="pinned"):
         rt.create(image="busybox:latest")
-
-
-def test_unknown_node(fake, monkeypatch):
-    monkeypatch.setenv("NODE_NAME", "elsewhere")
-    with pytest.raises(SandboxCreationError, match="elsewhere"):
-        SandboxRuntime().create(image=IMAGE)
 
 
 def test_many_threads(fake, tmp_path, monkeypatch):

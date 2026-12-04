@@ -1,7 +1,7 @@
 """A fake ate-env-api client for test_substrate_backend.py.
 
 Not a test module. The tests and the processes they start load it by path,
-through ``RAY_SUBSTRATE_CLIENT_FACTORY=<this file>:fake_client_factory``.
+through ``_RAY_SUBSTRATE_CLIENT_FACTORY=<this file>:fake_client_factory``.
 
 ``FakeClient`` keeps each environment as a directory under
 ``SUBSTRATE_FAKE_ROOT``, so threads and processes share one view the way they
@@ -322,7 +322,7 @@ class ForklessClient(FakeClient):
 
 
 def fake_client_factory(settings):
-    """``RAY_SUBSTRATE_CLIENT_FACTORY`` entry point."""
+    """``_RAY_SUBSTRATE_CLIENT_FACTORY`` entry point."""
     cls = ForklessClient if os.environ.get("SUBSTRATE_FAKE_FORKLESS") else FakeClient
     return cls(
         os.environ["SUBSTRATE_FAKE_ROOT"],
