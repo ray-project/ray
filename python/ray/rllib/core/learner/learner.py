@@ -1638,6 +1638,11 @@ class Learner(Checkpointable):
         if COMPONENT_RL_MODULE in state:
             if weights_seq_no == 0 or self._weights_seq_no < weights_seq_no:
                 self.module.set_state(state[COMPONENT_RL_MODULE])
+                # Weights without a version (for example a cloned module) are new
+                # weights too. Count them, or EnvRunners that already hold the
+                # current version skip them until the next update.
+                if weights_seq_no == 0:
+                    self._weights_seq_no += 1
 
         if COMPONENT_OPTIMIZER in state:
             self._set_optimizer_state(state[COMPONENT_OPTIMIZER])
