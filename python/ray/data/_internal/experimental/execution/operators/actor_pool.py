@@ -113,16 +113,20 @@ logger = logging.getLogger(__name__)
 
 
 def _actor_is_initializing(actor_id: ActorId) -> bool:
-    """Whether a pending actor's worker process has started and is running
-    ``__init__``. GCS reports ``PENDING_CREATION`` both before and during
-    ``__init__``; only a started worker has a pid."""
+    """Whether a pending actor's worker is running ``__init__`` or has just
+    finished it. GCS reports ``PENDING_CREATION`` both before and during
+    ``__init__``; only a started worker has a pid. ``ALIVE`` means ``__init__``
+    returned and the pool hasn't processed the actor's readiness yet."""
     try:
         info: Dict[str, Any] = ray._private.state.state.actor_table(actor_id)
     except Exception:
         # A failed lookup must not fail the dataset; the actor expires as before.
         logger.debug("GCS lookup for pending actor %s failed", actor_id, exc_info=True)
         return False
-    return info.get("State") == "PENDING_CREATION" and int(info.get("Pid") or 0) > 0
+    state = info.get("State")
+    return state == "ALIVE" or (
+        state == "PENDING_CREATION" and int(info.get("Pid") or 0) > 0
+    )
 
 
 class _ExperimentalActorPool(AutoscalingActorPool):
@@ -959,6 +963,12 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             if now - clock_start <= expiry_s:
                 continue
             if is_initializing(info.actor_id):
+                logger.debug(
+                    "Pending actor %s is still starting after %.0fs; extending "
+                    "its expiry.",
+                    info.actor_id,
+                    now - info.created_at,
+                )
                 info.last_seen_initializing = now
                 continue
             expired.append(ready_ref)

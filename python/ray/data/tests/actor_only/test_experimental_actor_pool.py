@@ -2189,6 +2189,30 @@ def test_expired_pending_actor_is_released_and_killed(monkeypatch):
     assert actor not in pool._actor_to_id
 
 
+@pytest.mark.parametrize(
+    "gcs_info, expected",
+    [
+        pytest.param({"State": "PENDING_CREATION", "Pid": 0}, False, id="not_started"),
+        pytest.param({"State": "PENDING_CREATION", "Pid": 42}, True, id="in_init"),
+        pytest.param({"State": "ALIVE", "Pid": 42}, True, id="ready_unprocessed"),
+        pytest.param({"State": "RESTARTING", "Pid": 42}, False, id="restarting"),
+        pytest.param({}, False, id="unknown_actor"),
+    ],
+)
+def test_actor_is_initializing_reads_gcs_state(monkeypatch, gcs_info, expected):
+    # ALIVE covers __init__ finishing after this step's readiness processing:
+    # the actor is healthy, so the expiry must not kill it.
+    import ray._private.state
+    from ray.data._internal.experimental.execution.operators.actor_pool import (
+        _actor_is_initializing,
+    )
+
+    monkeypatch.setattr(
+        ray._private.state.state, "actor_table", lambda actor_id: gcs_info
+    )
+    assert _actor_is_initializing("aa" * 16) is expected
+
+
 def test_failed_gcs_lookup_counts_as_not_initializing(monkeypatch):
     # The expiry check runs in the scheduling loop, so a GCS error must not
     # escape it; the actor is then treated as stuck and expires as before.

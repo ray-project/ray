@@ -240,16 +240,15 @@ def test_autoscaled_actor_whose_init_outlasts_pending_expiry_is_not_killed(
     rows: List[Any] = []
     # Run in a thread so a hang fails in a minute instead of the suite timeout.
     runner = threading.Thread(target=lambda: rows.extend(ds.take_all()), daemon=True)
-    with caplog.at_level(logging.WARNING, logger="ray.data"):
+    with caplog.at_level(logging.DEBUG, logger="ray.data"):
         runner.start()
         runner.join(timeout=60)
 
-    expiries = [
-        m
-        for m in (r.getMessage() for r in caplog.records)
-        if "Releasing pending actor" in m
-    ]
-    assert (runner.is_alive(), len(rows), expiries) == (False, 20, [])
+    messages = [r.getMessage() for r in caplog.records]
+    expiries = [m for m in messages if "Releasing pending actor" in m]
+    # Proves an added actor reached an overdue expiry check while starting.
+    spared = any("is still starting" in m for m in messages)
+    assert (runner.is_alive(), len(rows), expiries, spared) == (False, 20, [], True)
 
 
 if __name__ == "__main__":
