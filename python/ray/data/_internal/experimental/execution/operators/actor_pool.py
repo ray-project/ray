@@ -27,7 +27,7 @@
   (``_is_fully_drained``), at which point ``process_draining_actors`` tears it
   down. A drain can end early (the actor died) or be cancelled by an upscale
   reclaim. ``draining_generation`` lets the operator cheaply detect changes to
-  the draining set.
+  the draining set and its drain priorities.
 
 - **Death**: actors are never restarted by Ray core (``max_restarts=0``). A
   dead actor is released like any other; the sizer places its replacement and
@@ -88,6 +88,7 @@ from ray.data._internal.experimental.execution.actor_only_op_metrics import (
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
     _ACTOR_STATE_DEAD,
+    DrainPriority,
     DrainReason,
     HeadroomFunding,
     HeadroomReason,
@@ -177,8 +178,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # Bumped on every change to the set of draining actors (add on
         # draining start, remove on reclaim/release). A monotonic Python int
         # (unbounded, never wraps): readers keep their last-seen value and skip
-        # work while it is unchanged -- e.g. the operator's output-queue
-        # priority sync only reconciles when this moves.
+        # work while it is unchanged -- e.g. downstream operators re-rank
+        # their input queues only when this moves. Also bumped when a
+        # draining actor gains a deadline.
         self.draining_generation: int = 0
         # Debounce clock for the stalled-drain WARNING (see
         # ``process_draining_actors``): at most one line per
@@ -702,6 +704,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             # last task keeps its status; it is not schedulable.
             if state.status is ActorStatus.ACTIVE:
                 self._set_status(state, ActorStatus.IDLE)
+        if state.status is ActorStatus.DRAINING:
+            # Its drain priority changed (one task fewer in flight), so
+            # downstream operators re-rank.
+            self.draining_generation += 1
         self._update_busy_slots(state)
 
         # Reconcile both heaps: the completed task decreased
@@ -1192,7 +1198,13 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._release_running_actor(actor)
         ray.kill(actor)
 
-    def begin_draining(self, actor: ActorHandle, *, reason: DrainReason) -> None:
+    def begin_draining(
+        self,
+        actor: ActorHandle,
+        *,
+        reason: DrainReason,
+        deadline_s: Optional[float] = None,
+    ) -> None:
         """Mark an actor for draining. While draining, no new tasks can be
         submitted to it.
 
@@ -1206,7 +1218,10 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         ``reason`` tags the drain metrics and decides whether a later upscale
         may reclaim the actor (``DrainReason.reclaimable``): an actor losing
         its node (preemption, allocation shrink) drains and dies like any
-        other but is never resurrected."""
+        other but is never resurrected. ``deadline_s`` is when the actor's
+        node goes away (seconds since the epoch), if known; downstream
+        operators consume outputs of actors with the earliest deadline
+        first."""
         state = self._running_actors[actor]
         assert (
             state.status != ActorStatus.DRAINING
@@ -1214,7 +1229,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         self._set_status(state, ActorStatus.DRAINING)
         self._remove_from_heaps(actor, state.actor_location)
         self._draining_actors[actor] = _DrainingActorInfo(
-            since=time.time(), reason=reason
+            since=time.time(), reason=reason, deadline_s=deadline_s
         )
         self.draining_generation += 1
         if self._metrics is not None:
@@ -1341,10 +1356,22 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         ``status == DRAINING``). Read-only: for placement snapshots."""
         return self._node_to_actor_states
 
-    def draining_actor_ids(self) -> Set[ActorId]:
-        """Logical ids of actors currently draining (marked draining, not yet
-        released). Used to keep the output queue's prioritized set in sync."""
-        return {self._running_actors[actor].actor_id for actor in self._draining_actors}
+    def drain_priorities(self) -> Dict[ActorId, DrainPriority]:
+        """Drain priority of each draining actor (marked draining, not yet
+        released), by logical id. Downstream operators rank their queued
+        inputs by it.
+
+        Within a tier, actors rank by fewest tasks in flight, then fewest
+        outstanding output blocks, then actor id (see ``DrainPriority``)."""
+        priorities: Dict[ActorId, DrainPriority] = {}
+        for actor, info in self._draining_actors.items():
+            state = self._running_actors[actor]
+            priorities[state.actor_id] = info.priority._replace(
+                tasks_in_flight=state.num_tasks_in_flight,
+                remaining_outputs=self._num_outstanding_outputs(state),
+                actor_id=state.actor_id,
+            )
+        return priorities
 
     def reclaim_draining_actors(self, *, limit: int) -> int:
         """Reclaim up to ``limit`` draining actors back into the running pool
@@ -1969,6 +1996,12 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         return self._running_actors[actor].max_num_outputs
 
 
+def _deadline_s(deadline_ms: int) -> Optional[float]:
+    """A draining node's deadline in seconds since the epoch; None when Ray
+    reports no deadline (0)."""
+    return deadline_ms / 1000 if deadline_ms > 0 else None
+
+
 class _NodeAwareExperimentalActorPool(_ExperimentalActorPool):
     """An actor pool that drains actors off nodes that are going away. Ray
     reports a node as DRAINING once it is scheduled for removal -- for a spot
@@ -2037,13 +2070,23 @@ class _NodeAwareExperimentalActorPool(_ExperimentalActorPool):
         for actor, state in list(self._running_actors.items()):
             if state.actor_location not in self._draining_nodes_snapshot:
                 continue
+            deadline_s = _deadline_s(
+                self._draining_nodes_snapshot[state.actor_location]
+            )
             if state.status == ActorStatus.DRAINING:
                 # Already draining (e.g. an ordinary downscale): the node is
                 # going away, so a later upscale must never reclaim it here,
-                # whatever started the drain.
-                self._draining_actors[actor].reclaimable = False
+                # whatever started the drain, and its outputs now have a
+                # deadline.
+                info = self._draining_actors[actor]
+                info.reclaimable = False
+                if info.deadline_s != deadline_s:
+                    info.deadline_s = deadline_s
+                    self.draining_generation += 1
                 continue
-            self.begin_draining(actor, reason=DrainReason.PREEMPTION)
+            self.begin_draining(
+                actor, reason=DrainReason.PREEMPTION, deadline_s=deadline_s
+            )
             drained[state.actor_location] += 1
 
         if drained:

@@ -25,7 +25,9 @@ from ray.data._internal.experimental.execution.operators.actor_pool import (
     _NodeAwareExperimentalActorPool,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool_models import (
+    DrainPriority,
     DrainReason,
+    DrainTier,
     ScaleUpRequest,
 )
 from ray.data.block import Block, BlockMetadata
@@ -46,10 +48,15 @@ class ExperimentalPoolWorker:
 class _StubResourceBank(ResourceBankBase):
     """Minimal ``ResourceBankBase`` for the pool lifecycle tests."""
 
+    def __init__(self):
+        # Outstanding output blocks per actor id; none by default, so the
+        # drain gate only waits on in-flight tasks.
+        self.output_blocks: Dict[str, int] = {}
+
     @override
     def live_object_store(self, op=None, node_id=None, actor_id=None) -> LiveObjStore:
-        # No outstanding outputs: the drain gate only waits on in-flight tasks.
-        return LiveObjStore()
+        blocks = 0 if actor_id is None else self.output_blocks.get(actor_id, 0)
+        return LiveObjStore(num_pulled_output_blocks=blocks)
 
     @override
     def on_block_consumed(self, input_ref: ObjectRef[Any]) -> None:
@@ -337,6 +344,89 @@ class TestNodeAwareExperimentalActorPoolNodeDraining(unittest.TestCase):
         assert pool.num_draining_actors() == 1
         assert pool.num_reclaimable_draining_actors() == 0
         assert pool.reclaim_draining_actors(limit=1) == 0
+
+    def test_preemption_drain_records_node_deadline(self):
+        """A drain off a draining node carries the node's deadline, which
+        ranks the actor's outputs ahead downstream; Ray's 0 means none."""
+        cases = [
+            (5_000, DrainPriority(tier=DrainTier.DEADLINE, deadline_s=5.0)),
+            (0, DrainPriority(tier=DrainTier.NO_DEADLINE)),
+        ]
+        for deadline_ms, expected in cases:
+            with self.subTest(deadline_ms=deadline_ms):
+                self._draining_nodes.clear()
+                pool = self._create_pool()
+                actor = self._add_ready_actor(pool, node_id="node1")
+                pool.on_task_submitted(actor, _located_bundle("node1"))
+                self._draining_nodes["node1"] = deadline_ms
+                pool.refresh_actor_state()
+
+                actor_id = pool._running_actors[actor].actor_id
+                assert pool.drain_priorities() == {
+                    actor_id: expected._replace(tasks_in_flight=1, actor_id=actor_id)
+                }
+
+    def test_resize_drain_gains_deadline_when_node_drains(self):
+        """An actor already draining for a resize gains its node's deadline
+        once the node drains, and the draining generation moves so downstream
+        operators re-rank its outputs."""
+        pool = self._create_pool()
+        actor = self._add_ready_actor(pool, node_id="node1")
+        self._draining_nodes.clear()
+        pool.refresh_actor_state()
+        pool.on_task_submitted(actor, _located_bundle("node1"))
+        pool.begin_draining(actor, reason=DrainReason.RESIZE)
+        actor_id = pool._running_actors[actor].actor_id
+        assert pool.drain_priorities() == {
+            actor_id: DrainPriority(
+                tier=DrainTier.NO_DEADLINE, tasks_in_flight=1, actor_id=actor_id
+            )
+        }
+        generation = pool.draining_generation
+
+        self._draining_nodes["node1"] = 5_000
+        pool.refresh_actor_state()
+
+        assert pool.drain_priorities() == {
+            actor_id: DrainPriority(
+                tier=DrainTier.DEADLINE,
+                deadline_s=5.0,
+                tasks_in_flight=1,
+                actor_id=actor_id,
+            )
+        }
+        assert pool.draining_generation == generation + 1
+
+    def test_drain_priorities_rank_shortest_remaining_first(self):
+        """Within a tier, draining actors rank by fewest tasks in flight, then
+        fewest outstanding outputs, so downstream releases them one by one. A
+        draining actor completing a task moves the draining generation so
+        downstream re-ranks."""
+        pool = self._create_pool()
+        self._draining_nodes.clear()
+        pool.refresh_actor_state()
+        busiest, busy, many, few = (self._add_ready_actor(pool) for _ in range(4))
+        bank = pool.resource_bank
+        assert isinstance(bank, _StubResourceBank)
+        ids = {a: pool._running_actors[a].actor_id for a in (busiest, busy, many, few)}
+        bank.output_blocks = {ids[busiest]: 0, ids[busy]: 1, ids[many]: 5, ids[few]: 2}
+        bundle = _located_bundle("node1")
+        for actor, num_tasks in ((busiest, 2), (busy, 1), (many, 1), (few, 1)):
+            for _ in range(num_tasks):
+                pool.on_task_submitted(actor, bundle)
+            pool.begin_draining(actor, reason=DrainReason.RESIZE)
+        pool.on_task_completed(many, bundle)
+        generation = pool.draining_generation
+        pool.on_task_completed(few, bundle)
+        assert pool.draining_generation == generation + 1
+
+        priorities = pool.drain_priorities()
+        assert sorted(priorities, key=priorities.__getitem__) == [
+            ids[few],
+            ids[many],
+            ids[busy],
+            ids[busiest],
+        ]
 
     def test_actor_on_draining_node_stays_out_of_heaps_after_task_completion(self):
         """Draining is what keeps the actor unschedulable, and it is sticky.

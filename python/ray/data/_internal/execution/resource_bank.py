@@ -1151,6 +1151,9 @@ class ResourceBankBase(ABC):
     ) -> ActorId | None:
         raise NotImplementedError
 
+    def producer_actor_id(self, *, ref: ObjectRef[Block]) -> ActorId | None:
+        raise NotImplementedError
+
     def node_capacity(self, *, node_id: NodeIdStr) -> ExecutionResources:
         raise NotImplementedError
 
@@ -1439,6 +1442,22 @@ class ResourceBank(ResourceBankBase):
         if op_stats is None:
             return None
         return op_stats.actors.task_to_actor(task_id=task_id)
+
+    @override
+    def producer_actor_id(self, *, ref: ObjectRef[Block]) -> ActorId | None:
+        """The actor whose task produced ``ref``, or None for a block no
+        actor produced (e.g. ``ray.put`` inputs) or that is no longer tracked.
+        A produced block stays tracked until it is consumed, and so does its
+        task's actor."""
+        if not actor_only_backend_enabled():
+            raise NotImplementedError
+
+        unique_bm = self.live_block_refs.get(ref.hex())  # pyrefly: ignore
+        if unique_bm is None:
+            return None
+        return self.get_actor_id_from_task_id(
+            op=unique_bm.op, task_id=unique_bm.task_id
+        )
 
     @override
     def set_node_view(self, *, node_view: Dict[NodeIdStr, ExecutionResources]) -> None:

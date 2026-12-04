@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from .draining_actor_priority import DrainingActorPriorityBundleQueue
+from .priority import PriorityBundleQueue
 
 __all__ = [
-    "DrainingActorPriorityBundleQueue",
+    "PriorityBundleQueue",
 ]
