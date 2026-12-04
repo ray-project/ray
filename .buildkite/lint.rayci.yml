@@ -147,3 +147,28 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+
+  # Campaign-owned transient R347k242 GPU-queue probe: fail-soft, reverted after measurement.
+  - label: ':campaign: r347k242 gpu queue probe'
+    key: campaign-r347k242-gpu-probe
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; bash .buildkite/r347k242_gpu_probe.sh"
+  - label: ':campaign: r347k242 gpu-large queue probe'
+    key: campaign-r347k242-gpu-probe-large
+    tags:
+      - lint
+    instance_type: gpu-large
+    depends_on:
+      - forge
+    timeout_in_minutes: 25
+    soft_fail: true
+    commands:
+      - "set +e; bash .buildkite/r347k242_gpu_probe.sh"
