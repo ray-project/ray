@@ -3,7 +3,7 @@ import logging
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
 
@@ -107,7 +107,7 @@ class KubeRayProvider(ICloudInstanceProvider):
         self._idle_termination_policy: Optional[str] = None
 
         # Below are states that are fetched from the Kubernetes API server.
-        self._ray_cluster = None
+        self._ray_cluster: Optional[Dict[str, Any]] = None
         self._cached_instances: Optional[Dict[CloudInstanceId, CloudInstance]] = None
         self._degraded_replicas: Dict[NodeType, Dict[str, Set[CloudInstanceId]]] = {}
         self._last_pod_list_rv: Optional[str] = None
@@ -354,7 +354,7 @@ class KubeRayProvider(ICloudInstanceProvider):
         if self._ray_cluster is not None:
             self._ray_cluster = copy.deepcopy(self._ray_cluster)
         snap_reqs = dict(self._requests)
-        snap_acc = copy.deepcopy(self._accepted_launch_workers)
+        snap_acc = dict(self._accepted_launch_workers)
         snap_ext = defaultdict(int, self._external_unmaterialized)
         snap_claimed = dict(self._claimed_pre_step_lids)
         snap_last_seen_cr = (
@@ -395,25 +395,24 @@ class KubeRayProvider(ICloudInstanceProvider):
         if not final_patches:
             return
 
-        patch_payload = self._with_resource_version_test(
-            self._ray_cluster, final_patches
+        patched_types = (
+            {
+                self._ray_cluster["spec"]["workerGroupSpecs"][
+                    int(p["path"].split("/")[3])
+                ]["groupName"]
+                for p in final_patches
+                if p["path"].endswith("/replicas")
+            }
+            if self._ray_cluster is not None
+            else None
         )
         try:
-            logger.info(f"Submitting coalesced scale patch: {patch_payload}")
-            resp = self._patch(f"rayclusters/{self._cluster_name}", patch_payload)
-            if isinstance(resp, dict) and "spec" in resp:
-                self._ray_cluster = resp
-            if self._ray_cluster is not None:
-                patched_types = {
-                    self._ray_cluster["spec"]["workerGroupSpecs"][
-                        int(p["path"].split("/")[3])
-                    ]["groupName"]
-                    for p in final_patches
-                    if p["path"].endswith("/replicas")
-                }
-                self._update_external_cr_capacity(
-                    autoscaler_patched_types=patched_types
-                )
+            self._apply_scale_patches(
+                self._ray_cluster,
+                final_patches,
+                autoscaler_patched_types=patched_types,
+                log_message="Submitting coalesced scale patch",
+            )
         except Exception as e:
             self._ray_cluster = snap_cr
             self._requests = snap_reqs
@@ -426,7 +425,7 @@ class KubeRayProvider(ICloudInstanceProvider):
                 self._active_step.synced = False
             del self._launch_errors_queue[snap_err_len:]
             logger.exception(
-                f"Error submitting coalesced launch patch: {patch_payload}"
+                f"Error submitting coalesced launch patch: {final_patches}"
             )
             for request_id, shape in attempted_fresh:
                 self._add_launch_errors(shape, request_id, details=str(e), e=e)
@@ -836,12 +835,11 @@ class KubeRayProvider(ICloudInstanceProvider):
                 in_flight_w = self._compute_in_flight_units(
                     pre_sh_map, step_sh_map, request_id, req_pos, new_pods
                 )
-                removed_rep_ids = {id(r_pods) for r_pods in removed_replicas}
                 surviving_actual_pods = (
                     sum(
                         len(r_pods)
-                        for r_pods in by_replica.values()
-                        if id(r_pods) not in removed_rep_ids
+                        for rid, r_pods in by_replica.items()
+                        if rid not in removed_replica_ids
                     )
                     + len(ungrouped_pods)
                     - removed_ungrouped
@@ -977,39 +975,61 @@ class KubeRayProvider(ICloudInstanceProvider):
             patch_payload.append(patch)
             patched_deletes.append((group_index, []))
 
-        if len(patch_payload) > 0:
+        if patch_payload:
             patched_types = {
                 raycluster["spec"]["workerGroupSpecs"][group_index]["groupName"]
                 for group_index, _ in patched_replicas
             }
-            if self._deferred_patches is not None:
-                for p_op in patch_payload:
-                    self._deferred_patches[p_op["path"]] = p_op
-                resp = None
-            else:
-                logger.info(f"Submitting a scale request: {scale_request}")
-                resp = self._patch(
-                    f"rayclusters/{self._cluster_name}",
-                    self._with_resource_version_test(raycluster, patch_payload),
-                )
-            if isinstance(resp, dict) and "spec" in resp:
-                self._ray_cluster = resp
-            elif self._ray_cluster is not None:
-                worker_groups = self._ray_cluster.get("spec", {}).get(
-                    "workerGroupSpecs", []
-                )
-                for group_index, target_replicas in patched_replicas:
-                    worker_groups[group_index]["replicas"] = target_replicas
-                for group_index, worker_ids in patched_deletes:
-                    worker_groups[group_index].setdefault("scaleStrategy", {})[
-                        "workersToDelete"
-                    ] = list(worker_ids)
-            if self._deferred_patches is None:
-                self._update_external_cr_capacity(
-                    autoscaler_patched_types=patched_types
-                )
+            self._apply_scale_patches(
+                raycluster,
+                patch_payload,
+                patched_replicas=patched_replicas,
+                patched_deletes=patched_deletes,
+                autoscaler_patched_types=patched_types,
+                log_message=f"Submitting a scale request: {scale_request}",
+            )
 
         return rejected_nodes
+
+    def _apply_scale_patches(
+        self,
+        ray_cluster: Optional[Dict[str, Any]],
+        patch_payload: List[Dict[str, Any]],
+        *,
+        patched_replicas: Sequence[Tuple[int, int]] = (),
+        patched_deletes: Sequence[Tuple[int, List[CloudInstanceId]]] = (),
+        autoscaler_patched_types: Optional[Set[NodeType]] = None,
+        log_message: Optional[str] = None,
+    ) -> None:
+        """Apply or buffer scale patches, update the cached CR spec, and refresh
+        external CR capacity accounting."""
+        if self._deferred_patches is not None:
+            for p_op in patch_payload:
+                self._deferred_patches[p_op["path"]] = p_op
+            resp = None
+        else:
+            full_patch = self._with_resource_version_test(ray_cluster, patch_payload)
+            if log_message is not None:
+                logger.info(f"{log_message}: {full_patch}")
+            resp = self._patch(f"rayclusters/{self._cluster_name}", full_patch)
+
+        if isinstance(resp, dict) and "spec" in resp:
+            self._ray_cluster = resp
+        elif self._ray_cluster is not None:
+            worker_groups = self._ray_cluster.get("spec", {}).get(
+                "workerGroupSpecs", []
+            )
+            for group_index, target_replicas in patched_replicas:
+                worker_groups[group_index]["replicas"] = target_replicas
+            for group_index, worker_ids in patched_deletes:
+                worker_groups[group_index].setdefault("scaleStrategy", {})[
+                    "workersToDelete"
+                ] = list(worker_ids)
+
+        if self._deferred_patches is None:
+            self._update_external_cr_capacity(
+                autoscaler_patched_types=autoscaler_patched_types
+            )
 
     def _add_launch_errors(
         self,
@@ -1183,16 +1203,12 @@ class KubeRayProvider(ICloudInstanceProvider):
             if not patch_payload:
                 return
 
-            full_patch = self._with_resource_version_test(ray_cluster, patch_payload)
-            logger.info(f"Clamping stale over-max worker replicas: {full_patch}")
-            resp = self._patch(f"rayclusters/{self._cluster_name}", full_patch)
-            if isinstance(resp, dict) and "spec" in resp:
-                self._ray_cluster = resp
-            elif self._ray_cluster is not None:
-                cur_wgs = self._ray_cluster.get("spec", {}).get("workerGroupSpecs", [])
-                for group_idx, target_replicas in patched_replicas:
-                    cur_wgs[group_idx]["replicas"] = target_replicas
-            self._update_external_cr_capacity()
+            self._apply_scale_patches(
+                ray_cluster,
+                patch_payload,
+                patched_replicas=patched_replicas,
+                log_message="Clamping stale over-max worker replicas",
+            )
         except Exception:
             if self._active_step is not None:
                 self._active_step.synced = False

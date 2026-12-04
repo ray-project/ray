@@ -365,35 +365,33 @@ def test_multihost_launch_config_check_rejected():
 
 
 def test_multihost_replica_config_validation():
-    import jsonschema
-
     from ray.autoscaler.v2.instance_manager.config import (
         NodeTypeConfig,
         WorkerReplicaConfig,
     )
 
-    # Public ray-schema.json rejects `replica_config` until the replica-aware
-    # scheduler lands (R5).
-    with pytest.raises(jsonschema.exceptions.ValidationError):
-        AutoscalingConfig(
-            configs={
-                "cluster_name": "test",
-                "max_workers": 8,
-                "provider": {"type": "aws", "disable_launch_config_check": True},
-                "head_node_type": "head",
-                "available_node_types": {
-                    "head": {"node_config": {}, "resources": {"CPU": 0}},
-                    "tpu": {
-                        "node_config": {},
-                        "resources": {"CPU": 4},
-                        "min_workers": 4,
-                        "max_workers": 8,
-                        "replica_config": {"workers_per_replica": 4},
-                    },
+    # Public ray-schema.json accepts `replica_config` once the replica-aware
+    # scheduler lands.
+    schema_cfg = AutoscalingConfig(
+        configs={
+            "cluster_name": "test",
+            "max_workers": 8,
+            "provider": {"type": "aws", "disable_launch_config_check": True},
+            "head_node_type": "head",
+            "available_node_types": {
+                "head": {"node_config": {}, "resources": {"CPU": 0}},
+                "tpu": {
+                    "node_config": {},
+                    "resources": {"CPU": 4},
+                    "min_workers": 4,
+                    "max_workers": 8,
+                    "replica_config": {"workers_per_replica": 4},
                 },
             },
-            skip_content_hash=True,
-        )
+        },
+        skip_content_hash=True,
+    )
+    assert schema_cfg.get_node_type_configs()["tpu"].workers_per_replica == 4
 
     valid_cfg = _make_internal_replica_autoscaling_cfg(
         min_workers=4,
@@ -427,7 +425,7 @@ def test_multihost_replica_config_validation():
             replica_config=WorkerReplicaConfig(workers_per_replica=4),
         )
 
-    # TG10: Size-multiple and field validation through AutoscalingConfig.get_node_type_configs.
+    # Size-multiple and field validation through AutoscalingConfig.get_node_type_configs.
     bad_min_cfg = _make_internal_replica_autoscaling_cfg(
         min_workers=2,
         max_workers=8,
@@ -635,6 +633,279 @@ def test_foreground_node_launch_uncaps_max_concurrent_launches_unless_overridden
         Instance.REQUESTED: 4,
         Instance.QUEUED: 16,
     }
+
+
+def test_replica_config_metadata_fields_validation():
+    import jsonschema
+
+    from ray.autoscaler.v2.instance_manager.config import WorkerReplicaConfig
+
+    # Positive round-trip: multi-host TPU with deduplication, single-host TPU,
+    # explicit JSON nulls, and omitted defaults.
+    valid_cfg = AutoscalingConfig(
+        configs={
+            "cluster_name": "test",
+            "max_workers": 16,
+            "provider": {"type": "aws", "disable_launch_config_check": True},
+            "head_node_type": "head",
+            "available_node_types": {
+                "head": {"node_config": {}, "resources": {"CPU": 0}},
+                "tpu-mh": {
+                    "node_config": {},
+                    "resources": {"CPU": 4, "TPU": 4, "TPU-v6e-16-head": 1},
+                    "min_workers": 4,
+                    "max_workers": 8,
+                    "replica_config": {
+                        "workers_per_replica": 4,
+                        "domain_label_key": "ray.io/tpu-slice-name",
+                        "worker_index_label_key": "ray.io/tpu-worker-id",
+                        "head_resources": ["TPU-v6e-16-head", "TPU-v6e-16-head"],
+                    },
+                },
+                "tpu-sh": {
+                    "node_config": {},
+                    "resources": {"CPU": 4, "TPU": 4},
+                    "min_workers": 0,
+                    "max_workers": 4,
+                    "replica_config": {
+                        "workers_per_replica": 1,
+                        "domain_label_key": "ray.io/tpu-slice-name",
+                        "worker_index_label_key": "ray.io/tpu-worker-id",
+                        "head_resources": ["TPU-v6e-4-head"],
+                    },
+                },
+                "explicit-nulls": {
+                    "node_config": {},
+                    "resources": {"CPU": 4},
+                    "min_workers": 0,
+                    "max_workers": 2,
+                    "replica_config": {
+                        "workers_per_replica": 1,
+                        "domain_label_key": None,
+                        "worker_index_label_key": None,
+                    },
+                },
+                "defaults-only": {
+                    "node_config": {},
+                    "resources": {"CPU": 2},
+                    "min_workers": 0,
+                    "max_workers": 2,
+                },
+            },
+        }
+    )
+    cfgs = valid_cfg.get_node_type_configs()
+    assert cfgs["tpu-mh"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=4,
+        domain_label_key="ray.io/tpu-slice-name",
+        worker_index_label_key="ray.io/tpu-worker-id",
+        head_resources=("TPU-v6e-16-head",),
+    )
+    assert cfgs["tpu-sh"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=1,
+        domain_label_key="ray.io/tpu-slice-name",
+        worker_index_label_key="ray.io/tpu-worker-id",
+        head_resources=("TPU-v6e-4-head",),
+    )
+    assert cfgs["explicit-nulls"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=1,
+        domain_label_key=None,
+        worker_index_label_key=None,
+        head_resources=(),
+    )
+    assert cfgs["defaults-only"].replica_config is None
+
+    # workers_per_replica == 1 with replica metadata works without
+    # disable_launch_config_check.
+    single_host_dom_cfg = AutoscalingConfig(
+        configs={
+            "cluster_name": "test",
+            "max_workers": 4,
+            "provider": {"type": "aws", "disable_launch_config_check": False},
+            "head_node_type": "head",
+            "available_node_types": {
+                "head": {"node_config": {}, "resources": {"CPU": 0}},
+                "tpu-single": {
+                    "node_config": {},
+                    "resources": {"CPU": 8, "TPU": 4},
+                    "min_workers": 0,
+                    "max_workers": 4,
+                    "replica_config": {
+                        "workers_per_replica": 1,
+                        "domain_label_key": "ray.io/tpu-slice-name",
+                    },
+                },
+            },
+        }
+    )
+    sh_cfgs = single_host_dom_cfg.get_node_type_configs()
+    assert sh_cfgs["tpu-single"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=1,
+        domain_label_key="ray.io/tpu-slice-name",
+    )
+
+    # Negative Python dataclass validation.
+    for bad_key in ("", "   ", 123, True, []):
+        with pytest.raises(ValueError, match="domain_label_key"):
+            WorkerReplicaConfig(domain_label_key=bad_key)
+        with pytest.raises(ValueError, match="worker_index_label_key"):
+            WorkerReplicaConfig(worker_index_label_key=bad_key)
+
+    with pytest.raises(ValueError, match="must be distinct"):
+        WorkerReplicaConfig(
+            domain_label_key="ray.io/same",
+            worker_index_label_key="ray.io/same",
+        )
+
+    for bad_heads in (
+        "TPU-head",
+        None,
+        {"TPU": 1},
+        {"TPU"},
+        123,
+        [""],
+        ["  "],
+        [1],
+        [None],
+    ):
+        with pytest.raises(ValueError, match="head_resources"):
+            WorkerReplicaConfig(head_resources=bad_heads)
+
+    # Raw dict checks when schema validation is bypassed (mutated _configs).
+    for mutated_fields, match in (
+        ({"replica_config": "invalid"}, "must be a dict"),
+        ({"replica_config": {"head_resources": None}}, "head_resources"),
+        ({"replica_config": {"unknown_field": True}}, "Unknown replica_config fields"),
+    ):
+        cfg = AutoscalingConfig(
+            configs={
+                "cluster_name": "test",
+                "provider": {"type": "aws", "disable_launch_config_check": True},
+                "head_node_type": "head",
+                "available_node_types": {
+                    "head": {"node_config": {}, "resources": {"CPU": 0}},
+                    "worker": {"node_config": {}, "resources": {"CPU": 4}},
+                },
+            }
+        )
+        cfg._configs["available_node_types"]["worker"].update(mutated_fields)
+        with pytest.raises(ValueError, match=match):
+            cfg.get_node_type_configs()
+
+    # Negative JSON Schema validation.
+    def _make_schema_cfg(worker_overrides):
+        worker = {"node_config": {}, "resources": {"CPU": 4}}
+        worker.update(worker_overrides)
+        return {
+            "cluster_name": "test",
+            "provider": {"type": "aws", "disable_launch_config_check": True},
+            "head_node_type": "head",
+            "available_node_types": {
+                "head": {"node_config": {}, "resources": {"CPU": 0}},
+                "worker": worker,
+            },
+        }
+
+    invalid_schema_cases = [
+        {"replica_config": {"unknown_field": True}},
+        {"replica_config": {"domain_label_key": ""}},
+        {"replica_config": {"domain_label_key": 123}},
+        {"replica_config": {"worker_index_label_key": ""}},
+        {"replica_config": {"worker_index_label_key": 123}},
+        {"replica_config": {"head_resources": "TPU-head"}},
+        {"replica_config": {"head_resources": [""]}},
+        {"replica_config": {"head_resources": [1]}},
+        {"replica_config": {"head_resources": None}},
+    ]
+    for case in invalid_schema_cases:
+        with pytest.raises(jsonschema.exceptions.ValidationError):
+            AutoscalingConfig(configs=_make_schema_cfg(case))
+
+
+def test_node_type_config_replica_properties():
+    from ray.autoscaler.v2.instance_manager.config import (
+        NodeTypeConfig,
+        WorkerReplicaConfig,
+    )
+
+    plain = NodeTypeConfig(name="cpu", min_worker_nodes=0, max_worker_nodes=4)
+    assert plain.workers_per_replica == 1
+    assert not plain.is_multi_worker_replica
+    assert plain.domain_label_key is None
+    assert plain.worker_index_label_key is None
+    assert plain.head_resources == ()
+
+    single_host_dom = NodeTypeConfig(
+        name="tpu-single",
+        min_worker_nodes=0,
+        max_worker_nodes=4,
+        replica_config=WorkerReplicaConfig(
+            workers_per_replica=1,
+            domain_label_key="ray.io/tpu-slice-name",
+        ),
+    )
+    assert single_host_dom.workers_per_replica == 1
+    assert not single_host_dom.is_multi_worker_replica
+    assert single_host_dom.domain_label_key == "ray.io/tpu-slice-name"
+    assert single_host_dom.worker_index_label_key is None
+    assert single_host_dom.head_resources == ()
+
+    multi_host = NodeTypeConfig(
+        name="tpu-slice",
+        min_worker_nodes=0,
+        max_worker_nodes=8,
+        replica_config=WorkerReplicaConfig(
+            workers_per_replica=4,
+            domain_label_key="ray.io/tpu-slice-name",
+            worker_index_label_key="ray.io/tpu-worker-id",
+            head_resources=("TPU-v6e-16-head",),
+        ),
+    )
+    assert multi_host.workers_per_replica == 4
+    assert multi_host.is_multi_worker_replica
+    assert multi_host.domain_label_key == "ray.io/tpu-slice-name"
+    assert multi_host.worker_index_label_key == "ray.io/tpu-worker-id"
+    assert multi_host.head_resources == ("TPU-v6e-16-head",)
+
+
+def test_non_kuberay_labels_overlapping_replica_domain_key():
+    """Direct non-KubeRay YAML may overlap static `labels` with
+    `replica_config.domain_label_key` without failing parsing or dropping static
+    labels."""
+    from ray.autoscaler.v2.instance_manager.config import WorkerReplicaConfig
+
+    raw_cfg = {
+        "cluster_name": "overlap-test",
+        "provider": {"type": "aws", "disable_launch_config_check": True},
+        "head_node_type": "head",
+        "available_node_types": {
+            "head": {"node_config": {}, "resources": {"CPU": 2}},
+            "worker": {
+                "node_config": {},
+                "min_workers": 0,
+                "max_workers": 4,
+                "resources": {"CPU": 4, "GPU": 4},
+                "labels": {
+                    "ray.io/tpu-slice-name": "static-slice-a",
+                    "topology.kubernetes.io/zone": "us-central1-a",
+                },
+                "replica_config": {
+                    "workers_per_replica": 2,
+                    "domain_label_key": "ray.io/tpu-slice-name",
+                },
+            },
+        },
+    }
+    nt_cfgs = AutoscalingConfig(configs=raw_cfg).get_node_type_configs()
+    worker = nt_cfgs["worker"]
+    assert worker.labels == {
+        "ray.io/tpu-slice-name": "static-slice-a",
+        "topology.kubernetes.io/zone": "us-central1-a",
+    }
+    assert worker.replica_config == WorkerReplicaConfig(
+        workers_per_replica=2,
+        domain_label_key="ray.io/tpu-slice-name",
+    )
 
 
 if __name__ == "__main__":

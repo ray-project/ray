@@ -398,8 +398,9 @@ class TestCloudInstanceUpdater:
         wait_for_condition(verify)
 
     def test_launch_batches_into_icloud_instance_provider_launch_many(self):
-        """ICloudInstanceProvider subclasses receive one coalesced launch_many batch,
-        while plain duck-typed mocks fall back to per-request launch calls."""
+        """ICloudInstanceProvider subclasses that override launch_many receive
+        one coalesced batch, while subclasses inheriting the default launch_many
+        dispatch per-request launch calls."""
         from ray.autoscaler.v2.instance_manager.node_provider import (
             ICloudInstanceProvider,
         )

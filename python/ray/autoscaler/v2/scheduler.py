@@ -1,11 +1,11 @@
 import copy
+import itertools
 import logging
 import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import (
     Callable,
     Collection,
@@ -15,6 +15,7 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Set,
     Tuple,
 )
 
@@ -22,19 +23,36 @@ from ray._private.protobuf_compat import message_to_dict
 from ray._raylet import IMPLICIT_RESOURCE_PREFIX
 from ray.autoscaler._private.constants import AUTOSCALER_CONSERVE_GPU_NODES
 from ray.autoscaler._private.resource_demand_scheduler import (
-    UtilizationScore,
     _fits,
     _inplace_subtract,
+)
+from ray.autoscaler.v2._replica_grouper import (
+    _assign_planned_slots,
+    _collect_multihost_idle_state,
+    _emit_multihost_idle_units,
+    _Replica,
+    _ReplicaGrouper,
+    _ReplicaPreScan,
+    _termination_units,
 )
 from ray.autoscaler.v2.event_logger import AutoscalerEventLogger
 from ray.autoscaler.v2.instance_manager.common import InstanceUtil
 from ray.autoscaler.v2.instance_manager.config import NodeTypeConfig
+from ray.autoscaler.v2.instance_manager.replica_view import (
+    ACTIVE_CID_STATUSES,
+    DRAINING_INSTANCE_STATUSES,
+    LIVE_CID_STATUSES,
+    TEARDOWN_INSTANCE_STATUSES,
+    MultiHostReplicaView,
+)
 from ray.autoscaler.v2.schema import (
     AutoscalerInstance,
     IPPRGroupSpec,
     IPPRSpecs,
     IPPRStatus,
     NodeType,
+    ResourceRequestSource,
+    SchedulingNodeStatus,
 )
 from ray.autoscaler.v2.utils import ProtobufUtil, ResourceRequestUtil
 from ray.core.generated.autoscaler_pb2 import (
@@ -64,8 +82,18 @@ logger = logging.getLogger(__name__)
 _LABEL_OPERATOR_IN = LabelSelectorOperator.LABEL_OPERATOR_IN
 _LABEL_OPERATOR_NOT_IN = LabelSelectorOperator.LABEL_OPERATOR_NOT_IN
 
+# Prefix for synthetic pending replica/domain identifiers.
+_PENDING_DOMAIN_PREFIX = "\x00pending_domain_"
+
+# Floating-point tolerance for resource usage checks.
+_RESOURCE_EPSILON = 1e-9
+
 # Role of a request on a node relative to its active selector.
 _CONSTRAINED, _UNCONSTRAINED, _DEFERRED = 1, 0, -1
+
+# Tuple returned by SchedulingNode._compute_score:
+# (gpu_ok, num_matching_resource_types, min_utilization, avg_utilization).
+NodeUtilizationScore = Tuple[bool, int, float, float]
 
 
 def _has_dynamic_selector_overlap(requests: Collection[ResourceRequest]) -> bool:
@@ -134,6 +162,8 @@ class SchedulingRequest:
     ippr_specs: Optional[IPPRSpecs] = None
     # Latest per-pod IPPR statuses keyed by cloud_instance_id (pod name).
     ippr_statuses: Dict[str, IPPRStatus] = field(default_factory=dict)
+    # Optional pre-built multi-host replica view from Reconciler._scale_cluster.
+    replica_view: Optional[MultiHostReplicaView] = None
 
 
 @dataclass
@@ -235,7 +265,12 @@ class NodeStateCache:
         self.seen_states = set()
         self.source = source
 
-    def was_seen_or_mark(self, node: "SchedulingNode") -> bool:
+    def was_seen_or_mark(
+        self,
+        node: "SchedulingNode",
+        is_preferred: bool = False,
+        is_committed: bool = False,
+    ) -> bool:
         """Generates a deterministic signature of the node's scheduling capacity.
         Returns True if this exact state has already been seen, otherwise adds it
         to the cache and returns False.
@@ -248,12 +283,17 @@ class NodeStateCache:
             return False
 
         avail_res = node.get_available_resources(self.source)
+        sched_reqs = node.get_sched_requests(self.source)
         state_key = (
             node.node_type,
             node.node_kind,
             frozenset(node.total_resources.items()),
             frozenset(avail_res.items()),
             frozenset(node.labels.items()),
+            bool(sched_reqs),
+            any("GPU" in r.resources_bundle for r in sched_reqs),
+            is_preferred,
+            is_committed,
         )
 
         if state_key in self.seen_states:
@@ -261,30 +301,6 @@ class NodeStateCache:
 
         self.seen_states.add(state_key)
         return False
-
-
-class SchedulingNodeStatus(Enum):
-    """The status of a scheduling node (`SchedulingNode`)"""
-
-    # The node is added by the ResourceDemandScheduler.
-    TO_LAUNCH = "TO_LAUNCH"
-    # The node is pending, i.e. there's already an autoscaler instance being launched
-    # The node is schedulable. It could be running ray or pending to run ray. Either
-    # Way, it should be able to accept new resource requests/resource constraints.
-    SCHEDULABLE = "SCHEDULABLE"
-    # The node is to be terminated by the ResourceDemandScheduler
-    TO_TERMINATE = "TO_TERMINATE"
-
-
-class ResourceRequestSource(Enum):
-    """The source of the resource request."""
-
-    # The resource request is from demand, e.g. ray tasks/actors,
-    # placement groups, etc.
-    PENDING_DEMAND = "PENDING_DEMAND"
-    # The resource request is from the cluster resource constraints, i.e.
-    # from ray.autoscaler.sdk.request_resources().
-    CLUSTER_RESOURCE_CONSTRAINT = "CLUSTER_RESOURCE_CONSTRAINT"
 
 
 @dataclass
@@ -348,6 +364,16 @@ class SchedulingNode:
     node_kind: NodeKind = NodeKind.WORKER
     # The priority of the node type.
     priority: int = 0
+    # Replica identifier used for atomic multi-worker replica grouping.
+    replica_id: Optional[str] = None
+    # Optional provider-assigned multi-worker replica identifier.
+    provider_replica_id: Optional[str] = None
+    # Optional IM launch_request_id for exact launch-batch replica attachment.
+    launch_request_id: Optional[str] = None
+    # Whether the node belongs to an authoritative runtime/provider replica group.
+    has_runtime_domain: bool = False
+    # Whether the node belongs to a draining/teardown multi-worker replica.
+    is_draining_replica: bool = False
 
     def __init__(
         self,
@@ -364,6 +390,8 @@ class SchedulingNode:
         node_kind: NodeKind = NodeKind.WORKER,
         termination_request: Optional[TerminationRequest] = None,
         priority: int = 0,
+        provider_replica_id: Optional[str] = None,
+        launch_request_id: Optional[str] = None,
     ):
         self.node_type = node_type
         self.total_resources = total_resources
@@ -385,6 +413,11 @@ class SchedulingNode:
         self.node_kind = node_kind
         self.termination_request = termination_request
         self.priority = priority
+        self.replica_id: Optional[str] = None
+        self.provider_replica_id: Optional[str] = provider_replica_id or None
+        self.launch_request_id: Optional[str] = launch_request_id or None
+        self.has_runtime_domain: bool = False
+        self.is_draining_replica: bool = False
 
     def get_available_resources(self, resource_request_source: ResourceRequestSource):
         """Get the available resources for the given resource request source."""
@@ -412,6 +445,13 @@ class SchedulingNode:
                 available[resource_name] = max(
                     0.0, available.get(resource_name, 0.0) + delta
                 )
+
+    def strip_resources(self, resource_names: Iterable[str]) -> None:
+        """Remove resources from both total capacity and all scheduling pools."""
+        for resource_name in resource_names:
+            self.total_resources.pop(resource_name, None)
+            for available in self.available_resources_for_sched.values():
+                available.pop(resource_name, None)
 
     def add_sched_request(
         self,
@@ -451,6 +491,7 @@ class SchedulingNode:
         """
         if not SchedulingNode.is_schedulable(instance):
             return None
+        assert instance.im_instance is not None
 
         node_config = node_type_configs.get(instance.im_instance.instance_type, None)
 
@@ -494,6 +535,8 @@ class SchedulingNode:
                 launch_config_hash=instance.im_instance.launch_config_hash,
                 node_kind=instance.im_instance.node_kind,
                 priority=node_config.priority if node_config else 0,
+                provider_replica_id=instance.cloud_instance_replica_id,
+                launch_request_id=instance.im_instance.launch_request_id or None,
             )
 
         # This is an instance pending to run ray. Initialize a schedulable node
@@ -527,15 +570,38 @@ class SchedulingNode:
                     instance_type=instance.im_instance.instance_type,
                 ),
                 node_kind=NodeKind.WORKER,
+                provider_replica_id=instance.cloud_instance_replica_id,
+                launch_request_id=instance.im_instance.launch_request_id or None,
             )
 
-        return SchedulingNode.from_node_config(
+        node = SchedulingNode.from_node_config(
             node_config,
             SchedulingNodeStatus.SCHEDULABLE,
             node_kind=instance.im_instance.node_kind,
             im_instance_id=instance.im_instance.instance_id,
             im_instance_status=instance.im_instance.status,
+            provider_replica_id=instance.cloud_instance_replica_id,
+            launch_request_id=instance.im_instance.launch_request_id or None,
         )
+        if instance.im_instance.status == Instance.RAY_STOP_REQUESTED:
+            if instance.ray_node is not None and node_config.domain_label_key:
+                dom_val = (instance.ray_node.labels or {}).get(
+                    node_config.domain_label_key
+                )
+                if dom_val:
+                    node.labels[node_config.domain_label_key] = dom_val
+            if node_config.head_resources:
+                ray_tot = (
+                    instance.ray_node.total_resources or {}
+                    if instance.ray_node is not None
+                    else {}
+                )
+                missing_head_keys = [
+                    hk for hk in node_config.head_resources if ray_tot.get(hk, 0) <= 0
+                ]
+                if missing_head_keys:
+                    node.strip_resources(missing_head_keys)
+        return node
 
     @staticmethod
     def is_schedulable(instance: AutoscalerInstance) -> bool:
@@ -574,6 +640,8 @@ class SchedulingNode:
         node_kind: NodeKind,
         im_instance_id: Optional[str] = None,
         im_instance_status: Optional[str] = None,
+        provider_replica_id: Optional[str] = None,
+        launch_request_id: Optional[str] = None,
     ) -> "SchedulingNode":
         """Create a scheduling node from a node config.
 
@@ -583,6 +651,8 @@ class SchedulingNode:
             node_kind: The node kind.
             im_instance_id: The instance id of the im instance.
             im_instance_status: The instance status of the im instance.
+            provider_replica_id: Optional provider replica group identifier.
+            launch_request_id: Optional IM launch request identifier.
 
         Returns:
             A scheduling node for the given node config.
@@ -597,6 +667,8 @@ class SchedulingNode:
             im_instance_status=im_instance_status,
             node_kind=node_kind,
             priority=node_config.priority,
+            provider_replica_id=provider_replica_id,
+            launch_request_id=launch_request_id,
         )
 
     def __post_init__(self):
@@ -609,7 +681,8 @@ class SchedulingNode:
         shape_keys: Optional[Dict[int, bytes]] = None,
         active_selectors: Optional[Dict[bytes, int]] = None,
         precomputed_matches: Optional[Dict[bytes, Tuple[int, bool]]] = None,
-    ) -> Tuple[List[ResourceRequest], UtilizationScore, bool]:
+        allow_label_restart: bool = True,
+    ) -> Tuple[List[ResourceRequest], NodeUtilizationScore, bool]:
         """Try to schedule the resource requests on this node.
 
         This modifies the node's available resources if the requests are schedulable.
@@ -618,7 +691,7 @@ class SchedulingNode:
         call already placed a constrained request and an unplaced request has a
         fitting fallback selector on this node. Within each pass, requests are
         scheduled one by one in sorted order without backtracking, restarting from
-        Pass 1 if anti-affinity grows `self.labels`.
+        Pass 1 if anti-affinity grows `self.labels` and `allow_label_restart` is True.
 
         Args:
             requests: The resource requests to be scheduled.
@@ -631,6 +704,10 @@ class SchedulingNode:
                 its first matching selector on this node.
             precomputed_matches: Optional schedulable-selector results by shape
                 key valid for this node's initial `labels`.
+            allow_label_restart: Whether adding a node label during placement
+                invalidates selector roles and restarts from Pass 1. Callers that
+                already proved no label selector reads any anti-affinity label key
+                may pass False to avoid redundant re-classification.
 
         Returns:
             A tuple of:
@@ -677,19 +754,20 @@ class SchedulingNode:
         def place(target_role: int) -> bool:
             """Greedily place pending requests with `target_role` in order.
 
-            Return True if a placement added a node label, invalidating `roles`.
+            Return True if a placement added a node label that may invalidate
+            `roles` (`allow_label_restart` is enabled).
             """
             nonlocal pending, scheduled_constrained
             eligible = {sk for sk, r_role in roles.items() if r_role == target_role}
             num_labels = len(self.labels)
-            kept = []
+            kept: List[Tuple[ResourceRequest, bytes]] = []
             for idx, (r, sk) in enumerate(pending):
                 if sk in eligible:
                     if self._try_schedule_one(
                         r, resource_request_source, available_resources
                     ):
                         scheduled_constrained |= target_role == _CONSTRAINED
-                        if len(self.labels) > num_labels:
+                        if allow_label_restart and len(self.labels) > num_labels:
                             pending = kept + pending[idx + 1 :]
                             return True
                         continue
@@ -721,7 +799,7 @@ class SchedulingNode:
     def _compute_score(
         self,
         resource_request_source: ResourceRequestSource,
-    ) -> UtilizationScore:
+    ) -> NodeUtilizationScore:
         """Compute the utilization score for this node with respect to the current resource
         request being scheduled.
 
@@ -769,7 +847,7 @@ class SchedulingNode:
                 num_matching_resource_types += 1
 
         # Compute the utilization rate for each resource type
-        util_by_resources = []
+        util_by_resources: List[float] = []
         for k, v in self.total_resources.items():
             if v == 0:
                 # Skip any zero values.
@@ -912,6 +990,40 @@ class SchedulingNode:
         )
         self.labels[label_name] = label_value
 
+    @property
+    def is_running(self) -> bool:
+        """Whether this node is backed by a live Ray node."""
+        return bool(self.ray_node_id) or self.im_instance_status == Instance.RAY_RUNNING
+
+    def is_running_with_used_resources(self) -> bool:
+        """Whether this running node has resources already allocated in GCS."""
+        if not self.is_running:
+            return False
+        avail = self.get_available_resources(ResourceRequestSource.PENDING_DEMAND)
+        return any(
+            total - avail.get(res, 0.0) > _RESOURCE_EPSILON
+            for res, total in self.total_resources.items()
+        )
+
+    @property
+    def is_leaving(self) -> bool:
+        """Whether this node is draining or requested to stop Ray."""
+        return (
+            self.is_draining_replica
+            or self.im_instance_status == Instance.RAY_STOP_REQUESTED
+        )
+
+    @property
+    def progress_rank(self) -> int:
+        """Lifecycle rank (-1=running, 0..3=pending IM progression, 5=to_launch)."""
+        if self.is_running:
+            return -1
+        if self.status == SchedulingNodeStatus.TO_LAUNCH:
+            return 5
+        return ResourceDemandScheduler._PENDING_PROGRESSION.get(
+            self.im_instance_status, 4
+        )
+
     def __repr__(self) -> str:
         return (
             "SchedulingNode(node_type={node_type}, "
@@ -1026,7 +1138,7 @@ class _NodeAttempt:
     fallback_blockers: FrozenSet[bytes] = frozenset()
     node: Optional[SchedulingNode] = None
     scheduled_requests: List[ResourceRequest] = field(default_factory=list)
-    score: Optional[UtilizationScore] = None
+    score: Optional[NodeUtilizationScore] = None
 
     @classmethod
     def from_matched(cls, matched: Dict[bytes, Tuple[int, bool]]) -> "_NodeAttempt":
@@ -1068,7 +1180,7 @@ class _NodeAttempt:
         active_selectors: Dict[bytes, int],
         node_copy: SchedulingNode,
         new_sched: List[ResourceRequest],
-        score: UtilizationScore,
+        score: NodeUtilizationScore,
         stream_for: Callable[
             [Tuple[Tuple[bytes, int], ...]], Tuple[Tuple[bytes, int], ...]
         ],
@@ -1112,7 +1224,7 @@ class _ScheduleResult(NamedTuple):
     idx: int
     node: SchedulingNode
     scheduled_requests: List[ResourceRequest]
-    score: UtilizationScore
+    score: NodeUtilizationScore
     scheduled_constrained: bool
 
 
@@ -1133,6 +1245,23 @@ class ResourceDemandScheduler(IResourceScheduler):
         Instance.ALLOCATED,
         Instance.RAY_INSTALLING,
     )
+    _PENDING_PROGRESSION = {
+        Instance.RAY_INSTALLING: 0,
+        Instance.ALLOCATED: 1,
+        Instance.REQUESTED: 2,
+        Instance.QUEUED: 3,
+    }
+    # Cancelability order for max-worker scale-down: prefer un-queued TO_LAUNCH
+    # nodes (-1) and immediately cancelable pending states (QUEUED -> ALLOCATED ->
+    # RAY_INSTALLING) before in-flight REQUESTED instances that cannot be canceled
+    # until cloud allocation completes.
+    _PENDING_TERMINATION_ORDER = {
+        None: -1,
+        Instance.QUEUED: 0,
+        Instance.ALLOCATED: 1,
+        Instance.RAY_INSTALLING: 2,
+        Instance.REQUESTED: 3,
+    }
 
     def __init__(self, event_logger: Optional[AutoscalerEventLogger] = None):
         self._event_logger = event_logger
@@ -1142,6 +1271,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         # resource demands. It's tracked by counts rather than by instances, since
         # pending nodes of the same type are interchangeable for scheduling.
         self._pending_unneeded_since_s: Dict[NodeType, List[float]] = {}
+        self._pending_node_since_s: Dict[Tuple[NodeType, str], float] = {}
 
     @dataclass
     class ScheduleContext:
@@ -1194,12 +1324,11 @@ class ResourceDemandScheduler(IResourceScheduler):
             idle_timeout_s: Optional[float] = None,
             ippr_specs: Optional[IPPRSpecs] = None,
             pending_idle_timeout_s: Optional[float] = None,
+            replica_view: Optional[MultiHostReplicaView] = None,
+            prescan: Optional[_ReplicaPreScan] = None,
         ):
             self._nodes = nodes
             self._node_type_configs = node_type_configs
-            self._node_type_available = self._compute_available_node_types(
-                nodes, node_type_configs
-            )
             self._max_num_nodes = max_num_nodes
             self._idle_timeout_s = idle_timeout_s
             self._pending_idle_timeout_s = pending_idle_timeout_s
@@ -1209,25 +1338,331 @@ class ResourceDemandScheduler(IResourceScheduler):
             self._recoverable_resource_availabilities = (
                 recoverable_resource_availabilities
             )
+            self._pending_domain_ids = itertools.count()
+            ps = prescan or _ReplicaPreScan()
+            self._prescan = ps
+            self._replicas_by_type: Dict[NodeType, Dict[str, _Replica]] = {}
+            self._suppressed_runtime_keys: Dict[NodeType, Set[str]] = {}
+            self._missing_slots_for_max: Dict[NodeType, int] = {}
+            self._missing_slots_for_min: Dict[NodeType, int] = {}
+            self._replica_view = replica_view or MultiHostReplicaView()
+            self._omitted_stopping_cnt: Dict[NodeType, int] = dict(
+                ps.omitted_stopping_cnt
+            )
+            self._omitted_prov_rids: Dict[NodeType, Set[str]] = {
+                nt: set(rids) for nt, rids in ps.omitted_prov_rids.items()
+            }
+            for rk_nt, rk_rid in self._replica_view.rep_occupying:
+                self._omitted_prov_rids.setdefault(rk_nt, set()).add(rk_rid)
+            self._init_replicas()
+            self._refresh_capacity_stats()
+
+        def get_replica_view(self) -> MultiHostReplicaView:
+            return self._replica_view
+
+        def get_draining_domains(self, node_type: NodeType) -> Set[str]:
+            return set(self._prescan.draining_domains.get(node_type, ()))
+
+        def get_draining_provider_replicas(self, node_type: NodeType) -> Set[str]:
+            rids = {
+                rid
+                for nt, rid in self._replica_view.non_fillable_reps
+                if nt == node_type
+            }
+            rids.update(self._prescan.draining_prov_reps.get(node_type, ()))
+            return rids
+
+        def group_multihost_nodes_by_replica(
+            self,
+            nodes: List[SchedulingNode],
+            *,
+            include_unassigned: bool = False,
+        ) -> Dict[NodeType, Dict[str, List[SchedulingNode]]]:
+            """Group non-terminated multi-worker nodes by `(node_type, replica_id)`."""
+            replica_sizes = self.get_multihost_replica_sizes()
+            grouped: Dict[NodeType, Dict[str, List[SchedulingNode]]] = defaultdict(
+                lambda: defaultdict(list)
+            )
+            for node in nodes:
+                if (
+                    node.node_type not in replica_sizes
+                    or node.node_kind == NodeKind.HEAD
+                    or node.status == SchedulingNodeStatus.TO_TERMINATE
+                ):
+                    continue
+                if node.replica_id:
+                    rid = node.replica_id
+                elif include_unassigned:
+                    rid = f"\x00singleton:{id(node)}"
+                else:
+                    continue
+                grouped[node.node_type][rid].append(node)
+            return grouped
+
+        def effective_idle_timeout_s(
+            self, cfg: Optional[NodeTypeConfig]
+        ) -> Optional[float]:
+            return (
+                cfg.idle_timeout_s
+                if cfg is not None and cfg.idle_timeout_s is not None
+                else self._idle_timeout_s
+            )
+
+        def effective_idle_timeout_ms(
+            self, cfg: Optional[NodeTypeConfig]
+        ) -> Optional[float]:
+            eff_s = self.effective_idle_timeout_s(cfg)
+            return eff_s * 1000.0 if eff_s is not None else None
+
+        def get_replicas_by_type(self) -> Dict[NodeType, Dict[str, _Replica]]:
+            return self._replicas_by_type
+
+        def new_pending_domain(self, tag: str = "") -> str:
+            return f"{_PENDING_DOMAIN_PREFIX}{f'{tag}:' if tag else ''}{next(self._pending_domain_ids)}"
+
+        @staticmethod
+        def _launch_resources(
+            cfg: NodeTypeConfig, ippr_specs: Optional[IPPRSpecs]
+        ) -> Dict[str, float]:
+            resources = dict(cfg.resources)
+            if ippr_specs and cfg.name in ippr_specs.groups:
+                grp = ippr_specs.groups[cfg.name]
+                resources["CPU"] = float(max(grp.max_cpu, resources.get("CPU", 0)))
+                resources["memory"] = float(
+                    max(grp.max_memory, resources.get("memory", 0))
+                )
+            return resources
+
+        def _init_replicas_for_node_type(
+            self, node_type: NodeType, cfg: NodeTypeConfig
+        ) -> None:
+            """Group running and pending worker nodes of one node type into fixed replicas."""
+            if cfg.replica_config is None:
+                return
+            type_nodes = [
+                n
+                for n in self._nodes
+                if n.node_type == node_type
+                and n.node_kind != NodeKind.HEAD
+                and n.status != SchedulingNodeStatus.TO_TERMINATE
+            ]
+            res = _ReplicaGrouper(
+                self,
+                node_type,
+                cfg,
+                type_nodes,
+                sort_key_fn=ResourceDemandScheduler._sort_nodes_for_termination,
+            ).group()
+            self._replicas_by_type[node_type] = res.replicas
+            if res.suppressed_runtime_keys:
+                self._suppressed_runtime_keys[node_type] = res.suppressed_runtime_keys
+
+        def _init_replicas(self) -> None:
+            """Group running and pending worker nodes into canonical fixed replicas."""
+            for node_type, cfg in self._node_type_configs.items():
+                self._init_replicas_for_node_type(node_type, cfg)
+
+        def _compute_missing_replica_slots(
+            self,
+        ) -> Tuple[Dict[NodeType, int], Dict[NodeType, int]]:
+            """Return `(missing_for_max, missing_for_min)` per multi-worker node type.
+
+            `missing_for_max` counts missing slots on all active/draining labeled
+            provider replicas, omitted `RAY_STOPPING` workers, and vanished mid-boot
+            pods on active batches. `missing_for_min` counts only non-leaving,
+            non-terminating labeled provider replicas and active vanished batches.
+            """
+            missing_max: Dict[NodeType, int] = {}
+            missing_min: Dict[NodeType, int] = {}
+            for nt, cfg in self._node_type_configs.items():
+                if not cfg.is_multi_worker_replica:
+                    continue
+                size = cfg.workers_per_replica
+                reps = self._replicas_by_type.get(nt, {})
+                prov_counts: Counter = Counter()
+                leaving_prov_rids: Set[str] = set()
+                for n in self._nodes:
+                    if (
+                        n.node_type != nt
+                        or n.node_kind == NodeKind.HEAD
+                        or n.status == SchedulingNodeStatus.TO_LAUNCH
+                        or self._is_canceled_unallocated(n)
+                    ):
+                        continue
+                    rep = reps.get(n.replica_id) if n.replica_id else None
+                    prov_rid = n.provider_replica_id or (
+                        next(
+                            (
+                                m.provider_replica_id
+                                for m in rep.members
+                                if m.provider_replica_id
+                            ),
+                            None,
+                        )
+                        if rep is not None and rep.is_provider
+                        else None
+                    )
+                    if not prov_rid:
+                        continue
+                    prov_counts[prov_rid] += 1
+                    if n.status == SchedulingNodeStatus.TO_TERMINATE or n.is_leaving:
+                        leaving_prov_rids.add(prov_rid)
+
+                gap_max = sum(
+                    size - cnt for cnt in prov_counts.values() if 0 < cnt < size
+                )
+                gap_max += (
+                    sum(
+                        1
+                        for rid in self._omitted_prov_rids.get(nt, ())
+                        if rid not in prov_counts
+                    )
+                    * size
+                )
+                gap_max += self._omitted_stopping_cnt.get(nt, 0)
+
+                gap_min = sum(
+                    size - cnt
+                    for rid, cnt in prov_counts.items()
+                    if 0 < cnt < size and rid not in leaving_prov_rids
+                )
+
+                if gap_max > 0:
+                    missing_max[nt] = gap_max
+                if gap_min > 0:
+                    missing_min[nt] = gap_min
+            return missing_max, missing_min
+
+        def get_missing_replica_slots_for_max(self) -> Dict[NodeType, int]:
+            return dict(self._missing_slots_for_max)
+
+        def get_missing_replica_slots_for_min(self) -> Dict[NodeType, int]:
+            return dict(self._missing_slots_for_min)
+
+        def get_headroom(self) -> Optional[int]:
+            return self._headroom
+
+        def _make_launch_node(
+            self, node_type: NodeType, include_ippr_caps: bool = True
+        ) -> SchedulingNode:
+            cfg = self._node_type_configs[node_type]
+            node = SchedulingNode.from_node_config(
+                cfg,
+                status=SchedulingNodeStatus.TO_LAUNCH,
+                node_kind=NodeKind.WORKER,
+            )
+            if (
+                include_ippr_caps
+                and self._ippr_specs
+                and node_type in self._ippr_specs.groups
+            ):
+                capped = self._launch_resources(cfg, self._ippr_specs)
+                node.update_total_resources(
+                    {"CPU": capped["CPU"], "memory": capped["memory"]}
+                )
+            return node
+
+        def make_replica_nodes(
+            self, node_type: NodeType, include_ippr_caps: bool = True
+        ) -> List[SchedulingNode]:
+            """Create one atomic TO_LAUNCH replica for `node_type`."""
+            cfg = self._node_type_configs[node_type]
+            rc = cfg.replica_config
+            if rc is None:
+                return [self._make_launch_node(node_type, include_ippr_caps)]
+            replica = [
+                self._make_launch_node(node_type, include_ippr_caps)
+                for _ in range(rc.workers_per_replica)
+            ]
+            _assign_planned_slots(
+                replica,
+                cfg,
+                [],
+                self.new_pending_domain(node_type),
+                suppressed_runtime_keys=self._suppressed_runtime_keys.get(node_type),
+            )
+            return replica
+
+        @staticmethod
+        def _multihost_replica_sizes(
+            node_type_configs: Dict[NodeType, NodeTypeConfig],
+        ) -> Dict[NodeType, int]:
+            return {
+                nt: cfg.workers_per_replica
+                for nt, cfg in node_type_configs.items()
+                if cfg.is_multi_worker_replica
+            }
+
+        def get_multihost_replica_sizes(self) -> Dict[NodeType, int]:
+            return self._multihost_replica_sizes(self._node_type_configs)
 
         @classmethod
         def from_schedule_request(
-            cls, req: SchedulingRequest
+            cls,
+            req: SchedulingRequest,
         ) -> "ResourceDemandScheduler.ScheduleContext":
-            """Create a schedule context from a schedule request.
-            It will populate the context with the existing nodes and the available node
-            types from the config.
-
-            Args:
-                req: The scheduling request. The caller should make sure the
-                    request is valid.
-
-            Returns:
-                A schedule context populated from the scheduling request.
-            """
-
+            """Create a schedule context from a schedule request."""
             nodes = []
             node_type_configs = req.node_type_configs
+
+            replica_sizes = cls._multihost_replica_sizes(node_type_configs)
+            draining_domains: Dict[NodeType, Set[str]] = defaultdict(set)
+            draining_prov_reps: Dict[NodeType, Set[str]] = defaultdict(set)
+            omitted_prov_rids: Dict[NodeType, Set[str]] = defaultdict(set)
+            omitted_stopping_cids: Dict[NodeType, Set[str]] = defaultdict(set)
+
+            if replica_sizes:
+                active_nt_cids: Set[Tuple[NodeType, str]] = set()
+                for instance in req.current_instances:
+                    im = instance.im_instance
+                    if (
+                        im is None
+                        or im.node_kind == NodeKind.HEAD
+                        or im.instance_type not in replica_sizes
+                    ):
+                        continue
+                    cid = instance.cloud_instance_id or im.cloud_instance_id
+                    if cid and im.status in ACTIVE_CID_STATUSES:
+                        active_nt_cids.add((im.instance_type, cid))
+
+                for instance in req.current_instances:
+                    im = instance.im_instance
+                    if (
+                        im is None
+                        or im.node_kind == NodeKind.HEAD
+                        or im.instance_type not in replica_sizes
+                    ):
+                        continue
+                    nt = im.instance_type
+                    cfg = node_type_configs[nt]
+                    st = im.status
+                    cid = instance.cloud_instance_id or im.cloud_instance_id
+                    if (
+                        st == Instance.RAY_STOPPED
+                        and cid
+                        and (nt, cid) in active_nt_cids
+                    ):
+                        continue
+                    dom = (
+                        (instance.ray_node.labels or {}).get(cfg.domain_label_key)
+                        if cfg.domain_label_key and instance.ray_node is not None
+                        else None
+                    )
+                    prov_rid = instance.cloud_instance_replica_id
+                    if st == Instance.RAY_STOPPING and not prov_rid:
+                        omitted_stopping_cids[nt].add(cid or f"__iid_{im.instance_id}")
+                    if req.replica_view is None and prov_rid:
+                        if st in (
+                            DRAINING_INSTANCE_STATUSES | TEARDOWN_INSTANCE_STATUSES
+                        ):
+                            draining_prov_reps[nt].add(prov_rid)
+                        if st in (LIVE_CID_STATUSES | DRAINING_INSTANCE_STATUSES):
+                            omitted_prov_rids[nt].add(prov_rid)
+                    if (
+                        st in (DRAINING_INSTANCE_STATUSES | TEARDOWN_INSTANCE_STATUSES)
+                        and dom
+                    ):
+                        draining_domains[nt].add(dom)
 
             # Initialize the scheduling nodes.
             for instance in req.current_instances:
@@ -1238,19 +1673,27 @@ class ResourceDemandScheduler(IResourceScheduler):
                 )
                 if node:
                     nodes.append(node)
+                    # Attach the current IPPR state of the node and its IPPR spec for
+                    # later resizing.
                     if (
                         req.ippr_statuses
                         and req.ippr_specs
                         and instance.cloud_instance_id in req.ippr_statuses
                         and node.node_type in req.ippr_specs.groups
                     ):
-                        # Attach the current IPPR state of the node and its IPPR spec for
-                        # later resizing.
                         node.ippr_spec = req.ippr_specs.groups[node.node_type]
                         node.ippr_status = req.ippr_statuses[instance.cloud_instance_id]
                         if node.ray_node_id:
                             node.ippr_status.raylet_id = node.ray_node_id
 
+            prescan = _ReplicaPreScan(
+                draining_domains={k: set(v) for k, v in draining_domains.items()},
+                draining_prov_reps={k: set(v) for k, v in draining_prov_reps.items()},
+                omitted_prov_rids={k: set(v) for k, v in omitted_prov_rids.items()},
+                omitted_stopping_cnt={
+                    nt: len(cids) for nt, cids in omitted_stopping_cids.items()
+                },
+            )
             return cls(
                 nodes=nodes,
                 node_type_configs=node_type_configs,
@@ -1261,30 +1704,60 @@ class ResourceDemandScheduler(IResourceScheduler):
                 idle_timeout_s=req.idle_timeout_s,
                 pending_idle_timeout_s=req.pending_idle_timeout_s,
                 ippr_specs=req.ippr_specs,
+                replica_view=req.replica_view,
+                prescan=prescan,
+            )
+
+        @staticmethod
+        def _is_canceled_unallocated(node: SchedulingNode) -> bool:
+            return (
+                node.status == SchedulingNodeStatus.TO_TERMINATE
+                and node.im_instance_status in (None, Instance.QUEUED)
+            )
+
+        @staticmethod
+        def _is_doomed_td_requested(
+            node: SchedulingNode,
+            torn_down_lids: Optional[Set[Tuple[NodeType, str]]],
+        ) -> bool:
+            return (
+                torn_down_lids is not None
+                and node.im_instance_status == Instance.REQUESTED
+                and not node.provider_replica_id
+                and (node.node_type, node.launch_request_id or "") in torn_down_lids
             )
 
         @staticmethod
         def _compute_available_node_types(
             nodes: List[SchedulingNode],
             node_type_configs: Dict[NodeType, NodeTypeConfig],
+            missing_slots: Dict[NodeType, int],
+            torn_down_lids: Optional[Set[Tuple[NodeType, str]]] = None,
         ) -> Dict[NodeType, int]:
             """Compute the number of nodes by node types available for launching based on
             the max number of workers in the config.
             Args:
                 nodes: The current existing nodes.
                 node_type_configs: The node type configs.
+                missing_slots: Missing multi-worker replica slots per node type.
+                torn_down_lids: Optional torn-down launch request keys.
             Returns:
                 A dict of node types and the number of nodes available for launching.
             """
             node_type_available: Dict[NodeType, int] = defaultdict(int)
             node_type_existing: Dict[NodeType, int] = defaultdict(int)
             for node in nodes:
+                if ResourceDemandScheduler.ScheduleContext._is_canceled_unallocated(
+                    node
+                ) or ResourceDemandScheduler.ScheduleContext._is_doomed_td_requested(
+                    node, torn_down_lids
+                ):
+                    continue
                 node_type_existing[node.node_type] += 1
+            for nt, gap in missing_slots.items():
+                node_type_existing[nt] += gap
 
-            for (
-                node_type,
-                node_type_config,
-            ) in node_type_configs.items():
+            for node_type, node_type_config in node_type_configs.items():
                 node_type_available[
                     node_type
                 ] = node_type_config.max_worker_nodes - node_type_existing.get(
@@ -1302,13 +1775,20 @@ class ResourceDemandScheduler(IResourceScheduler):
             nodes = copy.deepcopy(self._nodes)
             return nodes
 
+        def peek_nodes(self) -> List[SchedulingNode]:
+            """Return a shallow list snapshot of the context's nodes without deepcopy."""
+            return list(self._nodes)
+
         def get_node_type_available(self) -> Dict[NodeType, int]:
             return copy.deepcopy(self._node_type_available)
 
         def get_cluster_shape(self) -> Dict[NodeType, int]:
             cluster_shape = defaultdict(int)
+            td_lids = self._replica_view.torn_down_lids
             for node in self._nodes:
-                if node.status == SchedulingNodeStatus.TO_TERMINATE:
+                if node.status == SchedulingNodeStatus.TO_TERMINATE or (
+                    self._is_doomed_td_requested(node, td_lids)
+                ):
                     # Skip the nodes that are to be terminated.
                     continue
 
@@ -1346,13 +1826,47 @@ class ResourceDemandScheduler(IResourceScheduler):
         def get_recoverable_resource_availabilities(self) -> Dict[NodeType, float]:
             return copy.deepcopy(self._recoverable_resource_availabilities)
 
-        def update(self, new_nodes: List[SchedulingNode]) -> None:
+        def _refresh_capacity_stats(
+            self, *, recompute_missing_slots: bool = True
+        ) -> None:
+            if recompute_missing_slots:
+                (
+                    self._missing_slots_for_max,
+                    self._missing_slots_for_min,
+                ) = self._compute_missing_replica_slots()
+            td_lids = self._replica_view.torn_down_lids
+            self._node_type_available = self._compute_available_node_types(
+                self._nodes,
+                self._node_type_configs,
+                missing_slots=self._missing_slots_for_max,
+                torn_down_lids=td_lids,
+            )
+            active_nodes = sum(
+                1
+                for n in self._nodes
+                if not (
+                    self._is_canceled_unallocated(n)
+                    or self._is_doomed_td_requested(n, td_lids)
+                )
+            )
+            self._headroom: Optional[int] = (
+                self._max_num_nodes
+                - active_nodes
+                - sum(self._missing_slots_for_max.values())
+                if self._max_num_nodes is not None
+                else None
+            )
+
+        def update(
+            self,
+            new_nodes: List[SchedulingNode],
+            *,
+            recompute_missing_slots: bool = True,
+        ) -> None:
             """Update the context with the new nodes."""
             self._nodes = new_nodes
-
-            # Update the available node types.
-            self._node_type_available = self._compute_available_node_types(
-                self._nodes, self._node_type_configs
+            self._refresh_capacity_stats(
+                recompute_missing_slots=recompute_missing_slots
             )
 
         def get_max_num_nodes(self) -> Optional[int]:
@@ -1366,10 +1880,6 @@ class ResourceDemandScheduler(IResourceScheduler):
             return "ScheduleContext({} nodes, node_type_available={})".format(
                 len(self._nodes), dict(self._node_type_available)
             )
-
-        def get_ippr_specs(self) -> Optional[IPPRSpecs]:
-            """Return typed IPPR specs if present on the scheduling request."""
-            return self._ippr_specs
 
         def get_ippr_requests(self) -> List[IPPRStatus]:
             """Return IPPR actions to perform this iteration.
@@ -1431,7 +1941,7 @@ class ResourceDemandScheduler(IResourceScheduler):
 
         ctx = ResourceDemandScheduler.ScheduleContext.from_schedule_request(request)
 
-        # Enforce outdate nodes.
+        # Enforce outdated nodes.
         ResourceDemandScheduler._terminate_outdated_nodes(ctx)
 
         # Enforce the minimal count of nodes for each worker node type.
@@ -1504,9 +2014,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         ctx: "ResourceDemandScheduler.ScheduleContext",
     ) -> None:
         """Enforce the max number of workers for each node type."""
-
-        # Get all the nodes by type
-        all_nodes = ctx.get_nodes()
+        all_nodes = ctx.peek_nodes()
 
         non_terminating_nodes_by_type = defaultdict(list)
         terminating_nodes = []
@@ -1516,28 +2024,23 @@ class ResourceDemandScheduler(IResourceScheduler):
             else:
                 non_terminating_nodes_by_type[node.node_type].append(node)
 
-        # Step 1. Enforce the max number of workers for each node type.
-        for node_type in non_terminating_nodes_by_type.keys():
-            non_terminate_nodes_of_type = non_terminating_nodes_by_type[node_type]
-            node_config = ctx.get_node_type_configs()[node_type]
-            num_max_nodes_per_type = node_config.max_worker_nodes
-            num_extra_nodes = len(non_terminate_nodes_of_type) - num_max_nodes_per_type
-
-            if num_extra_nodes <= 0:
-                # No extra nodes for this type, continue.
-                continue
-
-            # Terminate the nodes
+        missing_by_type = ctx.get_missing_replica_slots_for_max()
+        for (
+            node_type,
+            non_terminate_nodes_of_type,
+        ) in non_terminating_nodes_by_type.items():
+            limit = ctx.get_node_type_configs()[node_type].max_worker_nodes
             (
                 to_terminate,
                 remained_nodes,
-            ) = ResourceDemandScheduler._select_nodes_to_terminate(
+            ) = ResourceDemandScheduler._terminate_until_within_cap(
+                ctx,
                 non_terminate_nodes_of_type,
-                num_extra_nodes,
+                limit,
+                missing_by_type.get(node_type, 0),
                 TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
-                max_num_nodes_per_type=num_max_nodes_per_type,
+                max_num_nodes_per_type=limit,
             )
-
             non_terminating_nodes_by_type[node_type] = remained_nodes
             terminating_nodes.extend(to_terminate)
 
@@ -1545,7 +2048,6 @@ class ResourceDemandScheduler(IResourceScheduler):
         for nodes in non_terminating_nodes_by_type.values():
             non_terminating_nodes.extend(nodes)
 
-        # Update the context
         assert len(all_nodes) == (
             len(terminating_nodes) + len(non_terminating_nodes)
         ), "The number of nodes should be the same after enforcing max nodes per type."
@@ -1563,7 +2065,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         ctx: "ResourceDemandScheduler.ScheduleContext",
     ) -> None:
         """Enforce the max number of workers for the entire cluster."""
-        all_nodes = ctx.get_nodes()
+        all_nodes = ctx.peek_nodes()
 
         terminating_nodes = []
         non_terminating_nodes = []
@@ -1575,36 +2077,22 @@ class ResourceDemandScheduler(IResourceScheduler):
                 non_terminating_nodes.append(node)
 
         num_max_nodes = ctx.get_max_num_nodes()
-
-        num_to_terminate = (
-            max(len(non_terminating_nodes) - num_max_nodes, 0) if num_max_nodes else 0
-        )
-
-        if num_to_terminate <= 0:
-            # No extra nodes needed to terminate.
+        if not num_max_nodes:
             return
 
-        # Terminate the nodes
+        missing_global = sum(ctx.get_missing_replica_slots_for_max().values())
         (
             to_terminate_nodes,
             non_terminating_nodes,
-        ) = ResourceDemandScheduler._select_nodes_to_terminate(
+        ) = ResourceDemandScheduler._terminate_until_within_cap(
+            ctx,
             non_terminating_nodes,
-            num_to_terminate,
+            num_max_nodes,
+            missing_global,
             TerminationRequest.Cause.MAX_NUM_NODES,
             max_num_nodes=num_max_nodes,
         )
 
-        assert len(to_terminate_nodes) == num_to_terminate, (
-            "Terminating {} nodes, failed to terminate {} nodes to "
-            "satisfy max_num_nodes={}".format(
-                len(to_terminate_nodes),
-                num_to_terminate - len(to_terminate_nodes),
-                num_max_nodes,
-            )
-        )
-
-        # Update the context
         terminating_nodes.extend(to_terminate_nodes)
         assert len(all_nodes) == (
             len(terminating_nodes) + len(non_terminating_nodes)
@@ -1613,57 +2101,87 @@ class ResourceDemandScheduler(IResourceScheduler):
         ctx.update(terminating_nodes + non_terminating_nodes)
 
     @staticmethod
-    def _select_nodes_to_terminate(
+    def _terminate_until_within_cap(
+        ctx: "ResourceDemandScheduler.ScheduleContext",
         nodes: List[SchedulingNode],
-        num_to_terminate: int,
+        limit: int,
+        missing_slots: int,
         cause: TerminationRequest.Cause,
+        *,
         max_num_nodes: Optional[int] = None,
         max_num_nodes_per_type: Optional[int] = None,
     ) -> Tuple[List[SchedulingNode], List[SchedulingNode]]:
-        """Select 'num_to_terminate' of nodes to be terminated
-        from the 'nodes' list. It should never select a head node.
-
-        Args:
-            nodes: The nodes to be terminated.
-            num_to_terminate: The number of nodes to be terminated.
-            cause: The cause of the termination. Should be one of
-                TerminationRequest.Cause.MAX_NUM_NODES or
-                TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE.
-
-            max_num_nodes: The max number of nodes for the entire cluster only
-                used when the cause is TerminationRequest.Cause.MAX_NUM_NODES.
-            max_num_nodes_per_type: The max number of nodes for each node type.
-                Only used when the cause is
-                TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE.
-
-        Returns:
-            A tuple of:
-                - The terminated nodes.
-                - The remained nodes.
-        """
-
-        # Sort the nodes for termination.
-        nodes.sort(key=ResourceDemandScheduler._sort_nodes_for_termination)
-
-        # Remove the head node from the list.
-        head_node = None
-        for i, node in enumerate(nodes):
-            if node.node_kind == NodeKind.HEAD:
-                # Remove the head node from the list.
-                head_node = nodes.pop(i)
-                break
-
-        terminated_nodes, remained_nodes = (
-            nodes[:num_to_terminate],
-            # The head could be None if there's no head node being reported yet
-            # from the ray cluster.
-            nodes[num_to_terminate:] + ([head_node] if head_node else []),
-        )
-
+        """Terminate ordered units from `nodes` until `limit` is satisfied, never
+        selecting a head node."""
         assert cause in [
             TerminationRequest.Cause.MAX_NUM_NODES,
             TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
         ], "Other termination causes don't have to select nodes for termination."
+
+        replica_sizes = ctx.get_multihost_replica_sizes()
+        td_lids = ctx.get_replica_view().torn_down_lids
+        nt_configs = ctx.get_node_type_configs()
+
+        base_real = sum(1 for n in nodes if not ctx._is_doomed_td_requested(n, td_lids))
+        cancelable_rem = sum(
+            1
+            for n in nodes
+            if n.node_kind != NodeKind.HEAD
+            and (
+                n.status == SchedulingNodeStatus.TO_LAUNCH
+                or n.im_instance_status == Instance.QUEUED
+            )
+        )
+
+        def _over_cap() -> bool:
+            if base_real > limit:
+                return True
+            return cancelable_rem > 0 and base_real + missing_slots > limit
+
+        if not _over_cap():
+            return [], nodes
+
+        nodes = [copy.deepcopy(n) for n in nodes]
+        head_node = None
+        worker_nodes = list(nodes)
+        for i, node in enumerate(worker_nodes):
+            if node.node_kind == NodeKind.HEAD:
+                head_node = worker_nodes.pop(i)
+                break
+
+        units = _termination_units(
+            worker_nodes,
+            replica_sizes,
+            nt_configs,
+            sort_key=ResourceDemandScheduler._sort_nodes_for_termination,
+            term_order=ResourceDemandScheduler._PENDING_TERMINATION_ORDER,
+        )
+        terminated_nodes: List[SchedulingNode] = []
+        remained_nodes: List[SchedulingNode] = []
+        for unit in units:
+            if _over_cap():
+                terminated_nodes.extend(unit)
+                for n in unit:
+                    if not ctx._is_doomed_td_requested(n, td_lids):
+                        base_real -= 1
+                    if (
+                        n.status == SchedulingNodeStatus.TO_LAUNCH
+                        or n.im_instance_status == Instance.QUEUED
+                    ):
+                        cancelable_rem -= 1
+            else:
+                remained_nodes.extend(unit)
+        # The head could be None if there's no head node being reported yet
+        # from the ray cluster.
+        if head_node:
+            remained_nodes.append(head_node)
+
+        assert not _over_cap() or all(
+            n.node_kind == NodeKind.HEAD for n in remained_nodes
+        ), (
+            f"Terminated {len(terminated_nodes)} nodes, failed to satisfy "
+            f"{TerminationRequest.Cause.Name(cause)}={limit}"
+        )
 
         for node in terminated_nodes:
             was_to_launch = node.status == SchedulingNodeStatus.TO_LAUNCH
@@ -1689,8 +2207,6 @@ class ResourceDemandScheduler(IResourceScheduler):
                 node.termination_request.max_num_nodes = max_num_nodes
             elif cause == TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE:
                 node.termination_request.max_num_nodes_per_type = max_num_nodes_per_type
-            else:
-                raise ValueError("Unknown termination cause: {}".format(cause))
 
         return terminated_nodes, remained_nodes
 
@@ -1734,38 +2250,34 @@ class ResourceDemandScheduler(IResourceScheduler):
         ctx: "ResourceDemandScheduler.ScheduleContext",
     ) -> None:
         """Enforce the minimal count of nodes for each worker node type."""
-
         # Count the existing nodes by type
         count_by_node_type = ctx.get_cluster_shape()
+        missing_slots = ctx.get_missing_replica_slots_for_min()
+        existing_nodes = ctx.get_nodes()
 
         new_nodes = []
         # Launch new nodes to satisfy min count for each node type.
-        for (
-            node_type,
-            node_type_config,
-        ) in ctx.get_node_type_configs().items():
-            cur_count = count_by_node_type.get(node_type, 0)
+        for node_type, node_type_config in ctx.get_node_type_configs().items():
+            cur_count = count_by_node_type.get(node_type, 0) + missing_slots.get(
+                node_type, 0
+            )
             min_count = node_type_config.min_worker_nodes
             if cur_count < min_count:
+                deficit = min_count - cur_count
                 logger.info(
-                    f"Adding {min_count - cur_count} nodes to satisfy min count for "
+                    f"Adding {deficit} nodes to satisfy min count for "
                     f"node type: {node_type}."
                 )
-                # One node per launch: a list repeating a single node would make every
-                # launch the same object, so cancelling one would cancel them all.
-                new_nodes.extend(
-                    SchedulingNode.from_node_config(
-                        copy.deepcopy(node_type_config),
-                        status=SchedulingNodeStatus.TO_LAUNCH,
-                        node_kind=NodeKind.WORKER,
+                size = node_type_config.workers_per_replica
+                for _ in range((deficit + size - 1) // size):
+                    new_nodes.extend(
+                        ctx.make_replica_nodes(node_type, include_ippr_caps=False)
                     )
-                    for _ in range(min_count - cur_count)
-                )
         # NOTE: we assume the aggregated number of min workers across all node types
         # should not exceed any globally enforced max_num_nodes
 
         # Add the new nodes to the existing nodes and update the context.
-        ctx.update(new_nodes + ctx.get_nodes())
+        ctx.update(new_nodes + existing_nodes, recompute_missing_slots=False)
 
     @staticmethod
     def _enforce_resource_constraints(
@@ -1809,7 +2321,7 @@ class ResourceDemandScheduler(IResourceScheduler):
             # Unable to satisfy the constraint.
             return [constraint]
 
-        ctx.update(scheduled_nodes)
+        ctx.update(scheduled_nodes, recompute_missing_slots=False)
         return []
 
     @staticmethod
@@ -1831,7 +2343,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         )
 
         # Regardless if there's feasible, we will update the context for schedule nodes.
-        ctx.update(nodes)
+        ctx.update(nodes, recompute_missing_slots=False)
 
         return infeasible
 
@@ -2007,16 +2519,41 @@ class ResourceDemandScheduler(IResourceScheduler):
                         }
                     )
 
-        # Pre-filter: skip RAY_RUNNING nodes that definitely cannot fit any
-        # request, avoiding expensive deepcopy + try_schedule in _sched_best_node.
+        # Compute committed multi-host replicas before pre-filtering exhausted_nodes
+        # so full RAY_RUNNING hosts carrying scheduled or GCS-allocated work still
+        # mark their replica committed for remaining siblings via preferred_node_ids.
+        replica_sizes = ctx.get_multihost_replica_sizes()
+        committed_replicas = {
+            (n.node_type, n.replica_id)
+            for n in existing_nodes
+            if n.replica_id is not None
+            and n.node_type in replica_sizes
+            and n.status != SchedulingNodeStatus.TO_TERMINATE
+            and not n.is_draining_replica
+            and (
+                n.get_sched_requests(resource_request_source)
+                or (
+                    resource_request_source == ResourceRequestSource.PENDING_DEMAND
+                    and n.is_running_with_used_resources()
+                )
+            )
+        }
+
+        # Pre-filter: skip TO_TERMINATE, draining multi-worker replicas, and
+        # RAY_RUNNING nodes that definitely cannot fit any request, avoiding
+        # expensive deepcopy + try_schedule in _sched_best_node.
         exhausted_nodes = []
         schedulable_nodes = []
         for node in existing_nodes:
             if (
-                node.im_instance_status == Instance.RAY_RUNNING
-                and not _can_fit_any_request(
-                    node.get_available_resources(resource_request_source),
-                    resource_shapes,
+                node.status == SchedulingNodeStatus.TO_TERMINATE
+                or node.is_draining_replica
+                or (
+                    node.im_instance_status == Instance.RAY_RUNNING
+                    and not _can_fit_any_request(
+                        node.get_available_resources(resource_request_source),
+                        resource_shapes,
+                    )
                 )
             ):
                 exhausted_nodes.append(node)
@@ -2025,6 +2562,8 @@ class ResourceDemandScheduler(IResourceScheduler):
         existing_nodes = schedulable_nodes
 
         def _can_host_more(node: SchedulingNode) -> bool:
+            if not requests_to_sched:
+                return False
             avail = node.get_available_resources(resource_request_source)
             return _can_fit_any_request(avail, resource_shapes) and any(
                 node._schedulable_selector(r, avail) is not None
@@ -2034,6 +2573,18 @@ class ResourceDemandScheduler(IResourceScheduler):
         # Try scheduling resource requests with existing nodes first.
         attempts: Dict[int, _NodeAttempt] = {}
         while len(requests_to_sched) > 0 and len(existing_nodes) > 0:
+            running_node_types = {n.node_type for n in existing_nodes if n.is_running}
+            preferred_node_ids = (
+                {
+                    id(n)
+                    for n in existing_nodes
+                    if n.replica_id is not None
+                    and (n.node_type, n.replica_id) in committed_replicas
+                    and (n.is_running or n.node_type not in running_node_types)
+                }
+                if committed_replicas
+                else None
+            )
             (
                 best_node,
                 requests_to_sched,
@@ -2046,10 +2597,16 @@ class ResourceDemandScheduler(IResourceScheduler):
                 ctx.get_recoverable_resource_availabilities(),
                 shape_keys,
                 attempts,
+                preferred_node_ids=preferred_node_ids,
             )
             if best_node is None:
                 # No existing nodes can schedule any more requests.
                 break
+            if (
+                best_node.replica_id is not None
+                and best_node.node_type in replica_sizes
+            ):
+                committed_replicas.add((best_node.node_type, best_node.replica_id))
 
             # Keep a node that may still host deferred fallback or unconstrained work
             # ahead of identical untouched pending nodes for NodeStateCache.
@@ -2069,7 +2626,12 @@ class ResourceDemandScheduler(IResourceScheduler):
         unresized_ippr = []
 
         for node in existing_nodes:
-            if node.ippr_status is not None and node.ippr_status.can_resize_up():
+            if (
+                node.status != SchedulingNodeStatus.TO_TERMINATE
+                and not node.is_draining_replica
+                and node.ippr_status is not None
+                and node.ippr_status.can_resize_up()
+            ):
                 unresized_ippr.append(node)
             else:
                 target_nodes.append(node)
@@ -2136,45 +2698,36 @@ class ResourceDemandScheduler(IResourceScheduler):
             for node in unresized_ippr
         )
 
-        ippr_specs = ctx.get_ippr_specs()
+        if not requests_to_sched or not any(
+            v > 0 for v in node_type_available.values()
+        ):
+            return target_nodes, requests_to_sched
 
-        def _to_launch_node_with_ippr_caps(node_type: NodeType) -> SchedulingNode:
-            node = SchedulingNode.from_node_config(
-                ctx.get_node_type_configs()[node_type],
-                status=SchedulingNodeStatus.TO_LAUNCH,
-                node_kind=NodeKind.WORKER,
+        headroom = ctx.get_headroom()
+
+        def _can_launch(nt: NodeType, cur_launched: int) -> bool:
+            need = replica_sizes.get(nt, 1)
+            return node_type_available.get(nt, 0) >= need and (
+                headroom is None or cur_launched + need <= headroom
             )
-            # If the new node can be resized, consider its maximum IPPR capacity.
-            if ippr_specs and node_type in ippr_specs.groups:
-                group = ippr_specs.groups[node_type]
-                node.update_total_resources(
-                    {
-                        "CPU": float(
-                            max(group.max_cpu, node.total_resources.get("CPU", 0))
-                        ),
-                        "memory": float(
-                            max(group.max_memory, node.total_resources.get("memory", 0))
-                        ),
-                    }
-                )
-            return node
 
-        # Try scheduling resource requests with new nodes.
-        node_pools = [
-            _to_launch_node_with_ippr_caps(node_type)
-            for node_type, num_available in node_type_available.items()
-            if num_available > 0
-        ]
-        # New nodes that may still host deferred fallback or unconstrained requests.
+        candidate_replicas: Dict[NodeType, List[SchedulingNode]] = {
+            nt: ctx.make_replica_nodes(nt)
+            for nt in node_type_available
+            if _can_launch(nt, 0)
+        }
         launched_nodes: List[SchedulingNode] = []
-        max_num_nodes = ctx.get_max_num_nodes()
+        launched_count = 0
         attempts = {}
 
         while len(requests_to_sched) > 0:
+            fresh_nodes = [
+                n
+                for nt, rep in candidate_replicas.items()
+                if _can_launch(nt, launched_count)
+                for n in rep
+            ]
             num_committed = len(launched_nodes)
-            num_nodes = len(target_nodes) + num_committed
-            can_launch_new = max_num_nodes is None or num_nodes < max_num_nodes
-            fresh_nodes = node_pools if can_launch_new else []
             (
                 best_node,
                 requests_to_sched,
@@ -2190,31 +2743,28 @@ class ResourceDemandScheduler(IResourceScheduler):
                 num_committed=num_committed,
             )
             if best_node is None:
-                if not can_launch_new:
-                    logger.debug(
-                        "Max number of nodes reached: {}, "
-                        "cannot launch more nodes.".format(max_num_nodes)
-                    )
                 break
 
-            picked_committed = num_committed > 0 and (
-                not fresh_nodes or remaining[num_committed - 1] is fresh_nodes[0]
-            )
-            split = num_committed - 1 if picked_committed else num_committed
-            launched_nodes = remaining[:split]
-            if not picked_committed:
-                remaining_fresh = remaining[split:]
-                # Update the node pool if a node with the same node type of the
-                # added node can be launched.
-                node_type_available[best_node.node_type] -= 1
-                if node_type_available[best_node.node_type] > 0:
-                    remaining_fresh.append(
-                        _to_launch_node_with_ippr_caps(best_node.node_type)
-                    )
-                node_pools = remaining_fresh
+            fresh_ids = {id(n) for n in fresh_nodes}
+            launched_nodes = [n for n in remaining if id(n) not in fresh_ids]
+            rem_fresh = {id(n) for n in remaining if id(n) in fresh_ids}
+            if len(rem_fresh) < len(fresh_nodes):
+                picked = next(n for n in fresh_nodes if id(n) not in rem_fresh)
+                nt = picked.node_type
+                for sib in candidate_replicas.pop(nt):
+                    if sib is not picked:
+                        if _can_host_more(sib):
+                            launched_nodes.append(sib)
+                        else:
+                            target_nodes.append(sib)
+                used_size = replica_sizes.get(nt, 1)
+                launched_count += used_size
+                node_type_available[nt] -= used_size
+                if _can_launch(nt, launched_count):
+                    candidate_replicas[nt] = ctx.make_replica_nodes(nt)
 
             if _can_host_more(best_node):
-                launched_nodes.append(best_node)
+                launched_nodes.insert(0, best_node)
             else:
                 target_nodes.append(best_node)
 
@@ -2232,6 +2782,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         shape_keys: Optional[Dict[int, bytes]] = None,
         attempts: Optional[Dict[int, _NodeAttempt]] = None,
         num_committed: int = 0,
+        preferred_node_ids: Optional[Set[int]] = None,
     ) -> Tuple[Optional[SchedulingNode], List[ResourceRequest], List[SchedulingNode]]:
         """Schedule the requests on the best node.
         A simple greedy algorithm is used to schedule the requests:
@@ -2239,12 +2790,16 @@ class ResourceDemandScheduler(IResourceScheduler):
             2. Keep only candidates that scheduled a constrained active label
                selector when any did, then pick the best node by:
                 2.1. Committed capacity (`idx < num_committed`).
-                2.2. UtilizationScore: to maximize resource utilization.
-                2.3. Recoverable Availability: prioritize node types that have
+                2.2. GPU conservation (`score[0]`).
+                2.3. Preferred committed multi-host replica membership
+                (`preferred_node_ids`).
+                2.4. Remaining NodeUtilizationScore components (`score[1:]`):
+                matching resource types, min utilization, and average utilization.
+                2.5. Recoverable Availability: prioritize node types that have
                 never failed or have recovered from failures.
-                2.4. Priority: prioritize node types with higher user-defined
+                2.6. Priority: prioritize node types with higher user-defined
                 priority.
-                2.5. Cloud resource availabilities: prioritize node types with
+                2.7. Cloud resource availabilities: prioritize node types with
                 the most available cloud resources, in order to minimize allocation
                 failures.
             3. Return the node with the highest score.
@@ -2279,6 +2834,10 @@ class ResourceDemandScheduler(IResourceScheduler):
                 capacity (e.g., already-launched nodes or already-resized IPPR pods)
                 preferred over uncommitted candidates after constrained-selector
                 filtering.
+            preferred_node_ids: Optional set of Python object ids for candidate
+                nodes belonging to already-committed multi-host replicas that
+                should be preferred over launching a new replica of the same
+                label-selector tier.
 
         Returns:
             best_node: The best node to schedule the requests.
@@ -2299,7 +2858,13 @@ class ResourceDemandScheduler(IResourceScheduler):
         candidates = [
             (idx, node)
             for idx, node in enumerate(nodes)
-            if not node_cache.was_seen_or_mark(node)
+            if not node_cache.was_seen_or_mark(
+                node,
+                is_preferred=bool(
+                    preferred_node_ids and id(node) in preferred_node_ids
+                ),
+                is_committed=idx < num_committed,
+            )
         ]
 
         dynamic_overlap = _has_dynamic_selector_overlap(requests_by_key.values())
@@ -2393,6 +2958,7 @@ class ResourceDemandScheduler(IResourceScheduler):
                 shape_keys,
                 active_selectors,
                 result.matched,
+                allow_label_restart=dynamic_overlap,
             )
             new_sched = node_copy.get_sched_requests(resource_request_source)[
                 num_sched:
@@ -2433,7 +2999,9 @@ class ResourceDemandScheduler(IResourceScheduler):
             constrained_results or results,
             key=lambda r: (
                 r.idx < num_committed,
-                r.score,
+                r.score[0],
+                bool(preferred_node_ids and id(nodes[r.idx]) in preferred_node_ids),
+                r.score[1:],
                 recoverable_resource_availabilities.get(r.node.node_type, 1.0),
                 r.node.priority,
                 cloud_resource_availabilities.get(r.node.node_type, 1.0),
@@ -2535,19 +3103,34 @@ class ResourceDemandScheduler(IResourceScheduler):
         """
         now_s = time.monotonic()
         nodes = ctx.get_nodes()
+        replica_sizes = ctx.get_multihost_replica_sizes()
+        replicas_by_type = ctx.group_multihost_nodes_by_replica(nodes)
+        active_replicas_by_type: Dict[NodeType, Set[str]] = defaultdict(set)
+        for nt, by_rep in replicas_by_type.items():
+            for rid, r_nodes in by_rep.items():
+                if any(
+                    any(n.sched_requests.values()) or n.is_running_with_used_resources()
+                    for n in r_nodes
+                ):
+                    active_replicas_by_type[nt].add(rid)
+
         unneeded_nodes_by_type: Dict[NodeType, List[SchedulingNode]] = defaultdict(list)
         for node in nodes:
             if (
-                node.status != SchedulingNodeStatus.SCHEDULABLE
-                or node.node_kind == NodeKind.HEAD
-                or node.im_instance_status
-                not in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
-                or any(node.sched_requests.values())
+                node.status == SchedulingNodeStatus.SCHEDULABLE
+                and node.node_kind != NodeKind.HEAD
+                and node.im_instance_status
+                in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
+                and not any(node.sched_requests.values())
+                and not (
+                    node.node_type in replica_sizes
+                    and node.replica_id in active_replicas_by_type[node.node_type]
+                )
             ):
-                continue
-            unneeded_nodes_by_type[node.node_type].append(node)
+                unneeded_nodes_by_type[node.node_type].append(node)
 
         unneeded_since_s: Dict[NodeType, List[float]] = {}
+        node_since_by_key: Dict[Tuple[NodeType, str], float] = {}
         for node_type, unneeded_nodes in unneeded_nodes_by_type.items():
             # Keep the oldest timestamps when the count drops, and start new ones
             # when it grows. A node type without any unneeded pending nodes is
@@ -2556,19 +3139,53 @@ class ResourceDemandScheduler(IResourceScheduler):
             since_s = prev_since_s[: len(unneeded_nodes)]
             since_s += [now_s] * (len(unneeded_nodes) - len(since_s))
             unneeded_since_s[node_type] = since_s
+            size = replica_sizes.get(node_type, 1)
+            by_rep = replicas_by_type[node_type]
+            status_rank = ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES.index
+            known_rep_rank: Dict[Optional[str], int] = {
+                rid: max(
+                    (
+                        status_rank(m.im_instance_status)
+                        for m in rn
+                        if m.im_instance_status
+                        in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
+                    ),
+                    default=0,
+                )
+                for rid, rn in by_rep.items()
+                if rn and all(m.has_runtime_domain for m in rn)
+            }
 
             # Assign the longest durations to the least progressed nodes, which are
             # the cheapest to terminate (e.g. QUEUED ones have no cloud instance).
-            unneeded_nodes.sort(
-                key=lambda n: ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES.index(
-                    n.im_instance_status
+            # For multi-worker types, keep full QUEUED replicas first and group
+            # siblings by replica_id so an entire replica expires together.
+            def _pending_unneeded_sort_key(n: SchedulingNode) -> Tuple:
+                is_full_queued_rep = (
+                    size > 1
+                    and n.replica_id is not None
+                    and len(by_rep.get(n.replica_id, ())) == size
+                    and all(
+                        m.im_instance_status == Instance.QUEUED
+                        for m in by_rep[n.replica_id]
+                    )
                 )
-            )
+                return (
+                    size > 1 and not is_full_queued_rep,
+                    known_rep_rank.get(n.replica_id, status_rank(n.im_instance_status)),
+                    n.replica_id or "" if size > 1 else "",
+                    status_rank(n.im_instance_status),
+                )
+
+            unneeded_nodes.sort(key=_pending_unneeded_sort_key)
             for node, node_since_s in zip(unneeded_nodes, since_s):
+                if node.im_instance_id:
+                    node_since_by_key[(node_type, node.im_instance_id)] = node_since_s
                 node.idle_duration_ms = int((now_s - node_since_s) * 1000)
 
         self._pending_unneeded_since_s = unneeded_since_s
-        ctx.update(nodes)
+        self._pending_node_since_s = node_since_by_key
+        ctx.update(nodes, recompute_missing_slots=False)
 
     def _release_terminated_pending_nodes_idle_duration(
         self,
@@ -2587,19 +3204,47 @@ class ResourceDemandScheduler(IResourceScheduler):
         Args:
             ctx: The schedule context, after idle termination is enforced.
         """
-        for node in ctx.get_nodes():
+        for node in ctx.peek_nodes():
             if (
-                node.termination_request is None
-                or node.termination_request.cause != TerminationRequest.Cause.IDLE
-                or node.im_instance_status
-                not in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
+                node.termination_request is not None
+                and node.termination_request.cause == TerminationRequest.Cause.IDLE
+                and node.im_instance_status
+                in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
             ):
-                continue
-            # Idle termination visits the longest idle nodes first, so the ones
-            # terminated always hold the oldest timestamps of their type.
-            since_s = self._pending_unneeded_since_s.get(node.node_type)
-            if since_s:
-                since_s.pop(0)
+                since_s = self._pending_unneeded_since_s.get(node.node_type)
+                node_since = self._pending_node_since_s.pop(
+                    (node.node_type, node.im_instance_id or ""), None
+                )
+                if since_s and node_since is not None and node_since in since_s:
+                    since_s.remove(node_since)
+
+    @staticmethod
+    def _idle_timeout_for_node(
+        node: SchedulingNode,
+        ctx: "ResourceDemandScheduler.ScheduleContext",
+        node_type_configs: Dict[NodeType, NodeTypeConfig],
+    ) -> Optional[float]:
+        """Return `node`'s expired idle timeout in seconds, or None if not eligible."""
+        if (
+            node.status != SchedulingNodeStatus.SCHEDULABLE
+            or node.node_kind == NodeKind.HEAD
+            or any(node.sched_requests.values())
+        ):
+            return None
+        if (
+            node.im_instance_status
+            in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
+        ):
+            timeout_s = ctx.get_pending_idle_timeout_s()
+        else:
+            timeout_s = ctx.effective_idle_timeout_s(
+                node_type_configs.get(node.node_type)
+            )
+        return (
+            timeout_s
+            if timeout_s is not None and node.idle_duration_ms > timeout_s * 1000
+            else None
+        )
 
     @staticmethod
     def _enforce_idle_termination(
@@ -2608,105 +3253,141 @@ class ResourceDemandScheduler(IResourceScheduler):
         """Enforce the idle termination for the nodes that are not needed by the cluster
         resource constraints and idle for too long.
 
+        Multi-worker replica node types terminate only as whole idle replicas.
+
         Args:
             ctx: The schedule context.
         """
-        count_by_node_type = ctx.get_cluster_shape()
         node_type_configs = ctx.get_node_type_configs()
+        count_by_node_type = ctx.get_cluster_shape()
+        replica_sizes = ctx.get_multihost_replica_sizes()
+        missing_for_min = ctx.get_missing_replica_slots_for_min()
         terminate_nodes_by_type: Dict[NodeType, int] = defaultdict(int)
-
+        terminate_non_queued_by_type: Dict[NodeType, int] = defaultdict(int)
         nodes = ctx.get_nodes()
-        s_to_ms = 1000
-        # Visit the nodes in termination preference order, i.e. pending nodes and
-        # nodes idle for longer first, so that the nodes kept for min_worker_nodes
-        # are the most useful ones.
-        for node in sorted(
-            nodes, key=ResourceDemandScheduler._sort_nodes_for_termination
-        ):
-            if node.status != SchedulingNodeStatus.SCHEDULABLE:
-                # We don't need to care about the non-running nodes.
-                continue
-
-            if node.node_kind == NodeKind.HEAD:
-                # The head node is not subject to idle termination.
-                continue
-
-            node_type = node.node_type
-            if (
-                node.im_instance_status
-                in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
-            ):
-                # Pending nodes have their own idle timeout.
-                idle_timeout_s = ctx.get_pending_idle_timeout_s()
-            else:
-                idle_timeout_s = ctx.get_idle_timeout_s()
-                # Override the scheduler idle_timeout_s if set for this node_type.
-                if node_type in node_type_configs:
-                    if node_type_configs[node_type].idle_timeout_s is not None:
-                        idle_timeout_s = node_type_configs[node_type].idle_timeout_s
-            if idle_timeout_s is None:
-                # No idle timeout is set, skip the idle termination.
-                continue
-
-            if node.idle_duration_ms <= idle_timeout_s * s_to_ms:
-                # The node is not idle for too long, skip it.
-                continue
-
-            if node.sched_requests[ResourceRequestSource.PENDING_DEMAND]:
-                # The node is needed by the pending requests.
-                # Skip it.
-                logger.debug(
-                    "Node {} (idle for {} secs) is needed by the pending requests, "
-                    "skip idle termination.".format(
-                        node.ray_node_id, node.idle_duration_ms / s_to_ms
-                    )
-                )
-                continue
-
-            if node.sched_requests[ResourceRequestSource.CLUSTER_RESOURCE_CONSTRAINT]:
-                # The node is needed by the resource constraints.
-                # Skip it.
-                logger.debug(
-                    "Node {} (idle for {} secs) is needed by the cluster resource "
-                    "constraints, skip idle termination.".format(
-                        node.ray_node_id, node.idle_duration_ms / s_to_ms
-                    )
-                )
-                continue
-
-            # Honor the min_worker_nodes setting for the node type.
-            min_count = 0
-            if node_type in node_type_configs:
-                min_count = node_type_configs[node_type].min_worker_nodes
-            if (
-                count_by_node_type.get(node_type, 0)
-                - terminate_nodes_by_type[node_type]
-                <= min_count
-            ):
-                logger.info(
-                    "Node {} (idle for {} secs) belongs to node_type {} and is "
-                    "required by min_worker_nodes, skipping idle termination.".format(
-                        node.ray_node_id, node.idle_duration_ms / s_to_ms, node_type
-                    )
-                )
-                continue
-
-            terminate_nodes_by_type[node.node_type] += 1
-            # The node is idle for too long, terminate it.
-            node.status = SchedulingNodeStatus.TO_TERMINATE
-            node.termination_request = TerminationRequest(
-                id=str(uuid.uuid4()),
-                instance_id=node.im_instance_id,
-                ray_node_id=node.ray_node_id,
-                cause=TerminationRequest.Cause.IDLE,
-                instance_type=node.node_type,
-                instance_status=node.im_instance_status,
-                idle_duration_ms=node.idle_duration_ms,
-                details=(
-                    f"{'idle' if node.ray_node_id else 'pending and not needed'} "
-                    f"for {node.idle_duration_ms/s_to_ms} secs > "
-                    f"timeout={idle_timeout_s} secs"
-                ),
+        non_queued_count_by_type: Counter = Counter(
+            n.node_type
+            for n in nodes
+            if n.node_kind != NodeKind.HEAD
+            and n.status == SchedulingNodeStatus.SCHEDULABLE
+            and n.im_instance_status != Instance.QUEUED
+        )
+        for nt, gap in missing_for_min.items():
+            count_by_node_type[nt] += gap
+            non_queued_count_by_type[nt] += gap
+        # Nodes whose Ray stop is requested or whose multi-worker replica is
+        # draining are leaving, so they must not count toward min_worker_nodes
+        # when choosing additional replicas to idle terminate.
+        for n in nodes:
+            if n.status == SchedulingNodeStatus.SCHEDULABLE and n.is_leaving:
+                count_by_node_type[n.node_type] -= 1
+                if (
+                    n.node_kind != NodeKind.HEAD
+                    and n.im_instance_status != Instance.QUEUED
+                ):
+                    non_queued_count_by_type[n.node_type] -= 1
+        idle_timeouts: Dict[int, float] = {}
+        for n in nodes:
+            t = ResourceDemandScheduler._idle_timeout_for_node(
+                n, ctx, node_type_configs
             )
+            if t is not None:
+                idle_timeouts[id(n)] = t
+
+        replica_nodes_by_type = ctx.group_multihost_nodes_by_replica(
+            nodes, include_unassigned=True
+        )
+
+        units: List[List[SchedulingNode]] = []
+        replicas_by_type = ctx.get_replicas_by_type()
+        per_type_state = [
+            _collect_multihost_idle_state(
+                node_type_configs[node_type],
+                size,
+                replica_nodes_by_type.get(node_type, {}),
+                replicas_by_type.get(node_type, {}),
+                idle_timeouts,
+            )
+            for node_type, size in replica_sizes.items()
+        ]
+
+        for n in nodes:
+            if n.node_type not in replica_sizes and id(n) in idle_timeouts:
+                units.append([n])
+
+        for state in per_type_state:
+            _emit_multihost_idle_units(
+                state,
+                replicas_by_type.get(state.cfg.name, {}),
+                idle_timeouts,
+                units,
+                sort_key=ResourceDemandScheduler._sort_nodes_for_termination,
+            )
+
+        def _idle_unit_sort_key(
+            u: List[SchedulingNode],
+        ) -> Tuple[bool, bool, int, int]:
+            size = replica_sizes.get(u[0].node_type, 1)
+            is_degraded = len(u) % size != 0
+            return (
+                any(bool(n.ray_node_id) for n in u),
+                not is_degraded,
+                -min(n.idle_duration_ms for n in u),
+                -min(n.progress_rank for n in u),
+            )
+
+        units.sort(key=_idle_unit_sort_key)
+        for unit in units:
+            nt = unit[0].node_type
+            cfg = node_type_configs.get(nt)
+            min_count = cfg.min_worker_nodes if cfg is not None else 0
+            non_queued = sum(
+                n.node_kind != NodeKind.HEAD
+                and n.status == SchedulingNodeStatus.SCHEDULABLE
+                and n.im_instance_status != Instance.QUEUED
+                for n in unit
+            )
+            unit_missing = (
+                max(0, replica_sizes[nt] - len(unit))
+                if nt in replica_sizes and any(n.provider_replica_id for n in unit)
+                else 0
+            )
+            unit_weight = len(unit) + unit_missing
+            nq_weight = non_queued + unit_missing
+            rem = count_by_node_type.get(nt, 0) - terminate_nodes_by_type[nt]
+            nq_rem = non_queued_count_by_type[nt] - terminate_non_queued_by_type[nt]
+            if rem - unit_weight < min_count or (
+                nq_weight > 0 and nq_rem - nq_weight < min_count
+            ):
+                for node in unit:
+                    logger.info(
+                        "Node {} (idle for {} secs) belongs to node_type {} and is "
+                        "required by min_worker_nodes, skipping idle termination.".format(
+                            node.ray_node_id, node.idle_duration_ms / 1000, nt
+                        )
+                    )
+                continue
+
+            terminate_nodes_by_type[nt] += unit_weight
+            terminate_non_queued_by_type[nt] += nq_weight
+            for node in sorted(
+                unit, key=ResourceDemandScheduler._sort_nodes_for_termination
+            ):
+                node.status = SchedulingNodeStatus.TO_TERMINATE
+                timeout_s = idle_timeouts[id(node)]
+                node.termination_request = TerminationRequest(
+                    id=str(uuid.uuid4()),
+                    instance_id=node.im_instance_id,
+                    ray_node_id=node.ray_node_id,
+                    cause=TerminationRequest.Cause.IDLE,
+                    instance_type=node.node_type,
+                    instance_status=node.im_instance_status,
+                    idle_duration_ms=node.idle_duration_ms,
+                    details=(
+                        f"{'idle' if node.ray_node_id else 'pending and not needed'} "
+                        f"for {node.idle_duration_ms / 1000} secs > "
+                        f"timeout={timeout_s} secs"
+                    ),
+                )
 
         ctx.update(nodes)
