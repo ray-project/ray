@@ -114,6 +114,12 @@ sudo mkdir -p /var/run/sshd
 # Configure ssh port
 echo Port $SSH_PORT | sudo tee -a /etc/ssh/sshd_config
 
+# EFA installer >= 1.50.0 ships libfabric >= 2.6.0amzn1.0. Older libfabric reports a
+# same-host GPU-to-GPU read complete before the CUDA copy has finished, so a NIXL
+# (Ray Direct Transport) read can return stale bytes:
+# https://github.com/ai-dynamo/nixl/issues/2838
+# AWS_OFI_NCCL_VERSION follows the libnccl-ofi version that the same installer ships.
+EFA_INSTALLER_ARGS=(--yes --skip-kmod)
 if [[ ! -d /usr/local/cuda ]]; then
     EFA_VERSION="1.51.0"
     GDRCOPY_VERSION=""
@@ -123,13 +129,15 @@ elif [[ -d "/usr/local/cuda-11" ]]; then
     GDRCOPY_VERSION="2.4"
     AWS_OFI_NCCL_VERSION="1.7.3-aws"
 elif [[ -d "/usr/local/cuda-12" ]]; then
-    EFA_VERSION="1.42.0"
+    EFA_VERSION="1.52.0"
     GDRCOPY_VERSION="2.5"
-    AWS_OFI_NCCL_VERSION="1.15.0"
+    AWS_OFI_NCCL_VERSION="1.23.0"
+    EFA_INSTALLER_ARGS+=(--disable-ngc)
 elif [[ -d "/usr/local/cuda-13" ]]; then
-    EFA_VERSION="1.42.0"
+    EFA_VERSION="1.52.0"
     GDRCOPY_VERSION="2.5.1"
-    AWS_OFI_NCCL_VERSION="1.18.0"
+    AWS_OFI_NCCL_VERSION="1.23.0"
+    EFA_INSTALLER_ARGS+=(--disable-ngc)
 else
     echo "Unsupported CUDA major version"
     exit 1
@@ -142,7 +150,10 @@ gpg --fingerprint </tmp/aws-efa-installer.key
 wget -q "https://efa-installer.amazonaws.com/aws-efa-installer-${EFA_VERSION}.tar.gz.sig" -O "/tmp/aws-efa-installer-${EFA_VERSION}.tar.gz.sig"
 gpg --verify "/tmp/aws-efa-installer-${EFA_VERSION}.tar.gz.sig"
 tar -xzf "/tmp/aws-efa-installer-${EFA_VERSION}.tar.gz" -C /tmp
-(cd /tmp/aws-efa-installer; sudo bash efa_installer.sh --yes --skip-kmod)
+# --disable-ngc: installer >= 1.50.0 detects an NVIDIA CUDA base image as an NGC container
+# and then installs libnccl-ofi-ngc instead of libnccl-ofi. This build compiles aws-ofi-nccl
+# from source below, so keep the package set of the older installers.
+(cd /tmp/aws-efa-installer; sudo bash efa_installer.sh "${EFA_INSTALLER_ARGS[@]}")
 rm -rf "/tmp/aws-efa-installer-${EFA_VERSION}.tar.gz" /tmp/aws-efa-installer.key /tmp/aws-efa-installer
 
 # Install GDRCopy
