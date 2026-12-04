@@ -83,6 +83,9 @@ class MetadataFetcher(ABC):
         """Hand the operator's deferred pairs off for processing, and record
         any end-of-stream/failed tasks whose completion is postponed."""
 
+    def wait_for_results(self, timeout: float) -> None:
+        """Block until the fetch thread publishes results or ``timeout``."""
+
     def emit_ready(self) -> List[Tuple[DataOpTask, BaseException]]:
         """Emit the deferred pairs whose metadata is ready. Returns
         ``(task, exception)`` for each block-level fetch failure, for the
@@ -217,6 +220,7 @@ class ThreadedMetadataFetcher(MetadataFetcher):
         # fetch thread -> executor: meta_ref -> bytes (or captured Exception).
         self._results: Dict["ray.ObjectRef", Any] = {}
         self._results_lock = threading.Lock()
+        self._published = threading.Event()
 
         # Unexpected failures of the background fetch thread.
         self._thread_failure: Optional[Exception] = None
@@ -325,10 +329,19 @@ class ThreadedMetadataFetcher(MetadataFetcher):
             for d in deferred:
                 d.task.add_pending_metadata_ref()
                 fifo.append(d)
+            self._published.clear()
             self._request_q.put([d.meta_ref for d in deferred])
         for task in tasks:
             if task.is_drained():
                 self._drained_tasks.add(task)
+
+    def has_pairs_in_flight(self) -> bool:
+        """Whether a submitted pair is still waiting to be emitted."""
+        return any(self._fifos.values())
+
+    def wait_for_results(self, timeout: float) -> None:
+        if self.has_pairs_in_flight():
+            self._published.wait(timeout)
 
     def emit_ready(self) -> List[Tuple[DataOpTask, BaseException]]:
         """Emit whatever's ready, in per-op order. Must run on the executor
@@ -506,6 +519,7 @@ class ThreadedMetadataFetcher(MetadataFetcher):
         if results:
             with self._results_lock:
                 self._results.update(results)
+            self._published.set()
             if self._on_results is not None:
                 self._on_results()
         return not_ready + retry
