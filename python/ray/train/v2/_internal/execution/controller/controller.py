@@ -53,6 +53,7 @@ from ray.train.v2._internal.execution.checkpoint.validation_manager import (
 from ray.train.v2._internal.execution.context import TrainRunContext
 from ray.train.v2._internal.execution.controller.state import (
     AbortedState,
+    DrainingCheckpointsState,
     ErroredState,
     FinishedState,
     InitializingState,
@@ -413,7 +414,10 @@ class TrainController:
         controller_state: TrainControllerState,
         training_failed_error: TrainingFailedError,
     ) -> TrainControllerState:
-        if isinstance(controller_state, (RunningState, PreemptingState)):
+        if isinstance(
+            controller_state,
+            (RunningState, PreemptingState, DrainingCheckpointsState),
+        ):
             return RestartingState(training_failed_error=training_failed_error)
         elif isinstance(controller_state, SchedulingState):
             return ReschedulingState(training_failed_error=training_failed_error)
@@ -499,26 +503,19 @@ class TrainController:
         self._latest_poll_time = time_monotonic()
         return status
 
-    async def _wait_for_pending_checkpoint_uploads(
+    def _handle_worker_group_failure(
         self, worker_group_status: WorkerGroupPollStatus
-    ) -> WorkerGroupPollStatus:
-        """Keep polling a failed worker group until its async checkpoint
-        uploads finish, up to `RAY_TRAIN_CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S`.
+    ) -> TrainControllerLoopIterationResult:
+        """Handle the worker errors in a poll status, first moving to
+        `DrainingCheckpointsState` if async checkpoint uploads are in flight.
 
         A checkpoint is registered only once every rank has reported it. If one
         rank fails while another's upload is in flight, acting at once drops
         that checkpoint and the retry resumes from an older one.
 
-        Doesn't wait once a worker has died or hung, since that checkpoint can
-        no longer complete, or for replica-group runs, whose surviving groups
-        keep checkpointing.
-
-        Args:
-            worker_group_status: The poll status that showed the failure.
-
-        Returns:
-            The latest poll status, whose errors are used for the failure
-            decision. If a later poll shows no errors, the given status.
+        Doesn't wait if a worker has died or hung, since that checkpoint can no
+        longer complete, or for replica-group runs, whose surviving groups keep
+        checkpointing.
         """
         if (
             self._manages_replica_groups
@@ -526,35 +523,62 @@ class TrainController:
             or not worker_group_status.has_pending_checkpoint_uploads
             or worker_group_status.has_dead_worker
         ):
-            return worker_group_status
+            return self._execute_worker_group_failure(worker_group_status)
 
         logger.info(
             "A worker failed while checkpoint uploads were still in progress. "
             "Waiting up to %.0fs for them to finish before handling the failure.",
             self._checkpoint_upload_drain_timeout_s,
         )
-        deadline = time_monotonic() + self._checkpoint_upload_drain_timeout_s
-        latest_status = worker_group_status
-        while (
-            latest_status.has_pending_checkpoint_uploads
-            and not latest_status.has_dead_worker
-            and time_monotonic() < deadline
-        ):
-            latest_status = await self._poll_workers()
+        return TrainControllerLoopIterationResult(
+            run_attempt_id=self._get_run_attempt_id(),
+            previous_state=self.get_state(),
+            next_state=DrainingCheckpointsState(
+                worker_group_status=worker_group_status,
+                deadline_s=time_monotonic() + self._checkpoint_upload_drain_timeout_s,
+            ),
+        )
 
-        if latest_status.has_dead_worker:
+    def _execute_worker_group_failure(
+        self, worker_group_status: WorkerGroupPollStatus
+    ) -> TrainControllerLoopIterationResult:
+        """Ask the failure policy what to do about the worker errors, and do it."""
+        worker_group_error = worker_group_status.get_worker_group_error()
+        failure_decision = self._failure_policy.make_decision(
+            training_failed_error=worker_group_error,
+        )
+        return self._execute_failure_decision(
+            failure_decision, training_failed_error=worker_group_error
+        )
+
+    async def _handle_draining_checkpoints_state(
+        self, controller_state: DrainingCheckpointsState
+    ) -> TrainControllerLoopIterationResult:
+        worker_group_status: WorkerGroupPollStatus = await self._poll_workers()
+
+        if worker_group_status.has_dead_worker:
             logger.info(
                 "A worker died while waiting for checkpoint uploads. Handling the "
                 "failure without waiting for the rest."
             )
-        elif latest_status.has_pending_checkpoint_uploads:
+        elif worker_group_status.has_pending_checkpoint_uploads:
+            if time_monotonic() < controller_state.deadline_s:
+                return TrainControllerLoopIterationResult(
+                    run_attempt_id=self._get_run_attempt_id(),
+                    previous_state=controller_state,
+                    next_state=controller_state,
+                )
             logger.warning(
                 "Checkpoint uploads were still in progress after %.0fs. Handling "
                 "the worker failure without them. Set %s to wait longer.",
                 self._checkpoint_upload_drain_timeout_s,
                 CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR,
             )
-        return latest_status if latest_status.errors else worker_group_status
+
+        # Prefer the latest errors, e.g. a worker that died while waiting.
+        if not worker_group_status.errors:
+            worker_group_status = controller_state.worker_group_status
+        return self._execute_worker_group_failure(worker_group_status)
 
     def _start_worker_group(self, num_workers: int, resources_per_worker: dict) -> None:
         """Start the worker group and launch the train function.
@@ -805,16 +829,7 @@ class TrainController:
                 )
 
             if worker_group_status.errors:
-                worker_group_status = await self._wait_for_pending_checkpoint_uploads(
-                    worker_group_status
-                )
-                worker_group_error = worker_group_status.get_worker_group_error()
-                failure_decision = self._failure_policy.make_decision(
-                    training_failed_error=worker_group_error,
-                )
-                return self._execute_failure_decision(
-                    failure_decision, training_failed_error=worker_group_error
-                )
+                return self._handle_worker_group_failure(worker_group_status)
 
             if self._health_manager is not None:
                 health_decision = self._health_manager.evaluate(
@@ -848,6 +863,8 @@ class TrainController:
             )
         elif isinstance(controller_state, PreemptingState):
             return await self._handle_preempting_state(controller_state)
+        elif isinstance(controller_state, DrainingCheckpointsState):
+            return await self._handle_draining_checkpoints_state(controller_state)
         elif isinstance(controller_state, ResizingState):
             return TrainControllerLoopIterationResult(
                 run_attempt_id=self._get_run_attempt_id(),
@@ -1039,16 +1056,7 @@ class TrainController:
             worker_group_status.errors
             and not worker_group_status.has_preempted_worker()
         ):
-            worker_group_status = await self._wait_for_pending_checkpoint_uploads(
-                worker_group_status
-            )
-            worker_group_error = worker_group_status.get_worker_group_error()
-            failure_decision = self._failure_policy.make_decision(
-                training_failed_error=worker_group_error,
-            )
-            return self._execute_failure_decision(
-                failure_decision, training_failed_error=worker_group_error
-            )
+            return self._handle_worker_group_failure(worker_group_status)
 
         # Merge any new preemption info so the info covers every preempted node.
         new_preemption_info = worker_group_status.get_preemption_info()

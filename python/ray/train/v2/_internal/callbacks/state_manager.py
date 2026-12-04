@@ -13,6 +13,7 @@ from ray.train.v2._internal.execution.callback import (
 from ray.train.v2._internal.execution.context import TrainRunContext
 from ray.train.v2._internal.execution.controller.state import (
     AbortedState,
+    DrainingCheckpointsState,
     ErroredState,
     FinishedState,
     PreemptingState,
@@ -163,8 +164,8 @@ class StateManagerCallback(ControllerCallback, WorkerGroupCallback):
             # substate of RunningState
             pass
 
-        elif isinstance(current_state, PreemptingState):
-            # substate of RunningState; the run keeps reporting as
+        elif isinstance(current_state, (PreemptingState, DrainingCheckpointsState)):
+            # substates of RunningState; the run keeps reporting as
             # running until it transitions to RestartingState or ShuttingDownState.
             pass
 

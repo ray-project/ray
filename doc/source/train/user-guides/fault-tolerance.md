@@ -58,6 +58,10 @@ The following example shows a complete PyTorch training script with worker fault
 
 Ray Train populates {func}`ray.train.get_checkpoint() <ray.train.get_checkpoint>` with the latest available {ref}`checkpoint reported to Ray Train <train-checkpointing>`. The {class}`~ray.train.Checkpoint` object that this method returns has the {meth}`~ray.train.Checkpoint.as_directory` and {meth}`~ray.train.Checkpoint.to_directory` methods, which download the checkpoint from the {class}`RunConfig(storage_path) <ray.train.RunConfig>` to local disk.
 
+A checkpoint counts as reported only after every worker reports it. With {ref}`asynchronous checkpoint uploading <train-checkpoint-upload-mode-async>`, a worker reports its checkpoint when the upload finishes, so a worker can fail while another worker's upload is still in progress. In that case, Ray Train waits up to 60 seconds for the uploads in progress to finish before it restarts the workers, and the restarted workers resume from that checkpoint. To change the wait, set the `RAY_TRAIN_CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S` environment variable, in seconds. Set it to `0` to restart without waiting.
+
+Ray Train doesn't wait if a worker process has died or stopped responding. The restarted workers then resume from the latest checkpoint that every worker reported before the failure.
+
 :::{note}
 {meth}`~ray.train.Checkpoint.as_directory` and {meth}`~ray.train.Checkpoint.to_directory` download the checkpoint only once per node, even if the node runs multiple workers. The workers share the same checkpoint directory on local disk.
 :::

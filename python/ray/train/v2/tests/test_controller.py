@@ -1,4 +1,5 @@
 import asyncio
+import time
 from unittest.mock import create_autospec
 
 import pytest
@@ -21,6 +22,7 @@ from ray.train.v2._internal.execution.context import TrainRunContext
 from ray.train.v2._internal.execution.controller import TrainController
 from ray.train.v2._internal.execution.controller.state import (
     AbortedState,
+    DrainingCheckpointsState,
     ErroredState,
     FinishedState,
     InitializingState,
@@ -218,8 +220,8 @@ async def test_failure_handling():
 async def test_failure_waits_for_pending_checkpoint_uploads(
     monkeypatch, drain_timeout_s, polls_until_uploaded, expected_polls
 ):
-    """After a worker fails, the controller polls until in-flight async
-    uploads finish, up to the drain timeout."""
+    """After a worker fails, the controller stays in `DrainingCheckpointsState`
+    until in-flight async uploads finish, up to the drain timeout."""
     monkeypatch.setenv(CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR, drain_timeout_s)
     scaling_policy = MockScalingPolicy(scaling_config=ScalingConfig())
     failure_policy = MockFailurePolicy(failure_config=None)
@@ -248,7 +250,7 @@ async def test_failure_waits_for_pending_checkpoint_uploads(
     monkeypatch.setattr(worker_group, "poll_status", counting_poll_status)
 
     failure_policy.queue_decision(FailureDecision.RETRY)
-    await controller._run_control_loop_iteration()
+    await _run_until_drained(controller)
     assert isinstance(controller.get_state(), RestartingState)
     if expected_polls is not None:
         assert num_polls == expected_polls
@@ -316,13 +318,72 @@ async def test_failure_skips_checkpoint_upload_wait_for_dead_workers(
     monkeypatch.setattr(worker_group, "poll_status", counting_poll_status)
 
     failure_policy.queue_decision(FailureDecision.RETRY)
-    await controller._run_control_loop_iteration()
+    await _run_until_drained(controller)
     assert isinstance(controller.get_state(), RestartingState)
     if expected_polls is not None:
         assert num_polls == expected_polls
     else:
         # Kept polling until the 0.5s timeout.
         assert num_polls > 3
+
+
+@pytest.mark.parametrize("entry", ["running", "preempting", "replica_groups"])
+@pytest.mark.asyncio
+async def test_draining_checkpoints_state_transitions(monkeypatch, entry):
+    """A worker failure with an upload in flight moves to
+    `DrainingCheckpointsState` from `RunningState` or `PreemptingState`, and
+    stays there until the upload finishes. Replica-group runs skip it."""
+    monkeypatch.setenv(CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR, "60")
+    scaling_policy = MockScalingPolicy(scaling_config=ScalingConfig())
+    failure_policy = MockFailurePolicy(failure_config=None)
+    backend_config = (
+        _MockReplicaGroupBackendConfig() if entry == "replica_groups" else None
+    )
+    controller = TrainController(
+        train_fn_ref=DummyObjectRefWrapper(lambda: None),
+        train_run_context=(
+            create_dummy_run_context(backend_config=backend_config)
+            if backend_config
+            else create_dummy_run_context()
+        ),
+        scaling_policy=scaling_policy,
+        failure_policy=failure_policy,
+    )
+    await _advance_to_running(controller, scaling_policy, num_workers=2)
+    worker_group = controller.get_worker_group()
+
+    if entry == "preempting":
+        info = PreemptionInfo(deadline_ms=None, preempted_node_to_ranks={"n": [1]})
+        worker_group.preempt_worker(1, info)
+        await controller._run_control_loop_iteration()
+        assert isinstance(controller.get_state(), PreemptingState)
+
+    worker_group.error_worker(0)
+    worker_group._worker_statuses[1].num_pending_checkpoint_uploads = 1
+    failure_policy.queue_decision(FailureDecision.RETRY)
+
+    await controller._run_control_loop_iteration()
+    if entry == "replica_groups":
+        assert isinstance(controller.get_state(), RestartingState)
+        return
+    assert isinstance(controller.get_state(), DrainingCheckpointsState)
+
+    await controller._run_control_loop_iteration()
+    assert isinstance(controller.get_state(), DrainingCheckpointsState)
+
+    worker_group._worker_statuses[1].num_pending_checkpoint_uploads = 0
+    await controller._run_control_loop_iteration()
+    assert isinstance(controller.get_state(), RestartingState)
+
+
+async def _run_until_drained(controller, timeout_s=30):
+    """Step the controller out of the failed `RunningState` and through any
+    `DrainingCheckpointsState`."""
+    deadline = time.monotonic() + timeout_s
+    await controller._run_control_loop_iteration()
+    while isinstance(controller.get_state(), DrainingCheckpointsState):
+        assert time.monotonic() < deadline, "Never left DrainingCheckpointsState."
+        await controller._run_control_loop_iteration()
 
 
 async def _advance_to_running(controller, scaling_policy, num_workers):

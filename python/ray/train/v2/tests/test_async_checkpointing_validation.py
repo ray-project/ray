@@ -1199,20 +1199,23 @@ def test_report_checkpoint_upload_fn(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "slow_upload_rank",
+    "slow_upload_rank, validate",
     [
-        1,  # Another rank's upload is in flight when rank 0 fails.
-        0,  # The failed rank's own upload is in flight.
+        (1, False),  # Another rank's upload is in flight when rank 0 fails.
+        (0, False),  # The failed rank's own upload is in flight.
+        (1, True),  # The checkpoint registered during the wait is validated.
     ],
 )
-def test_async_checkpoint_survives_failure_during_upload(tmp_path, slow_upload_rank):
+def test_async_checkpoint_survives_failure_during_upload(
+    tmp_path, slow_upload_rank, validate
+):
     """The retry resumes from a checkpoint whose async upload on one rank
     finished only after rank 0 failed.
 
     The controller registers a checkpoint once every rank has reported it. Rank
     0 raises right after reporting, while the slow rank's report arrives a few
     controller polls later. The controller must wait for it rather than restart
-    at once and lose the checkpoint.
+    at once and lose the checkpoint, and must still validate it.
     """
     signal_actor = create_remote_signal_actor(ray).remote()
     first_attempt_marker = tmp_path / "first_attempt_failed"
@@ -1244,6 +1247,7 @@ def test_async_checkpoint_survives_failure_during_upload(tmp_path, slow_upload_r
                 checkpoint_upload_mode=CheckpointUploadMode.ASYNC,
                 checkpoint_upload_fn=slow_upload_fn,
                 delete_local_checkpoint_after_upload=False,
+                validation=validate,
             )
             # Keep the local directory until the upload thread has copied it.
             time.sleep(1)
@@ -1254,8 +1258,12 @@ def test_async_checkpoint_survives_failure_during_upload(tmp_path, slow_upload_r
             raise RuntimeError("Rank 0 fails right after reporting a checkpoint.")
         time.sleep(60)  # Rank 1 keeps training.
 
+    def validation_fn(checkpoint):
+        return {"val_step": load_dict_checkpoint(checkpoint)["step"]}
+
     trainer = DataParallelTrainer(
         train_fn,
+        validation_config=ValidationConfig(fn=validation_fn) if validate else None,
         scaling_config=ScalingConfig(num_workers=2),
         run_config=RunConfig(
             storage_path=str(tmp_path),
@@ -1269,6 +1277,9 @@ def test_async_checkpoint_survives_failure_during_upload(tmp_path, slow_upload_r
         "first attempt."
     )
     assert load_dict_checkpoint(result.checkpoint) == {"step": 1}
+    if validate:
+        # The validation started after the failure and outlived the restart.
+        assert result.best_checkpoints[0][1] == {"step": 1, "val_step": 1}
 
 
 def test_async_checkpoint_upload_failure_does_not_block_retry(tmp_path):
