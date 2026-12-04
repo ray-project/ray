@@ -1394,22 +1394,14 @@ def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
     Iceberg's expression language has no arithmetic, so ``col_a * 2 <= 100``
     has no equivalent to push. What must not happen is the predicate being
     dropped: whatever the scanner declines to take has to come back as a
-    ``Filter``, or the read returns rows the user filtered out.
-
-    Not a parity test: V1 has no residual mechanism at all, so it raises on the
-    whole query rather than filtering above the read. Pinned here so that the
-    difference is deliberate and so V1's behaviour cannot change unnoticed.
+    ``Filter``, or the read returns rows the user filtered out. V1 never receives
+    arithmetic, so both readers keep it as a ``Filter``.
     """
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
         catalog_kwargs=_CATALOG_KWARGS.copy(),
     )
     filtered_ds = ds.filter(expr=(col("col_c") >= 3) & (col("col_a") * 2 <= 100))
-
-    if not both_iceberg_readers:
-        with pytest.raises(ValueError, match="Arithmetic operations"):
-            filtered_ds.to_pandas()
-        return
 
     result = filtered_ds.to_pandas()
 
