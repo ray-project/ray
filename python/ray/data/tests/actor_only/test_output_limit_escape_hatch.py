@@ -121,10 +121,10 @@ class _FakeActorPoolOp(_FakeQueueOp, ExperimentalActorPoolMapOperator):
     def relieve_withheld_deadlock(self) -> bool:
         return self.withheld_wedge
 
-    @override
+    @property
     # pyrefly: ignore[bad-override]  # partial test double
-    def get_actor_info(self):
-        return SimpleNamespace(active=self._active_tasks)
+    def actor_pool(self):
+        return SimpleNamespace(num_active_actors=lambda: self._active_tasks)
 
 
 class _FakeResourceBank(ResourceBankBase):

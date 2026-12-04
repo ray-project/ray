@@ -704,7 +704,7 @@ class ActorOnlyMetrics:
             # Periodic observer: read the operator's cached count rather than
             # paying for the per-actor scan; the accessor recomputes only when
             # no exact-value caller has refreshed it recently.
-            blocked, _running = op.cached_output_backpressured_actors()
+            blocked, _serving = op.cached_output_backpressured_actors()
             self._op_output_backpressured_actors.set(
                 blocked,
                 tags={"dataset": self._dataset_id, "operator": op_state.op_tag()},

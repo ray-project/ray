@@ -422,9 +422,10 @@ def test_drain_one_actor_pool_keeps_serving(two_node_cluster):
         assert pool.num_draining_actors() == 1
         assert pool._running_actors[a].status == ActorStatus.DRAINING
         # `a` is excluded from the serving count (out of the scheduling heaps,
-        # accepts no new work) but is still physically present, holding its
-        # node's resources until it actually dies.
-        assert pool.num_running_actors() == 1
+        # accepts no new work) but is still running, holding its node's
+        # resources until it actually dies.
+        assert pool.num_serving_actors() == 1
+        assert pool.num_running_actors() == 2
         assert a in pool._running_actors
 
         # Every selection goes to the survivor `b`; the draining actor `a` never
@@ -458,9 +459,10 @@ def test_drain_waits_for_inflight_tasks(two_node_cluster):
         assert pool.has_actor(id_a)
         assert pool.num_draining_actors() == 1
         # Draining with work in flight: still ACTIVE (a pure runtime metric),
-        # excluded from the running count, and idle never goes negative.
+        # excluded from the serving count, and idle never goes negative.
         assert pool.num_active_actors() == 1
-        assert pool.num_running_actors() == 0
+        assert pool.num_serving_actors() == 0
+        assert pool.num_running_actors() == 1
         assert pool.num_idle_actors() == 0
 
         # Task completes and no outputs are outstanding -> fully drained -> killed.
@@ -477,17 +479,13 @@ def test_drain_waits_for_inflight_tasks(two_node_cluster):
 
 
 # ---------------------------------------------------------------------------
-# A drained actor is released by dropping the pool's references,
-# never hard-killed -- an explicit kill would make the objects it produced
-# unreconstructable. Along the way, ``draining_generation`` bumps on every
-# draining-set change (add / reclaim / release) so the output-priority sync
-# can cheaply skip when nothing changed.
+# A drained actor is released and killed: by then nothing is in flight and
+# every output has been consumed, and a stray handle would otherwise keep it
+# alive holding capacity the sizer already handed out. Along the way,
+# ``draining_generation`` bumps on every draining-set change (add / reclaim /
+# release) so the output-priority sync can cheaply skip when nothing changed.
 # ---------------------------------------------------------------------------
-def test_drained_actor_released_without_kill(two_node_cluster, monkeypatch):
-    kills = []
-    real_kill = ray.kill
-    monkeypatch.setattr(ray, "kill", lambda actor, **kw: kills.append(actor))
-
+def test_drained_actor_released_and_killed(two_node_cluster):
     pool, created = _build_pool(_ProbeWorker)
     try:
         a = _add_ready_actor_on(pool, created, _node_id("node_a"))
@@ -508,13 +506,10 @@ def test_drained_actor_released_without_kill(two_node_cluster, monkeypatch):
         g3 = pool.draining_generation
         assert g3 > g2  # re-add -> bump
 
-        # The actor is released from the pool without a hard kill.
         assert pool.process_draining_actors() == 1
         assert pool.draining_generation > g3  # release -> bump
         assert not pool.has_actor(id_a)
-        assert a not in kills
     finally:
-        monkeypatch.setattr(ray, "kill", real_kill)
         pool.shutdown(force=True)
 
 
