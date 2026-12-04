@@ -25,6 +25,15 @@ logger = logging.getLogger(__name__)
 
 NAMESPACE = "ray"
 
+_DATASET_HISTOGRAM_METRICS = frozenset(
+    {
+        "data_task_completion_time",
+        "data_block_completion_time",
+        "data_block_size_bytes",
+        "data_block_size_rows",
+    }
+)
+
 
 def _get_service_name(default_name: str) -> str:
     otel_service_name = os.environ.get("OTEL_SERVICE_NAME")
@@ -89,6 +98,13 @@ class OpenTelemetryMetricRecorder:
         self._counter_observations_by_name = defaultdict(dict)
         self._sum_observations_by_name = defaultdict(dict)
         self._aggregated_histograms: Dict[str, _AggregatedHistogram] = {}
+        self._dataset_histogram_last_reported: dict[str, float] = {}
+        # Ray Data reports execution state every five seconds. Allow for
+        # reporting delays and for completed datasets to be scraped.
+        self._dataset_histogram_ttl_s = max(
+            60, 3 * ray._config.metrics_report_interval_ms() / 1000
+        )
+        self._last_dataset_histogram_prune = time.monotonic()
         self._histogram_bucket_mismatch_warned = set()
         self._gauge_metric_ttl_s = self._resolve_gauge_ttl_seconds(
             gauge_metric_ttl_seconds
@@ -370,10 +386,20 @@ class OpenTelemetryMetricRecorder:
             if self._gauge_observations_by_name.get(name) is not None:
                 # Gauge - store the most recent value and its timestamp for the given
                 # tags. The timestamp is used to evict stale observations on scrape.
+                now = time.monotonic()
                 self._gauge_observations_by_name[name][tag_key] = (
                     value,
-                    time.monotonic(),
+                    now,
                 )
+                # A running dataset can report state without finishing tasks or
+                # blocks. Keep its accumulated histograms alive in that case.
+                if name == "data_dataset_state":
+                    dataset = tags.get("dataset")
+                    if (
+                        dataset is not None
+                        and dataset in self._dataset_histogram_last_reported
+                    ):
+                        self._dataset_histogram_last_reported[dataset] = now
             elif name in self._counter_observations_by_name:
                 # Counter - increment the value for the given tags.
                 self._counter_observations_by_name[name][tag_key] = (
@@ -443,6 +469,14 @@ class OpenTelemetryMetricRecorder:
         if not data_points:
             return
         with self._lock:
+            now = time.monotonic() if name in _DATASET_HISTOGRAM_METRICS else None
+            if (
+                now is not None
+                and now - self._last_dataset_histogram_prune
+                >= self._dataset_histogram_ttl_s
+            ):
+                # Bound retention even on nodes with no Prometheus scrapes.
+                self._prune_dataset_histograms(now)
             histogram = self._aggregated_histograms.get(name)
             if histogram is None:
                 histogram = _AggregatedHistogram(
@@ -476,12 +510,36 @@ class OpenTelemetryMetricRecorder:
                     if k not in high_cardinality_labels and v != ""
                 )
                 histogram.add(tag_key, dp["bucket_counts"], dp["sum"])
+                if now is not None and (dataset := dp["tags"].get("dataset")):
+                    self._dataset_histogram_last_reported[dataset] = now
+
+    def _prune_dataset_histograms(self, now: float) -> None:
+        """Drop cumulative histogram series for datasets that stopped reporting."""
+        expired = {
+            dataset
+            for dataset, last_reported in self._dataset_histogram_last_reported.items()
+            if now - last_reported >= self._dataset_histogram_ttl_s
+        }
+        self._last_dataset_histogram_prune = now
+        if not expired:
+            return
+        for dataset in expired:
+            del self._dataset_histogram_last_reported[dataset]
+        for name in _DATASET_HISTOGRAM_METRICS:
+            histogram = self._aggregated_histograms.get(name)
+            if histogram is not None:
+                histogram.series = {
+                    tags: series
+                    for tags, series in histogram.series.items()
+                    if dict(tags).get("dataset") not in expired
+                }
 
     def _snapshot_aggregated_histograms(self) -> Dict[str, _AggregatedHistogram]:
         """Returns copies of the aggregated histograms, for
         aggregated_histogram_producer to convert without holding _lock (which
         ingestion and the observable callbacks also take)."""
         with self._lock:
+            self._prune_dataset_histograms(time.monotonic())
             return {
                 name: histogram.copy()
                 for name, histogram in self._aggregated_histograms.items()
