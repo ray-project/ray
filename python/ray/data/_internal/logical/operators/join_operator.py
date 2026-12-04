@@ -54,9 +54,10 @@ class ResolvedJoinCondition:
     residual: Optional[Expr]
 
 
-def _resolve_side(
+def resolve_condition_column_side(
     name: str, left_columns: Set[str], right_columns: Set[str]
 ) -> JoinSide:
+    """The side a column referenced by a join ``condition`` belongs to."""
     on_left = name in left_columns
     on_right = name in right_columns
     if on_left and on_right:
@@ -73,6 +74,14 @@ def _resolve_side(
     return JoinSide.LEFT if on_left else JoinSide.RIGHT
 
 
+def column_free_join_condition_error(condition: Expr) -> ValueError:
+    """The error for a join ``condition``, or its residual, that reads no column."""
+    return ValueError(
+        f"The join `condition` {condition} references no column of either input, "
+        "so there is no pair of rows to evaluate it on."
+    )
+
+
 def _as_cross_side_equality(
     conjunct: Expr, left_columns: Set[str], right_columns: Set[str]
 ) -> Optional[Tuple[str, str]]:
@@ -86,8 +95,8 @@ def _as_cross_side_equality(
     ):
         return None
     first, second = conjunct.left.name, conjunct.right.name
-    first_side = _resolve_side(first, left_columns, right_columns)
-    second_side = _resolve_side(second, left_columns, right_columns)
+    first_side = resolve_condition_column_side(first, left_columns, right_columns)
+    second_side = resolve_condition_column_side(second, left_columns, right_columns)
     if first_side is second_side:
         return None
     return (first, second) if first_side is JoinSide.LEFT else (second, first)
@@ -112,7 +121,8 @@ class Join(
     partition_size_hint: Optional[int] = None
     aggregator_ray_remote_args: Optional[Dict[str, Any]] = None
     # Over *input* column names. ``ExtractEquiJoinKeys`` moves cross-side
-    # equalities into the condition keys below; the residual stays here
+    # equalities into the condition keys below; the residual stays here and
+    # is evaluated on each key-matched pair as the join runs.
     condition: Optional[Expr] = None
     # Hashed on and matched like the key columns, but not coalesced: both
     # columns of a pair stay in the output, as with a SQL ``ON``.
@@ -263,8 +273,9 @@ class Join(
         suffix is applied), so each must belong to exactly one side; an
         unknown or ambiguous column raises ``ValueError``. Returns ``None``
         when either input schema is unknown and the condition therefore can't
-        be resolved. Without a condition, the result just repeats the
-        condition keys already on the operator.
+        be resolved at planning time (the join then evaluates the whole
+        condition on its key matches). Without a condition, the result just
+        repeats the condition keys already on the operator.
 
         Callers that already hold the input schemas pass them in; otherwise
         they are inferred here, and that result is cached on the operator.
@@ -275,7 +286,9 @@ class Join(
         ``(col("a") == col("b")) & (col("x") < col("y"))``, where ``a`` and
         ``x`` are left columns and ``b`` and ``y`` right ones, the condition
         keys are ``("a",)`` / ``("b",)`` and the residual is
-        ``col("x") < col("y")``.
+        ``col("x") < col("y")``. An equality on a column that is already a
+        key stays in the residual too, since a side is hashed on a column
+        only once.
         """
         if self.condition is None:
             return ResolvedJoinCondition(
@@ -319,7 +332,7 @@ class Join(
         )
 
         for name in get_column_references(condition):
-            _resolve_side(name, left_columns, right_columns)
+            resolve_condition_column_side(name, left_columns, right_columns)
 
         left_keys = list(self.left_condition_key_columns)
         right_keys = list(self.right_condition_key_columns)
@@ -331,31 +344,21 @@ class Join(
         residual: List[Expr] = []
         for conjunct in _flatten_and_split_predicate_chain(condition, Operation.AND):
             pair = _as_cross_side_equality(conjunct, left_columns, right_columns)
-            if pair is None:
+            if pair is None or (
+                pair not in pairs
+                and (pair[0] in left_matched or pair[1] in right_matched)
+            ):
                 residual.append(conjunct)
             elif pair not in pairs:
-                # A column is hashed on only once per side.
-                for name, matched, side in (
-                    (pair[0], left_matched, "left"),
-                    (pair[1], right_matched, "right"),
-                ):
-                    if name in matched:
-                        raise ValueError(
-                            f"Column '{name}' of the {side} input is already a "
-                            f"join key, so the equality between '{pair[0]}' and "
-                            f"'{pair[1]}' in `condition` can't become another one. "
-                            "Apply it with `filter()` after the join instead."
-                        )
                 pairs.add(pair)
                 left_matched.add(pair[0])
                 right_matched.add(pair[1])
                 left_keys.append(pair[0])
                 right_keys.append(pair[1])
-        return ResolvedJoinCondition(
-            tuple(left_keys),
-            tuple(right_keys),
-            _combine_predicate_chain(residual, Operation.AND),
-        )
+        residual_expr = _combine_predicate_chain(residual, Operation.AND)
+        if residual_expr is not None and not get_column_references(residual_expr):
+            raise column_free_join_condition_error(residual_expr)
+        return ResolvedJoinCondition(tuple(left_keys), tuple(right_keys), residual_expr)
 
     def predicate_passthrough_behavior(self) -> PredicatePassThroughBehavior:
         return PredicatePassThroughBehavior.CONDITIONAL
@@ -411,7 +414,10 @@ class Join(
             # The output schema was inferred, so the condition resolved: each
             # of its columns belongs to exactly one side.
             for name in get_column_references(self.condition):
-                if _resolve_side(name, left_columns, right_columns) is JoinSide.LEFT:
+                if (
+                    resolve_condition_column_side(name, left_columns, right_columns)
+                    is JoinSide.LEFT
+                ):
                     left_required.add(name)
                 else:
                     right_required.add(name)
@@ -548,6 +554,7 @@ class Join(
                 right_condition_key_col_names=resolved.right_condition_key_columns,
                 left_columns_suffix=self.left_columns_suffix,
                 right_columns_suffix=self.right_columns_suffix,
+                condition=resolved.residual,
             )
         except (pa.ArrowTypeError, pa.ArrowInvalid, pa.ArrowKeyError, ValueError):
             return None
