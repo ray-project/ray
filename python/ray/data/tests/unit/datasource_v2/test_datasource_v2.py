@@ -159,6 +159,17 @@ def test_read_forwards_file_source_members():
     assert isinstance(source.scanner.filesystem, pafs.LocalFileSystem)
 
 
+def test_read_captures_unknown_file_size_override(restore_data_context, mocker):
+    restore_data_context.unknown_file_size_estimate_bytes = 8 * 1024**2
+    source = _FileSource()
+    get_partitioner = mocker.spy(source, "get_file_partitioner")
+    _plan_read(source)
+    restore_data_context.unknown_file_size_estimate_bytes = None
+
+    hints = get_partitioner.call_args.kwargs["hints"]
+    assert hints.unknown_file_size_estimate_bytes == 8 * 1024**2
+
+
 def test_read_rejects_direct_base_subclass():
     with pytest.raises(TypeError, match="FileDataSourceV2.*DataSourceWithMetadata"):
         _plan_read(_BareSource())
