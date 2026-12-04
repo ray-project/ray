@@ -264,6 +264,95 @@ def test_non_async_aiter(backend):
     it.close()
 
 
+# -- loops over an iterator that is its own __aiter__ ----------------------
+
+
+def test_each_loop_over_a_self_returning_iterator_asks_it_again(backend):
+    """The second loop used to stop at once: the first loop's end stayed
+    recorded against the object, which _It's __aiter__ had reset."""
+    It = backend.wrap(_It, "ItLoopsAgain")
+    it = backend.make(It, _It())
+    assert list(it) == ["foo", "bar"]
+    assert list(it) == ["foo", "bar"]
+
+    async def twice():
+        return [v async for v in it], [v async for v in it]
+
+    assert asyncio.run(twice()) == (["foo", "bar"], ["foo", "bar"])
+
+
+class _Cursor:
+    """Its own __aiter__, resuming wherever the last loop stopped."""
+
+    def __init__(self, n):
+        self.left = list(range(n))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.left:
+            raise StopAsyncIteration
+        return self.left.pop(0)
+
+
+@pytest.mark.parametrize("form", ["for", "async for"])
+def test_a_loop_that_breaks_leaves_a_resumable_iterator_where_it_stopped(backend, form):
+    Cursor = backend.wrap(_Cursor, f"Cursor_{form.replace(' ', '_')}")
+    obj = backend.make(Cursor, _Cursor(5))
+    if form == "for":
+        for value in obj:
+            if value == 1:
+                break
+        assert list(obj) == [2, 3, 4]
+    else:
+
+        async def main():
+            async for value in obj:
+                if value == 1:
+                    break
+            return [v async for v in obj]
+
+        assert asyncio.run(main()) == [2, 3, 4]
+
+
+# -- a base exception from a nested .aio loop -------------------------------
+
+
+class _RaisesAfterOne:
+    async def gen(self, exc):
+        yield 1
+        raise exc
+
+
+class _LoopsOverAPeer:
+    def __init__(self, peer):
+        self.peer = peer
+
+    async def consume(self, exc):
+        try:
+            async for _ in self.peer.gen.aio(exc):
+                pass
+        except (SystemExit, KeyboardInterrupt) as caught:
+            return type(caught).__name__
+        except Exception as leaked:
+            return f"leaked {type(leaked).__name__}"
+        return "nothing raised"
+
+
+@pytest.mark.parametrize("exc", [SystemExit(3), KeyboardInterrupt()])
+def test_a_nested_aio_loop_sees_the_base_exception_itself(backend, exc):
+    """Iterated from inside another call on the loop, the generator's
+    SystemExit arrived as the internal wrapper that carries it across threads,
+    and so reached `except Exception` instead of `except SystemExit`."""
+    name = type(exc).__name__
+    Peer = backend.wrap(_RaisesAfterOne, f"RaisesAfterOne_{name}")
+    Outer = backend.wrap(_LoopsOverAPeer, f"LoopsOverAPeer_{name}")
+    peer = backend.make(Peer, _RaisesAfterOne())
+    outer = backend.make(Outer, _LoopsOverAPeer(peer))
+    assert outer.consume(exc) == name
+
+
 class _Cancellable:
     def __init__(self):
         self.states = []

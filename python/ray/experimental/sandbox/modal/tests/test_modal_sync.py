@@ -9,6 +9,7 @@ import asyncio
 import collections
 import concurrent.futures
 import gc
+import inspect
 import os
 import signal
 import sys
@@ -19,6 +20,7 @@ import weakref
 
 import pytest
 
+import ray
 from ray.experimental.sandbox.modal import _sync
 from ray.experimental.sandbox.modal._sync import synchronize_api
 from ray.experimental.sandbox.modal.exception import AsyncUsageWarning, InvalidError
@@ -876,6 +878,139 @@ def test_calls_racing_close_never_see_a_torn_loop_thread(monkeypatch):
     assert not any(caller.is_alive() for caller in callers), "a call hung"
 
 
+needs_proc_fds = pytest.mark.skipif(
+    not os.path.isdir("/proc/self/fd"), reason="counts open descriptors in /proc"
+)
+
+
+@needs_proc_fds
+def test_close_closes_the_loop_and_frees_its_descriptors():
+    """close() stopped the loop and joined its thread but never closed it, so
+    each loop kept its selector's descriptors until garbage collection."""
+    loop_thread = _sync._EventLoopThread()
+    loop = loop_thread.get_loop()
+    loop_thread.close()
+    assert loop.is_closed()
+
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(10):
+        loop_thread.get_loop()
+        loop_thread.close()
+    assert len(os.listdir("/proc/self/fd")) <= before
+
+
+def test_close_on_the_loop_thread_returns_and_still_stops_the_loop():
+    """It waited on its own loop for timeout + 1 seconds, then raised "cannot
+    join current thread" -- from a method documented never to raise."""
+    loop_thread = _sync._EventLoopThread()
+    loop = loop_thread.get_loop()
+    thread = loop_thread.thread
+    outcome = []
+
+    def close_here():
+        started = time.monotonic()
+        try:
+            loop_thread.close(timeout=1)
+            outcome.append(time.monotonic() - started)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    loop.call_soon_threadsafe(close_here)
+    thread.join(5)
+    assert len(outcome) == 1 and isinstance(outcome[0], float), outcome
+    assert outcome[0] < 0.5, "returned at once rather than waiting on itself"
+    assert not thread.is_alive()
+    assert loop.is_closed()
+
+
+def test_a_crash_is_not_blamed_on_a_later_loop():
+    """The cause of a crash outlived its loop, so a later loop that merely
+    stopped was reported as having died of it."""
+    loop_thread = _sync._EventLoopThread()
+    loop = loop_thread.get_loop()
+    thread = loop_thread.thread
+
+    def crash():
+        raise SystemExit("the first loop crashed")
+
+    loop.call_soon_threadsafe(crash)
+    thread.join(5)
+    loop_thread.close()  # forget the crashed loop
+
+    loop = loop_thread.get_loop()
+    thread = loop_thread.thread
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+
+    async def one():
+        return 1
+
+    with pytest.raises(RuntimeError, match="died") as excinfo:
+        loop_thread.run(one())
+    assert excinfo.value.__cause__ is None
+
+
+@pytest.mark.parametrize("surface", ["run", "run_async"])
+@pytest.mark.parametrize(
+    "gone", ["closed before the handover", "stopped before starting it"]
+)
+def test_work_its_loop_never_started_is_closed_rather_than_left_unawaited(
+    surface, gone, monkeypatch
+):
+    """A call racing close() handed its coroutine to a loop that never ran it,
+    and the collector then warned that it was never awaited."""
+    monkeypatch.setattr(_sync, "_LIVENESS_POLL_SECONDS", 0.01)
+    loop_thread = _sync._EventLoopThread()
+    loop = loop_thread.get_loop()
+    hand_over = loop.call_soon_threadsafe
+
+    def refuse(*args):
+        raise RuntimeError("Event loop is closed")
+
+    def drop_and_stop(*args):
+        # The work never arrives, and the loop stops: what close() leaves.
+        hand_over(loop.stop)
+
+    loop.call_soon_threadsafe = (
+        refuse if gone == "closed before the handover" else drop_and_stop
+    )
+
+    async def one():
+        return 1
+
+    coro = one()
+    try:
+        with pytest.raises(RuntimeError):
+            if surface == "run":
+                loop_thread.run(coro)
+            else:
+                asyncio.run(loop_thread.run_async(coro))
+    finally:
+        del loop.call_soon_threadsafe
+        loop_thread.close(timeout=1)
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+
+
+def test_cancelling_an_aio_call_whose_loop_has_gone_still_cancels():
+    """The cancellation path asked a gone loop to cancel the work, and the
+    caller got that RuntimeError instead of the CancelledError it asked for."""
+    loop_thread = _sync._EventLoopThread()
+
+    async def main():
+        call = asyncio.ensure_future(loop_thread.run_async(asyncio.sleep(30)))
+        await asyncio.sleep(0.1)
+        loop = loop_thread.get_loop()
+        thread = loop_thread.thread
+        loop.call_soon_threadsafe(loop.stop)
+        await asyncio.get_running_loop().run_in_executor(None, thread.join, 5)
+        assert not thread.is_alive()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(main())
+
+
 class _Exiter:
     async def raise_it(self, exc):
         raise exc
@@ -965,10 +1100,11 @@ def test_work_still_running_at_exit_is_unwound_before_the_interpreter_goes(tmp_p
     import subprocess
 
     script = tmp_path / "pending_at_exit.py"
-    python_dir = os.path.dirname(os.path.dirname(os.path.dirname(_sync.__file__)))
-    script.write_text(
-        _PENDING_WORK_AT_EXIT.format(python_dir=os.path.dirname(python_dir))
-    )
+    # The directory holding the `ray` package, so the child imports this one.
+    # Taken from the package rather than counted up from this module, which
+    # landed one level short, on the package itself.
+    python_dir = os.path.dirname(os.path.dirname(ray.__file__))
+    script.write_text(_PENDING_WORK_AT_EXIT.format(python_dir=python_dir))
     result = subprocess.run(
         [sys.executable, "-u", str(script)],
         capture_output=True,
@@ -1020,6 +1156,54 @@ def test_stopping_a_loop_part_way_closes_its_generator_before_the_next_line(how)
 
 # Driving the look-ahead directly, as a blocking and an async loop over one
 # generator both do, to put a cancellation exactly where it races.
+
+
+class _CountsTo:
+    """A plain async iterator: __anext__ and nothing more, so no aclose()."""
+
+    def __init__(self, n):
+        self.left = list(range(n))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.left:
+            raise StopAsyncIteration
+        return self.left.pop(0)
+
+
+class _HandsOutPlainIterators:
+    def __aiter__(self):
+        return _CountsTo(3)
+
+
+HandsOutPlainIterators = synchronize_api(
+    _HandsOutPlainIterators, name="HandsOutPlainIterators"
+)
+
+
+@pytest.mark.parametrize("how", ["close()", "aclose()", "break"])
+def test_closing_an_iterator_that_has_no_aclose(how):
+    """Only async generators are sure to have aclose(); closing a plain
+    iterator raised AttributeError."""
+    obj = HandsOutPlainIterators._from_impl(_HandsOutPlainIterators())
+    if how == "close()":
+        it = iter(obj)
+        assert next(it) == 0
+        it.close()
+    elif how == "aclose()":
+
+        async def main():
+            it = obj.__aiter__()
+            assert await it.__anext__() == 0
+            await it.aclose()
+
+        asyncio.run(main())
+    else:
+        for _ in obj:
+            break
+    assert list(obj) == [0, 1, 2]
 
 
 def test_an_item_fetched_as_its_fill_is_cancelled_is_not_lost():
@@ -1155,6 +1339,141 @@ def test_only_a_method_marked_needs_ray_is_run_again_after_connecting(
         else:
             asyncio.run(obj.connect.aio())
     assert (impl.runs, inits) == (1, []), "neither connected nor run again"
+
+
+class _ConnectsOnce:
+    @staticmethod
+    @_sync.needs_ray
+    async def create():
+        _sync.require_ray_connection()
+        return "created"
+
+
+ConnectsOnce = synchronize_api(_ConnectsOnce, name="ConnectsOnce")
+
+
+class _FakeRay:
+    """Ray's is_initialized() and init(), failing as Ray does when connecting
+    twice: once connected, or while another connect is under way."""
+
+    def __init__(self):
+        self.connected = False
+        self.inits = 0
+        self._connecting = threading.Lock()
+
+    def is_initialized(self):
+        return self.connected
+
+    def init(self, *args, **kwargs):
+        if self.connected:
+            raise RuntimeError("Maybe you called ray.init twice by accident?")
+        if not self._connecting.acquire(blocking=False):
+            raise AssertionError("Perhaps you called ray.init twice by accident?")
+        try:
+            self.inits += 1
+            # Long enough for every other call to arrive while connecting.
+            time.sleep(0.1)
+            self.connected = True
+        finally:
+            self._connecting.release()
+
+
+@pytest.mark.parametrize("how", ["asyncio.gather of .aio", "threads"])
+def test_concurrent_calls_needing_ray_connect_it_once(how, monkeypatch):
+    """Every call that started before Ray was connected stops to ask for it,
+    and each then connected: all but the first failed with "ray.init twice"."""
+    fake = _FakeRay()
+    monkeypatch.setattr(_sync.ray, "is_initialized", fake.is_initialized)
+    monkeypatch.setattr(_sync.ray, "init", fake.init)
+
+    if how == "threads":
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda _: ConnectsOnce.create(), range(4)))
+    else:
+
+        async def main():
+            return await asyncio.gather(*(ConnectsOnce.create.aio() for _ in range(4)))
+
+        results = asyncio.run(main())
+    assert results == ["created"] * 4
+    assert fake.inits == 1
+
+
+def test_a_forked_child_gets_its_own_connect_lock(fresh_loop_afterwards):
+    """A lock some other thread held at the fork stays held in the child."""
+    _sync._RAY_INIT_LOCK.acquire()
+    held = _sync._RAY_INIT_LOCK
+    try:
+        _sync._reinitialize_after_fork()
+        assert _sync._RAY_INIT_LOCK is not held
+        assert not _sync._RAY_INIT_LOCK.locked()
+    finally:
+        held.release()
+
+
+class _Named:
+    @staticmethod
+    async def build(image: str, *, timeout: int = 5):
+        """Build something."""
+        return image
+
+    @classmethod
+    async def of(cls, value: int):
+        """Make one."""
+        return value
+
+    async def method(self, a, b=2):
+        """Do a thing."""
+        return a
+
+    async def gen(self, n: int):
+        """Count."""
+        yield n
+
+
+Named = synchronize_api(_Named, name="Named")
+
+
+def _shape(fn):
+    return str(inspect.signature(fn))
+
+
+def test_wrapped_methods_carry_their_names_and_callers_signatures():
+    """Static, class and bound methods had no __name__, and showed
+    __call__'s (*args, **kwargs) to inspect.signature(), so editors and
+    help() lost the parameters. Signatures are the caller's, as a Python bound
+    method's are: without self or cls. (synchronicity keeps both, and names
+    its wrappers blocking_<name>.)"""
+    obj = Named._from_impl(_Named())
+    for fn, name, shape in [
+        (Named.build, "build", "(image: str, *, timeout: int = 5)"),
+        (Named.build.aio, "build", "(image: str, *, timeout: int = 5)"),
+        (Named.of, "of", "(value: int)"),
+        (Named.of.aio, "of", "(value: int)"),
+        (obj.method, "method", "(a, b=2)"),
+        (obj.method.aio, "method", "(a, b=2)"),
+        (obj.gen, "gen", "(n: int)"),
+        (obj.gen.aio, "gen", "(n: int)"),
+    ]:
+        assert (fn.__name__, _shape(fn)) == (name, shape)
+    assert Named.of(3) == 3
+    assert asyncio.run(Named.build.aio("img")) == "img"
+
+
+def test_help_documents_static_and_class_methods():
+    """pydoc listed them as data -- `build = <..._BoundMethod object>` --
+    with neither a signature nor a docstring."""
+    import pydoc
+
+    text = pydoc.render_doc(Named, renderer=pydoc.plaintext)
+    for line in (
+        "build(image: str, *, timeout: int = 5)",
+        "Build something.",
+        "of(value: int)",
+        "Make one.",
+    ):
+        assert line in text
+    assert "<ray.experimental.sandbox.modal._sync" not in text
 
 
 class _Factory:

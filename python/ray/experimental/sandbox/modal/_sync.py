@@ -134,6 +134,24 @@ def require_ray_connection() -> None:
         raise _RayConnectionRequired()
 
 
+# Taken around connecting; see _connect_ray. Replaced in a forked child.
+_RAY_INIT_LOCK = threading.Lock()
+
+
+def _connect_ray() -> None:
+    """Connect to Ray for a call that stopped to ask for it, once per process.
+
+    Every call that started before Ray was connected stops to ask, so several
+    arrive here together: ``asyncio.gather`` of ``.aio`` calls, or blocking
+    calls from a thread pool. Each connected in turn, and every one after the
+    first failed with Ray's "called ray.init twice". The check under the lock
+    lets exactly one of them connect.
+    """
+    with _RAY_INIT_LOCK:
+        if not ray.is_initialized():
+            ray.init()
+
+
 # How often a blocking caller checks that the loop thread is still alive.
 _LIVENESS_POLL_SECONDS = 1.0
 
@@ -200,6 +218,8 @@ class _EventLoopThread:
                 if running[1].is_alive():
                     return running
                 raise self._dead()
+            # A crash of an earlier loop, since closed, is not this one's.
+            self._died_of = None
             loop = asyncio.new_event_loop()
             ready = threading.Event()
 
@@ -213,6 +233,12 @@ class _EventLoopThread:
                     # propagates out of run_forever and ends this thread.
                     self._died_of = exc
                     raise
+                finally:
+                    # Closed here, by the thread that ran it, however it
+                    # stopped -- close() from another thread or from the loop
+                    # itself, or a crash. Left open, every loop kept its
+                    # selector's file descriptors until garbage collection.
+                    loop.close()
 
             thread = threading.Thread(
                 target=_run, name="ray-sandbox-modal-sync", daemon=True
@@ -232,8 +258,12 @@ class _EventLoopThread:
         task still writing a ``StreamType.STDOUT`` process's output to stdout
         could do so while the interpreter finalized -- which can kill it with
         a fatal error. Every task is cancelled and given ``timeout`` to finish,
-        async generators are closed, and the thread is joined. A call made
-        after this starts a fresh loop.
+        async generators are closed, and the thread is joined; the loop is
+        closed as its thread exits. A call made after this starts a fresh loop.
+
+        Called from the loop thread itself, which can neither wait for its own
+        tasks nor join itself, the same unwinding is only scheduled, and this
+        returns at once.
 
         Args:
             timeout: Seconds to wait for the tasks, and then for the thread.
@@ -255,6 +285,20 @@ class _EventLoopThread:
             if tasks:
                 await asyncio.wait(tasks, timeout=timeout)
             await loop.shutdown_asyncgens()
+
+        if threading.current_thread() is thread:
+
+            async def _unwind_and_stop():
+                try:
+                    await _unwind()
+                finally:
+                    loop.stop()
+
+            # Held, as asyncio holds tasks only weakly.
+            task = loop.create_task(_unwind_and_stop())
+            _CLOSING.add(task)
+            task.add_done_callback(_CLOSING.discard)
+            return
 
         try:
             asyncio.run_coroutine_threadsafe(_unwind(), loop).result(timeout + 1)
@@ -342,6 +386,8 @@ class _EventLoopThread:
                 # Either way, the first interrupt is what the caller sees.
                 pass
             raise
+        finally:
+            _close_if_never_started(coro, started, scheduled, thread)
 
     def _wait(self, done: concurrent.futures.Future, thread: threading.Thread) -> Any:
         # Polled rather than waited on outright: a loop thread that dies
@@ -386,7 +432,15 @@ class _EventLoopThread:
             coro.close()
             raise
         if threading.current_thread() is thread:
-            return await coro
+            # Already on the loop, so the work runs right here, with no task
+            # and so no _settle to unwrap what _guarded caught on the way --
+            # an async generator's SystemExit, fetched by _fill. Unwrapped
+            # here instead, or a nested caller's `except SystemExit` missed it
+            # and the internal _Escaped reached their `except Exception`.
+            try:
+                return await coro
+            except _Escaped as escaped:
+                raise escaped.exc from None
 
         done = concurrent.futures.Future()
         started = []
@@ -400,22 +454,33 @@ class _EventLoopThread:
             if started:
                 started[0].cancel()
 
-        loop.call_soon_threadsafe(_start)
-        # Never cancelled by the caller directly: chained cancellation would
-        # cancel `done` itself, and _settle would then fail to resolve it.
-        waiter = asyncio.wrap_future(done)
+        scheduled = False
         try:
-            return await self._wait_async(waiter, thread)
-        except asyncio.CancelledError:
-            loop.call_soon_threadsafe(_cancel)
+            loop.call_soon_threadsafe(_start)
+            scheduled = True
+            # Never cancelled by the caller directly: chained cancellation
+            # would cancel `done` itself, and _settle would then fail to
+            # resolve it.
+            waiter = asyncio.wrap_future(done)
             try:
-                await self._wait_async(waiter, thread)
+                return await self._wait_async(waiter, thread)
             except asyncio.CancelledError:
-                # The work's own cancellation, or a second one of ours.
-                pass
-            # Re-raised even if the work caught its cancellation and
-            # returned, as synchronicity does: the caller asked to stop.
-            raise
+                # As run(): with the loop already gone there is nothing to
+                # stop, and asking it to cancel would fail -- replacing the
+                # caller's cancellation with a RuntimeError.
+                if not (waiter.done() or not thread.is_alive() or loop.is_closed()):
+                    try:
+                        loop.call_soon_threadsafe(_cancel)
+                        await self._wait_async(waiter, thread)
+                    except (asyncio.CancelledError, Exception):
+                        # The work's own cancellation, a second one of ours,
+                        # or the loop going meanwhile.
+                        pass
+                # Re-raised even if the work caught its cancellation and
+                # returned, as synchronicity does: the caller asked to stop.
+                raise
+        finally:
+            _close_if_never_started(coro, started, scheduled, thread)
 
     async def _wait_async(self, waiter: asyncio.Future, thread: threading.Thread):
         # asyncio.wait rather than awaiting the future: it neither cancels the
@@ -471,6 +536,23 @@ def _start_task(
         return
     started.append(task)
     task.add_done_callback(functools.partial(_settle, done))
+
+
+def _close_if_never_started(
+    coro: Coroutine, started: list, scheduled: bool, thread: threading.Thread
+) -> None:
+    """Close a call's coroutine if its loop went before starting it.
+
+    A call that races close() hands its work to a loop that stops first -- or
+    finds it already closed -- so no task ever runs the coroutine, and the
+    collector then reports it as never awaited. Decided only once nothing
+    can start it any more: it never reached the loop, or the loop's thread
+    has ended. Until then ``started`` may still be filled.
+    """
+    if started:
+        return
+    if not scheduled or not thread.is_alive():
+        coro.close()
 
 
 def _settle(done: concurrent.futures.Future, task: asyncio.Task) -> None:
@@ -665,7 +747,7 @@ class _Lookahead:
     second item while an earlier fetch is still running inside it.
     """
 
-    __slots__ = ("buffer", "pending", "exhausted", "lock", "__weakref__")
+    __slots__ = ("buffer", "pending", "exhausted", "loops", "lock", "__weakref__")
 
     def __init__(self):
         self.buffer = collections.deque()
@@ -675,6 +757,9 @@ class _Lookahead:
         # generator unusable. It is awaited first on the next fill.
         self.pending = None
         self.exhausted = False
+        # How many `for`/`async for` loops have started over this iterator
+        # through its object's __aiter__; see _start_loop.
+        self.loops = 0
         # Takes turns between fills and the close: Python refuses to advance
         # or close a generator that is mid-step ("asynchronous generator is
         # already running"), which two consumers of one generator, or a close
@@ -703,6 +788,28 @@ def _lookahead_for(agen) -> _Lookahead:
     except TypeError:
         # Not weak-referenceable; such a generator gets a private look-ahead.
         return _Lookahead()
+
+
+def _start_loop(state: _Lookahead) -> int:
+    """Begin a new loop over an iterator its object's __aiter__ returned.
+
+    An object whose __aiter__ returns itself -- one that restarts there, or a
+    cursor that resumes where the last loop stopped -- is the same iterator
+    every loop, so its look-ahead outlives each loop. Its end, or the close a
+    `break` leads to, used to stop every later loop at once without asking
+    the object; each loop asks it again instead, as synchronicity does. What
+    was fetched ahead stays for this loop, and a close an earlier loop's
+    release scheduled no longer applies.
+
+    Args:
+        state: The iterator's look-ahead.
+
+    Returns:
+        This loop's number, for _close.
+    """
+    state.loops += 1
+    state.exhausted = False
+    return state.loops
 
 
 def _keeps_ready(agen) -> bool:
@@ -773,10 +880,18 @@ async def _fill(agen, state: _Lookahead) -> None:
             raise
 
 
-async def _close(agen, state: _Lookahead) -> None:
-    """Close ``agen`` for good, dropping what was fetched ahead. On the loop."""
+async def _close(agen: Any, state: _Lookahead, loop: Optional[int] = None) -> None:
+    """Close ``agen`` for good, dropping what was fetched ahead. On the loop.
+
+    Args:
+        agen: The iterator.
+        state: Its look-ahead.
+        loop: The loop whose iterator was released, for a close scheduled by
+            a release; skipped if a later loop has started since. None for an
+            explicit close, which always applies.
+    """
     async with _turn(state):
-        if state.exhausted:
+        if state.exhausted or (loop is not None and loop != state.loops):
             return
         pending, state.pending = state.pending, None
         state.buffer.clear()
@@ -792,7 +907,11 @@ async def _close(agen, state: _Lookahead) -> None:
                 # Retrieved, so a fetch that failed is not reported later as
                 # an exception nobody looked at.
                 pending.exception()
-        await agen.aclose()
+        # Only async generators are guaranteed one: the iterator protocol is
+        # __anext__ alone, and a plain iterator without it raised here.
+        aclose = getattr(agen, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 # Closes of abandoned iterators in flight, held so their tasks are not
@@ -800,7 +919,7 @@ async def _close(agen, state: _Lookahead) -> None:
 _CLOSING: set = set()
 
 
-def _close_soon(agen, state: _Lookahead) -> None:
+def _close_soon(agen, state: _Lookahead, loop: Optional[int] = None) -> None:
     """Close an abandoned iterator's generator on the loop, without waiting.
 
     For an ``async for`` that stops part-way, and for a blocking one whose
@@ -814,21 +933,21 @@ def _close_soon(agen, state: _Lookahead) -> None:
     running = _loop_thread.running
     if running is None or running[0].is_closed():
         return
-    loop = running[0]
+    event_loop = running[0]
 
     def _spawn():
-        task = loop.create_task(_close_quietly(agen, state))
+        task = event_loop.create_task(_close_quietly(agen, state, loop))
         _CLOSING.add(task)
         task.add_done_callback(_CLOSING.discard)
 
     try:
-        loop.call_soon_threadsafe(_spawn)
+        event_loop.call_soon_threadsafe(_spawn)
     except RuntimeError:
         # The loop closed in between.
         pass
 
 
-def _close_on_release(agen, state: _Lookahead) -> None:
+def _close_on_release(agen, state: _Lookahead, loop: Optional[int] = None) -> None:
     """Close an iterator's generator when the iterator itself is released.
 
     That is ``for line in proc.stdout: break``: the generator is closed before
@@ -844,12 +963,14 @@ def _close_on_release(agen, state: _Lookahead) -> None:
     running = _loop_thread.running
     if running is None or running[0].is_closed():
         return
-    loop, thread = running
+    event_loop, thread = running
     if threading.current_thread() is thread:
-        _close_soon(agen, state)
+        _close_soon(agen, state, loop)
         return
     try:
-        closing = asyncio.run_coroutine_threadsafe(_close_quietly(agen, state), loop)
+        closing = asyncio.run_coroutine_threadsafe(
+            _close_quietly(agen, state, loop), event_loop
+        )
         closing.result(_SHUTDOWN_TIMEOUT_SECONDS)
     except BaseException:
         # From __del__, which has nowhere to report it; a close that times
@@ -857,10 +978,10 @@ def _close_on_release(agen, state: _Lookahead) -> None:
         pass
 
 
-async def _close_quietly(agen, state: _Lookahead) -> None:
+async def _close_quietly(agen, state: _Lookahead, loop: Optional[int] = None) -> None:
     # Nobody awaits this, so its failure has nowhere to go.
     try:
-        await _close(agen, state)
+        await _close(agen, state, loop)
     except BaseException:
         pass
 
@@ -890,9 +1011,11 @@ class _BlockingIterator:
     which per line would be hundreds of times the cost of the line itself.
     """
 
-    def __init__(self, agen):
+    def __init__(self, agen, new_loop: bool = False):
         self._agen = agen
         self._state = _lookahead_for(agen)
+        # A loop begun through the object's __aiter__; see _start_loop.
+        self._loop = _start_loop(self._state) if new_loop else self._state.loops
 
     def __iter__(self):
         return self
@@ -917,7 +1040,7 @@ class _BlockingIterator:
                 pass
 
     def __del__(self):
-        _close_on_release(self._agen, self._state)
+        _close_on_release(self._agen, self._state, self._loop)
 
 
 class _AsyncIterator:
@@ -930,9 +1053,11 @@ class _AsyncIterator:
     colliding.
     """
 
-    def __init__(self, agen):
+    def __init__(self, agen, new_loop: bool = False):
         self._agen = agen
         self._state = _lookahead_for(agen)
+        # A loop begun through the object's __aiter__; see _start_loop.
+        self._loop = _start_loop(self._state) if new_loop else self._state.loops
 
     def __aiter__(self):
         return self
@@ -957,7 +1082,7 @@ class _AsyncIterator:
         # Scheduled, never waited for: this runs on the caller's event loop
         # thread, which a wait would stall. synchronicity's async generators
         # are likewise closed by a task their finalizer schedules.
-        _close_soon(self._agen, self._state)
+        _close_soon(self._agen, self._state, self._loop)
 
 
 class _BoundMethod:
@@ -973,6 +1098,23 @@ class _BoundMethod:
     @property
     def __doc__(self):
         return self._fn.__doc__
+
+    def __getattr__(self, name: str) -> Any:
+        # The method's identity, which synchronicity's wrappers carry too:
+        # its name for help() and logging, and its signature, so that
+        # inspect.signature() -- editors, documentation tools -- shows the real
+        # parameters rather than __call__'s (*args, **kwargs). Answered here
+        # because a slotted class cannot hold them per instance, and as class
+        # attributes __name__ and __qualname__ would rename the class itself.
+        if name in ("__name__", "__qualname__"):
+            return getattr(_unwrapped_fn(self._fn), name)
+        if name == "__signature__":
+            return _signature(self._fn, bound=self._impl is not _UNBOUND)
+        if name == "__wrapped__":
+            return self._fn
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
 
     def __call__(self, *args, **kwargs):
         name = _public_name(self._fn)
@@ -997,7 +1139,7 @@ class _BoundMethod:
                 # true for the rest of the process.
                 if not _may_connect(self._fn):
                     raise
-                ray.init()
+                _connect_ray()
             return _translate_out(_loop_thread.run(self._call_raw(args, kwargs)))
 
     def _call_raw(self, args, kwargs):
@@ -1017,18 +1159,20 @@ class _BoundMethod:
         A generator's variant returns an async iterator instead.
         """
         fn = self._fn
+        signature = _signature(fn, bound=self._impl is not _UNBOUND)
         if self._is_gen:
 
-            @functools.wraps(fn)
+            @functools.wraps(_unwrapped_fn(fn))
             def aio_gen(*args, **kwargs):
                 args, kwargs = _translate_args(args, kwargs)
                 return _AsyncIterator(self._call_raw(args, kwargs))
 
+            aio_gen.__signature__ = signature
             return aio_gen
 
         name = _public_name(fn)
 
-        @functools.wraps(fn)
+        @functools.wraps(_unwrapped_fn(fn))
         async def aio(*args, **kwargs):
             with _Boundary(f"{name}.aio()"):
                 args, kwargs = _translate_args(args, kwargs)
@@ -1042,16 +1186,44 @@ class _BoundMethod:
                     # caller's loop.
                     if not _may_connect(fn):
                         raise
-                    ray.init()
+                    _connect_ray()
                     result = await _loop_thread.run_async(self._call_raw(args, kwargs))
                 return _translate_out(result)
 
+        aio.__signature__ = signature
         return aio
 
 
 def _public_name(fn: Callable) -> str:
     """``_Sandbox.exec`` -> ``Sandbox.exec``, for messages."""
+    fn = _unwrapped_fn(fn)
     return getattr(fn, "__qualname__", getattr(fn, "__name__", "method")).lstrip("_")
+
+
+def _unwrapped_fn(fn: Callable) -> Callable:
+    """The function itself, through the partial a class method is bound with."""
+    return fn.func if isinstance(fn, functools.partial) else fn
+
+
+def _signature(fn: Callable, bound: bool) -> Optional[inspect.Signature]:
+    """``fn``'s signature as its caller sees it: without ``self`` once bound.
+
+    A class method's partial already leaves ``cls`` out. None if Python cannot
+    read one, which leaves inspect to its own devices.
+    """
+    try:
+        # Not followed through __wrapped__ for a class method's partial: it
+        # carries its function's, which leads back to the unbound (cls, ...).
+        signature = inspect.signature(
+            fn, follow_wrapped=not isinstance(fn, functools.partial)
+        )
+    except (TypeError, ValueError):
+        return None
+    if bound:
+        signature = signature.replace(
+            parameters=list(signature.parameters.values())[1:]
+        )
+    return signature
 
 
 class _Unbound:
@@ -1069,18 +1241,45 @@ class _MethodDescriptor:
         self._fn = fn
         self._is_gen = is_gen
         self._is_static = is_static
-        self._unbound = _make_unbound(fn, is_gen)
+        self._unbound = (
+            _make_static(fn, is_gen) if is_static else _make_unbound(fn, is_gen)
+        )
         functools.update_wrapper(self, fn)
 
     def __get__(self, obj, objtype=None):
         if self._is_static:
-            return _BoundMethod(self._fn, _UNBOUND, self._is_gen)
+            # A real function, from the class and an instance alike, as a
+            # staticmethod is: see _make_static.
+            return self._unbound
         if obj is None:
             # Class-level access. Returning a real function rather than the
             # descriptor keeps the method callable as `Cls.method(instance)`
             # and lets documentation tools read its signature and docstring.
             return self._unbound
         return _BoundMethod(self._fn, obj._impl, self._is_gen)
+
+
+def _make_static(fn: Callable, is_gen: bool) -> Callable:
+    """Build the plain function a static or class method is read as.
+
+    A real function, as an instance method read off the class is, so that
+    ``Sandbox.create`` has its own name, signature and docstring for help(),
+    pydoc and editors -- a callable object had neither a name nor a signature,
+    and pydoc listed it as data. ``.aio`` is its async variant.
+    """
+    method = _BoundMethod(fn, _UNBOUND, is_gen)
+    name = _public_name(fn)
+
+    @functools.wraps(_unwrapped_fn(fn))
+    def static(*args, **kwargs):
+        # Its own boundary, so this frame is trimmed from a caller's
+        # traceback along with the rest of the machinery.
+        with _Boundary(f"{name}()"):
+            return method(*args, **kwargs)
+
+    static.__signature__ = _signature(fn, bound=False)
+    static.aio = method.aio
+    return static
 
 
 def _make_unbound(fn: Callable, is_gen: bool) -> Callable:
@@ -1194,10 +1393,11 @@ def _reinitialize_after_fork() -> None:
     Look-ahead state goes too: its fetches in flight are tasks on the
     parent's loop, which the child can never drive.
     """
-    global _WRAPPERS_LOCK
+    global _WRAPPERS_LOCK, _RAY_INIT_LOCK
     _loop_thread._reset()
     _LOOKAHEAD.clear()
     _WRAPPERS_LOCK = threading.Lock()
+    _RAY_INIT_LOCK = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -1340,7 +1540,7 @@ def _make_blocking_iter(aiter_fn: Callable, class_name: str) -> Callable:
             _warn_if_blocking_in_async(
                 f"Iterating a {class_name} with `for`", "`async for`"
             )
-            return _BlockingIterator(aiter_fn(self._impl))
+            return _BlockingIterator(aiter_fn(self._impl), new_loop=True)
 
     return __iter__
 
@@ -1349,7 +1549,7 @@ def _make_async_iter(aiter_fn: Callable) -> Callable:
     @functools.wraps(aiter_fn)
     def __aiter__(self):
         with _Boundary(_public_name(aiter_fn)):
-            return _AsyncIterator(aiter_fn(self._impl))
+            return _AsyncIterator(aiter_fn(self._impl), new_loop=True)
 
     return __aiter__
 

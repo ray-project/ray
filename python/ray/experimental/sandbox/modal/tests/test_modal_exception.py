@@ -8,6 +8,7 @@ Modal, and nothing more.
 """
 
 import inspect
+import pickle
 import sys
 
 import pytest
@@ -64,6 +65,31 @@ def test_builtin_bases_match_modal():
         != _builtin_bases(getattr(upstream, name))
     }
     assert not mismatched
+
+
+def _instance(cls):
+    if cls is exception.ImageBuildError:
+        return cls("the build failed", "im-123")
+    return cls("something went wrong")
+
+
+@pytest.mark.parametrize("name", _exported_classes())
+@pytest.mark.parametrize("pickler", ["pickle", "cloudpickle"])
+def test_every_exception_survives_pickling(name, pickler):
+    """Raised in a Ray task, an exception travels pickled. ImageBuildError did
+    not unpickle -- its args lacked the image_id its constructor requires -- so
+    the caller got UnserializableException instead of the error itself."""
+    if pickler == "pickle":
+        dumps, loads = pickle.dumps, pickle.loads
+    else:
+        from ray import cloudpickle
+
+        dumps, loads = cloudpickle.dumps, cloudpickle.loads
+    original = _instance(getattr(exception, name))
+    copy = loads(dumps(original))
+    assert type(copy) is type(original)
+    assert (str(copy), copy.args) == (str(original), original.args)
+    assert vars(copy) == vars(original)
 
 
 if __name__ == "__main__":

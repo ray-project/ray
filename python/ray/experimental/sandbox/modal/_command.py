@@ -21,9 +21,18 @@ def validate_exec_args(args: Sequence[str]) -> None:
         args: The command and its arguments.
 
     Raises:
-        InvalidError: The argv is empty, holds a non-string, or exceeds
-            ``ARG_MAX_BYTES`` in total.
+        InvalidError: The argv is a single string rather than a sequence of
+            them, is empty, holds a non-string, or exceeds ``ARG_MAX_BYTES`` in
+            total.
     """
+    # A string is a sequence of one-character strings, so it passed the check
+    # below and "echo hi" ran `e` with arguments `c`, `h`, `o`, ...; bytes
+    # iterated as ints and got a message about an int.
+    if isinstance(args, (str, bytes)):
+        raise InvalidError(
+            "Pass the command as separate arguments, such as "
+            "('echo', 'hi'), not as one string."
+        )
     if not args:
         raise InvalidError("No command was provided to exec.")
     total = 0

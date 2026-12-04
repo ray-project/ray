@@ -81,6 +81,15 @@ class ImageBuildError(RemoteError):
         super().__init__(message)
         self.image_id = image_id
 
+    def __reduce__(self):
+        # An exception is rebuilt from its type and ``args``, and ``args`` here
+        # is ``(message,)`` alone: unpickling called this without ``image_id``
+        # and failed, so raised in a Ray task it reached the caller as
+        # UnserializableException rather than as itself. Modal's class has the
+        # same signature, and the same problem.
+        message = self.args[0] if self.args else ""
+        return (type(self), (message, self.image_id), self.__dict__)
+
 
 @PublicAPI(stability="alpha")
 class NotSupportedError(Error, NotImplementedError):
