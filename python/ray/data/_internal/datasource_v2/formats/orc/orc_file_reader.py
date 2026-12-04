@@ -6,10 +6,14 @@ import pyarrow.dataset as pds
 from pyarrow.fs import FileSystem
 from typing_extensions import override
 
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
     FileReader,
+)
+from ray.data._internal.datasource_v2.common.partitioning_utils import (
+    _evaluate_path_predicate,
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
@@ -174,63 +178,53 @@ class OrcFileReader(FileReader):
 
         data_predicate = self._predicate
         residual_predicate = None
-        partition_matches = True
         if self._predicate is not None:
-            split = _split_predicate_by_columns(self._predicate, set(partitions))
+            split = _split_predicate_by_columns(
+                predicate=self._predicate,
+                partition_columns=set(partitions),
+                schema=schema,
+            )
             data_predicate = split.data_predicate
             residual_predicate = split.residual_predicate
-            if split.partition_predicate is not None:
-                # Compare the same typed values that will appear in the output.
-                # A missing directory key stays a data predicate, so root-file
-                # values and logical nulls cannot be pruned by a path guess.
-                partition_columns = set(
-                    get_column_references(split.partition_predicate)
+            # Compare the same typed values that will appear in the output.
+            # A missing directory key stays a data predicate, so root-file
+            # values and logical nulls cannot be pruned by a path guess.
+            if split.partition_predicate is not None and (
+                _evaluate_path_predicate(
+                    split.partition_predicate,
+                    partitions,
+                    self._schema,
+                    path=fragment.path,
                 )
-                partition_table = pa.table(
-                    {
-                        name: self._broadcast_partition_value(name, value, 1)
-                        for name, value in partitions.items()
-                        if name in partition_columns
-                    }
-                )
-                partition_matches = (
-                    partition_table.filter(
-                        split.partition_predicate.to_pyarrow()
-                    ).num_rows
-                    > 0
-                )
+                is False
+            ):
+                return
 
         # The shared kwargs are also used by concurrent fragment reads.
         scan_kwargs = dict(scanner_kwargs)
-
-        if not partition_matches:
-            return
 
         required_names = set(required_columns)
         # Partition fields come from the path, so only read physical columns.
         scan_kwargs["columns"] = [
             name for name in required_columns if name not in partitions
         ]
-        # Start from the full predicate in scanner_kwargs. After splitting,
-        # only the data part belongs in PyArrow; other parts are handled separately.
-        if data_predicate is not self._predicate:
-            scan_kwargs["filter"] = (
-                data_predicate.to_pyarrow() if data_predicate is not None else None
-            )
+        # Only the data part goes to PyArrow, typed with this file's scan schema.
+        scan_kwargs["filter"] = (
+            data_predicate.to_pyarrow(schema=schema)
+            if data_predicate is not None
+            else None
+        )
         file_schema = pa.schema(
             [field for field in schema if field.name not in partitions]
         )
         scanner = fragment.scanner(**scan_kwargs, schema=file_schema)
-        residual_filter = (
-            residual_predicate.to_pyarrow() if residual_predicate is not None else None
-        )
         for tagged in scanner.scan_batches():
             table = pa.Table.from_batches([tagged.record_batch])
             table = self._apply_partition_values(
                 table, partitions, required_columns=required_names
             )
-            if residual_filter is not None:
-                table = table.filter(residual_filter)
+            if residual_predicate is not None:
+                table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
 
     @override
