@@ -235,10 +235,11 @@ def is_data_lineage_recoverable_error(error: BaseException) -> bool:
 
     Not recoverable:
 
-    - ``ActorUnavailableError``: the actor is only temporarily unreachable.
-      With ``max_task_retries=-1`` (the actor-only default) core retries the
-      task, and fails it with ``ActorDiedError`` once the actor is declared
-      dead, so a real death still lands here.
+    - A plain ``ActorUnavailableError``: the task's actor is only temporarily
+      unreachable. With ``max_task_retries=-1`` (the actor-only default) core
+      retries the task, and fails it with ``ActorDiedError`` once the actor is
+      declared dead, so a real death still lands here. A wrapped one is an
+      input producer's death (see ``is_actor_death``).
     - Anything else, such as a ``RayTaskError`` wrapping a user exception.
     """
     return isinstance(error, ObjectLostError) or is_actor_death(error)
@@ -278,11 +279,14 @@ def is_actor_death(error: BaseException, actor_id: Optional[str] = None) -> bool
     that input fails the same way forever: reconstruction must restart from the
     producer.
 
-    False for ``ActorUnavailableError``: the actor is only unreachable, and with
-    ``max_task_retries=-1`` core fails the task with ``ActorDiedError`` once the
-    actor is declared dead. A restartable actor with ``max_task_retries=0``
-    stores it permanently in the outputs it reported before its death; the
-    actor-only backend never restarts actors, so it never sees one.
+    False for a plain ``ActorUnavailableError``: the task's actor is only
+    unreachable, and with ``max_task_retries=-1`` core fails the task with
+    ``ActorDiedError`` once the actor is declared dead. A wrapped one counts as
+    a death: when an actor with ``max_task_retries`` other than -1 loses its
+    node mid-stream, core fails the stream before the actor is declared dead
+    and stores ``ActorUnavailableError`` naming it in the outputs it reported.
+    They hold it permanently, so the consumer's input is lost just as if the
+    producer had died, whether or not the actor restarts.
 
     Args:
         error: The error the task failed with.
@@ -292,7 +296,7 @@ def is_actor_death(error: BaseException, actor_id: Optional[str] = None) -> bool
     Returns:
         Whether an actor died, or with ``actor_id``, whether that actor did.
     """
-    if isinstance(error, ActorUnavailableError):
+    if isinstance(error, ActorUnavailableError) and not isinstance(error, RayTaskError):
         return False
     if not isinstance(error, (RayActorError, OutOfMemoryError)):
         return False
