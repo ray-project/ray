@@ -1,12 +1,17 @@
 # Temporary rayci config for validating Elastic CI Stack v6.71.10 on the Linux
 # builder and runner queues before the production queues are upgraded.
 #
-# This is a verbatim transcription of raycicmd's builtin PR config
-# (ray-project/rayci v0.51.0, raycicmd/builtin_configs.go), except that every
-# Linux builder and runner queue points at its experimental twin from
-# ray-project/reef#296. Every existing Linux step therefore lands on v6.71.10
-# with no edits to any *.rayci.yml file. Windows, macOS and gpu-large-flex
-# have no v6.71.10 twin and stay on their production queues.
+# This is a transcription of raycicmd's builtin PR config (ray-project/rayci
+# v0.51.0, raycicmd/builtin_configs.go) with two changes:
+#
+# - Every Linux builder and runner queue points at its experimental twin from
+#   ray-project/reef#296, so every Linux step lands on v6.71.10. Windows,
+#   macOS and gpu-large-flex have no v6.71.10 twin and stay on production.
+# - skip_tags swaps skip-on-premerge for skip-on-scratch, so postmerge-only
+#   tests run as well (see the comment on skip_tags).
+#
+# The *.rayci.yml steps gated on the premerge or postmerge pipeline ID also
+# list this scratch pipeline's ID (marked TEMPORARY(#68830)).
 #
 # Usage: on a scratch Buildkite pipeline only, pass this to the upload step:
 #
@@ -18,7 +23,8 @@
 # so any key dropped from this file silently reverts to its zero value. Keep it
 # in sync with builtin_configs.go at the version in .rayciversion.
 #
-# Delete this file once v6.71.10 is rolled out to the production queues.
+# Delete this file, the skip-on-scratch tags and the TEMPORARY(#68830) edits
+# once v6.71.10 is rolled out to the production queues.
 
 artifacts_bucket: ray-ci-artifact-pr-public
 
@@ -60,8 +66,11 @@ build_env_keys:
 hook_env_keys:
   - RAYCI_CHECKOUT_DIR
 
+# Diverges from the builtin PR config so that postmerge-only tests run too.
+# skip-on-scratch marks the postmerge-only steps that publish or deploy
+# (wheel uploads, image pushes, nightly indexes, docs, fossa) rather than test.
 skip_tags:
   - disabled
-  - skip-on-premerge
+  - skip-on-scratch
 
 allow_concurrency_group_prefixes: []

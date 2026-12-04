@@ -169,6 +169,7 @@ steps:
     key: fossa-analyze
     tags:
       - skip-on-premerge
+      - skip-on-scratch
       - fossa
       - oss
     instance_type: small
