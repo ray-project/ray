@@ -223,6 +223,13 @@ class RayTrainWorker(PushSplitReceiverMixin):
         train_context = get_train_context()
         execution_context = train_context.execution_context
 
+        # Read before the queue, so an upload finishing in between is still
+        # counted and the controller polls again for its report.
+        with train_context.pending_checkpoint_uploads_lock:
+            num_pending_checkpoint_uploads = (
+                train_context.num_pending_checkpoint_uploads
+            )
+
         # TODO: We can implement two phase commit here.
         # Only mark the task done when the result has been processed by the controller.
         try:
@@ -259,6 +266,7 @@ class RayTrainWorker(PushSplitReceiverMixin):
             preemption_info=train_context.preemption_context.preemption_info,
             probe_results=probe_results,
             health_report=health_report,
+            num_pending_checkpoint_uploads=num_pending_checkpoint_uploads,
         )
 
     def _sample_probe(self, scheduled_probe: ScheduledProbe) -> None:

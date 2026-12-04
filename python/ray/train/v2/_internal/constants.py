@@ -60,6 +60,14 @@ CHECKPOINT_UPLOAD_WARN_INTERVAL_S_ENV_VAR = (
 )
 DEFAULT_CHECKPOINT_UPLOAD_WARN_INTERVAL_S: float = 60
 
+# After a worker fails, how long the controller waits for in-flight
+# `CheckpointUploadMode.ASYNC` uploads to finish so that their checkpoint can
+# still be registered. 0 disables the wait.
+CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR = (
+    "RAY_TRAIN_CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S"
+)
+DEFAULT_CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S: float = 60
+
 # Feature flag for the preemption watcher. Default-on; provides a quick
 # rollback path if the watcher actor misbehaves in a cluster.
 ENABLE_PREEMPTION_WATCHER_ENV_VAR = "RAY_TRAIN_ENABLE_PREEMPTION_WATCHER"
@@ -149,6 +157,7 @@ ENV_VARS_TO_PROPAGATE = {
     COLLECTIVE_TIMEOUT_S_ENV_VAR,
     COLLECTIVE_WARN_INTERVAL_S_ENV_VAR,
     CHECKPOINT_UPLOAD_WARN_INTERVAL_S_ENV_VAR,
+    CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR,
     ENABLE_PRINT_PATCH_ENV_VAR,
     ENABLE_CONTROLLER_STRUCTURED_LOGGING_ENV_VAR,
     ENABLE_WORKER_STRUCTURED_LOGGING_ENV_VAR,

@@ -1198,6 +1198,126 @@ def test_report_checkpoint_upload_fn(tmp_path):
     }
 
 
+@pytest.mark.parametrize(
+    "slow_upload_rank",
+    [
+        1,  # Another rank's upload is in flight when rank 0 fails.
+        0,  # The failed rank's own upload is in flight.
+    ],
+)
+def test_async_checkpoint_survives_failure_during_upload(tmp_path, slow_upload_rank):
+    """The retry resumes from a checkpoint whose async upload on one rank
+    finished only after rank 0 failed.
+
+    The controller registers a checkpoint once every rank has reported it. Rank
+    0 raises right after reporting, while the slow rank's report arrives a few
+    controller polls later. The controller must wait for it rather than restart
+    at once and lose the checkpoint.
+    """
+    signal_actor = create_remote_signal_actor(ray).remote()
+    first_attempt_marker = tmp_path / "first_attempt_failed"
+    # Several controller polls (2s apart), so rank 0's error is seen first.
+    report_delay_s = 6
+
+    def slow_upload_fn(checkpoint, checkpoint_dir_name):
+        checkpoint_path = (
+            ray.train.get_context()
+            .get_storage()
+            .build_checkpoint_path_from_name(checkpoint_dir_name)
+        )
+        shutil.copytree(checkpoint.path, checkpoint_path, dirs_exist_ok=True)
+        if ray.train.get_context().get_world_rank() == slow_upload_rank:
+            # The files are persisted; only the report to the controller is late.
+            ray.get(signal_actor.wait.remote())
+            time.sleep(report_delay_s)
+        return Checkpoint.from_directory(checkpoint_path)
+
+    def train_fn():
+        if first_attempt_marker.exists():
+            # The retry.
+            return ray.train.get_checkpoint() is not None
+
+        with create_dict_checkpoint({"step": 1}) as checkpoint:
+            ray.train.report(
+                metrics={"step": 1},
+                checkpoint=checkpoint,
+                checkpoint_upload_mode=CheckpointUploadMode.ASYNC,
+                checkpoint_upload_fn=slow_upload_fn,
+                delete_local_checkpoint_after_upload=False,
+            )
+            # Keep the local directory until the upload thread has copied it.
+            time.sleep(1)
+
+        if ray.train.get_context().get_world_rank() == 0:
+            first_attempt_marker.touch()
+            signal_actor.send.remote()
+            raise RuntimeError("Rank 0 fails right after reporting a checkpoint.")
+        time.sleep(60)  # Rank 1 keeps training.
+
+    trainer = DataParallelTrainer(
+        train_fn,
+        scaling_config=ScalingConfig(num_workers=2),
+        run_config=RunConfig(
+            storage_path=str(tmp_path),
+            failure_config=ray.train.FailureConfig(max_failures=1),
+        ),
+    )
+    result = trainer.fit()
+
+    assert result.return_value is True, (
+        "The retry started without the checkpoint both ranks uploaded in the "
+        "first attempt."
+    )
+    assert load_dict_checkpoint(result.checkpoint) == {"step": 1}
+
+
+def test_async_checkpoint_upload_failure_does_not_block_retry(tmp_path):
+    """A failed async upload doesn't leave the report queued behind it
+    pending, so the controller doesn't wait out the drain timeout."""
+
+    def upload_fn(checkpoint, checkpoint_dir_name):
+        checkpoint_path = (
+            ray.train.get_context()
+            .get_storage()
+            .build_checkpoint_path_from_name(checkpoint_dir_name)
+        )
+        shutil.copytree(checkpoint.path, checkpoint_path, dirs_exist_ok=True)
+        if (
+            ray.train.get_context().get_world_rank() == 0
+            and checkpoint_dir_name == "checkpoint_1"
+        ):
+            # Let the second report be queued behind this upload first.
+            time.sleep(1)
+            raise ValueError("Upload failed.")
+        return Checkpoint.from_directory(checkpoint_path)
+
+    def train_fn():
+        for i in (1, 2):
+            with create_dict_checkpoint({"step": i}) as checkpoint:
+                ray.train.report(
+                    metrics={"step": i},
+                    checkpoint=checkpoint,
+                    checkpoint_dir_name=f"checkpoint_{i}",
+                    checkpoint_upload_mode=CheckpointUploadMode.ASYNC,
+                    checkpoint_upload_fn=upload_fn,
+                    delete_local_checkpoint_after_upload=False,
+                )
+                # Keep the local directory until the upload thread has copied it.
+                time.sleep(0.5)
+        time.sleep(120)  # Still training when rank 0's upload fails.
+
+    trainer = DataParallelTrainer(
+        train_fn,
+        scaling_config=ScalingConfig(num_workers=2),
+        run_config=RunConfig(storage_path=str(tmp_path)),
+    )
+    start = time.monotonic()
+    with pytest.raises(WorkerGroupError, match="Upload failed"):
+        trainer.fit()
+    # Well under the 60s drain timeout.
+    assert time.monotonic() - start < 40
+
+
 def test_checkpoint_upload_fn_returns_checkpoint(tmp_path):
     def train_fn():
         with create_dict_checkpoint({}) as checkpoint:

@@ -4,11 +4,17 @@ from unittest.mock import create_autospec
 import pytest
 
 import ray
+from ray.exceptions import RayActorError
 from ray.train.backend import Backend, BackendConfig
-from ray.train.v2._internal.constants import HEALTH_CHECK_INTERVAL_S_ENV_VAR
+from ray.train.v2._internal.constants import (
+    CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR,
+    HEALTH_CHECK_INTERVAL_S_ENV_VAR,
+)
 from ray.train.v2._internal.exceptions import (
     WorkerGroupStartupFailedError,
     WorkerGroupStartupTimeoutError,
+    WorkerHealthCheckFailedError,
+    WorkerHealthCheckTimeoutError,
 )
 from ray.train.v2._internal.execution.callback import ControllerCallback
 from ray.train.v2._internal.execution.context import TrainRunContext
@@ -198,6 +204,125 @@ async def test_failure_handling():
     assert isinstance(controller.get_state(), ShuttingDownState)
     await controller._run_control_loop_iteration()
     assert isinstance(controller.get_state(), ErroredState)
+
+
+@pytest.mark.parametrize(
+    "drain_timeout_s, polls_until_uploaded, expected_polls",
+    [
+        ("60", 2, 2),  # Stops at the poll that shows the upload finished.
+        ("0", 2, 1),  # Disabled.
+        ("0.2", None, None),  # The upload never finishes: gives up.
+    ],
+)
+@pytest.mark.asyncio
+async def test_failure_waits_for_pending_checkpoint_uploads(
+    monkeypatch, drain_timeout_s, polls_until_uploaded, expected_polls
+):
+    """After a worker fails, the controller polls until in-flight async
+    uploads finish, up to the drain timeout."""
+    monkeypatch.setenv(CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR, drain_timeout_s)
+    scaling_policy = MockScalingPolicy(scaling_config=ScalingConfig())
+    failure_policy = MockFailurePolicy(failure_config=None)
+    controller = TrainController(
+        train_fn_ref=DummyObjectRefWrapper(lambda: None),
+        train_run_context=create_dummy_run_context(),
+        scaling_policy=scaling_policy,
+        failure_policy=failure_policy,
+    )
+    await _advance_to_running(controller, scaling_policy, num_workers=2)
+
+    worker_group = controller.get_worker_group()
+    worker_group.error_worker(0)
+    worker_group._worker_statuses[1].num_pending_checkpoint_uploads = 1
+
+    num_polls = 0
+    poll_status = worker_group.poll_status
+
+    def counting_poll_status(*args, **kwargs):
+        nonlocal num_polls
+        num_polls += 1
+        if num_polls == polls_until_uploaded:
+            worker_group._worker_statuses[1].num_pending_checkpoint_uploads = 0
+        return poll_status(*args, **kwargs)
+
+    monkeypatch.setattr(worker_group, "poll_status", counting_poll_status)
+
+    failure_policy.queue_decision(FailureDecision.RETRY)
+    await controller._run_control_loop_iteration()
+    assert isinstance(controller.get_state(), RestartingState)
+    if expected_polls is not None:
+        assert num_polls == expected_polls
+    else:
+        assert num_polls > 1
+
+
+@pytest.mark.parametrize(
+    "error, dies_on_poll, expected_polls",
+    [
+        # Dead actor: no wait.
+        (
+            WorkerHealthCheckFailedError("dead", failure=RayActorError()),
+            1,
+            1,
+        ),
+        # Hung worker: no wait.
+        (WorkerHealthCheckTimeoutError("hung"), 1, 1),
+        # Dies during the wait: stops at that poll.
+        (
+            WorkerHealthCheckFailedError("dead", failure=RayActorError()),
+            3,
+            3,
+        ),
+        # Live actor with a failed health check, e.g. serialization: waits.
+        (
+            WorkerHealthCheckFailedError("serialization", failure=ValueError()),
+            None,
+            None,
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failure_skips_checkpoint_upload_wait_for_dead_workers(
+    monkeypatch, error, dies_on_poll, expected_polls
+):
+    """No wait for async uploads once a worker has died or hung."""
+    monkeypatch.setenv(CHECKPOINT_UPLOAD_DRAIN_TIMEOUT_S_ENV_VAR, "0.5")
+    scaling_policy = MockScalingPolicy(scaling_config=ScalingConfig())
+    failure_policy = MockFailurePolicy(failure_config=None)
+    controller = TrainController(
+        train_fn_ref=DummyObjectRefWrapper(lambda: None),
+        train_run_context=create_dummy_run_context(),
+        scaling_policy=scaling_policy,
+        failure_policy=failure_policy,
+    )
+    await _advance_to_running(controller, scaling_policy, num_workers=2)
+
+    worker_group = controller.get_worker_group()
+    # Rank 1's upload never finishes. Rank 0 fails, then gets `error` on
+    # poll `dies_on_poll`.
+    worker_group._worker_statuses[1].num_pending_checkpoint_uploads = 1
+    worker_group.error_worker(0)
+
+    num_polls = 0
+    poll_status = worker_group.poll_status
+
+    def counting_poll_status(*args, **kwargs):
+        nonlocal num_polls
+        num_polls += 1
+        if num_polls == (dies_on_poll or 1):
+            worker_group._worker_statuses[0].error = error
+        return poll_status(*args, **kwargs)
+
+    monkeypatch.setattr(worker_group, "poll_status", counting_poll_status)
+
+    failure_policy.queue_decision(FailureDecision.RETRY)
+    await controller._run_control_loop_iteration()
+    assert isinstance(controller.get_state(), RestartingState)
+    if expected_polls is not None:
+        assert num_polls == expected_polls
+    else:
+        # Kept polling until the 0.5s timeout.
+        assert num_polls > 3
 
 
 async def _advance_to_running(controller, scaling_policy, num_workers):

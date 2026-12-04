@@ -150,6 +150,16 @@ class TrainContext:
     # The polls of the latest on-demand probes.
     on_demand_polls: Optional["OnDemandPolls"] = None
     report_order_condition: threading.Condition = threading.Condition()
+    # Async uploads not yet on the result queue, read by `poll_status`.
+    num_pending_checkpoint_uploads: int = 0
+    # Not `report_order_condition`, which is held while a report blocks on the
+    # full result queue until the next poll.
+    pending_checkpoint_uploads_lock: threading.Lock = field(
+        default_factory=threading.Lock
+    )
+    # Set when an async upload fails, so later reports are skipped instead of
+    # waiting forever for its turn. Guarded by `report_order_condition`.
+    checkpoint_upload_failed: bool = False
     checkpoint_upload_threadpool: ThreadPoolExecutor = ThreadPoolExecutor(
         max_workers=MAX_CHECKPOINT_UPLOAD_THREADS
     )
@@ -421,6 +431,12 @@ class TrainContext:
             validation=validation,
         )
 
+    def _mark_checkpoint_upload_failed(self) -> None:
+        """Record an async upload failure and wake waiting reports to skip."""
+        with self.report_order_condition:
+            self.checkpoint_upload_failed = True
+            self.report_order_condition.notify_all()
+
     def _wait_then_report(
         self, training_report: _TrainingReport, report_call_index: int
     ):
@@ -431,13 +447,23 @@ class TrainContext:
         The queue size is set to 1 to avoid accumulating unprocessed results.
         If the queue is full, the put operation blocks until a result is consumed.
 
+        Skipped if an earlier async upload failed, as its turn would never come.
+
         TODO: Add a metric to track the blocking time waiting for the
         training result to be consumed by the controller.
         """
         with self.report_order_condition:
             self.report_order_condition.wait_for(
-                lambda: self.current_report_index == report_call_index - 1
+                lambda: self.checkpoint_upload_failed
+                or self.current_report_index == report_call_index - 1
             )
+            if self.checkpoint_upload_failed:
+                logger.warning(
+                    f"Skipping training result {report_call_index} from rank "
+                    f"{self.get_world_rank()} because an earlier asynchronous "
+                    "checkpoint upload failed."
+                )
+                return
             logger.info(
                 f"Reporting training result {report_call_index}: {training_report} "
                 f"from rank {self.get_world_rank()}"
@@ -613,6 +639,24 @@ class TrainContext:
                     report_call_index: int,
                 ) -> None:
                     try:
+                        _upload_and_report(
+                            checkpoint_dir_name, metrics, checkpoint, report_call_index
+                        )
+                    finally:
+                        with self.pending_checkpoint_uploads_lock:
+                            self.num_pending_checkpoint_uploads -= 1
+
+                def _upload_and_report(
+                    checkpoint_dir_name: str,
+                    metrics: Dict[str, Any],
+                    checkpoint: Optional["Checkpoint"],
+                    report_call_index: int,
+                ) -> None:
+                    with self.report_order_condition:
+                        if self.checkpoint_upload_failed:
+                            # Its report would be skipped, so don't upload it.
+                            return
+                    try:
                         training_report = self._upload_checkpoint(
                             checkpoint_dir_name,
                             metrics,
@@ -629,6 +673,7 @@ class TrainContext:
                             "to avoid training in a corrupted state with more potential "
                             "progress lost due to checkpointing failures."
                         )
+                        self._mark_checkpoint_upload_failed()
                         self.execution_context.training_thread_runner.get_exception_queue().put(
                             construct_user_exception_with_traceback(e)
                         )
@@ -661,10 +706,13 @@ class TrainContext:
                             "to avoid training in a corrupted state with more potential "
                             "progress lost due to checkpointing failures."
                         )
+                        self._mark_checkpoint_upload_failed()
                         self.execution_context.training_thread_runner.get_exception_queue().put(
                             construct_user_exception_with_traceback(e)
                         )
 
+                with self.pending_checkpoint_uploads_lock:
+                    self.num_pending_checkpoint_uploads += 1
                 self.checkpoint_upload_threadpool.submit(
                     _upload_checkpoint_and_report,
                     checkpoint_dir_name,
