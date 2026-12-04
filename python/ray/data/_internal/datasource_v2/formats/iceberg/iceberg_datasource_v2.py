@@ -53,9 +53,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Bytes per read task. Every Parquet file is sized as its rows times the most
-# decoded bytes per row among a few sampled footers; any other file, or every
-# file without a sample, at its size on disk.
+# Estimated decoded bytes per read task, as for Parquet. Every Parquet file is
+# sized as its rows times the most decoded bytes per row among a few sampled
+# footers; any other file, or every file without a sample, at its read columns'
+# bytes times 5.
 _BIN_PACKING_BYTES = env_integer("RAY_DATA_ICEBERG_BIN_PACKING_BYTES", 128 * MiB)
 
 
