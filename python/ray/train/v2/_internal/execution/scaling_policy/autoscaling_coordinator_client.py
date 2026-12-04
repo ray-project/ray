@@ -64,7 +64,13 @@ class TrainAutoscalingCoordinatorClient:
                     label_selectors=label_selectors,
                     expire_after_s=AUTOSCALING_REQUESTS_EXPIRE_TIME_S,
                     priority=ResourceRequestPriority.HIGH,
-                    # Reserve bundles the way the placement group places them.
+                    # Until the placement group is created and registered, the
+                    # coordinator reserves these bundles by this strategy.
+                    # Matching the group's strategy makes that reservation closer
+                    # to where Ray places the group, so Ray Data (with the
+                    # actor-only backend) is less likely to be given capacity it
+                    # has to release, and scale down, once the group is
+                    # registered.
                     strategy=ResourceRequestStrategy(scaling_config.placement_strategy),
                 ),
                 timeout=AUTOSCALING_REQUESTS_GET_TIMEOUT_S,
@@ -98,13 +104,16 @@ class TrainAutoscalingCoordinatorClient:
         """Tell the coordinator which placement group holds the worker bundles,
         so it reserves them on the nodes Ray actually placed them on.
 
+        See `_AutoscalingCoordinatorActor.set_placement_groups` for more detailed
+        info on why we do this.
+
         Args:
             placement_group_id: The worker group's placement group. ``None``
                 unregisters the current one.
         """
         try:
             ray.get(
-                self._autoscaling_coordinator.register_placement_groups.remote(
+                self._autoscaling_coordinator.set_placement_groups.remote(
                     requester_id=self._requester_id,
                     placement_group_ids=(
                         [] if placement_group_id is None else [placement_group_id]
