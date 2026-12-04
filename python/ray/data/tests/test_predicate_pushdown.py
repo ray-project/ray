@@ -121,13 +121,14 @@ def test_pushed_filter_matches_in_memory_filter(
 ):
     """A pushed-down filter returns the rows the same filter keeps in memory."""
     path = str(tmp_path / "data.parquet")
-    pq.write_table(pa.table({"id": [0, 1], "x": values}), path)
+    table = pa.table({"id": [0, 1], "x": values})
+    pq.write_table(table, path)
     monkeypatch.setattr(
         ray.data.DataContext.get_current(), "use_datasource_v2", use_datasource_v2
     )
-    ds = ray.data.read_parquet(path)
-    pushed = ds.filter(expr=predicate).take_all()
-    in_memory = ds.materialize().filter(expr=predicate).take_all()
+    pushed = ray.data.read_parquet(path).filter(expr=predicate).take_all()
+    # The written table is the reference, so only the pushed filter reads files.
+    in_memory = ray.data.from_arrow(table).filter(expr=predicate).take_all()
     assert [row["id"] for row in pushed] == [row["id"] for row in in_memory]
 
 
@@ -197,7 +198,8 @@ def test_arithmetic_filter_matches_in_memory_filter(
         os.makedirs(f"{root}/p={value}")
         x = [x for x, p in zip(rows["x"], rows["p"]) if p == value]
         write(pa.table({"x": pa.array(x, pa.int8())}), f"{root}/p={value}/data")
-    if file_format == "parquet" and use_datasource_v2:
+    has_root_file = file_format == "parquet" and use_datasource_v2
+    if has_root_file:
         # A root file stores ``p`` itself, so the reader applies the ``p`` filter.
         root_rows = {"x": pa.array(rows["x"], pa.int8()), "p": rows["p"]}
         write(pa.table(root_rows), f"{root}/root")
@@ -209,7 +211,15 @@ def test_arithmetic_filter_matches_in_memory_filter(
     )
 
     pushed = ds.filter(expr=predicate)
-    in_memory = ds.materialize().filter(expr=predicate)
+    # Every written row, read back with ``p`` as an int64 partition column.
+    copies = 2 if has_root_file else 1
+    written = pa.table(
+        {
+            "x": pa.array(rows["x"] * copies, pa.int8()),
+            "p": pa.array(rows["p"] * copies, pa.int64()),
+        }
+    )
+    in_memory = ray.data.from_arrow(written).filter(expr=predicate)
     assert sorted((row["x"], row["p"]) for row in pushed.take_all()) == sorted(
         (row["x"], row["p"]) for row in in_memory.take_all()
     )
@@ -417,10 +427,8 @@ def test_float_arithmetic_filter_matches_in_memory_filter(
         }
     )
     pq.write_table(table, f"{root}/data", row_group_size=row_group_size)
-    ds = ray.data.read_parquet(root, file_extensions=None)
-
-    pushed = ds.filter(expr=predicate)
-    in_memory = ds.materialize().filter(expr=predicate)
+    pushed = ray.data.read_parquet(root, file_extensions=None).filter(expr=predicate)
+    in_memory = ray.data.from_arrow(table).filter(expr=predicate)
     assert sorted(row["row"] for row in pushed.take_all()) == sorted(
         row["row"] for row in in_memory.take_all()
     )
