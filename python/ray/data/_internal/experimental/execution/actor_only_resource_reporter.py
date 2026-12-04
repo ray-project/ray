@@ -117,7 +117,9 @@ class ActorOnlyResourceReporter:
     def get_global_limits(self) -> ExecutionResources:
         """This dataset's allocated cluster capacity, from the coordinator."""
         limits = ExecutionResources.zero()
-        reserved = self._autoscaling_coordinator.get_reserved_resources().total()
+        reserved = (
+            self._autoscaling_coordinator.get_reserved_resources().per_node_total()
+        )
         for bundle in reserved.values():
             limits = limits.add(ExecutionResources.from_resource_dict(bundle))
         return limits
@@ -146,7 +148,7 @@ class ActorOnlyResourceReporter:
         split = self._autoscaling_coordinator.get_reserved_resources()
         alloc = {
             node_id: ExecutionResources.from_resource_dict(resources)
-            for node_id, resources in split.total().items()
+            for node_id, resources in split.per_node_total().items()
         }
         pg_alloc = {
             node_id: ExecutionResources.from_resource_dict(resources)
