@@ -18,7 +18,17 @@ shared:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Literal, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Union,
+)
 
 import pyarrow as pa
 from typing_extensions import override
@@ -73,6 +83,29 @@ if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
 
 
+# ``arrow_open_stream_args`` keys the CSV and JSON readers take.
+OPEN_STREAM_V2_ARGS = frozenset({"compression"})
+
+
+def check_supported_args(
+    arg_name: str, args: Iterable[str], supported: FrozenSet[str]
+) -> None:
+    """Raise ``ValueError`` naming the keys of ``args`` not in ``supported``.
+
+    Args:
+        arg_name: The ``read_*`` parameter the keys came from.
+        args: The keys given.
+        supported: The keys DataSourceV2 takes.
+    """
+    unsupported = sorted(set(args) - supported)
+    if unsupported:
+        raise ValueError(
+            f"DataSourceV2 doesn't support {arg_name} {unsupported}. Supported "
+            f"{arg_name}: {sorted(supported)}. To use the V1 reader, set "
+            "`ray.data.DataContext.get_current().use_datasource_v2 = False`."
+        )
+
+
 @DeveloperAPI
 class LineChunkableDatasourceV2(FileDataSourceV2):
     """Base datasource for CSV and JSONL files read in byte-range chunks."""
@@ -86,13 +119,19 @@ class LineChunkableDatasourceV2(FileDataSourceV2):
         *,
         name: str,
         filesystem: Optional["FileSystem"] = None,
+        arrow_open_stream_args: Optional[Dict[str, Any]] = None,
         partitioning: Optional[Partitioning] = None,
         file_extensions: Optional[List[str]] = None,
         ignore_missing_paths: bool = False,
         include_paths: bool = False,
         shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
     ):
+        arrow_open_stream_args = arrow_open_stream_args or {}
+        check_supported_args(
+            "arrow_open_stream_args", arrow_open_stream_args, OPEN_STREAM_V2_ARGS
+        )
         super().__init__(name=name, category=DatasourceCategory.FILE_BASED)
+        self._compression: Optional[str] = arrow_open_stream_args.get("compression")
         self._supports_distributed_reads = not _is_local_scheme(paths)
         resolved_paths, resolved_filesystem = _resolve_paths_and_filesystem(
             paths, filesystem
@@ -154,6 +193,7 @@ class LineChunkableDatasourceV2(FileDataSourceV2):
             return LineChunkFileIndexer(
                 chunk_size=self._chunk_size,
                 ignore_missing_paths=self._ignore_missing_paths,
+                compression=self._compression,
             )
         return NonSamplingFileIndexer(ignore_missing_paths=self._ignore_missing_paths)
 
