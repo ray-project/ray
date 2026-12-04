@@ -23,18 +23,18 @@ LLMConfig(
 )
 ```
 
-For a v6e `4x4` slice, this produces four host-level placement group bundles, with TPU generation selected through `ray.io/accelerator-type` node labels:
+For a v6e `4x4` slice, this produces four host-level bundles:
 
 ```python
 [
-    {"TPU": 4, "CPU": 1},
-    {"TPU": 4, "CPU": 1},
-    {"TPU": 4, "CPU": 1},
-    {"TPU": 4, "CPU": 1},
+    {"TPU": 4, "accelerator_type:TPU-V6E": 0.001},
+    {"TPU": 4, "accelerator_type:TPU-V6E": 0.001},
+    {"TPU": 4, "accelerator_type:TPU-V6E": 0.001},
+    {"TPU": 4, "accelerator_type:TPU-V6E": 0.001},
 ]
 ```
 
-The model still spans all 16 chips because `tensor_parallel_size=16`. The bundle shape only tells Ray how to reserve the hosts that own those chips. Set `placement_group_config={"bundle_per_worker": {"TPU": 1}}` only for per-device backends such as vLLM-TorchTPU. Host-level JAX vLLM-TPU expects one host-sized bundle per TPU VM, such as `{"TPU": 4}` on a four-chip host, and fails TPU initialization when given per-chip `{"TPU": 1}` bundles.
+The model still spans all 16 chips because `tensor_parallel_size=16`. The bundle shape only tells Ray how to reserve the hosts that own those chips. Set `placement_group_config={"bundle_per_worker": {"TPU": 1}}` only for per-device backends such as vLLM-TorchTPU. Host-level JAX vLLM-TPU expects one host-sized bundle per TPU VM, such as `{"TPU": 4}` on a four-chip host, and doesn't support per-chip `{"TPU": 1}` bundles.
 
 ```{figure} ../images/ray_serve_llm_tpu.png
 ---
@@ -46,14 +46,14 @@ Topology-aware TPU placement for one Ray Serve LLM replica.
 ```
 
 :::{note}
-TPU support in Ray Serve LLM is topology-aware when you set `accelerator_config={"kind": "tpu", "topology": ...}`. Without a topology, Ray Serve LLM creates a plain placement group that defaults to per-chip `{"TPU": 1}` bundles, which work only for per-device backends such as vLLM-TorchTPU and fail TPU initialization on host-level JAX vLLM-TPU.
+TPU support in Ray Serve LLM is topology-aware when you set `accelerator_config={"kind": "tpu", "topology": ...}`. Without a topology, Ray Serve LLM creates a plain placement group that defaults to per-chip `{"TPU": 1}` bundles.
 
-A placement group created without a topology also omits the `ray.io/tpu-slice-name` topology strategy and TPU bundle label selectors. On clusters with more than one slice, even manually configured host-sized bundles in `placement_group_config` can split across slices depending on when nodes join the cluster, and multi-host TPU collective initialization then hangs and times out.
+A placement group created without a topology also omits `ray.io/tpu-slice-name` bundle label selectors. On clusters with more than one slice, even manually configured host-sized bundles in `placement_group_config` can split across slices depending on when nodes join the cluster, and multi-host TPU collective initialization then hangs and times out.
 :::
 
 ## `SlicePlacementGroup`
 
-For topology-aware TPU configs, Ray Serve LLM creates a {class}`~ray.util.tpu.SlicePlacementGroup` instead of a plain placement group. For multi-host slices, `SlicePlacementGroup` applies a `STRICT_PACK` topology strategy on `ray.io/tpu-slice-name` alongside topology, accelerator type, and worker ID bundle label selectors. For single-host slices, it packs bundles onto one host matching the requested topology and accelerator type.
+For topology-aware TPU configs, Ray Serve LLM creates a {class}`~ray.util.tpu.SlicePlacementGroup` instead of a plain placement group. `SlicePlacementGroup` reserves a matching TPU slice, reads its `ray.io/tpu-slice-name` label, and creates the worker placement group with a per-bundle label selector that pins all bundles to that same physical slice.
 
 This makes the TPU slice an atomic scheduling unit. A replica reserves the complete slice it needs, and the placement group doesn't span unrelated slices.
 
@@ -65,13 +65,9 @@ On a running cluster, inspect active placement groups from the Ray head node to 
 ray list placement-groups --filter "state!=REMOVED" --detail
 ```
 
-When `topology` is set for a multi-host slice, each replica creates one placement group with `ray.io/tpu-slice-name: STRICT_PACK` in `topology_strategy`, the assigned slice name in `topology_assignments`, and TPU label selectors on every bundle:
+When `topology` is set for a multi-host slice, each replica creates a single-bundle `TPU-<pod-type>-head` reservation group and a worker placement group in which every TPU bundle carries the same `ray.io/tpu-slice-name` selector and its host's `ray.io/tpu-worker-id` selector:
 
 ```yaml
-topology_strategy:
-    ray.io/tpu-slice-name: STRICT_PACK
-topology_assignments:
-    ray.io/tpu-slice-name: tpu-group-1
 bundles:
 -   bundle_id:
         placement_group_id: 9d44a6f12de5cc35682133dc51b601000000
@@ -79,16 +75,14 @@ bundles:
     unit_resources:
         CPU: 1.0
         TPU: 4.0
+        accelerator_type:TPU-V6E: 0.001
     node_id: 334c90f45be1512aef1a971eb4abf2a021a9025f26814a2f5a379702
     label_selector:
-        ray.io/accelerator-type: TPU-V6E
-        ray.io/tpu-topology: 4x4
+        ray.io/tpu-slice-name: tpu-group-1
         ray.io/tpu-worker-id: '0'
 ```
 
-For a single-host slice, the placement group uses the `STRICT_PACK` strategy with `ray.io/accelerator-type` and `ray.io/tpu-topology` in each bundle's `label_selector`.
-
-If `topology_strategy` and each TPU bundle's `label_selector` are empty, `topology` wasn't applied and the replica isn't pinned to one slice.
+If `label_selector` is `{}` on the TPU bundles, `topology` wasn't applied and the replica isn't pinned to a single slice.
 
 ## How the TPU vLLM executor uses the bundles
 
@@ -100,26 +94,22 @@ The executor then does the following:
 1. Reads the TPU count from each bundle.
 1. Starts one Ray worker actor per bundle with `PlacementGroupSchedulingStrategy`, pinning each actor to its bundle.
 
-With the default topology-aware bundles, one vLLM-TPU worker actor maps to one TPU host and consumes all local TPU chips on that host, such as `{"TPU": 4}` on a four-chip VM. Do not pass per-chip `{"TPU": 1}` bundles to vLLM-TPU; each worker actor then sees only one chip and TPU initialization fails.
+With the default topology-aware bundles, one vLLM-TPU worker actor maps to one TPU host and consumes all local TPU chips on that host, such as `{"TPU": 4}` on a four-chip VM. Don't pass per-chip `{"TPU": 1}` bundles to vLLM-TPU. Each worker actor then sees only one chip, which the host-level JAX executor doesn't support.
 
 Per-chip bundles apply only to per-device backends such as vLLM-TorchTPU, which runs one worker actor per logical TPU device. On `LLMConfig`, set `placement_group_config={"bundle_per_worker": {"TPU": 1}}`, and set `"TPU_MULTIHOST_BACKEND": "ray"` in `runtime_env`. For TPU7x, see {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>`.
 
-:::{note}
-If libtpu stalls during PJRT initialization on large TPU7x hosts, set `LIBTPU_INIT_ARGS` to include `--hugepage_text=false --hugepage_data=false`. Pass it through `runtime_env`, or on Kubernetes set it on both the `ray-head` and `ray-worker` containers.
-:::
-
 ## Example
 
-Build the container image from a vLLM-TPU or vLLM-TorchTPU base image that matches the vLLM version your Ray release pins. See the vLLM compatibility table in {doc}`Troubleshooting <../troubleshooting>`. On Ray `master` and nightly builds, `ray[llm]` pins vLLM 0.34.0, while Ray 2.60.x pins vLLM 0.29.0. Update the base image tag and Ray package version together when upgrading.
+Build the container image from a vLLM-TPU or vLLM-TorchTPU base image that matches the vLLM version your Ray release pins. See the vLLM compatibility table in {doc}`Troubleshooting <../troubleshooting>`, and update the base image tag and `RAY_VERSION` together when upgrading.
 
-Each Dockerfile installs `ray[serve]` with `grpcio-reflection` matched to the base image's `grpcio` version, then installs `ray[llm]` with `--no-deps` so pip keeps the base image's TPU vLLM and PyTorch or JAX packages instead of pulling PyPI CUDA wheels.
+Each Dockerfile installs `ray[serve]` with `grpcio-reflection` matched to the base image's `grpcio` version. Skipping `ray[llm]` preserves the base image's TPU vLLM and PyTorch or JAX packages instead of pulling PyPI CUDA wheels.
 
 ::::{tab-set}
 
 :::{tab-item} Dockerfile (vLLM-TPU)
 
 ```dockerfile
-FROM vllm/vllm-tpu:v0.34.0
+FROM vllm/vllm-tpu:v0.29.0
 
 ENV VLLM_TARGET_DEVICE=tpu
 ENV VLLM_XLA_CACHE_PATH=/tmp/vllm_xla_cache
@@ -130,14 +120,11 @@ ENV ENABLE_PJRT_COMPATIBILITY=true
 
 USER root
 
-# Match the Ray release or nightly wheel to the base image's vLLM version.
-# Ray nightly pins vLLM 0.34.0; Ray 2.60.x pins vLLM 0.29.0.
-ARG RAY_SERVE_PACKAGE="ray[serve]"
-ARG RAY_LLM_PACKAGE="ray[llm]"
+# Match RAY_VERSION and the base image tag using the vLLM compatibility table.
+ARG RAY_VERSION=2.60.0
 RUN pip install --no-cache-dir \
-        "${RAY_SERVE_PACKAGE}" \
-        "grpcio-reflection==$(python -c 'import grpc; print(grpc.__version__)')" && \
-    pip install --no-cache-dir --no-deps "${RAY_LLM_PACKAGE}"
+    "ray[serve]==${RAY_VERSION}" \
+    "grpcio-reflection==$(python -c 'import grpc; print(grpc.__version__)')"
 
 COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 ```
@@ -155,19 +142,15 @@ COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 :::{tab-item} Dockerfile (vLLM-TorchTPU)
 
 ```dockerfile
-# Pin the latest published stable release tag (upgrade to v0.34.0 once
-# published, or use nightly to match Ray nightly's vLLM 0.34.0 pin).
-FROM vllm/vllm-torchtpu:v0.33.0
+FROM vllm/vllm-torchtpu:v0.29.0
 
 USER root
 
-# Match the Ray release or nightly wheel to the base image's vLLM version.
-ARG RAY_SERVE_PACKAGE="ray[serve]"
-ARG RAY_LLM_PACKAGE="ray[llm]"
+# Match RAY_VERSION and the base image tag using the vLLM compatibility table.
+ARG RAY_VERSION=2.60.0
 RUN pip install --no-cache-dir \
-        "${RAY_SERVE_PACKAGE}" \
-        "grpcio-reflection==$(python -c 'import grpc; print(grpc.__version__)')" && \
-    pip install --no-cache-dir --no-deps "${RAY_LLM_PACKAGE}"
+    "ray[serve]==${RAY_VERSION}" \
+    "grpcio-reflection==$(python -c 'import grpc; print(grpc.__version__)')"
 
 COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 ```
