@@ -722,7 +722,9 @@ class SchedulingNode:
             # TODO: we should also generalize this optimization for accelerators.
             # https://github.com/ray-project/ray/issues/43079
             is_gpu_node = self.total_resources.get("GPU", 0) > 0
-            any_gpu_requests = any("GPU" in r.resources_bundle for r in sched_requests)
+            any_gpu_requests = any(
+                r.resources_bundle.get("GPU", 0) > 0 for r in sched_requests
+            )
             if is_gpu_node and not any_gpu_requests:
                 gpu_ok = False
 
