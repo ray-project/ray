@@ -17,7 +17,7 @@ ReservedResources = Dict[NodeIdStr, ResourceDict]
 NodeResources = Dict[NodeIdStr, ResourceDict]
 
 
-class SplitReservedResources(NamedTuple):
+class ReservedResourcesBreakdown(NamedTuple):
     """A requester's reservation per node, split by what holds it.
 
     ``non_placement_group`` is what the coordinator packed for the requester
@@ -28,8 +28,8 @@ class SplitReservedResources(NamedTuple):
     non_placement_group: ReservedResources
     placement_group: ReservedResources
 
-    def total(self) -> ReservedResources:
-        """Both parts summed per node."""
+    def per_node_total(self) -> ReservedResources:
+        """Both parts summed for each node, still keyed by node."""
         total: ReservedResources = {}
         for part in self:
             for node_id, resources in part.items():
@@ -116,13 +116,13 @@ class AutoscalingCoordinator(abc.ABC):
         ...
 
     @abc.abstractmethod
-    def get_reserved_resources(self) -> SplitReservedResources:
+    def get_reserved_resources(self) -> ReservedResourcesBreakdown:
         """Everything assigned to this requester on each node.
 
         Split into the non-placement-group part (bundles the coordinator
         packed plus its ``request_remaining`` share) and the bundles its
         registered placement groups hold. It is an accounting split of node
-        totals, not what is free; ``total()`` sums the two.
+        totals, not what is free; ``per_node_total()`` sums the two.
 
         Returns:
             Both parts keyed by node id. Empty if there is no ongoing request.
