@@ -124,6 +124,17 @@ class BenchmarkConfig(BaseModel):
     # push-based split with ray_data_push_split_equal=False, and no row limit.
     ray_data_lineage_reconstruction: bool = False
 
+    # Start the node killer that `setup_chaos.py --no-start` deployed in the
+    # prepare step when training starts, and stop it when training ends. The
+    # run fails if the killer killed no node.
+    chaos: bool = False
+
+    # Fail unless every epoch delivered every training row once, checked by row
+    # count. With an unequal push split the label sum is checked too. An equal
+    # split drops the rows that don't divide evenly across workers, so they're
+    # left out of the expected count. Needs no row limit and no batch cap.
+    verify_training_rows: bool = False
+
 
 def _is_pydantic_model(field_type) -> bool:
     """Check if a type is a subclass of Pydantic's BaseModel."""

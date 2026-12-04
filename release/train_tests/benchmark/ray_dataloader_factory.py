@@ -179,7 +179,8 @@ class RayDataLoaderFactory(BaseDataLoaderFactory):
                 ),
                 collate_fn=self._get_collate_fn(),
                 prefetch_batches=dataloader_config.ray_data_prefetch_batches,
-                drop_last=True,
+                # Counting every row keeps each worker's last partial batch.
+                drop_last=not self.benchmark_config.verify_training_rows,
                 pin_memory=dataloader_config.ray_data_pin_memory,
             )
         )

@@ -881,7 +881,7 @@
 
     # The job runs with Ray Data lineage reconstruction, so push splits unequally.
     # An equal split slices blocks in tasks lineage reconstruction doesn't track.
-    - __suffix__: peak_object_store_memory.pull_vs_push.lineage_reconstruction
+    - __suffix__: peak_object_store_memory.pull_vs_push.data_reconstruction
       frequency: manual
       run:
         timeout: 3600
@@ -892,7 +892,7 @@
           --num-runs=3 --compare-pull-push --max-peak-object-store-ratio=1.1
           --ray-data-lineage-reconstruction
 
-    - __suffix__: throughput.pull_vs_push.lineage_reconstruction
+    - __suffix__: throughput.pull_vs_push.data_reconstruction
       frequency: manual
       run:
         timeout: 7200
