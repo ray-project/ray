@@ -2052,12 +2052,49 @@ class ServeController:
     def delete_apps(self, names: Iterable[str]):
         """Delete applications based on names
 
-        During deletion, the application status is DELETING
+        During deletion, the application status is DELETING.
+
+        The apps are also removed from the saved declarative config, so they
+        aren't redeployed from that config after a controller restart. The rest
+        of the saved config is left unchanged.
         """
+        names = list(dict.fromkeys(names))
+        # Update the saved config before deleting the apps: if the controller
+        # crashes in between, recovery applies a config without these apps,
+        # which deletes them.
+        self._remove_apps_from_config_checkpoint(names)
+
         for name in names:
             self.application_state_manager.delete_app(name)
 
         self.application_state_manager.save_checkpoint()
+
+    def _remove_apps_from_config_checkpoint(self, names: Iterable[str]):
+        """Remove applications from the saved declarative config."""
+        # `shutdown` deletes the config checkpoint, so don't write it back.
+        if self._shutting_down:
+            return
+
+        checkpoint = self.kv_store.get(CONFIG_CHECKPOINT_KEY)
+        if checkpoint is None:
+            return
+
+        config_checkpoint = pickle.loads(checkpoint)
+        # Keep `config_id`: it names the last accepted config, which a delete
+        # modifies rather than replaces.
+        _, _, _, config_checkpoints_dict, *_ = config_checkpoint
+        removed = [name for name in names if name in config_checkpoints_dict]
+        if not removed:
+            return
+
+        for name in removed:
+            del config_checkpoints_dict[name]
+        self.kv_store.put(CONFIG_CHECKPOINT_KEY, pickle.dumps(config_checkpoint))
+        logger.info(
+            f"Removed applications {removed} from the saved declarative config. "
+            "Remove them from the submitted config too, or the next submission "
+            "deploys them again."
+        )
 
     def record_request_routing_info(self, info: RequestRoutingInfo):
         """Record replica routing information for a replica.
