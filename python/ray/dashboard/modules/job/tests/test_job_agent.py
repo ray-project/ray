@@ -3,7 +3,9 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -890,6 +892,33 @@ async def test_job_agent_retries_and_keeps_lazy_path_on_startup_failure(monkeypa
     # The lazy request path still creates the manager after startup gives up.
     agent.get_job_manager()
     assert agent._job_manager is not None
+
+
+def test_init_ray_serializes_concurrent_connections(monkeypatch):
+    """Concurrent startup and request paths cannot call ray.init twice."""
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    state = {"initialized": False, "init_calls": 0}
+    state_lock = threading.Lock()
+
+    def is_initialized():
+        return state["initialized"]
+
+    def fake_init(**kwargs):
+        with state_lock:
+            state["init_calls"] += 1
+        time.sleep(0.1)
+        state["initialized"] = True
+
+    monkeypatch.setattr(optional_utils.ray, "is_initialized", is_initialized)
+    monkeypatch.setattr(optional_utils.ray, "init", fake_init)
+    monkeypatch.setattr(optional_utils.ray, "shutdown", lambda: None)
+
+    module = SimpleNamespace(gcs_address="gcs://127.0.0.1:6379")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: optional_utils.init_ray(module), range(2)))
+
+    assert state["init_calls"] == 1
 
 
 if __name__ == "__main__":

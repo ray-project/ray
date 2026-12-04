@@ -8,6 +8,7 @@ import functools
 import inspect
 import logging
 import os
+import threading
 import time
 import traceback
 from collections import namedtuple
@@ -208,6 +209,12 @@ def get_browser_request_middleware(
     return browser_request_middleware
 
 
+# ray.init() is not safe to run concurrently from the dashboard event loop and
+# the startup executor. Serialize connection attempts and re-check state after
+# acquiring the lock.
+_init_ray_lock = threading.Lock()
+
+
 def init_ray(module: Union[DashboardAgentModule, DashboardHeadModule]) -> None:
     """Connect the dashboard process to Ray if it is not connected yet.
 
@@ -217,25 +224,29 @@ def init_ray(module: Union[DashboardAgentModule, DashboardHeadModule]) -> None:
     if ray.is_initialized():
         return
 
-    try:
-        address = module.gcs_address
-        logger.info(f"Connecting to ray with address={address}")
-        # Set the gcs rpc timeout to shorter
-        os.environ["RAY_gcs_server_request_timeout_seconds"] = str(
-            dashboard_consts.GCS_RPC_TIMEOUT_SECONDS
-        )
-        # Init ray without logging to driver
-        # to avoid infinite logging issue.
-        ray.init(
-            address=address,
-            log_to_driver=False,
-            configure_logging=False,
-            namespace=RAY_INTERNAL_DASHBOARD_NAMESPACE,
-            _skip_env_hook=True,
-        )
-    except Exception:
-        ray.shutdown()
-        raise
+    with _init_ray_lock:
+        if ray.is_initialized():
+            return
+
+        try:
+            address = module.gcs_address
+            logger.info(f"Connecting to ray with address={address}")
+            # Set the gcs rpc timeout to shorter
+            os.environ["RAY_gcs_server_request_timeout_seconds"] = str(
+                dashboard_consts.GCS_RPC_TIMEOUT_SECONDS
+            )
+            # Init ray without logging to driver
+            # to avoid infinite logging issue.
+            ray.init(
+                address=address,
+                log_to_driver=False,
+                configure_logging=False,
+                namespace=RAY_INTERNAL_DASHBOARD_NAMESPACE,
+                _skip_env_hook=True,
+            )
+        except Exception:
+            ray.shutdown()
+            raise
 
 
 def init_ray_and_catch_exceptions() -> Callable:
