@@ -328,11 +328,11 @@ def test_cluster_view_forces_coordinator_recomputation():
     from unittest.mock import Mock
 
     from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
-        SplitReservedResources,
+        ReservedResourcesBreakdown,
     )
 
     coordinator = Mock()
-    coordinator.get_reserved_resources.return_value = SplitReservedResources(
+    coordinator.get_reserved_resources.return_value = ReservedResourcesBreakdown(
         {"survivor": {"CPU": 2}}, {"survivor": {"GPU": 1}}
     )
     reporter = _reporter({}, coordinator, _FakeResourceBank())

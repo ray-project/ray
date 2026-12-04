@@ -7,8 +7,8 @@ from freezegun import freeze_time
 
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
     ReservedResources,
+    ReservedResourcesBreakdown,
     ResourceDict,
-    SplitReservedResources,
 )
 from ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator import (
     ResourceRequestPriority,
@@ -39,7 +39,7 @@ def mock_autoscaling_coordinator(monkeypatch):
     mock_coordinator._reserved_resources = None
     # Tests set ``_reserved_resources`` to the non-placement-group part.
     mock_coordinator.get_reserved_resources.remote = MagicMock(
-        side_effect=lambda _: SplitReservedResources(
+        side_effect=lambda _: ReservedResourcesBreakdown(
             mock_coordinator._reserved_resources or {}, {}
         )
     )
