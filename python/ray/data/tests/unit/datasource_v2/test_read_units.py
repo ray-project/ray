@@ -28,7 +28,10 @@ from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import
     FooterFileIndexer,
     _chunked_file_to_manifest,
 )
-from ray.data._internal.datasource_v2.formats.parquet.footer_reader import FooterReader
+from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
+    FooterReader,
+    RowGroupSizingConfig,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _row_group_unit_id,
 )
@@ -227,21 +230,31 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
     monkeypatch.setattr(footer_file_indexer, "FooterReaderActor", _FakeActorClass)
     monkeypatch.setattr(ray, "kill", lambda _actor: None)
 
+    filesystem = LocalFileSystem()
     indexer = FooterFileIndexer(ignore_missing_paths=False)
     list(
         indexer.list_files(
             pa.array([str(tmp_path)]),
-            filesystem=LocalFileSystem(),
+            filesystem=filesystem,
             excluded_read_unit_ids=excluded,
         )
     )
 
     assert actor_kwargs == [
         {
+            "filesystem": filesystem,
+            "io_concurrency": footer_file_indexer._DEFAULT_IO_CONCURRENCY,
+            "filter_expr": None,
+            "projected_cols": None,
+            "coalesce_bytes": 0,
             "excluded_read_unit_ids": excluded,
             "partitioning": None,
             "partition_pruner": None,
             "logical_schema": None,
+            "format_kwargs": {},
+            "read_schema": None,
+            "synthesized_columns": frozenset(),
+            "sizing_config": RowGroupSizingConfig(),
         }
     ]
     assert footer_batches == [[FileInfo(path_b, size_b)]]
@@ -298,9 +311,10 @@ def test_excluding_units_at_listing_time_packs_only_remaining_work(tmp_path):
             for block in partition_files(manifests, _task_context(), partitioner)
         ]
 
-    # A bin holds exactly one file's worth of row groups.
+    # A bin holds exactly one file's worth of row groups: four of its largest,
+    # since the first row group's estimate can be a few bytes smaller.
     one_file = _footer_reader()._read_and_chunk(FileInfo(*files[0]))
-    file_bytes = sum(rg.size_bytes for rg in one_file.row_groups)
+    file_bytes = 4 * max(rg.size_bytes for rg in one_file.row_groups)
     partitioner = OnlineBinPacker(max_bin_bytes=file_bytes)
     full = _partitions(None)
     assert len(full) == num_files

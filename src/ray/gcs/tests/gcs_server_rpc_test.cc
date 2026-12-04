@@ -19,8 +19,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "gtest/gtest.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/constants.h"
@@ -28,13 +34,20 @@
 #include "ray/common/test_utils.h"
 #include "ray/gcs/gcs_server.h"
 #include "ray/gcs/gcs_table_storage.h"
+#include "ray/gcs/leader_election/leader_election_client_interface.h"
 #include "ray/gcs/metrics.h"
 #include "ray/gcs/store_client/redis_store_client.h"
 #include "ray/gcs/store_client_kv.h"
 #include "ray/gcs_rpc_client/rpc_client.h"
 #include "ray/observability/fake_metric.h"
+#include "ray/rpc/authentication/authentication_token_loader.h"
 #include "ray/util/clock.h"
 #include "src/proto/grpc/health/v1/health.grpc.pb.h"
+#include "src/ray/protobuf/ray_syncer.grpc.pb.h"
+
+extern "C" {
+#include "hiredis/hiredis.h"
+}
 
 namespace ray {
 
@@ -701,8 +714,97 @@ class GcsServerWithThread {
   std::unique_ptr<std::thread> thread_;
 };
 
-gcs::GcsServerConfig MakeGcsServerConfig(const std::string &name, bool leader_elect) {
+// A lease always held by another head, so the GCS stays passive until a test promotes it.
+class HeldElsewhereLeaseClient : public gcs::LeaderLeaseClientInterface {
+ public:
+  Status TryAcquire(const std::string &, int, std::string &current_leader) override {
+    current_leader = "another-head";
+    return Status::OK();
+  }
+  Status Renew(const std::string &, int, std::string &current_leader) override {
+    current_leader = "another-head";
+    return Status::OK();
+  }
+  void Release(const std::string &) override {}
+};
+
+// One lease shared by every GCS in a test, standing in for the Kubernetes Lease.
+class InMemoryLeaseClient : public gcs::LeaderLeaseClientInterface {
+ public:
+  Status TryAcquire(const std::string &holder_id,
+                    int ttl_seconds,
+                    std::string &current_leader) override {
+    absl::MutexLock lock(&mutex_);
+    if (unreachable_) {
+      return Status::IOError("Lease store unreachable.");
+    }
+    auto now = absl::Now();
+    if (holder_.empty() || holder_ == holder_id || now >= expires_at_) {
+      holder_ = holder_id;
+      expires_at_ = now + absl::Seconds(ttl_seconds);
+    }
+    current_leader = holder_;
+    return Status::OK();
+  }
+
+  Status Renew(const std::string &holder_id,
+               int ttl_seconds,
+               std::string &current_leader) override {
+    absl::MutexLock lock(&mutex_);
+    if (unreachable_) {
+      return Status::IOError("Lease store unreachable.");
+    }
+    if (holder_ == holder_id) {
+      expires_at_ = absl::Now() + absl::Seconds(ttl_seconds);
+    }
+    current_leader = holder_;
+    return Status::OK();
+  }
+
+  void Release(const std::string &holder_id) override {
+    absl::MutexLock lock(&mutex_);
+    if (holder_ == holder_id) {
+      holder_.clear();
+    }
+  }
+
+  std::string Holder() {
+    absl::MutexLock lock(&mutex_);
+    return holder_;
+  }
+
+  // Another head takes the lease, as it would once this holder's lease expired.
+  void TakeOver(const std::string &holder_id) {
+    absl::MutexLock lock(&mutex_);
+    holder_ = holder_id;
+    expires_at_ = absl::InfiniteFuture();
+  }
+
+  void SetUnreachable(bool unreachable) {
+    absl::MutexLock lock(&mutex_);
+    unreachable_ = unreachable;
+  }
+
+ private:
+  absl::Mutex mutex_;
+  std::string holder_ ABSL_GUARDED_BY(mutex_);
+  absl::Time expires_at_ ABSL_GUARDED_BY(mutex_) = absl::InfinitePast();
+  bool unreachable_ ABSL_GUARDED_BY(mutex_) = false;
+};
+
+// With leader election on and no `lease_client`, the lease is held elsewhere.
+gcs::GcsServerConfig MakeGcsServerConfig(
+    const std::string &name,
+    bool leader_elect,
+    std::shared_ptr<gcs::LeaderLeaseClientInterface> lease_client = nullptr) {
   gcs::GcsServerConfig config;
+  // Distinct per server, since the leader election holder ID is derived from it.
+  config.node_id = NodeID::FromRandom().Hex();
+  if (leader_elect) {
+    config.lease_client = lease_client != nullptr
+                              ? std::move(lease_client)
+                              : std::make_shared<HeldElsewhereLeaseClient>();
+  }
   config.grpc_server_port = 0;
   config.grpc_server_name = name;
   config.grpc_server_thread_num = 1;
@@ -763,6 +865,75 @@ TEST_F(GcsServerTest, TestPassiveServerReadiness) {
   passive.Stop();
 }
 
+namespace {
+// Runs one command against the test Redis on a connection of its own.
+std::string RedisCommandText(const std::vector<std::string> &args) {
+  redisContext *redis = redisConnect("127.0.0.1", TEST_REDIS_SERVER_PORTS.front());
+  RAY_CHECK(redis != nullptr && redis->err == 0);
+  std::vector<const char *> argv;
+  std::vector<size_t> argvlen;
+  for (const auto &arg : args) {
+    argv.push_back(arg.data());
+    argvlen.push_back(arg.size());
+  }
+  auto *reply = static_cast<redisReply *>(
+      redisCommandArgv(redis, args.size(), argv.data(), argvlen.data()));
+  RAY_CHECK(reply != nullptr);
+  std::string text =
+      reply->type == REDIS_REPLY_STRING || reply->type == REDIS_REPLY_STATUS
+          ? std::string(reply->str, reply->len)
+      : reply->type == REDIS_REPLY_INTEGER ? std::to_string(reply->integer)
+                                           : "";
+  freeReplyObject(reply);
+  redisFree(redis);
+  return text;
+}
+
+// Records the commands the test Redis runs, from construction on.
+class RedisCommandMonitor {
+ public:
+  RedisCommandMonitor() {
+    redis_ = redisConnect("127.0.0.1", TEST_REDIS_SERVER_PORTS.front());
+    RAY_CHECK(redis_ != nullptr && redis_->err == 0);
+    auto *reply = static_cast<redisReply *>(redisCommand(redis_, "MONITOR"));
+    RAY_CHECK(reply != nullptr && reply->type == REDIS_REPLY_STATUS);
+    freeReplyObject(reply);
+  }
+
+  ~RedisCommandMonitor() { redisFree(redis_); }
+
+  // The commands run so far, read until Redis has been quiet for a second. Call it
+  // once: the read that times out leaves the connection unusable.
+  std::vector<std::string> Drain() {
+    const timeval quiet{1, 0};
+    RAY_CHECK(redisSetTimeout(redis_, quiet) == REDIS_OK);
+    std::vector<std::string> commands;
+    void *raw_reply = nullptr;
+    while (redisGetReply(redis_, &raw_reply) == REDIS_OK) {
+      auto *reply = static_cast<redisReply *>(raw_reply);
+      if (reply->type == REDIS_REPLY_STATUS || reply->type == REDIS_REPLY_STRING) {
+        commands.emplace_back(reply->str, reply->len);
+      }
+      freeReplyObject(reply);
+    }
+    return commands;
+  }
+
+ private:
+  redisContext *redis_;
+};
+
+// The incarnation that last wrote a client's watermark field, or "" if none.
+std::string WatermarkIncarnation(const std::string &field = "gcs_tables") {
+  const std::string value = RedisCommandText(
+      {"HGET",
+       absl::StrCat(
+           "RAY", RayConfig::instance().external_storage_namespace(), "@WriteWatermark"),
+       field});
+  return value.substr(0, value.find(':'));
+}
+}  // namespace
+
 // Starts no GCS of its own, so storage is empty and nothing has claimed leadership.
 // Holds the helpers the active-passive tests share.
 class GcsLeaderElectionTestBase : public GcsServerTest {
@@ -778,17 +949,21 @@ class GcsLeaderElectionTestBase : public GcsServerTest {
  protected:
   // Started but not waited on: a passive GCS does not finish starting until some leader
   // has written the cluster ID.
-  std::unique_ptr<GcsServerWithThread> MakePassiveServer(const std::string &name) {
+  std::unique_ptr<GcsServerWithThread> MakePassiveServer(
+      const std::string &name,
+      std::shared_ptr<gcs::LeaderLeaseClientInterface> lease_client = nullptr) {
     auto server = std::make_unique<GcsServerWithThread>(
-        MakeGcsServerConfig(name, /*leader_elect=*/true), fake_metrics_);
+        MakeGcsServerConfig(name, /*leader_elect=*/true, std::move(lease_client)),
+        fake_metrics_);
     server->Start();
     return server;
   }
 
   // For storage that already has a cluster ID, so the passive GCS can finish starting.
   std::unique_ptr<GcsServerWithThread> StartPassiveServer(
-      const std::string &name = "MockedPassiveGcsServer") {
-    auto server = MakePassiveServer(name);
+      const std::string &name = "MockedPassiveGcsServer",
+      std::shared_ptr<gcs::LeaderLeaseClientInterface> lease_client = nullptr) {
+    auto server = MakePassiveServer(name, std::move(lease_client));
     EXPECT_TRUE(server->WaitForStarted(std::chrono::seconds(30)));
     return server;
   }
@@ -808,6 +983,22 @@ class GcsLeaderElectionTestBase : public GcsServerTest {
 
   void Promote(GcsServerWithThread &server) {
     Promote(server.server(), server.io_service());
+  }
+
+  // Stops the server and then promotes it, in one handler on its io context, the way the
+  // SIGTERM handler stops the GCS. The io context stops too, so no timer left behind by
+  // the stopped server can fire. Returns whether the server became the leader.
+  bool StopThenPromote(GcsServerWithThread &server) {
+    std::promise<bool> is_leader;
+    server.io_service().post(
+        [&server, &is_leader] {
+          server.io_service().stop();
+          server.server().Stop();
+          server.server().PromoteToLeader();
+          is_leader.set_value(server.server().IsLeader());
+        },
+        "test.StopThenPromote");
+    return is_leader.get_future().get();
   }
 
   // Promotion loads the GCS tables asynchronously and only then flips is_leader_.
@@ -975,6 +1166,454 @@ TEST_F(GcsLeaderElectionTestBase, TestColdStartPromotionBootsWinnerAndLoser) {
   EXPECT_EQ(loser->server().GetClusterId(), winner->server().GetClusterId());
 }
 
+// The cold start driven by the elector instead of the test: both heads compete for one
+// lease, and exactly the winner is promoted.
+TEST_F(GcsLeaderElectionTestBase, TestElectorPromotesExactlyOneHead) {
+  const std::string cluster_id_ns = "cluster";
+  auto lease = std::make_shared<InMemoryLeaseClient>();
+  auto first = MakePassiveServer("MockedFirstGcsServer", lease);
+  auto second = MakePassiveServer("MockedSecondGcsServer", lease);
+
+  ASSERT_TRUE(WaitForCondition(
+      [&first, &second]() {
+        return first->server().IsLeader() || second->server().IsLeader();
+      },
+      /*timeout_ms=*/30000));
+  GcsServerWithThread &leader = first->server().IsLeader() ? *first : *second;
+  GcsServerWithThread &standby = first->server().IsLeader() ? *second : *first;
+  const std::string winner = lease->Holder();
+  EXPECT_FALSE(winner.empty());
+
+  // The winner wrote the cluster ID, so the standby finishes starting and stays passive.
+  EXPECT_TRUE(leader.WaitForStarted(std::chrono::seconds(30)));
+  EXPECT_TRUE(standby.WaitForStarted(std::chrono::seconds(30)));
+  EXPECT_FALSE(standby.server().IsLeader());
+  EXPECT_EQ(standby.server().GetClusterId(), leader.server().GetClusterId());
+  EXPECT_EQ(lease->Holder(), winner);
+
+  // The stored cluster ID is the one both heads adopted, and the winner wrote the
+  // active-only keys it skipped while it was still a candidate.
+  EXPECT_EQ(StorageGet(cluster_id_ns, kClusterIdKey),
+            leader.server().GetClusterId().Binary());
+  const auto expected_v2_flag =
+      std::to_string(static_cast<int>(RayConfig::instance().enable_autoscaler_v2()));
+  EXPECT_TRUE(WaitForCondition(
+      [this, &expected_v2_flag]() {
+        return StorageGet("", kGcsPidKey) == std::to_string(getpid()) &&
+               StorageGet(kGcsAutoscalerStateNamespace, kGcsAutoscalerV2EnabledKey) ==
+                   expected_v2_flag;
+      },
+      /*timeout_ms=*/30000));
+}
+
+// Stopping the leader releases the lease, so the standby takes over well before the
+// lease would have expired.
+TEST_F(GcsLeaderElectionTestBase, TestStoppedLeaderHandsOverToStandby) {
+  const std::string cluster_id_ns = "cluster";
+  auto lease = std::make_shared<InMemoryLeaseClient>();
+  auto leader = MakePassiveServer("MockedLeaderGcsServer", lease);
+  ASSERT_TRUE(WaitForLeader(*leader, std::chrono::seconds(30)));
+  // Client() caches the port, which is only bound once startup finishes.
+  ASSERT_TRUE(leader->WaitForStarted(std::chrono::seconds(30)));
+  const std::string leader_holder = lease->Holder();
+
+  // Both heads run in this process, so their real pids match; a sentinel makes the
+  // takeover's rewrite observable. Wait for the leader's own write first so it cannot
+  // land after the sentinel.
+  ASSERT_TRUE(WaitForCondition(
+      [this]() { return StorageGet("", kGcsPidKey) == std::to_string(getpid()); },
+      /*timeout_ms=*/30000));
+  PutInStorage("", kGcsPidKey, "old-leader-pid");
+
+  // State the new leader must load back from storage rather than inherit in memory.
+  auto seeded_node = GenNodeInfo(1, "127.0.0.1", "seeded_node");
+  ASSERT_TRUE(RegisterNodeOn(leader->Client(), *seeded_node).ok());
+  ASSERT_TRUE(NodesInStorage().contains(NodeID::FromBinary(seeded_node->node_id())));
+
+  auto standby = StartPassiveServer("MockedStandbyGcsServer", lease);
+  EXPECT_FALSE(standby->server().IsLeader());
+  const ClusterID cluster_id = leader->server().GetClusterId();
+  EXPECT_EQ(StorageGet("", kGcsPidKey), "old-leader-pid");
+
+  leader->Stop();
+  EXPECT_TRUE(WaitForLeader(
+      *standby,
+      std::chrono::seconds(RayConfig::instance().gcs_leader_election_lease_duration_s() -
+                           1)));
+  EXPECT_NE(lease->Holder(), leader_holder);
+  EXPECT_FALSE(lease->Holder().empty());
+  EXPECT_EQ(standby->server().GetClusterId(), cluster_id);
+
+  // The cluster ID is untouched, the active-only keys now belong to the new leader, and
+  // the node the old leader persisted is visible through the new one.
+  EXPECT_EQ(StorageGet(cluster_id_ns, kClusterIdKey), cluster_id.Binary());
+  EXPECT_TRUE(WaitForCondition(
+      [this]() { return StorageGet("", kGcsPidKey) == std::to_string(getpid()); },
+      /*timeout_ms=*/30000));
+  auto nodes = GetAllNodeInfoFrom(standby->Client());
+  ASSERT_EQ(nodes.size(), 1);
+  EXPECT_EQ(nodes[0].node_id(), seeded_node->node_id());
+}
+
+// A leader that finds another head holding the lease must exit at once, since the new
+// leader may already be writing to storage.
+TEST_F(GcsLeaderElectionTestBase, TestLeaderExitsWhenLeaseIsTakenOver) {
+  EXPECT_DEATH(
+      {
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        auto leader = MakePassiveServer("MockedLeaderGcsServer", lease);
+        RAY_CHECK(WaitForLeader(*leader, std::chrono::seconds(30)));
+        lease->TakeOver("another-head");
+        // The next renewal, one retry period away, sees the new holder.
+        std::this_thread::sleep_for(std::chrono::seconds(
+            RayConfig::instance().gcs_leader_election_lease_duration_s()));
+      },
+      "GCS lost the leader lease");
+}
+
+// A leader that cannot renew must exit before its lease can expire, because it cannot
+// tell an API server outage from its own network partition.
+TEST_F(GcsLeaderElectionTestBase, TestLeaderExitsWhenRenewalsKeepFailing) {
+  EXPECT_DEATH(
+      {
+        // Short timings so the watchdog fires quickly; this runs in the forked child
+        // only.
+        RayConfig::instance().gcs_leader_election_lease_duration_s() = 3;
+        RayConfig::instance().gcs_leader_election_renew_deadline_s() = 2;
+        RayConfig::instance().gcs_leader_election_retry_period_s() = 1;
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        auto leader = MakePassiveServer("MockedLeaderGcsServer", lease);
+        RAY_CHECK(WaitForLeader(*leader, std::chrono::seconds(30)));
+        lease->SetUnreachable(true);
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "GCS lost the leader lease");
+}
+
+// A lease lost while promotion is in flight must abort it, even before the process exits:
+// another head may already be writing as the leader.
+TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringPromotionAbortsIt) {
+  EXPECT_DEATH(
+      {
+        PutInStorage("cluster", kClusterIdKey, ClusterID::FromRandom().Binary());
+        PutInStorage("", kGcsPidKey, "leader-pid");
+        // Faster acquire and renew attempts; this runs in the forked child only.
+        RayConfig::instance().gcs_leader_election_retry_period_s() = 1;
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        auto passive = StartPassiveServer("MockedPassiveGcsServer", lease);
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+
+        // Hold the exit on lease loss until the aborted promotion has been checked.
+        std::promise<void> lost;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&lost, checked_future](const std::string &, const std::string &) {
+              lost.set_value();
+              checked_future.wait();
+            }});
+
+        // Block the io context so the promotion stays queued until the lease is lost.
+        std::promise<void> blocked;
+        std::promise<void> release;
+        auto release_future = release.get_future();
+        passive->io_service().post(
+            [&blocked, &release_future] {
+              blocked.set_value();
+              release_future.wait();
+            },
+            "test.BlockIoContext");
+        blocked.get_future().wait();
+
+        lease->Release("another-head");
+        RAY_CHECK(WaitForCondition(
+            [&lease]() {
+              auto holder = lease->Holder();
+              return !holder.empty() && holder != "another-head";
+            },
+            /*timeout_ms=*/10000));
+        lease->TakeOver("another-head");
+        RAY_CHECK(lost.get_future().wait_for(std::chrono::seconds(10)) ==
+                  std::future_status::ready);
+
+        release.set_value();
+        RAY_CHECK(!WaitForLeader(*passive, std::chrono::seconds(3)));
+        RAY_CHECK(StorageGet("", kGcsPidKey) == "leader-pid");
+        // Taking the watermark over would make the real leader's next Redis reconnect
+        // report lost writes.
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        std::cerr << "Promotion aborted after lease loss." << std::endl;
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "Promotion aborted after lease loss");
+}
+
+// The same during startup: a GCS that won and then lost the lease before it finished
+// starting must not mint a cluster ID or boot as the leader.
+TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringStartupPromotionAbortsIt) {
+  EXPECT_DEATH(
+      {
+        // Faster acquire and renew attempts; this runs in the forked child only.
+        RayConfig::instance().gcs_leader_election_retry_period_s() = 1;
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        // Empty storage, so it stays parked on the cluster-ID wait.
+        auto passive = MakePassiveServer("MockedPassiveGcsServer", lease);
+        RAY_CHECK(!passive->WaitForStarted(std::chrono::seconds(2)));
+
+        std::promise<void> lost;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&lost, checked_future](const std::string &, const std::string &) {
+              lost.set_value();
+              checked_future.wait();
+            }});
+
+        std::promise<void> blocked;
+        std::promise<void> release;
+        auto release_future = release.get_future();
+        passive->io_service().post(
+            [&blocked, &release_future] {
+              blocked.set_value();
+              release_future.wait();
+            },
+            "test.BlockIoContext");
+        blocked.get_future().wait();
+
+        lease->Release("another-head");
+        RAY_CHECK(WaitForCondition(
+            [&lease]() {
+              auto holder = lease->Holder();
+              return !holder.empty() && holder != "another-head";
+            },
+            /*timeout_ms=*/10000));
+        lease->TakeOver("another-head");
+        RAY_CHECK(lost.get_future().wait_for(std::chrono::seconds(10)) ==
+                  std::future_status::ready);
+
+        release.set_value();
+        // The cluster-ID wait retries every second, so this covers several attempts.
+        RAY_CHECK(!passive->WaitForStarted(std::chrono::seconds(3)));
+        RAY_CHECK(!passive->server().IsLeader());
+        RAY_CHECK(!StorageHas("cluster", kClusterIdKey));
+        std::cerr << "Startup promotion aborted after lease loss." << std::endl;
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "Startup promotion aborted after lease loss");
+}
+
+// The same when the lease is lost while the promotion is loading tables: the load's
+// continuation must not finish the promotion or take the write watermark over.
+TEST_F(GcsLeaderElectionTestBase, TestLeaseLostDuringTableLoadAbortsPromotion) {
+  EXPECT_DEATH(
+      {
+        PutInStorage("cluster", kClusterIdKey, ClusterID::FromRandom().Binary());
+        PutInStorage("", kGcsPidKey, "leader-pid");
+        // Faster acquire and renew attempts; this runs in the forked child only.
+        RayConfig::instance().gcs_leader_election_retry_period_s() = 1;
+        auto lease = std::make_shared<InMemoryLeaseClient>();
+        lease->TakeOver("another-head");
+        auto passive = StartPassiveServer("MockedPassiveGcsServer", lease);
+        const std::string tables_watermark = WatermarkIncarnation("gcs_tables");
+        const std::string kv_watermark = WatermarkIncarnation("gcs_internal_kv");
+
+        // Hold the exit on lease loss until the aborted promotion has been checked.
+        std::promise<void> lost;
+        std::promise<void> checked;
+        auto checked_future = checked.get_future().share();
+        RayLog::AddFatalLogCallbacks(
+            {[&lost, checked_future](const std::string &, const std::string &) {
+              lost.set_value();
+              checked_future.wait();
+            }});
+
+        // Start the table load once the lease is won, then hold the io context so the
+        // load's continuation cannot run until the lease is lost.
+        std::promise<void> won;
+        std::promise<void> loading;
+        std::promise<void> release;
+        auto won_future = won.get_future();
+        auto release_future = release.get_future();
+        passive->io_service().post(
+            [&passive, &won_future, &loading, &release_future] {
+              won_future.wait();
+              passive->server().PromoteToLeader();
+              loading.set_value();
+              release_future.wait();
+            },
+            "test.PromoteThenBlockIoContext");
+
+        lease->Release("another-head");
+        RAY_CHECK(WaitForCondition(
+            [&lease]() {
+              auto holder = lease->Holder();
+              return !holder.empty() && holder != "another-head";
+            },
+            /*timeout_ms=*/10000));
+        won.set_value();
+        loading.get_future().wait();
+        lease->TakeOver("another-head");
+        RAY_CHECK(lost.get_future().wait_for(std::chrono::seconds(10)) ==
+                  std::future_status::ready);
+
+        release.set_value();
+        RAY_CHECK(!WaitForLeader(*passive, std::chrono::seconds(3)));
+        RAY_CHECK(StorageGet("", kGcsPidKey) == "leader-pid");
+        RAY_CHECK(WatermarkIncarnation("gcs_tables") == tables_watermark);
+        RAY_CHECK(WatermarkIncarnation("gcs_internal_kv") == kv_watermark);
+        std::cerr << "Promotion aborted after lease loss during the table load."
+                  << std::endl;
+        checked.set_value();
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+      },
+      "Promotion aborted after lease loss during the table load");
+}
+
+// A head that wins the lease on a cold start writes the active-only keys once. A second
+// write would overwrite the first, which the pid write logs as a failure.
+TEST_F(GcsLeaderElectionTestBase, TestColdStartWritesActiveOnlyKeysOnce) {
+  RedisCommandMonitor monitor;
+  auto lease = std::make_shared<InMemoryLeaseClient>();
+  auto leader = MakePassiveServer("MockedLeaderGcsServer", lease);
+  ASSERT_TRUE(WaitForLeader(*leader, std::chrono::seconds(30)));
+  ASSERT_TRUE(leader->WaitForStarted(std::chrono::seconds(30)));
+  // A running leader keeps writing to Redis, so the monitor would never go quiet.
+  leader->Stop();
+
+  int pid_writes = 0;
+  for (const auto &command : monitor.Drain()) {
+    if (absl::StrContains(absl::AsciiStrToUpper(command), "\"HSET\"") &&
+        absl::StrContains(command, kGcsPidKey)) {
+      ++pid_writes;
+    }
+  }
+  EXPECT_EQ(pid_writes, 1);
+}
+
+// A promotion that arrives after Stop() released the lease must not make a GCS that never
+// finished starting the leader: it would then mint a cluster ID as if it held the lease.
+TEST_F(GcsLeaderElectionTestBase, TestPromotionAfterStopBeforeStartupIsIgnored) {
+  const std::string cluster_id_ns = "cluster";
+  auto passive = MakePassiveServer("MockedPassiveGcsServer");
+  // Empty storage, so it stays parked on the cluster-ID wait.
+  ASSERT_FALSE(passive->WaitForStarted(std::chrono::seconds(2)));
+
+  EXPECT_FALSE(StopThenPromote(*passive));
+  EXPECT_FALSE(StorageHas(cluster_id_ns, kClusterIdKey));
+}
+
+// Stop() resets the KV manager, so the cluster-ID retry must not run after it. The io
+// context keeps running here, unlike in the GCS binary, so the 1s retry timer does fire.
+TEST_F(GcsLeaderElectionTestBase, TestStopDuringClusterIdWaitStopsRetrying) {
+  auto passive = MakePassiveServer("MockedPassiveGcsServer");
+  // Empty storage, so it stays parked on the cluster-ID wait.
+  ASSERT_FALSE(passive->WaitForStarted(std::chrono::seconds(2)));
+
+  std::promise<void> stopped;
+  passive->io_service().post(
+      [&passive, &stopped] {
+        passive->server().Stop();
+        stopped.set_value();
+      },
+      "test.StopDuringClusterIdWait");
+  stopped.get_future().wait();
+
+  // Covers several retry attempts.
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+  EXPECT_FALSE(passive->server().IsStarted());
+  EXPECT_FALSE(StorageHas("cluster", kClusterIdKey));
+}
+
+// Leader election needs a node ID: the holder ID is derived from it, and without it two
+// heads on one host would compete under the same identity.
+TEST_F(GcsLeaderElectionTestBase, TestLeaderElectionRequiresNodeId) {
+  gcs::GcsServerConfig config =
+      MakeGcsServerConfig("MockedGcsServerWithoutNodeId", /*leader_elect=*/true);
+  config.node_id = "";
+  EXPECT_DEATH(
+      {
+        instrumented_io_context io_service;
+        gcs::GcsServer server(config, fake_metrics_, io_service);
+      },
+      "GCS leader election requires a node ID");
+}
+
+// Without a test lease the GCS uses the Kubernetes one, which needs a lease name.
+TEST_F(GcsLeaderElectionTestBase, TestLeaderElectionRequiresLeaseName) {
+  gcs::GcsServerConfig config =
+      MakeGcsServerConfig("MockedGcsServerWithoutLease", /*leader_elect=*/true);
+  config.lease_client = nullptr;
+  EXPECT_DEATH(
+      {
+        RayConfig::instance().gcs_leader_election_lease_name() = "";
+        instrumented_io_context io_service;
+        gcs::GcsServer server(config, fake_metrics_, io_service);
+      },
+      "gcs_leader_election_lease_name must be set");
+}
+
+// The heads only agree on a leader's writes through storage they share. In-memory and
+// RocksDB storage are both local to one head.
+TEST_F(GcsLeaderElectionTestBase, TestLeaderElectionRequiresRedisStorage) {
+  gcs::GcsServerConfig config =
+      MakeGcsServerConfig("MockedGcsServerWithoutRedis", /*leader_elect=*/true);
+  config.redis_address = "";
+  EXPECT_DEATH(
+      {
+        RayConfig::instance().gcs_storage() = gcs::GcsServer::kInMemoryStorage;
+        instrumented_io_context io_service;
+        gcs::GcsServer server(config, fake_metrics_, io_service);
+      },
+      "GCS leader election requires Redis storage");
+#if defined(__linux__)
+  EXPECT_DEATH(
+      {
+        RayConfig::instance().gcs_storage() = gcs::GcsServer::kRocksDbStorage;
+        RayConfig::instance().gcs_storage_path() = ::testing::TempDir();
+        instrumented_io_context io_service;
+        gcs::GcsServer server(config, fake_metrics_, io_service);
+      },
+      "GCS leader election requires Redis storage");
+#endif
+}
+
+// Stop() must return, and release the lease, while a raylet still holds a RaySyncer
+// stream open. Cancelling the stream finishes it on the syncer's io context, so that io
+// context has to outlive the gRPC shutdown.
+TEST_F(GcsLeaderElectionTestBase, TestStopWithOpenSyncerStreamReleasesLease) {
+  auto lease = std::make_shared<InMemoryLeaseClient>();
+  auto leader = MakePassiveServer("MockedLeaderGcsServer", lease);
+  ASSERT_TRUE(WaitForLeader(*leader, std::chrono::seconds(30)));
+  ASSERT_TRUE(leader->WaitForStarted(std::chrono::seconds(30)));
+  ASSERT_FALSE(lease->Holder().empty());
+
+  auto channel =
+      grpc::CreateChannel("localhost:" + std::to_string(leader->server().GetPort()),
+                          grpc::InsecureChannelCredentials());
+  auto stub = rpc::syncer::RaySyncer::NewStub(channel);
+  grpc::ClientContext context;
+  context.AddMetadata("node_id", NodeID::FromRandom().Hex());
+  auto auth_token = rpc::AuthenticationTokenLoader::instance().GetToken();
+  if (auth_token && !auth_token->empty()) {
+    auth_token->SetMetadata(context);
+  }
+  auto stream = stub->StartSync(&context);
+  // The server answers with its own node ID once its side of the stream is up.
+  stream->WaitForInitialMetadata();
+  ASSERT_EQ(context.GetServerInitialMetadata().count("node_id"), 1);
+
+  // If Stop() hangs, so does this future's destructor, and the test times out.
+  auto stopped = std::async(std::launch::async, [&leader]() { leader->Stop(); });
+  ASSERT_EQ(stopped.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+  EXPECT_TRUE(lease->Holder().empty());
+}
+
 // Adds a promoted leader, for the cases that need a standing leader to observe or to
 // initialize storage. Both heads run with leader election enabled and start as
 // candidates, which is the only topology a real cluster produces.
@@ -1131,6 +1770,86 @@ TEST_F(GcsLeaderElectionTest, TestPromotionRewritesActiveOnlyKeys) {
       /*timeout_ms=*/30000));
 
   passive->Stop();
+}
+
+// A passive GCS writes nothing to Redis, its write watermark included. It shares
+// the watermark's fields with the leader, so writing its own incarnation there would
+// make the leader's next reconnect check report lost writes.
+TEST_F(GcsLeaderElectionTest, TestPassiveLeavesTheWriteWatermarkAlone) {
+  const std::string leader_tables = WatermarkIncarnation("gcs_tables");
+  const std::string leader_kv = WatermarkIncarnation("gcs_internal_kv");
+  ASSERT_FALSE(leader_tables.empty());
+  ASSERT_FALSE(leader_kv.empty());
+
+  auto passive = StartPassiveServer();
+  // A marker the passive queued at startup would reach Redis within a round
+  // trip on its connection; give both clients time to send one.
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  EXPECT_EQ(WatermarkIncarnation("gcs_tables"), leader_tables);
+  EXPECT_EQ(WatermarkIncarnation("gcs_internal_kv"), leader_kv);
+
+  passive->Stop();
+}
+
+// A passive GCS can sit through Redis reconnects before it is promoted, and a
+// reconnect re-establishes only its async connection. Promotion must still take
+// the watermark over instead of failing on the connection that was not.
+TEST_F(GcsLeaderElectionTest, TestPromotionAfterARedisReconnectTakesOverTheWatermark) {
+  const std::string leader_incarnation = WatermarkIncarnation();
+  ASSERT_FALSE(leader_incarnation.empty());
+  auto passive = StartPassiveServer();
+
+  // The leader goes away first: a leader still running would read the promoted
+  // server's markers on its next reconnect and, rightly, exit.
+  leader_->Stop();
+  // Close the passive's connections, as a Redis restart would; the data stays.
+  ASSERT_NE(RedisCommandText({"CLIENT", "KILL", "TYPE", "normal"}), "0");
+
+  Promote(*passive);
+  ASSERT_TRUE(WaitForLeader(*passive, std::chrono::seconds(30)));
+  auto node = GenNodeInfo(1, "127.0.0.1", "node_after_promotion");
+  ASSERT_TRUE(RegisterNodeOn(passive->Client(), *node).ok());
+
+  const std::string incarnation = WatermarkIncarnation();
+  EXPECT_FALSE(incarnation.empty());
+  EXPECT_NE(incarnation, leader_incarnation);
+
+  passive->Stop();
+}
+
+// A promotion that arrives after Stop() released the lease must be ignored: the next
+// leader may already hold the lease, so this GCS must not load tables or write the
+// active-only keys.
+TEST_F(GcsLeaderElectionTest, TestPromotionAfterStopIsIgnored) {
+  PutInStorage("", kGcsPidKey, "leader-pid");
+  auto passive = StartPassiveServer();
+  ASSERT_FALSE(passive->server().IsLeader());
+
+  EXPECT_FALSE(StopThenPromote(*passive));
+  EXPECT_EQ(StorageGet("", kGcsPidKey), "leader-pid");
+}
+
+// A Stop() that lands while promotion is still loading tables must abort the promotion:
+// the lease is released by then, so finishing it could overlap the next leader.
+TEST_F(GcsLeaderElectionTest, TestStopDuringPromotionAbortsIt) {
+  PutInStorage("", kGcsPidKey, "leader-pid");
+  auto passive = StartPassiveServer();
+  ASSERT_FALSE(passive->server().IsLeader());
+
+  // Same handler, so the table load cannot complete before Stop(). The io context keeps
+  // running, so the load's continuation does run afterwards.
+  std::promise<void> posted;
+  passive->io_service().post(
+      [&passive, &posted] {
+        passive->server().PromoteToLeader();
+        passive->server().Stop();
+        posted.set_value();
+      },
+      "test.PromoteThenStop");
+  posted.get_future().wait();
+
+  EXPECT_FALSE(WaitForLeader(*passive, std::chrono::seconds(3)));
+  EXPECT_EQ(StorageGet("", kGcsPidKey), "leader-pid");
 }
 
 // Promotion must tolerate being driven more than once: the elector re-invokes

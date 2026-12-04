@@ -297,6 +297,73 @@
           runtime_env:
             RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
 
+# The P1 aggregations (AbsMax, Std, Quantile, AsList, ValueCounter, TopKUnique
+# and a custom Python aggregation), each timed separately (agg_<name> in the
+# results), to compare the vectorized and Python engines across commits.
+- name: aggregate_p1_aggs_low_cardinality
+  frequency: manual
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        RAY_max_direct_call_object_size: "8192"
+        # Footer read tuning, as in aggregate_groups_low_cardinality.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "536870912"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+    cluster_compute: fixed_size_all_to_all_compute.yaml
+
+  run:
+    timeout: 14400
+    # No AsList: with 84 groups it gathers all 6B values into 84 lists.
+    script: >
+      python groupby_benchmark.py --sf 1000 --aggregate
+      --group-by column08 column13 column14
+      --shuffle-strategy shuffle_v2 --num-partitions 500
+      --aggs absmax std custom topk_unique value_counter quantile
+
+  variations:
+    - __suffix__: regular
+
+    - __suffix__: disk
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+
+# The P1 aggregations (AbsMax, Std, Quantile, AsList, ValueCounter, TopKUnique
+# and a custom Python aggregation), each timed separately (agg_<name> in the
+# results), to compare the vectorized and Python engines across commits.
+- name: aggregate_p1_aggs_high_cardinality
+  frequency: manual
+  python: "3.11"
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        RAY_max_direct_call_object_size: "8192"
+        # Footer read tuning, as in aggregate_groups_high_cardinality.
+        RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
+        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+    cluster_compute: fixed_size_all_to_all_compute.yaml
+
+  run:
+    timeout: 14400
+    script: >
+      python groupby_benchmark.py --sf 1000 --aggregate
+      --group-by column02 column14
+      --shuffle-strategy shuffle_v2 --num-partitions 500
+      --aggs absmax std custom topk_unique value_counter quantile aslist
+
+  variations:
+    - __suffix__: regular
+
+    - __suffix__: disk
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+
 # map_groups (keyed repartition under the hood).
 - name: map_groups_high_cardinality
   python: "3.11"
@@ -402,6 +469,10 @@
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+        # Idle workers keep GBs of freed Arrow buffers in mimalloc's arenas
+        # (pyarrow 24+), and the full-width join then gets reduce tasks
+        # OOM-killed. Release freed memory on free, as random_shuffle does.
+        MIMALLOC_PURGE_DELAY: "0"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   matrix:
@@ -434,6 +505,8 @@
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
+        # See the in-memory joins above.
+        MIMALLOC_PURGE_DELAY: "0"
     cluster_compute: fixed_size_all_to_all_compute.yaml
 
   matrix:
@@ -1127,6 +1200,74 @@
     timeout: 7200
     script: python heterogeneous_memory_batch_inference_multitenancy.py --set-memory
 
+# Constraint-aware scheduling under the actor-only backend's operator sizer.
+# One synthetic pipeline whose middle stage is pinned via a per-operator
+# label_selector; each case exercises one selector shape under contention:
+#   pool                 one labeled pool of nodes
+#   node                 a single node (ray.io/node-id)
+#   multi_pool           in(pool_a,pool_b), fixed concurrency = both pools' capacity
+#   negation             !pool_a
+#   autoscale_contention an autoscaling labeled pool the sizer must reclaim
+#                        after an unconstrained stage backfilled its nodes
+- name: "dataset_constraint_label_scheduling_{{case}}"
+  python: "3.11"
+  frequency: nightly
+  group: data-base
+
+  matrix:
+    setup:
+      case: [pool, node, multi_pool, negation, autoscale_contention]
+
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        RAY_DATA_ACTOR_ONLY_BACKEND: "1"
+        RAY_DATA_DEBUG_RESOURCE_MANAGER: "1"
+        # Synthetic sleep-based workload on fixed ON_DEMAND nodes: a worker
+        # OOM or dead node is always a genuine failure. Spilling stays
+        # tolerated -- ~25 GB streamed through backpressured queues may spill
+        # benignly.
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "1"
+        RAYTEST_FAIL_ON_DEAD_NODES: "1"
+        RAYTEST_FAIL_ON_SPILLING: "0"
+    cluster_compute: constraint_scheduling_labels_compute.yaml
+
+  run:
+    timeout: 3600
+    wait_for_nodes:
+      num_nodes: 9
+    script: python constraint_label_scheduling.py --case {{case}}
+
+# Placement-group scheduling under the operator sizer: a fake-GPU inference
+# operator with autoscaling concurrency (1, 8) schedules into a static
+# 6-bundle {GPU: 1, CPU: 1} placement group. Asserts the sizer caps the pool
+# at the PG's bundle capacity (6 actors despite 8 GPUs and concurrency
+# headroom) and that every inference actor ran inside the PG. The
+# per-actor-PG path (ray_remote_args_fn, the vLLM "ray" backend) is covered
+# by the llm_batch_vllm release test.
+- name: dataset_constraint_pg_scheduling
+  python: "3.11"
+  frequency: nightly
+  group: data-base
+
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        RAY_DATA_ACTOR_ONLY_BACKEND: "1"
+        RAY_DATA_DEBUG_RESOURCE_MANAGER: "1"
+        RAYTEST_FAIL_ON_RAY_OOM_KILL: "1"
+        RAYTEST_FAIL_ON_DEAD_NODES: "1"
+        RAYTEST_FAIL_ON_SPILLING: "0"
+    cluster_compute: constraint_scheduling_pg_compute.yaml
+
+  run:
+    timeout: 3600
+    wait_for_nodes:
+      num_nodes: 7
+    script: python constraint_pg_scheduling.py
+
 # 300 GB image classification parquet data up to 10 GPUs
 # 10 g4dn.12xlarge.
 - name: "image_classification_fixed_size"
@@ -1221,10 +1362,16 @@
     script: python image_embedding_from_uris/main.py {{args}}
 
 # Ray Data lineage reconstruction under chaos, with optional output correctness check.
-- name: image_embedding_from_uris_fake_gpu_lineage_reconstruction_chaos
+# Each kill round takes down 2 raylets, so the kill caps are even. 16 is the default
+# to run. 8 and 30 bound how much churn the run sees.
+- name: image_embedding_from_uris_fake_gpu_lineage_reconstruction_chaos_kills_{{max_kills}}
   python: "3.11"
   frequency: manual
   group: data-batch-inference
+
+  matrix:
+    setup:
+      max_kills: [8, 16, 30]
 
   cluster:
     anyscale_sdk_2026: true
@@ -1247,7 +1394,8 @@
       python image_embedding_from_uris/main.py
       --inference-concurrency 20 20 --fake-gpu --chaos --lineage-reconstruction
       --chaos-kill-interval-s 60 --chaos-kill-batch-size 2
-      --chaos-min-alive-workers 12 --verify-output
+      --chaos-min-alive-workers 12 --chaos-max-kills {{max_kills}}
+      --verify-output
 
 
 - name: image_embedding_from_jsonl_{{case}}

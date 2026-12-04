@@ -27,7 +27,6 @@ from ray.data._internal.arrow_block import (
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     float_column_names,
-    has_column_arithmetic,
     is_statistics_safe,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
@@ -39,12 +38,12 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     check_for_legacy_tensor_type,
 )
 from ray.data._internal.execution.util import merge_label_selector
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data._internal.progress.progress_bar import ProgressBar
 from ray.data._internal.remote_fn import cached_remote_fn
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import (
     MiB,
     RetryingPyFileSystem,
@@ -561,7 +560,9 @@ class ParquetDatasource(Datasource):
 
     @property
     def _source_paths(self) -> List[str]:
-        return ray.get(self._source_paths_ref)
+        # Ray's own object, so it may be unpickled inside the guard.
+        with allow_unsafe_unpickling():
+            return ray.get(self._source_paths_ref)
 
     def estimate_inmemory_data_size(self) -> int:
         # In case of empty projections no data will be read
@@ -818,7 +819,7 @@ class ParquetDatasource(Datasource):
         """
         # Filters PyArrow would evaluate differently from Ray must stay in the
         # ``Filter`` above the read; returning ``self`` keeps it there.
-        if has_column_arithmetic(expr=predicate_expr) or not is_statistics_safe(
+        if not is_statistics_safe(
             predicate=predicate_expr,
             float_columns=float_column_names(self._file_schema),
         ):
@@ -1007,10 +1008,6 @@ def read_fragments(
         ):
             # If the table is empty, drop it.
             if table.num_rows > 0:
-                # When you unpickle untrusted data, attackers can execute arbitrary
-                # code. To avoid exposing our users, raise unless the user has
-                # explicitly opted in.
-                raise_on_pickle_object_columns(table)
                 if block_udf is not None:
                     yield block_udf(table)
                 else:

@@ -145,7 +145,7 @@ class Read(
             return BlockMetadataWithSchema.from_metadata(empty_meta, schema=None)
 
         # HACK: Try to get a single read task to get the metadata.
-        read_tasks = self.datasource.get_read_tasks(1)
+        read_tasks = self.datasource.guarded_get_read_tasks(1)
         if len(read_tasks) == 0:
             # If there are no read tasks, the dataset is probably empty.
             empty_meta = BlockMetadata(
@@ -306,7 +306,7 @@ class ReadFiles(
             object.__setattr__(self, "ray_remote_args", {})
         object.__setattr__(self, "_name", f"ReadFiles{self.datasource_name}")
 
-    def infer_schema(self) -> "pa.Schema":
+    def infer_schema(self) -> Optional["pa.Schema"]:
         # Scanner schema reflects any applied projection pushdown
         # (``scanner.prune_columns`` / empty projection from
         # ``select_columns([])``); the stored ``self.schema`` is the
@@ -318,7 +318,7 @@ class ReadFiles(
         # post-transform column types. Mirrors V1 ``ParquetDatasource``'s
         # dummy-table trick. Falls back to the scanner schema if the
         # probe fails — the UDF may require a non-empty input.
-        if self.block_udf is not None:
+        if self.block_udf is not None and schema is not None:
             try:
                 transformed = self.block_udf(_create_empty_table(schema)).schema
                 schema = transformed.with_metadata(schema.metadata)
@@ -387,6 +387,10 @@ class ReadFiles(
         return isinstance(
             self.scanner, (SupportsFilterPushdown, SupportsPartitionPruning)
         )
+
+    def supports_arithmetic_pushdown(self) -> bool:
+        # Readers type it with the read schema; partition pruning uses Ray's evaluator.
+        return True
 
     def get_current_predicate(self) -> Optional[Expr]:
         # Scanner predicate plus partition pruning: all this read enforces.
