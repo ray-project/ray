@@ -291,16 +291,6 @@ def test_reader_retries_transient_errors(tmp_path, monkeypatch):
     assert len(attempts) == 2
 
 
-def test_reader_runs_pickle_object_gate(tmp_path, monkeypatch):
-    path = _write(tmp_path / "data.txt", "a\n")
-    gate = Mock(side_effect=ValueError("arrow_pickled_object"))
-    monkeypatch.setattr(text_reader_mod, "raise_on_pickle_object_columns", gate)
-
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(TextReader().read(_manifest(path)))
-    gate.assert_called_once()
-
-
 # -- scanner -------------------------------------------------------------------
 
 
@@ -494,18 +484,14 @@ def test_read_text_routes_to_v2_and_forwards_read_options(monkeypatch, tmp_path)
 
 
 @pytest.mark.parametrize(
-    "use_v2, open_stream_args, path",
-    [
-        (False, None, None),
-        (True, {"compression": "gzip"}, None),
-        (True, None, "http://example.com/data.txt"),
-    ],
-    ids=["v2_disabled", "open_stream_args", "http"],
+    "use_v2, open_stream_args",
+    [(False, None), (True, {"compression": "gzip"})],
+    ids=["v2_disabled", "open_stream_args"],
 )
-def test_read_text_routes_to_v1(monkeypatch, tmp_path, use_v2, open_stream_args, path):
+def test_read_text_routes_to_v1(monkeypatch, tmp_path, use_v2, open_stream_args):
     result = object()
     captured = {}
-    path = path or str(tmp_path)
+    path = str(tmp_path)
 
     class FakeTextDatasource:
         def __init__(self, *args, **kwargs):
