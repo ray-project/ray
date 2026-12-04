@@ -282,7 +282,22 @@ def test_resource_bank_output_backpressure_cache_updates_incrementally():
     assert op.output_backpressured_fraction() == (0, 0)
 
 
-def test_relieve_backpressure_deadlock_even_without_object_store_headroom():
+_MiB = 1 << 20
+
+
+@pytest.mark.parametrize(
+    "prebuffered_bytes,prebuffered_blocks,expected_bytes,expected_outputs",
+    [
+        # Nothing overruns the budget: one block, floored at 1MiB.
+        pytest.param(0, 0, _MiB, 1, id="no_overrun"),
+        # A cold-start prebuffer estimate (128MiB) overruns the 16MiB budget by
+        # 112MiB: the grant covers the overrun too, so one grant unblocks.
+        pytest.param(128 * _MiB, 1, _MiB + 112 * _MiB, 1, id="prebuffer_overrun"),
+    ],
+)
+def test_relieve_backpressure_deadlock_even_without_object_store_headroom(
+    prebuffered_bytes, prebuffered_blocks, expected_bytes, expected_outputs
+):
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     op._name = "MapBatches(Test)"
     op._additional_split_factor = None
@@ -295,6 +310,10 @@ def test_relieve_backpressure_deadlock_even_without_object_store_headroom():
     pool.grant_backpressure_deadlock_headroom = (
         lambda **kwargs: upgrades.append(kwargs) is None
     )
+    busy_actor = MagicMock(num_tasks_in_flight=1)
+    pool.alive_actor_states_by_node = lambda: {"node-1": {"actor-1": busy_actor}}
+    pool.output_bytes_limit = lambda actor_id: 16 * _MiB
+    pool.output_count_limit = lambda actor_id: 20
     op._actor_pool = pool
 
     bank = MagicMock()
@@ -302,13 +321,21 @@ def test_relieve_backpressure_deadlock_even_without_object_store_headroom():
     cumulative = MagicMock()
     cumulative.output_bytes.mean = 200
     bank.cumulative_object_store.return_value = cumulative
+    bank.live_object_store.return_value = LiveObjStore(
+        num_prebuffered_output_bytes=prebuffered_bytes,
+        num_prebuffered_output_blocks=prebuffered_blocks,
+    )
     op._resource_bank = bank
 
     # Only 100 object-store bytes free vs a ~200-byte mean block, but we still
     # upgrade (floored at 1MiB) to avoid deadlock.
     assert op.relieve_backpressure_deadlock() is True
     assert upgrades == [
-        {"node_id": "node-1", "delta_bytes": 1 << 20, "delta_outputs": 1}
+        {
+            "node_id": "node-1",
+            "delta_bytes": expected_bytes,
+            "delta_outputs": expected_outputs,
+        }
     ]
 
 

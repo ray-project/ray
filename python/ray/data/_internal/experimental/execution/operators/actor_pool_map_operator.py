@@ -915,6 +915,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         super()._enqueue_reconstruction_output(bundle, task_index)
 
     @override
+    def clear_internal_input_queue(self) -> None:
+        # The bundler returns only full bundles. Flush its pending ones so the
+        # base clear releases their blocks too.
+        self._block_ref_bundler.finalize()
+        super().clear_internal_input_queue()
+
+    @override
     def clear_internal_output_queue(self) -> None:
         # Withheld outputs are dropped with the queue; stop charging them.
         for bundle in self._iter_reconstruction_outputs():
@@ -1428,9 +1435,10 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             - the downstream operator cannot launch a task due to some
               requirement (like batch_size),
         we increase the output limit for an actor whose node has the most
-        free object store, by one block. The bytes come from that node's free
-        store (reserved) or, if it has none, from other actors on the node
-        (see ``grant_output_headroom``). Returns whether anything was granted.
+        free object store, by one block plus whatever its prebuffered outputs
+        overrun its budget by. The bytes come from that node's free store
+        (reserved) or, if it has none, from other actors on the node (see
+        ``grant_output_headroom``). Returns whether anything was granted.
         """
 
         # Prefer nodes that currently host in-flight work: upgrading an idle
@@ -1445,19 +1453,54 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 node_id=node_id
             ),
         )
+        # One block is enough when the actor's own pulled outputs fill its
+        # budget. But its prebuffered outputs can overrun the budget by much
+        # more: before the op has produced anything, each is estimated at
+        # DEFAULT_BYTES_PER_OUTPUT (128MiB). A one-block grant would then take
+        # dozens of hatch passes to unblock the actor, so cover the overrun too.
+        shortfall = self._prebuffered_shortfall(best_node)
         delta_bytes = max(
             _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES,
             int(math.ceil(self._mean_output_bytes(best_node))),
-        )
+        ) + int(math.ceil(shortfall.bytes_to_read))
         granted = self.actor_pool.grant_backpressure_deadlock_headroom(
             node_id=best_node,
             delta_bytes=delta_bytes,
-            delta_outputs=1,
+            delta_outputs=1 + math.ceil(shortfall.blocks_to_read),
         )
         if granted and (metrics := self._actor_only_metrics) is not None:
             assert self._metrics_op_tag is not None
             metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
         return granted
+
+    def _prebuffered_shortfall(self, node_id: NodeIdStr) -> TaskPullRequest:
+        """How far the actors with tasks in flight on ``node_id`` overrun their
+        output budgets: for bytes and for blocks, the largest
+        ``pulled + prebuffered - limit`` among them, or 0 if none overruns.
+        """
+        shortfall_bytes = 0.0
+        shortfall_blocks = 0.0
+        node_states = self.actor_pool.alive_actor_states_by_node().get(node_id, {})
+        for actor_id, state in node_states.items():
+            if state.num_tasks_in_flight == 0:
+                continue
+            live = self.resource_bank.live_object_store(actor_id=actor_id)
+            shortfall_bytes = max(
+                shortfall_bytes,
+                live.num_pulled_output_bytes
+                + live.num_prebuffered_output_bytes
+                - self.max_output_bytes_for_actor(actor_id=actor_id),
+            )
+            shortfall_blocks = max(
+                shortfall_blocks,
+                live.num_pulled_output_blocks
+                + live.num_prebuffered_output_blocks
+                - self.max_outputs_for_actor(actor_id=actor_id),
+            )
+        return TaskPullRequest(
+            bytes_to_read=shortfall_bytes,
+            blocks_to_read=shortfall_blocks,
+        )
 
     def _mean_output_bytes(self, node_id: NodeIdStr) -> float:
         """Expected size of one output block on ``node_id``. Block size is
