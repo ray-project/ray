@@ -1,7 +1,7 @@
 """GPU providers for monitoring GPU usage in Ray dashboard.
 
 This module provides an object-oriented interface for different GPU providers
-(NVIDIA, AMD) to collect GPU utilization information.
+(NVIDIA, AMD, Iluvatar CoreX) to collect GPU utilization information.
 """
 
 import abc
@@ -44,6 +44,7 @@ class GpuProviderType(enum.Enum):
 
     NVIDIA = "nvidia"
     AMD = "amd"
+    ILUVATAR = "iluvatar"
 
 
 class ProcessGPUInfo(TypedDict):
@@ -149,11 +150,28 @@ class NvidiaGpuProvider(GpuProvider):
     def get_provider_name(self) -> GpuProviderType:
         return GpuProviderType.NVIDIA
 
+    def _load_pynvml(self):
+        """Return the NVML binding module used by this provider."""
+        import ray._private.thirdparty.pynvml as pynvml
+
+        return pynvml
+
+    def _get_process_utilization(self, gpu_handle, gpu_index: int) -> list:
+        """Return per-process SM utilization samples since the last sample."""
+        # Use a newer API (driver 550+) to get per-process SM utilization,
+        # but the user may not always have access to the newest API.
+        current_ts_ms = int(time.time() * 1000)
+        last_ts_ms = self._gpu_process_last_sample_ts.get(gpu_index, 0)
+        samples = self._pynvml.nvmlDeviceGetProcessesUtilizationInfo(
+            gpu_handle, last_ts_ms
+        )
+        self._gpu_process_last_sample_ts[gpu_index] = current_ts_ms
+        return samples
+
     def is_available(self) -> bool:
         """Check if NVIDIA GPUs are available."""
         try:
-            import ray._private.thirdparty.pynvml as pynvml
-
+            pynvml = self._load_pynvml()
             pynvml.nvmlInit()
             pynvml.nvmlShutdown()
             return True
@@ -167,9 +185,7 @@ class NvidiaGpuProvider(GpuProvider):
             return True
 
         try:
-            import ray._private.thirdparty.pynvml as pynvml
-
-            self._pynvml = pynvml
+            self._pynvml = self._load_pynvml()
             self._pynvml.nvmlInit()
             self._initialized = True
             return True
@@ -460,16 +476,8 @@ class NvidiaGpuProvider(GpuProvider):
                 or gpu_index in self._skip_process_util_gpu_indices
             )
             if not skip_process_util:
-                # Use a newer API (driver 550+) to get per-process SM utilization,
-                # but the user may not always have access to the newest API.
                 try:
-                    current_ts_ms = int(time.time() * 1000)
-                    last_ts_ms = self._gpu_process_last_sample_ts.get(gpu_index, 0)
-                    nv_processes = self._pynvml.nvmlDeviceGetProcessesUtilizationInfo(
-                        gpu_handle, last_ts_ms
-                    )
-                    self._gpu_process_last_sample_ts[gpu_index] = current_ts_ms
-
+                    nv_processes = self._get_process_utilization(gpu_handle, gpu_index)
                     for nv_process in nv_processes:
                         pid = int(nv_process.pid)
                         if pid not in processes_pids:
@@ -524,6 +532,42 @@ class NvidiaGpuProvider(GpuProvider):
         except Exception as e:
             logger.debug(f"Error getting GPU info: {e}")
             return None
+
+
+class IluvatarGpuProvider(NvidiaGpuProvider):
+    """Iluvatar CoreX GPU provider.
+
+    libixml.so implements the NVML C ABI, so this provider reuses the NVIDIA
+    collection logic with an isolated NVML binding loaded against libixml.so.
+    """
+
+    def get_provider_name(self) -> GpuProviderType:
+        return GpuProviderType.ILUVATAR
+
+    def _load_pynvml(self):
+        from ray._private.accelerators.iluvatar_gpu import _load_nvml
+
+        return _load_nvml()
+
+    def is_available(self) -> bool:
+        """Check if libixml.so loads and reports at least one GPU."""
+        if not self._initialize():
+            return False
+        try:
+            return self._pynvml.nvmlDeviceGetCount() > 0
+        except Exception as e:
+            logger.debug(f"Failed to count Iluvatar GPUs: {e}")
+            return False
+        finally:
+            self._shutdown()
+
+    def _get_process_utilization(self, gpu_handle, gpu_index: int) -> list:
+        # libixml implements the legacy API, whose timestamp is in microseconds.
+        current_ts_us = int(time.time() * 1_000_000)
+        last_ts_us = self._gpu_process_last_sample_ts.get(gpu_index, 0)
+        samples = self._pynvml.nvmlDeviceGetProcessUtilization(gpu_handle, last_ts_us)
+        self._gpu_process_last_sample_ts[gpu_index] = current_ts_us
+        return samples
 
 
 class AmdGpuProvider(GpuProvider):
@@ -641,7 +685,9 @@ class GpuMetricProvider:
         self._provider: Optional[GpuProvider] = None
         self._enable_metric_report = enable_metric_report
         self._providers = (
-            [NvidiaGpuProvider(), AmdGpuProvider()] if enable_metric_report else []
+            [NvidiaGpuProvider(), IluvatarGpuProvider(), AmdGpuProvider()]
+            if enable_metric_report
+            else []
         )
         self._initialized = False
 
