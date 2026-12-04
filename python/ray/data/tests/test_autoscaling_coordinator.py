@@ -1463,9 +1463,7 @@ def test_placement_group_bundles_reserved_where_placed(
         request_remaining=["CPU"],
     )
 
-    coordinator.register_placement_groups(
-        requester_id="train", placement_group_ids=["pg"]
-    )
+    coordinator.set_placement_groups(requester_id="train", placement_group_ids=["pg"])
 
     assert coordinator.get_reserved_resources("train") == expected_train
     assert coordinator.get_reserved_resources("data") == ReservedResourcesBreakdown(
@@ -1496,9 +1494,7 @@ def test_registered_placement_group_outlives_its_request():
         expire_after_s=1000,
         request_remaining=["CPU"],
     )
-    coordinator.register_placement_groups(
-        requester_id="train", placement_group_ids=["pg"]
-    )
+    coordinator.set_placement_groups(requester_id="train", placement_group_ids=["pg"])
 
     # Train's request expires; the group still holds n2's CPUs.
     now[0] = 200
@@ -1552,7 +1548,7 @@ def test_requester_with_several_placement_groups():
         request_remaining=["CPU"],
     )
 
-    coordinator.register_placement_groups(
+    coordinator.set_placement_groups(
         requester_id="data_a", placement_group_ids=["pg_a", "pg_b"]
     )
     # The groups cover all three bundles, so nothing is packed.
@@ -1576,7 +1572,7 @@ def test_requester_with_several_placement_groups():
     }
 
     # An empty set unregisters pg_b too.
-    coordinator.register_placement_groups(requester_id="data_a", placement_group_ids=[])
+    coordinator.set_placement_groups(requester_id="data_a", placement_group_ids=[])
     assert coordinator._placement_group_ids == {}
 
 
