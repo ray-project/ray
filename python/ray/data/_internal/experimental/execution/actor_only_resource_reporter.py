@@ -187,10 +187,10 @@ class ActorOnlyResourceReporter:
             ]
 
     def set_placement_groups(self, placement_groups: List["PlacementGroup"]) -> None:
-        """Register this dataset's placement groups with the coordinator, so
+        """Set this dataset's placement groups on the coordinator, so
         other requesters are not handed the capacity they hold.
 
-        Replaces the registered set; sends nothing when it hasn't changed.
+        Replaces the set sent before; sends nothing when it hasn't changed.
         """
         pg_ids = frozenset(pg.id.hex() for pg in placement_groups)
         if pg_ids != self._registered_pg_ids:
