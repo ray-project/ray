@@ -75,9 +75,17 @@ class CudaIpcTransport(TensorTransportManager):
             ray_node_id = ray.get_runtime_context().get_node_id()
 
             # Create an interprocess-shareable CUDA event so that the receiver
-            # can wait for the sender's computations to complete.
-            event = torch.cuda.Event(interprocess=True)
-            torch.cuda.current_stream(device).record_event(event)
+            # can wait for the sender's computations to complete. On ROCm,
+            # exporting a new IPC event per transfer fails after a few transfers
+            # (hipIpcGetEventHandle returns hipErrorInvalidValue, see
+            # ROCm/rocm-systems#14548), so the sender finishes its stream instead
+            # and sends no event; the receiver then skips the wait.
+            use_ipc_event = torch.version.hip is None
+            if use_ipc_event:
+                event = torch.cuda.Event(interprocess=True)
+                torch.cuda.current_stream(device).record_event(event)
+            else:
+                torch.cuda.current_stream(device).synchronize()
 
             for t in rdt_object:
                 if t.device.type != device.type:
@@ -92,7 +100,8 @@ class CudaIpcTransport(TensorTransportManager):
                 ipc_handle = reduce_tensor(t)
                 cuda_ipc_handles.append(ipc_handle)
 
-            event_ipc_handle = event.ipc_handle()
+            if use_ipc_event:
+                event_ipc_handle = event.ipc_handle()
 
         return CudaIpcTransportMetadata(
             tensor_meta=tensor_meta,

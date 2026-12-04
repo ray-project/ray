@@ -50,6 +50,19 @@ def test_colocated_actors(ray_start_regular):
     )
 
 
+@pytest.mark.parametrize("ray_start_regular", [{"num_gpus": 1}], indirect=True)
+def test_repeated_transfers(ray_start_regular):
+    # A training loop sends the same weights again and again after updating them in
+    # place. Every transfer has to arrive, with the values of that step.
+    src_actor, dst_actor = [
+        GPUTestActor.options(num_gpus=0.5, num_cpus=0).remote() for _ in range(2)
+    ]
+    for step in range(1, 6):
+        rdt_ref = src_actor.echo.remote(torch.full((1024,), float(step)))
+        result = ray.get(dst_actor.double.remote(rdt_ref))
+        assert torch.equal(result.cpu(), torch.full((1024,), 2.0 * step))
+
+
 @pytest.mark.parametrize("ray_start_regular", [{"num_gpus": 2}], indirect=True)
 def test_different_devices(ray_start_regular):
     world_size = 2
