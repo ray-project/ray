@@ -227,6 +227,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # operator; read by
         # ``_task_slot_limit``.
         self._output_backpressured: Optional[Callable[[ActorId], bool]] = None
+        # Tasks in flight per actor that the sizer currently allows. Set by
+        # ``set_max_tasks_in_flight_per_actor``; read by ``_task_slot_limit``.
+        self._max_tasks_in_flight_limit: int = self.max_tasks_in_flight_per_actor()
 
         # Global fallback heap of all alive actors that may accept another
         # task (see ``_is_available_for_scheduling``: under the per-actor
@@ -341,7 +344,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         A DRAINING actor never may (the draining gate).
         Otherwise the actor is admitted while it has fewer than
-        ``max_tasks_in_flight`` tasks in flight.
+        ``_task_slot_limit`` tasks in flight.
         """
         if state.status == ActorStatus.DRAINING:
             return False
@@ -355,19 +358,33 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         ``max_actor_concurrency`` tasks."""
         self._output_backpressured = probe
 
+    def set_max_tasks_in_flight_per_actor(self, limit: int) -> None:
+        """Set how many tasks each actor may have in flight, at most the
+        configured ``max_tasks_in_flight_per_actor``. The sizer sets it each
+        tick. Re-syncs the scheduling heaps when the limit changes, so the
+        next selection honors it."""
+        assert limit >= 1, limit
+        if limit == self._max_tasks_in_flight_limit:
+            return
+        self._max_tasks_in_flight_limit = limit
+        for actor, state in self._running_actors.items():
+            self._sync_actor_to_heaps(actor, state)
+
     def _task_slot_limit(self, state: _ExperimentalActorState) -> int:
-        """Adjust the max # of tasks that can be submitted per actor based
-        on output backpressure.
+        """The max # of tasks that can be submitted to this actor: its
+        configured limit, cut to the limit the sizer set, and to
+        ``max_actor_concurrency`` while the actor is output-backpressured.
 
         An output-backpressured actor cannot start queued tasks until its
         outputs are consumed, so queueing more only lengthens its drain if
         it is chosen as a transfer victim.
         """
+        limit = min(state.max_tasks_in_flight, self._max_tasks_in_flight_limit)
         if self._output_backpressured is not None and self._output_backpressured(
             state.actor_id
         ):
-            return min(state.max_tasks_in_flight, self.max_actor_concurrency())
-        return state.max_tasks_in_flight
+            return min(limit, self.max_actor_concurrency())
+        return limit
 
     def _remove_from_heaps(self, actor: ActorHandle, node_id: NodeIdStr) -> None:
         """Drop the actor from both scheduling heaps if present."""

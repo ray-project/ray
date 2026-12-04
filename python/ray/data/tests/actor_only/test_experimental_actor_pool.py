@@ -595,6 +595,47 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool.refresh_actor_state()
         assert pool.select_actors(bundle=_make_bundle(1000)) == actor
 
+    def test_tasks_in_flight_limit_holds_extra_slot_for_next_actor(self):
+        """Under a limit of 1, a busy actor's extra slot is held back, so the
+        second task goes to the actor that becomes ready rather than queueing
+        behind the first task."""
+        pool = self._create_pool(max_tasks_in_flight=2)
+        pool.set_max_tasks_in_flight_per_actor(1)
+        actor1 = self._add_ready_actor(pool, node_id="node1")
+        pending, ready_ref = self._add_pending_actor(pool, node_id="node2")
+
+        b1, b2 = _make_bundle(1000), _make_bundle(1000)
+        assert self._select_and_submit(pool, b1) == actor1
+        assert pool.select_actors(bundle=b2) is None
+
+        ray.get(ready_ref)
+        pool.pending_to_running(ready_ref)
+        assert self._select_and_submit(pool, b2) == pending
+
+    def test_raising_tasks_in_flight_limit_reopens_slot_at_once(self):
+        """Raising the limit re-syncs the scheduling heaps, so a busy actor
+        takes its extra task without waiting for a refresh."""
+        pool = self._create_pool(max_tasks_in_flight=2)
+        actor = self._add_ready_actor(pool)
+        pool.set_max_tasks_in_flight_per_actor(1)
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+        pool.set_max_tasks_in_flight_per_actor(2)
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+    def test_tasks_in_flight_limit_survives_refresh(self):
+        """The heaps rebuilt on refresh honor the limit."""
+        pool = self._create_pool(max_tasks_in_flight=2)
+        actor = self._add_ready_actor(pool)
+        pool.set_max_tasks_in_flight_per_actor(1)
+        pool.refresh_actor_state()
+
+        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
+        pool.refresh_actor_state()
+        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
     # ---- scheduling priority tests ----
 
     def test_least_loaded_actor_preferred(self):
