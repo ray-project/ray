@@ -476,7 +476,7 @@ class Reconciler:
             retry_queued = (
                 instance.status == IMInstance.QUEUED
                 and instance.instance_type not in replica_sizes
-                and instance.launch_request_id
+                and bool(instance.launch_request_id)
                 and instance_manager.get_status_transition_count(
                     instance, IMInstance.REQUESTED
                 )
