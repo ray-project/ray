@@ -93,7 +93,7 @@ from ray.data._internal.execution.interfaces.common import (
 )
 from ray.data._internal.execution.interfaces.physical_operator import (
     TaskPullRequest,
-    is_own_actor_death,
+    is_actor_death,
 )
 from ray.data._internal.execution.interfaces.resource_request import (
     actor_resource_dict,
@@ -1378,8 +1378,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # Release the actor only if it is the one that died. A
         # ``RayTaskError(ActorDiedError)`` from an input whose producer died
         # leaves this actor healthy.
-        if exception is not None and is_own_actor_death(
-            exception, actor_to_return._actor_id.hex()
+        if exception is not None and is_actor_death(
+            error=exception,
+            actor_id=actor_to_return._actor_id.hex(),
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
