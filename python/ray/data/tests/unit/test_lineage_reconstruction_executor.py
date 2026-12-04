@@ -244,6 +244,11 @@ def _actor_died(actor_id=None) -> ActorDiedError:
     return error
 
 
+def _actor_unavailable(actor_id: str) -> ActorUnavailableError:
+    """An ``ActorUnavailableError`` naming ``actor_id``, a hex ID."""
+    return ActorUnavailableError("unreachable", bytes.fromhex(actor_id))
+
+
 def _wrapped(cause: Exception) -> Exception:
     """``cause`` as a task raises it when it came from inside the task, e.g. an
     input argument holding the error: a ``RayTaskError`` subclassing both."""
@@ -262,10 +267,16 @@ def _wrapped(cause: Exception) -> Exception:
         pytest.param(_lost_error(), True, False, id="object_lost"),
         pytest.param(_wrapped(_lost_error()), True, False, id="wrapped_object_lost"),
         pytest.param(
-            ActorUnavailableError("unreachable", b"a" * 16),
-            False,
-            False,
-            id="actor_unavailable",
+            _actor_unavailable(_OWN_ACTOR), False, False, id="actor_unavailable"
+        ),
+        # A producer with ``max_task_retries`` other than -1 that loses its node
+        # mid-stream stores ``ActorUnavailableError`` in its lost outputs for
+        # good, so a consumer's input is lost as if the producer had died.
+        pytest.param(
+            _wrapped(_actor_unavailable(_OTHER_ACTOR)),
+            True,
+            True,
+            id="input_producer_unavailable",
         ),
         pytest.param(_wrapped(ValueError("udf")), False, False, id="user_error"),
     ],
@@ -300,6 +311,16 @@ def test_error_classification(error, recoverable, actor_death):
             id="unnamed_input_producer_died",
         ),
         pytest.param(OutOfMemoryError("oom"), _OWN_ACTOR, True, id="own_oom_killed"),
+        # The task's own actor is only unreachable; core retries or fails it.
+        pytest.param(
+            _actor_unavailable(_OWN_ACTOR), _OWN_ACTOR, False, id="own_unavailable"
+        ),
+        pytest.param(
+            _wrapped(_actor_unavailable(_OTHER_ACTOR)),
+            _OWN_ACTOR,
+            False,
+            id="input_producer_unavailable",
+        ),
         pytest.param(
             _wrapped(OutOfMemoryError("oom")),
             _OWN_ACTOR,
