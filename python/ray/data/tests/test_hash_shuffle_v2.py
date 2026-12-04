@@ -789,7 +789,8 @@ def test_disk_shuffle_map_reports_shuffled_rows_and_bytes(
         sum(bs.num_rows for bs in block_stats),
         sum(bs.size_bytes for bs in block_stats),
         stats.extra_metrics["row_outputs_taken"],
-    ) == (1000, 8000, 1000)
+        stats.extra_metrics["rows_task_outputs_generated"],
+    ) == (1000, 8000, 1000, 1000)
 
 
 def test_disk_regroup_folds_handles_into_node_file_sizes(
