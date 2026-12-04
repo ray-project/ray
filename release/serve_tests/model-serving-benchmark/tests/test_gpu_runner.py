@@ -1,10 +1,12 @@
 # tests/test_gpu_runner.py
-import json, subprocess, sys
+import json
 from pathlib import Path
+import subprocess
+import sys
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "benchmarks/phase3-gpu-rerun/loadgen"))
-import run_gpu_matrix as rg
+import run_gpu_matrix as rg  # noqa: E402
 
 
 def test_targets_and_blocks():

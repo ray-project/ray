@@ -1,10 +1,15 @@
 # tests/test_run_matrix.py
-import json, sys
+import datetime
+import json
 from pathlib import Path
+import subprocess as _subprocess
+import sys
+
+import pytest
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "loadtest"))
-import run_matrix as rm
+import run_matrix as rm  # noqa: E402
 
 
 def test_blocks_resolve():
@@ -104,10 +109,6 @@ def test_metadata_records_az(tmp_path):
 
 
 # --- I5 / I6 / I7: traceability, required paths, threshold exit, incremental export ---
-import datetime
-import subprocess as _subprocess
-
-import pytest
 
 K6_SUMMARY = {
     "metrics": {

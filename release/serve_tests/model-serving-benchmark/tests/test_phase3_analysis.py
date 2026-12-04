@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "results"))
-import analyze_gpu as ag
+import analyze_gpu as ag  # noqa: E402
 
 
 def trial(key, arch, conc, p50, p95, p99, tp):
