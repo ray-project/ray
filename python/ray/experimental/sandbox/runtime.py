@@ -7,10 +7,13 @@ from typing import Callable, Dict, List, Optional, Union
 from ray.experimental.sandbox._internal import image_push
 from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
 from ray.experimental.sandbox.backend.base import (
+    BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
 )
+from ray.experimental.sandbox.backend.checkpoint_utils import load_checkpoint_manifest
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.experimental.sandbox.backend.registry import DEFAULT_BACKEND, backend_class
 from ray.experimental.sandbox.config import (
     SandboxConfig,
     parse_memory_bytes,
@@ -28,6 +31,11 @@ class SandboxRuntime:
     def __init__(self):
         self._image_manager = ImageManager()
         self._backend = GVisorSandboxBackend(image_manager=self._image_manager)
+        # The other backends, which start on first use and share the image
+        # cache. The default one is always self._backend.
+        self._backends: Dict[str, BaseSandboxBackend] = {}
+        # The backend of each sandbox this runtime created or restored.
+        self._owners: Dict[str, BaseSandboxBackend] = {}
         self._ttl_timers: Dict[str, threading.Timer] = {}
 
     @property
@@ -37,8 +45,29 @@ class SandboxRuntime:
 
     @property
     def backend(self) -> GVisorSandboxBackend:
-        """The backend instance used by this runtime."""
+        """The default (gVisor) backend instance used by this runtime."""
         return self._backend
+
+    def get_backend(self, instance_id: str) -> BaseSandboxBackend:
+        """Return the backend that runs a sandbox.
+
+        Args:
+            instance_id: Sandbox instance ID.
+
+        Returns:
+            The backend this runtime created or restored the sandbox with,
+            or the default backend for a sandbox it doesn't know.
+        """
+        return self._owners.get(instance_id, self._backend)
+
+    def _backend_named(self, name: str) -> BaseSandboxBackend:
+        if name == DEFAULT_BACKEND:
+            return self._backend
+        backend = self._backends.get(name)
+        if backend is None:
+            backend = backend_class(name)(image_manager=self._image_manager)
+            self._backends[name] = backend
+        return backend
 
     def pull_image(self, image: str, timeout_seconds: float = 120.0) -> str:
         """Download and extract container image into local cache.
@@ -83,7 +112,7 @@ class SandboxRuntime:
             Why the sandbox stopped unexpectedly, or None if it's running or
             this runtime no longer tracks it.
         """
-        return self._backend.get_termination_reason(instance_id)
+        return self.get_backend(instance_id).get_termination_reason(instance_id)
 
     def create(
         self,
@@ -103,6 +132,7 @@ class SandboxRuntime:
         _oci_spec_transform_fn: Optional[Callable[[Dict], Optional[Dict]]] = None,
         _ignore_cgroups: bool = False,
         disk: Union[str, int, float] = 0,
+        backend: str = DEFAULT_BACKEND,
         **kwargs,
     ) -> str:
         """Provision the sandbox instance and return unique instance ID.
@@ -149,6 +179,9 @@ class SandboxRuntime:
             disk: Size cap of the root filesystem overlay (e.g. "10Gi");
                 writes past it fail with ENOSPC. Zero means no cap; see
                 :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            backend: How the sandbox is isolated: "gvisor" (default) or
+                "cloud-hypervisor", a microVM with its own kernel; see
+                :class:`~ray.experimental.sandbox.config.SandboxConfig`.
             **kwargs: Additional parameters. The removed ``readonly`` option
                 is still recognized: ``readonly=False`` is ignored with a
                 deprecation warning, and ``readonly=True`` raises a
@@ -176,9 +209,12 @@ class SandboxRuntime:
             _oci_spec_transform_fn=_oci_spec_transform_fn,
             _ignore_cgroups=_ignore_cgroups,
             disk=disk,
+            backend=backend,
             **kwargs,
         )
-        instance_id = self._backend.create_sandbox(cfg)
+        owner = self._backend_named(cfg.backend)
+        instance_id = owner.create_sandbox(cfg)
+        self._owners[instance_id] = owner
         if cfg.ttl_seconds is not None and cfg.ttl_seconds > 0:
             timer = threading.Timer(cfg.ttl_seconds, self._expire, args=(instance_id,))
             timer.daemon = True
@@ -224,7 +260,7 @@ class SandboxRuntime:
         Returns:
             ExecResult containing exit code, stdout, and stderr.
         """
-        return self._backend.exec_command(
+        return self.get_backend(instance_id).exec_command(
             instance_id,
             command,
             timeout=timeout,
@@ -288,7 +324,7 @@ class SandboxRuntime:
         """
         with open(local_path, "rb") as f:
             content = f.read()
-        self._backend.write_file(instance_id, remote_path, content)
+        self.get_backend(instance_id).write_file(instance_id, remote_path, content)
 
     def download_file(
         self, instance_id: str, remote_path: str, local_path: str
@@ -300,7 +336,7 @@ class SandboxRuntime:
             remote_path: Path to the source file inside the sandbox.
             local_path: Destination path on the local filesystem.
         """
-        content = self._backend.read_file(instance_id, remote_path)
+        content = self.get_backend(instance_id).read_file(instance_id, remote_path)
         local_dir = os.path.dirname(os.path.abspath(local_path))
         if local_dir:
             os.makedirs(local_dir, exist_ok=True)
@@ -322,7 +358,9 @@ class SandboxRuntime:
             content: String or binary content to write into the file.
             append: Append to the file instead of truncating it.
         """
-        self._backend.write_file(instance_id, path, content, append=append)
+        self.get_backend(instance_id).write_file(
+            instance_id, path, content, append=append
+        )
 
     def read_file(self, instance_id: str, path: str) -> bytes:
         """Read binary content from a file inside the sandbox.
@@ -334,7 +372,7 @@ class SandboxRuntime:
         Returns:
             File content as bytes.
         """
-        return self._backend.read_file(instance_id, path)
+        return self.get_backend(instance_id).read_file(instance_id, path)
 
     def get_status(self, instance_id: str) -> SandboxStatus:
         """Query operational status of the sandbox.
@@ -345,7 +383,7 @@ class SandboxRuntime:
         Returns:
             SandboxStatus of the sandbox instance.
         """
-        return self._backend.get_status(instance_id)
+        return self.get_backend(instance_id).get_status(instance_id)
 
     def set_egress_allowlist(self, instance_id: str, cidrs: List[str]) -> None:
         """Replace the egress allowlist of a network="public" sandbox.
@@ -359,7 +397,7 @@ class SandboxRuntime:
             instance_id: Unique identifier of the sandbox instance.
             cidrs: The new allowlist, in the forms ``cidr_allowlist`` takes.
         """
-        self._backend.set_egress_allowlist(instance_id, cidrs)
+        self.get_backend(instance_id).set_egress_allowlist(instance_id, cidrs)
 
     def commit(
         self,
@@ -384,18 +422,19 @@ class SandboxRuntime:
         Returns:
             The immutable ``registry/repo@sha256:...`` reference.
         """
-        cfg = self._backend.get_config(instance_id)
+        backend = self.get_backend(instance_id)
+        cfg = backend.get_config(instance_id)
         # Fail before the export, which pauses a running sandbox.
         image_push.validate_commit(cfg.image, image, self._image_manager.images_dir)
         with tempfile.TemporaryDirectory(
-            prefix="commit-", dir=self._backend.sandbox_dir(instance_id)
+            prefix="commit-", dir=backend.sandbox_dir(instance_id)
         ) as directory:
             rootfs_tar = os.path.join(directory, "rootfs.tar")
-            self._backend.export_rootfs_changes(
+            backend.export_rootfs_changes(
                 instance_id, rootfs_tar, timeout=timeout_seconds
             )
             layers = image_push.build_layers(
-                rootfs_tar, directory, self._backend.mount_points(instance_id)
+                rootfs_tar, directory, backend.mount_points(instance_id)
             )
             return image_push.push_image(
                 cfg.image,
@@ -427,7 +466,7 @@ class SandboxRuntime:
         Returns:
             Absolute path to the checkpoint directory.
         """
-        res = self._backend.checkpoint_sandbox(
+        res = self.get_backend(instance_id).checkpoint_sandbox(
             sandbox_id=instance_id,
             checkpoint_path=checkpoint_path,
             leave_running=leave_running,
@@ -472,13 +511,22 @@ class SandboxRuntime:
             A unique string identifier for the restored sandbox.
         """
         pop_removed_readonly(kwargs)
-        instance_id = self._backend.restore_sandbox(
+        # The checkpoint records the backend that took it; older ones are
+        # gVisor's. A missing or broken checkpoint is the backend's to report.
+        try:
+            manifest, _ = load_checkpoint_manifest(os.path.abspath(checkpoint_path))
+            name = manifest.get("backend") or DEFAULT_BACKEND
+        except Exception:
+            name = DEFAULT_BACKEND
+        owner = self._backend_named(name)
+        instance_id = owner.restore_sandbox(
             checkpoint_path=checkpoint_path,
             cpu=cpu,
             memory=memory,
             timeout_seconds=timeout_seconds,
             **kwargs,
         )
+        self._owners[instance_id] = owner
         if ttl_seconds is not None and ttl_seconds > 0:
             timer = threading.Timer(ttl_seconds, self._expire, args=(instance_id,))
             timer.daemon = True
@@ -493,7 +541,9 @@ class SandboxRuntime:
             instance_id: Unique identifier of the sandbox instance.
             timeout_seconds: Timeout for pause operation.
         """
-        self._backend.pause_sandbox(instance_id, timeout_seconds=timeout_seconds)
+        self.get_backend(instance_id).pause_sandbox(
+            instance_id, timeout_seconds=timeout_seconds
+        )
 
     def resume(self, instance_id: str, timeout_seconds: float = 10.0) -> None:
         """Resume a paused sandbox instance.
@@ -502,7 +552,9 @@ class SandboxRuntime:
             instance_id: Unique identifier of the sandbox instance.
             timeout_seconds: Timeout for resume operation.
         """
-        self._backend.resume_sandbox(instance_id, timeout_seconds=timeout_seconds)
+        self.get_backend(instance_id).resume_sandbox(
+            instance_id, timeout_seconds=timeout_seconds
+        )
 
     def delete(self, instance_id: str) -> None:
         """Clean up and terminate the sandbox instance.
@@ -513,7 +565,8 @@ class SandboxRuntime:
         timer = self._ttl_timers.pop(instance_id, None)
         if timer is not None:
             timer.cancel()
-        self._backend.delete_sandbox(instance_id)
+        self.get_backend(instance_id).delete_sandbox(instance_id)
+        self._owners.pop(instance_id, None)
 
     def terminate(self, instance_id: str) -> None:
         """Clean up and terminate the sandbox instance.

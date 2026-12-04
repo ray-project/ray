@@ -2,7 +2,6 @@ import collections
 import fcntl
 import functools
 import glob
-import ipaddress
 import json
 import logging
 import os
@@ -10,8 +9,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -30,7 +27,7 @@ from typing import (
 )
 
 import ray
-from ray.experimental.sandbox._internal import cdi, egress_guard, overlayfs
+from ray.experimental.sandbox._internal import cdi, overlayfs
 from ray.experimental.sandbox._internal.cgroup import (
     SandboxCgroup,
     SandboxCgroupManager,
@@ -44,6 +41,7 @@ from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
+    _with_host_mounts,
 )
 from ray.experimental.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
@@ -54,16 +52,22 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     get_current_node_id,
     load_checkpoint_manifest,
 )
+from ray.experimental.sandbox.backend.features import ALL_FEATURES
+from ray.experimental.sandbox.backend.netns import (  # noqa: F401
+    _EGRESS_RULES_FILE,
+    _RESOLVER_PROBE,
+    _RESOLVER_UNREACHABLE,
+    _SLIRP4NETNS_FLAGS,
+    PublicNetworkMixin,
+    _check_public_network_host,
+    _holder_namespace_ids,
+    _namespace_ids,
+    _render_egress_ruleset,
+    _write_egress_ruleset,
+)
 from ray.experimental.sandbox.config import (
     DEFAULT_PUBLIC_ALLOWLIST,
-    DEFAULT_PUBLIC_DNS,
-    INTERNET,
-    INTERNET_EXCLUDED_IPV4,
-    INTERNET_IPV6,
     SandboxConfig,
-    default_public_dns,
-    normalize_cidr_allowlist,
-    parse_cidr_allowlist_entry,
     parse_memory_bytes,
     pop_removed_readonly,
 )
@@ -190,28 +194,9 @@ _STATE_POLL_SECONDS = 0.05
 # The output hook is interface-independent, so added routes or addresses do
 # not bypass it either.
 #
-# These flags are the isolation property; tests pin the exact list:
-#   --configure              bring the tap up: network + 100, gateway + 2.
-#   --cidr=198.18.0.0/24     the RFC 2544 benchmarking range: it is never
-#                            routed on the internet and, unlike the
-#                            slirp4netns default 10.0.2.0/24, does not
-#                            overlap pod or service CIDRs, which would be
-#                            on-link in the sandbox instead of NAT'd.
-#   --mtu=65520              the largest MTU slirp4netns supports.
-#   --disable-host-loopback  no path from the sandbox to the pod's loopback.
-#   --disable-dns            no built-in resolver: the sandbox sees only the
-#                            generated resolv.conf, nothing of the host's.
-#   --enable-seccomp         a syscall filter on the slirp4netns process.
-#                            (--enable-sandbox is not used: its setegid(0)
-#                            fails inside a --map-root-user namespace.)
-_SLIRP4NETNS_FLAGS = [
-    "--configure",
-    "--cidr=198.18.0.0/24",
-    "--mtu=65520",
-    "--disable-host-loopback",
-    "--disable-dns",
-    "--enable-seccomp",
-]
+# slirp4netns's flags, the egress ruleset, and the operations on a running
+# sandbox's namespace live in backend/netns.py, which the cloud-hypervisor
+# backend shares.
 
 # The launch process stays in its owner's process group (see create_sandbox),
 # so a Ctrl-C in a driver's terminal, or a Jupyter kernel interrupt, signals
@@ -255,229 +240,9 @@ def _runsc_args(rootless: bool, ignore_cgroups: bool) -> List[str]:
     return args
 
 
-# The egress allowlist ruleset lives in the sandbox's root_dir and is loaded
-# with `nft -f` inside the sandbox's network namespace.
-_EGRESS_RULES_FILE = "egress.nft"
-_EGRESS_TABLE = "ray_sandbox_egress"
-
-# The namespaces set_egress_allowlist enters to reload the ruleset.
-_EGRESS_NAMESPACES = ("user", "net")
-
 # The first gVisor release whose runsc runs a CDI spec's createContainer
 # hooks, which GPU sandboxes need.
 _MIN_GPU_RUNSC_RELEASE = "20260520"
-
-# Run inside a sandbox's namespaces with resolver addresses as arguments. It
-# sends each one a single byte on UDP port 53, which fails at once if the
-# egress filter drops the packet or the sandbox has no route to it, and
-# prints the first resolver that failed and why.
-_RESOLVER_PROBE = """\
-import socket, sys
-for server in sys.argv[1:]:
-    family = socket.AF_INET6 if ":" in server else socket.AF_INET
-    with socket.socket(family, socket.SOCK_DGRAM) as sock:
-        try:
-            sock.connect((server, 53))
-            sock.send(b"\\0")
-        except OSError as err:
-            print(server, err.strerror, sep="\\t")
-            sys.exit(3)
-"""
-_RESOLVER_UNREACHABLE = 3
-
-
-def _namespace_ids(pid: int) -> Optional[List[Tuple[int, int]]]:
-    """Identify the user and network namespaces of a process.
-
-    A namespace's identity is the ``(st_dev, st_ino)`` of its nsfs inode,
-    which stays the same for the namespace's whole life.
-
-    Args:
-        pid: The process.
-
-    Returns:
-        One identity per ``_EGRESS_NAMESPACES`` entry, or None if ``pid`` is
-        gone or its namespaces can't be read.
-    """
-    try:
-        stats = [os.stat(f"/proc/{pid}/ns/{ns}") for ns in _EGRESS_NAMESPACES]
-    except OSError:
-        return None
-    return [(st.st_dev, st.st_ino) for st in stats]
-
-
-def _holder_namespace_ids(root_dir: str) -> Optional[List[Tuple[int, int]]]:
-    """Identify the namespaces of the holder named in ``root_dir``'s netns.pid.
-
-    Called right after the sandbox starts, while that holder runs its
-    network. A holder never shares this process's network namespace, so a
-    pid that does isn't the holder. It does share this process's user
-    namespace when it runs an overlayfs sandbox on a worker with mount
-    privileges.
-
-    Args:
-        root_dir: The sandbox's per-instance directory.
-
-    Returns:
-        The holder's namespaces, as ``_namespace_ids`` gives them, or None.
-    """
-    try:
-        with open(os.path.join(root_dir, "netns.pid"), encoding="utf-8") as f:
-            pid = f.read().strip()
-    except OSError:
-        return None
-    ids = _namespace_ids(int(pid)) if pid.isdigit() else None
-    own = _namespace_ids(os.getpid())
-    if ids is None or own is None or ids[1] == own[1]:
-        return None
-    return ids
-
-
-def _open_holder_namespaces(
-    root_dir: str, expected: Optional[List[Tuple[int, int]]]
-) -> Optional[List[int]]:
-    """Open the namespaces of the holder named in ``root_dir``'s netns.pid.
-
-    Once the holder exits, its pid can be reused by any process, such as
-    another sandbox's holder. So the namespaces found there must be the
-    ones in ``expected``, and the caller enters them through the returned
-    fds rather than the pid, which could be reused again after this check.
-
-    Args:
-        root_dir: The sandbox's per-instance directory.
-        expected: The sandbox's namespaces, from ``_namespace_ids``.
-
-    Returns:
-        Open fds, one per ``_EGRESS_NAMESPACES`` entry, that the caller
-        closes; or None if the holder is gone or not in those namespaces.
-    """
-    fds: List[int] = []
-    try:
-        with open(os.path.join(root_dir, "netns.pid"), encoding="utf-8") as f:
-            pid = f.read().strip()
-        if pid.isdigit() and expected is not None:
-            for ns in _EGRESS_NAMESPACES:
-                fds.append(os.open(f"/proc/{pid}/ns/{ns}", os.O_RDONLY))
-            if [(st.st_dev, st.st_ino) for st in map(os.fstat, fds)] == expected:
-                return fds
-    except OSError:
-        pass
-    for fd in fds:
-        os.close(fd)
-    return None
-
-
-def _render_egress_ruleset(
-    cidrs: List[str], dns_servers: List[str], *, denied: List[str]
-) -> str:
-    """Render the nftables ruleset that restricts a sandbox's egress to ``cidrs``.
-
-    The ruleset is one transaction: ``flush ruleset`` (the namespace is
-    private to the sandbox, so this only ever clears this sandbox's own
-    rules) followed by a single ``inet`` table whose output chain drops by
-    default. Its rules run in this order:
-
-    1. Loopback (the sandbox's own) and DNS, UDP and TCP port 53, to the
-       sandbox's resolvers: accepted.
-    2. ``denied``: dropped, so no allowlist entry opens it.
-    3. The entries: accepted. An entry with ports accepts only those TCP and
-       UDP ports, and ``internet`` accepts every address outside the
-       non-public IPv4 networks plus IPv6 global unicast.
-
-    Plain prefix matches, anonymous sets, and a numeric hook priority keep it
-    valid on every nft from 0.9 on, and nothing depends on conntrack, so only
-    nf_tables itself is needed in the kernel.
-
-    Args:
-        cidrs: Allowed destination networks (IPv4 or IPv6, any form
-            ``normalize_cidr_allowlist`` accepts).
-        dns_servers: Resolver addresses the generated resolv.conf lists.
-        denied: Networks no entry opens (``egress_guard.always_denied``).
-
-    Returns:
-        The ruleset text, ready for ``nft -f``.
-
-    Raises:
-        ValueError: If an entry is not an IP address or network.
-    """
-    lines = [
-        "flush ruleset",
-        f"table inet {_EGRESS_TABLE} {{",
-        "    chain output {",
-        "        type filter hook output priority 0; policy drop;",
-        '        oif "lo" accept',
-    ]
-    for server in dns_servers:
-        try:
-            address = ipaddress.ip_address(str(server).strip())
-        except ValueError:
-            raise ValueError(
-                f"dns entry {server!r} is not an IP address; network='public' "
-                "needs resolver addresses to keep DNS reachable"
-            ) from None
-        family = "ip6" if address.version == 6 else "ip"
-        for proto in ("udp", "tcp"):
-            lines.append(f"        {family} daddr {address} {proto} dport 53 accept")
-    for family, members in zip(("ip", "ip6"), egress_guard.collapse(denied)):
-        if members:
-            lines.append(f"        {family} daddr {{ {', '.join(members)} }} drop")
-    for entry in normalize_cidr_allowlist(cidrs):
-        destination, ports = parse_cidr_allowlist_entry(entry)
-        if destination == INTERNET:
-            matches = [
-                " ".join(f"ip daddr != {net}" for net in INTERNET_EXCLUDED_IPV4),
-                f"ip6 daddr {INTERNET_IPV6}",
-            ]
-        else:
-            family = "ip6" if ipaddress.ip_network(destination).version == 6 else "ip"
-            matches = [f"{family} daddr {destination}"]
-        for match in matches:
-            if ports is None:
-                lines.append(f"        {match} accept")
-            else:
-                for proto in ("tcp", "udp"):
-                    lines.append(f"        {match} {proto} dport {ports} accept")
-    lines.extend(["    }", "}", ""])
-    return "\n".join(lines)
-
-
-def _write_egress_ruleset(
-    root_dir: str, cidrs: List[str], dns: Optional[List[str]]
-) -> str:
-    """Write the egress ruleset for ``cidrs`` into ``root_dir`` atomically.
-
-    The denylist is read afresh, so each write also picks up changes to
-    ``RAY_SANDBOX_EGRESS_DENY``.
-
-    Args:
-        root_dir: The sandbox's per-instance directory.
-        cidrs: Allowed destination networks.
-        dns: The sandbox's ``dns`` setting; None means the public defaults,
-            the same rule the generated resolv.conf follows.
-
-    Returns:
-        The path of the written ruleset.
-
-    Raises:
-        Exception: If the denylist can't be read (for example, an entry in
-            ``RAY_SANDBOX_EGRESS_DENY`` isn't an IP address or network) or
-            the file can't be written. Nothing is written then.
-    """
-    resolvers = list(dns) if dns else list(default_public_dns())
-    text = _render_egress_ruleset(cidrs, resolvers, denied=egress_guard.always_denied())
-    path = os.path.join(root_dir, _EGRESS_RULES_FILE)
-    fd, tmp_path = tempfile.mkstemp(dir=root_dir, prefix=_EGRESS_RULES_FILE + ".")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    return path
 
 
 # The bundle directory where gVisor's --overlay2 layer keeps writes made inside
@@ -485,15 +250,6 @@ def _write_egress_ruleset(
 # overlayfs sandbox's root.path is its kernel overlay, whose upper layer is a
 # small tmpfs.
 _OVERLAY2_DIRNAME = "runsc-overlay2"
-
-
-def _lookup_db_entry(text: str, name: str) -> Optional[List[str]]:
-    """Return the fields of the ``name`` entry in passwd- or group-style text."""
-    for line in text.splitlines():
-        fields = line.split(":")
-        if len(fields) >= 3 and fields[0] == name:
-            return fields
-    return None
 
 
 # How long a timed-out command gets to release its output pipes after it and
@@ -564,8 +320,23 @@ def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
     return True
 
 
-class GVisorSandboxBackend(BaseSandboxBackend):
+class GVisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
     """gVisor sandbox backend running a single persistent container instance per sandbox locally via runsc."""
+
+    name = "gvisor"
+    supported_features = ALL_FEATURES
+
+    @classmethod
+    def validate_config(cls, config: SandboxConfig) -> None:
+        super().validate_config(config)
+        if config.network == "sandbox" and config.rootless:
+            # runsc only rejects this at container start, after the pull.
+            raise ValueError(
+                "network='sandbox' requires rootless=False; runsc does not "
+                "support the sandbox netstack in rootless mode. Use "
+                "network='public' or network='host' for a rootless sandbox "
+                "with network access."
+            )
 
     def __init__(self, image_manager: Optional[BaseImageManager] = None):
         super().__init__(image_manager=image_manager)
@@ -589,28 +360,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                 "gVisor executable 'runsc' not found in PATH. "
                 "Please install gVisor (runsc) on the node."
             )
-        if config.network == "public":
-            if not config.dns:
-                # Before the image pull and the cgroup, not at the bundle.
-                try:
-                    default_public_dns()
-                except ValueError as err:
-                    raise SandboxCreationError(str(err)) from None
-            missing = [
-                b
-                for b in ("slirp4netns", "nsenter", "setpriv", "nft")
-                if not shutil.which(b)
-            ]
-            if missing:
-                raise SandboxCreationError(
-                    "network='public' isolates each sandbox in its own network "
-                    "namespace via slirp4netns and filters its egress with an "
-                    "nftables ruleset there, but "
-                    f"{', '.join(repr(b) for b in missing)} was not found in "
-                    "PATH. Install slirp4netns (distro package, or a static "
-                    "build from github.com/rootless-containers/slirp4netns), "
-                    "util-linux, and nftables on the node image."
-                )
+        _check_public_network_host(config)
 
     def _cgroup_manager_for(
         self, config: SandboxConfig
@@ -693,51 +443,6 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             raise SandboxCreationError(f"Failed to {action} sandbox: {err}") from err
         return sandbox_id
 
-    def _check_dns_reachable(self, config: SandboxConfig, sandbox_id: str) -> None:
-        """Delete a network="public" sandbox whose resolvers it can't reach.
-
-        A sandbox's own ``dns`` is checked each time. The node's default is
-        the same for every sandbox, so it's checked until one reaches it.
-        The built-in public resolvers aren't checked.
-        """
-        if config.network != "public":
-            return
-        resolvers, source = config.dns, "dns"
-        if not resolvers:
-            node_default = default_public_dns()
-            if (
-                node_default == DEFAULT_PUBLIC_DNS
-                or node_default in self._reachable_node_dns
-            ):
-                return
-            resolvers, source = list(node_default), "RAY_SANDBOX_DEFAULT_DNS"
-        # The filter drops a resolver it can't match, such as a Service IP
-        # that the cluster's network translates when a connection opens, and
-        # the sandbox has no IPv6 route. Either way every lookup would fail,
-        # so fail the create instead.
-        if config.dns:
-            unreachable = self._unreachable_resolver(sandbox_id, resolvers)
-        else:
-            # Only a probe that ran shows that sandboxes reach the node's
-            # resolvers. One that couldn't run proves nothing, so the next
-            # sandbox checks again.
-            ran, unreachable = self._probe_resolvers(sandbox_id, resolvers)
-            if ran and unreachable is None:
-                self._reachable_node_dns.add(tuple(resolvers))
-        if unreachable is None:
-            return
-        self.delete_sandbox(sandbox_id)
-        server, reason = unreachable
-        raise SandboxCreationError(
-            f"{source} resolver {server} isn't reachable from a "
-            f"network='public' sandbox: {reason}. The sandbox "
-            "has no IPv6 route, and on Kubernetes clusters that "
-            "translate Service IPs when a connection opens, such "
-            "as Cilium clusters, its egress filter drops a "
-            "Service IP such as the cluster DNS Service's. Use an "
-            "IPv4 resolver that isn't a Service IP."
-        )
-
     def _start_sandbox(
         self,
         config: SandboxConfig,
@@ -819,34 +524,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             The kernel overlay to boot the sandbox from, if its final spec
             needs one, or None to boot it straight from its EROFS image.
         """
-        transform = config._oci_spec_transform_fn
-        host_mounts = config.mounts
-        if host_mounts:
-
-            def transform_with_mounts(spec: Dict) -> Dict:
-                if config._oci_spec_transform_fn is not None:
-                    result = config._oci_spec_transform_fn(spec)
-                    if result is not None:
-                        spec = result
-                mounts = spec.setdefault("mounts", [])
-                mounts[:] = [
-                    mount
-                    for mount in mounts
-                    if mount.get("destination") not in host_mounts
-                ]
-                for target, source in host_mounts.items():
-                    mounts.append(
-                        {
-                            "destination": target,
-                            "type": "bind",
-                            "source": source,
-                            "options": ["rbind", "ro"],
-                        }
-                    )
-                return spec
-
-            transform = transform_with_mounts
-
+        transform = _with_host_mounts(config)
         config_json_path = self._image_manager.prepare_oci_bundle(
             root_dir=root_dir,
             container_cwd=container_cwd,
@@ -1139,241 +817,6 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             # being deleted.
             if meta.get("owner_file"):
                 meta["owner_file"].close()
-
-    def set_egress_allowlist(self, sandbox_id: str, cidrs: List[str]) -> None:
-        """Replace the egress allowlist of a running network="public" sandbox.
-
-        The sandbox's ruleset is already in place, so the update is one
-        atomic ``nft -f`` (flush and reinstall in a single transaction) run
-        inside the sandbox's own namespaces. They're entered through the
-        holder in netns.pid, but only once its namespaces match the ones
-        recorded at creation, and through fds rather than the reusable pid.
-        The denylist is read again and reinstalled with the list, so no
-        list opens it. Flows the new list no longer permits are not
-        reset; they stall from their next packet on.
-
-        Args:
-            sandbox_id: Unique string identifier of the sandbox.
-            cidrs: The new allowlist; ``ALLOW_ALL_CIDRS`` opens every
-                destination outside the denylist.
-
-        Raises:
-            SandboxNotFoundError: If the sandbox is unknown.
-            SandboxError: If the sandbox isn't network="public", or the
-                ruleset could not be installed.
-            ValueError: If an entry is not an IP address or network.
-        """
-        meta = self._get_metadata_or_raise(sandbox_id)
-        if meta.get("egress_allowlist") is None:
-            raise SandboxError(
-                f"Sandbox '{sandbox_id}' has no egress allowlist: only "
-                "network='public' sandboxes have one."
-            )
-        normalized = normalize_cidr_allowlist(cidrs)
-        config: SandboxConfig = meta["config"]
-        root_dir = meta["root_dir"]
-
-        # One update at a time per sandbox, so two overlapping updates can
-        # never leave one list loaded while the other is recorded.
-        with meta.setdefault("egress_lock", threading.Lock()):
-            rules_path = os.path.join(root_dir, _EGRESS_RULES_FILE)
-            try:
-                with open(rules_path, encoding="utf-8") as f:
-                    previous_rules = f.read()
-            except OSError:
-                previous_rules = None
-            # `flush ruleset` must only ever run inside the sandbox's own
-            # namespaces, never wherever a reused holder pid now points.
-            ns_fds = _open_holder_namespaces(root_dir, meta.get("netns_ids"))
-            if ns_fds is None:
-                raise SandboxError(
-                    f"Sandbox '{sandbox_id}' has lost its network namespace "
-                    "holder; cannot update its egress allowlist."
-                )
-            user_fd, net_fd = ns_fds
-            enter = [f"--net=/proc/self/fd/{net_fd}"]
-            if meta.get("enter_userns", True):
-                enter.insert(0, f"--user=/proc/self/fd/{user_fd}")
-            try:
-                try:
-                    _write_egress_ruleset(root_dir, normalized, config.dns)
-                except Exception as err:
-                    raise SandboxError(
-                        f"Failed to write the egress ruleset of sandbox "
-                        f"'{sandbox_id}': {err}"
-                    ) from err
-                proc = subprocess.run(
-                    [
-                        "nsenter",
-                        "--preserve-credentials",
-                        *enter,
-                        "--",
-                        "nft",
-                        "-f",
-                        rules_path,
-                    ],
-                    pass_fds=ns_fds,
-                    capture_output=True,
-                    timeout=10,
-                )
-                failure = (
-                    proc.stderr.decode("utf-8", errors="replace").strip()
-                    if proc.returncode != 0
-                    else None
-                )
-            except subprocess.TimeoutExpired:
-                failure = "nft did not finish within 10 seconds"
-            finally:
-                for fd in ns_fds:
-                    os.close(fd)
-            if failure is not None:
-                # Keep the file describing the ruleset that is actually in force.
-                if previous_rules is not None:
-                    with open(rules_path, "w", encoding="utf-8") as f:
-                        f.write(previous_rules)
-                raise SandboxError(
-                    f"Failed to update the egress allowlist of sandbox "
-                    f"'{sandbox_id}': {failure}"
-                )
-            meta["egress_allowlist"] = normalized
-
-    def _unreachable_resolver(
-        self, sandbox_id: str, resolvers: List[str]
-    ) -> Optional[Tuple[str, str]]:
-        """The first of ``resolvers`` that a public sandbox can't reach.
-
-        A probe that can't run proves nothing, so it counts as reachable.
-
-        Args:
-            sandbox_id: Unique string identifier of the sandbox.
-            resolvers: Resolver addresses from the sandbox's ``dns``.
-
-        Returns:
-            The resolver and the reason the sandbox can't reach it, or None.
-        """
-        return self._probe_resolvers(sandbox_id, resolvers)[1]
-
-    def _probe_resolvers(
-        self, sandbox_id: str, resolvers: List[str]
-    ) -> Tuple[bool, Optional[Tuple[str, str]]]:
-        """Check that a public sandbox can reach each of ``resolvers``.
-
-        Runs ``_RESOLVER_PROBE`` in the sandbox's network namespace, opened
-        the way ``set_egress_allowlist`` opens it.
-
-        Args:
-            sandbox_id: Unique string identifier of the sandbox.
-            resolvers: Resolver addresses.
-
-        Returns:
-            Whether the probe ran, and the first resolver that the sandbox
-            can't reach with the reason, or None.
-        """
-        meta = self._sandbox_metadata[sandbox_id]
-        ns_fds = _open_holder_namespaces(meta["root_dir"], meta.get("netns_ids"))
-        if ns_fds is None:
-            return False, None
-        user_fd, net_fd = ns_fds
-        # The sandbox's user namespace maps only this process's uid. Root
-        # doesn't need it to enter the network namespace, and inside it would
-        # lose access to files that other users own, such as an interpreter
-        # under /home/ray. Any other user has to enter it first, and its own
-        # files stay reachable there.
-        enter = [f"--net=/proc/self/fd/{net_fd}"]
-        if os.geteuid() != 0 and meta.get("enter_userns", True):
-            enter.insert(0, f"--user=/proc/self/fd/{user_fd}")
-        try:
-            proc = subprocess.run(
-                [
-                    "nsenter",
-                    "--preserve-credentials",
-                    *enter,
-                    "--",
-                    sys.executable,
-                    "-I",
-                    "-c",
-                    _RESOLVER_PROBE,
-                    *resolvers,
-                ],
-                pass_fds=ns_fds,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired) as err:
-            logger.warning(
-                "Couldn't check the dns resolvers of sandbox %s: %s", sandbox_id, err
-            )
-            return False, None
-        finally:
-            for fd in ns_fds:
-                os.close(fd)
-        if proc.returncode == _RESOLVER_UNREACHABLE:
-            server, _, reason = proc.stdout.strip().partition("\t")
-            return True, (server, reason)
-        if proc.returncode != 0:
-            logger.warning(
-                "Couldn't check the dns resolvers of sandbox %s: %s",
-                sandbox_id,
-                proc.stderr.strip(),
-            )
-            return False, None
-        return True, None
-
-    def _read_account_file(self, sandbox_id: str, path: str) -> str:
-        """``/etc/passwd`` or ``/etc/group`` as the running sandbox sees it."""
-        try:
-            return self.read_file(sandbox_id, path).decode("utf-8", errors="replace")
-        except SandboxError as err:
-            raise SandboxExecError(
-                f"cannot read {path} inside the sandbox to resolve a user name "
-                f"(pass a numeric uid instead): {err}"
-            ) from err
-
-    def _resolve_exec_user(self, sandbox_id: str, user: str) -> str:
-        """Turn ``user`` into the numeric ``uid[:gid]`` form runsc exec accepts.
-
-        Names resolve against the ``/etc/passwd`` and ``/etc/group`` inside
-        the running sandbox, read through a first exec: that covers users the
-        image ships and users added since, and needs no host copy of the root
-        filesystem. A named user with no explicit group gets its login group.
-
-        Args:
-            sandbox_id: The running sandbox.
-            user: ``uid``, ``uid:gid``, or ``name[:group]``.
-
-        Returns:
-            A ``uid`` or ``uid:gid`` string runsc accepts.
-
-        Raises:
-            SandboxExecError: When a named user or group is unknown to the
-                sandbox, or its account files cannot be read.
-        """
-        name, _, group = user.partition(":")
-        if name.isdigit() and (not group or group.isdigit()):
-            return user
-        uid, login_gid = name, None
-        if not name.isdigit():
-            passwd = self._read_account_file(sandbox_id, "/etc/passwd")
-            entry = _lookup_db_entry(passwd, name)
-            if entry is None:
-                raise SandboxExecError(
-                    f"user {name!r} not found in the sandbox's /etc/passwd; "
-                    "pass a numeric uid instead"
-                )
-            uid = entry[2]
-            login_gid = entry[3] if len(entry) > 3 else None
-        if group and not group.isdigit():
-            groups = self._read_account_file(sandbox_id, "/etc/group")
-            entry = _lookup_db_entry(groups, group)
-            if entry is None:
-                raise SandboxExecError(
-                    f"group {group!r} not found in the sandbox's /etc/group; "
-                    "pass a numeric gid instead"
-                )
-            group = entry[2]
-        gid = group or login_gid
-        return uid if gid is None else f"{uid}:{gid}"
 
     def exec_command(
         self,

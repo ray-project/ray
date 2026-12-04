@@ -782,6 +782,46 @@ def test_host_network_and_rootful_need_server_opt_in(
         assert _wait_running(client, info["sandbox_id"])["network"] == "host"
 
 
+def test_backends_need_server_opt_in(fake_resolver: FakeResolver) -> None:
+    """A client gets the server's default backend, or names one the server
+    allows."""
+    client = _client(fake_resolver)
+    response = client.post(
+        f"{BASE}/sandboxes",
+        json={"image": "python:3.12", "backend": "cloud-hypervisor"},
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "forbidden"
+    assert fake_resolver.runtimes == []
+    response = client.post(
+        f"{BASE}/sandboxes", json={"image": "python:3.12", "backend": "qemu"}
+    )
+    assert response.status_code == 422
+
+    settings = SandboxAPISettings(
+        default_backend="cloud-hypervisor",
+        allowed_backends=["gvisor", "cloud-hypervisor"],
+    )
+    with _client(fake_resolver, settings) as client:
+        for request, expected in (
+            ({}, "cloud-hypervisor"),
+            ({"backend": "gvisor"}, "gvisor"),
+        ):
+            info = _create_sandbox(client, **request)
+            _wait_running(client, info["sandbox_id"])
+            assert fake_resolver.runtimes[-1].create_calls[-1]["backend"] == expected
+
+
+def test_default_backend_must_be_allowed() -> None:
+    with pytest.raises(ValueError, match="qemu"):
+        SandboxAPISettings(allowed_backends=["gvisor", "qemu"])
+    with pytest.raises(ValueError, match="isn't in allowed_backends"):
+        SandboxAPISettings(default_backend="cloud-hypervisor")
+    SandboxAPISettings(
+        default_backend="cloud-hypervisor", allowed_backends=["cloud-hypervisor"]
+    )
+
+
 def test_allowed_network_modes_must_be_known() -> None:
     with pytest.raises(ValueError, match="bridge"):
         SandboxAPISettings(allowed_network_modes=["public", "bridge"])

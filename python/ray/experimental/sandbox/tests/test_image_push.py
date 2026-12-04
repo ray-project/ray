@@ -28,8 +28,12 @@ def _digest(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
+# gVisor's markers, and a kernel overlay's mounted in a user namespace.
+@pytest.mark.parametrize("opaque_xattr", image_push._OPAQUE_XATTRS)
 @pytest.mark.parametrize("split", [False, True])
-def test_build_layers_roundtrip_whiteouts_and_metadata(tmp_path, monkeypatch, split):
+def test_build_layers_roundtrip_whiteouts_and_metadata(
+    tmp_path, monkeypatch, split, opaque_xattr
+):
     root = tmp_path / "root"
     root.mkdir()
     for name in ["deleted", "deleted-link"]:
@@ -48,7 +52,10 @@ def test_build_layers_roundtrip_whiteouts_and_metadata(tmp_path, monkeypatch, sp
         opaque = tarfile.TarInfo("opaque")
         opaque.type = tarfile.DIRTYPE
         opaque.mode = 0o755
-        opaque.pax_headers = {image_push._OPAQUE_XATTR: "y"}
+        opaque.pax_headers = {
+            opaque_xattr: "y",
+            opaque_xattr.replace("opaque", "origin"): "x",
+        }
         tar.addfile(opaque)
         child = tarfile.TarInfo("opaque/new")
         child.size = 3
@@ -66,7 +73,12 @@ def test_build_layers_roundtrip_whiteouts_and_metadata(tmp_path, monkeypatch, sp
         assert layer.size == len(data)
         assert layer.diff_id == _digest(gzip.decompress(data))
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-            assert all(image_push._OPAQUE_XATTR not in m.pax_headers for m in tar)
+            # No overlay metadata reaches the layer.
+            assert not any(
+                key.startswith(image_push._OVERLAY_XATTR_PREFIXES)
+                for m in tar
+                for key in m.pax_headers
+            )
         extract_tar_layer(data, str(root), ownership=ownership)
     assert not (root / "deleted").exists()
     assert not (root / "deleted-link").exists()
@@ -94,7 +106,7 @@ def test_build_layers_leaves_out_the_sandbox_mount_points(tmp_path):
             member = tarfile.TarInfo(name)
             member.type, member.size = kind, len(data)
             if name in ("./proc", "./data"):
-                member.pax_headers = {image_push._OPAQUE_XATTR: "y"}
+                member.pax_headers = {image_push._OPAQUE_XATTRS[0]: "y"}
             tar.addfile(member, io.BytesIO(data))
     (layer,) = image_push.build_layers(
         str(archive),

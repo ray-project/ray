@@ -1,0 +1,2042 @@
+"""Cloud Hypervisor sandbox backend: each sandbox is a microVM under KVM.
+
+A sandbox here has a Linux kernel of its own, isolated from the node by
+hardware virtualization rather than by gVisor's system-call interception. The
+host side keeps the gVisor backend's shape: a bundle directory under
+/tmp/ray/sandbox owned through a locked owner file, an optional cgroup, a pin
+on the cached image, and a launch process in the creating worker's process
+group, so the VM dies with the worker. The launch process is a shell that
+starts ``cloud-hypervisor``, after any helpers the sandbox needs
+(``launch.launch_script``).
+
+Inside the VM, kata-agent (started by Kata Containers' guest image) runs the
+sandbox as one container, built from the OCI spec ``ImageManager`` writes for
+every sandbox. As in Kata's runtime and Agent Substrate, its root filesystem
+is a kernel overlay merged on the host, the image's cached EROFS image under
+a directory in the bundle, served to the guest over the sandbox's one
+virtio-fs share with its host mounts (``backend.vm.virtiofs``), so its
+writes land on the node's disk. Every operation inside the VM goes through
+``GuestAgent`` (``backend.vm.agent``), so another agent can replace
+kata-agent without changing this module.
+
+Limits: ``cpu`` and ``memory`` need the node's delegated cgroup
+(RAY_SANDBOX_CGROUP_PATH), as for a gVisor sandbox, which holds the VM's
+process to the CPU quota and pins its CPUs. They also size the VM: its vCPU
+count and RAM. The guest panics on running out of memory, which stops the
+sandbox with "Sandbox exceeded its enforced memory limit", as a gVisor
+sandbox stops at its cgroup limit. A sandbox without limits gets
+RAY_SANDBOX_VM_DEFAULT_MEMORY of RAM and a vCPU per CPU the worker may use.
+
+network="public" runs the VM in the gVisor backend's private network
+namespace, behind its egress filter (see ``backend.vm.network``). A small
+container of Ray's own in each VM, built from the guest image, kills a
+timed-out command's processes (``backend.vm.system_container``). A commit
+tars the overlay's upper layer on the host. A checkpoint is Cloud
+Hypervisor's snapshot of the paused VM, with a tar of the upper layer
+(``backend.vm.snapshot``). rootless=False is accepted, and changes nothing:
+the VM never needs host root.
+
+Refused when the config is built: network="host", which a VM can't share;
+``disk``, since the upper layer is a directory with no size cap; and GPUs,
+which this backend doesn't support yet.
+"""
+
+import fcntl
+import functools
+import glob
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from typing import IO, Any, Dict, List, Optional, Set, Tuple, Union
+
+from ray.experimental.sandbox._internal import overlayfs
+from ray.experimental.sandbox._internal.cgroup import (
+    SandboxCgroup,
+    SandboxCgroupManager,
+    wrap_command,
+)
+from ray.experimental.sandbox._internal.image_utils import (
+    ROOTFS_IMAGE,
+    erofs_superblock_fingerprint,
+)
+from ray.experimental.sandbox.backend.base import (
+    BaseSandboxBackend,
+    ExecResult,
+    SandboxStatus,
+    _with_host_mounts,
+)
+from ray.experimental.sandbox.backend.checkpoint_utils import (
+    CheckpointPath,
+    StagedCheckpoint,
+    build_restored_config,
+    create_manifest,
+    get_current_node_id,
+    load_checkpoint_manifest,
+)
+from ray.experimental.sandbox.backend.features import (
+    SandboxFeature,
+    unsupported_message,
+)
+from ray.experimental.sandbox.backend.netns import (
+    _SLIRP4NETNS_FLAGS,
+    PublicNetworkMixin,
+    _check_public_network_host,
+    _holder_namespace_ids,
+    _namespace_ids,
+    _write_egress_ruleset,
+)
+from ray.experimental.sandbox.backend.vm import (
+    launch,
+    network,
+    snapshot,
+    system_container,
+    virtiofs,
+)
+from ray.experimental.sandbox.backend.vm.agent import (
+    STDERR,
+    STDOUT,
+    GuestAgent,
+    GuestNetwork,
+    merged_env,
+)
+from ray.experimental.sandbox.backend.vm.assets import (
+    VmAssets,
+    check_kvm,
+    find_assets,
+)
+from ray.experimental.sandbox.backend.vm.chv_api import (
+    CloudHypervisorAPI,
+    CloudHypervisorAPIError,
+)
+from ray.experimental.sandbox.backend.vm.kata_agent import (
+    KataAgentClient,
+)
+from ray.experimental.sandbox.backend.vm.ttrpc import (
+    TtrpcConnectionError,
+    TtrpcError,
+)
+from ray.experimental.sandbox.config import (
+    DEFAULT_PUBLIC_ALLOWLIST,
+    SandboxConfig,
+    parse_memory_bytes,
+    pop_removed_readonly,
+)
+from ray.experimental.sandbox.exceptions import (
+    SandboxCreationError,
+    SandboxError,
+    SandboxExecError,
+    SandboxNotFoundError,
+    SandboxTimeoutError,
+)
+from ray.experimental.sandbox.image_manager import BaseImageManager
+
+logger = logging.getLogger(__name__)
+
+_RAY_SANDBOX_DIR = "/tmp/ray/sandbox"
+# VM bundles live apart from gVisor's, so neither backend's reclaim pass
+# takes the other's bundles.
+_VM_DIR = os.path.join(_RAY_SANDBOX_DIR, "vm")
+_OWNER_FILE = ".owner"
+_BUNDLE_NAME = re.compile(r"ray-sandbox-[0-9a-f]{12}")
+# Shared with the gVisor backend, which holds it while picking CPUs too.
+_CPUS_LOCK_FILE = os.path.join(_RAY_SANDBOX_DIR, "cpus.lock")
+_RECLAIM_INTERVAL_SECONDS = 60.0
+_reclaim_lock = threading.Lock()
+_last_reclaim = float("-inf")
+
+# The one container in each VM.
+_CONTAINER_ID = "sandbox"
+
+_MIB = 1 << 20
+_DEFAULT_MEMORY_ENV = "RAY_SANDBOX_VM_DEFAULT_MEMORY"
+_DEFAULT_MEMORY = "2Gi"
+# The smallest VM the guest kernel and kata-agent leave room for a workload
+# in. A VM booted from an initrd, which it unpacks into RAM, needs more.
+_MIN_MEMORY_MIB = 256
+# Room in the host cgroup for Cloud Hypervisor's own memory beyond the
+# guest's RAM, so the guest's own OOM handling acts first.
+_VMM_OVERHEAD_BYTES = 128 * _MIB
+
+# The launch process stays in its owner's process group (see the gVisor
+# backend), so it ignores the SIGINT and SIGQUIT a terminal sends that group.
+_IGNORE_INTERRUPTS = "trap '' INT QUIT; "
+
+# Mounts container engines add that the gVisor spec leaves to gVisor, which
+# provides them itself.
+_ENGINE_MOUNTS = (
+    {
+        "destination": "/dev/pts",
+        "type": "devpts",
+        "source": "devpts",
+        "options": [
+            "nosuid",
+            "noexec",
+            "newinstance",
+            "ptmxmode=0666",
+            "mode=0620",
+            "gid=5",
+        ],
+    },
+    {
+        "destination": "/dev/shm",
+        "type": "tmpfs",
+        "source": "shm",
+        "options": ["nosuid", "noexec", "nodev", "mode=1777"],
+    },
+    {
+        "destination": "/dev/mqueue",
+        "type": "mqueue",
+        "source": "mqueue",
+        "options": ["nosuid", "noexec", "nodev"],
+    },
+)
+
+# How long kata-agent keeps reading a command's stream after it exits.
+_DRAIN_SECONDS = 0.5
+# How long a timed-out command's streams get to end after it's killed.
+_EXEC_KILL_GRACE_SECONDS = 5.0
+# The exit status reported for a command whose VM went away under it: the
+# command was killed (128 + SIGKILL).
+_KILLED_STATUS = 128 + signal.SIGKILL
+# The exit status of a command that couldn't start, as `runsc exec` reports.
+_START_FAILED_STATUS = 128
+_OOM_MARKERS = ("Out of memory", "panic_on_oom")
+# A checkpoint's fs/: the overlay's upper layer, and the share's files/.
+_CHECKPOINT_UPPER = "upper.tar"
+_SERIAL_TAIL_BYTES = 64 * 1024
+
+
+def _process_start_time(pid: int) -> Optional[str]:
+    """The start time of ``pid`` in clock ticks, which tells pids apart."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    # The command name, field 2, may contain spaces; it ends at the last ')'.
+    fields = stat.rsplit(")", 1)[-1].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _tail(path: str, size: int = _SERIAL_TAIL_BYTES) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+class _SerialLog:
+    """Appends a VM's serial console to ``serial.log`` through a FIFO.
+
+    Cloud Hypervisor truncates its serial file whenever the guest resets,
+    which a guest does after a kernel panic, so the panic's message would be
+    gone by the time anyone asks why the sandbox stopped. A FIFO has nothing
+    to truncate. This end opens it for writing too, so the read side never
+    sees an end of file while the VM reopens it across a reset.
+    """
+
+    def __init__(self, root_dir: str):
+        self.fifo = os.path.join(root_dir, "serial.fifo")
+        self.path = os.path.join(root_dir, "serial.log")
+        os.mkfifo(self.fifo, 0o600)
+        self._fd = os.open(self.fifo, os.O_RDWR | os.O_NONBLOCK)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._copy, name="vm-serial", daemon=True
+        )
+        self._thread.start()
+
+    def _copy(self) -> None:
+        import select
+
+        with open(self.path, "ab", buffering=0) as log:
+            while not self._stop.is_set():
+                ready, _, _ = select.select([self._fd], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    data = os.read(self._fd, 1 << 16)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                log.write(data)
+
+    def close(self) -> None:
+        """Stop copying, once the VM is gone."""
+        self._stop.set()
+        self._thread.join(1)
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+
+def _guest_reset(events_path: str) -> bool:
+    """Whether Cloud Hypervisor's event log shows the guest resetting.
+
+    The guest resets only after a kernel panic: the sandbox has no
+    CAP_SYS_BOOT, and runs in a PID namespace of its own.
+    """
+    try:
+        with open(events_path, encoding="utf-8", errors="replace") as f:
+            return '"rebooting"' in f.read()
+    except OSError:
+        return False
+
+
+class _SharedRootfs:
+    """The sandbox's root filesystem and host paths, on its virtio-fs share.
+
+    The root filesystem is a kernel overlay of the image's EROFS image and an
+    upper layer in the bundle, mounted in virtiofsd's namespaces, which
+    serve it with the host mounts and the bundle files (see
+    ``backend.vm.virtiofs``). The layers' files are owned by the ids the
+    overlay is mounted with, so the host reads and writes them through
+    ``RootfsOverlay.wrap_in_userns``.
+    """
+
+    def __init__(self, root_dir: str, image: str, spec: Dict[str, Any]):
+        self.mounts = virtiofs.host_mounts(spec, root_dir)
+        self.share = virtiofs.prepare_share(root_dir, self.mounts)
+        self.layers = os.path.join(root_dir, virtiofs.LAYERS_DIR)
+        self.upper = os.path.join(self.layers, "upper")
+        self.socket = os.path.join(root_dir, virtiofs.SOCKET)
+        self.overlay = overlayfs.prepare(
+            image=image,
+            mountpoint=os.path.join(self.share, virtiofs.ROOTFS),
+            bundle_dir=root_dir,
+            layers_dir=self.layers,
+        )
+        if _maps_only_root(self.overlay):
+            _warn_owners_lost()
+        virtiofs.stage_bundle_files(spec, root_dir)
+
+    def serve_command(self, virtiofsd: str) -> List[str]:
+        """The command that mounts the overlay and serves the share."""
+        return self.overlay.wrap(
+            virtiofs.serve_command(virtiofsd, self.share, self.socket, self.mounts)
+        )
+
+    def export_upper(self, out: IO[bytes], timeout: Optional[float]) -> None:
+        """Write the upper layer to ``out`` as a tar, its owners and overlay
+        markers kept.
+
+        Args:
+            out: The file to write the tar to.
+            timeout: Seconds tar may take, or None for no limit.
+
+        Raises:
+            SandboxError: If tar fails.
+        """
+        proc = subprocess.run(
+            self.overlay.wrap_in_userns(virtiofs.tar_upper_command(self.upper)),
+            stdout=out,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            raise SandboxError(
+                "Failed to read the sandbox's root filesystem changes: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+
+    def restore_upper(self, archive: str) -> None:
+        """Fill the upper layer from a tar from ``export_upper``, before the
+        overlay is mounted.
+
+        Args:
+            archive: A tar from ``export_upper``.
+
+        Raises:
+            SandboxError: If tar fails.
+        """
+        os.makedirs(self.upper, exist_ok=True)
+        proc = subprocess.run(
+            self.overlay.wrap_in_userns(
+                virtiofs.untar_upper_command(self.upper, archive)
+            ),
+            capture_output=True,
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            raise SandboxError(
+                "Failed to restore the sandbox's root filesystem changes: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+
+    def remove(self) -> None:
+        """Remove the layers, once nothing has the overlay mounted."""
+        overlayfs.remove_layers(self.layers)
+
+
+@dataclass(frozen=True)
+class _RestoreFrom:
+    """A checkpoint that a sandbox's VM is restored from.
+
+    Attributes:
+        path: The checkpoint's directory.
+        manifest: Its manifest.
+    """
+
+    path: str
+    manifest: Dict[str, Any]
+
+    @property
+    def vm(self) -> Dict[str, Any]:
+        """What the manifest records about the VM."""
+        return self.manifest.get("vm") or {}
+
+    @property
+    def state_dir(self) -> str:
+        return os.path.join(self.path, "state")
+
+    @property
+    def saved_upper(self) -> str:
+        return os.path.join(self.path, "fs", _CHECKPOINT_UPPER)
+
+    @property
+    def saved_files(self) -> str:
+        return os.path.join(self.path, "fs", virtiofs.FILES)
+
+
+class CloudHypervisorSandboxBackend(PublicNetworkMixin, BaseSandboxBackend):
+    """Runs each sandbox as a Cloud Hypervisor microVM with its own kernel."""
+
+    name = "cloud-hypervisor"
+    supported_features = frozenset(
+        {
+            SandboxFeature.NETWORK_PUBLIC,
+            SandboxFeature.EGRESS_ALLOWLIST,
+            SandboxFeature.NETWORK_SANDBOX,
+            SandboxFeature.HOST_MOUNTS,
+            SandboxFeature.OCI_SPEC_TRANSFORM,
+            SandboxFeature.PAUSE,
+            SandboxFeature.CHECKPOINT,
+            SandboxFeature.COMMIT,
+            # A VM never needs host root, so rootless=False changes nothing.
+            SandboxFeature.ROOTFUL,
+        }
+    )
+
+    @classmethod
+    def validate_config(cls, config: SandboxConfig) -> None:
+        if config.network == "host":
+            raise ValueError(
+                "network='host' isn't available with backend='cloud-hypervisor': "
+                "a VM has its own kernel and can't share the node's network "
+                "namespace."
+            )
+        if parse_memory_bytes(config.disk):
+            raise ValueError(
+                unsupported_message(
+                    cls.name,
+                    SandboxFeature.DISK_LIMIT,
+                    "its root filesystem's writes land in a directory on the "
+                    "node, which has no size cap yet. Create the sandbox "
+                    "without disk.",
+                )
+            )
+        super().validate_config(config)
+
+    def __init__(self, image_manager: Optional[BaseImageManager] = None):
+        super().__init__(image_manager=image_manager)
+        self._sandbox_metadata: Dict[str, Dict[str, Any]] = {}
+        # The node's default resolvers (RAY_SANDBOX_DEFAULT_DNS) that a
+        # sandbox of this backend has reached.
+        self._reachable_node_dns: Set[Tuple[str, ...]] = set()
+
+    # --- Create -----------------------------------------------------------
+
+    def create_sandbox(self, config: SandboxConfig) -> str:
+        """Boot a microVM for ``config`` and start its workload container."""
+        return self._provision(config)
+
+    def _provision(
+        self, config: SandboxConfig, restore: Optional["_RestoreFrom"] = None
+    ) -> str:
+        """Make a new sandbox's bundle, owner file and cgroup, then boot its
+        VM, or restore it from ``restore``'s checkpoint.
+
+        Shared by create and restore, so a restored sandbox is owned, limited
+        and reclaimed the same way as a created one.
+        """
+        action = "create" if restore is None else "restore"
+        _check_public_network_host(config, network.HOST_BINARIES, ("iproute2",))
+        assets = find_assets()
+        check_kvm()
+        if restore is not None and restore.vm.get("assets") != (
+            snapshot.asset_fingerprint(assets)
+        ):
+            raise SandboxError(
+                f"Checkpoint at '{restore.path}' was taken with another Cloud "
+                "Hypervisor, guest kernel or guest image than this node has "
+                "now, and its saved state depends on them."
+            )
+        cgroups = self._cgroup_manager_for(config)
+        self._maybe_reclaim_unowned_bundles()
+
+        sandbox_id = f"ray-sandbox-{uuid.uuid4().hex[:12]}"
+        root_dir = os.path.join(_VM_DIR, sandbox_id)
+        memory_bytes = parse_memory_bytes(config.memory) or 0
+        owner_file: Optional[IO[str]] = None
+        cgroup: Optional[SandboxCgroup] = None
+        proc: Optional[subprocess.Popen] = None
+        agent: Optional[GuestAgent] = None
+        serial: Optional[_SerialLog] = None
+        rootfs = None
+        try:
+            os.makedirs(_VM_DIR, mode=0o755, exist_ok=True)
+            os.makedirs(root_dir, mode=0o700)
+            cpus: List[int] = []
+            if cgroups is not None:
+                with open(_CPUS_LOCK_FILE, "a", encoding="utf-8") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    cpus = cgroups.choose_cpus(config.cpu, _cpus_in_use())
+                    owner_file = _own_bundle(config, root_dir, cpus)
+                cgroup = cgroups.allocate(
+                    sandbox_id,
+                    config.cpu,
+                    memory_bytes + _VMM_OVERHEAD_BYTES if memory_bytes else 0,
+                    cpus,
+                )
+            else:
+                owner_file = _own_bundle(config, root_dir, cpus)
+
+            # The instance id pins the image in the cache while this sandbox
+            # lives: its EROFS image is the root filesystem's lower layer.
+            image_dir = self._image_manager.pull_image(
+                config.image,
+                timeout_seconds=config.timeout_seconds,
+                instance_id=sandbox_id,
+            )
+            if restore is not None:
+                _check_image_fingerprint(config, image_dir, restore.manifest)
+            cwd = config.workdir or self._image_manager.get_workdir(config.image) or "/"
+            spec = self._container_spec(config, root_dir, cwd)
+            deadline = time.monotonic() + config.timeout_seconds
+            rootfs = _SharedRootfs(
+                root_dir, os.path.join(image_dir, ROOTFS_IMAGE), spec
+            )
+            if restore is not None:
+                rootfs.restore_upper(restore.saved_upper)
+                # As a gVisor restore keeps /etc/hosts: the sandbox can write
+                # the bundle files.
+                shutil.copytree(
+                    restore.saved_files,
+                    os.path.join(rootfs.share, virtiofs.FILES),
+                    dirs_exist_ok=True,
+                )
+            egress_allowlist = None
+            if config.network == "public":
+                egress_allowlist = list(
+                    config.cidr_allowlist
+                    if config.cidr_allowlist is not None
+                    else DEFAULT_PUBLIC_ALLOWLIST
+                )
+                # Loaded by the launch script inside the sandbox's network
+                # namespace, before the VM starts.
+                _write_egress_ruleset(
+                    root_dir, egress_allowlist, config.dns, network.TAP
+                )
+
+            serial = _SerialLog(root_dir)
+            staged = (
+                self._stage_snapshot(restore, root_dir, assets, rootfs)
+                if restore is not None
+                else None
+            )
+            proc, api = self._launch(
+                assets,
+                config,
+                root_dir,
+                cgroup,
+                cpus,
+                rootfs,
+                restore=staged,
+            )
+            _record_vmm(owner_file, proc.pid)
+            if restore is None:
+                agent = self._boot_workload(
+                    config, sandbox_id, root_dir, proc, api, spec, rootfs, deadline
+                )
+            else:
+                agent = self._connect_restored(config, root_dir, proc, api, deadline)
+                if restore.vm.get("paused"):
+                    # Its container was frozen when it was saved; the copy
+                    # runs, as a gVisor sandbox restored from one does.
+                    agent.resume_container(_CONTAINER_ID)
+            if cgroup is not None:
+                cgroup.verify(proc.pid)
+            # The namespaces set_egress_allowlist must find behind netns.pid,
+            # read while the holder is known to run the sandbox's network.
+            netns_ids = (
+                _holder_namespace_ids(root_dir) if config.network == "public" else None
+            )
+        except BaseException as err:
+            if agent is not None:
+                agent.close()
+            if proc is not None:
+                _stop_vmm(proc, os.path.join(root_dir, "api.sock"))
+            if serial is not None:
+                serial.close()
+            if _release_cgroup(sandbox_id, cgroup):
+                # As the gVisor backend does: a pull that failed may have
+                # pinned the image already.
+                self._image_manager.release_image(config.image, sandbox_id)
+                _remove_bundle(root_dir)
+            if owner_file is not None:
+                owner_file.close()
+            if isinstance(err, SandboxError) or not isinstance(err, Exception):
+                raise
+            raise SandboxCreationError(
+                f"Failed to {action} cloud-hypervisor sandbox: {err}"
+            ) from err
+
+        self._sandbox_metadata[sandbox_id] = {
+            "root_dir": root_dir,
+            "cwd": cwd,
+            "config": config,
+            "spec": spec,
+            "proc": proc,
+            "agent": agent,
+            "cgroup": cgroup,
+            "owner_file": owner_file,
+            "serial": serial,
+            "rootfs": rootfs,
+            "status": SandboxStatus.RUNNING,
+            "image_dir": image_dir,
+            # What a restore in place launches the VM with again.
+            "assets": assets,
+            "cpus": cpus,
+            # As for a gVisor sandbox (see PublicNetworkMixin). The holder
+            # always makes the namespace's user namespace too.
+            "egress_allowlist": egress_allowlist,
+            "egress_lock": threading.Lock(),
+            "egress_device": network.TAP,
+            "netns_ids": netns_ids,
+            "enter_userns": netns_ids is None
+            or netns_ids[0] != _namespace_ids(os.getpid())[0],
+        }
+        self._check_dns_reachable(config, sandbox_id)
+        return sandbox_id
+
+    def _cgroup_manager_for(
+        self, config: SandboxConfig
+    ) -> Optional[SandboxCgroupManager]:
+        """The cgroup manager for a sandbox with limits, or None without any.
+
+        Limits need the node's delegated cgroup, as for a gVisor sandbox, so
+        a config that a node accepts for one backend it accepts for both.
+        """
+        memory = parse_memory_bytes(config.memory) or 0
+        if config.cpu <= 0 and memory <= 0:
+            return None
+        cgroups = SandboxCgroupManager()
+        try:
+            cgroups.check(config.cpu, memory)
+        except Exception as err:
+            raise SandboxCreationError(
+                f"Cannot enforce sandbox resources: {err}"
+            ) from err
+        return cgroups
+
+    def _container_spec(
+        self, config: SandboxConfig, root_dir: str, cwd: str
+    ) -> Dict[str, Any]:
+        """The OCI spec of the VM's container: what a gVisor sandbox gets,
+        adjusted for a Linux kernel instead of gVisor's."""
+        config_path = self._image_manager.prepare_oci_bundle(
+            root_dir=root_dir,
+            container_cwd=cwd,
+            image=config.image,
+            env_dict=config.env,
+            cpu=config.cpu,
+            memory=config.memory,
+            capabilities=config.capabilities,
+            network=config.network,
+            dns=config.dns,
+            _oci_spec_transform_fn=_with_host_mounts(config),
+            disk=config.disk,
+        )
+        with open(config_path, encoding="utf-8") as f:
+            spec = json.load(f)
+        annotations = {
+            key: value
+            for key, value in (spec.get("annotations") or {}).items()
+            if not key.startswith("dev.gvisor.")
+        }
+        spec["annotations"] = annotations
+        linux = spec.setdefault("linux", {})
+        # The guest is the sandbox: the container shares its network, which
+        # is loopback only for "none" and "sandbox", and adds the VM's NIC
+        # for "public". The VM's size and the host cgroup enforce the limits.
+        linux["namespaces"] = [
+            ns for ns in linux.get("namespaces") or [] if ns.get("type") != "network"
+        ]
+        linux.pop("resources", None)
+        mounts = spec.setdefault("mounts", [])
+        present = {mount.get("destination") for mount in mounts}
+        mounts.extend(
+            dict(mount)
+            for mount in _ENGINE_MOUNTS
+            if mount["destination"] not in present
+        )
+        spec.setdefault("root", {})["readonly"] = False
+        return spec
+
+    def _launch(
+        self,
+        assets: VmAssets,
+        config: SandboxConfig,
+        root_dir: str,
+        cgroup: Optional[SandboxCgroup],
+        cpus: List[int],
+        rootfs: _SharedRootfs,
+        restore: Optional[str] = None,
+    ) -> Tuple[subprocess.Popen, CloudHypervisorAPI]:
+        """Start Cloud Hypervisor, which boots the VM at once, after the
+        helpers it needs: virtiofsd for the share, with ``rootfs``'s overlay
+        mounted, and the network namespace for network="public".
+
+        With ``restore``, a staged snapshot's directory, the VM is restored
+        from it instead, with the vCPUs and RAM it was saved with.
+        """
+        api_socket = os.path.join(root_dir, "api.sock")
+        public = config.network == "public"
+        fs_socket = rootfs.socket
+        if restore is not None:
+            argv = snapshot.restore_command(
+                assets,
+                api_socket=api_socket,
+                event_log=os.path.join(root_dir, "events.json"),
+                snapshot=restore,
+            )
+        else:
+            argv = self._boot_command(
+                assets, config, root_dir, cpus, api_socket, fs_socket
+            )
+        # Cloud Hypervisor shuts the VM down on SIGINT and SIGTERM, whatever
+        # their disposition when it starts, so it runs in a session of its
+        # own, out of reach of a terminal's Ctrl-C to its owner's process
+        # group. The setsid process that forks it stays in that group,
+        # ignoring SIGINT and SIGQUIT, as the gVisor launch process does, and
+        # Cloud Hypervisor dies with it: a kill of the owner's group, which
+        # the raylet sends when a worker exits, still stops the VM.
+        argv = [
+            "setsid",
+            "--fork",
+            "--wait",
+            "setpriv",
+            "--pdeathsig",
+            "KILL",
+            "--",
+        ] + argv
+        argv = launch.launch_script(
+            argv,
+            root_dir,
+            ignore_interrupts=_IGNORE_INTERRUPTS,
+            slirp4netns_flags=_SLIRP4NETNS_FLAGS if public else None,
+            virtiofsd=rootfs.serve_command(assets.virtiofsd),
+            virtiofsd_socket=fs_socket,
+        )
+        argv = wrap_command(argv, cgroup, config.oom_score_adj)
+        with open(os.path.join(root_dir, "vmm.log"), "ab") as log:
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log
+            )
+        return proc, CloudHypervisorAPI(api_socket)
+
+    @staticmethod
+    def _boot_command(
+        assets: VmAssets,
+        config: SandboxConfig,
+        root_dir: str,
+        cpus: List[int],
+        api_socket: str,
+        fs_socket: str,
+    ) -> List[str]:
+        """The ``cloud-hypervisor`` argv that boots a new sandbox's VM."""
+        if cpus:
+            vcpus = len(cpus)
+        elif config.cpu > 0:
+            vcpus = math.ceil(config.cpu)
+        else:
+            vcpus = len(os.sched_getaffinity(0))
+        memory_bytes = parse_memory_bytes(config.memory) or parse_memory_bytes(
+            os.environ.get(_DEFAULT_MEMORY_ENV) or _DEFAULT_MEMORY
+        )
+        memory_mib = memory_bytes // _MIB
+        if memory_mib < _MIN_MEMORY_MIB:
+            raise SandboxCreationError(
+                f"A cloud-hypervisor sandbox needs at least {_MIN_MEMORY_MIB} MiB "
+                f"of memory for its kernel and agent; got {config.memory!r}."
+            )
+        public = config.network == "public"
+        return launch.build_command(
+            assets,
+            api_socket=api_socket,
+            vsock_socket=os.path.join(root_dir, "vsock.sock"),
+            serial_log=os.path.join(root_dir, "serial.fifo"),
+            event_log=os.path.join(root_dir, "events.json"),
+            vcpus=vcpus,
+            memory_mib=memory_mib,
+            fs_socket=fs_socket,
+            tap=network.TAP if public else None,
+            mac=network.GUEST_MAC if public else None,
+        )
+
+    def _boot_workload(
+        self,
+        config: SandboxConfig,
+        sandbox_id: str,
+        root_dir: str,
+        proc: subprocess.Popen,
+        api: CloudHypervisorAPI,
+        spec: Dict[str, Any],
+        rootfs: _SharedRootfs,
+        deadline: float,
+    ) -> GuestAgent:
+        """Wait for the guest's agent, mount the share, and create and start
+        the container on the root filesystem there."""
+        agent = self._connect_agent(config, root_dir, proc, api, deadline)
+        try:
+            share_path = agent.create_sandbox(
+                spec.get("hostname") or "", sandbox_id, launch.SHARED_FS_TAG
+            )
+            if config.network == "public":
+                agent.configure_network(
+                    GuestNetwork(
+                        mac=network.GUEST_MAC,
+                        name=network.GUEST_INTERFACE,
+                        address=network.GUEST_ADDRESS,
+                        prefix=network.PREFIX,
+                        gateway=network.GATEWAY,
+                        mtu=network.MTU,
+                    )
+                )
+            spec = virtiofs.guest_spec(spec, root_dir, share_path, rootfs.mounts)
+            agent.create_container(
+                _CONTAINER_ID, spec, f"{share_path}/{virtiofs.ROOTFS}"
+            )
+            agent.start_container(_CONTAINER_ID)
+            # After the sandbox's container, whose PID namespace it joins. Its
+            # root filesystem is the guest's own.
+            agent.create_container(
+                system_container.CONTAINER_ID,
+                system_container.spec(),
+                "/",
+                join_pid_namespace=True,
+            )
+            agent.start_container(system_container.CONTAINER_ID)
+        except (TtrpcError, TtrpcConnectionError, CloudHypervisorAPIError) as err:
+            agent.close()
+            raise SandboxCreationError(
+                _vm_failure(
+                    root_dir,
+                    f"The sandbox VM's agent couldn't start the container: {err}",
+                )
+            ) from err
+        except BaseException:
+            agent.close()
+            raise
+        return agent
+
+    def _connect_restored(
+        self,
+        config: SandboxConfig,
+        root_dir: str,
+        proc: subprocess.Popen,
+        api: CloudHypervisorAPI,
+        deadline: float,
+    ) -> GuestAgent:
+        """Reconnect to a restored guest's agent, and set its wall clock,
+        which stopped when the VM was saved."""
+        agent = self._connect_agent(config, root_dir, proc, api, deadline)
+        try:
+            agent.set_time(time.time())
+        except (TtrpcError, TtrpcConnectionError) as err:
+            agent.close()
+            raise SandboxCreationError(
+                _vm_failure(root_dir, f"The restored VM's agent failed: {err}")
+            ) from err
+        return agent
+
+    @staticmethod
+    def _connect_agent(
+        config: SandboxConfig,
+        root_dir: str,
+        proc: subprocess.Popen,
+        api: CloudHypervisorAPI,
+        deadline: float,
+    ) -> GuestAgent:
+        """Wait for the VM's API, then connect to its guest's agent."""
+
+        def alive() -> bool:
+            return proc.poll() is None
+
+        def failure(what: str) -> str:
+            return _vm_failure(root_dir, what)
+
+        while True:
+            if not alive():
+                raise SandboxCreationError(failure("cloud-hypervisor exited"))
+            try:
+                api.ping()
+                break
+            except CloudHypervisorAPIError:
+                # The API answers while the VMM fails, which ends the process.
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise SandboxCreationError(failure("cloud-hypervisor failed to start"))
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise SandboxTimeoutError(
+                        failure("cloud-hypervisor's API didn't come up in time")
+                    )
+                time.sleep(0.005)
+        try:
+            agent = KataAgentClient.connect(
+                os.path.join(root_dir, "vsock.sock"), deadline, alive=alive
+            )
+        except TimeoutError as err:
+            raise SandboxTimeoutError(
+                failure(
+                    f"The sandbox VM's agent didn't answer within "
+                    f"{config.timeout_seconds} seconds ({err})"
+                )
+            ) from None
+        except ConnectionError:
+            raise SandboxCreationError(failure("The sandbox VM stopped while booting"))
+        return agent
+
+    # --- Exec and files ---------------------------------------------------
+
+    def _exec_process(
+        self,
+        meta: Dict[str, Any],
+        argv: List[str],
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        user: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """The OCI process for a command in the sandbox's container."""
+        base = meta["spec"].get("process") or {}
+        process = dict(base)
+        process["args"] = list(argv)
+        process["env"] = merged_env(base.get("env") or [], env)
+        process["cwd"] = cwd or meta["cwd"]
+        process["terminal"] = False
+        if user is not None:
+            uid, _, gid = user.partition(":")
+            process["user"] = {"uid": int(uid), "gid": int(gid or 0)}
+        return process
+
+    def _run(
+        self,
+        sandbox_id: str,
+        meta: Dict[str, Any],
+        process: Dict[str, Any],
+        stdin: Optional[bytes] = None,
+        timeout: Optional[float] = None,
+        keep_stdout: bool = True,
+    ) -> Tuple[int, bytes, bytes]:
+        """Run a process in the container to completion.
+
+        Args:
+            sandbox_id: The sandbox.
+            meta: The sandbox's metadata.
+            process: The OCI process to run.
+            stdin: Bytes to write to its stdin, which is then closed.
+            timeout: Seconds before it's killed, or None for no limit.
+            keep_stdout: Keep its stdout; False reads and discards it.
+
+        Returns:
+            Its exit status, stdout and stderr.
+        """
+        if meta.get("status") == SandboxStatus.PAUSED:
+            # A command can't start in a paused sandbox, as `runsc exec`
+            # reports it for a gVisor one.
+            return (
+                _START_FAILED_STATUS,
+                b"",
+                f'cannot execute in sandbox "{sandbox_id}" in state paused\n'.encode(),
+            )
+        agent: GuestAgent = meta["agent"]
+        exec_id = uuid.uuid4().hex
+        # What the system container finds the command's processes by.
+        process = dict(process)
+        process["env"] = [
+            *process.get("env", []),
+            f"{system_container.EXEC_ID_ENV}={exec_id}",
+        ]
+        try:
+            agent.exec_process(_CONTAINER_ID, exec_id, process)
+        except TtrpcError as err:
+            # As `runsc exec` reports a command it can't start, such as a
+            # missing binary: exit status 128 and the reason on stderr.
+            reason = err.message.split("\n\nStack backtrace", 1)[0].strip()
+            return _START_FAILED_STATUS, b"", f"{reason}\n".encode()
+        except TtrpcConnectionError as err:
+            self._mark_gone(sandbox_id)
+            raise SandboxError(
+                self.get_termination_reason(sandbox_id) or f"{err}"
+            ) from err
+
+        output: Dict[str, List[bytes]] = {STDOUT: [], STDERR: []}
+        errors: List[BaseException] = []
+
+        def pump(stream: str) -> None:
+            # kata-agent ends a stream 500 ms after the command exits, even if
+            # a child it left behind still holds the pipe, where gVisor's
+            # stream ends only once nothing holds it. So after an end, read
+            # again: a closed pipe answers at once, a held one makes the agent
+            # wait out its drain window again, and the stream goes on.
+            ended = False
+            try:
+                while True:
+                    started = time.monotonic()
+                    data = agent.read(_CONTAINER_ID, exec_id, stream)
+                    if data:
+                        if keep_stdout or stream == STDERR:
+                            output[stream].append(data)
+                        continue
+                    if ended and time.monotonic() - started < _DRAIN_SECONDS / 2:
+                        return
+                    ended = True
+            except BaseException as err:  # The connection dropped.
+                errors.append(err)
+
+        def feed() -> None:
+            try:
+                if stdin:
+                    agent.write_stdin(_CONTAINER_ID, exec_id, stdin)
+                agent.close_stdin(_CONTAINER_ID, exec_id)
+            except (TtrpcError, BrokenPipeError):
+                pass  # The command exited or closed its stdin first.
+            except BaseException as err:
+                errors.append(err)
+
+        threads = [
+            threading.Thread(target=pump, args=(stream,), daemon=True)
+            for stream in (STDOUT, STDERR)
+        ]
+        threads.append(threading.Thread(target=feed, daemon=True))
+        for thread in threads:
+            thread.start()
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def join_all(until: Optional[float]) -> bool:
+            for thread in threads[:2]:
+                thread.join(
+                    None if until is None else max(0.0, until - time.monotonic())
+                )
+            return not any(thread.is_alive() for thread in threads[:2])
+
+        if not join_all(deadline):
+            self._kill_command(meta, exec_id)
+            join_all(time.monotonic() + _EXEC_KILL_GRACE_SECONDS)
+            self._reap(agent, exec_id)
+            raise SandboxTimeoutError(
+                f"cloud-hypervisor exec command timed out after {timeout} seconds."
+            )
+        status = _KILLED_STATUS
+        if not errors:
+            # After both streams ended: the wait releases them.
+            waiter: List[int] = []
+
+            def wait() -> None:
+                try:
+                    waiter.append(agent.wait_process(_CONTAINER_ID, exec_id))
+                except BaseException as err:
+                    errors.append(err)
+
+            wait_thread = threading.Thread(target=wait, daemon=True)
+            wait_thread.start()
+            wait_thread.join(
+                None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
+            if wait_thread.is_alive():
+                # Its streams ended, but it still runs.
+                self._kill_command(meta, exec_id)
+                wait_thread.join(_EXEC_KILL_GRACE_SECONDS)
+                raise SandboxTimeoutError(
+                    f"cloud-hypervisor exec command timed out after {timeout} seconds."
+                )
+            if waiter:
+                status = waiter[0]
+        if errors and not agent.connected:
+            # The VM went away under the command, which was killed with it.
+            self._mark_gone(sandbox_id)
+        elif errors:
+            raise SandboxExecError(f"cloud-hypervisor exec failed: {errors[0]}")
+        return status, b"".join(output[STDOUT]), b"".join(output[STDERR])
+
+    def _kill_command(self, meta: Dict[str, Any], exec_id: str) -> None:
+        """SIGKILL a command and every process it started.
+
+        The system container finds them by the command's marker, with the
+        sandbox container frozen so that none starts or exits under the
+        listing; the command itself is killed through the agent too, in case
+        it never got to run. A sandbox that was paused stays paused.
+        """
+        agent: GuestAgent = meta["agent"]
+        try:
+            agent.signal_process(_CONTAINER_ID, exec_id, signal.SIGKILL)
+        except (TtrpcError, TtrpcConnectionError):
+            pass
+        frozen = meta.get("status") == SandboxStatus.PAUSED
+        try:
+            if not frozen:
+                agent.pause_container(_CONTAINER_ID)
+        except (TtrpcError, TtrpcConnectionError):
+            frozen = True  # Kill without the freeze rather than not at all.
+        kill_id = uuid.uuid4().hex
+        try:
+            agent.exec_process(
+                system_container.CONTAINER_ID,
+                kill_id,
+                system_container.kill_process(exec_id),
+            )
+            agent.close_stdin(system_container.CONTAINER_ID, kill_id)
+            for stream in (STDOUT, STDERR):
+                while agent.read(system_container.CONTAINER_ID, kill_id, stream):
+                    pass
+            agent.wait_process(system_container.CONTAINER_ID, kill_id)
+        except (TtrpcError, TtrpcConnectionError) as err:
+            logger.warning(
+                "Couldn't kill the processes of command %s: %s", exec_id, err
+            )
+        finally:
+            if not frozen:
+                try:
+                    agent.resume_container(_CONTAINER_ID)
+                except (TtrpcError, TtrpcConnectionError):
+                    pass
+
+    @staticmethod
+    def _reap(agent: GuestAgent, exec_id: str) -> None:
+        """Release a killed command's process in the agent, within a bound."""
+        thread = threading.Thread(
+            target=lambda: _ignore_errors(agent.wait_process, _CONTAINER_ID, exec_id),
+            daemon=True,
+        )
+        thread.start()
+        thread.join(_EXEC_KILL_GRACE_SECONDS)
+
+    def exec_command(
+        self,
+        sandbox_id: str,
+        command: Union[str, List[str]],
+        timeout: Optional[float] = None,
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        shell: Optional[str] = None,
+        user: Optional[str] = None,
+        combine_output: bool = False,
+    ) -> ExecResult:
+        """Run a command in the sandbox's container, through its VM's agent."""
+        meta = self._get_metadata_or_raise(sandbox_id)
+        config: SandboxConfig = meta["config"]
+        if isinstance(command, list):
+            argv = list(command)
+        else:
+            argv = [shell or config.shell, "-c", command]
+        if combine_output:
+            # Both streams into one pipe in the guest, in write order.
+            argv = ["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", *argv]
+        if user is not None:
+            user = self._resolve_exec_user(sandbox_id, user)
+        process = self._exec_process(meta, argv, cwd=cwd, env=env, user=user)
+        start = time.time()
+        status, stdout, stderr = self._run(sandbox_id, meta, process, timeout=timeout)
+        return ExecResult(
+            exit_code=status,
+            stdout="" if combine_output else stdout.decode("utf-8", errors="replace"),
+            stderr="" if combine_output else stderr.decode("utf-8", errors="replace"),
+            duration_seconds=time.time() - start,
+            output=stdout if combine_output else None,
+        )
+
+    def write_file(
+        self,
+        sandbox_id: str,
+        path: str,
+        content: Union[str, bytes],
+        append: bool = False,
+    ) -> None:
+        """Write a file in the sandbox, as the gVisor backend does: through
+        tee, preserving the file's permissions and symlinks, falling back to
+        a shell that creates missing parent directories."""
+        meta = self._get_metadata_or_raise(sandbox_id)
+        data = content.encode("utf-8") if isinstance(content, str) else content
+        if not append:
+            destination = "./-" if path == "-" else path
+            status, _, _ = self._run(
+                sandbox_id,
+                meta,
+                self._exec_process(meta, ["tee", "--", destination]),
+                stdin=data,
+                keep_stdout=False,
+            )
+            if status == 0:
+                return
+        script = (
+            'mkdir -p -- "$(dirname -- "$1")" && cat >> "$1"'
+            if append
+            else 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
+        )
+        status, _, stderr = self._run(
+            sandbox_id,
+            meta,
+            self._exec_process(meta, ["/bin/sh", "-c", script, "--", path]),
+            stdin=data,
+        )
+        if status != 0:
+            raise SandboxError(
+                f"Failed to write file '{path}': "
+                f"{stderr.decode('utf-8', errors='replace')}"
+            )
+
+    def read_file(self, sandbox_id: str, path: str) -> bytes:
+        """Read a file in the sandbox through ``cat``."""
+        meta = self._get_metadata_or_raise(sandbox_id)
+        status, stdout, stderr = self._run(
+            sandbox_id, meta, self._exec_process(meta, ["cat", "--", path])
+        )
+        if status != 0:
+            raise SandboxError(
+                f"File not found or read error '{path}' inside sandbox "
+                f"'{sandbox_id}': {stderr.decode('utf-8', errors='replace')}"
+            )
+        return stdout
+
+    # --- Status and lifecycle --------------------------------------------
+
+    def _mark_gone(self, sandbox_id: str) -> None:
+        """Stop the VM of a sandbox whose guest went away, such as on a panic."""
+        meta = self._sandbox_metadata.get(sandbox_id)
+        if meta is None or meta.get("gone"):
+            return
+        meta["gone"] = True
+        _stop_vmm(meta["proc"], os.path.join(meta["root_dir"], "api.sock"))
+        meta["serial"].close()
+
+    def get_status(self, sandbox_id: str) -> SandboxStatus:
+        meta = self._sandbox_metadata.get(sandbox_id)
+        if meta is None:
+            return SandboxStatus.TERMINATED
+        if (
+            meta.get("gone")
+            or meta["proc"].poll() is not None
+            or not meta["agent"].connected
+            or _guest_reset(os.path.join(meta["root_dir"], "events.json"))
+        ):
+            self._mark_gone(sandbox_id)
+            return SandboxStatus.TERMINATED
+        return meta["status"]
+
+    def get_termination_reason(self, sandbox_id: str) -> Optional[str]:
+        meta = self._sandbox_metadata.get(sandbox_id)
+        if meta is None or self.get_status(sandbox_id) != SandboxStatus.TERMINATED:
+            return None
+        cgroup = meta.get("cgroup")
+        reason = cgroup.termination_reason() if cgroup is not None else None
+        if reason is None:
+            serial = _tail(os.path.join(meta["root_dir"], "serial.log"))
+            if any(marker in serial for marker in _OOM_MARKERS):
+                reason = "Sandbox exceeded its enforced memory limit"
+        return reason or "Sandbox runtime stopped unexpectedly"
+
+    def get_config(self, sandbox_id: str) -> SandboxConfig:
+        return self._get_metadata_or_raise(sandbox_id)["config"]
+
+    def mount_points(self, sandbox_id: str) -> List[str]:
+        """Return the paths that the sandbox's spec mounts something on."""
+        spec = self._get_metadata_or_raise(sandbox_id)["spec"]
+        return [mount["destination"] for mount in spec.get("mounts", [])]
+
+    def export_rootfs_changes(
+        self, sandbox_id: str, path: str, timeout: float = 1800.0
+    ) -> None:
+        """Export the overlay's upper layer, preserving the sandbox's pause state.
+
+        It's tarred on the host, with the sandbox container frozen so it can't
+        change underneath; the share writes through, so everything the
+        sandbox wrote is there. Deletions are 0/0 character devices, and
+        opaque directories carry an overlay xattr, trusted or, for an overlay
+        mounted in a user namespace, user. Mounts aren't included.
+        """
+        meta = self._get_metadata_or_raise(sandbox_id)
+        # One export or checkpoint at a time per sandbox: overlapping ones
+        # would both try to pause it, or one would resume it under the other.
+        with meta.setdefault("freeze_lock", threading.Lock()):
+            paused = meta["status"] == SandboxStatus.PAUSED
+            if not paused:
+                self.pause_sandbox(sandbox_id)
+            try:
+                with open(path, "wb") as out:
+                    meta["rootfs"].export_upper(out, timeout)
+            finally:
+                if not paused:
+                    self.resume_sandbox(sandbox_id)
+
+    def sandbox_dir(self, sandbox_id: str) -> str:
+        return self._get_metadata_or_raise(sandbox_id)["root_dir"]
+
+    def _get_metadata_or_raise(self, sandbox_id: str) -> Dict[str, Any]:
+        if sandbox_id not in self._sandbox_metadata:
+            raise SandboxNotFoundError(f"Sandbox ID '{sandbox_id}' not found.")
+        reason = self.get_termination_reason(sandbox_id)
+        if reason is not None:
+            raise SandboxError(reason)
+        return self._sandbox_metadata[sandbox_id]
+
+    def pause_sandbox(
+        self, sandbox_id: str, timeout_seconds: Optional[float] = None
+    ) -> None:
+        """Freeze every process in the sandbox's container."""
+        meta = self._get_metadata_or_raise(sandbox_id)
+        if meta["status"] == SandboxStatus.PAUSED:
+            return
+        try:
+            meta["agent"].pause_container(_CONTAINER_ID)
+        except (TtrpcError, TtrpcConnectionError) as err:
+            raise SandboxError(
+                f"Failed to pause sandbox '{sandbox_id}': {err}"
+            ) from err
+        meta["status"] = SandboxStatus.PAUSED
+
+    def resume_sandbox(
+        self, sandbox_id: str, timeout_seconds: Optional[float] = None
+    ) -> None:
+        """Thaw a paused sandbox's container."""
+        meta = self._get_metadata_or_raise(sandbox_id)
+        if meta["status"] == SandboxStatus.RUNNING:
+            return
+        try:
+            meta["agent"].resume_container(_CONTAINER_ID)
+        except (TtrpcError, TtrpcConnectionError) as err:
+            raise SandboxError(
+                f"Failed to resume sandbox '{sandbox_id}': {err}"
+            ) from err
+        meta["status"] = SandboxStatus.RUNNING
+
+    def delete_sandbox(self, sandbox_id: str) -> None:
+        """Stop the sandbox's VM and remove everything it left on the node."""
+        meta = self._sandbox_metadata.pop(sandbox_id, None)
+        if not meta:
+            return
+        meta["agent"].close()
+        # Its virtiofsd, and the overlay mounted in its namespaces, end with
+        # the VM's launch process.
+        _stop_vmm(meta["proc"], os.path.join(meta["root_dir"], "api.sock"))
+        meta["serial"].close()
+        if _release_cgroup(sandbox_id, meta.get("cgroup")):
+            _remove_bundle(meta["root_dir"])
+            self._image_manager.release_image(meta["config"].image, sandbox_id)
+        # Last, so no other backend reclaims the bundle while it's deleted.
+        meta["owner_file"].close()
+
+    def checkpoint_sandbox(
+        self,
+        sandbox_id: str,
+        checkpoint_path: Optional[str] = None,
+        leave_running: bool = True,
+        compression: str = "none",
+        exclude_committed_zero_pages: bool = True,
+        direct: bool = False,
+        timeout_seconds: float = 30.0,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Save the sandbox's VM to a checkpoint bundle directory.
+
+        The VM is paused while Cloud Hypervisor writes its memory and device
+        state, and the root filesystem's upper layer is tarred, so the two
+        match. The checkpoint's ``state/`` holds the snapshot, and ``fs/`` the
+        upper layer's tar and the share's bundle files.
+        Then the VM resumes, or, with ``leave_running=False``, is deleted.
+        A sandbox paused when it's checkpointed stays paused.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+            checkpoint_path: The checkpoint's directory; a new one under
+                /tmp/ray/sandbox/checkpoints if None.
+            leave_running: Keep the sandbox running afterwards.
+            compression: ``"none"``, or ``"flate-best-speed"`` to compress
+                the memory file, which a background restore then refuses,
+                as on gVisor.
+            exclude_committed_zero_pages: Leave the guest's zero pages out of
+                the memory file, as holes.
+            direct: Unsupported: Cloud Hypervisor writes the memory file
+                through the page cache.
+            timeout_seconds: How long writing the snapshot may take. A
+                save still going after as long again is left in place, and
+                the sandbox stops once it ends, as a gVisor sandbox does.
+            **kwargs: Other options the runtime passes, which this backend
+                ignores.
+
+        Returns:
+            The checkpoint's path and details, as the gVisor backend's.
+        """
+        meta = self._get_metadata_or_raise(sandbox_id)
+        config: SandboxConfig = meta["config"]
+        if direct:
+            raise SandboxError(
+                "backend='cloud-hypervisor' can't write a checkpoint with "
+                "O_DIRECT; checkpoint with direct=False."
+            )
+        if compression not in snapshot.COMPRESSIONS:
+            raise ValueError(
+                f"Unsupported checkpoint compression {compression!r}; use one of "
+                f"{', '.join(repr(c) for c in snapshot.COMPRESSIONS)}."
+            )
+        if not checkpoint_path:
+            checkpoint_path = os.path.join(
+                _RAY_SANDBOX_DIR,
+                "checkpoints",
+                f"{sandbox_id}-{uuid.uuid4().hex[:8]}",
+            )
+        checkpoint_path = os.path.abspath(checkpoint_path)
+        if os.path.isfile(checkpoint_path):
+            raise SandboxError(
+                f"Checkpoint path '{checkpoint_path}' exists and is a file, "
+                "not a directory."
+            )
+        node_id = get_current_node_id()
+        start_time = time.time()
+        api = CloudHypervisorAPI(os.path.join(meta["root_dir"], "api.sock"))
+        stage = StagedCheckpoint(checkpoint_path)
+        # Before the pause: on Linux before 5.16, a VM paused for a checkpoint
+        # can't resume, so a refusal after it would stop the sandbox.
+        stage.check_target()
+        with meta.setdefault("freeze_lock", threading.Lock()):
+            was_paused = meta["status"] == SandboxStatus.PAUSED
+            try:
+                api.pause()
+            except CloudHypervisorAPIError as err:
+                raise SandboxError(
+                    f"Failed to pause sandbox '{sandbox_id}' for a checkpoint: {err}"
+                ) from err
+            try:
+                with stage:
+                    self._snapshot_vm(sandbox_id, api, stage, timeout_seconds)
+                    memory_file = snapshot.finish_memory(
+                        stage.state_dir, compression, exclude_committed_zero_pages
+                    )
+                    rootfs: _SharedRootfs = meta["rootfs"]
+                    # With no timeout, as a gVisor checkpoint copies its
+                    # bundle's filesystems.
+                    with open(
+                        os.path.join(stage.fs_dir, _CHECKPOINT_UPPER), "wb"
+                    ) as out:
+                        rootfs.export_upper(out, None)
+                    shutil.copytree(
+                        os.path.join(rootfs.share, virtiofs.FILES),
+                        os.path.join(stage.fs_dir, virtiofs.FILES),
+                    )
+                    manifest = create_manifest(
+                        sandbox_id=sandbox_id,
+                        config=config,
+                        cwd=meta["cwd"],
+                        leave_running=leave_running,
+                        node_id=node_id,
+                        compression=compression,
+                        # set_egress_allowlist may have changed it since.
+                        cidr_allowlist=meta.get("egress_allowlist"),
+                        image_fingerprint=erofs_superblock_fingerprint(
+                            os.path.join(meta["image_dir"], ROOTFS_IMAGE)
+                        ),
+                    )
+                    manifest["vm"] = {
+                        "memory_file": memory_file,
+                        # Its container was frozen.
+                        "paused": was_paused,
+                        "assets": snapshot.asset_fingerprint(meta["assets"]),
+                    }
+                    stage.write_manifest(manifest)
+                    # Every file in it is the worker's own.
+                    stage.harden_permissions(rootless=True)
+            except BaseException as err:
+                if stage.keep_staging:
+                    # The save goes on, and the sandbox stops once it's done.
+                    raise
+                if isinstance(err, (CloudHypervisorAPIError, OSError)):
+                    failure = SandboxError(
+                        f"Failed to checkpoint sandbox '{sandbox_id}': {err}"
+                    )
+                else:
+                    failure = None
+                try:
+                    self._resume_after_checkpoint(sandbox_id, meta, api, None)
+                except SandboxError as resume_err:
+                    raise SandboxError(f"{failure or err}. {resume_err}") from err
+                if failure is not None:
+                    raise failure from err
+                raise
+            duration = time.time() - start_time
+            if leave_running:
+                self._resume_after_checkpoint(
+                    sandbox_id,
+                    meta,
+                    api,
+                    _RestoreFrom(checkpoint_path, manifest),
+                )
+        if not leave_running:
+            self.delete_sandbox(sandbox_id)
+        return {
+            "checkpoint_path": CheckpointPath(
+                checkpoint_path,
+                node_id=node_id,
+                cpu=config.cpu,
+                memory=config.memory,
+            ),
+            "sandbox_id": sandbox_id,
+            "duration_seconds": duration,
+            "leave_running": leave_running,
+            "image": config.image,
+            "node_id": node_id,
+        }
+
+    def _snapshot_vm(
+        self,
+        sandbox_id: str,
+        api: CloudHypervisorAPI,
+        stage: StagedCheckpoint,
+        timeout_seconds: float,
+    ) -> None:
+        """Write a paused VM's snapshot into ``stage``.
+
+        A timeout ends only the API call: Cloud Hypervisor goes on writing,
+        and answers its next call once the snapshot is written. So, as the
+        gVisor backend gives runsc's save, the save gets as long again to
+        finish. One still going then can't be cancelled without losing the
+        sandbox: its staging directory is left in place, and the sandbox
+        stops once the save ends, as a gVisor sandbox does.
+
+        Args:
+            sandbox_id: The sandbox.
+            api: Its VM's API.
+            stage: The checkpoint being staged.
+            timeout_seconds: How long the snapshot call may take.
+
+        Raises:
+            SandboxTimeoutError: If the save is still going.
+        """
+        try:
+            api.snapshot(stage.state_dir, timeout=timeout_seconds)
+            return
+        except TimeoutError:
+            pass
+        try:
+            api.info(timeout=timeout_seconds)
+            return
+        except TimeoutError:
+            pass
+        stage.keep_staging = True
+        threading.Thread(
+            target=self._stop_after_save,
+            args=(sandbox_id, api),
+            name="vm-save-wait",
+            daemon=True,
+        ).start()
+        raise SandboxTimeoutError(
+            f"Checkpoint of sandbox '{sandbox_id}' didn't finish within "
+            f"{2 * timeout_seconds:g} seconds. A save in progress can't be "
+            f"cancelled: it goes on writing to '{stage.staging_path}', which is "
+            "left in place, and stops the sandbox when it's done. Retry with a "
+            "larger timeout_seconds."
+        )
+
+    def _stop_after_save(self, sandbox_id: str, api: CloudHypervisorAPI) -> None:
+        """Stop a sandbox's VM once the snapshot it's writing is written."""
+        while True:
+            try:
+                api.info(timeout=60)
+                break
+            except TimeoutError:
+                continue
+            except (OSError, CloudHypervisorAPIError):
+                break
+        self._mark_gone(sandbox_id)
+
+    def _resume_after_checkpoint(
+        self,
+        sandbox_id: str,
+        meta: Dict[str, Any],
+        api: CloudHypervisorAPI,
+        checkpoint: Optional[_RestoreFrom],
+    ) -> None:
+        """Resume a VM paused for a checkpoint.
+
+        Linux before 5.16 refuses the guest clock that Cloud Hypervisor saved
+        when it paused the VM, and the VM can't resume. Given the new
+        ``checkpoint``, it's restored from that instead, in its own bundle,
+        as a gVisor sandbox always is; without one, it's lost.
+        """
+        try:
+            api.resume()
+            return
+        except CloudHypervisorAPIError as err:
+            if checkpoint is None:
+                self._mark_gone(sandbox_id)
+                raise SandboxError(
+                    f"Sandbox '{sandbox_id}' was paused for a checkpoint that "
+                    f"failed, and couldn't resume, so it has stopped: {err}"
+                ) from err
+            resume_error = err
+        try:
+            self._restore_in_place(sandbox_id, meta, checkpoint)
+        except Exception as err:
+            self._mark_gone(sandbox_id)
+            raise SandboxError(
+                f"Checkpointed sandbox '{sandbox_id}' to '{checkpoint.path}', "
+                f"but couldn't resume it afterwards ({resume_error}), nor "
+                f"restore it from there, so it has stopped: {err}"
+            ) from err
+
+    def _restore_in_place(
+        self, sandbox_id: str, meta: Dict[str, Any], checkpoint: _RestoreFrom
+    ) -> None:
+        """Replace a sandbox's paused VM with one restored from ``checkpoint``,
+        with the same ID, bundle, owner file and cgroup."""
+        root_dir = meta["root_dir"]
+        config: SandboxConfig = meta["config"]
+        meta["agent"].close()
+        _stop_vmm(meta["proc"], os.path.join(root_dir, "api.sock"))
+        _wait_for_virtiofsd_exit(root_dir)
+        # The old VM's sockets, and its network's files, which the new launch
+        # waits for its own of; the new one makes its own.
+        for name in (
+            "api.sock",
+            "vsock.sock",
+            virtiofs.SOCKET,
+            "netns.pid",
+            "slirp4netns.ready",
+        ):
+            try:
+                os.unlink(os.path.join(root_dir, name))
+            except FileNotFoundError:
+                pass
+        # The upper layer and the share are as the snapshot left them.
+        staged = self._stage_snapshot(
+            checkpoint, root_dir, meta["assets"], meta["rootfs"]
+        )
+        proc, api = self._launch(
+            meta["assets"],
+            config,
+            root_dir,
+            meta["cgroup"],
+            meta["cpus"],
+            meta["rootfs"],
+            restore=staged,
+        )
+        meta["proc"] = proc
+        _record_vmm(meta["owner_file"], proc.pid)
+        deadline = time.monotonic() + config.timeout_seconds
+        meta["agent"] = self._connect_restored(config, root_dir, proc, api, deadline)
+        if config.network == "public":
+            netns_ids = _holder_namespace_ids(root_dir)
+            meta["netns_ids"] = netns_ids
+            meta["enter_userns"] = (
+                netns_ids is None or netns_ids[0] != _namespace_ids(os.getpid())[0]
+            )
+
+    def _stage_snapshot(
+        self,
+        checkpoint: _RestoreFrom,
+        root_dir: str,
+        assets: VmAssets,
+        rootfs: _SharedRootfs,
+    ) -> str:
+        """Stage ``checkpoint``'s snapshot in ``root_dir`` for its restore."""
+        staged = os.path.join(root_dir, "snapshot")
+        shutil.rmtree(staged, ignore_errors=True)
+        disks = {}
+        if assets.image is not None:
+            disks[launch.GUEST_IMAGE_DISK_ID] = assets.image
+        try:
+            snapshot.stage_restore(
+                checkpoint.state_dir,
+                checkpoint.vm.get("memory_file", snapshot.MEMORY),
+                staged,
+                disks=disks,
+                serial=os.path.join(root_dir, "serial.fifo"),
+                vsock=os.path.join(root_dir, "vsock.sock"),
+                fs_socket=rootfs.socket,
+                kernel=assets.kernel,
+            )
+        except snapshot.SnapshotFormatError as err:
+            raise SandboxError(
+                f"Checkpoint at '{checkpoint.path}' isn't one this node's Cloud "
+                f"Hypervisor can restore: {err}"
+            ) from None
+        return staged
+
+    def restore_sandbox(
+        self,
+        checkpoint_path: str,
+        cpu: Optional[float] = None,
+        memory: Optional[Union[str, int, float]] = None,
+        background: Optional[bool] = None,
+        direct: bool = False,
+        timeout_seconds: float = 30.0,
+        **kwargs,
+    ) -> str:
+        """Restore a new sandbox from a checkpoint bundle.
+
+        The VM comes back with the vCPUs, RAM, processes and files it was
+        saved with, in a new bundle that's owned, limited and cleaned up
+        like a created sandbox's. Its guest's wall clock is set to now.
+
+        Args:
+            checkpoint_path: The checkpoint's directory.
+            cpu: A CPU limit override, for the cgroup's quota; the vCPU
+                count stays the saved one.
+            memory: Must be the saved memory, if given: the VM's RAM is
+                part of its saved state.
+            background: Accepted as gVisor takes it, refused only for a
+                compressed checkpoint, as there. Cloud Hypervisor reads a
+                VM's memory in before its guest runs either way: memory
+                shared with virtiofsd can't be mapped from the checkpoint.
+            direct: Unsupported, as for a checkpoint.
+            timeout_seconds: How long the restore may take.
+            **kwargs: Other ``SandboxConfig`` overrides.
+
+        Returns:
+            The restored sandbox's ID.
+        """
+        pop_removed_readonly(kwargs)
+        checkpoint_path = os.path.abspath(checkpoint_path)
+        if not os.path.exists(checkpoint_path):
+            raise SandboxError(f"Checkpoint path does not exist: '{checkpoint_path}'")
+        manifest, _ = load_checkpoint_manifest(checkpoint_path)
+        if not isinstance(manifest.get("vm"), dict):
+            raise SandboxError(
+                f"Checkpoint at '{checkpoint_path}' isn't a cloud-hypervisor one."
+            )
+        config = build_restored_config(
+            manifest,
+            cpu=cpu,
+            memory=memory,
+            timeout_seconds=timeout_seconds,
+            **kwargs,
+        )
+        saved_memory = (manifest.get("config") or {}).get("memory")
+        if memory is not None and (parse_memory_bytes(memory) or 0) != (
+            parse_memory_bytes(saved_memory) or 0
+        ):
+            raise SandboxError(
+                f"Cannot restore with memory={memory!r}: the checkpoint was "
+                f"taken with memory={saved_memory!r}, and a VM restores with "
+                "the RAM it was saved with. Restore without overriding 'memory'."
+            )
+        checkpoint_node_id = manifest.get("node_id")
+        current_node_id = get_current_node_id()
+        if (
+            checkpoint_node_id
+            and current_node_id
+            and checkpoint_node_id != current_node_id
+        ):
+            raise SandboxError(
+                f"Checkpoint at '{checkpoint_path}' was taken on node "
+                f"'{checkpoint_node_id}', but restore is running on node "
+                f"'{current_node_id}'. Checkpoints are node-local: restore on the "
+                "node that took it (sandbox.restore() schedules there)."
+            )
+        if direct:
+            raise SandboxError(
+                "backend='cloud-hypervisor' can't read a checkpoint with "
+                "O_DIRECT; restore with direct=False."
+            )
+        compression = manifest.get("compression", "none")
+        if background and compression != "none":
+            raise SandboxError(
+                f"Checkpoint at '{checkpoint_path}' is compressed "
+                f"({compression!r}), and a background restore needs an "
+                "uncompressed checkpoint, as on gVisor. Restore it with "
+                "background=False, or checkpoint with compression='none'."
+            )
+        sandbox_id = self._provision(config, _RestoreFrom(checkpoint_path, manifest))
+        return sandbox_id
+
+    # --- Reclaim ----------------------------------------------------------
+
+    def _maybe_reclaim_unowned_bundles(self) -> None:
+        """Reclaim, in the background and at most once a minute per process,
+        the bundles of VMs whose owner died."""
+        global _last_reclaim
+        with _reclaim_lock:
+            now = time.monotonic()
+            if now - _last_reclaim < _RECLAIM_INTERVAL_SECONDS:
+                return
+            _last_reclaim = now
+        threading.Thread(
+            target=self._reclaim_unowned_bundles, name="vm-sandbox-reclaim", daemon=True
+        ).start()
+
+    def _reclaim_unowned_bundles(self) -> List[str]:
+        reclaimed = []
+        for root_dir in glob.glob(os.path.join(_VM_DIR, "ray-sandbox-*")):
+            sandbox_id = os.path.basename(root_dir)
+            if not _BUNDLE_NAME.fullmatch(sandbox_id):
+                continue
+            try:
+                if self._reclaim_if_unowned(root_dir, sandbox_id):
+                    reclaimed.append(sandbox_id)
+            except Exception:
+                logger.exception("Failed to reclaim sandbox %s", sandbox_id)
+        if reclaimed:
+            logger.info("Reclaimed VM sandboxes whose owner is gone: %s", reclaimed)
+        return reclaimed
+
+    def _reclaim_if_unowned(self, root_dir: str, sandbox_id: str) -> bool:
+        try:
+            owner_file = open(os.path.join(root_dir, _OWNER_FILE), encoding="utf-8")
+        except OSError:
+            return False  # Being created.
+        with owner_file:
+            try:
+                fcntl.flock(owner_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False  # Its owner is alive.
+            if os.fstat(owner_file.fileno()).st_nlink == 0:
+                return False
+            try:
+                owner = json.load(owner_file)
+            except ValueError:
+                owner = {}
+            if not isinstance(owner, dict):
+                owner = {}
+            # The launch process, whose death ends the VM and its helpers.
+            # Only a process the owner started, never a reused pid.
+            pid, start = owner.get("vmm_pid"), owner.get("vmm_start")
+            if isinstance(pid, int) and start and _process_start_time(pid) == start:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            SandboxCgroupManager().remove(sandbox_id)
+            if isinstance(owner.get("image"), str):
+                self._image_manager.release_image(owner["image"], sandbox_id)
+            _remove_bundle(root_dir)
+        return True
+
+
+def _vm_failure(root_dir: str, what: str) -> str:
+    """``what`` went wrong with a VM, with the end of its logs."""
+    logs = (
+        _tail(os.path.join(root_dir, "vmm.log"), 4096)
+        + _tail(os.path.join(root_dir, "serial.log"), 8192)
+    ).strip()
+    return f"{what}. VM log:\n{logs}" if logs else what
+
+
+def _maps_only_root(overlay: overlayfs.RootfsOverlay) -> bool:
+    """Whether ``overlay``'s user namespace maps root alone, so files in the
+    image owned by other ids lose their owners."""
+    return (
+        overlay.userns is overlayfs.UserNamespaceType.PRIVATE
+        and overlay.id_maps is None
+        and os.getuid() != 0
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _warn_owners_lost() -> None:
+    """Say once per process that the image's owners are lost."""
+    logger.warning(
+        "This worker has neither mount privileges nor subordinate ids, so "
+        "files in a cloud-hypervisor sandbox's image owned by anyone but root "
+        "lose their owners. List subordinate ids for the worker's user in "
+        "/etc/subuid and /etc/subgid to keep them."
+    )
+
+
+def _remove_bundle(root_dir: str) -> None:
+    """Delete a stopped sandbox's bundle: the overlay's layers first, whose
+    files are owned by the overlay's ids, and the owner file last. A removal
+    that's cut short, say with the process that runs it, leaves the owner
+    file, so a later reclaim pass finds the bundle and finishes, as for a
+    gVisor bundle."""
+    overlayfs.remove_layers(os.path.join(root_dir, virtiofs.LAYERS_DIR))
+    try:
+        entries = list(os.scandir(root_dir))
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if entry.name == _OWNER_FILE:
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path, ignore_errors=True)
+        else:
+            try:
+                os.unlink(entry.path)
+            except OSError:
+                pass
+    shutil.rmtree(root_dir, ignore_errors=True)
+
+
+def _check_image_fingerprint(
+    config: SandboxConfig, image_dir: str, manifest: Dict[str, Any]
+) -> None:
+    """Refuse to restore onto another build of the image than the saved one,
+    whose blocks the guest has cached."""
+    saved = manifest.get("image_fingerprint")
+    local = erofs_superblock_fingerprint(os.path.join(image_dir, ROOTFS_IMAGE))
+    if saved and local not in (None, saved):
+        raise SandboxCreationError(
+            f"This node's build of image {config.image!r} differs from the one "
+            "the checkpoint was taken on, so its VM can't be restored. The tag "
+            "may have moved, or the image was evicted from the cache and "
+            "rebuilt, since the checkpoint."
+        )
+
+
+def _ignore_errors(fn, *args) -> None:
+    try:
+        fn(*args)
+    except BaseException:
+        pass
+
+
+def _stop_vmm(proc: subprocess.Popen, api_socket: str) -> None:
+    """Stop a VM's Cloud Hypervisor process and reap it."""
+    if proc.poll() is None:
+        try:
+            CloudHypervisorAPI(api_socket).shutdown_vmm(timeout=2)
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        logger.warning("cloud-hypervisor %d didn't exit after SIGKILL", proc.pid)
+
+
+def _wait_for_virtiofsd_exit(root_dir: str, timeout: float = 10.0) -> None:
+    """Wait until a stopped VM's virtiofsd is gone.
+
+    It dies after the launch process, by its parent-death signal. Until then
+    it holds its pid file's lock, which a new virtiofsd for the bundle can't
+    take, and its namespace keeps the overlay mounted, which a new mount of
+    the same layers can't share.
+
+    Args:
+        root_dir: The sandbox's bundle directory.
+        timeout: Seconds to wait.
+
+    Raises:
+        SandboxError: If it's still there after ``timeout`` seconds.
+    """
+    try:
+        fd = os.open(os.path.join(root_dir, f"{virtiofs.SOCKET}.pid"), os.O_RDONLY)
+    except FileNotFoundError:
+        return
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SandboxError(
+                        f"The VM's virtiofsd didn't exit within {timeout:g} seconds."
+                    ) from None
+                time.sleep(0.01)
+    finally:
+        os.close(fd)
+
+
+def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
+    """Remove a sandbox's cgroup, if any; False leaves it to a reclaim pass."""
+    if cgroup is None:
+        return True
+    try:
+        cgroup.release()
+    except Exception as err:
+        logger.warning(
+            "Couldn't remove the cgroup of sandbox %s, so a reclaim pass will: %s",
+            sandbox_id,
+            err,
+        )
+        return False
+    return True
+
+
+def _own_bundle(config: SandboxConfig, root_dir: str, cpus: List[int]) -> IO[str]:
+    """Lock a new bundle's owner file and return it open, as the gVisor
+    backend does: the lock lasts as long as this process holds the file."""
+    path = os.path.join(root_dir, _OWNER_FILE)
+    owner_file = open(f"{path}.tmp", "x+", encoding="utf-8")
+    try:
+        fcntl.flock(owner_file, fcntl.LOCK_EX)
+        json.dump(
+            {
+                "pid": os.getpid(),
+                "backend": CloudHypervisorSandboxBackend.name,
+                "image": config.image,
+                "cpus": cpus,
+            },
+            owner_file,
+        )
+        owner_file.flush()
+        os.rename(f"{path}.tmp", path)
+    except BaseException:
+        owner_file.close()
+        raise
+    return owner_file
+
+
+def _record_vmm(owner_file: IO[str], pid: int) -> None:
+    """Add the VM's launch process to its owner file, for a reclaim pass to
+    stop. The VM and its helpers die with it."""
+    owner_file.seek(0)
+    owner = json.load(owner_file)
+    owner.update({"vmm_pid": pid, "vmm_start": _process_start_time(pid)})
+    owner_file.seek(0)
+    owner_file.truncate()
+    json.dump(owner, owner_file)
+    owner_file.flush()
+
+
+def _cpus_in_use() -> List[List[int]]:
+    """The CPUs each live sandbox on the node runs on, gVisor's and VMs'."""
+    used = []
+    for root_dir in glob.glob(
+        os.path.join(_RAY_SANDBOX_DIR, "ray-sandbox-*")
+    ) + glob.glob(os.path.join(_VM_DIR, "ray-sandbox-*")):
+        if not _BUNDLE_NAME.fullmatch(os.path.basename(root_dir)):
+            continue
+        try:
+            with open(os.path.join(root_dir, _OWNER_FILE), encoding="utf-8") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    owner = json.load(f)  # Its owner holds the lock.
+                else:
+                    continue  # Nobody owns it.
+        except (OSError, ValueError):
+            continue
+        cpus = owner.get("cpus") if isinstance(owner, dict) else None
+        if isinstance(cpus, list):
+            used.append([c for c in cpus if type(c) is int])
+    return used

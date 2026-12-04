@@ -23,6 +23,10 @@ from pydantic import (
 # The API defaults to Docker's set so images behave the way they do under
 # Docker; the sets are written exactly, so ``capabilities: []`` runs the
 # sandbox with no capabilities at all.
+from ray.experimental.sandbox.backend.registry import (  # noqa: E402
+    BACKEND_NAMES,
+    DEFAULT_BACKEND,
+)
 from ray.experimental.sandbox.config import (  # noqa: E402
     DOCKER_DEFAULT_CAPABILITIES,
     VALID_NETWORK_MODES,
@@ -156,6 +160,15 @@ class CreateSandboxRequest(BaseModel):
             "otherwise gets 403."
         ),
     )
+    backend: Optional[str] = Field(
+        default=None,
+        description=(
+            "How the sandbox is isolated; one of "
+            f"{', '.join(BACKEND_NAMES)}. null uses the server's "
+            "default_backend. The server accepts only its allowed_backends "
+            f"({DEFAULT_BACKEND!r} by default) and answers 403 for the others."
+        ),
+    )
     resources: Optional[ResourceSpec] = None
     labels: Dict[str, str] = Field(default_factory=dict)
     capabilities: Optional[List[str]] = Field(
@@ -208,6 +221,13 @@ class CreateSandboxRequest(BaseModel):
         if workdir and not workdir.startswith("/"):
             raise ValueError("workdir must be an absolute path")
         return workdir
+
+    @field_validator("backend")
+    @classmethod
+    def _validate_backend(cls, backend: Optional[str]) -> Optional[str]:
+        if backend is not None and backend not in BACKEND_NAMES:
+            raise ValueError(f"backend must be one of {BACKEND_NAMES}")
+        return backend
 
     @field_validator("network")
     @classmethod
@@ -378,6 +398,22 @@ class SandboxAPISettings(BaseModel):
             "the worker's real user rather than in a user namespace."
         ),
     )
+    default_backend: str = Field(
+        default=DEFAULT_BACKEND,
+        description=(
+            "The backend of a REST sandbox whose request names none, and of "
+            "every gRPC facade sandbox, whose clients can't name one. It "
+            "must be in allowed_backends."
+        ),
+    )
+    allowed_backends: List[str] = Field(
+        default_factory=lambda: [DEFAULT_BACKEND],
+        description=(
+            "Backends REST clients may request. 'cloud-hypervisor' needs "
+            "/dev/kvm and a Kata Containers install on the worker nodes, so "
+            "it's opt-in."
+        ),
+    )
     num_replicas: int = Field(default=1, ge=1)
     max_output_bytes: int = Field(
         default=10 * 1024 * 1024,
@@ -427,6 +463,21 @@ class SandboxAPISettings(BaseModel):
                 f"a subset of {VALID_NETWORK_MODES}"
             )
         return modes
+
+    @model_validator(mode="after")
+    def _validate_backends(self) -> "SandboxAPISettings":
+        unknown = [b for b in self.allowed_backends if b not in BACKEND_NAMES]
+        if unknown:
+            raise ValueError(
+                f"allowed_backends has unknown backends {unknown}; expected "
+                f"a subset of {BACKEND_NAMES}"
+            )
+        if self.default_backend not in self.allowed_backends:
+            raise ValueError(
+                f"default_backend {self.default_backend!r} isn't in "
+                f"allowed_backends {self.allowed_backends}"
+            )
+        return self
 
 
 def _require_token_env(settings: SandboxAPISettings) -> None:

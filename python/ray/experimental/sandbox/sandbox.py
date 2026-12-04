@@ -5,6 +5,7 @@ from ray.experimental.sandbox.backend.base import (
     ExecResult,
     SandboxStatus,
 )
+from ray.experimental.sandbox.backend.registry import DEFAULT_BACKEND
 from ray.experimental.sandbox.config import SandboxConfig, pop_removed_readonly
 from ray.experimental.sandbox.exceptions import SandboxNotFoundError
 from ray.experimental.sandbox.runtime import SandboxRuntime
@@ -48,6 +49,10 @@ class Sandbox:
             past it fail with ENOSPC. Zero (default) means no cap; see
             :class:`~ray.experimental.sandbox.config.SandboxConfig`.
         restore_from: Path to checkpoint directory if restoring an existing sandbox.
+        backend: How the sandbox is isolated: "gvisor" (default) or
+            "cloud-hypervisor", a microVM with its own kernel; see
+            :class:`~ray.experimental.sandbox.config.SandboxConfig`. A
+            restore uses the backend that took the checkpoint.
         **kwargs: Additional parameters passed to runtime. The removed
             ``readonly`` option is still recognized: ``readonly=False`` is
             ignored with a deprecation warning, and ``readonly=True`` raises
@@ -70,6 +75,7 @@ class Sandbox:
         capabilities: Optional[List[str]] = None,
         disk: Union[str, int, float] = 0,
         restore_from: Optional[str] = None,
+        backend: Optional[str] = None,
         **kwargs,
     ):
         if "gpu_ids" in kwargs:
@@ -112,6 +118,8 @@ class Sandbox:
                 restore_kwargs["capabilities"] = capabilities
             if disk:
                 restore_kwargs["disk"] = disk
+            if backend is not None:
+                restore_kwargs["backend"] = backend
 
             self.instance_id = self.runtime.restore(
                 checkpoint_path=restore_from,
@@ -146,6 +154,7 @@ class Sandbox:
                 capabilities=capabilities,
                 disk=disk,
                 gpu_ids=gpu_ids,
+                backend=backend or DEFAULT_BACKEND,
                 **kwargs,
             )
 
@@ -169,7 +178,8 @@ class Sandbox:
         Returns:
             SandboxConfig of the sandbox instance.
         """
-        meta = self.runtime._backend._sandbox_metadata.get(self.instance_id)
+        backend = self.runtime.get_backend(self.instance_id)
+        meta = backend._sandbox_metadata.get(self.instance_id)
         if not meta:
             raise SandboxNotFoundError(
                 f"Sandbox '{self.instance_id}' not found or already deleted."

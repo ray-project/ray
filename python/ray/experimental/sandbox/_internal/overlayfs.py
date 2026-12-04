@@ -14,7 +14,9 @@ device, or ``erofsfuse`` mounts it through FUSE if that fails, and every file
 keeps its owner from the image either way. If neither is available,
 ``fsck.erofs`` extracts a shared lower directory once. Each sandbox mounts it
 read-only beneath its own writable overlay. A worker without mount privileges
-uses FUSE or the extracted directory inside a per-sandbox user namespace.
+uses FUSE or the extracted directory inside a per-sandbox user namespace,
+and extracts the directory in such a namespace too, so its files keep the
+owners the namespace maps.
 A worker running as root maps every id it has to itself in the new user
 namespace, so every file keeps its owner from the image. A worker running
 as any other user maps the subordinate ids getsubids or /etc/subuid and
@@ -30,11 +32,19 @@ sandbox in a separate layer. Inside a user namespace, the overlay keeps its
 metadata in user xattrs on the tmpfs, which tmpfs supports from Linux 6.6. On
 older kernels, host-side writes can't rename or replace a directory from the
 lower layer.
+
+A sandbox whose every write lands in the upper layer, such as a VM whose
+root filesystem the overlay is, keeps its layers on disk in a directory of
+the bundle instead (``prepare``'s ``layers_dir``), where they outlive the
+mount, for a checkpoint or commit to read. Their files are owned by the ids
+the overlay is mounted with, so the worker reaches them through
+``RootfsOverlay.wrap_in_userns``, and removes them with ``remove_layers``.
 """
 
 import enum
 import fcntl
 import functools
+import hashlib
 import logging
 import os
 import pwd
@@ -358,8 +368,13 @@ class RootfsOverlay:
     # The directory the overlay is mounted on. It's root.path in the bundle's
     # config.json.
     mountpoint: str
-    # The directory the overlay's tmpfs is mounted on.
+    # The directory the overlay's tmpfs is mounted on, which holds its layers.
     tmpfs_dir: str
+    # Whether the layers are plain directories in tmpfs_dir, on the bundle's
+    # filesystem, rather than on a tmpfs mounted there. A sandbox whose every
+    # write lands in the upper layer, such as a VM's, keeps it on disk, which
+    # also outlives the overlay's mount, for a checkpoint to copy.
+    layers_on_disk: bool = False
 
     def wrap(self, command: List[str]) -> List[str]:
         """Wrap a command so it runs with the kernel overlay mounted at
@@ -408,6 +423,15 @@ class RootfsOverlay:
             f'mount -t tmpfs -o size={_TMPFS_SIZE},mode=0755 tmpfs "$tmpfs"',
             'mkdir "$tmpfs/lower" "$tmpfs/upper" "$tmpfs/work"',
         ]
+        if self.layers_on_disk:
+            # The upper layer may hold a restored sandbox's writes already. The
+            # work layer is scratch, and overlayfs refuses one an earlier mount
+            # left behind, so start it afresh.
+            setup_tmpfs = [
+                'mkdir -p "$tmpfs/lower" "$tmpfs/upper"',
+                'rm -rf "$tmpfs/work"',
+                'mkdir "$tmpfs/work"',
+            ]
 
         # erofsfuse runs in the foreground with -f, so it stays in the
         # sandbox's process group and gets killed when the sandbox is torn
@@ -499,6 +523,28 @@ class RootfsOverlay:
 
         return ["bash", "-c", script]
 
+    def wrap_in_userns(self, command: List[str]) -> List[str]:
+        """Wrap a command so it runs with the ids the overlay is mounted with,
+        without mounting it.
+
+        Files in the overlay's layers are owned by those ids, so this is how
+        the worker reads, writes and removes them, such as to copy the upper
+        layer or delete it.
+
+        Args:
+            command: The command to run.
+
+        Returns:
+            The wrapped command.
+        """
+        match self.userns:
+            case UserNamespaceType.HOST:
+                return list(command)
+            case UserNamespaceType.PRIVATE:
+                return self._wrap_in_private_userns(command)
+            case _:
+                raise ValueError(f"Unknown user namespace type {self.userns!r}")
+
     def _wrap_in_host_userns(self, command: List[str]) -> List[str]:
         """Wrap a command in a new mount namespace, in the host's user namespace."""
         return ["unshare", "--mount", "--", *command]
@@ -526,108 +572,124 @@ class RootfsOverlay:
         Returns:
             The wrapped command.
         """
-        # Without subordinate ids, unshare can create the new user and mount
-        # namespaces itself, mapping only root to the worker. Files owned by
-        # any other id show up as owned by nobody.
-        if self.id_maps is None:
-            return [
-                "unshare",
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--",
-                *command,
-            ]
+        return _in_private_userns(command, self.id_maps, f"{self.tmpfs_dir}.ready")
 
-        # With subordinate ids, lay out the uid and gid maps' entries, as
-        # newuidmap and newgidmap take them.
-        uidmap = " ".join(" ".join(map(str, entry)) for entry in self.id_maps.uid_map)
-        gidmap = " ".join(" ".join(map(str, entry)) for entry in self.id_maps.gid_map)
 
-        # When running as root, the worker writes the maps itself, one entry
-        # per line, since newuidmap and newgidmap only map ids /etc/subuid and
-        # /etc/subgid allow. cat writes each map in a single write, as the
-        # kernel requires. When running as any other user, newuidmap and
-        # newgidmap write them.
-        if os.getuid() == 0:
-            map_uids_command = (
-                f'm=$(printf "%s %s %s\\n" {uidmap}) && '
-                'cat <<< "$m" > /proc/$ns/uid_map'
-            )
-            map_gids_command = (
-                f'm=$(printf "%s %s %s\\n" {gidmap}) && '
-                'cat <<< "$m" > /proc/$ns/gid_map'
-            )
-        else:
-            map_uids_command = f'newuidmap "$ns" {uidmap}'
-            map_gids_command = f'newgidmap "$ns" {gidmap}'
+def _in_private_userns(
+    command: List[str], id_maps: Optional[IdMaps], ready_file: str
+) -> List[str]:
+    """Wrap a command to run in a new mount namespace and a new user
+    namespace, with ``id_maps`` (see ``RootfsOverlay._wrap_in_private_userns``).
 
-        # Now, build out the script needed to run the command in a new mount
-        # namespace and a new user namespace, with all uids and gids mapped as
-        # defined above. Each step of the script is built up as a shell
-        # command, in the order the script runs them, then stitched together
-        # into the script at the end.
+    Args:
+        command: The command to run in the new namespaces.
+        id_maps: The ids to map, or None to map only root.
+        ready_file: A path for the FIFO that holds the command back until
+            its ids are mapped.
 
-        # First define ready_file, a FIFO that gates the starting of the command
-        # after it has been launched in its new namespaces, until its ids are
-        # fully mapped. Note that run_when_ready starts before its ids are
-        # mapped, so it caches its uid as nobody. Execing the command directly
-        # would check the command's permissions as nobody. Execing it through
-        # setpriv defers its execution until after the exec of setpriv has
-        # picked up the mapped ids. setpriv also gives it a parent-death
-        # signal, so it dies if this script is killed. That has to happen
-        # inside the new user namespace, since entering one clears it. If this
-        # script dies before releasing it, run_when_ready gives up waiting.
-        # A script killed before it removes ready_file leaves it behind, such
-        # as when a checkpoint's launch process is stopped, so remove any
-        # left from an earlier launch in the same bundle first.
-        ready_file = shlex.quote(f"{self.tmpfs_dir}.ready")
-        create_fifo = f"rm -f {ready_file}; mkfifo {ready_file} || exit 1"
-        run_when_ready = (
-            f"read -r -t {_READY_TIMEOUT_SECONDS} _ <&3 || exit 1; "
-            f"exec setpriv --pdeathsig KILL -- {shlex.join(command)} 3<&-"
-        )
-
-        # Launch run_when_ready in new user and mount namespaces, with
-        # ready_file open as its fd 3. It's opened before entering them, since
-        # until its ids are mapped, run_when_ready may not be able to reach
-        # ready_file's path. Opening a FIFO for reading and writing doesn't
-        # wait for a writer.
-        launch_command = (
-            f"unshare --user --mount -- bash -c {shlex.quote(run_when_ready)} "
-            f"3<> {ready_file} & ns=$!"
-        )
-
-        # Wait for the user namespace to come up. The id maps can only be
-        # written once run_when_ready is in its new user namespace. Until then,
-        # /proc/$ns/uid_map is the worker's own, already written map. If
-        # run_when_ready dies first, readlink finds nothing, which ends the wait
-        # too, and mapping its ids then fails and reports it.
-        wait_for_userns = (
-            'until [ "$(readlink /proc/$ns/ns/user)" != '
-            '"$(readlink /proc/$$/ns/user)" ]; do sleep 0.01; done'
-        )
-
-        # Map the ids and release run_when_ready, or stop it if mapping fails.
-        map_ids = (
-            f"if {map_uids_command} && {map_gids_command}; "
-            f"then echo > {ready_file}; "
-            'else echo "mapping ids failed" >&2; kill "$ns"; '
-            "fi"
-        )
-
-        # Exit with run_when_ready's status.
-        wait_command = f'wait "$ns"; status=$?; rm -f {ready_file}; exit "$status"'
-
-        steps = [
-            create_fifo,
-            launch_command,
-            wait_for_userns,
-            map_ids,
-            wait_command,
+    Returns:
+        The wrapped command.
+    """
+    # Without subordinate ids, unshare can create the new user and mount
+    # namespaces itself, mapping only root to the worker. Files owned by
+    # any other id show up as owned by nobody.
+    if id_maps is None:
+        return [
+            "unshare",
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--",
+            *command,
         ]
 
-        return ["bash", "-c", "; ".join(steps)]
+    # With subordinate ids, lay out the uid and gid maps' entries, as
+    # newuidmap and newgidmap take them.
+    uidmap = " ".join(" ".join(map(str, entry)) for entry in id_maps.uid_map)
+    gidmap = " ".join(" ".join(map(str, entry)) for entry in id_maps.gid_map)
+
+    # When running as root, the worker writes the maps itself, one entry
+    # per line, since newuidmap and newgidmap only map ids /etc/subuid and
+    # /etc/subgid allow. cat writes each map in a single write, as the
+    # kernel requires. When running as any other user, newuidmap and
+    # newgidmap write them.
+    if os.getuid() == 0:
+        map_uids_command = (
+            f'm=$(printf "%s %s %s\\n" {uidmap}) && ' 'cat <<< "$m" > /proc/$ns/uid_map'
+        )
+        map_gids_command = (
+            f'm=$(printf "%s %s %s\\n" {gidmap}) && ' 'cat <<< "$m" > /proc/$ns/gid_map'
+        )
+    else:
+        map_uids_command = f'newuidmap "$ns" {uidmap}'
+        map_gids_command = f'newgidmap "$ns" {gidmap}'
+
+    # Now, build out the script needed to run the command in a new mount
+    # namespace and a new user namespace, with all uids and gids mapped as
+    # defined above. Each step of the script is built up as a shell
+    # command, in the order the script runs them, then stitched together
+    # into the script at the end.
+
+    # First define ready_file, a FIFO that gates the starting of the command
+    # after it has been launched in its new namespaces, until its ids are
+    # fully mapped. Note that run_when_ready starts before its ids are
+    # mapped, so it caches its uid as nobody. Execing the command directly
+    # would check the command's permissions as nobody. Execing it through
+    # setpriv defers its execution until after the exec of setpriv has
+    # picked up the mapped ids. setpriv also gives it a parent-death
+    # signal, so it dies if this script is killed. That has to happen
+    # inside the new user namespace, since entering one clears it. If this
+    # script dies before releasing it, run_when_ready gives up waiting.
+    # A script killed before it removes ready_file leaves it behind, such
+    # as when a checkpoint's launch process is stopped, so remove any
+    # left from an earlier launch in the same bundle first.
+    ready_file = shlex.quote(ready_file)
+    create_fifo = f"rm -f {ready_file}; mkfifo {ready_file} || exit 1"
+    run_when_ready = (
+        f"read -r -t {_READY_TIMEOUT_SECONDS} _ <&3 || exit 1; "
+        f"exec setpriv --pdeathsig KILL -- {shlex.join(command)} 3<&-"
+    )
+
+    # Launch run_when_ready in new user and mount namespaces, with
+    # ready_file open as its fd 3. It's opened before entering them, since
+    # until its ids are mapped, run_when_ready may not be able to reach
+    # ready_file's path. Opening a FIFO for reading and writing doesn't
+    # wait for a writer.
+    launch_command = (
+        f"unshare --user --mount -- bash -c {shlex.quote(run_when_ready)} "
+        f"3<> {ready_file} & ns=$!"
+    )
+
+    # Wait for the user namespace to come up. The id maps can only be
+    # written once run_when_ready is in its new user namespace. Until then,
+    # /proc/$ns/uid_map is the worker's own, already written map. If
+    # run_when_ready dies first, readlink finds nothing, which ends the wait
+    # too, and mapping its ids then fails and reports it.
+    wait_for_userns = (
+        'until [ "$(readlink /proc/$ns/ns/user)" != '
+        '"$(readlink /proc/$$/ns/user)" ]; do sleep 0.01; done'
+    )
+
+    # Map the ids and release run_when_ready, or stop it if mapping fails.
+    map_ids = (
+        f"if {map_uids_command} && {map_gids_command}; "
+        f"then echo > {ready_file}; "
+        'else echo "mapping ids failed" >&2; kill "$ns"; '
+        "fi"
+    )
+
+    # Exit with run_when_ready's status.
+    wait_command = f'wait "$ns"; status=$?; rm -f {ready_file}; exit "$status"'
+
+    steps = [
+        create_fifo,
+        launch_command,
+        wait_for_userns,
+        map_ids,
+        wait_command,
+    ]
+
+    return ["bash", "-c", "; ".join(steps)]
 
 
 # The OCI hooks that run on the host before a container starts, and so can
@@ -646,8 +708,33 @@ def needs_rootfs_overlay(spec: Dict[str, Any]) -> bool:
     return any(hooks.get(kind) for kind in _PRESTART_HOOKS)
 
 
-def _extract_image_rootfs(image: str, timeout_seconds: float = 600) -> str:
+def _extract_image_rootfs(
+    image: str, timeout_seconds: float = 600, id_maps: Optional[IdMaps] = None
+) -> str:
+    """Extract ``image`` into a directory next to it, once, and return it.
+
+    With ``id_maps``, the ids of the private user namespace the overlay is
+    mounted in, the image is extracted in such a namespace, as its root, so
+    every file keeps its owner from the image as the sandbox's namespace maps
+    it, as erofsfuse would show it. Files owned by ids those maps leave out
+    are left owned by root. Each set of maps gets a directory of its own.
+    Without them, every file is owned by the worker.
+
+    Args:
+        image: The EROFS image.
+        timeout_seconds: How long the extraction may take.
+        id_maps: The user namespace's id maps, or None.
+
+    Returns:
+        The extracted directory.
+
+    Raises:
+        SandboxCreationError: If fsck.erofs is missing or fails.
+    """
     directory = f"{image}.rootfs"
+    if id_maps is not None:
+        maps = repr((id_maps.uid_map, id_maps.gid_map)).encode()
+        directory += "-" + hashlib.sha256(maps).hexdigest()[:12]
     with open(f"{directory}.lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if os.path.isdir(directory):
@@ -662,20 +749,38 @@ def _extract_image_rootfs(image: str, timeout_seconds: float = 600) -> str:
         image_dir = os.path.dirname(image)
         if os.path.exists(os.path.join(image_dir, ".extracted")):
             image_utils.reserve_image_cache_space(image_dir, os.path.getsize(image))
-        with tempfile.TemporaryDirectory(
-            prefix=".erofs-extract-", dir=os.path.dirname(image)
-        ) as temporary:
-            extracted = os.path.join(temporary, "rootfs")
+        temporary = tempfile.mkdtemp(prefix=".erofs-extract-", dir=image_dir)
+        extracted = os.path.join(temporary, "rootfs")
+        if id_maps is None:
+            # Without root, fsck.erofs otherwise applies this process's umask
+            # to every mode it extracts: /tmp would lose its world write bit.
+            command = [
+                "fsck.erofs",
+                "--preserve-perms",
+                f"--extract={extracted}",
+                image,
+            ]
+        else:
+            # As root of the namespace, it keeps owners and modes. The tree is
+            # moved into place there too, since its root may be owned by an
+            # id the worker can't move a directory of.
+            command = _in_private_userns(
+                [
+                    "sh",
+                    "-c",
+                    'fsck.erofs --preserve --extract="$1" "$2" && mv -T -- "$1" "$3"',
+                    "extract",
+                    extracted,
+                    image,
+                    directory,
+                ],
+                id_maps,
+                os.path.join(temporary, "ready"),
+            )
+        try:
             try:
-                # Without root, fsck.erofs otherwise applies this process's umask to
-                # every mode it extracts: /tmp would lose its world write bit.
                 result = subprocess.run(
-                    [
-                        "fsck.erofs",
-                        "--preserve-perms",
-                        f"--extract={extracted}",
-                        image,
-                    ],
+                    command,
                     capture_output=True,
                     text=True,
                     timeout=timeout_seconds,
@@ -689,7 +794,10 @@ def _extract_image_rootfs(image: str, timeout_seconds: float = 600) -> str:
                 raise SandboxCreationError(
                     f"Could not extract EROFS image {image!r}: {result.stderr}"
                 )
-            os.rename(extracted, directory)
+            if id_maps is None:
+                os.rename(extracted, directory)
+        finally:
+            _remove_tree(temporary, id_maps)
     return directory
 
 
@@ -701,6 +809,7 @@ def prepare(
     userns: Optional[UserNamespaceType] = None,
     image_mount_mode: Optional[ImageMountMode] = None,
     extract_timeout_seconds: float = 600,
+    layers_dir: Optional[str] = None,
 ) -> RootfsOverlay:
     """Create an overlayfs sandbox's overlay directories in its bundle, and
     return the RootfsOverlay that mounts its kernel overlay the way this
@@ -714,6 +823,9 @@ def prepare(
         image_mount_mode: How to mount the EROFS image. Detected if not given.
         extract_timeout_seconds: Timeout for extracting the image rootfs,
             in seconds. Defaults to 600; mount probes use 30.
+        layers_dir: Keep the overlay's layers on disk in this directory,
+            rather than on a small tmpfs in the bundle. Its ``upper/`` holds
+            every write to the rootfs.
 
     Returns:
         The sandbox's kernel overlay, ready to wrap its runsc command with.
@@ -722,8 +834,8 @@ def prepare(
         SandboxCreationError: If the bundle's path can't appear in overlayfs
             mount options, or this worker can't mount the kernel overlay.
     """
-    # The overlay's layers live in the tmpfs mounted here.
-    tmpfs_dir = os.path.join(bundle_dir, _TMPFS_DIRNAME)
+    # The overlay's layers live in the tmpfs mounted here, or in layers_dir.
+    tmpfs_dir = layers_dir or os.path.join(bundle_dir, _TMPFS_DIRNAME)
     if "," in tmpfs_dir or ":" in tmpfs_dir:
         raise SandboxCreationError(
             f"Can't mount an overlay's layers under {tmpfs_dir!r}, since "
@@ -736,13 +848,16 @@ def prepare(
         userns = UserNamespaceType.detect()
     if image_mount_mode is None:
         image_mount_mode = ImageMountMode.detect(userns)
-    if image_mount_mode is ImageMountMode.EXTRACTED:
-        image = _extract_image_rootfs(image, timeout_seconds=extract_timeout_seconds)
 
     # Only a private user namespace maps the worker's subordinate ids.
     id_maps = None
     if userns is UserNamespaceType.PRIVATE:
         id_maps = IdMaps.detect()
+
+    if image_mount_mode is ImageMountMode.EXTRACTED:
+        image = _extract_image_rootfs(
+            image, timeout_seconds=extract_timeout_seconds, id_maps=id_maps
+        )
 
     # The directories the tmpfs and the overlay get mounted on.
     os.makedirs(tmpfs_dir, exist_ok=True)
@@ -755,7 +870,47 @@ def prepare(
         id_maps=id_maps,
         mountpoint=mountpoint,
         tmpfs_dir=tmpfs_dir,
+        layers_on_disk=layers_dir is not None,
     )
+
+
+def remove_layers(layers_dir: str, timeout_seconds: float = 600) -> None:
+    """Remove an overlay's layers kept on disk (``prepare``'s ``layers_dir``),
+    or any other tree whose files the overlay's ids own, such as an image
+    extracted for them.
+
+    Those files are owned by the ids the overlay is mounted with, which only
+    a user namespace with those ids maps back to the worker, so it removes
+    them from one. It needs no RootfsOverlay, so a process that didn't make
+    the overlay, such as one reclaiming a dead owner's sandbox, can call it.
+
+    Args:
+        layers_dir: The directory.
+        timeout_seconds: How long the removal may take.
+    """
+    if not os.path.lexists(layers_dir):
+        return
+    command = ["rm", "-rf", "--", layers_dir]
+    if UserNamespaceType.detect() is UserNamespaceType.PRIVATE:
+        command = _in_private_userns(command, IdMaps.detect(), f"{layers_dir}.ready")
+    try:
+        subprocess.run(command, capture_output=True, timeout=timeout_seconds)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        logger.warning("Couldn't remove %s: %s", layers_dir, err)
+    shutil.rmtree(layers_dir, ignore_errors=True)
+
+
+def _remove_tree(path: str, id_maps: Optional[IdMaps]) -> None:
+    """Remove ``path``, from a user namespace with ``id_maps`` for what the
+    worker can't remove itself."""
+    shutil.rmtree(path, ignore_errors=True)
+    if id_maps is None or not os.path.lexists(path):
+        return
+    command = _in_private_userns(["rm", "-rf", "--", path], id_maps, f"{path}.ready")
+    try:
+        subprocess.run(command, capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        logger.warning("Couldn't remove %s: %s", path, err)
 
 
 def _is_host_userns() -> bool:
