@@ -2984,6 +2984,35 @@
     timeout: 1800
     script: python experimental/efa_nccl_multinode.py
 
+# Sends tensors between two GPUs on one EFA node through RDT's NIXL transport,
+# which uses libfabric there, and fails if any received byte is wrong. libfabric
+# before 2.6.0amzn1.0 (EFA installer before 1.50.0) reports such a read complete
+# before the CUDA copy has finished. torch-cu128 covers the CUDA 12 image and
+# torch-cu133 the CUDA 13 image. Manual: run it when bumping EFA_VERSION in
+# docker/base-extra/Dockerfile.
+- name: "rdt_efa_same_node_nixl_{{cluster}}_{{image}}"
+  python: "3.11"
+  group: core-daily-test
+  team: core
+  frequency: manual
+  working_dir: microbenchmark
+  matrix:
+    setup:
+      # g6_1x4: 1x g6.12xlarge (4x L4). p4d_1x8: 1x p4d.24xlarge (8x A100).
+      cluster: ["g6_1x4", "p4d_1x8"]
+      image: ["torch-cu128", "torch-cu133"]
+
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      type: "{{image}}"
+      post_build_script: byod_install_nixl.sh
+    cluster_compute: experimental/compute_efa_{{cluster}}_aws.yaml
+
+  run:
+    timeout: 1800
+    script: python experimental/rdt_efa_same_node_nixl.py
+
 # TODO(dayshah): Add multi-node benchmarks with actual hardware RDMA support
 # - name: rdt_GPU_multinode
 #   python: "3.10"
