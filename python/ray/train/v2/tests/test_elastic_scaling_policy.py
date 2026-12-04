@@ -211,14 +211,14 @@ def test_worker_group_placement_group_registration():
     placement_group.id.hex.return_value = "pg-1"
 
     policy.after_worker_group_start(worker_group)
-    mock_coordinator.register_placement_groups.remote.assert_called_once_with(
+    mock_coordinator.set_placement_groups.remote.assert_called_once_with(
         requester_id=policy._requester_id, placement_group_ids=["pg-1"]
     )
 
     # Unregistering sends no ids, never ``[None]``.
-    mock_coordinator.register_placement_groups.remote.reset_mock()
+    mock_coordinator.set_placement_groups.remote.reset_mock()
     policy.before_worker_group_shutdown(worker_group)
-    mock_coordinator.register_placement_groups.remote.assert_called_once_with(
+    mock_coordinator.set_placement_groups.remote.assert_called_once_with(
         requester_id=policy._requester_id, placement_group_ids=[]
     )
 
