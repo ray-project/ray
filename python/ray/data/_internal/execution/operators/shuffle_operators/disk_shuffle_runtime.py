@@ -34,7 +34,6 @@ import pyarrow as pa
 import ray
 from ray._private.authentication.authentication_constants import (
     AUTHORIZATION_HEADER_NAME,
-    RAY_AUTHORIZATION_HEADER_NAME,
     TOKEN_AUTH_ERROR_MESSAGE,
     TOKEN_AUTH_FIX_MESSAGE,
     TOKEN_INVALID_ERROR_MESSAGE,
@@ -577,8 +576,9 @@ def _make_flight_server(host: str, base_dir: str):
                     raise flight.FlightUnauthenticatedError(TOKEN_INVALID_ERROR_MESSAGE)
                 return
 
-            ray_auth_values = headers.get(RAY_AUTHORIZATION_HEADER_NAME, [])
-            if any(auth_values) or any(ray_auth_values):
+            # Auth off: like Ray's gRPC servers, refuse a call that carries a
+            # token so a token-mode client fails instead of fetching unchecked.
+            if any(auth_values):
                 raise flight.FlightUnauthenticatedError(TOKEN_AUTH_ERROR_MESSAGE)
 
     class _ShuffleFlightServer(flight.FlightServerBase):

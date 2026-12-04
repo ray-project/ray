@@ -494,27 +494,17 @@ def test_flight_token_auth_rejects_bad_token(shard_dir, token_auth, headers):
             _flight_fetch(ep, headers)
 
 
-@pytest.mark.parametrize(
-    "headers",
-    [
-        [(b"authorization", b"Bearer " + b"a" * 32)],
-        [(b"x-ray-authorization", b"Bearer " + b"a" * 32)],
-    ],
-    ids=["authorization", "x_ray_authorization"],
-)
-def test_flight_auth_disabled_rejects_auth_header(
-    shard_dir, token_auth_disabled, headers
-):
+def test_flight_auth_disabled_rejects_auth_header(shard_dir, token_auth_disabled):
     # With token auth off, the server rejects a fetch that carries an auth
-    # header, like Ray's HTTP token middleware, so a token-mode client fails
-    # instead of fetching from a server that doesn't check its token.
+    # header, like Ray's gRPC servers, so a token-mode client fails instead
+    # of fetching from a server that doesn't check its token.
     import pyarrow.flight as flight
 
     with _running_flight_server(shard_dir) as ep:
         with pytest.raises(
             flight.FlightUnauthenticatedError, match="token authentication disabled"
         ):
-            _flight_fetch(ep, headers)
+            _flight_fetch(ep, [(b"authorization", b"Bearer " + b"a" * 32)])
 
 
 def test_flight_auth_disabled_serves_without_header(shard_dir, token_auth_disabled):
