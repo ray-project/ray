@@ -33,6 +33,7 @@ from ray.data._internal.execution.interfaces import (
 from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     MetadataOpTask,
+    TaskPullRequest,
 )
 from ray.data._internal.execution.metadata_fetcher import (
     InlineMetadataFetcher,
@@ -47,12 +48,15 @@ from ray.data._internal.execution.operators.map_transformer import (
     MapTransformer,
 )
 from ray.data._internal.execution.ranker import DefaultRanker
-from ray.data._internal.execution.resource_manager import ResourceManager
+from ray.data._internal.execution.resource_manager import (
+    ResourceManager,
+)
 from ray.data._internal.execution.streaming_executor import (
     StreamingExecutor,
     _debug_dump_topology,
 )
 from ray.data._internal.execution.streaming_executor_state import (
+    CompletedTasks,
     OpBufferQueue,
     OpState,
     OutputBackpressureGuard,
@@ -76,7 +80,10 @@ from ray.data.block import BlockAccessor, BlockMetadataWithSchema, TaskExecWorke
 from ray.data.context import EXECUTION_CALLBACKS_ENV_VAR, DataContext
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import noop_counter
-from ray.data.tests.util import fetcher_has_pending_work
+from ray.data.tests.util import (
+    emit_and_fire_done_callbacks,
+    fetcher_has_pending_work,
+)
 from ray.exceptions import GetTimeoutError, ObjectLostError
 
 
@@ -216,7 +223,7 @@ def _process_completed_tasks_threaded(
         while fetcher_has_pending_work(fetcher):
             if time.time() >= deadline:
                 raise TimeoutError("threaded metadata fetch did not finish within 30s")
-            fetcher.emit_ready_and_fire_done_callbacks()
+            emit_and_fire_done_callbacks(fetcher)
             time.sleep(0.005)
         return result
     finally:
@@ -226,7 +233,7 @@ def _process_completed_tasks_threaded(
 def test_process_completed_tasks_threaded(ray_start_regular_shared):
     """End-to-end check of the threaded mode through ``process_completed_tasks``:
     pulled pairs are deferred, fetched on the background thread, and emitted
-    (per-op order) by ``emit_ready_and_fire_done_callbacks`` — yielding the same outputs as the
+    (per-op order) by ``emit_ready`` / ``fire_done_callbacks`` — yielding the same outputs as the
     inline mode."""
     inputs = make_ref_bundles([[x] for x in range(20)])
     o1 = InputDataBuffer(DataContext.get_current(), inputs)
@@ -669,6 +676,265 @@ def test_process_completed_tasks_unblocks_when_non_resource_budget_policy_zeros_
     assert o2._task_output_backpressure_policy is None
 
 
+class _OutputBudgetPolicy:
+    """Backpressure policy that applies per-operator output budgets set by the test."""
+
+    name = "OutputBudget"
+
+    def __init__(self, budgets: dict):
+        self.budgets = budgets
+
+    def can_add_input(self, op):
+        return True
+
+    def max_task_output_bytes_to_read(self, op):
+        return self.budgets.get(op)
+
+
+@ray.remote(num_returns="streaming")
+def _never_yields():
+    time.sleep(999)
+    yield
+
+
+def _make_two_op_topology():
+    o1 = InputDataBuffer(DataContext.get_current(), make_ref_bundles([[0]]))
+    o2 = MapOperator.create(
+        make_map_transformer(lambda block: block),
+        o1,
+        DataContext.get_current(),
+        name="O2",
+    )
+    o3 = MapOperator.create(
+        make_map_transformer(lambda block: block),
+        o2,
+        DataContext.get_current(),
+        name="O3",
+    )
+    topo = build_streaming_topology(o3, ExecutionOptions(), noop_counter())
+    return topo, o2, o3
+
+
+def _make_ready_data_task(block_nbytes, outputs, raise_exception=None) -> DataOpTask:
+    streaming_gen = create_stub_streaming_gen(
+        block_nbytes=block_nbytes, raise_exception=raise_exception
+    )
+    ray.wait([streaming_gen], fetch_local=False)
+    return DataOpTask(
+        0,
+        streaming_gen,
+        BlockRefCounter(),
+        "test_op",
+        output_ready_callback=outputs.append,
+    )
+
+
+def _process_completed_tasks_with_wait_spy(topo, policy, guard=None):
+    """Run one inline ``process_completed_tasks`` call on a topology from
+    ``_make_two_op_topology``. Return the waitables passed to each ``ray.wait``
+    call and whether the call was idle."""
+    fake_ray = MagicMock(wraps=ray)
+    with patch("ray.data._internal.execution.streaming_executor_state.ray", fake_ray):
+        completed = _process_completed_tasks_sync(
+            topo, [policy], 0, guard or _make_disabled_guard()
+        )
+    waited_on = [list(call.args[0]) for call in fake_ray.wait.call_args_list]
+    return waited_on, completed.idle
+
+
+def test_process_completed_tasks_is_idle_when_all_tasks_output_backpressured(
+    ray_start_regular_shared,
+):
+    topo, o2, _ = _make_two_op_topology()
+    outputs = []
+    task = _make_ready_data_task([MiB], outputs)
+    o2.get_active_tasks = MagicMock(return_value=[task])
+
+    waited_on, idle = _process_completed_tasks_with_wait_spy(
+        topo, _OutputBudgetPolicy({o2: 0})
+    )
+
+    assert waited_on == []
+    assert idle
+    assert outputs == []
+    assert task._start_output_backpressure_s is not None
+
+
+def test_process_completed_tasks_resumes_output_backpressured_task(
+    ray_start_regular_shared,
+):
+    topo, o2, _ = _make_two_op_topology()
+    outputs = []
+    task = _make_ready_data_task([1 * MiB, 2 * MiB, 3 * MiB], outputs)
+    o2.get_active_tasks = MagicMock(
+        side_effect=lambda: [] if task.has_finished else [task]
+    )
+    policy = _OutputBudgetPolicy({o2: 0})
+
+    for _ in range(3):
+        _process_completed_tasks_with_wait_spy(topo, policy)
+    assert outputs == []
+
+    policy.budgets.clear()
+    for _ in range(100):
+        if task.has_finished:
+            break
+        waited_on, idle = _process_completed_tasks_with_wait_spy(topo, policy)
+        assert waited_on == [[task.get_waitable()]]
+        assert not idle
+
+    assert task.has_finished
+    assert [bundle.size_bytes() for bundle in outputs] == pytest.approx(
+        [1 * MiB, 2 * MiB, 3 * MiB], rel=0.1
+    )
+    assert task._total_output_backpressure_s > 0
+
+
+def test_process_completed_tasks_waits_only_on_readable_tasks(
+    ray_start_regular_shared,
+):
+    topo, o2, o3 = _make_two_op_topology()
+    blocked_outputs = []
+    blocked = _make_ready_data_task([MiB], blocked_outputs)
+    running = DataOpTask(0, _never_yields.remote(), BlockRefCounter(), "test_op")
+    o2.get_active_tasks = MagicMock(return_value=[blocked])
+    o3.get_active_tasks = MagicMock(return_value=[running])
+
+    try:
+        waited_on, idle = _process_completed_tasks_with_wait_spy(
+            topo, _OutputBudgetPolicy({o2: 0})
+        )
+    finally:
+        ray.cancel(running.get_waitable(), force=True)
+
+    assert waited_on == [[running.get_waitable()]]
+    assert not idle
+    assert blocked_outputs == []
+    assert blocked._start_output_backpressure_s is not None
+
+
+def test_process_completed_tasks_waits_on_tasks_released_by_guard(
+    ray_start_regular_shared,
+):
+    topo, o2, _ = _make_two_op_topology()
+    outputs = []
+    task = _make_ready_data_task([MiB], outputs)
+    o2.get_active_tasks = MagicMock(return_value=[task])
+    guard = _make_disabled_guard()
+    guard.should_unblock.return_value = True
+
+    waited_on, idle = _process_completed_tasks_with_wait_spy(
+        topo, _OutputBudgetPolicy({o2: 0}), guard=guard
+    )
+
+    assert waited_on == [[task.get_waitable()]]
+    assert not idle
+    assert len(outputs) == 1
+
+
+def test_process_completed_tasks_waits_on_metadata_tasks_of_backpressured_ops(
+    ray_start_regular_shared,
+):
+    topo, o2, _ = _make_two_op_topology()
+    task_done_callback = MagicMock()
+    task = MetadataOpTask(0, ray.put("done"), task_done_callback)
+    o2.get_active_tasks = MagicMock(return_value=[task])
+
+    waited_on, idle = _process_completed_tasks_with_wait_spy(
+        topo, _OutputBudgetPolicy({o2: 0})
+    )
+
+    assert waited_on == [[task.get_waitable()]]
+    assert not idle
+    task_done_callback.assert_called_once()
+
+
+def test_process_completed_tasks_raises_failure_once_output_budget_frees(
+    ray_start_regular_shared,
+):
+    topo, o2, _ = _make_two_op_topology()
+    task = _make_ready_data_task([], [], raise_exception=ValueError("boom"))
+    o2.get_active_tasks = MagicMock(return_value=[task])
+    policy = _OutputBudgetPolicy({o2: 0})
+
+    _, idle = _process_completed_tasks_with_wait_spy(topo, policy)
+    assert idle
+
+    policy.budgets.clear()
+    with pytest.raises(ValueError, match="boom"):
+        _process_completed_tasks_with_wait_spy(topo, policy)
+
+
+@pytest.mark.parametrize("consumer_action", ["pop", "start_waiting"])
+def test_get_output_blocking_sets_scheduler_wakeup(
+    consumer_action, ray_start_regular_shared
+):
+    topo, _, o3 = _make_two_op_topology()
+    output_state = topo[o3]
+    if consumer_action == "pop":
+        output_state.add_output(make_ref_bundle(0))
+    wakeup = threading.Event()
+
+    def consume():
+        try:
+            output_state.get_output_blocking(None, wakeup)
+        except StopIteration:
+            pass
+
+    consumer = threading.Thread(target=consume)
+    consumer.start()
+    assert wakeup.wait(timeout=10)
+    output_state.mark_finished()
+    consumer.join(timeout=10)
+    assert not consumer.is_alive()
+
+
+@pytest.mark.parametrize(
+    "previous_bytes,reported_bytes,expect_wakeup",
+    [(100, 50, True), (100, 0, True), (100, 100, False), (50, 100, False)],
+)
+def test_set_external_consumer_bytes_wakes_only_when_bytes_drop(
+    previous_bytes, reported_bytes, expect_wakeup
+):
+    resource_manager = MagicMock()
+    resource_manager.get_external_consumer_bytes.return_value = previous_bytes
+    executor = MagicMock(
+        _resource_manager=resource_manager, _scheduler_wakeup=threading.Event()
+    )
+
+    StreamingExecutor.set_external_consumer_bytes(executor, reported_bytes)
+
+    resource_manager.set_external_consumer_bytes.assert_called_once_with(reported_bytes)
+    assert executor._scheduler_wakeup.is_set() == expect_wakeup
+
+
+@pytest.mark.parametrize(
+    "idle,num_dispatched,shutdown,has_output,expected",
+    [
+        (True, 0, False, False, True),
+        (False, 0, False, False, False),
+        (True, 1, False, False, False),
+        (True, 0, True, False, False),
+        (True, 0, False, True, False),
+    ],
+    ids=["waits", "waited_on_or_read_tasks", "dispatched", "shutdown", "output"],
+)
+def test_made_no_progress(
+    idle, num_dispatched, shutdown, has_output, expected, ray_start_regular_shared
+):
+    topo, o2, _ = _make_two_op_topology()
+    for op in topo:
+        op.has_next = MagicMock(return_value=False)
+    o2.has_next = MagicMock(return_value=has_output)
+    executor = MagicMock(_shutdown=shutdown)
+    completed = CompletedTasks(num_errored_blocks=0, idle=idle)
+
+    made_no_progress = StreamingExecutor._made_no_progress(
+        executor, topo, completed, num_dispatched
+    )
+    assert made_no_progress == expected
+
+
 def test_summary_str_backpressure_policies(ray_start_regular_shared):
     """Test that summary_str correctly displays backpressure policy names."""
     opts = ExecutionOptions()
@@ -816,13 +1082,13 @@ def test_select_ops_to_run(ray_start_regular_shared):
 def test_dispatch_next_task(ray_start_regular_shared):
     inputs = make_ref_bundles([[x] for x in range(20)])
     o1 = InputDataBuffer(DataContext.get_current(), inputs)
-    o1_state = OpState(o1, [])
+    o1_state = OpState(o1, [], index=0)
     o2 = MapOperator.create(
         make_map_transformer(lambda block: [b * -1 for b in block]),
         o1,
         DataContext.get_current(),
     )
-    op_state = OpState(o2, [o1_state.output_queue])
+    op_state = OpState(o2, [o1_state.output_queue], index=1)
 
     # TODO: test multiple inqueues with the union operator.
     ref1 = make_ref_bundle("dummy1")
@@ -979,7 +1245,9 @@ class GetOutputBlockingTest(unittest.TestCase):
         assert state.num_waiting_consumers == 0
 
         # Consumer blocks — counter should be 1.
-        t = threading.Thread(target=state.get_output_blocking, args=(None,))
+        t = threading.Thread(
+            target=state.get_output_blocking, args=(None, threading.Event())
+        )
         t.start()
         wait_for_condition(lambda: state.num_waiting_consumers == 1)
 
@@ -992,7 +1260,7 @@ class GetOutputBlockingTest(unittest.TestCase):
         # Counter is decremented after StopIteration.
         def get_until_stop():
             with pytest.raises(StopIteration):
-                state.get_output_blocking(None)
+                state.get_output_blocking(None, threading.Event())
 
         t2 = threading.Thread(target=get_until_stop)
         t2.start()
@@ -1012,7 +1280,7 @@ class GetOutputBlockingTest(unittest.TestCase):
 
         def blocking_consumer():
             try:
-                state.get_output_blocking(None)
+                state.get_output_blocking(None, threading.Event())
             except StopIteration:
                 pass
 
@@ -1339,10 +1607,7 @@ def test_create_topology_metadata():
     )
 
     # Call the _dump_dag_structure method
-    op_to_id = {
-        op: executor._get_operator_id(op, i)
-        for i, op in enumerate(executor._topology.keys())
-    }
+    op_to_id = {op: state.op_tag() for op, state in executor._topology.items()}
     topology_metadata = TopologyMetadata.create_topology_metadata(o3, op_to_id)
 
     # Verify the structure of the returned dictionary
@@ -1404,10 +1669,7 @@ def test_create_topology_metadata_with_sub_stages():
     )
 
     # Get the DAG structure
-    op_to_id = {
-        op: executor._get_operator_id(op, i)
-        for i, op in enumerate(executor._topology.keys())
-    }
+    op_to_id = {op: state.op_tag() for op, state in executor._topology.items()}
     topology_metadata = TopologyMetadata.create_topology_metadata(o2, op_to_id)
 
     # Find the operator with sub-stages (appears as "Map" in the structure)
@@ -1520,7 +1782,10 @@ class TestDataOpTask:
         bytes_read = 0
         while not data_op_task.has_finished:
             ray.wait([streaming_gen], fetch_local=False)
-            nbytes_read = data_op_task.on_data_ready(None, InlineMetadataFetcher())
+            nbytes_read = data_op_task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(),
+                metadata_fetcher=InlineMetadataFetcher(),
+            ).bytes_read
             bytes_read += nbytes_read
 
         assert bytes_read == pytest.approx(128 * MiB)
@@ -1542,7 +1807,10 @@ class TestDataOpTask:
         bytes_read = 0
         while not data_op_task.has_finished:
             ray.wait([streaming_gen], fetch_local=False)
-            nbytes_read = data_op_task.on_data_ready(None, InlineMetadataFetcher())
+            nbytes_read = data_op_task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(),
+                metadata_fetcher=InlineMetadataFetcher(),
+            ).bytes_read
             bytes_read += nbytes_read
 
         assert bytes_read == pytest.approx(256 * MiB)
@@ -1573,7 +1841,10 @@ class TestDataOpTask:
         with pytest.raises(AssertionError, match="Block generation failed"):
             while not data_op_task.has_finished:
                 ray.wait([streaming_gen], fetch_local=False)
-                data_op_task.on_data_ready(None, InlineMetadataFetcher())
+                data_op_task.on_data_ready(
+                    max_to_read=TaskPullRequest.inf(),
+                    metadata_fetcher=InlineMetadataFetcher(),
+                )
 
     @pytest.mark.parametrize(
         "lineage_task_id", [None, "seed:0"], ids=["untracked", "tracked"]
@@ -1604,7 +1875,10 @@ class TestDataOpTask:
         with pytest.raises(ObjectLostError):
             while not data_op_task.has_finished:
                 ray.wait([streaming_gen], fetch_local=False)
-                data_op_task.on_data_ready(None, InlineMetadataFetcher())
+                data_op_task.on_data_ready(
+                    max_to_read=TaskPullRequest.inf(),
+                    metadata_fetcher=InlineMetadataFetcher(),
+                )
 
         if data_op_task.is_lineage_tracked:
             assert not data_op_task.has_finished
@@ -1662,7 +1936,12 @@ class TestDataOpTask:
                     "in_data_ready_get_object_size",
                     lambda task: None,
                 )
-                assert task.on_data_ready(None, fetcher) == 0
+                assert (
+                    task.on_data_ready(
+                        max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+                    ).bytes_read
+                    == 0
+                )
 
             assert streaming_gen._stream_exhausted()
             assert not task.pending_block_ref.is_nil()
@@ -1676,16 +1955,32 @@ class TestDataOpTask:
 
         # A zero read budget should count as output backpressure only when
         # there is still unread or pending output.
-        assert task.on_data_ready(0, fetcher) == 0
+        assert (
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.zero(), metadata_fetcher=fetcher
+            ).bytes_read
+            == 0
+        )
         clock[0] += 10
 
         if scenario == "terminal":
             # Give the task budget to observe EOF and finish.
-            assert task.on_data_ready(1, fetcher) == 0
+            assert (
+                task.on_data_ready(
+                    max_to_read=TaskPullRequest(bytes_to_read=1, blocks_to_read=1),
+                    metadata_fetcher=fetcher,
+                ).bytes_read
+                == 0
+            )
             assert task.has_finished
         else:
             # Resume consuming the unread/pending output.
-            assert task.on_data_ready(None, fetcher) > 0
+            assert (
+                task.on_data_ready(
+                    max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+                ).bytes_read
+                > 0
+            )
 
         expected_backpressure_s = 0 if scenario == "terminal" else 10
         assert task._total_output_backpressure_s == expected_backpressure_s
@@ -1721,7 +2016,7 @@ class TestDataOpTask:
 
         ray.wait([streaming_gen], fetch_local=False)
         fetcher = ThreadedMetadataFetcher()
-        task.on_data_ready(None, fetcher)
+        task.on_data_ready(max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher)
 
         # The pair was deferred: no emit yet, _last_block_meta still None.
         assert outputs == []
@@ -1733,7 +2028,7 @@ class TestDataOpTask:
         with fetcher._results_lock:
             for d, meta_bytes in zip(deferred, ray.get([d.meta_ref for d in deferred])):
                 fetcher._results[d.meta_ref] = meta_bytes
-        fetcher.emit_ready_and_fire_done_callbacks()
+        emit_and_fire_done_callbacks(fetcher)
         assert len(outputs) == len(deferred)
         assert task._last_block_meta is not None
 
@@ -1777,14 +2072,16 @@ class TestDataOpTask:
             deadline = time.time() + 30
             for op_key, task in (("a", task_a), ("b", task_b)):
                 while not task.is_drained() and time.time() < deadline:
-                    task.on_data_ready(None, fetcher)
+                    task.on_data_ready(
+                        max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+                    )
                     time.sleep(0.01)
                 fetcher.submit(op_key, [task])
             assert task_a.is_drained() and task_b.is_drained()
 
             deadline = time.time() + 30
             while len(outputs) < 4 and time.time() < deadline:
-                fetcher.emit_ready_and_fire_done_callbacks()
+                emit_and_fire_done_callbacks(fetcher)
                 time.sleep(0.01)
         finally:
             fetcher.stop()
@@ -1823,7 +2120,9 @@ class TestDataOpTask:
         fetcher = ThreadedMetadataFetcher()
         deadline = time.time() + 30
         while not task.is_drained() and time.time() < deadline:
-            task.on_data_ready(None, fetcher)
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+            )
             time.sleep(0.01)
         deferred = list(fetcher._pending_deferred)
         assert len(deferred) == 2
@@ -1834,14 +2133,14 @@ class TestDataOpTask:
         # Only the LATER pair's metadata is available: it must be held.
         with fetcher._results_lock:
             fetcher._results[second.meta_ref] = meta_bytes_second
-        fetcher.emit_ready_and_fire_done_callbacks()
+        emit_and_fire_done_callbacks(fetcher)
         assert outputs == []
         assert not task.has_finished
 
         # Once the EARLIER pair's metadata arrives, both emit, in yield order.
         with fetcher._results_lock:
             fetcher._results[first.meta_ref] = meta_bytes_first
-        fetcher.emit_ready_and_fire_done_callbacks()
+        emit_and_fire_done_callbacks(fetcher)
         assert [b.size_bytes() for b in outputs] == [108, 208]
         assert task.has_finished
 
@@ -1868,7 +2167,9 @@ class TestDataOpTask:
         fetcher = ThreadedMetadataFetcher()
         deadline = time.time() + 30
         while not task.is_drained() and time.time() < deadline:
-            task.on_data_ready(None, fetcher)
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+            )
             time.sleep(0.01)
         deferred = list(fetcher._pending_deferred)
         assert len(deferred) == 2
@@ -1881,10 +2182,11 @@ class TestDataOpTask:
             fetcher._results[first.meta_ref] = good_bytes
             fetcher._results[second.meta_ref] = boom
 
-        failures = fetcher.emit_ready_and_fire_done_callbacks()
+        failures = emit_and_fire_done_callbacks(fetcher)
 
-        # The error is surfaced (not raised), tagged with the operator name.
-        assert failures == [("Map(fn)", boom)]
+        # The error is surfaced (not raised), tagged with its task.
+        assert failures == [(task, boom)]
+        assert task.operator_name == "Map(fn)"
         # The good block still emitted; the failed one was dropped.
         assert len(outputs) == 1
         assert outputs[0].size_bytes() == 108
@@ -1895,7 +2197,7 @@ class TestDataOpTask:
 
     def test_threaded_marks_drained_task_finished(self, ray_start_regular_shared):
         """A drained task registered via ``submit`` is NOT finished until
-        ``emit_ready_and_fire_done_callbacks`` has emitted all of its pairs;
+        ``emit_ready`` / ``fire_done_callbacks`` has emitted all of its pairs;
         then the done-callback fires exactly once and the task is FINISHED."""
         gen = create_stub_streaming_gen(block_nbytes=[100])
         done: list = []
@@ -1913,20 +2215,22 @@ class TestDataOpTask:
         try:
             deadline = time.time() + 30
             while not task.is_drained() and time.time() < deadline:
-                task.on_data_ready(None, fetcher)
+                task.on_data_ready(
+                    max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+                )
                 time.sleep(0.01)
             assert task.is_drained()
 
             fetcher.submit("op", [task])
             # Completion is postponed: the done-callback only fires from
-            # emit_ready_and_fire_done_callbacks on this thread, so the task
+            # emit_ready / fire_done_callbacks on this thread, so the task
             # can't be finished yet.
             assert not task.has_finished
             assert done == []
 
             deadline = time.time() + 30
             while fetcher_has_pending_work(fetcher) and time.time() < deadline:
-                fetcher.emit_ready_and_fire_done_callbacks()
+                emit_and_fire_done_callbacks(fetcher)
                 time.sleep(0.01)
         finally:
             fetcher.stop()
@@ -1934,7 +2238,7 @@ class TestDataOpTask:
         assert task.has_finished
         assert len(done) == 1
         # The task was deregistered; a later call must not re-fire.
-        fetcher.emit_ready_and_fire_done_callbacks()
+        emit_and_fire_done_callbacks(fetcher)
         assert len(done) == 1
 
     def test_threaded_fetch_falls_back_to_per_ref_get(self):
@@ -1995,7 +2299,9 @@ class TestDataOpTask:
         deadline = time.time() + 30
         bytes_read = 0
         while task.pending_meta_ref.is_nil() and time.time() < deadline:
-            bytes_read += task.on_data_ready(None, fetcher)
+            bytes_read += task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+            ).bytes_read
             time.sleep(0.01)
         assert not task.pending_block_ref.is_nil()
         assert bytes_read == 0
@@ -2007,7 +2313,9 @@ class TestDataOpTask:
         stage["n"] = 2
         deadline = time.time() + 30
         while not task.is_drained() and time.time() < deadline:
-            bytes_read += task.on_data_ready(None, fetcher)
+            bytes_read += task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+            ).bytes_read
             time.sleep(0.01)
         assert bytes_read == 108
         assert len(fetcher._pending_deferred) == 1
@@ -2043,7 +2351,9 @@ class TestDataOpTask:
 
         deadline = time.time() + 30
         while not task.is_drained() and time.time() < deadline:
-            task.on_data_ready(None, fetcher)
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+            )
             time.sleep(0.01)
 
         # The size-less pair was consumed (size 0, not None) and deferred
@@ -2096,7 +2406,12 @@ class TestDataOpTask:
 
         # 1st call: fetcher reports not-ready -> nothing charged, not finished,
         # the pair's refs are retained for a retry.
-        assert task.on_data_ready(None, fake) == 0
+        assert (
+            task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fake
+            ).bytes_read
+            == 0
+        )
         assert emits == [] and done == [] and not task.has_finished
         assert not task._pending_block_ref.is_nil()
 
@@ -2106,7 +2421,9 @@ class TestDataOpTask:
         deadline = time.time() + 30
         while not task.has_finished and time.time() < deadline:
             ray.wait([gen], fetch_local=False)
-            bytes_read += task.on_data_ready(None, fake)
+            bytes_read += task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(), metadata_fetcher=fake
+            ).bytes_read
         assert bytes_read == 4096
         assert len(emits) == 1
         assert len(done) == 1
@@ -2167,7 +2484,10 @@ class TestDataOpTask:
         bytes_read = 0
         while not data_op_task.has_finished:
             ray.wait([streaming_gen], fetch_local=False)
-            bytes_read += data_op_task.on_data_ready(None, InlineMetadataFetcher())
+            bytes_read += data_op_task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(),
+                metadata_fetcher=InlineMetadataFetcher(),
+            ).bytes_read
 
         # Ensure that we read the expected amount of data. Since the streaming generator
         # yields a single 128 MiB block, we should read 128 MiB.
@@ -2197,7 +2517,9 @@ class TestDataOpTask:
         cluster.remove_node(worker_node)
 
         # The block shouldn't be available anymore, so we shouldn't read any data.
-        bytes_read = data_op_task.on_data_ready(None, InlineMetadataFetcher())
+        bytes_read = data_op_task.on_data_ready(
+            max_to_read=TaskPullRequest.inf(), metadata_fetcher=InlineMetadataFetcher()
+        ).bytes_read
         assert bytes_read == 0
 
         # Re-add the worker node, and run the task to completion.
@@ -2205,7 +2527,10 @@ class TestDataOpTask:
         cluster.wait_for_nodes()
         while not data_op_task.has_finished:
             ray.wait([streaming_gen], fetch_local=False)
-            bytes_read += data_op_task.on_data_ready(None, InlineMetadataFetcher())
+            bytes_read += data_op_task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(),
+                metadata_fetcher=InlineMetadataFetcher(),
+            ).bytes_read
 
         # We should now be able to read the 128 MiB block.
         assert bytes_read == pytest.approx(128 * MiB)
@@ -2216,7 +2541,7 @@ class TestDataOpTask:
     ):
         """Test that DataOpTask tracks output backpressure time correctly.
 
-        Output backpressure occurs when max_bytes_to_read=0, meaning the
+        Output backpressure occurs when the pull budget is zero, meaning the
         downstream can't consume more data. The task should track the total
         time spent in this state and report it via TaskExecDriverStats.
         """
@@ -2247,20 +2572,30 @@ class TestDataOpTask:
         # 1st backpressure period: 2.5s
         clock = 1.0
         mock_perf_counter.return_value = clock
-        assert data_op_task.on_data_ready(0, InlineMetadataFetcher()) == 0
+        assert (
+            data_op_task.on_data_ready(
+                max_to_read=TaskPullRequest.zero(),
+                metadata_fetcher=InlineMetadataFetcher(),
+            ).bytes_read
+            == 0
+        )
 
         clock = 3.5
         mock_perf_counter.return_value = clock
 
         # Resume: ends 1st BP period (2.5s), reads block 1 (limited to 1 byte
         # so it reads exactly one block and stops)
-        data_op_task.on_data_ready(None, InlineMetadataFetcher())
+        data_op_task.on_data_ready(
+            max_to_read=TaskPullRequest.inf(), metadata_fetcher=InlineMetadataFetcher()
+        )
         assert not data_op_task.has_finished
 
         # 2nd backpressure period: 1.5s
         clock = 5.0
         mock_perf_counter.return_value = clock
-        data_op_task.on_data_ready(0, InlineMetadataFetcher())
+        data_op_task.on_data_ready(
+            max_to_read=TaskPullRequest.zero(), metadata_fetcher=InlineMetadataFetcher()
+        )
 
         clock = 6.5
         mock_perf_counter.return_value = clock
@@ -2268,7 +2603,10 @@ class TestDataOpTask:
         # Drain to completion
         while not data_op_task.has_finished:
             ray.wait([streaming_gen], fetch_local=False)
-            data_op_task.on_data_ready(None, InlineMetadataFetcher())
+            data_op_task.on_data_ready(
+                max_to_read=TaskPullRequest.inf(),
+                metadata_fetcher=InlineMetadataFetcher(),
+            )
 
         # Verify stats were captured
         assert captured_stats["exc"] is None

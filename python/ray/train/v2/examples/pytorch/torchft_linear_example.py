@@ -17,8 +17,7 @@ from torchft.checkpointing.pg_transport import PGTransport
 
 import ray.train
 from ray.train import RunConfig, ScalingConfig
-from ray.train.torch import TorchTrainer
-from ray.train.v2.torch.torchft_config import TorchftConfig
+from ray.train.torch import TorchftConfig, TorchTrainer
 
 
 class LinearDataset(torch.utils.data.Dataset):
@@ -188,8 +187,8 @@ def train_torchft(num_workers=2, num_steps=100, storage_path=None):
     )
     result = trainer.fit()
 
-    print(result.metrics)
-    return result.metrics
+    print(result.latest_checkpoint_metrics)
+    return result.latest_checkpoint_metrics
 
 
 if __name__ == "__main__":

@@ -50,7 +50,7 @@ def test_actor_pool_scaling():
         spec=_ActorPool,
         min_size=MagicMock(return_value=5),
         max_size=MagicMock(return_value=15),
-        current_size=MagicMock(return_value=10),
+        total_size=MagicMock(return_value=10),
         serving_size=MagicMock(return_value=10),
         num_active_actors=MagicMock(return_value=10),
         num_running_actors=MagicMock(return_value=10),
@@ -80,6 +80,7 @@ def test_actor_pool_scaling():
     op_state = OpState(
         op,
         inqueues=[MagicMock(__len__=MagicMock(return_value=10), num_blocks=10)],
+        index=0,
     )
     op_state._scheduling_status = MagicMock(under_resource_limits=True)
 
@@ -369,7 +370,7 @@ def autoscaler_max_upscaling_delta_setup():
         spec=_ActorPool,
         min_size=MagicMock(return_value=5),
         max_size=MagicMock(return_value=20),
-        current_size=MagicMock(return_value=10),
+        total_size=MagicMock(return_value=10),
         serving_size=MagicMock(return_value=10),
         get_current_size=MagicMock(return_value=10),
         num_pending_actors=MagicMock(return_value=0),
