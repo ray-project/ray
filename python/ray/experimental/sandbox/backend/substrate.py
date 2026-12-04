@@ -21,32 +21,20 @@ Configuration, from the environment of the process that runs the backend:
 
 * ``RAY_SUBSTRATE_ENDPOINT``: ate-env-api ``host:port``; default
   ``ate-env-api.ate-env.svc:7777``.
-* ``RAY_SUBSTRATE_AUTH_TOKEN_FILE``, ``RAY_SUBSTRATE_AUTH_TOKEN`` or
-  ``SUBSTRATE_ENV_AUTH_TOKEN``: bearer token; the first one set wins.
-  Surrounding whitespace (a Secret's trailing newline) is stripped.
+* ``RAY_SUBSTRATE_AUTH_TOKEN_FILE`` or ``RAY_SUBSTRATE_AUTH_TOKEN``: bearer
+  token; the file wins. Surrounding whitespace (a Secret's trailing newline)
+  is stripped, and a blank value counts as unset.
 * ``RAY_SUBSTRATE_ATESPACE``: atespace of the environments; default ``ate-env``.
-* ``RAY_SUBSTRATE_TEMPLATE``: base template when no per-domain one applies.
-* ``RAY_SUBSTRATE_TEMPLATE_BY_DOMAIN``: per-domain templates, such as
-  ``0-65:c3-template,66-120:n2d-template`` (domains named ``d<k>``).
-* ``NODE_NAME``: Kubernetes node of this pod (downward API ``spec.nodeName``).
-* ``RAY_SUBSTRATE_DOMAIN_BY_NODE``: node to placement domain map: inline
-  ``node-a=d0,node-b=d1``, a JSON object, or ``@/path`` to a file holding
-  either. ``RAY_SUBSTRATE_DOMAIN_BY_NODE_FILE`` takes the path directly.
-* ``RAY_SUBSTRATE_DOMAIN``: placement domain for every create of this process.
-* ``RAY_SUBSTRATE_WORKER_SELECTOR``: worker selector, ``k=v,k2=v2`` or JSON;
-  overrides the domain settings.
-* ``RAY_SUBSTRATE_RESTORE_MODE``: ``copy`` (default) or ``resume``: what
-  ``restore`` does when the call doesn't say (see below).
+* ``RAY_SUBSTRATE_TEMPLATE``: template of the environments this process
+  creates; unset, the server's default template.
+* ``RAY_SUBSTRATE_WORKER_SELECTOR``: worker selector of the environments this
+  process creates and copies, ``k=v,k2=v2`` or JSON; unset, none.
 * ``RAY_SUBSTRATE_SUSPEND_MODE``: ``local`` (default) or ``durable``.
 * ``RAY_SUBSTRATE_RPC_TIMEOUT_S``: deadline of a control call (create,
   suspend, delete, status, files) that has no timeout of its own; default 300.
   ``exec`` without ``timeout`` has no deadline, as on gVisor.
-* ``RAY_SUBSTRATE_ID_PREFIX``: environment id prefix; default ``rsb``.
 
-For tests, ``RAY_SUBSTRATE_CLIENT_FACTORY`` names a callable, as
-``package.module:attr`` or ``/path/to/file.py:attr``, that takes the settings
-and returns a client to use instead of ``ate_env_rl.Client``. It is a test
-hook, not a supported setting.
+Environment ids start with ``rsb-``.
 
 Processes: the backend's state is per process (one event loop thread, one
 gRPC channel per endpoint). A grpc.aio channel doesn't survive ``os.fork()``,
@@ -54,12 +42,13 @@ so don't use the backend before forking: in the child of a process that had
 made calls, every call raises ``SandboxError`` (instead of crashing or
 hanging). A child forked before any call, or a spawned process, works.
 
-Placement: a create carries the worker selector ``{"ate-env/domain": dK}``,
-where dK is the domain of ``NODE_NAME`` in the node map, so the sandbox runs
-on the node of the Ray worker that asked for it. A map without this node is a
-``SandboxCreationError``. With no map and no override there is no selector.
-Copies that ``restore`` makes get the restoring worker's selector; they keep
-the checkpoint's template, so restore on nodes of the same CPU family.
+Placement: a create carries ``RAY_SUBSTRATE_WORKER_SELECTOR`` and
+``RAY_SUBSTRATE_TEMPLATE``, when set. A deployment that wants each sandbox on
+the node of the Ray worker that asks for it sets the worker's selector to
+that node's placement domain (for example ``ate-env/domain=d3``), and the
+template of that node's CPU family. Copies that ``restore`` makes get the
+restoring worker's selector; they keep the checkpoint's template, so restore
+on nodes of the same CPU family.
 
 Options: the Substrate template decides resources, network and isolation.
 ``create`` raises ``SandboxCreationError`` for options the backend can't
@@ -118,8 +107,8 @@ that belongs to the checkpoint:
   a checkpoint environment that copies keep busy is retried the same way. A
   fork that fails on the client side (a timeout) may still finish on the
   server, so the backend deletes that copy once it exists.
-* ``restore(..., resume_in_place=True)`` (or ``RAY_SUBSTRATE_RESTORE_MODE=resume``)
-  hands the checkpoint environment itself back, without any call: Substrate
+* ``restore(..., resume_in_place=True)`` hands the checkpoint environment
+  itself back, without any call: Substrate
   wakes it on its next command. That uses the checkpoint up, and another
   restore of it raises ``SandboxError``. It fits a loop that suspends a
   sandbox between steps and resumes it once per step.
@@ -231,7 +220,6 @@ MANIFEST = "manifest.json"
 LOCK_FILE = ".substrate.lock"
 # Statuses of a path checkpoint, in its lock file.
 _ACTIVE, _RESUMED, _DELETED = "active", "resumed", "deleted"
-DOMAIN_LABEL = "ate-env/domain"
 DEFAULT_ENDPOINT = "ate-env-api.ate-env.svc:7777"
 DEFAULT_ATESPACE = "ate-env"
 DEFAULT_SHELL = "/bin/bash"
@@ -246,7 +234,12 @@ FORK_SDK_REQUIREMENT = (
     else "an ate-env-rl release newer than 0.2.1 (the first with fork support)"
 )
 SERVER_FORK_FEATURE = "fork_environment"
-TOKEN_ENVS = ("RAY_SUBSTRATE_AUTH_TOKEN", "SUBSTRATE_ENV_AUTH_TOKEN")
+# Prefix of the environment ids (cleanup tooling matches it).
+_ID_PREFIX = "rsb"
+# Test hook, not a supported setting: ``package.module:attr`` or
+# ``/path/to/file.py:attr``, a callable that takes the settings and returns a
+# client to use instead of ``ate_env_rl.Client``.
+_CLIENT_FACTORY_ENV = "_RAY_SUBSTRATE_CLIENT_FACTORY"
 SDK_MISSING = "pip install ate-env-rl to use the Substrate sandbox backend"
 # ate-env-api SuspendMode values.
 _SUSPEND_DURABLE = 1
@@ -287,30 +280,6 @@ _CARRIED = ("image", "shell", "env", "workdir", "cpu", "memory")
 # ---------------------------------------------------------------------------
 
 
-def parse_template_by_domain(spec: Optional[str]) -> List[Tuple[int, int, str]]:
-    """Parse ``"0-65:a,66-74:b"`` into ``[(0, 65, "a"), (66, 74, "b")]``."""
-    out = []
-    for part in (spec or "").split(","):
-        if not part.strip():
-            continue
-        rng, name = part.split(":", 1)
-        lo, _, hi = rng.strip().partition("-")
-        out.append((int(lo), int(hi or lo), name.strip()))
-    return out
-
-
-def template_for_domain(
-    table: List[Tuple[int, int, str]], domain: Optional[str], default: Optional[str]
-) -> Optional[str]:
-    """Return the template of domain ``d<k>`` in ``table``, else ``default``."""
-    if table and domain and domain.startswith("d") and domain[1:].isdigit():
-        k = int(domain[1:])
-        for lo, hi, name in table:
-            if lo <= k <= hi:
-                return name
-    return default
-
-
 def _parse_pairs(text: str) -> Dict[str, str]:
     text = text.strip()
     if not text:
@@ -329,17 +298,6 @@ def _parse_pairs(text: str) -> Dict[str, str]:
     return out
 
 
-def parse_domain_by_node(spec: Optional[str]) -> Dict[str, str]:
-    """Parse a node to domain map: inline ``a=d0,b=d1``, JSON, or ``@/file``."""
-    if not spec:
-        return {}
-    spec = spec.strip()
-    if spec.startswith("@"):
-        with open(spec[1:], encoding="utf-8") as f:
-            spec = f.read()
-    return _parse_pairs(spec)
-
-
 def _read_token(e: Mapping[str, str]) -> Optional[str]:
     path = e.get("RAY_SUBSTRATE_AUTH_TOKEN_FILE")
     if path:
@@ -347,11 +305,22 @@ def _read_token(e: Mapping[str, str]) -> Optional[str]:
             return f.read().strip() or None
     # Stripped like the file: a value from a Secret often ends in a newline,
     # which gRPC metadata rejects.
-    return next((e[k].strip() for k in TOKEN_ENVS if e.get(k) and e[k].strip()), None)
+    return (e.get("RAY_SUBSTRATE_AUTH_TOKEN") or "").strip() or None
 
 
 class SubstrateSettings:
-    """Configuration of the Substrate backend; ``from_env`` reads it."""
+    """Configuration of the Substrate backend; ``from_env`` reads it.
+
+    Args:
+        endpoint: ate-env-api ``host:port``.
+        auth_token: Bearer token, or None.
+        atespace: Atespace of the environments.
+        template: Template of new environments; None for the server's default.
+        worker_selector: Worker selector of new environments and copies.
+        suspend_mode: ``local`` or ``durable``.
+        rpc_timeout: Deadline of a control call without its own timeout.
+        client_factory: Test hook (see ``_RAY_SUBSTRATE_CLIENT_FACTORY``).
+    """
 
     def __init__(
         self,
@@ -360,32 +329,16 @@ class SubstrateSettings:
         auth_token: Optional[str] = None,
         atespace: str = DEFAULT_ATESPACE,
         template: Optional[str] = None,
-        template_by_domain: Optional[List[Tuple[int, int, str]]] = None,
-        node_name: str = "",
-        domain_by_node: Optional[Dict[str, str]] = None,
-        domain: Optional[str] = None,
         worker_selector: Optional[Dict[str, str]] = None,
-        restore_mode: str = "copy",
         suspend_mode: str = "local",
         rpc_timeout: float = DEFAULT_RPC_TIMEOUT_S,
-        id_prefix: str = "rsb",
         client_factory: Optional[str] = None,
     ):
         self.endpoint = endpoint
         self.auth_token = auth_token
         self.atespace = atespace
         self.template = template
-        self.template_by_domain = template_by_domain or []
-        self.node_name = node_name
-        self.domain_by_node = domain_by_node or {}
-        self.domain = domain
         self.worker_selector = worker_selector
-        self.restore_mode = restore_mode.lower()
-        if self.restore_mode not in ("copy", "resume"):
-            raise ValueError(
-                "RAY_SUBSTRATE_RESTORE_MODE must be copy or resume, "
-                f"not {restore_mode!r}"
-            )
         self.suspend_mode = suspend_mode.lower()
         if self.suspend_mode not in ("local", "durable"):
             raise ValueError(
@@ -393,7 +346,6 @@ class SubstrateSettings:
                 f"not {suspend_mode!r}"
             )
         self.rpc_timeout = float(rpc_timeout)
-        self.id_prefix = id_prefix
         self.client_factory = client_factory
 
     @classmethod
@@ -402,35 +354,19 @@ class SubstrateSettings:
     ) -> "SubstrateSettings":
         """Read the settings from ``environ`` (default ``os.environ``)."""
         e = os.environ if environ is None else environ
-        dmap = e.get("RAY_SUBSTRATE_DOMAIN_BY_NODE", "")
-        if not dmap and e.get("RAY_SUBSTRATE_DOMAIN_BY_NODE_FILE"):
-            dmap = "@" + e["RAY_SUBSTRATE_DOMAIN_BY_NODE_FILE"]
         selector = e.get("RAY_SUBSTRATE_WORKER_SELECTOR", "")
         return cls(
             endpoint=e.get("RAY_SUBSTRATE_ENDPOINT") or DEFAULT_ENDPOINT,
             auth_token=_read_token(e),
             atespace=e.get("RAY_SUBSTRATE_ATESPACE") or DEFAULT_ATESPACE,
             template=e.get("RAY_SUBSTRATE_TEMPLATE") or None,
-            template_by_domain=parse_template_by_domain(
-                e.get("RAY_SUBSTRATE_TEMPLATE_BY_DOMAIN")
-            ),
-            node_name=e.get("NODE_NAME", ""),
-            domain_by_node=parse_domain_by_node(dmap),
-            domain=e.get("RAY_SUBSTRATE_DOMAIN") or None,
             worker_selector=_parse_pairs(selector) if selector.strip() else None,
-            restore_mode=e.get("RAY_SUBSTRATE_RESTORE_MODE") or "copy",
             suspend_mode=e.get("RAY_SUBSTRATE_SUSPEND_MODE") or "local",
             rpc_timeout=float(
                 e.get("RAY_SUBSTRATE_RPC_TIMEOUT_S") or DEFAULT_RPC_TIMEOUT_S
             ),
-            id_prefix=e.get("RAY_SUBSTRATE_ID_PREFIX") or "rsb",
-            client_factory=e.get("RAY_SUBSTRATE_CLIENT_FACTORY") or None,
+            client_factory=e.get(_CLIENT_FACTORY_ENV) or None,
         )
-
-    @property
-    def places(self) -> bool:
-        """Whether any placement setting is set."""
-        return bool(self.worker_selector or self.domain or self.domain_by_node)
 
     def placement(self) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
         """Return ``(worker_selector, template)`` for a create.
@@ -438,34 +374,9 @@ class SubstrateSettings:
         Returns:
             The worker selector (None for no placement) and the template
             (None for the server's default).
-
-        Raises:
-            SandboxCreationError: A node map is set but NODE_NAME is unset or
-                not in it.
         """
-        if self.worker_selector is not None:
-            selector = dict(self.worker_selector)
-        elif self.domain:
-            selector = {DOMAIN_LABEL: self.domain}
-        elif self.domain_by_node:
-            if not self.node_name:
-                raise SandboxCreationError(
-                    "RAY_SUBSTRATE_DOMAIN_BY_NODE is set but NODE_NAME is not; "
-                    "set NODE_NAME from the downward API (spec.nodeName)"
-                )
-            dom = self.domain_by_node.get(self.node_name)
-            if dom is None:
-                raise SandboxCreationError(
-                    f"node {self.node_name!r} is not in "
-                    f"RAY_SUBSTRATE_DOMAIN_BY_NODE ({len(self.domain_by_node)} nodes)"
-                )
-            selector = {DOMAIN_LABEL: dom}
-        else:
-            selector = None
-        dom = (selector or {}).get(DOMAIN_LABEL)
-        return selector, template_for_domain(
-            self.template_by_domain, dom, self.template
-        )
+        selector = dict(self.worker_selector) if self.worker_selector else None
+        return selector, self.template or None
 
 
 # ---------------------------------------------------------------------------
@@ -1328,7 +1239,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 "image %r is not pinned by digest; ate-env-api needs repo@sha256:...",
                 config.image,
             )
-        env_id = _new_env_id(self.settings.id_prefix)
+        env_id = _new_env_id(_ID_PREFIX)
         timeout = config.timeout_seconds
         try:
             env = self._run(
@@ -1650,7 +1561,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         fork retried.
         """
         self._require_fork()
-        copy_id = _new_env_id(self.settings.id_prefix)
+        copy_id = _new_env_id(_ID_PREFIX)
         budget = self._deadline(timeout)
         deadline = time.monotonic() + budget
         delay = _FORK_BACKOFF_FIRST_S
@@ -1941,7 +1852,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         checkpoint was resumed in place meanwhile, the copy may hold the
         resumed sandbox's later state, so it is deleted and the restore fails.
         """
-        selector = self.settings.placement()[0] if self.settings.places else None
+        selector = self.settings.placement()[0]
         current: Dict[str, Any] = {}
 
         def source() -> Tuple[str, str]:
@@ -1981,7 +1892,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         direct: bool = False,
         timeout_seconds: float = 30.0,
         remote: Optional[bool] = None,
-        resume_in_place: Optional[bool] = None,
+        resume_in_place: bool = False,
         **kwargs,
     ) -> str:
         """Restore a checkpoint; see the module docstring for the semantics.
@@ -1999,8 +1910,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 can read its path or handle.
             resume_in_place: Hand back the checkpointed environment itself,
                 without a call, and use the checkpoint up, instead of making
-                a copy. None follows ``RAY_SUBSTRATE_RESTORE_MODE`` (default
-                copy).
+                a copy (the default).
             **kwargs: ``env`` adds to the checkpoint's environment variables,
                 and ``workdir`` replaces its working directory. ``image``, if
                 given, must be the checkpoint's. The options that ``create``
@@ -2031,8 +1941,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             raise SandboxError(
                 f"Checkpoint {checkpoint!r} is of image {recorded!r}, not {image!r}"
             )
-        if resume_in_place is None:
-            resume_in_place = self.settings.restore_mode == "resume"
         if resume_in_place:
             record = self._use_up(checkpoint, _RESUMED)
             new_id = record["env_id"]
@@ -2132,8 +2040,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
 __all__ = [
     "SubstrateSandboxBackend",
     "SubstrateSettings",
-    "parse_domain_by_node",
-    "parse_template_by_domain",
+    "handle_info",
     "shutdown",
-    "template_for_domain",
 ]
