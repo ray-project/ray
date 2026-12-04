@@ -354,7 +354,7 @@ class ActorOnlyResourceReporter:
 
         pg_ids = frozenset(pg.id.hex() for pg in all_op_pgs)
         if pg_ids != self._registered_pg_ids:
-            self._autoscaling_coordinator.register_placement_groups(pg_ids)
+            self._autoscaling_coordinator.set_placement_groups(pg_ids)
             self._registered_pg_ids = pg_ids
 
     def get_cluster_view(self) -> DatasetReservationView:

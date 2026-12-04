@@ -99,7 +99,7 @@ class FakeAutoscalingCoordinator(AutoscalingCoordinator):
     def cancel_request(self) -> None:
         self._allocation = None
 
-    def register_placement_groups(
+    def set_placement_groups(
         self, placement_group_ids: Iterable[PlacementGroupIdStr]
     ) -> None:
         """Record them; the fake reserves every requested bundle regardless."""
