@@ -71,6 +71,8 @@ logger = logging.getLogger(SERVE_LOGGER_NAME)
 # A scan simulates a bin pack for every worker node, so don't run it every loop.
 COMPACTION_SCAN_INTERVAL_S = 10.0
 
+LANDED_PROBE_ROOM_TTL_S = 30.0
+
 
 class SpreadDeploymentSchedulingPolicy:
     """A scheduling policy that spreads replicas with best effort."""
@@ -407,6 +409,15 @@ class CompactingNodeInfo:
     migration_done_timestamp_s: Optional[float] = None
 
 
+@dataclass
+class LandedProbe:
+    """Room a stopped probe found, kept free for the replica held for it."""
+
+    node_id: str
+    resources: Dict[str, float]
+    landed_at_s: float
+
+
 def _flatten(
     deployment_to_replicas: Dict[DeploymentID, Dict[ReplicaID, Any]],
 ) -> Dict[ReplicaID, Any]:
@@ -641,6 +652,7 @@ class DeploymentScheduler:
         self._create_placement_group_fn = create_placement_group_fn
         self._create_domain_probe_fn = create_domain_probe_fn or DomainProbe
         self._probes: Dict[DeploymentID, Any] = {}
+        self._landed_probes: Dict[DeploymentID, LandedProbe] = {}
 
         # Not checkpointed: a restarted controller reconciles first, then
         # re-detects compaction opportunities.
@@ -737,6 +749,7 @@ class DeploymentScheduler:
 
         self._outdated_replicas.pop(deployment_id, None)
         self._held_replicas.pop(deployment_id, None)
+        self._landed_probes.pop(deployment_id, None)
         self._stop_probe(deployment_id)
 
         del self._deployments[deployment_id]
@@ -787,6 +800,9 @@ class DeploymentScheduler:
     ):
         deployment_id = replica_id.deployment_id
         self._held_since.pop(replica_id, None)
+        landed = self._landed_probes.get(deployment_id)
+        if landed is not None and landed.node_id == target_node_id:
+            del self._landed_probes[deployment_id]
         self._launching_replicas[deployment_id][replica_id] = LaunchingReplicaInfo(
             target_node_id=target_node_id, target_labels=target_labels
         )
@@ -835,6 +851,11 @@ class DeploymentScheduler:
             node_id: AvailableNodeResources(r)
             for node_id, r in available_resources.items()
         }
+        for landed in self._landed_probes.values():
+            if landed.node_id in gcs_info and self._landed_room_counts(landed):
+                gcs_info[landed.node_id] = gcs_info[
+                    landed.node_id
+                ] + AvailableNodeResources(landed.resources)
 
         # Manually calculate available resources per node by subtracting
         # launching and running replicas from total resources
@@ -1375,7 +1396,11 @@ class DeploymentScheduler:
         all_scheduling_requests = sorted(
             sorted(
                 _flatten(self._pending_replicas).values(),
-                key=lambda r: str(r.replica_id),
+                key=lambda r: (
+                    r.replica_id not in self._held_since,
+                    self._held_since.get(r.replica_id, 0.0),
+                    str(r.replica_id),
+                ),
             ),
             key=lambda r: r.requested_resources,
             reverse=True,
@@ -1457,7 +1482,14 @@ class DeploymentScheduler:
         target_node = self._select_node(placement_candidates, rules, ctx, scorer, view)
         if target_node is None:
             unmet = self._unmet_required_floors(rules, ctx)
-            if unmet:
+            timed_out = self._timed_out_rules(scheduling_request.replica_id, unmet)
+            if timed_out:
+                rules = tuple(rule for rule in rules if rule not in timed_out)
+                unmet = tuple(rule for rule in unmet if rule not in timed_out)
+                target_node = self._select_node(
+                    placement_candidates, rules, ctx, scorer, view
+                )
+            if target_node is None and unmet:
                 if self._hold_for(scheduling_request, unmet, ctx):
                     return None
                 rules = tuple(rule for rule in rules if rule not in unmet)
@@ -1829,9 +1861,10 @@ class DeploymentScheduler:
 
             view = view or self._cluster_view()
             ctx = self._context_for(deployment_id, placement_candidates, view)
-            unmet = next((rule for rule in required if not rule.is_met(ctx)), None)
+            unmet = [rule for rule in required if not rule.is_met(ctx)]
             probe = self._probes.get(deployment_id)
-            if unmet is None:
+            if not unmet:
+                self._landed_probes.pop(deployment_id, None)
                 if probe is not None:
                     logger.info(
                         f"Removing the probe of {deployment_id}, because its "
@@ -1839,25 +1872,34 @@ class DeploymentScheduler:
                     )
                 self._stop_probe(deployment_id)
                 continue
+            landed = self._landed_probes.get(deployment_id)
+            if landed is not None and not self._landed_room_counts(landed):
+                del self._landed_probes[deployment_id]
+            if probe is not None and probe.dead():
+                logger.info(f"The probe of {deployment_id} died, so a new one starts.")
+                self._stop_probe(deployment_id)
+                probe = None
 
             if not self._needs_probe(info, placement_candidates, unmet, ctx, view):
                 self._stop_probe(deployment_id)
                 continue
 
+            described = [rule.describe() for rule in unmet]
             resources = dict(info.required_resources)
             selector = merge_selectors(
-                [
-                    info.label_selector or {},
-                    unmet.selector(ctx),
-                    self._compaction_rule.selector(ctx),
-                ]
+                [info.label_selector or {}]
+                + [rule.selector(ctx) for rule in unmet]
+                + [self._compaction_rule.selector(ctx)]
             )
             if probe is not None:
                 landed_node = probe.landed_node()
                 if landed_node is not None:
                     logger.info(
-                        f"The probe of {deployment_id} for {unmet.describe()} "
+                        f"The probe of {deployment_id} for {described} "
                         f"found room on node {landed_node}."
+                    )
+                    self._landed_probes[deployment_id] = LandedProbe(
+                        landed_node, dict(probe.resources), time.time()
                     )
                     self._stop_probe(deployment_id)
                     continue
@@ -1874,19 +1916,22 @@ class DeploymentScheduler:
                 continue
             logger.info(
                 f"Started a probe for {deployment_id} asking for {selector}, "
-                f"because {unmet.describe()} covers "
-                f"{len(unmet.covered_domains(ctx))} domain(s)."
+                f"because {described} aren't met."
             )
+
+    @staticmethod
+    def _landed_room_counts(landed: LandedProbe) -> bool:
+        return time.time() - landed.landed_at_s < LANDED_PROBE_ROOM_TTL_S
 
     def _needs_probe(
         self,
         info: DeploymentSchedulingInfo,
         placement_candidates: List[Tuple[RequestedResources, List[Dict[str, str]]]],
-        unmet: MinTopologyDomainsConstraint,
+        unmet: Sequence[MinTopologyDomainsConstraint],
         ctx: SchedulingContext,
         view: ClusterView,
     ) -> bool:
-        """Whether to ask the autoscaler for a node in a missing domain."""
+        """Whether to ask the autoscaler for a node in every missing domain."""
         if self._recovering_replicas.get(info.deployment_id):
             return False
         for required_resources, required_labels in placement_candidates:
@@ -1896,7 +1941,7 @@ class DeploymentScheduler:
                 if available.can_fit(required_resources)
             }
             if self._filter_candidate_nodes(
-                with_room, required_labels, (unmet,) + self._cluster_rules(), ctx
+                with_room, required_labels, tuple(unmet) + self._cluster_rules(), ctx
             ):
                 return False
         return True
@@ -1913,6 +1958,26 @@ class DeploymentScheduler:
             and not rule.is_met(ctx)
         )
 
+    def _timed_out_rules(
+        self, replica_id: ReplicaID, unmet: Sequence[MinTopologyDomainsConstraint]
+    ) -> Tuple[MinTopologyDomainsConstraint, ...]:
+        """The unmet rules whose `wait_timeout_s` the replica has waited out."""
+        held_since = self._held_since.get(replica_id)
+        if held_since is None:
+            return ()
+        waited_s = time.time() - held_since
+        timed_out = tuple(
+            rule
+            for rule in unmet
+            if rule.wait_timeout_s is not None and waited_s >= rule.wait_timeout_s
+        )
+        if timed_out:
+            logger.info(
+                f"{replica_id} waited {waited_s:.0f}s, so "
+                f"{[rule.describe() for rule in timed_out]} gave way for it."
+            )
+        return timed_out
+
     def _hold_for(
         self,
         scheduling_request: ReplicaSchedulingRequest,
@@ -1921,26 +1986,11 @@ class DeploymentScheduler:
     ) -> bool:
         """Whether to hold the replica until a missing domain has room.
 
-        At most one replica per missing domain waits, each up to `wait_timeout_s`.
+        At most one replica per missing domain waits.
         """
         replica_id = scheduling_request.replica_id
-        held_since = self._held_since.get(replica_id)
-        waited_s = time.time() - held_since if held_since is not None else 0.0
-        waiting_for = [
-            rule
-            for rule in unmet
-            if rule.wait_timeout_s is None or waited_s < rule.wait_timeout_s
-        ]
-        if len(waiting_for) < len(unmet):
-            logger.info(
-                f"{replica_id} waited {waited_s:.0f}s, so "
-                f"{[rule.describe() for rule in unmet if rule not in waiting_for]} "
-                "gave way for it."
-            )
         held = self._held_replicas[ctx.deployment_id]
-        if not waiting_for or len(held) >= max(
-            rule.missing_domains(ctx) for rule in waiting_for
-        ):
+        if len(held) >= max(rule.missing_domains(ctx) for rule in unmet):
             return False
         held.add(replica_id)
         self._held_since.setdefault(replica_id, time.time())

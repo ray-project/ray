@@ -73,6 +73,16 @@ class DomainProbe:
         except Exception:
             return None
 
+    def dead(self) -> bool:
+        """Whether the probe died before it was placed, without blocking."""
+        if not check_obj_ref_ready_nowait(self._node_ref):
+            return False
+        try:
+            ray.get(self._node_ref)
+        except Exception:
+            return True
+        return False
+
     def kill(self) -> None:
         try:
             ray.kill(self._actor, no_restart=True)

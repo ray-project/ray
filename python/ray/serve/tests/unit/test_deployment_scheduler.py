@@ -24,10 +24,12 @@ from ray.serve._private.constants import (
     RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY,
 )
 from ray.serve._private.deployment_scheduler import (
+    LANDED_PROBE_ROOM_TTL_S,
     AvailableNodeResources,
     CompactingNodeInfo,
     DeploymentDownscaleRequest,
     DeploymentSchedulingInfo,
+    LandedProbe,
     PackNodeScorer,
     ReplicaSchedulingRequest,
     ReplicaSchedulingRequestStatus,
@@ -2444,9 +2446,13 @@ class FakeProbe:
         self.label_selector = label_selector
         self.node = None
         self.killed = False
+        self.is_dead = False
 
     def landed_node(self):
         return self.node
+
+    def dead(self):
+        return self.is_dead
 
     def kill(self):
         self.killed = True
@@ -4841,12 +4847,15 @@ class TestRequiredWaitTimeout:
             assert not request.on_scheduled.called
 
     def test_only_the_timed_out_rule_gives_way(self):
-        a1 = _hex(1)
+        a1, a2 = _hex(1), _hex(2)
         slice_key = "ray.io/tpu-slice-name"
         timer = MockTimer(0)
         with mock.patch("time.time", new=timer.time):
             scheduler, d_id = _rules_scheduler(
-                {a1: (4, {ZONE: "a", slice_key: "s1"})},
+                {
+                    a1: (4, {ZONE: "a", slice_key: "s1"}),
+                    a2: (4, {ZONE: "a", slice_key: "s2"}),
+                },
                 [
                     MinTopologyDomainsConstraint(
                         ZONE, 2, required=True, wait_timeout_s=10
@@ -4857,9 +4866,37 @@ class TestRequiredWaitTimeout:
             scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
             request = _request(ReplicaID("r1", d_id))
             scheduler.schedule(upscales={d_id: [request]}, downscales={})
+            assert not request.on_scheduled.called
+
             timer.advance(100)
             scheduler.schedule(upscales={}, downscales={})
-            assert not request.on_scheduled.called
+            assert _target_node(request) == a2
+
+    def test_a_newer_replica_doesnt_take_the_hold(self):
+        a1 = _hex(1)
+        timer = MockTimer(0)
+        with mock.patch("time.time", new=timer.time):
+            scheduler, d_id = _rules_scheduler(
+                {a1: (4, {ZONE: "a"})},
+                [
+                    MinTopologyDomainsConstraint(
+                        ZONE, 2, required=True, wait_timeout_s=10
+                    )
+                ],
+            )
+            scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+            first = _request(ReplicaID("r9", d_id))
+            scheduler.schedule(upscales={d_id: [first]}, downscales={})
+            timer.advance(5)
+            second = _request(ReplicaID("r1", d_id))
+            scheduler.schedule(upscales={d_id: [second]}, downscales={})
+            assert scheduler._held_replicas[d_id] == {ReplicaID("r9", d_id)}
+            assert not first.on_scheduled.called
+            assert _target_node(second) == a1
+
+            timer.advance(5)
+            scheduler.schedule(upscales={}, downscales={})
+            assert _target_node(first) == a1
 
     def test_stopping_a_held_replica_forgets_its_wait(self):
         a1 = _hex(1)
@@ -4948,6 +4985,82 @@ class TestDomainProbes:
         assert _target_node(request) == b1
         assert probe.killed
         assert d_id not in scheduler._probes
+
+    def test_landed_probe_keeps_its_room_for_the_held_replica(self):
+        a1, b1 = _hex(1), _hex(2)
+        scheduler, d_id = _rules_scheduler(
+            {a1: (4, {ZONE: "a"})},
+            [MinTopologyDomainsConstraint(ZONE, 2, required=True)],
+        )
+        cache = scheduler._cluster_node_info_cache
+        scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+        request = _request(ReplicaID("r1", d_id))
+        scheduler.schedule(upscales={d_id: [request]}, downscales={})
+        probe = scheduler._probes[d_id]
+
+        cache.add_node(b1, {"CPU": 1}, {ZONE: "b"})
+        cache.set_available_resources_per_node(b1, {"CPU": 0})
+        probe.node = b1
+        scheduler.schedule(upscales={}, downscales={})
+        scheduler.schedule(upscales={}, downscales={})
+
+        assert probe.killed
+        assert d_id not in scheduler._probes
+        assert _target_node(request) == b1
+        assert d_id not in scheduler._landed_probes
+
+    def test_landed_probe_room_counts_for_a_while(self):
+        b1 = _hex(2)
+        timer = MockTimer(0)
+        with mock.patch("time.time", new=timer.time):
+            scheduler, d_id = _rules_scheduler({b1: (1, {ZONE: "b"})}, [])
+            scheduler._cluster_node_info_cache.set_available_resources_per_node(
+                b1, {"CPU": 0}
+            )
+            scheduler._landed_probes[d_id] = LandedProbe(b1, {"CPU": 1}, 0)
+            assert scheduler._get_available_resources_per_node()[b1]["CPU"] == 1
+
+            timer.advance(LANDED_PROBE_ROOM_TTL_S)
+            assert scheduler._get_available_resources_per_node()[b1]["CPU"] == 0
+
+    def test_probe_asks_for_every_unmet_required_rule(self):
+        a1, b1 = _hex(1), _hex(2)
+        scheduler, d_id = _rules_scheduler(
+            {
+                a1: (4, {ZONE: "a", MARKET: "spot"}),
+                b1: (4, {ZONE: "b", MARKET: "spot"}),
+            },
+            [
+                MinTopologyDomainsConstraint(ZONE, 2, required=True),
+                MinTopologyDomainsConstraint(MARKET, 2, required=True),
+            ],
+        )
+        scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+        request = _request(ReplicaID("r1", d_id))
+        scheduler.schedule(upscales={d_id: [request]}, downscales={})
+
+        assert not request.on_scheduled.called
+        assert scheduler._probes[d_id].label_selector == {
+            ZONE: "exists(),!in(a)",
+            MARKET: "exists(),!in(spot)",
+        }
+
+    def test_dead_probe_is_replaced(self):
+        a1 = _hex(1)
+        scheduler, d_id = _rules_scheduler(
+            {a1: (4, {ZONE: "a"})},
+            [MinTopologyDomainsConstraint(ZONE, 2, required=True)],
+        )
+        scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+        scheduler.schedule(
+            upscales={d_id: [_request(ReplicaID("r1", d_id))]}, downscales={}
+        )
+        first = scheduler._probes[d_id]
+        first.is_dead = True
+        scheduler.schedule(upscales={}, downscales={})
+
+        assert first.killed
+        assert scheduler._probes[d_id] is not first
 
     def test_no_probe_while_a_missing_domain_has_room(self):
         a1, b1 = _hex(1), _hex(2)

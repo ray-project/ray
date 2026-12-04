@@ -13,6 +13,7 @@ from ray.serve._private.deployment_scheduler import (
     ReplicaSchedulingRequest,
     SpreadDeploymentSchedulingPolicy,
 )
+from ray.serve._private.domain_probe import DomainProbe
 from ray.serve._private.test_utils import check_apps_running, get_node_id
 from ray.serve._private.utils import get_head_node_id
 from ray.serve.schema import DeploymentSchema, ServeApplicationSchema, ServeDeploySchema
@@ -899,6 +900,17 @@ async def test_e2e_serve_fallback_strategy_unschedulable(
 
     serve.delete("unschedulable_fallback_app")
     cluster.remove_node(new_node)
+
+
+def test_killed_domain_probe_reports_dead(ray_shutdown):
+    ray.init(num_cpus=1)
+    probe = DomainProbe(DeploymentID(name="d"), {"CPU": 0}, {"zone": "nowhere"})
+    assert not probe.dead()
+    assert probe.landed_node() is None
+
+    probe.kill()
+    wait_for_condition(probe.dead)
+    assert probe.landed_node() is None
 
 
 if __name__ == "__main__":
