@@ -163,10 +163,6 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         must be present and zero for it to be the table's row count. A catalog
         that plans on its server also declines: its plan, not the snapshot,
         says which files a read covers.
-
-        The count is only as good as the writer's summary: PyIceberg before
-        0.10.0 wrote a low ``total-records`` after a ``delete`` that rewrote
-        some of a table's files, and later snapshots carry the error forward.
         """
         from pyiceberg.table.snapshots import (
             TOTAL_EQUALITY_DELETES,
@@ -191,6 +187,7 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         position_deletes, equality_deletes, total_records = counts
         if position_deletes or equality_deletes:
             return None
+        # Known writer-side bug: PyIceberg < 0.10.0 can write a low total-records.
         return total_records
 
     # --- ``DataSourceV2`` interface -------------------------------------
