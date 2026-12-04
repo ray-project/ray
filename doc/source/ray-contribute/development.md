@@ -388,9 +388,9 @@ from the source test requirements:
 uv pip install --python .\.venv-arm64-py313\Scripts\python.exe --only-binary=:all: -c .\python\requirements\test-requirements.txt numpy numba llvmlite
 ```
 
-On Windows ARM64 with Python 3.12 or later, these requirements select NumPy
-2.3.3, Numba 0.68.0, and llvmlite 0.50.0. The pins for other platforms stay
-unchanged.
+On Windows ARM64 with Python 3.12 through 3.14, these requirements select NumPy
+2.3.3, Numba 0.68.0, and llvmlite 0.50.0. On Python 3.15 and later, the test
+requirements don't pin these packages on any platform.
 
 On Qualcomm Oryon CPUs, llvmlite 0.50.0 can abort during array compilation with
 an LLVM `incomplete machine model` error. Set the following before importing

@@ -2,7 +2,7 @@ import functools
 import logging
 import typing
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -25,15 +25,20 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     OpTask,
     TaskExecDriverStats,
-    estimate_total_num_of_blocks,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
+    _SHUFFLE_FILE_SERVER_NAMESPACE,
+    ShuffleFileServer,
+    ShuffleHandle,
+    _file_server_name,
+    _NodeFile,
+    _NodeTable,
+    disk_shuffle_dirs,
     handle_from_block,
     teardown_disk_shuffle,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_tasks import (  # noqa: E501
     _DEFAULT_FETCH_THREADS,
-    _DEFAULT_MAX_BYTES_PER_FETCH,
     ReduceFn,
     _disk_shuffle_reduce_task,
 )
@@ -47,21 +52,20 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_reduce_ope
 from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks import (
     SHUFFLE_PEAK_MEMORY_MULTIPLIER,
 )
+from ray.data._internal.execution.operators.shuffle_phase_metrics import (
+    PhaseSpec,
+    ShuffleOperatorMetrics,
+)
 from ray.data._internal.execution.operators.task_pool_map_operator import (
     TaskPoolMapOperator,
 )
 from ray.data._internal.execution.util import merge_label_selector, merge_runtime_envs
 from ray.data._internal.logical.interfaces.partitioning import HashPartitioning
+from ray.data._internal.stats import StatsDict
 from ray.data._internal.utils.transform_pyarrow import _create_empty_table
-from ray.data.block import (
-    BlockAccessor,
-    BlockMetadata,
-    BlockStats,
-    TaskExecWorkerStats,
-    to_stats,
-)
+from ray.data.block import BlockAccessor, BlockMetadata, BlockStats, TaskExecWorkerStats
 from ray.data.context import DataContext
-from ray.types import ObjectRef
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 if typing.TYPE_CHECKING:
     from ray.data._internal.execution.operators.map_transformer import MapTransformer
@@ -78,11 +82,21 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
     ``ShuffleMapOp`` does for the object-store reduce. The reduce then submits
     one task per ``add_input``, which the executor's backpressure paces.
 
-    A partition's bundle holds one block entry per input: a ref to that
-    input's list of handle refs (shared by all partitions), with the
-    partition's rows and decoded bytes from that input as its metadata. It
-    records every mapper's file server for ``teardown``, which the reduce calls
-    once no reducer can still need the files.
+    A partition's bundle holds one block entry per input: a ref to the
+    input's node table, one object shared by every partition that maps each
+    node (file server identity and node-file prefix) to the sizes of its
+    partition files, plus the committed attempt token per map task. The
+    entry's metadata carries the partition's rows and decoded bytes from
+    that input. File bookkeeping here and per reducer is per node, not per
+    map task.
+
+    The op also owns the per-node ``ShuffleFileServer`` actors: it creates one
+    per (shuffle_id, node_id) the first time a mapper handle from that node
+    arrives, and kills them, along with the on-disk directories, in
+    ``teardown``, which the reduce calls once no reducer can still need the
+    files. Owning them here (not as detached actors created by map tasks) ties
+    their lifetime to the driver, so they cannot outlive the job, and no server
+    is created for a node whose mappers never reported a handle.
     """
 
     def __init__(
@@ -99,10 +113,17 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             data_context=data_context,
         )
         self._num_partitions: int = num_partitions
-        self._handle_bundles: List[RefBundle] = []
-        self._handle_refs_by_input: List[List[ObjectRef]] = [[] for _ in input_ops]
-        # Map task index of each handle, parallel to ``_handle_refs_by_input``.
-        self._handle_map_ids_by_input: List[List[int]] = [[] for _ in input_ops]
+        # Per input: node file -> [P] sizes of its partition files (end of
+        # the last committed record in each). Shipped as is to the input's
+        # reducers.
+        self._sizes_by_node_by_input: List[Dict[_NodeFile, np.ndarray]] = [
+            {} for _ in input_ops
+        ]
+        # Per input: map id -> attempt token of the attempt whose handle
+        # arrived (the committed one). Only its records are decoded.
+        self._committed_token_by_map_id_by_input: List[Dict[int, int]] = [
+            {} for _ in input_ops
+        ]
         self._partition_rows_by_input: List[np.ndarray] = [
             np.zeros(num_partitions, dtype=np.int64) for _ in input_ops
         ]
@@ -110,8 +131,13 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             np.zeros(num_partitions, dtype=np.int64) for _ in input_ops
         ]
         self._schema_by_input: List[Optional[pa.Schema]] = [None] * len(input_ops)
-        # (shuffle_id, node_id) of every file server the mappers created.
-        self._file_servers: Set[Tuple[str, str]] = set()
+        # Map id the schema came from: the lowest that reported one, so an
+        # empty partition's output type does not depend on handle arrival
+        # order.
+        self._schema_map_id_by_input: List[Optional[int]] = [None] * len(input_ops)
+        # (shuffle_id, node_id) -> owned ShuffleFileServer handle, created on
+        # the first handle from that node and killed in teardown.
+        self._file_servers: Dict[Tuple[str, str], "ray.actor.ActorHandle"] = {}
         self._output_queue: deque = deque()
         self._estimated_num_output_bundles = num_partitions
 
@@ -135,16 +161,33 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
     def _add_input_inner(self, refs: RefBundle, input_index: int) -> None:
         handle_refs = [entry.ref for entry in refs.blocks]
         handle_blocks = ray.get(handle_refs)  # pyrefly: ignore[no-matching-overload]
-        for ref, handle_block in zip(handle_refs, handle_blocks):
+        for handle_block in handle_blocks:
             handle = handle_from_block(handle_block)
             self._record_handle(handle, input_index)
-            self._handle_refs_by_input[input_index].append(ref)
-            self._handle_map_ids_by_input[input_index].append(
-                handle.get("map_id", len(self._handle_map_ids_by_input[input_index]))
-            )
-        self._handle_bundles.append(refs)
+            self._fold_file_sizes(handle, input_index)
+        # Everything the handle says is folded in; drop the block so the
+        # driver does not pin one handle per map task through the reduce.
+        refs.destroy_if_owned()
 
-    def _record_handle(self, handle: Mapping[str, Any], input_index: int) -> None:
+    def _fold_file_sizes(self, handle: ShuffleHandle, input_index: int) -> None:
+        """Grow the handle's node's per-partition file sizes to its records'
+        ends and commit its attempt token for its map id.
+
+        Ray returns one result per task, so each map id is committed once,
+        from the attempt that finished; a dead attempt's records are then
+        skipped by the reducer.
+        """
+        node = _NodeFile(handle["shuffle_id"], handle["node_id"], handle["path"])
+        sizes_by_node = self._sizes_by_node_by_input[input_index]
+        sizes = sizes_by_node.get(node)
+        if sizes is None:
+            sizes = sizes_by_node[node] = np.zeros(self._num_partitions, np.int64)
+        np.maximum(sizes, np.asarray(handle["record_ends"], dtype=np.int64), out=sizes)
+        self._committed_token_by_map_id_by_input[input_index][
+            int(handle["map_id"])
+        ] = int(handle["attempt_token"])
+
+    def _record_handle(self, handle: ShuffleHandle, input_index: int) -> None:
         for key, tallies in (
             ("num_rows", self._partition_rows_by_input),
             ("decoded_bytes", self._partition_bytes_by_input),
@@ -152,29 +195,72 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             counts = handle.get(key)
             if counts is not None:
                 tallies[input_index] += np.asarray(counts, dtype=np.int64)
-        if self._schema_by_input[input_index] is None:
-            self._schema_by_input[input_index] = handle.get("schema")
+        schema = handle.get("schema")
+        map_id = int(handle["map_id"])
+        schema_map_id = self._schema_map_id_by_input[input_index]
+        if schema is not None and (schema_map_id is None or map_id < schema_map_id):
+            self._schema_by_input[input_index] = schema
+            self._schema_map_id_by_input[input_index] = map_id
         shuffle_id = handle.get("shuffle_id")
         node_id = handle.get("node_id")
-        if shuffle_id and node_id:
-            self._file_servers.add((shuffle_id, node_id))
+        if shuffle_id and node_id and (shuffle_id, node_id) not in self._file_servers:
+            self._file_servers[(shuffle_id, node_id)] = self._create_file_server(
+                shuffle_id, node_id
+            )
+
+    @staticmethod
+    def _create_file_server(shuffle_id: str, node_id: str) -> "ray.actor.ActorHandle":
+        """Start the owned, node-pinned ``ShuffleFileServer`` for one mapper node.
+
+        Named-actor creation registers the name with GCS synchronously, so a
+        reducer's ``ray.get_actor`` can never run ahead of it; the actor's
+        startup overlaps the rest of the map phase. The served directory is
+        the one the planner handed the mappers for this shuffle.
+        """
+        map_dir, _ = disk_shuffle_dirs(shuffle_id)
+        return ShuffleFileServer.options(  # pyrefly: ignore[missing-attribute]
+            name=_file_server_name(shuffle_id, node_id),
+            namespace=_SHUFFLE_FILE_SERVER_NAMESPACE,
+            max_restarts=-1,
+            max_task_retries=-1,
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False),
+            num_cpus=0,
+        ).remote(map_dir)
 
     def all_inputs_done(self) -> None:
         super().all_inputs_done()
-        if not any(self._handle_refs_by_input):
+        if not any(self._sizes_by_node_by_input):
             return
-        # Writers finish in any order; publish handles in map task order so a
-        # reducer's input, and so its output, is the same on every run.
-        shared_handles = [
-            ray.put([ref for _, ref in sorted(zip(map_ids, refs), key=lambda t: t[0])])
-            for map_ids, refs in zip(
-                self._handle_map_ids_by_input, self._handle_refs_by_input
+        self._emit_file_sizes()
+
+    def _emit_file_sizes(self) -> None:
+        """Put one node table per input and emit one bundle per partition
+        whose entries all point at those tables (``_partition_input`` picks
+        out the partition).
+
+        A node's file for a partition holds only that partition, so the
+        reducer reads it whole up to the size recorded here. Records of a
+        map task attempt that died after appending may sit inside;
+        ``_decode_records`` drops them by attempt token.
+        """
+        tables = [
+            ray.put(
+                _NodeTable(
+                    sizes_by_node=sizes_by_node,
+                    committed_token_by_map_id=committed_token_by_map_id,
+                    schema=schema,
+                )
+            )
+            for sizes_by_node, committed_token_by_map_id, schema in zip(
+                self._sizes_by_node_by_input,
+                self._committed_token_by_map_id_by_input,
+                self._schema_by_input,
             )
         ]
         for partition_id in range(self._num_partitions):
             entries = tuple(
                 BlockEntry(
-                    ref=shared,  # pyrefly: ignore[bad-argument-type]
+                    ref=table_ref,  # pyrefly: ignore[bad-argument-type]
                     metadata=BlockMetadata(
                         num_rows=int(rows[partition_id]),
                         size_bytes=int(nbytes[partition_id]),
@@ -182,8 +268,8 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
                         input_files=make_partition_sentinel(partition_id),
                     ),
                 )
-                for shared, rows, nbytes in zip(
-                    shared_handles,
+                for table_ref, rows, nbytes in zip(
+                    tables,
                     self._partition_rows_by_input,
                     self._partition_bytes_by_input,
                 )
@@ -227,25 +313,25 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         self._output_queue.clear()
 
     def teardown(self) -> None:
-        """Kill the mappers' file servers and remove their shuffle files."""
-        teardown_disk_shuffle(self._file_servers)
+        """Kill the owned file servers and remove the mappers' shuffle files."""
+        # ``no_restart=True`` goes through GCS DestroyActor, overriding
+        # ``max_restarts=-1``.
+        for server in self._file_servers.values():
+            ray.kill(server, no_restart=True)
+        teardown_disk_shuffle(self._file_servers.keys())
         self._file_servers.clear()
-        for bundle in self._handle_bundles:
-            bundle.destroy_if_owned()
-        self._handle_bundles.clear()
-        self._handle_refs_by_input = [[] for _ in range(self.num_inputs)]
-        self._handle_map_ids_by_input = [[] for _ in range(self.num_inputs)]
+        self._sizes_by_node_by_input = [{} for _ in range(self.num_inputs)]
+        self._committed_token_by_map_id_by_input = [{} for _ in range(self.num_inputs)]
 
 
 class DiskHashShuffleReduceOp(PhysicalOperator):
     """Disk-shuffle reduce operator.
 
     Consumes a ``DiskHashShuffleRegroupOp``: one bundle per partition in via
-    ``_add_input_inner``, one reduce task per partition out. The bundle refs
-    each input's mapper handles, which name the mapper's on-disk file and its
-    per-partition byte ranges; ``_disk_shuffle_reduce_task`` uses them to
-    fetch its partition over Arrow Flight from each mapper's
-    ``ShuffleFileServer``.
+    ``_add_input_inner``, one reduce task per partition out. The bundle
+    carries, per input, the node table and the size of each node's file for
+    this partition; ``_disk_shuffle_reduce_task`` fetches the files over
+    Arrow Flight from each node's ``ShuffleFileServer``.
 
     Supports one or more co-partitioned inputs. With multiple inputs (e.g.
     join) every input must be partitioned into the same ``num_partitions``;
@@ -312,10 +398,26 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         self._emit_whole_partitions: bool = False
         # Each partition's outputs, kept until its reduce task finishes.
         self._held_partition_outputs: Dict[int, List[RefBundle]] = defaultdict(list)
-        self._output_blocks_stats: List[BlockStats] = []
+        # Partitions that skipped the reduce task (single input, no rows) and
+        # the bundles emitted for them; the task estimate covers the rest.
+        self._num_empty_partitions: int = 0
+        self._num_empty_partition_bundles: int = 0
+
+        self._phase_metrics = ShuffleOperatorMetrics(
+            self,
+            self._metrics,
+            [
+                PhaseSpec(
+                    "reduce",
+                    "Reduce",
+                    is_output_phase=True,
+                    total_num_tasks=num_partitions,
+                )
+            ],
+        )
+        self._reduce_metrics = self._phase_metrics.phase_metrics["reduce"]
 
         # _disk_shuffle_reduce_task tuning (internal defaults, not exposed):
-        self._max_bytes_per_fetch: int = _DEFAULT_MAX_BYTES_PER_FETCH
         self._fetch_threads: int = _DEFAULT_FETCH_THREADS
 
     def set_emit_whole_partitions(self) -> None:
@@ -368,6 +470,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             return False
         if refs.blocks[0].metadata.num_rows:
             return False
+        self._on_empty_partition()
         if self._emit_empty_partitions:
             self._emit_empty_partition(partition_id, refs.schema)
         elif self._preserve_partition_order:
@@ -377,8 +480,8 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         return True
 
     def _submit_reduce_task(self, partition_id: int, refs: RefBundle) -> None:
-        # One entry per input, each a ref to that input's handle list.
-        handles_refs = [entry.ref for entry in refs.blocks]
+        # One entry per input, each a ref to that input's node table.
+        table_refs = [entry.ref for entry in refs.blocks]
         estimated_bytes = sum((m.size_bytes or 0) for m in refs.metadata)
         reduce_options = self._reduce_task_remote_args(
             int(estimated_bytes * self._peak_memory_multiplier)
@@ -404,10 +507,9 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             map_task_context.kwargs.update(self._fused_output_map_task_kwargs)
 
         block_gen = _disk_shuffle_reduce_task.options(**reduce_options).remote(
-            *handles_refs,  # pyrefly: ignore[bad-argument-type]
+            *table_refs,  # pyrefly: ignore[bad-argument-type]
             partition_id=partition_id,
             reduce_fn=self._reduce_fn,
-            max_bytes_per_fetch=self._max_bytes_per_fetch,
             fetch_threads=self._fetch_threads,
             target_max_block_size=target_max_block_size,
             map_transformer=self._fused_output_map_transformer,
@@ -438,11 +540,22 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         self._shuffle_reduce_tasks[partition_id] = data_task
         self._num_reduce_tasks_submitted += 1
 
-        self._metrics.on_task_submitted(
+        self._reduce_metrics.on_task_submitted(
             partition_id,
             RefBundle((), schema=None, owns_blocks=False),
             task_id=data_task.get_task_id(),
         )
+
+    def _on_empty_partition(self) -> None:
+        self._num_empty_partitions += 1
+        # The per-task average only describes partitions that run a task.
+        self._reduce_metrics.total_num_tasks = (
+            self._num_partitions - self._num_empty_partitions
+        )
+        if self._phase_metrics.estimated_num_output_bundles is not None:
+            self._phase_metrics.update_output_estimates(
+                self._reduce_metrics, self._num_reduce_tasks_submitted
+            )
 
     def _emit_empty_partition(self, partition_id: int, schema: pa.Schema) -> None:
         """Emit one empty output block for an empty partition.
@@ -471,26 +584,16 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             self.id,
         )
         self._num_reduce_tasks_submitted += 1
+        self._num_empty_partition_bundles += 1
         self._record_partition_output(partition_id, out_bundle, partition_complete=True)
-        self._update_output_estimates()
-
-    def _update_output_estimates(self) -> None:
-        _, num_outputs, num_rows = estimate_total_num_of_blocks(
-            self._num_reduce_tasks_submitted,
-            self.upstream_op_num_outputs(),
-            self._metrics,
-            total_num_tasks=self._num_partitions,
-        )
-        self._estimated_num_output_bundles = num_outputs
-        self._estimated_output_num_rows = num_rows
 
     def has_next(self) -> bool:
         return self._output_queue.has_next()
 
     def _get_next_inner(self) -> RefBundle:
         bundle: RefBundle = self._output_queue.get_next()
-        self._metrics.on_output_dequeued(bundle)
-        self._output_blocks_stats.extend(to_stats(bundle.metadata))
+        self._reduce_metrics.on_output_dequeued(bundle)
+        self._reduce_metrics.record_block_stats(*bundle.metadata)
         return bundle
 
     def get_active_tasks(self) -> List[OpTask]:
@@ -500,11 +603,10 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         if self._emit_whole_partitions:
             # Hold it until the task ends, but count it as queued for memory.
             self._held_partition_outputs[partition_id].append(bundle)
-            self._metrics.on_output_queued(bundle)
+            self._reduce_metrics.on_output_queued(bundle)
         else:
             self._record_partition_output(partition_id, bundle)
-        self._metrics.on_task_output_generated(task_index=partition_id, output=bundle)
-        self._update_output_estimates()
+        self._reduce_metrics.on_task_output(partition_id, bundle)
 
     def _handle_reduce_done(
         self,
@@ -525,18 +627,19 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             # Queue the finished partition as one bundle, or drop it on failure.
             held = self._held_partition_outputs.pop(partition_id, [])
             for bundle in held:
-                self._metrics.on_output_dequeued(bundle)
+                self._reduce_metrics.on_output_dequeued(bundle)
             if held and exc is None:
                 self._record_partition_output(
                     partition_id, RefBundle.merge_ref_bundles(held)
                 )
         if self._preserve_partition_order:
             self._output_queue.finalize(key=partition_id)
-        self._metrics.on_task_finished(
-            task_index=partition_id,
-            exception=exc,
-            task_exec_stats=task_exec_stats,
-            task_exec_driver_stats=task_exec_driver_stats,
+        self._reduce_metrics.on_task_finished(
+            partition_id, exc, task_exec_stats, task_exec_driver_stats
+        )
+        # The per-task output average only exists once a task has finished.
+        self._phase_metrics.update_output_estimates(
+            self._reduce_metrics, self._num_reduce_tasks_submitted
         )
 
     def _record_partition_output(
@@ -547,7 +650,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         partition_complete: bool = False,
     ) -> None:
         self._output_queue.add(bundle, key=partition_id)
-        self._metrics.on_output_queued(bundle)
+        self._reduce_metrics.on_output_queued(bundle)
         if self._preserve_partition_order and partition_complete:
             self._output_queue.finalize(key=partition_id)
 
@@ -569,15 +672,31 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             assert isinstance(regroup_op, DiskHashShuffleRegroupOp)
             regroup_op.teardown()
 
-    def get_stats(self) -> Dict[str, List[BlockStats]]:
-        return {self._name: self._output_blocks_stats}
+    def _extra_metrics(self) -> Dict[str, Any]:
+        return self._phase_metrics.extra_metrics()
+
+    def get_stats(self) -> StatsDict:
+        return self._phase_metrics.stats()
+
+    def num_outputs_total(self) -> Optional[int]:
+        estimate = self._phase_metrics.estimated_num_output_bundles
+        if estimate is None:
+            # No reducer has finished; the total is only known once no
+            # partition is left that needs one.
+            if self._num_empty_partitions < self._num_partitions:
+                return None
+            return self._num_empty_partition_bundles
+        return estimate + self._num_empty_partition_bundles
 
     def num_output_rows_total(self) -> Optional[int]:
         # Multi-input reduces (e.g. join) and non-row-preserving reduces
         # (aggregation, fused map) can grow or shrink the row count, so it is
-        # unknown until the reducers run.
+        # estimated from finished reducers instead of borrowed from upstream.
         if self._num_inputs > 1 or not self._preserves_row_count:
-            return None
+            estimate = self._phase_metrics.estimated_output_num_rows
+            if estimate is None and self._num_empty_partitions == self._num_partitions:
+                return 0
+            return estimate
         return self.input_dependencies[0].num_output_rows_total()
 
     def current_logical_usage(self) -> ExecutionResources:

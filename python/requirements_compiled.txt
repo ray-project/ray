@@ -164,7 +164,7 @@ aws-sam-translator==1.98.0
     # via cfn-lint
 aws-xray-sdk==2.15.0
     # via moto
-ax-platform==1.2.1
+ax-platform==1.2.1 ; python_version < "3.15"
     # via -r python/requirements/ml/tune-requirements.txt
 azure-cli-core==2.77.0
     # via -r python/requirements/test-requirements.txt
@@ -359,7 +359,6 @@ cloudpickle==3.1.1
     #   gymnasium
     #   hyperopt
     #   mlflow-skinny
-    #   pymars
     #   statsforecast
     #   tensordict
     #   tensorflow-probability
@@ -395,7 +394,7 @@ configspace==1.2.2 ; python_version < "3.12"
     #   hpbandster
 confluent-kafka==2.14.0
     # via -r python/requirements/ml/data-test-requirements.txt
-contourpy==1.3.3 ; python_version >= "3.11"
+contourpy==1.3.3 ; python_version >= "3.11" and python_version < "3.15"
     # via
     #   -r python/requirements/test-requirements.txt
     #   bokeh
@@ -431,9 +430,9 @@ cycler==0.12.1
     # via matplotlib
 cython==0.29.37
     # via -r python/requirements/test-requirements.txt
-daft==0.7.26
+daft==0.7.26 ; python_version < "3.15"
     # via -r python/requirements/ml/data-requirements.txt
-dask==2026.3.0
+dask==2026.3.0 ; python_version < "3.15"
     # via
     #   -r python/requirements/ml/data-requirements.txt
     #   distributed
@@ -464,7 +463,6 @@ deepspeed===0.18.9
 defusedxml==0.7.1
     # via
     #   nbconvert
-    #   pymars
     #   semgrep
 delta-kernel-rust-sharing-wrapper==0.3.1
     # via delta-sharing
@@ -498,7 +496,6 @@ dm-env==1.6
     # via dm-control
 dm-tree==0.1.10
     # via
-    #   -r python/requirements.txt
     #   dm-control
     #   dm-env
     #   tensorflow-datasets
@@ -564,7 +561,7 @@ fastrlock==0.8.3 ; sys_platform != "darwin" and python_version < "3.14"
     #   cupy-cuda12x
 feather-format==0.4.1
     # via -r python/requirements/test-requirements.txt
-filelock==3.29.0
+filelock==3.29.0 ; python_version < "3.12"
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -712,7 +709,7 @@ googleapis-common-protos==1.74.0
     #   tensorflow-metadata
 gpytorch==1.15.2
     # via botorch
-gradio==6.15.2 ; platform_system != "Windows"
+gradio==6.15.2 ; platform_system != "Windows" and python_version < "3.15"
     # via
     #   -r python/requirements/serve/serve-test-requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -737,11 +734,10 @@ greenlet==3.4.0
     # via sqlalchemy
 groovy==0.1.2
     # via gradio
-grpcio==1.75.0 ; python_version < "3.14"
+grpcio==1.85.0
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/cloud-requirements.txt
-    #   -r python/requirements/test-requirements.txt
     #   google-api-core
     #   google-cloud-bigquery-storage
     #   grpcio-reflection
@@ -867,7 +863,6 @@ importlib-metadata==6.11.0
     #   -r python/requirements/test-requirements.txt
     #   dask
     #   mlflow-skinny
-    #   opentelemetry-api
     #   pytest-virtualenv
     #   tensordict
 importlib-resources==7.1.0
@@ -937,7 +932,7 @@ jmespath==1.1.0
     #   boto3
     #   botocore
     #   knack
-joblib==1.2.0
+joblib==1.2.0 ; python_version < "3.15"
     # via
     #   -r python/requirements/test-requirements.txt
     #   scikit-learn
@@ -1018,7 +1013,7 @@ jupytext==1.19.3
     #   -r python/requirements/test-requirements.txt
 jwcrypto==1.5.7
     # via delta-sharing
-keras==3.14.0 ; python_version >= "3.11"
+keras==3.14.0 ; python_version >= "3.11" and python_version < "3.15"
     # via
     #   -r python/requirements/ml/ml-requirements.txt
     #   tensorflow
@@ -1070,7 +1065,7 @@ lxml==6.1.0
     # via
     #   -r python/requirements/test-requirements.txt
     #   dm-control
-lz4==4.4.5
+lz4==4.4.5 ; python_version < "3.15"
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -1108,7 +1103,7 @@ matplotlib-inline==0.2.1
     # via
     #   ipykernel
     #   ipython
-mcap==1.4.0
+mcap==1.4.0 ; python_version < "3.15"
     # via -r python/requirements/ml/data-test-requirements.txt
 mdit-py-plugins==0.3.5
     # via
@@ -1149,7 +1144,7 @@ mmh3==5.2.1
     # via
     #   -r python/requirements.txt
     #   pyiceberg
-modin==0.37.1
+modin==0.37.1 ; python_version < "3.15"
     # via -r python/requirements/ml/data-requirements.txt
 monotonic==1.6
     # via
@@ -1163,7 +1158,7 @@ mosaicml==0.3.1 ; python_version < "3.12"
     # via -r python/requirements/ml/train-test-requirements.txt
 moto==5.1.18
     # via -r python/requirements/test-requirements.txt
-moviepy==2.2.1
+moviepy==2.2.1 ; python_version < "3.15"
     # via -r python/requirements/ml/rllib-test-requirements.txt
 mpmath==1.3.0
     # via
@@ -1265,13 +1260,12 @@ numcodecs==0.15.1 ; python_version >= "3.11" and python_version < "3.14"
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   zarr
-numexpr==2.14.1
+numexpr==2.14.1 ; python_version < "3.15"
     # via
     #   -r python/requirements/ml/rllib-test-requirements.txt
     #   -r python/requirements/ml/train-requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
     #   -r python/requirements/test-requirements.txt
-    #   pymars
 numpy==2.1.3 ; python_version < "3.12"
     # via
     #   -r python/requirements.txt
@@ -1334,7 +1328,6 @@ numpy==2.1.3 ; python_version < "3.12"
     #   pettingzoo
     #   prophet
     #   pylance
-    #   pymars
     #   pymoo
     #   pyro-ppl
     #   raydp
@@ -1384,7 +1377,7 @@ onnx==1.22.0 ; sys_platform != "darwin" or platform_machine != "arm64"
     #   onnxscript
 onnx-ir==0.2.1
     # via onnxscript
-onnxruntime==1.24.4 ; (sys_platform != "darwin" or platform_machine != "arm64") and python_version > "3.10"
+onnxruntime==1.24.4 ; (sys_platform != "darwin" or platform_machine != "arm64") and python_version > "3.10" and python_version < "3.15"
     # via -r python/requirements/ml/rllib-test-requirements.txt
 onnxscript==0.7.1 ; sys_platform != "darwin" or platform_machine != "arm64"
     # via -r python/requirements/ml/rllib-test-requirements.txt
@@ -1406,7 +1399,7 @@ openlineage-python==1.46.0
     # via -r python/requirements/cloud-requirements.txt
 openpyxl==3.0.10
     # via -r python/requirements/test-requirements.txt
-opentelemetry-api==1.39.0
+opentelemetry-api==1.45.2
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -1419,23 +1412,25 @@ opentelemetry-api==1.39.0
     #   opentelemetry-instrumentation-fastapi
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
-opentelemetry-exporter-otlp-proto-common==1.39.0
+opentelemetry-exporter-otlp-common==0.66b2
     # via opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-exporter-otlp-proto-grpc==1.39.0
+opentelemetry-exporter-otlp-proto-common==1.45.2
+    # via opentelemetry-exporter-otlp-proto-grpc
+opentelemetry-exporter-otlp-proto-grpc==1.45.2
     # via -r python/requirements/test-requirements.txt
-opentelemetry-exporter-prometheus==0.60b0
+opentelemetry-exporter-prometheus==0.66b2
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
-opentelemetry-instrumentation==0.60b0
+opentelemetry-instrumentation==0.66b2
     # via
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
-opentelemetry-instrumentation-asgi==0.60b0
+opentelemetry-instrumentation-asgi==0.66b2
     # via opentelemetry-instrumentation-fastapi
-opentelemetry-instrumentation-fastapi==0.60b0
+opentelemetry-instrumentation-fastapi==0.66b2
     # via -r python/requirements/test-requirements.txt
-opentelemetry-proto==1.39.0
+opentelemetry-proto==1.45.2
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -1443,22 +1438,23 @@ opentelemetry-proto==1.39.0
     #   mlflow-tracing
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-sdk==1.39.0
+opentelemetry-sdk==1.45.2
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
     #   mlflow-skinny
     #   mlflow-tracing
+    #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-prometheus
-opentelemetry-semantic-conventions==0.60b0
+opentelemetry-semantic-conventions==0.66b2
     # via
     #   -r python/requirements/test-requirements.txt
     #   opentelemetry-instrumentation
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
     #   opentelemetry-sdk
-opentelemetry-util-http==0.60b0
+opentelemetry-util-http==0.66b2
     # via
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
@@ -1468,7 +1464,9 @@ opt-einsum==3.4.0
     #   pyro-ppl
     #   tensorflow
 optree==0.19.0
-    # via keras
+    # via
+    #   -r python/requirements.txt
+    #   keras
 optuna==4.1.0
     # via -r python/requirements/ml/tune-requirements.txt
 orjson==3.11.8
@@ -1559,7 +1557,6 @@ pandas==2.3.3
     #   modin
     #   nevergrad
     #   prophet
-    #   pymars
     #   raydp
     #   statsforecast
     #   statsmodels
@@ -1688,7 +1685,6 @@ psutil==5.9.8
     #   distributed
     #   ipykernel
     #   modin
-    #   pymars
     #   raydp
     #   tensorflow-datasets
     #   torch-geometric
@@ -1710,7 +1706,7 @@ py-spy==0.4.2 ; python_version < "3.12"
     # via -r python/requirements.txt
 py4j==0.10.9.7
     # via pyspark
-pyarrow==25.0.1
+pyarrow==25.0.1 ; python_version < "3.15"
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/ml/data-test-requirements.txt
@@ -1786,8 +1782,6 @@ pyjwt==2.12.1
     #   snowflake-connector-python
 pylance==4.0.0
     # via -r python/requirements/ml/data-test-requirements.txt
-pymars==0.10.0 ; python_version < "3.12"
-    # via -r python/requirements/ml/data-requirements.txt
 pymongo==4.3.2 ; python_version < "3.14"
     # via -r python/requirements/test-requirements.txt
 pymoo==0.6.1.6
@@ -1875,7 +1869,7 @@ pytest-forked==1.4.0
     # via -r python/requirements/test-requirements.txt
 pytest-httpserver==1.1.3
     # via -r python/requirements/test-requirements.txt
-pytest-lazy-fixtures==1.1.2
+pytest-lazy-fixtures==1.4.1
     # via -r python/requirements/test-requirements.txt
 pytest-mock==3.14.0
     # via
@@ -1977,7 +1971,6 @@ pyyaml==6.0.3
     #   openlineage-python
     #   optuna
     #   pre-commit
-    #   pymars
     #   pytorch-lightning
     #   ray
     #   responses
@@ -2132,10 +2125,9 @@ scikit-learn==1.7.2
     #   bayesian-optimization
     #   gpytorch
     #   mlflow
-    #   pymars
     #   skops
     #   torch-geometric
-scipy==1.17.1 ; python_version >= "3.11"
+scipy==1.17.1 ; python_version >= "3.11" and python_version < "3.15"
     # via
     #   -r python/requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -2154,7 +2146,6 @@ scipy==1.17.1 ; python_version >= "3.11"
     #   linear-operator
     #   mlflow
     #   open-spiel
-    #   pymars
     #   pymoo
     #   scikit-learn
     #   skops
@@ -2173,7 +2164,7 @@ semgrep==1.32.0
     # via -r python/requirements/lint-requirements.txt
 send2trash==2.1.0
     # via jupyter-server
-sentencepiece==0.2.1
+sentencepiece==0.2.1 ; python_version < "3.15"
     # via -r python/requirements/ml/train-test-requirements.txt
 sentry-sdk==2.58.0
     # via
@@ -2245,7 +2236,6 @@ sqlalchemy==2.0.49
     #   mlflow
     #   optuna
     #   pyiceberg
-    #   pymars
 sqlparse==0.5.5
     # via mlflow-skinny
 stack-data==0.6.3
@@ -2332,7 +2322,7 @@ tensorflow-metadata==1.17.3
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   tensorflow-datasets
-tensorflow-probability==0.24.0
+tensorflow-probability==0.24.0 ; python_version < "3.15"
     # via
     #   -r python/requirements/ml/dl-cpu-requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
@@ -2360,7 +2350,7 @@ tf-keras==2.19.0 ; python_version < "3.12"
     #   -r python/requirements/ml/ml-requirements.txt
     #   -r python/requirements/ml/rllib-requirements.txt
     #   -r python/requirements/serve/serve-test-requirements.txt
-threadpoolctl==3.1.0
+threadpoolctl==3.1.0 ; python_version < "3.15"
     # via
     #   -r python/requirements/test-requirements.txt
     #   botorch
@@ -2389,7 +2379,7 @@ toolz==1.1.0
     #   dask
     #   distributed
     #   partd
-torch==2.10.0
+torch==2.10.0 ; python_version < "3.15"
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/ml/dl-cpu-requirements.txt
@@ -2416,9 +2406,9 @@ torch-geometric==2.5.3
     # via -r python/requirements/ml/dl-cpu-requirements.txt
 torch-optimizer==0.1.0
     # via mosaicml
-torch-scatter==2.1.2 ; sys_platform == "linux"
+torch-scatter==2.1.2 ; sys_platform == "linux" and python_version < "3.15"
     # via -r python/requirements/ml/dl-cpu-requirements.txt
-torch-sparse==0.6.18 ; sys_platform == "linux"
+torch-sparse==0.6.18 ; sys_platform == "linux" and python_version < "3.15"
     # via -r python/requirements/ml/dl-cpu-requirements.txt
 torchmetrics==0.10.3
     # via
@@ -2428,7 +2418,7 @@ torchmetrics==0.10.3
     #   pytorch-lightning
 torchtext==0.18.0 ; python_version < "3.14"
     # via -r python/requirements/ml/dl-cpu-requirements.txt
-torchvision==0.25.0
+torchvision==0.25.0 ; python_version < "3.15"
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   -r python/requirements/ml/dl-cpu-requirements.txt
@@ -2444,7 +2434,6 @@ tornado==6.5.5
     #   jupyter-client
     #   jupyter-server
     #   jupyterlab
-    #   pymars
     #   terminado
 tqdm==4.67.1
     # via
@@ -2465,7 +2454,6 @@ tqdm==4.67.1
     #   optuna
     #   proglog
     #   prophet
-    #   pymars
     #   pyro-ppl
     #   pytorch-lightning
     #   statsforecast
@@ -2629,8 +2617,6 @@ uvicorn==0.53.0
     #   aim
     #   gradio
     #   mlflow-skinny
-uvloop==0.22.1
-    # via pymars
 vine==5.1.0
     # via
     #   amqp

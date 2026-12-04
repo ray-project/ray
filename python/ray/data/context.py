@@ -188,6 +188,12 @@ DEFAULT_ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_RATIO_THRESHOLD = env_float(
     "RAY_DATA_ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_RATIO_THRESHOLD", 0.8
 )
 
+DEFAULT_ENABLE_TOP_N_REWRITE = env_bool("RAY_DATA_ENABLE_TOP_N_REWRITE", True)
+
+DEFAULT_TOP_N_REWRITE_MAX_LIMIT = env_integer(
+    "RAY_DATA_TOP_N_REWRITE_MAX_LIMIT", 10_000
+)
+
 DEFAULT_SCHEDULING_STRATEGY = "SPREAD"
 
 # This default enables locality-based scheduling in Ray for tasks where arg data
@@ -406,6 +412,7 @@ DEFAULT_WAIT_FOR_MIN_ACTORS_S = env_integer(
     "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", -1
 )
 
+
 DEFAULT_ACTOR_MAX_TASKS_IN_FLIGHT_TO_MAX_CONCURRENCY_FACTOR = env_integer(
     "RAY_DATA_ACTOR_DEFAULT_MAX_TASKS_IN_FLIGHT_TO_MAX_CONCURRENCY_FACTOR", 2
 )
@@ -427,6 +434,10 @@ DEFAULT_ISOLATE_READ_WORKERS = env_bool("RAY_DATA_ISOLATE_READ_WORKERS", False)
 
 DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED = env_bool(
     "RAY_DATA_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED", False
+)
+
+DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED = env_bool(
+    "RAY_DATA_READ_TASK_MEMORY_ESTIMATE_ENABLED", True
 )
 
 DEFAULT_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S = env_integer(
@@ -731,12 +742,14 @@ class DataContext:
             instead.
         read_op_min_num_blocks: Minimum number of read output blocks for a dataset.
         use_datasource_v2: When True, ``ray.data.read_parquet()``,
-            ``ray.data.read_orc()``, ``ray.data.read_mcap()`` and
-            ``ray.data.read_text()`` route through the DataSourceV2 pipeline.
+            ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
+            ``ray.data.read_text()``, ``ray.data.read_json()`` and
+            ``ray.data.read_webdataset()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
-        small_shuffle_chunk_size: Target uncompressed size in bytes of the row-group
-            runs that ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
+        small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
+            to Arrow, of the row-group runs that
+            ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
             Contiguous row groups are coalesced up to this size; a single row group
             larger than it is shuffled on its own.
         enable_tensor_extension_casting: Whether to automatically cast NumPy ndarray
@@ -891,7 +904,11 @@ class DataContext:
         s3_try_create_dir: If ``True``, try to create directories on S3 when a write
             call is made with a S3 URI.
         wait_for_min_actors_s: The default time to wait for minimum requested
-            actors to start before raising a timeout, in seconds.
+            actors to start before raising a timeout, in seconds. When unset
+            (<= 0) and the actor-only backend is enabled, the wait budget is
+            derived from the number of actors being waited on (see
+            ``wait_for_min_actors_budget_s`` in the experimental actor-pool
+            operator) and the wait also aborts early when actor startup stalls.
         max_tasks_in_flight_per_actor: Max number of tasks that could be submitted
             for execution to individual actor at the same time. Note that only up to
             `max_concurrency` number of these tasks will be executing concurrently
@@ -962,6 +979,15 @@ class DataContext:
         adaptive_partial_aggregation_unique_ratio_threshold: A map task skips
             partial aggregation when its estimated distinct keys divided by
             its input rows is above this ratio.
+        enable_top_n_rewrite: Whether ``sort(...).limit(k)`` runs as a Top-N
+            (local candidate selection plus one global merge) instead of a full
+            sort under the ``SHUFFLE_V2`` strategy. Defaults to the
+            ``RAY_DATA_ENABLE_TOP_N_REWRITE`` environment variable (``True``
+            when unset).
+        top_n_rewrite_max_limit: Largest ``k`` that the Top-N rewrite applies to;
+            a larger limit keeps the full sort. Defaults to the
+            ``RAY_DATA_TOP_N_REWRITE_MAX_LIMIT`` environment variable (10000
+            when unset).
         max_hash_shuffle_aggregators: Maximum number of aggregating actors that can be
             provisioned for hash-shuffle aggregations.
         min_hash_shuffle_aggregator_wait_time_in_s: Minimum time to wait for hash
@@ -1039,6 +1065,10 @@ class DataContext:
             otherwise, the system launches map tasks and actors with no logical
             ``memory``. Enabling this flag can avoid OOMs when you specify ``memory``
             for some APIs but not others. Defaults to ``False``.
+        read_task_memory_estimate_enabled: If ``True``, a DataSource V2 read task
+            whose input carries a memory estimate, such as a Parquet read's
+            estimated decode peak, requests it as its logical ``memory``, unless
+            you specified ``memory`` for the read. Defaults to ``True``.
         enable_ray_data_reconstruction: Whether Ray Data reconstructs lost objects
             itself rather than relying on Ray Core lineage reconstruction.
             This parameter should only be set using the job config. Explicitly setting
@@ -1129,6 +1159,10 @@ class DataContext:
     enable_aggregate_shuffle_elimination: bool = (
         DEFAULT_ENABLE_AGGREGATE_SHUFFLE_ELIMINATION
     )
+    # Whether TopNRewriteRule turns sort().limit(k) into a Top-N (SHUFFLE_V2
+    # only), and the largest k it applies to.
+    enable_top_n_rewrite: bool = DEFAULT_ENABLE_TOP_N_REWRITE
+    top_n_rewrite_max_limit: int = DEFAULT_TOP_N_REWRITE_MAX_LIMIT
 
     # Whether SHUFFLE_V2 group-by map tasks pre-aggregate (see the Args
     # docstring).
@@ -1171,6 +1205,12 @@ class DataContext:
     min_parallelism: int = DEFAULT_MIN_PARALLELISM
     read_op_min_num_blocks: int = DEFAULT_READ_OP_MIN_NUM_BLOCKS
     use_datasource_v2: bool = DEFAULT_USE_DATASOURCE_V2
+    # Temporary: routes ``read_delta()`` through DataSourceV2 while the Delta
+    # reader lands. Deleted when V2 becomes the default for Delta.
+    _use_delta_datasource_v2: bool = False
+    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
+    # Iceberg DSv2 [7/15], which makes V2 the default.
+    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(
@@ -1273,6 +1313,10 @@ class DataContext:
 
     _checkpoint_config: Optional[CheckpointConfig] = None
 
+    # Per-dataset override of ``RAY_DATA_ACTOR_ONLY_BACKEND``; ``None`` defers to
+    # the env var. Scoped to one dataset so concurrent executors are unaffected.
+    _actor_only_backend_override: Optional[bool] = None
+
     custom_execution_callback_classes: List[Type["ExecutionCallback"]] = field(
         default_factory=list
     )
@@ -1280,6 +1324,8 @@ class DataContext:
     default_map_logical_memory_enabled: bool = (
         DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED
     )
+
+    read_task_memory_estimate_enabled: bool = DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED
 
     _enable_ray_data_reconstruction: Optional[bool] = None
 
@@ -1313,6 +1359,12 @@ class DataContext:
         self._max_num_blocks_in_streaming_gen_buffer = (
             DEFAULT_MAX_NUM_BLOCKS_IN_STREAMING_GEN_BUFFER
         )
+
+        # When True, map actor tasks yield block + metadata as one grouped
+        # streaming-generator tuple (``_num_objects_per_yield=2``). Set by the
+        # actor pool operator on the driver and propagated to workers via the
+        # serialized DataContext ref.
+        self._use_grouped_streaming_generator_yields = False
 
         # Unique id of the current execution of the data pipeline.
         # This value increments only upon re-execution of the exact same pipeline.

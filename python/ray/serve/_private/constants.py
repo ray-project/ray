@@ -777,6 +777,12 @@ RAY_SERVE_INGRESS_ROUTER_REPLICAS_PER_NODE = get_env_int_positive(
     "RAY_SERVE_INGRESS_ROUTER_REPLICAS_PER_NODE", 1
 )
 
+# HAProxy weight for every ingress request router on the session hash ring.
+# HAProxy places weight * 16 virtual nodes per router, so 16 gives 256 virual
+# nodes per router: enough for an even session spread without a large ring.
+# Every proxy must use the same value, or sessions map to different routers.
+HAPROXY_INGRESS_REQUEST_ROUTER_WEIGHT = 16
+
 # Feature flag to include client IP address in HTTP access logs.
 # Off by default for privacy; set to "1" to enable.
 RAY_SERVE_LOG_CLIENT_ADDRESS = (
@@ -924,6 +930,14 @@ RAY_SERVE_HAPROXY_TCP_NODELAY = get_env_bool("RAY_SERVE_HAPROXY_TCP_NODELAY", "1
 # HAProxy timeout client
 RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S = int(
     os.environ.get("RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S", "3600")
+)
+
+# HAProxy `timeout client-fin` on the gRPC frontend, in ms. After a reload the old
+# worker sends GOAWAY to idle gRPC connections but keeps them open; grpcio >= 1.83
+# then never sends a pending call. Closing them makes clients reconnect. Calls
+# still running are not affected. 0 omits it.
+RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS = get_env_int_non_negative(
+    "RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS", 100
 )
 
 # Number of consecutive failed server health checks that must occur
