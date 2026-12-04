@@ -924,7 +924,9 @@ class _ScriptedClusterCoordinator(_RecordingCoordinator):
         super().__init__(**kwargs)
         self.cluster_resources = list(self._initial_cluster_resources)
 
-    def get_reserved_resources(self) -> ReservedResourcesBreakdown:
+    def get_reserved_resources(
+        self, recompute: bool = False
+    ) -> ReservedResourcesBreakdown:
         return ReservedResourcesBreakdown(
             non_placement_group={
                 f"node_{i}": dict(r) for i, r in enumerate(self.cluster_resources)
