@@ -8,12 +8,13 @@ to ``_FILES_PER_MANIFEST_BLOCK`` rows, one row per data file:
     plan_files() -> FileScanTask per data file -> manifest_from_scan_tasks
                  -> FileManifest blocks -> OnlineBinPacker -> read units
 
-Every Parquet file is sized as its ``record_count`` times the most decoded
-bytes per row among the footers of up to 8 of the read's files
-(``iceberg_footer_sizing``), for the columns the read decodes:
-``projected_columns``, else the scan's projection, plus the columns the row
-filter uses. Any other file, or every file when none was sampled, is sized at
-its bytes on disk. A read of no columns (``count()``) samples no footer.
+Each row is sized by the columns the read decodes (``projected_columns``, else
+the scan's projection, plus the columns the row filter uses), so a narrow read
+of a wide table packs many files per read task. Every Parquet file is sized as
+its ``record_count`` times the most decoded bytes per row among the footers of
+up to 8 of the read's files (``iceberg_footer_sizing``); any other file, or
+every file when none was sampled, from Iceberg's per-column sizes. A read of no
+columns (``count()``) samples no footer.
 
 Planning reads Iceberg metadata only. It prunes on ``read_iceberg``'s
 ``row_filter``; the scanner takes no Ray filters, so no predicate reaches
@@ -196,14 +197,17 @@ class IcebergFileIndexer(FileIndexer):
         """Plan the table and yield the surviving files, one row each.
 
         ``excluded_read_unit_ids`` are file paths, since a read unit is a whole
-        file. Every Parquet file is sized for ``projected_columns`` and the row
-        filter's columns as its rows times the most bytes per row in a few
-        sampled footers. ``limit`` is applied by the reader; stopping listing
+        file. ``projected_columns`` and the row filter's columns size every
+        Parquet file as its rows times the most bytes per row in a few sampled
+        footers, and any other file, or every file without a sample, from
+        ``column_sizes``. ``limit`` is applied by the reader; stopping listing
         early from Iceberg's per-file row counts is a follow-up. The other
         arguments don't apply and are ignored.
         """
         scan = self._data_scan()
         decoded = self._decoded_projection(scan, projected_columns)
+        # ``None`` sizes whole files.
+        field_ids = None if decoded is None else {f.field_id for f in decoded.fields}
         planned_on_server = self._planning_server() is not None
         tasks: List["FileScanTask"] = []
         for task in scan.plan_files():
@@ -216,6 +220,7 @@ class IcebergFileIndexer(FileIndexer):
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
             yield manifest_from_scan_tasks(
                 tasks=tasks[start : start + _FILES_PER_MANIFEST_BLOCK],
+                projected_field_ids=field_ids,
                 sampled_bytes_per_row=bytes_per_row,
             )
 

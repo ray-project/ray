@@ -33,11 +33,13 @@ from ray.data import read_iceberg
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.iceberg_datasource import (
     IcebergDatasource,
-    _estimate_inmemory_file_size,
     _get_read_task,
 )
 from ray.data._internal.datasource.parquet_datasource import (
     PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT,
+)
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    _estimate_inmemory_file_size,
 )
 from ray.data._internal.logical.operators import Filter, Project, Read
 from ray.data._internal.logical.optimizers import LogicalOptimizer
@@ -3782,6 +3784,29 @@ class TestIcebergDatasourceV2:
         residual = _residual_from_partition(scan, FileScanTask(data_file))
 
         assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
+
+    def test_listing_sizes_files_by_the_columns_read(self):
+        """Without footer reads, a file is its read columns' bytes times 5, as in V1."""
+
+        def sizes(columns):
+            return {
+                path: chunk.size_bytes
+                for path, chunk in self._listed_chunks(
+                    columns, reads_footers=False
+                ).items()
+            }
+
+        files = [task.file for task in self._load_table().scan().plan_files()]
+        assert sizes(["col_a"]) == {
+            file.file_path: file.column_sizes[1]
+            * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+            for file in files
+        }
+        assert sizes(None) == {
+            file.file_path: sum(file.column_sizes.values())
+            * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+            for file in files
+        }
 
     def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
         """A Parquet file is sized at its rows times the most decoded bytes per row
