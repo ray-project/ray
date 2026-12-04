@@ -136,6 +136,114 @@ def setup():
 
 class TestReconciler:
     @staticmethod
+    @pytest.mark.parametrize("trim_history", [False, True])
+    def test_retry_queued_accepts_late_allocation(setup, monkeypatch, trim_history):
+        manager, storage, subscriber, _ = setup
+        TestReconciler._add_instances(
+            storage,
+            [
+                create_instance(
+                    "retry",
+                    Instance.REQUESTED,
+                    instance_type="type-1",
+                    launch_request_id="retry-request",
+                    status_times=[(Instance.REQUESTED, 1)],
+                ),
+                create_instance(
+                    "newer",
+                    Instance.REQUESTED,
+                    instance_type="type-1",
+                    launch_request_id="newer-request",
+                    status_times=[(Instance.REQUESTED, 2)],
+                ),
+            ],
+        )
+        if trim_history:
+            monkeypatch.setattr(
+                "ray.autoscaler.v2.instance_manager.common.MAX_STATUS_HISTORY_LENGTH",
+                1,
+            )
+        TestReconciler._update_instance(manager, "retry", Instance.QUEUED)
+        if trim_history:
+            instances, _ = storage.get_instances()
+            assert all(
+                entry.instance_status != Instance.REQUESTED
+                for entry in instances["retry"].status_history
+            )
+        subscriber.clear()
+        cloud = {
+            "late": CloudInstance(
+                "late", "type-1", node_kind=NodeKind.WORKER, is_running=False
+            )
+        }
+        # The provider has no request IDs. The oldest retry must consume this
+        # allocation instead of leaving a reservation behind for another launch.
+        Reconciler._handle_cloud_instance_allocation(manager, cloud, [])
+        instances, _ = storage.get_instances()
+        assert instances["retry"].status == Instance.ALLOCATED
+        assert instances["retry"].cloud_instance_id == "late"
+        assert instances["newer"].status == Instance.REQUESTED
+        assert [e.new_instance_status for e in subscriber.events] == [
+            Instance.ALLOCATED
+        ]
+        subscriber.clear()
+        Reconciler._handle_cloud_instance_allocation(manager, cloud, [])
+        assert not subscriber.events
+
+    @staticmethod
+    @pytest.mark.parametrize("launch_id", ["", "not-requested-yet"])
+    def test_fresh_queued_does_not_claim_cloud_instance(setup, launch_id):
+        manager, storage, subscriber, _ = setup
+        TestReconciler._add_instances(
+            storage,
+            [
+                create_instance(
+                    "fresh",
+                    Instance.QUEUED,
+                    instance_type="type-1",
+                    launch_request_id=launch_id,
+                )
+            ],
+        )
+        Reconciler._handle_cloud_instance_allocation(
+            manager,
+            {"cloud": CloudInstance("cloud", "type-1", NodeKind.WORKER, False)},
+            [],
+        )
+        instances, _ = storage.get_instances()
+        assert instances["fresh"].status == Instance.QUEUED
+        assert not subscriber.events
+
+    @staticmethod
+    def test_retry_queued_does_not_consume_launch_error_budget(setup):
+        manager, storage, _, _ = setup
+        TestReconciler._add_instances(
+            storage,
+            [
+                create_instance(
+                    "retry",
+                    Instance.QUEUED,
+                    instance_type="type-1",
+                    launch_request_id="batch",
+                    status_times=[(Instance.REQUESTED, 1), (Instance.QUEUED, 2)],
+                ),
+                create_instance(
+                    "requested",
+                    Instance.REQUESTED,
+                    instance_type="type-1",
+                    launch_request_id="batch",
+                    status_times=[(Instance.REQUESTED, 3)],
+                ),
+            ],
+        )
+        Reconciler._handle_cloud_instance_allocation(
+            manager, {}, [LaunchNodeError("type-1", 1, "batch", time.time_ns())]
+        )
+        instances, _ = storage.get_instances()
+        assert instances["retry"].status == Instance.QUEUED
+        assert instances["requested"].status == Instance.ALLOCATION_FAILED
+
+    @staticmethod
     def _update_instance(instance_manager, instance_id, status):
         reply = instance_manager.update_instance_manager_state(
             UpdateInstanceManagerStateRequest(

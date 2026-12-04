@@ -34,7 +34,11 @@ class InstanceUtilTest(unittest.TestCase):
 
         g = InstanceUtil.get_valid_transitions()
 
-        assert g[Instance.QUEUED] == {Instance.REQUESTED, Instance.TERMINATED}
+        assert g[Instance.QUEUED] == {
+            Instance.REQUESTED,
+            Instance.ALLOCATED,
+            Instance.TERMINATED,
+        }
         all_status.remove(Instance.QUEUED)
 
         assert g[Instance.REQUESTED] == {
