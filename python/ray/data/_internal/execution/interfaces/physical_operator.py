@@ -229,8 +229,9 @@ def is_data_lineage_recoverable_error(error: BaseException) -> bool:
 
     - ``ObjectLostError``: an object the task read or produced is lost.
     - Any actor death (see ``is_actor_death``): the actor that ran the task,
-      or the producer of one of its inputs. ``is_own_actor_death`` tells the
-      two apart, which decides where the reconstruction restarts.
+      or the producer of one of its inputs. ``is_actor_death`` with the task's
+      actor ID tells the two apart, which decides where the reconstruction
+      restarts.
 
     Not recoverable:
 
@@ -243,58 +244,60 @@ def is_data_lineage_recoverable_error(error: BaseException) -> bool:
     return isinstance(error, ObjectLostError) or is_actor_death(error)
 
 
-def is_actor_death(error: BaseException) -> bool:
-    """Whether ``error`` is the death of some actor or worker -- not
-    necessarily the one that ran the task (see ``is_own_actor_death``).
+def is_actor_death(error: BaseException, actor_id: Optional[str] = None) -> bool:
+    """Whether ``error`` is the death of an actor or worker: any one, or with
+    ``actor_id``, that actor.
 
-    True for ``RayActorError`` (e.g. ``ActorDiedError``) and
-    ``OutOfMemoryError`` (the memory monitor fails an OOM-killed worker's
-    tasks with it rather than ``ActorDiedError``), whether raised plainly or
-    wrapped in ``RayTaskError``. A wrapped one is an actor death too: Ray core
-    wraps an error from inside the task with
-    ``RayTaskError.as_instanceof_cause``, whose result subclasses both
-    ``RayTaskError`` and the cause, so ``RayTaskError(ActorDiedError)`` is also
-    an ``ActorDiedError``. It means an input's producer died.
+    An actor or worker death is a ``RayActorError`` (e.g. ``ActorDiedError``)
+    or an ``OutOfMemoryError`` (the memory monitor fails an OOM-killed actor's
+    tasks with it rather than ``ActorDiedError``), raised plainly or wrapped in
+    ``RayTaskError``. Ray core wraps an error from inside a task with
+    ``RayTaskError.as_instanceof_cause``, whose result subclasses both, so
+    ``RayTaskError(ActorDiedError)`` is also an ``ActorDiedError``: an input of
+    the task holds the error because the input's producer died.
 
-    False for ``ActorUnavailableError``: the actor may come back.
-    """
-    if isinstance(error, ActorUnavailableError):
-        return False
-    return isinstance(error, (RayActorError, OutOfMemoryError))
+    An input holds that error only when it is lost: a dead actor's outputs stay
+    readable while its node is up. When its node dies too, Ray core can't re-run
+    the producer on the dead actor and stores the ``ActorDiedError`` that names
+    the producer in the lost outputs (the ``ObjectLostError`` family comes only
+    from producers core gave up re-running, such as a normal task out of
+    retries).
 
+    With ``actor_id``, the death of the actor the task ran on, decided in order:
 
-def is_own_actor_death(error: BaseException, actor_id: Optional[str]) -> bool:
-    """Whether ``error`` is the death of the actor the task ran on.
+    1. An error naming its actor: True iff that is ``actor_id``. A wrapped one
+       names an input's producer.
+    2. An error naming no actor (``OutOfMemoryError``, or a ``RayActorError``
+       without a death context): True iff raised plainly. Ray core raises the
+       death of the task's own actor plainly and wraps one that came through
+       an input.
 
-    The caller then releases that actor, and reconstruction may re-run the
-    task on its own input, which is still valid. When another actor died --
-    the producer of one of the task's inputs, whose output Ray core failed
-    (e.g. a streaming generator's already-reported refs when its actor died
-    mid-stream) -- the task's actor is healthy and its input holds the error:
-    re-running the task on that input fails the same way forever, so
-    reconstruction must restart from the input's producer.
+    The caller then releases the dead actor, and reconstruction may re-run the
+    task on its own input. When an input's producer died instead, the task's
+    actor is healthy and its input holds the error, so re-running the task on
+    that input fails the same way forever: reconstruction must restart from the
+    producer.
 
-    Decided, in order:
-
-    1. Not an actor death (``is_actor_death``): False.
-    2. A ``RayActorError`` naming its actor: True iff that is ``actor_id``.
-    3. Otherwise -- ``OutOfMemoryError``, which names no actor, or a
-       ``RayActorError`` without a death context -- by how the error arrived.
-       Ray core raises the death of the task's own actor or worker plainly,
-       and wraps an error from inside the task (e.g. an input holding it) in
-       ``RayTaskError``. So True iff not a ``RayTaskError``.
+    False for ``ActorUnavailableError``: the actor is only unreachable, and with
+    ``max_task_retries=-1`` core fails the task with ``ActorDiedError`` once the
+    actor is declared dead. A restartable actor with ``max_task_retries=0``
+    stores it permanently in the outputs it reported before its death; the
+    actor-only backend never restarts actors, so it never sees one.
 
     Args:
         error: The error the task failed with.
-        actor_id: The hex ID of the actor the task ran on, or None for a task
-            not run on an actor (its own worker's death is then decided by
-            step 3).
+        actor_id: The hex ID of the actor the task ran on, to ask whether that
+            actor died, or None to ask whether any actor did.
 
     Returns:
-        Whether the task's own actor (or worker) died.
+        Whether an actor died, or with ``actor_id``, whether that actor did.
     """
-    if not is_actor_death(error):
+    if isinstance(error, ActorUnavailableError):
         return False
+    if not isinstance(error, (RayActorError, OutOfMemoryError)):
+        return False
+    if actor_id is None:
+        return True
     died_actor_id = error.actor_id if isinstance(error, RayActorError) else None
     if died_actor_id is not None:
         return died_actor_id == actor_id
@@ -360,7 +363,7 @@ class DataOpTask(OpTask):
                 cancelling ``streaming_gen``. This is exposed as a seam for testing.
             actor_id: The hex ID of the actor the task runs on, or None for a task
                 not run on an actor. Tells whether a failure was this actor's
-                death or an input producer's (see ``is_own_actor_death``).
+                death or an input producer's (see ``is_actor_death``).
         """
         super().__init__(task_index, task_resource_bundle, task_resource_request)
         # TODO(hchen): Right now, the streaming generator is required to yield a Block
