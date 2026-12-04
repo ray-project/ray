@@ -11,7 +11,6 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     DataOpTask,
     is_actor_death,
     is_data_lineage_recoverable_error,
-    is_own_actor_death,
 )
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.lineage_tracker import (
@@ -291,9 +290,6 @@ def test_error_classification(error, recoverable, actor_death):
             False,
             id="input_producer_died",
         ),
-        pytest.param(
-            _actor_died(_OTHER_ACTOR), None, False, id="task_op_input_producer_died"
-        ),
         # The error names no actor: wrapped in RayTaskError means it came from
         # inside the task.
         pytest.param(_actor_died(), _OWN_ACTOR, True, id="unnamed_actor_died"),
@@ -314,21 +310,38 @@ def test_error_classification(error, recoverable, actor_death):
         pytest.param(_lost_error(), _OWN_ACTOR, False, id="object_lost"),
     ],
 )
-def test_is_own_actor_death(error, task_actor_id, own_death):
-    assert is_own_actor_death(error, task_actor_id) is own_death
+def test_is_actor_death_of_task_actor(error, task_actor_id, own_death):
+    assert is_actor_death(error, task_actor_id) is own_death
 
 
 @pytest.mark.parametrize(
-    "error, reuses_own_input",
+    "error, task_actor_id, reuses_own_input",
     [
-        pytest.param(_actor_died(_OWN_ACTOR), True, id="own_actor_died"),
+        pytest.param(_actor_died(_OWN_ACTOR), _OWN_ACTOR, True, id="own_actor_died"),
         pytest.param(
-            _wrapped(_actor_died(_OTHER_ACTOR)), False, id="input_producer_died"
+            _wrapped(_actor_died(_OTHER_ACTOR)),
+            _OWN_ACTOR,
+            False,
+            id="input_producer_died",
+        ),
+        # A task not run on an actor died itself only when OOM-killed.
+        pytest.param(
+            _wrapped(_actor_died(_OTHER_ACTOR)),
+            None,
+            False,
+            id="task_op_input_producer_died",
+        ),
+        pytest.param(OutOfMemoryError("oom"), None, True, id="task_op_oom_killed"),
+        pytest.param(
+            _wrapped(OutOfMemoryError("oom")),
+            None,
+            False,
+            id="task_op_input_producer_oom_killed",
         ),
     ],
 )
 def test_reconstruction_reuses_own_input_only_when_own_actor_died(
-    error, reuses_own_input
+    error, task_actor_id, reuses_own_input
 ):
     """Regression test: a task whose input holds an upstream actor's
     ``ActorDiedError`` must not be re-run on that input, which fails the same
@@ -342,7 +355,7 @@ def test_reconstruction_reuses_own_input_only_when_own_actor_died(
         task_done_callback=lambda exc, worker_stats, driver_stats, aborted: None,
         lineage_task_id="seed:0",
         cancel_callback=lambda: None,
-        actor_id=_OWN_ACTOR,
+        actor_id=task_actor_id,
     )
     own_input = MagicMock()
     op = MagicMock(spec=LineageReconstructionMixin)
