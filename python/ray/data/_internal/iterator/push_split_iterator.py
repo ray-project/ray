@@ -7,7 +7,6 @@ overview of the design.
 
 import logging
 import queue
-import sys
 import threading
 from dataclasses import dataclass
 from typing import (
@@ -25,6 +24,7 @@ import ray
 from ray.data._internal.block_batching.interfaces import ResolvedBlock
 from ray.data._internal.execution.interfaces import BlockEntry, RefBundle
 from ray.data._internal.iterator.push_split_coordinator import (
+    UNBOUNDED_WINDOW_ROWS,
     PushSplitCoordinator,
     ReceiverKey,
     _BlockPush,
@@ -287,7 +287,7 @@ class PushBasedDataIterator(DataIterator):
                 # materialize() adds each bundle's size to the prefetched
                 # bytes itself, like it does for the pull split.
                 for resolved in self._iter_blocks(
-                    target_rows=sys.maxsize, track_prefetched_bytes=False
+                    target_rows=UNBOUNDED_WINDOW_ROWS, track_prefetched_bytes=False
                 ):
                     accessor = BlockAccessor.for_block(resolved.block)
                     block_ref = cast("ObjectRef[Block]", ray.put(resolved.block))

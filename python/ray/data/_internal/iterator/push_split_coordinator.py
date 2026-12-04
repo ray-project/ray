@@ -48,6 +48,7 @@ This module holds the coordinator; the consumer side lives in
 
 import collections
 import logging
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -63,6 +64,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BLOCKED_CLIENT_WARN_TIMEOUT = 30
+
+# The flow window of a consumer that takes blocks as fast as they are
+# produced, e.g. ``materialize()``.
+UNBOUNDED_WINDOW_ROWS = sys.maxsize
+
+
+def _rows_to_charge(num_rows: Optional[int], target_rows: int) -> int:
+    """The rows that a pushed block takes from a split's flow window.
+
+    A block of unknown size takes the full window, so flow control still sends
+    one block at a time. An unbounded window paces nothing, so such a block
+    takes one row and doesn't hold back the blocks after it.
+    """
+    if num_rows is not None:
+        return num_rows
+    if target_rows >= UNBOUNDED_WINDOW_ROWS:
+        return 1
+    return max(1, target_rows)
+
 
 # Identifies one split's receive state (its ``_PushReceiver``) inside the
 # consumer actor's process: "<coordinator actor id hex>:<split index>". The
@@ -573,12 +593,10 @@ class PushSplitCoordinator:
                     return
                 for entry in bundle.blocks:
                     size_bytes = entry.metadata.size_bytes or 0
-                    num_rows = entry.metadata.num_rows
-                    if num_rows is None:
-                        # Unknown size: charge a full window so flow control
-                        # still sends one block at a time. The consumer
-                        # reports back this same count.
-                        num_rows = max(1, flow.target_rows)
+                    # The consumer reports back this same count.
+                    num_rows = _rows_to_charge(
+                        entry.metadata.num_rows, flow.target_rows
+                    )
                     # Record before sending, so a fast consumer's report can
                     # never make consumed exceed pushed.
                     flow.record_push(num_rows, size_bytes, entry.ref)
