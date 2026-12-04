@@ -19,6 +19,7 @@ from typing import (
 import numpy as np
 
 import ray
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import (
     RetryingContextManager,
     RetryingPyFileSystem,
@@ -97,8 +98,9 @@ class FileShuffleConfig:
         small_chunks_shuffle: If True, shuffle runs of Parquet row groups instead of
             whole files, so each read task mixes rows from many files. Contiguous
             row groups are coalesced into runs of about
-            ``DataContext.small_shuffle_chunk_size`` uncompressed bytes before the
-            shuffle. Row groups are never split, so the effective shuffle unit is
+            ``DataContext.small_shuffle_chunk_size`` bytes, as estimated once
+            decoded to Arrow, before the shuffle. Row groups are never split, so
+            the effective shuffle unit is
             ``max(row_group_size, small_shuffle_chunk_size)``. Only supported by
             ``read_parquet`` with ``DataContext.use_datasource_v2`` enabled;
             other readers ignore it and shuffle whole files. Defaults to False.
@@ -253,15 +255,19 @@ class FileBasedDatasource(Datasource):
         self._paths_ref = ray.put(paths)
         self._file_sizes_ref = ray.put(file_sizes)
 
+    # These refs hold Ray's own objects, so they may be unpickled inside the guard.
     @property
     def _source_paths(self) -> List[str]:
-        return ray.get(self._source_paths_ref)
+        with allow_unsafe_unpickling():
+            return ray.get(self._source_paths_ref)
 
     def _paths(self) -> List[str]:
-        return ray.get(self._paths_ref)
+        with allow_unsafe_unpickling():
+            return ray.get(self._paths_ref)
 
     def _file_sizes(self) -> List[float]:
-        return ray.get(self._file_sizes_ref)
+        with allow_unsafe_unpickling():
+            return ray.get(self._file_sizes_ref)
 
     def estimate_inmemory_data_size(self) -> Optional[int]:
         total_size = 0
@@ -425,17 +431,8 @@ class FileBasedDatasource(Datasource):
         filesystem: "RetryingPyFileSystem",
     ) -> "pyarrow.PythonFile":
         import pyarrow as pa
-        import snappy
-        from pyarrow.fs import HadoopFileSystem
 
-        stream = io.BytesIO()
-        if isinstance(filesystem.unwrap(), HadoopFileSystem):
-            snappy.hadoop_snappy.stream_decompress(src=file, dst=stream)
-        else:
-            snappy.stream_decompress(src=file, dst=stream)
-        stream.seek(0)
-
-        return pa.PythonFile(stream, mode="r")
+        return pa.PythonFile(_decompress_snappy(file, filesystem.unwrap()), mode="r")
 
     def _open_input_source(
         self,
@@ -485,6 +482,27 @@ class FileBasedDatasource(Datasource):
     @property
     def supports_distributed_reads(self) -> bool:
         return self._supports_distributed_reads
+
+
+def _decompress_snappy(
+    file: "pyarrow.NativeFile", filesystem: "pyarrow.fs.FileSystem"
+) -> io.BytesIO:
+    """Decompress a whole Snappy file into memory, positioned at its start.
+
+    Arrow can't stream Snappy, since the C++ Snappy library has no streaming
+    decompression, so this uses python-snappy. HDFS files use Hadoop's
+    framing.
+    """
+    import snappy
+    from pyarrow.fs import HadoopFileSystem
+
+    stream = io.BytesIO()
+    if isinstance(filesystem, HadoopFileSystem):
+        snappy.hadoop_snappy.stream_decompress(src=file, dst=stream)
+    else:
+        snappy.stream_decompress(src=file, dst=stream)
+    stream.seek(0)
+    return stream
 
 
 def _add_partitions(
@@ -567,9 +585,17 @@ def _add_partitions_to_dataframe(
         column = pd.Series(data=[value] * len(df), name=field)
 
         if field in df:
-            column = column.astype(df[field].dtype)
-            mask = df[field].notna()
-            if not df[field][mask].equals(column[mask]):
+            if value is None:
+                # Don't cast None to the file's dtype: `astype(bool)` turns it
+                # into False and hides a conflict. A null partition value only
+                # matches a column that is all null.
+                conflict = df[field].notna().any()
+                column = df[field]
+            else:
+                column = column.astype(df[field].dtype)
+                mask = df[field].notna()
+                conflict = not df[field][mask].equals(column[mask])
+            if conflict:
                 raise ValueError(
                     f"Partition column {field} exists in table data, but partition "
                     f"value '{value}' is different from in-data values: "

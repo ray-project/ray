@@ -4,7 +4,6 @@ from typing import List, Optional, Type, Union
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Box, Dict, Discrete, MultiDiscrete, Tuple
 
 from ray._common.deprecation import (
@@ -30,6 +29,7 @@ from ray.rllib.models.torch.torch_action_dist import (
     TorchMultiActionDistribution,
     TorchMultiCategorical,
 )
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import DeveloperAPI, PublicAPI
 from ray.rllib.utils.error import UnsupportedSpaceException
 from ray.rllib.utils.framework import try_import_tf, try_import_torch

@@ -4,7 +4,6 @@ from typing import Dict, List, Tuple, Type, Union
 
 import gymnasium as gym
 import numpy as np
-import tree
 
 import ray
 from ray.rllib.algorithms.sac.sac_tf_policy import (
@@ -26,6 +25,7 @@ from ray.rllib.policy.policy import Policy
 from ray.rllib.policy.policy_template import build_policy_class
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.torch_mixins import TargetNetworkMixin
+from ray.rllib.utils import tree
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.metrics.learner_info import LEARNER_STATS_KEY
 from ray.rllib.utils.torch_utils import (

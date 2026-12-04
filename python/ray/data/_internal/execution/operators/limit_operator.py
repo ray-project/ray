@@ -3,7 +3,6 @@ from dataclasses import replace
 from typing import Deque, List, Optional, Tuple
 
 import ray
-from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
 from ray.data._internal.execution.interfaces import (
     BlockEntry,
     PhysicalOperator,
@@ -14,6 +13,29 @@ from ray.data._internal.stats import StatsDict
 from ray.data.block import Block, BlockAccessor, BlockMetadata, BlockStats
 from ray.data.context import DataContext
 from ray.types import ObjectRef
+
+
+def slice_fn(
+    block: Block, metadata: BlockMetadata, num_rows: int
+) -> Tuple[Block, BlockMetadata]:
+    # Module-level so `cached_remote_fn` reuses one remote function across
+    # executions. The name is the Ray task name shown in metrics, so keep it stable.
+    block = BlockAccessor.for_block(block).slice(0, num_rows, copy=False)
+    # The slice is a NEW object living on whichever node ran this task, and it
+    # was not produced by the upstream actor. Restamping both keeps object-store
+    # accounting from charging it to the wrong node, and from attributing it to
+    # an actor that never produced it.
+    exec_stats = metadata.exec_stats
+    metadata = replace(
+        metadata,
+        num_rows=num_rows,
+        size_bytes=BlockAccessor.for_block(block).size_bytes(),
+        node_id=ray.get_runtime_context().get_node_id(),
+        exec_stats=(
+            replace(exec_stats, actor_id=None) if exec_stats is not None else None
+        ),
+    )
+    return block, metadata
 
 
 class LimitOperator(PhysicalOperator):
@@ -57,29 +79,6 @@ class LimitOperator(PhysicalOperator):
                 self._consumed_rows += num_rows
             else:
                 # Slice the last block.
-                def slice_fn(block, metadata, num_rows) -> Tuple[Block, BlockMetadata]:
-                    block = BlockAccessor.for_block(block).slice(
-                        0, num_rows, copy=False
-                    )
-                    # The slice is a NEW object living on whichever node ran
-                    # this task, and it was not produced by the upstream
-                    # actor. Restamping both keeps object-store accounting
-                    # from charging it to the wrong node, and from attributing
-                    # it to an actor that never produced it.
-                    exec_stats = metadata.exec_stats
-                    metadata = replace(
-                        metadata,
-                        num_rows=num_rows,
-                        size_bytes=BlockAccessor.for_block(block).size_bytes(),
-                        node_id=ray.get_runtime_context().get_node_id(),
-                        exec_stats=(
-                            replace(exec_stats, actor_id=None)
-                            if exec_stats is not None
-                            else None
-                        ),
-                    )
-                    return block, metadata
-
                 slice_task = cached_remote_fn(slice_fn, num_cpus=0, num_returns=2)
                 label_selector = self.data_context.execution_options.label_selector
                 if label_selector:
@@ -91,10 +90,9 @@ class LimitOperator(PhysicalOperator):
                 )
                 out_blocks.append(sliced_block)
                 sliced_metadata = ray.get(sliced_metadata_ref)
-                if actor_only_backend_enabled():
+                if self._resource_bank is not None:
                     # Sliced blocks are new ObjectRefs; register them so the
                     # bank's withdraw on consumption matches an on_new_output.
-                    assert self._resource_bank is not None
                     self._resource_bank.on_new_output(
                         op=self,
                         ref=sliced_block,
