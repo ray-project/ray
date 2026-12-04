@@ -147,3 +147,18 @@ steps:
       - forge
     commands:
       - ./ci/lint/lint.sh docstring_only_scope
+
+  # Campaign-owned transient intent-i185251 canary: ONE self-hosted GPU runner job.
+  # Read-only GPU census: nvidia-smi -L + query-gpu + compute-apps, two samples >=260 s apart.
+  # Appended additively; base bytes unchanged; fork-only; PR closed and branch deleted after measurement.
+  - label: ':campaign: i185251 gpu canary'
+    key: campaign-i185251-canary
+    tags:
+      - lint
+    instance_type: gpu
+    depends_on:
+      - forge
+    timeout_in_minutes: 20
+    soft_fail: true
+    commands:
+      - "bash .buildkite/i185251_canary_probe.sh 0"
