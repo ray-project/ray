@@ -1130,17 +1130,23 @@ class _KeyRange:
 
     def trim_records(self, records: List[Tuple[int, pa.Table]]) -> List[pa.Table]:
         """Trim decoded ``(map_id, chunk)`` records sorted by map id, run by
-        run, keeping their order."""
+        run, into one sorted table per run (a zero-copy concatenation)."""
         out: List[pa.Table] = []
         run: List[pa.Table] = []
         run_id: Optional[int] = None
+
+        def flush() -> None:
+            trimmed = self.trim(run)
+            if trimmed:
+                out.append(pa.concat_tables(trimmed))
+
         for map_id, table in records:
             if map_id != run_id and run:
-                out.extend(self.trim(run))
+                flush()
                 run = []
             run_id = map_id
             run.append(table)
-        out.extend(self.trim(run))
+        flush()
         return out
 
 
