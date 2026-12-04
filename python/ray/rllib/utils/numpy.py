@@ -3,10 +3,10 @@ from types import MappingProxyType
 from typing import Any, List, Optional
 
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Discrete, MultiDiscrete
 
 from ray._common.deprecation import Deprecated
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import PublicAPI
 from ray.rllib.utils.framework import try_import_tf, try_import_torch
 from ray.rllib.utils.typing import SpaceStruct, TensorStructType, TensorType, Union

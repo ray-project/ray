@@ -3,7 +3,6 @@ import unittest
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm-tree
 
 import ray
 from ray.rllib.algorithms.algorithm_config import AlgorithmConfig
@@ -19,6 +18,7 @@ from ray.rllib.examples.envs.classes.mock_env import MockEnv, MockEnv2
 from ray.rllib.policy.sample_batch import (
     convert_ma_batch_to_sample_batch,
 )
+from ray.rllib.utils import tree
 from ray.rllib.utils.metrics import (
     ENV_RUNNER_RESULTS,
     EPISODE_RETURN_MEAN,
