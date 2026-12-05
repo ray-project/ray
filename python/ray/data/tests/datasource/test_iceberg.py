@@ -4641,19 +4641,15 @@ class TestIcebergDatasourceV2:
         "change",
         [
             lambda update: update.rename_column("col_b", "col_s"),
-            lambda update: update.add_column("col_d", pyi_types.StringType()),
-            lambda update: update.update_column(
-                "col_a", field_type=pyi_types.LongType()
-            ),
             lambda update: update.delete_column("col_b").add_column(
                 "col_b", pyi_types.StringType()
             ),
         ],
-        ids=["rename", "add_column", "promote", "drop_and_add_same_name"],
+        ids=["rename", "drop_and_add_same_name"],
     )
     def test_parquet_route_is_off_after_a_schema_change(self, clean_table, change):
-        """A read of a column whose name, ID or type ever changed stays on
-        ``ArrowScan``.
+        """A read of a column that was renamed, or whose name another column
+        had, stays on ``ArrowScan``.
 
         Re-adding a dropped column under the same name gives it a new field ID,
         so only the ID check catches the old file: by name it would return the
@@ -4666,13 +4662,68 @@ class TestIcebergDatasourceV2:
         table = self._load_table()
         _append_files(table, [{"col_a": 2, "col_c": 2}])
 
-        # No filter: PyIceberg 0.11.1 fails to plan one on a promoted column.
         manifests, routed, _ = self._list_and_read(None)
         _, arrow_scan_only, _ = self._list_and_read(None, parquet_route=False)
 
         assert self._routed_rows(manifests) == []
         assert rows_same(routed.to_pandas(), arrow_scan_only.to_pandas())
         assert sorted(routed["col_a"].to_pylist()) == [1, 2]
+
+    @pytest.mark.parametrize(
+        "change,new_row,predicate,expected",
+        [
+            (
+                lambda update: update.add_column("col_d", pyi_types.StringType()),
+                {"col_a": 2, "col_c": 2, "col_d": "x"},
+                None,
+                [1, 2],
+            ),
+            (
+                lambda update: update.add_column("col_d", pyi_types.StringType()),
+                {"col_a": 2, "col_c": 2, "col_d": "x"},
+                col("col_d") == "x",
+                [2],
+            ),
+            (
+                lambda update: update.update_column(
+                    "col_a", field_type=pyi_types.LongType()
+                ),
+                {"col_a": 2, "col_c": 2},
+                None,
+                [1, 2],
+            ),
+            (
+                lambda update: update.update_column(
+                    "col_a", field_type=pyi_types.LongType()
+                ),
+                {"col_a": 2, "col_c": 2},
+                col("col_c") == 1,
+                [1],
+            ),
+        ],
+        ids=["add_column", "add_column_filtered", "promote", "promote_filtered"],
+    )
+    def test_parquet_route_reads_added_and_widened_columns(
+        self, clean_table, change, new_row, predicate, expected
+    ):
+        """Files written before a column was added or widened take the route
+        and read as ``ArrowScan`` reads them: nulls, and widened values."""
+        _, table = clean_table
+        _append_files(table, [{"col_a": 1, "col_b": "a", "col_c": 1}])
+        with table.update_schema() as update:
+            change(update)
+        _append_files(self._load_table(), [new_row])
+
+        manifests, routed, counted = self._list_and_read(predicate)
+        _, arrow_scan_only, _ = self._list_and_read(predicate, parquet_route=False)
+
+        assert len(self._routed_rows(manifests)) == sum(
+            len(manifest) for manifest in manifests
+        )
+        assert routed.schema == arrow_scan_only.schema
+        assert rows_same(routed.to_pandas(), arrow_scan_only.to_pandas())
+        assert sorted(routed["col_a"].to_pylist()) == expected
+        assert counted == len(expected)
 
     @pytest.mark.parametrize(
         "predicate,expected",
@@ -4778,6 +4829,54 @@ class TestIcebergDatasourceV2:
             for chunk in manifest.file_chunk_metadatas
         ]
         assert not any(chunk.fully_matched for chunk in chunks)
+
+    def test_parquet_route_reads_nested_columns_until_their_type_changes(
+        self, clean_table
+    ):
+        """A struct or list column takes the route and reads as ``ArrowScan``
+        reads it. Once the struct gains a field, old files need ``ArrowScan``."""
+        _, table = clean_table
+        with table.update_schema() as update:
+            update.add_column(
+                "col_s",
+                pyi_types.StructType(
+                    pyi_types.NestedField(
+                        100, "x", pyi_types.LongType(), required=False
+                    )
+                ),
+            )
+            update.add_column(
+                "col_l",
+                pyi_types.ListType(101, pyi_types.LongType(), element_required=False),
+            )
+        rows = [
+            {
+                "col_a": 1,
+                "col_b": "a",
+                "col_c": 1,
+                "col_s": {"x": 1},
+                "col_l": [1, None],
+            },
+            {"col_a": 2, "col_b": "b", "col_c": 1, "col_s": None, "col_l": []},
+            {"col_a": 3, "col_b": "c", "col_c": 1, "col_s": {"x": None}, "col_l": None},
+        ]
+        _append_files(self._load_table(), rows)
+
+        def routed_rows():
+            manifests, routed, _ = self._list_and_read(None)
+            _, arrow_scan_only, _ = self._list_and_read(None, parquet_route=False)
+            assert routed.schema == arrow_scan_only.schema
+            assert (
+                routed.sort_by("col_a").to_pylist()
+                == arrow_scan_only.sort_by("col_a").to_pylist()
+            )
+            assert routed.num_rows == len(rows)
+            return self._routed_rows(manifests)
+
+        assert len(routed_rows()) == 1
+        with self._load_table().update_schema() as update:
+            update.add_column(("col_s", "y"), pyi_types.LongType())
+        assert routed_rows() == []
 
     def test_parquet_route_is_off_under_a_row_filter(self):
         """``read_iceberg``'s ``row_filter`` has no Ray form, so it keeps every
