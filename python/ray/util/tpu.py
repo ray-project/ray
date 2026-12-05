@@ -25,7 +25,6 @@ from ray._private.accelerators.tpu import (
     TPU_PROCESS_BOUNDS_ENV_VAR,
     TPU_PROCESS_PORT_ENV_VAR,
     TPU_SKIP_MDS_QUERY_ENV_VAR,
-    TPU_VISIBLE_DEVICES_ENV_VAR,
     TPU_WORKER_HOSTNAMES_ENV_VAR,
     TPU_WORKER_ID_ENV_VAR,
     VALID_TPU_TYPES,
@@ -427,7 +426,6 @@ def get_torchtpu_env_vars(
     local_rank: Optional[int] = None,
     master_port: Optional[int] = None,
     skip_mds_query: bool = False,
-    visible_device: Optional[Union[int, str]] = None,
     slice_index: int = 0,
     num_slices: int = 1,
 ) -> Dict[str, str]:
@@ -437,22 +435,21 @@ def get_torchtpu_env_vars(
     across ``worker_hostnames`` with ``devices_per_host`` sequential ports per
     host starting at ``slicebuilder_port`` (``torch_tpu`` indexes
     ``addresses[RANK % len(addresses)]``). When ``local_rank``, ``master_port``,
-    ``visible_device``, or ``skip_mds_query`` are provided, the corresponding
-    per-process variables (``RANK``, ``LOCAL_RANK``, ``WORLD_SIZE``,
-    ``MASTER_PORT``, ``TPU_VISIBLE_DEVICES``, ``TPU_SKIP_MDS_QUERY``) are
-    included as well; when omitted, those variables are left to the caller or
-    launcher (such as ``torchrun``). Multi-slice workloads pair this with
-    :func:`get_tpu_coordinator_env_vars`.
+    or ``skip_mds_query`` are provided, the corresponding per-process variables
+    (``RANK``, ``LOCAL_RANK``, ``WORLD_SIZE``, ``MASTER_PORT``,
+    ``TPU_SKIP_MDS_QUERY``) are included as well; when omitted, those variables
+    are left to the caller or launcher (such as ``torchrun``). Multi-slice
+    workloads pair this with :func:`get_tpu_coordinator_env_vars`.
 
     Args:
         topology: The target TPU topology string (e.g. "4x4", "2x4", or "4,4,1").
         worker_hostnames: Optional comma-separated string or list of host IP addresses
             or DNS hostnames. When both ``worker_hostnames`` and
             ``slicebuilder_addresses`` are omitted, only ``TORCH_TPU_TOPOLOGY``
-            (plus any explicitly requested port/device/MDS options) is
-            returned for pairing with ambient container environment variables;
-            computing rank variables via ``local_rank`` requires
-            ``worker_hostnames`` or ``slicebuilder_addresses``.
+            (plus any explicitly requested port/MDS options) is returned for
+            pairing with ambient container environment variables; computing rank
+            variables via ``local_rank`` requires ``worker_hostnames`` or
+            ``slicebuilder_addresses``.
         worker_id: Optional integer ID of the worker host (0-indexed, for passing
             to ``torchrun``-style launchers as ``--node_rank`` / ``NODE_RANK``).
             Defaults to 0 for a single host; when omitted on multiple hosts,
@@ -466,13 +463,13 @@ def get_torchtpu_env_vars(
         tpu_resource_per_chip: Logical TPU resources per physical chip (defaults to 1).
         accelerator_type: Optional TPU accelerator version or type (e.g. "v6e", "v7x").
         local_rank: Optional 0-indexed device rank on the local host. When set,
-            requires ``worker_hostnames`` or ``slicebuilder_addresses`` and
-            populates ``LOCAL_RANK``, ``RANK``, and ``WORLD_SIZE``.
+            requires ``worker_hostnames`` or ``slicebuilder_addresses`` (with one
+            slicebuilder address per TPU device in the slice), ``master_port``,
+            and ``master_addr`` when ``slice_index > 0``; populates
+            ``LOCAL_RANK``, ``RANK``, and ``WORLD_SIZE``.
         master_port: Optional TCP port for ``MASTER_PORT`` (1..65535).
         skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"`` (useful for
             soft-slice and explicit-topology TorchTPU runs).
-        visible_device: Optional device index or comma-separated device mask to
-            export as ``TPU_VISIBLE_DEVICES``.
         slice_index: 0-based slice index used when computing global ``RANK``
             across multiple slices (defaults to 0).
         num_slices: Total number of slices used when computing ``WORLD_SIZE``
@@ -484,13 +481,12 @@ def get_torchtpu_env_vars(
     Raises:
         TypeError: If ``worker_id``, ``slicebuilder_port``,
             ``tpu_resource_per_chip``, ``local_rank``, ``master_port``,
-            ``slice_index``, or ``num_slices`` is not an integer, if
-            ``skip_mds_query`` is not a bool, or if ``visible_device`` is not
-            an integer or string.
+            ``slice_index``, or ``num_slices`` is not an integer, or if
+            ``skip_mds_query`` is not a bool.
         ValueError: If ``topology``, ``worker_hostnames``, ``slicebuilder_addresses``,
             ``slicebuilder_port``, ``master_addr``, ``worker_id``,
             ``tpu_resource_per_chip``, ``local_rank``, ``master_port``,
-            ``visible_device``, ``slice_index``, or ``num_slices`` is invalid.
+            ``slice_index``, or ``num_slices`` is invalid.
     """
     if type(slicebuilder_port) is not int:
         raise TypeError(
@@ -536,26 +532,6 @@ def get_torchtpu_env_vars(
         raise TypeError(f"skip_mds_query must be a bool, got {type(skip_mds_query)}.")
     if skip_mds_query:
         env_vars[TPU_SKIP_MDS_QUERY_ENV_VAR] = "1"
-    if visible_device is not None:
-        if type(visible_device) is int:
-            if visible_device < 0:
-                raise ValueError(f"visible_device must be >= 0, got {visible_device}.")
-            env_vars[TPU_VISIBLE_DEVICES_ENV_VAR] = str(visible_device)
-        elif isinstance(visible_device, str):
-            cleaned_device = visible_device.strip()
-            if not cleaned_device:
-                raise ValueError("visible_device must not be empty.")
-            parts = [p.strip() for p in cleaned_device.split(",")]
-            if not all(p.isascii() and p.isdecimal() for p in parts):
-                raise ValueError(
-                    f"Invalid visible_device {visible_device!r}; expected a "
-                    "non-negative integer or comma-separated non-negative integers."
-                )
-            env_vars[TPU_VISIBLE_DEVICES_ENV_VAR] = ",".join(str(int(p)) for p in parts)
-        else:
-            raise TypeError(
-                f"visible_device must be an int or str, got {type(visible_device)}."
-            )
 
     if slicebuilder_addresses is not None:
         if isinstance(slicebuilder_addresses, str):
@@ -643,19 +619,29 @@ def get_torchtpu_env_vars(
                 f"local_rank {local_rank} is out of bounds for {devices_per_host} "
                 f"device(s) per host. Must be in range [0, {devices_per_host - 1}]."
             )
-        resolved_worker_id = worker_id
-        if resolved_worker_id is None:
-            if len(clean_hosts) <= 1:
-                resolved_worker_id = 0
-            else:
-                raise ValueError(
-                    "worker_id is required when local_rank is specified on a "
-                    f"multi-host slice ({len(clean_hosts)} hosts)."
-                )
+        if worker_id is None:
+            raise ValueError(
+                "worker_id is required when local_rank is specified on a "
+                f"multi-host slice ({len(clean_hosts)} hosts)."
+            )
+        if master_port is None:
+            raise ValueError("master_port is required when local_rank is specified.")
+        if slice_index > 0 and master_addr is None:
+            raise ValueError(
+                "master_addr is required when local_rank is specified with "
+                "slice_index > 0."
+            )
+        sb_addrs = env_vars[TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR].split(",")
+        if len(sb_addrs) != total_devices_per_slice:
+            raise ValueError(
+                f"{TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR} must contain "
+                f"{total_devices_per_slice} addresses (one per TPU device), "
+                f"got {len(sb_addrs)}."
+            )
         world_size = total_devices_per_slice * num_slices
         rank = (
             slice_index * total_devices_per_slice
-            + resolved_worker_id * devices_per_host
+            + worker_id * devices_per_host
             + local_rank
         )
         env_vars["LOCAL_RANK"] = str(local_rank)
@@ -1276,7 +1262,6 @@ class SlicePlacementGroup:
         local_rank: Optional[int] = None,
         master_port: Optional[int] = None,
         skip_mds_query: bool = False,
-        visible_device: Optional[Union[int, str]] = None,
     ) -> Dict[str, str]:
         """Returns the PyTorch/TPU (torch_tpu) environment variables for this slice.
 
@@ -1297,27 +1282,27 @@ class SlicePlacementGroup:
             slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
             master_addr: Optional IP address or hostname of the rank-0 master node.
                 If omitted, slice 0 uses its first worker hostname and other slices
-                resolve the placed IP of slice 0's host 0 (pass
-                ``spg.get_worker_addrs(slice_index)[0]`` once that slice is ready
-                when running independent single-slice worlds).
+                resolve the placed IP of slice 0's host 0. When ``local_rank`` is
+                omitted, callers running independent single-slice worlds can pass
+                ``spg.get_worker_addrs(slice_index)[0]`` once that slice is ready;
+                when ``local_rank`` is set, global rank and world size span all
+                slices in the group, so use separate placement groups or
+                :func:`get_torchtpu_env_vars` for independent single-slice worlds.
             local_rank: Optional 0-indexed device rank on the local host. When set,
-                populates ``LOCAL_RANK``, ``RANK``, and ``WORLD_SIZE`` across
-                ``num_slices``.
+                requires ``master_port`` and populates ``LOCAL_RANK``, ``RANK``,
+                and ``WORLD_SIZE`` across ``num_slices``.
             master_port: Optional TCP port for ``MASTER_PORT``.
             skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"``.
-            visible_device: Optional device index or comma-separated device mask
-                to export as ``TPU_VISIBLE_DEVICES``.
 
         Returns:
             A dictionary mapping PyTorch/TPU environment variables to their values.
 
         Raises:
             TypeError: If worker_id, slice_index, slicebuilder_port,
-                local_rank, or master_port is not an integer, if
-                skip_mds_query is not a bool, or if visible_device is not an
-                integer or string.
-            ValueError: If slice_index, worker_id, local_rank, visible_device,
-                or any address or port argument is invalid.
+                local_rank, or master_port is not an integer, or if
+                skip_mds_query is not a bool.
+            ValueError: If slice_index, worker_id, local_rank, or any address
+                or port argument is invalid.
             RuntimeError: If worker hostnames or slice 0's master address cannot
                 be resolved.
         """
@@ -1352,9 +1337,8 @@ class SlicePlacementGroup:
             local_rank=local_rank,
             master_port=master_port,
             skip_mds_query=skip_mds_query,
-            visible_device=visible_device,
             slice_index=slice_index,
-            num_slices=self._num_slices,
+            num_slices=self.num_slices,
         )
 
     @property
@@ -2507,7 +2491,6 @@ class SubslicePlacementGroup:
         local_rank: Optional[int] = None,
         master_port: Optional[int] = None,
         skip_mds_query: bool = False,
-        visible_device: Optional[Union[int, str]] = None,
     ) -> Dict[str, str]:
         """Returns the PyTorch/TPU (torch_tpu) environment variables for this subslice.
 
@@ -2529,21 +2512,20 @@ class SubslicePlacementGroup:
             slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
             master_addr: Optional IP address or hostname of the rank-0 master node.
             local_rank: Optional 0-indexed device rank on the local host. When set,
-                populates ``LOCAL_RANK``, ``RANK``, and ``WORLD_SIZE``.
+                requires ``master_port`` and populates ``LOCAL_RANK``, ``RANK``,
+                and ``WORLD_SIZE``.
             master_port: Optional TCP port for ``MASTER_PORT``.
             skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"``.
-            visible_device: Optional device index or comma-separated device mask
-                to export as ``TPU_VISIBLE_DEVICES``.
 
         Returns:
             A dictionary mapping PyTorch/TPU environment variables to their values.
 
         Raises:
             TypeError: If worker_id, slicebuilder_port, local_rank, or
-                master_port is not an integer, if skip_mds_query is not a bool,
-                or if visible_device is not an integer or string.
-            ValueError: If worker_id, local_rank, visible_device, or any
-                address or port argument is invalid.
+                master_port is not an integer, or if skip_mds_query is not a
+                bool.
+            ValueError: If worker_id, local_rank, or any address or port
+                argument is invalid.
             RuntimeError: If worker hostnames cannot be resolved.
         """
         if worker_hostnames is None and slicebuilder_addresses is None:
@@ -2561,7 +2543,6 @@ class SubslicePlacementGroup:
             local_rank=local_rank,
             master_port=master_port,
             skip_mds_query=skip_mds_query,
-            visible_device=visible_device,
         )
         env_vars[GKE_TPU_TOPOLOGY_ENV_VAR] = self._subslice_topology
         return env_vars
