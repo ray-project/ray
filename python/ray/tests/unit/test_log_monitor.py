@@ -172,6 +172,28 @@ def log_monitor(make_log_monitor):
     return make_log_monitor()
 
 
+def test_dead_worker_log_is_untracked_after_moving_to_old(log_monitor):
+    """A dead worker's log is moved to old/ and must stop counting as tracked.
+
+    Regression test for https://github.com/ray-project/ray/issues/60970.
+    """
+    os.makedirs(os.path.join(log_monitor.logs_dir, "old"))
+    _write_worker_log(log_monitor, "hello")
+    log_monitor.update_log_filenames()
+    log_monitor.open_closed_files()
+    [file_info] = log_monitor.open_file_infos
+    assert file_info.worker_pid == 1234
+
+    log_monitor.is_proc_alive_fn = lambda pid: False
+    log_monitor._close_all_files()
+
+    assert os.path.exists(
+        os.path.join(log_monitor.logs_dir, "old", "worker-01000000-1234.out")
+    )
+    assert log_monitor.log_filenames == set()
+    assert log_monitor.closed_file_infos == []
+
+
 def _write_worker_log(monitor, line):
     with open(os.path.join(monitor.logs_dir, "worker-01000000-1234.out"), "a") as f:
         print(line, file=f)
