@@ -471,10 +471,11 @@ def test_repartition_with_sort_produces_sorted_partitions(
             assert ids == sorted(ids)
 
 
-def test_sort_reduce_uses_higher_multiplier(ray_start_regular_shared_2_cpus, use_disk):
+def test_reduce_peak_memory_multipliers(ray_start_regular_shared_2_cpus, use_disk):
     """Sorted reduces request 3x their input (sort_by materializes a sorted
     copy on top of the concatenated shards); plain concat reduces keep the
-    2x default. ``isinstance`` doubles as the flag routing check."""
+    2x default; join reduces request 4x. ``isinstance`` doubles as the flag
+    routing check."""
     reduce_cls = DiskHashShuffleReduceOp if use_disk else ShuffleReduceOp
 
     sorted_dag = get_execution_plan(
@@ -494,6 +495,14 @@ def test_sort_reduce_uses_higher_multiplier(ray_start_regular_shared_2_cpus, use
     )[0].dag
     assert isinstance(plain_dag, reduce_cls)
     assert plain_dag._peak_memory_multiplier == SHUFFLE_PEAK_MEMORY_MULTIPLIER
+
+    join_dag = get_execution_plan(
+        ray.data.range(10)
+        .join(ray.data.range(10), "inner", 2, on=("id",))
+        ._logical_plan
+    )[0].dag
+    assert isinstance(join_dag, reduce_cls)
+    assert join_dag._peak_memory_multiplier == 4
 
 
 def test_get_shard_batch_no_timeout(ray_start_regular_shared_2_cpus):
@@ -747,7 +756,7 @@ def test_disk_shuffle_write_fn_caps_polars_threads_in_task(monkeypatch):
 
     def _fake_write(blocks, **kwargs):
         seen.append(os.environ.get("POLARS_MAX_THREADS"))
-        return {"path": "unused"}
+        return {"num_rows": np.zeros(1), "decoded_bytes": np.zeros(1)}
 
     ctx = TaskContext(task_idx=0, op_name="writer")
     with patch(
@@ -765,6 +774,35 @@ def test_disk_shuffle_write_fn_caps_polars_threads_in_task(monkeypatch):
     monkeypatch.delenv("POLARS_MAX_THREADS", raising=False)
     cap_polars_threads()
     assert os.environ["POLARS_MAX_THREADS"] == "1"
+
+
+def test_disk_shuffle_map_reports_shuffled_rows_and_bytes(
+    ray_start_regular_shared_2_cpus, data_context_shuffle_v2
+):
+    """The writer yields a one-row handle per task; its stats and progress row
+    count must describe the shuffled data instead (DATA-3860)."""
+    DataContext.get_current().use_disk_based_hash_shuffle = True
+    ds = (
+        ray.data.range(1000, override_num_blocks=4)
+        .repartition(3, keys=["id"])
+        .materialize()
+    )
+
+    stats = ds._raw_stats()
+    while "HashShuffleMap" not in stats.base_name:
+        assert len(stats.parents) == 1, f"no HashShuffleMap above {stats.base_name}"
+        if "Regroup" in stats.base_name:
+            regroup_rows_received = stats.extra_metrics["num_row_inputs_received"]
+        (stats,) = stats.parents
+    block_stats = [bs for bss in stats.metadata.values() for bs in bss]
+    # 1000 int64 ids, no nulls: 8 decoded bytes per row.
+    assert (
+        sum(bs.num_rows for bs in block_stats),
+        sum(bs.size_bytes for bs in block_stats),
+        stats.extra_metrics["row_outputs_taken"],
+        stats.extra_metrics["rows_task_outputs_generated"],
+        regroup_rows_received,
+    ) == (1000, 8000, 1000, 1000, 1000)
 
 
 def test_disk_regroup_folds_handles_into_node_file_sizes(
