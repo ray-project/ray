@@ -16,6 +16,9 @@ build_arg_sets:
   py314:
     PYTHON_VERSION: "3.14"
     PYTHON_SHORT: "314"
+  py315:
+    PYTHON_VERSION: "3.15"
+    PYTHON_SHORT: "315"
   py310_cu128:
     PYTHON_VERSION: "3.10"
     PYTHON_SHORT: "310"
@@ -63,6 +66,7 @@ depsets:
       - py312
       - py313
       - py314
+      - py315
     pre_hooks:
       - ci/raydepsets/pre_hooks/build-placeholder-wheel.sh
       - ci/raydepsets/pre_hooks/remove-compiled-headers.sh ${PYTHON_VERSION}
@@ -110,6 +114,7 @@ depsets:
       - py312
       - py313
       - py314
+      - py315
 
   - name: ray_base_extra_testdeps_llm_cuda_${PYTHON_SHORT}
     operation: expand
@@ -242,6 +247,7 @@ depsets:
       - py312
       - py313
       - py314
+      - py315
     include_setuptools: true
 
   # TPU base deps: extends CPU base deps with jax[tpu] dependencies
@@ -267,6 +273,7 @@ depsets:
       - py312
       - py313
       - py314
+      - py315
     include_setuptools: true
 
     # Second layer of the ray release images. Contains anyscale cli deps (and others)
