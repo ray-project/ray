@@ -1829,6 +1829,26 @@ void GcsActorManager::Initialize(const GcsInitData &gcs_init_data) {
         }
       }
 
+      if (actor->GetState() == ray::rpc::ActorTableData::DEAD) {
+        // A DEAD actor that got here is restartable (see OnInitializeActorShouldLoad),
+        // i.e. it went out of scope. Rebuild what DestroyActor leaves in place: it
+        // stays in registered_actors_, named_actors_ and its owner's children, but
+        // it has no worker and the owner is no longer polled for it. The owner entry
+        // is needed because RemoveActorFromOwner RAY_CHECKs that it exists when the
+        // reference is finally deleted and DestroyActor runs with REF_DELETED.
+        if (!actor->IsDetached()) {
+          auto &workers = owners_[actor->GetOwnerNodeID()];
+          auto owner_it = workers.find(actor->GetOwnerID());
+          if (owner_it == workers.end()) {
+            owner_it =
+                workers.emplace(actor->GetOwnerID(), Owner(actor->GetOwnerAddress()))
+                    .first;
+          }
+          owner_it->second.children_actor_ids_.insert(actor->GetActorID());
+        }
+        continue;
+      }
+
       if (!actor->IsDetached()) {
         // This actor is owned. Send a long polling request to the actor's
         // owner to determine when the actor should be removed.

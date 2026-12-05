@@ -16,6 +16,7 @@ ray_cc_library(
     deps = [
         "//src/ray/common:id",
         "//src/ray/common:lease",
+        "//src/ray/common:protobuf_utils",
         "//src/ray/common:task_common",
         "//src/ray/common/scheduling:cluster_resource_data",
         "//src/ray/common/scheduling:label_selector",
