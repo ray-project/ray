@@ -30,6 +30,7 @@ cheap.
 
 from __future__ import annotations
 
+import math
 from typing import List, Optional, Tuple
 
 from ray.data._internal.execution.interfaces import PhysicalOperator
@@ -45,7 +46,10 @@ __all__ = ["relieve_output_deadlock", "num_rows_required"]
 
 
 def relieve_output_deadlock(
-    *, output_operator: PhysicalOperator, resource_bank: ResourceBankBase
+    *,
+    output_operator: PhysicalOperator,
+    resource_bank: ResourceBankBase,
+    external_consumer_waiting: bool = False,
 ) -> Optional[PhysicalOperator]:
     """Break one deadlock that waiting can't resolve by raising an operator's
     output limit. Returns the relieved operator, or ``None``.
@@ -61,8 +65,10 @@ def relieve_output_deadlock(
     is backpressured AND either
 
     (a) its consumer is starved -- the producer has fewer output rows pulled
-        than the consumer needs to make progress -- and no downstream task is
-        running that could free the producer's budget by consuming, or
+        than the consumer needs to make progress, or the producer feeds the
+        external consumer (through pass-throughs only) while it waits for
+        output -- and no downstream task is running that could free the
+        producer's budget by consuming, or
     (b) the producer lacks budget even for its prebuffered outputs (a low
         object-store stall).
 
@@ -72,7 +78,8 @@ def relieve_output_deadlock(
     # Stack entries: (op, downstream_rows_needed, downstream_has_active_tasks).
     # downstream_rows_needed: output rows ``op`` must supply before the data
     #   path below it can progress (e.g. an equal OutputSplitter needs
-    #   ``num_output_splits`` rows to dispatch a balanced split).
+    #   ``num_output_splits`` rows to dispatch a balanced split). Infinite
+    #   while the external consumer waits, so its producer is always starved.
     # downstream_has_active_tasks: a downstream task-launcher has tasks in
     #   flight that will consume refs and thereby free the producer's budget.
     for op in output_operator.post_order_iter():
@@ -83,7 +90,10 @@ def relieve_output_deadlock(
         ):
             return op
 
-    stack: List[Tuple[PhysicalOperator, int, bool]] = [(output_operator, 0, False)]
+    consumer_rows_needed = math.inf if external_consumer_waiting else 0
+    stack: List[Tuple[PhysicalOperator, float, bool]] = [
+        (output_operator, consumer_rows_needed, False)
+    ]
     while stack:
         curr_op, downstream_rows_needed, downstream_has_active_tasks = stack.pop()
         if curr_op.has_completed():
