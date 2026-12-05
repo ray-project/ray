@@ -5,7 +5,6 @@ import gzip
 import io
 from pathlib import Path
 from typing import Any, Iterator, List, Optional
-from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
@@ -13,14 +12,12 @@ import snappy
 from pyarrow.fs import FileSystem, LocalFileSystem
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
-from ray.data._internal.datasource_v2.common import (
-    file_stream_reader as file_stream_reader_mod,
-)
 from ray.data._internal.datasource_v2.common.file_stream_datasource_v2 import (
     FileStreamDatasourceV2,
 )
 from ray.data._internal.datasource_v2.common.file_stream_reader import (
     FileStreamReader,
+    FixedRowsPerFileMetadata,
 )
 from ray.data._internal.datasource_v2.common.file_stream_scanner import (
     FileStreamScanner,
@@ -30,10 +27,14 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
 )
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.supports_metadata import (
+    MetadataType,
+)
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
     SynthesizedColumn,
 )
+from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
@@ -284,7 +285,6 @@ def test_reader_applies_partition_predicate_before_opening(tmp_path):
             {"compression": "snappy"},
             id="snappy_by_open_stream_args",
         ),
-        pytest.param(".txt.gz", gzip.compress, {"buffer_size": 1}, id="buffer_size"),
     ],
 )
 def test_reader_decompresses_by_extension_or_open_stream_args(
@@ -297,13 +297,30 @@ def test_reader_decompresses_by_extension_or_open_stream_args(
     assert rows == [{"line": "hello"}]
 
 
-def test_reader_runs_the_pickle_object_gate(tmp_path, monkeypatch):
+def test_reader_rejects_pickled_object_columns(tmp_path):
     path = _write(tmp_path / "a.txt", "a\n")
-    gate = Mock(side_effect=ValueError("arrow_pickled_object"))
-    monkeypatch.setattr(file_stream_reader_mod, "raise_on_pickle_object_columns", gate)
+
+    class PickledReader(LineReader):
+        def _read_stream(self, stream, path):
+            yield pa.table({"obj": ArrowPythonObjectArray.from_objects([object()])})
 
     with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(LineReader().read(_manifest(path)))
+        list(PickledReader().read(_manifest(path)))
+
+
+def test_fixed_rows_per_file_metadata_counts_without_opening_files(tmp_path):
+    class TwoRowReader(LineReader, FixedRowsPerFileMetadata):
+        rows_per_file = 2
+
+    manifest = FileManifest.construct_manifest(
+        paths=[str(tmp_path / "missing1.txt"), str(tmp_path / "missing2.txt")],
+        sizes=[1, None],
+        chunk_metadatas=[None, None],
+    )
+    reader = TwoRowReader()
+
+    assert [m.num_rows for m in reader.read_metadata(manifest)] == [2, 2]
+    assert reader.available_metadata() == {MetadataType.NUM_ROWS}
 
 
 def test_scanner_options_and_pushdowns_reach_the_reader(tmp_path):

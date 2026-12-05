@@ -5,15 +5,17 @@ directly, like the MCAP reader. Line semantics match V1 ``TextDatasource``:
 ``str.splitlines()`` splits, and ``drop_empty_lines`` drops whitespace-only lines.
 """
 
-import io
 from functools import partial
 from typing import Any, Iterator, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
-from pyarrow.fs import FileSystem, HadoopFileSystem, LocalFileSystem
+from pyarrow.fs import FileSystem, LocalFileSystem
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.text_datasource import TEXT_COLUMN_NAME
+from ray.data._internal.datasource_v2.common.file_stream_reader import (
+    _decompress_snappy,
+)
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     _evaluate_path_predicate,
 )
@@ -257,19 +259,3 @@ class TextReader(Reader[FileManifest]):
     def _partition_value_array(self, name: str, value: Any, num_rows: int) -> pa.Array:
         """Broadcast one path-derived partition value, typed by the schema if known."""
         return _broadcast_partition_value(name, value, num_rows, self._schema)
-
-
-def _decompress_snappy(file: pa.NativeFile, filesystem: FileSystem) -> bytes:
-    """Decompress a snappy stream; HDFS writes the hadoop framing."""
-    import snappy
-
-    stream = io.BytesIO()
-    unwrap = getattr(filesystem, "unwrap", None)
-    base = unwrap() if callable(unwrap) else filesystem
-    decompressor_cls = (
-        snappy.HadoopStreamDecompressor
-        if isinstance(base, HadoopFileSystem)
-        else snappy.StreamDecompressor
-    )
-    snappy.stream_decompress(src=file, dst=stream, decompressor_cls=decompressor_cls)
-    return stream.getvalue()
