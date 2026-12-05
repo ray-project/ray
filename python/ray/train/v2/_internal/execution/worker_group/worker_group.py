@@ -239,7 +239,7 @@ class WorkerGroup(ExecutionGroup):
             self._start_impl(
                 worker_group_state_builder,
             )
-        except Exception as e:
+        except BaseException:
             # Clean up the partial worker group. The state may already be built if
             # the failure happened after `build()`.
             try:
@@ -251,7 +251,7 @@ class WorkerGroup(ExecutionGroup):
                     exc_info=True,
                 )
             self._clear_state()
-            raise e
+            raise
 
         assert self.has_started(), "Worker group failed to start."
 
@@ -318,6 +318,11 @@ class WorkerGroup(ExecutionGroup):
             pg_handle = self._create_placement_group(
                 self._train_run_context.scaling_config, worker_group_context
             )
+            # Attach immediately and register with callbacks (e.g. PlacementGroupCleaner)
+            # before blocking on wait(), so interrupts or controller death never leak PGs.
+            worker_group_state_builder.with_placement_group_handle(pg_handle)
+            for callback in self._callbacks:
+                callback.after_placement_group_created(pg_handle)
 
             logger.info(
                 f"Attempting to start training worker group of size {worker_group_context.num_workers} with "
@@ -332,7 +337,6 @@ class WorkerGroup(ExecutionGroup):
             # based on stale information about cluster resources.
             pg_wait_start = time_monotonic()
             if not pg_handle.wait(self._worker_group_start_timeout_s):
-                pg_handle.shutdown()
                 raise WorkerGroupStartupTimeoutError(
                     num_workers=worker_group_context.num_workers
                 )
@@ -340,9 +344,6 @@ class WorkerGroup(ExecutionGroup):
                 "[Worker Group Initialization] Placement group ready in "
                 f"{time_monotonic() - pg_wait_start:.2f}s."
             )
-
-            # TODO: Figure out ordering between these different calls/callbacks.
-            worker_group_state_builder.with_placement_group_handle(pg_handle)
 
             # Initialize the synchronization actor on the driver node
             sync_actor = SynchronizationActor.options(
@@ -360,7 +361,7 @@ class WorkerGroup(ExecutionGroup):
             # TODO: change after we support replica groups of size > 1.
             workers = self._create_workers(
                 worker_group_context.num_workers,
-                pg_handle.placement_group,
+                pg_handle.placement_groups,
                 worker_group_context.resources_per_worker,
                 replica_group_size=1 if self._manages_replica_groups else None,
             )
@@ -482,7 +483,7 @@ class WorkerGroup(ExecutionGroup):
     def _create_workers(
         self,
         num_workers: int,
-        placement_group: PlacementGroup,
+        placement_groups: List[PlacementGroup],
         resources_per_worker: Dict[str, float],
         placement_group_bundle_indices: Optional[List[int]] = None,
         starting_world_rank: int = 0,
@@ -493,7 +494,8 @@ class WorkerGroup(ExecutionGroup):
 
         Args:
             num_workers: Number of workers to create.
-            placement_group: The placement group to schedule workers in.
+            placement_groups: List of placement groups (multiple for multi-slice
+                TPU topologies) to schedule workers in.
             resources_per_worker: Resources per worker.
             placement_group_bundle_indices: Optional explicit bundle indices to use.
                 If None, uses range(num_workers).
@@ -518,6 +520,7 @@ class WorkerGroup(ExecutionGroup):
             if placement_group_bundle_indices is not None
             else list(range(num_workers))
         )
+        bundles_per_pg = placement_groups[0].bundle_count
 
         runtime_env = self._get_worker_runtime_env(
             custom_runtime_env=self._train_run_context.run_config.worker_runtime_env
@@ -530,7 +533,8 @@ class WorkerGroup(ExecutionGroup):
         actors = [
             worker_actor_cls.options(
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
-                    placement_group=placement_group, placement_group_bundle_index=i
+                    placement_group=placement_groups[i // bundles_per_pg],
+                    placement_group_bundle_index=i % bundles_per_pg,
                 ),
             ).remote()
             for i in indices
@@ -631,11 +635,7 @@ class WorkerGroup(ExecutionGroup):
         resources. Otherwise, it creates a standard placement group.
         """
 
-        if (
-            scaling_config.use_tpu
-            and scaling_config.topology
-            and scaling_config.accelerator_type
-        ):
+        if scaling_config._uses_slice_placement_group:
             # TPU specific SlicePlacementGroup reservation.
             logger.info(
                 f"Using SlicePlacementGroup utility to reserve {worker_group_context.num_slices} "
@@ -650,24 +650,19 @@ class WorkerGroup(ExecutionGroup):
                     topology=scaling_config.topology,
                     accelerator_version=accelerator_version,
                     num_slices=worker_group_context.num_slices,
-                    resources_per_bundle=worker_group_context.resources_per_worker,
-                    strategy=worker_group_context.placement_strategy,
-                    head_reservation_timeout_s=self._worker_group_start_timeout_s,
+                    resources_per_bundle={
+                        "CPU": 0,
+                        **worker_group_context.resources_per_worker,
+                    },
+                    bundle_label_selector=worker_group_context.label_selector,
+                    chips_per_vm=scaling_config.chips_per_vm,
+                    tpu_resource_per_chip=scaling_config._tpu_resource_per_chip,
                 )
-
                 return SlicePlacementGroupHandle(spg)
 
-            except TimeoutError as e:
-                # Unlike the default placement group path, ``SlicePlacementGroup``
-                # synchronously reserves a TPU head placement group inside its
-                # constructor and raises ``TimeoutError`` when the cluster does
-                # not yet have enough TPU capacity (e.g. autoscaler is still
-                # bringing up nodes). Convert this into the standard
-                # ``WorkerGroupStartupTimeoutError`` so the controller retries
-                # via SCHEDULING -> RESCHEDULING instead of failing the run.
-                raise WorkerGroupStartupTimeoutError(
-                    num_workers=worker_group_context.num_workers
-                ) from e
+            except ValueError:
+                # Configuration errors must fail immediately without controller retries.
+                raise
             except Exception as e:
                 raise WorkerGroupStartupFailedError(
                     f"Failed to reserve TPU slice(s): {e}"
@@ -1069,14 +1064,15 @@ class WorkerGroup(ExecutionGroup):
         # Reset the sync actor to unblock surviving workers that may be stuck
         # at the synchronization barrier. This is a no-op if no workers are
         # currently at the barrier (e.g., failure occurred after the barrier).
+        assert self._worker_group_state is not None
         sync_actor = self._worker_group_state.sync_actor
         ray.get(sync_actor.reset.remote())
 
         # Create new workers with old replica group state.
-        pg = self._worker_group_state.placement_group_handle.placement_group
+        pg_handle = self._worker_group_state.placement_group_handle
         new_workers = self._create_workers(
             num_workers=len(old_workers),
-            placement_group=pg,
+            placement_groups=pg_handle.placement_groups,
             resources_per_worker=self._worker_group_context.resources_per_worker,
             placement_group_bundle_indices=old_placement_group_bundle_indices,
             # TODO: change after we support replica groups of size > 1.

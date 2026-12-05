@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from ray.train.v2._internal.execution.scaling_policy import ResizeDecision
     from ray.train.v2._internal.execution.worker_group import (
         ExecutionGroup,
+        PlacementGroupHandle,
         ReplicaGroup,
         Worker,
         WorkerGroup,
@@ -60,6 +61,17 @@ class WorkerGroupCallback(ExecutionGroupCallback):
 
     def before_worker_group_start(self, worker_group_context: "WorkerGroupContext"):
         """Called before the worker group actors are initialized."""
+        pass
+
+    def after_placement_group_created(
+        self, placement_group_handle: "PlacementGroupHandle"
+    ):
+        """Called immediately after the worker group's placement group(s) are created,
+        before waiting for them to become ready.
+
+        Args:
+            placement_group_handle: Handle wrapping the newly created placement group(s).
+        """
         pass
 
     def after_worker_group_start(self, worker_group: "WorkerGroup"):
