@@ -232,6 +232,62 @@ def test_batch_tensors(ray_start_regular_shared, tensor_format_context):
     assert batch["item"].shape == (40, 2)
 
 
+def test_tensor_sliced_child_dataset_batches_and_pandas(
+    ray_start_regular_shared, restore_data_context
+):
+    """Fused batch conversions read child slices before serialization resets them."""
+    DataContext.get_current().arrow_fixed_shape_tensor_format = (
+        FixedShapeTensorFormat.V2
+    )
+    expected = np.arange(20, dtype=np.float32).reshape(5, 4)
+
+    def with_sliced_child(tensors):
+        storage = tensors.storage
+        variable_shaped = isinstance(tensors, ArrowVariableShapedTensorArray)
+        data = storage.field("data") if variable_shaped else storage
+        values = pa.concat_arrays([pa.repeat(data.values[0], 9), data.values]).slice(9)
+        data = type(data).from_arrays(data.offsets, values)
+        assert data.values.offset == 9
+        if variable_shaped:
+            storage = pa.StructArray.from_arrays(
+                [data, storage.field("shape")], names=["data", "shape"]
+            )
+        else:
+            storage = data
+        return tensors.type.wrap_array(storage)
+
+    def slice_children(batch):
+        columns = {
+            name: with_sliced_child(batch[name].combine_chunks())[1:]
+            for name in ["fixed", "variable"]
+        }
+        return pa.table({"id": batch["id"][1:], **columns})
+
+    ds = ray.data.from_arrow(
+        pa.table(
+            {
+                "id": np.arange(len(expected)),
+                "fixed": ArrowTensorArray.from_numpy(expected),
+                "variable": ArrowVariableShapedTensorArray.from_numpy(expected),
+            }
+        )
+    ).map_batches(slice_children, batch_format="pyarrow")
+
+    numpy_ds = ds.map_batches(lambda batch: batch, batch_format="numpy")
+    batches = list(numpy_ds.iter_batches(batch_size=2, batch_format="numpy"))
+    order = np.argsort(np.concatenate([batch["id"] for batch in batches]))
+    frame = (
+        ds.map_batches(lambda batch: batch, batch_format="pandas")
+        .to_pandas()
+        .sort_values("id")
+    )
+    expected_rows = expected[1:].tolist()
+    for column in ["fixed", "variable"]:
+        actual = np.concatenate([batch[column] for batch in batches])[order]
+        assert [row.tolist() for row in actual] == expected_rows
+        assert [row.tolist() for row in frame[column]] == expected_rows
+
+
 def test_tensors_shuffle(ray_start_regular_shared, tensor_format_context):
     # Test Arrow table representation.
     tensor_shape = (3, 5)
