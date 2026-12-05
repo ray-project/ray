@@ -1,19 +1,13 @@
 """TPU Sync implementation of Ray Direct Transport (RDT).
 
 Transfers torch tensors directly between TPU devices across nodes using TPU Sync.
-
-Known limitation:
-    Coordinator failure is fail-fast (no restart recovery; coordinator actor uses
-    max_restarts=0). Any coordinator death or WSM communication failure raises an
-    exception and fails the transfer immediately, requiring restarting the job/actors
-    using TPU_SYNC.
 """
 
-import importlib.util
+import asyncio
+import atexit
 import logging
 import os
 import secrets
-import sys
 import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -28,9 +22,6 @@ from ray.experimental.rdt.tensor_transport_manager import (
 
 logger = logging.getLogger(__name__)
 
-_WSM_COORDINATOR_ACTOR_NAME = "_ray_internal_tpu_sync_wsm_coordinator"
-_WSM_COORDINATOR_NAMESPACE = "ray_internal_rdt"
-
 
 def _get_pod_control_ip() -> str:
     """Returns the primary pod/host IP address used for control-plane RPCs."""
@@ -38,110 +29,6 @@ def _get_pod_control_ip() -> str:
     if env_ip:
         return env_ip
     return ray.util.get_node_ip_address()
-
-
-class _WsmCoordinatorActor:
-    """Cluster-wide singleton Ray actor hosting TPU Sync's WeightSynchronizerManager."""
-
-    def __init__(self) -> None:
-        from tpu_sync.api.weight_synchronizer_manager import WeightSynchronizerManager
-        from tpu_sync.rpc.raiden_controller import WeightSyncWorkerRpcClient
-
-        self._rpc_client = WeightSyncWorkerRpcClient(name_resolver=None)
-        self._wsm = WeightSynchronizerManager(
-            port=0,
-            worker_rpc_client=self._rpc_client,
-            enable_plan_cache=True,
-            auto_start_server=True,
-        )
-        self._ip = _get_pod_control_ip()
-        self._address = f"{self._ip}:{self._wsm.port}"
-        logger.info("[_WsmCoordinatorActor] Started WSM at %s", self._address)
-
-    def get_address(self) -> str:
-        return self._address
-
-
-def _is_tpu_sync_importable() -> bool:
-    """Returns True if tpu_sync is loaded or importable in the current process."""
-    if "tpu_sync" in sys.modules:
-        return sys.modules["tpu_sync"] is not None
-    try:
-        return importlib.util.find_spec("tpu_sync") is not None
-    except Exception:
-        return False
-
-
-def _select_coordinator_node_id() -> Optional[str]:
-    """Selects a preferred node ID for scheduling _WsmCoordinatorActor.
-
-    Prefers a live node in `ray.nodes()` that advertises TPU resources > 0 (preferring
-    the current node if it is one of them). Falls back to the current node ID only when
-    `tpu_sync` is importable in the calling process so a CPU-only driver without
-    `tpu_sync` installed never biases placement onto itself.
-    """
-    current_node_id: Optional[str] = None
-    try:
-        current_node_id = ray.get_runtime_context().get_node_id()
-    except Exception:
-        current_node_id = None
-
-    try:
-        if ray.is_initialized():
-            tpu_node_ids: List[str] = []
-            for node in ray.nodes():
-                if not isinstance(node, dict) or not node.get("Alive", False):
-                    continue
-                resources = node.get("Resources") or {}
-                if resources.get("TPU", 0) > 0 and node.get("NodeID"):
-                    tpu_node_ids.append(node["NodeID"])
-            if tpu_node_ids:
-                if current_node_id and current_node_id in tpu_node_ids:
-                    return current_node_id
-                return tpu_node_ids[0]
-    except Exception:
-        pass
-
-    if current_node_id and _is_tpu_sync_importable():
-        return current_node_id
-    return None
-
-
-def _get_or_create_cluster_wsm_address() -> str:
-    configured = os.environ.get("RAY_TPU_SYNC_MANAGER_ADDRESS")
-    if configured:
-        return configured.strip()
-    if not ray.is_initialized():
-        raise RuntimeError("Ray must be initialized to discover WSM coordinator.")
-    try:
-        actor = ray.get_actor(
-            _WSM_COORDINATOR_ACTOR_NAME, namespace=_WSM_COORDINATOR_NAMESPACE
-        )
-        return ray.get(actor.get_address.remote())
-    except ValueError:
-        pass
-    actor_options: Dict[str, Any] = {
-        "name": _WSM_COORDINATOR_ACTOR_NAME,
-        "namespace": _WSM_COORDINATOR_NAMESPACE,
-        "lifetime": "detached",
-    }
-    target_node_id = _select_coordinator_node_id()
-    if target_node_id:
-        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-
-        actor_options["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
-            node_id=target_node_id,
-            soft=True,
-        )
-    try:
-        remote_cls = ray.remote(num_cpus=0, max_restarts=0)(_WsmCoordinatorActor)
-        actor = remote_cls.options(**actor_options).remote()
-        return ray.get(actor.get_address.remote())
-    except ValueError:
-        actor = ray.get_actor(
-            _WSM_COORDINATOR_ACTOR_NAME, namespace=_WSM_COORDINATOR_NAMESPACE
-        )
-        return ray.get(actor.get_address.remote())
 
 
 def _compute_tensor_signature(
@@ -232,7 +119,10 @@ class _SynchronizerSlot:
     slot_idx: int
     ws: Any
     unit: Any
+    shards: List[str] = field(default_factory=list)
+    control_ep: str = ""
     tensor_meta: List[Tuple[Any, Any]] = field(default_factory=list)
+    registered_controller_gen: int = -1
     _closed: bool = False
 
     @staticmethod
@@ -264,24 +154,17 @@ class TpuSyncCommunicatorMetadata(CommunicatorMetadata):
 class TpuSyncTransportMetadata(TensorTransportMetadata):
     src_job_name: str = ""
     src_data_name: str = ""
-    manager_address: Optional[str] = None
+    src_shards: List[str] = field(default_factory=list)
+    src_control_ep: str = ""
 
 
 class TpuSyncTensorTransport(TensorTransportManager):
-    """Minimal Ray Direct Transport implementation for TPU backed by TPU Sync.
-
-    Known limitation:
-        Coordinator failure is fail-fast (max_restarts=0). Losing the coordinator actor
-        or encountering WSM RPC errors causes the transfer to fail immediately without
-        reconnection or recovery, requiring restarting the job/actors using TPU_SYNC.
-        This matches other RDT transports (NIXL, collective, CUDA_IPC).
-    """
+    """Minimal Ray Direct Transport implementation for TPU backed by TPU Sync."""
 
     _MAX_CACHED_SLOTS: int = 16
+    _MAX_REGISTERED_SRC_UNITS: int = 256
 
-    def __init__(self, manager_address: Optional[str] = None):
-        self._manager_address: Optional[str] = manager_address
-        self._wsm_clients: Dict[str, Any] = {}
+    def __init__(self):
         self._free_slots: Dict[Tuple[str, str], List[_SynchronizerSlot]] = defaultdict(
             list
         )
@@ -291,6 +174,22 @@ class TpuSyncTensorTransport(TensorTransportManager):
         self._instance_id = secrets.token_hex(4)
         self._parallelism = int(os.environ.get("RAY_TPU_SYNC_PARALLELISM", "1"))
         self._bind_ip = os.environ.get("RAY_TPU_SYNC_BIND_IP") or None
+
+        # Receiver-local in-process WeightSynchronizerManager state.
+        self._rpc_client: Optional[Any] = None
+        self._wsm: Optional[Any] = None
+        self._controller_gen: int = 0
+        self._registered_src_units: Dict[
+            Tuple[str, str], Tuple[Tuple[str, ...], str, str]
+        ] = {}
+        self._in_flight_recvs: int = 0
+
+        # Dedicated daemon asyncio event-loop thread per transport instance.
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop_thread: Optional[threading.Thread] = None
+        self._loop_ready: Optional[threading.Event] = None
+        self._closed: bool = False
+        self._atexit_registered: bool = False
 
     def tensor_transport_backend(self) -> str:
         return "TPU_SYNC"
@@ -306,25 +205,137 @@ class TpuSyncTensorTransport(TensorTransportManager):
     def actor_has_tensor_transport(self, actor: "ray.actor.ActorHandle") -> bool:
         return True
 
-    def _get_manager_address(self) -> str:
-        with self._lock:
-            if self._manager_address:
-                return self._manager_address
-        addr = _get_or_create_cluster_wsm_address()
-        with self._lock:
-            self._manager_address = addr
-            return addr
+    def _ensure_atexit_registered_locked(self) -> None:
+        if not self._atexit_registered:
+            atexit.register(self._shutdown)
+            self._atexit_registered = True
 
-    def _get_wsm_client(self, manager_address: Optional[str] = None) -> Any:
-        from tpu_sync.rpc.raiden_controller import RaidenControllerClientFacade
-
-        addr = manager_address or self._get_manager_address()
+    def _ensure_event_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
-            client = self._wsm_clients.get(addr)
-            if client is None:
-                client = RaidenControllerClientFacade(addr)
-                self._wsm_clients[addr] = client
-            return client
+            if self._closed:
+                raise RuntimeError("TpuSyncTensorTransport has been closed.")
+            if (
+                self._loop is not None
+                and self._loop_thread is not None
+                and self._loop_thread.is_alive()
+                and self._loop_ready is not None
+            ):
+                loop = self._loop
+                ready = self._loop_ready
+            else:
+                loop = asyncio.new_event_loop()
+                ready = threading.Event()
+
+                def _run_loop() -> None:
+                    asyncio.set_event_loop(loop)
+                    ready.set()
+                    loop.run_forever()
+
+                thread = threading.Thread(
+                    target=_run_loop,
+                    name=f"tpu-sync-rdt-loop-{self._instance_id}",
+                    daemon=True,
+                )
+                thread.start()
+                self._loop = loop
+                self._loop_thread = thread
+                self._loop_ready = ready
+                self._ensure_atexit_registered_locked()
+        ready.wait()
+        return loop
+
+    @staticmethod
+    def _close_controller_resources(
+        rpc_client: Optional[Any], wsm: Optional[Any]
+    ) -> None:
+        if wsm is not None:
+            try:
+                wsm.close()
+            except Exception:
+                logger.debug(
+                    "Error closing local WeightSynchronizerManager", exc_info=True
+                )
+        if rpc_client is not None:
+            try:
+                rpc_client.close()
+            except Exception:
+                logger.debug(
+                    "Error closing WeightSyncWorkerRpcClient", exc_info=True
+                )
+
+    def _maybe_reset_controller_locked(
+        self,
+    ) -> Tuple[Optional[Any], Optional[Any]]:
+        if (
+            self._in_flight_recvs == 0
+            and len(self._registered_src_units) > self._MAX_REGISTERED_SRC_UNITS
+        ):
+            old_rpc_client = self._rpc_client
+            old_wsm = self._wsm
+            self._rpc_client = None
+            self._wsm = None
+            self._registered_src_units.clear()
+            self._controller_gen += 1
+            return old_rpc_client, old_wsm
+        return None, None
+
+    def _acquire_controller_for_recv(self) -> Tuple[Any, int]:
+        from tpu_sync.api.weight_synchronizer_manager import WeightSynchronizerManager
+        from tpu_sync.rpc.raiden_controller import WeightSyncWorkerRpcClient
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("TpuSyncTensorTransport has been closed.")
+            if self._wsm is None:
+                rpc_client = WeightSyncWorkerRpcClient(name_resolver=None)
+                try:
+                    wsm = WeightSynchronizerManager(
+                        port=0,
+                        worker_rpc_client=rpc_client,
+                        auto_start_server=False,
+                        enable_plan_cache=True,
+                    )
+                except Exception:
+                    self._close_controller_resources(rpc_client, None)
+                    raise
+                self._rpc_client = rpc_client
+                self._wsm = wsm
+                self._ensure_atexit_registered_locked()
+            self._in_flight_recvs += 1
+            return self._wsm, self._controller_gen
+
+    def _release_controller_after_recv(self) -> None:
+        with self._lock:
+            self._in_flight_recvs -= 1
+            old_rpc_client, old_wsm = self._maybe_reset_controller_locked()
+        self._close_controller_resources(old_rpc_client, old_wsm)
+
+    def _shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            rpc_client = self._rpc_client
+            wsm = self._wsm
+            loop = self._loop
+            loop_thread = self._loop_thread
+            self._rpc_client = None
+            self._wsm = None
+            self._loop = None
+            self._loop_thread = None
+            self._loop_ready = None
+            self._registered_src_units.clear()
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if loop_thread is not None and loop_thread.is_alive():
+            loop_thread.join(timeout=2.0)
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.close()
+            except Exception:
+                pass
+        self._close_controller_resources(rpc_client, wsm)
 
     def _retire_slot(self, slot: _SynchronizerSlot) -> None:
         if slot._closed:
@@ -352,32 +363,12 @@ class TpuSyncTensorTransport(TensorTransportManager):
         if evict_slot is not None:
             self._retire_slot(evict_slot)
 
-    def _register_unit(
-        self,
-        manager_addr: str,
-        unit: Any,
-        shards: List[str],
-        control_ep: str,
-        tensor_meta: List[Tuple[Any, Any]],
-    ) -> None:
-        var_protos = _build_variable_protos_from_tensor_meta(tensor_meta)
-        client = self._get_wsm_client(manager_addr)
-        client.register_work_unit(
-            unit=unit,
-            shards=shards,
-            control_plane_rpc_address=control_ep,
-            mesh_shape=[1],
-            mesh_axes=["fsdp"],
-            variables=var_protos,
-        )
-
     def _acquire_slot(
         self,
         role: str,
         sig: str,
         tensors: List[List[Any]],
         tensor_meta: List[Tuple[Any, Any]],
-        manager_addr: str,
     ) -> _SynchronizerSlot:
         slot_key = (role, sig)
         while True:
@@ -407,36 +398,37 @@ class TpuSyncTensorTransport(TensorTransportManager):
         from tpu_sync.api.torch.weight_synchronizer import WeightSynchronizer
         from tpu_sync.rpc.raiden_controller import RaidenId
 
-        ws = WeightSynchronizer(
-            device_tensors=tensors,
-            local_port=0,
-            listener_port=0,
-            parallelism=self._parallelism,
-            bind_ip=self._bind_ip,
-            auto_h2d=(role == "dst"),
-        )
-        control_ep, shard_eps = _resolve_ws_endpoints(ws)
-        ws_name = f"rdt_{role}_{self._instance_id}_{slot_idx}"
-        unit = RaidenId(
-            job_name=ws_name,
-            job_replica_id="0",
-            data_name=ws_name,
-        )
+        ws = None
         try:
-            self._register_unit(manager_addr, unit, shard_eps, control_ep, tensor_meta)
-        except Exception as e:
-            _SynchronizerSlot._teardown_ws(ws)
+            ws = WeightSynchronizer(
+                device_tensors=tensors,
+                local_port=0,
+                listener_port=0,
+                parallelism=self._parallelism,
+                bind_ip=self._bind_ip,
+                auto_h2d=(role == "dst"),
+            )
+            control_ep, shard_eps = _resolve_ws_endpoints(ws)
+            ws_name = f"rdt_{role}_{self._instance_id}_{slot_idx}"
+            unit = RaidenId(
+                job_name=ws_name,
+                job_replica_id="0",
+                data_name=ws_name,
+            )
+        except Exception:
+            if ws is not None:
+                _SynchronizerSlot._teardown_ws(ws)
             with self._lock:
                 self._available_slot_indices.append(slot_idx)
-            raise RuntimeError(
-                f"TPU_SYNC failed to register {role} unit {unit} with WSM at {manager_addr}: {e}"
-            ) from e
+            raise
 
         return _SynchronizerSlot(
             slot_key=slot_key,
             slot_idx=slot_idx,
             ws=ws,
             unit=unit,
+            shards=list(shard_eps),
+            control_ep=control_ep,
             tensor_meta=list(tensor_meta),
         )
 
@@ -494,7 +486,6 @@ class TpuSyncTensorTransport(TensorTransportManager):
         _synchronize_tpu_tensors(rdt_object)
         grouped_tensors = _prepare_tensors_for_ws(rdt_object)
         sig_key = _compute_tensor_signature(tensor_meta)
-        manager_addr = self._get_manager_address()
 
         with self._lock:
             old_slot = self._active_senders.pop(obj_id, None)
@@ -511,7 +502,6 @@ class TpuSyncTensorTransport(TensorTransportManager):
             sig=sig_key,
             tensors=grouped_tensors,
             tensor_meta=tensor_meta,
-            manager_addr=manager_addr,
         )
         with self._lock:
             self._active_senders[obj_id] = slot
@@ -521,7 +511,8 @@ class TpuSyncTensorTransport(TensorTransportManager):
             tensor_device=device.type if device else None,
             src_job_name=slot.unit.job_name,
             src_data_name=slot.unit.data_name,
-            manager_address=manager_addr,
+            src_shards=list(slot.shards),
+            src_control_ep=slot.control_ep,
         )
 
     def get_communicator_metadata(
@@ -541,6 +532,14 @@ class TpuSyncTensorTransport(TensorTransportManager):
     ) -> List[Any]:
         import torch
         from tpu_sync.rpc.raiden_controller import RaidenId, RaidenMemoryType
+
+        src_shards = list(getattr(tensor_transport_metadata, "src_shards", []) or [])
+        src_control_ep = getattr(tensor_transport_metadata, "src_control_ep", "") or ""
+        if not src_shards or not src_control_ep:
+            raise ValueError(
+                "TPU_SYNC transport metadata is missing sender endpoints "
+                "(src_shards / src_control_ep)."
+            )
 
         dev_str = tensor_transport_metadata.tensor_device or "tpu"
         if target_buffers is not None:
@@ -597,15 +596,11 @@ class TpuSyncTensorTransport(TensorTransportManager):
         grouped_buffers = [[b] for b in ws_buffers]
         sig_key = _compute_tensor_signature(tensor_transport_metadata.tensor_meta)
 
-        manager_addr = (
-            tensor_transport_metadata.manager_address or self._get_manager_address()
-        )
         dst_slot = self._acquire_slot(
             role="dst",
             sig=sig_key,
             tensors=grouped_buffers,
             tensor_meta=tensor_transport_metadata.tensor_meta,
-            manager_addr=manager_addr,
         )
 
         transfer_uuid = secrets.randbits(63) or 1
@@ -614,33 +609,86 @@ class TpuSyncTensorTransport(TensorTransportManager):
             job_replica_id="0",
             data_name=tensor_transport_metadata.src_data_name,
         )
+        src_key = (
+            tensor_transport_metadata.src_job_name,
+            tensor_transport_metadata.src_data_name,
+        )
+        src_state = (tuple(src_shards), src_control_ep, sig_key)
 
         transfer_success = False
         try:
-            wsm_client = self._get_wsm_client(manager_addr)
-            wsm_client.coordinate_transfer(
-                src_units=[src_unit],
-                dst_units=[dst_slot.unit],
-                use_block_chunks=True,
-                # Although this is called from the Ray receiver, is_sender is
-                # True to select the WSM controller's role as coordinator of
-                # the transfer, which is intended for a one-sided transfer.
-                is_sender=True,
-                uuid=transfer_uuid,
-                dst_mem_type=RaidenMemoryType.DRAM,
-            )
+            wsm, controller_gen = self._acquire_controller_for_recv()
+            try:
+                with self._lock:
+                    need_src_reg = self._registered_src_units.get(src_key) != src_state
+                need_dst_reg = dst_slot.registered_controller_gen != controller_gen
 
-            dst_slot.ws.wait_for_transfer_completion(transfer_uuid)
-            _synchronize_tpu_tensors(ws_buffers)
+                var_protos = (
+                    _build_variable_protos_from_tensor_meta(
+                        tensor_transport_metadata.tensor_meta
+                    )
+                    if (need_src_reg or need_dst_reg)
+                    else None
+                )
 
-            if target_buffers is not None:
-                for idx, (shape, _) in enumerate(tensor_transport_metadata.tensor_meta):
-                    if len(shape) == 0:
-                        target_buffers[idx].copy_(ws_buffers[idx].reshape(()))
-                _synchronize_tpu_tensors(target_buffers)
+                if need_src_reg:
+                    wsm.register_work_unit(
+                        unit=src_unit,
+                        shards=src_shards,
+                        control_plane_rpc_address=src_control_ep,
+                        mesh_shape=[1],
+                        mesh_axes=["fsdp"],
+                        variables=var_protos,
+                    )
+                    with self._lock:
+                        if not self._closed and self._controller_gen == controller_gen:
+                            self._registered_src_units[src_key] = src_state
 
-            transfer_success = True
-            return result_buffers
+                if need_dst_reg:
+                    wsm.register_work_unit(
+                        unit=dst_slot.unit,
+                        shards=list(dst_slot.shards),
+                        control_plane_rpc_address=dst_slot.control_ep,
+                        mesh_shape=[1],
+                        mesh_axes=["fsdp"],
+                        variables=var_protos,
+                    )
+                    dst_slot.registered_controller_gen = controller_gen
+
+                loop = self._ensure_event_loop()
+
+                async def _run_transfer() -> None:
+                    fut = wsm.start_transfer(
+                        src_units=[src_unit],
+                        dst_units=[dst_slot.unit],
+                        use_block_chunks=True,
+                        # Although this is called from the Ray receiver, is_sender is
+                        # True to select the WSM controller's role as coordinator of
+                        # the transfer, which is intended for a one-sided transfer.
+                        is_sender=True,
+                        uuid=transfer_uuid,
+                        dst_mem_type=RaidenMemoryType.DRAM,
+                        use_cached_plan=True,
+                    )
+                    await fut.wait()
+
+                asyncio.run_coroutine_threadsafe(_run_transfer(), loop).result()
+
+                dst_slot.ws.wait_for_transfer_completion(transfer_uuid)
+                _synchronize_tpu_tensors(ws_buffers)
+
+                if target_buffers is not None:
+                    for idx, (shape, _) in enumerate(
+                        tensor_transport_metadata.tensor_meta
+                    ):
+                        if len(shape) == 0:
+                            target_buffers[idx].copy_(ws_buffers[idx].reshape(()))
+                    _synchronize_tpu_tensors(target_buffers)
+
+                transfer_success = True
+                return result_buffers
+            finally:
+                self._release_controller_after_recv()
         finally:
             if transfer_success:
                 try:

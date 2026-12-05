@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import subprocess
@@ -13,7 +14,6 @@ from ray.experimental.rdt.tpu_sync_tensor_transport import (
     TpuSyncCommunicatorMetadata,
     TpuSyncTensorTransport,
     TpuSyncTransportMetadata,
-    _select_coordinator_node_id,
 )
 from ray.experimental.rdt.util import (
     DEFAULT_TRANSPORTS,
@@ -175,10 +175,13 @@ class _FakeTpuSyncEnv:
     def __init__(self):
         self._lock = threading.RLock()
         self.ws_instances: List[Any] = []
+        self.rpc_clients: List[Any] = []
+        self.wsm_instances: List[Any] = []
         self.registered_units: Dict[str, Any] = {}
         self.coordinated_transfers: List[Dict[str, Any]] = []
         self.plan_cache: Dict[Tuple[str, str], Any] = {}
         self._next_port = 40000
+        self.on_start_transfer_hook: Optional[Any] = None
 
     def install_modules(self) -> Dict[str, ModuleType]:
         env = self
@@ -208,10 +211,37 @@ class _FakeTpuSyncEnv:
                 return hash((self.job_name, self.job_replica_id, self.data_name))
 
             def __repr__(self) -> str:
-                return f"RaidenId({self.job_name}, {self.job_replica_id}, {self.data_name})"
+                return (
+                    f"RaidenId({self.job_name}, {self.job_replica_id}, "
+                    f"{self.data_name})"
+                )
 
         class FakeRaidenMemoryType:
             DRAM = 1
+
+        class FakeRaidenFuture:
+            def __init__(self, hook: Optional[Any] = None):
+                self._hook = hook
+                self.awaited = False
+
+            async def wait(self) -> None:
+                if self._hook is not None:
+                    res = self._hook()
+                    if asyncio.iscoroutine(res):
+                        await res
+                else:
+                    await asyncio.sleep(0)
+                self.awaited = True
+
+        class FakeWeightSyncWorkerRpcClient:
+            def __init__(self, name_resolver: Any = None):
+                self.name_resolver = name_resolver
+                self.closed = False
+                with env._lock:
+                    env.rpc_clients.append(self)
+
+            def close(self) -> None:
+                self.closed = True
 
         class FakeWeightSynchronizer:
             def __init__(
@@ -222,9 +252,10 @@ class _FakeTpuSyncEnv:
                 parallelism: int = 1,
                 bind_ip: Optional[str] = None,
                 auto_h2d: bool = False,
-                **kwargs,
             ):
                 self.device_tensors = device_tensors
+                self.parallelism = parallelism
+                self.bind_ip = bind_ip
                 self.auto_h2d = auto_h2d
                 with env._lock:
                     self.local_port = local_port or env._next_port
@@ -255,53 +286,94 @@ class _FakeTpuSyncEnv:
                 if uuid is not None:
                     self.completed_uuids.append(uuid)
 
-        class FakeControllerClientFacade:
-            def __init__(self, address: str):
-                self.address = address
+        class FakeWeightSynchronizerManager:
+            def __init__(
+                self,
+                port: int = 0,
+                worker_rpc_client: Any = None,
+                auto_start_server: bool = False,
+                enable_plan_cache: bool = True,
+            ):
+                assert port == 0
+                assert auto_start_server is False
+                assert enable_plan_cache is True
+                assert worker_rpc_client is not None
+                self.port = port
+                self.worker_rpc_client = worker_rpc_client
+                self.auto_start_server = auto_start_server
+                self.enable_plan_cache = enable_plan_cache
+                self.closed = False
+                self.registered_units: Dict[str, Any] = {}
+                self.plan_cache: Dict[Tuple[str, str], Any] = {}
+                with env._lock:
+                    env.wsm_instances.append(self)
 
             def register_work_unit(
                 self,
                 unit: Any,
                 shards: List[str],
-                control_plane_rpc_address: str = "",
+                control_plane_rpc_address: Optional[str] = None,
                 mesh_shape: Optional[List[int]] = None,
                 mesh_axes: Optional[List[str]] = None,
                 variables: Optional[List[Any]] = None,
             ) -> None:
+                entry = {
+                    "unit": unit,
+                    "shards": list(shards),
+                    "control_plane": control_plane_rpc_address,
+                    "mesh_shape": mesh_shape,
+                    "mesh_axes": mesh_axes,
+                    "variables": variables,
+                }
                 with env._lock:
-                    env.registered_units[unit.job_name] = {
-                        "unit": unit,
-                        "shards": shards,
-                        "control_plane": control_plane_rpc_address,
-                    }
+                    self.registered_units[unit.job_name] = entry
+                    env.registered_units[unit.job_name] = entry
 
-            def coordinate_transfer(
+            def start_transfer(
                 self,
                 src_units: List[Any],
                 dst_units: List[Any],
-                uuid: int = 0,
-                **kwargs,
-            ) -> bool:
+                use_block_chunks: bool = False,
+                is_sender: bool = False,
+                uuid: Optional[int] = None,
+                dst_mem_type: Optional[int] = None,
+                use_cached_plan: bool = False,
+            ) -> FakeRaidenFuture:
+                assert use_block_chunks is True
+                assert is_sender is True
+                assert use_cached_plan is True
+                assert dst_mem_type == FakeRaidenMemoryType.DRAM
                 with env._lock:
+                    for u in src_units:
+                        assert u.job_name in self.registered_units, (
+                            f"src_unit {u} not registered on local WSM"
+                        )
+                    for u in dst_units:
+                        assert u.job_name in self.registered_units, (
+                            f"dst_unit {u} not registered on local WSM"
+                        )
                     transfer_info = {
                         "src": src_units,
                         "dst": dst_units,
                         "uuid": uuid,
+                        "use_cached_plan": use_cached_plan,
+                        "wsm": self,
                     }
                     env.coordinated_transfers.append(transfer_info)
                     key = (src_units[0].job_name, dst_units[0].job_name)
+                    self.plan_cache[key] = transfer_info
                     env.plan_cache[key] = transfer_info
-                return True
-
-        class FakeWeightSynchronizerManager:
-            def __init__(self, port: int = 0, **kwargs):
-                self.port = port or 50051
+                    hook = env.on_start_transfer_hook
+                return FakeRaidenFuture(hook=hook)
 
             def get_plan_cache_size(self) -> int:
-                return len(env.plan_cache)
+                return len(self.plan_cache)
 
             def get_all_metadata(self) -> List[Any]:
-                return list(env.registered_units.keys())
+                return list(self.registered_units.keys())
+
+            def close(self) -> None:
+                self.closed = True
 
         # Build mock module structure
         tpu_sync_mod = ModuleType("tpu_sync")
@@ -316,8 +388,7 @@ class _FakeTpuSyncEnv:
         ctrl_mod = ModuleType("tpu_sync.rpc.raiden_controller")
         ctrl_mod.RaidenId = FakeRaidenId
         ctrl_mod.RaidenMemoryType = FakeRaidenMemoryType
-        ctrl_mod.RaidenControllerClientFacade = FakeControllerClientFacade
-        ctrl_mod.WeightSyncWorkerRpcClient = lambda name_resolver=None: None
+        ctrl_mod.WeightSyncWorkerRpcClient = FakeWeightSyncWorkerRpcClient
 
         pb_mod = ModuleType("tpu_sync.rpc.raiden_service_pb2")
         pb_mod.VariableMetadataProto = lambda **kw: SimpleNamespace(**kw)
@@ -400,7 +471,7 @@ def test_tpu_sync_registration():
 
 def test_extract_metadata_validation(fake_tpu_env):
     """Test tensor validation rules in extract_tensor_transport_metadata."""
-    transport = TpuSyncTensorTransport(manager_address="127.0.0.1:50051")
+    transport = TpuSyncTensorTransport()
 
     # Empty list
     with pytest.raises(ValueError, match="non-empty"):
@@ -431,18 +502,21 @@ def test_extract_metadata_validation(fake_tpu_env):
     with pytest.raises(ValueError, match="underlying storage"):
         transport.extract_tensor_transport_metadata("obj_5", [partial_view])
 
-    # Valid tensors
+    # Valid tensors: metadata carries sender endpoints and does not start local WSM
     t1 = _FakeTensor(shape=(16, 16), device="tpu:0", value=1.0)
     meta = transport.extract_tensor_transport_metadata("obj_valid", [t1])
     assert isinstance(meta, TpuSyncTransportMetadata)
     assert meta.tensor_device == "tpu"
     assert len(meta.tensor_meta) == 1
     assert meta.tensor_meta[0][0] == (16, 16)
+    assert len(meta.src_shards) == 1
+    assert meta.src_control_ep
+    assert len(fake_tpu_env.wsm_instances) == 0
 
 
 def test_0d_scalar_tensor_handling(fake_tpu_env):
     """Verify that 0-D scalar tensors are cloned to 1-D for WeightSynchronizer."""
-    transport = TpuSyncTensorTransport(manager_address="127.0.0.1:50051")
+    transport = TpuSyncTensorTransport()
     scalar_t = _FakeTensor(shape=(), device="tpu:0", value=42.0)
     meta = transport.extract_tensor_transport_metadata("obj_scalar", [scalar_t])
     assert isinstance(meta, TpuSyncTransportMetadata)
@@ -461,51 +535,82 @@ def test_transfer_uuid_uniqueness():
 
 
 def test_slot_caching_and_plan_cache(fake_tpu_env):
-    """Verify that slots are cached by signature and reused on sender and receiver."""
-    transport = TpuSyncTensorTransport(manager_address="127.0.0.1:50051")
-    t1 = _FakeTensor(shape=(32, 32), device="tpu:0", value=10.0)
+    """Verify slots are cached by signature and receiver-local WSM caches transfer plans."""
+    transport = TpuSyncTensorTransport()
+    try:
+        t1 = _FakeTensor(shape=(32, 32), device="tpu:0", value=10.0)
 
-    # First extract creates a slot and registers unit with WSM
-    meta1 = transport.extract_tensor_transport_metadata("obj_1", [t1])
-    assert len(fake_tpu_env.registered_units) == 1
-    slot1 = transport._active_senders["obj_1"]
+        # First extract creates a sender slot without starting a WSM
+        meta1 = transport.extract_tensor_transport_metadata("obj_1", [t1])
+        assert len(fake_tpu_env.wsm_instances) == 0
+        slot1 = transport._active_senders["obj_1"]
 
-    # Garbage collect returns slot to free list
-    transport.garbage_collect("obj_1", meta1, [t1])
-    assert "obj_1" not in transport._active_senders
-    assert len(transport._free_slots[slot1.slot_key]) == 1
+        # Garbage collect returns slot to free list
+        transport.garbage_collect("obj_1", meta1, [t1])
+        assert "obj_1" not in transport._active_senders
+        assert len(transport._free_slots[slot1.slot_key]) == 1
 
-    # Second extract reuses the cached slot
-    t2 = _FakeTensor(shape=(32, 32), device="tpu:0", value=20.0)
-    meta2 = transport.extract_tensor_transport_metadata("obj_2", [t2])
-    slot2 = transport._active_senders["obj_2"]
-    assert slot2 is slot1
-    # No new WSM unit registration needed
-    assert len(fake_tpu_env.registered_units) == 1
+        # Second extract reuses the cached sender slot
+        t2 = _FakeTensor(shape=(32, 32), device="tpu:0", value=20.0)
+        meta2 = transport.extract_tensor_transport_metadata("obj_2", [t2])
+        slot2 = transport._active_senders["obj_2"]
+        assert slot2 is slot1
+        assert meta2.src_shards == meta1.src_shards
+        assert meta2.src_control_ep == meta1.src_control_ep
 
-    # Receive
-    comm_meta = TpuSyncCommunicatorMetadata()
-    recv_tensors = transport.recv_multiple_tensors("obj_2", meta2, comm_meta)
-    assert len(recv_tensors) == 1
-    assert len(fake_tpu_env.coordinated_transfers) == 1
-    assert len(fake_tpu_env.plan_cache) == 1
+        # First receive lazily initializes local WSM and registers src + dst units
+        comm_meta = TpuSyncCommunicatorMetadata()
+        recv_tensors = transport.recv_multiple_tensors("obj_2", meta2, comm_meta)
+        assert len(recv_tensors) == 1
+        assert len(fake_tpu_env.wsm_instances) == 1
+        assert len(fake_tpu_env.rpc_clients) == 1
+        assert len(fake_tpu_env.registered_units) == 2
+        assert len(fake_tpu_env.coordinated_transfers) == 1
+        assert len(fake_tpu_env.plan_cache) == 1
+
+        # Second receive reuses both local WSM and cached dst slot
+        recv_tensors_2 = transport.recv_multiple_tensors("obj_2", meta2, comm_meta)
+        assert len(recv_tensors_2) == 1
+        assert len(fake_tpu_env.wsm_instances) == 1
+        assert len(fake_tpu_env.coordinated_transfers) == 2
+        assert fake_tpu_env.wsm_instances[0].get_plan_cache_size() == 1
+    finally:
+        transport._shutdown()
+
+
+def test_recv_missing_endpoints_raises(fake_tpu_env):
+    """Verify recv_multiple_tensors rejects metadata without sender endpoints."""
+    transport = TpuSyncTensorTransport()
+    meta = TpuSyncTransportMetadata(
+        tensor_meta=[((16, 16), _FakeDtype())],
+        tensor_device="tpu",
+        src_job_name="src_job",
+        src_data_name="src_data",
+    )
+    with pytest.raises(ValueError, match="missing sender endpoints"):
+        transport.recv_multiple_tensors("obj_bad", meta, TpuSyncCommunicatorMetadata())
 
 
 def test_target_buffers_copy(fake_tpu_env):
     """Verify recv_multiple_tensors receives into target_buffers (in-place for >0-D, copied for 0-D)."""
-    transport = TpuSyncTensorTransport(manager_address="127.0.0.1:50051")
-    t_src = _FakeTensor(shape=(16, 16), device="tpu:0", value=99.0)
-    scalar_src = _FakeTensor(shape=(), device="tpu:0", value=42.0)
-    meta = transport.extract_tensor_transport_metadata("obj_src", [t_src, scalar_src])
+    transport = TpuSyncTensorTransport()
+    try:
+        t_src = _FakeTensor(shape=(16, 16), device="tpu:0", value=99.0)
+        scalar_src = _FakeTensor(shape=(), device="tpu:0", value=42.0)
+        meta = transport.extract_tensor_transport_metadata(
+            "obj_src", [t_src, scalar_src]
+        )
 
-    target = _FakeTensor(shape=(16, 16), device="tpu:0", value=0.0)
-    target_scalar = _FakeTensor(shape=(), device="tpu:0", value=0.0)
-    comm_meta = TpuSyncCommunicatorMetadata()
-    res = transport.recv_multiple_tensors(
-        "obj_src", meta, comm_meta, target_buffers=[target, target_scalar]
-    )
-    assert res[0] is target
-    assert res[1] is target_scalar
+        target = _FakeTensor(shape=(16, 16), device="tpu:0", value=0.0)
+        target_scalar = _FakeTensor(shape=(), device="tpu:0", value=0.0)
+        comm_meta = TpuSyncCommunicatorMetadata()
+        res = transport.recv_multiple_tensors(
+            "obj_src", meta, comm_meta, target_buffers=[target, target_scalar]
+        )
+        assert res[0] is target
+        assert res[1] is target_scalar
+    finally:
+        transport._shutdown()
 
 
 def test_tpu_sync_timeout(fake_tpu_env, monkeypatch):
@@ -514,32 +619,35 @@ def test_tpu_sync_timeout(fake_tpu_env, monkeypatch):
     Verify recv_multiple_tensors propagates the timeout and the slot is correctly retired
     (not leaked to _free_slots).
     """
-    transport = TpuSyncTensorTransport(manager_address="127.0.0.1:50051")
-    t1 = _FakeTensor(shape=(16, 16), device="tpu:0", value=10.0)
-    meta = transport.extract_tensor_transport_metadata("obj_1", [t1])
+    transport = TpuSyncTensorTransport()
+    try:
+        t1 = _FakeTensor(shape=(16, 16), device="tpu:0", value=10.0)
+        meta = transport.extract_tensor_transport_metadata("obj_1", [t1])
 
-    ws_mod = sys.modules["tpu_sync.api.torch.weight_synchronizer"]
+        ws_mod = sys.modules["tpu_sync.api.torch.weight_synchronizer"]
 
-    def mock_wait(self, uuid=None):
-        raise TimeoutError("Transfer timed out waiting for completion")
+        def mock_wait(self, uuid=None):
+            raise TimeoutError("Transfer timed out waiting for completion")
 
-    monkeypatch.setattr(
-        ws_mod.WeightSynchronizer, "wait_for_transfer_completion", mock_wait
-    )
+        monkeypatch.setattr(
+            ws_mod.WeightSynchronizer, "wait_for_transfer_completion", mock_wait
+        )
 
-    comm_meta = TpuSyncCommunicatorMetadata()
-    with pytest.raises(TimeoutError, match="Transfer timed out"):
-        transport.recv_multiple_tensors("obj_1", meta, comm_meta)
+        comm_meta = TpuSyncCommunicatorMetadata()
+        with pytest.raises(TimeoutError, match="Transfer timed out"):
+            transport.recv_multiple_tensors("obj_1", meta, comm_meta)
 
-    # Receiver slot must not be in _free_slots
-    assert sum(len(slots) for slots in transport._free_slots.values()) == 0
-    # Available slot indices should have returned the dst slot (only 1 active sender slot remains)
-    assert len(transport._available_slot_indices) == 63
+        # Receiver slot must not be in _free_slots
+        assert sum(len(slots) for slots in transport._free_slots.values()) == 0
+        # Available slot indices should have returned the dst slot (only 1 active sender slot remains)
+        assert len(transport._available_slot_indices) == 63
+    finally:
+        transport._shutdown()
 
 
 def test_tpu_sync_bounded_cache(fake_tpu_env):
-    """Verify that exceeding _MAX_CACHED_SLOTS signatures correctly evicts old slots and returns their indices to _available_slot_indices."""
-    transport = TpuSyncTensorTransport(manager_address="127.0.0.1:50051")
+    """Verify exceeding _MAX_CACHED_SLOTS evicts old slots and returns their indices."""
+    transport = TpuSyncTensorTransport()
     for i in range(20):
         t = _FakeTensor(shape=(16, i + 1), device="tpu:0", value=float(i))
         meta = transport.extract_tensor_transport_metadata(f"obj_{i}", [t])
@@ -548,12 +656,11 @@ def test_tpu_sync_bounded_cache(fake_tpu_env):
     total_cached = sum(len(slots) for slots in transport._free_slots.values())
     assert total_cached == transport._MAX_CACHED_SLOTS == 16
     assert len(transport._available_slot_indices) == 64 - 16
-    assert len(fake_tpu_env.registered_units) <= 64
 
 
 def test_acquire_slot_bind_weights_failure_retires_slot(fake_tpu_env, monkeypatch):
-    """Verify bind_weights failure in _acquire_slot retires the broken slot without deadlocking and allocates a fresh slot."""
-    transport = TpuSyncTensorTransport(manager_address="127.0.0.1:50051")
+    """Verify bind_weights failure in _acquire_slot retires the broken slot without deadlocking."""
+    transport = TpuSyncTensorTransport()
     t1 = _FakeTensor(shape=(16, 16), device="tpu:0", value=1.0)
     meta1 = transport.extract_tensor_transport_metadata("obj_1", [t1])
     slot1 = transport._active_senders["obj_1"]
@@ -575,45 +682,170 @@ def test_acquire_slot_bind_weights_failure_retires_slot(fake_tpu_env, monkeypatc
     transport.garbage_collect("obj_2", meta2, [t2])
 
 
-def test_select_coordinator_node_id(monkeypatch):
-    """Verify _select_coordinator_node_id prefers live TPU nodes and avoids CPU-only nodes without tpu_sync."""
-    monkeypatch.setattr(ray, "is_initialized", lambda: True)
-    monkeypatch.setattr(
-        ray,
-        "get_runtime_context",
-        lambda: SimpleNamespace(get_node_id=lambda: "cpu_node"),
-    )
-    monkeypatch.setattr(
-        ray,
-        "nodes",
-        lambda: [
-            {"NodeID": "cpu_node", "Alive": True, "Resources": {"CPU": 8}},
-            {"NodeID": "dead_tpu", "Alive": False, "Resources": {"TPU": 4}},
-            {"NodeID": "tpu_node_1", "Alive": True, "Resources": {"TPU": 4}},
-            {"NodeID": "tpu_node_2", "Alive": True, "Resources": {"TPU": 4}},
-        ],
-    )
-    assert _select_coordinator_node_id() == "tpu_node_1"
+def test_bounded_src_unit_registrations_reset(fake_tpu_env):
+    """Verify exceeding 256 distinct src_units resets local WSM and re-registers cached dst slots."""
+    transport = TpuSyncTensorTransport()
+    comm_meta = TpuSyncCommunicatorMetadata()
+    dtype = _FakeDtype("torch.bfloat16", 2)
+    try:
+        # First 256 distinct remote src_units stay on the first local WSM.
+        for i in range(256):
+            meta = TpuSyncTransportMetadata(
+                tensor_meta=[((16, 16), dtype)],
+                tensor_device="tpu",
+                src_job_name=f"remote_src_{i}",
+                src_data_name=f"remote_src_{i}",
+                src_shards=[f"10.0.0.1:{50000 + i}"],
+                src_control_ep=f"10.0.0.1:{60000 + i}",
+            )
+            transport.recv_multiple_tensors(f"obj_{i}", meta, comm_meta)
 
-    # Prefers current node if current node is a live TPU node
-    monkeypatch.setattr(
-        ray,
-        "get_runtime_context",
-        lambda: SimpleNamespace(get_node_id=lambda: "tpu_node_2"),
-    )
-    assert _select_coordinator_node_id() == "tpu_node_2"
+        assert len(fake_tpu_env.wsm_instances) == 1
+        assert len(fake_tpu_env.rpc_clients) == 1
+        assert fake_tpu_env.rpc_clients[0].closed is False
 
-    # On CPU-only cluster without tpu_sync importable, returns None
-    monkeypatch.setattr(
-        ray,
-        "nodes",
-        lambda: [{"NodeID": "cpu_node", "Alive": True, "Resources": {"CPU": 8}}],
-    )
-    monkeypatch.setattr(
-        "ray.experimental.rdt.tpu_sync_tensor_transport._is_tpu_sync_importable",
-        lambda: False,
-    )
-    assert _select_coordinator_node_id() is None
+        # 257th distinct src_unit triggers reset after the receive finishes.
+        meta_257 = TpuSyncTransportMetadata(
+            tensor_meta=[((16, 16), dtype)],
+            tensor_device="tpu",
+            src_job_name="remote_src_256",
+            src_data_name="remote_src_256",
+            src_shards=["10.0.0.1:50256"],
+            src_control_ep="10.0.0.1:60256",
+        )
+        transport.recv_multiple_tensors("obj_256", meta_257, comm_meta)
+
+        assert fake_tpu_env.rpc_clients[0].closed is True
+        assert fake_tpu_env.wsm_instances[0].closed is True
+        assert transport._wsm is None
+        assert len(transport._registered_src_units) == 0
+
+        # Next receive creates a fresh client + WSM and re-registers the cached dst slot.
+        cached_dst_slots = transport._free_slots[("dst", "16x16_bfloat16")]
+        assert len(cached_dst_slots) == 1
+        cached_slot = cached_dst_slots[0]
+
+        meta_next = TpuSyncTransportMetadata(
+            tensor_meta=[((16, 16), dtype)],
+            tensor_device="tpu",
+            src_job_name="remote_src_after_reset",
+            src_data_name="remote_src_after_reset",
+            src_shards=["10.0.0.1:51000"],
+            src_control_ep="10.0.0.1:61000",
+        )
+        transport.recv_multiple_tensors("obj_next", meta_next, comm_meta)
+
+        assert len(fake_tpu_env.wsm_instances) == 2
+        assert len(fake_tpu_env.rpc_clients) == 2
+        assert fake_tpu_env.rpc_clients[1].closed is False
+        assert cached_slot.unit.job_name in fake_tpu_env.wsm_instances[1].registered_units
+        assert "remote_src_after_reset" in fake_tpu_env.wsm_instances[1].registered_units
+    finally:
+        transport._shutdown()
+
+
+def test_bounded_reset_waits_for_in_flight_receives(fake_tpu_env, monkeypatch):
+    """Verify controller reset does not occur while another receive is in flight."""
+    transport = TpuSyncTensorTransport()
+    monkeypatch.setattr(transport, "_MAX_REGISTERED_SRC_UNITS", 1)
+    comm_meta = TpuSyncCommunicatorMetadata()
+    dtype = _FakeDtype("torch.bfloat16", 2)
+
+    entered_first = threading.Event()
+    allow_first_finish = threading.Event()
+    hook_calls = 0
+
+    async def slow_first_transfer():
+        nonlocal hook_calls
+        hook_calls += 1
+        if hook_calls == 1:
+            entered_first.set()
+            await asyncio.to_thread(allow_first_finish.wait, 5.0)
+
+    fake_tpu_env.on_start_transfer_hook = slow_first_transfer
+
+    try:
+        meta_1 = TpuSyncTransportMetadata(
+            tensor_meta=[((16, 16), dtype)],
+            tensor_device="tpu",
+            src_job_name="src_1",
+            src_data_name="src_1",
+            src_shards=["10.0.0.1:50001"],
+            src_control_ep="10.0.0.1:60001",
+        )
+        meta_2 = TpuSyncTransportMetadata(
+            tensor_meta=[((16, 16), dtype)],
+            tensor_device="tpu",
+            src_job_name="src_2",
+            src_data_name="src_2",
+            src_shards=["10.0.0.1:50002"],
+            src_control_ep="10.0.0.1:60002",
+        )
+
+        errors: List[Exception] = []
+
+        def run_first():
+            try:
+                transport.recv_multiple_tensors("obj_1", meta_1, comm_meta)
+            except Exception as e:
+                errors.append(e)
+
+        t1 = threading.Thread(target=run_first)
+        t1.start()
+        assert entered_first.wait(timeout=5.0)
+
+        # Second receive pushes count to 2 > 1 while first is still in flight.
+        transport.recv_multiple_tensors("obj_2", meta_2, comm_meta)
+        # Must NOT have closed/reset while first receive is still in flight.
+        assert fake_tpu_env.rpc_clients[0].closed is False
+        assert transport._wsm is not None
+
+        allow_first_finish.set()
+        t1.join(timeout=5.0)
+        assert not errors
+        # Now that all in-flight receives completed, controller is cleanly reset.
+        assert fake_tpu_env.rpc_clients[0].closed is True
+        assert transport._wsm is None
+    finally:
+        allow_first_finish.set()
+        transport._shutdown()
+
+
+def test_recv_inside_running_event_loop(fake_tpu_env):
+    """Verify recv_multiple_tensors works when invoked inside an active asyncio event loop."""
+    transport = TpuSyncTensorTransport()
+    try:
+        t1 = _FakeTensor(shape=(16, 16), device="tpu:0", value=5.0)
+        meta = transport.extract_tensor_transport_metadata("obj_async", [t1])
+
+        async def _call_recv():
+            return transport.recv_multiple_tensors(
+                "obj_async", meta, TpuSyncCommunicatorMetadata()
+            )
+
+        res = asyncio.run(_call_recv())
+        assert len(res) == 1
+        assert len(fake_tpu_env.coordinated_transfers) == 1
+    finally:
+        transport._shutdown()
+
+
+def test_shutdown_stops_loop_and_closes_client(fake_tpu_env):
+    """Verify _shutdown stops the daemon event-loop thread and closes owned resources."""
+    transport = TpuSyncTensorTransport()
+    t1 = _FakeTensor(shape=(16, 16), device="tpu:0", value=5.0)
+    meta = transport.extract_tensor_transport_metadata("obj_shut", [t1])
+    transport.recv_multiple_tensors("obj_shut", meta, TpuSyncCommunicatorMetadata())
+
+    loop_thread = transport._loop_thread
+    assert loop_thread is not None and loop_thread.is_alive()
+    assert fake_tpu_env.rpc_clients[0].closed is False
+    assert fake_tpu_env.wsm_instances[0].closed is False
+
+    transport._shutdown()
+    assert not loop_thread.is_alive()
+    assert fake_tpu_env.rpc_clients[0].closed is True
+    assert fake_tpu_env.wsm_instances[0].closed is True
 
 
 def test_clean_subprocess_import():
@@ -625,6 +857,125 @@ def test_clean_subprocess_import():
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     assert "IMPORT_OK" in res.stdout
+
+
+def test_local_ray_actor_e2e_token_auth(monkeypatch, tmp_path):
+    """Local CPU ray.init() actor E2E test exercising TpuSyncTensorTransport under RAY_AUTH_MODE=token."""
+    from ray._private.authentication.authentication_utils import is_token_auth_enabled
+    from ray._private.authentication_test_utils import reset_auth_token_state
+
+    try:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("RAY_ADDRESS", raising=False)
+        monkeypatch.delenv("RAY_AUTH_TOKEN", raising=False)
+        monkeypatch.delenv("RAY_AUTH_TOKEN_PATH", raising=False)
+        monkeypatch.setenv("RAY_AUTH_MODE", "token")
+        reset_auth_token_state()
+        assert is_token_auth_enabled() is True
+
+        test_dir = os.path.dirname(os.path.abspath(__file__))
+        existing_pypath = os.environ.get("PYTHONPATH", "")
+        monkeypatch.setenv(
+            "PYTHONPATH",
+            f"{test_dir}{os.pathsep}{existing_pypath}" if existing_pypath else test_dir,
+        )
+
+        ray.init(address="local", num_cpus=2, ignore_reinit_error=True)
+
+        @ray.remote(num_cpus=0)
+        class FakeTpuSender:
+            def __init__(self):
+                self._env = _FakeTpuSyncEnv()
+                for mod_name, mod in self._env.install_modules().items():
+                    sys.modules[mod_name] = mod
+                self._transport = TpuSyncTensorTransport()
+
+            def produce_metadata(self, obj_id: str) -> TpuSyncTransportMetadata:
+                t = _FakeTensor(shape=(16, 16), device="tpu:0", value=7.0)
+                return self._transport.extract_tensor_transport_metadata(obj_id, [t])
+
+            def gc_object(
+                self, obj_id: str, meta: TpuSyncTransportMetadata
+            ) -> Tuple[int, int]:
+                self._transport.garbage_collect(obj_id, meta, [])
+                return (
+                    len(self._transport._active_senders),
+                    len(self._env.wsm_instances),
+                )
+
+        @ray.remote(num_cpus=0)
+        class FakeTpuReceiver:
+            def __init__(self):
+                self._env = _FakeTpuSyncEnv()
+                for mod_name, mod in self._env.install_modules().items():
+                    sys.modules[mod_name] = mod
+                self._transport = TpuSyncTensorTransport()
+
+            def consume_metadata(
+                self, obj_id: str, meta: TpuSyncTransportMetadata
+            ) -> Tuple[Tuple[int, ...], int, int]:
+                tensors = self._transport.recv_multiple_tensors(
+                    obj_id, meta, TpuSyncCommunicatorMetadata()
+                )
+                return (
+                    tensors[0].shape,
+                    len(self._env.wsm_instances),
+                    len(self._env.coordinated_transfers),
+                )
+
+        @ray.remote(num_cpus=0)
+        class FakeTpuAsyncReceiver:
+            def __init__(self):
+                self._env = _FakeTpuSyncEnv()
+                for mod_name, mod in self._env.install_modules().items():
+                    sys.modules[mod_name] = mod
+                self._transport = TpuSyncTensorTransport()
+
+            async def consume_metadata(
+                self, obj_id: str, meta: TpuSyncTransportMetadata
+            ) -> Tuple[Tuple[int, ...], int]:
+                tensors = self._transport.recv_multiple_tensors(
+                    obj_id, meta, TpuSyncCommunicatorMetadata()
+                )
+                return tensors[0].shape, len(self._env.coordinated_transfers)
+
+        sender = FakeTpuSender.remote()
+        receiver = FakeTpuReceiver.remote()
+        async_receiver = FakeTpuAsyncReceiver.remote()
+        try:
+            meta = ray.get(sender.produce_metadata.remote("e2e_obj_1"))
+            assert isinstance(meta, TpuSyncTransportMetadata)
+            assert len(meta.src_shards) == 1
+            assert meta.src_control_ep
+
+            shape, wsm_count, transfer_count = ray.get(
+                receiver.consume_metadata.remote("e2e_obj_1", meta)
+            )
+            assert shape == (16, 16)
+            assert wsm_count == 1
+            assert transfer_count == 1
+
+            async_shape, async_transfers = ray.get(
+                async_receiver.consume_metadata.remote("e2e_obj_1", meta)
+            )
+            assert async_shape == (16, 16)
+            assert async_transfers == 1
+
+            active_senders, sender_wsm_count = ray.get(
+                sender.gc_object.remote("e2e_obj_1", meta)
+            )
+            assert active_senders == 0
+            assert sender_wsm_count == 0
+        finally:
+            ray.kill(sender)
+            ray.kill(receiver)
+            ray.kill(async_receiver)
+    finally:
+        ray.shutdown()
+        os.environ["RAY_AUTH_MODE"] = "disabled"
+        reset_auth_token_state()
+        monkeypatch.undo()
+        reset_auth_token_state()
 
 
 @pytest.mark.skipif(
