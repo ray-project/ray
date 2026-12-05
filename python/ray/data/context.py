@@ -160,7 +160,7 @@ DEFAULT_SHUFFLE_INPUT_BATCH_BYTES = env_integer(
 
 
 def _deduce_default_enable_disk_shuffle() -> bool:
-    legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", False)
+    legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", True)
     if "RAY_DATA_ENABLE_EXTERNAL_SHUFFLE" in os.environ:
         logger.warning(
             "RAY_DATA_ENABLE_EXTERNAL_SHUFFLE is deprecated, please use "
@@ -434,6 +434,10 @@ DEFAULT_ISOLATE_READ_WORKERS = env_bool("RAY_DATA_ISOLATE_READ_WORKERS", False)
 
 DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED = env_bool(
     "RAY_DATA_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED", False
+)
+
+DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED = env_bool(
+    "RAY_DATA_READ_TASK_MEMORY_ESTIMATE_ENABLED", True
 )
 
 DEFAULT_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S = env_integer(
@@ -952,7 +956,9 @@ class DataContext:
             ``repartition()`` with keys or shuffle, aggregations, and joins under
             the ``SHUFFLE_V2`` strategy use the disk-based (file-transport)
             shuffle instead of the object store. Defaults to the ``RAY_DATA_ENABLE_DISK_SHUFFLE``
-            environment variable (``False`` when unset). Deprecated
+            environment variable (``True`` when unset). Set it to ``False``, or
+            ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``, to shuffle through the object
+            store instead. Deprecated
             aliases: ``use_external_hash_shuffle`` and the
             ``RAY_DATA_ENABLE_EXTERNAL_SHUFFLE`` environment variable.
         enable_aggregate_shuffle_elimination: Whether a group-by skips its shuffle
@@ -1061,6 +1067,10 @@ class DataContext:
             otherwise, the system launches map tasks and actors with no logical
             ``memory``. Enabling this flag can avoid OOMs when you specify ``memory``
             for some APIs but not others. Defaults to ``False``.
+        read_task_memory_estimate_enabled: If ``True``, a DataSource V2 read task
+            whose input carries a memory estimate, such as a Parquet read's
+            estimated decode peak, requests it as its logical ``memory``, unless
+            you specified ``memory`` for the read. Defaults to ``True``.
         enable_ray_data_reconstruction: Whether Ray Data reconstructs lost objects
             itself rather than relying on Ray Core lineage reconstruction.
             This parameter should only be set using the job config. Explicitly setting
@@ -1316,6 +1326,8 @@ class DataContext:
     default_map_logical_memory_enabled: bool = (
         DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED
     )
+
+    read_task_memory_estimate_enabled: bool = DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED
 
     _enable_ray_data_reconstruction: Optional[bool] = None
 

@@ -1,4 +1,5 @@
 import copy
+import math
 import warnings
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
@@ -23,6 +24,7 @@ from ray.data._internal.execution.interfaces.task_context import RerunPolicy
 from ray.data._internal.execution.operators.map_operator import (
     MapOperator,
     _map_task,
+    get_safe_default_logical_memory,
 )
 from ray.data._internal.execution.operators.map_transformer import MapTransformer
 from ray.data._internal.remote_fn import (
@@ -31,8 +33,10 @@ from ray.data._internal.remote_fn import (
 )
 from ray.data._internal.utils.cached_ray_internals import (
     get_local_ongoing_lineage_reconstruction_tasks,
+    get_max_single_node_memory,
 )
 from ray.data.context import DataContext
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 
 class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
@@ -56,6 +60,7 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         isolate_workers: bool = False,
         default_logical_memory_enabled: bool = False,
         generator_backpressure_disabled: bool = False,
+        memory_from_input_estimate: bool = False,
     ):
         """Create an TaskPoolMapOperator instance.
 
@@ -94,6 +99,15 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
                 default is an implementation detail.
             generator_backpressure_disabled: If ``True``, apply no
                 streaming-generator backpressure to this operator's tasks.
+            memory_from_input_estimate: If ``True``, each task requests as its
+                logical ``memory`` the estimate its input blocks carry in
+                ``BlockMetadata.consumer_memory_bytes``, capped at the safe
+                default and at the largest node's memory. A ``memory`` in
+                ``ray_remote_args`` wins over the estimate; the estimate wins
+                over the default logical memory and over a ``memory`` from
+                ``ray_remote_args_fn``, which on a read is only
+                ``ConfigureMapTaskMemoryRule``'s. The resource manager still
+                admits tasks on the static ``memory``.
         """
         super().__init__(
             map_transformer,
@@ -113,6 +127,10 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         )
 
         self._isolate_workers = isolate_workers
+        # The estimate only replaces a default: a memory the caller set wins.
+        self._memory_from_input_estimate = (
+            memory_from_input_estimate and "memory" not in (ray_remote_args or {})
+        )
 
         if max_concurrency is not None and max_concurrency <= 0:
             raise ValueError(f"max_concurrency have to be > 0 (got {max_concurrency})")
@@ -162,6 +180,11 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         return self._isolate_workers
 
     @property
+    def memory_from_input_estimate(self) -> bool:
+        """Return whether each task requests its input blocks' memory estimates."""
+        return self._memory_from_input_estimate
+
+    @property
     @override
     def _input_queues(self) -> List["BaseBundleQueue"]:
         return [self._block_ref_bundler]
@@ -176,6 +199,19 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         self, input_bundle: Optional[RefBundle] = None
     ) -> Dict[str, Any]:
         ray_remote_args = super()._get_dynamic_ray_remote_args(input_bundle)
+        # A placement group's bundles may hold no memory, so a task asking for some
+        # would never schedule; ``ConfigureMapTaskMemoryRule`` skips them too.
+        in_placement_group = isinstance(
+            ray_remote_args.get("scheduling_strategy"), PlacementGroupSchedulingStrategy
+        )
+        if (
+            self._memory_from_input_estimate
+            and input_bundle is not None
+            and not in_placement_group
+        ):
+            memory = self._input_memory_estimate(input_bundle)
+            if memory is not None:
+                ray_remote_args["memory"] = memory
         # `.options()` replaces `_labels` wholesale, so user labels would erase the
         # operator id that lineage reconstruction accounting keys on. Merge instead.
         ray_remote_args["_labels"] = {
@@ -188,6 +224,29 @@ class TaskPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
         if self._isolate_workers:
             ray_remote_args = self._add_unique_runtime_env(ray_remote_args)
         return ray_remote_args
+
+    def _input_memory_estimate(self, bundle: RefBundle) -> Optional[int]:
+        """The memory to request for the task consuming ``bundle``: its blocks'
+        estimates summed, a sliced block's by its share of the rows, capped at the
+        safe default and at the largest node's memory. ``None`` when a block
+        carries no estimate.
+        """
+        if not bundle.metadata:
+            return None
+        total = 0.0
+        for metadata, block_slice in zip(bundle.metadata, bundle.slices):
+            memory = metadata.consumer_memory_bytes
+            if memory is None:
+                return None
+            if block_slice is not None and metadata.num_rows:
+                memory *= block_slice.num_rows / metadata.num_rows
+            total += memory
+        cap = get_safe_default_logical_memory(self._ray_remote_args)
+        # A task asking for more than any node holds would never schedule.
+        max_node_memory = get_max_single_node_memory()
+        if max_node_memory is not None:
+            cap = min(cap, max_node_memory)
+        return min(math.ceil(total), cap)
 
     def _try_schedule_task(self, bundle: RefBundle, strict: bool):
         # Notify first input for deferred initialization (e.g., Iceberg schema evolution).

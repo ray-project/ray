@@ -28,6 +28,7 @@ import pyarrow as pa
 import pyarrow.dataset as pds
 from typing_extensions import override
 
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.datasource_v2.common.file_reader import FileFormat
 from ray.data._internal.datasource_v2.common.listing_utils import sample_files
 from ray.data._internal.datasource_v2.common.schema_inference import (
@@ -55,7 +56,6 @@ from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileInfo,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import iterate_with_retry
 from ray.data.context import DataContext
 
@@ -725,14 +725,10 @@ class _HiveOrcFileReader(OrcFileReader):
         # The physical scan doesn't yet expose the Hive names used by predicates.
         kwargs.update(columns=projection, filter=None)
         scanner = fragment.scanner(schema=pa.schema(fields), **kwargs)
-        predicate = (
-            self._predicate.to_pyarrow() if self._predicate is not None else None
-        )
         for tagged in scanner.scan_batches():
             table = pa.Table.from_batches([tagged.record_batch])
-            raise_on_pickle_object_columns(table)
-            if predicate is not None:
-                table = table.filter(predicate)
+            if self._predicate is not None:
+                table = ArrowBlockAccessor(table).filter(self._predicate)
             yield table
 
 

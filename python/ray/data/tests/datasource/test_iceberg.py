@@ -1,8 +1,10 @@
 import json
+import math
 import os
 import random
 import sys
 import threading
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Dict, Generator, List, Tuple, Type
@@ -31,11 +33,13 @@ from ray.data import read_iceberg
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.iceberg_datasource import (
     IcebergDatasource,
-    _estimate_inmemory_file_size,
     _get_read_task,
 )
 from ray.data._internal.datasource.parquet_datasource import (
     PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT,
+)
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    _estimate_inmemory_file_size,
 )
 from ray.data._internal.logical.operators import Filter, Project, Read
 from ray.data._internal.logical.optimizers import LogicalOptimizer
@@ -43,6 +47,7 @@ from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.expressions import col
 from ray.data.tests.test_util import (
@@ -345,13 +350,18 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
     poisoned = pa.table(
         {"value": [1, 2], "evil": ArrowPythonObjectArray.from_objects([Exploit()] * 2)}
     )
+    # pyiceberg reads data files with pyarrow. Mimic that by reading a real
+    # parquet file inside the scan so the pickled-object type is rebuilt during
+    # the read, where it is refused.
+    path = tmp_path / "data.parquet"
+    pq.write_table(poisoned, path)
 
     class FakeArrowScan:
         def __init__(self, **kwargs):
             pass
 
         def to_table(self, tasks):
-            return poisoned
+            return pq.read_table(path)
 
     monkeypatch.setattr(pyi_pa_io, "ArrowScan", FakeArrowScan)
 
@@ -361,19 +371,21 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
         )
     )
 
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(
-            _get_read_task(
-                tasks=("file-1",),
-                table_io=object(),
-                table_metadata=object(),
-                row_filter=object(),
-                case_sensitive=True,
-                limit=None,
-                schema=schema,
-                read_file_tasks_sequentially=False,
-            )
+    def read():
+        return _get_read_task(
+            tasks=("file-1",),
+            table_io=object(),
+            table_metadata=object(),
+            row_filter=object(),
+            case_sensitive=True,
+            limit=None,
+            schema=schema,
+            read_file_tasks_sequentially=False,
         )
+
+    # Run the read function the way the read operator does: under the guard.
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        list(guard_iterator(read))
 
     assert not marker.exists(), "pickle.load executed attacker code"
 
@@ -1386,22 +1398,14 @@ def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
     Iceberg's expression language has no arithmetic, so ``col_a * 2 <= 100``
     has no equivalent to push. What must not happen is the predicate being
     dropped: whatever the scanner declines to take has to come back as a
-    ``Filter``, or the read returns rows the user filtered out.
-
-    Not a parity test: V1 has no residual mechanism at all, so it raises on the
-    whole query rather than filtering above the read. Pinned here so that the
-    difference is deliberate and so V1's behaviour cannot change unnoticed.
+    ``Filter``, or the read returns rows the user filtered out. V1 never receives
+    arithmetic, so both readers keep it as a ``Filter``.
     """
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
         catalog_kwargs=_CATALOG_KWARGS.copy(),
     )
     filtered_ds = ds.filter(expr=(col("col_c") >= 3) & (col("col_a") * 2 <= 100))
-
-    if not both_iceberg_readers:
-        with pytest.raises(ValueError, match="Arithmetic operations"):
-            filtered_ds.to_pandas()
-        return
 
     result = filtered_ds.to_pandas()
 
@@ -3426,19 +3430,38 @@ class TestIcebergDatasourceV2:
         )
 
     @classmethod
-    def _indexer(cls):
+    def _indexer(cls, reads_footers=False):
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
             IcebergFileIndexer,
         )
 
         table = cls._load_table()
-        return IcebergFileIndexer(
+        indexer = IcebergFileIndexer(
             table_metadata=table.metadata,
             io=table.io,
             scan_kwargs={},
             snapshot_id=None,
             row_filter=pyi_expr.AlwaysTrue(),
         )
+        if not reads_footers:
+            # Size files from Iceberg's metadata alone.
+            indexer._sampled_bytes_per_row = lambda *args: None
+        return indexer
+
+    @classmethod
+    def _listed_chunks(cls, columns, reads_footers=True):
+        """Each listed file's ``FileChunk``, by path."""
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+
+        return {
+            path: FileChunk.from_metadata(metadata)
+            for manifest in cls._indexer(reads_footers=reads_footers).list_files(
+                None, filesystem=None, projected_columns=columns
+            )
+            for path, metadata in zip(manifest.paths, manifest.file_chunk_metadatas)
+        }
 
     def test_manifest_preserves_every_field_the_reader_uses(self):
         """A manifest round trip must return each scan task field-for-field."""
@@ -3578,7 +3601,7 @@ class TestIcebergDatasourceV2:
             row_filter=pyi_expr.AlwaysTrue(),
         )
         with pytest.raises(ValueError, match="arrow_pickled_object"):
-            list(reader.read(manifest))
+            list(guard_iterator(lambda: reader.read(manifest)))
         assert not marker.exists()
 
     def test_listing_skips_excluded_read_units(self):
@@ -3761,6 +3784,92 @@ class TestIcebergDatasourceV2:
         residual = _residual_from_partition(scan, FileScanTask(data_file))
 
         assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
+
+    def test_listing_sizes_files_by_the_columns_read(self):
+        """Without footer reads, a file is its read columns' bytes times 5, as in V1."""
+
+        def sizes(columns):
+            return {
+                path: chunk.size_bytes
+                for path, chunk in self._listed_chunks(
+                    columns, reads_footers=False
+                ).items()
+            }
+
+        files = [task.file for task in self._load_table().scan().plan_files()]
+        assert sizes(["col_a"]) == {
+            file.file_path: file.column_sizes[1]
+            * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+            for file in files
+        }
+        assert sizes(None) == {
+            file.file_path: sum(file.column_sizes.values())
+            * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+            for file in files
+        }
+
+    def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
+        """A Parquet file is sized at its rows times the most decoded bytes per row
+        among the sampled files, with the memory decoding takes."""
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_footer_sizing,
+        )
+
+        monkeypatch.setattr(iceberg_footer_sizing, "_SAMPLED_FOOTERS", 100)
+        chunks = self._listed_chunks(["col_a"])
+        assert chunks, "fixture table should plan at least one file"
+        # A fixed-width column, so the footer estimate is exact.
+        bytes_per_row = max(
+            Fraction(
+                pq.ParquetFile(path.removeprefix("file://"))
+                .read(columns=["col_a"])
+                .nbytes,
+                chunk.num_rows,
+            )
+            for path, chunk in chunks.items()
+        )
+        for chunk in chunks.values():
+            assert chunk.size_bytes == math.ceil(bytes_per_row * chunk.num_rows)
+            assert chunk.peak_decoded_memory_bytes > chunk.size_bytes
+
+    def test_listing_sizes_a_renamed_column_from_its_footer(self):
+        """A column the files store under an old name is found by its field id."""
+        before = self._listed_chunks(["col_b"])
+        table = self._load_table()
+        table.update_schema().rename_column("col_b", "col_b_renamed").commit()
+
+        assert self._listed_chunks(["col_b_renamed"]) == before
+
+    def test_read_unit_requests_the_memory_its_files_take(self):
+        """A packed read unit carries its files' summed decode memory to its task."""
+        from ray.data._internal.datasource_v2.common.online_bin_packer import (
+            OnlineBinPacker,
+        )
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+        from ray.data.block import CONSUMER_MEMORY_BYTES_METADATA_KEY
+
+        manifests = list(
+            self._indexer(reads_footers=True).list_files(
+                None, filesystem=None, projected_columns=["col_a"]
+            )
+        )
+        packer = OnlineBinPacker(max_bin_bytes=1 << 30)
+        for manifest in manifests:
+            packer.add_input(manifest)
+        packer.finalize()
+        (read_unit,) = [
+            packer.next_partition() for _ in iter(packer.has_partition, False)
+        ]
+
+        metadata = read_unit.as_block().schema.metadata
+        memory = sum(
+            FileChunk.from_metadata(chunk).peak_decoded_memory_bytes
+            for manifest in manifests
+            for chunk in manifest.file_chunk_metadatas
+        )
+        assert int(metadata[CONSUMER_MEMORY_BYTES_METADATA_KEY]) == memory
 
     def test_select_columns_keeps_the_requested_order(self, restore_data_context):
         """Rows come back in the order ``select_columns`` asked for.
