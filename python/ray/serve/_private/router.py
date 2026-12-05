@@ -222,14 +222,17 @@ class RouterMetricsManager:
             event_loop.call_soon_threadsafe(create_metrics_task)
 
     @contextmanager
-    def wrap_request_assignment(self, request_meta: RequestMetadata):
+    def wrap_request_assignment(
+        self, request_meta: RequestMetadata, enforce_queue_limit: bool = True
+    ):
         max_queued_requests = (
             self._deployment_config.max_queued_requests
             if self._deployment_config is not None
             else -1
         )
         if (
-            max_queued_requests != -1
+            enforce_queue_limit
+            and max_queued_requests != -1
             and self.num_queued_requests >= max_queued_requests
         ):
             # Due to the async nature of request handling, we may reject more requests
@@ -1268,8 +1271,9 @@ class AsyncioRouter:
           1. Refuses immediately if the deployment is unavailable.
           2. Waits for the router to finish initial setup before routing.
           3. Refuses with backpressure if the queue limit is already
-             reached; otherwise the request counts against router-level
-             request and queue metrics for the duration of routing.
+             reached, unless ``_reserve=False``; otherwise the request counts
+             against router-level request and queue metrics for the duration
+             of routing.
           4. Resolves the request arguments (which may block on
              upstream responses).
           5. Picks a replica and asks it to hold capacity. Retries on
@@ -1292,7 +1296,12 @@ class AsyncioRouter:
 
         await self._request_router_initialized.wait()
 
-        with self._metrics_manager.wrap_request_assignment(request_meta):
+        # Pick-only callers send the request to the replica directly, and the
+        # replica enforces max_queued_requests on that path. Concurrent picks
+        # are not queued requests.
+        with self._metrics_manager.wrap_request_assignment(
+            request_meta, enforce_queue_limit=reserve
+        ):
             pr = PendingRequest(
                 args=list(request_args),
                 kwargs=request_kwargs,

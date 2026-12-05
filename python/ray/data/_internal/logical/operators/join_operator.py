@@ -315,7 +315,7 @@ class Join(
         )
         from ray.data.util.expression_utils import (
             _combine_predicate_chain,
-            _flatten_predicate_chain,
+            _flatten_and_split_predicate_chain,
         )
 
         for name in get_column_references(condition):
@@ -329,7 +329,7 @@ class Join(
         pairs = set(zip(self.left_key_columns, self.right_key_columns))
         pairs.update(zip(left_keys, right_keys))
         residual: List[Expr] = []
-        for conjunct in _flatten_predicate_chain(condition, Operation.AND):
+        for conjunct in _flatten_and_split_predicate_chain(condition, Operation.AND):
             pair = _as_cross_side_equality(conjunct, left_columns, right_columns)
             if pair is None:
                 residual.append(conjunct)

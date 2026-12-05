@@ -8,14 +8,24 @@ to ``_FILES_PER_MANIFEST_BLOCK`` rows, one row per data file:
     plan_files() -> FileScanTask per data file -> manifest_from_scan_tasks
                  -> FileManifest blocks -> OnlineBinPacker -> read units
 
-Planning reads Iceberg metadata only, never a data file. It prunes on
-``read_iceberg``'s ``row_filter``; the scanner takes no Ray filters, so no
-predicate reaches listing.
+Each row is sized by the columns the read decodes (``projected_columns``, else
+the scan's projection, plus the columns the row filter uses), so a narrow read
+of a wide table packs many files per read task. Every Parquet file is sized as
+its ``record_count`` times the most decoded bytes per row among the footers of
+up to 8 of the read's files (``iceberg_footer_sizing``); any other file, or
+every file when none was sampled, from Iceberg's per-column sizes. A read of no
+columns (``count()``) samples no footer.
+
+Planning reads Iceberg metadata only. It prunes on ``read_iceberg``'s
+``row_filter``; the scanner takes no Ray filters, so no predicate reaches
+listing. The sampled footers are read once planning is done.
 
 When the table's REST catalog plans scans on its server, the task rebuilds the
 catalog from the properties the driver resolved (``ServerSidePlanning``) and
 gives it to the ``DataScan``, so PyIceberg asks the server for the file list
 instead of reading the manifests itself, as ``Table.scan`` does on the driver.
+The server may leave a file's residual out, so the listing works it out from
+the file's partition values, as local planning does.
 """
 
 from __future__ import annotations
@@ -28,7 +38,6 @@ from typing import (
     Any,
     Dict,
     Iterable,
-    Iterator,
     List,
     Optional,
     Tuple,
@@ -37,8 +46,16 @@ from typing import (
 
 from typing_extensions import override
 
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_footer_sizing import (
+    IcebergFooterSizing,
+)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     manifest_from_scan_tasks,
+)
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    filter_fields,
+    scan_projection,
+    with_fields,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import (
     FileIndexer,
@@ -47,12 +64,16 @@ from ray.data._internal.datasource_v2.interfaces.file_indexer import (
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 
 if TYPE_CHECKING:
+    from fractions import Fraction
+
     from pyarrow.fs import FileSystem
     from pyiceberg.catalog.rest import RestCatalog
     from pyiceberg.expressions import BooleanExpression
     from pyiceberg.io import FileIO
-    from pyiceberg.table import FileScanTask, Table
+    from pyiceberg.schema import Schema
+    from pyiceberg.table import DataScan, FileScanTask, Table
     from pyiceberg.table.metadata import TableMetadata
+    from pyiceberg.types import IcebergType
 
     from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
     from ray.data.block import BlockColumn
@@ -144,12 +165,17 @@ class IcebergFileIndexer(FileIndexer):
         scan_kwargs: Dict[str, Any],
         snapshot_id: Optional[int],
         row_filter: "BooleanExpression",
+        time_travel: bool = False,
+        selected_fields: Tuple[str, ...] = ("*",),
         server_side_planning: Optional[ServerSidePlanning] = None,
     ):
         self._table_metadata = table_metadata
+        self._selected_fields = selected_fields
         self._io = io
         self._scan_kwargs = scan_kwargs
         self._snapshot_id = snapshot_id
+        # Whether the caller asked for ``snapshot_id``; see ``scan_projection``.
+        self._time_travel = time_travel
         self._row_filter = row_filter
         self._server_side_planning = server_side_planning
 
@@ -171,20 +197,72 @@ class IcebergFileIndexer(FileIndexer):
         """Plan the table and yield the surviving files, one row each.
 
         ``excluded_read_unit_ids`` are file paths, since a read unit is a whole
-        file. ``limit`` is applied by the reader; stopping listing early from
-        Iceberg's per-file row counts is a follow-up. The other arguments don't
-        apply and are ignored.
+        file. ``projected_columns`` and the row filter's columns size every
+        Parquet file as its rows times the most bytes per row in a few sampled
+        footers, and any other file, or every file without a sample, from
+        ``column_sizes``. ``limit`` is applied by the reader; stopping listing
+        early from Iceberg's per-file row counts is a follow-up. The other
+        arguments don't apply and are ignored.
         """
-        pending_tasks: List["FileScanTask"] = []
-        for task in self._plan_files():
+        scan = self._data_scan()
+        decoded = self._decoded_projection(scan, projected_columns)
+        # ``None`` sizes whole files.
+        field_ids = None if decoded is None else {f.field_id for f in decoded.fields}
+        planned_on_server = self._planning_server() is not None
+        tasks: List["FileScanTask"] = []
+        for task in scan.plan_files():
+            if planned_on_server:
+                task.residual = _residual_from_partition(scan, task)
             if excluded_read_unit_ids and task.file.file_path in excluded_read_unit_ids:
                 continue
-            pending_tasks.append(task)
-            if len(pending_tasks) >= _FILES_PER_MANIFEST_BLOCK:
-                yield manifest_from_scan_tasks(tasks=pending_tasks)
-                pending_tasks = []
-        if pending_tasks:
-            yield manifest_from_scan_tasks(tasks=pending_tasks)
+            tasks.append(task)
+        bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
+        for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
+            yield manifest_from_scan_tasks(
+                tasks=tasks[start : start + _FILES_PER_MANIFEST_BLOCK],
+                projected_field_ids=field_ids,
+                sampled_bytes_per_row=bytes_per_row,
+            )
+
+    def _decoded_projection(
+        self,
+        scan: "DataScan",
+        projected_columns: Optional[List[str]],
+    ) -> Optional["Schema"]:
+        """The columns the read returns plus those its row filter uses, which
+        ``ArrowScan`` decodes too; ``None`` for ``count()`` or no column."""
+        if projected_columns == []:
+            # ``count()`` sizes whole files: at zero, one task would get them all.
+            return None
+        projection = scan_projection(scan, time_travel=self._time_travel)
+        if projected_columns is not None:
+            projection = projection.select(
+                *projected_columns, case_sensitive=scan.case_sensitive
+            )
+        decoded = with_fields(
+            projection,
+            filter_fields(
+                self._table_metadata.schema(),
+                self._row_filter,
+                case_sensitive=scan.case_sensitive,
+            ),
+        )
+        # No column at all sizes whole files too, as ``count()`` does.
+        return decoded if decoded.fields else None
+
+    def _sampled_bytes_per_row(
+        self, projection: Optional["Schema"], tasks: List["FileScanTask"]
+    ) -> Optional["Fraction"]:
+        """Decoded bytes per row for every Parquet file, from a few footers."""
+        if projection is None:
+            # ``count()`` outputs no column, so needs no footer to size it.
+            return None
+        sizing = IcebergFooterSizing.create(
+            table_metadata=self._table_metadata,
+            io=self._io,
+            projection=projection,
+        )
+        return None if sizing is None else sizing.sample(tasks)
 
     @override
     def list_file_infos(
@@ -200,7 +278,7 @@ class IcebergFileIndexer(FileIndexer):
         Unused: this only feeds schema sampling, and the schema comes from
         table metadata.
         """
-        for task in self._plan_files():
+        for task in self._data_scan().plan_files():
             yield FileInfo(path=task.file.file_path, size=task.file.file_size_in_bytes)
 
     def _planning_server(self) -> Optional[ServerSidePlanning]:
@@ -211,7 +289,7 @@ class IcebergFileIndexer(FileIndexer):
         """
         return self._server_side_planning if self._snapshot_id is not None else None
 
-    def _plan_files(self) -> Iterator["FileScanTask"]:
+    def _data_scan(self) -> "DataScan":
         from pyiceberg.table import DataScan
 
         # Not ``Table.scan``: the ``Table`` stays on the driver. A ``DataScan``
@@ -227,6 +305,7 @@ class IcebergFileIndexer(FileIndexer):
             table_metadata=self._table_metadata,
             io=self._io,
             row_filter=self._row_filter,
+            selected_fields=self._selected_fields,
             snapshot_id=self._snapshot_id,
             **planning_kwargs,
             **self._scan_kwargs,
@@ -237,4 +316,67 @@ class IcebergFileIndexer(FileIndexer):
             self._snapshot_id,
             self._row_filter,
         )
-        return iter(scan.plan_files())
+        return scan
+
+
+def _residual_from_partition(
+    scan: "DataScan", task: "FileScanTask"
+) -> "BooleanExpression":
+    """The residual local planning gives ``task``, from its partition values.
+
+    PyIceberg reads a residual the REST server left out as ``AlwaysTrue``,
+    which would make ``record_count`` look exact. Falls back to the whole
+    filter.
+    """
+    from pyiceberg.expressions.visitors import residual_evaluator_of
+    from pyiceberg.typedef import Record
+
+    schema = scan.table_metadata.schema()
+    try:
+        spec = scan.table_metadata.specs()[task.file.spec_id]
+        fields = spec.partition_type(schema).fields
+        if len(task.file.partition) != len(fields):
+            return scan.row_filter
+        partition = Record(
+            *(
+                _partition_value(field.field_type, task.file.partition[i])
+                for i, field in enumerate(fields)
+            )
+        )
+        return residual_evaluator_of(
+            spec=spec,
+            expr=scan.row_filter,
+            case_sensitive=scan.case_sensitive,
+            schema=schema,
+        ).residual_for(partition)
+    except Exception:
+        logger.debug("No residual for %s", task.file.file_path, exc_info=True)
+        return scan.row_filter
+
+
+def _partition_value(field_type: "IcebergType", value: Any) -> Any:
+    """A REST partition value as PyIceberg keeps it.
+
+    The REST spec sends dates, times and timestamps as strings; PyIceberg keeps
+    them as days and microseconds.
+    """
+    from datetime import date, datetime, time
+
+    from pyiceberg.conversions import from_json
+    from pyiceberg.utils.datetime import (
+        date_to_days,
+        datetime_to_micros,
+        time_to_micros,
+    )
+
+    if value is None:
+        return None
+    value = from_json(field_type, value)
+    # A ``datetime`` is also a ``date``, so it goes first.
+    if isinstance(value, datetime):
+        return datetime_to_micros(value)
+    if isinstance(value, date):
+        return date_to_days(value)
+    if isinstance(value, time):
+        return time_to_micros(value)
+    return value

@@ -5,7 +5,6 @@ from typing import Any, Optional
 
 import gymnasium as gym
 import numpy as np
-import tree
 from gymnasium.spaces import Box, Dict, Discrete, MultiDiscrete, Tuple
 
 from ray._common.deprecation import DEPRECATED_VALUE, deprecation_warning
@@ -20,6 +19,7 @@ from ray.rllib.core.models.configs import (
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
 from ray.rllib.models.preprocessors import Preprocessor, get_preprocessor
 from ray.rllib.models.utils import get_filter_config
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import (
     OverrideToImplementCustomLogic,
     OverrideToImplementCustomLogic_CallToSuperRecommended,
