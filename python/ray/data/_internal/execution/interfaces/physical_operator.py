@@ -46,7 +46,12 @@ from ray.data.block import (
     TaskExecWorkerStats,
 )
 from ray.data.context import DataContext
-from ray.exceptions import ActorUnavailableError, ObjectLostError, RayActorError
+from ray.exceptions import (
+    ActorUnavailableError,
+    GetTimeoutError,
+    ObjectLostError,
+    RayActorError,
+)
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
@@ -323,6 +328,7 @@ class DataOpTask(OpTask):
         # ``ThreadedMetadataFetcher``. The DRAINED -> FINISHED transition happens
         # only once this reaches 0 (all of the task's bundles emitted).
         self._pending_emit_count: int = 0
+        self._next_zero_budget_terminal_poll_s = 0.0
 
         self._start_output_backpressure_s: Optional[float] = None
         self._total_output_backpressure_s: float = 0
@@ -387,6 +393,12 @@ class DataOpTask(OpTask):
             # Already DRAINED, or earlier pairs still await their background
             # metadata fetch. Don't pull further output ahead of unfetched
             # metadata; retry once the pending pairs have emitted.
+            return response
+
+        if not response.all_fields_lt(max_to_read):
+            self._poll_terminal_without_output_budget()
+            if self.is_drained():
+                metadata_fetcher.in_data_ready_done(self)
             return response
 
         while response.all_fields_lt(max_to_read):
@@ -491,6 +503,37 @@ class DataOpTask(OpTask):
             metadata_fetcher.in_data_ready_done(self)
 
         return response
+
+    def _poll_terminal_without_output_budget(self) -> None:
+        """Confirm completion without consuming a block or metadata reference."""
+        if (
+            not self._pending_block_ref.is_nil()
+            or not self._pending_meta_ref.is_nil()
+            or not self._streaming_gen._stream_exhausted()
+        ):
+            return
+
+        now = time.monotonic()
+        if now < self._next_zero_budget_terminal_poll_s:
+            return
+        self._next_zero_budget_terminal_poll_s = now + METADATA_WAIT_TIMEOUT_S
+        terminal_ref = self._streaming_gen.completed()
+        # Start a persistent local fetch without blocking the scheduling loop.
+        ready, _ = ray.wait([terminal_ref], timeout=0, fetch_local=True)
+        if not ready:
+            return
+        try:
+            ray.get(terminal_ref, timeout=0)
+        except GetTimeoutError:
+            return
+        except Exception as ex:
+            # Match terminal error accounting in the normal block/metadata loop.
+            self._pending_block_ref = terminal_ref
+            self._block_ready_callback(terminal_ref)
+            if self.is_lineage_tracked and is_data_lineage_recoverable_error(ex):
+                raise
+            self._task_error = ex
+        self._state = TaskGeneratorState.DRAINED
 
     def _track_task_output_backpressure(self, max_to_read: TaskPullRequest):
         has_unread_output = (
