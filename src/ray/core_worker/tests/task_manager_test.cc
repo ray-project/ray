@@ -3184,6 +3184,92 @@ INSTANTIATE_TEST_SUITE_P(FailedReplay,
                          StreamingGeneratorFailedReplayTest,
                          ::testing::Bool());
 
+// A failed replay that re-reported every pinned return has nothing to fill, so it
+// must keep the task reconstructable. One that reported more returns still ends it.
+class StreamingGeneratorFailedReplayCountTest
+    : public TaskManagerTest,
+      public ::testing::WithParamInterface<int64_t> {};
+
+TEST_P(StreamingGeneratorFailedReplayCountTest, KeepsLineageOnlyWhenCountMatches) {
+  const int64_t num_replay_returns = GetParam();
+  rpc::Address caller_address;
+  TaskSpecification spec =
+      CreateTaskHelper(1, {}, /*dynamic_returns=*/true, /*streaming_generator=*/true);
+  ObjectID generator_id = spec.ReturnId(0);
+  // Two retries: one for the failed replay and one to prove it can replay again.
+  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/2);
+
+  for (int64_t i = 0; i < 3; i++) {
+    ObjectID obj_id = ObjectID::FromIndex(spec.TaskId(), /*index=*/2 + i);
+    std::shared_ptr<Buffer> data = GenerateRandomBuffer();
+    rpc::ReportGeneratorItemReturnsRequest req =
+        GetIntermediateTaskReturn(/*idx=*/i,
+                                  /*finished=*/false,
+                                  generator_id,
+                                  /*dynamic_return_id=*/obj_id,
+                                  data,
+                                  /*set_in_plasma=*/true);
+    ASSERT_TRUE(manager_.HandleReportGeneratorItemReturns(
+        req, /*execution_signal_callback=*/[](Status) {}));
+  }
+  CompletePendingStreamingTask(spec,
+                               caller_address,
+                               /*num_streaming_generator_returns=*/3,
+                               /*set_in_plasma=*/true);
+
+  std::vector<ObjectID> resubmitted_task_deps;
+  ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &resubmitted_task_deps), std::nullopt);
+
+  rpc::PushTaskReply reply;
+  rpc::ReturnObject *return_object = reply.add_return_objects();
+  return_object->set_object_id(generator_id.Binary());
+  return_object->set_data("serialized None");
+  rpc::ReturnObject *completion_error =
+      reply.mutable_streaming_generator_completion_error();
+  completion_error->set_object_id(generator_id.Binary());
+  completion_error->set_data("serialized ValueError");
+  completion_error->set_metadata(
+      std::to_string(rpc::ErrorType::TASK_EXECUTION_EXCEPTION));
+  for (int64_t i = 0; i < num_replay_returns; i++) {
+    rpc::StreamingGeneratorReturnIdInfo *return_id_proto =
+        reply.add_streaming_generator_return_ids();
+    return_id_proto->set_object_id(spec.StreamingGeneratorReturnId(i).Binary());
+    return_id_proto->set_is_plasma_object(true);
+  }
+  reply.set_task_execution_error("simulated application error");
+  stored_in_plasma.clear();
+  plasma_put_error_types_.clear();
+
+  manager_.CompletePendingTask(
+      spec.TaskId(), reply, caller_address, /*is_application_error=*/true);
+
+  // Every pinned return was reported again, so none is overwritten.
+  ASSERT_TRUE(plasma_put_error_types_.empty());
+  ASSERT_TRUE(stored_in_plasma.empty());
+  ASSERT_EQ(manager_.NumPendingTasks(), 0);
+  const bool count_matches = num_replay_returns == 3;
+  ASSERT_EQ(manager_.IsTaskSubmissible(spec.TaskId()), count_matches);
+  resubmitted_task_deps.clear();
+  std::optional<rpc::ErrorType> resubmit_error =
+      manager_.ResubmitTask(spec.TaskId(), &resubmitted_task_deps);
+  if (count_matches) {
+    ASSERT_EQ(resubmit_error, std::nullopt);
+    // Finish the second replay; with no retries left the task is then released.
+    CompletePendingStreamingTask(spec,
+                                 caller_address,
+                                 /*num_streaming_generator_returns=*/3,
+                                 /*set_in_plasma=*/true);
+    ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()));
+  } else {
+    ASSERT_EQ(resubmit_error,
+              rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_MAX_ATTEMPTS_EXCEEDED);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(FailedReplayCount,
+                         StreamingGeneratorFailedReplayCountTest,
+                         ::testing::Values(3, 4));
+
 // A re-attempt that the owner has never seen succeed is a plain retry, not a
 // lineage replay: its error was already reported as a stream return. The completion
 // error must therefore leave the stream alone, otherwise the error shows up a second

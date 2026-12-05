@@ -1286,11 +1286,17 @@ void TaskManager::CompletePendingTask(const TaskID &task_id,
   // object must keep the None completion value the worker sent.
   if (!first_execution && reply.has_streaming_generator_completion_error()) {
     const auto spec = GetTaskSpec(task_id);
-    if (spec.has_value() && spec->IsStreamingGenerator()) {
+    // Only act when the replay left some pinned return unreported. A replay that
+    // re-reported every one has nothing to fill and must complete normally so the
+    // task stays reconstructable. Comparing with != rather than < also keeps a
+    // replay that reported more from being rewritten with the inconsistency error.
+    if (spec.has_value() && spec->IsStreamingGenerator() &&
+        static_cast<size_t>(reply.streaming_generator_return_ids_size()) !=
+            spec->NumStreamingGeneratorReturns()) {
       RAY_LOG(DEBUG).WithField(task_id)
-          << "Finalizing a failed streaming generator lineage replay: it reported "
-          << reply.streaming_generator_return_ids_size()
-          << " returns, the remaining ones take its serialized error.";
+          << "Finalizing a failed streaming generator lineage replay that reported "
+          << reply.streaming_generator_return_ids_size() << " of "
+          << spec->NumStreamingGeneratorReturns() << " pinned returns.";
       // The diagnostic string can be empty even when a replay returned an error.
       const auto error_info = gcs::GetRayErrorInfo(
           rpc::ErrorType::TASK_EXECUTION_EXCEPTION, reply.task_execution_error());
