@@ -64,13 +64,15 @@ _COMPARISON_OPS = tuple(_MIRRORED_OPS)
 class DerivePredicates(Rule):
     """Rewrites a ``Filter``'s derived leaves into plain column comparisons."""
 
-    def apply(self, plan: LogicalPlan) -> LogicalPlan:
+    def apply(self, plan: LogicalPlan) -> LogicalPlan:  # pyrefly: ignore[bad-override]
         def rewrite_filter(op: LogicalOperator) -> LogicalOperator:
             if isinstance(op, Filter) and op.is_expression_based():
+                predicate = op.predicate_expr
+                assert predicate is not None
                 schema = op.input_dependencies[0].infer_schema()
                 if isinstance(schema, pa.Schema):
-                    rewritten = _rewrite(op.predicate_expr, schema)
-                    if rewritten is not op.predicate_expr:
+                    rewritten = _rewrite(predicate, schema)
+                    if rewritten is not predicate:
                         return replace(op, predicate_expr=rewritten)
             return op
 
@@ -171,11 +173,7 @@ def _split_derived_comparison(
 
     if derived.op not in (Operation.ADD, Operation.SUB):
         return None
-    column = None
-    literal = None
-    if isinstance(derived.left, ColumnExpr) and isinstance(
-        derived.right, LiteralExpr
-    ):
+    if isinstance(derived.left, ColumnExpr) and isinstance(derived.right, LiteralExpr):
         column, literal = derived.left, derived.right
     elif (
         derived.op == Operation.ADD
@@ -183,7 +181,7 @@ def _split_derived_comparison(
         and isinstance(derived.right, ColumnExpr)
     ):
         column, literal = derived.right, derived.left
-    if column is None:
+    else:
         return None
 
     offset = literal.value if derived.op == Operation.ADD else -literal.value
