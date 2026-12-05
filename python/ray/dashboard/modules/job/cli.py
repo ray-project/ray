@@ -117,7 +117,7 @@ def job_cli_group():
     help=(
         "Address of the Ray cluster to connect to. If not provided, the "
         "RAY_API_SERVER_ADDRESS environment variable is used, falling back to "
-        "RAY_ADDRESS."
+        "RAY_ADDRESS. An explicitly passed address takes precedence."
     ),
 )
 @click.option(
@@ -374,7 +374,7 @@ def submit(
     help=(
         "Address of the Ray cluster to connect to. If not provided, the "
         "RAY_API_SERVER_ADDRESS environment variable is used, falling back to "
-        "RAY_ADDRESS."
+        "RAY_ADDRESS. An explicitly passed address takes precedence."
     ),
 )
 @click.argument("job-id", type=str)
@@ -411,7 +411,7 @@ def status(
     help=(
         "Address of the Ray cluster to connect to. If not provided, the "
         "RAY_API_SERVER_ADDRESS environment variable is used, falling back to "
-        "RAY_ADDRESS."
+        "RAY_ADDRESS. An explicitly passed address takes precedence."
     ),
 )
 @click.option(
@@ -478,7 +478,7 @@ def stop(
     help=(
         "Address of the Ray cluster to connect to. If not provided, the "
         "RAY_API_SERVER_ADDRESS environment variable is used, falling back to "
-        "RAY_ADDRESS."
+        "RAY_ADDRESS. An explicitly passed address takes precedence."
     ),
 )
 @click.argument("job-id", type=str)
@@ -522,7 +522,7 @@ def delete(
     help=(
         "Address of the Ray cluster to connect to. If not provided, the "
         "RAY_API_SERVER_ADDRESS environment variable is used, falling back to "
-        "RAY_ADDRESS."
+        "RAY_ADDRESS. An explicitly passed address takes precedence."
     ),
 )
 @click.argument("job-id", type=str)
@@ -583,7 +583,7 @@ def logs(
     help=(
         "Address of the Ray cluster to connect to. If not provided, the "
         "RAY_API_SERVER_ADDRESS environment variable is used, falling back to "
-        "RAY_ADDRESS."
+        "RAY_ADDRESS. An explicitly passed address takes precedence."
     ),
 )
 @add_common_job_options

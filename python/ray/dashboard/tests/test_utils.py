@@ -40,6 +40,8 @@ def test_submission_address_api_server_env_wins_over_ray_address(monkeypatch):
     monkeypatch.setenv("RAY_ADDRESS", "ray://ray-address:10001")
     assert _resolve(None) == "http://api-server:8265"
     assert _resolve("auto") == "http://api-server:8265"
+    # An empty address is "not provided" (`--address "$UNSET"`), not an explicit one.
+    assert _resolve("") == "http://api-server:8265"
 
 
 def test_submission_address_falls_back_to_ray_address(monkeypatch):
@@ -48,6 +50,7 @@ def test_submission_address_falls_back_to_ray_address(monkeypatch):
     monkeypatch.setenv("RAY_ADDRESS", "http://ray-address:8265")
     assert _resolve(None) == "http://ray-address:8265"
     assert _resolve("auto") == "http://ray-address:8265"
+    assert _resolve("") == "http://ray-address:8265"
 
 
 def test_submission_address_without_env_uses_argument(monkeypatch):
@@ -56,6 +59,7 @@ def test_submission_address_without_env_uses_argument(monkeypatch):
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
     assert _resolve(None) == "http://gcs/None"
     assert _resolve("auto") == "http://gcs/auto"
+    assert _resolve("") == "http://gcs/"
     assert _resolve("http://explicit:8265") == "http://explicit:8265"
 
 
