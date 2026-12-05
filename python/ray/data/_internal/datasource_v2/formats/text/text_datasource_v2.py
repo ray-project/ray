@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Iterable, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional, Union
 
 import numpy as np
 import pyarrow as pa
@@ -129,6 +129,7 @@ class TextDatasourceV2(FileDataSourceV2):
         ignore_missing_paths: bool = False,
         include_paths: bool = False,
         shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
+        open_stream_args: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(name="TextV2", category=DatasourceCategory.FILE_BASED)
         self._supports_distributed_reads = not _is_local_scheme(paths)
@@ -149,6 +150,7 @@ class TextDatasourceV2(FileDataSourceV2):
         self._file_extensions = file_extensions
         self._ignore_missing_paths = ignore_missing_paths
         self._shuffle = shuffle
+        self._open_stream_args = dict(open_stream_args or {})
         self._synthesized_columns = (PathColumn(),) if include_paths else ()
 
     @property
@@ -252,4 +254,5 @@ class TextDatasourceV2(FileDataSourceV2):
             filesystem=filesystem or self._filesystem,
             partitioning=options.get("partitioning", self._partitioning),
             synthesized_columns=self._synthesized_columns,
+            open_stream_args=self._open_stream_args,
         )
