@@ -296,6 +296,8 @@ class RebundleQueue(BaseBundleQueue):
 
         num_rows = bundle.num_rows() or 0
         self._total_pending_bytes += bundle.size_bytes()
+        # Metrics dequeue the original inputs, even when empty bundles are merged.
+        self._curr_consumed_bundles.append(bundle)
         if num_rows == 0:
             if self._pending_bundles:
                 last = self._pending_bundles.pop()
@@ -310,7 +312,6 @@ class RebundleQueue(BaseBundleQueue):
         self._total_pending_rows += num_rows
         self._pending_bundles.append(bundle)
         self._on_enqueue_bundle(bundle)
-        self._curr_consumed_bundles.append(bundle)
         ready_bundles_built = self._try_build_ready_bundle(flush_remaining=False)
         if ready_bundles_built > 0:
             assert ready_bundles_built == 1
