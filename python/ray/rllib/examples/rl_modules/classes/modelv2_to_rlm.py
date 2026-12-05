@@ -1,8 +1,6 @@
 import pathlib
 from typing import Any, Dict, Optional
 
-import tree
-
 from ray.rllib.core import DEFAULT_POLICY_ID, Columns
 from ray.rllib.core.distribution.torch.torch_distribution import (
     TorchCategorical,
@@ -21,6 +19,7 @@ from ray.rllib.models.torch.torch_action_dist import (
     TorchSquashedGaussian as OldTorchSquashedGaussian,
 )
 from ray.rllib.policy.torch_policy_v2 import TorchPolicyV2
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.framework import try_import_torch
 

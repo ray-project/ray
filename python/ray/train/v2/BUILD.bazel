@@ -888,7 +888,7 @@ py_test(
 
 py_test(
     name = "test_torch_trainer",
-    size = "medium",
+    size = "large",
     srcs = ["tests/test_torch_trainer.py"],
     env = _TRAIN_V2_TEST_ENV,
     tags = [

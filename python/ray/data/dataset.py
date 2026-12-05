@@ -6288,8 +6288,12 @@ class Dataset:
             >>> db_dir.cleanup()
 
         Arguments:
-            sql: An ``INSERT INTO`` statement that specifies the table to write to. The
-                number of parameters must match the number of columns in the table.
+            sql: An ``INSERT INTO`` statement with one parameter per column, in the
+                dataset's known column order. Ray binds each block by column name
+                in that order. If the column order is unknown before execution,
+                all nonempty blocks must have the same column order. Use
+                :meth:`Dataset.select_columns` to set it explicitly. A mismatch
+                across write tasks is reported after those tasks may have committed.
             connection_factory: A function that takes no arguments and returns a
                 Python DB API2
                 `Connection object <https://peps.python.org/pep-0249/#connection-objects>`_.
@@ -6300,7 +6304,12 @@ class Dataset:
                 total number of tasks run. By default, concurrency is dynamically
                 decided based on the available resources.
         """  # noqa: E501
-        datasink = SQLDatasink(sql=sql, connection_factory=connection_factory)
+        datasink = SQLDatasink(
+            sql=sql,
+            connection_factory=connection_factory,
+            # Fetching a missing schema would run part of the dataset an extra time.
+            column_names=self.columns(fetch_if_missing=False),
+        )
         self.write_datasink(
             datasink,
             ray_remote_args=ray_remote_args,
@@ -8601,10 +8610,14 @@ class Dataset:
             - Iterator is fully exhausted (ie until StopIteration is raised)
             - Executor instances is garbage-collected
         """
-        from ray.data._internal.execution.streaming_executor import StreamingExecutor
+        from ray.data._internal.execution.streaming_executor import (
+            get_streaming_executor_cls,
+        )
 
         self._run_index += 1
-        return StreamingExecutor(self._context, self.get_dataset_id())
+        return get_streaming_executor_cls(self._context)(
+            self._context, self.get_dataset_id()
+        )
 
     def _initial_stats(self) -> DatasetStats:
         """The initial stats to seed a fresh executor for this dataset.
