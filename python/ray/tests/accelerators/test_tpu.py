@@ -1415,6 +1415,23 @@ def test_resolve_gke_tpu_catches_infer_pod_type_value_error(monkeypatch):
     assert len(warnings) == 1
 
 
+def test_container_limits_hook_defaults_to_none():
+    from ray._private.accelerators.accelerator import AcceleratorManager
+
+    assert (
+        AcceleratorManager.get_node_group_resources_from_container_limits({"cpu": 8})
+        is None
+    )
+    assert AcceleratorManager.get_node_group_resources_from_container_limits({}) is None
+    # TPU chips are still counted from `google.com/tpu` in the KubeRay config.
+    assert (
+        TPUAcceleratorManager.get_node_group_resources_from_container_limits(
+            {"google.com/tpu": 4}
+        )
+        is None
+    )
+
+
 def test_base_accelerator_manager_hooks_are_none():
     from ray._private.accelerators.accelerator import AcceleratorManager
 
