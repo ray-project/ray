@@ -1026,10 +1026,6 @@ class FooterReader:
         whose listing brought them, such as a Delta log's; the others' are parsed
         from their paths.
 
-        ``partition_values`` holds, by path, the partition values of the files
-        whose listing brought them, such as a Delta log's; the others' are parsed
-        from their paths.
-
         Yields lists of ``ChunkedFile`` (not single results): each list the driver
         receives costs one object-store fetch, so batching cuts driver-side
         deserialization overhead ~'result_batch_size'-fold. At the default of
