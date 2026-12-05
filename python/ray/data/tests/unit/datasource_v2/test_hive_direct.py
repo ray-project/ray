@@ -1,11 +1,13 @@
 """Hive metadata contracts and composition with native file readers."""
 
+import json
 from unittest.mock import MagicMock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pyarrow import orc
+from pyarrow.fs import _MockFileSystem
 
 from ray.data._internal.datasource_v2.formats.hive import hive_direct
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
@@ -21,7 +23,13 @@ from ray.data._internal.datasource_v2.formats.hive.hive_schema import hive_type_
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 
 
-def _metadata(file_format="parquet", table_type="EXTERNAL_TABLE", properties=None):
+def _metadata(
+    file_format="parquet",
+    table_type="EXTERNAL_TABLE",
+    properties=None,
+    *,
+    location="hdfs://namenode:8020/warehouse/events",
+):
     formats = {
         "parquet": (
             "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
@@ -31,16 +39,26 @@ def _metadata(file_format="parquet", table_type="EXTERNAL_TABLE", properties=Non
             "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
             "org.apache.hadoop.hive.ql.io.orc.OrcSerde",
         ),
+        "json": (
+            "org.apache.hadoop.mapred.TextInputFormat",
+            "org.apache.hadoop.hive.serde2.JsonSerDe",
+        ),
     }
     input_format, serde = formats[file_format]
     return [
         ("# col_name", "data_type", "comment"),
         ("id", "bigint", None),
-        ("payload", "struct<items:array<int>,labels:map<string,string>>", None),
+        (
+            "payload",
+            "struct<items:array<int>,label:string>"
+            if file_format == "json"
+            else "struct<items:array<int>,labels:map<string,string>>",
+            None,
+        ),
         ("", "", ""),
         ("# Detailed Table Information", None, None),
         ("Table Type:", table_type, None),
-        ("Location:", "hdfs://namenode:8020/warehouse/events", None),
+        ("Location:", location, None),
         ("Table Parameters:", None, None),
         *[("", key, value) for key, value in (properties or {}).items()],
         ("# Storage Information", None, None),
@@ -49,7 +67,168 @@ def _metadata(file_format="parquet", table_type="EXTERNAL_TABLE", properties=Non
     ]
 
 
-def _metadata_session(file_format="orc", settings=None):
+@pytest.fixture
+def hive_json_file():
+    rows = _metadata("json", location="warehouse")
+    rows[3:3] = [("score", "double", None), ("missing", "string", None)]
+    rows.extend(
+        [("Storage Desc Params:", None, None), ("", "serialization.format", "1")]
+    )
+    connection, _ = _metadata_session("json", rows=rows)
+    spec = HiveReadSpec(table="events", connection_factory=lambda: connection)
+    table = read_file_table_metadata(spec)
+    filesystem = _MockFileSystem()
+    filesystem.create_dir("warehouse")
+
+    def write(data):
+        with filesystem.open_output_stream("warehouse/000000_0") as stream:
+            stream.write(data)
+        return HiveDirectDatasource(table, filesystem=filesystem)
+
+    return write
+
+
+def _read_hive_json_file(source, **options):
+    schema = source.infer_schema(None)
+    reader = source.create_scanner(schema, **options).create_reader()
+    for manifest in source._get_file_indexer().list_files(pa.array(source.paths)):
+        yield from reader.read(manifest)
+
+
+@pytest.mark.parametrize("chunk_bytes", ["32", "512"], ids=["split", "whole-file"])
+def test_json_direct_reads_declared_schema_and_values(
+    hive_json_file, monkeypatch, chunk_bytes
+):
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", chunk_bytes)
+    data = [
+        {"score": 1.5, "payload": {"items": [2, None]}, "id": 2**40},
+        {"payload": {"label": "test", "extra": []}, "id": None, "extra": 3},
+        {},
+    ]
+    source = hive_json_file(("\ufeff" + "\r\n".join(map(json.dumps, data))).encode())
+    blocks = list(_read_hive_json_file(source, target_block_size=1))
+    assert [block.num_rows for block in blocks] == [1, 1, 1]
+    actual = pa.concat_tables(blocks)
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            (
+                "payload",
+                pa.struct([("items", pa.list_(pa.int32())), ("label", pa.string())]),
+            ),
+            ("score", pa.float64()),
+            ("missing", pa.string()),
+        ]
+    )
+    assert actual.schema == schema
+    assert sorted(
+        actual.to_pylist(), key=lambda row: (row["id"] is None, row["payload"] is None)
+    ) == [
+        {
+            "id": 2**40,
+            "payload": {"items": [2, None], "label": None},
+            "score": 1.5,
+            "missing": None,
+        },
+        {
+            "id": None,
+            "payload": {"items": None, "label": "test"},
+            "score": None,
+            "missing": None,
+        },
+        {"id": None, "payload": None, "score": None, "missing": None},
+    ]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(b'{"payload":{"items":[2147483648]}}', id="integer-overflow"),
+        pytest.param(b'{"payload":{"ITEMS":[1]}}', id="nested-field-alias"),
+        pytest.param(b'{"_COL0":1}', id="positional-field-alias"),
+        pytest.param(b'{"score":NaN}', id="nonstandard-number"),
+        pytest.param(b'{"id":}', id="malformed"),
+        pytest.param(b'[{"id":1}]', id="top-level-array"),
+        pytest.param(b'{\n"id":1\n}', id="multiline-object"),
+        pytest.param(b"{} {}", id="two-objects-on-one-line"),
+        pytest.param(b"{}\n\n{}", id="blank-line"),
+        pytest.param(b'{"missing":"\xff"}', id="invalid-utf8"),
+    ],
+)
+def test_json_direct_rejects_unsupported_records(hive_json_file, record):
+    source = hive_json_file(record)
+    with pytest.raises(ValueError, match="warehouse/000000_0"):
+        list(_read_hive_json_file(source))
+
+
+@pytest.mark.parametrize(
+    "section,key,value",
+    [
+        pytest.param("table", "timestamp.formats", "epoch", id="timestamp-formats"),
+        pytest.param("serde", "ignore.malformed.json", "true", id="ignore-malformed"),
+        pytest.param("serde", "mapping.id", "other", id="mapping"),
+        pytest.param("serde", "text.ignore.extra.fields", "false", id="extra-fields"),
+        pytest.param("serde", "text.null.empty.line", "true", id="empty-line"),
+        pytest.param("table", "skip.header.line.count", "1", id="skip-header"),
+        pytest.param(
+            "table", "textinputformat.record.delimiter", "|", id="record-delimiter"
+        ),
+        pytest.param("serde", "custom.option", "true", id="unknown-serde-property"),
+    ],
+)
+def test_json_metadata_rejects_unsupported_properties(section, key, value):
+    rows = _metadata("json", properties={key: value} if section == "table" else None)
+    if section == "serde":
+        rows.extend([("Storage Desc Params:", None, None), ("", key, value)])
+    with pytest.raises(ValueError, match=key):
+        _parse_file_table(rows)
+
+
+@pytest.mark.parametrize(
+    "field,replacement,match",
+    [
+        pytest.param(
+            "SerDe Library:",
+            "org.openx.data.jsonserde.JsonSerDe",
+            "SerDe",
+            id="other-serde",
+        ),
+        pytest.param(
+            "InputFormat:",
+            "org.apache.hadoop.mapred.SequenceFileInputFormat",
+            "InputFormat",
+            id="other-input-format",
+        ),
+        pytest.param(
+            "payload", "map<string,int>", "does not support map", id="map-type"
+        ),
+        pytest.param(
+            "payload", "varchar(20)", "does not support varchar", id="bounded-string"
+        ),
+        pytest.param(
+            "# Detailed Table Information", None, "partitioned", id="partitioned"
+        ),
+    ],
+)
+def test_json_metadata_rejects_other_profiles(field, replacement, match):
+    rows = _metadata("json")
+    rows = [
+        (
+            "# Partition Information"
+            if field == "# Detailed Table Information"
+            else key,
+            replacement,
+            comment,
+        )
+        if key == field
+        else (key, value, comment)
+        for key, value, comment in rows
+    ]
+    with pytest.raises(ValueError, match=match):
+        _parse_file_table(rows)
+
+
+def _metadata_session(file_format="orc", settings=None, *, rows=None):
     connection = MagicMock()
     cursor = connection.cursor.return_value
     values = {
@@ -60,13 +239,15 @@ def _metadata_session(file_format="orc", settings=None):
         "orc.tolerate.missing.schema": None,
         "hive.exec.orc.tolerate.missing.schema": None,
         "orc.schema.evolution.case.sensitive": None,
+        "textinputformat.record.delimiter": None,
+        "mapreduce.input.linerecordreader.line.maxlength": None,
     }
     values.update(settings or {})
 
     def fetch():
         statement = cursor.execute.call_args.args[0]
         if statement.startswith("DESCRIBE"):
-            return _metadata(file_format)
+            return _metadata(file_format) if rows is None else rows
         key = statement[4:]
         value = values[key]
         if isinstance(value, list):
@@ -219,6 +400,42 @@ def test_invalid_session_settings_precede_file_planning(
     with pytest.raises(ValueError):
         read_api.read_hive(
             "events", connection_factory=lambda: connection, read_mode="direct"
+        )
+    cursor.close.assert_called_once()
+    connection.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "settings, options, error",
+    [
+        pytest.param(
+            {"textinputformat.record.delimiter": "|"},
+            {},
+            "textinputformat.record.delimiter",
+            id="record-delimiter",
+        ),
+        pytest.param(
+            {"mapreduce.input.linerecordreader.line.maxlength": "1024"},
+            {},
+            "mapreduce.input.linerecordreader.line.maxlength",
+            id="line-length",
+        ),
+        pytest.param({}, {"merge_schema": True}, "merge_schema", id="merge-schema"),
+    ],
+)
+def test_json_rejects_unsupported_read_configuration(settings, options, error):
+    from ray.data import read_api
+
+    connection, cursor = _metadata_session(
+        "json", settings, rows=_metadata("json", location="warehouse")
+    )
+    with pytest.raises(ValueError, match=error):
+        read_api.read_hive(
+            "events",
+            connection_factory=lambda: connection,
+            read_mode="direct",
+            filesystem=_MockFileSystem(),
+            **options,
         )
     cursor.close.assert_called_once()
     connection.close.assert_called_once()
