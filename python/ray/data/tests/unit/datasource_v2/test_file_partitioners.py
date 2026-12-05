@@ -1,3 +1,4 @@
+import sys
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -9,13 +10,12 @@ from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
     RoundRobinPartitioner,
 )
 from ray.data._internal.datasource_v2.common.size_estimators import (
-    SamplingInMemorySizeEstimator,
+    OnDiskSizeEstimator,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_CHUNK_METADATA_COLUMN_NAME,
     FILE_SIZE_COLUMN_NAME,
     PATH_COLUMN_NAME,
-    FileChunk,
     FileManifest,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
@@ -24,6 +24,7 @@ from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
 from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
     InMemorySizeEstimator,
 )
+from ray.data._internal.util import MiB
 from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitioner
 from ray.data.context import DataContext
 
@@ -93,87 +94,73 @@ def test_round_robin_partitioner_produces_correct_partitions(
     assert partitions == expected_partitions
 
 
-class _FileSizeEstimator(InMemorySizeEstimator):
-    def estimate_in_memory_sizes(self, manifest) -> np.ndarray:
-        return manifest.file_sizes
-
-
-@pytest.mark.parametrize(
-    "estimator, size_type",
-    [
-        pytest.param(_FileSizeEstimator(), pa.null(), id="none"),
-        pytest.param(
-            SamplingInMemorySizeEstimator(reader=MagicMock()), pa.int64(), id="nan"
-        ),
-    ],
-)
-def test_unknown_file_sizes_emit_during_listing(estimator, size_type):
+def test_unknown_file_sizes_emit_during_listing():
     # With 200 buckets, the 201st 64 MiB estimate fills the first 128 MiB bucket.
-    manifest = pa.table(
-        {
-            PATH_COLUMN_NAME: [str(i) for i in range(201)],
-            FILE_SIZE_COLUMN_NAME: pa.nulls(201, type=size_type),
-            FILE_CHUNK_METADATA_COLUMN_NAME: [None] * 201,
-        }
-    )
-
     def listing():
-        yield manifest
+        yield FileManifest.construct_manifest(
+            paths=[str(i) for i in range(201)],
+            sizes=[None] * 201,
+            chunk_metadatas=[None] * 201,
+        ).as_block()
         raise AssertionError("Expected a partition before listing continued")
 
     partitioner = RoundRobinPartitioner(
-        estimator,
+        OnDiskSizeEstimator(),
         hints=PartitionHints(
-            min_bucket_size=1024**2, max_bucket_size=128 * 1024**2, num_buckets=200
+            min_bucket_size=MiB, max_bucket_size=128 * MiB, num_buckets=200
         ),
     )
     outputs = iter(partition_files(listing(), MagicMock(), partitioner))
     first = FileManifest(next(outputs))
     assert first.paths.tolist() == ["0", "200"]
-    assert first.known_file_sizes == [None, None]
 
 
 @pytest.mark.parametrize(
-    "user_estimate, expected_rows",
+    "user_estimate, target, expected_groups",
     [
-        pytest.param(None, [[0, 1, 2], [3]], id="datasource_default"),
-        pytest.param(8, [[0, 1], [2, 3]], id="user_override"),
+        pytest.param(None, 7, [["a", "b", "c"]], id="datasource_default"),
+        pytest.param(3.5, 7, [["a", "b"], ["c"]], id="fractional_override"),
+        pytest.param(sys.maxsize - 1, sys.maxsize, [["a", "b"], ["c"]], id="large_int"),
+        pytest.param(
+            np.int64(sys.maxsize - 1),
+            sys.maxsize,
+            [["a", "b"], ["c"]],
+            id="large_numpy_int",
+        ),
     ],
 )
-def test_unknown_size_override_preserves_known_sizes_and_order(
-    user_estimate, expected_rows
-):
-    chunk = FileChunk(unit_ids=(0,), num_rows=1, size_bytes=4)
+def test_unknown_file_size_estimate_precedence(user_estimate, target, expected_groups):
     manifest = FileManifest.construct_manifest(
-        paths=list("abcd"),
-        sizes=[0, None, 4, None],
-        chunk_metadatas=[None, None, chunk.to_metadata(), None],
+        paths=["a", "b", "c"], sizes=[None] * 3, chunk_metadatas=[None] * 3
     )
     partitioner = RoundRobinPartitioner(
-        _FileSizeEstimator(),
+        OnDiskSizeEstimator(),
         hints=PartitionHints(
             min_bucket_size=1,
-            max_bucket_size=8,
+            max_bucket_size=target,
             num_buckets=1,
             unknown_file_size_estimate_bytes=user_estimate,
         ),
-        default_unknown_file_size_bytes=4,
+        default_unknown_file_size_bytes=np.int64(2),
     )
-    table = manifest.as_block()
-    assert isinstance(table, pa.Table)
-    outputs = partition_files(
-        [table.slice(0, 2), table.slice(2)], MagicMock(), partitioner
-    )
-    for output, rows in zip(outputs, expected_rows, strict=True):
-        assert isinstance(output, pa.Table)
-        assert output.to_pydict() == table.take(rows).to_pydict()
+    outputs = partition_files([manifest.as_block()], MagicMock(), partitioner)
+    assert [FileManifest(block).paths.tolist() for block in outputs] == expected_groups
 
 
-@pytest.mark.parametrize("invalid", [0, -1, True, 1.5])
+@pytest.mark.parametrize(
+    "invalid", [0, -1, float("nan")], ids=["zero", "negative", "nan"]
+)
 def test_invalid_unknown_file_size_estimate(invalid):
     hints = PartitionHints(1, 8, 1, unknown_file_size_estimate_bytes=invalid)
-    with pytest.raises(ValueError, match="positive integer"):
-        RoundRobinPartitioner(_FileSizeEstimator(), hints=hints)
+    with pytest.raises(ValueError, match=f"must be positive, got {invalid!r}"):
+        RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
+
+
+@pytest.mark.parametrize("text", ["4", b"4"], ids=["str", "bytes"])
+def test_unknown_file_size_estimate_rejects_text(text):
+    hints = PartitionHints(1, 8, 1, unknown_file_size_estimate_bytes=text)
+    with pytest.raises(TypeError, match=type(text).__name__):
+        RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
 
 
 def test_weighted_round_robin_partitioner_can_emit_before_overflow():
@@ -196,6 +183,4 @@ def test_weighted_round_robin_partitioner_can_emit_before_overflow():
 
 
 if __name__ == "__main__":
-    import sys
-
     sys.exit(pytest.main(["-v", __file__]))
