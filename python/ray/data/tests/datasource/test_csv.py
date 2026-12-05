@@ -1,3 +1,4 @@
+import gzip
 import os
 
 import pandas as pd
@@ -438,6 +439,32 @@ def test_read_csv_http_file_system(
     assert isinstance(ds._logical_plan.dag, ReadFiles) == datasource_v2
     # The first line is the header.
     assert ds.count() == (num_lines - 1) * num_paths
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_csv_v2_rejects_unsupported_args(tmp_path, datasource_v2):
+    path = _write_ids_csv(tmp_path / "data.csv", 1)
+
+    with pytest.raises(
+        ValueError,
+        match=r"arrow_csv_args \['memory_pool'\]"
+        r".*\['convert_options', 'parse_options', 'read_options'\]",
+    ):
+        ray.data.read_csv(path, memory_pool=pa.default_memory_pool())
+
+
+@pytest.mark.parametrize("filename", ["data.csv", "data"])
+def test_read_csv_v2_decompresses_with_given_compression(
+    ray_start_regular_shared, tmp_path, csv_v2_small_chunks, filename
+):
+    path = tmp_path / filename
+    with gzip.open(path, "wt") as f:
+        f.write("id,name\n" + "".join(f"{i},n{i}\n" for i in range(1000)))
+
+    ds = ray.data.read_csv(str(path), arrow_open_stream_args={"compression": "gzip"})
+
+    assert isinstance(ds._logical_plan.dag, ReadFiles)
+    assert sorted(row["id"] for row in ds.take_all()) == list(range(1000))
 
 
 if __name__ == "__main__":

@@ -16,9 +16,10 @@ from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
     open_buffered_stream,
     read_snappy_buffer,
 )
+from ray.data._internal.datasource_v2.common.util import resolve_compression
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnitFragment
-from ray.data._internal.util import KiB, infer_compression
+from ray.data._internal.util import KiB
 
 
 def csv_file_format(
@@ -223,7 +224,10 @@ class CsvFileReader(LineChunkableFileReader):
         if self._include_columns and scanner_kwargs.get("columns") is None:
             scanner_kwargs = {**scanner_kwargs, "columns": self._include_columns}
         try:
-            if unit.id == unit.source and infer_compression(unit.source) == "snappy":
+            if (
+                unit.id == unit.source
+                and resolve_compression(unit.source, self._compression) == "snappy"
+            ):
                 buffer = read_snappy_buffer(unit.source, self._filesystem)
                 yield from self._iter_fragment_tables(
                     self._make_format().make_fragment(buffer), scanner_kwargs
@@ -254,7 +258,7 @@ class CsvFileReader(LineChunkableFileReader):
             path, scanner_kwargs.get("columns")
         )
         assert self._filesystem is not None
-        with open_buffered_stream(path, self._filesystem) as file:
+        with open_buffered_stream(path, self._filesystem, self._compression) as file:
             for batch in self._open_csv(file, convert_options):
                 # An in-memory dataset of one record batch has one fragment.
                 for fragment in pds.dataset(batch).get_fragments():
@@ -286,7 +290,9 @@ class CsvFileReader(LineChunkableFileReader):
         include = list(columns)
         if self._partition_keys.intersection(self._columns or ()):
             assert self._filesystem is not None
-            with open_buffered_stream(path, self._filesystem) as file:
+            with open_buffered_stream(
+                path, self._filesystem, self._compression
+            ) as file:
                 names = self._open_csv(file, self._convert_options).schema.names
             include = self._with_file_partition_keys(include, names)
         options = copy.copy(self._convert_options)
