@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 from ray.train.v2._internal.execution.scaling_policy.scaling_policy import (
     ScalingDecision,
 )
+from ray.train.v2._internal.execution.worker_group.poll import WorkerGroupPollStatus
 from ray.train.v2.api.exceptions import TrainingFailedError
 
 if TYPE_CHECKING:
@@ -24,6 +25,9 @@ class TrainControllerStateType(Enum):
        PREEMPTING: A preemption was detected; the controller is waiting for the
            worker group to drain (workers exit or the deadline elapses) before
            restarting.
+       DRAINING_CHECKPOINTS: A worker failed while async checkpoint uploads were
+           in flight; the controller is waiting for them to finish (or the
+           timeout to elapse) before handling the failure.
        RESTARTING: The train controller is in the process of recovering from an error.
        RESIZING: The train controller is in the process of resizing a running worker
            group.
@@ -47,6 +51,7 @@ class TrainControllerStateType(Enum):
     RESCHEDULING = ("RESCHEDULING", False, False)
     RUNNING = ("RUNNING", False, False)
     PREEMPTING = ("PREEMPTING", False, False)
+    DRAINING_CHECKPOINTS = ("DRAINING_CHECKPOINTS", False, False)
     RESTARTING = ("RESTARTING", False, True)
     RESIZING = ("RESIZING", False, True)
     SHUTTING_DOWN = ("SHUTTING_DOWN", False, False)
@@ -130,6 +135,21 @@ class PreemptingState(TrainControllerState):
         super().__init__(state_type=TrainControllerStateType.PREEMPTING)
         self.preemption_info = preemption_info
         self.detected_at_s = detected_at_s
+
+
+class DrainingCheckpointsState(TrainControllerState):
+    def __init__(
+        self,
+        worker_group_status: WorkerGroupPollStatus,
+        deadline_s: float,
+    ):
+        super().__init__(state_type=TrainControllerStateType.DRAINING_CHECKPOINTS)
+        # The poll status that showed the failure, whose errors are used if
+        # a later poll shows none.
+        self.worker_group_status = worker_group_status
+        # Monotonic time after which the failure is handled without the
+        # uploads that are still in flight.
+        self.deadline_s = deadline_s
 
 
 class RestartingState(TrainControllerState):

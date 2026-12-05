@@ -57,6 +57,8 @@ class WorkerStatus:
     preemption_info: Optional[PreemptionInfo] = None
     probe_results: Dict[str, ProbeResult] = field(default_factory=dict)
     health_report: Optional[ProbeResult] = None
+    # Async checkpoint uploads whose report isn't on the result queue yet.
+    num_pending_checkpoint_uploads: int = 0
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,14 @@ class WorkerGroupPollStatus:
     def has_preempted_worker(self) -> bool:
         """Whether any worker was killed by a node reclaim."""
         return any(_is_preempted_actor(error) for error in self.errors.values())
+
+    @property
+    def has_pending_checkpoint_uploads(self) -> bool:
+        """Whether any worker has an async checkpoint upload in flight."""
+        return any(
+            status.num_pending_checkpoint_uploads > 0
+            for status in self.worker_statuses.values()
+        )
 
     @property
     def finished(self) -> bool:
