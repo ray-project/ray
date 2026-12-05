@@ -290,6 +290,10 @@ class ICloudInstanceProvider(ABC):
         """Return worker node types with pending cloud-provider deletions."""
         return set()
 
+    def reconcile_over_max_replicas(self) -> None:
+        """Clamp provider-side desired replicas down to maxReplicas when safe."""
+        pass
+
 
 @dataclass(frozen=True)
 class ReconcileStepContext:

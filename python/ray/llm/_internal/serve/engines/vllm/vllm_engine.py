@@ -406,101 +406,131 @@ class VLLMEngine(LLMEngine):
 
         from vllm.entrypoints.openai.api_server import init_app_state
 
-        if is_model_express(self.llm_config):
-            await setup_model_express(self.llm_config)
+        try:
+            if is_model_express(self.llm_config):
+                await setup_model_express(self.llm_config)
 
-        callback = self.llm_config.get_or_create_callback()
-        await callback.run_callback("on_before_node_init")
-        if callback.ctx.run_init_node:
-            await initialize_node(self.llm_config)
-        await callback.run_callback("on_after_node_init")
+            callback = self.llm_config.get_or_create_callback()
+            assert callback is not None
+            await callback.run_callback("on_before_node_init")
+            if callback.ctx.run_init_node:
+                await initialize_node(self.llm_config)
+            await callback.run_callback("on_after_node_init")
 
-        (
-            vllm_engine_args,
-            vllm_frontend_args,
-            vllm_engine_config,
-        ) = self._prepare_engine_config(callback.ctx)
+            (
+                vllm_engine_args,
+                vllm_frontend_args,
+                vllm_engine_config,
+            ) = self._prepare_engine_config(callback.ctx)
 
-        # Apply checkpoint info to the llm_config.
-        # This is needed for capturing model capabilities
-        # (e.g. supports vision, etc.) on the llm_config.
-        config = self.llm_config.get_engine_config()
-        self.llm_config.apply_checkpoint_info(
-            vllm_engine_config.model_config.model,
-            trust_remote_code=config.trust_remote_code,
-            hf_config=vllm_engine_config.model_config.hf_config,
-        )
+            # Apply checkpoint info to the llm_config.
+            # This is needed for capturing model capabilities
+            # (e.g. supports vision, etc.) on the llm_config.
+            config = self.llm_config.get_engine_config()
+            assert config is not None
+            self.llm_config.apply_checkpoint_info(
+                vllm_engine_config.model_config.model,
+                trust_remote_code=config.trust_remote_code,
+                hf_config=vllm_engine_config.model_config.hf_config,
+            )
 
-        self._engine_client = self._start_async_llm_engine(
-            vllm_engine_args,
-            vllm_engine_config,
-            callback.ctx.placement_group,
-        )
+            assert callback.ctx.placement_group is not None
+            self._engine_client = self._start_async_llm_engine(
+                vllm_engine_args,
+                vllm_engine_config,
+                callback.ctx.placement_group,
+            )
 
-        state = State()
-        # vLLM's parser produces a flat Namespace. Its values have already been
-        # parsed into their declared types; nested dictionaries stay dictionaries.
-        args = argparse.Namespace(**(vars(vllm_frontend_args) | vars(vllm_engine_args)))
-        self._vllm_args = args
+            state = State()
+            # vLLM's parser produces a flat Namespace. Its values have already been
+            # parsed into their declared types; nested dictionaries stay dictionaries.
+            args = argparse.Namespace(
+                **(vars(vllm_frontend_args) | vars(vllm_engine_args))
+            )
+            self._vllm_args = args
 
-        # Query supported tasks from the engine so init_app_state initializes the correct serving objects.
-        # Without this, vLLM falls back to 'generate' only.
-        init_kwargs: dict[str, Any] = dict(
-            state=state,
-            args=args,
-        )
-        if "supported_tasks" in inspect.signature(init_app_state).parameters:
-            if hasattr(self._engine_client, "get_supported_tasks"):
-                supported_tasks = await self._engine_client.get_supported_tasks()
-                init_kwargs["supported_tasks"] = supported_tasks
+            # Query supported tasks from the engine so init_app_state initializes the correct serving objects.
+            # Without this, vLLM falls back to 'generate' only.
+            init_kwargs: dict[str, Any] = dict(
+                state=state,
+                args=args,
+            )
+            if "supported_tasks" in inspect.signature(init_app_state).parameters:
+                if hasattr(self._engine_client, "get_supported_tasks"):
+                    supported_tasks = await self._engine_client.get_supported_tasks()
+                    init_kwargs["supported_tasks"] = supported_tasks
 
-        if "vllm_config" in inspect.signature(init_app_state).parameters:
-            init_kwargs["vllm_config"] = vllm_engine_config
+            if "vllm_config" in inspect.signature(init_app_state).parameters:
+                init_kwargs["vllm_config"] = vllm_engine_config
 
-        await init_app_state(self._engine_client, **init_kwargs)
-        self._app_state = state
+            await init_app_state(self._engine_client, **init_kwargs)
+            self._app_state = state
 
-        self._oai_models = getattr(state, "openai_serving_models", None)
-        self._oai_serving_chat = getattr(state, "openai_serving_chat", None)
-        self._oai_serving_completion = getattr(state, "openai_serving_completion", None)
-        self._oai_serving_embedding = getattr(state, "serving_embedding", None)
-        self._oai_serving_transcription = getattr(
-            state, "openai_serving_transcription", None
-        )
-        self._oai_serving_scores = getattr(state, "serving_scores", None)
-        self._oai_serving_tokenization = getattr(
-            state, "openai_serving_tokenization", None
-        )
+            self._oai_models = getattr(state, "openai_serving_models", None)
+            self._oai_serving_chat = getattr(state, "openai_serving_chat", None)
+            self._oai_serving_completion = getattr(
+                state, "openai_serving_completion", None
+            )
+            self._oai_serving_embedding = getattr(state, "serving_embedding", None)
+            self._oai_serving_transcription = getattr(
+                state, "openai_serving_transcription", None
+            )
+            self._oai_serving_scores = getattr(state, "serving_scores", None)
+            self._oai_serving_tokenization = getattr(
+                state, "openai_serving_tokenization", None
+            )
 
-        self._validate_openai_serving_models()
-        self._validate_engine_client()
+            self._validate_openai_serving_models()
+            self._validate_engine_client()
 
-        prompt_token_stats: Dict[str, Any] = {}
-        if self._token_receiver is not None:
-            if await self._token_receiver.start():
-                prompt_token_stats = get_prompt_token_routing_stats(
-                    self._prompt_token_zmq_advertised_endpoint
+            prompt_token_stats: Dict[str, Any] = {}
+            if self._token_receiver is not None:
+                if await self._token_receiver.start():
+                    prompt_token_stats = get_prompt_token_routing_stats(
+                        self._prompt_token_zmq_advertised_endpoint
+                    )
+
+            # Read the engine client's config: the engine core syncs its resolved
+            # KV block sizes back to it after initialization.
+            self._routing_stats = get_kv_event_routing_stats(
+                self.llm_config,
+                resolve_kv_event_block_size(self._engine_client.vllm_config),
+                vllm_engine_config.scheduler_config.max_num_batched_tokens,
+            )
+            self._routing_stats.update(prompt_token_stats)
+
+            self._running = True
+            if is_model_express(self.llm_config):
+                mark_engine_ready()
+        except BaseException:
+            try:
+                if self._token_receiver is not None:
+                    await self._token_receiver.close()
+            except Exception:
+                logger.warning(
+                    "Failed to close token receiver during start cleanup.",
+                    exc_info=True,
                 )
-
-        # Read the engine client's config: the engine core syncs its resolved
-        # KV block sizes back to it after initialization.
-        self._routing_stats = get_kv_event_routing_stats(
-            self.llm_config,
-            resolve_kv_event_block_size(self._engine_client.vllm_config),
-            vllm_engine_config.scheduler_config.max_num_batched_tokens,
-        )
-        self._routing_stats.update(prompt_token_stats)
-
-        self._running = True
-        if is_model_express(self.llm_config):
-            mark_engine_ready()
+            finally:
+                self._shutdown_accelerator()
+            raise
 
         logger.info("Started vLLM engine.")
 
+    def _shutdown_accelerator(self) -> None:
+        """Release any accelerator-owned placement groups and clear cached callback."""
+        engine_config = self.llm_config.get_engine_config()
+        assert engine_config is not None
+        engine_config.accelerator.shutdown()
+        self.llm_config._callback_instance = None
+
     async def shutdown(self) -> None:
-        """Release the prompt-token channel's ZMQ socket and receive task."""
-        if self._token_receiver is not None:
-            await self._token_receiver.close()
+        """Release the prompt-token channel and any accelerator-owned placement groups."""
+        try:
+            if self._token_receiver is not None:
+                await self._token_receiver.close()
+        finally:
+            self._shutdown_accelerator()
 
     def routing_stats(self) -> Dict[str, Any]:
         """Returns KV event and prompt-token endpoints for KV-aware routing."""

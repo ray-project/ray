@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from unittest.mock import create_autospec
 
 import pytest
@@ -1104,6 +1105,137 @@ async def test_abort_while_step_raises(monkeypatch):
     await asyncio.wait_for(run_task, timeout=5)
     assert isinstance(controller.get_state(), AbortedState)
     assert not callback.failure_decision_called
+
+
+def test_callback_label_selector_with_tpu(monkeypatch, caplog, propagate_logs):
+    """Verify TrainController._start_worker_group delegates TPU label_selector
+    synthesis, callback merging, multi-slice counts, and chips_per_vm cleanly.
+    """
+    contexts = []
+
+    class _CapturingWorkerGroup(DummyWorkerGroup):
+        def __init__(self, train_run_context, worker_group_context, callbacks=None):
+            contexts.append(worker_group_context)
+            super().__init__(train_run_context, worker_group_context, callbacks)
+
+    monkeypatch.setattr(TrainController, "worker_group_cls", _CapturingWorkerGroup)
+
+    def _make_controller(callbacks=None, **scaling_kwargs):
+        scaling_config = ScalingConfig(**scaling_kwargs)
+        controller = TrainController(
+            train_fn_ref=DummyObjectRefWrapper(lambda: None),
+            train_run_context=create_dummy_run_context(scaling_config=scaling_config),
+            scaling_policy=MockScalingPolicy(scaling_config=scaling_config),
+            failure_policy=MockFailurePolicy(failure_config=None),
+            callbacks=callbacks,
+        )
+        # TrainController.__init__ configures the "ray.train" logger with propagate=False.
+        monkeypatch.setattr(logging.getLogger("ray.train"), "propagate", True)
+        return controller
+
+    def _cb(value):
+        class _StaticCallback(ControllerCallback):
+            def on_controller_start_worker_group(self, *, scaling_config, num_workers):
+                return value
+
+        return _StaticCallback()
+
+    # SlicePlacementGroup path (use_tpu + topology + accelerator_type):
+    # no callback -> label_selector is None; with callback -> only callback labels.
+    controller_no_cb = _make_controller(
+        num_workers=2,
+        use_tpu=True,
+        topology="2x2x2",
+        accelerator_type="TPU-V4",
+    )
+    controller_no_cb._start_worker_group(
+        num_workers=2,
+        resources_per_worker={"CPU": 1, "TPU": 4},
+    )
+    assert contexts[-1].label_selector is None
+
+    controller_with_cb = _make_controller(
+        callbacks=[_cb({"subcluster": "mine"})],
+        num_workers=2,
+        use_tpu=True,
+        topology="2x2x2",
+        accelerator_type="TPU-V4",
+    )
+    controller_with_cb._start_worker_group(
+        num_workers=2,
+        resources_per_worker={"CPU": 1, "TPU": 4},
+    )
+    assert contexts[-1].label_selector == [{"subcluster": "mine"}] * 2
+
+    # Non-SlicePlacementGroup TPU path (use_tpu + accelerator_type, no topology):
+    # callback merges with synthesized ray.io/accelerator-type without false warning.
+    caplog.clear()
+    controller_non_spg = _make_controller(
+        callbacks=[_cb({"subcluster": "mine"})],
+        num_workers=1,
+        use_tpu=True,
+        accelerator_type="TPU-V6E",
+        resources_per_worker={"TPU": 1},
+    )
+    controller_non_spg._start_worker_group(
+        num_workers=1,
+        resources_per_worker={"CPU": 1, "TPU": 1},
+    )
+    assert contexts[-1].label_selector == [
+        {"ray.io/accelerator-type": "TPU-V6E", "subcluster": "mine"}
+    ]
+    assert "overriding" not in caplog.text.lower()
+
+    # Paired positive case: user-set label_selector + callback DOES log override warning.
+    caplog.clear()
+    controller_user_override = _make_controller(
+        callbacks=[_cb({"subcluster": "mine"})],
+        num_workers=1,
+        use_tpu=True,
+        topology="2x4",
+        accelerator_type="TPU-V6E",
+        label_selector={"market-type": "spot"},
+    )
+    controller_user_override._start_worker_group(
+        num_workers=1,
+        resources_per_worker={"CPU": 1, "TPU": 8},
+    )
+    assert "overriding" in caplog.text.lower()
+    assert contexts[-1].label_selector == [{"subcluster": "mine"}]
+
+    # Multi-slice TPU (num_workers=8, v6e 4x4 -> num_slices=2) with dict and list selectors.
+    for selector, expected_list in [
+        ({"pool": "a"}, [{"pool": "a"}] * 8),
+        (
+            [{"pool": "a"}] * 4 + [{"pool": "b"}] * 4,
+            [{"pool": "a"}] * 4 + [{"pool": "b"}] * 4,
+        ),
+    ]:
+        ctrl_ms = _make_controller(
+            num_workers=8,
+            use_tpu=True,
+            topology="4x4",
+            accelerator_type="TPU-V6E",
+            label_selector=selector,
+        )
+        ctrl_ms._start_worker_group(
+            num_workers=8, resources_per_worker={"CPU": 1, "TPU": 4}
+        )
+        assert contexts[-1].num_slices == 2
+        assert contexts[-1].label_selector == expected_list
+
+    # chips_per_vm override (8 chips/VM on v6e 4x4 -> 2 workers/slice, 4 workers -> 2 slices).
+    ctrl_chips_override = _make_controller(
+        num_workers=4,
+        use_tpu=True,
+        topology="4x4",
+        accelerator_type="TPU-V6E",
+        chips_per_vm=8,
+    )
+    ctrl_chips_override._start_worker_group(
+        num_workers=4, resources_per_worker={"CPU": 1, "TPU": 8}
+    )
+    assert contexts[-1].num_slices == 2
 
 
 if __name__ == "__main__":

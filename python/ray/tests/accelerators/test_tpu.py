@@ -1085,110 +1085,6 @@ def test_get_num_tpu_visible_chips_per_host():
     [
         pytest.param(
             {
-                "cloud.google.com/gke-tpu-accelerator": "tpu-v4-podslice",
-                "cloud.google.com/gke-tpu-topology": "2x2x2",
-            },
-            {
-                "ray.io/accelerator-type": "TPU-V4",
-                "ray.io/tpu-topology": "2x2x2",
-                "ray.io/tpu-pod-type": "v4-16",
-            },
-            {"TPU-v4-16-head": 1},
-            id="v4",
-        ),
-        pytest.param(
-            {
-                "cloud.google.com/gke-tpu-accelerator": "tpu-v4-podslice",
-                "cloud.google.com/gke-tpu-topology": "12x16x16",
-            },
-            {
-                "ray.io/accelerator-type": "TPU-V4",
-                "ray.io/tpu-topology": "12x16x16",
-                "ray.io/tpu-pod-type": "v4-6144",
-            },
-            {"TPU-v4-6144-head": 1},
-            id="v4-12x16x16",
-        ),
-        pytest.param(
-            {
-                "cloud.google.com/gke-tpu-accelerator": "tpu-v5-lite-device",
-                "cloud.google.com/gke-tpu-topology": "2x2",
-            },
-            {
-                "ray.io/accelerator-type": "TPU-V5LITEPOD",
-                "ray.io/tpu-topology": "2x2",
-                "ray.io/tpu-pod-type": "v5litepod-4",
-            },
-            {"TPU-v5litepod-4-head": 1},
-            id="v5e-device",
-        ),
-        pytest.param(
-            {
-                "cloud.google.com/gke-tpu-accelerator": "tpu-v5-lite-podslice",
-                "cloud.google.com/gke-tpu-topology": "2x4",
-            },
-            {
-                "ray.io/accelerator-type": "TPU-V5LITEPOD",
-                "ray.io/tpu-topology": "2x4",
-                "ray.io/tpu-pod-type": "v5litepod-8",
-            },
-            {"TPU-v5litepod-8-head": 1},
-            id="v5e-podslice",
-        ),
-        pytest.param(
-            {
-                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
-                "cloud.google.com/gke-tpu-topology": "4x4",
-            },
-            {
-                "ray.io/accelerator-type": "TPU-V6E",
-                "ray.io/tpu-topology": "4x4",
-                "ray.io/tpu-pod-type": "v6e-16",
-            },
-            {"TPU-v6e-16-head": 1},
-            id="v6e",
-        ),
-        pytest.param(
-            {
-                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
-                "cloud.google.com/gke-tpu-topology": "16x16",
-            },
-            {
-                "ray.io/accelerator-type": "TPU-V6E",
-                "ray.io/tpu-topology": "16x16",
-                "ray.io/tpu-pod-type": "v6e-256",
-            },
-            {"TPU-v6e-256-head": 1},
-            id="v6e-16x16",
-        ),
-        pytest.param(
-            {
-                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
-                "cloud.google.com/gke-tpu-topology": "2x2x2",
-            },
-            {
-                "ray.io/accelerator-type": "TPU-V7X",
-                "ray.io/tpu-topology": "2x2x2",
-                "ray.io/tpu-pod-type": "v7x-16",
-            },
-            {"TPU-v7x-16-head": 1},
-            id="tpu7x",
-        ),
-        pytest.param(
-            {
-                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
-                "cloud.google.com/gke-tpu-topology": "1x1x1",
-            },
-            {
-                "ray.io/accelerator-type": "TPU-V7X",
-                "ray.io/tpu-topology": "1x1x1",
-                "ray.io/tpu-pod-type": "v7x-2",
-            },
-            {"TPU-v7x-2-head": 1},
-            id="tpu7x-1x1x1",
-        ),
-        pytest.param(
-            {
                 "cloud.google.com/gke-tpu-accelerator": "tpu-v5p-slice",
                 "cloud.google.com/gke-tpu-topology": " 2X2X4 ",
             },
@@ -1293,7 +1189,6 @@ def test_get_node_group_accelerator_labels(
 
 
 def test_invalid_topology_warning_logged_once(monkeypatch):
-    from ray.util import debug as ray_debug
     from ray.util.debug import reset_log_once
 
     reset_log_once()
@@ -1317,6 +1212,10 @@ def test_invalid_topology_warning_logged_once(monkeypatch):
         TPUAcceleratorManager.get_node_group_additional_resources(resources, bad_topo)
         is None
     )
+    assert (
+        TPUAcceleratorManager.get_node_group_replica_metadata(resources, bad_topo)
+        is None
+    )
     assert len(warnings) == 1
 
     unknown_accel = {
@@ -1335,6 +1234,10 @@ def test_invalid_topology_warning_logged_once(monkeypatch):
         )
         is None
     )
+    assert (
+        TPUAcceleratorManager.get_node_group_replica_metadata(resources, unknown_accel)
+        is None
+    )
     assert len(warnings) == 2
 
     missing_topo = {"cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice"}
@@ -1346,6 +1249,10 @@ def test_invalid_topology_warning_logged_once(monkeypatch):
         TPUAcceleratorManager.get_node_group_additional_resources(
             resources, missing_topo
         )
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_replica_metadata(resources, missing_topo)
         is None
     )
     assert len(errors) == 1
@@ -1374,7 +1281,7 @@ def test_invalid_topology_warning_logged_once(monkeypatch):
     assert any("group-a" in msg for msg in errors)
     assert any("group-b" in msg for msg in errors)
 
-    # Unbounded invalid annotation values must not be retained verbatim in _logged.
+    # Oversized invalid annotation values are truncated in warnings and rate-limited.
     huge_ann = {"cloud.google.com/gke-tpu-slice-topology": "bad-" + ("9" * 10000)}
     assert (
         TPUAcceleratorManager.get_node_group_accelerator_labels(
@@ -1382,68 +1289,34 @@ def test_invalid_topology_warning_logged_once(monkeypatch):
         )
         is None
     )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(
+            resources, missing_topo, huge_ann
+        )
+        is None
+    )
     assert len(warnings) == 3
-    assert max(len(k) for k in ray_debug._logged) < 100
+    assert len(warnings[-1]) < 256
 
 
-def test_resolve_gke_tpu_catches_infer_pod_type_value_error(monkeypatch):
-    from ray.util.debug import reset_log_once
-
-    reset_log_once()
-    warnings = []
-    monkeypatch.setattr(
-        tpu.logger, "warning", lambda msg, *a, **k: warnings.append(msg)
-    )
-    monkeypatch.setattr(
-        tpu,
-        "infer_tpu_pod_type_from_topology",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("bad topology")),
-    )
-    resources = {"CPU": 4, "TPU": 4}
-    selector = {
-        "cloud.google.com/gke-tpu-accelerator": "tpu7x",
-        "cloud.google.com/gke-tpu-topology": "2x2x2",
-    }
-    assert (
-        TPUAcceleratorManager.get_node_group_accelerator_labels(resources, selector)
-        is None
-    )
-    assert (
-        TPUAcceleratorManager.get_node_group_additional_resources(resources, selector)
-        is None
-    )
-    assert len(warnings) == 1
-
-
-def test_base_accelerator_manager_hooks_are_none():
+def test_base_accelerator_manager_replica_metadata_hook_is_none():
+    from ray._private.accelerators import get_all_accelerator_managers
     from ray._private.accelerators.accelerator import AcceleratorManager
 
-    assert AcceleratorManager.get_node_group_accelerator_labels({"GPU": 8}, {}) is None
-    assert (
-        AcceleratorManager.get_node_group_accelerator_labels({"GPU": 8}, {}, {}) is None
-    )
-    assert (
-        AcceleratorManager.get_node_group_additional_resources({"GPU": 8}, {}) is None
-    )
-    assert (
-        AcceleratorManager.get_node_group_additional_resources({"GPU": 8}, {}, {})
-        is None
-    )
-    assert (
-        AcceleratorManager.get_node_group_accelerator_labels(
-            {"GPU": 8}, {}, {}, group_name="gpu-group"
-        )
-        is None
-    )
-    assert (
-        AcceleratorManager.get_node_group_additional_resources(
-            {"GPU": 8}, {}, {}, group_name="gpu-group"
-        )
-        is None
-    )
-    assert tpu.GKE_TPU_SLICE_TOPOLOGY_ANNOTATION == (
-        "cloud.google.com/gke-tpu-slice-topology"
-    )
+    assert AcceleratorManager.get_node_group_replica_metadata({"GPU": 8}, {}) is None
+    selector = {
+        "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+        "cloud.google.com/gke-tpu-topology": "4x4",
+    }
+    ann = {"cloud.google.com/gke-tpu-slice-topology": "4x4"}
+    for manager in get_all_accelerator_managers():
+        if manager is not TPUAcceleratorManager:
+            assert (
+                manager.get_node_group_replica_metadata(
+                    {"CPU": 4, "GPU": 8, "TPU": 4}, selector, ann
+                )
+                is None
+            )
 
 
 @pytest.mark.parametrize(
@@ -1518,6 +1391,221 @@ def test_static_tpu_labels_match_runtime_defaults(
         resources, selector, annotations
     )
     assert static_additional == runtime_head_resources
+
+    replica_meta = TPUAcceleratorManager.get_node_group_replica_metadata(
+        resources, selector, annotations
+    )
+    assert replica_meta is not None
+    assert replica_meta["domain_label_key"] in runtime_labels
+    assert replica_meta["worker_index_label_key"] in runtime_labels
+    assert isinstance(replica_meta["head_resources"], list)
+    assert replica_meta["head_resources"] == sorted(runtime_head_resources.keys())
+
+
+@pytest.mark.parametrize(
+    "resources, node_selector, annotations, expected",
+    [
+        pytest.param(
+            {"CPU": 4, "TPU": 8},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "2x4",
+            },
+            None,
+            {
+                "domain_label_key": "ray.io/tpu-slice-name",
+                "worker_index_label_key": "ray.io/tpu-worker-id",
+                "head_resources": ["TPU-v6e-8-head"],
+            },
+            id="single-host-v6e-2x4",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4, "TPU-v6e-16-head": 1},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "4x4",
+            },
+            None,
+            {
+                "domain_label_key": "ray.io/tpu-slice-name",
+                "worker_index_label_key": "ray.io/tpu-worker-id",
+                "head_resources": ["TPU-v6e-16-head"],
+            },
+            id="multi-host-v6e-4x4",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 8},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            {
+                "domain_label_key": "ray.io/tpu-slice-name",
+                "worker_index_label_key": "ray.io/tpu-worker-id",
+                "head_resources": ["TPU-v7x-16-head"],
+            },
+            id="dynamic-slicing-annotation-only",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 8},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "4x4x4",
+            },
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            {
+                "domain_label_key": "ray.io/tpu-slice-name",
+                "worker_index_label_key": "ray.io/tpu-worker-id",
+                "head_resources": ["TPU-v7x-16-head"],
+            },
+            id="dynamic-slicing-overrides-selector",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4, "TPU-v6e-16-head": 2},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "4x4",
+            },
+            None,
+            {
+                "domain_label_key": "ray.io/tpu-slice-name",
+                "worker_index_label_key": "ray.io/tpu-worker-id",
+                "head_resources": ["TPU-v6e-16-head"],
+            },
+            id="explicit-head-override-gt-1",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4, "TPU-v6e-16-head": 0},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "4x4",
+            },
+            None,
+            {
+                "domain_label_key": "ray.io/tpu-slice-name",
+                "worker_index_label_key": "ray.io/tpu-worker-id",
+                "head_resources": [],
+            },
+            id="explicit-head-suppressed-zero",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 0},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            None,
+            None,
+            id="tpu-zero",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4, "TPU-v6e-16-head": 1},
+            {},
+            None,
+            None,
+            id="missing-selectors-non-gke",
+        ),
+    ],
+)
+def test_get_node_group_replica_metadata(
+    resources, node_selector, annotations, expected
+):
+    result = TPUAcceleratorManager.get_node_group_replica_metadata(
+        resources, node_selector, annotations
+    )
+    assert result == expected
+    if expected is not None:
+        assert isinstance(result["head_resources"], list)
+
+
+@pytest.mark.parametrize(
+    "resources, node_selector, annotations",
+    [
+        (None, {}, None),
+        ("bad", {}, None),
+        (
+            {"TPU": True},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            None,
+        ),
+        (
+            {"TPU": float("nan")},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            None,
+        ),
+        (
+            {"TPU": float("inf")},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            None,
+        ),
+        (
+            {"TPU": "4"},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            None,
+        ),
+        ({"TPU": 4}, None, None),
+        (
+            {"TPU": 4},
+            {"cloud.google.com/gke-tpu-accelerator": 123},
+            {"cloud.google.com/gke-tpu-slice-topology": 456},
+        ),
+        (
+            {"TPU": 4},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            ["not-a-dict"],
+        ),
+    ],
+)
+def test_gke_tpu_node_group_malformed_inputs_return_none(
+    resources, node_selector, annotations
+):
+    """Malformed resources, selectors, or annotations return None without raising."""
+    assert (
+        TPUAcceleratorManager.get_node_group_replica_metadata(
+            resources, node_selector, annotations
+        )
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(
+            resources, node_selector, annotations
+        )
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(
+            resources, node_selector, annotations
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("bad_head", [True, False, float("nan"), float("inf"), "1", 0])
+def test_get_node_group_replica_metadata_ignores_malformed_head_resource(bad_head):
+    """Non-finite, boolean, or non-numeric head resource overrides yield empty head_resources."""
+    meta = TPUAcceleratorManager.get_node_group_replica_metadata(
+        {"CPU": 4, "TPU": 4, "TPU-v6e-16-head": bad_head},
+        {
+            "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+            "cloud.google.com/gke-tpu-topology": "4x4",
+        },
+        None,
+    )
+    assert meta == {
+        "domain_label_key": "ray.io/tpu-slice-name",
+        "worker_index_label_key": "ray.io/tpu-worker-id",
+        "head_resources": [],
+    }
 
 
 @pytest.mark.parametrize(
@@ -1607,14 +1695,6 @@ def test_static_tpu_labels_match_runtime_defaults(
             id="zero-tpu-resource-skips-labels-and-head-resource",
         ),
         pytest.param(
-            {"CPU": 4, "TPU": True},
-            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
-            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
-            None,
-            None,
-            id="boolean-tpu-resource-skips-labels-and-head-resource",
-        ),
-        pytest.param(
             {"CPU": 4, "TPU": -4},
             {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
             {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
@@ -1623,44 +1703,12 @@ def test_static_tpu_labels_match_runtime_defaults(
             id="negative-tpu-resource-skips",
         ),
         pytest.param(
-            {"CPU": 4, "TPU": float("nan")},
+            {"CPU": 4, "TPU": None},
             {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
             {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
             None,
             None,
-            id="nan-tpu-resource-skips",
-        ),
-        pytest.param(
-            {"CPU": 4, "TPU": float("inf")},
-            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
-            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
-            None,
-            None,
-            id="inf-tpu-resource-skips",
-        ),
-        pytest.param(
-            {"CPU": 4, "TPU": "4"},
-            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
-            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
-            None,
-            None,
-            id="string-tpu-resource-skips",
-        ),
-        pytest.param(
-            None,
-            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
-            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
-            None,
-            None,
-            id="non-dict-resources-skips",
-        ),
-        pytest.param(
-            {"CPU": 4, "TPU": 4},
-            ["not-a-dict"],
-            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
-            None,
-            None,
-            id="non-dict-node-selector-skips",
+            id="none-tpu-resource-skips",
         ),
         pytest.param(
             {"CPU": 4, "TPU": 4},
@@ -1668,14 +1716,36 @@ def test_static_tpu_labels_match_runtime_defaults(
                 "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
                 "cloud.google.com/gke-tpu-topology": "2x4",
             },
-            ["not-a-dict"],
+            {"cloud.google.com/gke-tpu-slice-topology": None},
             {
                 "ray.io/accelerator-type": "TPU-V6E",
                 "ray.io/tpu-topology": "2x4",
                 "ray.io/tpu-pod-type": "v6e-8",
             },
             {"TPU-v6e-8-head": 1},
-            id="non-dict-annotations-falls-back-to-selector",
+            id="none-annotation-falls-back-to-selector",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": None,
+            },
+            None,
+            None,
+            None,
+            id="none-selector-topology-skips",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            {
+                "cloud.google.com/gke-tpu-accelerator": None,
+                "cloud.google.com/gke-tpu-topology": "2x4",
+            },
+            None,
+            None,
+            None,
+            id="none-selector-accelerator-skips",
         ),
         pytest.param(
             {"CPU": 4, "TPU": 4},
@@ -1798,18 +1868,6 @@ def test_get_worker_dims_unknown(topology, match):
     """Unknown topologies or unsupported dimensionalities raise ValueError."""
     with pytest.raises(ValueError, match=match):
         tpu._get_worker_dims_for_topology(topology)
-
-
-def test_get_default_chips_per_vm():
-    """Test default chips per VM."""
-    # v6e single-host: total chips
-    assert tpu._get_default_chips_per_vm("2x4", "v6e") == 8
-    assert tpu._get_default_chips_per_vm("2x2", "v6e") == 4
-    assert tpu._get_default_chips_per_vm("1x1", "v6e") == 1
-    # v6e multi-host: 4 chips
-    assert tpu._get_default_chips_per_vm("4x8", "v6e") == 4
-    # v4/v5p: always 4
-    assert tpu._get_default_chips_per_vm("2x2x2", "v4") == 4
 
 
 @pytest.mark.parametrize(

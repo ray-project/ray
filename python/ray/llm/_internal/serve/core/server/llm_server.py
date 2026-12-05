@@ -872,6 +872,7 @@ class LLMServer(LLMServerProtocol):
         # deployment_options
         ray_actor_options = deployment_options.get("ray_actor_options", {})
 
+        assert engine_config is not None
         if not engine_config.accelerator.requires_deferred_placement_group:
             replica_actor_resources = {
                 "CPU": ray_actor_options.get("num_cpus", 1),
@@ -886,6 +887,20 @@ class LLMServer(LLMServerProtocol):
             pg_bundles = _merge_replica_actor_and_child_actor_bundles(
                 engine_config.placement_bundles, replica_actor_resources
             )
+            (
+                pg_bundles,
+                resolved_selector,
+            ) = engine_config.accelerator.prepare_deployment_placement_group(
+                pg_bundles,
+                accelerator_type_str=llm_config.accelerator_type,
+                user_label_selector=deployment_options.get(
+                    "placement_group_bundle_label_selector"
+                ),
+            )
+            if resolved_selector is not None:
+                deployment_options[
+                    "placement_group_bundle_label_selector"
+                ] = resolved_selector
 
             deployment_options.update(
                 {
@@ -893,6 +908,13 @@ class LLMServer(LLMServerProtocol):
                     "placement_group_strategy": engine_config.placement_strategy,
                 }
             )
+        else:
+            # Deferred PG creation (for example, multi-host TPU SlicePlacementGroup)
+            # omits placement_group_bundles from Serve deployment options. Strip
+            # placement_group_bundle_label_selector so DeploymentSchema and
+            # ReplicaConfig do not reject an orphaned selector; VLLMEngineConfig
+            # forwards the selector from llm_config.deployment_config at runtime.
+            deployment_options.pop("placement_group_bundle_label_selector", None)
 
         # Handle env vars from runtime_env
         default_runtime_env = ray.get_runtime_context().runtime_env

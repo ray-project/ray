@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import ray
 from ray._common.constants import HEAD_NODE_RESOURCE_NAME
@@ -15,7 +15,11 @@ from ray.train.v2._internal.execution.controller.placement_group_cleaner import 
 
 if TYPE_CHECKING:
     from ray.train.v2._internal.execution.context import TrainRunContext
-    from ray.train.v2._internal.execution.worker_group import WorkerGroup
+    from ray.train.v2._internal.execution.worker_group import (
+        PlacementGroupHandle,
+        WorkerGroup,
+    )
+    from ray.util.placement_group import PlacementGroup
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +52,9 @@ class PlacementGroupCleanerCallback(ControllerCallback, WorkerGroupCallback):
             self._stop_timeout = max(
                 2.0, self._check_interval_s * 2 + self._get_actor_timeout_s
             )
-        self._cleaner: Optional[PlacementGroupCleaner] = None
+        self._cleaner: Optional[Any] = None
         self._controller_actor_id: Optional[str] = None
+        self._registered_pg_ids: Optional[List[Any]] = None
 
     def after_controller_start(self, train_run_context: "TrainRunContext"):
         """Launch the detached PlacementGroupCleaner actor and start monitoring."""
@@ -84,22 +89,19 @@ class PlacementGroupCleanerCallback(ControllerCallback, WorkerGroupCallback):
 
         self._cleaner.start_monitoring.remote()
 
-    def after_worker_group_start(self, worker_group: "WorkerGroup"):
-        """Register the worker group's placement group with the cleaner.
-
-        This is called after a worker group is successfully started.
-        """
+    def _register_placement_groups(self, pgs: List["PlacementGroup"]) -> None:
         if not self._cleaner or not self._controller_actor_id:
             logger.warning(
                 "PlacementGroupCleaner not available. "
                 "Placement groups may not be cleaned up if controller exits ungracefully."
             )
             return
-        worker_group_state = worker_group.get_worker_group_state()
-        placement_group = worker_group_state.placement_group_handle.placement_group
+        pg_ids = [pg.id for pg in pgs]
+        if pg_ids == self._registered_pg_ids:
+            return
 
         try:
-            ray.get(self._cleaner.register_placement_group.remote(placement_group))
+            ray.get(self._cleaner.register_placement_group.remote(pgs))
         except Exception as e:
             logger.warning(
                 f"Failed to register placement group with cleaner: {e}. "
@@ -107,8 +109,25 @@ class PlacementGroupCleanerCallback(ControllerCallback, WorkerGroupCallback):
             )
             return
 
+        self._registered_pg_ids = pg_ids
         logger.debug(
-            f"Registered placement group {placement_group.id} with PlacementGroupCleaner."
+            f"Registered {len(pgs)} placement group(s) with PlacementGroupCleaner."
+        )
+
+    def after_placement_group_created(
+        self, placement_group_handle: "PlacementGroupHandle"
+    ):
+        """Register placement groups with the cleaner before waiting for readiness."""
+        self._register_placement_groups(placement_group_handle.placement_groups)
+
+    def after_worker_group_start(self, worker_group: "WorkerGroup"):
+        """Register the worker group's placement group with the cleaner.
+
+        Idempotent if already registered in ``after_placement_group_created``.
+        """
+        worker_group_state = worker_group.get_worker_group_state()
+        self._register_placement_groups(
+            worker_group_state.placement_group_handle.placement_groups
         )
 
     async def before_controller_shutdown(self):
