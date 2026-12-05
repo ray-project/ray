@@ -73,6 +73,7 @@ from ray.core.generated.autoscaler_pb2 import (
     NodeStatus,
     ResourceRequestByCount,
 )
+from ray.core.generated.common_pb2 import PlacementStrategy
 from ray.core.generated.instance_manager_pb2 import (
     Instance,
     InstanceUpdateEvent,
@@ -4049,6 +4050,7 @@ class TestReconcilerMultiHost:
                         idle_timeout_s=10.0,
                         resources={"CPU": 4, "TPU": 4},
                         replica_config=WorkerReplicaConfig(2, slice_k, wid_k),
+                        runtime_label_keys=(slice_k, wid_k),
                     ),
                 },
                 max_num_nodes=5,
@@ -4270,8 +4272,8 @@ class TestReconcilerMultiHost:
 
     def test_multihost_healed_labeled_replica_reconciler_seam(self):
         """End-to-end Reconciler + KubeRayProvider + Scheduler seam: a healed labeled
-        replica retaining a 24h TERMINATED sibling stays schedulable for 4-host
-        demand at max=4 and scales down cleanly once idle."""
+        replica retaining a 24h TERMINATED sibling stays schedulable for a 4-host
+        STRICT_PACK gang at max=4 and scales down cleanly once idle."""
         sk, wk = "ray.io/tpu-slice-name", "ray.io/tpu-worker-id"
         tpu_cfg = NodeTypeConfig(
             name="tpu",
@@ -4279,6 +4281,7 @@ class TestReconcilerMultiHost:
             min_worker_nodes=0,
             max_worker_nodes=4,
             idle_timeout_s=1.0,
+            runtime_label_keys=(sk, wk),
             replica_config=WorkerReplicaConfig(4, sk, wk),
         )
         live = ["h-0", "h-1", "h-2", "h-healed"]
@@ -4329,9 +4332,15 @@ class TestReconcilerMultiHost:
             )
 
         busy_rs = _rs()
-        busy_rs.pending_resource_requests.append(_pending({"TPU": 4.0}, 4))
+        bs = busy_rs.pending_gang_resource_requests.add().bundle_selectors.add()
+        for _ in range(4):
+            bs.resource_requests.add().CopyFrom(ResourceRequestUtil.make({"TPU": 4.0}))
+        bs.locality_requirement.locality_constraint.label_name = sk
+        bs.locality_requirement.locality_constraint.placement_strategy = (
+            PlacementStrategy.STRICT_PACK
+        )
         res = env.tick(sched=sched, rs=busy_rs)
-        assert res.infeasible_resource_requests == [] and env.wg()["replicas"] == 1
+        assert res.infeasible_gang_resource_requests == [] and env.wg()["replicas"] == 1
 
         env.tick(sched=sched, rs=_rs(idle_ms=5_000))
         assert all(env.insts()[nm].status == S_STOP_REQ for nm in live)
