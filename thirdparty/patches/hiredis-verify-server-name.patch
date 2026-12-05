@@ -1,0 +1,14 @@
+diff --git a/ssl.c b/ssl.c
+--- ssl.c
++++ ssl.c
+@@ -437,6 +437,10 @@ int redisInitiateSSLWithContext(redisContext *c, redisSSLContext *redis_ssl_ctx)
+             __redisSetError(c, REDIS_ERR_OTHER, "Failed to set server_name/SNI");
+             goto error;
+         }
++        if (!SSL_set1_host(ssl, redis_ssl_ctx->server_name)) {
++            __redisSetError(c, REDIS_ERR_OTHER, "Failed to set certificate hostname");
++            goto error;
++        }
+     }
+ 
+     if (redisSSLConnect(c, ssl) != REDIS_OK) {

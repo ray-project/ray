@@ -198,6 +198,8 @@ class RedisStoreClient : public StoreClient {
   /// \param name This client's field in the watermark hash. Each client of a
   /// gcs_server needs its own.
   void EnableWriteWatermark(const std::string &name);
+  /// Stop background renewal on the owning IO thread or after IO has stopped.
+  void StopAuthRenewal() { primary_context_->StopAuthRenewal(); }
 
  private:
   /// \class RedisScanner
@@ -337,6 +339,7 @@ class RedisStoreClient : public StoreClient {
   absl::flat_hash_map<RedisConcurrencyKey, std::queue<std::function<void()>>>
       pending_redis_request_by_key_ ABSL_GUARDED_BY(mu_);
   FRIEND_TEST(RedisStoreClientTest, Random);
+  friend class RedisAuthRenewalTest;
 };
 
 /**
