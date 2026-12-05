@@ -20,6 +20,7 @@ from ray.data._internal.logical.rules import (
     CommonSubExprElimination,
     ConfigureMapTaskMemoryUsingOutputSize,
     DeriveListFilesPushdown,
+    DerivePredicates,
     EliminateAggregateShuffle,
     EnsureLocalAggregateReadsWholePartitions,
     ExtractEquiJoinKeys,
@@ -41,6 +42,9 @@ _LOGICAL_RULESET = Ruleset(
         ExtractEquiJoinKeys,
         LimitPushdownRule,
         ProjectionPushdown,
+        # Rewrites derived predicates into plain comparisons before
+        # PredicatePushdown lowers them into the datasources.
+        DerivePredicates,
         PredicatePushdown,
         CombineShuffles,
         CombineDownloads,
