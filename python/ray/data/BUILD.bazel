@@ -1313,6 +1313,20 @@ py_test(
 )
 
 py_test(
+    name = "test_derived_predicates",
+    size = "medium",
+    srcs = ["tests/test_derived_predicates.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_predicate_pushdown",
     size = "medium",
     srcs = ["tests/test_predicate_pushdown.py"],
@@ -2424,7 +2438,7 @@ py_test(
 py_test(
     name = "test_zarrv2",
     size = "medium",
-    srcs = ["tests/datasource/test_zarrv2.py"],
+    srcs = ["tests/test_zarrv2.py"],
     tags = [
         "exclusive",
         "team:data",
