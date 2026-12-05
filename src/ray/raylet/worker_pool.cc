@@ -878,17 +878,25 @@ Status WorkerPool::RegisterWorker(const std::shared_ptr<WorkerInterface> &worker
   std::unique_ptr<ProcessInterface> process = std::make_unique<Process>(pid);
   worker->SetProcess(std::move(process));
 #if !defined(_WIN32)
-  // Save the worker's actual PGID at registration for safe cleanup later.
-  // If setpgrp() succeeded in the child, pgid will equal pid; otherwise it will be the
-  // parent's PGID. We save whatever the OS reports and will validate again at cleanup.
-  pid_t pgid = -1;
-  errno = 0;
-  pgid = getpgid(pid);
-  if (pgid != -1) {
-    worker->SetSavedProcessGroupId(pgid);
-  } else {
-    RAY_LOG(WARNING) << "getpgid(" << pid
-                     << ") failed at registration: " << strerror(errno);
+  if (RayConfig::instance().process_group_cleanup_enabled()) {
+    // Save the worker's actual PGID at registration for safe cleanup later.
+    // Only save if the worker is its own process group leader (pgid == pid), so cleanup
+    // never signals the raylet's, fork server's, or runtime_env_agent's process group.
+    pid_t pgid = -1;
+    errno = 0;
+    pgid = getpgid(pid);
+    if (pgid != -1) {
+      if (pgid == pid) {
+        worker->SetSavedProcessGroupId(pgid);
+      } else {
+        RAY_LOG(WARNING) << "Worker " << pid << " pgid (" << pgid
+                         << ") != pid; skipping SetSavedProcessGroupId to avoid "
+                         << "signaling parent process group.";
+      }
+    } else {
+      RAY_LOG(WARNING) << "getpgid(" << pid
+                       << ") failed at registration: " << strerror(errno);
+    }
   }
 #endif
 
@@ -1581,8 +1589,10 @@ void WorkerPool::PrestartWorkers(const LeaseSpecification &lease_spec,
   }
 
   auto &state = GetStateForLanguage(lease_spec.GetLanguage());
-  // The number of available workers that can be used for this lease spec.
-  int num_usable_workers = state.idle.size();
+  // The number of available workers that can be used for this lease spec, including
+  // prestarts whose runtime env is still being created.
+  int64_t num_usable_workers =
+      static_cast<int64_t>(state.idle.size()) + state.num_prestarts_pending_runtime_env;
   for (auto &entry : state.worker_processes) {
     num_usable_workers += entry.second.is_pending_registration ? 1 : 0;
   }
@@ -1612,7 +1622,9 @@ void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
       continue;
     }
 
-    // Prestart worker with runtime env.
+    // Prestart worker with runtime env. Count it until the agent replies, so that
+    // PrestartWorkers doesn't prestart it again for the next lease request.
+    GetStateForLanguage(lease_spec.GetLanguage()).num_prestarts_pending_runtime_env++;
     GetOrCreateRuntimeEnv(
         lease_spec.SerializedRuntimeEnv(),
         lease_spec.RuntimeEnvConfig(),
@@ -1620,6 +1632,8 @@ void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
         [this, lease_spec = lease_spec](bool successful,
                                         const std::string &serialized_runtime_env_context,
                                         const std::string &setup_error_message) {
+          GetStateForLanguage(lease_spec.GetLanguage())
+              .num_prestarts_pending_runtime_env--;
           if (!successful) {
             RAY_LOG(ERROR) << "Fails to create or get runtime env "
                            << setup_error_message;

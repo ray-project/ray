@@ -4,15 +4,26 @@
 these drive it directly against local Parquet fixtures. No Ray cluster needed.
 """
 
+import operator
+import tempfile
 import time
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 from pyarrow.fs import LocalFileSystem
 
-from ray.data._internal.datasource_v2.formats.parquet.footer_reader import FooterReader
+from ray.data._internal.datasource_v2.common.file_pruners import (
+    PartitionPredicatePruner,
+)
+from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
+    FooterReader,
+)
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
+from ray.data._internal.planner.plan_expression.expression_evaluator import eval_expr
+from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 
 
@@ -46,6 +57,202 @@ def _rg_can_fully_match(reader, metadata, rg_idx=0):
     """Run the fully-match guard the way ``_read_and_chunk`` does."""
     row_group = metadata.row_group(rg_idx)
     return reader._rg_can_fully_match(row_group, _filter_leaves(reader, metadata))
+
+
+def test_partition_parser_is_reused_by_concurrent_footer_reads(tmp_path, monkeypatch):
+    normalizations = []
+    normalize = Partitioning._normalize_base_dir
+
+    def track_normalization(scheme):
+        normalizations.append(scheme.base_dir)
+        normalize(scheme)
+
+    monkeypatch.setattr(Partitioning, "_normalize_base_dir", track_normalization)
+    table = pa.table({"id": [1], "year": [2024]})
+    files = []
+    for name in ["root.parquet", "year=2024/a.parquet", "year=2024/b.parquet"]:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        files.append(FileInfo(*_write(path, table, row_group_size=1)))
+    reader = _reader(
+        filter_expr=col("year") == 2024,
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
+        logical_schema=table.schema,
+    )
+    assert normalizations == [str(tmp_path)]
+    with reader.pool as pool:
+        chunks = list(pool.map(reader._read_and_chunk, files))
+    assert [chunk.file for chunk in chunks] == files
+    assert all(len(chunk.row_groups) == 1 for chunk in chunks)
+    assert all(chunk.row_groups[0].fully_matched for chunk in chunks)
+    assert normalizations == [str(tmp_path)]
+
+
+@pytest.mark.parametrize("coalesce_bytes", [0, 1 << 20])
+def test_partition_filter_root_survivor_counts_are_not_file_counts(
+    tmp_path, coalesce_bytes
+):
+    root = tmp_path / "root.parquet"
+    table = pa.table({"id": list(range(100)), "year": ["2024"] + ["2023"] * 99})
+    path, size = _write(root, table, row_group_size=100)
+    scheme = Partitioning(PartitionStyle.HIVE, field_names=["year"])
+    pruner = PartitionPredicatePruner(
+        scheme, col("year") == "2024", schema=table.schema, keep_unknown=True
+    )
+    assert pruner.should_include(path)
+    chunks = _reader(
+        partitioning=scheme,
+        partition_pruner=pruner,
+        coalesce_bytes=coalesce_bytes,
+    )._read_and_chunk(FileInfo(path, size))
+    assert sum(group.num_rows for group in chunks.row_groups) == 100
+    assert not any(group.fully_matched for group in chunks.row_groups)
+
+
+@pytest.mark.parametrize("physical_year", ["2023", "2024"])
+def test_path_value_overrides_physical_statistics_and_preserves_exact_counts(
+    tmp_path, physical_year
+):
+    path = tmp_path / "year=2024" / "data.parquet"
+    path.parent.mkdir()
+    table = pa.table({"id": list(range(40)), "year": [physical_year] * 40})
+    path, size = _write(path, table, row_group_size=20)
+    scheme = Partitioning(PartitionStyle.HIVE, field_names=["year"])
+    pruner = PartitionPredicatePruner(
+        scheme, col("year") == "2024", schema=table.schema, keep_unknown=True
+    )
+    reader = _reader(partitioning=scheme, partition_pruner=pruner)
+    chunks = reader._read_and_chunk(FileInfo(path, size))
+    assert len(chunks.row_groups) == 2
+    assert all(group.fully_matched for group in chunks.row_groups)
+    assert sum(group.num_rows for group in chunks.row_groups) == 40
+
+
+def test_partition_filter_keeps_physical_statistics_pruning(tmp_path):
+    path = tmp_path / "year=2024" / "data.parquet"
+    path.parent.mkdir()
+    table = pa.table({"id": list(range(100))})
+    path, size = _write(path, table, row_group_size=25)
+    schema = table.schema.append(pa.field("year", pa.string()))
+    scheme = Partitioning(PartitionStyle.HIVE, field_names=["year"])
+    pruner = PartitionPredicatePruner(
+        scheme, col("year") == "2024", schema=schema, keep_unknown=True
+    )
+    chunks = _reader(
+        filter_expr=col("id") >= 50, partitioning=scheme, partition_pruner=pruner
+    )._read_and_chunk(FileInfo(path, size))
+    assert [group.unit_ids for group in chunks.row_groups] == [(2,), (3,)]
+    assert all(group.fully_matched for group in chunks.row_groups)
+
+
+def test_unsampled_partition_column_does_not_use_overridden_statistics(tmp_path):
+    path = tmp_path / "year=2024" / "data.parquet"
+    path.parent.mkdir()
+    path, size = _write(
+        path, pa.table({"id": [1, 2], "year": ["2023", "2023"]}), row_group_size=1
+    )
+    chunks = _reader(
+        filter_expr=col("year") == "2024",
+        partitioning=Partitioning(PartitionStyle.HIVE),
+    )._read_and_chunk(FileInfo(path, size))
+    assert len(chunks.row_groups) == 2
+    assert not any(group.fully_matched for group in chunks.row_groups)
+
+
+def test_root_physical_condition_can_still_prove_exact_survivors(tmp_path):
+    table = pa.table({"id": list(range(40)), "year": ["2024"] * 40})
+    path, size = _write(tmp_path / "root.parquet", table, row_group_size=20)
+    scheme = Partitioning(PartitionStyle.HIVE, field_names=["year"])
+    pruner = PartitionPredicatePruner(
+        scheme, col("year") == "2024", schema=table.schema, keep_unknown=True
+    )
+    chunks = _reader(partition_pruner=pruner)._read_and_chunk(FileInfo(path, size))
+    assert len(chunks.row_groups) == 2
+    assert all(group.fully_matched for group in chunks.row_groups)
+
+
+def test_root_statistics_with_different_logical_type_remain_unknown(tmp_path):
+    table = pa.table({"id": [1, 2], "year": ["2024", "2024"]})
+    path, size = _write(tmp_path / "root.parquet", table, row_group_size=1)
+    schema = pa.schema([("id", pa.int64()), ("year", pa.int64())])
+    scheme = Partitioning(PartitionStyle.HIVE, field_names=["year"])
+    pruner = PartitionPredicatePruner(
+        scheme, col("year") == 2024, schema=schema, keep_unknown=True
+    )
+    chunks = _reader(partition_pruner=pruner)._read_and_chunk(FileInfo(path, size))
+    assert len(chunks.row_groups) == 2
+    assert not any(group.fully_matched for group in chunks.row_groups)
+
+
+def test_footer_partition_conversion_error_has_path_and_cause(tmp_path):
+    path = tmp_path / "year=invalid" / "data.parquet"
+    path.parent.mkdir()
+    table = pa.table({"id": [1], "year": [2024]})
+    pq.write_table(table, path)
+    pruner = PartitionPredicatePruner(
+        Partitioning(PartitionStyle.HIVE),
+        col("year") == 2024,
+        schema=table.schema,
+        keep_unknown=True,
+    )
+    reader = _reader(partition_pruner=pruner)
+    with pytest.raises(pa.ArrowInvalid) as error:
+        reader._filter_for_file(str(path), pq.ParquetFile(path).metadata.schema)
+    assert str(path) in str(error.value)
+    assert isinstance(error.value.__cause__, pa.ArrowInvalid)
+
+
+def test_declared_schema_cast_prevents_raw_statistics_pruning(tmp_path):
+    table = pa.table({"year": pa.array([2.50000001], type=pa.float64())})
+    path, size = _write(tmp_path / "root.parquet", table, row_group_size=1)
+    chunks = _reader(
+        filter_expr=col("year") == 2.5,
+        logical_schema=pa.schema([("year", pa.float32())]),
+    )._read_and_chunk(FileInfo(path, size))
+    assert len(chunks.row_groups) == 1
+    assert not chunks.row_groups[0].fully_matched
+
+
+_INT_TYPES = [pa.int8(), pa.int16(), pa.int32(), pa.int64()]
+
+
+@settings(
+    max_examples=200,
+    derandomize=True,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    operation=st.sampled_from([operator.add, operator.sub, operator.mul]),
+    stored=st.sampled_from(_INT_TYPES),
+    read=st.sampled_from(_INT_TYPES + [None]),
+    value=st.integers(-100, 100),
+    matches=st.booleans(),
+)
+# int8 100 * 100 wraps to 16, but a read that widens ``x`` to int64 gives 10000.
+@example(
+    operation=operator.mul, stored=pa.int8(), read=pa.int64(), value=100, matches=True
+)
+def test_arithmetic_prunes_only_files_stored_at_the_read_types(
+    tmp_path, operation, stored, read, value, matches
+):
+    """An arithmetic filter drops a row group only when the read drops its rows."""
+    table = pa.table({"x": pa.array([value], stored)})
+    path, size = _write(
+        Path(tempfile.mkdtemp(dir=tmp_path)) / "data.parquet", table, row_group_size=1
+    )
+    read_schema = pa.schema([("x", read)]) if read is not None else None
+    expression = operation(col("x"), col("x"))
+    read_table = table if read_schema is None else table.cast(read_schema)
+    answer = eval_expr(expr=expression, block=read_table)[0].as_py()
+
+    chunks = _reader(
+        filter_expr=expression == (answer if matches else answer + 1),
+        read_schema=read_schema,
+    )._read_and_chunk(FileInfo(path, size))
+
+    # Only a file stored at the read's types is pruned on arithmetic.
+    assert (len(chunks.row_groups) == 0) == (not matches and read == stored)
 
 
 class _FakeStatistics:
@@ -148,8 +355,15 @@ class TestReadAndChunk:
         def total(c):
             return sum(rg.size_bytes for rg in c.row_groups)
 
+        def peak(c):
+            return sum(rg.peak_decoded_memory_bytes for rg in c.row_groups)
+
+        # Each projection sizes only its own column; its peak also carries the
+        # file's I/O.
         assert total(ids) + total(pads) == total(full)
-        assert 0 < total(ids) < total(full)
+        assert 0 < peak(ids) < peak(full)
+        assert 0 < peak(pads) < peak(full)
+        assert peak(full) < peak(ids) + peak(pads)
         assert [rg.num_rows for rg in ids.row_groups] == [
             rg.num_rows for rg in full.row_groups
         ]
@@ -324,7 +538,7 @@ class TestNullsAreNeverExactSurvivors:
             row_group_size=4,
         )
         reader = _reader(filter_expr=col("id") >= 30)
-        reader.filter_columns = {"id", "not_in_this_file"}
+        reader.filter_columns = ["id", "not_in_this_file"]
         metadata = pq.ParquetFile(path).metadata
 
         assert not _has_filter_nulls(reader, metadata)
@@ -581,47 +795,53 @@ class TestMissingFilterColumnsSkipPruning:
         assert not any(rg.fully_matched for rg in chunks.row_groups)
 
 
-class TestReadLeafIndices:
-    def test_none_when_no_projection(self, four_row_groups):
-        path, _ = four_row_groups
-        row_group = pq.ParquetFile(path).metadata.row_group(0)
+class TestSizingLeaves:
+    """Which leaves a read task decodes, as ``_file_sizing`` resolves them per file."""
 
-        # ``None`` signals "all columns" so callers can take the cheap path.
-        assert _reader()._read_leaf_indices(row_group) is None
+    @staticmethod
+    def _sizing(reader, path, size):
+        fragment = reader.file_format.make_fragment(path, filesystem=reader.filesystem)
+        metadata = pq.ParquetFile(path).metadata
+        return reader._file_sizing(
+            file=FileInfo(path, size),
+            fragment=fragment,
+            metadata=metadata,
+        )
+
+    @staticmethod
+    def _paths(sizing, indices):
+        return [sizing.columns[j].path for j in indices]
+
+    # A projection naming a column this file predates, under schema evolution,
+    # would size the row group at zero bytes and let the packer fill a bin
+    # without bound, so it falls back to every column -- an over-count.
+    @pytest.mark.parametrize("projection", [None, ["absent"]])
+    def test_every_leaf_without_a_projection_match(self, four_row_groups, projection):
+        path, size = four_row_groups
+
+        sizing = self._sizing(_reader(projected_cols=projection), path, size)
+
+        assert sizing.leaf_indices == list(range(len(sizing.columns)))
 
     def test_selects_only_projected_leaves(self, four_row_groups):
-        path, _ = four_row_groups
-        row_group = pq.ParquetFile(path).metadata.row_group(0)
+        path, size = four_row_groups
 
-        indices = _reader(projected_cols=["id"])._read_leaf_indices(row_group)
+        sizing = self._sizing(_reader(projected_cols=["id"]), path, size)
 
-        assert indices is not None
-        paths = [row_group.column(j).path_in_schema for j in indices]
-        assert paths == ["id"]
+        assert self._paths(sizing, sizing.leaf_indices) == ["id"]
 
-    def test_includes_filter_leaves_outside_the_projection(self, four_row_groups):
+    def test_filter_leaves_outside_the_projection_are_read_first(self, four_row_groups):
         # The scanner is handed the projection alone but still decodes ``pad`` to
-        # evaluate the filter, so ``pad``'s bytes belong in the row group's size.
-        path, _ = four_row_groups
-        row_group = pq.ParquetFile(path).metadata.row_group(0)
+        # evaluate the filter, before the projection's columns, so ``pad``'s
+        # bytes belong in the row group's size and ``pad`` is read first.
+        path, size = four_row_groups
 
-        indices = _reader(
-            projected_cols=["id"], filter_expr=col("pad") != "y"
-        )._read_leaf_indices(row_group)
+        sizing = self._sizing(
+            _reader(projected_cols=["id"], filter_expr=col("pad") != "y"), path, size
+        )
 
-        assert indices is not None
-        paths = [row_group.column(j).path_in_schema for j in indices]
-        assert sorted(paths) == ["id", "pad"]
-
-    def test_none_when_projection_matches_no_leaf(self, four_row_groups):
-        # Reachable under schema evolution: the projection names a column this
-        # file predates. Empty indices would size the row group at zero bytes and
-        # let the packer fill a bin without bound, so it falls back to "all
-        # columns" -- an over-count, which only makes read tasks smaller.
-        path, _ = four_row_groups
-        row_group = pq.ParquetFile(path).metadata.row_group(0)
-
-        assert _reader(projected_cols=["absent"])._read_leaf_indices(row_group) is None
+        paths = [self._paths(sizing, leaves) for leaves in sizing.column_leaves]
+        assert paths == [["pad"], ["id"]]
 
     def test_projection_matching_no_leaf_sizes_all_columns(self, four_row_groups):
         path, size = four_row_groups
@@ -643,14 +863,21 @@ class TestReadLeafIndices:
                 "other": [9] * 4,
             }
         )
-        path, _ = _write(tmp_path / "nested.parquet", table, row_group_size=2)
-        row_group = pq.ParquetFile(path).metadata.row_group(0)
+        path, size = _write(tmp_path / "nested.parquet", table, row_group_size=2)
 
-        indices = _reader(projected_cols=["outer"])._read_leaf_indices(row_group)
+        sizing = self._sizing(_reader(projected_cols=["outer"]), path, size)
 
-        assert indices is not None
-        paths = [row_group.column(j).path_in_schema for j in indices]
-        assert paths == ["outer.a", "outer.b"]
+        assert self._paths(sizing, sizing.leaf_indices) == ["outer.a", "outer.b"]
+
+    def test_a_missing_column_is_not_a_dotted_one(self, tmp_path):
+        """A filter on ``sepal``, which this file lacks, isn't its ``sepal.length``."""
+        table = pa.table({"sepal.length": [1.0, 2.0, 3.0, 4.0]})
+        path, size = _write(tmp_path / "dotted.parquet", table, row_group_size=2)
+        reader = _reader(projected_cols=["sepal.length"], filter_expr=col("sepal") > 0)
+
+        sizing = self._sizing(reader, path, size)
+
+        assert sizing.column_leaves == [[0]]
 
 
 class TestReadFootersBatching:
@@ -689,10 +916,10 @@ class TestReadFootersBatching:
         # pyrefly: ignore[not-callable]
         assert list(_reader().read_footers([], result_batch_size=1)) == []
 
-    def test_preserve_order_yields_in_listing_order(self, three_files, monkeypatch):
+    def test_yields_in_listing_order(self, three_files, monkeypatch):
         # Enough concurrency for every read to be in flight at once, and delays
         # that shrink with position, so completion order is the reverse of the
-        # listing order and the default path could not yield listing order by luck.
+        # listing order and yielding in completion order would be caught.
         reader = FooterReader(
             filesystem=LocalFileSystem(), io_concurrency=len(three_files)
         )
@@ -702,15 +929,15 @@ class TestReadFootersBatching:
             for i, file in enumerate(three_files)
         }
 
-        def delayed_read_and_chunk(file):
+        def delayed_read_and_chunk(file, partition_values):
             time.sleep(delay_by_path[file.path])
-            return read_and_chunk(file)
+            return read_and_chunk(file, partition_values)
 
         monkeypatch.setattr(reader, "_read_and_chunk", delayed_read_and_chunk)
 
         batches = list(
             reader.read_footers(  # pyrefly: ignore[not-callable]
-                three_files, result_batch_size=1, preserve_order=True
+                three_files, result_batch_size=1
             )
         )
 

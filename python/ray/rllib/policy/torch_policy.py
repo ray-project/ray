@@ -19,7 +19,6 @@ from typing import (
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 import ray
 from ray.rllib.models.catalog import ModelCatalog
@@ -29,7 +28,7 @@ from ray.rllib.models.torch.torch_modelv2 import TorchModelV2
 from ray.rllib.policy.policy import Policy, PolicyState
 from ray.rllib.policy.rnn_sequencing import pad_batch_to_sequences_of_same_size
 from ray.rllib.policy.sample_batch import SampleBatch
-from ray.rllib.utils import NullContextManager, force_list
+from ray.rllib.utils import NullContextManager, force_list, tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.error import ERR_MSG_TORCH_POLICY_CANNOT_SAVE_MODEL
 from ray.rllib.utils.framework import try_import_torch

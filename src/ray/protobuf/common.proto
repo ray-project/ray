@@ -282,6 +282,9 @@ enum ErrorType {
   // reconstruction) and produced a different number of objects than the
   // first successful attempt, indicating non-deterministic generator output.
   STREAMING_GENERATOR_REPLAY_INCONSISTENT = 34;
+  // The object cannot be reconstructed because an argument or return value of the
+  // task that created it uses RDT.
+  OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY = 35;
 }
 
 // The user error information.
@@ -784,6 +787,9 @@ message TaskArg {
   // The tensor transport to use for this object. If not specified, then use the
   // default object store.
   optional string tensor_transport = 6;
+  // True if this task consumes the object, which was created with consume_once.
+  // Only set on pass-by-ref arguments; cleared if the argument is inlined.
+  bool is_move = 7;
 }
 
 message ReturnObject {
