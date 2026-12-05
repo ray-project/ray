@@ -689,6 +689,15 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         pass
 
     @override
+    def available_task_inputs(
+        self, lineage_task_id: LineageTaskId
+    ) -> Optional[RefBundle]:
+        # A running task holds its input until it finishes.
+        for task_index, task in self._data_tasks.items():
+            if task.lineage_task_id == lineage_task_id:
+                return self._metrics._running_tasks[task_index].inputs
+        return None
+
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
         self._output_queue.add(bundle, **self._output_add_kwargs(task_index))
         self._metrics.on_output_queued(bundle)
@@ -723,6 +732,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             Callable[[RefBundle, int, Optional[Exception]], None]
         ] = None,
         task_resource_request: Optional[Dict[str, float]] = None,
+        actor_id: Optional[str] = None,
     ):
         """Submit a new data-handling task."""
         # TODO(hchen):
@@ -935,6 +945,7 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             operator_name=self.name,
             lineage_task_id=lineage_task_id,
             reconstruction_plan_ids=reconstruction_plan_ids,
+            actor_id=actor_id,
         )
         self._metrics.on_task_submitted(
             task_index, inputs, task_id=data_task.get_task_id()
