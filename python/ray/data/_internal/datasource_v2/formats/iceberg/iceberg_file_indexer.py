@@ -213,10 +213,19 @@ class IcebergFileIndexer(FileIndexer):
         the reader; stopping listing early from Iceberg's per-file row counts
         is a follow-up. The other arguments don't apply and are ignored.
         """
+        from pyiceberg.schema import index_by_id
+
         scan = self._data_scan(predicate)
         decoded = self._decoded_projection(scan, predicate, projected_columns)
-        # ``None`` sizes whole files.
-        field_ids = None if decoded is None else {f.field_id for f in decoded.fields}
+        # ``column_sizes`` has entries only for primitive columns, so a struct,
+        # list or map is sized by the columns under it. ``None`` sizes whole files.
+        field_ids = None
+        if decoded is not None:
+            field_ids = {
+                field_id
+                for field_id, nested in index_by_id(decoded).items()
+                if nested.field_type.is_primitive
+            }
         planned_on_server = self._planning_server() is not None
         tasks: List["FileScanTask"] = []
         for task in scan.plan_files():
