@@ -2902,7 +2902,12 @@ def subslice_placement_group(
 
 def _wait_tpu_vfio_on_host(timeout_s: float) -> None:
     """Remote helper: wait for kernel VFIO release on the assigned TPU bundle."""
-    wait_for_tpu_vfio_ready(timeout_s=timeout_s)
+    still_busy = wait_for_tpu_vfio_ready(timeout_s=timeout_s)
+    if still_busy:
+        raise TimeoutError(
+            f"Timed out after {timeout_s:.2f}s waiting for TPU VFIO devices "
+            f"to be released: {still_busy}."
+        )
 
 
 _WAIT_TPU_VFIO_REMOTE_FN: Optional[Any] = None
@@ -2934,10 +2939,14 @@ class SliceActorGroup:
             used to create the initial gang (if ``actors`` is omitted) and to
             recreate the gang on :meth:`restart`.
         actors: Optional pre-created actor handles to wrap.
+        slice_index: Optional zero-based slice index when ``slice_pg`` is a
+            :class:`SlicePlacementGroup`. When set, :meth:`wait_for_vfio_ready`
+            scopes bundle probes to that slice only (useful when running
+            independent actor gangs on separate slices of a multi-slice
+            placement group); ``actor_factory`` must target the same slice.
+            ``None`` (default) keeps all-slice fate-sharing.
         vfio_ready_timeout_s: Timeout in seconds passed to
             ``wait_for_tpu_vfio_ready()`` on each bundle during :meth:`restart`.
-        health_check_fn: Optional callable ``(actor) -> ObjectRef`` used by
-            :meth:`check_health`. Defaults to calling ``actor.__ray_ready__.remote()``.
     """
 
     def __init__(
@@ -2950,8 +2959,8 @@ class SliceActorGroup:
         ] = None,
         *,
         actors: Optional[Sequence[Any]] = None,
+        slice_index: Optional[int] = None,
         vfio_ready_timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
-        health_check_fn: Optional[Callable[[Any], "ray.ObjectRef"]] = None,
     ):
         if not isinstance(slice_pg, (SlicePlacementGroup, SubslicePlacementGroup)):
             raise TypeError(
@@ -2962,12 +2971,23 @@ class SliceActorGroup:
             raise ValueError(
                 "Either actor_factory or actors must be provided to SliceActorGroup."
             )
+        if slice_index is not None:
+            if isinstance(slice_pg, SubslicePlacementGroup):
+                raise ValueError(
+                    "slice_index is not supported for SubslicePlacementGroup."
+                )
+            if not (0 <= slice_index < slice_pg.num_slices):
+                raise ValueError(
+                    f"slice_index {slice_index} is out of range for "
+                    f"{slice_pg.num_slices} slice(s)."
+                )
         self._slice_pg = slice_pg
         self._actor_factory = actor_factory
+        self._slice_index = slice_index
         self._vfio_ready_timeout_s = vfio_ready_timeout_s
-        self._health_check_fn = health_check_fn
         self._restart_count = 0
         self._closed = False
+        self._killed_actors: List[Any] = []
         if actors is not None:
             self._actors: List[Any] = list(actors)
         else:
@@ -3000,7 +3020,12 @@ class SliceActorGroup:
             )
             if not pgs or any(pg is None for pg in pgs):
                 raise RuntimeError("Underlying SlicePlacementGroup has been shut down.")
-            for s in range(self._slice_pg.num_slices):
+            slice_indices = (
+                [self._slice_index]
+                if self._slice_index is not None
+                else range(self._slice_pg.num_slices)
+            )
+            for s in slice_indices:
                 pg = pgs[s] if self._slice_pg._pg_per_slice else pgs[0]
                 base = (
                     0
@@ -3035,6 +3060,11 @@ class SliceActorGroup:
         """Force-kill all actors in the gang with ``no_restart=True``."""
         actors = self._actors
         self._actors = []
+        if actors:
+            # Retain handles until the next non-empty kill so Python GC does
+            # not trigger out-of-scope graceful destruction ahead of the async
+            # force-kill RPC.
+            self._killed_actors = actors
         for actor in actors:
             try:
                 ray.kill(actor, no_restart=True)
@@ -3064,103 +3094,26 @@ class SliceActorGroup:
         )
         wait_task = _get_wait_tpu_vfio_remote_fn()
         refs = []
-        for pg, bundle_idx, tpu_qty in self._bundle_targets():
-            opts: Dict[str, Any] = {
-                "scheduling_strategy": PlacementGroupSchedulingStrategy(
-                    placement_group=pg,
-                    placement_group_bundle_index=bundle_idx,
-                ),
-            }
-            if tpu_qty > 0:
-                opts["resources"] = {"TPU": tpu_qty}
-            refs.append(wait_task.options(**opts).remote(resolved_timeout))
-        if refs:
-            ray.get(refs, timeout=resolved_timeout + 15.0)
-
-    def check_health(self, timeout_s: float = 5.0) -> List[int]:
-        """Probe every actor in the gang and return indices of failed actors.
-
-        Args:
-            timeout_s: Maximum time in seconds to wait for health check
-                responses from all actors.
-
-        Returns:
-            Sorted list of actor indices that failed or timed out.
-        """
-        if not self._actors:
-            return []
-        refs: List[Tuple[int, Any]] = []
-        failed: List[int] = []
-        for idx, actor in enumerate(self._actors):
-            try:
-                if self._health_check_fn is not None:
-                    ref = self._health_check_fn(actor)
-                else:
-                    ref = actor.__ray_ready__.remote()
-                refs.append((idx, ref))
-            except Exception:
-                failed.append(idx)
-
-        if not refs:
-            return failed
-
-        ref_list = [r for _, r in refs]
-        _, not_ready = ray.wait(ref_list, num_returns=len(ref_list), timeout=timeout_s)
-        not_ready_set = set(not_ready)
-        for idx, ref in refs:
-            if ref in not_ready_set:
-                failed.append(idx)
-                continue
-            try:
-                ray.get(ref)
-            except Exception:
-                failed.append(idx)
-        return sorted(set(failed))
-
-    def wait_for_failure(
-        self,
-        *,
-        poll_interval_s: float = 1.0,
-        timeout_s: Optional[float] = None,
-        check_timeout_s: float = 5.0,
-    ) -> List[int]:
-        """Block until at least one actor fails or ``timeout_s`` elapses.
-
-        Args:
-            poll_interval_s: Seconds to sleep between health check polls.
-            timeout_s: Optional overall timeout in seconds. If ``None``, polls
-                indefinitely until a failure is detected.
-            check_timeout_s: Maximum timeout in seconds for each individual
-                :meth:`check_health` call (clamped to remaining time when
-                ``timeout_s`` is set).
-
-        Returns:
-            Sorted list of failed actor indices, or an empty list if
-            ``timeout_s`` elapses or the group has no actors.
-        """
-        if self._closed or not self._actors:
-            return []
-        deadline = None if timeout_s is None else time.monotonic() + timeout_s
-        while True:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return []
-                probe_timeout = min(check_timeout_s, remaining)
-            else:
-                probe_timeout = check_timeout_s
-            failed = self.check_health(timeout_s=probe_timeout)
-            if failed:
-                return failed
-            if self._closed or not self._actors:
-                return []
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return []
-                time.sleep(min(poll_interval_s, remaining))
-            else:
-                time.sleep(poll_interval_s)
+        try:
+            for pg, bundle_idx, tpu_qty in self._bundle_targets():
+                opts: Dict[str, Any] = {
+                    "scheduling_strategy": PlacementGroupSchedulingStrategy(
+                        placement_group=pg,
+                        placement_group_bundle_index=bundle_idx,
+                    ),
+                }
+                if tpu_qty > 0:
+                    opts["resources"] = {"TPU": tpu_qty}
+                refs.append(wait_task.options(**opts).remote(resolved_timeout))
+            if refs:
+                ray.get(refs, timeout=max(0.0, resolved_timeout) + 15.0)
+        except BaseException:
+            for ref in refs:
+                try:
+                    ray.cancel(ref, force=True)
+                except Exception:
+                    pass
+            raise
 
     def restart(self, *, vfio_ready_timeout_s: Optional[float] = None) -> List[Any]:
         """Tear down all actors, wait for VFIO release on every bundle, and recreate.
@@ -3192,13 +3145,14 @@ class SliceActorGroup:
         max_restarts: int = 1,
         vfio_ready_timeout_s: Optional[float] = None,
     ) -> Any:
-        """Execute ``fn(self.actors)``; on actor failure, restart the gang and retry.
+        """Execute ``fn(self.actors)``; on gang failure, restart and retry.
 
         Args:
             fn: Callable taking the current list of actor handles and returning
                 the step or job result.
             max_restarts: Maximum number of gang restarts to attempt on
-                :class:`ray.exceptions.RayActorError` before re-raising.
+                :class:`ray.exceptions.RayError` before tearing down the gang
+                and re-raising.
             vfio_ready_timeout_s: Optional timeout in seconds passed to
                 :meth:`restart`.
 
@@ -3213,12 +3167,13 @@ class SliceActorGroup:
         while True:
             try:
                 return fn(self.actors)
-            except ray.exceptions.RayActorError:
+            except ray.exceptions.RayError:
                 if attempts >= max_restarts:
+                    self.kill_all()
                     raise
                 attempts += 1
                 logger.warning(
-                    "Gang actor failure detected (attempt %d/%d); "
+                    "Gang failure detected (attempt %d/%d); "
                     "restarting SliceActorGroup.",
                     attempts,
                     max_restarts,

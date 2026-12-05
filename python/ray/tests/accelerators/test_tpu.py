@@ -305,7 +305,7 @@ def test_wait_for_tpu_vfio_ready_polls_busy_and_closes_fds(vfio_sysfs, monkeypat
         patch("os.close", side_effect=closed_fds.append),
         patch.object(tpu.time, "sleep", side_effect=sleep_calls.append),
     ):
-        tpu.wait_for_tpu_vfio_ready(timeout_s=5.0)
+        assert tpu.wait_for_tpu_vfio_ready(timeout_s=5.0) == []
 
     assert opened_paths == [
         "/dev/vfio/6",
@@ -318,7 +318,7 @@ def test_wait_for_tpu_vfio_ready_polls_busy_and_closes_fds(vfio_sysfs, monkeypat
 
 
 def test_wait_for_tpu_vfio_ready_timeout_warns(vfio_sysfs, propagate_logs, caplog):
-    """Logs a warning and returns cleanly when EBUSY persists past timeout_s."""
+    """Logs a warning and returns still-busy paths when EBUSY persists past timeout_s."""
     clock = [100.0]
 
     with (
@@ -330,8 +330,9 @@ def test_wait_for_tpu_vfio_ready_timeout_warns(vfio_sysfs, propagate_logs, caplo
             side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt),
         ),
     ):
-        tpu.wait_for_tpu_vfio_ready(timeout_s=0.12, visible_devices="5")
+        still_busy = tpu.wait_for_tpu_vfio_ready(timeout_s=0.12, visible_devices="5")
 
+    assert still_busy == ["/dev/vfio/2"]
     assert (
         "Timed out after 0.12s waiting for TPU VFIO devices to be released: ['/dev/vfio/2']."
         in caplog.text
