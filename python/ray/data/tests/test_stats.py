@@ -1478,18 +1478,18 @@ def test_dataset__repr__(ray_start_regular_shared, restore_data_context):
         "            num_active_actors: Z,\n"
         "            num_idle_actors: Z,\n"
         "            pool_utilization: Z,\n"
-        "            num_tasks_in_flight: Z,\n"
-        "            obj_store_mem_internal_inqueue_blocks: Z,\n"
-        "            obj_store_mem_internal_outqueue_blocks: Z,\n"
-        "            obj_store_mem_freed: N,\n"
-        "            obj_store_mem_spilled: Z,\n"
-        "            obj_store_mem_used: A,\n"
-        "            bytes_remote_inputs_read: Z,\n"
-        "            num_remote_blocks_read: Z,\n"
-        "            cpu_usage: Z,\n"
-        "            gpu_usage: Z,\n"
-        "            memory_usage: Z,\n"
-        "            ray_remote_args: {'num_cpus': N, 'scheduling_strategy': 'SPREAD'},\n"  # noqa: E501
+            "            num_tasks_in_flight: Z,\n"
+            "            obj_store_mem_internal_inqueue_blocks: Z,\n"
+            "            obj_store_mem_internal_outqueue_blocks: Z,\n"
+            "            obj_store_mem_freed: N,\n"
+            "            obj_store_mem_spilled: Z,\n"
+            "            obj_store_mem_used: A,\n"
+            "            bytes_remote_inputs_read: Z,\n"
+            "            num_remote_blocks_read: Z,\n"
+            "            cpu_usage: Z,\n"
+            "            gpu_usage: Z,\n"
+            "            memory_usage: Z,\n"
+            "            ray_remote_args: {'num_cpus': N, 'scheduling_strategy': 'SPREAD'},\n"  # noqa: E501
         "         },\n"
         "         operators_stats=[\n"
         "            OperatorStatsSummary(\n"
@@ -1623,7 +1623,11 @@ def test_dataset_stats_zip(ray_start_regular_shared):
     assert "Zip" in op.operator_name
 
 
-def test_dataset_stats_sort(ray_start_regular_shared):
+def test_dataset_stats_sort(ray_start_regular_shared, restore_data_context):
+    # The disk-based sort shuffle (the default) plans sort as map -> reduce,
+    # with no sampling stage; the three-operator chain asserted below
+    # describes the object-store shuffle's plan.
+    restore_data_context.use_disk_based_hash_shuffle = False
     ds = ray.data.range(1000, override_num_blocks=10)
     ds = ds.sort("id")
     mds = ds.materialize()
