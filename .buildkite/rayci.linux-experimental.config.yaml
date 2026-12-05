@@ -40,8 +40,7 @@ builder_queues:
 runner_queues:
   default: runner_small_experimental_queue_pr
   small: runner_small_experimental_queue_pr
-  # TEMPORARY(#68830): production PR queue (v6.58.3), the control for a diagnostic build.
-  medium: runner_queue_medium_pr
+  medium: runner_medium_experimental_queue_pr
   large: runner_large_experimental_queue_pr
   gpu: gpu_experimental_runner_queue_pr
   gpu-large: gpu_large_experimental_runner_queue_pr
