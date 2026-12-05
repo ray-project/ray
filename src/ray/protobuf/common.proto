@@ -282,6 +282,9 @@ enum ErrorType {
   // reconstruction) and produced a different number of objects than the
   // first successful attempt, indicating non-deterministic generator output.
   STREAMING_GENERATOR_REPLAY_INCONSISTENT = 34;
+  // The object cannot be reconstructed because an argument or return value of the
+  // task that created it uses RDT.
+  OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY = 35;
 }
 
 // The user error information.

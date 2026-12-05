@@ -436,6 +436,10 @@ DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED = env_bool(
     "RAY_DATA_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED", False
 )
 
+DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED = env_bool(
+    "RAY_DATA_READ_TASK_MEMORY_ESTIMATE_ENABLED", True
+)
+
 DEFAULT_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S = env_integer(
     "RAY_DATA_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S", 300
 )
@@ -743,8 +747,9 @@ class DataContext:
             ``ray.data.read_webdataset()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
-        small_shuffle_chunk_size: Target uncompressed size in bytes of the row-group
-            runs that ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
+        small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
+            to Arrow, of the row-group runs that
+            ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
             Contiguous row groups are coalesced up to this size; a single row group
             larger than it is shuffled on its own.
         enable_tensor_extension_casting: Whether to automatically cast NumPy ndarray
@@ -1060,6 +1065,10 @@ class DataContext:
             otherwise, the system launches map tasks and actors with no logical
             ``memory``. Enabling this flag can avoid OOMs when you specify ``memory``
             for some APIs but not others. Defaults to ``False``.
+        read_task_memory_estimate_enabled: If ``True``, a DataSource V2 read task
+            whose input carries a memory estimate, such as a Parquet read's
+            estimated decode peak, requests it as its logical ``memory``, unless
+            you specified ``memory`` for the read. Defaults to ``True``.
         enable_ray_data_reconstruction: Whether Ray Data reconstructs lost objects
             itself rather than relying on Ray Core lineage reconstruction.
             This parameter should only be set using the job config. Explicitly setting
@@ -1196,6 +1205,12 @@ class DataContext:
     min_parallelism: int = DEFAULT_MIN_PARALLELISM
     read_op_min_num_blocks: int = DEFAULT_READ_OP_MIN_NUM_BLOCKS
     use_datasource_v2: bool = DEFAULT_USE_DATASOURCE_V2
+    # Temporary: routes ``read_delta()`` through DataSourceV2 while the Delta
+    # reader lands. Deleted when V2 becomes the default for Delta.
+    _use_delta_datasource_v2: bool = False
+    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
+    # Iceberg DSv2 [7/15], which makes V2 the default.
+    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(
@@ -1309,6 +1324,8 @@ class DataContext:
     default_map_logical_memory_enabled: bool = (
         DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED
     )
+
+    read_task_memory_estimate_enabled: bool = DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED
 
     _enable_ray_data_reconstruction: Optional[bool] = None
 
