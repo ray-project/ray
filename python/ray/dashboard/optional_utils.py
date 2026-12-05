@@ -258,7 +258,12 @@ def init_ray_and_catch_exceptions() -> Callable:
             self: Union[DashboardAgentModule, DashboardHeadModule], *args, **kwargs
         ):
             try:
-                init_ray(self)
+                # init_ray() blocks inside ray.init() and waits on a threading
+                # lock that the startup path may hold, so it must not run on the
+                # dashboard event loop: one in-flight connect would freeze every
+                # other route, /healthz and the event-loop monitor included.
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(None, init_ray, self)
                 return await f(self, *args, **kwargs)
             except Exception as e:
                 logger.exception(f"Unexpected error in handler: {e}")

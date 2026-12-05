@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import shutil
@@ -919,6 +920,45 @@ def test_init_ray_serializes_concurrent_connections(monkeypatch):
         list(pool.map(lambda _: optional_utils.init_ray(module), range(2)))
 
     assert state["init_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_request_decorator_does_not_block_event_loop_on_connect(monkeypatch):
+    """A request that connects to Ray must not freeze the event loop.
+
+    `init_ray()` blocks inside `ray.init()` and waits on a threading lock the
+    startup path holds, so the decorator has to run it in an executor; calling
+    it inline stalled every other route, `/healthz` and the event-loop monitor.
+    """
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    monkeypatch.setattr(optional_utils.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(optional_utils.ray, "init", lambda **kwargs: time.sleep(0.2))
+    monkeypatch.setattr(optional_utils.ray, "shutdown", lambda: None)
+
+    ticks = []
+
+    async def heartbeat():
+        for _ in range(5):
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.02)
+
+    @optional_utils.init_ray_and_catch_exceptions()
+    async def handler(self):
+        return "ok"
+
+    module = SimpleNamespace(gcs_address="gcs://127.0.0.1:6379")
+    # Start the heartbeat first and let it tick, then run the request handler
+    # that connects. A synchronous init_ray() would freeze the loop and leave a
+    # ~0.2 s gap between consecutive ticks.
+    beat = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0.05)
+    result = await handler(module)
+    await beat
+
+    assert result == "ok"
+    gaps = [b - a for a, b in zip(ticks, ticks[1:])]
+    assert max(gaps) < 0.15, gaps
 
 
 if __name__ == "__main__":
