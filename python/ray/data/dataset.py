@@ -95,6 +95,7 @@ from ray.data._internal.logical.operators import (
     Write,
     Zip,
 )
+from ray.data._internal.logical.operators.from_operators import AbstractFrom
 from ray.data._internal.pandas_block import PandasBlockBuilder, PandasBlockSchema
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 from ray.data._internal.random_config import RandomSeedConfig, get_timestamp_seed
@@ -115,6 +116,7 @@ from ray.data._internal.util import (
     explain_plan,
     get_compute_strategy,
     merge_resources_to_ray_remote_args,
+    unify_schemas_with_validation,
 )
 from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.aggregate import (
@@ -132,6 +134,7 @@ from ray.data.block import (
     BlockAccessor,
     DataBatch,
     DataBatchColumn,
+    Schema as BlockSchema,
     T,
     U,
     UserDefinedFunction,
@@ -8076,6 +8079,10 @@ class Dataset:
 
         bundle: RefBundle = copy._execute()
         blocks_with_metadata = bundle.blocks
+        schema = _reconcile_schema_with_logical_plan(
+            bundle.schema,
+            copy._logical_plan.dag,
+        )
 
         # TODO(hchen): Here we generate the same number of blocks as
         # the original Dataset. Because the old code path does this, and
@@ -8086,7 +8093,7 @@ class Dataset:
             RefBundle(
                 blocks=[block_with_metadata],
                 owns_blocks=False,
-                schema=bundle.schema,
+                schema=schema,
             )
             for block_with_metadata in blocks_with_metadata
         ]
@@ -9005,6 +9012,51 @@ def _block_to_arrow(block: Block):
     return block.to_arrow()
 
 
+def _reconcile_schema_with_logical_plan(
+    runtime_schema: Optional[BlockSchema],
+    dag: "LogicalOperator",
+) -> Optional[BlockSchema]:
+    """Preserve compatible logical schema information in runtime metadata.
+
+    When schema enforcement is disabled, execution may retain the first
+    observed block schema instead of the unified logical schema.
+    """
+    import pyarrow as pa
+
+    if not isinstance(runtime_schema, pa.Schema):
+        return runtime_schema
+
+    # Only reconcile plans with known metadata-only schema inference.
+    # Inferring schemas for other operators during consumption may
+    # introduce additional datasource I/O or UDF invocations.
+    if not all(
+        isinstance(op, (AbstractFrom, InputData, Project, Filter))
+        for op in dag.post_order_iter()
+    ):
+        return runtime_schema
+
+    try:
+        logical_schema = dag.infer_schema()
+    except (pa.ArrowTypeError, pa.ArrowInvalid):
+        # Logical inference may fail for heterogeneous blocks that
+        # remain consumable with schema enforcement disabled.
+        return runtime_schema
+
+    if not isinstance(logical_schema, pa.Schema):
+        return runtime_schema
+
+    if runtime_schema == logical_schema:
+        return runtime_schema
+
+    if sorted(runtime_schema.names) != sorted(logical_schema.names):
+        return runtime_schema
+
+    try:
+        return unify_schemas_with_validation([runtime_schema, logical_schema])
+    except (pa.ArrowTypeError, pa.ArrowInvalid):
+        return runtime_schema
+
+
 class _CacheMetadataIterator(OutputIterator):
     """Wrap a bundle iterator and write metadata back to the dataset cache.
 
@@ -9041,6 +9093,7 @@ class _CacheMetadataIterator(OutputIterator):
             )
 
             dag = self._dataset._logical_plan.dag
+            schema = _reconcile_schema_with_logical_plan(schema, dag)
             self._dataset._cache.set_num_rows(dag, self._num_rows)
             self._dataset._cache.set_size_bytes(dag, self._size_bytes)
             if schema:

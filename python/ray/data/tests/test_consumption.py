@@ -135,6 +135,123 @@ def test_schema_cached(ray_start_regular):
     )
 
 
+@pytest.mark.parametrize("prefetch_schema", [False, True])
+def test_schema_preserved_after_iteration(
+    ray_start_regular_shared,
+    restore_data_context,
+    prefetch_schema,
+):
+    ctx = ray.data.DataContext.get_current()
+    ctx.enforce_schemas = False
+    ctx.execution_options.preserve_order = True
+
+    tables = [
+        pa.table({"id": pa.array([1], type=pa.int32())}),
+        pa.table({"id": pa.array([2**40], type=pa.int64())}),
+    ]
+
+    ds = ray.data.from_arrow(tables)
+    expected_schema = pa.schema([("id", pa.int64())])
+
+    if prefetch_schema:
+        assert ds.schema().base_schema == expected_schema
+
+    rows = ds.take_all()
+
+    assert ds.schema().base_schema == expected_schema
+    assert sorted(row["id"] for row in rows) == [1, 2**40]
+
+
+def test_schema_preserved_after_materialize(
+    ray_start_regular_shared,
+    restore_data_context,
+):
+    ctx = ray.data.DataContext.get_current()
+    ctx.enforce_schemas = False
+    ctx.execution_options.preserve_order = True
+
+    ds = ray.data.from_arrow(
+        [
+            pa.table({"id": pa.array([1], type=pa.int32())}),
+            pa.table({"id": pa.array([2**40], type=pa.int64())}),
+        ]
+    )
+
+    materialized = ds.materialize()
+
+    assert materialized.schema().base_schema == pa.schema([("id", pa.int64())])
+    assert sorted(row["id"] for row in materialized.take_all()) == [1, 2**40]
+
+
+def test_schema_reconciliation_incompatible_types(
+    ray_start_regular_shared,
+    restore_data_context,
+):
+    ctx = ray.data.DataContext.get_current()
+    ctx.enforce_schemas = False
+    ctx.execution_options.preserve_order = True
+
+    ds = ray.data.from_arrow(
+        [
+            pa.table({"id": pa.array([1], type=pa.int64())}),
+            pa.table({"id": pa.array(["hello"], type=pa.string())}),
+        ]
+    )
+
+    # Reconciliation must not fail consumption when logical schema
+    # inference cannot unify the input block schemas.
+    assert ds.take_all() == [{"id": 1}, {"id": "hello"}]
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_schema_reconciliation_does_not_trigger_read_inference(
+    ray_start_regular_shared,
+    restore_data_context,
+    monkeypatch,
+    tmp_path,
+    materialize,
+):
+    import pyarrow.parquet as pq
+
+    from ray.data._internal.logical.operators.read_operator import (
+        ReadFiles,
+    )
+
+    ctx = ray.data.DataContext.get_current()
+    ctx.use_datasource_v2 = True
+
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": [1, 2, 3]}), path)
+
+    ds = ray.data.read_parquet(str(path))
+
+    assert isinstance(ds._logical_plan.dag, ReadFiles)
+
+    original_infer_schema = ReadFiles.infer_schema
+    inference_calls = []
+
+    def tracked_infer_schema(self):
+        inference_calls.append(self)
+        return original_infer_schema(self)
+
+    monkeypatch.setattr(
+        ReadFiles,
+        "infer_schema",
+        tracked_infer_schema,
+    )
+
+    if materialize:
+        ds = ds.materialize()
+
+    assert ds.take_all() == [
+        {"id": 1},
+        {"id": 2},
+        {"id": 3},
+    ]
+
+    assert not inference_calls
+
+
 def test_avoid_placement_group_capture(shutdown_only):
     ray.init(num_cpus=2)
 
