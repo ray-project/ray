@@ -8591,12 +8591,19 @@ class Dataset:
             self._current_executor.shutdown(force=True)
             self._current_executor = None
 
-    def _create_executor(
-        self, has_external_consumer: bool = True
-    ) -> "StreamingExecutor":
+    def _create_executor(self, has_external_consumer: bool) -> "StreamingExecutor":
         """Create a StreamingExecutor for this dataset.
 
         Increments _run_index and tags the executor with get_dataset_id().
+
+        Args:
+            has_external_consumer: Whether an external consumer (an iterator or
+                ``streaming_split``) pulls the output, rather than this dataset's
+                caller collecting every output bundle itself. No default: each
+                caller states which kind of execution it starts.
+
+        Returns:
+            The ``StreamingExecutor`` for this dataset.
 
         NOTE: Executor will be shutdown upon either of the 2 following conditions:
 
@@ -8782,7 +8789,7 @@ class Dataset:
                 self._current_executor = None
             return iter([cached_bundle]), self._cache.get_stats(), None
 
-        executor = self._create_executor()
+        executor = self._create_executor(has_external_consumer=True)
         bundle_iter = self._build_bundle_iterator(executor)
 
         # Force execution of the first bundle so executor.get_stats() is populated
