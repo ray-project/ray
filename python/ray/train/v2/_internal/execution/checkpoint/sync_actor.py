@@ -234,15 +234,18 @@ class SynchronizationActor:
         """A context manager that ensures the synchronization barrier is lifted
         after the block of code is executed.
         """
+        # Validate and register barrier entry before entering try/finally so
+        # validation errors or cancellations during setup do not decrement
+        # _counter or clear state for already-waiting ranks.
+        await self._setup_or_validate_collective_op(world_size)
+        if world_rank == 0:
+            self._reduced_data = data
+        if self._counter < self._world_size:
+            self._counter += 1
+        self._arrived_ranks.add(world_rank)
+        self._arrived_seq[world_rank] = collective_seq
+        self._relaxable_collective = relaxable
         try:
-            await self._setup_or_validate_collective_op(world_size)
-            if world_rank == 0:
-                self._reduced_data = data
-            if self._counter < self._world_size:
-                self._counter += 1
-            self._arrived_ranks.add(world_rank)
-            self._arrived_seq[world_rank] = collective_seq
-            self._relaxable_collective = relaxable
             yield
         finally:
             self._clear_states(world_rank)
