@@ -10,7 +10,6 @@ Constructed from `read_api.read_parquet` when
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
@@ -45,13 +44,14 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.util import (
+    MiB,
     RetryingPyFileSystem,
     _is_local_scheme,
     _normalize_paths_to_strings,
     call_with_retry,
     filesystem_for_sized_opens,
 )
-from ray.data.context import DEFAULT_TARGET_MAX_BLOCK_SIZE, DataContext
+from ray.data.context import DataContext
 from ray.data.datasource.partitioning import (
     Partitioning,
     PartitionStyle,
@@ -267,7 +267,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
     ) -> "OnlineBinPacker":
         # Listing rows carry per-row-group stats, so bin-pack them into read
         # units instead of size-estimating whole files.
-        return make_row_group_bin_packer(shuffle=self._shuffle, hints=hints)
+        return make_row_group_bin_packer(shuffle=self._shuffle)
 
     @override
     def resolve_partitioning(
@@ -419,9 +419,13 @@ class ParquetDatasourceV2(FileDataSourceV2):
         )
 
 
+# Estimated decoded bytes one read task is packed to. It is set apart from the
+# block size: tasks of one block were so short that their startup cost slowed reads.
+DEFAULT_BIN_PACKING_BYTES = 512 * MiB
+
+
 def make_row_group_bin_packer(
     shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]],
-    hints: Optional["PartitionHints"] = None,
 ) -> "OnlineBinPacker":
     """Bin packer for the per-row-group listing rows ``FooterFileIndexer`` emits.
 
@@ -429,7 +433,6 @@ def make_row_group_bin_packer(
 
     Args:
         shuffle: The read's shuffle setting.
-        hints: The read's sizing hints; ``max_bucket_size`` is the bin budget.
 
     Returns:
         The ``OnlineBinPacker``, configured from the environment.
@@ -439,14 +442,10 @@ def make_row_group_bin_packer(
     )
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
 
-    # Bins are budgeted on the estimated decoded size, so a read task's output
-    # stays near ``target_max_block_size``. Without a block target ``read_api``
-    # passes ``sys.maxsize``, one bin for every file, so that takes the default.
-    # ``RAY_DATA_PARQUET_BIN_PACKING_BYTES`` overrides the budget, in decoded bytes.
-    budget = hints.max_bucket_size if hints is not None else None
-    if not budget or budget >= sys.maxsize:
-        budget = DEFAULT_TARGET_MAX_BLOCK_SIZE
-    max_bin_bytes = env_integer("RAY_DATA_PARQUET_BIN_PACKING_BYTES", budget)
+    # Bins are budgeted on the estimated decoded size, whatever the block size.
+    max_bin_bytes = env_integer(
+        "RAY_DATA_PARQUET_BIN_PACKING_BYTES", DEFAULT_BIN_PACKING_BYTES
+    )
     max_shared_open_bins = env_integer(
         "RAY_DATA_PARQUET_BIN_PACKING_MAX_SHARED_OPEN_BINS", 16
     )

@@ -60,7 +60,13 @@ from ray.data._internal.stats import (
     get_or_create_stats_actor,
 )
 from ray.data._internal.util import MemoryProfiler
-from ray.data.block import BlockExecStats, BlockStats, CustomOpStats
+from ray.data.block import (
+    BlockAccessor,
+    BlockExecStats,
+    BlockStats,
+    BlockStatsOverride,
+    CustomOpStats,
+)
 from ray.data.context import DataContext, ShuffleStrategy
 from ray.data.datasource import Datasink
 from ray.data.tests.util import column_udf
@@ -289,6 +295,145 @@ def test_map_task_carries_custom_op_stats_to_block_metadata(ray_start_regular_sh
         for stats in m.metadata.task_exec_stats.custom_op_stats
     ]
     assert expected in reported_stats, reported_stats
+
+
+def test_block_stats_override_applies_to_its_block_only(ray_start_regular_shared):
+    """A BlockStatsOverride reaches only the block yielded right after it, stays
+    out of the per-task stats, and changes what the block reports in stats
+    without changing its physical metadata."""
+    task_stats = _ReadTaskStats(num_rows=2, num_columns=1)
+
+    def stand_in_then_plain(blocks, ctx, report_custom_op_stats):
+        report_custom_op_stats(task_stats)
+        for block in blocks:
+            report_custom_op_stats(BlockStatsOverride(num_rows=100, size_bytes=800))
+            yield block
+            yield block
+
+    transformer = MapTransformer(
+        [
+            BlockMapTransformFn(
+                stand_in_then_plain,
+                disable_block_shaping=True,
+                should_report_custom_op_stats=True,
+            )
+        ]
+    )
+    block = pa.table({"id": [0, 1]})
+    ctx = TaskContext(task_idx=0, op_name="test")
+    metas = [m.metadata for m in _drive_map_task_metadata(transformer, ctx, block)]
+
+    physical_size = BlockAccessor.for_block(block).size_bytes()
+    assert [
+        (
+            m.num_rows,
+            m.size_bytes,
+            m.to_stats().num_rows,
+            m.to_stats().size_bytes,
+            m.task_exec_stats.custom_op_stats,
+        )
+        for m in metas
+    ] == [
+        (2, physical_size, 100, 800, [task_stats]),
+        (2, physical_size, 2, physical_size, [task_stats]),
+    ]
+
+
+def _report_override_per_block(blocks, ctx, report_custom_op_stats):
+    for block in blocks:
+        report_custom_op_stats(BlockStatsOverride(num_rows=100))
+        yield block
+
+
+def _report_override_twice_per_block(blocks, ctx, report_custom_op_stats):
+    for block in blocks:
+        report_custom_op_stats(BlockStatsOverride(num_rows=100))
+        report_custom_op_stats(BlockStatsOverride(num_rows=100))
+        yield block
+
+
+def _report_override_after_blocks(blocks, ctx, report_custom_op_stats):
+    yield from blocks
+    report_custom_op_stats(BlockStatsOverride(num_rows=100))
+
+
+def _pass_through(blocks, ctx):
+    yield from blocks
+
+
+def _reporting_fn(fn, **kwargs):
+    return BlockMapTransformFn(fn, should_report_custom_op_stats=True, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "transform_fns,match",
+    [
+        pytest.param(
+            [_reporting_fn(_report_override_per_block)],
+            "only the last transform",
+            id="reporter_shapes_blocks",
+        ),
+        pytest.param(
+            [
+                _reporting_fn(_report_override_per_block, disable_block_shaping=True),
+                BlockMapTransformFn(_pass_through, disable_block_shaping=True),
+            ],
+            "only the last transform",
+            id="reporter_not_last",
+        ),
+        pytest.param(
+            [
+                _reporting_fn(
+                    _report_override_twice_per_block, disable_block_shaping=True
+                )
+            ],
+            "reported twice",
+            id="reported_twice_before_a_block",
+        ),
+        pytest.param(
+            [_reporting_fn(_report_override_after_blocks, disable_block_shaping=True)],
+            "after the task's last block",
+            id="reported_after_the_last_block",
+        ),
+    ],
+)
+def test_block_stats_override_that_cannot_be_placed_raises(
+    ray_start_regular_shared, transform_fns, match
+):
+    """An override must land on the block it describes, so one that can't (the
+    reporter's blocks can be split or merged before they leave the task, or
+    no single block follows it) raises instead of attaching elsewhere."""
+    ctx = TaskContext(task_idx=0, op_name="test")
+    with pytest.raises(RuntimeError, match=match):
+        _drive_map_task_metadata(
+            MapTransformer(transform_fns), ctx, pa.table({"id": [0, 1]})
+        )
+
+
+def test_block_stats_override_survives_map_retry(
+    ray_start_regular_shared, restore_data_context
+):
+    """A retry replays the transform and skips blocks an earlier attempt
+    yielded; each block still keeps the override reported for it."""
+    restore_data_context.retried_map_errors = True
+    restore_data_context.max_map_retries = 1
+    attempts = []
+
+    def fail_after_first_block(blocks, ctx, report_custom_op_stats):
+        attempts.append(None)
+        for block in blocks:
+            for num_rows in (100, 200):
+                report_custom_op_stats(BlockStatsOverride(num_rows=num_rows))
+                yield block
+                if len(attempts) == 1:
+                    raise ValueError("transient")
+
+    transformer = MapTransformer(
+        [_reporting_fn(fail_after_first_block, disable_block_shaping=True)]
+    )
+    ctx = TaskContext(task_idx=0, op_name="test")
+    metas = _drive_map_task_metadata(transformer, ctx, pa.table({"id": [0, 1]}))
+    assert [m.metadata.reported_num_rows for m in metas] == [100, 200]
 
 
 def test_custom_op_stats_survives_operator_fusion(ray_start_regular_shared):
@@ -1484,9 +1629,12 @@ def test_dataset_stats_sort(ray_start_regular_shared):
     mds = ds.materialize()
 
     stats_summary = mds.get_stats_summary()
-    # Shuffle v2 plans sort as three operators: sample -> map -> reduce. The
-    # sampling op forwards blocks unchanged and reports no block stats.
-    find_stats_summary_in_parents(stats_summary, "SortSample")
+    if not DataContext.get_current().use_disk_based_hash_shuffle:
+        # The object-store shuffle v2 plans sort as sample -> map -> reduce. The
+        # sampling op forwards blocks unchanged and reports no block stats. The
+        # disk shuffle has no sampling op: its regroup op computes the
+        # boundaries from the samples the map stage writes.
+        find_stats_summary_in_parents(stats_summary, "SortSample")
     for name in ("SortShuffleMap", "SortShuffleReduce"):
         summary = find_stats_summary_in_parents(stats_summary, name)
         assert_operator_count(summary, expected_count=1)
