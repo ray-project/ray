@@ -1190,19 +1190,27 @@ class TPUAcceleratorManager(AcceleratorManager):
     def get_num_workers_in_current_tpu_pod() -> Optional[int]:
         """Return the total number of workers in a TPU pod."""
         tpu_pod_type = TPUAcceleratorManager.get_current_node_tpu_pod_type()
-        chips_per_host = TPUAcceleratorManager.get_current_node_num_accelerators()
-        cores_per_chip = get_tpu_cores_per_chip(tpu_pod_type)  # Hard-coded map.
-        cores_per_host = chips_per_host * cores_per_chip
-        if tpu_pod_type and cores_per_host > 0:
-            num_cores = int(tpu_pod_type.split("-")[1])
-            num_workers = num_cores // cores_per_host
-            # If the chip count doesn't fill a full host, a sub-host is still treated as a host.
-            if num_cores % cores_per_host != 0:
-                num_workers += 1
-            return num_workers
-        else:
+        chips_per_host = (
+            TPUAcceleratorManager.get_current_node_num_accelerators()
+            // get_tpu_resource_per_chip()
+            if tpu_pod_type
+            else 0
+        )
+        if chips_per_host <= 0:
             logging.debug("Could not get num workers in TPU pod.")
             return None
+        if not normalize_tpu_accelerator_type(tpu_pod_type).startswith(
+            TPU_8_CHIPS_PER_HOST_TYPES
+        ):
+            chips_per_host = DEFAULT_TPU_NUM_CHIPS_PER_HOST
+        cores_per_chip = get_tpu_cores_per_chip(tpu_pod_type)  # Hard-coded map.
+        cores_per_host = chips_per_host * cores_per_chip
+        num_cores = int(tpu_pod_type.split("-")[1])
+        num_workers = num_cores // cores_per_host
+        # If the chip count doesn't fill a full host, a sub-host is still treated as a host.
+        if num_cores % cores_per_host != 0:
+            num_workers += 1
+        return num_workers
 
     @staticmethod
     def get_current_node_tpu_topology() -> Optional[str]:

@@ -113,7 +113,10 @@ def get_num_tpu_chips_on_node() -> int:
     Returns:
         The total number of chips on the TPU node. Returns 0 if none are found.
     """
-    return TPUAcceleratorManager.get_current_node_num_accelerators()
+    num_accelerators = TPUAcceleratorManager.get_current_node_num_accelerators()
+    if num_accelerators <= 0:
+        return 0
+    return num_accelerators // get_tpu_resource_per_chip()
 
 
 @PublicAPI(stability="alpha")
