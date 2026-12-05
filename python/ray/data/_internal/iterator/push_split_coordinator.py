@@ -568,7 +568,9 @@ class PushSplitCoordinator:
                     if self._teardown_error is not None:
                         raise self._teardown_error
                     ds = self._base_dataset
-                    self._current_executor = ds._create_executor()
+                    self._current_executor = ds._create_executor(
+                        has_external_consumer=True
+                    )
                     # Track pushes whenever Ray Data reconstruction is on, even
                     # if execute() turns it off for an unsupported plan. Ray Core
                     # reconstruction is off for the job then, so nothing can
