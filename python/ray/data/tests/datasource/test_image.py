@@ -27,6 +27,52 @@ class TestReadImages:
         assert isinstance(column_type, get_arrow_extension_fixed_shape_tensor_types())
         assert all(record["image"].shape == (32, 32, 3) for record in ds.take())
 
+    def test_multipage_tiff(self, ray_start_regular_shared, tmp_path):
+        path = tmp_path / "stack.tiff"
+        pages = [np.full((3, 5), value, dtype=np.uint16) for value in (100, 400)]
+        first, second = (Image.fromarray(page) for page in pages)
+        first.save(path, save_all=True, append_images=[second])
+
+        (default,) = ray.data.read_images(str(path)).take_all()
+        np.testing.assert_array_equal(default["image"], pages[0])
+        (row,) = ray.data.read_images(
+            str(path), read_all_tiff_pages=True, include_paths=True
+        ).take_all()
+        assert row["path"].endswith("stack.tiff")
+        assert row["image"].dtype == np.uint16
+        np.testing.assert_array_equal(row["image"], np.stack(pages))
+
+    @pytest.mark.parametrize(
+        "second_mode,second_size", [("RGB", (5, 6)), ("I;16", (3, 4))]
+    )
+    def test_tiff_pages_resized_and_converted(
+        self, ray_start_regular_shared, tmp_path, second_mode, second_size
+    ):
+        path = tmp_path / "different.tiff"
+        first = Image.new("L", (3, 4), 10)
+        second = Image.new(
+            second_mode, second_size, (20, 20, 20) if second_mode == "RGB" else 20
+        )
+        first.save(path, save_all=True, append_images=[second])
+
+        with pytest.raises(ValueError, match="TIFF page 1"):
+            ray.data.read_images(str(path), read_all_tiff_pages=True).take_all()
+        (row,) = ray.data.read_images(
+            str(path), read_all_tiff_pages=True, size=(2, 4), mode="RGB"
+        ).take_all()
+        assert row["image"].shape == (2, 2, 4, 3)
+        np.testing.assert_array_equal(row["image"][0], 10)
+        np.testing.assert_array_equal(row["image"][1], 20)
+
+    @pytest.mark.parametrize("suffix,shape", [("tiff", (1, 3, 5)), ("png", (3, 5))])
+    def test_read_all_tiff_pages_single_image(
+        self, ray_start_regular_shared, tmp_path, suffix, shape
+    ):
+        path = tmp_path / f"one.{suffix}"
+        Image.new("L", (5, 3)).save(path)
+        (row,) = ray.data.read_images(str(path), read_all_tiff_pages=True).take_all()
+        assert row["image"].shape == shape
+
     @pytest.mark.parametrize("num_threads", [-1, 0, 1, 2, 4])
     def test_multi_threading(self, ray_start_regular_shared, num_threads, monkeypatch):
         monkeypatch.setattr(
