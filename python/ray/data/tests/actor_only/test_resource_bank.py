@@ -1136,6 +1136,41 @@ def test_handed_on_output_no_longer_counts_as_the_producers():
         )
 
 
+@pytest.mark.parametrize(
+    "registration, steps",
+    [
+        pytest.param(True, [("new", 100), ("hand_on", 100), ("free", 0)], id="watched"),
+        pytest.param(
+            True,
+            [("new", 100), ("free", 100), ("hand_on", 0)],
+            id="freed_before_hand_on",
+        ),
+        pytest.param(False, [("new", 100), ("hand_on", 0)], id="not_watched"),
+        pytest.param(
+            True,
+            [("new", 100), ("hand_on", 100), ("new", 100), ("free", 100)],
+            id="retried_after_hand_on",
+        ),
+    ],
+)
+def test_held_bytes_count_until_handed_on_and_freed(registration, steps):
+    """The pull budget's charge: an output is held from when it is pulled
+    until it is both handed on and freed, or handed on if Core can't watch it."""
+    add_callback = _FakeAddCallback(registration)
+    bank, actor_op = _watched_bank(add_callback)
+    ref: Any = None
+    held = []
+    for step, _ in steps:
+        if step == "new":
+            ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
+        elif step == "hand_on":
+            _consume(bank, ref)
+        else:
+            add_callback.free(bank, ref)
+        held.append(bank.held_output_bytes(actor_id=ACTOR))
+    assert held == [expected for _, expected in steps]
+
+
 def test_retried_output_after_hand_on_is_charged_again_and_resident_once():
     """A retried task re-yields the same ObjectRef. If the first copy was
     already handed on, the rebuilt one is a new pulled output, but it is still

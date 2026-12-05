@@ -1613,14 +1613,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
 
     def _actor_pull_budget(self, actor_id: ActorId) -> TaskPullRequest:
-        """Remaining per-actor pull budget: limit minus pulled and prebuffered
-        outputs, clamped at zero. All tasks on an actor share it."""
+        """Remaining per-actor pull budget: limit minus held (pulled, or handed
+        on but not yet freed) and prebuffered outputs, clamped at zero. All
+        tasks on an actor share it."""
         actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
         max_output_bytes_per_actor = self.max_output_bytes_for_actor(actor_id=actor_id)
+        # Charged until Ray Core frees the object, not when Ray Data hands it on.
+        held_bytes = self.resource_bank.held_output_bytes(actor_id=actor_id)
         max_bytes_to_read = max(
             0.0,
             max_output_bytes_per_actor
-            - actor_object_store.num_pulled_output_bytes
+            - held_bytes
             - actor_object_store.num_prebuffered_output_bytes,
         )
 
