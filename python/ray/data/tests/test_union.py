@@ -72,6 +72,23 @@ def test_union_with_filter(ray_start_10_cpus_shared):
     assert result == [3, 4, 5]
 
 
+def test_union_of_pandas_and_arrow_blocks(ray_start_10_cpus_shared):
+    # `from_pandas` creates Pandas blocks and `range` creates Arrow blocks.
+    # Operations that combine adjacent blocks must accept both.
+    import pandas as pd
+
+    ds = ray.data.from_pandas(pd.DataFrame({"id": [0, 1, 2]})).union(ray.data.range(3))
+    expected = [0, 0, 1, 1, 2, 2]
+
+    batches = list(ds.iter_batches(batch_size=4))
+    assert sorted(i for b in batches for i in b["id"].tolist()) == expected
+    assert sorted(ds.take_batch(6)["id"].tolist()) == expected
+    assert [row["id"] for row in ds.sort("id").take_all()] == expected
+    assert sorted(row["id"] for row in ds.random_shuffle(seed=0).take_all()) == (
+        expected
+    )
+
+
 if __name__ == "__main__":
     import sys
 
