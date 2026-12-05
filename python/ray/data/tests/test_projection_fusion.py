@@ -791,6 +791,31 @@ class TestProjectionFusion:
         assert ds.take_all() == [{"x": 1, "b": 1}]
 
     @pytest.mark.parametrize(
+        "key,value",
+        [
+            pytest.param(
+                "scheduling_strategy", "SPREAD", id="scheduling_strategy"
+            ),
+            pytest.param(
+                "label_selector", {"zone": "a"}, id="label_selector"
+            ),
+        ],
+    )
+    def test_projection_fusion_keeps_upstream_inheritable_remote_args(
+        self, ray_start_regular_shared, key, value
+    ):
+        """Regression test for #68780: fusing two Projects keeps an
+        upstream-only scheduling_strategy / label_selector."""
+        ds = (
+            ray.data.range(10)
+            .with_column("a", col("id") + 1, **{key: value})
+            .with_column("b", col("id") + 2)
+        )
+        optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
+        assert self._count_project_operators(optimized_plan) == 1
+        assert optimized_plan.dag.ray_remote_args.get(key) == value
+
+    @pytest.mark.parametrize(
         "operations,expected",
         [
             # Basic count operations
