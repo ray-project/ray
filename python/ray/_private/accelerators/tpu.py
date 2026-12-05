@@ -579,33 +579,14 @@ def reserve_tpu_slice(
     return (slice_name, head_placement_group)
 
 
-def _is_vfio_group_a_tpu(group: int) -> bool:
-    """Return True iff the VFIO group is backed by a Google TPU PCI device.
-
-    The VFIO framework exposes any device bound to ``vfio-pci`` as
-    ``/dev/vfio/<iommu_group>``. The directory entry alone does not identify
-    the underlying device — for example, NVIDIA BlueField-3's SoC Management
-    Interface is bound to ``vfio-pci`` by RShim and surfaces as
-    ``/dev/vfio/96`` even though the device is not a TPU.
-
-    To distinguish TPU groups from non-TPU groups we inspect
-    ``/sys/kernel/iommu_groups/<group>/devices/*/vendor`` and look for
-    Google's PCI vendor ID (``0x1ae0``).
-
-    Args:
-        group: The numeric IOMMU group id found under ``/dev/vfio``.
-
-    Returns:
-        True if the group is backed by a Google TPU PCI device. If the
-        sysfs entry is missing or unreadable, returns False — we fail
-        closed because a false positive here would prevent the actual
-        accelerators (e.g. NVIDIA GPUs) from being registered.
-    """
-    return _tpu_vfio_bdf(group) is not None
-
-
 def _tpu_vfio_bdf(group: int) -> Optional[str]:
-    """Return the sysfs PCI BDF name if VFIO ``group`` is a Google TPU, else None."""
+    """Return the sysfs PCI BDF name if VFIO ``group`` is a Google TPU, else None.
+
+    Inspects ``/sys/kernel/iommu_groups/<group>/devices/*/vendor`` for Google's
+    PCI vendor ID (``0x1ae0``) so non-TPU VFIO devices (such as NVIDIA
+    BlueField-3 RShim interfaces) are ignored. Fails closed (returns None) if
+    sysfs entries are missing or unreadable.
+    """
     sysfs_root = f"/sys/kernel/iommu_groups/{group}/devices"
     try:
         devices = os.listdir(sysfs_root)
@@ -958,7 +939,8 @@ class TPUAcceleratorManager(AcceleratorManager):
         TPU chips are represented as devices within `/dev/`, either as
         `/dev/accel*` or `/dev/vfio/*`.
 
-        Assumes each TPU-backed IOMMU group contains exactly one TPU device.
+        On VFIO-backed hosts, TPU IOMMU groups are grouped by physical PCI
+        device and scaled by `get_tpu_resource_per_chip()`.
 
         Returns:
             The number of TPUs if any were detected, otherwise 0.
@@ -974,22 +956,10 @@ class TPUAcceleratorManager(AcceleratorManager):
         if accel_chips:
             return len(accel_chips)
 
-        try:
-            vfio_entries = os.listdir("/dev/vfio")
-            numeric_entries = [int(entry) for entry in vfio_entries if entry.isdigit()]
-        except OSError as e:
-            logger.debug("Failed to detect number of TPUs: %s", e)
+        vfio_chips = _discover_tpu_vfio_devices()
+        if not vfio_chips:
             return 0
-
-        # Preserve the existing VFIO fallback accounting: each validated
-        # IOMMU group contributes one TPU resource. Some hardware may expose
-        # multiple VFIO groups per physical chip; callers should configure the
-        # TPU resource count explicitly when group count and chip count differ.
-        tpu_count = 0
-        for group in numeric_entries:
-            if _is_vfio_group_a_tpu(group):
-                tpu_count += 1
-        return tpu_count
+        return len(vfio_chips) * get_tpu_resource_per_chip()
 
     @staticmethod
     def is_valid_tpu_accelerator_type(tpu_accelerator_type: str) -> bool:
