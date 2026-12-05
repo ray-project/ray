@@ -51,6 +51,7 @@
 #include "ray/raylet/worker_pool.h"
 #include "ray/raylet_ipc_client/client_connection.h"
 #include "ray/raylet_rpc_client/raylet_client.h"
+#include "ray/rpc/authentication/authentication_token_loader.h"
 #include "ray/stats/stats.h"
 #include "ray/stats/tag_defs.h"
 #include "ray/util/clock.h"
@@ -552,6 +553,7 @@ int main(int argc, char *argv[]) {
 
     ray::asio::testing::Init();
     ray::rpc::testing::Init();
+    ray::rpc::ExitIfAdditionalTokensFileInvalid();
 
     const bool pg_enabled = RayConfig::instance().process_group_cleanup_enabled();
     const bool subreaper_enabled =

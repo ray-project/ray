@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <string>
@@ -115,6 +118,7 @@ class TestGrpcServerClientTokenAuthFixture : public ::testing::Test {
     // Clean up environment variables
     ray::UnsetEnv("RAY_AUTH_TOKEN");
     ray::UnsetEnv("RAY_AUTH_TOKEN_PATH");
+    ray::UnsetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH");
     // Reset the token loader for test isolation
     AuthenticationTokenLoader::instance().ResetCache();
   }
@@ -238,6 +242,52 @@ TEST_F(TestGrpcServerClientTokenAuthFixture,
   // Rejected by token validation (no Kubernetes API here), not as a disabled server.
   ASSERT_NE(result.error_msg.find("InvalidAuthToken"), std::string::npos)
       << "Got: " << result.error_msg;
+}
+
+TEST_F(TestGrpcServerClientTokenAuthFixture, RayServicesAcceptOnlyTheClusterToken) {
+  const char *tmpdir = std::getenv("TEST_TMPDIR");
+  const std::string path = std::string(tmpdir != nullptr ? tmpdir : "/tmp") +
+                           "/grpc_auth_additional_tokens.json";
+  // SHA-256 hex digests of "operator-token" and "metrics-token".
+  std::ofstream(path) << R"({"tokens": [
+      {"name": "operator", "role": "kuberay", "token_sha256":
+       "0850123315d21ab90f4f7236408a52ef6dbd6a02a6550e5c10dc73f4d993680e"},
+      {"name": "podmonitor", "role": "metrics", "token_sha256":
+       "eb5a63e42b6b498364b3f10d5c3bb71cd8c7a7a9ad16524875557fa2e52f5d41"}]})";
+  ray::SetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", path);
+  SetUpServerAndClient("server_token", "server_token");
+
+  EXPECT_TRUE(PingWithMetadata({{"authorization", "Bearer server_token"}}).ok());
+
+  for (const char *additional : {"Bearer operator-token", "Bearer metrics-token"}) {
+    auto status = PingWithMetadata({{"authorization", additional}});
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::PERMISSION_DENIED)
+        << status.error_message();
+    EXPECT_NE(status.error_message().find("cluster's own token"), std::string::npos)
+        << status.error_message();
+  }
+
+  auto unknown_status = PingWithMetadata({{"authorization", "Bearer unknown-token"}});
+  EXPECT_EQ(unknown_status.error_code(), grpc::StatusCode::UNAUTHENTICATED);
+  std::remove(path.c_str());
+}
+
+TEST_F(TestGrpcServerClientTokenAuthFixture,
+       InvalidAdditionalTokensFileDoesNotStopTheServer) {
+  // Workers start mid-run, after a possible edit to the file, so only the GCS and
+  // the raylet stop on a bad file.
+  ray::SetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", "/nonexistent/additional_tokens.json");
+  SetUpServerAndClient("server_token", "server_token");
+
+  EXPECT_TRUE(PingWithMetadata({{"authorization", "Bearer server_token"}}).ok());
+  EXPECT_EQ(PingWithMetadata({{"authorization", "Bearer operator-token"}}).error_code(),
+            grpc::StatusCode::UNAUTHENTICATED);
+}
+
+TEST_F(TestGrpcServerClientTokenAuthFixture, ExitIfAdditionalTokensFileInvalidExits) {
+  ray::SetEnv("RAY_AUTH_ADDITIONAL_TOKENS_PATH", "/nonexistent/additional_tokens.json");
+  EXPECT_DEATH(ExitIfAdditionalTokensFileInvalid(),
+               "RAY_AUTH_ADDITIONAL_TOKENS_PATH is set but file cannot be opened");
 }
 
 }  // namespace rpc

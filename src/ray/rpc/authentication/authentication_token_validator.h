@@ -19,22 +19,41 @@
 #include <unordered_map>
 
 #include "ray/rpc/authentication/authentication_token.h"
+#include "ray/rpc/authentication/authentication_token_loader.h"
 
 namespace ray {
 namespace rpc {
 
+constexpr char kClusterTokenOnlyErrorMessage[] =
+    "Ray's gRPC services, including ray://, accept only the cluster's own token, so "
+    "Ray processes, drivers, and Ray Client must use it. Additional tokens are only "
+    "for HTTP clients.";
+
+enum class TokenValidationResult {
+  kValid,
+  /// Missing, malformed or unknown token.
+  kUnauthenticated,
+  /// A known token whose scope doesn't cover the endpoint.
+  kPermissionDenied,
+};
+
 class AuthenticationTokenValidator {
  public:
   static AuthenticationTokenValidator &instance();
-  /// Validate the provided authentication metadata against the expected token.
-  /// When auth_mode=token, uses constant-time comparison via CompareWithMetadata.
-  /// When auth_mode=k8s, provided_metadata is parsed and validated against Kubernetes
-  /// API.
+  /// Validate the provided authentication metadata.
+  /// When auth_mode=token, compares in constant time against the expected token, which
+  /// has full access, and the RAY_AUTH_ADDITIONAL_TOKENS_PATH tokens, which have their
+  /// configured scope. When auth_mode=k8s, provided_metadata is validated against the
+  /// Kubernetes API and required_scope is ignored.
   /// \param expected_token The expected token (nullptr if auth disabled or K8S mode).
   /// \param provided_metadata The authorization header value (e.g., "Bearer <token>").
-  /// \return true if the token is valid, false otherwise.
-  bool ValidateToken(const std::shared_ptr<const AuthenticationToken> &expected_token,
-                     std::string_view provided_metadata);
+  /// \param required_scope The scope the endpoint requires.
+  /// \param endpoint Names the endpoint in the warning logged for kPermissionDenied.
+  TokenValidationResult ValidateToken(
+      const std::shared_ptr<const AuthenticationToken> &expected_token,
+      std::string_view provided_metadata,
+      AuthenticationScope required_scope,
+      std::string_view endpoint);
 
  private:
   // Cache for K8s tokens.

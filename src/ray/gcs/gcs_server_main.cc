@@ -32,6 +32,7 @@
 #include "ray/gcs/store_client/redis_store_client.h"
 #include "ray/observability/metrics.h"
 #include "ray/raylet/metrics.h"
+#include "ray/rpc/authentication/authentication_token_loader.h"
 #include "ray/stats/stats.h"
 #include "ray/util/event.h"
 #include "ray/util/port_persistence.h"
@@ -126,6 +127,7 @@ int main(int argc, char *argv[]) {
   gflags::ShutDownCommandLineFlags();
 
   RayConfig::instance().initialize(config_list);
+  ray::rpc::ExitIfAdditionalTokensFileInvalid();
   ray::asio::testing::Init();
   ray::rpc::testing::Init();
 

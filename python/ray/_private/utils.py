@@ -1304,6 +1304,8 @@ def internal_kv_list_with_retry(gcs_client, prefix, namespace, num_retries=20):
     for _ in range(num_retries):
         try:
             result = gcs_client.internal_kv_keys(prefix, namespace)
+        except ray.exceptions.AuthenticationError:
+            raise
         except Exception as e:
             if isinstance(e, ray.exceptions.RpcError) and e.rpc_code in (
                 ray._raylet.GRPC_STATUS_CODE_UNAVAILABLE,
@@ -1333,6 +1335,8 @@ def internal_kv_get_with_retry(gcs_client, key, namespace, num_retries=20):
     for _ in range(num_retries):
         try:
             result = gcs_client.internal_kv_get(key, namespace)
+        except ray.exceptions.AuthenticationError:
+            raise
         except Exception as e:
             if isinstance(e, ray.exceptions.RpcError) and e.rpc_code in (
                 ray._raylet.GRPC_STATUS_CODE_UNAVAILABLE,
