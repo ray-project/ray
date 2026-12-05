@@ -635,10 +635,13 @@ def test_foreground_node_launch_uncaps_max_concurrent_launches_unless_overridden
     }
 
 
-def test_replica_config_metadata_fields_validation():
+def test_replica_config_locality_fields_and_runtime_label_keys():
     import jsonschema
 
-    from ray.autoscaler.v2.instance_manager.config import WorkerReplicaConfig
+    from ray.autoscaler.v2.instance_manager.config import (
+        NodeTypeConfig,
+        WorkerReplicaConfig,
+    )
 
     # Positive round-trip: multi-host TPU with deduplication, single-host TPU,
     # explicit JSON nulls, and omitted defaults.
@@ -655,6 +658,11 @@ def test_replica_config_metadata_fields_validation():
                     "resources": {"CPU": 4, "TPU": 4, "TPU-v6e-16-head": 1},
                     "min_workers": 4,
                     "max_workers": 8,
+                    "runtime_label_keys": [
+                        "ray.io/tpu-slice-name",
+                        "ray.io/tpu-worker-id",
+                        "ray.io/tpu-slice-name",
+                    ],
                     "replica_config": {
                         "workers_per_replica": 4,
                         "domain_label_key": "ray.io/tpu-slice-name",
@@ -701,12 +709,17 @@ def test_replica_config_metadata_fields_validation():
         worker_index_label_key="ray.io/tpu-worker-id",
         head_resources=("TPU-v6e-16-head",),
     )
+    assert cfgs["tpu-mh"].runtime_label_keys == (
+        "ray.io/tpu-slice-name",
+        "ray.io/tpu-worker-id",
+    )
     assert cfgs["tpu-sh"].replica_config == WorkerReplicaConfig(
         workers_per_replica=1,
         domain_label_key="ray.io/tpu-slice-name",
         worker_index_label_key="ray.io/tpu-worker-id",
         head_resources=("TPU-v6e-4-head",),
     )
+    assert cfgs["tpu-sh"].runtime_label_keys == ()
     assert cfgs["explicit-nulls"].replica_config == WorkerReplicaConfig(
         workers_per_replica=1,
         domain_label_key=None,
@@ -714,8 +727,9 @@ def test_replica_config_metadata_fields_validation():
         head_resources=(),
     )
     assert cfgs["defaults-only"].replica_config is None
+    assert cfgs["defaults-only"].runtime_label_keys == ()
 
-    # workers_per_replica == 1 with replica metadata works without
+    # workers_per_replica == 1 with locality metadata works without
     # disable_launch_config_check.
     single_host_dom_cfg = AutoscalingConfig(
         configs={
@@ -730,6 +744,7 @@ def test_replica_config_metadata_fields_validation():
                     "resources": {"CPU": 8, "TPU": 4},
                     "min_workers": 0,
                     "max_workers": 4,
+                    "runtime_label_keys": ["ray.io/tpu-slice-name"],
                     "replica_config": {
                         "workers_per_replica": 1,
                         "domain_label_key": "ray.io/tpu-slice-name",
@@ -743,6 +758,7 @@ def test_replica_config_metadata_fields_validation():
         workers_per_replica=1,
         domain_label_key="ray.io/tpu-slice-name",
     )
+    assert sh_cfgs["tpu-single"].runtime_label_keys == ("ray.io/tpu-slice-name",)
 
     # Negative Python dataclass validation.
     for bad_key in ("", "   ", 123, True, []):
@@ -771,11 +787,32 @@ def test_replica_config_metadata_fields_validation():
         with pytest.raises(ValueError, match="head_resources"):
             WorkerReplicaConfig(head_resources=bad_heads)
 
+    for bad_rt in (
+        "ray.io/x",
+        None,
+        {"a": 1},
+        {"a"},
+        123,
+        [""],
+        ["  "],
+        [123],
+        [None],
+    ):
+        with pytest.raises(ValueError, match="runtime_label_keys"):
+            NodeTypeConfig(
+                name="worker",
+                min_worker_nodes=0,
+                max_worker_nodes=2,
+                resources={"CPU": 4},
+                runtime_label_keys=bad_rt,
+            )
+
     # Raw dict checks when schema validation is bypassed (mutated _configs).
     for mutated_fields, match in (
         ({"replica_config": "invalid"}, "must be a dict"),
         ({"replica_config": {"head_resources": None}}, "head_resources"),
         ({"replica_config": {"unknown_field": True}}, "Unknown replica_config fields"),
+        ({"runtime_label_keys": None}, "runtime_label_keys"),
     ):
         cfg = AutoscalingConfig(
             configs={
@@ -816,6 +853,10 @@ def test_replica_config_metadata_fields_validation():
         {"replica_config": {"head_resources": [""]}},
         {"replica_config": {"head_resources": [1]}},
         {"replica_config": {"head_resources": None}},
+        {"runtime_label_keys": "ray.io/x"},
+        {"runtime_label_keys": [""]},
+        {"runtime_label_keys": [1]},
+        {"runtime_label_keys": None},
     ]
     for case in invalid_schema_cases:
         with pytest.raises(jsonschema.exceptions.ValidationError):
@@ -868,10 +909,10 @@ def test_node_type_config_replica_properties():
     assert multi_host.head_resources == ("TPU-v6e-16-head",)
 
 
-def test_non_kuberay_labels_overlapping_replica_domain_key():
+def test_non_kuberay_labels_overlapping_replica_and_runtime_keys():
     """Direct non-KubeRay YAML may overlap static `labels` with
-    `replica_config.domain_label_key` without failing parsing or dropping static
-    labels."""
+    `replica_config.domain_label_key` or `runtime_label_keys` without failing
+    parsing or dropping static labels."""
     from ray.autoscaler.v2.instance_manager.config import WorkerReplicaConfig
 
     raw_cfg = {
@@ -893,6 +934,10 @@ def test_non_kuberay_labels_overlapping_replica_domain_key():
                     "workers_per_replica": 2,
                     "domain_label_key": "ray.io/tpu-slice-name",
                 },
+                "runtime_label_keys": [
+                    "ray.io/tpu-slice-name",
+                    "topology.kubernetes.io/zone",
+                ],
             },
         },
     }
@@ -905,6 +950,10 @@ def test_non_kuberay_labels_overlapping_replica_domain_key():
     assert worker.replica_config == WorkerReplicaConfig(
         workers_per_replica=2,
         domain_label_key="ray.io/tpu-slice-name",
+    )
+    assert worker.runtime_label_keys == (
+        "ray.io/tpu-slice-name",
+        "topology.kubernetes.io/zone",
     )
 
 

@@ -7,12 +7,18 @@ import time
 from contextlib import contextmanager
 
 # coding: utf-8
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 import pytest
 
 import ray
+from ray.autoscaler.v2._gang_search import (
+    _GangSearch,
+    _has_domain_spare_capacity,
+    _max_bundles_per_node,
+    _pinned_locality_domains,
+)
 from ray.autoscaler.v2.event_logger import AutoscalerEventLogger
 from ray.autoscaler.v2.instance_manager.config import (
     AutoscalingConfig,
@@ -51,15 +57,23 @@ from ray.autoscaler.v2.schema import (
 from ray.autoscaler.v2.tests.util import MockEventLogger, make_autoscaler_instance
 from ray.autoscaler.v2.utils import ResourceRequestUtil
 from ray.core.generated.autoscaler_pb2 import (
+    BundleSelector,
     ClusterResourceConstraint,
     ClusterResourceState,
     GangResourceRequest,
+    LocalityConstraint,
+    LocalityRequirement,
     NodeState,
     NodeStatus,
     ResourceRequest,
     ResourceRequestByCount,
 )
-from ray.core.generated.common_pb2 import LabelSelectorOperator
+from ray.core.generated.common_pb2 import (
+    LabelSelector,
+    LabelSelectorConstraint,
+    LabelSelectorOperator,
+    PlacementStrategy,
+)
 from ray.core.generated.instance_manager_pb2 import (
     Instance,
     NodeKind,
@@ -6378,11 +6392,33 @@ _G4R, _G8R, _CG4 = {"CPU": 8, "GPU": 4}, {"CPU": 8, "GPU": 8}, {"CPU": 4, "GPU":
 _mk_req = ResourceRequestUtil.make
 _RDS, _SRC = ResourceDemandScheduler, ResourceRequestSource.PENDING_DEMAND
 _GRR, _RR = GangResourceRequest, ResourceRequest
-_CRC = ClusterResourceConstraint
+_LSC, _CRC = LabelSelectorConstraint, ClusterResourceConstraint
 _AL, _RQ = Instance.ALLOCATED, Instance.REQUESTED
 _QU, _RI, _RUN = Instance.QUEUED, Instance.RAY_INSTALLING, Instance.RAY_RUNNING
 _SR, _ST = Instance.RAY_STOP_REQUESTED, Instance.RAY_STOPPING
 _TM, _TD = Instance.TERMINATING, Instance.TERMINATED
+
+
+def _strict_pack_gang(
+    label_name, reqs, *, loc_constraints=None, strategy=PlacementStrategy.STRICT_PACK
+):
+    cs = [
+        _LSC(label_key=k, operator=op, label_values=vs)
+        for k, op, vs in (loc_constraints or [])
+    ]
+    lc = LocalityConstraint(label_name=label_name, placement_strategy=strategy)
+    loc = LocalityRequirement(
+        locality_constraint=lc, label_selector=LabelSelector(label_constraints=cs)
+    )
+    bs = BundleSelector(resource_requests=reqs, locality_requirement=loc)
+    return _GRR(requests=reqs, bundle_selectors=[bs])
+
+
+def _locality_gang(reqs, label=_SLICE, pinned=None, not_in=None):
+    cs = ([(label, _IN, [pinned])] if pinned is not None else []) + (
+        [(label, _NOT_IN, not_in)] if not_in else []
+    )
+    return _strict_pack_gang(label, reqs, loc_constraints=cs)
 
 
 def _spread_reqs(res, count, pg_key, *, label_selectors=None):
@@ -6390,6 +6426,26 @@ def _spread_reqs(res, count, pg_key, *, label_selectors=None):
         _mk_req(res, [(_ANTI, pg_key, "")], label_selectors=label_selectors)
         for _ in range(count)
     ]
+
+
+def _sp(label, res, n, pg="_pg", pin=None):
+    cs = [(label, _IN, [pin])] if pin is not None else None
+    return _strict_pack_gang(label, _spread_reqs(res, n, pg), loc_constraints=cs)
+
+
+def _tpu_sel(w: int):
+    return [(_TOPO, _IN, ["4x4"]), (_ACC, _IN, ["TPU-V6E"]), (_WID, _IN, [str(w)])]
+
+
+def _make_locality_gang_request(bundles, bl, locality_label, pinned_domain=None):
+    per_b = bl if isinstance(bl, list) else [bl] * len(bundles)
+    reqs = [
+        _mk_req(
+            b, label_selectors=[[(k, _IN, [v]) for k, v in l.items()]] if l else None
+        )
+        for b, l in zip(bundles, per_b)
+    ]
+    return _locality_gang(reqs, locality_label, pinned=pinned_domain)
 
 
 def _run_node(nt, iid, total, labels, used=None, idle_ms=0, rep=None, lid=None):
@@ -6497,12 +6553,14 @@ def _replica_nt(
     wid=None,
     heads=(),
     labels=None,
+    rt_keys=None,
     idle_s=None,
     prio=0,
     hash_="",
 ):
     has_rc = size is not None or dom is not None or wid is not None or heads
     rc = WorkerReplicaConfig(size or 1, dom, wid, tuple(heads)) if has_rc else None
+    rt = tuple(k for k in (dom, wid) if k) if rt_keys is None else tuple(rt_keys)
     return NodeTypeConfig(
         name=name,
         resources=dict(res),
@@ -6513,6 +6571,7 @@ def _replica_nt(
         priority=prio,
         launch_config_hash=hash_,
         replica_config=rc,
+        runtime_label_keys=rt,
     )
 
 
@@ -6521,6 +6580,35 @@ _rnt = _replica_nt
 
 def _ippr_spec(min_cpu=4, max_cpu=8, min_mem=0, max_mem=0, timeout=60):
     return IPPRGroupSpec(min_cpu, max_cpu, min_mem, max_mem, timeout)
+
+
+def _ippr_st(
+    cid,
+    spec,
+    cur_cpu=4,
+    cur_mem=0,
+    des_cpu=None,
+    des_mem=None,
+    *,
+    raylet_id="",
+    inprog=False,
+    failed=False,
+):
+    kw: Dict[str, Any] = dict(
+        cloud_instance_id=cid,
+        spec=spec,
+        current_cpu=cur_cpu,
+        current_memory=cur_mem,
+        desired_cpu=cur_cpu if des_cpu is None else des_cpu,
+        desired_memory=cur_mem if des_mem is None else des_mem,
+    )
+    if raylet_id:
+        kw["raylet_id"] = raylet_id
+    if inprog:
+        kw.update(resizing_at=100.0, k8s_resize_status="inprogress")
+    if failed:
+        kw.update(last_failed_at=100.0, last_failed_reason="infeasible")
+    return IPPRStatus(**kw)
 
 
 def _head_inst(
@@ -6651,6 +6739,14 @@ def _ok(cfgs, insts=None, **kw):
     return _check(cfgs, insts, launch={}, term=[], inf_g=0, **kw)
 
 
+def _inf(cfgs, insts=None, n=1, **kw):
+    return _check(cfgs, insts, inf_g=n, **kw)
+
+
+def _sched_vals(nodes, attr):
+    return [getattr(n, attr) for n in nodes if n.get_sched_requests(_SRC)]
+
+
 def _td_row(nt, iid, lid, cid="cloud-dead", rep=None):
     sts = (_RUN, Instance.RAY_STOPPED, _TM, _TD)
     hist = [(st, 1_000_000 + i * 1_000) for i, st in enumerate(sts)]
@@ -6683,6 +6779,20 @@ def _life_cfg(size=4, min_w=0, max_w=16):
     return {"tpu": _rnt("tpu", _T4, min_w=min_w, max_w=max_w)}
 
 
+def _two_tick(
+    cfgs, i1, i2=None, *, t1=100.0, t2=220.0, idle_s=10.0, pending_idle_s=10.0, **kw
+):
+    sched, now_t = _RDS(), [t1]
+    kw.update(idle_s=idle_s, pending_idle_s=pending_idle_s, sched=sched)
+    with patch(
+        "ray.autoscaler.v2.scheduler.time.monotonic", side_effect=lambda: now_t[0]
+    ):
+        r1 = _sched(cfgs, i1, **kw)
+        now_t[0] = t2
+        r2 = _sched(cfgs, i1 if i2 is None else i2, **kw)
+    return r1, r2, sched
+
+
 def _seam_ns(nt, cid, res, lbls, busy_keys=(), idle_ms=0, nid=None):
     st = NodeStatus.RUNNING if busy_keys else NodeStatus.IDLE
     avail = {**res, **{k: 0.0 for k in busy_keys}}
@@ -6708,7 +6818,7 @@ class _SpyScheduler(ResourceDemandScheduler):
         return super().schedule(request)
 
 
-def _seam_wg(base, name, hosts, max_r, lim, sel=None, ann=None):
+def _seam_wg(base, name, hosts, max_r, lim, sel=None, ann=None, label_refs=None):
     wg = copy.deepcopy(base)
     wg.update(
         groupName=name,
@@ -6718,6 +6828,8 @@ def _seam_wg(base, name, hosts, max_r, lim, sel=None, ann=None):
         numOfHosts=hosts,
         rayStartParams={},
     )
+    if label_refs is not None:
+        wg["labelRefs"] = label_refs
     wg["template"].setdefault("metadata", {})["annotations"] = ann or {}
     wg["template"]["spec"]["nodeSelector"] = sel or {}
     wg["template"]["spec"]["containers"][0]["resources"] = {
@@ -6743,6 +6855,25 @@ def _seam_cr_acfg(build_wgs, name=None):
         _derive_autoscaling_config_from_ray_cr(cr), skip_content_hash=True
     )
     return cr, acfg, acfg.get_node_type_configs()
+
+
+def _k8s_pod(name: str, kind: str, nt: str, replica_name: Optional[str] = None):
+    from ray.autoscaler._private.kuberay.node_provider import (
+        KUBERAY_LABEL_KEY_KIND,
+        KUBERAY_LABEL_KEY_TYPE,
+    )
+    from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider import (
+        KUBERAY_LABEL_KEY_REPLICA_NAME,
+    )
+
+    lbl = {KUBERAY_LABEL_KEY_KIND: kind, KUBERAY_LABEL_KEY_TYPE: nt}
+    if replica_name is not None:
+        lbl[KUBERAY_LABEL_KEY_REPLICA_NAME] = replica_name
+    cs = [{"name": "ray-worker", "ready": True, "state": {"running": {}}}]
+    return {
+        "metadata": {"name": name, "labels": lbl},
+        "status": {"phase": "Running", "containerStatuses": cs},
+    }
 
 
 def _make_seam_im(cluster_id: str):
@@ -6794,6 +6925,30 @@ def _cnt_by_type(insts, st):
     return dict(Counter(ts))
 
 
+def _in_memory_k8s_client(cr: Dict[str, Any], pods: List[Dict[str, Any]]):
+    from ray.autoscaler._private.kuberay.node_provider import IKubernetesHttpApiClient
+
+    class _Client(IKubernetesHttpApiClient):
+        def get(self, path: str) -> Dict[str, Any]:
+            if "pods" in path:
+                return {"metadata": {"resourceVersion": "1"}, "items": list(pods)}
+            if "rayclusters" in path:
+                return copy.deepcopy(cr)
+            raise NotImplementedError(path)
+
+        def patch(self, path: str, patches, content_type="application/json-patch+json"):
+            for op in patches:
+                p = op["path"].strip("/").split("/")
+                if len(p) == 4 and p[1] == "workerGroupSpecs" and p[3] == "replicas":
+                    cr["spec"]["workerGroupSpecs"][int(p[2])]["replicas"] = op["value"]
+            return copy.deepcopy(cr)
+
+        def delete(self, path: str) -> Dict[str, Any]:
+            return {}
+
+    return _Client()
+
+
 TPU_LABELS = {_ACC: "TPU-V6E", _TOPO: "4x4", _POD: "v6e-16"}
 _TOPO_CHIPS = {"4x4": 16, "2x4": 8, "2x2": 4, "2x2x2": 8}
 _HEAD_RES = {"CPU": 4, "TPU": 4, _H16: 1}
@@ -6826,6 +6981,7 @@ def _tpu_config(
         wid=_WID if workers_per_replica is not None else None,
         heads=heads if workers_per_replica is not None else (),
         labels=lbls,
+        rt_keys=(),
         prio=priority,
     )
 
@@ -6839,7 +6995,28 @@ TPU_SINGLE = _tpu_config(
     {"CPU": 4, "TPU": 8},
     {_ACC: "TPU-V6E", _TOPO: "2x4", _POD: "v6e-8"},
 )
+_TPU_V6E4 = _tpu_config(
+    "tpu_v6e4", 0, 4, labels={_ACC: "TPU-V6E", _TOPO: "2x2", _POD: "v6e-4"}
+)
 _CPU_AND_TPU = {**_TC, "cpu": _tpu_config("cpu", 0, 8, _C8, {})}
+_TWO_HOST_CFGS = {
+    "tpu_4x4": _tpu_config("tpu_4x4", 0, 8, priority=10),
+    "tpu_2x4": _tpu_config("tpu_2x4", 0, 4, labels=TPU_SINGLE.labels),
+}
+
+
+def _tpu_gang(
+    wids=(0, 1, 2, 3), bundle=None, pod_type="v6e-16", pinned=None, not_in=None
+):
+    reqs = []
+    for w in wids:
+        lbl = {
+            **({_POD: pod_type} if pod_type else {}),
+            **({_WID: str(w)} if w is not None else {}),
+        }
+        sel = [[(k, _IN, [v]) for k, v in lbl.items()]] if lbl else None
+        reqs.append(_mk_req(bundle or {"CPU": 1, "TPU": 4}, label_selectors=sel))
+    return _locality_gang(reqs, pinned=pinned, not_in=not_in)
 
 
 def _tpu_host(iid, s, w=0, used=None, idle_ms=0, head=False, rep=None, **extra):
@@ -6855,11 +7032,152 @@ def _pending_tpu(iid, status=_AL, nt="tpu_4x4", rep=None):
     return _pn(nt, iid, status, rep=rep)
 
 
-_TH, _TP = _tpu_host, _pending_tpu
+_TG, _TH, _TP = _tpu_gang, _tpu_host, _pending_tpu
+
+
+def _booting_slice(idx: int, with_rep: bool = True):
+    u, rep = {
+        "CPU": 1,
+        "object_store_memory": 100,
+    }, f"slice-{idx}" if with_rep else None
+    sl, kw = f"slice-{idx}", {"object_store_memory": 1000, "rep": rep}
+    h0 = _TH(f"s{idx}-0", sl, 0, u, **kw, **{sl: 1})
+    return [
+        h0,
+        _TH(f"s{idx}-1", sl, 1, u, **kw),
+        _TP(f"s{idx}-p2", rep=rep),
+        _TP(f"s{idx}-p3", rep=rep),
+    ]
+
+
+_DEG_B0 = [
+    _TH("s0-0", "slice-0", 0, {"TPU": 4}, rep="slice-0"),
+    _TH("s0-1", "slice-0", 1, rep="slice-0"),
+]
+_DEG_B1 = [
+    _TH("s1-0", "slice-1", 0, {"TPU": 4}, rep="slice-1"),
+    _TH("s1-1", "slice-1", 1, rep="slice-1"),
+]
+_DEG_B_IDLE = _DEG_B0 + [
+    _TH("s1-0", "slice-1", 0, {"CPU": 1}, rep="slice-1"),
+    _TH("s1-1", "slice-1", 1, {"CPU": 1}, rep="slice-1"),
+    _TP("p0", rep="slice-1"),
+    _TP("p1", rep="slice-1"),
+]
+_IDLE_S0 = [_TH(f"s0-{w}", "slice-0", w) for w in range(4)]
 _P4 = [_TP(f"p{w}") for w in range(4)]
+_SH0 = _rn(
+    "tpu_single",
+    "sh-0",
+    {"CPU": 4, "TPU": 8},
+    {**TPU_SINGLE.labels, _SLICE: "single-0", _WID: "0"},
+)
+_V40 = _rn("tpu_v6e4", "v0", _T4, {**_TPU_V6E4.labels, _SLICE: "v4-0", _WID: "0"})
+_PG_CPU = _GRR(requests=[_mk_req({"CPU": 2}, [(_AFF, "pg", "")])] * 2)
+_B0, _B1, _G4 = _booting_slice(0), _booting_slice(1), _TG()
+_S0_B0 = [
+    _TH(f"s0-{w}", "slice-0", w, {"TPU": 4} if w == 0 else None) for w in range(4)
+]
+_S0_1U = [
+    _TH(f"s0-{w}", "slice-0", w, {"TPU": 1} if w == 0 else None) for w in range(4)
+]
+_FRAG2 = [
+    _TH(f"s{s}-{w}", f"slice-{s}", w, {"TPU": 4} if w == 0 else None)
+    for s in (0, 1)
+    for w in range(4)
+]
+_P0_2 = [_TP(f"p{w}", rep="slice-0") for w in range(2)]
+_PIN2_DEG = (
+    _DEG_B0 + _DEG_B1 + _P0_2 + [_TP(f"p{w}", rep="slice-1") for w in range(2, 4)]
+)
+_STAG_IDLE = (
+    [_TH("s1-0", "slice-1", 0, idle_ms=5000, rep="slice-1")]
+    + [_TH(f"s2-{w}", "slice-2", w, idle_ms=5000, rep="slice-2") for w in range(3)]
+    + [_TP(f"p{w}", rep="slice-1") for w in range(3)]
+    + [_TP("p3", rep="slice-2")]
+)
+_G_CHIP = _TG([i // 4 for i in range(16)], {"TPU": 1})
+_G_SUB8 = _TG([i // 2 for i in range(8)], {"TPU": 1})
+_G_SUB2 = _TG([i // 2 for i in range(8)], {"CPU": 2, "TPU": 2})
+_G_SH1 = _TG((None,), {"CPU": 1, "TPU": 8}, "v6e-8")
+_G_SHP = _TG((None,), {"CPU": 1, "TPU": 8}, "v6e-8", "single-0")
+_G_V4P = _TG((None,), _T4, "v6e-4", "v4-0")
+_G_24P = [
+    _TG((None,) * 4, {"TPU": 1}, None),
+    _TG((None,) * 3, pod_type=None),
+    _TG((None,) * 2, pod_type=None),
+]
 _C_M4 = {"tpu_4x4": _tpu_config(min_workers=4)}
 _C_X4 = {"tpu_4x4": _tpu_config(max_workers=4)}
+_C_MS = {"tpu_4x4": _tpu_config(min_workers=4), "tpu_single": TPU_SINGLE}
+_C_TS = {**_TC, "tpu_single": TPU_SINGLE}
+_C_TV = {**_TC, "tpu_v6e4": _TPU_V6E4}
 _C_SH = {"tpu_single": TPU_SINGLE}
+_G_P0, _G_P23 = _TG((0,), pinned="slice-0"), _TG((2, 3), pinned="slice-0")
+_G_P23_1 = _TG((2, 3), pinned="slice-1")
+_G_NI0, _G_SH3 = _TG(not_in=["slice-0"]), _TG((None,) * 3, pod_type=None)
+_G_C1, _G_W0 = _TG((None,) * 4, {"CPU": 1}, None), _TG((0,) * 4, {"CPU": 1, "TPU": 1})
+_D0_P1 = [_TH("s0-0", "slice-0", 0), _TP("p1")]
+_C0_CPU = [_rn("cpu", "c0", _C8, {})]
+_E_MS, _E_24 = {"tpu_4x4": 4, "tpu_single": 1}, {"tpu_2x4": 4, "tpu_4x4": 4}
+_TPU_SLICE_CASES = [
+    ("scale_zero_1", _TC, [_G4], None, (_L4, 0)),
+    ("scale_zero_2", _TC, [_G4] * 2, None, ({"tpu_4x4": 8}, 0)),
+    ("staggered_1", _TC, [_G4], _B0, ({}, 0)),
+    ("staggered_2g_1s", _TC, [_G4] * 2, _B0, (_L4, 0)),
+    ("staggered_2s", _TC, [_G4] * 2, _B0 + _B1, ({}, 0)),
+    ("pinned_extra_pend", _TC, [_TG(pinned="slice-0")], _B0 + _P4[:2], ({}, 0)),
+    ("no_attach_complete", _TC, [_G4] * 2, _S0_B0 + _P4, (_L4, 0)),
+    ("per_chip_1_busy", _TC, [_G_CHIP] * 2, _S0_1U + _P4, (_L4, 0)),
+    ("subhost_8b_4w", _TC, [_G_SUB8], None, (_L4, 0)),
+    ("subslice_2h", _TC, [_TG((0, 1))], None, (_L4, 0)),
+    ("complementary_subslices", _TC, [_TG((0, 1)), _TG((2, 3))], None, (_L4, 0)),
+    ("reuse_min_workers", _C_M4, [_G4], None, (_L4, 0)),
+    ("max_workers_caps", _C_X4, [_G4] * 2, None, (_L4, 1)),
+    ("prefer_pending_over_deg_busy", _TC, [_G4], _DEG_B0 + _P4, ({}, 0)),
+    ("prefer_boot_idle_over_deg_busy", _TC, [_G4], _DEG_B_IDLE, ({}, 0)),
+    ("oob_wid", _TC, [_TG(range(5)), _G4], None, (_L4, 1)),
+    ("dup_wid_infeasible", _TC, [_TG((0, 0))], _D0_P1, ({}, 1)),
+    ("fragmented_slices", _TC, [_G4], _FRAG2, (_L4, 0)),
+    ("pinned_deg_busy_infeasible", _TC, [_G_P0], _DEG_B0[:1], ({}, 1)),
+    ("pinned_deg_pairs_boot", _TC, [_G_P23], _DEG_B0 + _P0_2, ({}, 0)),
+    ("two_pinned_deg_slices", _TC, [_G_P23, _G_P23_1], _PIN2_DEG, ({}, 0)),
+    ("pinned_outranks_unpinned", _TC, [_G4, _TG(pinned="slice-0")], _IDLE_S0, (_L4, 0)),
+    ("min_workers_other_tpu", _C_MS, [_G_SH1], None, (_E_MS, 0)),
+    (
+        "pinned_other_type_no_regroup",
+        _C_TS,
+        [_G_SHP, _G4],
+        [_SH0, *_DEG_B_IDLE],
+        ({}, 0),
+    ),
+    ("single_host_3b_infeasible", _C_SH, [_G_SH3], None, ({}, 1)),
+    ("no_cpu_for_tpu_slice", _CPU_AND_TPU, [_G_C1], _C0_CPU, (_L4, 0)),
+    (
+        "slice_outranks_node_pack",
+        _CPU_AND_TPU,
+        [_PG_CPU, _G4],
+        _IDLE_S0,
+        ({"cpu": 1}, 0),
+    ),
+    ("no_leak_across_types", _C_TV, [_G_V4P, _G4], [_V40, *_DEG_B_IDLE], ({}, 0)),
+    ("no_leak_across_gangs", _TC, [_G_SUB2, _G4], _DEG_B_IDLE, (_L4, 0)),
+    ("two_host_vs_four_host_pack", _TWO_HOST_CFGS, _G_24P, None, (_E_24, 0)),
+    ("subhost_1_per_wid", _TC, [_TG((0, 1, 2, 3), {"CPU": 1, "TPU": 1})], _B0, ({}, 0)),
+    ("subhost_4_on_w0_launches", _TC, [_G_W0], _B0, (_L4, 0)),
+    ("not_in_launches_new", _TC, [_G_NI0], _IDLE_S0, (_L4, 0)),
+    ("not_in_with_pinned", _TC, [_G_NI0, _G_P23], _B0 + _B1, ({}, 0)),
+    ("staggered_2_slices_idle_gt_0", _TC, [_G4] * 2, _STAG_IDLE, ({}, 0)),
+]
+
+
+@pytest.mark.parametrize(
+    "cfgs,gangs,insts,exp",
+    [pytest.param(c, g, i, e, id=k) for k, c, g, i, e in _TPU_SLICE_CASES],
+)
+def test_gang_locality_requirement_tpu_slices(cfgs, gangs, insts, exp):
+    """STRICT_PACK on ray.io/tpu-slice-name for multi-host TPU slices."""
+    assert _schedule_gangs(cfgs, gangs, insts) == exp
 
 
 @pytest.mark.parametrize(
@@ -6870,7 +7188,8 @@ _C_SH = {"tpu_single": TPU_SINGLE}
         "idle_scale_down_whole_and_min_workers",
         "pending_idle_priority_and_timestamp_release",
         "staggered_boot_protects_busy_slice",
-        "head_and_queued_crc",
+        "pinned_rescheduling_head_and_queued_crc",
+        "impossible_and_contradictory_pins",
     ],
 )
 def test_multihost_tpu_whole_replica_launch_and_termination(case):
@@ -6884,13 +7203,12 @@ def test_multihost_tpu_whole_replica_launch_and_termination(case):
         sp = _GRR(requests=[_mk_req({"TPU": 4}, [(_ANTI, "sp", "1")])] * 4)
         assert _schedule_gangs(_TC, [sp]) == (_L4, 0)
         av_c = {"spot": _tpu_config("spot"), "od": _tpu_config("od")}
-        res_av = _schedule_gangs(av_c, [sp], avail={"spot": 0.0, "od": 1.0})
+        res_av = _schedule_gangs(av_c, [_G4], avail={"spot": 0.0, "od": 1.0})
         assert res_av == ({"od": 4}, 0)
         crc = [_CRC(resource_requests=[_rr({"TPU": 4})])]
-        _check(_TC, gangs=[sp], crc=crc, launch=_L4, term=[])
+        _check(_TC, gangs=[_G4], crc=crc, launch=_L4, term=[])
         specs = IPPRSpecs(groups={"tpu_4x4": _ippr_spec(4, 8, 1000, 2000)})
-        sp8 = _GRR(requests=[_mk_req(_T8, [(_ANTI, "sp8", "1")])] * 4)
-        _check(_TC, gangs=[sp8], ippr_specs=specs, launch=_L4, term=[])
+        _check(_TC, gangs=[_TG(bundle=_T8)], ippr_specs=specs, launch=_L4, term=[])
     elif case == "idle_and_max_cap_subslice_protection":
         s0 = _tpu_slice("s0", "slice-0", idle_ms=90_000)
         s1 = [
@@ -6980,23 +7298,21 @@ def test_multihost_tpu_whole_replica_launch_and_termination(case):
             _TH("s2-1", "slice-2", 1, idle_ms=10_000),
         ]
         _check(
-            _TC,
-            amb,
-            reqs=[_rr({"CPU": 1, "TPU": 4}, 1, [[(_WID, _IN, ["0"])]])],
-            idle_s=60.0,
-            pi=30.0,
-            u=6,
-            launch={},
-            term=[],
+            _TC, amb, gangs=[_TG((0,))], idle_s=60.0, pi=30.0, u=6, launch={}, term=[]
         )
-    elif case == "head_and_queued_crc":
+    elif case == "pinned_rescheduling_head_and_queued_crc":
+        sibs = _tpu_slice("r0", "rep-0", wids=(1, 2, 3), idle_ms=90_000, rep="rep-0")
+        rw0 = _TG((0,), pinned="rep-0")
+        _check(_TC, sibs, gangs=[rw0], idle_s=60.0, term=[], inf_g=1)
+        xs = [_TP(f"q{i}", _QU) for i in range(4)] + sibs + [_TP("p0", rep="rep-0")]
+        _ok(_TC, xs, gangs=[rw0, _TG((0, 1))], idle_s=60.0, pi=30.0, u=2)
         for mn in (0, 4):
             c = {"tpu_4x4": _tpu_config(min_workers=mn, resources=_HEAD_RES)}
             _check(c, reqs=[_rr({_H16: 1}, 4)], launch={"tpu_4x4": 16}, term=[])
         ch = _mk_req({"CPU": 1, "TPU": 1, _H16: 1})
         gs = [
             _GRR(requests=[_mk_req({"CPU": 1, "TPU": 1}, [(_ANTI, "s1", "1")])] * 2),
-            _GRR(requests=[ch]),
+            _locality_gang([ch]),
         ]
         c4h = {"tpu_4x4": _tpu_config(max_workers=4, resources=_HEAD_RES)}
         _check(c4h, gangs=gs, launch=_L4, term=[], inf_g=0)
@@ -7010,6 +7326,18 @@ def test_multihost_tpu_whole_replica_launch_and_termination(case):
         )
         for reqs, crc, exp_t in rows:
             _check(hcfg, q16, reqs=reqs, crc=crc, pi=10.0, u=16, term=exp_t)
+    elif case == "impossible_and_contradictory_pins":
+        sf = _tpu_slice("sf", "s-full", idle_ms=90_000)
+        sf_ids = [f"sf-{w}" for w in range(4)]
+        imp2 = _GRR(
+            requests=[
+                _mk_req({"TPU": 999}, label_selectors=[[(_SLICE, _IN, ["s-full"])]])
+            ]
+        )
+        for imp in (_locality_gang([_mk_req({"TPU": 999})], pinned="s-full"), imp2):
+            _check(_TC, sf, gangs=[imp], idle_s=60.0, inf_g=1, term=sf_ids)
+        r_sx = _mk_req({"TPU": 4}, label_selectors=[[(_SLICE, _IN, ["s-x"])]])
+        assert _pinned_locality_domains([_locality_gang([r_sx], not_in=["s-x"])]) == {}
     else:
         raise AssertionError(f"Unhandled case: {case}")
 
@@ -7018,12 +7346,13 @@ def test_multihost_tpu_whole_replica_launch_and_termination(case):
     "case",
     [
         "slot_norm_and_wid_selectors",
+        "staggered_subslice_and_cross_gang_tiers",
         "slot_progression_and_head_normalization",
         "fallback_capacity_and_provider_boundary",
     ],
 )
 def test_multihost_tpu_slot_normalization_and_invariants(case):
-    """Multi-host TPU slot normalization, head-resource placement, and
+    """Multi-host TPU slot normalization, pool scoring, gang materialization, and
     provider boundaries preserve exact worker-id and head bijections."""
     hcfg = {"tpu_4x4": _tpu_config(resources=_HEAD_RES)}
     if case == "slot_norm_and_wid_selectors":
@@ -7054,6 +7383,48 @@ def test_multihost_tpu_slot_normalization_and_invariants(case):
             reqs = [_rr({"TPU": 4}, cnt, [[(_WID, op, [val])]])]
             r = _check(c8, reqs=reqs, launch={"tpu_4x4": exp_l}, term=[])
             assert r.cluster_resources[_H16] == exp_h
+    elif case == "staggered_subslice_and_cross_gang_tiers":
+        u_map = ((0, (0, 1, 2)), (1, (1, 2)), (2, (1, 2, 3)))
+        stag = []
+        for s, ws in u_map:
+            for w in ws:
+                u = {"TPU": 4} if (s, w) not in ((0, 2), (2, 3)) else None
+                stag.append(
+                    _TH(f"s{s}-{w}", f"slice-{s}", w, u, head=w == 0, rep=f"slice-{s}")
+                )
+        stag += [_TP("p0", rep="slice-0"), _TP("p1", rep="slice-1")]
+        stag += [_TP("p2", rep="slice-1"), _TP("p3", rep="slice-2")]
+        g3, c12 = [_TG((None, None))] * 3, {"tpu_4x4": _tpu_config(max_workers=12)}
+        assert _schedule_gangs(c12, g3, stag) == ({}, 0)
+        assert _schedule_gangs(_TC, g3, stag) == ({}, 0)
+        w01 = [
+            _TH(f"s{s}-{w}", f"slice-{s}", w, {"TPU": 4}, head=w == 0)
+            for s in (0, 1)
+            for w in (0, 1)
+        ]
+        assert _schedule_gangs(_TC, [_TG((0, 1))], w01 + _P4) == ({}, 0)
+        sels = [
+            [(_WID, _NOT_IN, ["0"])],
+            [("zone", _IN, ["none"])],
+            [(_ACC, _IN, ["TPU-V6E"])],
+        ]
+        sp_ni = _GRR(requests=[_mk_req({"TPU": 1}, [(_ANTI, "g1", "1")], sels)] * 5)
+        lc_sel = [[(_WID, _IN, ["0"]), ("zone", _IN, [z])] for z in ("ca", "tx")]
+        lc = _locality_gang([_mk_req({"TPU": 2}, label_selectors=lc_sel)])
+        l_ca, l_tx = {**TPU_LABELS, "zone": "ca"}, {**TPU_LABELS, "zone": "tx"}
+        tx_ca = {
+            "ca": _tpu_config("ca", max_workers=8, labels=l_ca, priority=10),
+            "tx": _tpu_config("tx", labels=l_tx),
+        }
+        p_txca = [_pn(nt, f"{nt}-{i}") for nt in ("tx", "ca") for i in range(4)]
+        ctx = _mk_ctx(tx_ca, p_txca, [sp_ni, lc])
+        assert not _RDS._sched_gang_resource_requests(ctx, [sp_ni, lc])
+        got = [
+            n.node_type
+            for n in ctx.get_nodes()
+            if any(r.resources_bundle.get("TPU") == 2 for r in n.sched_requests[_SRC])
+        ]
+        assert got == ["ca"]
     elif case == "slot_progression_and_head_normalization":
         q8 = [_TP(f"q{i}", _QU) for i in range(8)]
         _check(
@@ -7069,6 +7440,22 @@ def test_multihost_tpu_slot_normalization_and_invariants(case):
         c_mem = {"tpu_4x4": _tpu_config(max_workers=4, resources=r_m)}
         rm_req = [_rr({"CPU": 4, "memory": 100}), _rr({"CPU": 1, _H16: 1})]
         _check(c_mem, reqs=rm_req, launch=_L4, term=[], inf_r=0)
+        s3 = _tpu_slice("si", "s-idle", wids=(1, 2, 3))
+        s3 += _tpu_slice("sb", "s-busy", wids=(0, 1, 3), used={"TPU": 4}, head0=True)
+        s3 += [_TP(f"a{i}") for i in range(5)] + [_TP(f"q{i}", _QU) for i in range(4)]
+        nodes, inf = _RDS._try_schedule_gang(_mk_ctx(hcfg, s3), _TG(not_in=["s-idle"]))
+        assert not inf and _sched_vals(nodes, "im_instance_status") == [_AL] * 4
+        bs = [_T4] + [{"CPU": 2, "TPU": 4}] * 3
+        sa_g = _make_locality_gang_request(bs, {_POD: "v6e-16"}, _SLICE, "s-A")
+        sa_i = [_TH("sa-0", "s-A", 0, {"CPU": 2}, head=True, rep="s-A")]
+        sa_i += _tpu_slice("sa", "s-A", wids=(1, 2), rep="s-A")
+        sa_i += _tpu_slice("sb", "s-B", wids=(1, 2, 3), rep="s-B")
+        sa_i += [_TP("pi", _RI, rep="s-A"), _TP("pr", _RQ, rep="s-B")]
+        gs_sa = [_GRR(requests=[_mk_req({"TPU": 4})]), sa_g]
+        rep = _check(
+            hcfg, sa_i, gangs=gs_sa, reqs=[_rr({_H16: 1}, 2)], inf_g=0, inf_r=0
+        )
+        assert rep.cluster_resources[_H16] == 2.0
         sel_sb = [[(_SLICE, _IN, ["s-b"]), (_WID, _IN, ["3"])]]
         sub_g = _GRR(requests=[_mk_req({"TPU": 4}, label_selectors=sel_sb)])
         for u, ims in (({"TPU": 4}, 0), (None, 90_000)):
@@ -7109,7 +7496,7 @@ def test_multihost_tpu_slot_normalization_and_invariants(case):
             *_pb("tpu_4x4", "rq", 2, _RQ, rep="s-2"),
         ]
         c8h = {"tpu_4x4": _tpu_config(max_workers=8, resources=_HEAD_RES)}
-        r5b = _check(c8h, r5b_i, gangs=[nl_w0], launch={}, term=[], inf_g=0)
+        r5b = _check(c8h, r5b_i, gangs=[nl_w0, _TG((0,))], launch={}, term=[], inf_g=1)
         assert r5b.cluster_resources[_H16] == 2.0
         r_gcp, l_gcp = {**_T8, "TPU-v4-16-head": 1}, {_TOPO: "2x2x2", _POD: "v4-16"}
         gcp = {
@@ -7131,20 +7518,186 @@ def test_multihost_tpu_slot_normalization_and_invariants(case):
 GPU_LABELS = {_ACC: "GB200"}
 
 
+def _gpu_config(name, rack=None, min_w=0, max_w=8, prio=0):
+    lbl = {**GPU_LABELS, **({_GDOM: rack} if rack else {})}
+    return _rnt(name, _G4R, min_w=min_w, max_w=max_w, labels=lbl, prio=prio)
+
+
+def _gpu_gang(n=2, pinned=None):
+    return _make_locality_gang_request(
+        [{"CPU": 1, "GPU": 4}] * n, GPU_LABELS, _GDOM, pinned
+    )
+
+
+def _gpu_node(nt, iid, rack=None, used=None):
+    return _rn(nt, iid, _G4R, {**GPU_LABELS, **({_GDOM: rack} if rack else {})}, used)
+
+
 @pytest.mark.parametrize(
     "case",
     [
-        "divisibility",
+        "dyn_and_single_nt",
+        "static_mixed_and_shared",
+        "hetero_and_ippr",
+        "fallback_tiers_and_pin",
+    ],
+)
+def test_gang_locality_requirement_gpu_domains(case):
+    """STRICT_PACK on ray.io/gpu-domain with dynamic and static per-rack domains."""
+    dyn = {"gb200": _gpu_config("gb200")}
+    racks = {"ra": _gpu_config("ra", "rack-a"), "rb": _gpu_config("rb", "rack-b")}
+    half_g = _make_locality_gang_request([{"GPU": 2}] * 3, GPU_LABELS, _GDOM)
+    if case == "dyn_and_single_nt":
+        u0 = [_gpu_node("gb200", "u0")]
+        assert _schedule_gangs(dyn, [_gpu_gang(), _gpu_gang(1)], u0) == (
+            {"gb200": 3},
+            0,
+        )
+        frag = [
+            _gpu_node("gb200", f"r{r}-{n}", f"rk-{r}", {"GPU": 4 * n})
+            for r in (0, 1)
+            for n in (0, 1)
+        ]
+        assert _schedule_gangs(dyn, [_gpu_gang()], frag) == ({"gb200": 2}, 0)
+        assert _schedule_gangs(dyn, [half_g] * 2) == ({"gb200": 4}, 0)
+        sp_od = {
+            "sp": _gpu_config("sp", max_w=1, prio=10),
+            "od": _gpu_config("od", max_w=4, prio=1),
+        }
+        assert _schedule_gangs(sp_od, [_gpu_gang()]) == ({"od": 2}, 0)
+        xs = [_gpu_node("od", "o0", "rk-0"), _pn("od", "o1")]
+        assert _schedule_gangs(sp_od, [_gpu_gang()], xs) == ({}, 0)
+    elif case == "static_mixed_and_shared":
+        rb0 = _gpu_node("rb", "rb0", "rack-b")
+        assert _schedule_gangs(racks, [_gpu_gang()], [rb0]) == ({"rb": 1}, 0)
+        g_ra = _make_locality_gang_request([{"CPU": 1, "GPU": 4}], {}, _GDOM, "rack-a")
+        assert _schedule_gangs(racks, [g_ra], [rb0]) == ({"ra": 1}, 0)
+        boot = [_gpu_node("gb200", "n0", "rk-0", {"CPU": 1}), _pn("gb200", "n1")]
+        c_mix = {
+            "gb200": _gpu_config("gb200"),
+            "rb": _gpu_config("rb", "rack-b", min_w=1),
+        }
+        assert _schedule_gangs(c_mix, [_gpu_gang(), _gpu_gang(1, "rack-b")], boot) == (
+            {"rb": 1},
+            0,
+        )
+        assert _schedule_gangs(dyn, [_gpu_gang()] * 2, boot + [_pn("gb200", "n2")]) == (
+            {"gb200": 1},
+            0,
+        )
+        for mx in (2, 4):
+            assert _schedule_gangs(
+                {"g": _gpu_config("g", min_w=2, max_w=mx)}, [_gpu_gang()]
+            ) == ({"g": 2}, 0)
+        sh = {"a": _gpu_config("a", "sh"), "b": _gpu_config("b", "sh")}
+        sn = [
+            _gpu_node("a", "a0", "sh"),
+            _gpu_node("b", "b0", "sh"),
+            _pn("a", "ap"),
+            _pn("b", "bp"),
+        ]
+        assert _schedule_gangs(sh, [_gpu_gang(4, "sh")], sn) == ({}, 0)
+    elif case == "hetero_and_ippr":
+        het = {
+            "g2": _rnt("g2", {"CPU": 8, "GPU": 2}, max_w=5, labels=GPU_LABELS, prio=10),
+            "g4": _rnt("g4", _G4R, max_w=2, labels=GPU_LABELS, prio=5),
+        }
+        hg = [
+            _make_locality_gang_request([{"CPU": 2, "GPU": 2}] * n, GPU_LABELS, _GDOM)
+            for n in (2, 3, 4)
+        ]
+        assert _schedule_gangs(het, hg) == ({"g2": 5, "g4": 2}, 0)
+        p_het = [_pn("g2", f"a{i}") for i in range(5)] + [
+            _pn("g4", f"b{i}") for i in range(2)
+        ]
+        assert _schedule_gangs(het, hg, p_het) == ({}, 0)
+        spec = _ippr_spec(8, 16, 1000, 2000)
+        ps = [_status_row("gb200", f"p{i}", _AL, cid=f"pod-{i}") for i in (0, 1)]
+        sts = {f"pod-{i}": _ippr_st(f"pod-{i}", spec, 8, 1000) for i in (0, 1)}
+        ipk = dict(ippr_specs=IPPRSpecs(groups={"gb200": spec}), ippr_statuses=sts)
+        _check(dyn, ps, gangs=[half_g] * 2, launch={"gb200": 2}, inf_g=0, **ipk)
+    elif case == "fallback_tiers_and_pin":
+        bad = _gpu_gang(pinned="rack-a")
+        lc = bad.bundle_selectors[
+            0
+        ].locality_requirement.label_selector.label_constraints
+        lc.append(_LSC(label_key=_GDOM, operator=_IN, label_values=["rack-b"]))
+        assert _schedule_gangs(racks, [bad], [_gpu_node("rb", "rb0", "rack-b")]) == (
+            {},
+            1,
+        )
+        z_sel = [[("zone", _IN, ["ca"])], [("zone", _IN, ["tx"])]]
+        cg = _locality_gang([_mk_req({"GPU": 4}, label_selectors=z_sel)] * 2, _GDOM)
+        l_tx, l_ca = {"zone": "tx", _GDOM: "ra"}, {"zone": "ca", _GDOM: "rz"}
+        zr = {
+            "tx": _rnt("tx", {"GPU": 4}, max_w=4, labels=l_tx, prio=10),
+            "ca": _rnt("ca", {"GPU": 4}, max_w=4, labels=l_ca),
+        }
+        tx_r = [_rn("tx", f"t{i}", {"GPU": 4}, l_tx, idle_ms=90_000) for i in (0, 1)]
+        ca_r = [_rn("ca", f"c{i}", {"GPU": 4}, l_ca) for i in (0, 1)]
+        _check(zr, tx_r + ca_r[:1], gangs=[cg], idle_s=60.0, launch={}, term=[])
+        _check(zr, tx_r + ca_r, gangs=[cg], idle_s=60.0, term=["t0", "t1"])
+    else:
+        raise AssertionError(f"Unhandled case: {case}")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "divisibility_and_bounds",
+        "npu_tier_vs_running",
         "domainless_replica_group_scaling",
     ],
 )
-def test_generic_worker_replica_config_invariants(case):
-    """Generic WorkerReplicaConfig invariants: divisibility validation and
-    domainless GPU LWS replica group scaling."""
-    if case == "divisibility":
+def test_generic_worker_replica_config_and_locality_invariants(case):
+    """Generic WorkerReplicaConfig invariants: divisibility validation, disjoint slot
+    bounds, running-vs-booting tier preference, and domainless GPU LWS groups."""
+    if case == "divisibility_and_bounds":
         for mn, mx in ((2, 8), (0, 6)):
             with pytest.raises(ValueError, match="workers_per_replica"):
                 _rnt("x", _C4, size=4, min_w=mn, max_w=mx)
+        mb = _max_bundles_per_node
+        b1 = [_mk_req({"CPU": 1}, label_selectors=[[("k", _IN, [s])]]) for s in "aabc"]
+        b2 = [
+            _mk_req(
+                {"CPU": 1}, label_selectors=[[("k", _IN, [s])], [("k", _IN, ["x"])]]
+            )
+            for s in "ab"
+        ]
+        b3 = [
+            _mk_req({"CPU": 1}, [(_ANTI, "s", "1")] if i < 3 else []) for i in range(5)
+        ]
+        assert mb(b1) == 2 and mb(b2) == 2 and mb(b3) == 3
+    elif case == "npu_tier_vs_running":
+        inc = {
+            "cpu": _rnt("cpu", _C8, max_w=4, labels={"r": "0"}),
+            "gd": _gpu_config("gd"),
+        }
+        xs = [_rn("cpu", "c0", _C8, {_GDOM: "r0"}), _pn("gd", "gp")]
+        assert _schedule_gangs(inc, [_gpu_gang()], xs) == ({"gd": 1}, 0)
+        npu_r = {"CPU": 4, "NPU": 2, "ldr": 1}
+        kw = dict(
+            size=2,
+            max_w=4,
+            dom="v/rack",
+            wid="v/slot",
+            heads=("ldr",),
+            labels={"zone": "tx"},
+        )
+        rcfg = _rnt("r2", npu_r, **kw)
+        insts = [
+            _rn("r2", "r-0", npu_r, {"zone": "fb", "v/rack": "rk0", "v/slot": "0"}),
+            _pn("r2", "p-1"),
+        ]
+        zs = [[("zone", _IN, ["tx"])], [("zone", _IN, ["fb"])]]
+        tr = _mk_req({"CPU": 1, "NPU": 2}, label_selectors=zs)
+        g1 = _make_locality_gang_request([{"CPU": 1, "NPU": 2}], {}, "v/rack")
+        for g, attr, exp in (
+            (g1, "ray_node_id", "r-0"),
+            (_locality_gang([tr], "v/rack"), "im_instance_id", "p-1"),
+        ):
+            placed, inf = _RDS._try_schedule_gang(_mk_ctx({"r2": rcfg}, insts), g)
+            assert not inf and _sched_vals(placed, attr) == [exp]
     elif case == "domainless_replica_group_scaling":
 
         def _lws(sz=4, mn=0, mx=12):
@@ -7156,7 +7709,7 @@ def test_generic_worker_replica_config_invariants(case):
             u, ims = ({"GPU": 8}, 0) if busy else (None, 90_000)
             return _rn("lws", iid, _G8R, dict(GPU_LABELS), u, ims, rep=rep)
 
-        _check(_lws(), reqs=[_rr({"CPU": 1, "GPU": 4}, 2)], launch={"lws": 4}, term=[])
+        _check(_lws(), gangs=[_gpu_gang(2)], launch={"lws": 4}, term=[])
         da = [_lp("g0", True), _lp("g1", True)] + [
             _pn("lws", f"a{i}") for i in range(4)
         ]
@@ -7205,7 +7758,7 @@ def test_generic_worker_replica_config_invariants(case):
         _check(
             {"tpu_4x4": _tpu_config(max_workers=8)},
             half_r,
-            reqs=[_rr({"CPU": 1, "TPU": 4}, 4)],
+            gangs=[_G4],
             launch={},
             term=[],
         )
@@ -7271,6 +7824,7 @@ def test_kuberay_cr_to_scheduler_and_reconciler_full_stack_seam(monkeypatch):
     monkeypatch.setenv("AUTOSCALER_MAX_CONCURRENT_LAUNCHES", "10")
     assert acfg.get_max_concurrent_launches() == 10
     assert nts["v6e-16"].replica_config == WorkerReplicaConfig(4, _SLICE, _WID, (_H16,))
+    assert nts["v6e-16"].runtime_label_keys == (_SLICE, _WID)
     assert nts["tpu7x-ds"].replica_config == WorkerReplicaConfig(
         2, _SLICE, _WID, ("TPU-v7x-16-head",)
     )
@@ -7278,26 +7832,11 @@ def test_kuberay_cr_to_scheduler_and_reconciler_full_stack_seam(monkeypatch):
         1, _SLICE, _WID, ("TPU-v6e-4-head",)
     )
     assert nts["gpu-lws"].replica_config == WorkerReplicaConfig(4)
+    assert not nts["gpu-lws"].runtime_label_keys
     sh_sel = [[(_TOPO, _IN, ["2x2"]), (_ACC, _IN, ["TPU-V6E"]), (_WID, _IN, ["0"])]]
-    v6_reqs = [
-        _mk_req(
-            {"CPU": 1, "TPU": 4},
-            [(_ANTI, "_pg_v6", "")],
-            label_selectors=[[(_POD, _IN, ["v6e-16"]), (_WID, _IN, [str(w)])]],
-        )
-        for w in range(4)
-    ]
-    v7_reqs = [
-        _mk_req(
-            {"CPU": 1, "TPU": 4},
-            [(_ANTI, "_pg_v7", "")],
-            label_selectors=[[(_POD, _IN, ["v7x-16"]), (_WID, _IN, [str(w)])]],
-        )
-        for w in range(2)
-    ]
     gangs = [
-        _GRR(requests=v6_reqs),
-        _GRR(requests=v7_reqs),
+        _TG((0, 1, 2, 3), pod_type="v6e-16"),
+        _TG((0, 1), pod_type="v7x-16"),
         _GRR(requests=[_mk_req({"CPU": 1, "TPU": 4}, [(_AFF, "sh", "")], sh_sel)]),
     ]
     tasks = [_rr({_H16: 1}, 2), _rr({"GPU": 8})]
@@ -7401,6 +7940,100 @@ def test_kuberay_cr_to_scheduler_and_reconciler_full_stack_seam(monkeypatch):
     assert provider.begin_steps >= 4 and provider.end_steps == 4
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="KubeRay config skipped on Windows")
+@pytest.mark.parametrize("num_of_hosts", [2, 1])
+def test_kuberay_cr_label_refs_and_kuberay_provider_seam(num_of_hosts):
+    """End-to-end unmocked seam for multi-host and single-host RayCluster CR with
+    labelRefs -> KubeRayProvider -> Reconciler -> ResourceDemandScheduler."""
+    from collections import Counter
+    from unittest.mock import MagicMock
+
+    from ray.autoscaler._private.kuberay.node_provider import (
+        KUBERAY_KIND_HEAD,
+        KUBERAY_KIND_WORKER,
+    )
+    from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider import (
+        KubeRayProvider,
+    )
+
+    h = num_of_hosts
+    fp = "metadata.labels['nvidia.com/gpu.clique']"
+    lrefs = [{"name": _CK, "valueFrom": {"nodeRef": {"fieldPath": fp}}}]
+    lim = {"cpu": "8", "memory": "16Gi", "nvidia.com/gpu": "4"}
+    cr, acfg, nts = _seam_cr_acfg(
+        lambda b: [
+            _seam_wg(b, "gpu-clique", h, 3 if h == 2 else 4, lim, label_refs=lrefs),
+            _seam_wg(b, "cpu", 1, 4, {"cpu": "8", "memory": "16Gi"}),
+        ],
+        name=f"clique-h{h}",
+    )
+    exp_rc = WorkerReplicaConfig(2) if h == 2 else None
+    assert nts["gpu-clique"].replica_config == exp_rc
+    assert nts["gpu-clique"].runtime_label_keys == (_CK,)
+    assert not nts["cpu"].runtime_label_keys
+    pods = [_k8s_pod("hpod", KUBERAY_KIND_HEAD, "headgroup")]
+    pcfg = {"namespace": "default", "head_node_type": "headgroup"}
+    k8s = _in_memory_k8s_client(cr, pods)
+    prov = KubeRayProvider(
+        cluster_name=cr["metadata"]["name"],
+        provider_config=pcfg,
+        gcs_client=MagicMock(),
+        k8s_api_client=k8s,
+    )
+    storage, im, hns = _make_seam_im(f"seam-h{h}")
+    spy = _SpyScheduler()
+    res = {"CPU": 8.0, "GPU": 4.0, "memory": float(16 * 1024**3)}
+    lbl = {_CK: "clique-0"}
+
+    def _ns(cid, busy, idle=0):
+        bk = ("CPU", "GPU") if busy else ()
+        return _seam_ns("gpu-clique", cid, res, lbl, bk, idle)
+
+    def _rec(c_map, ns_list, gs=()):
+        _seam_reconcile(im, spy, prov, acfg, c_map, ns_list, gs)
+        return storage.get_instances()[0]
+
+    pgs = ("pg0", "pg1") if h == 2 else ("pg0",)
+    g0 = [_sp(_CK, {"CPU": 8.0}, 2, f"_pg_{k}") for k in pgs]
+    i1 = _rec(prov.get_non_terminated(), [hns], g0)
+    assert _cnt_by_type(i1, _RQ) == {"gpu-clique": 4 if h == 2 else 2}
+    if h == 2:
+        for r in range(2):
+            for w in range(2):
+                p = _k8s_pod(
+                    f"gc-r{r}-w{w}",
+                    KUBERAY_KIND_WORKER,
+                    "gpu-clique",
+                    f"clique-rep-{r}",
+                )
+                pods.append(p)
+        c2 = prov.get_non_terminated()
+        for r in range(2):
+            for w in range(2):
+                assert c2[f"gc-r{r}-w{w}"].replica_id == f"clique-rep-{r}"
+        ns2 = [hns, _ns("gc-r0-w0", True), _ns("gc-r0-w1", False, 600_000)]
+        ns2 += [_ns("gc-r1-w0", False, 600_000), _ns("gc-r1-w1", False, 600_000)]
+        i_end = _rec(c2, ns2)
+        exp_stop, exp_run = {"gc-r1-w0", "gc-r1-w1"}, {"gc-r0-w0", "gc-r0-w1"}
+    else:
+        pods += [_k8s_pod(c, KUBERAY_KIND_WORKER, "gpu-clique") for c in ("g0", "g1")]
+        c2 = prov.get_non_terminated()
+        g1 = [_sp(_CK, {"CPU": 8.0}, 1, "_pg_pg1")]
+        i_mid = _rec(c2, [hns, _ns("g0", True), _ns("g1", False)], g1)
+        assert Counter(
+            i.status for i in i_mid.values() if i.node_kind != NodeKind.HEAD
+        ) == {_RUN: 2}
+        i_end = _rec(c2, [hns, _ns("g0", True), _ns("g1", False, 600_000)])
+        exp_stop, exp_run = {"g1"}, {"g0"}
+    assert {i.cloud_instance_id for i in i_end.values() if i.status == _SR} == exp_stop
+    got_run = {
+        i.cloud_instance_id
+        for i in i_end.values()
+        if i.node_kind != NodeKind.HEAD and i.status == _RUN
+    }
+    assert got_run == exp_run
+
+
 @pytest.mark.parametrize("workers_per_replica", [1, 4])
 def test_stop_requested_replica_occupancy_and_min_workers(workers_per_replica):
     wpr = workers_per_replica
@@ -7461,15 +8094,48 @@ def test_multihost_staggered_materialization_and_degraded_termination():
     _check(c16, half_al[:2], pi=10, u=u2, term=["g1-0", "g1-1"])
 
 
+def test_labeled_locality_gang_tight_max_num_nodes_with_booting_replica():
+    """Labeled multi-host locality gang respects tight max_num_nodes without
+    double-counting missing replica slots."""
+    cfgs = {
+        "head": _rnt("head", _C4, max_w=1),
+        "gpu": _rnt("gpu", _G4R, size=4, max_w=8),
+    }
+    head = _head_inst("head", "head", cpu=4.0, cid="pod-head")
+    half_b = _pb("gpu", "p", 2, rep="rep-0", lid="L0")
+    boot_full = half_b + _pb("gpu", "r-req", 2, _RQ, lid="L0")
+    half_busy = [_rn("gpu", f"r-{i}", _G4R, {}, _G4R, rep="rep-0") for i in (0, 1)]
+    d_stop = _status_row("gpu", "d-stop", _ST, rep="rep-0", cid="pod-d-stop")
+    half_drain = [_rn("gpu", f"d-{i}", _G4R, {}, rep="rep-0") for i in (0, 1)] + [
+        d_stop
+    ]
+    gang = [_sp(_GDOM, _CG4, 4, "_pg")]
+    for mx in (8, 9):
+        assert (
+            _ok(cfgs, [head] + boot_full, gangs=gang, max_nodes=mx).cluster_resources[
+                "CPU"
+            ]
+            == 36.0
+        )
+    for workers in (half_busy + half_b, half_busy, half_drain):
+        xs = [head] + workers
+        _check(cfgs, xs, gangs=gang, max_nodes=8, launch={}, term=[], inf_g=1)
+        _check(cfgs, xs, gangs=gang, max_nodes=9, launch={"gpu": 4}, term=[], inf_g=0)
+
+
 def test_multihost_draining_spare_priority_and_head_recovery():
     """Verify draining replicas never absorb launches or wedge pending termination,
-    and domain-only replicas without worker_index_label_key recover missing head
-    resources."""
+    active/booting replicas outrank idle degraded replicas for spare pods, and
+    domain-only replicas without worker_index_label_key recover missing head resources."""
     exp, c8 = time.monotonic() - 100.0, _life_cfg(4, max_w=8)
     stop_r = _pb("tpu", "stop", 2, _SR, rep="stop-rep", lid="lid-s")
     boot_h = _life_rep("boot-1", count=2, idle_ms=60_000, lid="lid-b")
     req2 = _pb("tpu", "req", 2, _RQ, lid="lid-b")
     _check(c8, stop_r + boot_h + req2, idle_s=10, pi=10, term=[])
+    cfg_g = _tpu_nt(res=_T4)
+    g4_b = [_mk_req({"CPU": 1, "TPU": 4}) for _ in range(4)]
+    g_pin = [_locality_gang(g4_b, _SLICE, pinned="boot-1")]
+    _ok(cfg_g, stop_r + boot_h + req2, gangs=g_pin)
     exp_ids, u4, u2 = (
         [f"exp-{i}" for i in range(4)],
         {"tpu": [exp] * 4},
@@ -7478,6 +8144,11 @@ def test_multihost_draining_spare_priority_and_head_recovery():
     _check(c8, stop_r + _pb("tpu", "exp", 4), idle_s=10, pi=10, u=u4, term=exp_ids)
     stop_u, uq = _pb("tpu", "s", 2, _SR), _pb("tpu", "uq", 2, _QU)
     _check(c8, stop_u + uq, idle_s=10, pi=10, u=u2, term=["uq-0", "uq-1"])
+    deg = [_rn("tpu", "deg-0", _T4, {_SLICE: "deg", _WID: "0"}, _T4, rep="deg")]
+    deg += _sh("tpu", "deg", "deg", (1, 2), _T4, idle=60_000, rep="deg")
+    boot_s = _life_rep("boot-slice", count=1, lid="lid-b")
+    boot_s += [_pn("tpu", "boot-a1", _AL, rep="boot-slice", lid="lid-b")]
+    _ok(cfg_g, deg + boot_s + req2, gangs=[_locality_gang(g4_b, _SLICE)], idle_s=10)
     r_npu, r_ldr = {"CPU": 4, "NPU": 2}, {"CPU": 4, "NPU": 2, "ldr": 1}
     rcfg = {"r4": _rnt("r4", r_ldr, size=4, max_w=8, dom="v/rack", heads=("ldr",))}
     insts = [_rn("r4", f"r-{i}", r_npu, {"v/rack": "rk0"}, rep="rep-0") for i in (0, 1)]
@@ -7545,36 +8216,24 @@ def test_partial_replica_slot0_head_resource_gating_and_empty_labels():
     r1_n = [n for n in all_n if n.provider_replica_id == "rep-1"]
     assert len(all_n) == 7 and len(r1_n) == 3
     assert all(n.labels.get(_WID) != "0" for n in r1_n)
-    w4_gang = _GRR(
-        requests=[
-            _mk_req({"CPU": 1, "TPU": 4}, label_selectors=[[(_WID, _IN, [str(w)])]])
-            for w in range(4)
-        ]
-    )
-    _ok(cfgs, two_p, gangs=[w4_gang])
+    _ok(cfgs, two_p, gangs=[_G4])
 
 
 def test_draining_exclusion_lrid_matching_and_placeholders():
     """Draining isolation, non-poisoning counter-cases, exact launch_request_id
     attachment, vanished-batch cleanup, outdated cleanup, and degraded min_workers."""
     cfgs = {"tpu_4x4": _tpu_config(max_workers=12)}
-    g4 = _GRR(
-        requests=[
-            _mk_req({"CPU": 1, "TPU": 4}, label_selectors=[[(_WID, _IN, [str(w)])]])
-            for w in range(4)
-        ]
-    )
     for st in (_ST, _TM, Instance.RAY_STOPPED):
         dr = _tpu_slice("d", "s0", wids=(0, 1), rep="rep-0")
         dr += [_status_row("tpu_4x4", f"d-term-{w}", st, rep="rep-0") for w in (0, 1)]
-        _check(cfgs, dr, gangs=[g4], launch=_L4, term=[], inf_g=0)
+        _check(cfgs, dr, gangs=[_G4], launch=_L4, term=[], inf_g=0)
     old_sh = _status_row(
         "tpu_4x4", "sh-old", Instance.RAY_STOPPED, rep="rep-0", cid="cloud-sh-0"
     )
     _check(
         cfgs,
         _tpu_slice("sh", "s0", rep="rep-0") + [old_sh],
-        gangs=[g4],
+        gangs=[_G4],
         launch={},
         term=[],
     )
@@ -7591,26 +8250,26 @@ def test_draining_exclusion_lrid_matching_and_placeholders():
         history=[(_RUN, 100), (_TD, 150)],
     )
     restarted += [rs_old, *_pb("tpu_4x4", "rs-req", 2, _RQ, lid="lr-rs")]
-    _check(cfgs, restarted, gangs=[g4], launch={}, term=[])
+    _check(cfgs, restarted, gangs=[_G4], launch={}, term=[])
     af = _tpu_slice("af", "s0", rep="rep-0", lid="lr-af")
     af += [_status_row("tpu_4x4", "af-fail", Instance.ALLOCATION_FAILED, lid="lr-af")]
-    _check(cfgs, af, gangs=[g4], launch={}, term=[])
+    _check(cfgs, af, gangs=[_G4], launch={}, term=[])
     conc = _tpu_slice("c0", "s0", wids=(0, 1), used={"TPU": 4}, rep="rep-0", lid="lr-0")
     conc += _tpu_slice("c1", "s1", wids=(0, 1), rep="rep-1", lid="lr-1")
     conc += _pb("tpu_4x4", "p0", 2, _RQ, lid="lr-0") + _pb(
         "tpu_4x4", "p1", 2, _RQ, lid="lr-1"
     )
-    _ok(cfgs, conc, gangs=[g4])
+    _ok(cfgs, conc, gangs=[_G4])
     dr_lr = _tpu_slice("dl", "s0", wids=(0,), rep="rep-drain", lid="lr-drain")
     dr_lr += [_status_row("tpu_4x4", "dl-1", _TM, rep="rep-drain", lid="lr-drain")]
     dr_lr += _pb("tpu_4x4", "dl-req", 2, _RQ, lid="lr-drain")
-    _check(cfgs, dr_lr, gangs=[g4], launch=_L4, term=[])
+    _check(cfgs, dr_lr, gangs=[_G4], launch=_L4, term=[])
     min4 = {"tpu_4x4": _tpu_config(min_workers=4, max_workers=8)}
     van4 = [
         _status_row("tpu_4x4", f"va-{i}", _TD, lid="lr-dead", history=[(_AL, 100)])
         for i in range(4)
     ]
-    _check(min4, van4, gangs=[g4], launch=_L4, term=[])
+    _check(min4, van4, gangs=[_G4], launch=_L4, term=[])
     out_cfg = _tpu_config(min_workers=4, max_workers=8)
     out_cfg.launch_config_hash = "hash-new"
     old_h = _tpu_slice("old", "s-old", wids=(0, 1, 2), rep="rep-old")
@@ -7637,6 +8296,115 @@ def test_draining_exclusion_lrid_matching_and_placeholders():
     assert all(t.instance_id for t in rn6.to_terminate)
 
 
+def test_unlabeled_scale_from_zero_runtime_label_keys_and_single_host_tpu():
+    """Unlabeled gang scale-from-zero filters to node types declaring the
+    locality label, falls back when none declares, and handles single-host TPU
+    cleanly."""
+    cfgs_a = {
+        "cpu": _rnt("cpu", _C8, max_w=8, prio=100),
+        "gpu-rack": _rnt("gpu-rack", _G4R, max_w=8, prio=1, rt_keys=(_RK,)),
+    }
+    _check(
+        cfgs_a,
+        [],
+        gangs=[_sp(_RK, _C4, 2, "_pg_rack")],
+        launch={"gpu-rack": 2},
+        term=[],
+    )
+    c_leg = {"cpu-a": _rnt("cpu-a", _C8, max_w=4)}
+    _check(
+        c_leg,
+        [],
+        gangs=[_sp("custom/zone", _C4, 2, "_pg_leg")],
+        launch={"cpu-a": 2},
+        term=[],
+    )
+    l4 = {_ACC: "TPU-V6E", _TOPO: "2x2", _POD: "v6e-4"}
+    cfgs_c = {
+        "cpu": _rnt("cpu", _C8, max_w=4, prio=50),
+        **_tpu_nt("v6e-4", 1, 4, res=_T4, head="TPU-v6e-4-head", labels=l4),
+    }
+    g_sh = [_strict_pack_gang(_SLICE, [_mk_req({"CPU": 2})])]
+    _check(cfgs_c, [], gangs=g_sh, launch={"v6e-4": 1}, term=[])
+
+
+def test_unused_sibling_trial_locality_label_cleanup():
+    """schedule_in_domain pops the trial locality label from unused unlabeled
+    pending siblings while preserving other labels, retaining the domain label
+    on the used sibling, and clearing `_trial_locality_labeled` on all nodes."""
+    cfgs = {
+        "gpu": _rnt("gpu", _G4R, max_w=4, labels={"keep": "v"}, rt_keys=(_CK,)),
+    }
+    insts = [
+        _rn("gpu", "g-0", _G4R, {_CK: "clique-0", "keep": "v"}),
+        _pn("gpu", "gp-1", _AL),
+        _pn("gpu", "gp-2", _AL),
+    ]
+    g2 = _sp(_CK, _CG4, 2, "_pg_sib_cleanup")
+    ctx = _mk_ctx(cfgs, insts, gangs=[g2])
+    upd, inf = _RDS._try_schedule_gang(ctx, g2)
+    assert not inf and all(not n._trial_locality_labeled for n in upd)
+    used_pending = [
+        n
+        for n in upd
+        if n.im_instance_id in {"gp-1", "gp-2"} and n.get_sched_requests(_SRC)
+    ]
+    unused_pending = [
+        n
+        for n in upd
+        if n.im_instance_id in {"gp-1", "gp-2"} and not n.get_sched_requests(_SRC)
+    ]
+    assert len(used_pending) == 1 and len(unused_pending) == 1
+    assert used_pending[0].labels.get(_CK) == "clique-0"
+    assert _CK not in unused_pending[0].labels
+    assert unused_pending[0].labels.get("keep") == "v"
+
+
+def test_pinned_locality_domains_intersection_and_not_in():
+    """_pinned_locality_domains intersects finite/co-finite filters across bundles
+    and fallback tiers, handling NOT_IN and contradictions."""
+    cfgs = {"tpu_4x4": _tpu_config(max_workers=12)}
+    slices = [
+        i
+        for s in ("s0", "s1", "s2")
+        for i in _tpu_slice(s, s, wids=(0, 1, 2), idle_ms=60_000)
+    ]
+    b = {"CPU": 1, "TPU": 4}
+
+    def _r(sels):
+        return _mk_req(b, label_selectors=sels)
+
+    g_inter = _strict_pack_gang(
+        _SLICE,
+        [
+            _r([[(_SLICE, _IN, ["s0", "s1"]), (_WID, _IN, ["0"])]]),
+            _r([[(_SLICE, _IN, ["s1", "s2"]), (_WID, _IN, ["1"])]]),
+            _r([[(_WID, _IN, ["2"])]]),
+            _r([[(_WID, _IN, ["3"])]]),
+        ],
+    )
+    ni_sel = [
+        [(_SLICE, _IN, ["s0", "s1"]), (_SLICE, _NOT_IN, ["s0"]), (_WID, _IN, ["0"])]
+    ]
+    g_ni = _strict_pack_gang(_SLICE, [_r(ni_sel), _r([[(_WID, _IN, ["3"])]])])
+    exp_term = ["s0-0", "s0-1", "s0-2", "s2-0", "s2-1", "s2-2"]
+    for g in (g_inter, g_ni):
+        assert _pinned_locality_domains([g]) == {_SLICE: {"s1"}}
+        _check(cfgs, slices, gangs=[g], idle_s=10, term=exp_term)
+    g_c1 = _strict_pack_gang(
+        _SLICE, [_r([[(_SLICE, _IN, ["s0"])]]), _r([[(_SLICE, _IN, ["s1"])]])]
+    )
+    g_c2 = _strict_pack_gang(
+        _SLICE, [_r([[(_SLICE, _IN, ["s0"]), (_SLICE, _NOT_IN, ["s0"])]])]
+    )
+    g_cf = _strict_pack_gang(
+        _SLICE, [_r([[(_SLICE, _IN, ["s0"])], [(_SLICE, _NOT_IN, ["s0"])]])]
+    )
+    for g in (g_c1, g_c2, g_cf):
+        assert _pinned_locality_domains([g]) == {}
+    _check(cfgs, slices, gangs=[g_c1], idle_s=10, term=9, inf_g=1)
+
+
 def test_stop_requested_and_stopping_live_sibling_subtraction_min_workers():
     """Live siblings of draining replicas (RAY_STOP_REQUESTED and RAY_STOPPING)
     are subtracted from min_worker_nodes headroom so healthy replicas survive."""
@@ -7656,9 +8424,170 @@ def test_stop_requested_and_stopping_live_sibling_subtraction_min_workers():
     _check(cfgs, r0 + r1 + r2 + r3, idle_s=10, launch={}, term=r3_ids)
 
 
+def test_float_tolerance_and_domain_ranking_edge_cases():
+    """Verify 1e-9 float tie-break tolerance, 100%-running preference,
+    RAY_STOP_REQUESTED exclusion, pinned max-worker protection, and non-STRICT_PACK fallback."""
+    cfgs = {"gpu": _rnt("gpu", _G4R, max_w=8)}
+    da = _rn("gpu", "ga-0", _G4R, {"rack": "a", "k1": "t3", "k2": "t3", "k3": "t3"})
+    db = _rn("gpu", "gb-0", _G4R, {"rack": "b", "k1": "t1", "k2": "t1", "k3": "t1"})
+    c1g1 = {"CPU": 1, "GPU": 1}
+
+    def _ks(k, n):
+        return _mk_req(
+            c1g1, label_selectors=[[(k, _IN, [f"t{t}"])] for t in range(1, n + 1)]
+        )
+
+    g_b4 = _strict_pack_gang("rack", [_ks(f"k{i}", 3) for i in (1, 2, 3)])
+    ta = _rn("gpu", "ta", _G4R, {"rack": "a", "k1": "t3", "k2": "t2", "k3": "t6"})
+    tb = _rn("gpu", "tb", _G4R, {"rack": "b", "k1": "t2", "k2": "t3", "k3": "t6"})
+    g_tol = _strict_pack_gang("rack", [_ks("k1", 3), _ks("k2", 3), _ks("k3", 6)])
+    for pair, g, exp in (((da, db), g_b4, "gb-0"), ((ta, tb), g_tol, "ta")):
+        for order in (list(pair), list(reversed(pair))):
+            upd, inf = _RDS._try_schedule_gang(_mk_ctx(cfgs, order, gangs=[g]), g)
+            assert not inf and _sched_vals(upd, "im_instance_id") == [exp]
+    half_b = _tpu_slice("a", "slice-a", wids=(0, 1), rep="slice-a") + _pb(
+        "tpu_4x4", "a-p", 2, rep="slice-a"
+    )
+    full_r = _tpu_slice("b", "slice-b", rep="slice-b")
+    c12 = {"tpu_4x4": _tpu_config(max_workers=12)}
+    upd2, inf2 = _RDS._try_schedule_gang(
+        _mk_ctx(c12, half_b + full_r, gangs=[_G4]), _G4
+    )
+    assert not inf2 and {
+        n.labels.get(_SLICE) for n in upd2 if n.get_sched_requests(_SRC)
+    } == {"slice-b"}
+    sr = _rn("gpu", "sr-0", _G4R, {"rack": "r-stopping"}, idle_ms=1)
+    sr.im_instance.status = _SR
+    g_r1 = [_strict_pack_gang("rack", [_mk_req(_CG4)])]
+    _check(cfgs, [sr], gangs=g_r1, launch={"gpu": 1}, term=[])
+    n_pin = _rn("gpu", "g-pin", _G4R, {"rack": "rack-pin"}, idle_ms=90_000)
+    n_free = _rn("gpu", "g-free", _G4R, {"rack": "rack-free"}, idle_ms=10_000)
+    g_p = _strict_pack_gang(
+        "rack", [_mk_req(_CG4)] * 2, loc_constraints=[("rack", _IN, ["rack-pin"])]
+    )
+    c1 = {"gpu": _rnt("gpu", _G4R, max_w=1)}
+    _check(c1, [n_pin, n_free], gangs=[g_p], launch={}, term=["g-free"])
+    g_fb = [
+        _strict_pack_gang("", [_mk_req(_CG4)]),
+        _strict_pack_gang("rack", [_mk_req(_CG4)], strategy=PlacementStrategy.PACK),
+    ]
+    _check(cfgs, [], gangs=g_fb, launch={"gpu": 2}, term=[], inf_g=0)
+
+
+def test_locality_gang_prefilter_implicit_and_ippr_dedup():
+    """Verify gang domain prefilter implicit resources, IPPR in-place and in-progress
+    resizes, and resize-down capacity."""
+    from ray._raylet import IMPLICIT_RESOURCE_PREFIX
+
+    imp_k, gb = f"{IMPLICIT_RESOURCE_PREFIX}custom_implicit", 1024**3
+    res4 = {"CPU": 4, "TPU": 4, "memory": 4 * gb}
+    cfgs = _tpu_nt("tpu_4x4", 4, 16, res=res4, labels=TPU_LABELS)
+
+    def _mk_g(extra=None, cpus=(1, 1, 1, 1)):
+        ex = extra or {}
+        reqs = [
+            _mk_req({"CPU": c, "TPU": 4, **ex}, label_selectors=[_tpu_sel(h)])
+            for h, c in enumerate(cpus)
+        ]
+        return _locality_gang(reqs, _SLICE)
+
+    idle = _tpu_slice("a", "slice-a", rep="rep-a")
+    alloc = _pb("tpu_4x4", "p", 4, rep="rep-0")
+    _check(cfgs, [], gangs=[_mk_g({imp_k: 1.0})], launch=_L4, term=[])
+    for ex in (idle, alloc):
+        for v in (1.0, 0.5):
+            _ok(cfgs, ex, gangs=[_mk_g({imp_k: v})])
+    _inf(cfgs, idle, gangs=[_mk_g({imp_k: 2.0})])
+    tpu_sp = _ippr_spec(4, 8, 4 * gb, 8 * gb)
+    specs = IPPRSpecs(groups={"tpu_4x4": tpu_sp})
+    ip_in = _sh(
+        "tpu_4x4", "a", "slice-a", range(4), res4, rep="rep-a", extra=TPU_LABELS
+    )
+    g6_tpu = [_mk_g(cpus=(6, 6, 6, 6))]
+
+    def _mk_st(p="a", c=4, m=4 * gb, dc=None, dm=None, **kw):
+        return {
+            f"cloud-{p}-{i}": _ippr_st(f"cloud-{p}-{i}", tpu_sp, c, m, dc, dm, **kw)
+            for i in range(4)
+        }
+
+    def _ip_res(r):
+        return sorted((s.cloud_instance_id, s.desired_cpu) for s in r.to_ippr)
+
+    r_up = _check(cfgs, ip_in, gangs=g6_tpu, ip=(specs, _mk_st()), inf_g=0)
+    assert _ip_res(r_up) == [(f"cloud-a-{i}", 8) for i in range(4)]
+    g_mx = [_mk_g(cpus=(6, 6, 1, 1))]
+    r_mx = _check(cfgs, ip_in, gangs=g_mx, ip=(specs, _mk_st()), inf_g=0)
+    assert _ip_res(r_mx) == [("cloud-a-0", 8), ("cloud-a-1", 8)]
+    st_p = _mk_st(dc=6, dm=4 * gb, inprog=True)
+    for i in range(4):
+        st_p[f"cloud-a-{i}"].raylet_id = f"a-{i}"
+    _ok(cfgs, ip_in, gangs=g6_tpu, ip=(specs, st_p))
+    pa, pb = _pb("tpu_4x4", "pa", 4, rep="rep-a"), _pb("tpu_4x4", "pb", 4, rep="rep-b")
+    ded_st = {**_mk_st("pa", failed=True), **_mk_st("pb")}
+    cfgs8 = _tpu_nt("tpu_4x4", 4, 8, res=res4, labels=TPU_LABELS)
+    _ok(cfgs8, pa + pb, gangs=g6_tpu, ip=(specs, ded_st))
+    g_sp, g_res = _ippr_spec(4, 8, 4 * gb, 8 * gb), {
+        "CPU": 4,
+        "GPU": 4,
+        "memory": 4 * gb,
+    }
+    g_cfgs = {"gpu": _rnt("gpu", g_res, max_w=2, rt_keys=("clique",))}
+    g_gs = [
+        _locality_gang([_mk_req({"CPU": c, "GPU": 2})], "clique") for c in (1, 1, 5)
+    ]
+    g_st = {
+        "cloud-g0": _ippr_st("cloud-g0", g_sp, 4, 4 * gb, raylet_id="rg0", failed=True),
+        "cloud-g1": _ippr_st("cloud-g1", g_sp, 4, 4 * gb, raylet_id="rg1"),
+    }
+    g_in = [_pn("gpu", "g0", _AL, rep="rg0"), _pn("gpu", "g1", _AL, rep="rg1")]
+    g_spcs = IPPRSpecs(groups={"gpu": g_sp})
+    gr = _sched(g_cfgs, g_in, gangs=g_gs, ippr_specs=g_spcs, ippr_statuses=g_st)
+    assert _ip_res(gr) == [("cloud-g1", 8)]
+    w_sp = _ippr_spec(2, 8, 2048, 8192, 300)
+    w_specs, w2r = IPPRSpecs(groups={"w": w_sp}), {"CPU": 2, "memory": 2048}
+    w_cfgs = {
+        "w": _rnt("w", w2r, max_w=2, rt_keys=(_RK,)),
+        "big": _rnt("big", {"CPU": 8, "memory": 8192}, max_w=1, rt_keys=(_RK,)),
+    }
+    d1_ip = _ippr_st("cloud-d1", w_sp, 2, 2048, 8, 8192, raylet_id="r1", inprog=True)
+    assert d1_ip.is_in_progress() and not d1_ip.can_resize_up()
+    d1 = _rn("w", "d1", w2r, {_RK: "rack-0"}, used={"CPU": 2})
+    g_w2 = [_sp(_RK, _C4, 2, "_pg_ippr")]
+    _ok(
+        w_cfgs,
+        [d1, _pn("big", "sib1", _AL)],
+        gangs=g_w2,
+        ip=(w_specs, {"cloud-d1": d1_ip}),
+    )
+    n0, n1 = _pb("w", "n0", 2, rep="rep-0"), _pb("w", "n1", 2, rep="rep-1")
+    w_c4 = {"w": _rnt("w", w2r, size=2, max_w=4, dom=_RK)}
+    ord_st = {}
+    for i in (0, 1):
+        ord_st[f"cloud-n0-{i}"] = _ippr_st(
+            f"cloud-n0-{i}", w_sp, 2, 2048, raylet_id=f"r0{i}", failed=True
+        )
+        ord_st[f"cloud-n1-{i}"] = _ippr_st(
+            f"cloud-n1-{i}", w_sp, 2, 2048, 8, 8192, raylet_id=f"r1{i}", inprog=True
+        )
+    g6 = [_sp(_RK, {"CPU": 6}, 2, "_pg_ippr6")]
+    for order in (n0 + n1, n1 + n0):
+        _ok(w_c4, order, gangs=g6, ip=(w_specs, ord_st))
+    r8m = {"CPU": 8, "memory": 8192}
+    sn_dn = SchedulingNode.new(
+        _rn("w", "d-down", r8m, {_RK: "rack-0"}, {"CPU": 2}), w_cfgs, True
+    )
+    sn_dn.ippr_status = _ippr_st(
+        "cloud-d-down", w_sp, 8, 8192, 2, 2048, raylet_id="rd", inprog=True
+    )
+    assert not _has_domain_spare_capacity(
+        [sn_dn], _spread_reqs({"CPU": 1}, 1, "_pg_down")
+    )
+
+
 def test_max_workers_pending_replica_cancelability_and_completeness_order():
     """Verify max-worker scale-down prioritizes cancelable pending states ahead of
-    REQUESTED and incomplete replicas ahead of complete ones."""
+    REQUESTED, incomplete replicas ahead of complete ones, and pinned domains."""
     c4 = _C_X4
     al3 = _pb("tpu_4x4", "alloc", 3, rep="rep-alloc")
     rq4 = _pb("tpu_4x4", "req", 4, _RQ, lid="lid-req")
@@ -7671,18 +8600,89 @@ def test_max_workers_pending_replica_cancelability_and_completeness_order():
         term=al_ids,
         cause=max_nt_cause,
     )
+    pg = _TG(wids=(3,), pinned="slice-pin")
+    sp_id = _tpu_slice("p", "slice-pin", idle_ms=60_000, rep="rep-pin")
+    sp_id += _tpu_slice("f", "slice-free", idle_ms=60_000, rep="rep-free")
+    _check(c4, sp_id, gangs=[pg], term=[f"f-{i}" for i in range(4)], cause=max_nt_cause)
+    sp_bu = _tpu_slice("bp", "slice-pin", used={"CPU": 2, "TPU": 2}, rep="rep-pin")
+    sp_bu += _tpu_slice("bf", "slice-free", used=_T4, rep="rep-free")
+    _check(
+        c4, sp_bu, gangs=[pg], term=[f"bp-{i}" for i in range(4)], cause=max_nt_cause
+    )
 
 
-def test_schedule_context_missing_replica_slots_cache():
-    """Verify ScheduleContext caches missing replica slots across init and update."""
+def test_locality_gang_bundle_label_domain_pruning_and_fallback(monkeypatch):
+    """Verify bundle-level locality-label pins/exclusions prune unrelated domains
+    without over-pruning multi-tier fallbacks that retain an unpinned tier."""
+    cfgs = {"tpu_4x4": _tpu_config(max_workers=12)}
+    slices = _tpu_slice("a", "slice-a", rep="rep-a") + _tpu_slice(
+        "b", "slice-b", rep="rep-b"
+    )
+
+    def _pbg(sel_fn, pinned=None):
+        reqs = [
+            _mk_req({"CPU": 1, "TPU": 4}, label_selectors=sel_fn(h)) for h in range(4)
+        ]
+        return _locality_gang(reqs, _SLICE, pinned=pinned)
+
+    ev: List[str] = []
+    orig = _GangSearch.schedule_in_domain
+
+    def _spy(self, *a, **kw):
+        ev.append(a[3] if len(a) > 3 else kw["domain_val"])
+        return orig(self, *a, **kw)
+
+    monkeypatch.setattr(_GangSearch, "schedule_in_domain", _spy)
+    g_b = _pbg(lambda h: [_tpu_sel(h) + [(_SLICE, _IN, ["slice-b"])]])
+    _ok(cfgs, slices, gangs=[g_b])
+    assert ev == ["slice-b"]
+    ev.clear()
+    g_z = _pbg(lambda h: [_tpu_sel(h) + [(_SLICE, _IN, ["slice-z"])]])
+    _inf(cfgs, slices, gangs=[g_z])
+    assert ev == []
+    ev.clear()
+    g_fb = _pbg(lambda h: [_tpu_sel(h) + [(_SLICE, _IN, ["slice-z"])], _tpu_sel(h)])
+    _check(cfgs, slices[:4], gangs=[g_fb], inf_g=0)
+    assert "slice-a" in ev
+    ev.clear()
+    g_ex = _pbg(
+        lambda h: [_tpu_sel(h) + [(_SLICE, _NOT_IN, ["slice-a"])]], pinned="slice-a"
+    )
+    _inf(cfgs, slices, gangs=[g_ex])
+    assert ev == []
+
+
+def test_try_schedule_gang_read_only_nodes_and_backfill_cache():
+    """Verify _try_schedule_gang never mutates ScheduleContext nodes and
+    ScheduleContext caches missing replica slots across init/update/restricted_to."""
     cfgs = {"tpu_4x4": _tpu_config(max_workers=8)}
     part = _tpu_slice("a", "slice-a", wids=(0, 1, 2), rep="rep-a")
     ctx = _mk_ctx(cfgs, part, max_num_nodes=8)
     assert ctx.get_missing_replica_slots_for_max() == {"tpu_4x4": 1}
     assert ctx.get_headroom() == 4
-    ctx.update(ctx.get_nodes())
+
+    def _snap(ns):
+        return [
+            (
+                n.im_instance_id,
+                dict(n.labels),
+                {k: dict(v) for k, v in n.available_resources_for_sched.items()},
+                n.status,
+            )
+            for n in ns
+        ]
+
+    before = _snap(ctx.peek_nodes())
+    upd, inf = _RDS._try_schedule_gang(ctx, _TG())
+    assert not inf and _snap(ctx.peek_nodes()) == before
+    _, inf2 = _RDS._try_schedule_gang(ctx, _TG(pinned="slice-none"))
+    assert len(inf2) == 4 and _snap(ctx.peek_nodes()) == before
+    sub = ctx.restricted_to(ctx.peek_nodes()[:2], node_type_available=_L4)
+    assert sub.get_missing_replica_slots_for_max() == {"tpu_4x4": 1}
+    assert sub.get_node_type_available() == _L4 and sub.get_headroom() == 4
+    ctx.update(upd)
     assert ctx.get_missing_replica_slots_for_max() == {"tpu_4x4": 1}
-    assert ctx.get_headroom() == 4
+    assert ctx.get_headroom() == 0
     full_c = _mk_ctx(
         cfgs, part + [_TH("a-3", "slice-a", 3, rep="rep-a")], max_num_nodes=8
     )
@@ -7708,13 +8708,185 @@ def test_enforce_min_workers_ippr_keeps_baseline_resources():
 
 def test_partial_ray_stop_requested_slice_keeps_single_draining_replica_slot():
     """Partially RAY_STOP_REQUESTED slice stays grouped as 1 draining replica and
-    remains isolated from scheduling demand."""
+    remains isolated from unpinned and pinned gangs."""
     mixed = _tpu_slice("s0", "slice-draining")
     for w in range(2):
         mixed[w].im_instance.status = _SR
     c8 = {"tpu_4x4": _tpu_config(max_workers=8)}
-    _check(c8, mixed, reqs=[_rr({"TPU": 4}, 4)], launch=_L4, term=[], inf_r=0)
-    _check(_C_X4, mixed, reqs=[_rr({"TPU": 4}, 4)], launch={}, term=[], inf_r=4)
+    _check(c8, mixed, gangs=[_G4], launch=_L4, term=[], inf_g=0)
+    _check(c8, mixed, gangs=[_TG(pinned="slice-draining")], launch={}, term=[], inf_g=1)
+    _check(_C_X4, mixed, gangs=[_G4], launch={}, term=[], inf_g=1)
+
+
+def test_gang_prefilters_oracle_and_host_count_safety():
+    """Verify gang prefilters match unprefiltered oracle across randomized multi-slice,
+    label-tier, and IPPR cases, skip fragmented slices by host count, and never dedup
+    domains referenced by locality_label selectors."""
+    import random
+    from contextlib import ExitStack
+
+    import ray.autoscaler.v2._gang_search as gs_mod
+
+    rng, l_v7x = random.Random(42), {_TOPO: "2x2x2", _ACC: "TPU-V7X"}
+    g_r = {"CPU": 4, "GPU": 2}
+    cfgs = {
+        "tpu_4x4": _tpu_config(max_workers=40),
+        **_tpu_nt("tpu_2x2x2", 2, 16, head="TPU-v7x-8-head", labels=l_v7x),
+        "gpu_ippr": _rnt("gpu_ippr", g_r, max_w=8, labels={"rack": "r-ippr"}),
+    }
+
+    def _run_mode(insts, gangs, use_pf, ip_sp=None, ip_st=None):
+        trials, orig_try = [0], _RDS._try_schedule
+
+        def _spy_try(*a, **kw):
+            trials[0] += 1
+            return orig_try(*a, **kw)
+
+        cms = [patch.object(_RDS, "_try_schedule", staticmethod(_spy_try))]
+        if not use_pf:
+
+            def _always_fit(*_a, **_kw):
+                return True
+
+            cms.append(
+                patch.object(gs_mod, "_domain_fits_resource_totals", _always_fit)
+            )
+        with ExitStack() as st:
+            for cm in cms:
+                st.enter_context(cm)
+            rep = _sched(
+                cfgs, insts, gangs=gangs, ippr_specs=ip_sp, ippr_statuses=ip_st
+            )
+        l = {r.instance_type: r.count for r in rep.to_launch}
+        return l, _tids(rep), len(rep.infeasible_gang_resource_requests), trials[0]
+
+    many = []
+    for s in range(6):
+        u = {"TPU": 4} if s < 4 else None
+        many += _tpu_slice(f"s{s}", f"slice-{s}", used=u, rep=f"slice-{s}")
+    for p in range(4):
+        many += _pb("tpu_4x4", f"p{p}", 4, lid=f"lid-p{p}")
+    s_v7x = [[(_TOPO, _IN, ["2x2x2"])]]
+    v7x_g = _strict_pack_gang(
+        _SLICE, [_mk_req({"CPU": 2, "TPU": 4}, label_selectors=s_v7x)] * 2
+    )
+    s_tier = [[(_TOPO, _IN, ["2x2x2"])], [(_TOPO, _IN, ["4x4"])]]
+    tier_g = _strict_pack_gang(
+        _SLICE, [_mk_req({"CPU": 1, "TPU": 4}, label_selectors=s_tier)] * 2
+    )
+    ip_g = _strict_pack_gang(
+        "rack", [_mk_req({"CPU": 8, "GPU": 1}), _mk_req({"CPU": 4, "GPU": 1})]
+    )
+    heavy = [_G4, _TG((0, 1)), _TG((2, 3)), v7x_g]
+    opt, orc = _run_mode(many, heavy, True), _run_mode(many, heavy, False)
+    assert opt[:3] == orc[:3] and opt[3] < orc[3]
+    ip_sp = _ippr_spec(4.0, 16.0)
+    ip_specs = IPPRSpecs(groups={"gpu_ippr": ip_sp})
+    pool = [_G4, _TG((0, 1)), _TG((2, 3)), tier_g, v7x_g, ip_g]
+    for t in range(40):
+        insts, ip_st = [], {}
+        for s in range(rng.randint(0, 4)):
+            for w in range(4):
+                ut, uc = (4 if rng.random() < 0.4 else 0), rng.choice([0, 2, 4])
+                u = {"TPU": ut, "CPU": uc} if (ut or uc) else None
+                insts.append(
+                    _TH(f"t{t}-s{s}-{w}", f"slice-{s}", w, u, rep=f"slice-{s}")
+                )
+        for p in range(rng.randint(0, 3)):
+            insts += _pb("tpu_4x4", f"t{t}-p{p}", 4, lid=f"lid-{t}-{p}")
+        if rng.random() < 0.5:
+            gid = f"t{t}-g0"
+            insts.append(_rn("gpu_ippr", gid, g_r, {"rack": "r-ippr"}, {"CPU": 2}))
+            ip_st[f"cloud-{gid}"] = _ippr_st(f"cloud-{gid}", ip_sp, 4.0)
+        gs = [rng.choice(pool) for _ in range(rng.randint(1, 5))]
+        r1 = _run_mode(insts, gs, True, ip_specs, ip_st)[:3]
+        assert r1 == _run_mode(insts, gs, False, ip_specs, ip_st)[:3]
+    r16, frag = {"CPU": 16, "TPU": 4}, []
+    for s in range(8):
+        frag += _sh("tpu", f"s{s}", f"slice-{s}", (0, 1, 2), r16)
+        frag += _sh("tpu", f"s{s}", f"slice-{s}", (3,), r16, used={"CPU": 16})
+    orig_try, calls = _RDS._try_schedule, [0]
+
+    def _spy_cnt(ctx, reqs, *a, **kw):
+        calls[0] += bool(reqs)
+        return orig_try(ctx, reqs, *a, **kw)
+
+    c32 = {"tpu": _tpu_config("tpu", workers_per_replica=4, max_workers=32)}
+    with patch.object(_RDS, "_try_schedule", staticmethod(_spy_cnt)):
+        _inf(c32, frag, gangs=[_sp(_SLICE, {"CPU": 10}, 4, "_pg_f4")])
+    assert calls[0] == 0
+    sel_c = {"w": _rnt("w", _C4, max_w=2, rt_keys=(_SLICE, "tier"))}
+    w2 = [
+        _rn("w", f"w{i}", _C4, {_SLICE: f"slice-{i}", "tier": "ok"}, idle_ms=60_000)
+        for i in (0, 1)
+    ]
+    s_ni = [[(_SLICE, _NOT_IN, ["slice-0"])]]
+    s_fb2 = [[(_SLICE, _IN, ["slice-1"])], [("tier", _IN, ["ok"])]]
+    for sel in (s_ni, s_fb2):
+        g = _strict_pack_gang(_SLICE, [_mk_req({"CPU": 2}, label_selectors=sel)])
+        _check(sel_c, w2, gangs=[g], idle_s=10.0, inf_g=0, term=["w0"])
+
+
+def test_single_host_pinned_domain_idle_protection():
+    """Single-host idle workers inside a pinned runtime domain stay protected while
+    siblings are busy or warm, and scale down once all domain workers expire."""
+    cfgs = {"gpu-sh": _rnt("gpu-sh", _G4R, max_w=6, rt_keys=(_CK,))}
+    pin2 = [_sp(_CK, _CG4, 2, "_pg_sh_pin", "c0")]
+    pin3 = [_sp(_CK, _CG4, 3, "_pg_sh_pin3", "c0")]
+
+    def _g(iid, dom, used=None, idle=60_000):
+        return _rn("gpu-sh", iid, _G4R, {_CK: dom}, used=used, idle_ms=idle)
+
+    xs1 = [_g("g0", "c0", {"GPU": 4}, 0), _g("g1", "c0"), _g("g2", "c1")]
+    _check(cfgs, xs1, gangs=pin2, idle_s=10.0, term=["g2"])
+    _check(
+        cfgs,
+        [_g("g0", "c0", idle=2_000), _g("g1", "c0")],
+        gangs=pin2,
+        idle_s=10.0,
+        term=[],
+    )
+    _check(
+        cfgs,
+        [_g("g0", "c0"), _g("g1", "c0")],
+        gangs=pin3,
+        idle_s=10.0,
+        term=["g0", "g1"],
+    )
+    excl = {
+        "tpu-sh": _rnt(
+            "tpu-sh", _T8, size=1, max_w=6, dom=_SLICE, rt_keys=(_SLICE, _RK)
+        )
+    }
+
+    def _t(iid, sl, r, used=None, idle=60_000):
+        return _rn("tpu-sh", iid, _T8, {_SLICE: sl, _RK: r}, used=used, idle_ms=idle)
+
+    t0 = _t("t0", "s0", "rack-0", {"TPU": 4}, 0)
+    g_rk = [_sp(_RK, _T4, 2, "_pg_rack_pin", "rack-0")]
+    xs_r = [t0, _t("t1", "s1", "rack-0"), _t("t2", "s2", "rack-1")]
+    _check(excl, xs_r, gangs=g_rk, idle_s=10.0, term=["t2"])
+    g_sl = [_sp(_SLICE, _T4, 2, "_pg_slice_pin", "s0")]
+    _check(excl, [t0, _t("t1", "s0", "rack-0")], gangs=g_sl, idle_s=10.0, term=["t1"])
+
+
+def test_schedule_in_domain_joint_fallback_tier_retry():
+    """Joint domain_nodes + siblings retry recovers gang placement when an earlier
+    fallback-tier bundle consumed a restricted zone node needed by a stricter bundle."""
+    cfgs = {
+        "gpu-large": _rnt("gpu-large", _G4R, max_w=2, rt_keys=(_CK, "zone"), prio=0),
+        "gpu-small": _rnt("gpu-small", _CG4, max_w=2, rt_keys=(_CK, "zone"), prio=10),
+    }
+    sib0 = _pn("gpu-small", "sib0", _AL)
+    b1 = _mk_req(
+        _CG4, label_selectors=[[("zone", _IN, ["zone-a"]), ("extra", _IN, ["x"])], []]
+    )
+    b2 = _mk_req(_G4R, label_selectors=[[("zone", _IN, ["zone-a"])]])
+    gang = _locality_gang([b1, b2], _CK)
+    n_a = _rn("gpu-large", "n0", _G4R, {_CK: "c0", "zone": "zone-a"})
+    n_b = _rn("gpu-large", "n0", _G4R, {_CK: "c0", "zone": "zone-b"})
+    _ok(cfgs, [n_a, sib0], gangs=[gang])
+    _inf(cfgs, [n_b, sib0], gangs=[gang])
 
 
 @pytest.mark.parametrize("dom_key", [None, _SLICE])
@@ -7762,25 +8934,18 @@ def test_replica_grouper_exclusive_domain_mixed_and_colliding_provider_ids():
             "tpu2", iid, res, {_SLICE: "slice-0", _WID: str(wid)}, used, idle, rep=rep
         )
 
-    def _s0_req(n):
-        return [_rr(_T4, n, [[(_SLICE, _IN, ["slice-0"])]])]
+    def _gpin(n):
+        return _sp(_SLICE, _T4, n, f"_pg_m{n}", "slice-0")
 
     mixed2 = [_h("i1", 0, head=True), _h("i2", 1, rep="prov-1")]
-    _check(c, mixed2, reqs=_s0_req(2), launch={}, term=[], inf_r=0)
-    _check(c, mixed2, reqs=_s0_req(3), launch={}, term=[], inf_r=1)
+    _ok(c, mixed2, gangs=[_gpin(2)])
+    _inf(c, mixed2, gangs=[_gpin(3)])
     t_row = _status_row("tpu2", "i3-term", _TM, rep="prov-1", cid="c-i3-term")
-    _check(c, mixed2 + [t_row], reqs=_s0_req(1), launch={}, term=[], inf_r=1)
+    _inf(c, mixed2 + [t_row], gangs=[_gpin(1)])
     i1_stop = _h("i1-stop", 0)
     i1_stop.im_instance.status = _SR
     # Compatible merge propagates draining from non-provider host into provider replica.
-    _check(
-        c,
-        [i1_stop, _h("i2-run", 1, rep="prov-1")],
-        reqs=_s0_req(1),
-        launch={},
-        term=[],
-        inf_r=1,
-    )
+    _inf(c, [i1_stop, _h("i2-run", 1, rep="prov-1")], gangs=[_gpin(1)])
     # A complete healthy provider replica sharing the domain label is not poisoned
     # by a separate non-provider draining host that cannot merge into it.
     xs_dr = [
@@ -7788,12 +8953,12 @@ def test_replica_grouper_exclusive_domain_mixed_and_colliding_provider_ids():
         _h("i2-run", 1, rep="prov-1"),
         _pn("tpu2", "i3-boot", _AL, rep="prov-1"),
     ]
-    _check(c, xs_dr, reqs=_s0_req(2), launch={}, term=[], inf_r=0)
+    _ok(c, xs_dr, gangs=[_gpin(2)])
     coll = [_h("p1-0", 0, rep="prov-1"), _pn("tpu2", "p1-1", _AL, rep="prov-1")]
     coll += [_h("p2-0", 0, rep="prov-2"), _pn("tpu2", "p2-1", _AL, rep="prov-2")]
-    _check(c, coll, reqs=_s0_req(4), launch={}, term=[], inf_r=0)
-    _check(c, coll, reqs=_s0_req(5), launch={}, term=[], inf_r=1)
-    _check(c, coll + [i1_stop], reqs=_s0_req(4), launch={}, term=[], inf_r=0)
+    _check(c, coll, gangs=[_gpin(4)], inf_g=0)
+    _inf(c, coll, gangs=[_gpin(5)])
+    _check(c, coll + [i1_stop], gangs=[_gpin(4)], inf_g=0)
     n_idle = [_h(f"n{w}", w, idle=60_000) for w in (0, 1)]
     p_idle = [_h(f"p{w}", w, rep="prov-1", idle=60_000) for w in (0, 1)]
     p_busy = [_h(f"p{w}", w, rep="prov-1", used={"TPU": 4}) for w in (0, 1)]
@@ -7815,8 +8980,55 @@ def test_replica_grouper_exclusive_domain_mixed_and_colliding_provider_ids():
         _h("p0", 0, rep="prov-1"),
         _pn("tpu2", "p1", _AL, rep="prov-1"),
     ]
-    _check(c, dup_w, reqs=_s0_req(3), launch={}, term=[], inf_r=0)
-    _check(c, dup_w, reqs=_s0_req(4), launch={}, term=[], inf_r=1)
+    _check(c, dup_w, gangs=[_gpin(3)], inf_g=0)
+    _inf(c, dup_w, gangs=[_gpin(4)])
+
+
+def test_multihost_domain_group_propagates_orthogonal_runtime_labels():
+    """Multi-host groups with non-null domain_label_key propagate uniform orthogonal
+    runtime_label_keys onto booting siblings, skipping conflicting or partial labels."""
+    cfgs = _tpu_nt("accel", 2, 8, res=_T4, rt_keys=(_RK, _SLICE))
+    l0 = {_SLICE: "d0", _RK: "rack-0", _WID: "0"}
+    l1a = {_SLICE: "d1", _RK: "rack-1", _WID: "0"}
+    l1b = {_SLICE: "d1", _RK: "rack-1", _WID: "1"}
+    insts = [
+        _rn("accel", "w0", _T4, l0, {"TPU": 4}, rep="rep-1"),
+        _pn("accel", "w1", _AL, rep="rep-1"),
+        _rn("accel", "w2", _T4, l1a, rep="rep-2"),
+        _rn("accel", "w3", _T4, l1b, {"TPU": 4}, rep="rep-2"),
+    ]
+    _inf(cfgs, insts, gangs=[_sp(_RK, _T4, 2, "_pg_r1", "rack-1")])
+    _ok(cfgs, insts, gangs=[_sp(_RK, _T4, 1, "_pg_r0", "rack-0")])
+    plain_r0 = _rr(_T4, sel=[[(_RK, _IN, ["rack-0"])]])
+    _check(cfgs, insts, reqs=[plain_r0], launch={}, term=[], inf_r=0)
+    cfgs4 = {
+        "accel": _rnt("accel", _T4, size=4, max_w=4, dom=_SLICE, rt_keys=(_RK, _SLICE))
+    }
+    for c1_lbls, rep in (
+        ({_SLICE: "d0", _RK: "rack-1"}, "rep-c"),
+        ({_SLICE: "d0"}, "rep-m"),
+    ):
+        c0 = _rn("accel", "c0", _T4, {_SLICE: "d0", _RK: "rack-0"}, {"TPU": 4}, rep=rep)
+        c1 = _rn("accel", "c1", _T4, c1_lbls, {"TPU": 4}, rep=rep)
+        _check(
+            cfgs4, [c0, c1, *_pb("accel", "c", 2, rep=rep)], reqs=[plain_r0], inf_r=1
+        )
+
+
+def test_flat_unattributed_nodes_active_pinned_domain_protection():
+    """Unattributed multi-worker nodes in flat honor active_pinned_domains while a
+    sibling keeps the domain alive, and scale down cleanly once fully idle."""
+    cfgs = {
+        "sh": _rnt("sh", _C4, max_w=1, labels={_RK: "rack-0"}),
+        "mw": _rnt("mw", _C4, size=2, max_w=2, dom=_SLICE, labels={_RK: "rack-0"}),
+    }
+    g4 = _sp(_RK, _C4, 4, "_pg_flat_pin", "rack-0")
+    sh_b = _rn("sh", "sh0", _C4, {_RK: "rack-0"}, _C4)
+    sh_i = _rn("sh", "sh0", _C4, {_RK: "rack-0"}, idle_ms=60_000)
+    mw = [_rn("mw", f"mw{i}", _C4, {_RK: "rack-0"}, idle_ms=60_000) for i in (0, 1)]
+    _check(cfgs, [sh_b, *mw], gangs=[g4], idle_s=10.0, term=[], inf_g=1)
+    _check(cfgs, [sh_i, *mw], gangs=[g4], idle_s=10.0, term=["mw0", "mw1", "sh0"])
+    _check(cfgs, [sh_i, mw[0]], gangs=[g4], idle_s=10.0, term=[])
 
 
 def test_multireplica_midboot_odd_counts_and_staggered_boot():
@@ -7825,7 +9037,11 @@ def test_multireplica_midboot_odd_counts_and_staggered_boot():
     hr, r_h = "clique-head", {**_CG4, "clique-head": 1}
 
     def _cfg(mn=0, mx=6):
-        return {"mw": _rnt("mw", r_h, size=2, min_w=mn, max_w=mx, heads=(hr,))}
+        return {
+            "mw": _rnt(
+                "mw", r_h, size=2, min_w=mn, max_w=mx, heads=(hr,), rt_keys=(_RK,)
+            )
+        }
 
     def _mn(iid, r="rack-0", *, used=None, idle=0, lid="L1", head=False):
         return _rn("mw", iid, r_h if head else _CG4, {_RK: r}, used, idle, lid=lid)
@@ -7834,11 +9050,15 @@ def test_multireplica_midboot_odd_counts_and_staggered_boot():
     r1, r2 = _mn("r1", used={"GPU": 4}), _mn("r2", used={"GPU": 4})
     b3 = _pn("mw", "b3", _AL, lid="L1")
     xs = [r0, r1, r2, b3]
-    _check(_cfg(), xs, reqs=[_rr(r_h)], launch={}, term=[], inf_r=0)
+    _ok(_cfg(), xs, gangs=[_sp(_RK, r_h, 1, "_pg_head0", "rack-0")])
+    o0 = _mn("o0", "rack-1", lid="L2", head=True)
+    o1 = _mn("o1", "rack-1", used={"GPU": 4}, lid="L2")
+    _inf(_cfg(), xs + [o0, o1], gangs=[_sp(_RK, _CG4, 2, "_pg_steal", "rack-1")])
     _check(_cfg(), xs, reqs=[_rr(_CG4)] * 2, launch={"mw": 2}, term=[], inf_r=0)
     r0_s = _mn("r0", used={"GPU": 4}, head=True)
     r0_s.im_instance.status = _SR
-    _check(_cfg(0, 4), [r0_s, r1, r2, b3], reqs=[_rr(_CG4)], term=[], inf_r=1)
+    g_dr = [_sp(_RK, _CG4, 1, "_pg_drain")]
+    _check(_cfg(0, 4), [r0_s, r1, r2, b3], gangs=g_dr, term=[], inf_g=1)
     stag = [
         _mn("a0", idle=20_000, lid="lid-shared", head=True),
         _mn("b0", idle=20_000, lid="lid-shared", head=True),
@@ -7848,8 +9068,37 @@ def test_multireplica_midboot_odd_counts_and_staggered_boot():
     _check(_cfg(2, 4), stag, idle_s=10.0, term=[])
 
 
+def test_pinned_domain_pending_idle_symmetry_and_multihost_scaleup():
+    """All-idle pinned domains with expired pending + running nodes scale down cleanly,
+    while active multi-worker TO_LAUNCH and QUEUED replicas protect co-located idle nodes."""
+    cfgs = {
+        "sh": _rnt("sh", _C4, max_w=2, labels={_RK: "rack-0"}),
+        "mw": _rnt("mw", _CG4, size=2, max_w=2, dom=_SLICE, labels={_RK: "rack-0"}),
+    }
+    g_inf = _sp(_RK, _C4, 5, "_pg_inf5", "rack-0")
+    g_gpu = _sp(_RK, _CG4, 2, "_pg_gpu2", "rack-0")
+    sh_al = _pn("sh", "sh0", _AL)
+    sh_id = _rn("sh", "sh0", _C4, {_RK: "rack-0"}, idle_ms=60_000)
+    rk0 = {_RK: "rack-0"}
+    mw_id = _sh("mw", "mw", "s0", (0, 1), _CG4, idle=60_000, extra=rk0)
+    mw_bu = _sh("mw", "mw", "s0", (0, 1), _CG4, used={"GPU": 4}, extra=rk0)
+    r1, r2, _ = _two_tick(cfgs, [sh_al, *mw_id], gangs=[g_inf])
+    assert not r1.to_terminate and _tids(r2) == ["mw-0", "mw-1", "sh0"]
+    sh_fr = _pn("sh", "sh_fresh", _AL)
+    rb1, rb2, s_busy = _two_tick(
+        cfgs, [sh_al, *mw_bu], [sh_al, sh_fr, *mw_bu], gangs=[g_inf]
+    )
+    assert not rb1.to_terminate and not rb2.to_terminate
+    assert "sh" not in s_busy._pending_unneeded_since_s
+    _check(cfgs, [sh_id], gangs=[g_gpu, g_inf], idle_s=10.0, launch={"mw": 2}, term=[])
+    mw_q = _pb("mw", "q", 2, _QU)
+    _check(cfgs, [sh_id, *mw_q], gangs=[g_gpu, g_inf], idle_s=10.0, launch={}, term=[])
+    rq1, rq2, _ = _two_tick(cfgs, [sh_id, *mw_q], gangs=[g_inf])
+    assert not rq1.to_terminate and _tids(rq2) == ["q-0", "q-1", "sh0"]
+
+
 def test_complete_replicas_outrank_degraded_replicas():
-    """Complete running replicas outrank degraded sub-replicas even when
+    """Complete running and pending replicas outrank degraded sub-replicas even when
     live hosts carry extra runtime resources like object_store_memory and node:<ip>."""
     live = {"CPU": 8, "TPU": 4, "memory": 64e9, "object_store_memory": 19e9}
     cfgs = _tpu_nt("tpu", 4, 12, res={"CPU": 8, "TPU": 4, "memory": 64e9}, head=_H16)
@@ -7865,6 +9114,12 @@ def test_complete_replicas_outrank_degraded_replicas():
     _check(cfgs, r0 + r1, reqs=[_rr({"TPU": 4})], idle_s=60.0, term=[], inf_r=0)
     g_h = [_GRR(requests=[_mk_req({_H16: 1})])]
     _check(cfgs, r0 + r1, gangs=g_h, idle_s=60.0, term=[], inf_g=0)
+    tpu2_cfg = _tpu_nt("tpu2", 2, 8, res=_T4)
+    insts_p = [_pn("tpu2", "v0", _AL, rep="A_van", lid="L_van")]
+    insts_p += _pb("tpu2", "p_real", 2, rep="B_full", lid="L_full")
+    gp2 = [_sp(_SLICE, {"TPU": 4}, 2, "_pg_pend2")]
+    with patch("ray.autoscaler.v2.scheduler.time.monotonic", return_value=100.0):
+        _check(tpu2_cfg, insts_p, gangs=gp2, pi=10.0, u=1, term=["v0"], inf_g=0)
 
 
 def test_idle_termination_prefers_degraded_subreplicas_under_min_workers():
@@ -7883,6 +9138,15 @@ def test_idle_termination_prefers_degraded_subreplicas_under_min_workers():
     _check(cfgs, td_xs, idle_s=60.0, term=["c-0", "c-1", "d-0", "d-1"])
 
 
+def test_exclusive_boot_batch_rejects_oversized_gang():
+    """On an exclusive 2-host group, 1 unlabeled running + 3 installing nodes on a
+    shared launch ID split into two 2-host synthetic slices and reject a 3-host gang."""
+    insts = [_rn("tpu2", "u0", _T4, {}, lid="lid-shared")] + _pb(
+        "tpu2", "p", 3, _RI, lid="lid-shared"
+    )
+    _inf(_tpu_nt("tpu2", 2, 4, res=_T4), insts, gangs=[_sp(_SLICE, _T4, 3, "_pg_ex3")])
+
+
 def test_domainless_stop_requested_propagates_replica_draining():
     """Domainless RAY_STOP_REQUESTED nodes enter Stage 1 and mark incomplete peers draining."""
     mw = {"mw": _rnt("mw", _CG4, size=2, max_w=2)}
@@ -7892,8 +9156,20 @@ def test_domainless_stop_requested_propagates_replica_draining():
         _check(mw, [r0, peer], reqs=[_rr({"GPU": 4})], term=[], inf_r=1)
 
 
-def test_legacy_unattributed_combined_units_chunk_cleanly():
-    """Legacy unattributed running + pending pools chunk multi-replica pools above min_workers."""
+def test_legacy_unattributed_combined_units_expire_and_chunk_cleanly():
+    """Legacy unattributed running + pending pools protect incomplete pinned sets,
+    reclaim expired complete sets, and chunk multi-replica pools above min_workers."""
+    t4_c = _tpu_nt("tpu4", 4, 4, res=_T4, rt_keys=(_SLICE, _WID, "rack"))
+    cpu = _rnt("cpu", _C4, max_w=2, rt_keys=("rack",))
+    s = _sh("tpu4", "s0", "slice-0", (0, 1), _T4, idle=60_000, extra={"rack": "rack-a"})
+    p2, p3 = _pn("tpu4", "p2", _AL), _pn("tpu4", "p3", _AL)
+    c0 = _rn("cpu", "c0", _C4, {"rack": "rack-a"}, idle_ms=60_000)
+    g_s = [_sp(_SLICE, {"CPU": 16, "TPU": 4}, 4, "_pg_inf4", "slice-0")]
+    t1, t2, _ = _two_tick(t4_c, [*s, p2, p3], gangs=g_s, t2=120.0)
+    assert not t1.to_terminate and _tids(t2) == ["p2", "p3", "s0-0", "s0-1"]
+    g_r = [_sp("rack", {"CPU": 16, "TPU": 4}, 4, "_pg_rk4", "rack-a")]
+    _, t3, _ = _two_tick({**t4_c, "cpu": cpu}, [*s, p2, c0], gangs=g_r, t2=120.0)
+    assert not t3.to_terminate
     tpu2_m = _tpu_nt("tpu2", 2, 4, mn=2, res=_T4)
     r_id = _rn("tpu2", "r0", _T4, {_SLICE: "s0", _WID: "0"}, idle_ms=120_000)
     _check(tpu2_m, [r_id, *_pb("tpu2", "up", 3)], idle_s=60.0, pi=10.0, u=3, term=2)
@@ -7901,17 +9177,33 @@ def test_legacy_unattributed_combined_units_chunk_cleanly():
 
 def test_kuberay_domainless_multihost_cr_seam():
     """Unmocked KubeRay CR -> AutoscalingConfig -> ResourceDemandScheduler seam for
-    a non-TPU numOfHosts=2 GPU worker group."""
+    a non-TPU numOfHosts=2 GPU worker group with labelRefs."""
+    lrefs = [{"valueFrom": {"nodeRef": {"fieldPath": f"metadata.labels['{_RK}']"}}}]
     lim = {"cpu": "4", "nvidia.com/gpu": "1"}
 
     def _wgs(b):
-        w2 = _seam_wg(b, "gpu-2h", 2, 2, lim)
+        w2 = _seam_wg(b, "gpu-2h", 2, 2, lim, label_refs=lrefs)
         w2.update(replicas=2, minReplicas=1)
-        return [w2]
+        return [w2, _seam_wg(b, "gpu-other", 1, 2, lim, label_refs=lrefs)]
 
     _, _, nts = _seam_cr_acfg(_wgs, name="seam-test")
     gr = {"CPU": 4, "GPU": 1}
+    r3_b = [
+        _rn("gpu-2h", f"g{i}", gr, {_RK: "rack-0"}, {"GPU": 1}, lid="L1")
+        for i in range(3)
+    ]
     b3 = _pn("gpu-2h", "b3", _AL, lid="L1")
+    r1 = [
+        _rn("gpu-other", "r1-free", gr, {_RK: "rack-1"}, lid="L2"),
+        _rn("gpu-other", "r1-busy", gr, {_RK: "rack-1"}, {"GPU": 1}, lid="L2"),
+    ]
+    c2 = {k: nts[k] for k in ("gpu-2h", "gpu-other")}
+    _inf(
+        c2,
+        r3_b + [b3] + r1,
+        gangs=[_sp(_RK, {"GPU": 1}, 2, "_pg_r1", "rack-1")],
+        max_nodes=6,
+    )
     r3_i = [
         _rn("gpu-2h", f"gi{i}", gr, {_RK: "rack-0"}, idle_ms=120_000, lid="L1")
         for i in range(3)
@@ -7927,11 +9219,9 @@ def test_duplicate_worker_indices_preserve_head_slot_and_cap_placeholders_and_ma
         _rn("tpu", f"d{i}", _T8, {_SLICE: "slice-0", _WID: "1"}, lid="L1")
         for i in range(2)
     ]
-    reqs_h0 = [
-        _rr({"TPU": 4, _H16: 1}, 1, [[(_WID, _IN, ["0"])]]),
-        _rr({"TPU": 4}, 3),
-    ]
-    _check(excl, dup + _pb("tpu", "p", 2, lid="L1"), reqs=reqs_h0, launch={}, inf_r=0)
+    b_h0 = _mk_req({"TPU": 4, _H16: 1}, label_selectors=[[(_WID, _IN, ["0"])]])
+    g_h0 = _strict_pack_gang(_SLICE, [b_h0, *_spread_reqs({"TPU": 4}, 3, "_pg_dup")])
+    _check(excl, dup + _pb("tpu", "p", 2, lid="L1"), gangs=[g_h0], inf_g=0)
     leaving = _rn(
         "tpu", "stop-0", _T8, {_SLICE: "old-slice", _WID: "0"}, rep="R_old", lid="L_old"
     )
@@ -7944,8 +9234,9 @@ def test_duplicate_worker_indices_preserve_head_slot_and_cap_placeholders_and_ma
     _check(excl8, [_head_inst("head", "h0", cpu=2.0), *two2], max_nodes=5, term=[])
 
 
-def test_single_host_replica_guards_and_max_worker_ids():
-    """Pins size==1 replica_config grouping and max-worker termination non-empty IDs."""
+def test_single_host_replica_guards_and_active_anti_affinity_dedup():
+    """Pins size==1 replica_config grouping, max-worker termination non-empty IDs,
+    outside-domain node survival, and active anti-affinity label key dedup."""
     sh_cfgs = _tpu_nt("tpu-1h", 1, 4, res=_T4)
     sh_insts = [
         _rn("tpu-1h", "sh-run-0", _T4, {}),
@@ -7960,6 +9251,18 @@ def test_single_host_replica_guards_and_max_worker_ids():
     )
     ro = _check(c8, xs_o, max_nodes=4, term=["dp-0", "dp-1", "dp-2"])
     assert all(t.instance_id for t in ro.to_terminate)
+    mix_cfgs = {**c8, "cpu": _rnt("cpu", {"CPU": 16}, max_w=4)}
+    mix_in = [_rn("cpu", "c-0", {"CPU": 16}, {}, _C8)]
+    mix_in += _sh("tpu", "s0", "s0", range(4), rep="R0")
+    mix_in += _sh("tpu", "s1", "s1", range(4), used={"TPU": 4}, rep="R1")
+    g_sv = [_sp(_SLICE, {"TPU": 4}, 4, "_pg_surv")]
+    rs = _check(mix_cfgs, mix_in, gangs=g_sv, inf_g=0)
+    assert rs.cluster_resources["TPU"] == 32.0 and rs.cluster_resources["CPU"] == 80.0
+    l_tg = {_SLICE: "s-tg", _WID: "0", "_pg_resched1": ""}
+    tagged = [_rn("tpu", "tg-0", _T8, l_tg, rep="R_tg")]
+    tagged += _sh("tpu", "tg", "s-tg", (1, 2, 3), rep="R_tg")
+    gs_aa = [_sp(_SLICE, {"TPU": 4}, 4, k) for k in ("_pg_resched1", "_pg_resched2")]
+    _check(_tpu_nt("tpu", 4, 4), tagged, gangs=gs_aa, launch={}, term=[], inf_g=1)
 
 
 def test_max_workers_terminating_occupancy():
@@ -7979,11 +9282,14 @@ def test_max_workers_terminating_occupancy():
     _check(cfgs_g, st5, max_nodes=8, launch={})
 
 
-def test_replica_label_delivery_failure_stops_simulation_and_partial_stays_fail_open():
-    """Full RAY_RUNNING replicas missing declared replica labels stop simulated
-    scale-up for those keys across ticks, while partial or incomplete replicas stay fail-open."""
+def test_runtime_label_delivery_failure_stops_simulation_and_partial_stays_fail_open():
+    """Full RAY_RUNNING replicas missing a declared runtime label stop simulated
+    scale-up for that key across ticks, while partial or incomplete replicas stay fail-open."""
     cfgs = _tpu_nt("v6e-16", 4, 16)
-    wid_reqs = [_rr({"TPU": 4}, 1, [[(_WID, _IN, [str(w)])]]) for w in range(4)]
+    w_reqs = [
+        _mk_req({"TPU": 4}, label_selectors=[[(_WID, _IN, [str(w)])]]) for w in range(4)
+    ]
+    sg, sog = _strict_pack_gang(_SLICE, w_reqs), _sp(_SLICE, {"TPU": 4}, 4, "_pg_sonly")
 
     def _mk_r(p, lbl=None, used=None, rep=None, lid=""):
         return [
@@ -7993,9 +9299,10 @@ def test_replica_label_delivery_failure_stops_simulation_and_partial_stays_fail_
 
     unlab, sched_mt = _mk_r("u"), _RDS()
     for tick in (unlab, unlab + _mk_r("u2")):
-        _check(cfgs, tick, reqs=wid_reqs, sched=sched_mt, launch={}, inf_r=4)
+        for g in (sg, sog):
+            _check(cfgs, tick, gangs=[g], sched=sched_mt, launch={}, inf_g=1)
     for insts in (_mk_r("pm", rep="rep-pm"), _mk_r("wm", {_SLICE: "slice-wm"})):
-        _check(cfgs, insts, reqs=wid_reqs, launch={}, inf_r=4)
+        _check(cfgs, insts, gangs=[sg], launch={}, inf_g=1)
     part = _sh("v6e-16", "p", "slice-p", (0, 1), used={"TPU": 4}, rep="rep-part")
     part += [_rn("v6e-16", f"p-{w}", _T8, {}, rep="rep-part") for w in (2, 3)]
     inc = [_rn("v6e-16", f"inc-{w}", _T8, {}, lid="L_inc") for w in (0, 1)]
@@ -8003,7 +9310,7 @@ def test_replica_label_delivery_failure_stops_simulation_and_partial_stays_fail_
     mix = _sh("v6e-16", "ml", "slice-ml", range(4), used={"TPU": 4}, rep="rep-ml")
     mix += _mk_r("mu", used={"TPU": 4}, rep="rep-mu")
     for insts in (part, inc, mix):
-        _check(cfgs, insts, reqs=wid_reqs, launch={"v6e-16": 4}, term=[], inf_r=0)
+        _check(cfgs, insts, gangs=[sg], launch={"v6e-16": 4}, term=[], inf_g=0)
 
 
 def test_unlabeled_multireplica_partial_idle_scale_down():
@@ -8044,7 +9351,7 @@ def test_healed_labeled_replica_with_retained_terminal_sibling_idle_and_demand()
     """A healed labeled multi-host replica retaining a 24h TERMINATED sibling row
     must neither poison active draining checks nor suppress newer batches."""
     excl = _tpu_nt("tpu", 4, 4)
-    r4 = [_rr({"TPU": 4.0}, 4)]
+    g4 = _locality_gang([_RR(resources_bundle={"TPU": 4.0}) for _ in range(4)], _SLICE)
 
     def _pod(iid, cid, wid, *, lid="", idle_ms=0, free=False):
         used = None if (idle_ms or free) else _T8
@@ -8103,7 +9410,7 @@ def test_healed_labeled_replica_with_retained_terminal_sibling_idle_and_demand()
                     t.cause == TerminationRequest.Cause.IDLE for t in ri.to_terminate
                 )
             else:
-                _check(excl, xs, reqs=r4, launch={}, inf_r=0)
+                _check(excl, xs, gangs=[g4], launch={}, inf_g=0)
     bf = [
         _pod("b0", "cb0", 0, lid="L1", free=True),
         _pod("b1", "cb1", 1, lid="L1", free=True),
@@ -8114,7 +9421,7 @@ def test_healed_labeled_replica_with_retained_terminal_sibling_idle_and_demand()
     bfv = _synthetic_replica_view(excl, bf)
     assert bfv is not None and bfv.owed_batch_slots("tpu", "rep-0", "L1", 4) == 0
     assert bfv.owed_batch_slots("tpu", "rep-0", "L2", 4) == 1
-    _check(excl, bf, reqs=r4, launch={}, inf_r=0)
+    _check(excl, bf, gangs=[g4], launch={}, inf_g=0)
 
 
 def test_global_max_workers_canceling_unlabeled_min_launches_preserves_valid_queued():
@@ -8283,6 +9590,18 @@ def test_max_workers_shrink_prioritizes_draining_or_incomplete_replica_first():
         cause=max_nt_cause,
     )
 
+    # 9. Cross-tier negative counter-case: when the draining slice is pinned by a
+    # domain-pinned gang request, the unpinned booting slice still evicts first.
+    pinned_gang = [_sp(_SLICE, _T4, 4, pin="slice-sr")]
+    _check(
+        c4,
+        drain_sr + al4,
+        gangs=pinned_gang,
+        launch={},
+        term=[f"al-{i}" for i in range(4)],
+        cause=max_nt_cause,
+    )
+
 
 def test_missing_replica_slots_leaving_provider_replica_excluded_from_min():
     """Leaving provider replicas count toward missing_for_max but not missing_for_min."""
@@ -8309,6 +9628,61 @@ def test_missing_replica_slots_leaving_provider_replica_excluded_from_min():
     assert ctx2.get_missing_replica_slots_for_min() == {}
 
 
+def test_gang_search_schedule_in_domain_prefers_running_on_label_score_tie():
+    """In a mixed dynamic domain (1 running + 1 booting sibling), prefer the running
+    sibling on equal fallback label score even when the booting sibling scores higher
+    on resource utilization, while still picking the booting sibling when it achieves
+    a strictly higher label score."""
+    cfgs = _tpu_nt("tpu", sz=2, mx=4, res={"CPU": 8, "TPU": 4}, head="TPU-head")
+    # Worker 0 is running (3 resource types including TPU-head -> lower avg_util for
+    # CPU-only demand); worker 1 is booting ALLOCATED (2 resource types -> higher
+    # avg_util in try_schedule_fn(domain_nodes)).
+    run_w0 = _rn(
+        "tpu",
+        "r-0",
+        {"CPU": 8, "TPU": 4, "TPU-head": 1},
+        {_SLICE: "slice-0", _WID: "0"},
+        rep="prov-0",
+    )
+    boot_w1 = _pn("tpu", "b-1", _AL, rep="prov-0")
+    need_full_w1 = [_rr({"CPU": 8}, 1, sel=[[(_WID, _IN, ["1"])]])]
+
+    # Equal fallback score (ls_dom == ls_run == 0.0 < max_ls == 1.0): line
+    # `ls_dom <= run_fit[1] + _LABEL_SCORE_TOL` keeps the gang on running r-0,
+    # leaving booting b-1 with all 8 CPUs free for `need_full_w1` (no extra launch).
+    tie_gang = _strict_pack_gang(
+        _SLICE,
+        [_mk_req({"CPU": 2}, label_selectors=[[(_WID, _IN, ["9"])], []])],
+    )
+    _check(
+        cfgs,
+        [run_w0, boot_w1],
+        gangs=[tie_gang],
+        reqs=need_full_w1,
+        launch={},
+        term=[],
+        inf_g=0,
+        inf_r=0,
+    )
+
+    # Negative counter-case: booting b-1 matches primary selector (wid=1, ls_dom=1.0
+    # > ls_run=0.0), so the gang places on b-1 and `need_full_w1` launches a new slice.
+    prefer_boot_gang = _strict_pack_gang(
+        _SLICE,
+        [_mk_req({"CPU": 2}, label_selectors=[[(_WID, _IN, ["1"])], []])],
+    )
+    _check(
+        cfgs,
+        [run_w0, boot_w1],
+        gangs=[prefer_boot_gang],
+        reqs=need_full_w1,
+        launch={"tpu": 2},
+        term=[],
+        inf_g=0,
+        inf_r=0,
+    )
+
+
 def test_exhausted_sibling_still_commits_multihost_replica_for_preferred_node_ids():
     """A multi-host replica whose running sibling is filled to 0 available resources
     before regular request scheduling must still commit the replica so its remaining
@@ -8323,12 +9697,10 @@ def test_exhausted_sibling_still_commits_multihost_replica_for_preferred_node_id
     # 1) Gang fills rep-0 host 0 completely to 0 available resources, so host 0 is
     # filtered into `exhausted_nodes` inside `_sched_resource_requests`. The regular
     # CPU/TPU demand must still prefer rep-0 host 1 so rep-1 idle-terminates.
-    pin_r0_w0 = _GRR(
-        requests=[
-            _mk_req(
-                _T8, label_selectors=[[(_SLICE, _IN, ["slice-0"]), (_WID, _IN, ["0"])]]
-            )
-        ]
+    pin_r0_w0 = _strict_pack_gang(
+        _SLICE,
+        [_mk_req(_T8, label_selectors=[[(_WID, _IN, ["0"])]])],
+        loc_constraints=[(_SLICE, _IN, ["slice-0"])],
     )
     _check(
         cfgs,
@@ -8444,11 +9816,12 @@ def test_shared_domain_label_does_not_poison_healthy_provider_replica():
     }
     assert by_rep == {"prov-a": True, "prov-b": False}
 
-    g2 = _GRR(
-        requests=[
+    g2 = _strict_pack_gang(
+        _SLICE,
+        [
             _mk_req(_T8, label_selectors=[[(_WID, _IN, ["0"])]]),
             _mk_req(_T8, label_selectors=[[(_WID, _IN, ["1"])]]),
-        ]
+        ],
     )
     _check(cfgs, rep_a + rep_b, gangs=[g2], launch={}, term=[], inf_g=0)
 
@@ -8533,6 +9906,32 @@ def test_gcs_busy_host_marks_multihost_replica_committed_for_idle_siblings():
         inf_r=0,
     )
     assert all(t.cause == TerminationRequest.Cause.IDLE for t in reply.to_terminate)
+
+
+def test_gang_pending_sibling_selection_deterministic_across_equal_rank_types():
+    """Equal-rank unlabeled pending node types must preserve config order when
+    collected as gang siblings regardless of `PYTHONHASHSEED`."""
+    cfgs = {
+        name: _rnt(name, _G4R, max_w=4, rt_keys=(_CK,))
+        for name in ("gpu-x", "gpu-a", "gpu-b", "gpu-c", "gpu-d")
+    }
+    insts = [
+        _rn("gpu-x", "run-x", _G4R, {_CK: "c0"}, used={"CPU": 4, "GPU": 0}),
+        _pn("gpu-a", "pend-a", _AL),
+        _pn("gpu-b", "pend-b", _AL),
+        _pn("gpu-c", "pend-c", _AL),
+        _pn("gpu-d", "pend-d", _AL),
+    ]
+    gang = _sp(_CK, _CG4, 2, "_pg_det_sib")
+    ctx = _mk_ctx(cfgs, insts, gangs=[gang])
+    nodes, infeasible = _RDS._try_schedule_gang(ctx, gang)
+    assert not infeasible
+    used_pending = [
+        n.im_instance_id
+        for n in nodes
+        if n.get_sched_requests(_SRC) and not n.is_running
+    ]
+    assert used_pending == ["pend-a"]
 
 
 def test_standalone_scheduling_request_without_replica_view_respects_provider_state():

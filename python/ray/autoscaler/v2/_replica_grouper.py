@@ -16,6 +16,50 @@ if TYPE_CHECKING:
     from ray.autoscaler.v2.scheduler import ResourceDemandScheduler, SchedulingNode
 
 
+def _is_node_pinned(
+    node: SchedulingNode,
+    pinned_domains: Dict[str, Set[str]],
+    dom_key: Optional[str] = None,
+) -> bool:
+    for label_key, pinned_vals in pinned_domains.items():
+        if node.labels.get(label_key) in pinned_vals:
+            return True
+        if dom_key and label_key == dom_key and node.replica_id in pinned_vals:
+            return True
+    return False
+
+
+def _is_replica_pinned(
+    r_nodes: Iterable[SchedulingNode],
+    pinned_domains: Dict[str, Set[str]],
+    dom_key: Optional[str] = None,
+) -> bool:
+    return bool(pinned_domains) and any(
+        _is_node_pinned(m, pinned_domains, dom_key) for m in r_nodes
+    )
+
+
+def _shared_pinned_pairs(
+    target_nodes: Iterable[SchedulingNode],
+    cfg: Optional[NodeTypeConfig],
+    pinned_domains: Dict[str, Set[str]],
+) -> Set[Tuple[str, str]]:
+    """Return pinned `(label_key, label_val)` pairs shared by `target_nodes`,
+    excluding `cfg`'s own exclusive domain key."""
+    if not pinned_domains:
+        return set()
+    dom_key = cfg.domain_label_key if cfg is not None else None
+    pairs: Set[Tuple[str, str]] = set()
+    for key, pinned_vals in pinned_domains.items():
+        if dom_key and key == dom_key:
+            continue
+        for m in target_nodes:
+            val = m.labels.get(key)
+            if val in pinned_vals:
+                pairs.add((key, val))
+    return pairs
+
+
 def _has_head_resource(node: SchedulingNode, head_keys: Iterable[str]) -> bool:
     return any(node.total_resources.get(hk, 0) > 0 for hk in head_keys)
 
@@ -36,9 +80,10 @@ def _assign_node_replica_slot(
     replica_id: str,
     host_index: int,
     domain_val: Optional[str] = None,
+    shared_runtime_labels: Optional[Dict[str, str]] = None,
     suppressed_runtime_keys: Optional[Set[str]] = None,
 ) -> None:
-    """Assign `replica_id`, slot/domain labels, and head resources."""
+    """Assign `replica_id`, slot/domain/runtime labels, and head resources."""
     node.replica_id = replica_id
     rc = cfg.replica_config
     assert rc is not None
@@ -57,6 +102,12 @@ def _assign_node_replica_slot(
         and rc.worker_index_label_key not in suppressed
     ):
         node.labels[rc.worker_index_label_key] = str(host_index)
+    if shared_runtime_labels and (
+        node.progress_rank < 3 or node.im_instance_status == Instance.QUEUED
+    ):
+        for key, val in shared_runtime_labels.items():
+            if not node.labels.get(key):
+                node.labels[key] = val
     if not rc.head_resources:
         return
     if host_index == 0:
@@ -79,6 +130,7 @@ class _Replica:
     domain: Optional[str] = None
     members: List[SchedulingNode] = field(default_factory=list)
     lids: Set[str] = field(default_factory=set)
+    shared_runtime_labels: Dict[str, str] = field(default_factory=dict)
     allow_multi_replica: bool = False
     is_provider: bool = False
 
@@ -86,15 +138,18 @@ class _Replica:
 def _compute_suppressed_runtime_keys(
     cfg: NodeTypeConfig, full_running_groups: Iterable[List[SchedulingNode]]
 ) -> Set[str]:
-    """Return replica label keys to stop simulating for `cfg` when at least one
+    """Return runtime label keys to stop simulating for `cfg` when at least one
     full RAY_RUNNING replica exists and no worker across those replicas carries that key."""
     groups = list(full_running_groups)
-    rc = cfg.replica_config
-    if not groups or rc is None:
+    if not groups:
         return set()
+    rc = cfg.replica_config
     expected = {
         k
-        for k in (rc.domain_label_key, rc.worker_index_label_key)
+        for k in (
+            *cfg.runtime_label_keys,
+            *((rc.domain_label_key, rc.worker_index_label_key) if rc else ()),
+        )
         if k and not cfg.labels.get(k)
     }
     if not expected:
@@ -159,6 +214,7 @@ def _assign_planned_slots(
     members: List[SchedulingNode],
     rid: str,
     domain_val: Optional[str] = None,
+    shared_runtime_labels: Optional[Dict[str, str]] = None,
     suppressed_runtime_keys: Optional[Set[str]] = None,
 ) -> None:
     """Assign planned replica slots and head resources across `nodes`."""
@@ -172,6 +228,7 @@ def _assign_planned_slots(
             rid,
             h,
             domain_val=domain_val,
+            shared_runtime_labels=shared_runtime_labels,
             suppressed_runtime_keys=suppressed_runtime_keys,
         )
 
@@ -227,6 +284,7 @@ class _ReplicaGrouper:
         rid: Optional[str] = None,
         domain: Optional[str] = None,
         lids: Optional[Iterable[str]] = None,
+        shared_runtime_labels: Optional[Dict[str, str]] = None,
         allow_multi_replica: bool = False,
         is_provider: bool = False,
     ) -> _Replica:
@@ -235,6 +293,7 @@ class _ReplicaGrouper:
             rid=rep_id,
             domain=domain if domain is not None else rep_id,
             lids=set(lids or ()),
+            shared_runtime_labels=dict(shared_runtime_labels or {}),
             allow_multi_replica=allow_multi_replica,
             is_provider=is_provider,
         )
@@ -272,6 +331,7 @@ class _ReplicaGrouper:
             rep.members,
             rep.rid,
             domain_val=rep.domain,
+            shared_runtime_labels=rep.shared_runtime_labels,
             suppressed_runtime_keys=self.suppressed_runtime_keys,
         )
         for node in chosen:
@@ -279,6 +339,23 @@ class _ReplicaGrouper:
             if draining:
                 node.is_draining_replica = True
             rep.members.append(node)
+
+    def _compute_shared_runtime_labels(
+        self, running_nodes: List[SchedulingNode]
+    ) -> Dict[str, str]:
+        """Extract orthogonal runtime labels shared uniformly across `running_nodes`."""
+        if not (self.cfg.runtime_label_keys and running_nodes):
+            return {}
+        shared_rt: Dict[str, str] = {}
+        for key in self.cfg.runtime_label_keys:
+            if key in (self.dom_key, self.wid_key) or key in self.cfg.labels:
+                continue
+            vals = {m.labels.get(key) for m in running_nodes}
+            if len(vals) == 1:
+                only_val = next(iter(vals))
+                if only_val:
+                    shared_rt[key] = only_val
+        return shared_rt
 
     def _group_provider_replicas(
         self, by_prov: Dict[str, List[SchedulingNode]]
@@ -366,6 +443,9 @@ class _ReplicaGrouper:
                 m.has_runtime_domain = True
                 m.replica_id = rep.rid
                 rep.members.append(m)
+            rep.shared_runtime_labels = self._compute_shared_runtime_labels(
+                [m for m in rep.members if m.is_running]
+            )
             is_draining = is_draining or any(
                 m.is_draining_replica
                 or m.im_instance_status == Instance.RAY_STOP_REQUESTED
@@ -377,7 +457,10 @@ class _ReplicaGrouper:
             if p_pend:
                 self._place(rep, p_pend, draining=is_draining)
                 while p_pend:
-                    extra_rep = self._new_replica(is_provider=True)
+                    extra_rep = self._new_replica(
+                        shared_runtime_labels=rep.shared_runtime_labels,
+                        is_provider=True,
+                    )
                     self._place(extra_rep, p_pend, draining=is_draining)
 
     def _is_entry_idle(self, node: SchedulingNode) -> bool:
@@ -499,6 +582,10 @@ class _ReplicaGrouper:
             for m in rep.members:
                 if m.launch_request_id:
                     rep.lids.add(m.launch_request_id)
+            if not rep.shared_runtime_labels:
+                rep.shared_runtime_labels = self._compute_shared_runtime_labels(
+                    [m for m in rep.members if m.is_running]
+                )
             if self.dom_key and (
                 (rep.domain and rep.domain in self.draining_doms)
                 or any(
@@ -555,6 +642,9 @@ class _ReplicaGrouper:
                         if is_grp_draining:
                             m.is_draining_replica = True
                         rep.members.append(m)
+                    rep.shared_runtime_labels = self._compute_shared_runtime_labels(
+                        [m for m in rep.members if m.is_running]
+                    )
 
         self.suppressed_runtime_keys = _compute_suppressed_runtime_keys(
             self.cfg,
@@ -566,6 +656,7 @@ class _ReplicaGrouper:
         )
 
         # Stage 2: Exact launch_request_id attachment for booting siblings.
+        pinned_domains = self._ctx.peek_pinned_domains()
         for lid, lid_nodes in sorted(booting_with_lid.items()):
             if lid in self.torn_down_lids:
                 doomed_req = [m for m in lid_nodes if m.progress_rank >= 2]
@@ -578,6 +669,7 @@ class _ReplicaGrouper:
                 key=lambda rep: (
                     self._open_slots_for_placement(rep) == 0,
                     any(m.is_draining_replica for m in rep.members),
+                    not _is_replica_pinned(rep.members, pinned_domains, self.dom_key),
                     self._open_slots_for_placement(rep),
                     rep.rid,
                 ),
@@ -602,6 +694,7 @@ def _termination_units(
     nodes: List[SchedulingNode],
     replica_sizes: Dict[NodeType, int],
     node_type_configs: Dict[NodeType, NodeTypeConfig],
+    pinned_domains: Dict[str, Set[str]],
     *,
     sort_key: Callable[[SchedulingNode], Tuple],
     term_order: Dict[Optional[int], int],
@@ -624,6 +717,7 @@ def _termination_units(
 
     def _worst_key(
         real: List[SchedulingNode],
+        is_pinned: bool,
         is_draining: bool = False,
         is_incomplete: bool = False,
     ) -> Tuple[int, bool, Tuple]:
@@ -634,14 +728,15 @@ def _termination_units(
             for m in real
         )
         if is_unalloc:
-            return (0, False, worst)
-        if is_draining:
+            return (0, is_pinned, worst)
+        eff_worst = max(worst, (True, 0, 0.0)) if is_pinned else worst
+        if is_draining and not is_pinned:
             tier = 1
-        elif not worst[0]:
+        elif not eff_worst[0]:
             tier = 2
         else:
             tier = 3
-        return (tier, not (is_draining or is_incomplete), worst)
+        return (tier, not (is_draining or is_incomplete), eff_worst)
 
     ranked_units: List[
         Tuple[Tuple, Tuple[int, int, float], str, List[SchedulingNode]]
@@ -656,23 +751,27 @@ def _termination_units(
             else None
         )
         if rid is None:
-            ranked_units.append((_worst_key([n]), _prog_key([n]), "", [n]))
+            is_pinned = _is_node_pinned(n, pinned_domains, dk)
+            ranked_units.append((_worst_key([n], is_pinned), _prog_key([n]), "", [n]))
         else:
             grouped[(n.node_type, rid)].append(n)
 
     for (nt, rid), unit in grouped.items():
+        cfg = node_type_configs.get(nt)
+        dk = cfg.domain_label_key if cfg is not None else None
         size = replica_sizes.get(nt, 1)
         u_sorted = sorted(
             unit,
             key=lambda m: (base[id(m)], _term_rank(m)),
         )
+        is_pinned = _is_replica_pinned(u_sorted, pinned_domains, dk)
         is_draining = any(m.is_leaving for m in u_sorted)
         is_incomplete = len(u_sorted) < size and not all(
             m.im_instance_status == Instance.REQUESTED for m in u_sorted
         )
         ranked_units.append(
             (
-                _worst_key(u_sorted, is_draining, is_incomplete),
+                _worst_key(u_sorted, is_pinned, is_draining, is_incomplete),
                 _prog_key(u_sorted),
                 rid,
                 u_sorted,
@@ -687,6 +786,7 @@ def _termination_units(
 class _KnownIdleReplica:
     rid: str
     real_nodes: List[SchedulingNode]
+    is_incomplete: bool
     may_pair: bool
     all_expired: bool
 
@@ -706,6 +806,8 @@ def _collect_multihost_idle_state(
     by_rid: Dict[str, List[SchedulingNode]],
     reps_for_type: Dict[str, _Replica],
     idle_timeouts: Dict[int, float],
+    pinned_domains: Dict[str, Set[str]],
+    active_pinned_domains: Set[Tuple[str, str]],
 ) -> _IdleReplicaTypeState:
     idle_queued: List[List[SchedulingNode]] = []
     known_raw: List[Tuple[str, List[SchedulingNode]]] = []
@@ -724,9 +826,24 @@ def _collect_multihost_idle_state(
         if all(m.im_instance_status == Instance.QUEUED for m in r_nodes):
             if all(id(m) in idle_timeouts for m in r_nodes):
                 idle_queued.append(r_nodes)
+            elif pinned_domains and not any(m.is_leaving for m in r_nodes):
+                active_pinned_domains.update(
+                    _shared_pinned_pairs(r_nodes, cfg, pinned_domains)
+                )
         elif any(m.is_leaving for m in r_nodes):
             continue
         else:
+            if pinned_domains and any(
+                m.status == SchedulingNodeStatus.TO_LAUNCH
+                or (
+                    m.im_instance_status == Instance.QUEUED
+                    and id(m) not in idle_timeouts
+                )
+                for m in r_nodes
+            ):
+                active_pinned_domains.update(
+                    _shared_pinned_pairs(r_nodes, cfg, pinned_domains)
+                )
             real_known_m = [m for m in r_nodes if m.has_runtime_domain]
             unknown_m = [
                 m
@@ -762,11 +879,49 @@ def _collect_multihost_idle_state(
             _KnownIdleReplica(
                 rid=rid,
                 real_nodes=rn,
+                is_incomplete=is_inc,
                 may_pair=may_pair,
                 all_expired=all_exp,
             )
         )
 
+    if pinned_domains:
+        flat_all_expired = bool(flat) and all(id(m) in idle_timeouts for m in flat)
+        paired_inc: List[SchedulingNode] = []
+        has_active_pair_peer = False
+        for kr in known:
+            if kr.may_pair:
+                if kr.all_expired and flat_all_expired:
+                    paired_inc.extend(kr.real_nodes)
+                else:
+                    has_active_pair_peer = True
+                    active_pinned_domains.update(
+                        _shared_pinned_pairs(kr.real_nodes, cfg, pinned_domains)
+                    )
+            elif kr.is_incomplete or not kr.all_expired:
+                active_pinned_domains.update(
+                    _shared_pinned_pairs(kr.real_nodes, cfg, pinned_domains)
+                )
+        if flat:
+            if not flat_all_expired or has_active_pair_peer:
+                if len(flat) % size != 0 or has_active_pair_peer:
+                    active_pinned_domains.update(
+                        _shared_pinned_pairs(flat, cfg, pinned_domains)
+                    )
+                else:
+                    active_pinned_domains.update(
+                        _shared_pinned_pairs(
+                            (m for m in flat if id(m) not in idle_timeouts),
+                            cfg,
+                            pinned_domains,
+                        )
+                    )
+            else:
+                comb = paired_inc + flat
+                if len(comb) % size != 0:
+                    active_pinned_domains.update(
+                        _shared_pinned_pairs(comb, cfg, pinned_domains)
+                    )
     return _IdleReplicaTypeState(
         cfg=cfg,
         size=size,
@@ -780,6 +935,7 @@ def _emit_multihost_idle_units(
     state: _IdleReplicaTypeState,
     reps_for_type: Dict[str, _Replica],
     idle_timeouts: Dict[int, float],
+    is_pinned_protected,
     units: List[List[SchedulingNode]],
     *,
     sort_key: Callable[[SchedulingNode], Tuple],
@@ -787,7 +943,11 @@ def _emit_multihost_idle_units(
     cfg = state.cfg
     size = state.size
     flat = state.flat
-    units.extend(state.idle_queued)
+    for q_nodes in state.idle_queued:
+        if not is_pinned_protected(
+            q_nodes, cfg, is_incomplete=len(q_nodes) % size != 0
+        ):
+            units.append(q_nodes)
     idle_inc_known: List[List[SchedulingNode]] = []
     has_active_inc = False
     for kr in state.known:
@@ -799,7 +959,9 @@ def _emit_multihost_idle_units(
             else not any(m.provider_replica_id for m in rn)
         )
         if not kr.may_pair:
-            if kr.all_expired:
+            if kr.all_expired and not is_pinned_protected(
+                rn, cfg, is_incomplete=kr.is_incomplete
+            ):
                 if allow_multi and len(rn) > size and len(rn) % size == 0:
                     rn_sorted = sorted(
                         rn,
@@ -810,7 +972,7 @@ def _emit_multihost_idle_units(
                     )
                 else:
                     units.append(rn)
-        elif kr.all_expired:
+        elif kr.all_expired and not is_pinned_protected(rn, cfg, is_incomplete=False):
             idle_inc_known.append(rn)
         else:
             has_active_inc = True
@@ -822,21 +984,25 @@ def _emit_multihost_idle_units(
         )
         if idle_inc_known:
             combined = [m for u in idle_inc_known for m in u] + flat
-            if (
-                len(combined) > size
-                and (not cfg.domain_label_key or len(combined) % size == 0)
-                and not any(m.provider_replica_id for m in combined)
+            if not is_pinned_protected(
+                combined, cfg, is_incomplete=len(combined) % size != 0
             ):
-                comb_sorted = sorted(
-                    combined,
-                    key=sort_key,
-                )
-                units.extend(
-                    comb_sorted[i : i + size] for i in range(0, len(comb_sorted), size)
-                )
-            else:
-                units.append(combined)
-        else:
+                if (
+                    len(combined) > size
+                    and (not cfg.domain_label_key or len(combined) % size == 0)
+                    and not any(m.provider_replica_id for m in combined)
+                ):
+                    comb_sorted = sorted(
+                        combined,
+                        key=sort_key,
+                    )
+                    units.extend(
+                        comb_sorted[i : i + size]
+                        for i in range(0, len(comb_sorted), size)
+                    )
+                else:
+                    units.append(combined)
+        elif not is_pinned_protected(flat, cfg, is_incomplete=len(flat) % size != 0):
             if not cfg.domain_label_key or len(flat) % size == 0:
                 units.extend(flat[i : i + size] for i in range(0, len(flat), size))
             else:

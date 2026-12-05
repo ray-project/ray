@@ -220,6 +220,9 @@ class NodeTypeConfig:
     resources: Dict[str, float] = field(default_factory=dict)
     # The labels on the node.
     labels: Dict[str, str] = field(default_factory=dict)
+    # Label keys whose values are injected at runtime by the host or accelerator
+    # environment rather than configured statically in `labels`.
+    runtime_label_keys: Tuple[str, ...] = ()
     # The node config's launch config hash. It's calculated from the auth
     # config, and the node's config in the `AutoscalingConfig` for the node
     # type when launching the node. It's used to detect config changes.
@@ -230,6 +233,9 @@ class NodeTypeConfig:
     def __post_init__(self):
         assert self.min_worker_nodes <= self.max_worker_nodes
         assert self.min_worker_nodes >= 0
+        self.runtime_label_keys = _normalize_non_empty_str_tuple(
+            self.runtime_label_keys, "runtime_label_keys"
+        )
         if self.is_multi_worker_replica:
             size = self.workers_per_replica
             if self.min_worker_nodes % size != 0 or self.max_worker_nodes % size != 0:
@@ -510,6 +516,7 @@ class AutoscalingConfig:
                 priority=node_config.get("priority", 0),
                 resources=node_config.get("resources", {}),
                 labels=node_config.get("labels", {}),
+                runtime_label_keys=node_config.get("runtime_label_keys", ()),
                 launch_config_hash=launch_config_hash,
                 replica_config=replica_config,
             )
