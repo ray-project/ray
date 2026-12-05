@@ -3746,16 +3746,18 @@ class Dataset:
                 operand.
             condition: (Optional) Additional join condition, as an expression over
                 the *input* column names of both operands (before any suffix is
-                applied). Every conjunct of the form ``col("a") == col("b")``
+                applied), with the semantics of a SQL ``ON`` clause: a pair of
+                rows matches only if it satisfies ``condition`` too, and an
+                outer join still emits a row with no matching pair, padded with
+                nulls. Every conjunct of the form ``col("a") == col("b")``
                 with ``a`` from one operand and ``b`` from the other is hashed
-                on like the ``on`` keys, so the join only produces the rows
-                that satisfy it. Unlike the ``on`` keys, the two columns
-                aren't merged into one: both stay in the output, as with
-                ``join(...).filter(col("a") == col("b"))`` on an inner join. A
-                column name that exists in both operands is ambiguous and
-                raises. ``condition`` complements ``on``; it can't replace it,
-                and any other kind of conjunct (``<``, a comparison against a
-                literal, ``|``, ...) is not supported yet.
+                on like the ``on`` keys. Unlike the ``on`` keys, the two columns
+                aren't merged into one: both stay in the output. Any other
+                conjunct (``<``, a comparison against a literal, ``|``, ...) is
+                evaluated on each key-matched pair as the join runs, before the
+                pair is materialized into an output block. A column name that
+                exists in both operands is ambiguous and raises. ``condition``
+                complements ``on``; it can't replace it.
             partition_size_hint: (Optional) **Deprecated** and ignored. The join is
                 now executed on the v2 hash-shuffle path, which sizes reduce-task
                 memory from observed partition sizes rather than a hint. This
