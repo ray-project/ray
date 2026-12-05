@@ -24,8 +24,14 @@ internal constructors (``DataFile``, ``Record``), which change between
 releases. Listing and reading run in one cluster, so both sides use the same
 PyIceberg version.
 
-The pickle is zlib-compressed, since a partition's data files often share the
-same delete files and each row carries its own copy.
+The task is pickled without its data and delete files' per-column statistics
+(sizes, counts and bounds), which listing has already used and the reader
+never reads. They are most of a task's bytes: a one-row file of a 1,000-column
+table pickles to 85,746 B with them and 516 B without, and each attached
+position delete file to 370 B with them and 144 B without.
+
+The pickle is then zlib-compressed, since a partition's data files often
+share the same delete files and each row carries its own copy.
 """
 
 from __future__ import annotations
@@ -58,6 +64,7 @@ from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 if TYPE_CHECKING:
     from fractions import Fraction
 
+    from pyiceberg.manifest import DataFile
     from pyiceberg.table import FileScanTask
 
 # The planned ``FileScanTask``, pickled.
@@ -99,7 +106,10 @@ def manifest_from_scan_tasks(
 
     if fully_matched is None:
         fully_matched = [False] * len(tasks)
-    pickled_tasks = [zlib.compress(cloudpickle.dumps(task), 1) for task in tasks]
+    pickled_tasks = [
+        zlib.compress(cloudpickle.dumps(_without_column_stats(task)), 1)
+        for task in tasks
+    ]
     chunks: List[Optional[Dict[str, Any]]] = []
     for task, pickled, matched in zip(tasks, pickled_tasks, fully_matched):
         if reads_no_columns and matched:
@@ -145,3 +155,47 @@ def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]
         with allow_unsafe_unpickling():
             task = cloudpickle.loads(zlib.decompress(data))
         yield task
+
+
+# The ``DataFile`` fields listing reads and the reader never does.
+_COLUMN_STATS = (
+    "column_sizes",
+    "value_counts",
+    "null_value_counts",
+    "nan_value_counts",
+    "lower_bounds",
+    "upper_bounds",
+)
+
+
+def _without_column_stats(task: "FileScanTask") -> "FileScanTask":
+    """A copy of ``task`` whose data and delete files carry no column stats."""
+    from pyiceberg.table import FileScanTask
+
+    return FileScanTask(
+        _data_file_without_column_stats(task.file),
+        delete_files={_data_file_without_column_stats(f) for f in task.delete_files},
+        residual=task.residual,
+    )
+
+
+def _data_file_without_column_stats(data_file: "DataFile") -> "DataFile":
+    from pyiceberg.manifest import DATA_FILE_TYPE, DEFAULT_READ_VERSION
+
+    # ``DataFile`` stores its fields by position, in this struct's order.
+    names = [field.name for field in DATA_FILE_TYPE[DEFAULT_READ_VERSION].fields]
+    if not set(_COLUMN_STATS) <= set(names):
+        return data_file
+    copy = type(data_file)(*(data_file[i] for i in range(len(data_file))))
+    for name in _COLUMN_STATS:
+        copy[names.index(name)] = None
+    spec_id = getattr(data_file, "spec_id", None)
+    if spec_id is not None:
+        copy.spec_id = spec_id
+    kept = ("file_path", "file_format", "record_count", "file_size_in_bytes")
+    if any(getattr(copy, name) is not None for name in _COLUMN_STATS) or any(
+        getattr(copy, name) != getattr(data_file, name) for name in kept
+    ):
+        # Another PyIceberg layout; pickle the file as it is.
+        return data_file
+    return copy
