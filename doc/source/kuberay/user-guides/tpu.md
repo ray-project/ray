@@ -286,7 +286,7 @@ Run tasks or actors on every host of a multi-host replica. Ray considers a host 
 
 To use TPUs, set `google.com/tpu` in the `limits` and `requests` of the container in each TPU `workerGroupSpecs` entry of your RayCluster. This resource tells GKE how many TPU chips to attach to each Pod. Set `numOfHosts` on the worker group to specify the number of TPU hosts per replica. For multi-host worker groups, KubeRay treats each replica as a TPU Pod slice rather than a single worker and creates `numOfHosts` worker Pods per replica. GKE schedules the Pods onto the right machines with the `cloud.google.com/gke-tpu-accelerator` and `cloud.google.com/gke-tpu-topology` node selectors.
 
-In `headGroupSpec`, set `num-cpus: "0"` under `rayStartParams` so Ray advertises zero logical CPUs on the head Pod and doesn't schedule CPU tasks, actors, or dataset preprocessing onto it. When a TPU7x worker group runs one process per logical device, also set `RAY_TPU_RESOURCE_PER_CHIP: "2"` on the head container so driver-side slice placement calculations match the worker nodes. For more head Pod settings, see {ref}`RayCluster configuration <kuberay-num-cpus>`.
+In `headGroupSpec`, set `num-cpus: "0"` under `rayStartParams` so Ray advertises zero logical CPUs on the head Pod and doesn't schedule CPU tasks, actors, or dataset preprocessing onto it. When a TPU7x worker group runs one process per logical device, also set `RAY_TPU_RESOURCE_PER_CHIP=2` on the head container so driver-side slice placement calculations match the worker nodes. For more head Pod settings, see {ref}`RayCluster configuration <kuberay-num-cpus>`.
 
 ```yaml
 headGroupSpec:
