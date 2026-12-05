@@ -147,13 +147,13 @@ def test_reopen_same_inode_growth_keeps_size_when_last_opened(tmp_path):
 def make_log_monitor(tmp_path, monkeypatch):
     monitors = []
 
-    def factory(*, leader_election=True):
+    def factory(*, leader_election=True, logs_dir=tmp_path):
         monkeypatch.setattr(
             ray_constants, "RAY_ENABLE_GCS_LEADER_ELECTION", leader_election
         )
         monitor = LogMonitor(
             node_ip_address="127.0.0.1",
-            logs_dir=str(tmp_path),
+            logs_dir=str(logs_dir),
             gcs_client=MagicMock(),
             is_proc_alive_fn=lambda pid: True,
         )
@@ -170,6 +170,64 @@ def make_log_monitor(tmp_path, monkeypatch):
 @pytest.fixture
 def log_monitor(make_log_monitor):
     return make_log_monitor()
+
+
+@pytest.mark.parametrize("is_autoscaler_v2", [False, True])
+@pytest.mark.parametrize(
+    "directory_name",
+    [
+        "logs",
+        "logs[1]",
+        pytest.param(
+            "logs*",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Invalid path"),
+        ),
+        pytest.param(
+            "logs?",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Invalid path"),
+        ),
+    ],
+)
+def test_log_monitor_treats_directory_as_literal(
+    tmp_path, monkeypatch, make_log_monitor, directory_name, is_autoscaler_v2
+):
+    monkeypatch.setattr(
+        "ray._private.log_monitor.RAY_RUNTIME_ENV_LOG_TO_DRIVER_ENABLED", True
+    )
+    filenames = {
+        "worker-abc-01000000-123.out",
+        "worker-abc-01000000-123.err",
+        "java-worker-abc-01000000-124.log",
+        "raylet.err",
+        "gcs_server.err",
+        "monitor.log",
+        "events/event_AUTOSCALER.log",
+        "tpu_logs/libtpu.log",
+        "runtime_env_setup-01000000.log",
+    }
+    logs_dir = tmp_path / directory_name
+    for directory in (logs_dir, tmp_path / "logs1"):
+        for filename in filenames:
+            path = directory / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{filename}\n")
+    expected = filenames - (
+        {"monitor.log"} if is_autoscaler_v2 else {"events/event_AUTOSCALER.log"}
+    )
+    monitor = make_log_monitor(leader_election=False, logs_dir=logs_dir)
+    monitor.is_autoscaler_v2 = is_autoscaler_v2
+
+    monitor.update_log_filenames()
+    monitor.update_log_filenames()
+
+    assert monitor.log_filenames == {str(logs_dir / name) for name in expected}
+    monitor.open_closed_files()
+    assert monitor.check_log_files_and_publish_updates()
+    assert monitor.gcs_client.publish_logs.call_count == len(expected)
+    assert {
+        call.args[0]["lines"][0]
+        for call in monitor.gcs_client.publish_logs.call_args_list
+    } == expected
 
 
 def _write_worker_log(monitor, line):
