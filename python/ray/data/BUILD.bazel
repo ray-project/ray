@@ -2438,7 +2438,7 @@ py_test(
 py_test(
     name = "test_zarrv2",
     size = "medium",
-    srcs = ["tests/test_zarrv2.py"],
+    srcs = ["tests/datasource/test_zarrv2.py"],
     tags = [
         "exclusive",
         "team:data",
