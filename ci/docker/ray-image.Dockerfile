@@ -83,7 +83,7 @@ def norm(name: str) -> str:
 
 def pkg_key(line: str) -> str:
     head = line.split(" @ ", 1)[0]
-    head = re.split(r"[=<>!~;\s\[]", head, 1)[0]
+    head = re.split(r"[=<>!~;\s\[]", head, maxsplit=1)[0]
     return norm(head)
 
 freeze_lines = [
