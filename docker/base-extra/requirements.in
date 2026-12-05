@@ -3,7 +3,8 @@ datasketches
 jupyterlab
 ipywidgets
 grpcio
-grpcio-tools
+# Not installed on py3.15: every grpcio-tools release with cp315 wheels needs protobuf 7.
+grpcio-tools; python_version < "3.15"
 
 jupyter_server_terminals
 
