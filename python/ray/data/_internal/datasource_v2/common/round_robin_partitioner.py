@@ -12,6 +12,8 @@ from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitione
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_UNKNOWN_FILE_SIZE_BYTES = 64 * 1024**2
+
 
 class RoundRobinPartitioner(FilePartitioner):
     """Partitions input paths into blocks based on the in-memory size of files.
@@ -30,9 +32,12 @@ class RoundRobinPartitioner(FilePartitioner):
               the bucket, and move to the next bucket.
         3. Yield any remaining paths in the buckets as blocks.
 
-    This algorithm ensures that each block contains [min_bucket_size, max_bucket_size]
-    worth of files.  It's a deterministic algorithm, but it doesn't maintain the order
-    of the input paths.
+    An individual file can exceed the maximum, and a final bucket can be
+    smaller than the minimum. Multiple buckets can reorder the input files.
+
+    When a decoded size estimate is missing, use the datasource's
+    ``default_unknown_file_size_bytes`` (64 MiB by default). An explicit
+    ``DataContext.unknown_file_size_estimate_bytes`` takes precedence.
     """
 
     def __init__(
@@ -40,8 +45,17 @@ class RoundRobinPartitioner(FilePartitioner):
         in_memory_size_estimator: InMemorySizeEstimator,
         *,
         hints: PartitionHints,
+        default_unknown_file_size_bytes: int = _DEFAULT_UNKNOWN_FILE_SIZE_BYTES,
     ):
         self._in_memory_size_estimator = in_memory_size_estimator
+        fallback = hints.unknown_file_size_estimate_bytes
+        if fallback is None:
+            fallback = default_unknown_file_size_bytes
+        if not isinstance(fallback, int) or isinstance(fallback, bool) or fallback <= 0:
+            raise ValueError(
+                "The unknown file size estimate must be a positive integer"
+            )
+        self._unknown_file_size_estimate_bytes = fallback
         self._partitioner = WeightedRoundRobinPartitioner(
             min_bucket_size=hints.min_bucket_size,
             max_bucket_size=hints.max_bucket_size,
@@ -69,12 +83,9 @@ class RoundRobinPartitioner(FilePartitioner):
             in_memory_size_estimates,
         ):
             # A file of unknown size has a ``NaN`` (or ``None``) estimate.
-            # Passing ``None`` spreads such files across buckets instead of
-            # counting them as zero bytes, which would pile them all into one
-            # read task. ``x != x`` is true only for ``NaN``.
             self._partitioner.add_item(
                 (file_path, file_size, file_chunk_metadata),
-                None
+                self._unknown_file_size_estimate_bytes
                 if in_memory_size_estimate is None
                 or in_memory_size_estimate != in_memory_size_estimate
                 else in_memory_size_estimate,
