@@ -163,7 +163,7 @@ def _estimate_inmemory_file_size(
     """Estimate a data file's decoded size for the projected columns.
 
     Iceberg's column sizes are compressed on-disk bytes. For Parquet, use them
-    only when they cover every projected top-level field, then apply Ray's
+    only when they cover every projected field id, then apply Ray's
     established Parquet decoding-ratio default. For other formats, retain the
     existing whole-file estimate until Ray has a format-specific decode ratio.
     """
