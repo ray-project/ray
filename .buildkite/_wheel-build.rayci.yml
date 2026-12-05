@@ -8,7 +8,6 @@ steps:
     depends_on: bazel-glibc217-x86_64
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
@@ -50,7 +49,6 @@ steps:
     wanda: ci/docker/ray-wheel.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
