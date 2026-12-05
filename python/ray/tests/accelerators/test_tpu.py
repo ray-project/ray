@@ -1200,6 +1200,8 @@ def test_get_total_chips_from_accelerator_type():
     assert (
         tpu.get_total_chips_from_accelerator_type("v7x-16") == 8
     )  # v7x has 2 cores per chip
+    assert tpu.get_total_chips_from_accelerator_type("tpu7x-16") == 8
+    assert tpu.get_tpu_cores_per_chip("tpu7x-16") == 2
     assert (
         tpu.get_total_chips_from_accelerator_type("v4-8") == 4
     )  # v4 has 2 cores per chip
@@ -1233,6 +1235,8 @@ def test_get_num_tpu_visible_chips_per_host():
     # Other TPU generations default to 4
     assert tpu.get_num_tpu_visible_chips_per_host("v4-8") == 4
     assert tpu.get_num_tpu_visible_chips_per_host("v5p-8") == 4
+    assert tpu.get_num_tpu_visible_chips_per_host("v7x-16") == 4
+    assert tpu.get_num_tpu_visible_chips_per_host("tpu7x-16") == 4
 
 
 @pytest.mark.parametrize(
