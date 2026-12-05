@@ -220,10 +220,19 @@ class IcebergFileIndexer(FileIndexer):
         ``plan_files()`` still plans the whole table first. The other arguments
         don't apply and are ignored.
         """
+        from pyiceberg.schema import index_by_id
+
         scan, filters_after_read = self._data_scan(predicate)
         decoded = self._decoded_projection(scan, predicate, projected_columns)
-        # ``None`` sizes whole files.
-        field_ids = None if decoded is None else {f.field_id for f in decoded.fields}
+        # ``column_sizes`` has entries only for primitive columns, so a struct,
+        # list or map is sized by the columns under it. ``None`` sizes whole files.
+        field_ids = None
+        if decoded is not None:
+            field_ids = {
+                field_id
+                for field_id, nested in index_by_id(decoded).items()
+                if nested.field_type.is_primitive
+            }
         row_match = RowMatchCheck(
             schema=self._table_metadata.schema(),
             row_filter=scan.row_filter,

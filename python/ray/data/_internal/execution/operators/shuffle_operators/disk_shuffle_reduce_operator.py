@@ -33,6 +33,9 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _file_server_name,
     _NodeFile,
     _NodeTable,
+    _run_chunk_ranges,
+    _RunFile,
+    _RunTable,
     disk_shuffle_dirs,
     handle_from_block,
     teardown_disk_shuffle,
@@ -56,6 +59,7 @@ from ray.data._internal.execution.operators.shuffle_phase_metrics import (
     PhaseSpec,
     ShuffleOperatorMetrics,
 )
+from ray.data._internal.execution.operators.sort_shuffle import plan_range_partitions
 from ray.data._internal.execution.operators.task_pool_map_operator import (
     TaskPoolMapOperator,
 )
@@ -69,6 +73,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 if typing.TYPE_CHECKING:
     from ray.data._internal.execution.operators.map_transformer import MapTransformer
+    from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +153,12 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
     @property
     def partition_bytes_by_input(self) -> List[np.ndarray]:
         return self._partition_bytes_by_input
+
+    @property
+    def partition_sizes_exact(self) -> bool:
+        """Whether the row counts in the emitted bundles are exact, so that a
+        zero-row partition can be answered without a reduce task."""
+        return True
 
     @property
     def is_synchronization_barrier(self) -> bool:
@@ -257,6 +268,11 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
                 self._schema_by_input,
             )
         ]
+        self._emit_partition_bundles(tables)
+
+    def _emit_partition_bundles(self, tables: List[ray.ObjectRef]) -> None:
+        """Emit one bundle per partition whose entries point at ``tables``,
+        one per input, with the partition's row and byte estimates."""
         for partition_id in range(self._num_partitions):
             entries = tuple(
                 BlockEntry(
@@ -322,6 +338,127 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         self._file_servers.clear()
         self._sizes_by_node_by_input = [{} for _ in range(self.num_inputs)]
         self._committed_token_by_map_id_by_input = [{} for _ in range(self.num_inputs)]
+
+
+class DiskRangeShuffleRegroupOp(DiskHashShuffleRegroupOp):
+    """Regroup for the disk sort shuffle, whose writers (``DiskSortRunWriteFn``)
+    sort their input and write it whole, as the range boundaries are not known
+    while they run. Once every handle is in, this op computes the boundaries
+    from the handles' key samples (or takes the user's), estimates each
+    partition's rows and bytes from the same samples, cuts every run's chunk
+    index into one byte range per partition (``_run_chunk_ranges``) and emits
+    one bundle per partition pointing at the run table (``_RunTable``) that
+    holds the ranges, in place of the hash shuffle's node table.
+
+    Partition sizes are estimates, so every partition runs a reduce task; one
+    with no rows emits an empty block from the task.
+    """
+
+    def __init__(
+        self,
+        input_op: PhysicalOperator,
+        data_context: DataContext,
+        *,
+        num_partitions: int,
+        sort_key: "SortKey",
+        boundaries: Optional[List[Tuple]] = None,
+        name: str = "DiskRangeShuffleRegroup",
+    ):
+        super().__init__(
+            [input_op], data_context, num_partitions=num_partitions, name=name
+        )
+        self._sort_key = sort_key
+        self._user_boundaries = boundaries
+        self._boundaries: Optional[List[Tuple]] = None
+        self._key_samples: List[pa.Table] = []
+        self._rows_per_sample: List[float] = []
+        self._bytes_per_sample: List[float] = []
+        self._total_rows = 0
+        # Each run's file, chunk index and chunk first keys, cut into
+        # per-partition ranges once the boundaries are known.
+        self._runs: List[Tuple[_RunFile, np.ndarray, pa.Table]] = []
+
+    @property
+    def boundaries(self) -> Optional[List[Tuple]]:
+        return self._boundaries
+
+    @property
+    def partition_sizes_exact(self) -> bool:
+        # With no rows at all every partition is exactly empty.
+        return self._inputs_complete and self._total_rows == 0
+
+    def _fold_file_sizes(self, handle: ShuffleHandle, input_index: int) -> None:
+        """Keep the run's chunk index for the cut at ``all_inputs_done`` and
+        commit its attempt token, as the base does for node files."""
+        assert input_index == 0
+        run = _RunFile(
+            handle["shuffle_id"],
+            handle["node_id"],
+            handle["path"],
+            int(handle["map_id"]),
+        )
+        chunk_index = np.asarray(handle["chunk_index"], dtype=np.int64).reshape(-1, 2)
+        self._runs.append((run, chunk_index, handle["chunk_first_keys"]))
+        self._committed_token_by_map_id_by_input[0][run.map_id] = int(
+            handle["attempt_token"]
+        )
+
+    def _record_handle(self, handle: ShuffleHandle, input_index: int) -> None:
+        sample: pa.Table = handle["key_sample"]
+        num_rows = int(handle["run_num_rows"])
+        self._total_rows += num_rows
+        if sample.num_rows > 0:
+            self._key_samples.append(sample)
+            self._rows_per_sample.append(num_rows / sample.num_rows)
+            self._bytes_per_sample.append(
+                int(handle["run_decoded_bytes"]) / sample.num_rows
+            )
+        super()._record_handle(handle, input_index)
+
+    def all_inputs_done(self) -> None:
+        super().all_inputs_done()
+        if not self._runs:
+            return
+        # The sample sort picks its backend from the current context.
+        with DataContext.current(self.data_context):
+            boundaries, rows, nbytes = plan_range_partitions(
+                self._key_samples,
+                self._rows_per_sample,
+                self._bytes_per_sample,
+                self._sort_key,
+                self._num_partitions,
+                boundaries=self._user_boundaries,
+            )
+        self._boundaries = boundaries
+        self._partition_rows_by_input[0] = rows
+        self._partition_bytes_by_input[0] = nbytes
+        self._key_samples.clear()
+        self._rows_per_sample.clear()
+        self._bytes_per_sample.clear()
+        ranges_by_run = {
+            run: _run_chunk_ranges(chunk_index, first_keys, boundaries, self._sort_key)
+            for run, chunk_index, first_keys in self._runs
+        }
+        self._runs.clear()
+        table = ray.put(
+            _RunTable(
+                ranges_by_run=ranges_by_run,
+                committed_token_by_map_id=self._committed_token_by_map_id_by_input[0],
+                schema=self._schema_by_input[0],
+                sort_key=self._sort_key,
+                boundaries=boundaries,
+            )
+        )
+        self._emit_partition_bundles([table])
+
+    def num_output_rows_total(self) -> Optional[int]:
+        if self._inputs_complete:
+            return self._total_rows
+        return super().num_output_rows_total()
+
+    def teardown(self) -> None:
+        super().teardown()
+        self._runs.clear()
 
 
 class DiskHashShuffleReduceOp(PhysicalOperator):
@@ -469,6 +606,10 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         if not isinstance(refs.schema, pa.Schema):
             return False
         if refs.blocks[0].metadata.num_rows:
+            return False
+        regroup_op = self.input_dependencies[0]
+        assert isinstance(regroup_op, DiskHashShuffleRegroupOp)
+        if not regroup_op.partition_sizes_exact:
             return False
         self._on_empty_partition()
         if self._emit_empty_partitions:

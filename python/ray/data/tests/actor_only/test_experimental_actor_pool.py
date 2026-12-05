@@ -2342,6 +2342,25 @@ def test_output_backpressured_actors_counts_serving_actors_only():
         assert op.output_backpressured_actors() == (1, 2)
 
 
+@pytest.mark.parametrize(
+    "configured, backpressure_disabled, expected",
+    [(2, False, 3), (3, False, 3), (1, True, 1)],
+)
+def test_output_count_limit_clamped_above_prebuffer_reserve(
+    configured, backpressure_disabled, expected
+):
+    """A cap at or below the 2-block prebuffer reserve is raised to one block
+    above it; with generator backpressure off there is no reserve."""
+    op = _make_actor_op(
+        {"num_cpus": 1},
+        compute_strategy=ActorPoolStrategy(
+            size=1, max_num_outputs_per_actor=configured
+        ),
+        generator_backpressure_disabled=backpressure_disabled,
+    )
+    assert op.actor_pool._config.max_num_outputs_per_actor == expected
+
+
 if __name__ == "__main__":
     import sys
 

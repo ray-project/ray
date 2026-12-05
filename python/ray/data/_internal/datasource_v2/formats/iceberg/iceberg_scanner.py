@@ -148,10 +148,10 @@ class IcebergScanner(
     def create_reader(self) -> IcebergFileReader:
         pruned = self._pruned_schema()
         output_columns = [field.name for field in pruned.fields]
+        schema = self.table_metadata.schema()
         row_filter = self.row_filter
         after_read = None
         if self.predicate is not None:
-            schema = self.table_metadata.schema()
             parts = split_predicate(
                 self.predicate,
                 table_metadata=self.table_metadata,
@@ -168,20 +168,14 @@ class IcebergScanner(
         # when it is projected, so read the row filter's columns too.
         read_schema = with_fields(
             pruned,
-            filter_fields(
-                self.table_metadata.schema(),
-                row_filter,
-                case_sensitive=self.case_sensitive,
-            ),
+            filter_fields(schema, row_filter, case_sensitive=self.case_sensitive),
         )
         if after_read is not None:
             # Read the columns the after-read filter needs too.
             read_schema = with_fields(
                 read_schema,
                 [
-                    self.projected_schema.find_field(
-                        name, case_sensitive=self.case_sensitive
-                    )
+                    schema.find_field(name, case_sensitive=self.case_sensitive)
                     for name in get_column_references(after_read)
                 ],
             )
