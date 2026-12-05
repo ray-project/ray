@@ -1,4 +1,5 @@
 import atexit
+import itertools
 import json
 import logging
 import math
@@ -2031,6 +2032,16 @@ def _refresh_cache_from_kv(
     """
     parent_set = set(parent_topologies)
 
+    # Group alive nodes by slice name so intact single-node slices can be
+    # hydrated deterministically without full-slice coordinate discovery.
+    slice_alive_nodes: Dict[str, List[Dict[str, Any]]] = {}
+    for node in nodes:
+        if not node.get("Alive"):
+            continue
+        sname = node.get("Labels", {}).get(ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY)
+        if sname:
+            slice_alive_nodes.setdefault(sname, []).append(node)
+
     # Each slice has one node per worker; deduplicate by slice name to avoid
     # redundant GCS round-trips for the same key.
     seen_slice_names: Set[str] = set()
@@ -2073,6 +2084,19 @@ def _refresh_cache_from_kv(
             with _tpu_subslice_cache_lock:
                 _tpu_subslice_cache[slice_name] = worker_physical_ids
             logger.info("Loaded subslice data for '%s' from KV store.", slice_name)
+        else:
+            wid = node_labels.get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY)
+            expected_tpus = (
+                get_num_chips_from_topology(node_topology) * get_tpu_resource_per_chip()
+            )
+            node_tpus = node.get("Resources", {}).get("TPU", 0)
+            if (
+                len(slice_alive_nodes.get(slice_name, ())) == 1
+                and wid is not None
+                and node_tpus == expected_tpus > 0
+            ):
+                with _tpu_subslice_cache_lock:
+                    _tpu_subslice_cache[slice_name] = {wid: 0}
 
 
 def _collect_known_slices(
@@ -2105,6 +2129,55 @@ def _collect_known_slices(
     return results
 
 
+def _get_pg_reserved_tpus_per_node(
+    slice_worker_to_node: Dict[Tuple[str, str], Any],
+) -> Dict[str, Tuple[float, float]]:
+    """Return ``(acquired_tpus, queued_tpus)`` per node across non-REMOVED PGs."""
+    reserved: Dict[str, Tuple[float, float]] = {}
+    if not ray.is_initialized():
+        return reserved
+    try:
+        accessor = ray._private.state.state._connect_and_get_accessor()
+        raw_pgs = accessor.get_placement_group_table()
+    except Exception:
+        return reserved
+
+    from ray._common.utils import binary_to_hex
+    from ray.core.generated import gcs_pb2
+
+    slice_key = ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY
+    wid_key = ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY
+    for raw in raw_pgs:
+        msg = gcs_pb2.PlacementGroupTableData.FromString(raw)
+        if msg.state == gcs_pb2.PlacementGroupTableData.REMOVED:
+            continue
+        in_flight_prepare = (
+            msg.stats.scheduling_attempt > 0
+            and msg.stats.scheduling_state == gcs_pb2.PlacementGroupStats.QUEUED
+        )
+        for bundle in msg.bundles:
+            tpu_qty = float(bundle.unit_resources.get("TPU", 0.0))
+            if tpu_qty <= 0:
+                continue
+            if bundle.node_id:
+                node_id = binary_to_hex(bundle.node_id)
+                placed, pending = reserved.get(node_id, (0.0, 0.0))
+                reserved[node_id] = (placed + tpu_qty, pending)
+            else:
+                sel = bundle.label_selector
+                target = slice_worker_to_node.get(
+                    (sel.get(slice_key), sel.get(wid_key))
+                )
+                if target is not None:
+                    node_id = target["NodeID"]
+                    placed, pending = reserved.get(node_id, (0.0, 0.0))
+                    if in_flight_prepare:
+                        reserved[node_id] = (placed + tpu_qty, pending)
+                    else:
+                        reserved[node_id] = (placed, pending + tpu_qty)
+    return reserved
+
+
 def _find_available_subslice(
     slice_name: str,
     parent_topology: str,
@@ -2113,6 +2186,7 @@ def _find_available_subslice(
     avail: Dict[str, Dict[str, float]],
     slice_worker_to_node: Dict[Tuple[str, str], Any],
     subslice_index: Optional[int] = None,
+    pg_reserved_tpus: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> Tuple[Optional[List[str]], Optional[int]]:
     """Find an available subslice of *subslice_topology* within *slice_name*.
 
@@ -2174,6 +2248,9 @@ def _find_available_subslice(
             avail_tpus = (
                 avail[node_id].get("TPU", 0) if node_id in avail else total_tpus
             )
+            if pg_reserved_tpus:
+                placed, pending = pg_reserved_tpus.get(node_id, (0.0, 0.0))
+                avail_tpus = min(avail_tpus, total_tpus - placed) - pending
             required_tpus = (
                 needed_tpus_per_host if needed_tpus_per_host is not None else total_tpus
             )
@@ -2185,6 +2262,9 @@ def _find_available_subslice(
             return worker_ids, idx
 
     return None, None
+
+
+_subhost_sb_port_counter = itertools.count()
 
 
 @PublicAPI(stability="alpha")
@@ -2237,6 +2317,8 @@ class SubslicePlacementGroup:
         bundle_label_selectors: Optional[List[Dict[str, str]]] = None,
         accelerator_version: Optional[str] = None,
         tpu_resource_per_chip: Optional[int] = None,
+        *,
+        is_subhost: bool = False,
     ):
         self._placement_group = placement_group
         self._parent_topology = parent_topology
@@ -2255,6 +2337,14 @@ class SubslicePlacementGroup:
             tpu_resource_per_chip
             if tpu_resource_per_chip is not None
             else get_tpu_resource_per_chip()
+        )
+        self._is_subhost = is_subhost
+        devices_per_subslice = self._chips_per_host * self._tpu_resource_per_chip
+        self._default_slicebuilder_port = (
+            DEFAULT_TORCH_TPU_SLICEBUILDER_PORT
+            + (next(_subhost_sb_port_counter) % 1024) * devices_per_subslice
+            if self._is_subhost and devices_per_subslice > 1
+            else DEFAULT_TORCH_TPU_SLICEBUILDER_PORT
         )
 
     @property
@@ -2380,6 +2470,8 @@ class SubslicePlacementGroup:
             ],
         )
         env_vars[GKE_TPU_TOPOLOGY_ENV_VAR] = self._subslice_topology
+        if self._is_subhost:
+            env_vars["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
         return env_vars
 
     def get_torchtpu_env_vars(
@@ -2387,7 +2479,7 @@ class SubslicePlacementGroup:
         worker_id: Optional[int] = None,
         worker_hostnames: Optional[Union[str, List[str]]] = None,
         slicebuilder_addresses: Optional[Union[str, List[str]]] = None,
-        slicebuilder_port: int = DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
+        slicebuilder_port: Optional[int] = None,
         master_addr: Optional[str] = None,
     ) -> Dict[str, str]:
         """Returns the PyTorch/TPU (torch_tpu) environment variables for this subslice.
@@ -2421,12 +2513,17 @@ class SubslicePlacementGroup:
         if worker_hostnames is None and slicebuilder_addresses is None:
             worker_hostnames = self._resolve_placed_worker_addrs()
 
+        resolved_port = (
+            self._default_slicebuilder_port
+            if slicebuilder_port is None
+            else slicebuilder_port
+        )
         env_vars = get_torchtpu_env_vars(
             topology=self._subslice_topology,
             worker_hostnames=worker_hostnames,
             worker_id=worker_id,
             slicebuilder_addresses=slicebuilder_addresses,
-            slicebuilder_port=slicebuilder_port,
+            slicebuilder_port=resolved_port,
             master_addr=master_addr,
             tpu_resource_per_chip=self._tpu_resource_per_chip,
             accelerator_type=self._accelerator_version,
@@ -2513,6 +2610,7 @@ def _find_undiscovered_idle_slice(
     nodes: List[Dict[str, Any]],
     avail: Dict[str, Dict[str, float]],
     version: str,
+    pg_reserved_tpus: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> Optional[Tuple[str, str]]:
     """Return ``(parent_topology, slice_name)`` for the first undiscovered
     (absent from cache), fully idle slice, scanning *parent_topologies*
@@ -2560,6 +2658,9 @@ def _find_undiscovered_idle_slice(
                 node_id = node["NodeID"]
                 # An omitted "TPU" key in Ray's sparse resource map means 0 available.
                 avail_tpus = avail[node_id].get("TPU", 0) if node_id in avail else total
+                if pg_reserved_tpus:
+                    placed, pending = pg_reserved_tpus.get(node_id, (0.0, 0.0))
+                    avail_tpus = min(avail_tpus, total - placed) - pending
                 if avail_tpus < total:
                     idle = False
                     break
@@ -2578,6 +2679,7 @@ def _find_available_cached_subslice(
     avail: Dict[str, Dict[str, float]],
     slice_worker_to_node: Dict[Tuple[str, str], Any],
     subslice_index: Optional[int] = None,
+    pg_reserved_tpus: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> Optional[Tuple[List[str], int, str, str]]:
     """Return the first idle subslice across all cached slices of any valid
     parent topology, or ``None``.
@@ -2598,6 +2700,7 @@ def _find_available_cached_subslice(
                 avail,
                 slice_worker_to_node,
                 subslice_index,
+                pg_reserved_tpus,
             )
             if worker_ids is not None:
                 return worker_ids, idx, slice_name, parent_topology
@@ -2671,6 +2774,7 @@ def _build_subslice_pg(
         bundle_label_selectors=bundle_label_selectors,
         accelerator_version=accelerator_version,
         tpu_resource_per_chip=tpu_resource_per_chip,
+        is_subhost=chips_per_host < chips_per_vm,
     )
 
 
@@ -2855,6 +2959,7 @@ def subslice_placement_group(
         nodes = ray.nodes()
         avail = available_resources_per_node()
         slice_worker_to_node = _build_slice_worker_to_node(nodes)
+        pg_reserved_tpus = _get_pg_reserved_tpus_per_node(slice_worker_to_node)
 
         # Populate the runtime cache from KV first so both the cached-subslice
         # search and the undiscovered-parent check observe persisted slices.
@@ -2866,9 +2971,10 @@ def subslice_placement_group(
             avail,
             slice_worker_to_node,
             subslice_index,
+            pg_reserved_tpus,
         )
         discoverable = _find_undiscovered_idle_slice(
-            parent_topologies, nodes, avail, version
+            parent_topologies, nodes, avail, version, pg_reserved_tpus
         )
 
         if cached_subslice is None and discoverable is None:
