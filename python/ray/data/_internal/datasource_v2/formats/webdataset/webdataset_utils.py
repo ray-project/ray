@@ -15,6 +15,7 @@ from functools import partial
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Union
 
 from ray.data._internal.datasource_v2.common.image_utils import _ALLOWED_PIL_FORMATS
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 
 ALLOW_UNSAFE_DESERIALIZATION_ENV_VAR = (
     "RAY_DATA_WEBDATASET_ALLOW_UNSAFE_DESERIALIZATION"
@@ -316,7 +317,9 @@ def _default_decoder(
                 )
             import torch
 
-            sample[key] = torch.load(io.BytesIO(value), weights_only=False)
+            # Explicit opt-in: lift the forbid flag for this call only.
+            with allow_unsafe_unpickling():
+                sample[key] = torch.load(io.BytesIO(value), weights_only=False)
         elif extension in ["pickle", "pkl"]:
             if not allow_unsafe:
                 raise ValueError(
@@ -328,7 +331,8 @@ def _default_decoder(
                 )
             import pickle
 
-            sample[key] = pickle.loads(value)
+            with allow_unsafe_unpickling():
+                sample[key] = pickle.loads(value)
     return sample
 
 
