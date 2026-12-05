@@ -59,6 +59,12 @@ class FileChunk:
                 "unit_ids; a breakdown is empty or has one entry per unit"
             )
 
+    @property
+    def is_stubbed(self) -> bool:
+        """Whether the indexer priced this matched run at zero because the
+        reader answers it from ``num_rows`` without reading it."""
+        return self.fully_matched and self.size_bytes == 0
+
     def to_metadata(self) -> ChunkMetadata:
         return asdict(self)
 

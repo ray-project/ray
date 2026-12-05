@@ -255,6 +255,7 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
             "read_schema": None,
             "synthesized_columns": frozenset(),
             "sizing_config": RowGroupSizingConfig(),
+            "stub_fully_matched": False,
         }
     ]
     assert footer_batches == [[FileInfo(path_b, size_b)]]
