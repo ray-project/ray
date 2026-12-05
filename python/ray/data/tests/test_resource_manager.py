@@ -36,6 +36,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     IdleDetector,
     OutputBackpressureGuard,
     Topology,
+    _clear_downstream_completion_state,
     build_streaming_topology,
 )
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey
@@ -596,6 +597,59 @@ class TestResourceManager:
             op.mark_execution_finished()
 
         assert resource_manager.is_blocked_on_consumer()
+
+    def test_reopened_op_stays_out_of_reservation(self, restore_data_context):
+        """Lineage reconstruction reopens a finished op to re-run the tasks behind a
+        lost block. The reopened op must not take back a share of the reservation,
+        or every op that still has work gets a smaller budget."""
+        resource_manager, topo, (first, second, third) = _build_reservation_allocator(
+            3
+        )
+        allocator = resource_manager.op_resource_allocator
+        assert allocator._get_eligible_ops() == [first, second, third]
+
+        first.mark_execution_finished()
+        assert allocator._get_eligible_ops() == [second, third]
+
+        # The same reset lineage reconstruction applies to the seed op and
+        # everything downstream of it.
+        _clear_downstream_completion_state(topo, first)
+        assert not first.has_execution_finished()
+        assert allocator._get_eligible_ops() == [second, third]
+
+    @pytest.mark.parametrize(
+        "active_tasks, cpus_in_use, gpus_in_use, expected",
+        [
+            pytest.param(0, 8, 0, True, id="idle_op_always_admitted"),
+            pytest.param(1, 7, 0, True, id="one_cpu_free"),
+            pytest.param(1, 8, 0, False, id="no_cpu_free"),
+            # Actors on a dead node still count, so GPU usage can exceed the limit.
+            # The task needs no GPU, so that doesn't block it.
+            pytest.param(1, 7, 3, True, id="unneeded_gpu_overused"),
+        ],
+    )
+    def test_reopened_op_admits_reconstruction_tasks_against_free_resources(
+        self, restore_data_context, active_tasks, cpus_in_use, gpus_in_use, expected
+    ):
+        """A reopened op has no reservation, but each reconstruction task still has
+        to fit in the resources free right now."""
+        resource_manager, topo, (first, _) = _build_reservation_allocator(
+            2, ray_remote_args={"num_cpus": 1}
+        )
+        allocator = resource_manager.op_resource_allocator
+        first.mark_execution_finished()
+        allocator._get_eligible_ops()
+        _clear_downstream_completion_state(topo, first)
+
+        first.num_active_tasks = MagicMock(return_value=active_tasks)
+        resource_manager.get_global_limits = MagicMock(
+            return_value=ExecutionResources(cpu=8, gpu=2)
+        )
+        resource_manager.get_global_usage = MagicMock(
+            return_value=ExecutionResources(cpu=cpus_in_use, gpu=gpus_in_use)
+        )
+
+        assert allocator.can_submit_new_task(first) == expected
 
     def test_get_completed_ops_usage(self, restore_data_context):
         """Test that _get_completed_ops_usage returns total usage of completed ops."""
