@@ -1154,11 +1154,19 @@ def _map_task(
             blocks_iter = (
                 _iter_sliced_blocks(blocks, slices) if slices else iter(blocks)
             )
-            return map_transformer.apply_transform(
+            output_blocks = map_transformer.apply_transform(
                 blocks_iter,
                 ctx,
                 op_stats_reporter.report,
                 clock=clock,
+            )
+            # Pair each block with the override reported just before it as it
+            # leaves the chain. A retry replays the chain and skips the blocks
+            # an earlier attempt yielded; pairing here drops a skipped block's
+            # override with it instead of leaving it for the next block.
+            return (
+                (block, op_stats_reporter.pop_block_stats_override())
+                for block in output_blocks
             )
 
         block_iter = iterate_with_retry(
@@ -1170,7 +1178,7 @@ def _map_task(
         )
 
         with MemoryProfiler(data_context.memory_usage_poll_interval_s) as profiler:
-            for block in block_iter:
+            for block, stats_override in block_iter:
                 block_meta = BlockAccessor.for_block(block).get_metadata()
                 block_schema = BlockAccessor.for_block(block).schema()
 
@@ -1204,6 +1212,7 @@ def _map_task(
                                 # per-task reporter; empty if the op reports nothing.
                                 custom_op_stats=op_stats_reporter.get_stats(),
                             ),
+                            stats_override=stats_override,
                         ),
                         schema=block_schema if not yielded_schema else None,
                     )
@@ -1213,6 +1222,15 @@ def _map_task(
                 # Reset trackers
                 yielded_schema = True
                 blk_exec_stats_builder = BlockExecStats.builder()
+
+            # Each block takes the override reported before it, so one left
+            # over was reported for a block the transform never yielded.
+            if op_stats_reporter.pop_block_stats_override() is not None:
+                raise RuntimeError(
+                    "A BlockStatsOverride was reported after the task's last "
+                    "block. Report it immediately before yielding the block it "
+                    "describes."
+                )
 
 
 def _canonicalize_ray_remote_args(ray_remote_args: Dict[str, Any]) -> Dict[str, Any]:
