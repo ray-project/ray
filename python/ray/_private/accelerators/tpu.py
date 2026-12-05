@@ -628,9 +628,11 @@ def get_current_process_tpu_vfio_devices(
 
     Args:
         visible_devices: Comma-separated device indices, counted over all TPU
-            PCI functions on the host in PCI address order. If None, selects
-            every function on the chips listed in ``TPU_VISIBLE_CHIPS``, or on
-            all chips if the variable is unset.
+            PCI functions on the host in PCI address order. If None and
+            ``get_tpu_resource_per_chip() > 1``, defaults to
+            ``TPU_VISIBLE_DEVICES``. Otherwise selects every function on the
+            chips listed in ``TPU_VISIBLE_CHIPS``, or on all chips if the
+            variable is unset.
 
     Returns:
         The selected paths. Hosts without TPU VFIO groups, such as TPU v4 hosts
@@ -638,6 +640,8 @@ def get_current_process_tpu_vfio_devices(
     """
     chips = _discover_tpu_vfio_devices()
     all_paths = [path for chip in chips for path in chip]
+    if visible_devices is None and get_tpu_resource_per_chip() > 1:
+        visible_devices = os.environ.get(TPU_VISIBLE_DEVICES_ENV_VAR)
     if visible_devices is not None:
         indices = _parse_indices(visible_devices)
         return [all_paths[i] for i in indices if i < len(all_paths)]
@@ -929,8 +933,16 @@ class TPUAcceleratorManager(AcceleratorManager):
         os.environ[TPU_VISIBLE_CHIPS_ENV_VAR] = ",".join(
             str(chip) for chip in physical_chips
         )
+        accel_chips = [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
+        devices_per_chip = (
+            1
+            if accel_chips
+            else max((len(chip) for chip in _discover_tpu_vfio_devices()), default=1)
+        )
+        scale = max(1, devices_per_chip // resource_per_chip)
         os.environ[TPU_VISIBLE_DEVICES_ENV_VAR] = ",".join(
-            sorted(visible_tpu_chips, key=int)
+            str(int(device_id) * scale)
+            for device_id in sorted(visible_tpu_chips, key=int)
         )
         if len(physical_chips) in (1, 2):
             expected_chip_bounds = (

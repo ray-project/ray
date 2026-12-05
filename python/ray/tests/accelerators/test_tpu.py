@@ -255,6 +255,16 @@ def vfio_sysfs(monkeypatch):
             id="explicit_per_device_override_for_torchtpu",
         ),
         pytest.param(
+            {
+                tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2",
+                "TPU_VISIBLE_CHIPS": "2",
+                "TPU_VISIBLE_DEVICES": "5",
+            },
+            None,
+            ["/dev/vfio/2"],
+            id="per_device_mode_defaults_from_visible_devices",
+        ),
+        pytest.param(
             {},
             "",
             [],
@@ -310,6 +320,59 @@ def test_set_tpu_visible_ids_whole_host_vfio_cleanup(vfio_sysfs, monkeypatch):
     assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) is None
     assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) is None
     assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) is None
+
+
+def test_set_tpu_visible_ids_subhost_vfio_scaling(vfio_sysfs):
+    """Whole-chip sub-host IDs scale to PCI function indices on dual-VF hosts;
+    per-device mode preserves logical device indices unscaled."""
+    with patch("glob.glob", return_value=[]):
+        # Default whole-chip mode (RAY_TPU_RESOURCE_PER_CHIP unset -> scale=2).
+        with patch.dict("os.environ", {}, clear=True):
+            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+            for chip_ids, expected_chips, expected_devices in [
+                (["0"], "0", "0"),
+                (["1"], "1", "2"),
+                (["1", "3"], "1,3", "2,6"),
+            ]:
+                TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
+                    chip_ids
+                )
+                assert os.environ[tpu.TPU_VISIBLE_CHIPS_ENV_VAR] == expected_chips
+                assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == expected_devices
+
+        # Per-device mode (RAY_TPU_RESOURCE_PER_CHIP=2 -> scale=1).
+        with patch.dict(
+            "os.environ", {tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2"}, clear=True
+        ):
+            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+            TPUAcceleratorManager.set_current_process_visible_accelerator_ids(["3"])
+            assert os.environ[tpu.TPU_VISIBLE_CHIPS_ENV_VAR] == "1"
+            assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == "3"
+
+
+def test_wait_for_tpu_vfio_ready_per_device_mode_ignores_busy_sibling(
+    vfio_sysfs, monkeypatch
+):
+    """Under RAY_TPU_RESOURCE_PER_CHIP=2, wait_for_tpu_vfio_ready probes only
+    TPU_VISIBLE_DEVICES so a live sibling VF on the same chip does not stall it."""
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "2")
+    monkeypatch.setenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, "5")  # /dev/vfio/2 only
+    opened_paths = []
+
+    def fake_os_open(path, flags):
+        opened_paths.append(path)
+        if path != "/dev/vfio/2":
+            raise AssertionError(f"must not probe sibling VFIO group {path}")
+        return 42
+
+    with (
+        patch("os.open", side_effect=fake_os_open),
+        patch("os.close"),
+    ):
+        tpu.wait_for_tpu_vfio_ready(timeout_s=1.0)
+
+    assert opened_paths == ["/dev/vfio/2"]
 
 
 def test_get_current_process_tpu_vfio_devices_missing_vfio():
