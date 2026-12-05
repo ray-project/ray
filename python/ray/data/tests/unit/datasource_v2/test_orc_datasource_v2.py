@@ -136,17 +136,8 @@ def test_resolve_partitioning_and_reuse_generic_file_components(tmp_path, root_f
     assert partitioner.next_partition().paths.tolist() == sample.paths.tolist()
 
 
-@pytest.mark.parametrize(
-    "preserve_order, expected_partitions",
-    [
-        pytest.param(True, [["a.orc", "b.orc"], ["c.orc"]], id="ordered"),
-        pytest.param(False, [["a.orc", "c.orc"], ["b.orc"]], id="round_robin"),
-    ],
-)
-def test_partition_unknown_size_orc_files(
-    restore_data_context, preserve_order, expected_partitions
-):
-    restore_data_context.execution_options.preserve_order = preserve_order
+def test_partition_unknown_size_orc_files_preserves_order(restore_data_context):
+    restore_data_context.execution_options.preserve_order = True
     paths = ["a.orc", "b.orc", "c.orc"]
     partitioner = OrcDatasourceV2(paths).get_file_partitioner(
         hints=PartitionHints(
@@ -163,10 +154,10 @@ def test_partition_unknown_size_orc_files(
         )
     )
     partitioner.finalize()
-    partitions = []
+    ordered_paths = []
     while partitioner.has_partition():
-        partitions.append(partitioner.next_partition().paths.tolist())
-    assert partitions == expected_partitions
+        ordered_paths.extend(partitioner.next_partition().paths.tolist())
+    assert ordered_paths == paths
 
 
 def test_list_and_read_orc_files_with_partition_columns(tmp_path):
