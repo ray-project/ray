@@ -174,8 +174,7 @@ def get_tpu_worker_resources(
         topology: The TPU topology string.
         accelerator_type: The accelerator string.
         resources_per_worker: Optional manual override for resources per worker. If
-            unspecified, defaults to the number of TPU devices on one host and
-            one CPU per TPU device (at least 1 CPU).
+            unspecified, the number of TPU chips in a host is assumed.
         num_slices: The number of TPU slices.
         chips_per_vm: An optional override for the number of chips per VM.
             If unspecified, this is inferred automatically from the topology
@@ -219,6 +218,9 @@ def get_tpu_worker_resources(
     # Calculate the per-worker resources based on the TPU topology.
     final_resources = resources_per_worker.copy() if resources_per_worker else {}
 
+    if "CPU" not in final_resources:
+        final_resources["CPU"] = 1
+
     # If user didn't specify TPU, default to # of chips on 1 host.
     if "TPU" not in final_resources:
         final_resources["TPU"] = resolved_chips_per_vm
@@ -241,20 +243,6 @@ def get_tpu_worker_resources(
             f"divide evenly into the TPU devices available per slice ({total_tpus_per_slice}). "
             "This configuration results in an uneven distribution of workers across slices, "
             "which is not supported."
-        )
-
-    min_cpus = max(1, int(math.ceil(tpus_per_worker)))
-    if "CPU" not in final_resources:
-        final_resources["CPU"] = min_cpus
-    elif final_resources["CPU"] < min_cpus:
-        logger.warning(
-            "TPU worker bundle requests %s CPU(s) for %s TPU device(s). "
-            "Scheduling one actor per TPU device with default num_cpus=1 requires at "
-            "least %s CPU(s) per bundle and may remain PENDING unless actors set "
-            "num_cpus=0 or resources_per_worker specifies more CPUs.",
-            final_resources["CPU"],
-            tpus_per_worker,
-            min_cpus,
         )
 
     num_workers = int(total_tpus_available // tpus_per_worker)
@@ -742,10 +730,15 @@ class SlicePlacementGroup:
     Args:
         topology: The TPU topology string (e.g. "2x2x2").
         accelerator_version: The TPU accelerator generation (e.g. "v6e", "v5p", "v4").
-        resources_per_bundle: Optionally specify the resources to include in every
-            worker bundle. Defaults to the TPU devices on one host and one CPU per
-            TPU device (at least 1 CPU). The TPU count per bundle must evenly divide
-            the TPU devices on one host.
+        resources_per_bundle: Optionally specify the resources to include in every worker bundle.
+            Defaults to ``{"CPU": 1, "TPU": <devices_per_host>}`` (one whole-host bundle per
+            TPU host; ``"CPU"`` also defaults to 1 if omitted from a custom dict).
+            When scheduling multiple per-device actors on a bundle (which default to
+            ``num_cpus=1`` in Ray), set ``@ray.remote(num_cpus=0, resources={"TPU": 1})``
+            (compatible with default whole-host bundles or
+            ``resources_per_bundle={"TPU": 1, "CPU": 0}``), or specify a higher ``"CPU"``
+            count in ``resources_per_bundle`` so actors do not remain pending on CPU.
+            The TPU count per bundle must evenly divide the TPU devices on one host.
         strategy: PlacementGroup parameter. The strategy to create the placement group. Currently default to "SPREAD"
 
             - "PACK": Packs Bundles into as few nodes as possible.
@@ -1366,12 +1359,16 @@ def slice_placement_group(
         topology: The desired TPU pod topology (e.g. "4x4", "2x4").
         accelerator_version: The TPU accelerator generation, (e.g. "v4", "v5p", "v6e").
         resources_per_bundle: Specify the number of resources to reserve per bundle.
-            When unspecified, SlicePlacementGroup defaults to reserving 1 bundle per TPU
-            host in a topology, with all TPU devices on that host and one CPU per TPU
-            device (at least 1 CPU).
-            Ex: Specifying {"TPU": 1} for a 4x4 topology would result in 16 bundles,
-            each with 1 TPU and 1 CPU. If resources_per_bundle=None for the same
-            topology, there would be 4 bundles with 4 TPUs and 4 CPUs each.
+            When unspecified, SlicePlacementGroup defaults to reserving 1 whole-host bundle
+            per TPU host with ``{"CPU": 1, "TPU": <devices_per_host>}`` (``"CPU"`` also
+            defaults to 1 if omitted from a custom dict).
+            Ex: Specifying ``{"TPU": 1}`` for a 4x4 topology results in 16 bundles, each with
+            1 TPU and 1 CPU. If ``resources_per_bundle=None`` for the same topology, there are
+            4 bundles with ``{"CPU": 1, "TPU": 4}`` each.
+            To avoid per-device actors (which default to ``num_cpus=1`` in Ray) staying pending
+            on CPU, use ``@ray.remote(num_cpus=0, resources={"TPU": 1})`` (with default
+            whole-host bundles or ``resources_per_bundle={"TPU": 1, "CPU": 0}``), or set a
+            custom ``"CPU"`` count in ``resources_per_bundle``.
             The TPU count per bundle must evenly divide the TPU devices on one host.
         num_slices: The number of tpu slices within the placement group.
         chips_per_vm: An optional override for the number of chips per TPU VM.
@@ -2618,39 +2615,26 @@ def _build_subslice_pg(
     """Create a Ray placement group for the selected subslice workers and
     return a :class:`SubslicePlacementGroup` handle.
 
-    resources_per_bundle defaults to one bundle per host with all of the
-    subslice's logical TPU devices on that host and one CPU per TPU device
-    (at least 1 CPU).
+    resources_per_bundle defaults to one bundle per host with ``CPU: 1`` and all
+    of the subslice's logical TPU devices on that host.
     """
     # A subslice smaller than one host (e.g. 2x2 on an 8-chip v6e host) only
     # uses its own chips on that host.
     chips_per_host = min(chips_per_vm, get_num_chips_from_topology(subslice_topology))
     tpu_resource_per_chip = get_tpu_resource_per_chip()
     logical_devices_per_host = chips_per_host * tpu_resource_per_chip
-    final_resources = dict(resources_per_bundle) if resources_per_bundle else {}
-    if "TPU" not in final_resources:
-        final_resources["TPU"] = logical_devices_per_host
+    resources_per_bundle = {
+        "CPU": 1,
+        "TPU": logical_devices_per_host,
+        **(resources_per_bundle or {}),
+    }
 
-    tpus_per_bundle = final_resources["TPU"]
+    tpus_per_bundle = resources_per_bundle["TPU"]
     if tpus_per_bundle <= 0 or logical_devices_per_host % tpus_per_bundle != 0:
         raise ValueError(
             f"TPU resources per bundle ({tpus_per_bundle}) must be positive and "
             f"evenly divide the logical TPU devices per host ({logical_devices_per_host})."
         )
-    min_cpus = max(1, int(math.ceil(tpus_per_bundle)))
-    if "CPU" not in final_resources:
-        final_resources["CPU"] = min_cpus
-    elif final_resources["CPU"] < min_cpus:
-        logger.warning(
-            "Subslice placement group bundle requests %s CPU(s) for %s TPU device(s). "
-            "Scheduling one actor per TPU device with default num_cpus=1 requires at "
-            "least %s CPU(s) per bundle and may remain PENDING unless actors set "
-            "num_cpus=0 or resources_per_bundle specifies more CPUs.",
-            final_resources["CPU"],
-            tpus_per_bundle,
-            min_cpus,
-        )
-    resources_per_bundle = final_resources
     bundles_per_host = int(logical_devices_per_host // tpus_per_bundle)
 
     bundle_label_selectors = [
@@ -2808,9 +2792,14 @@ def subslice_placement_group(
         chips_per_vm: Optional override for chips per VM. Useful for
             ambiguous topologies like v6e 2x4 which can be 1 VM (8 chips)
             or 2 VMs (4 chips each).
-        resources_per_bundle: Per-bundle resources. Defaults to one bundle per
-            host with the subslice's logical TPU devices on that host and one
-            CPU per TPU device (at least 1 CPU).
+        resources_per_bundle: Per-bundle resources. Defaults to one whole-host
+            bundle per host with ``{"CPU": 1, "TPU": <devices_per_host>}``
+            (``"CPU"`` also defaults to 1 if omitted from a custom dict).
+            To avoid per-device actors (which default to ``num_cpus=1`` in Ray)
+            staying pending on CPU, use
+            ``@ray.remote(num_cpus=0, resources={"TPU": 1})`` (with default
+            whole-host bundles or ``resources_per_bundle={"TPU": 1, "CPU": 0}``),
+            or set a custom ``"CPU"`` count in ``resources_per_bundle``.
         strategy: Placement group strategy (default ``"SPREAD"``).
         name: Optional placement group name.
         lifetime: Placement group lifetime (``None`` or ``"detached"``).
