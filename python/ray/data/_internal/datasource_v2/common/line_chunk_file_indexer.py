@@ -46,9 +46,9 @@ class LineChunkFileIndexer(NonSamplingFileIndexer):
     """Lists newline-delimited files (CSV, JSONL) as byte-range chunks.
 
     Use this indexer only when every newline ends a row. Keep
-    ``NonSamplingFileIndexer`` for CSV read with ``newlines_in_values=True``,
-    and when ``arrow_open_stream_args`` forces a compression codec the file
-    extension doesn't show.
+    ``NonSamplingFileIndexer`` for CSV read with ``newlines_in_values=True``.
+    Compression is read from the file extension alone: ``read_csv`` and
+    ``read_json`` send a read with ``arrow_open_stream_args`` to V1.
     """
 
     def __init__(
