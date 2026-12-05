@@ -160,7 +160,7 @@ DEFAULT_SHUFFLE_INPUT_BATCH_BYTES = env_integer(
 
 
 def _deduce_default_enable_disk_shuffle() -> bool:
-    legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", False)
+    legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", True)
     if "RAY_DATA_ENABLE_EXTERNAL_SHUFFLE" in os.environ:
         logger.warning(
             "RAY_DATA_ENABLE_EXTERNAL_SHUFFLE is deprecated, please use "
@@ -956,7 +956,9 @@ class DataContext:
             ``repartition()`` with keys or shuffle, aggregations, and joins under
             the ``SHUFFLE_V2`` strategy use the disk-based (file-transport)
             shuffle instead of the object store. Defaults to the ``RAY_DATA_ENABLE_DISK_SHUFFLE``
-            environment variable (``False`` when unset). Deprecated
+            environment variable (``True`` when unset). Set it to ``False``, or
+            ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``, to shuffle through the object
+            store instead. Deprecated
             aliases: ``use_external_hash_shuffle`` and the
             ``RAY_DATA_ENABLE_EXTERNAL_SHUFFLE`` environment variable.
         enable_aggregate_shuffle_elimination: Whether a group-by skips its shuffle
