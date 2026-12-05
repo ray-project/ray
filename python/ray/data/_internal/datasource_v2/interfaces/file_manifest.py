@@ -40,8 +40,8 @@ class FileChunk:
     unit_ids: Tuple[int, ...]
     num_rows: int  # summed over the run
     size_bytes: int  # summed over the run; what a partitioner budgets on
-    # Whether every row in the run survives the pushed predicate, so
-    # ``num_rows`` is an exact survivor count that limit push-down may use.
+    # Whether ``num_rows`` counts exactly the rows that survive the pushed
+    # predicate, so limit push-down may use it.
     fully_matched: bool = True
     # Per-unit breakdown in ``unit_ids`` order, only for runs of more than
     # one unit, so a partitioner can split the run at exact boundaries.
