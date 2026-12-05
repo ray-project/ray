@@ -17,6 +17,7 @@ import ray
 from ray.data._internal.logical.interfaces import (
     LogicalOperatorSupportsPredicatePushdown,
 )
+from ray.data._internal.logical.operators import Filter
 from ray.data._internal.logical.optimizers import LogicalOptimizer
 from ray.data._internal.logical.rules.derived_predicates import DerivePredicates
 from ray.data.expressions import Expr, col
@@ -121,10 +122,8 @@ _INT_CASES: List[Tuple[Expr, Expr, Callable[[Optional[int]], bool]]] = [
     ),
     (
         ((col("x") + 1) >= 31001) | (col("x") < -2),
-        ((col("x") >= 31000) & (col("x") <= 9223372036854775806))
-        | (col("x") < -2),
-        lambda v: _keeps_if_add(operator.ge, 1, 31001)(v)
-        or (v is not None and v < -2),
+        ((col("x") >= 31000) & (col("x") <= 9223372036854775806)) | (col("x") < -2),
+        lambda v: _keeps_if_add(operator.ge, 1, 31001)(v) or (v is not None and v < -2),
     ),
 ]
 
@@ -176,9 +175,7 @@ _STR_IDS = [
 
 
 @pytest.mark.parametrize("use_datasource_v2", [True, False], ids=["v2", "v1"])
-@pytest.mark.parametrize(
-    "predicate,rewritten,oracle", _INT_CASES, ids=_INT_IDS
-)
+@pytest.mark.parametrize("predicate,rewritten,oracle", _INT_CASES, ids=_INT_IDS)
 def test_derived_int_filter_matches_original(
     ray_start_regular_shared,
     tmp_path,
@@ -217,9 +214,7 @@ def test_derived_int_filter_matches_original(
 
 
 @pytest.mark.parametrize("use_datasource_v2", [True, False], ids=["v2", "v1"])
-@pytest.mark.parametrize(
-    "predicate,rewritten,oracle", _STR_CASES, ids=_STR_IDS
-)
+@pytest.mark.parametrize("predicate,rewritten,oracle", _STR_CASES, ids=_STR_IDS)
 def test_derived_string_filter_matches_original(
     ray_start_regular_shared,
     tmp_path,
@@ -261,7 +256,11 @@ def test_rewrite_shape_and_pushdown(ray_start_regular_shared, tmp_path):
 
     rewritten = DerivePredicates().apply(ds._logical_plan)
     expected = (col("x") >= 31000) & (col("x") <= 9223372036854775806)
-    assert rewritten.dag.predicate_expr.structurally_equals(expected)
+    filter_op = rewritten.dag
+    assert isinstance(filter_op, Filter)
+    predicate = filter_op.predicate_expr
+    assert predicate is not None
+    assert predicate.structurally_equals(expected)
 
     optimized = LogicalOptimizer().optimize(ds._logical_plan)
     reads = [
@@ -271,7 +270,9 @@ def test_rewrite_shape_and_pushdown(ray_start_regular_shared, tmp_path):
         and op.supports_predicate_pushdown()
     ]
     assert len(reads) == 1, optimized.dag.dag_str
-    assert reads[0].get_current_predicate().structurally_equals(expected)
+    current = reads[0].get_current_predicate()
+    assert current is not None
+    assert current.structurally_equals(expected)
 
 
 def _listed_files(ds) -> int:
