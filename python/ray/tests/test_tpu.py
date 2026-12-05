@@ -3341,6 +3341,223 @@ def test_find_valid_parent_topologies_for_1x1_and_excludes_smaller():
     assert ray.util.tpu._find_valid_parent_topologies("2x2", nodes) == ["4x4"]
 
 
+def test_subslice_pg_reserved_tpus_prevents_pending_oversubscription(monkeypatch):
+    """Pending and placed TPU placement group bundles in GCS are counted per
+    node without double-counting once available_resources_per_node catches up.
+    """
+    from ray._common.utils import hex_to_binary
+    from ray.core.generated import gcs_pb2
+
+    nodes = _slice_nodes("slice-4x4", "4x4")
+    node0_hex = "aa" * 28
+    nodes[0]["NodeID"] = node0_hex
+    monkeypatch.setitem(
+        ray.util.tpu._tpu_subslice_cache,
+        "slice-4x4",
+        {str(i): i for i in range(4)},
+    )
+
+    def _make_pg_proto(pg_byte: int, state: int, placed: bool) -> bytes:
+        msg = gcs_pb2.PlacementGroupTableData()
+        msg.placement_group_id = bytes([pg_byte]) * 18
+        msg.state = state
+        b = msg.bundles.add()
+        b.bundle_id.bundle_index = 0
+        b.unit_resources["TPU"] = 1.0
+        b.unit_resources["CPU"] = 1.0
+        if placed:
+            b.node_id = hex_to_binary(node0_hex)
+        b.label_selector[ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY] = "slice-4x4"
+        b.label_selector[ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY] = "0"
+        return msg.SerializeToString()
+
+    raw_pgs_full = [
+        _make_pg_proto(1, gcs_pb2.PlacementGroupTableData.CREATED, True),
+        _make_pg_proto(2, gcs_pb2.PlacementGroupTableData.PENDING, False),
+        _make_pg_proto(3, gcs_pb2.PlacementGroupTableData.PENDING, False),
+        _make_pg_proto(4, gcs_pb2.PlacementGroupTableData.PENDING, False),
+        _make_pg_proto(5, gcs_pb2.PlacementGroupTableData.REMOVED, True),
+    ]
+    avail_stale = {
+        node0_hex: {"TPU": 3},
+        "slice-4x4-w1": {"TPU": 4},
+        "slice-4x4-w2": {"TPU": 4},
+        "slice-4x4-w3": {"TPU": 4},
+    }
+    mock_accessor = MagicMock()
+    mock_accessor.get_placement_group_table.return_value = raw_pgs_full
+
+    with (
+        patch("ray.nodes", return_value=nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value=avail_stale,
+        ),
+        patch("ray.is_initialized", return_value=True),
+        patch.object(
+            ray._private.state.state,
+            "_connect_and_get_accessor",
+            return_value=mock_accessor,
+        ),
+        patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
+    ):
+        sg_next = ray.util.tpu.subslice_placement_group("1x1", "v6e")
+        assert sg_next.subslice_index == 1
+        assert sg_next.bundle_label_selector == [
+            {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-4x4",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "1",
+            }
+        ]
+
+        # Once ResourceSyncer catches up on a node with 1 placed 1x1 PG
+        # (avail=3, placed=1, pending=0), min(3, 4 - 1) - 0 == 3 does not
+        # double-subtract.
+        mock_accessor.get_placement_group_table.return_value = [raw_pgs_full[0]]
+        sg_reuse = ray.util.tpu.subslice_placement_group("1x1", "v6e")
+        assert sg_reuse.subslice_index == 0
+        assert sg_reuse.bundle_label_selector == [
+            {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-4x4",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+            }
+        ]
+
+        # When 1 standalone task holds 1 TPU (avail=3, placed=0) and 3 PENDING
+        # 1x1 PGs are queued on worker "0" (pending=3), min(3, 4 - 0) - 3 == 0
+        # spills the next 1x1 PG onto worker "1".
+        mock_accessor.get_placement_group_table.return_value = raw_pgs_full[1:4]
+        sg_mixed = ray.util.tpu.subslice_placement_group("1x1", "v6e")
+        assert sg_mixed.subslice_index == 1
+
+
+def test_refresh_cache_populates_partially_occupied_single_host_parent(monkeypatch):
+    """An intact single-host parent slice ('2x2' or 8-chip '2x4') populates
+    {wid: 0} without full-slice discovery even when partially occupied, while a
+    degraded multi-host slice with one alive 4-chip worker is skipped.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    ray.util.tpu._tpu_subslice_cache.clear()
+
+    sh_2x2_node = {
+        "NodeID": "sh-2x2",
+        "Alive": True,
+        "Resources": {"TPU": 4},
+        "Labels": {
+            ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-sh-2x2",
+            ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+            ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x2",
+        },
+    }
+    degraded_mh_2x4_node = {
+        "NodeID": "mh-2x4-w0",
+        "Alive": True,
+        "Resources": {"TPU": 4},  # only 4 of 8 chips present -> degraded 2-host 2x4
+        "Labels": {
+            ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-degraded-2x4",
+            ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "0",
+            ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x4",
+        },
+    }
+
+    with (
+        patch("ray.is_initialized", return_value=True),
+        patch("ray.nodes", return_value=[sh_2x2_node]),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value={"sh-2x2": {"TPU": 3}},
+        ),
+        patch("ray.experimental.internal_kv._internal_kv_get", return_value=None),
+        patch(
+            "ray.util.tpu._discover_and_persist_subslices",
+            side_effect=AssertionError("single-host parent must not run discovery"),
+        ),
+        patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
+    ):
+        sg = ray.util.tpu.subslice_placement_group("1x1", "v5litepod")
+
+    assert sg.slice_name == "slice-sh-2x2"
+    assert sg.parent_topology == "2x2"
+
+    with patch("ray.experimental.internal_kv._internal_kv_get", return_value=None):
+        ray.util.tpu._refresh_cache_from_kv(["2x4"], [degraded_mh_2x4_node])
+    assert "slice-degraded-2x4" not in ray.util.tpu._tpu_subslice_cache
+
+
+def test_subhost_2x2_on_8chip_host_isolates_jax_lockfile_and_torchtpu_ports():
+    """Two '2x2' subslices sharing an 8-chip '2x4' host set
+    ALLOW_MULTIPLE_LIBTPU_LOAD='1' for JAX and receive non-overlapping
+    SliceBuilder TCP port ranges for TorchTPU, while whole-host subslices keep
+    port 8471.
+    """
+    with patch("ray.util.tpu.placement_group", return_value=MagicMock()):
+        sg_a = ray.util.tpu._build_subslice_pg(
+            worker_ids=["0"],
+            subslice_index=0,
+            slice_name="slice-8chip",
+            subslice_topology="2x2",
+            parent_topology="2x4",
+            chips_per_vm=8,
+            resources_per_bundle=None,
+            strategy="SPREAD",
+            name="",
+            lifetime=None,
+            accelerator_version="v6e",
+        )
+        sg_b = ray.util.tpu._build_subslice_pg(
+            worker_ids=["0"],
+            subslice_index=0,
+            slice_name="slice-8chip",
+            subslice_topology="2x2",
+            parent_topology="2x4",
+            chips_per_vm=8,
+            resources_per_bundle=None,
+            strategy="SPREAD",
+            name="",
+            lifetime=None,
+            accelerator_version="v6e",
+        )
+        sg_whole = ray.util.tpu._build_subslice_pg(
+            worker_ids=["0"],
+            subslice_index=0,
+            slice_name="slice-4x4",
+            subslice_topology="2x2",
+            parent_topology="4x4",
+            chips_per_vm=4,
+            resources_per_bundle=None,
+            strategy="SPREAD",
+            name="",
+            lifetime=None,
+            accelerator_version="v6e",
+        )
+
+    jax_a = sg_a.get_jax_env_vars(worker_hostnames=["10.0.0.10"])
+    assert jax_a["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
+    assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in sg_whole.get_jax_env_vars(
+        worker_hostnames=["10.0.0.10"]
+    )
+
+    tt_a = sg_a.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])
+    tt_b = sg_b.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])
+    assert tt_b == sg_b.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])
+    ports_a = {
+        int(ep.rsplit(":", 1)[1])
+        for ep in tt_a["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")
+    }
+    ports_b = {
+        int(ep.rsplit(":", 1)[1])
+        for ep in tt_b["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")
+    }
+    assert len(ports_a) == 4 and len(ports_b) == 4
+    assert ports_a.isdisjoint(ports_b)
+    assert (
+        sg_whole.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])[
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+        ]
+        == "10.0.0.10:8471,10.0.0.10:8472,10.0.0.10:8473,10.0.0.10:8474"
+    )
+
+
 def test_subslice_placement_group_jax_env_vars(monkeypatch):
     """SubslicePlacementGroup.get_jax_env_vars defaults process bounds to the
     subslice's host grid, chip bounds to its chips on one host, and the port to
