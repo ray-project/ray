@@ -147,7 +147,7 @@ class _FileSizing(NamedTuple):
     # The schema a read task casts the file's batches to, ``None`` if to none.
     pinned_schema: pa.Schema | None
     # The columns the pin retypes, as their leaves, and the leaves as the pin
-    # casts them; empty and ``None`` when it retypes none.
+    # casts them; empty and "None" when it retypes none.
     cast_leaves: dict[str, list[int]]
     cast_profiles: list[LeafProfile | None] | None
     file_schema: pa.Schema | None
@@ -218,7 +218,7 @@ class _SizedRates:
     def add(
         self, row_group: RowGroupMetaData, uncompressed: int, sizes: _RowGroupSizes
     ) -> None:
-        """Count a sized row group, whose read leaves are ``uncompressed`` bytes."""
+        """Count a sized row group, whose read leaves are "uncompressed" bytes."""
         rows = max(row_group.num_rows, 1)
         stored = max(row_group.total_byte_size, 1)
         self._least_overhead = min(self._least_overhead, sizes.peak - sizes.decoded)
@@ -271,7 +271,7 @@ _FLOAT16_LOGICAL_TYPE = "FLOAT16"
 def _read_schema_matches_physical_schema(
     expr: "Expr", physical_schema: pa.Schema, read_schema: pa.Schema | None
 ) -> bool:
-    """Whether the file stores every column of ``expr`` at the read's type."""
+    """Whether the file stores every column of "expr" at the read's type."""
     if read_schema is None:
         return False
     return all(
@@ -294,9 +294,9 @@ class _FilterLeaves(NamedTuple):
     """Where the predicate's columns sit in a file's schema.
 
     A Parquet file has one schema, so this holds for all of its row groups and
-    is resolved once per file. ``all_filter_columns_found`` is false when some
+    is resolved once per file. "all_filter_columns_found" is false when some
     predicate column has no leaf in the schema at all; pruning is then skipped
-    because PyArrow would raise on the missing field. ``has_float_leaf`` marks
+    because PyArrow would raise on the missing field. "has_float_leaf" marks
     a predicate column that may hold NaN -- see ``_rg_can_fully_match``.
     """
 
@@ -312,8 +312,8 @@ class FooterReader:
     memory decoding it, both from the footer.
 
     Run as a pool of Ray actors (see :data:`FooterReaderActor`) to spread footer
-    IO across the cluster instead of bottlenecking on the driver. ``read_footers``
-    is a streaming generator that yields ``ChunkedFile`` in small batches as their
+    IO across the cluster instead of bottlenecking on the driver. "read_footers"
+    is a streaming generator that yields "ChunkedFile" in small batches as their
     footers land, so the driver does far fewer object-store fetches than one per
     file.
     """
@@ -349,7 +349,7 @@ class FooterReader:
         # fewer items. 0 disables coalescing (one chunk per physical row group).
         self.coalesce_bytes = coalesce_bytes
         # Read unit ids a checkpoint already finished (``"<path>#rg<N>"`` for a
-        # row group). Those row groups are left out of every ``ChunkedFile``.
+        # row group). Those row groups are left out of every "ChunkedFile".
         self.excluded_read_unit_ids: AbstractSet[str] = (
             excluded_read_unit_ids or frozenset()
         )
@@ -378,7 +378,7 @@ class FooterReader:
         pa.set_io_thread_count(io_concurrency)
         # Lower the Ray Data predicate to a native PyArrow compute expression once
         # (per actor) so it can be pushed into split_by_row_group for row-group
-        # pruning. ``None`` without a predicate, or when it has arithmetic,
+        # pruning. "None" without a predicate, or when it has arithmetic,
         # which ``_filter_for_file`` types per file.
         self.filter: "pc.Expression" | None = (
             filter_expr.to_pyarrow()
@@ -396,7 +396,7 @@ class FooterReader:
         # Top-level columns a read task decodes, in PyArrow's order: the
         # predicate's, decoded to filter even when projected out, then the
         # projection's. Sizing on the projection alone lets a large filter column
-        # overfill read tasks. ``None`` means every column, the predicate's first.
+        # overfill read tasks. "None" means every column, the predicate's first.
         self.read_order: list[str] | None = (
             list(dict.fromkeys([*self.filter_columns, *projected_cols]))
             if projected_cols is not None
@@ -405,7 +405,7 @@ class FooterReader:
         # Reused across files; make_fragment is what lets us apply
         # split_by_row_group.
         self.file_format = pds.ParquetFileFormat()
-        # The read's ``ParquetFileFormat`` kwargs; the estimator doesn't model
+        # The read's "ParquetFileFormat" kwargs; the estimator doesn't model
         # some of their options.
         self.format_kwargs = dict(format_kwargs or {})
         # The dataset schema, and the names in it of the columns the read tasks
@@ -421,18 +421,18 @@ class FooterReader:
         if column_field_ids is not None and self._predicate is not None:
             raise ValueError("column_field_ids can't be combined with a predicate")
         self.column_field_ids = column_field_ids
-        # ``_pin`` by partition keys, which a hive layout names per path, and by
-        # the read schema's names when ``column_field_ids`` renamed them for a file.
+        # "_pin" by partition keys, which a hive layout names per path, and by
+        # the read schema's names when "column_field_ids" renamed them for a file.
         self._pins: dict[
             tuple[frozenset[str], tuple[str, ...] | None],
             tuple[pa.Schema | None, dict],
         ] = {}
-        # The last few ``_leaf_profiles``. The footer threads only ever swap in a
+        # The last few "_leaf_profiles". The footer threads only ever swap in a
         # new list, so they need no lock.
         self._kept_profiles: list[_KeptProfiles] = []
 
     def _partition_values(self, path: str) -> dict[str, Any]:
-        """``path``'s partition values, as the read tasks parse them."""
+        """'path''s partition values, as the read tasks parse them."""
         if self._partition_value_parser is None:
             return {}
         return self._partition_value_parser(path)
@@ -440,8 +440,8 @@ class FooterReader:
     def _pin(
         self, partition_values: Mapping[str, Any], read_schema: pa.Schema | None
     ) -> tuple[pa.Schema | None, dict]:
-        """The schema a read task casts a file's batches to, ``None`` if to none, and
-        the ``ParquetFileFormat`` kwargs it passes, for a file with these values."""
+        """The schema a read task casts a file's batches to, "None" if to none, and
+        the "ParquetFileFormat" kwargs it passes, for a file with these values."""
         # A layout that names no fields, or a listing that brought the values
         # itself, has the file's own keys.
         field_names = (
@@ -471,8 +471,8 @@ class FooterReader:
         pinned_schema: pa.Schema | None,
         format_kwargs: dict,
     ) -> list[LeafProfile | None] | None:
-        """``build_leaf_profiles`` for a file, kept for the files that share its
-        schema and writer. ``pinned_schema`` and ``format_kwargs`` are ``_pin``'s
+        """'build_leaf_profiles' for a file, kept for the files that share its
+        schema and writer. 'pinned_schema' and 'format_kwargs' are '_pin''s
         own objects, so they compare by identity."""
         schema, created_by = metadata.schema, metadata.created_by or ""
         for kept in self._kept_profiles:
@@ -500,8 +500,8 @@ class FooterReader:
         metadata: FileMetaData,
         partition_values: Mapping[str, Any] | None = None,
     ) -> _FileSizing:
-        """Resolve what sizing ``file``'s row groups needs, once per file.
-        ``partition_values`` are the file's when the listing brought them; ``None``
+        """Resolve what sizing 'file''s row groups needs, once per file.
+        'partition_values' are the file's when the listing brought them; 'None'
         parses them from its path."""
         path = file.path
         file_size = file.size
@@ -544,8 +544,8 @@ class FooterReader:
                 dict.fromkeys([*self.filter_columns, *file_names]) if file_names else []
             )
         if file_schema is not None:
-            # Only the file's columns: a missing ``sepal`` would match the leaf of
-            # a flat ``sepal.length`` too, and size it twice.
+            # Only the file's columns: a missing 'sepal' would match the leaf of
+            # a flat 'sepal.length' too, and size it twice.
             present = set(file_names)
             names = [name for name in names if name in present]
         leaves = _column_leaves(columns=columns, names=names)
@@ -563,7 +563,7 @@ class FooterReader:
         profiles = cast_profiles = None
         cast_leaves: dict[str, list[int]] = {}
         if file_schema is not None:
-            # With a pin the reader drops ``format_kwargs``' type options, so
+            # With a pin the reader drops 'format_kwargs'' type options, so
             # these are the file's own types, which the cast below retypes.
             profiles = self._leaf_profiles(
                 metadata=metadata, pinned_schema=None, format_kwargs=format_kwargs
@@ -609,7 +609,7 @@ class FooterReader:
         sizing: _FileSizing,
         size_stats: list[LeafSizeStats | None] | None,
     ) -> _RowGroupSizes:
-        """``row_group``'s sizes as a read task decodes it. They lean high: a read
+        """'row_group''s sizes as a read task decodes it. They lean high: a read
         task over its estimate is what runs a node out of memory."""
         buffers = floor = 0
         # The columns Ray appends count for every file, estimated or not.
@@ -633,7 +633,7 @@ class FooterReader:
             decoded += columns_decoded
             unestimated = {j for j in sizing.leaf_indices if j not in leaves}
             if sizing.cast_leaves:
-                # ``_file_sizing`` resolved all three for the columns the pin retypes.
+                # '_file_sizing' resolved all three for the columns the pin retypes.
                 assert (
                     sizing.cast_profiles is not None
                     and sizing.file_schema is not None
@@ -685,7 +685,7 @@ class FooterReader:
         self, schema: ParquetSchema, columns: Iterable[str] | None = None
     ) -> _FilterLeaves:
         # Resolve the predicate's column names to Parquet leaf-column indices,
-        # the same mapping ``_column_leaves`` does for the read columns.
+        # the same mapping '_column_leaves' does for the read columns.
         # Called once per file so the per-row-group null check below is an
         # index lookup instead of another scan over every leaf. Leaf order is
         # the schema's, so these index a row group's columns just as well.
@@ -788,7 +788,7 @@ class FooterReader:
         Parquet min/max statistics are computed over non-null values only, so
         bounds alone can never rule out nulls. A null in a predicate column
         means that row satisfies neither the filter nor its negation, so the
-        group's ``num_rows`` is not an exact survivor count.
+        group's 'num_rows' is not an exact survivor count.
 
         Missing or null-count-less statistics are treated as "may contain
         nulls", i.e. not fully matched -- the safe direction.
@@ -802,7 +802,7 @@ class FooterReader:
     def _rg_can_fully_match(
         self, row_group: RowGroupMetaData, filter_leaves: _FilterLeaves
     ) -> bool:
-        """Whether this row group's ``num_rows`` can be an exact survivor count.
+        """Whether this row group's 'num_rows' can be an exact survivor count.
 
         Three conditions must all hold: every predicate column is present in
         the schema, no predicate column is floating point, and none of those
@@ -811,10 +811,10 @@ class FooterReader:
 
         Floats are excluded because Parquet min/max statistics skip NaN, so a
         NaN row is invisible to the bounds the negation test reasons over: a
-        group of ``[35.0, 40.0, NaN]`` reports min 35 / max 40, which makes
-        ``~(id >= 30)`` look impossible even though the NaN row does satisfy it
+        group of '[35.0, 40.0, NaN]' reports min 35 / max 40, which makes
+        '~(id >= 30)' look impossible even though the NaN row does satisfy it
         and does not survive the filter. No footer field counts NaNs, so a float
-        predicate column can never be cleared -- ``num_rows`` would over-count
+        predicate column can never be cleared -- 'num_rows' would over-count
         and limit push-down would stop early.
         """
         if not filter_leaves.all_filter_columns_found or filter_leaves.has_float_leaf:
@@ -824,11 +824,11 @@ class FooterReader:
     def _try_split_by_row_group(
         self, fragment, expr: "pc.Expression", path: str
     ) -> list[int] | None:
-        """Row-group ids that statistics say may match ``expr``, or None on failure.
+        """Row-group ids that statistics say may match 'expr', or None on failure.
 
-        ``None`` means pruning cannot be applied, so the caller must fail closed
+        'None' means pruning cannot be applied, so the caller must fail closed
         (keep every group / treat none as fully matched). Swallows the
-        exception so one mismatched file cannot abort a ``read_footers`` batch.
+        exception so one mismatched file cannot abort a 'read_footers' batch.
         """
         try:
             return [sub.row_groups[0].id for sub in fragment.split_by_row_group(expr)]
@@ -876,7 +876,7 @@ class FooterReader:
             filesystem=filesystem_for_sized_opens(self.filesystem),
             file_size=file.size,
         )
-        # ``make_fragment`` is lazy, so this property is the footer read itself
+        # 'make_fragment' is lazy, so this property is the footer read itself
         # (and caches it on the fragment). It raises on a truncated, non-Parquet,
         # or since-deleted file -- terminal conditions that must fail the read
         # rather than silently drop the file's rows, since the reader would fail
@@ -927,11 +927,11 @@ class FooterReader:
             # which is always safe (falls back to the post-filter stop).
             not_fully_ids = self._try_split_by_row_group(fragment, ~file_filter, path)
             not_fully = set(rg_indices) if not_fully_ids is None else set(not_fully_ids)
-            # The negation test alone is not sufficient: ``~filter`` can prune a
+            # The negation test alone is not sufficient: '~filter' can prune a
             # group that still holds a row the filter does not return, and then
-            # ``num_rows`` over-counts and limit push-down stops early. Nulls do
+            # 'num_rows' over-counts and limit push-down stops early. Nulls do
             # this under three-valued logic and NaNs because min/max skip them,
-            # so ``_rg_can_fully_match`` rules both out from the footer instead
+            # so '_rg_can_fully_match' rules both out from the footer instead
             # -- which holds however clever the engine's statistics pruning gets.
             # PyArrow declines the null prune today but already makes the NaN one.
             fully_by_idx: dict[int, bool] = {
@@ -955,9 +955,9 @@ class FooterReader:
 
         per_rg: list[FileChunk] = []
         if rg_indices:
-            # One Thrift walk per file over the footer bytes ``metadata`` already
+            # One Thrift walk per file over the footer bytes 'metadata' already
             # holds, reading only the row groups sized -- no extra IO, though
-            # ``__reduce__`` re-serializes the footer, so skip it when every row
+            # '__reduce__' re-serializes the footer, so skip it when every row
             # group was pruned.
             rg_ids = list(rg_indices)
             sized = _row_groups_to_size(
@@ -1020,26 +1020,26 @@ class FooterReader:
         result_batch_size: int = 1,
         partition_values: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> Iterator[list[ChunkedFile]]:
-        """Read the footers of ``files`` concurrently, yielding ``ChunkedFile``.
+        """Read the footers of 'files' concurrently, yielding 'ChunkedFile'.
 
-        ``partition_values`` holds, by path, the partition values of the files
+        'partition_values' holds, by path, the partition values of the files
         whose listing brought them, such as a Delta log's; the others' are parsed
         from their paths.
 
-        Yields lists of ``ChunkedFile`` (not single results): each list the driver
+        Yields lists of 'ChunkedFile' (not single results): each list the driver
         receives costs one object-store fetch, so batching cuts driver-side
-        deserialization overhead ~``result_batch_size``-fold. At the default of
-        ``1`` a directory of N files costs N fetches on the single listing task;
-        callers set it via ``RAY_DATA_PARQUET_FOOTER_RESULT_BATCH_SIZE``.
-        ``num_returns`` is fixed to ``"streaming"`` via ``@ray.method`` so
+        deserialization overhead ~'result_batch_size'-fold. At the default of
+        '1' a directory of N files costs N fetches on the single listing task;
+        callers set it via 'RAY_DATA_PARQUET_FOOTER_RESULT_BATCH_SIZE'.
+        'num_returns' is fixed to '"streaming"' via '@ray.method' so
         results stream out as footers land.
 
-        Results are always yielded in ``files`` order, never completion order.
+        Results are always yielded in 'files' order, never completion order.
         Ray Core retries this method when the actor dies (see
         :data:`FooterReaderActor`) and matches the retry's results to the first
         attempt's by position, so a run must yield the same file at each
         position. The reads are all submitted up front, so this delays only the
-        # yield of a footer that landed behind a slower one, never the read itself.
+        yield of a footer that landed behind a slower one, never the read itself.
         """
         partition_values = partition_values or {}
         futures = [
@@ -1069,6 +1069,6 @@ class FooterReader:
         )
 
 
-# Restart a dead actor and retry its in-flight ``read_footers`` calls, so a
+# Restart a dead actor and retry its in-flight 'read_footers' calls, so a
 # footer-reader process or node death doesn't fail the listing task.
 FooterReaderActor = ray.remote(max_restarts=-1, max_task_retries=-1)(FooterReader)
