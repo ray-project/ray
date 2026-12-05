@@ -13,7 +13,10 @@ from ray.llm._internal.batch.processor import ProcessorBuilder
 from ray.llm._internal.batch.processor.sglang_engine_proc import (
     build_sglang_engine_processor,
 )
-from ray.llm._internal.batch.tasks.sglang.base import _SGLangTask
+from ray.llm._internal.batch.tasks.sglang.base import (
+    _SGLangTask,
+    require_engine_kwargs,
+)
 
 
 def test_sglang_engine_processor():
@@ -56,6 +59,7 @@ def test_sglang_engine_processor():
             "dp_size": 2,
             "disable_cuda_graph": True,
             "dtype": "half",
+            "skip_tokenizer_init": True,
             "task": SGLangTaskType.GENERATE,
         },
         "task_type": SGLangTaskType.GENERATE,
@@ -126,23 +130,32 @@ class _ToyOptions(BaseModel):
 
 class _ToyTask(_SGLangTask):
     unsupported_stages = ("detokenize_stage",)
-    forced_engine_kwargs = {"skip_tokenizer_init": True}
     options_model = _ToyOptions
+
+    @classmethod
+    def resolve_engine_kwargs(cls, engine_kwargs):
+        return require_engine_kwargs("toy", engine_kwargs, skip_tokenizer_init=False)
 
 
 def test_task_prepare_config_applies_rules():
     config = SGLangEngineProcessorConfig(
-        model_source="Qwen/Qwen3.5-0.8B",
-        engine_kwargs={"skip_tokenizer_init": False},
-        task_kwargs={"scale": "2"},
+        model_source="Qwen/Qwen3.5-0.8B", task_kwargs={"scale": "2"}
     )
     prepared = _ToyTask.prepare_config(config)
     assert prepared.task_kwargs == {"scale": 2.0}
     assert prepared.detokenize_stage is False
-    assert prepared.engine_kwargs["skip_tokenizer_init"] is True
+    assert prepared.engine_kwargs["skip_tokenizer_init"] is False
     # The user's config is not modified.
-    assert config.engine_kwargs["skip_tokenizer_init"] is False
+    assert "skip_tokenizer_init" not in config.engine_kwargs
     assert config.detokenize_stage is True
+
+
+def test_task_prepare_config_rejects_conflicting_engine_kwargs():
+    config = SGLangEngineProcessorConfig(
+        model_source="Qwen/Qwen3.5-0.8B", engine_kwargs={"skip_tokenizer_init": True}
+    )
+    with pytest.raises(ValueError, match="requires engine_kwargs"):
+        _ToyTask.prepare_config(config)
 
 
 @pytest.mark.parametrize("detokenize_stage", [False, {"enabled": False}])
