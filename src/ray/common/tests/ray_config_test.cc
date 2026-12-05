@@ -14,6 +14,7 @@
 
 #include "ray/common/ray_config.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,31 @@ TEST_F(RayConfigTest, ConvertValueTrimsVectorElements) {
   const std::vector<std::string> expected_output{"no_spaces", "with spaces"};
   auto output = ConvertValue<std::vector<std::string>>(type_string, input);
   ASSERT_EQ(output, expected_output);
+}
+
+TEST_F(RayConfigTest, ConvertValueBoolAcceptsExplicitValues) {
+  EXPECT_TRUE(ConvertValue<bool>("bool", "true"));
+  EXPECT_TRUE(ConvertValue<bool>("bool", "TRUE"));
+  EXPECT_TRUE(ConvertValue<bool>("bool", "True"));
+  EXPECT_TRUE(ConvertValue<bool>("bool", "1"));
+  EXPECT_FALSE(ConvertValue<bool>("bool", "false"));
+  EXPECT_FALSE(ConvertValue<bool>("bool", "FALSE"));
+  EXPECT_FALSE(ConvertValue<bool>("bool", "False"));
+  EXPECT_FALSE(ConvertValue<bool>("bool", "0"));
+}
+
+TEST_F(RayConfigTest, ConvertValueBoolRejectsMalformedValues) {
+  EXPECT_DEATH(ConvertValue<bool>("bool", "yes"), "Cannot parse");
+  EXPECT_DEATH(ConvertValue<bool>("bool", "on"), "Cannot parse");
+  EXPECT_DEATH(ConvertValue<bool>("bool", "ture"), "Cannot parse");
+  EXPECT_DEATH(ConvertValue<bool>("bool", "1 "), "Cannot parse");
+}
+
+TEST_F(RayConfigTest, ConvertValueUnsignedRejectsNegativeValues) {
+  EXPECT_EQ(ConvertValue<uint32_t>("uint32_t", "250"), 250u);
+  EXPECT_EQ(ConvertValue<uint32_t>("uint32_t", " 250"), 250u);
+  EXPECT_DEATH(ConvertValue<uint32_t>("uint32_t", "-1"), "Cannot parse");
+  EXPECT_DEATH(ConvertValue<uint32_t>("uint32_t", " -1"), "Cannot parse");
 }
 
 TEST_F(RayConfigTest, InitializeRereadsJobIdFromEnv) {
