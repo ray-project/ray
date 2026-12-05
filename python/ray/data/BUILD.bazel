@@ -1300,7 +1300,8 @@ py_test(
 
 py_test(
     name = "test_projection_fusion",
-    size = "medium",
+    # TEMPORARY(#68830): 900s timeout so pytest prints its failure summary on v6.71.10.
+    size = "large",
     srcs = ["tests/test_projection_fusion.py"],
     tags = [
         "exclusive",
