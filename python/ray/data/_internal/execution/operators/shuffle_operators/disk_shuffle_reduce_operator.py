@@ -82,10 +82,14 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
     """Regroups the disk-shuffle writers' handles into one bundle per partition.
 
     Each writer task (``plan_disk_hash_shuffle_map``) emits one handle block,
-    and every reduce task needs all of them. This driver-only op collects the
-    handles and, once every writer is done, emits one bundle per partition, as
-    ``ShuffleMapOp`` does for the object-store reduce. The reduce then submits
-    one task per ``add_input``, which the executor's backpressure paces.
+    and every reduce task needs all of them. This driver-only op takes no
+    input until every writer has finished (``can_add_input``), then folds the
+    handles as the executor delivers them and emits one bundle per partition,
+    as ``ShuffleMapOp`` does for the object-store reduce. Folding each handle
+    as it arrived cost the scheduling thread one ``ray.get`` and one dispatch
+    per writer task while it still had writers to launch, leaving finished
+    CPU slots idle. The reduce then submits one task per ``add_input``, which
+    the executor's backpressure paces.
 
     A partition's bundle holds one block entry per input: a ref to the
     input's node table, one object shared by every partition that maps each
@@ -169,6 +173,17 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         # Launches no tasks, so it needs no share of the resource budget.
         return True
 
+    def can_add_input(self) -> bool:
+        """Return False until every writer has finished execution.
+
+        No handle is of use before the last one exists, so the executor keeps
+        them queued and spends the map phase dispatching writers. Once this
+        is True it delivers the queued bundles through ``add_input`` and
+        calls ``all_inputs_done`` only after its queue is drained, so every
+        handle is folded before the emit.
+        """
+        return all(dep.has_execution_finished() for dep in self.input_dependencies)
+
     def _add_input_inner(self, refs: RefBundle, input_index: int) -> None:
         handle_refs = [entry.ref for entry in refs.blocks]
         handle_blocks = ray.get(handle_refs)  # pyrefly: ignore[no-matching-overload]
@@ -225,8 +240,9 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
 
         Named-actor creation registers the name with GCS synchronously, so a
         reducer's ``ray.get_actor`` can never run ahead of it; the actor's
-        startup overlaps the rest of the map phase. The served directory is
-        the one the planner handed the mappers for this shuffle.
+        startup overlaps the rest of the handle fold and the reduce's task
+        launch. The served directory is the one the planner handed the
+        mappers for this shuffle.
         """
         map_dir, _ = disk_shuffle_dirs(shuffle_id)
         return ShuffleFileServer.options(  # pyrefly: ignore[missing-attribute]

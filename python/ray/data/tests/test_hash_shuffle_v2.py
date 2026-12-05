@@ -1124,6 +1124,48 @@ def test_disk_regroup_op_owns_file_servers(ray_start_regular_shared_2_cpus):
     wait_for_condition(lambda: not _server_registered())
 
 
+def test_disk_regroup_op_takes_no_input_until_writers_finish(
+    ray_start_regular_shared_2_cpus,
+):
+    """``can_add_input`` is False while a writer still runs and True once
+    every writer has finished; the handles delivered then are folded as
+    before."""
+    ctx = DataContext.get_current()
+    writer = plan_disk_hash_shuffle_map(
+        InputDataBuffer(ctx, []), ctx, num_partitions=2, partition_fn=lambda t: {}
+    )
+    reduce_op = plan_disk_hash_shuffle_reduce(
+        writer, ctx, num_partitions=2, reduce_fn=lambda *args: []
+    )
+    regroup_op = reduce_op.input_dependencies[0]
+    writer.start(ExecutionOptions(), noop_counter())
+    regroup_op.start(ExecutionOptions(), noop_counter())
+    assert not regroup_op.can_add_input()
+    writer.mark_execution_finished()
+    assert regroup_op.can_add_input()
+
+    shuffle_id = f"shuffle-{uuid.uuid4().hex[:8]}"
+    try:
+        for map_id, rows, nbytes in ((0, [5, 0], [50, 0]), (1, [2, 3], [20, 30])):
+            regroup_op.add_input(
+                _handle_bundle(
+                    {
+                        "shuffle_id": shuffle_id,
+                        "map_id": map_id,
+                        "num_rows": np.array(rows),
+                        "decoded_bytes": np.array(nbytes),
+                    }
+                ),
+                0,
+            )
+        regroup_op.all_inputs_done()
+        assert regroup_op.partition_bytes_by_input[0].tolist() == [70, 30]
+        assert regroup_op.num_output_rows_total() == 10
+        assert [b.num_rows() for b in regroup_op._output_queue] == [7, 3]
+    finally:
+        regroup_op.teardown()
+
+
 def test_disk_shuffle_leaves_no_file_server_actors(
     ray_start_regular_shared_2_cpus, data_context_shuffle_v2
 ):
