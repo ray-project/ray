@@ -1788,7 +1788,7 @@ grpcio-status==1.71.2 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.11.txt
     #   google-api-core
-grpcio-tools==1.71.2 \
+grpcio-tools==1.71.2 ; python_full_version < '3.15' \
     --hash=sha256:00eb909997fd359a39b789342b476cbe291f4dd9c01ae9887a474f35972a257e \
     --hash=sha256:085de63843946b967ae561e7dd832fa03147f01282f462a0a0cbe1571d9ee986 \
     --hash=sha256:0acb8151ea866be5b35233877fbee6445c36644c0aa77e230c9d1b46bf34b18b \

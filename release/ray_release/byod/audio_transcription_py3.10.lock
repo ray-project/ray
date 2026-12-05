@@ -1761,7 +1761,7 @@ grpcio-status==1.62.3 \
     --hash=sha256:289bdd7b2459794a12cf95dc0cb727bd4a1742c37bd823f760236c937e53a485 \
     --hash=sha256:f9049b762ba8de6b1086789d8315846e094edac2c50beaf462338b301a8fd4b8
     # via google-api-core
-grpcio-tools==1.83.1 \
+grpcio-tools==1.83.1 ; python_full_version < '3.15' \
     --hash=sha256:004bef39f47db3ed93caf58175ad3d3800f53d16a04b493166be945a0b575df3 \
     --hash=sha256:032fbd190d949ec7d514cf6f65a5a05edd312ac1a2cb0cc01bfee08bfa2a2cfd \
     --hash=sha256:03c4ee531b6df0abe657718cc396dd3ed6bb1e69db36d19329739082c478df08 \
