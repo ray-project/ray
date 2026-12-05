@@ -4243,9 +4243,17 @@ class TestIcebergDatasourceV2:
             col("f") != 0.1,
             (col("f") > 0.15) & ~(col("f") < 1.0),
             ~col("x").is_in([1]),
+            (~col("x").is_in([1])).alias("keep"),
             col("x").not_in([1]),
         ],
-        ids=["not_less_than", "not_equal", "mixed", "not_is_in", "not_in"],
+        ids=[
+            "not_less_than",
+            "not_equal",
+            "mixed",
+            "not_is_in",
+            "aliased_not_is_in",
+            "not_in",
+        ],
     )
     def test_pushed_filter_keeps_nan_and_null_rows(
         self, restore_data_context, nan_null_iceberg_table, predicate, one_file_per_call
@@ -4253,8 +4261,8 @@ class TestIcebergDatasourceV2:
         """A pushed filter returns exactly the rows Ray's own filter keeps.
 
         Ray keeps the NaN row for ``~(f < 1.0)`` and ``f != 0.1``, and the null
-        row for ``~x.is_in([1])``; file bounds, row-group statistics and
-        PyIceberg's one-value ``NotIn`` would each drop it.
+        row for ``~x.is_in([1])``, aliased or not; file bounds, row-group
+        statistics and PyIceberg's one-value ``NotIn`` would each drop it.
         """
         identifier, full_table = nan_null_iceberg_table
         restore_data_context._use_iceberg_datasource_v2 = True
@@ -4275,11 +4283,20 @@ class TestIcebergDatasourceV2:
         "predicate",
         [
             col("i") < 2**40,
+            (col("i") < 2**40).alias("keep"),
+            col("i").alias("j") < 2**40,
             col("w") != 2**40,
             col("i").not_in([float("nan")]),
             col("i").is_in([0, 0.0]),
         ],
-        ids=["literal_out_of_range", "widened_column", "not_in_nan", "mixed_in_list"],
+        ids=[
+            "literal_out_of_range",
+            "aliased_filter",
+            "aliased_column",
+            "widened_column",
+            "not_in_nan",
+            "mixed_in_list",
+        ],
     )
     def test_filter_literal_pyiceberg_binds_differently(
         self, restore_data_context, widened_iceberg_table, predicate
@@ -4288,7 +4305,8 @@ class TestIcebergDatasourceV2:
 
         PyIceberg turns ``i < 2**40`` on an ``int`` into always-true, which keeps
         the null row, keeps the old file's null row for ``w != 2**40``, and has
-        no literal for NaN or for ``0.0`` on an ``int``.
+        no literal for NaN or for ``0.0`` on an ``int``. An alias on the filter
+        or on its column changes none of this.
         """
         identifier, full_table = widened_iceberg_table
         restore_data_context._use_iceberg_datasource_v2 = True
