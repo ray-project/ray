@@ -495,6 +495,8 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             self._rollback_failed_pending(actor, pending_target_node)
             raise
         self._register_running_actor(actor, state, pending_target_node)
+        # The new actor brings its own output budget, which replaces the hatch's.
+        self.release_backpressure_deadlock_headroom()
         self._adopt_orphaned_loans(state)
         return actor
 
