@@ -29,3 +29,5 @@ py_binary(
         ci_require("aws_requests_auth"),
     ],
 )
+
+exports_files(["r347k260_gpu_probe.sh"])
