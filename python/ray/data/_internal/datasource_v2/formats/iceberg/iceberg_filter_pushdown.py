@@ -72,7 +72,7 @@ from ray.data.expressions import (
     UnaryExpr,
     col,
 )
-from ray.data.util.expression_utils import _flatten_predicate_chain
+from ray.data.util.expression_utils import _flatten_and_split_predicate_chain
 
 if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
@@ -112,7 +112,7 @@ def split_predicate(
     float_columns = _float_column_names(schema)
     widened_columns = _widened_column_names(table_metadata, case_sensitive)
     parts = IcebergFilterParts(scan=[], after_read=[], residual=[])
-    for part in _flatten_predicate_chain(predicate, Operation.AND):
+    for part in _flatten_and_split_predicate_chain(predicate, Operation.AND):
         names = set(get_column_references(part))
         if not case_sensitive:
             names = {name.lower() for name in names}
