@@ -11,7 +11,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from ray._common.utils import binary_to_hex
-from ray.autoscaler.v2.instance_manager.config import InstanceReconcileConfig, Provider
+from ray.autoscaler.v2.instance_manager.config import (
+    InstanceReconcileConfig,
+    NodeTypeConfig,
+    Provider,
+)
 from ray.autoscaler.v2.instance_manager.instance_manager import InstanceManager
 from ray.autoscaler.v2.instance_manager.instance_storage import InstanceStorage
 from ray.autoscaler.v2.instance_manager.node_provider import (  # noqa
@@ -2556,12 +2560,12 @@ class TestReconciler:
             autoscaling_config=MockAutoscalingConfig(
                 configs={
                     "node_type_configs": {
-                        "type-1": {
-                            "name": "type-1",
-                            "resources": {"CPU": 1},
-                            "min_worker_nodes": 0,
-                            "max_worker_nodes": 0,
-                        }
+                        "type-1": NodeTypeConfig(
+                            name="type-1",
+                            resources={"CPU": 1},
+                            min_worker_nodes=0,
+                            max_worker_nodes=0,
+                        )
                     },
                 }
             ),
@@ -2639,12 +2643,12 @@ class TestReconciler:
             autoscaling_config=MockAutoscalingConfig(
                 configs={
                     "node_type_configs": {
-                        "type-1": {
-                            "name": "type-1",
-                            "resources": {"CPU": 1},
-                            "min_worker_nodes": 0,
-                            "max_worker_nodes": 0,
-                        }
+                        "type-1": NodeTypeConfig(
+                            name="type-1",
+                            resources={"CPU": 1},
+                            min_worker_nodes=0,
+                            max_worker_nodes=0,
+                        )
                     },
                 }
             ),
@@ -2726,12 +2730,12 @@ class TestReconciler:
             autoscaling_config=MockAutoscalingConfig(
                 configs={
                     "node_type_configs": {
-                        "type-1": {
-                            "name": "type-1",
-                            "resources": {"CPU": 1},
-                            "min_worker_nodes": 0,
-                            "max_worker_nodes": 0,
-                        }
+                        "type-1": NodeTypeConfig(
+                            name="type-1",
+                            resources={"CPU": 1},
+                            min_worker_nodes=0,
+                            max_worker_nodes=0,
+                        )
                     },
                 }
             ),
@@ -2744,7 +2748,7 @@ class TestReconciler:
 
     @staticmethod
     def test_terminate_ray_stopping_and_stale_stop_error(setup):
-        """TG8: TerminationRequest for a RAY_STOPPING row is skipped cleanly, and
+        """TerminationRequest for a RAY_STOPPING row is skipped cleanly, and
         a RayStopError whose ray node already vanished from GCS does not assert."""
         instance_manager, instance_storage, _, cloud_resource_monitor = setup
         TestReconciler._add_instances(
