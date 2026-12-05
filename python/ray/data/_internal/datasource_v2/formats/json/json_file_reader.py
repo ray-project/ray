@@ -310,8 +310,8 @@ class PandasJsonLinesFileReader(LineChunkableFileReader):
         unit = fragment_to_read.unit
         target = DataContext.get_current().target_max_block_size
         if unit.id != unit.source:
-            lines = self._read_chunk_lines(fragment_to_read)
-            if lines is not None:
+            lines, _ = self._read_chunk_lines(fragment_to_read)
+            if lines:
                 with pa.BufferReader(pa.py_buffer(lines)) as file:
                     yield from iter_json_lines_frames(file, unit.source, target)
             return
