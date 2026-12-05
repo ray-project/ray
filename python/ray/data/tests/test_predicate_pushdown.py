@@ -53,7 +53,7 @@ from ray.data.tests.test_util import (
 from ray.tests.conftest import *  # noqa
 
 # Pattern to match read operators in logical plans.
-# Matches V1 ``Read[Read<Format>]`` or the V2 ``ListFiles -> ReadFiles``
+# Matches V1 ``Read[Read<Format>]`` or the V2 ``ListFiles → ReadFiles``
 # chain where the consumer is named ``ReadFiles<Format>`` (e.g.
 # ``ReadFilesParquetV2``).
 READ_OPERATOR_PATTERN = (
@@ -535,7 +535,7 @@ def _check_plan_with_flexible_read(
 
     # Check if there's a suffix expected
     if expected_plan_suffix:
-        # The suffix should appear after the read operator(s)
+        # The suffix should appear after the read operator
         expected_full_pattern = (
             f"{READ_OPERATOR_PATTERN} -> {re.escape(expected_plan_suffix)}"
         )
