@@ -1922,38 +1922,196 @@ def test_get_physical_worker_id_out_of_bounds(coords, parent_topology):
 
 
 def test_query_local_tpu_chip_coordinates(monkeypatch):
-    """Returns one coordinate list per local JAX TPU device."""
+    """Returns one coordinate list per local JAX TPU device and waits for VFIO."""
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")
     devices = [mock.MagicMock(coords=(2, 0, 0)), mock.MagicMock(coords=(3, 0, 0))]
     monkeypatch.setitem(
         sys.modules, "jax", mock.MagicMock(local_devices=lambda backend: devices)
     )
-    assert tpu._query_local_tpu_chip_coordinates(num_hosts=4) == [
-        [2, 0, 0],
-        [3, 0, 0],
-    ]
+    with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
+        assert tpu._query_local_tpu_chip_coordinates(num_hosts=4) == [
+            [2, 0, 0],
+            [3, 0, 0],
+        ]
+        mock_vfio_wait.assert_called_once_with()
+
+
+def test_query_local_tpu_chip_coordinates_single_host_no_jax_no_vfio(monkeypatch):
+    """Single-host slices return [[0, 0, 0]] without importing JAX/libtpu or VFIO."""
+    monkeypatch.setitem(sys.modules, "jax", None)
+    monkeypatch.setitem(sys.modules, "libtpu", None)
+    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, "2x2")
+    with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
+        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=1)
+        assert coords == [[0, 0, 0]]
+        assert tpu._get_physical_worker_id_from_coords(coords, "2x2") == 0
+        mock_vfio_wait.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "hostnames, jax_module, match",
+    "raw_args, expected",
     [
-        # Without every peer hostname, PJRT would report host-local coordinates.
+        (
+            "",
+            "--slicebuilder_use_insecure_grpc=true "
+            "--undefok=slicebuilder_use_insecure_grpc",
+        ),
+        (
+            "--xla_tpu_enable_async_collective_fusion=true",
+            "--xla_tpu_enable_async_collective_fusion=true "
+            "--slicebuilder_use_insecure_grpc=true "
+            "--undefok=slicebuilder_use_insecure_grpc",
+        ),
+        (
+            "--undefok=foo,bar",
+            "--undefok=foo,bar,slicebuilder_use_insecure_grpc "
+            "--slicebuilder_use_insecure_grpc=true",
+        ),
+        (
+            "-undefok=foo",
+            "--undefok=foo,slicebuilder_use_insecure_grpc "
+            "--slicebuilder_use_insecure_grpc=true",
+        ),
+        (
+            "--slicebuilder_use_insecure_grpc=false --other=1",
+            "--slicebuilder_use_insecure_grpc=false --other=1",
+        ),
+    ],
+)
+def test_configure_libtpu_slicebuilder_init_args(raw_args, expected):
+    """Defaults SliceBuilder to insecure gRPC and merges --undefok unless overridden."""
+    assert tpu._configure_libtpu_slicebuilder_init_args(raw_args) == expected
+
+
+@pytest.mark.parametrize(
+    "raw_coords, parent_topology, expected_coords, expected_worker_id",
+    [
+        ([(2, 0), (3, 0)], "4x4", [[2, 0], [3, 0]], 1),
+        ([(0, 0, 1), (1, 0, 1)], "2x2x2", [[0, 0, 1], [1, 0, 1]], 1),
+    ],
+)
+def test_query_local_tpu_chip_coordinates_libtpu_sdk(
+    monkeypatch, raw_coords, parent_topology, expected_coords, expected_worker_id
+):
+    """Queries libtpu.sdk.slice.get_chip_coordinates for 2D/3D coords, configures
+    and restores LIBTPU_INIT_ARGS, and waits for VFIO even when topology and
+    worker-ID env vars are set."""
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
+    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, parent_topology)
+    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, "0")
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    monkeypatch.setitem(sys.modules, "jax", None)
+
+    events = []
+    observed_init_args = []
+
+    class _FakeCoord:
+        def __init__(self, values):
+            self._values = values
+
+        def coordinates(self):
+            return self._values
+
+    def _fake_get_chip_coordinates():
+        events.append("get_chip_coordinates")
+        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
+        return [_FakeCoord(c) for c in raw_coords]
+
+    fake_slice = mock.MagicMock(get_chip_coordinates=_fake_get_chip_coordinates)
+    fake_sdk = mock.MagicMock(slice=fake_slice)
+    fake_libtpu = mock.MagicMock(
+        sdk=fake_sdk,
+        configure_library_path=lambda: events.append("configure_library_path"),
+    )
+    monkeypatch.setitem(sys.modules, "libtpu", fake_libtpu)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", fake_sdk)
+
+    with patch.object(
+        tpu,
+        "wait_for_tpu_vfio_ready",
+        side_effect=lambda: events.append("wait_vfio"),
+    ):
+        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=2)
+
+    assert coords == expected_coords
+    assert all(type(v) is int for c in coords for v in c)
+    assert (
+        tpu._get_physical_worker_id_from_coords(coords, parent_topology)
+        == expected_worker_id
+    )
+    assert events == ["configure_library_path", "wait_vfio", "get_chip_coordinates"]
+    assert observed_init_args == [
+        "--slicebuilder_use_insecure_grpc=true "
+        "--undefok=slicebuilder_use_insecure_grpc"
+    ]
+    assert "LIBTPU_INIT_ARGS" not in os.environ
+
+
+def test_query_local_tpu_chip_coordinates_libtpu_restores_init_args_on_error(
+    monkeypatch,
+):
+    """Restores pre-existing LIBTPU_INIT_ARGS and wraps RuntimeError from libtpu.sdk."""
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--custom_flag=1")
+    monkeypatch.setitem(sys.modules, "jax", None)
+
+    observed_init_args = []
+
+    def _failing_getter():
+        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
+        raise RuntimeError("slicebuilder boom")
+
+    fake_sdk = mock.MagicMock(
+        slice=mock.MagicMock(get_chip_coordinates=_failing_getter)
+    )
+    fake_libtpu = mock.MagicMock(sdk=fake_sdk)
+    monkeypatch.setitem(sys.modules, "libtpu", fake_libtpu)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", fake_sdk)
+
+    with patch.object(tpu, "wait_for_tpu_vfio_ready"):
+        with pytest.raises(
+            RuntimeError,
+            match="Unable to discover TPU chip coordinates via libtpu.sdk",
+        ):
+            tpu._query_local_tpu_chip_coordinates(num_hosts=2)
+
+    assert observed_init_args == [
+        "--custom_flag=1 --slicebuilder_use_insecure_grpc=true "
+        "--undefok=slicebuilder_use_insecure_grpc"
+    ]
+    assert os.environ.get("LIBTPU_INIT_ARGS") == "--custom_flag=1"
+
+
+@pytest.mark.parametrize(
+    "hostnames, jax_module, libtpu_module, match",
+    [
+        # Without every peer hostname, PJRT/libtpu would report host-local coordinates.
         (
             "10.0.0.1",
             mock.MagicMock(local_devices=lambda backend: []),
+            None,
             "requires all worker hostnames",
         ),
-        # A None entry in sys.modules makes `import jax` raise ImportError.
-        ("10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4", None, "JAX is required"),
+        # When neither JAX nor libtpu.sdk is installed, even with topology/worker ID set.
+        (
+            "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
+            None,
+            None,
+            "neither JAX nor libtpu.sdk is installed",
+        ),
     ],
 )
 def test_query_local_tpu_chip_coordinates_raises(
-    monkeypatch, hostnames, jax_module, match
+    monkeypatch, hostnames, jax_module, libtpu_module, match
 ):
     """Coordinate discovery raises RuntimeError when peer hostnames are missing
-    or JAX is not installed."""
+    or neither JAX nor libtpu.sdk is installed."""
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", hostnames)
+    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, "4x4")
+    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, "0")
     monkeypatch.setitem(sys.modules, "jax", jax_module)
+    monkeypatch.setitem(sys.modules, "libtpu", libtpu_module)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", None)
     with pytest.raises(RuntimeError, match=match):
         tpu._query_local_tpu_chip_coordinates(num_hosts=4)
 
