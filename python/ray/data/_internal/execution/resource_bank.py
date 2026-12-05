@@ -421,7 +421,10 @@ class ActorInfo:
 
     # Number of tasks currently running on this actor.
     num_tasks_in_flight: int = 0
-    # Output blocks produced so far by the tasks in flight on this actor.
+    # Output blocks produced so far by the tasks in flight on this actor:
+    #   num_outputs_from_tasks_in_flight
+    #       == sum(t.num_outputs_generated for t in this actor's tasks
+    #              if not t.completed)
     num_outputs_from_tasks_in_flight: int = 0
 
     live: LiveObjStore = field(default_factory=LiveObjStore)
@@ -550,9 +553,13 @@ class ActorRegistry(TracksObjStore):
         task_info.num_outputs_generated += 1
         actor_info = self._actor_for_task(task_info=task_info)
         if actor_info is not None:
+            # A task reports every output before it completes; completion then
+            # takes all of them back out of the actor's in-flight count.
+            assert (
+                not task_info.completed
+            ), f"Task {task_id} reported an output after it completed"
             actor_info.live.on_new_output(bm=bm)
-            if not task_info.completed:
-                actor_info.num_outputs_from_tasks_in_flight += 1
+            actor_info.num_outputs_from_tasks_in_flight += 1
 
     @override
     def on_task_completed(self, *, task_id: ray.TaskID):
