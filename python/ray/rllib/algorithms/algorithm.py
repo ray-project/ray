@@ -2681,6 +2681,9 @@ class Algorithm(Checkpointable, Trainable):
             self.env_runner_group.sync_weights(
                 from_worker_or_learner_group=self.learner_group,
                 inference_only=True,
+                # Let an earlier sync finish first. An EnvRunner takes one sync at
+                # a time and drops a new one while the last is still running.
+                timeout_seconds=self.config.env_runner_health_probe_timeout_s,
             )
         # Add to eval EnvRunners and sync weights.
         if add_to_eval_env_runners is True and self.eval_env_runner_group is not None:
@@ -3376,10 +3379,12 @@ class Algorithm(Checkpointable, Trainable):
         # Set the LearnerGroup's state.
         if COMPONENT_LEARNER_GROUP in state:
             self.learner_group.set_state(state[COMPONENT_LEARNER_GROUP])
-            # Sync new weights to all EnvRunners.
+            # Sync new weights to all EnvRunners, after any earlier sync finishes
+            # (see `add_module`).
             self.env_runner_group.sync_weights(
                 from_worker_or_learner_group=self.learner_group,
                 inference_only=True,
+                timeout_seconds=self.config.env_runner_health_probe_timeout_s,
             )
             if self.eval_env_runner_group:
                 self.eval_env_runner_group.sync_weights(
