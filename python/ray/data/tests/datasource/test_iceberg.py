@@ -1396,22 +1396,14 @@ def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
     Iceberg's expression language has no arithmetic, so ``col_a * 2 <= 100``
     has no equivalent to push. What must not happen is the predicate being
     dropped: whatever the scanner declines to take has to come back as a
-    ``Filter``, or the read returns rows the user filtered out.
-
-    Not a parity test: V1 has no residual mechanism at all, so it raises on the
-    whole query rather than filtering above the read. Pinned here so that the
-    difference is deliberate and so V1's behaviour cannot change unnoticed.
+    ``Filter``, or the read returns rows the user filtered out. V1 never receives
+    arithmetic, so both readers keep it as a ``Filter``.
     """
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
         catalog_kwargs=_CATALOG_KWARGS.copy(),
     )
     filtered_ds = ds.filter(expr=(col("col_c") >= 3) & (col("col_a") * 2 <= 100))
-
-    if not both_iceberg_readers:
-        with pytest.raises(ValueError, match="Arithmetic operations"):
-            filtered_ds.to_pandas()
-        return
 
     result = filtered_ds.to_pandas()
 
@@ -4362,9 +4354,17 @@ class TestIcebergDatasourceV2:
             col("f") != 0.1,
             (col("f") > 0.15) & ~(col("f") < 1.0),
             ~col("x").is_in([1]),
+            (~col("x").is_in([1])).alias("keep"),
             col("x").not_in([1]),
         ],
-        ids=["not_less_than", "not_equal", "mixed", "not_is_in", "not_in"],
+        ids=[
+            "not_less_than",
+            "not_equal",
+            "mixed",
+            "not_is_in",
+            "aliased_not_is_in",
+            "not_in",
+        ],
     )
     def test_pushed_filter_keeps_nan_and_null_rows(
         self, restore_data_context, nan_null_iceberg_table, predicate, one_file_per_call
@@ -4372,8 +4372,8 @@ class TestIcebergDatasourceV2:
         """A pushed filter returns exactly the rows Ray's own filter keeps.
 
         Ray keeps the NaN row for ``~(f < 1.0)`` and ``f != 0.1``, and the null
-        row for ``~x.is_in([1])``; file bounds, row-group statistics and
-        PyIceberg's one-value ``NotIn`` would each drop it.
+        row for ``~x.is_in([1])``, aliased or not; file bounds, row-group
+        statistics and PyIceberg's one-value ``NotIn`` would each drop it.
         """
         identifier, full_table = nan_null_iceberg_table
         restore_data_context.use_datasource_v2 = True
@@ -4394,11 +4394,20 @@ class TestIcebergDatasourceV2:
         "predicate",
         [
             col("i") < 2**40,
+            (col("i") < 2**40).alias("keep"),
+            col("i").alias("j") < 2**40,
             col("w") != 2**40,
             col("i").not_in([float("nan")]),
             col("i").is_in([0, 0.0]),
         ],
-        ids=["literal_out_of_range", "widened_column", "not_in_nan", "mixed_in_list"],
+        ids=[
+            "literal_out_of_range",
+            "aliased_filter",
+            "aliased_column",
+            "widened_column",
+            "not_in_nan",
+            "mixed_in_list",
+        ],
     )
     def test_filter_literal_pyiceberg_binds_differently(
         self, restore_data_context, widened_iceberg_table, predicate
@@ -4407,7 +4416,8 @@ class TestIcebergDatasourceV2:
 
         PyIceberg turns ``i < 2**40`` on an ``int`` into always-true, which keeps
         the null row, keeps the old file's null row for ``w != 2**40``, and has
-        no literal for NaN or for ``0.0`` on an ``int``.
+        no literal for NaN or for ``0.0`` on an ``int``. An alias on the filter
+        or on its column changes none of this.
         """
         identifier, full_table = widened_iceberg_table
         restore_data_context.use_datasource_v2 = True
