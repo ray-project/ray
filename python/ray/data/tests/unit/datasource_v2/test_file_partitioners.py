@@ -1,3 +1,4 @@
+import sys
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -9,12 +10,13 @@ from ray.data._internal.datasource_v2.common.round_robin_partitioner import (
     RoundRobinPartitioner,
 )
 from ray.data._internal.datasource_v2.common.size_estimators import (
-    SamplingInMemorySizeEstimator,
+    OnDiskSizeEstimator,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_CHUNK_METADATA_COLUMN_NAME,
     FILE_SIZE_COLUMN_NAME,
     PATH_COLUMN_NAME,
+    FileManifest,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     PartitionHints,
@@ -22,6 +24,7 @@ from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
 from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
     InMemorySizeEstimator,
 )
+from ray.data._internal.util import MiB
 from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitioner
 
 
@@ -86,44 +89,73 @@ def test_round_robin_partitioner_produces_correct_partitions(
     assert partitions == expected_partitions
 
 
-class _FileSizeEstimator(InMemorySizeEstimator):
-    def estimate_in_memory_sizes(self, manifest) -> np.ndarray:
-        return manifest.file_sizes
+def test_unknown_file_sizes_emit_during_listing():
+    # With 200 buckets, the 201st 64 MiB estimate fills the first 128 MiB bucket.
+    def listing():
+        yield FileManifest.construct_manifest(
+            paths=[str(i) for i in range(201)],
+            sizes=[None] * 201,
+            chunk_metadatas=[None] * 201,
+        ).as_block()
+        raise AssertionError("Expected a partition before listing continued")
+
+    partitioner = RoundRobinPartitioner(
+        OnDiskSizeEstimator(),
+        hints=PartitionHints(
+            min_bucket_size=MiB, max_bucket_size=128 * MiB, num_buckets=200
+        ),
+    )
+    outputs = iter(partition_files(listing(), MagicMock(), partitioner))
+    first = FileManifest(next(outputs))
+    assert first.paths.tolist() == ["0", "200"]
 
 
 @pytest.mark.parametrize(
-    "estimator",
-    # The sampling estimator can't sample a file of unknown size, so it gives
-    # each one a ``NaN`` estimate without opening any file.
-    [_FileSizeEstimator(), SamplingInMemorySizeEstimator(reader=MagicMock())],
-    ids=["file_size", "sampling"],
-)
-def test_round_robin_partitioner_with_no_size_estimates(estimator):
-    # This tests the case where we don't have size estimates. This can happen if you use
-    # HTTPFileSystem.
-    input_table = pa.Table.from_pydict(
-        {
-            PATH_COLUMN_NAME: ["path0", "path1", "path2"],
-            FILE_SIZE_COLUMN_NAME: pa.array([None, None, None], type=pa.int64()),
-            FILE_CHUNK_METADATA_COLUMN_NAME: [None, None, None],
-        }
-    )
-
-    outputs = partition_files(
-        iter([input_table]),
-        MagicMock(),
-        partitioner=RoundRobinPartitioner(
-            in_memory_size_estimator=estimator,
-            hints=PartitionHints(min_bucket_size=1, max_bucket_size=1, num_buckets=2),
+    "user_estimate, target, expected_groups",
+    [
+        pytest.param(None, 7, [["a", "b", "c"]], id="datasource_default"),
+        pytest.param(3.5, 7, [["a", "b"], ["c"]], id="fractional_override"),
+        pytest.param(sys.maxsize - 1, sys.maxsize, [["a", "b"], ["c"]], id="large_int"),
+        pytest.param(
+            np.int64(sys.maxsize - 1),
+            sys.maxsize,
+            [["a", "b"], ["c"]],
+            id="large_numpy_int",
         ),
+    ],
+)
+def test_unknown_file_size_estimate_precedence(user_estimate, target, expected_groups):
+    manifest = FileManifest.construct_manifest(
+        paths=["a", "b", "c"], sizes=[None] * 3, chunk_metadatas=[None] * 3
     )
-    partitions = [output[PATH_COLUMN_NAME].to_pylist() for output in outputs]
+    partitioner = RoundRobinPartitioner(
+        OnDiskSizeEstimator(),
+        hints=PartitionHints(
+            min_bucket_size=1,
+            max_bucket_size=target,
+            num_buckets=1,
+            unknown_file_size_estimate_bytes=user_estimate,
+        ),
+        default_unknown_file_size_bytes=np.int64(2),
+    )
+    outputs = partition_files([manifest.as_block()], MagicMock(), partitioner)
+    assert [FileManifest(block).paths.tolist() for block in outputs] == expected_groups
 
-    # If in-memory size estimates aren't available, the partitioner should round-robin
-    # the paths across the buckets, disregarding the bucket size limits.
-    assert len(partitions) == 2
-    assert partitions[0] == ["path0", "path2"]
-    assert partitions[1] == ["path1"]
+
+@pytest.mark.parametrize(
+    "invalid", [0, -1, float("nan")], ids=["zero", "negative", "nan"]
+)
+def test_invalid_unknown_file_size_estimate(invalid):
+    hints = PartitionHints(1, 8, 1, unknown_file_size_estimate_bytes=invalid)
+    with pytest.raises(ValueError, match=f"must be positive, got {invalid!r}"):
+        RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
+
+
+@pytest.mark.parametrize("text", ["4", b"4"], ids=["str", "bytes"])
+def test_unknown_file_size_estimate_rejects_text(text):
+    hints = PartitionHints(1, 8, 1, unknown_file_size_estimate_bytes=text)
+    with pytest.raises(TypeError, match=type(text).__name__):
+        RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
 
 
 def test_weighted_round_robin_partitioner_can_emit_before_overflow():
@@ -146,6 +178,4 @@ def test_weighted_round_robin_partitioner_can_emit_before_overflow():
 
 
 if __name__ == "__main__":
-    import sys
-
     sys.exit(pytest.main(["-v", __file__]))

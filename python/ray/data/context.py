@@ -9,6 +9,8 @@ import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, Union
 
+import numpy as np
+
 from ray._common.utils import env_bool, env_float, env_integer
 from ray._private.worker import global_worker
 from ray.data._internal.logging import update_dataset_logger_for_worker
@@ -723,6 +725,10 @@ class DataContext:
         target_min_block_size: Ray Data avoids creating blocks smaller than this
             size in bytes on read. This takes precedence over
             ``read_op_min_num_blocks``.
+        unknown_file_size_estimate_bytes: Estimated decoded bytes per file when
+            a V2 round-robin reader has no size estimate. Set a positive number
+            of bytes to override the datasource default. ``None`` uses that default
+            (64 MiB unless the datasource specifies its own).
         streaming_read_buffer_size: Buffer size when doing streaming reads from local or
             remote storage.
         enable_pandas_block: Whether pandas block format is enabled.
@@ -1337,6 +1343,7 @@ class DataContext:
     object_store_memory_pressure_fraction: Optional[
         float
     ] = DEFAULT_OBJECT_STORE_MEMORY_PRESSURE_FRACTION
+    unknown_file_size_estimate_bytes: Optional[float | np.integer | np.floating] = None
 
     def __post_init__(self):
         # The additonal ray remote args that should be added to

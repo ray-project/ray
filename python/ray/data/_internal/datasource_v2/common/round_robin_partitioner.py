@@ -1,5 +1,7 @@
 import logging
 
+import numpy as np
+
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     FilePartitioner,
@@ -8,9 +10,14 @@ from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
 from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
     InMemorySizeEstimator,
 )
+from ray.data._internal.util import MiB, NumBytes
 from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitioner
 
 logger = logging.getLogger(__name__)
+
+# Assumed decoded size when an estimate is missing. Two such files fill a
+# bucket at the default 128 MiB target block size.
+_DEFAULT_UNKNOWN_FILE_SIZE_BYTES: NumBytes = 64 * MiB
 
 
 class RoundRobinPartitioner(FilePartitioner):
@@ -30,9 +37,12 @@ class RoundRobinPartitioner(FilePartitioner):
               the bucket, and move to the next bucket.
         3. Yield any remaining paths in the buckets as blocks.
 
-    This algorithm ensures that each block contains [min_bucket_size, max_bucket_size]
-    worth of files.  It's a deterministic algorithm, but it doesn't maintain the order
-    of the input paths.
+    An individual file can exceed the maximum, and a final bucket can be
+    smaller than the minimum. Multiple buckets can reorder the input files.
+
+    When a decoded size estimate is missing, use the datasource's
+    ``default_unknown_file_size_bytes`` (64 MiB by default). An explicit
+    ``DataContext.unknown_file_size_estimate_bytes`` takes precedence.
     """
 
     def __init__(
@@ -40,8 +50,23 @@ class RoundRobinPartitioner(FilePartitioner):
         in_memory_size_estimator: InMemorySizeEstimator,
         *,
         hints: PartitionHints,
+        default_unknown_file_size_bytes: float
+        | np.integer
+        | np.floating = _DEFAULT_UNKNOWN_FILE_SIZE_BYTES,
     ):
         self._in_memory_size_estimator = in_memory_size_estimator
+        fallback = hints.unknown_file_size_estimate_bytes
+        if fallback is None:
+            fallback = default_unknown_file_size_bytes
+        if isinstance(fallback, (np.integer, np.floating)):
+            # Use native scalars so bucket totals don't overflow the NumPy dtype.
+            fallback = fallback.item()
+        if not (fallback > 0):
+            raise ValueError(
+                "The size estimate for files without a size must be positive, "
+                f"got {fallback!r}"
+            )
+        self._unknown_file_size_estimate_bytes = fallback
         self._partitioner = WeightedRoundRobinPartitioner(
             min_bucket_size=hints.min_bucket_size,
             max_bucket_size=hints.max_bucket_size,
@@ -68,13 +93,11 @@ class RoundRobinPartitioner(FilePartitioner):
             input_manifest.file_chunk_metadatas,
             in_memory_size_estimates,
         ):
-            # A file of unknown size has a ``NaN`` (or ``None``) estimate.
-            # Passing ``None`` spreads such files across buckets instead of
-            # counting them as zero bytes, which would pile them all into one
-            # read task. ``x != x`` is true only for ``NaN``.
+            # A missing estimate is None or NaN (x != x). Use the fallback
+            # weight so these files fill buckets while keeping their listed sizes.
             self._partitioner.add_item(
                 (file_path, file_size, file_chunk_metadata),
-                None
+                self._unknown_file_size_estimate_bytes
                 if in_memory_size_estimate is None
                 or in_memory_size_estimate != in_memory_size_estimate
                 else in_memory_size_estimate,

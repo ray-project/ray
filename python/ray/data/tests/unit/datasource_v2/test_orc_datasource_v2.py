@@ -136,6 +136,30 @@ def test_resolve_partitioning_and_reuse_generic_file_components(tmp_path, root_f
     assert partitioner.next_partition().paths.tolist() == sample.paths.tolist()
 
 
+def test_partition_unknown_size_orc_files_preserves_order(restore_data_context):
+    restore_data_context.execution_options.preserve_order = True
+    paths = ["a.orc", "b.orc", "c.orc"]
+    partitioner = OrcDatasourceV2(paths).get_file_partitioner(
+        hints=PartitionHints(
+            min_bucket_size=1,
+            max_bucket_size=8,
+            num_buckets=2,
+            unknown_file_size_estimate_bytes=4,
+        )
+    )
+    assert partitioner is not None
+    partitioner.add_input(
+        FileManifest.construct_manifest(
+            paths=paths, sizes=[None] * 3, chunk_metadatas=[None] * 3
+        )
+    )
+    partitioner.finalize()
+    ordered_paths = []
+    while partitioner.has_partition():
+        ordered_paths.extend(partitioner.next_partition().paths.tolist())
+    assert ordered_paths == paths
+
+
 def test_list_and_read_orc_files_with_partition_columns(tmp_path):
     from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
 

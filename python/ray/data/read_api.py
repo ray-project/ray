@@ -740,6 +740,7 @@ def _read_datasource_v2(
             min_bucket_size=min_bucket_size,
             max_bucket_size=max_bucket_size,
             num_buckets=num_buckets,
+            unknown_file_size_estimate_bytes=ctx.unknown_file_size_estimate_bytes,
         )
     )
 

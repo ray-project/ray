@@ -1,5 +1,8 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 
@@ -18,11 +21,14 @@ class PartitionHints:
             ``DataContext.target_max_block_size`` (``sys.maxsize`` when unset).
         num_buckets: Target read-unit count: ``override_num_blocks`` when the
             user set it, else ``DataContext.read_op_min_num_blocks``.
+        unknown_file_size_estimate_bytes: User override for the decoded size
+            of a file without an estimate. ``None`` uses the datasource default.
     """
 
     min_bucket_size: int
     max_bucket_size: int
     num_buckets: int
+    unknown_file_size_estimate_bytes: Optional[float | np.integer | np.floating] = None
 
 
 class FilePartitioner(ABC):
