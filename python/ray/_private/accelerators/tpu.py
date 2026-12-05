@@ -1,13 +1,9 @@
 import errno
 import glob
-import importlib.util
 import itertools
-import json
 import logging
-import math
 import os
 import re
-import sys
 import time
 from functools import lru_cache
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -77,7 +73,6 @@ TPU_PROCESS_PORT_ENV_VAR = "TPU_PROCESS_PORT"
 DEFAULT_TPU_PROCESS_PORT = "8471"
 TPU_WORKER_HOSTNAMES_ENV_VAR = "TPU_WORKER_HOSTNAMES"
 TPU_WORKER_ID_ENV_VAR = "TPU_WORKER_ID"
-TPU_CHIP_COORDINATES_ENV_VAR = "TPU_CHIP_COORDINATES"
 
 # By default TPU VMs come with 4 chips per host and 2 tensorcores per chip.
 # For more details: https://cloud.google.com/tpu/docs/system-architecture-tpu-vm
@@ -423,157 +418,63 @@ def _get_physical_worker_id_from_coords(
     return _linear_index(worker_pos, worker_dims)
 
 
-def _parse_tpu_chip_coordinates_env(raw: str) -> List[List[int]]:
-    """Parse chip coordinates from a JSON list or semicolon-delimited string."""
-    raw = raw.strip()
-    if not raw:
-        return []
-    if raw.startswith("["):
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as e:
-            raise ValueError(
-                f"Invalid {TPU_CHIP_COORDINATES_ENV_VAR} JSON: {raw!r}"
-            ) from e
-        if not isinstance(parsed, list) or not all(
-            isinstance(c, list) and len(c) in (2, 3) and all(type(v) is int for v in c)
-            for c in parsed
-        ):
-            raise ValueError(f"Invalid {TPU_CHIP_COORDINATES_ENV_VAR} JSON: {raw!r}")
-        return [list(c) + [0] if len(c) == 2 else list(c) for c in parsed]
-    coords: List[List[int]] = []
-    for entry in raw.split(";"):
-        entry = entry.strip()
-        if not entry:
-            continue
-        parts = [int(p.strip()) for p in entry.split(",")]
-        if len(parts) not in (2, 3):
-            raise ValueError(f"Invalid chip coordinate entry: {entry!r}")
-        if len(parts) == 2:
-            parts.append(0)
-        coords.append(parts)
-    return coords
+def _configure_libtpu_slicebuilder_init_args(raw_args: str) -> str:
+    """Default SliceBuilder to insecure gRPC on GKE/GCE unless overridden."""
+    flags = raw_args.split()
+    if any("slicebuilder_use_insecure_grpc" in flag for flag in flags):
+        return " ".join(flags)
+    flags.append("--slicebuilder_use_insecure_grpc=true")
+    for idx, flag in enumerate(flags):
+        if flag.startswith(("--undefok=", "-undefok=")):
+            items = [x for x in flag.split("=", 1)[1].split(",") if x]
+            if "slicebuilder_use_insecure_grpc" not in items:
+                items.append("slicebuilder_use_insecure_grpc")
+            flags[idx] = f"--undefok={','.join(items)}"
+            return " ".join(flags)
+    flags.append("--undefok=slicebuilder_use_insecure_grpc")
+    return " ".join(flags)
 
 
-def _compute_tpu_chip_coordinates_from_topology(
-    topology: str,
-    worker_id: int,
-    num_hosts: int,
-) -> List[List[int]]:
-    """Compute local [x, y, z] chip coordinates from topology and worker_id
-    without opening any TPU VFIO device.
-    """
-    if num_hosts < 1:
-        raise ValueError(f"num_hosts must be >= 1, got {num_hosts}.")
-    chip_dims = _parse_topology_dims(topology)
-    if len(chip_dims) not in (2, 3) or any(d <= 0 for d in chip_dims):
-        raise ValueError(f"Invalid TPU topology '{topology}'.")
-    if num_hosts == 1:
-        block_dims = chip_dims
-        origin = tuple(0 for _ in chip_dims)
-    else:
-        worker_dims = _get_worker_dims_for_topology(topology)
-        total_workers = math.prod(worker_dims)
-        if num_hosts != total_workers:
-            raise ValueError(
-                f"num_hosts ({num_hosts}) does not match topology '{topology}' "
-                f"with {total_workers} workers."
-            )
-        if not (0 <= worker_id < total_workers):
-            raise ValueError(
-                f"Worker ID {worker_id} is out of bounds for topology "
-                f"'{topology}' with {total_workers} workers."
-            )
-        worker_pos = []
-        remainder = worker_id
-        for dim in worker_dims:
-            remainder, pos = divmod(remainder, dim)
-            worker_pos.append(pos)
-        block_dims = tuple(c // w for c, w in zip(chip_dims, worker_dims))
-        origin = tuple(pos * blk for pos, blk in zip(worker_pos, block_dims))
-
-    ranges = [range(o, o + b) for o, b in zip(origin, block_dims)]
-    coords = []
-    for pt in itertools.product(*ranges):
-        coord = list(pt)
-        if len(coord) == 2:
-            coord.append(0)
-        coords.append(coord)
-    return coords
-
-
-def _query_tpu_chip_coordinates_from_torch_tpu() -> Optional[List[List[int]]]:
-    """Query local TPU chip coordinates via torch_tpu if available.
-
-    Checks module availability without importing first so that
-    ``wait_for_tpu_vfio_ready()`` runs before importing ``torch_tpu``
-    (which may eagerly initialize the TPU runtime and open VFIO devices).
-    """
-    if "torch_tpu" in sys.modules:
-        if sys.modules["torch_tpu"] is None:
-            return None
-    elif importlib.util.find_spec("torch_tpu") is None:
-        return None
-
-    wait_for_tpu_vfio_ready()
+def _query_tpu_chip_coordinates_from_libtpu() -> Optional[List[List[int]]]:
+    """Query local TPU chip coordinates via ``libtpu.sdk`` if available."""
     try:
-        import torch_tpu  # type: ignore[import-not-found]
+        import libtpu  # type: ignore[import-not-found]
+        from libtpu import sdk  # type: ignore[import-not-found]
     except ImportError:
         return None
 
-    tpu_module = getattr(torch_tpu, "tpu", None)
-    getter = (
-        getattr(tpu_module, "get_chip_coordinates", None)
-        if tpu_module is not None
-        else None
-    )
-    if getter is None:
-        getter = getattr(torch_tpu, "get_chip_coordinates", None)
+    slice_mod = getattr(sdk, "slice", None)
+    getter = getattr(slice_mod, "get_chip_coordinates", None)
     if getter is None:
         return None
 
-    raw_coords = getter()
-    return [[int(v) for v in c] for c in raw_coords] if raw_coords else None
+    if hasattr(libtpu, "configure_library_path"):
+        libtpu.configure_library_path()
+    wait_for_tpu_vfio_ready()
+    prev_init_args = os.environ.get("LIBTPU_INIT_ARGS")
+    os.environ["LIBTPU_INIT_ARGS"] = _configure_libtpu_slicebuilder_init_args(
+        prev_init_args or ""
+    )
+    try:
+        raw_coords = getter()
+    finally:
+        if prev_init_args is None:
+            os.environ.pop("LIBTPU_INIT_ARGS", None)
+        else:
+            os.environ["LIBTPU_INIT_ARGS"] = prev_init_args
+    return [[int(v) for v in c.coordinates()] for c in raw_coords] or None
 
 
 def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
-    """Return one [x, y, z] coordinate list per local TPU chip.
-
-    Discovery order:
-    1. Explicit ``TPU_CHIP_COORDINATES`` environment variable (zero VFIO).
-    2. Single-host topology math when ``num_hosts == 1`` (zero VFIO).
-    3. JAX PJRT hardware coordinate discovery when JAX is installed
-       (waits for VFIO readiness first).
-    4. Zero-VFIO topology-math fallback from GKE/GCE TPU metadata
-       (``TPU_TOPOLOGY`` and ``TPU_WORKER_ID``). Intentionally preferred over
-       importing ``torch_tpu`` to avoid eagerly opening VFIO devices; logs a
-       warning because it assumes ``TPU_WORKER_ID`` matches physical mesh order.
-    5. ``torch_tpu`` coordinate discovery when topology metadata is unavailable
-       (waits for VFIO readiness before importing ``torch_tpu``).
+    """Return one coordinate list per local TPU chip on a multi-host slice.
 
     On a multi-host slice ``TPU_WORKER_HOSTNAMES`` must list all ``num_hosts``
-    hosts so that PJRT reports slice-wide rather than host-local coordinates.
+    hosts so that PJRT and ``libtpu.sdk`` report slice-wide rather than
+    host-local coordinates.
     """
     if num_hosts < 1:
         raise ValueError(f"num_hosts must be >= 1, got {num_hosts}.")
-
-    # 1. Explicit coordinate metadata (zero VFIO).
-    env_coords = os.environ.get(TPU_CHIP_COORDINATES_ENV_VAR)
-    if env_coords:
-        parsed = _parse_tpu_chip_coordinates_env(env_coords)
-        if parsed:
-            return parsed
-
-    # 2. Single-host slice (zero VFIO, no JAX/torch_tpu needed).
     if num_hosts == 1:
-        topology = TPUAcceleratorManager.get_current_node_tpu_topology()
-        if topology:
-            try:
-                return _compute_tpu_chip_coordinates_from_topology(
-                    topology, worker_id=0, num_hosts=1
-                )
-            except ValueError:
-                pass
         return [[0, 0, 0]]
 
     resolved_hosts = [
@@ -590,7 +491,6 @@ def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
             f"{len(resolved_hosts)}."
         )
 
-    # 3. JAX PJRT hardware coordinate discovery (if JAX is installed).
     try:
         import jax  # type: ignore[import-untyped]
     except ImportError:
@@ -600,42 +500,19 @@ def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
         wait_for_tpu_vfio_ready()
         return [[int(v) for v in d.coords] for d in jax.local_devices(backend="tpu")]
 
-    # 4. Zero-VFIO topology-math fallback from GKE/GCE TPU metadata.
-    # Intentionally preferred over importing torch_tpu because importing
-    # torch_tpu can eagerly initialize the TPU runtime and open VFIO devices.
-    topology = TPUAcceleratorManager.get_current_node_tpu_topology()
-    worker_id = TPUAcceleratorManager.get_current_node_tpu_worker_id()
-    if topology is not None and worker_id is not None:
-        try:
-            coords = _compute_tpu_chip_coordinates_from_topology(
-                topology, worker_id=worker_id, num_hosts=num_hosts
-            )
-            logger.warning(
-                "JAX is not installed; deriving TPU chip coordinates from "
-                "topology metadata (topology=%s, worker_id=%d) without opening "
-                "VFIO devices. This assumes TPU_WORKER_ID matches physical "
-                "mesh order; set %s to override.",
-                topology,
-                worker_id,
-                TPU_CHIP_COORDINATES_ENV_VAR,
-            )
-            return coords
-        except ValueError as e:
-            logger.debug(
-                "Topology-math fallback failed for topology=%s worker_id=%s: %s",
-                topology,
-                worker_id,
-                e,
-            )
-
-    # 5. torch_tpu coordinate discovery fallback (when metadata is unavailable).
-    torch_tpu_coords = _query_tpu_chip_coordinates_from_torch_tpu()
-    if torch_tpu_coords:
-        return torch_tpu_coords
+    try:
+        libtpu_coords = _query_tpu_chip_coordinates_from_libtpu()
+    except RuntimeError as e:
+        raise RuntimeError(
+            f"Unable to discover TPU chip coordinates via libtpu.sdk ({e}). "
+            "Install jax[tpu] or upgrade libtpu on all TPU worker nodes."
+        ) from e
+    if libtpu_coords:
+        return libtpu_coords
 
     raise RuntimeError(
-        "Unable to discover TPU chip coordinates: neither JAX, torch_tpu, "
-        "nor TPU topology metadata (TPU_TOPOLOGY and TPU_WORKER_ID) is available."
+        "Unable to discover TPU chip coordinates: neither JAX nor libtpu.sdk "
+        "is installed on all TPU worker nodes."
     )
 
 

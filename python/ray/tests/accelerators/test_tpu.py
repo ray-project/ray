@@ -1251,7 +1251,6 @@ def test_get_physical_worker_id_out_of_bounds(coords, parent_topology):
 def test_query_local_tpu_chip_coordinates(monkeypatch):
     """Returns one coordinate list per local JAX TPU device and waits for VFIO."""
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")
-    monkeypatch.delenv(tpu.TPU_CHIP_COORDINATES_ENV_VAR, raising=False)
     devices = [mock.MagicMock(coords=(2, 0, 0)), mock.MagicMock(coords=(3, 0, 0))]
     monkeypatch.setitem(
         sys.modules, "jax", mock.MagicMock(local_devices=lambda backend: devices)
@@ -1265,222 +1264,183 @@ def test_query_local_tpu_chip_coordinates(monkeypatch):
 
 
 def test_query_local_tpu_chip_coordinates_single_host_no_jax_no_vfio(monkeypatch):
-    """Single-host slices avoid importing JAX and avoid opening VFIO."""
-    monkeypatch.delenv(tpu.TPU_CHIP_COORDINATES_ENV_VAR, raising=False)
+    """Single-host slices return [[0, 0, 0]] without importing JAX/libtpu or VFIO."""
     monkeypatch.setitem(sys.modules, "jax", None)
-    monkeypatch.setitem(sys.modules, "torch_tpu", None)
+    monkeypatch.setitem(sys.modules, "libtpu", None)
     monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, "2x2")
     with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
         coords = tpu._query_local_tpu_chip_coordinates(num_hosts=1)
-        assert coords == [[0, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0]]
+        assert coords == [[0, 0, 0]]
         assert tpu._get_physical_worker_id_from_coords(coords, "2x2") == 0
         mock_vfio_wait.assert_not_called()
 
-    monkeypatch.delenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, raising=False)
-    with (
-        patch.object(
-            TPUAcceleratorManager, "get_current_node_tpu_topology", return_value=None
+
+@pytest.mark.parametrize(
+    "raw_args, expected",
+    [
+        (
+            "",
+            "--slicebuilder_use_insecure_grpc=true "
+            "--undefok=slicebuilder_use_insecure_grpc",
         ),
-        patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait,
-    ):
-        assert tpu._query_local_tpu_chip_coordinates(num_hosts=1) == [[0, 0, 0]]
-        mock_vfio_wait.assert_not_called()
-
-    # Malformed single-host topology falls back to [[0, 0, 0]].
-    for bad_topology in ("0x0", "4"):
-        monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, bad_topology)
-        with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
-            assert tpu._query_local_tpu_chip_coordinates(num_hosts=1) == [[0, 0, 0]]
-            mock_vfio_wait.assert_not_called()
+        (
+            "--xla_tpu_enable_async_collective_fusion=true",
+            "--xla_tpu_enable_async_collective_fusion=true "
+            "--slicebuilder_use_insecure_grpc=true "
+            "--undefok=slicebuilder_use_insecure_grpc",
+        ),
+        (
+            "--undefok=foo,bar",
+            "--undefok=foo,bar,slicebuilder_use_insecure_grpc "
+            "--slicebuilder_use_insecure_grpc=true",
+        ),
+        (
+            "-undefok=foo",
+            "--undefok=foo,slicebuilder_use_insecure_grpc "
+            "--slicebuilder_use_insecure_grpc=true",
+        ),
+        (
+            "--slicebuilder_use_insecure_grpc=false --other=1",
+            "--slicebuilder_use_insecure_grpc=false --other=1",
+        ),
+    ],
+)
+def test_configure_libtpu_slicebuilder_init_args(raw_args, expected):
+    """Defaults SliceBuilder to insecure gRPC and merges --undefok unless overridden."""
+    assert tpu._configure_libtpu_slicebuilder_init_args(raw_args) == expected
 
 
 @pytest.mark.parametrize(
-    "raw_env, num_hosts, expected",
+    "raw_coords, parent_topology, expected_coords, expected_worker_id",
     [
-        ("[[2, 0, 0], [3, 0, 0]]", 4, [[2, 0, 0], [3, 0, 0]]),
-        ("[[2, 0], [3, 0]]", 4, [[2, 0, 0], [3, 0, 0]]),
-        ("0,2,0;1,2,0", 4, [[0, 2, 0], [1, 2, 0]]),
-        ("0,2;1,2", 4, [[0, 2, 0], [1, 2, 0]]),
-        ("[[0, 0, 0]]", 1, [[0, 0, 0]]),
+        ([(2, 0), (3, 0)], "4x4", [[2, 0], [3, 0]], 1),
+        ([(0, 0, 1), (1, 0, 1)], "2x2x2", [[0, 0, 1], [1, 0, 1]], 1),
     ],
 )
-def test_query_local_tpu_chip_coordinates_env_override(
-    monkeypatch, raw_env, num_hosts, expected
+def test_query_local_tpu_chip_coordinates_libtpu_sdk(
+    monkeypatch, raw_coords, parent_topology, expected_coords, expected_worker_id
 ):
-    """Explicit TPU_CHIP_COORDINATES avoids JAX and VFIO for single and multi-host."""
-    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")
-    monkeypatch.setenv(tpu.TPU_CHIP_COORDINATES_ENV_VAR, raw_env)
+    """Queries libtpu.sdk.slice.get_chip_coordinates for 2D/3D coords, configures
+    and restores LIBTPU_INIT_ARGS, and waits for VFIO even when topology and
+    worker-ID env vars are set."""
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
+    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, parent_topology)
+    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, "0")
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
     monkeypatch.setitem(sys.modules, "jax", None)
-    with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
-        assert tpu._query_local_tpu_chip_coordinates(num_hosts=num_hosts) == expected
-        mock_vfio_wait.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "bad_raw",
-    [
-        "[not valid json",
-        "[[true, false, false]]",
-        "[[0]]",
-        "[[0, 1, 2, 3]]",
-        "0",
-        "0,1,2,3",
-        "0,a,0",
-    ],
-)
-def test_parse_tpu_chip_coordinates_env_invalid(bad_raw):
-    """Invalid TPU_CHIP_COORDINATES formats raise ValueError."""
-    with pytest.raises(ValueError):
-        tpu._parse_tpu_chip_coordinates_env(bad_raw)
-
-
-@pytest.mark.parametrize(
-    "topology, worker_id, num_hosts",
-    [
-        ("4x4", 0, 0),
-        ("0x0", 0, 1),
-        ("-2x2", 0, 1),
-        ("4", 0, 1),
-        ("4x4", 4, 4),
-        ("4x4", -1, 4),
-        ("4x4", 0, 8),
-    ],
-)
-def test_compute_tpu_chip_coordinates_from_topology_invalid(
-    topology, worker_id, num_hosts
-):
-    """Invalid topology, worker_id, or num_hosts mismatch raises ValueError."""
-    with pytest.raises(ValueError):
-        tpu._compute_tpu_chip_coordinates_from_topology(
-            topology, worker_id=worker_id, num_hosts=num_hosts
-        )
-
-
-def test_query_local_tpu_chip_coordinates_torch_tpu_fallback(monkeypatch):
-    """Falls back to torch_tpu when JAX and topology metadata are absent,
-    waiting for VFIO before importing torch_tpu and returning pure ints."""
-    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")
-    monkeypatch.delenv(tpu.TPU_CHIP_COORDINATES_ENV_VAR, raising=False)
-    monkeypatch.delenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, raising=False)
-    monkeypatch.delenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, raising=False)
-    monkeypatch.setitem(sys.modules, "jax", None)
-    monkeypatch.delitem(sys.modules, "torch_tpu", raising=False)
 
     events = []
+    observed_init_args = []
 
-    class _IntLike:
-        def __init__(self, v):
-            self._v = v
+    class _FakeCoord:
+        def __init__(self, values):
+            self._values = values
 
-        def __int__(self):
-            return self._v
+        def coordinates(self):
+            return self._values
 
-    fake_torch_tpu = mock.MagicMock()
-    fake_torch_tpu.tpu.get_chip_coordinates.return_value = [
-        (_IntLike(0), _IntLike(2), _IntLike(0)),
-        (_IntLike(1), _IntLike(2), _IntLike(0)),
-    ]
+    def _fake_get_chip_coordinates():
+        events.append("get_chip_coordinates")
+        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
+        return [_FakeCoord(c) for c in raw_coords]
 
-    real_import = __import__
-
-    def _tracking_import(name, *args, **kwargs):
-        if name == "torch_tpu":
-            events.append("import_torch_tpu")
-            return fake_torch_tpu
-        return real_import(name, *args, **kwargs)
-
-    with (
-        patch.object(
-            TPUAcceleratorManager, "get_current_node_tpu_topology", return_value=None
-        ),
-        patch.object(
-            TPUAcceleratorManager, "get_current_node_tpu_worker_id", return_value=None
-        ),
-        patch.object(tpu.importlib.util, "find_spec", return_value=mock.MagicMock()),
-        patch.object(
-            tpu,
-            "wait_for_tpu_vfio_ready",
-            side_effect=lambda: events.append("wait_vfio"),
-        ),
-        patch("builtins.__import__", side_effect=_tracking_import),
-    ):
-        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=4)
-        assert coords == [[0, 2, 0], [1, 2, 0]]
-        assert all(type(v) is int for c in coords for v in c)
-        assert events == ["wait_vfio", "import_torch_tpu"]
-
-
-@pytest.mark.parametrize(
-    "topology, num_hosts, worker_id",
-    [
-        ("4x4", 4, 0),
-        ("4x4", 4, 1),
-        ("4x4", 4, 2),
-        ("4x4", 4, 3),
-        ("4x8", 8, 1),
-        ("4x8", 8, 5),
-        ("4x4x4", 16, 8),
-    ],
-)
-def test_query_local_tpu_chip_coordinates_topology_math_fallback(
-    monkeypatch, topology, num_hosts, worker_id
-):
-    """Derives chip coordinates from TPU_TOPOLOGY + TPU_WORKER_ID without JAX/VFIO."""
-    monkeypatch.setenv(
-        "TPU_WORKER_HOSTNAMES",
-        ",".join(f"10.0.0.{i + 1}" for i in range(num_hosts)),
+    fake_slice = mock.MagicMock(get_chip_coordinates=_fake_get_chip_coordinates)
+    fake_sdk = mock.MagicMock(slice=fake_slice)
+    fake_libtpu = mock.MagicMock(
+        sdk=fake_sdk,
+        configure_library_path=lambda: events.append("configure_library_path"),
     )
-    monkeypatch.delenv(tpu.TPU_CHIP_COORDINATES_ENV_VAR, raising=False)
-    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, topology)
-    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, str(worker_id))
-    monkeypatch.setitem(sys.modules, "jax", None)
-    monkeypatch.setitem(sys.modules, "torch_tpu", None)
+    monkeypatch.setitem(sys.modules, "libtpu", fake_libtpu)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", fake_sdk)
 
-    with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
-        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=num_hosts)
-        assert len(coords) == 4
-        assert tpu._get_physical_worker_id_from_coords(coords, topology) == worker_id
-        mock_vfio_wait.assert_not_called()
+    with patch.object(
+        tpu,
+        "wait_for_tpu_vfio_ready",
+        side_effect=lambda: events.append("wait_vfio"),
+    ):
+        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=2)
+
+    assert coords == expected_coords
+    assert all(type(v) is int for c in coords for v in c)
+    assert (
+        tpu._get_physical_worker_id_from_coords(coords, parent_topology)
+        == expected_worker_id
+    )
+    assert events == ["configure_library_path", "wait_vfio", "get_chip_coordinates"]
+    assert observed_init_args == [
+        "--slicebuilder_use_insecure_grpc=true "
+        "--undefok=slicebuilder_use_insecure_grpc"
+    ]
+    assert "LIBTPU_INIT_ARGS" not in os.environ
+
+
+def test_query_local_tpu_chip_coordinates_libtpu_restores_init_args_on_error(
+    monkeypatch,
+):
+    """Restores pre-existing LIBTPU_INIT_ARGS and wraps RuntimeError from libtpu.sdk."""
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--custom_flag=1")
+    monkeypatch.setitem(sys.modules, "jax", None)
+
+    observed_init_args = []
+
+    def _failing_getter():
+        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
+        raise RuntimeError("slicebuilder boom")
+
+    fake_sdk = mock.MagicMock(
+        slice=mock.MagicMock(get_chip_coordinates=_failing_getter)
+    )
+    fake_libtpu = mock.MagicMock(sdk=fake_sdk)
+    monkeypatch.setitem(sys.modules, "libtpu", fake_libtpu)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", fake_sdk)
+
+    with patch.object(tpu, "wait_for_tpu_vfio_ready"):
+        with pytest.raises(
+            RuntimeError,
+            match="Unable to discover TPU chip coordinates via libtpu.sdk",
+        ):
+            tpu._query_local_tpu_chip_coordinates(num_hosts=2)
+
+    assert observed_init_args == [
+        "--custom_flag=1 --slicebuilder_use_insecure_grpc=true "
+        "--undefok=slicebuilder_use_insecure_grpc"
+    ]
+    assert os.environ.get("LIBTPU_INIT_ARGS") == "--custom_flag=1"
 
 
 @pytest.mark.parametrize(
-    "hostnames, jax_module, match",
+    "hostnames, jax_module, libtpu_module, match",
     [
-        # Without every peer hostname, PJRT would report host-local coordinates.
+        # Without every peer hostname, PJRT/libtpu would report host-local coordinates.
         (
             "10.0.0.1",
             mock.MagicMock(local_devices=lambda backend: []),
+            None,
             "requires all worker hostnames",
         ),
-        # When JAX, torch_tpu, and topology metadata are all unavailable.
+        # When neither JAX nor libtpu.sdk is installed, even with topology/worker ID set.
         (
             "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
             None,
-            "Unable to discover TPU chip coordinates",
+            None,
+            "neither JAX nor libtpu.sdk is installed",
         ),
     ],
 )
 def test_query_local_tpu_chip_coordinates_raises(
-    monkeypatch, hostnames, jax_module, match
+    monkeypatch, hostnames, jax_module, libtpu_module, match
 ):
     """Coordinate discovery raises RuntimeError when peer hostnames are missing
-    or all coordinate backends are unavailable."""
+    or neither JAX nor libtpu.sdk is installed."""
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", hostnames)
-    monkeypatch.delenv(tpu.TPU_CHIP_COORDINATES_ENV_VAR, raising=False)
-    monkeypatch.delenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, raising=False)
-    monkeypatch.delenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, raising=False)
+    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, "4x4")
+    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, "0")
     monkeypatch.setitem(sys.modules, "jax", jax_module)
-    monkeypatch.setitem(sys.modules, "torch_tpu", None)
-    with (
-        patch.object(
-            TPUAcceleratorManager, "get_current_node_tpu_topology", return_value=None
-        ),
-        patch.object(
-            TPUAcceleratorManager, "get_current_node_tpu_worker_id", return_value=None
-        ),
-    ):
-        with pytest.raises(RuntimeError, match=match):
-            tpu._query_local_tpu_chip_coordinates(num_hosts=4)
+    monkeypatch.setitem(sys.modules, "libtpu", libtpu_module)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", None)
+    with pytest.raises(RuntimeError, match=match):
+        tpu._query_local_tpu_chip_coordinates(num_hosts=4)
 
 
 if __name__ == "__main__":
