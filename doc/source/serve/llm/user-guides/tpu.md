@@ -46,9 +46,7 @@ Topology-aware TPU placement for one Ray Serve LLM replica.
 ```
 
 :::{note}
-TPU support in Ray Serve LLM is topology-aware when you set `accelerator_config={"kind": "tpu", "topology": ...}`. Without a topology, Ray Serve LLM creates a plain placement group that defaults to per-chip `{"TPU": 1}` bundles.
-
-A placement group created without a topology also omits `ray.io/tpu-slice-name` bundle label selectors. On clusters with more than one slice, even manually configured host-sized bundles in `placement_group_config` can split across slices depending on when nodes join the cluster, and multi-host TPU collective initialization then hangs and times out.
+TPU support in Ray Serve LLM is topology-aware when you set `accelerator_config={"kind": "tpu", "topology": ...}`. Without a topology, Ray Serve LLM falls back to a regular placement group with per-chip `{"TPU": 1}` bundles.
 :::
 
 ## `SlicePlacementGroup`
@@ -56,33 +54,6 @@ A placement group created without a topology also omits `ray.io/tpu-slice-name` 
 For topology-aware TPU configs, Ray Serve LLM creates a {class}`~ray.util.tpu.SlicePlacementGroup` instead of a plain placement group. `SlicePlacementGroup` reserves a matching TPU slice, reads its `ray.io/tpu-slice-name` label, and creates the worker placement group with a per-bundle label selector that pins all bundles to that same physical slice.
 
 This makes the TPU slice an atomic scheduling unit. A replica reserves the complete slice it needs, and the placement group doesn't span unrelated slices.
-
-### Verify slice placement
-
-On a running cluster, inspect active placement groups from the Ray head node to confirm that a replica's worker bundles are pinned to one slice:
-
-```bash
-ray list placement-groups --filter "state!=REMOVED" --detail
-```
-
-When `topology` is set for a multi-host slice, each replica creates a single-bundle `TPU-<pod-type>-head` reservation group and a worker placement group in which every TPU bundle carries the same `ray.io/tpu-slice-name` selector and its host's `ray.io/tpu-worker-id` selector:
-
-```yaml
-bundles:
--   bundle_id:
-        placement_group_id: 9d44a6f12de5cc35682133dc51b601000000
-        bundle_index: 0
-    unit_resources:
-        CPU: 1.0
-        TPU: 4.0
-        accelerator_type:TPU-V6E: 0.001
-    node_id: 334c90f45be1512aef1a971eb4abf2a021a9025f26814a2f5a379702
-    label_selector:
-        ray.io/tpu-slice-name: tpu-group-1
-        ray.io/tpu-worker-id: '0'
-```
-
-If `label_selector` is `{}` on the TPU bundles, `topology` wasn't applied and the replica isn't pinned to a single slice.
 
 ## How the TPU vLLM executor uses the bundles
 
@@ -102,7 +73,7 @@ Per-chip bundles apply only to per-device backends such as vLLM-TorchTPU, which 
 
 Build the container image from a vLLM-TPU or vLLM-TorchTPU base image that matches the vLLM version your Ray release pins. See the vLLM compatibility table in {doc}`Troubleshooting <../troubleshooting>`, and update the base image tag and `RAY_VERSION` together when upgrading.
 
-Each Dockerfile installs `ray[serve]` with `grpcio-reflection` matched to the base image's `grpcio` version. Skipping `ray[llm]` preserves the base image's TPU vLLM and PyTorch or JAX packages instead of pulling PyPI CUDA wheels.
+Each Dockerfile installs `ray[serve]` and pins `grpcio-reflection` to the base image's `grpcio` version when present. Skipping `ray[llm]` preserves the base image's TPU vLLM and PyTorch or JAX packages instead of pulling PyPI CUDA wheels.
 
 ::::{tab-set}
 
@@ -122,9 +93,8 @@ USER root
 
 # Match RAY_VERSION and the base image tag using the vLLM compatibility table.
 ARG RAY_VERSION=2.60.0
-RUN pip install --no-cache-dir \
-    "ray[serve]==${RAY_VERSION}" \
-    "grpcio-reflection==$(python -c 'import grpc; print(grpc.__version__)')"
+RUN GRPC_VER=$(python -c 'import grpc; print(grpc.__version__)' 2>/dev/null || true) && \
+    pip install --no-cache-dir "ray[serve]==${RAY_VERSION}" ${GRPC_VER:+"grpcio-reflection==${GRPC_VER}"}
 
 COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 ```
@@ -148,9 +118,8 @@ USER root
 
 # Match RAY_VERSION and the base image tag using the vLLM compatibility table.
 ARG RAY_VERSION=2.60.0
-RUN pip install --no-cache-dir \
-    "ray[serve]==${RAY_VERSION}" \
-    "grpcio-reflection==$(python -c 'import grpc; print(grpc.__version__)')"
+RUN GRPC_VER=$(python -c 'import grpc; print(grpc.__version__)' 2>/dev/null || true) && \
+    pip install --no-cache-dir "ray[serve]==${RAY_VERSION}" ${GRPC_VER:+"grpcio-reflection==${GRPC_VER}"}
 
 COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 ```
