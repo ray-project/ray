@@ -183,7 +183,7 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
 
     def _fold_pending_handles(self) -> None:
         """Fetch every buffered handle in one ``ray.get`` and fold it in."""
-        pending, self._pending_handles = self._pending_handles, []
+        pending = self._pending_handles
         if not pending:
             return
         handle_refs = [
@@ -200,6 +200,7 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             self._fold_file_sizes(handle, input_index)
         # Everything the handles say is folded in; drop the blocks so the
         # driver does not pin one handle per map task through the reduce.
+        self._pending_handles = []
         for refs, input_index in pending:
             self._metrics.on_input_dequeued(refs, input_index=input_index)
             refs.destroy_if_owned()
@@ -352,6 +353,8 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
 
     def _do_shutdown(self, force: bool = False) -> None:
         super()._do_shutdown(force)
+        for refs, _ in self._pending_handles:
+            refs.destroy_if_owned()
         self._pending_handles.clear()
         self._output_queue.clear()
 
