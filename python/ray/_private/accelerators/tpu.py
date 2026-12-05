@@ -1,6 +1,5 @@
 import errno
 import glob
-import hashlib
 import itertools
 import logging
 import math
@@ -776,9 +775,10 @@ def get_tpu_resource_per_chip() -> int:
     return int(value)
 
 
-_MAX_GKE_TPU_TOPOLOGY_LEN = 63
-_MAX_GKE_TPU_TOPOLOGY_PART_LEN = 6
-_MAX_LOGGED_VALUE_PREVIEW_LEN = 64
+# Positive dimensions of at most 6 digits each. This also bounds the derived pod
+# type to 23 characters, inside the 63-character label value limit.
+_GKE_TPU_TOPOLOGY_RE = re.compile(r"[1-9][0-9]{0,5}(?:x[1-9][0-9]{0,5})+")
+_MAX_LOGGED_VALUE_LEN = 64
 
 
 def _is_valid_gke_tpu_topology(generation: str, topology: str) -> bool:
@@ -789,34 +789,19 @@ def _is_valid_gke_tpu_topology(generation: str, topology: str) -> bool:
     (e.g., tpu7x 1x1x1, v4 12x16x16).
     """
     expected_dims = _GKE_TPU_GENERATION_TOPOLOGY_DIMS.get(generation)
-    if not expected_dims or not topology or len(topology) > _MAX_GKE_TPU_TOPOLOGY_LEN:
-        return False
-    parts = topology.split("x")
-    return len(parts) == expected_dims and all(
-        1 <= len(part) <= _MAX_GKE_TPU_TOPOLOGY_PART_LEN
-        and part.isascii()
-        and part.isdigit()
-        and not part.startswith("0")
-        for part in parts
+    return (
+        _GKE_TPU_TOPOLOGY_RE.fullmatch(topology) is not None
+        and topology.count("x") + 1 == expected_dims
     )
 
 
-def _gke_tpu_log_once_key(
-    reason: str,
-    group_name: Optional[str],
-    accelerator: str = "",
-    topology: str = "",
-) -> str:
-    """Return a fixed-length, per-group log_once key for GKE TPU diagnostics."""
-    payload = f"{group_name or ''}\0{accelerator}\0{topology}".encode("utf-8")
-    digest = hashlib.sha256(payload).hexdigest()[:16]
-    return f"gke_tpu_{reason}_{digest}"
-
-
-def _truncate_for_log(value: str) -> str:
-    if len(value) <= _MAX_LOGGED_VALUE_PREVIEW_LEN:
-        return value
-    return f"{value[:_MAX_LOGGED_VALUE_PREVIEW_LEN]}... (len={len(value)})"
+def _is_positive_finite_number(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and val > 0
+    )
 
 
 def _get_str_from_mapping(mapping: Any, key: str, strip: bool = False) -> str:
@@ -838,12 +823,8 @@ def _resolve_gke_tpu_node_group(
     `cloud.google.com/gke-tpu-topology`) and GKE TPU Dynamic Slicing
     (`cloud.google.com/gke-tpu-slice-topology` on pod annotations).
     """
-    tpu_val = resources.get("TPU", 0) if isinstance(resources, dict) else 0
-    if not (
-        isinstance(tpu_val, (int, float))
-        and not isinstance(tpu_val, bool)
-        and math.isfinite(tpu_val)
-        and tpu_val > 0
+    if not isinstance(resources, dict) or not _is_positive_finite_number(
+        resources.get("TPU", 0)
     ):
         return None
 
@@ -862,9 +843,7 @@ def _resolve_gke_tpu_node_group(
     group_ctx = f" for group '{group_name}'" if group_name else ""
 
     if not accelerator or not topology:
-        if log_once(
-            _gke_tpu_log_once_key("missing_selector", group_name, accelerator, topology)
-        ):
+        if log_once(f"gke_tpu_missing_selector_{group_name}"):
             logger.error(
                 f"Pods using TPUs{group_ctx} require `{GKE_TPU_ACCELERATOR_LABEL}` "
                 f"and either `{GKE_TPU_TOPOLOGY_LABEL}` node selector/affinity or "
@@ -875,42 +854,20 @@ def _resolve_gke_tpu_node_group(
         return None
 
     generation = GKE_TPU_ACCELERATOR_TO_GENERATION.get(accelerator)
-    if not generation:
-        if log_once(
-            _gke_tpu_log_once_key("unknown_accelerator", group_name, accelerator)
-        ):
+    if not generation or not _is_valid_gke_tpu_topology(generation, topology):
+        # Truncated so an oversized annotation is neither logged nor retained in full.
+        shown = (
+            f"accelerator '{accelerator[:_MAX_LOGGED_VALUE_LEN]}', "
+            f"topology '{topology[:_MAX_LOGGED_VALUE_LEN]}'"
+        )
+        if log_once(f"gke_tpu_unsupported_{group_name}_{shown}"):
             logger.warning(
-                f"Unrecognized GKE TPU accelerator '{_truncate_for_log(accelerator)}'"
-                f"{group_ctx}; skipping default TPU labels and head resource."
-            )
-        return None
-
-    if not _is_valid_gke_tpu_topology(generation, topology):
-        if log_once(
-            _gke_tpu_log_once_key("invalid_topology", group_name, accelerator, topology)
-        ):
-            logger.warning(
-                f"Invalid GKE TPU topology '{_truncate_for_log(topology)}' for "
-                f"accelerator '{accelerator}'{group_ctx}; skipping default TPU "
+                f"Unsupported GKE TPU {shown}{group_ctx}; skipping default TPU "
                 "labels and head resource."
             )
         return None
-
-    try:
-        pod_type = infer_tpu_pod_type_from_topology(topology, generation)
-    except ValueError:
-        if log_once(
-            _gke_tpu_log_once_key("invalid_topology", group_name, accelerator, topology)
-        ):
-            logger.warning(
-                f"Invalid GKE TPU topology '{_truncate_for_log(topology)}' for "
-                f"accelerator '{accelerator}'{group_ctx}; skipping default TPU "
-                "labels and head resource."
-            )
-        return None
-    if not pod_type or len(pod_type) > _MAX_GKE_TPU_TOPOLOGY_LEN:
-        return None
-    return generation, topology, pod_type
+    pod_type = infer_tpu_pod_type_from_topology(topology, generation)
+    return (generation, topology, pod_type) if pod_type else None
 
 
 class TPUAcceleratorManager(AcceleratorManager):
@@ -1414,3 +1371,41 @@ class TPUAcceleratorManager(AcceleratorManager):
             return None
         _, _, pod_type = resolved
         return {f"TPU-{pod_type}-head": 1}
+
+    @staticmethod
+    def get_node_group_replica_metadata(
+        resources: Dict[str, Any],
+        node_selector: Dict[str, str],
+        annotations: Optional[Dict[str, str]] = None,
+        group_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Derive TPU slice domain, worker index, and worker-0 head resource
+        metadata for a GKE TPU node group.
+
+        Args:
+            resources: Base Ray resources already parsed for the node group.
+            node_selector: Required pod node labels.
+            annotations: Optional pod metadata annotations dictionary.
+            group_name: Optional node group name for diagnostics.
+
+        Returns:
+            A dictionary of TPU replica metadata keys, or None if not a GKE
+            TPU node group.
+        """
+        resolved = _resolve_gke_tpu_node_group(
+            resources, node_selector, annotations, group_name=group_name
+        )
+        if not resolved:
+            return None
+        _, _, pod_type = resolved
+        derived_head = f"TPU-{pod_type}-head"
+        head_resources = (
+            [derived_head]
+            if _is_positive_finite_number(resources.get(derived_head, 1))
+            else []
+        )
+        return {
+            "domain_label_key": ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY,
+            "worker_index_label_key": ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY,
+            "head_resources": head_resources,
+        }
