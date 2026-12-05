@@ -268,7 +268,7 @@ You can also use NIXL to retrieve the result from references created by {func}`r
 
 #### Walkthrough
 
-`TPU_SYNC` provides one-sided direct tensor transfers between Ray actors on Google Cloud TPUs using `torch_tpu` and `tpu-sync`'s `WeightSynchronizerManager`. Like NIXL, `TPU_SYNC` doesn't require creating a collective group ahead of time, and supports task-to-task transfers with `@ray.method(tensor_transport="tpu_sync")`, {func}`ray.put <ray.put>` with `ray.put(tensor, _tensor_transport="tpu_sync")`, direct {func}`ray.get <ray.get>`, and pre-allocated receive buffers with `set_target_for_ref`.
+`TPU_SYNC` provides one-sided direct tensor transfers between Ray actors on Google Cloud TPUs using `torch_tpu` and `tpu-sync`'s `WeightSynchronizerManager`. Like NIXL, `TPU_SYNC` doesn't require creating a collective group ahead of time, and supports actor-to-actor transfers with `@ray.method(tensor_transport="tpu_sync")`, {func}`ray.put <ray.put>` with `ray.put(tensor, _tensor_transport="tpu_sync")`, direct {func}`ray.get <ray.get>`, and pre-allocated receive buffers with `set_target_for_ref`.
 
 ```python
 import ray
@@ -320,7 +320,7 @@ print(ray.get(receiver.consume_into_target.remote([put_ref])))
 
 :::{note}
 * **`set_target_for_ref` in-place receive**: When receiving into caller-supplied `target_buffers` via `set_target_for_ref`, `TPU_SYNC` receives H2D DMA directly into `target_buffers` in place for tensors with at least one dimension (avoiding extra HBM staging copies).
-* **0-D scalar tensors**: Because TPU PJRT requires at least a 1-D base storage buffer for `WeightSynchronizer`, 0-D scalar TPU tensors are cloned into 1-D storage (`t.reshape(1).clone()`) when the RDT object is created and reshaped (or copied into `target_buffers`) on the receiver. Consequently, in-place modifications to a 0-D scalar tensor after task return or `ray.put` aren't visible to receivers.
+* **0-D scalar tensors**: Because TPU PJRT requires at least a 1-D base storage buffer for `WeightSynchronizer`, 0-D scalar TPU tensors are stacked into 1-D storage (`torch.stack([t])`) when the RDT object is created and reshaped (or copied into `target_buffers`) on the receiver. Consequently, in-place modifications to a 0-D scalar tensor after task return or `ray.put` aren't visible to receivers.
 * **Transfer timeouts and failure handling**: Because `tpu-sync` doesn't expose a C++ transfer cancellation API (`can_abort_transport()` is `False`), if a transfer times out (`RAY_rdt_fetch_fail_timeout_milliseconds`) or fails, Ray terminates the involved actors to prevent hung transfers or corrupted in-place buffers.
 :::
 

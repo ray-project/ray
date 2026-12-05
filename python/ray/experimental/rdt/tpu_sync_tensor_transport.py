@@ -6,8 +6,7 @@ Known limitation:
     Coordinator failure is fail-fast (no restart recovery; coordinator actor uses
     max_restarts=0). Any coordinator death or WSM communication failure raises an
     exception and fails the transfer immediately, requiring restarting the job/actors
-    using TPU_SYNC. This matches other Ray Direct Transport implementations (e.g. NIXL,
-    collective, CUDA_IPC), none of which implement reconnection or coordinator recovery.
+    using TPU_SYNC.
 """
 
 import importlib.util
@@ -197,11 +196,13 @@ def _synchronize_tpu_tensors(tensors: Sequence[Any]) -> None:
 def _prepare_tensors_for_ws(
     tensors: Sequence[Any],
 ) -> List[List[Any]]:
+    import torch
+
     grouped: List[List[Any]] = []
     cloned_scalars: List[Any] = []
     for t in tensors:
         if t.ndim == 0:
-            ws_t = t.reshape(1).clone()
+            ws_t = torch.stack([t])
             cloned_scalars.append(ws_t)
         else:
             ws_t = t
@@ -368,7 +369,6 @@ class TpuSyncTensorTransport(TensorTransportManager):
             mesh_shape=[1],
             mesh_axes=["fsdp"],
             variables=var_protos,
-            host_subgrid=[1],
         )
 
     def _acquire_slot(

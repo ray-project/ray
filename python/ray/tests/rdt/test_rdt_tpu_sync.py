@@ -264,7 +264,9 @@ class _FakeTpuSyncEnv:
                 unit: Any,
                 shards: List[str],
                 control_plane_rpc_address: str = "",
-                **kwargs,
+                mesh_shape: Optional[List[int]] = None,
+                mesh_axes: Optional[List[str]] = None,
+                variables: Optional[List[Any]] = None,
             ) -> None:
                 with env._lock:
                     env.registered_units[unit.job_name] = {
@@ -334,6 +336,7 @@ class _FakeTpuSyncEnv:
         fake_torch.zeros = lambda shape, dtype=None, device="tpu:0": _FakeTensor(
             shape=shape, dtype=dtype, device=device, value=0.0
         )
+        fake_torch.stack = lambda tensors, dim=0: tensors[0].reshape(1).clone()
 
         return {
             "tpu_sync": tpu_sync_mod,
