@@ -256,14 +256,6 @@ class NodeTypeConfig:
     def domain_label_key(self) -> Optional[str]:
         return self.effective_replica_config.domain_label_key
 
-    @property
-    def worker_index_label_key(self) -> Optional[str]:
-        return self.effective_replica_config.worker_index_label_key
-
-    @property
-    def head_resources(self) -> Tuple[str, ...]:
-        return self.effective_replica_config.head_resources
-
 
 class AutoscalingConfig:
     """AutoscalingConfig is the helper class to provide autoscaling

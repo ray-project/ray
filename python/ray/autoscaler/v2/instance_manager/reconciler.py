@@ -1875,6 +1875,7 @@ class Reconciler:
                 if pre_overrides
                 else pre_view
             )
+            assert align_view is not None
             for nt, size in replica_sizes.items():
                 rem_queued = sorted(
                     (
@@ -1891,11 +1892,7 @@ class Reconciler:
                 )
                 if not rem_queued:
                     continue
-                gap_0 = (
-                    align_view.unlabeled_backfill_gap(nt, size, extra_queued=0)
-                    if align_view is not None
-                    else 0
-                )
+                gap_0 = align_view.unlabeled_backfill_gap(nt, size, extra_queued=0)
                 total_q = len(rem_queued)
                 rem = total_q - Reconciler._align_replica_count(total_q, size, gap_0)
                 if rem > 0:
@@ -1910,7 +1907,7 @@ class Reconciler:
                         )
 
         pending_launches = [[req.instance_type, req.count] for req in to_launch]
-        if pending_launches and replica_sizes:
+        if pending_launches and align_view is not None:
             # Cap multi-worker launches by instances still occupying slots after
             # this tick's updates (including draining multi-worker replicas and
             # whole active replicas) so queued launches stay whole-replica aligned

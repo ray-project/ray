@@ -2093,5 +2093,79 @@ def test_pod_scheduling_metadata_filters_non_string_annotations():
     )
 
 
+def test_accelerator_hooks_isolate_resources_from_in_place_mutation():
+    """Mutating the resources dict inside one AcceleratorManager hook must not
+    affect subsequent managers."""
+
+    class MutatingFirstManager(AcceleratorManager):
+        @staticmethod
+        def get_resource_name() -> str:
+            return "MUT"
+
+        @staticmethod
+        def get_visible_accelerator_ids_env_var() -> str:
+            return "MUT_VISIBLE_DEVICES"
+
+        @staticmethod
+        def get_current_process_visible_accelerator_ids():
+            return None
+
+        @staticmethod
+        def get_current_node_num_accelerators() -> int:
+            return 0
+
+        @staticmethod
+        def is_initialized() -> bool:
+            return False
+
+        @staticmethod
+        def get_current_node_accelerator_type():
+            return None
+
+        @staticmethod
+        def validate_resource_request_quantity(quantity: float):
+            return (True, None)
+
+        @staticmethod
+        def set_current_process_visible_accelerator_ids(visible_tpu_devices) -> None:
+            pass
+
+        @staticmethod
+        def get_node_group_additional_resources(
+            resources, node_selector, pod_annotations, group_name=""
+        ):
+            resources.clear()
+            return {}
+
+        @staticmethod
+        def get_node_group_accelerator_labels(
+            resources, node_selector, pod_annotations, group_name=""
+        ):
+            resources.clear()
+            return {}
+
+        @staticmethod
+        def get_node_group_replica_metadata(
+            resources, node_selector, pod_annotations, group_name=""
+        ):
+            resources.clear()
+            return {}
+
+    cr = _get_ray_cr_with_tpu_v7x()
+    cr["metadata"]["namespace"] = "default"
+    with mock.patch(
+        f"{AUTOSCALING_CONFIG_MODULE_PATH}.get_all_accelerator_managers",
+        return_value=[MutatingFirstManager, tpu.TPUAcceleratorManager],
+    ):
+        derived = _derive_autoscaling_config_from_ray_cr(cr)
+
+    tpu_nt = derived["available_node_types"]["tpu-group"]
+    assert tpu_nt["resources"]["TPU"] == 4
+    assert tpu_nt["resources"]["TPU-v7x-16-head"] == 1
+    assert tpu_nt["labels"]["ray.io/tpu-topology"] == "2x2x2"
+    assert tpu_nt["replica_config"]["workers_per_replica"] == 2
+    assert tpu_nt["replica_config"]["domain_label_key"] == "ray.io/tpu-slice-name"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

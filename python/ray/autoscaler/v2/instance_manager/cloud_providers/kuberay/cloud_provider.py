@@ -107,7 +107,7 @@ class KubeRayProvider(ICloudInstanceProvider):
         self._idle_termination_policy: Optional[str] = None
 
         # Below are states that are fetched from the Kubernetes API server.
-        self._ray_cluster: Optional[Dict[str, Any]] = None
+        self._ray_cluster = None
         self._cached_instances: Optional[Dict[CloudInstanceId, CloudInstance]] = None
         self._degraded_replicas: Dict[NodeType, Dict[str, Set[CloudInstanceId]]] = {}
         self._last_pod_list_rv: Optional[str] = None

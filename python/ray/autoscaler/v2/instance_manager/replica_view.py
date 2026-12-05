@@ -54,7 +54,7 @@ ACTIVE_CID_STATUSES = (
 )
 LIVE_CID_STATUSES = BOOTING_INSTANCE_STATUSES | {Instance.RAY_RUNNING}
 _OCCUPYING_CLOUD_STATUSES = LIVE_CID_STATUSES | DRAINING_INSTANCE_STATUSES
-TEARDOWN_HISTORY_STATUSES = frozenset(
+_TEARDOWN_HISTORY_STATUSES = frozenset(
     {
         Instance.TERMINATING,
         Instance.TERMINATION_FAILED,
@@ -169,7 +169,7 @@ class MultiHostReplicaView:
         """Return True if batch `(nt, lid)` only has surplus REQUESTED slots
         leftover after filling its live claimed replica(s)."""
         key = (nt, lid)
-        claimed_rids = self.claimed_reps_by_lid.get(key)
+        claimed_rids = self.claimed_reps_by_lid.get(key, ())
         return (
             bool(claimed_rids)
             and self.requested_by_lid.get(key, 0) < size
@@ -630,5 +630,5 @@ def get_replica_key(
 def _has_teardown_history(inst: Instance) -> bool:
     """Return True if an IM record ever entered a teardown status."""
     return any(
-        h.instance_status in TEARDOWN_HISTORY_STATUSES for h in inst.status_history
+        h.instance_status in _TEARDOWN_HISTORY_STATUSES for h in inst.status_history
     )

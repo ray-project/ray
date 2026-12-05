@@ -822,52 +822,6 @@ def test_replica_config_metadata_fields_validation():
             AutoscalingConfig(configs=_make_schema_cfg(case))
 
 
-def test_node_type_config_replica_properties():
-    from ray.autoscaler.v2.instance_manager.config import (
-        NodeTypeConfig,
-        WorkerReplicaConfig,
-    )
-
-    plain = NodeTypeConfig(name="cpu", min_worker_nodes=0, max_worker_nodes=4)
-    assert plain.workers_per_replica == 1
-    assert not plain.is_multi_worker_replica
-    assert plain.domain_label_key is None
-    assert plain.worker_index_label_key is None
-    assert plain.head_resources == ()
-
-    single_host_dom = NodeTypeConfig(
-        name="tpu-single",
-        min_worker_nodes=0,
-        max_worker_nodes=4,
-        replica_config=WorkerReplicaConfig(
-            workers_per_replica=1,
-            domain_label_key="ray.io/tpu-slice-name",
-        ),
-    )
-    assert single_host_dom.workers_per_replica == 1
-    assert not single_host_dom.is_multi_worker_replica
-    assert single_host_dom.domain_label_key == "ray.io/tpu-slice-name"
-    assert single_host_dom.worker_index_label_key is None
-    assert single_host_dom.head_resources == ()
-
-    multi_host = NodeTypeConfig(
-        name="tpu-slice",
-        min_worker_nodes=0,
-        max_worker_nodes=8,
-        replica_config=WorkerReplicaConfig(
-            workers_per_replica=4,
-            domain_label_key="ray.io/tpu-slice-name",
-            worker_index_label_key="ray.io/tpu-worker-id",
-            head_resources=("TPU-v6e-16-head",),
-        ),
-    )
-    assert multi_host.workers_per_replica == 4
-    assert multi_host.is_multi_worker_replica
-    assert multi_host.domain_label_key == "ray.io/tpu-slice-name"
-    assert multi_host.worker_index_label_key == "ray.io/tpu-worker-id"
-    assert multi_host.head_resources == ("TPU-v6e-16-head",)
-
-
 def test_non_kuberay_labels_overlapping_replica_domain_key():
     """Direct non-KubeRay YAML may overlap static `labels` with
     `replica_config.domain_label_key` without failing parsing or dropping static

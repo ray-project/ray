@@ -5,6 +5,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ray.autoscaler.v2.instance_manager.config import NodeTypeConfig
+from ray.autoscaler.v2.instance_manager.replica_view import (
+    BOOTING_INSTANCE_STATUSES,
+    UNALLOCATED_INSTANCE_STATUSES,
+    MultiHostReplicaView,
+)
 from ray.autoscaler.v2.schema import (
     NodeType,
     ResourceRequestSource,
@@ -13,21 +18,31 @@ from ray.autoscaler.v2.schema import (
 from ray.core.generated.instance_manager_pb2 import Instance
 
 if TYPE_CHECKING:
-    from ray.autoscaler.v2.scheduler import ResourceDemandScheduler, SchedulingNode
+    from ray.autoscaler.v2.scheduler import SchedulingNode
+
+_IN_FLIGHT_PENDING_STATUSES = BOOTING_INSTANCE_STATUSES | frozenset(
+    {Instance.REQUESTED}
+)
+_PENDING_OR_QUEUED_STATUSES = BOOTING_INSTANCE_STATUSES | UNALLOCATED_INSTANCE_STATUSES
+
+
+def _has_cloud_instance(node: SchedulingNode) -> bool:
+    """Whether a pending node already owns a cloud instance (ALLOCATED/RAY_INSTALLING)."""
+    return node.im_instance_status in BOOTING_INSTANCE_STATUSES
+
+
+def _is_booting_pending(node: SchedulingNode) -> bool:
+    """Whether a pending node is in-flight or booting on the cloud provider."""
+    return node.im_instance_status in _IN_FLIGHT_PENDING_STATUSES
+
+
+def _is_pending_or_queued(node: SchedulingNode) -> bool:
+    """Whether a node is queued or booting prior to running Ray."""
+    return node.im_instance_status in _PENDING_OR_QUEUED_STATUSES
 
 
 def _has_head_resource(node: SchedulingNode, head_keys: Iterable[str]) -> bool:
     return any(node.total_resources.get(hk, 0) > 0 for hk in head_keys)
-
-
-@dataclass(frozen=True)
-class _ReplicaPreScan:
-    """Pre-scanned multi-worker draining and omitted-stopping summaries."""
-
-    draining_domains: Dict[NodeType, Set[str]] = field(default_factory=dict)
-    draining_prov_reps: Dict[NodeType, Set[str]] = field(default_factory=dict)
-    omitted_prov_rids: Dict[NodeType, Set[str]] = field(default_factory=dict)
-    omitted_stopping_cnt: Dict[NodeType, int] = field(default_factory=dict)
 
 
 def _assign_node_replica_slot(
@@ -57,17 +72,7 @@ def _assign_node_replica_slot(
         and rc.worker_index_label_key not in suppressed
     ):
         node.labels[rc.worker_index_label_key] = str(host_index)
-    if not rc.head_resources:
-        return
-    if host_index == 0:
-        head_res = {
-            k: float(cfg.resources[k])
-            for k in rc.head_resources
-            if cfg.resources.get(k, 0) > 0
-        }
-        if head_res:
-            node.update_total_resources(head_res)
-    else:
+    if host_index != 0:
         node.strip_resources(rc.head_resources)
 
 
@@ -86,8 +91,11 @@ class _Replica:
 def _compute_suppressed_runtime_keys(
     cfg: NodeTypeConfig, full_running_groups: Iterable[List[SchedulingNode]]
 ) -> Set[str]:
-    """Return replica label keys to stop simulating for `cfg` when at least one
-    full RAY_RUNNING replica exists and no worker across those replicas carries that key."""
+    """Suppress simulating runtime replica labels when live full replicas omit them.
+
+    Prevents pending or TO_LAUNCH nodes from advertising phantom runtime labels that
+    real workers never report (which would cause false label matches and missed launches).
+    """
     groups = list(full_running_groups)
     rc = cfg.replica_config
     if not groups or rc is None:
@@ -97,8 +105,6 @@ def _compute_suppressed_runtime_keys(
         for k in (rc.domain_label_key, rc.worker_index_label_key)
         if k and not cfg.labels.get(k)
     }
-    if not expected:
-        return set()
     return {
         k for k in expected if not any(m.labels.get(k) for grp in groups for m in grp)
     }
@@ -107,7 +113,11 @@ def _compute_suppressed_runtime_keys(
 def _slot_plan_for(
     cfg: NodeTypeConfig, members: List[SchedulingNode], add_count: int
 ) -> List[int]:
-    """Return planned host slots for placing `add_count` nodes into `members`."""
+    """Return planned host slots for placing `add_count` nodes into `members`.
+
+    Slot 0 (head) is returned last so partial replicas do not expose head resources
+    until all non-head slots are materialized.
+    """
     rc = cfg.replica_config
     assert rc is not None
     size = rc.workers_per_replica
@@ -119,27 +129,15 @@ def _slot_plan_for(
     wid_counts: Counter = Counter(
         m.labels.get(wid_key) for m in members if wid_key and m.labels.get(wid_key)
     )
-    if wid_key:
-        unindexed = sum(1 for m in members if not m.labels.get(wid_key))
-        if unindexed:
-            for cap in range(1, target_reps + 1):
-                for h in list(range(1, size)) + [0]:
-                    if unindexed <= 0:
-                        break
-                    if wid_counts[str(h)] < cap:
-                        wid_counts[str(h)] += 1
-                        unindexed -= 1
-                if unindexed <= 0:
-                    break
     if head_keys:
         existing_zero = sum(1 for m in members if _has_head_resource(m, head_keys))
-    elif wid_key:
-        existing_zero = wid_counts["0"]
     else:
-        existing_zero = len(members) // size
+        existing_zero = wid_counts["0"]
     zero_slots = min(add_count, max(0, target_heads - existing_zero))
     non_head_count = add_count - zero_slots
     non_head_slots: List[int] = []
+    # Pass 1 fills each non-head index up to `target_reps`; Pass 2 absorbs any
+    # overflow when existing members already carry duplicate worker indices.
     fallback_cap = max(wid_counts.values(), default=0) + non_head_count
     for cap in (target_reps, fallback_cap):
         for h in range(1, size):
@@ -162,8 +160,6 @@ def _assign_planned_slots(
     suppressed_runtime_keys: Optional[Set[str]] = None,
 ) -> None:
     """Assign planned replica slots and head resources across `nodes`."""
-    if not nodes:
-        return
     slots = _slot_plan_for(cfg, members, len(nodes))
     for node, h in zip(nodes, slots):
         _assign_node_replica_slot(
@@ -181,13 +177,18 @@ class _ReplicaGrouper:
 
     def __init__(
         self,
-        ctx: "ResourceDemandScheduler.ScheduleContext",
         node_type: NodeType,
         cfg: NodeTypeConfig,
         type_nodes: List[SchedulingNode],
+        *,
+        replica_view: MultiHostReplicaView,
+        draining_domains: Set[str],
+        new_pending_domain_fn: Callable[[str], str],
+        effective_idle_timeout_s: Optional[float],
         sort_key_fn: Callable[[SchedulingNode], Tuple],
     ):
-        self._ctx = ctx
+        self._new_pending_domain = new_pending_domain_fn
+        self._effective_idle_timeout_s = effective_idle_timeout_s
         self._sort_key_fn = sort_key_fn
         self.node_type = node_type
         self.cfg = cfg
@@ -200,8 +201,10 @@ class _ReplicaGrouper:
         self.type_nodes = type_nodes
         self.replicas: Dict[str, _Replica] = {}
         self.suppressed_runtime_keys: Set[str] = set()
-        self.view = ctx.get_replica_view()
-        self.draining_prov_reps = ctx.get_draining_provider_replicas(node_type)
+        self.view = replica_view
+        self.draining_prov_reps = {
+            rid for nt, rid in self.view.non_fillable_reps if nt == node_type
+        }
         self.torn_down_lids = {
             lid for nt, lid in self.view.torn_down_lids if nt == node_type
         } | {
@@ -210,9 +213,7 @@ class _ReplicaGrouper:
             if nt == node_type and (nt, rid) in self.view.non_fillable_reps
             for lid in lids
         }
-        self.draining_doms = (
-            ctx.get_draining_domains(node_type) if self.dom_key else set()
-        )
+        self.draining_doms = set(draining_domains)
 
     def _sort_by_termination(self, nodes: List[SchedulingNode]) -> None:
         nodes.sort(
@@ -230,7 +231,7 @@ class _ReplicaGrouper:
         allow_multi_replica: bool = False,
         is_provider: bool = False,
     ) -> _Replica:
-        rep_id = rid or self._ctx.new_pending_domain(self.node_type)
+        rep_id = rid or self._new_pending_domain(self.node_type)
         rep = _Replica(
             rid=rep_id,
             domain=domain if domain is not None else rep_id,
@@ -243,15 +244,17 @@ class _ReplicaGrouper:
 
     def _open_slots_for_placement(self, rep: _Replica) -> int:
         count = len(rep.members)
-        if count <= 0:
-            return self.size
         if rep.allow_multi_replica:
             min_reps = (count + self.size - 1) // self.size
-            if not self.dom_key and self.head_keys:
-                heads = sum(
-                    1 for m in rep.members if _has_head_resource(m, self.head_keys)
+            if self.head_keys:
+                # Each existing head occupies a distinct physical replica, so reserve
+                # enough open sibling slots to avoid synthesizing extra head resources.
+                min_reps = max(
+                    min_reps,
+                    sum(
+                        1 for m in rep.members if _has_head_resource(m, self.head_keys)
+                    ),
                 )
-                min_reps = max(min_reps, heads)
             return max(0, min_reps * self.size - count)
         return max(0, self.size - count)
 
@@ -287,31 +290,24 @@ class _ReplicaGrouper:
         for prov_id, p_nodes in sorted(by_prov.items()):
             p_run = [m for m in p_nodes if m.is_running]
             p_pend = sorted(
-                (
-                    m
-                    for m in p_nodes
-                    if not m.is_running
-                    and m.status
-                    in (
-                        SchedulingNodeStatus.SCHEDULABLE,
-                        SchedulingNodeStatus.TO_LAUNCH,
-                    )
-                ),
+                (m for m in p_nodes if not m.is_running),
                 key=lambda m: (m.progress_rank, m.im_instance_id or ""),
             )
-            valid_doms = [
-                m.labels[self.dom_key]
-                for m in p_run
-                if self.dom_key and m.labels.get(self.dom_key)
-            ]
+            dom_val = next(
+                (
+                    m.labels[self.dom_key]
+                    for m in p_run
+                    if self.dom_key and m.labels.get(self.dom_key)
+                ),
+                None,
+            )
             bound_lids = set(self.view.rep_lids.get((self.node_type, prov_id), ()))
-            for m in p_nodes:
-                if m.launch_request_id:
-                    bound_lids.add(m.launch_request_id)
+            bound_lids.update(
+                m.launch_request_id for m in p_nodes if m.launch_request_id
+            )
             is_draining = prov_id in self.draining_prov_reps or any(
                 m.im_instance_status == Instance.RAY_STOP_REQUESTED for m in p_nodes
             )
-            dom_val = valid_doms[0] if valid_doms else None
             existing = self.replicas.get(dom_val) if dom_val is not None else None
             can_merge_existing = (
                 existing is not None
@@ -341,10 +337,10 @@ class _ReplicaGrouper:
             if can_merge_existing and existing is not None:
                 rep = existing
                 rep.is_provider = True
-                rep.lids.update(bound_lids)
-                for m in existing.members:
-                    if m.launch_request_id:
-                        rep.lids.add(m.launch_request_id)
+                rep.lids.update(
+                    bound_lids,
+                    (m.launch_request_id for m in rep.members if m.launch_request_id),
+                )
                 if dom_val in self.draining_doms:
                     is_draining = True
             else:
@@ -353,9 +349,7 @@ class _ReplicaGrouper:
                 elif existing is None:
                     rid = dom_val
                 else:
-                    rid = self._ctx.new_pending_domain(
-                        f"{self.node_type}:prov:{prov_id}"
-                    )
+                    rid = self._new_pending_domain(f"{self.node_type}:prov:{prov_id}")
                 rep = self._new_replica(
                     rid=rid,
                     domain=dom_val,
@@ -367,9 +361,7 @@ class _ReplicaGrouper:
                 m.replica_id = rep.rid
                 rep.members.append(m)
             is_draining = is_draining or any(
-                m.is_draining_replica
-                or m.im_instance_status == Instance.RAY_STOP_REQUESTED
-                for m in rep.members
+                m.im_instance_status == Instance.RAY_STOP_REQUESTED for m in rep.members
             )
             if is_draining:
                 for m in rep.members:
@@ -381,14 +373,8 @@ class _ReplicaGrouper:
                     self._place(extra_rep, p_pend, draining=is_draining)
 
     def _is_entry_idle(self, node: SchedulingNode) -> bool:
-        if not node.is_running:
-            return False
-        eff_idle_ms = self._ctx.effective_idle_timeout_ms(self.cfg)
-        if (
-            node.idle_duration_ms <= eff_idle_ms
-            if eff_idle_ms is not None
-            else node.idle_duration_ms <= 0
-        ):
+        timeout_s = self._effective_idle_timeout_s or 0
+        if node.idle_duration_ms <= timeout_s * 1000:
             return False
         avail = node.get_available_resources(ResourceRequestSource.PENDING_DEMAND)
         return all(
@@ -397,10 +383,99 @@ class _ReplicaGrouper:
             if total > 0
         )
 
+    def _group_unlabeled_running(
+        self,
+        running_unlabeled: List[SchedulingNode],
+    ) -> None:
+        """Group legacy unlabeled running workers as opaque whole-replica buckets
+        without partial refill."""
+        by_lid_unlab: Dict[str, List[SchedulingNode]] = defaultdict(list)
+        no_lid_unlab: List[SchedulingNode] = []
+        for m in running_unlabeled:
+            if m.launch_request_id:
+                by_lid_unlab[m.launch_request_id].append(m)
+            else:
+                no_lid_unlab.append(m)
+        unlab_groups: List[Tuple[Optional[str], List[SchedulingNode]]] = sorted(
+            by_lid_unlab.items()
+        )
+        if no_lid_unlab:
+            unlab_groups.append((None, no_lid_unlab))
+        # A bucket larger than one replica holds workers of several replicas whose
+        # pairing is unknown, so its stopping workers form their own draining group
+        # instead of marking the rest of the bucket as draining.
+        for lid, nodes in list(unlab_groups):
+            stopping = [
+                m for m in nodes if m.im_instance_status == Instance.RAY_STOP_REQUESTED
+            ]
+            if 0 < len(stopping) < len(nodes) and len(nodes) > self.size:
+                nodes[:] = [
+                    m
+                    for m in nodes
+                    if m.im_instance_status != Instance.RAY_STOP_REQUESTED
+                ]
+                unlab_groups.append((lid, stopping))
+        for lid, raw_nodes in unlab_groups:
+            self._sort_by_termination(raw_nodes)
+            is_grp_draining = any(
+                m.im_instance_status == Instance.RAY_STOP_REQUESTED for m in raw_nodes
+            )
+            if (
+                not is_grp_draining
+                and len(raw_nodes) > self.size
+                and len(raw_nodes) % self.size == 0
+                and all(self._is_entry_idle(n) for n in raw_nodes)
+            ):
+                unlab_chunks = [
+                    raw_nodes[i : i + self.size]
+                    for i in range(0, len(raw_nodes), self.size)
+                ]
+            else:
+                unlab_chunks = [raw_nodes]
+            for chunk in unlab_chunks:
+                rep = self._new_replica(
+                    lids={lid} if lid else None,
+                    allow_multi_replica=True,
+                )
+                for m in chunk:
+                    m.replica_id = rep.rid
+                    m.has_runtime_domain = True
+                    if is_grp_draining:
+                        m.is_draining_replica = True
+                    rep.members.append(m)
+
+    def _attach_booting_by_launch_id(
+        self, booting_with_lid: Dict[str, List[SchedulingNode]]
+    ) -> None:
+        """Attach booting siblings to replicas sharing their `launch_request_id`."""
+        for lid, lid_nodes in sorted(booting_with_lid.items()):
+            if lid in self.torn_down_lids:
+                doomed_req = [
+                    m for m in lid_nodes if m.im_instance_status == Instance.REQUESTED
+                ]
+                lid_nodes = [m for m in lid_nodes if _has_cloud_instance(m)]
+                self._chunk_pending_group(doomed_req)
+                if not lid_nodes:
+                    continue
+            matching_reps = sorted(
+                (rep for rep in self.replicas.values() if lid in rep.lids),
+                key=lambda rep: (
+                    self._open_slots_for_placement(rep) == 0,
+                    any(m.is_draining_replica for m in rep.members),
+                    self._open_slots_for_placement(rep),
+                    rep.rid,
+                ),
+            )
+            for rep in matching_reps:
+                rep_draining = any(m.is_draining_replica for m in rep.members)
+                self._place(rep, lid_nodes, draining=rep_draining)
+            if lid_nodes:
+                self._chunk_pending_group(lid_nodes)
+
     def _chunk_pending_group(self, group: List[SchedulingNode]) -> None:
         """Group unattached pending nodes into opaque whole-replica chunks."""
         for i in range(0, len(group), self.size):
-            rid = self._ctx.new_pending_domain(self.node_type)
+            rid = self._new_pending_domain(self.node_type)
             chunk_nodes = group[i : i + self.size]
             _assign_planned_slots(
                 chunk_nodes,
@@ -410,9 +485,9 @@ class _ReplicaGrouper:
                 suppressed_runtime_keys=self.suppressed_runtime_keys,
             )
             for p in chunk_nodes:
-                if p.im_instance_status == Instance.RAY_STOP_REQUESTED or (
+                if (
                     p.launch_request_id
-                    and p.progress_rank >= 2
+                    and not _has_cloud_instance(p)
                     and p.launch_request_id in self.torn_down_lids
                 ):
                     p.is_draining_replica = True
@@ -423,34 +498,21 @@ class _ReplicaGrouper:
             self.suppressed_runtime_keys = _compute_suppressed_runtime_keys(
                 self.cfg, ([n] for n in self.type_nodes if n.is_running)
             )
-            running_unlabeled: List[SchedulingNode] = []
             for n in self.type_nodes:
-                if n.is_running or n.im_instance_status == Instance.RAY_STOP_REQUESTED:
-                    dom_val = n.labels.get(self.dom_key) if self.dom_key else None
-                    if dom_val:
-                        n.replica_id = dom_val
-                        n.has_runtime_domain = True
-                    else:
-                        running_unlabeled.append(n)
-                elif n.status in (
-                    SchedulingNodeStatus.SCHEDULABLE,
-                    SchedulingNodeStatus.TO_LAUNCH,
+                if not (
+                    n.is_running or n.im_instance_status == Instance.RAY_STOP_REQUESTED
                 ):
                     _assign_node_replica_slot(
                         n,
                         self.cfg,
-                        self._ctx.new_pending_domain(self.node_type),
+                        self._new_pending_domain(self.node_type),
                         0,
                         suppressed_runtime_keys=self.suppressed_runtime_keys,
                     )
-            if running_unlabeled:
-                self._sort_by_termination(running_unlabeled)
-                for m in running_unlabeled:
-                    m.replica_id = self._ctx.new_pending_domain(self.node_type)
             return self
 
         by_prov: Dict[str, List[SchedulingNode]] = defaultdict(list)
-        running_unlabeled = []
+        running_unlabeled: List[SchedulingNode] = []
         pending: List[SchedulingNode] = []
 
         for n in self.type_nodes:
@@ -467,20 +529,12 @@ class _ReplicaGrouper:
                     rep.members.append(n)
                 else:
                     running_unlabeled.append(n)
-            elif n.status in (
-                SchedulingNodeStatus.SCHEDULABLE,
-                SchedulingNodeStatus.TO_LAUNCH,
-            ):
+            else:
                 pending.append(n)
 
         pending.sort(key=lambda n: (n.progress_rank, n.im_instance_id or ""))
-        booting_nodes = [p for p in pending if p.progress_rank < 3]
+        booting_nodes = [p for p in pending if _is_booting_pending(p)]
         queued_nodes = [p for p in pending if p.im_instance_status == Instance.QUEUED]
-        other_pending = [
-            p
-            for p in pending
-            if p.progress_rank >= 3 and p.im_instance_status != Instance.QUEUED
-        ]
 
         booting_with_lid: Dict[str, List[SchedulingNode]] = defaultdict(list)
         booting_no_lid: List[SchedulingNode] = []
@@ -499,62 +553,20 @@ class _ReplicaGrouper:
             for m in rep.members:
                 if m.launch_request_id:
                     rep.lids.add(m.launch_request_id)
-            if self.dom_key and (
-                (rep.domain and rep.domain in self.draining_doms)
-                or any(
-                    m.im_instance_status == Instance.RAY_STOP_REQUESTED
-                    for m in rep.members
-                )
-            ):
-                for m in rep.members:
+            stopping = [
+                m
+                for m in rep.members
+                if m.im_instance_status == Instance.RAY_STOP_REQUESTED
+            ]
+            if stopping or rep.domain in self.draining_doms:
+                # Healthy workers that still make up a whole replica mean several
+                # replicas report this domain value, so only the stopping workers leave.
+                shared = len(rep.members) - len(stopping) >= self.size
+                for m in stopping if shared else rep.members:
                     m.is_draining_replica = True
 
-        # Legacy unlabeled running workers (no provider_replica_id and no runtime
-        # domain label): treat as opaque whole-replica groups without synthetic
-        # backfill placeholders or partial refill.
         if running_unlabeled:
-            by_lid_unlab: Dict[str, List[SchedulingNode]] = defaultdict(list)
-            no_lid_unlab: List[SchedulingNode] = []
-            for m in running_unlabeled:
-                if m.launch_request_id:
-                    by_lid_unlab[m.launch_request_id].append(m)
-                else:
-                    no_lid_unlab.append(m)
-            unlab_groups: List[Tuple[Optional[str], List[SchedulingNode]]] = sorted(
-                by_lid_unlab.items()
-            )
-            if no_lid_unlab:
-                unlab_groups.append((None, no_lid_unlab))
-            for lid, raw_nodes in unlab_groups:
-                self._sort_by_termination(raw_nodes)
-                is_grp_draining = any(
-                    m.im_instance_status == Instance.RAY_STOP_REQUESTED
-                    for m in raw_nodes
-                )
-                if (
-                    not is_grp_draining
-                    and len(raw_nodes) > self.size
-                    and len(raw_nodes) % self.size == 0
-                    and all(self._is_entry_idle(n) for n in raw_nodes)
-                    and not (lid and booting_with_lid.get(lid))
-                ):
-                    unlab_chunks = [
-                        raw_nodes[i : i + self.size]
-                        for i in range(0, len(raw_nodes), self.size)
-                    ]
-                else:
-                    unlab_chunks = [raw_nodes]
-                for chunk in unlab_chunks:
-                    rep = self._new_replica(
-                        lids={lid} if lid else None,
-                        allow_multi_replica=True,
-                    )
-                    for m in chunk:
-                        m.replica_id = rep.rid
-                        m.has_runtime_domain = True
-                        if is_grp_draining:
-                            m.is_draining_replica = True
-                        rep.members.append(m)
+            self._group_unlabeled_running(running_unlabeled)
 
         self.suppressed_runtime_keys = _compute_suppressed_runtime_keys(
             self.cfg,
@@ -566,34 +578,11 @@ class _ReplicaGrouper:
         )
 
         # Stage 2: Exact launch_request_id attachment for booting siblings.
-        for lid, lid_nodes in sorted(booting_with_lid.items()):
-            if lid in self.torn_down_lids:
-                doomed_req = [m for m in lid_nodes if m.progress_rank >= 2]
-                lid_nodes = [m for m in lid_nodes if m.progress_rank < 2]
-                self._chunk_pending_group(doomed_req)
-                if not lid_nodes:
-                    continue
-            matching_reps = sorted(
-                (rep for rep in self.replicas.values() if lid in rep.lids),
-                key=lambda rep: (
-                    self._open_slots_for_placement(rep) == 0,
-                    any(m.is_draining_replica for m in rep.members),
-                    self._open_slots_for_placement(rep),
-                    rep.rid,
-                ),
-            )
-            for rep in matching_reps:
-                if not lid_nodes:
-                    break
-                rep_draining = any(m.is_draining_replica for m in rep.members)
-                self._place(rep, lid_nodes, draining=rep_draining)
-            if lid_nodes:
-                self._chunk_pending_group(lid_nodes)
+        self._attach_booting_by_launch_id(booting_with_lid)
 
         # Stage 3: Chunk unattributed booting and queued nodes into whole replicas.
         self._chunk_pending_group(booting_no_lid)
         self._chunk_pending_group(queued_nodes)
-        self._chunk_pending_group(other_pending)
 
         return self
 
@@ -601,7 +590,6 @@ class _ReplicaGrouper:
 def _termination_units(
     nodes: List[SchedulingNode],
     replica_sizes: Dict[NodeType, int],
-    node_type_configs: Dict[NodeType, NodeTypeConfig],
     *,
     sort_key: Callable[[SchedulingNode], Tuple],
     term_order: Dict[Optional[int], int],
@@ -627,6 +615,9 @@ def _termination_units(
         is_draining: bool = False,
         is_incomplete: bool = False,
     ) -> Tuple[int, bool, Tuple]:
+        # Eviction tiers: 0 = unallocated (TO_LAUNCH/QUEUED, free to cancel),
+        # 1 = already draining/leaving, 2 = booting with a cloud instance,
+        # 3 = running Ray. Within a tier, draining/incomplete units evict first.
         worst = max(base[id(m)] for m in real)
         is_unalloc = all(
             m.status == SchedulingNodeStatus.TO_LAUNCH
@@ -648,68 +639,61 @@ def _termination_units(
     ] = []
     grouped: Dict[Tuple[NodeType, str], List[SchedulingNode]] = defaultdict(list)
     for n in nodes:
-        cfg = node_type_configs.get(n.node_type)
-        dk = cfg.domain_label_key if cfg is not None else None
-        rid = (
-            n.replica_id or (n.labels.get(dk) if dk else None)
-            if n.node_type in replica_sizes
-            else None
-        )
+        rid = n.replica_id if n.node_type in replica_sizes else None
         if rid is None:
-            ranked_units.append((_worst_key([n]), _prog_key([n]), "", [n]))
+            ranked_units.append(
+                (_worst_key([n], n.is_leaving), _prog_key([n]), "", [n])
+            )
         else:
             grouped[(n.node_type, rid)].append(n)
 
     for (nt, rid), unit in grouped.items():
         size = replica_sizes.get(nt, 1)
-        u_sorted = sorted(
+        members = sorted(
             unit,
             key=lambda m: (base[id(m)], _term_rank(m)),
         )
-        is_draining = any(m.is_leaving for m in u_sorted)
-        is_incomplete = len(u_sorted) < size and not all(
-            m.im_instance_status == Instance.REQUESTED for m in u_sorted
-        )
-        ranked_units.append(
-            (
-                _worst_key(u_sorted, is_draining, is_incomplete),
-                _prog_key(u_sorted),
-                rid,
-                u_sorted,
+        chunks = [members]
+        if len(members) > size and not any(m.provider_replica_id for m in members):
+            # Workers of several replicas whose pairing is unknown (unlabeled or
+            # sharing one domain value): split into replica-size chunks so a cap
+            # shrink removes only what it needs, with any short chunk taking the
+            # most evictable members first.
+            first = len(members) % size or size
+            chunks = [members[:first]] + [
+                members[i : i + size] for i in range(first, len(members), size)
+            ]
+        for u_sorted in chunks:
+            is_draining = any(m.is_leaving for m in u_sorted)
+            is_incomplete = len(u_sorted) < size and not all(
+                m.im_instance_status == Instance.REQUESTED for m in u_sorted
             )
-        )
+            ranked_units.append(
+                (
+                    _worst_key(u_sorted, is_draining, is_incomplete),
+                    _prog_key(u_sorted),
+                    rid,
+                    u_sorted,
+                )
+            )
 
     ranked_units.sort(key=lambda item: item[:3])
     return [unit for _, _, _, unit in ranked_units]
 
 
-@dataclass(frozen=True)
-class _KnownIdleReplica:
-    rid: str
-    real_nodes: List[SchedulingNode]
-    may_pair: bool
-    all_expired: bool
-
-
-@dataclass(frozen=True)
-class _IdleReplicaTypeState:
-    cfg: NodeTypeConfig
-    size: int
-    idle_queued: List[List[SchedulingNode]]
-    known: List[_KnownIdleReplica]
-    flat: List[SchedulingNode]
-
-
-def _collect_multihost_idle_state(
+def _multihost_idle_units(
     cfg: NodeTypeConfig,
     size: int,
     by_rid: Dict[str, List[SchedulingNode]],
     reps_for_type: Dict[str, _Replica],
     idle_timeouts: Dict[int, float],
-) -> _IdleReplicaTypeState:
-    idle_queued: List[List[SchedulingNode]] = []
-    known_raw: List[Tuple[str, List[SchedulingNode]]] = []
-    unknown: List[List[SchedulingNode]] = []
+    *,
+    sort_key: Callable[[SchedulingNode], Tuple],
+) -> List[List[SchedulingNode]]:
+    """Return whole-replica idle termination units for one multi-worker node type."""
+    units: List[List[SchedulingNode]] = []
+    known: List[Tuple[str, List[SchedulingNode]]] = []
+    flat_groups: List[List[SchedulingNode]] = []
     active_booting_lids = {
         m.launch_request_id
         for r_nodes in by_rid.values()
@@ -717,109 +701,61 @@ def _collect_multihost_idle_state(
         if m.launch_request_id
         and not m.is_running
         and not m.is_leaving
-        and (m.progress_rank < 3 or m.im_instance_status == Instance.QUEUED)
+        and _is_pending_or_queued(m)
         and id(m) not in idle_timeouts
     }
     for rid, r_nodes in sorted(by_rid.items()):
         if all(m.im_instance_status == Instance.QUEUED for m in r_nodes):
             if all(id(m) in idle_timeouts for m in r_nodes):
-                idle_queued.append(r_nodes)
-        elif any(m.is_leaving for m in r_nodes):
-            continue
-        else:
+                units.append(r_nodes)
+        elif not any(m.is_leaving for m in r_nodes):
             real_known_m = [m for m in r_nodes if m.has_runtime_domain]
-            unknown_m = [
+            if real_known_m:
+                known.append((rid, real_known_m))
+            unattached = [
                 m
                 for m in r_nodes
-                if not m.has_runtime_domain
-                and (m.progress_rank < 3 or m.im_instance_status == Instance.QUEUED)
+                if not m.has_runtime_domain and _is_pending_or_queued(m)
             ]
-            if real_known_m:
-                known_raw.append((rid, real_known_m))
-            if unknown_m:
-                unknown.append(unknown_m)
+            flat_groups.append(unattached)
 
-    flat = [m for rn in unknown for m in rn]
-    has_unknown_cloud_instance = any(m.progress_rank < 2 for m in flat)
-    has_unknown_req = any(m.progress_rank == 2 for m in flat)
-    known: List[_KnownIdleReplica] = []
-    for rid, rn in known_raw:
-        has_running = any(m.is_running for m in rn)
-        is_prov = all(m.provider_replica_id for m in rn)
-        is_inc = len(rn) % size != 0
-        rep = reps_for_type.get(rid)
-        rep_lids = rep.lids if rep is not None else set()
-        has_boot_lid = not is_prov and (
-            bool(rep_lids & active_booting_lids)
-            or any(m.launch_request_id in active_booting_lids for m in rn)
-        )
-        may_pair = is_inc and (
-            (not is_prov and has_unknown_cloud_instance)
-            or (has_unknown_req and not has_running)
-        )
-        all_exp = not has_boot_lid and all(id(m) in idle_timeouts for m in rn)
-        known.append(
-            _KnownIdleReplica(
-                rid=rid,
-                real_nodes=rn,
-                may_pair=may_pair,
-                all_expired=all_exp,
-            )
-        )
-
-    return _IdleReplicaTypeState(
-        cfg=cfg,
-        size=size,
-        idle_queued=idle_queued,
-        known=known,
-        flat=flat,
-    )
-
-
-def _emit_multihost_idle_units(
-    state: _IdleReplicaTypeState,
-    reps_for_type: Dict[str, _Replica],
-    idle_timeouts: Dict[int, float],
-    units: List[List[SchedulingNode]],
-    *,
-    sort_key: Callable[[SchedulingNode], Tuple],
-) -> None:
-    cfg = state.cfg
-    size = state.size
-    flat = state.flat
-    units.extend(state.idle_queued)
+    # Whole pending replicas first, so chunking below keeps the grouper's pairing
+    # (launch id where known) and pools only the leftovers.
+    flat_groups.sort(key=lambda g: len(g) != size)
+    flat = [m for g in flat_groups for m in g]
+    has_unknown_cloud_instance = any(_has_cloud_instance(m) for m in flat)
+    has_unknown_req = any(m.im_instance_status == Instance.REQUESTED for m in flat)
     idle_inc_known: List[List[SchedulingNode]] = []
     has_active_inc = False
-    for kr in state.known:
-        rn = kr.real_nodes
-        rep = reps_for_type.get(kr.rid)
-        allow_multi = (
-            rep.allow_multi_replica
-            if rep is not None
-            else not any(m.provider_replica_id for m in rn)
+    for rid, rn in known:
+        rep = reps_for_type[rid]
+        is_prov = all(m.provider_replica_id for m in rn)
+        has_boot_lid = not is_prov and (
+            bool(rep.lids & active_booting_lids)
+            or any(m.launch_request_id in active_booting_lids for m in rn)
         )
-        if not kr.may_pair:
-            if kr.all_expired:
-                if allow_multi and len(rn) > size and len(rn) % size == 0:
-                    rn_sorted = sorted(
-                        rn,
-                        key=sort_key,
-                    )
-                    units.extend(
-                        rn_sorted[i : i + size] for i in range(0, len(rn_sorted), size)
-                    )
-                else:
-                    units.append(rn)
-        elif kr.all_expired:
-            idle_inc_known.append(rn)
-        else:
-            has_active_inc = True
+        # Hold off terminating an incomplete known replica while unattached booting
+        # or requested siblings could still join and complete it.
+        may_pair = len(rn) % size != 0 and (
+            (not is_prov and has_unknown_cloud_instance)
+            or (has_unknown_req and not any(m.is_running for m in rn))
+        )
+        all_expired = not has_boot_lid and all(id(m) in idle_timeouts for m in rn)
+        if may_pair:
+            if all_expired:
+                idle_inc_known.append(rn)
+            else:
+                has_active_inc = True
+        elif all_expired:
+            if rep.allow_multi_replica and len(rn) > size and len(rn) % size == 0:
+                rn_sorted = sorted(rn, key=sort_key)
+                units.extend(
+                    rn_sorted[i : i + size] for i in range(0, len(rn_sorted), size)
+                )
+            else:
+                units.append(rn)
 
     if flat and not has_active_inc and all(id(m) in idle_timeouts for m in flat):
-        flat.sort(
-            key=lambda m: (m.progress_rank, m.idle_duration_ms),
-            reverse=True,
-        )
         if idle_inc_known:
             combined = [m for u in idle_inc_known for m in u] + flat
             if (
@@ -827,17 +763,14 @@ def _emit_multihost_idle_units(
                 and (not cfg.domain_label_key or len(combined) % size == 0)
                 and not any(m.provider_replica_id for m in combined)
             ):
-                comb_sorted = sorted(
-                    combined,
-                    key=sort_key,
-                )
+                comb_sorted = sorted(combined, key=sort_key)
                 units.extend(
                     comb_sorted[i : i + size] for i in range(0, len(comb_sorted), size)
                 )
             else:
                 units.append(combined)
+        elif not cfg.domain_label_key or len(flat) % size == 0:
+            units.extend(flat[i : i + size] for i in range(0, len(flat), size))
         else:
-            if not cfg.domain_label_key or len(flat) % size == 0:
-                units.extend(flat[i : i + size] for i in range(0, len(flat), size))
-            else:
-                units.append(flat)
+            units.append(flat)
+    return units

@@ -489,8 +489,7 @@ def _get_pod_scheduling_metadata(
 
 
 def _get_ray_resources_from_group_spec(
-    group_spec: Dict[str, Any],
-    is_head: bool,
+    group_spec: Dict[str, Any], is_head: bool
 ) -> Dict[str, int]:
     """Infers Ray resources from group `Resources` field, rayStartCommands, or K8s limits.
     The resources extracted are used in autoscaling calculations.
@@ -554,9 +553,7 @@ def _get_ray_resources_from_group_spec(
 
 
 def _get_labels_from_group_spec(
-    group_spec: Dict[str, Any],
-    group_name: str,
-    resources: Dict[str, Any],
+    group_spec: Dict[str, Any], group_name: str, resources: Dict[str, Any]
 ) -> Dict[str, str]:
     """Parses Ray node labels for the autoscaling config based on the following
     priority:
