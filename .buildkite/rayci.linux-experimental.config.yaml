@@ -1,0 +1,76 @@
+# Temporary rayci config for validating Elastic CI Stack v6.71.10 on the Linux
+# builder and runner queues before the production queues are upgraded.
+#
+# This is a transcription of raycicmd's builtin PR config (ray-project/rayci
+# v0.51.0, raycicmd/builtin_configs.go) with two changes:
+#
+# - Every Linux builder and runner queue points at its experimental twin from
+#   ray-project/reef#296, so every Linux step lands on v6.71.10. Windows,
+#   macOS and gpu-large-flex have no v6.71.10 twin and stay on production.
+# - skip_tags swaps skip-on-premerge for skip-on-scratch, so postmerge-only
+#   tests run as well (see the comment on skip_tags).
+#
+# The *.rayci.yml steps gated on the premerge or postmerge pipeline ID also
+# list this scratch pipeline's ID (marked TEMPORARY(#68830)).
+#
+# Usage: on a scratch Buildkite pipeline only, pass this to the upload step:
+#
+#     run_rayci.sh -upload -config .buildkite/rayci.linux-experimental.config.yaml
+#
+# The production ray-pr / ray-branch pipelines do not reference this file.
+#
+# `-config` REPLACES the builtin config wholesale rather than merging into it,
+# so any key dropped from this file silently reverts to its zero value. Keep it
+# in sync with builtin_configs.go at the version in .rayciversion.
+#
+# Delete this file, the skip-on-scratch tags and the TEMPORARY(#68830) edits
+# once v6.71.10 is rolled out to the production queues.
+
+artifacts_bucket: ray-ci-artifact-pr-public
+
+ci_temp: s3://ray-ci-artifact-pr-public/ci-temp/
+ci_work_repo: 029272617770.dkr.ecr.us-west-2.amazonaws.com/rayproject/citemp
+forge_prefix: cr.ray.io/rayproject/
+
+builder_queues:
+  builder: builder_experimental_queue_pr
+  builder-arm64: builder_arm64_experimental_queue_pr
+  builder-windows: builder_queue_windows_pr
+
+runner_queues:
+  default: runner_small_experimental_queue_pr
+  small: runner_small_experimental_queue_pr
+  medium: runner_medium_experimental_queue_pr
+  large: runner_large_experimental_queue_pr
+  gpu: gpu_experimental_runner_queue_pr
+  gpu-large: gpu_large_experimental_runner_queue_pr
+  g6-large: g6_large_experimental_runner_queue_pr
+  gpu-large-flex: gpu_large_flex_runner_queue_pr
+  windows: windows_queue_pr
+  macos: macos
+  macos-arm64: macos-pr-arm64
+  medium-arm64: runner_arm64_medium_experimental_queue_pr
+
+builder_priority: 1
+runner_priority: 1
+
+env:
+  BUILDKITE_BAZEL_CACHE_URL: https://bazel-cache-dev.s3.us-west-2.amazonaws.com
+  BUILDKITE_CACHE_READONLY: "true"
+  RAYCI_STAGE: premerge
+
+build_env_keys:
+  - RAYCI_DISABLE_TEST_DB
+  - RAYCI_MICROCHECK_RUN
+
+hook_env_keys:
+  - RAYCI_CHECKOUT_DIR
+
+# Diverges from the builtin PR config so that postmerge-only tests run too.
+# skip-on-scratch marks the postmerge-only steps that publish or deploy
+# (wheel uploads, image pushes, nightly indexes, docs, fossa) rather than test.
+skip_tags:
+  - disabled
+  - skip-on-scratch
+
+allow_concurrency_group_prefixes: []
