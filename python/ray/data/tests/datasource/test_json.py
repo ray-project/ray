@@ -100,6 +100,28 @@ def test_read_json_fallback_from_pyarrow_failure(
     assert ds.take_all() == data
 
 
+@pytest.mark.parametrize(
+    "first_record",
+    [pytest.param({}, id="empty_first_record"), pytest.param({"id": 0}, id="id_only")],
+)
+def test_read_json_array_with_missing_fields(
+    ray_start_regular_shared, tmp_path, datasource_v2, first_record
+):
+    path = tmp_path / "records.json"
+    path.write_text(
+        json.dumps([first_record, {"id": 1, "z": "x"}, {"id": 2, "a": 100}])
+    )
+
+    rows = ray.data.read_json(str(path)).take_all()
+
+    assert rows == [
+        {"id": first_record.get("id"), "z": None, "a": None},
+        {"id": 1, "z": "x", "a": None},
+        {"id": 2, "z": None, "a": 100},
+    ]
+    assert list(rows[0]) == ["id", "z", "a"]
+
+
 def test_json_read_with_read_options(
     ray_start_regular_shared,
     tmp_path,
