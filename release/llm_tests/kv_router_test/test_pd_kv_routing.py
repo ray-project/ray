@@ -189,6 +189,20 @@ class TestPDKvRouting:
         wait_until_pd_idle(except_replica=home, num_requests=1 + len(booked))
         pd_free(stage, booked_home, *(request_id for request_id, _ in booked))
 
+    def test_session_sticks_to_router_replica(self, model):
+        """HAProxy hashes a session to one router replica. Requests without a
+        session take turns."""
+        headers = {"x-session-id": uuid.uuid4().hex}
+        session_routers = {
+            pd_completion(model, _new_prompt(), headers=headers)[1]["router"]
+            for _ in range(6)
+        }
+        assert len(session_routers) == 1
+        other_routers = {
+            pd_completion(model, _new_prompt())[1]["router"] for _ in range(6)
+        }
+        assert len(other_routers) == 2
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", "-s", __file__]))

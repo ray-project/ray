@@ -297,12 +297,15 @@ frontend http_frontend
     default_backend default_backend
 backend default_backend
     http-request return status 404 content-type text/plain lf-string "Path \'%[path]\' not found. Ping http://.../-/routes for available routes."
-{%- if ingress_router_server_ids %}
+{%- if ingress_router_server_ids or router_application_server_ids %}
 frontend ingress_request_routers
     bind unix@{{ config.ingress_router_socket_path }} mode 600
     no log
     {%- for backend in backends if backend.name in ingress_router_server_ids %}
     use_backend {{ backend.name }}-ingress-request-routers if { path /{{ backend.name }} }
+    {%- endfor %}
+    {%- for backend in backends if backend.name in router_application_server_ids %}
+    use_backend {{ backend.name }}-router-application if { path /router-application/{{ backend.name }} }
     {%- endfor %}
     default_backend default_backend
 {%- for item in backends_with_health_config if item.backend.name in ingress_router_server_ids %}
@@ -324,6 +327,30 @@ backend {{ backend.name }}-ingress-request-routers
     {{ hc.default_server_directive }} weight {{ ingress_router_weight }}
     {%- for server in backend.ingress_request_router_servers %}
     server {{ server.name }} {{ server.host }}:{{ server.port }} id {{ ingress_router_server_ids[backend.name][server.name] }} check
+    {%- endfor %}
+{%- endfor %}
+{%- for backend in backends if backend.name in router_application_server_ids %}
+backend {{ backend.name }}-router-application
+    no log
+    balance hdr(x-serve-router-session-id)
+    hash-type consistent sdbm avalanche
+    hash-balance-factor 0
+    http-request set-path {{ '' if (backend.path_prefix or '/') == '/' else backend.path_prefix }}/internal/route
+    http-reuse always
+    timeout server {{ ingress_request_router_timeout_s }}s
+    # A router may act on a routing request, e.g. run prefill. So only retry on
+    # another replica when the connection fails, like requests without a session.
+    retry-on conn-failure
+    # Mark the errors HAProxy generates here, so Lua can tell them from a
+    # router's own error response, which goes back to the client.
+    http-error status 502 content-type text/plain string "router_unreachable" hdr x-serve-router-failed router_unreachable
+    http-error status 503 content-type text/plain string "router_unreachable" hdr x-serve-router-failed router_unreachable
+    http-error status 504 content-type text/plain string "router_timeout" hdr x-serve-router-failed router_timeout
+    default-server weight {{ ingress_router_weight }}
+    # The router application's own backend health-checks these replicas. A
+    # draining replica fails /-/healthz there and leaves the ring here.
+    {%- for server in backend.servers %}
+    server {{ server.name }} {{ server.host }}:{{ server.port }} id {{ router_application_server_ids[backend.name][server.name] }} track {{ backend.name }}/{{ server.name }}
     {%- endfor %}
 {%- endfor %}
 {%- endif %}

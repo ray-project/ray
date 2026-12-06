@@ -421,6 +421,7 @@ class PDRouter(LLMPDRouter):
         async def select_and_record(request_id, *args, **kwargs):
             selection = await select_worker(request_id, *args, **kwargs)
             picks = self._picks.setdefault(request_id, {})
+            picks["router"] = serve.get_replica_context().replica_id.unique_id
             picks[stage] = self._replica_of(stage, selection["worker_id"])
             return selection
 
@@ -433,8 +434,8 @@ class PDRouter(LLMPDRouter):
         return self._tracker(stage)._replica_id_by_worker[worker_id]
 
     def get_picks(self):
-        """(Test only) {request id: {stage: replica}} for every request this
-        router routed."""
+        """(Test only) {request id: {stage: replica, "router": this router
+        replica}} for every request this router routed."""
         return self._picks
 
     def get_worker_loads(self, stage):
