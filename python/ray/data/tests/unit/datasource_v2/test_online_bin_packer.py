@@ -43,6 +43,13 @@ def _file(path: str, size: int, runs: list[ChunkMetadata]) -> FileManifest:
     )
 
 
+def _whole(path: str, size: Optional[int]) -> FileManifest:
+    """A file listed whole: one row with no chunk metadata."""
+    return FileManifest.construct_manifest(
+        paths=[path], sizes=[size], chunk_metadatas=[None]
+    )
+
+
 def _manifest_map(manifest: FileManifest) -> dict[str, Optional[list[int]]]:
     """A sealed bin's manifest as ``{path: sorted unit ids}``; ``None`` = whole file."""
     return {
@@ -186,6 +193,22 @@ def test_duplicated_file_keeps_one_row_per_copy() -> None:
             [[("a", [0, 1])], [("a", [2])], [("a", [0, 1])], [("a", [2])]],
             id="consecutive-repeated-path",
         ),
+        pytest.param(
+            # The first bin seals full, so the second copy of ``a`` opens a
+            # fresh bin that ``c`` still joins: a file only seals the bin it
+            # repeats in.
+            [_units("a", [10]), _units("b", [10]), _units("a", [10]), _units("c", [5])],
+            20,
+            [[("a", [0]), ("b", [0])], [("a", [0]), ("c", [0])]],
+            id="path-repeated-after-seal",
+        ),
+        pytest.param(
+            # A whole-file row after a run keeps its place within the bin.
+            [_units("a", [10]), _whole("b", 10)],
+            1000,
+            [[("a", [0]), ("b", None)]],
+            id="run-then-whole-file",
+        ),
     ],
 )
 def test_preserve_order_keeps_rows_in_listing_order(
@@ -291,18 +314,13 @@ def test_whole_file_rows_pack_by_file_size() -> None:
     # sized by the file, and come out of the packer as whole-file rows again.
     # A file of unknown size (e.g. HTTP without ``Content-Length``) gets a bin
     # of its own.
-    def whole(path: str, size: Optional[int]) -> FileManifest:
-        return FileManifest.construct_manifest(
-            paths=[path], sizes=[size], chunk_metadatas=[None]
-        )
-
     packer = OnlineBinPacker(max_bin_bytes=100)
     bins = []
     for manifest in [
-        whole("big", 150),
-        whole("a", 60),
-        whole("unknown", None),
-        whole("b", 30),
+        _whole("big", 150),
+        _whole("a", 60),
+        _whole("unknown", None),
+        _whole("b", 30),
     ]:
         packer.add_input(manifest)
         while packer.has_partition():

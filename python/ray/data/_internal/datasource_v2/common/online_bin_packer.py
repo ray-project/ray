@@ -5,7 +5,7 @@ import logging
 import math
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Set, Tuple
 
 import pyarrow as pa
 
@@ -61,10 +61,13 @@ class Bin:
 class _OpenBin:
     items: List[BinItem] = field(default_factory=list)
     used_bytes: int = 0
+    # The files in ``items``, so checking for a repeated file is O(1).
+    files: Set[FileInfo] = field(default_factory=set)
 
     def add(self, item: BinItem) -> None:
         self.items.append(item)
         self.used_bytes += item.size_bytes
+        self.files.add(item.file)
 
     def seal(self) -> Bin:
         return Bin(tuple(self.items), self.used_bytes)
@@ -265,7 +268,7 @@ class _SingleFileBinPool(_BinPool):
             return min(item.run.unit_ids, default=0) <= max(
                 last.run.unit_ids, default=-1
             )
-        return any(placed.file == item.file for placed in self._bin.items)
+        return item.file in self._bin.files
 
     def acquire(self, prefix_sums: List[int], start: int) -> Tuple[_OpenBin, int]:
         if self._bin is None:
@@ -531,8 +534,14 @@ class OnlineBinPacker(FilePartitioner):
         # rows below. Every run of a file carries the same extra columns, even
         # across copies of a path listed more than once; keep the first.
         extra_columns_by_file: Dict[FileInfo, Optional[pa.Table]] = {}
-        for item in bin_.items:
+        # Each output row's place in the bin: a whole-file row's own, a file's
+        # merged runs' that of its first run. Rows keep that order, so a bin
+        # packed in listing order reads in listing order.
+        positions: List[int] = []
+        first_position_by_file: Dict[FileInfo, int] = {}
+        for position, item in enumerate(bin_.items):
             if item.run is None or not item.run.unit_ids:
+                positions.append(position)
                 files.append(item.file)
                 chunk_metadatas.append(
                     None if item.run is None else item.run.to_metadata()
@@ -541,6 +550,7 @@ class OnlineBinPacker(FilePartitioner):
             else:
                 runs_by_file[item.file].append(item.run)
                 extra_columns_by_file.setdefault(item.file, item.extra_columns)
+                first_position_by_file.setdefault(item.file, position)
 
         for file, runs in runs_by_file.items():
             for disjoint_runs in _group_disjoint_runs(runs):
@@ -555,9 +565,14 @@ class OnlineBinPacker(FilePartitioner):
                     ),
                     fully_matched=all(run.fully_matched for run in disjoint_runs),
                 )
+                positions.append(first_position_by_file[file])
                 files.append(file)
                 chunk_metadatas.append(merged.to_metadata())
                 extra_columns.append(extra_columns_by_file[file])
+        order = sorted(range(len(files)), key=positions.__getitem__)
+        files = [files[i] for i in order]
+        chunk_metadatas = [chunk_metadatas[i] for i in order]
+        extra_columns = [extra_columns[i] for i in order]
         # The bin's read task requests its runs' summed memory estimates; nothing
         # when the bin holds a whole file or a run without an estimate.
         runs = [item.run for item in bin_.items if item.run is not None]
