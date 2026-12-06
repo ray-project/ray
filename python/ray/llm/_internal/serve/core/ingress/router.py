@@ -27,6 +27,7 @@ from ray.serve._private.constants import (
     SERVE_MULTIPLEXED_MODEL_ID,
 )
 from ray.serve._private.http_util import session_id_from_headers
+from ray.serve._private.request_router.replica_wrapper import ReplicaSelection
 from ray.serve.exceptions import DeploymentUnavailableError
 from ray.serve.handle import DeploymentHandle
 
@@ -419,6 +420,35 @@ class LLMRouter:
     ) -> Tuple[str, int, str, Optional[str]]:
         """Pick a backend HTTP replica via the deployment's request router.
 
+        Returns the replica's backend HTTP host and port, its full replica id,
+        and its prompt-token endpoint.
+        """
+        selection = await self._choose_replica(
+            handle, routing_payload, request_token_ids
+        )
+        replica = selection._replica
+        endpoint = replica.backend_http_endpoint
+        if endpoint is None:
+            raise RuntimeError(
+                f"replica {selection.replica_id} has no backend HTTP endpoint"
+            )
+        host, port = endpoint
+        return (
+            host,
+            port,
+            replica.replica_id.to_full_id_str(),
+            get_token_endpoint(replica.routing_stats),
+        )
+
+    async def _choose_replica(
+        self,
+        handle: DeploymentHandle,
+        routing_payload: Optional[SimpleNamespace] = None,
+        request_token_ids: Optional[List[int]] = None,
+    ) -> ReplicaSelection:
+        """Select a replica via the deployment's request router, without sending
+        it anything.
+
         ``handle`` is the LLMServer deployment handle, optionally configured
         with ``.options(session_id=...)`` by the caller so session-aware
         routers see the session id on ``RequestMetadata``.
@@ -445,16 +475,4 @@ class LLMRouter:
         async with handle.choose_replica(
             *route_args, **choose_replica_kwargs
         ) as selection:
-            replica = selection._replica
-            endpoint = replica.backend_http_endpoint
-            if endpoint is None:
-                raise RuntimeError(
-                    f"replica {selection.replica_id} has no backend HTTP endpoint"
-                )
-            host, port = endpoint
-            return (
-                host,
-                port,
-                replica.replica_id.to_full_id_str(),
-                get_token_endpoint(replica.routing_stats),
-            )
+            return selection

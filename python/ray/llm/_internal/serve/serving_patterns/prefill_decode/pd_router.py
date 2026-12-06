@@ -1,5 +1,6 @@
 """Router application for KV-aware prefill/decode disaggregation."""
 
+import asyncio
 import base64
 import json
 from types import SimpleNamespace
@@ -9,7 +10,6 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from ray import serve
-from ray.exceptions import RayActorError
 from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.core.configs.openai_api_models import ErrorResponse
 from ray.llm._internal.serve.core.ingress.router import (
@@ -23,7 +23,12 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     DECODE_SELECTION_SVC_ENV,
     KV_TRANSFER_PARAMS_HEADER,
     PD_BACKEND_APP_NAME,
+    PD_PREFILL_ENDPOINT_KEY,
     PREFILL_SELECTION_SVC_ENV,
+)
+from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_prefill import (
+    PrefillClient,
+    PrefillRequest,
 )
 from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
     PD_REQUEST_TYPES,
@@ -38,8 +43,8 @@ from ray.serve._private.http_util import session_id_from_headers
 
 @serve._router_application
 class LLMPDRouter(LLMRouter):
-    """Runs prefill on a P replica, then picks a D replica. HAProxy sends the
-    request to that D, which streams straight back to it.
+    """Picks a P replica and runs prefill on it, then picks a D replica.
+    HAProxy sends the request to that D, which streams straight back to it.
 
     P and D each get their own KVTokenTracker, so the two stages never share
     load, session bindings, a replica mesh or lifecycle events:
@@ -48,10 +53,9 @@ class LLMPDRouter(LLMRouter):
     - D is picked on decode load alone.
     - A session sticks to its P replica and to its D replica.
 
-    The router runs prefill through the prefill deployment's handle, whose
-    request router picks the P replica. Truncated bodies are rejected. Anything
-    that isn't a single-prompt chat or completions request goes to a D replica,
-    which serves it by itself.
+    The router calls the P replica it picked over ZMQ, not through a Serve
+    handle. Truncated bodies are rejected. Anything that isn't a single-prompt
+    chat or completions request goes to a D replica, which serves it by itself.
     """
 
     async def __init__(
@@ -64,6 +68,7 @@ class LLMPDRouter(LLMRouter):
         self._prefill = serve.get_deployment_handle(
             prefill_deployment, app_name=PD_BACKEND_APP_NAME
         )
+        self._prefill_client = PrefillClient()
         # LLMRouter's own tracker (self._kv_token_tracker) tracks decode.
         await super().__init__(
             serve.get_deployment_handle(
@@ -87,7 +92,8 @@ class LLMPDRouter(LLMRouter):
                 "Request body exceeds the routing buffer. Raise "
                 "RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE.",
             )
-        body = _parse_request_body(await request.body())
+        raw_body = await request.body()
+        body = _parse_request_body(raw_body)
         # The client's path without the router's route prefix or the query.
         path = request.headers.get(SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER, "")
         path = path.split("?", 1)[0]
@@ -105,7 +111,12 @@ class LLMPDRouter(LLMRouter):
         transfer_params = None
         if token_ids:
             transfer_params = await self._run_prefill(
-                path, routing_payload, token_ids, multiplexed_model_id, session_id
+                path,
+                raw_body,
+                routing_payload,
+                token_ids,
+                multiplexed_model_id,
+                session_id,
             )
             if isinstance(transfer_params, ErrorResponse):
                 # P's error (e.g. an invalid request) goes back to the client.
@@ -140,33 +151,43 @@ class LLMPDRouter(LLMRouter):
     async def _run_prefill(
         self,
         path: str,
+        raw_body: bytes,
         routing_payload: SimpleNamespace,
         token_ids: List[int],
         multiplexed_model_id: str,
         session_id: Optional[str],
     ) -> PrefillResult:
-        """Run prefill on a P replica.
-
-        The prefill handle's request router picks the replica and books the
-        request's prefill load on it.
-        """
+        """Pick a P replica, which books the request's prefill load on it, then
+        run prefill there."""
         prefill = _with_request_options(self._prefill, multiplexed_model_id, session_id)
-        # P's request router picks on the token IDs. P builds the request from
-        # the payload, so the router doesn't build one just to send it.
-        response = prefill.prefill.remote(
-            routing_payload, path, request_token_ids=token_ids
-        )
+        selection = await self._choose_replica(prefill, routing_payload, token_ids)
+        # P's KVAwareRouter booked the pick under the request's id. P runs the
+        # request under the same id, so its engine's lifecycle events free it.
+        request_id = selection._request_metadata.request_id
+        endpoint = selection.replica_metadata[PD_PREFILL_ENDPOINT_KEY]
         result = None
         try:
-            result = await response
+            result = await self._prefill_client.prefill(
+                endpoint,
+                PrefillRequest(
+                    path=path,
+                    body=raw_body,
+                    token_ids=token_ids,
+                    request_id=request_id,
+                    multiplexed_model_id=multiplexed_model_id,
+                ),
+            )
             return result
-        except RayActorError as e:
-            # The P replica died. route() turns RuntimeError into a 503, which
+        except (ConnectionError, asyncio.TimeoutError) as e:
+            # P died or timed out. route() turns RuntimeError into a 503, which
             # tells the client to retry.
-            raise RuntimeError(f"Prefill failed: {e!r}") from e
+            raise RuntimeError(f"Prefill on {endpoint} failed: {e!r}") from e
         finally:
             if not isinstance(result, dict):
                 # The prefill failed, was cancelled, or P rejected the request.
-                # P's engine may never report it, so free its booking now. The
-                # booking is under the request's id, which P also runs it under.
-                self._prefill_tracker.release_request(response.request_id)
+                # P's engine may never report it, so free its booking now.
+                self._prefill_tracker.release_request(request_id)
+
+    async def __del__(self) -> None:
+        await self._prefill_client.close()
+        await super().__del__()

@@ -37,6 +37,10 @@ from ray.llm._internal.serve.core.server.llm_server import LLMServer
 from ray.llm._internal.serve.engines.vllm.kv_transfer.base import BaseConnectorBackend
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_TRANSFER_PARAMS_HEADER,
+    PD_PREFILL_ENDPOINT_KEY,
+)
+from ray.llm._internal.serve.routing_policies.kv_aware.kv_aware_router import (
+    is_kv_aware,
 )
 from ray.llm._internal.serve.serving_patterns.data_parallel.dp_server import DPServer
 from ray.llm._internal.serve.utils.broadcast import broadcast
@@ -695,9 +699,25 @@ class PDPrefillServer(LLMServer):
     """Prefill-side LLM server for P/D disaggregation.
 
     This is a standard LLMServer with an additional ``prewarm_prefill``
-    method used during the pre-warm handshake, and a ``prefill`` method the
-    KV-aware P/D router calls to run prefill here.
+    method used during the pre-warm handshake, and a ``prefill`` method that
+    runs prefill for the KV-aware P/D router. A KV-aware prefill replica serves
+    the router's prefill calls over ZMQ.
     """
+
+    _prefill_service = None
+    _prefill_endpoint: Optional[str] = None
+
+    async def start(self):
+        await super().start()
+        if is_kv_aware(self._llm_config):
+            # Imported here to keep pyzmq off the import path of P/D
+            # deployments that aren't KV-aware.
+            from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_prefill import (  # noqa: E501
+                PrefillService,
+            )
+
+            self._prefill_service = PrefillService(self.prefill)
+            self._prefill_endpoint = self._prefill_service.start()
 
     async def prefill(
         self, payload: SimpleNamespace, path: str, request_token_ids: List[int]
@@ -744,11 +764,20 @@ class PDPrefillServer(LLMServer):
         server's ``_llm_config``. The replica-metadata hook is captured after
         engine init, so for connector deployments the backend is present by
         then; with no backend stored there is nothing to publish.
+
+        A KV-aware replica also publishes the endpoint that serves the P/D
+        router's prefill calls.
         """
         backend = getattr(self._llm_config, "kv_connector_backend", None)
-        if backend is None:
-            return {}
-        return backend.replica_metadata()
+        metadata = backend.replica_metadata() if backend is not None else {}
+        if self._prefill_endpoint is not None:
+            metadata = {**metadata, PD_PREFILL_ENDPOINT_KEY: self._prefill_endpoint}
+        return metadata
+
+    async def __del__(self) -> None:
+        if self._prefill_service is not None:
+            await self._prefill_service.close()
+        await super().__del__()
 
     async def prewarm_prefill(
         self, prefill_request: CompletionRequest
