@@ -227,8 +227,10 @@ frontend http_frontend
     {%- endif %}
     {%- endfor %}
     acl is_router_request var(txn.router_app) -m found
-    # Drop client-supplied Serve-owned headers.
-    http-request del-header {{ ingress_request_router_header_prefix }} -m beg if is_router_request
+    # Drop client-supplied Serve-owned headers, also on requests sent straight
+    # to an application that a router application routes to: its replicas trust
+    # these headers.
+    http-request del-header {{ ingress_request_router_header_prefix }} -m beg
     http-request wait-for-body time {{ ingress_request_router_timeout_s }}s if is_router_request
     http-request lua.route_via_router_application if is_router_request
     http-request return status 503 content-type text/plain lf-string "Router application failed: %[var(txn.router_failed)]" hdr X-Serve-Reason %[var(txn.router_failed)] hdr Retry-After 1 if is_router_request !{ var(txn.router_backend) -m found }

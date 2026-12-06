@@ -1091,5 +1091,28 @@ def test_build_app_router_application_requires_route_prefix(monkeypatch):
         built_app.validate_router_application()
 
 
+def test_router_application_target_keeps_custom_router(monkeypatch):
+    """An application a router application routes to keeps its custom request
+    router under HAProxy without an ingress request router."""
+    monkeypatch.setattr("ray.serve._private.build_app.RAY_SERVE_ENABLE_HA_PROXY", True)
+
+    @serve.deployment(
+        request_router_config=RequestRouterConfig(request_router_class=RoundRobinRouter)
+    )
+    class Backend:
+        pass
+
+    built = build_app(
+        Backend.bind()._with_router_application_target(),
+        name="backend",
+        make_deployment_handle=FakeDeploymentHandle.from_deployment,
+    )
+    (deployment,) = built.deployments
+    assert (
+        deployment._deployment_config.request_router_config.get_request_router_class()
+        is RoundRobinRouter
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", "-s", __file__]))

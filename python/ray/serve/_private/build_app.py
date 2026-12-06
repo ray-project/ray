@@ -185,6 +185,7 @@ def build_app(
     if (
         RAY_SERVE_ENABLE_HA_PROXY
         and ingress_request_router is None
+        and not app._router_application_target
         and _has_custom_request_router(app._bound_deployment)
     ):
         raise RayServeException(CUSTOM_INGRESS_REQUEST_ROUTER_UNSUPPORTED_ERROR)
