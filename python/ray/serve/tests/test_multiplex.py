@@ -1,14 +1,21 @@
 import asyncio
+import contextvars
+import gc
 import os
+import weakref
+from collections import Counter
 from typing import List
+from unittest.mock import Mock, call
 
 import httpx
 import pytest
+import pytest_asyncio
 
 import ray
 from ray import serve
 from ray._common.test_utils import SignalActor, wait_for_condition
 from ray._common.utils import get_or_create_event_loop
+from ray.serve import metrics
 from ray.serve._private.common import DeploymentID, ReplicaID
 from ray.serve._private.config import DeploymentConfig
 from ray.serve._private.constants import SERVE_MULTIPLEXED_MODEL_ID
@@ -46,6 +53,39 @@ def start_serve_with_context():
         ray.shutdown()
 
 
+@pytest.fixture
+def routing_client(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr("ray.serve.multiplex._get_global_client", lambda: client)
+    monkeypatch.setattr(
+        "ray.serve.multiplex._get_internal_replica_context", lambda: Mock()
+    )
+    monkeypatch.setattr(
+        "ray.serve.multiplex.PUSH_MULTIPLEXED_MODEL_IDS_INTERVAL_S", 0.01
+    )
+    return client
+
+
+@pytest_asyncio.fixture
+async def advance_clock(monkeypatch):
+    # Exercise the one-off retries before the next periodic gauge export.
+    monkeypatch.setattr(
+        "ray.serve.multiplex.Config", Mock(metrics_report_interval_ms=lambda: 60_000)
+    )
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+
+    async def advance(seconds):
+        nonlocal now
+        now += seconds
+        done = loop.create_future()
+        loop.call_later(0, done.set_result, None)
+        await done
+
+    return advance
+
+
 @pytest.mark.asyncio
 class TestMultiplexWrapper:
     async def test_failed_to_get_replica_context(self):
@@ -55,29 +95,282 @@ class TestMultiplexWrapper:
         with pytest.raises(RuntimeError, match="can only be used within a deployment"):
             _ModelMultiplexWrapper(model_load_func, None, max_num_models_per_replica=2)
 
-    async def test_push_model_ids_info(self, start_serve_with_context):
-        async def model_load_func(model_id: str):
+    async def test_idle_models_do_not_refresh_gauges_on_routing_interval(
+        self, routing_client, advance_clock
+    ):
+        async def load(model_id):
             return model_id
 
-        multiplexer = _ModelMultiplexWrapper(
-            model_load_func, None, max_num_models_per_replica=1
-        )
-        await multiplexer.metrics_pusher.graceful_shutdown()
-        assert multiplexer._push_multiplexed_replica_info is False
-        multiplexer._push_multiplexed_replica_info = True
-        multiplexer._push_model_ids_info()
-        assert multiplexer._push_multiplexed_replica_info is False
+        mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=2)
+        gauge = Mock()
+        mux.registered_model_gauge = gauge
+        try:
+            await mux.load_model("a")
+            await mux.load_model("b")
+            await advance_clock(0.1)
+            await mux.load_model("a")  # Cache hit.
+            pushes = routing_client.record_request_routing_info.call_args_list
+            assert len(pushes) == 1
+            assert set(pushes[0].args[0].multiplexed_model_ids) == {"a", "b"}
+            assert gauge.set.call_args_list == [
+                call(1, tags={"model_id": "a"}),
+                call(1, tags={"model_id": "b"}),
+            ]
+            assert mux._pending_push is None
+            assert mux._gauge_retry is None
 
-    async def test_collect_model_ids(self):
+            gauge.set.reset_mock()
+            await advance_clock(60)
+            gauge.set.assert_has_calls(
+                [call(1, tags={"model_id": key}) for key in ("a", "b")],
+                any_order=True,
+            )
+            assert gauge.set.call_count == 2
+            assert routing_client.record_request_routing_info.call_count == 1
+        finally:
+            await mux.shutdown()
+
+    @pytest.mark.parametrize("failed", ["count", "registered", "evicted"])
+    async def test_only_failed_gauge_retried_while_idle(
+        self, routing_client, advance_clock, failed
+    ):
+        async def load(model_id):
+            return model_id
+
+        mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=2)
+        count, registered = Mock(), Mock()
+        try:
+            await mux.load_model("a")
+            await mux.load_model("b")
+            await advance_clock(1)
+            mux.num_models_gauge.set = count
+            mux.registered_model_gauge.set = registered
+            error = RuntimeError("one failed gauge write")
+            mux.models_load_counter.inc = Mock(side_effect=RuntimeError)
+            mux.model_load_latency_ms.observe = Mock(side_effect=RuntimeError)
+            if failed == "count":
+                count.side_effect = [None, error, None]
+            elif failed == "registered":
+                registered.side_effect = [None, error, None]
+            else:
+                registered.side_effect = [error, None, None]
+
+            assert await mux.load_model("c") == "c"
+            await advance_clock(1)
+            await advance_clock(10)
+
+            counts = [call(1), call(2)]
+            removed = call(0, tags={"model_id": "a"})
+            added = call(1, tags={"model_id": "c"})
+            registrations = [removed, added]
+            if failed == "count":
+                counts.append(call(2))
+            else:
+                registrations.append(added if failed == "registered" else removed)
+            assert count.call_args_list == counts
+            assert registered.call_args_list == registrations
+            mux.models_load_counter.inc.assert_called_once_with()
+            mux.model_load_latency_ms.observe.assert_called_once()
+            assert routing_client.record_request_routing_info.call_count == 2
+        finally:
+            count.side_effect = registered.side_effect = None
+            await mux.shutdown()
+
+    async def test_successful_eviction_supersedes_failed_gauge(
+        self, routing_client, advance_clock
+    ):
+        async def load(model_id):
+            return model_id
+
+        mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=1)
+        registered = Mock(side_effect=[RuntimeError("write failed"), None, None])
+        mux.registered_model_gauge.set = registered
+        try:
+            await mux.load_model("a")
+            await mux.load_model("b")
+            assert mux._gauge_retry is None
+            await advance_clock(10)
+            assert registered.call_args_list == [
+                call(1, tags={"model_id": "a"}),
+                call(0, tags={"model_id": "a"}),
+                call(1, tags={"model_id": "b"}),
+            ]
+        finally:
+            registered.side_effect = None
+            await mux.shutdown()
+
+    async def test_persistent_gauge_failure_uses_latest_values_and_stops(
+        self, routing_client, advance_clock
+    ):
+        async def load(model_id):
+            return model_id
+
+        mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=1)
+        registered = Mock(side_effect=RuntimeError("metric unavailable"))
+        mux.registered_model_gauge.set = registered
+        try:
+            await mux.load_model("a")
+            await mux.load_model("b")
+            registered.reset_mock()
+            await advance_clock(10)
+            registered.assert_has_calls(
+                [call(0, tags={"model_id": "a"}), call(1, tags={"model_id": "b"})],
+                any_order=True,
+            )
+            await advance_clock(10)
+            assert registered.call_count == 2
+
+            await advance_clock(40)  # The normal export refreshes resident b.
+            assert registered.call_args_list[-1] == call(1, tags={"model_id": "b"})
+            await advance_clock(1)
+            assert registered.call_count == 3
+
+            await mux.load_model("c")
+        finally:
+            await mux.shutdown()
+        registered.reset_mock()
+        await advance_clock(61)
+        registered.assert_not_called()
+
+    async def test_gauge_refresh_releases_unused_multiplexer(
+        self, routing_client, advance_clock
+    ):
+        class Model:
+            pass
+
+        class Loader:
+            @serve.multiplexed
+            async def load(self, model_id):
+                return Model()
+
+        loader = Loader()
+        request_helper = contextvars.ContextVar("request_helper")
+        token = request_helper.set(loader)
+        try:
+            model = await loader.load("a")
+        finally:
+            request_helper.reset(token)
+        model_ref = weakref.ref(model)
+        loader_ref = weakref.ref(loader)
+        del model, loader
+        await advance_clock(0)  # Finish the initial routing update.
+        gc.collect()
+        assert loader_ref() is None
+        assert model_ref() is None
+        await advance_clock(60)
+
+    async def test_push_immediately_after_idle_and_coalesce_burst(
+        self, routing_client, monkeypatch, advance_clock
+    ):
+        monkeypatch.setattr(
+            "ray.serve.multiplex.PUSH_MULTIPLEXED_MODEL_IDS_INTERVAL_S", 0.1
+        )
+
+        async def load(model_id):
+            return model_id
+
+        snapshots = []
+        routing_client.record_request_routing_info.side_effect = (
+            lambda info: snapshots.append(set(info.multiplexed_model_ids))
+        )
+        mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=2)
+        try:
+            await mux.load_model("a")
+            await advance_clock(0)
+            assert snapshots == [{"a"}]
+
+            await advance_clock(0.03)
+            await mux.load_model("b")
+            await advance_clock(0.05)
+            await mux.load_model("c")
+            await advance_clock(0)
+            assert snapshots == [{"a"}]
+
+            # The first push set the deadline. Loading c must not postpone it.
+            await advance_clock(0.021)
+            assert snapshots == [{"a"}, {"b", "c"}]
+
+            await advance_clock(1)
+            await mux.load_model("d")
+            await advance_clock(0)
+            assert snapshots == [{"a"}, {"b", "c"}, {"c", "d"}]
+        finally:
+            await mux.shutdown()
+
+    async def test_retry_push(self, routing_client):
+        delivered = asyncio.Event()
+
+        def record(info):
+            if routing_client.record_request_routing_info.call_count == 1:
+                raise RuntimeError("controller unavailable")
+            assert info.multiplexed_model_ids == ["a"]
+            delivered.set()
+
+        routing_client.record_request_routing_info.side_effect = record
+        mux = _ModelMultiplexWrapper(None, None, max_num_models_per_replica=1)
+        mux.models["a"] = "a"
+        mux._schedule_model_ids_push()
+        await asyncio.wait_for(delivered.wait(), timeout=3)
+        assert mux._pending_push is None
+        await mux.shutdown()
+
+    async def test_cancel_duplicate_load(self, routing_client):
+        updates = asyncio.Queue()
+        release = asyncio.Event()
+        routing_client.record_request_routing_info.side_effect = (
+            lambda info: updates.put_nowait(info.multiplexed_model_ids)
+        )
+
+        async def load(model_id):
+            await release.wait()
+            return model_id
+
+        mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=1)
+        first = asyncio.create_task(mux.load_model("a"))
+        assert await asyncio.wait_for(updates.get(), timeout=3) == ["a"]
+        second = asyncio.create_task(mux.load_model("a"))
+        await asyncio.sleep(0)  # Let the second request join the first.
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert mux._get_loading_and_loaded_model_ids() == ["a"]
+        release.set()
+        assert await second == "a"
+        await mux.shutdown()
+        assert mux._pending_push is None
+
+    async def test_collect_model_ids(self, routing_client):
         multiplexer = _ModelMultiplexWrapper(None, None, max_num_models_per_replica=1)
         multiplexer.models = {"1": "1", "2": "2"}
         assert sorted(multiplexer._get_loading_and_loaded_model_ids()) == ["1", "2"]
-        multiplexer._model_load_tasks = {"3"}
+        multiplexer._model_load_tasks["3"] += 1
         assert sorted(multiplexer._get_loading_and_loaded_model_ids()) == [
             "1",
             "2",
             "3",
         ]
+
+    async def test_routing_includes_model_finishing_during_snapshot(
+        self, routing_client
+    ):
+        mux = _ModelMultiplexWrapper(None, None, max_num_models_per_replica=2)
+
+        class PendingLoads(Counter):
+            def __iter__(self):
+                # Simulate B finishing just before the reporter reads pending IDs.
+                mux.models["B"] = "B"
+                del self["B"]
+                return super().__iter__()
+
+        try:
+            mux.models["A"] = "A"
+            mux._model_load_tasks = PendingLoads({"B": 1})
+            mux._push_model_ids_info()
+            info = routing_client.record_request_routing_info.call_args.args[0]
+            assert set(mux.models) == {"A", "B"}
+            assert set(info.multiplexed_model_ids) == {"A", "B"}
+        finally:
+            await mux.shutdown()
 
     async def test_multiplex_wrapper(self, start_serve_with_context):
         """Test multiplex wrapper with LRU caching."""
@@ -88,36 +381,27 @@ class TestMultiplexWrapper:
         multiplexer = _ModelMultiplexWrapper(
             model_load_func, None, max_num_models_per_replica=2
         )
-        await multiplexer.metrics_pusher.graceful_shutdown()
 
         # Load model1
         await multiplexer.load_model("1")
         assert multiplexer.models == {"1": "1"}
-        assert multiplexer._push_multiplexed_replica_info
-        multiplexer._push_multiplexed_replica_info = False
 
         # Load model2
         await multiplexer.load_model("2")
         assert multiplexer.models == {"1": "1", "2": "2"}
-        assert multiplexer._push_multiplexed_replica_info
-        multiplexer._push_multiplexed_replica_info = False
 
         # Load model3, model1 should be unloaded
         await multiplexer.load_model("3")
         assert multiplexer.models == {"2": "2", "3": "3"}
-        assert multiplexer._push_multiplexed_replica_info
-        multiplexer._push_multiplexed_replica_info = False
 
         # reload model2, model2 should be moved to the end of the LRU cache
-        # _push_multiplexed_replica_info should be False.
         await multiplexer.load_model("2")
         assert multiplexer.models == {"3": "3", "2": "2"}
-        assert multiplexer._push_multiplexed_replica_info is False
 
         # Load model4, model3 should be unloaded
         await multiplexer.load_model("4")
-        assert multiplexer._push_multiplexed_replica_info
         assert multiplexer.models == {"2": "2", "4": "4"}
+        await multiplexer.shutdown()
 
     async def test_bad_call_multiplexed_func(self, start_serve_with_context):
         """Test bad call to multiplexed function"""
@@ -132,6 +416,43 @@ class TestMultiplexWrapper:
             await multiplexer.load_model(1)
         with pytest.raises(TypeError):
             await multiplexer.load_model()
+
+    async def test_metric_errors_do_not_interrupt_model_lifecycle(
+        self, routing_client, monkeypatch
+    ):
+        released = []
+
+        class Resource:
+            def __init__(self, model_id):
+                self.model_id = model_id
+
+            def __del__(self):
+                released.append(self.model_id)
+
+        # Keep references so only explicit cleanup can satisfy the assertions.
+        resources = {key: Resource(key) for key in ("first", "second")}
+
+        async def load(model_id):
+            return resources[model_id]
+
+        def fail_to_record(*args, **kwargs):
+            raise RuntimeError("metric unavailable")
+
+        for cls, method in (
+            (metrics.Gauge, "set"),
+            (metrics.Counter, "inc"),
+            (metrics.Histogram, "observe"),
+        ):
+            monkeypatch.setattr(cls, method, fail_to_record)
+
+        mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=1)
+        assert await mux.load_model("first") is resources["first"]
+        assert await mux.load_model("first") is resources["first"]
+        assert await mux.load_model("second") is resources["second"]
+        assert released == ["first"]
+        await mux.shutdown()
+        assert released == ["first", "second"]
+        assert not mux.models
 
     async def test_unload_model_call_del(self, start_serve_with_context):
         class MyModel:
@@ -150,42 +471,37 @@ class TestMultiplexWrapper:
         multiplexer = _ModelMultiplexWrapper(
             model_load_func, None, max_num_models_per_replica=1
         )
-        await multiplexer.metrics_pusher.graceful_shutdown()
         await multiplexer.load_model("1")
         assert multiplexer.models == {"1": MyModel("1")}
         with pytest.raises(Exception, match="1 is dead"):
             await multiplexer.load_model("2")
 
-    async def test_push_model_ids_info_after_unload_model(self):
-        """
-        Push the model ids info right after the model is unloaded, even though
-        new model is not loaded yet.
-        """
-        signal = SignalActor.remote()
+    async def test_push_model_ids_info_after_unload_model(self, routing_client):
+        # A slow replacement should be advertised before it is ready. If it
+        # fails, remove it from routing even when there are no further loads.
+        updates = asyncio.Queue()
+        release = asyncio.Event()
+        routing_client.record_request_routing_info.side_effect = (
+            lambda info: updates.put_nowait(set(info.multiplexed_model_ids))
+        )
 
-        async def model_load_func(model_id: str):
+        async def load(model_id):
             if model_id == "1":
                 return model_id
-            await signal.wait.remote()
-            return
+            await release.wait()
+            raise ValueError("load failed")
 
-        multiplexer = _ModelMultiplexWrapper(
-            model_load_func, None, max_num_models_per_replica=1
-        )
-        await multiplexer.metrics_pusher.graceful_shutdown()
-        await multiplexer.load_model("1")
-        assert multiplexer._push_multiplexed_replica_info
-        multiplexer._push_multiplexed_replica_info = False
-
-        loop = get_or_create_event_loop()
-        loop.create_task(multiplexer.load_model("2"))
-        # _push_multiplexed_replica_info is True right after model1 is unloaded.
-        # and model2 is not finished loading.
-        await asyncio.sleep(1)
-        assert len(multiplexer.models) == 0
-        assert "2" in multiplexer._model_load_tasks
-        assert multiplexer._push_multiplexed_replica_info
-        signal.send.remote()
+        mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=1)
+        await mux.load_model("1")
+        assert await asyncio.wait_for(updates.get(), timeout=3) == {"1"}
+        loading = asyncio.create_task(mux.load_model("2"))
+        assert await asyncio.wait_for(updates.get(), timeout=3) == {"2"}
+        assert not mux.models
+        release.set()
+        with pytest.raises(ValueError, match="load failed"):
+            await loading
+        assert await asyncio.wait_for(updates.get(), timeout=3) == set()
+        await mux.shutdown()
 
     async def test_load_models_concurrently(self, start_serve_with_context):
         """
@@ -203,7 +519,6 @@ class TestMultiplexWrapper:
         multiplexer = _ModelMultiplexWrapper(
             model_load_func, None, max_num_models_per_replica=1
         )
-        await multiplexer.metrics_pusher.graceful_shutdown()
 
         loop = get_or_create_event_loop()
         tasks = [
@@ -214,13 +529,13 @@ class TestMultiplexWrapper:
         await asyncio.sleep(1)
         assert len(multiplexer.models) == 0
         assert len(multiplexer._model_load_tasks) == len(tasks)
-        assert multiplexer._push_multiplexed_replica_info
         signal.send.remote()
         done, _ = await asyncio.wait(tasks, timeout=1)
         assert len(done) == len(tasks)
         assert len(multiplexer.models) == 1
         assert "3" in multiplexer.models
         assert len(multiplexer._model_load_tasks) == 0
+        await multiplexer.shutdown()
 
 
 class TestBasicAPI:
@@ -342,7 +657,7 @@ class TestBasicAPI:
         finally:
             multiplexer = getattr(model, "__serve_multiplex_wrapper", None)
             if multiplexer is not None:
-                await multiplexer.metrics_pusher.graceful_shutdown()
+                await multiplexer.shutdown()
 
 
 def test_request_routing_info(serve_instance):
@@ -354,47 +669,38 @@ def test_request_routing_info(serve_instance):
         async def get_model(self, model_id: str):
             return
 
-        async def __call__(self, model_id: str):
-            _ = await self.get_model(model_id)
+        async def __call__(self):
+            await self.get_model(serve.get_multiplexed_model_id())
             return _get_internal_replica_context().replica_id
 
     handle = serve.run(MyModel.bind())
-    replica_id = handle.remote("model1").result()
+    # A non-ASCII metric tag must not prevent the first request or routing update.
+    first_model_id = "번역"
+    replica_id = handle.options(multiplexed_model_id=first_model_id).remote().result()
 
-    def check_replica_information(
-        model_ids: List[str],
-    ):
+    def check_replica_information(model_ids):
         if not handle.is_initialized:
             handle._init()
 
-        request_router = _get_request_router(handle)
-        for replica in request_router.curr_replicas.values():
-            if (
-                replica.replica_id != replica_id
-                or model_ids != replica.multiplexed_model_ids
-            ):
-                return False
-
-        return True
+        replicas = _get_request_router(handle).curr_replicas
+        return (
+            set(replicas) == {replica_id}
+            and replicas[replica_id].multiplexed_model_ids == model_ids
+        )
 
     wait_for_condition(
         check_replica_information,
-        model_ids={
-            "model1",
-        },
+        model_ids={first_model_id},
     )
 
-    handle.remote("model2").result()
+    handle.options(multiplexed_model_id="model2").remote().result()
     wait_for_condition(
         check_replica_information,
-        model_ids={
-            "model1",
-            "model2",
-        },
+        model_ids={first_model_id, "model2"},
     )
 
-    # LRU remove the model1
-    handle.remote("model3").result()
+    # Evict the first model.
+    handle.options(multiplexed_model_id="model3").remote().result()
     wait_for_condition(
         check_replica_information,
         model_ids={
@@ -402,6 +708,37 @@ def test_request_routing_info(serve_instance):
             "model3",
         },
     )
+
+
+def test_request_routing_after_temporary_loop_closes(serve_instance):
+    @serve.deployment
+    class Model:
+        @serve.multiplexed(max_num_models_per_replica=3)
+        async def get_model(self, model_id):
+            return model_id
+
+        async def load_on_temporary_loop(self):
+            async def load_pair():
+                await self.get_model("A")
+                # Let the first update run, then load B in the same 100 ms window.
+                await asyncio.sleep(0.005)
+                return await self.get_model("B")
+
+            return await asyncio.to_thread(asyncio.run, load_pair())
+
+        async def load_on_replica_loop(self):
+            return await self.get_model("C")
+
+    handle = serve.run(Model.bind(), route_prefix=None)
+    assert handle.load_on_temporary_loop.remote().result() == "B"
+
+    def router_has(expected):
+        replicas = _get_request_router(handle).curr_replicas.values()
+        return any(r.multiplexed_model_ids == expected for r in replicas)
+
+    wait_for_condition(lambda: router_has({"A", "B"}), timeout=5)
+    assert handle.load_on_replica_loop.remote().result() == "C"
+    wait_for_condition(lambda: router_has({"A", "B", "C"}), timeout=5)
 
 
 def check_model_id_in_replicas(handle: DeploymentHandle, model_id: str) -> bool:
@@ -419,6 +756,19 @@ def check_model_id_in_replicas(handle: DeploymentHandle, model_id: str) -> bool:
     )
     assert any(model_id in rep for rep in replica_to_model_ids.values()), msg
     return True
+
+
+@pytest.mark.asyncio
+async def test_first_request_with_unicode_model_id(routing_client):
+    async def load(model_id):
+        return model_id
+
+    mux = _ModelMultiplexWrapper(load, None, max_num_models_per_replica=1)
+    try:
+        assert await mux.load_model("번역") == "번역"
+        assert await mux.load_model("replacement") == "replacement"
+    finally:
+        await mux.shutdown()
 
 
 def test_multiplexed_e2e(serve_instance):

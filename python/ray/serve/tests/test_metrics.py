@@ -1084,6 +1084,49 @@ def test_router_queue_len_metric(metrics_start_shutdown):
         future.result()
 
 
+def test_idle_multiplexed_gauges_survive_ttl(monkeypatch, request):
+    # The dashboard agent derives its gauge TTL from its own report interval.
+    # Configure it before the fixture starts the agent so the TTL is two seconds.
+    monkeypatch.setenv("RAY_metrics_report_interval_ms", "1000")
+    request.getfixturevalue("metrics_start_shutdown")
+
+    @serve.deployment
+    class Model:
+        @serve.multiplexed(max_num_models_per_replica=2)
+        async def get_model(self, model_id):
+            return model_id
+
+        async def __call__(self, model_id):
+            return await self.get_model(model_id)
+
+    handle = serve.run(Model.bind(), route_prefix=None)
+    for model_id in ("a", "b", "c"):
+        assert handle.remote(model_id).result() == model_id
+
+    def current_gauges():
+        tags = {"deployment": "Model"}
+        count = get_metric_float("ray_serve_num_multiplexed_models", tags)
+        registered = [
+            get_metric_float(
+                "ray_serve_registered_multiplexed_model_id",
+                {**tags, "model_id": model_id},
+            )
+            for model_id in ("b", "c")
+        ]
+        return count, registered
+
+    wait_for_condition(lambda: current_gauges() == (2, [1, 1]), timeout=20)
+    time.sleep(3)
+    assert current_gauges() == (2, [1, 1])
+    assert get_metric_float(
+        "ray_serve_registered_multiplexed_model_id",
+        {"deployment": "Model", "model_id": "a"},
+    ) in (
+        0,
+        -1,
+    )  # The evicted ID can expire.
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Flaky on Windows")
 def test_multiplexed_metrics(metrics_start_shutdown):
     """Tests multiplexed API corresponding metrics."""
