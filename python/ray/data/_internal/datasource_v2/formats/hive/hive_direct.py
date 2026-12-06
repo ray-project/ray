@@ -1,4 +1,4 @@
-"""Hive metadata planning composed with native Parquet and ORC datasources."""
+"""Hive metadata planning composed with native file datasources."""
 
 import copy
 import logging
@@ -37,6 +37,11 @@ from ray.data._internal.datasource_v2.common.schema_inference import (
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_hs2 import _connect
+from ray.data._internal.datasource_v2.formats.hive.hive_json import (
+    HiveJsonDatasource,
+    _HiveJsonScanner,
+    validate_json_schema,
+)
 from ray.data._internal.datasource_v2.formats.hive.hive_schema import hive_type_to_arrow
 from ray.data._internal.datasource_v2.formats.orc.orc_file_reader import OrcFileReader
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
@@ -70,7 +75,54 @@ _FORMATS = {
         "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
         "org.apache.hadoop.hive.ql.io.orc.OrcSerde",
     ): "orc",
+    (
+        "org.apache.hadoop.mapred.TextInputFormat",
+        "org.apache.hadoop.hive.serde2.JsonSerDe",
+    ): "json",
 }
+
+# DESCRIBE FORMATTED lists table and SerDe parameters separately. A parameter
+# that can affect text or JSON deserialization must have supported semantics in
+# either section; unrelated table properties (for example statistics) are fine.
+_HIVE_JSON_DEFAULTS = {
+    "serialization.format": "1",
+    "text.ignore.extra.fields": "true",
+}
+_HIVE_JSON_READ_PROPERTIES = {
+    "column.name.delimiter",
+    "columns",
+    "columns.types",
+    "ignore.malformed.json",
+    "skip.footer.line.count",
+    "skip.header.line.count",
+    "timestamp.formats",
+}
+_HIVE_JSON_READ_PREFIXES = (
+    "json.",
+    "mapred.",
+    "mapreduce.",
+    "mapping.",
+    "serialization.",
+    "text.",
+    "textinputformat.",
+)
+
+
+def _validate_json_metadata(columns, table_properties, serde_properties):
+    for key, value in (*table_properties.items(), *serde_properties.items()):
+        if (
+            key in serde_properties
+            or key in _HIVE_JSON_READ_PROPERTIES
+            or key.startswith(_HIVE_JSON_READ_PREFIXES)
+        ) and _HIVE_JSON_DEFAULTS.get(key) != value.lower():
+            raise ValueError(f"Hive JSON direct-read does not support property {key!r}")
+    for field in columns:
+        description = field.metadata[b"hive_type"].decode()
+        if re.match(r"(?:char|varchar)\s*\(", description, re.IGNORECASE):
+            raise ValueError(
+                f"Hive JSON direct-read does not support {description} at {field.name}"
+            )
+    validate_json_schema(pa.struct(columns), "")
 
 
 @dataclass(frozen=True)
@@ -112,6 +164,15 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
         cursor = connection.cursor(user=spec.user)
         cursor.execute(f"DESCRIBE FORMATTED `{database}`.`{table}`")
         metadata = _parse_file_table(cursor.fetchall())
+        if metadata.file_format == "json":
+            for option, default in (
+                ("textinputformat.record.delimiter", None),
+                ("mapreduce.input.linerecordreader.line.maxlength", "2147483647"),
+            ):
+                if _read_hive_setting(cursor, option, default) != default:
+                    raise ValueError(
+                        f"Hive JSON direct-read does not support setting {option}"
+                    )
         if metadata.file_format == "parquet":
             value = _read_hive_setting(cursor, "parquet.column.index.access", "false")
             if value not in ("true", "false"):
@@ -240,7 +301,16 @@ def _parse_file_table(rows) -> HiveFileTable:
                 "Hive direct-read does not support positional column access"
             )
     if file_format is None:
-        raise ValueError("Hive direct-read requires a supported Parquet or ORC SerDe")
+        raise ValueError(
+            "Hive direct-read does not support the InputFormat/SerDe pair "
+            f"{details.get('InputFormat:', '')!r}, {details.get('SerDe Library:', '')!r}"
+        )
+    if file_format == "json":
+        if provider != "hive":
+            raise ValueError("Hive JSON direct-read requires the Hive table provider")
+        if details.get("Stored As SubDirectories:", "false").lower() != "false":
+            raise ValueError("Hive JSON direct-read does not support list bucketing")
+        _validate_json_metadata(columns, table_properties, serde_properties)
     location = details.get("Location:")
     if not location or not columns:
         raise ValueError("Hive direct-read requires a location and complete schema")
@@ -882,10 +952,23 @@ class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
 
     def __init__(self, table: HiveFileTable, filesystem=None, merge_schema=False):
         super().__init__("HiveDirect", DatasourceCategory.DATABASE)
+        self._source: FileDataSourceV2
+        self._file_format = table.file_format
+        self._hive_schema = table.schema
         # Hadoop table locations commonly use s3a; Arrow's native client uses s3.
         location = table.location
         if location.startswith("s3a://"):
             location = "s3://" + location[len("s3a://") :]
+        if table.file_format == "json":
+            if merge_schema:
+                raise ValueError("Hive JSON direct-read does not support merge_schema")
+            self._source = HiveJsonDatasource(location, filesystem)
+            if not self._source.paths:
+                raise ValueError("Hive direct-read location could not be resolved")
+            self._schema = table.schema
+            self.column_renames = {}
+            self._retained = None
+            return
         if table.file_format == "parquet":
             from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
                 ParquetDatasourceV2,
@@ -934,13 +1017,11 @@ class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
             sampled_names = _sampled_column_names(table.schema, physical)
             _validate_file_schema(table.schema, physical, sampled_names)
             self._schema, self.column_renames = _read_schema(table.schema, physical)
-        self._hive_schema = table.schema
         self._sampled_names = sampled_names
-        self._file_format = table.file_format
         self._force_positional_evolution = table.force_positional_evolution
         self._tolerate_missing_schema = table.tolerate_missing_schema
         self._schema_evolution_case_sensitive = table.schema_evolution_case_sensitive
-        self._source: FileDataSourceV2 = source
+        self._source = source
         self._retained = sample if merge_schema else None
 
     def column_expressions(self):
@@ -993,7 +1074,14 @@ class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
     def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
         return self._schema
 
-    def create_scanner(self, schema: pa.Schema, filesystem=None, **options):
+    def create_scanner(
+        self, schema: pa.Schema, filesystem=None, **options
+    ) -> Union[_HiveJsonScanner, _HiveParquetScanner, _HiveOrcScanner]:
+        if self._file_format == "json":
+            source = cast(HiveJsonDatasource, self._source)
+            return source.create_scanner(
+                schema, filesystem=source.filesystem, **options
+            )
         scanner = cast(
             Union[ParquetScanner, OrcScanner],
             self._source.create_scanner(
