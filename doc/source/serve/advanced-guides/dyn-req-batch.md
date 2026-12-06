@@ -39,7 +39,7 @@ You can supply 4 optional parameters to the decorators:
 - `max_concurrent_batches` maximum number of batches that can run concurrently. The default value is 1.
 - `batch_size_fn` optional function to compute the effective batch size. If provided, this function takes a list of items and returns an integer representing the batch size. This is useful for batching based on custom metrics such as total nodes in graphs or total tokens in sequences. If `None` (the default), the batch size is computed as `len(batch)`.
 
-Once the first request arrives, the batching decorator waits for a full batch (up to `max_batch_size`) until `batch_wait_timeout_s` is reached. If the timeout is reached, Serve sends the batch to the model regardless of the batch size.
+Once the first request arrives, the batching decorator waits for a full batch (up to `max_batch_size`) until `batch_wait_timeout_s` is reached. If the timeout is reached, Serve sends the batch to the model regardless of the batch size. If multiple objects share a decorated method, each object fills its own batch and can run up to `max_concurrent_batches` batches concurrently. For example, two instances that load different model weights each receive their own inputs.
 
 :::{tip}
 You can reconfigure your `batch_wait_timeout_s` and `max_batch_size` parameters using the `set_batch_wait_timeout_s` and `set_max_batch_size` methods:
