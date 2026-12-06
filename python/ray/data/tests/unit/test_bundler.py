@@ -185,11 +185,9 @@ def test_streaming_repartition_ref_bundler(target, in_bundles, expected_row_coun
         output_values == expected_values
     ), f"Output values {output_values} don't match expected {expected_values}"
 
-    # Verify get_next_with_original tracks all non-empty original bundles
-    # (empty bundles are accumulated separately and have no originals)
-    non_empty_bundles = [b for b in bundles if b.num_rows() > 0]
-    assert len(all_original_bundles) == len(non_empty_bundles)
-    for orig, expected in zip(all_original_bundles, non_empty_bundles):
+    # Metrics must dequeue every original input, including zero-row bundles.
+    assert len(all_original_bundles) == len(bundles)
+    for orig, expected in zip(all_original_bundles, bundles):
         assert orig is expected
 
 
