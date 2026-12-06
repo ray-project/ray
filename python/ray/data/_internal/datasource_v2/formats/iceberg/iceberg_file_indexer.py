@@ -24,6 +24,9 @@ when ``iceberg_row_match`` proves every row of the file passes that filter, and
 listing stops once those files hold the pushed limit's rows, as Parquet's
 footer indexer does. The sampled footers are read once planning is done.
 
+Plain Parquet files are listed by Parquet's footer indexer instead, one row per
+row-group run (``iceberg_parquet_route``). They come after the other files.
+
 When the table's REST catalog plans scans on its server, the task rebuilds the
 catalog from the properties the driver resolved (``ServerSidePlanning``) and
 gives it to the ``DataScan``, so PyIceberg asks the server for the file list
@@ -60,6 +63,9 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_footer_sizing impo
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     manifest_from_scan_tasks,
 )
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_parquet_route import (
+    IcebergParquetRoute,
+)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_row_match import (
     RowMatchCheck,
 )
@@ -76,6 +82,8 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
+from ray.data.expressions import Operation
+from ray.data.util.expression_utils import _combine_predicate_chain
 
 if TYPE_CHECKING:
     from fractions import Fraction
@@ -89,6 +97,9 @@ if TYPE_CHECKING:
     from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.types import IcebergType
 
+    from ray.data._internal.datasource_v2.formats.iceberg.iceberg_filter_pushdown import (  # noqa: E501
+        IcebergFilterParts,
+    )
     from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
     from ray.data.block import BlockColumn
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
@@ -211,12 +222,13 @@ class IcebergFileIndexer(FileIndexer):
         """Plan the table and yield the surviving files, one row each.
 
         ``excluded_read_unit_ids`` are file paths, since a read unit is a whole
-        file. ``predicate`` is the scanner's accepted predicate, planned with
-        ``read_iceberg``'s ``row_filter``. ``projected_columns`` and the
-        filters' columns size every Parquet file as its rows times the most
-        bytes per row in a few sampled footers, and any other file, or every
-        file without a sample, from ``column_sizes``. ``limit`` stops listing
-        once the ``fully_matched`` rows listed so far hold that many rows;
+        file, or Parquet row-group ids for a routed file. ``predicate`` is the
+        scanner's accepted predicate, planned with ``read_iceberg``'s
+        ``row_filter``. ``projected_columns`` and the filters' columns size
+        every Parquet file as its rows times the most bytes per row in a few
+        sampled footers, and any other file, or every file without a sample,
+        from ``column_sizes``. ``limit`` stops listing once the
+        ``fully_matched`` rows listed so far hold that many rows;
         ``plan_files()`` still plans the whole table first. The other arguments
         don't apply and are ignored.
         """
@@ -233,6 +245,8 @@ class IcebergFileIndexer(FileIndexer):
                 for field_id, nested in index_by_id(decoded).items()
                 if nested.field_type.is_primitive
             }
+        route = self._route(scan, predicate, projected_columns)
+        routed_tasks: List["FileScanTask"] = []
         row_match = RowMatchCheck(
             schema=self._table_metadata.schema(),
             row_filter=scan.row_filter,
@@ -249,6 +263,9 @@ class IcebergFileIndexer(FileIndexer):
                 task.residual = _residual_from_partition(scan, task)
             if excluded_read_unit_ids and task.file.file_path in excluded_read_unit_ids:
                 continue
+            if route is not None and route.file_path(task) is not None:
+                routed_tasks.append(task)
+                continue
             tasks.append(task)
             matched.append(row_match.every_row_matches(task))
             if matched[-1]:
@@ -256,6 +273,7 @@ class IcebergFileIndexer(FileIndexer):
             if limit is not None and matched_rows >= limit:
                 # Only exact counts are summed, so the files listed so far
                 # hold at least ``limit`` rows.
+                routed_tasks = []
                 break
         bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
@@ -267,6 +285,65 @@ class IcebergFileIndexer(FileIndexer):
                 fully_matched=matched[start:end],
                 reads_no_columns=reads_no_columns,
             )
+        if routed_tasks:
+            assert route is not None
+            parts = self._split(predicate)
+            yield from route.list_files(
+                routed_tasks,
+                predicate=(
+                    None
+                    if parts is None
+                    else _combine_predicate_chain(parts.scan, Operation.AND)
+                ),
+                projected_columns=projected_columns,
+                # The footer indexer counts its own exact rows only, and none
+                # are exact while Ray filters after the read.
+                limit=(
+                    None
+                    if limit is None or filters_after_read
+                    else limit - matched_rows
+                ),
+                excluded_read_unit_ids=excluded_read_unit_ids,
+                exact_counts=not filters_after_read,
+            )
+
+    def _route(
+        self,
+        scan: "DataScan",
+        predicate: Optional["Expr"],
+        projected_columns: Optional[List[str]],
+    ) -> Optional["IcebergParquetRoute"]:
+        columns = (
+            [
+                field.name
+                for field in scan_projection(
+                    scan, time_travel=self._time_travel
+                ).columns
+            ]
+            if projected_columns is None
+            else list(projected_columns)
+        )
+        if not columns:
+            # Zero-column reads (``count()``) stay on ``ArrowScan``.
+            return None
+        if predicate is not None:
+            columns += get_column_references(predicate)
+        return IcebergParquetRoute.create(
+            table_metadata=self._table_metadata,
+            io=self._io,
+            row_filter=self._row_filter,
+            case_sensitive=scan.case_sensitive,
+            columns=sorted(set(columns)),
+        )
+
+    def _split(self, predicate: Optional["Expr"]) -> Optional["IcebergFilterParts"]:
+        if predicate is None:
+            return None
+        return split_predicate(
+            predicate,
+            table_metadata=self._table_metadata,
+            case_sensitive=self._scan_kwargs.get("case_sensitive", True),
+        )
 
     def _decoded_projection(
         self,
@@ -344,14 +421,10 @@ class IcebergFileIndexer(FileIndexer):
 
         row_filter = self._row_filter
         filters_after_read = False
-        if predicate is not None:
+        parts = self._split(predicate)
+        if parts is not None:
             schema = self._table_metadata.schema()
             case_sensitive = self._scan_kwargs.get("case_sensitive", True)
-            parts = split_predicate(
-                predicate,
-                table_metadata=self._table_metadata,
-                case_sensitive=case_sensitive,
-            )
             assert not parts.residual, f"the scanner never accepts {parts.residual}"
             row_filter = to_iceberg_filter(
                 row_filter, parts.scan, schema=schema, case_sensitive=case_sensitive

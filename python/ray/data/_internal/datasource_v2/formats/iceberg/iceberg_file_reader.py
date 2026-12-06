@@ -17,6 +17,9 @@ files share is fetched once and kept for the unit
 (``iceberg_delete_file_cache``). ``IcebergConfig.read_file_tasks_sequentially
 = False`` passes the whole unit in one call instead, as V1 does.
 
+Row-group runs the listing sent through ``iceberg_parquet_route`` carry no scan
+task and are read with Ray's Parquet reader, in the same pipeline.
+
 A read of no columns (``count()``) opens no row the listing marked
 ``fully_matched``: their row counts are exact, so they become one block of
 that many null rows, and only the other rows are read.
@@ -34,6 +37,10 @@ from ray.data._internal.arrow_block import (
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     scan_tasks_from_manifest,
+)
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_parquet_route import (
+    is_routed_row,
+    read_routed_rows,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
@@ -76,6 +83,7 @@ class IcebergFileReader(Reader[FileManifest]):
         drop_all_columns: bool = False,
         after_read_filter: Optional["Expr"] = None,
         output_columns: Optional[List[str]] = None,
+        scan_predicate: Optional["Expr"] = None,
     ):
         self._table_metadata = table_metadata
         self._io = io
@@ -89,6 +97,9 @@ class IcebergFileReader(Reader[FileManifest]):
         self._after_read_filter = after_read_filter
         # The columns to keep after reading, ``None`` for all of them.
         self._output_columns = output_columns
+        # The pushed parts ``row_filter`` holds in Iceberg form, which Ray's
+        # Parquet reader filters routed rows with.
+        self._scan_predicate = scan_predicate
 
     def _scan(self, limit: Optional[int], io: Optional["FileIO"] = None) -> "ArrowScan":
         from pyiceberg.io.pyarrow import ArrowScan
@@ -119,7 +130,7 @@ class IcebergFileReader(Reader[FileManifest]):
             if matched_rows:
                 yield _null_rows(matched_rows)
                 rows_yielded = matched_rows
-        # ``ArrowScan`` doesn't count the after-read filter, so it gets no limit
+        # Neither reader counts the after-read filter, so neither gets a limit
         # then; this loop stops instead.
         limit = (
             None
@@ -151,13 +162,39 @@ class IcebergFileReader(Reader[FileManifest]):
     def _record_batches(
         self, input_split: FileManifest, *, limit: Optional[int]
     ) -> Iterator[pa.RecordBatch]:
+        rows_read = 0
+        for rows, routed in _split_by_route(input_split):
+            remaining = None if limit is None else limit - rows_read
+            if remaining is not None and remaining <= 0:
+                return
+            if routed:
+                record_batches = self._read_routed(rows, limit=remaining)
+            else:
+                record_batches = self._arrow_scan(rows, limit=remaining)
+            for record_batch in record_batches:
+                rows_read += record_batch.num_rows
+                yield record_batch
+
+    def _read_routed(
+        self, rows: FileManifest, *, limit: Optional[int]
+    ) -> Iterator[pa.RecordBatch]:
+        # The listing routes only reads of at least one column.
+        assert not self._drop_all_columns
+        return read_routed_rows(
+            rows,
+            io=self._io,
+            table_location=self._table_metadata.location,
+            columns=[field.name for field in self._projected_schema.columns],
+            predicate=self._scan_predicate,
+            limit=limit,
+        )
+
+    def _arrow_scan(
+        self, rows: FileManifest, *, limit: Optional[int]
+    ) -> Iterator[pa.RecordBatch]:
         from ray.data.context import DataContext
 
-        if limit is not None and limit <= 0:
-            return
-        tasks = list(scan_tasks_from_manifest(manifest=input_split))
-        if not tasks:
-            return
+        tasks = list(scan_tasks_from_manifest(manifest=rows))
         if not DataContext.get_current().iceberg_config.read_file_tasks_sequentially:
             # One call reads a delete file shared by several files once, but
             # holds every file's batches. A list, since PyIceberg iterates twice.
@@ -177,6 +214,18 @@ class IcebergFileReader(Reader[FileManifest]):
             for record_batch in scan.to_record_batches([task]):
                 rows_read += record_batch.num_rows
                 yield record_batch
+
+
+def _split_by_route(manifest: FileManifest) -> Iterator[Tuple[FileManifest, bool]]:
+    """Consecutive rows that share a reader, and whether they were routed."""
+    block = manifest.as_block()
+    assert isinstance(block, pa.Table)
+    routed = [is_routed_row(chunk) for chunk in manifest.file_chunk_metadatas]
+    start = 0
+    for end in range(1, len(routed) + 1):
+        if end == len(routed) or routed[end] != routed[start]:
+            yield FileManifest(block.slice(start, end - start)), routed[start]
+            start = end
 
 
 def _without_fully_matched(manifest: FileManifest) -> Tuple[FileManifest, int]:
