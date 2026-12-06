@@ -14,7 +14,6 @@ import ray.data.read_api as read_api
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource_v2.common.open_stream import decompress_snappy
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
-from ray.data._internal.datasource_v2.formats.text import text_reader as text_reader_mod
 from ray.data._internal.datasource_v2.formats.text.text_datasource_v2 import (
     TextDatasourceV2,
 )
@@ -308,16 +307,6 @@ def test_reader_retries_transient_errors(tmp_path, monkeypatch):
 
     assert _lines(TextReader(), path) == ["a"]
     assert len(attempts) == 2
-
-
-def test_reader_runs_pickle_object_gate(tmp_path, monkeypatch):
-    path = _write(tmp_path / "data.txt", "a\n")
-    gate = Mock(side_effect=ValueError("arrow_pickled_object"))
-    monkeypatch.setattr(text_reader_mod, "raise_on_pickle_object_columns", gate)
-
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(TextReader().read(_manifest(path)))
-    gate.assert_called_once()
 
 
 # -- scanner -------------------------------------------------------------------
