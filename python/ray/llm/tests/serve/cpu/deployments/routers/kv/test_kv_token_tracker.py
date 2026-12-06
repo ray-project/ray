@@ -410,6 +410,24 @@ async def test_raising_autoscaling_callback_does_not_fail_selection():
         await tracker.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_reselect_moves_booking():
+    """Serve picks again when a request's first pick can't take it. The request
+    stays booked once, on the new pick."""
+    pytest.importorskip("dynamo.llm")
+    tracker = _NoLongPollTracker()
+    worker_ids = await _register_workers(tracker, ["repick-r0", "repick-r1"])
+    try:
+        first = (await tracker.select_worker("a", _turn(1), worker_ids))["worker_id"]
+        other = _other(worker_ids, first)
+        second = await tracker.select_worker("a", _turn(1), [other])
+        assert second["worker_id"] == other
+        assert _active_requests(tracker, first) == 0
+        assert _active_requests(tracker, other) == 1
+    finally:
+        await tracker.shutdown()
+
+
 def test_router_shutdown_closes_sockets():
     """Queued membership updates cannot reopen sockets during router shutdown."""
     pytest.importorskip("dynamo.llm")
@@ -883,11 +901,13 @@ class _SlowResumeSelectionService:
         return selection
 
 
+@pytest.mark.parametrize("released_by_caller", [False, True])
 @pytest.mark.asyncio
-async def test_cancelled_selection_frees_its_booking():
+async def test_cancelled_selection_frees_its_booking(released_by_caller):
     """A route cancelled after the selection service booked it (HAProxy gave up
     on a slow router) must not leave untracked load booked, on this router or on
-    the peer the booking was replicated to."""
+    the peer the booking was replicated to. A caller that releases the request
+    itself gets there first, which isn't a failure."""
     pytest.importorskip("dynamo.llm")
     worker_id = get_worker_id("engine-replica-0")
     owner, peer = _NoLongPollTracker(), _NoLongPollTracker()
@@ -912,12 +932,21 @@ async def test_cancelled_selection_frees_its_booking():
         select.cancel()
         with pytest.raises(asyncio.CancelledError):
             await select
-        owner._svc.release.set()
-        # Freeing the abandoned booking releases it on the peer too.
-        await async_wait_for_condition(
-            lambda: [_active_requests(t, worker_id) for t in (owner, peer)] == [0, 0],
-            timeout=10,
-        )
+        with patch.object(kv_token_tracker, "logger") as logger:
+            if released_by_caller:
+                owner.release_request("req-abandoned")
+                await async_wait_for_condition(
+                    lambda: _active_requests(owner, worker_id) == 0, timeout=10
+                )
+            owner._svc.release.set()
+            # Freeing the abandoned booking releases it on the peer too.
+            await async_wait_for_condition(
+                lambda: [_active_requests(t, worker_id) for t in (owner, peer)]
+                == [0, 0]
+                and not owner._pending_tasks,
+                timeout=10,
+            )
+        logger.warning.assert_not_called()
     finally:
         for tracker in (owner, peer):
             await tracker.shutdown()
