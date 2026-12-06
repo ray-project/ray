@@ -1,7 +1,7 @@
 import asyncio
 import uuid
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import msgspec
 from fastapi import FastAPI, HTTPException, Request
@@ -159,7 +159,6 @@ class LLMRouter:
     _warned_no_routing_key: bool = False
     _warned_no_token_endpoint: bool = False
     _base_model_id: Optional[str] = None
-    _kv_token_trackers: Sequence["KVTokenTracker"] = ()
 
     async def __init__(
         self,
@@ -173,7 +172,7 @@ class LLMRouter:
         self._tokenizer = None
         self._token_sender = None
         # Every KVTokenTracker this router owns, one per tracked deployment.
-        self._kv_token_trackers = []
+        self._kv_token_trackers: List["KVTokenTracker"] = []
         # A non-None llm_config signals pre-routing tokenization, which the
         # builder binds only for a KV-aware request router.
         if llm_config is not None:

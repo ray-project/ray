@@ -810,15 +810,20 @@ def test_callable_uses_multiplexing_does_not_initialize_handles():
 
 
 @pytest.mark.parametrize(
-    "haproxy_enabled, request_router_class, rejected",
+    "haproxy_enabled, request_router_class, router_application_target, rejected",
     [
-        (True, RoundRobinRouter, True),
-        (False, RoundRobinRouter, False),
-        (True, None, False),
+        (True, RoundRobinRouter, False, True),
+        (False, RoundRobinRouter, False, False),
+        (True, None, False, False),
+        (True, RoundRobinRouter, True, False),
     ],
 )
 def test_build_app_rejects_only_custom_ingress_request_router_under_haproxy(
-    monkeypatch, haproxy_enabled, request_router_class, rejected
+    monkeypatch,
+    haproxy_enabled,
+    request_router_class,
+    router_application_target,
+    rejected,
 ):
     monkeypatch.setattr(
         "ray.serve._private.build_app.RAY_SERVE_ENABLE_HA_PROXY", haproxy_enabled
@@ -835,6 +840,8 @@ def test_build_app_rejects_only_custom_ingress_request_router_under_haproxy(
         pass
 
     app = Ingress.options(**options).bind()
+    if router_application_target:
+        app = app._with_router_application_target()
 
     def build():
         return build_app(
@@ -1089,29 +1096,6 @@ def test_build_app_router_application_requires_route_prefix(monkeypatch):
 
     with pytest.raises(RayServeException, match="Application 'default'"):
         built_app.validate_router_application()
-
-
-def test_router_application_target_keeps_custom_router(monkeypatch):
-    """An application a router application routes to keeps its custom request
-    router under HAProxy without an ingress request router."""
-    monkeypatch.setattr("ray.serve._private.build_app.RAY_SERVE_ENABLE_HA_PROXY", True)
-
-    @serve.deployment(
-        request_router_config=RequestRouterConfig(request_router_class=RoundRobinRouter)
-    )
-    class Backend:
-        pass
-
-    built = build_app(
-        Backend.bind()._with_router_application_target(),
-        name="backend",
-        make_deployment_handle=FakeDeploymentHandle.from_deployment,
-    )
-    (deployment,) = built.deployments
-    assert (
-        deployment._deployment_config.request_router_config.get_request_router_class()
-        is RoundRobinRouter
-    )
 
 
 if __name__ == "__main__":
