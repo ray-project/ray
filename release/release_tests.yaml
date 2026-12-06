@@ -230,7 +230,7 @@
   working_dir: hello_world_tests
   matrix:
     setup:
-      python: ["3.10", "3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13"]
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -250,7 +250,7 @@
   working_dir: hello_world_tests
   matrix:
     setup:
-      python: ["3.10", "3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13"]
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -1307,13 +1307,6 @@
       frequency: manual
       cluster:
         cluster_compute: compute_tpl_gce_gpu_node.yaml
-    - __suffix__: py310_cu130
-      python: "3.10"
-      cluster:
-        byod:
-          type: gpu-cu130
-          python_depset: gpu_cu130_py3.10.lock
-        cluster_compute: compute_tpl_gpu_node_cu130.yaml
     - __suffix__: py311_cu130
       python: "3.11"
       cluster:
@@ -1344,7 +1337,7 @@
   working_dir: jobs_tests
   matrix:
     setup:
-      python: ["3.10", "3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13"]
   cluster:
     anyscale_sdk_2026: true
     byod:
@@ -2869,7 +2862,7 @@
   working_dir: microbenchmark
   matrix:
     setup:
-      python: ["3.10", "3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13"]
 
   cluster:
     anyscale_sdk_2026: true
@@ -2890,7 +2883,7 @@
   working_dir: microbenchmark
   matrix:
     setup:
-      python: ["3.10", "3.11", "3.12", "3.13"]
+      python: ["3.11", "3.12", "3.13"]
 
   cluster:
     anyscale_sdk_2026: true
