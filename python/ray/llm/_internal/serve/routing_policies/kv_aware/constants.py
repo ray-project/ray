@@ -7,6 +7,12 @@ from ray.serve._private.constants_utils import (
 # choose_replica kwarg carrying the prompt token IDs to KV-aware routers.
 REQUEST_TOKEN_IDS_KWARG = "request_token_ids"
 
+# Prefix Dynamo expects on a request's cache salt before it reaches the
+# engine: Dynamo recovers the KV namespace from BlockStored.extra_keys only
+# when the salt carries this prefix, while the selection service scores with
+# the unprefixed salt.
+DYNAMO_CACHE_SALT_PREFIX = "dynamo-cache-salt:"
+
 # Internal metadata for moving pre-routing prompt token IDs from the selected
 # LLMRouter replica to the selected LLMServer replica. The payload itself is
 # sent over a replica-local ZMQ side channel; HAProxy only forwards the lookup
