@@ -2,6 +2,8 @@
 
 set -ex
 
+# TEMPORARY: no-op comment to trigger macOS CI on this test PR. Revert before merge.
+
 export CI="true"
 export PYTHON="3.10"
 export RAY_BUILD_ENV="macos-py${PYTHON}"
