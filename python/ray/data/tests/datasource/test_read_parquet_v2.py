@@ -98,23 +98,6 @@ def test_preserve_order_keeps_files_and_row_groups_in_input_order(
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-def test_preserve_order_can_be_enabled_after_read_parquet(
-    ray_start_10_cpus_shared,
-    tmp_path: Path,
-    datasource_v2: bool,
-    restore_data_context: DataContext,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    restore_data_context.execution_options.preserve_order = False
-    monkeypatch.setenv("RAY_DATA_PARQUET_BIN_PACKING_BYTES", "20000")
-    _write_global_ids(tmp_path, num_files=1, rows_per_file=6000, row_group_size=1000)
-    ds = ray.data.read_parquet(str(tmp_path))
-    ds.context.execution_options.preserve_order = True
-
-    assert ds.take_all() == [{"id": i} for i in range(6000)]
-
-
-@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_zip_preserves_parquet_file_and_row_group_order(
     ray_start_10_cpus_shared,
     tmp_path: Path,

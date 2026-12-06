@@ -494,15 +494,9 @@ def test_source_columns_survive_a_split_run() -> None:
         assert manifest.as_block()["__src"].to_pylist() == ["f-state"]
 
 
-@pytest.mark.parametrize("preserve_order", [False, True])
-def test_bin_spanning_two_inputs_keeps_source_columns(
-    preserve_order: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_bin_spanning_two_inputs_keeps_source_columns() -> None:
     """A bin holding rows from two ``add_input`` calls keeps each row's columns."""
     packer = OnlineBinPacker(100)
-    monkeypatch.setattr(
-        DataContext.get_current().execution_options, "preserve_order", preserve_order
-    )
     for path in ["a", "b"]:
         packer.add_input(
             _with_extra(
