@@ -367,7 +367,8 @@ class StandardAutoscaler:
     def update(self):
         try:
             self.reset(errors_fatal=False)
-            self._update()
+            if self._update():
+                self.num_failures = 0
         except Exception as e:
             self.prom_metrics.update_loop_exceptions.inc()
             logger.exception("StandardAutoscaler: Error during autoscaling.")
@@ -376,7 +377,8 @@ class StandardAutoscaler:
                 logger.critical("StandardAutoscaler: Too many errors, abort.")
                 raise e
 
-    def _update(self):
+    def _update(self) -> bool:
+        """Run one autoscaling iteration and return whether it completed."""
         # For type checking, assert that these objects have been instantitiated.
         assert self.provider
         assert self.resource_demand_scheduler
@@ -385,7 +387,7 @@ class StandardAutoscaler:
         # Throttle autoscaling updates to this interval to avoid exceeding
         # rate limits on API calls.
         if now - self.last_update_time < self.update_interval_s:
-            return
+            return False
 
         self.last_update_time = now
 
@@ -398,7 +400,7 @@ class StandardAutoscaler:
                 "Backing off of autoscaler update."
                 f" Will try again in {self.update_interval_s} seconds."
             )
-            return
+            return False
 
         # This will accumulate the nodes we need to terminate.
         self.nodes_to_terminate = []
@@ -471,6 +473,7 @@ class StandardAutoscaler:
             " seconds to complete the update iteration."
         )
         self.prom_metrics.update_time.observe(update_time)
+        return True
 
     def terminate_nodes_to_enforce_config_constraints(self, now: float):
         """Terminates nodes to enforce constraints defined by the autoscaling
