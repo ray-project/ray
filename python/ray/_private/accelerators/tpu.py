@@ -699,7 +699,7 @@ def _vfio_group_busy(path: str) -> bool:
 def wait_for_tpu_vfio_ready(
     timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
     visible_devices: Optional[str] = None,
-) -> None:
+) -> List[str]:
     """Wait until the kernel releases the TPU VFIO groups this process will open.
 
     When ``ray.kill`` sends SIGKILL to a TPU worker, the Raylet releases the
@@ -718,6 +718,10 @@ def wait_for_tpu_vfio_ready(
             finishes, and the timeout doesn't interrupt a blocked probe.
         visible_devices: Forwarded to
             :func:`get_current_process_tpu_vfio_devices`.
+
+    Returns:
+        VFIO device paths that remained busy after ``timeout_s``, or an empty
+        list once all target devices are ready.
     """
     start_time = time.monotonic()
     busy_devs = [
@@ -734,7 +738,7 @@ def wait_for_tpu_vfio_ready(
                 timeout_s,
                 pending,
             )
-            return
+            return pending
         time.sleep(_TPU_VFIO_POLL_INTERVAL_S)
         pending = [dev for dev in pending if _vfio_group_busy(dev)]
 
@@ -744,6 +748,7 @@ def wait_for_tpu_vfio_ready(
             busy_devs,
             time.monotonic() - start_time,
         )
+    return []
 
 
 def normalize_tpu_accelerator_type(accelerator_type: Optional[str]) -> str:
