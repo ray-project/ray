@@ -658,6 +658,7 @@ def _append_index_column(table: "pa.Table", col_name: str) -> "pa.Table":
     return table.append_column(col_name, index_col)
 
 
+# TODO(youcheng): remove with ShuffleStrategy.HASH_SHUFFLE in Ray 2.64.
 class JoinOperator(HashShufflingOperatorBase):
     def __init__(
         self,

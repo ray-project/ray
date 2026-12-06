@@ -1,6 +1,7 @@
 import logging
 import math
 import secrets
+import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import pyarrow as pa
@@ -84,9 +85,33 @@ from ray.data._internal.planner.repartition import generate_repartition_fn
 from ray.data._internal.planner.sort import generate_sort_fn
 from ray.data._internal.planner.top_n import plan_top_n_op
 from ray.data._internal.random_config import get_single_integer_random_seed
-from ray.data.context import DataContext, ShuffleStrategy
+from ray.data.context import (
+    DataContext,
+    ShuffleStrategy,
+    shuffle_v1_deprecation_message,
+)
+from ray.util.annotations import RayDeprecationWarning
 
 logger = logging.getLogger(__name__)
+
+# TODO(youcheng): remove with the pre-v2 planner branches in Ray 2.64.
+LEGACY_HASH_SHUFFLE_PATH = "actor-based hash shuffle"
+LEGACY_SORT_SHUFFLE_PATH = "sort-based shuffle"
+
+
+def warn_shuffle_v1_deprecated(data_context: DataContext, path: str) -> None:
+    """Warn that the plan runs ``path``, a pre-v2 shuffle; ``GPU_SHUFFLE`` is exempt."""
+    strategy = data_context.shuffle_strategy
+    if strategy == ShuffleStrategy.GPU_SHUFFLE:
+        # TODO(youcheng): route these to SHUFFLE_V2 in a follow-up PR.
+        return
+    warnings.warn(
+        shuffle_v1_deprecation_message(
+            f"The {path} used under `ShuffleStrategy.{strategy.name}`"
+        ),
+        RayDeprecationWarning,
+        stacklevel=3,
+    )
 
 
 # A sorting reduce (`_sort_reduce`, used by repartition(sort=True) and thus
@@ -788,6 +813,7 @@ def plan_all_to_all_op(
             and data_context.use_disk_based_hash_shuffle
         ):
             return _plan_random_shuffle_v2(data_context, op, input_physical_dag)
+        warn_shuffle_v1_deprecated(data_context, LEGACY_SORT_SHUFFLE_PATH)
         debug_limit_shuffle_execution_to_num_blocks = data_context.get_config(
             "debug_limit_shuffle_execution_to_num_blocks", None
         )
@@ -810,6 +836,7 @@ def plan_all_to_all_op(
                     data_context, op, input_physical_dag
                 )
             elif data_context.shuffle_strategy == ShuffleStrategy.HASH_SHUFFLE:
+                warn_shuffle_v1_deprecated(data_context, LEGACY_HASH_SHUFFLE_PATH)
                 return _plan_hash_shuffle_repartition(
                     data_context, op, input_physical_dag
                 )
@@ -825,6 +852,7 @@ def plan_all_to_all_op(
         elif op.shuffle and data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:
             return _plan_shuffle_repartition_v2(data_context, op, input_physical_dag)
         elif op.shuffle:
+            warn_shuffle_v1_deprecated(data_context, LEGACY_SORT_SHUFFLE_PATH)
             debug_limit_shuffle_execution_to_num_blocks = data_context.get_config(
                 "debug_limit_shuffle_execution_to_num_blocks", None
             )
@@ -850,6 +878,7 @@ def plan_all_to_all_op(
     elif isinstance(op, Sort):
         if data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:
             return _plan_sort_v2(data_context, op, input_physical_dag)
+        warn_shuffle_v1_deprecated(data_context, LEGACY_SORT_SHUFFLE_PATH)
         debug_limit_shuffle_execution_to_num_blocks = data_context.get_config(
             "debug_limit_shuffle_execution_to_num_blocks", None
         )
@@ -865,8 +894,10 @@ def plan_all_to_all_op(
         elif data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:
             return _plan_hash_shuffle_aggregate_v2(data_context, op, input_physical_dag)
         elif data_context.shuffle_strategy == ShuffleStrategy.HASH_SHUFFLE:
+            warn_shuffle_v1_deprecated(data_context, LEGACY_HASH_SHUFFLE_PATH)
             return _plan_hash_shuffle_aggregate(data_context, op, input_physical_dag)
 
+        warn_shuffle_v1_deprecated(data_context, LEGACY_SORT_SHUFFLE_PATH)
         debug_limit_shuffle_execution_to_num_blocks = data_context.get_config(
             "debug_limit_shuffle_execution_to_num_blocks", None
         )
