@@ -2,14 +2,14 @@
 
 import re
 from dataclasses import dataclass, replace
-from typing import AbstractSet, Iterable, Iterator, List, Optional, Tuple
+from typing import AbstractSet, FrozenSet, Iterable, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_hs2 import (
     _EMPTY_PROJECTION_COLUMN,
-    infer_table_schema,
+    infer_table_metadata,
     read_hs2_batches,
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_sql import (
@@ -122,6 +122,7 @@ class _HiveTableScanner(
 
     _protected_spec: _ProtectedHiveReadSpec
     _schema: pa.Schema
+    _string_columns: FrozenSet[str]
 
     @property
     def _spec(self) -> HiveReadSpec:
@@ -155,7 +156,7 @@ class _HiveTableScanner(
         # A SQL WHERE would otherwise execute before an existing limit.
         if self._spec.limit is not None or self.limit is not None:
             return self, predicate
-        sql = filter_sql(predicate, self.read_schema())
+        sql = filter_sql(predicate, self.read_schema(), self._string_columns)
         if sql is None:
             return self, predicate
         previous = self._protected_spec.predicate_sql
@@ -211,6 +212,7 @@ class HiveDatasourceV2(DataSourceWithMetadata[FileManifest]):
     def __init__(self, spec: HiveReadSpec):
         super().__init__("Hive", DatasourceCategory.DATABASE)
         self._spec = spec
+        self._string_columns: FrozenSet[str] = frozenset()
 
     @property
     def paths(self) -> List[str]:
@@ -225,9 +227,12 @@ class HiveDatasourceV2(DataSourceWithMetadata[FileManifest]):
     def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
         if self._spec.schema is not None:
             return self._spec.schema
-        return infer_table_schema(self._spec)
+        schema, self._string_columns = infer_table_metadata(self._spec)
+        return schema
 
     def create_scanner(self, schema: pa.Schema, filesystem=None, **options) -> Scanner:
         if self._spec.table is not None:
-            return _HiveTableScanner(_ProtectedHiveReadSpec(self._spec), schema)
+            return _HiveTableScanner(
+                _ProtectedHiveReadSpec(self._spec), schema, self._string_columns
+            )
         return _HiveScanner(self._spec, schema)

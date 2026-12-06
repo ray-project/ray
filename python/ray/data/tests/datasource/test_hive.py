@@ -59,7 +59,7 @@ def test_table_projection_through_public_api(hive_source):
         "SELECT `name` FROM `analytics`.`events` WHERE (`id` >= CAST('2' AS BIGINT)) LIMIT 1"
     )
     rows = (
-        ds.filter(expr=(col("id") >= 1) & (col("name") == "missing"))
+        ds.filter(expr=(col("id") >= 1) & col("name").str.match_regex("^missing$"))
         .limit(1)
         .take_all()
     )

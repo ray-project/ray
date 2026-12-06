@@ -34,7 +34,7 @@ class _Cursor:
 
     def get_table_schema(self, table, database) -> Sequence[Tuple[str, Optional[str]]]:
         assert (table, database) == ("events", "analytics")
-        return [("id", "BIGINT"), ("name", "varchar(20)")]
+        return [("id", "BIGINT"), ("name", "STRING")]
 
     def cancel_operation(self):
         self.cancelled = True
@@ -115,7 +115,7 @@ def test_metadata_and_data_use_separate_factory_connections():
     spec = HiveReadSpec(
         connection_factory, user="session-user", table="analytics.events"
     )
-    schema = hive_hs2.infer_table_schema(spec)
+    schema, _ = hive_hs2.infer_table_metadata(spec)
     assert calls == connections[:1]
     tables = list(hive_hs2.read_hs2_batches(spec, schema))
 
@@ -137,7 +137,7 @@ def test_cursor_creation_failure_closes_factory_connection(read_mode):
     if read_mode == "table":
         spec = HiveReadSpec(lambda: connection, table="analytics.events")
         with pytest.raises(RuntimeError, match="table schema lookup failed") as exc:
-            hive_hs2.infer_table_schema(spec)
+            hive_hs2.infer_table_metadata(spec)
     else:
         spec = _query_spec(connection_factory=lambda: connection)
         with pytest.raises(RuntimeError, match="HiveServer2 read failed") as exc:
@@ -147,16 +147,32 @@ def test_cursor_creation_failure_closes_factory_connection(read_mode):
 
 
 def test_table_schema_uses_metadata_and_closes_session():
-    cursor = _Cursor()
+    class StringTypesCursor(_Cursor):
+        def get_table_schema(self, table, database):
+            return [
+                *super().get_table_schema(table, database),
+                ("fixed", "CHAR(3)"),
+                ("bounded", "VARCHAR(20)"),
+            ]
+
+    cursor = StringTypesCursor()
     connection = _Connection(cursor)
     spec = HiveReadSpec(
         lambda: connection,
         table="analytics.events",
     )
 
-    schema = hive_hs2.infer_table_schema(spec)
+    schema, string_columns = hive_hs2.infer_table_metadata(spec)
 
-    assert schema == pa.schema([("id", pa.int64()), ("name", pa.string())])
+    assert schema == pa.schema(
+        [
+            ("id", pa.int64()),
+            ("name", pa.string()),
+            ("fixed", pa.string()),
+            ("bounded", pa.string()),
+        ]
+    )
+    assert string_columns == {"name"}
     assert cursor.statements == []
     assert cursor.closed and connection.closed
 
@@ -174,7 +190,7 @@ def test_table_schema_rejects_missing_column_type_metadata():
     )
 
     with pytest.raises(RuntimeError, match="table schema lookup failed") as exc:
-        hive_hs2.infer_table_schema(spec)
+        hive_hs2.infer_table_metadata(spec)
 
     assert isinstance(exc.value.__cause__, ValueError)
     assert cursor.closed and connection.closed
@@ -196,7 +212,7 @@ def test_table_decimal_schema_recovers_precision_from_describe():
         table="analytics.events",
     )
 
-    schema = hive_hs2.infer_table_schema(spec)
+    schema, _ = hive_hs2.infer_table_metadata(spec)
 
     assert schema == pa.schema([("amount", pa.decimal128(12, 2))])
     assert cursor.statements == ["DESCRIBE `analytics`.`events`"]
@@ -219,7 +235,7 @@ def test_metadata_lookup_escapes_identifier_wildcards():
         table="sales_db.events_2024",
     )
 
-    schema = hive_hs2.infer_table_schema(spec)
+    schema, _ = hive_hs2.infer_table_metadata(spec)
 
     assert schema == pa.schema([("amount", pa.decimal128(12, 2))])
     assert cursor.statements == ["DESCRIBE `sales_db`.`events_2024`"]
@@ -249,7 +265,7 @@ def test_decimal_describe_ignores_partition_header_rows():
         table="analytics.events",
     )
 
-    schema = hive_hs2.infer_table_schema(spec)
+    schema, _ = hive_hs2.infer_table_metadata(spec)
 
     assert schema == pa.schema(
         [("id", pa.int64()), ("amount", pa.decimal128(12, 2)), ("day", pa.string())]
@@ -273,7 +289,7 @@ def test_decimal_without_describe_precision_fails_closed():
     )
 
     with pytest.raises(ValueError, match="lack precision and scale.*amount"):
-        hive_hs2.infer_table_schema(spec)
+        hive_hs2.infer_table_metadata(spec)
     assert cursor.closed and connection.closed
 
 
@@ -290,7 +306,7 @@ def test_table_schema_rejects_duplicate_column_names():
     )
 
     with pytest.raises(ValueError, match="duplicate column names"):
-        hive_hs2.infer_table_schema(spec)
+        hive_hs2.infer_table_metadata(spec)
     assert cursor.closed and connection.closed
 
 
@@ -359,7 +375,7 @@ def test_table_timestamp_schema_uses_naive_microseconds():
     connection = _Connection(cursor)
     spec = HiveReadSpec(lambda: connection, table="analytics.events")
 
-    schema = hive_hs2.infer_table_schema(spec)
+    schema, _ = hive_hs2.infer_table_metadata(spec)
 
     assert schema == pa.schema([("id", pa.int64()), ("created_at", pa.timestamp("us"))])
     assert cursor.statements == []

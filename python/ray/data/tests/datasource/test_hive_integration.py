@@ -221,6 +221,25 @@ def test_hive_table_query_limit_and_ignored_block_hint(tmp_path, shutdown_only):
                 "WHERE (NOT ((`id` < CAST('2' AS BIGINT)) OR (`id` IS NULL)))\n"
             )
 
+            cursor.execute(
+                rf"INSERT INTO TABLE {table} VALUES (3, 'b '), (4, NULL), (5, 'a\'\\b')"
+            )
+            baseline = source().materialize()
+            cases = [(2, "b", "'b'"), (3, "b ", "'b '"), (5, r"a'\b", r"'a\'\\b'")]
+            for row_id, name, sql_value in cases:
+                predicate = (col("id") >= 2) & (col("name") == name)
+                expected = [
+                    dict(row) for row in baseline.filter(expr=predicate).take_all()
+                ]
+                assert expected == [{"id": row_id, "name": name}]
+                assert [
+                    dict(row) for row in source().filter(expr=predicate).take_all()
+                ] == expected
+                assert trace.read_text() == (
+                    f"SELECT * FROM {table_sql} "
+                    f"WHERE ((`id` >= CAST('2' AS BIGINT)) AND (`name` = {sql_value}))\n"
+                )
+
             with _temporary_table(
                 options,
                 "`a+b` BIGINT, ab BIGINT, `类别` BIGINT, `a``b` BIGINT",
