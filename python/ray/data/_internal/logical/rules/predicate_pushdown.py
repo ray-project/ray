@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
+    combine_predicates,
     has_arithmetic,
 )
 from ray.data._internal.logical.interfaces import (
@@ -86,6 +87,22 @@ class PredicatePushdown(Rule):
     @classmethod
     def _is_valid_filter_operator(cls, op: LogicalOperator) -> bool:
         return isinstance(op, Filter) and op.is_expression_based()
+
+    @classmethod
+    def _rebind_filter(
+        cls, filter_op: Filter, *, predicate_expr: Expr, input_op: LogicalOperator
+    ) -> Filter:
+        """Preserve execution options; reset position-specific optimizer state.
+
+        Reset ``per_block_limit=None`` and ``processed_join_conjuncts=()``.
+        """
+        return replace(
+            filter_op,
+            predicate_expr=predicate_expr,
+            input_dependencies=[input_op],
+            per_block_limit=None,
+            processed_join_conjuncts=(),
+        )
 
     @classmethod
     def _try_fuse_filters(cls, op: LogicalOperator) -> LogicalOperator:
@@ -291,11 +308,21 @@ class PredicatePushdown(Rule):
             if result_op is input_op:
                 return filter_op
 
-            # Convertible conjuncts were pushed into the read. Re-apply any
-            # residual (non-convertible) conjuncts as a Filter above it.
-            if split.residual is None:
+            # By apply_predicate's contract, a returned expression Filter wraps
+            # the unpushed predicate. Merge it with the non-convertible residual
+            # and use the original filter's execution options for both.
+            scanner_residual = None
+            if cls._is_valid_filter_operator(result_op):
+                scanner_residual = result_op.predicate_expr
+                result_op = result_op.input_dependencies[0]
+            residual_predicate = combine_predicates(scanner_residual, split.residual)
+            if residual_predicate is None:
                 return result_op
-            return Filter(predicate_expr=split.residual, input_dependencies=[result_op])
+            return cls._rebind_filter(
+                filter_op,
+                predicate_expr=residual_predicate,
+                input_op=result_op,
+            )
 
         # Datasource pushdown (Case 1) only lowers PyArrow-convertible (hence
         # idempotent) conjuncts. Beyond that, do not relocate a filter whose predicate
@@ -338,10 +365,10 @@ class PredicatePushdown(Rule):
                             predicate_expr, rename_map
                         )
 
-                # Push filter through and recursively try to push further
-                new_filter = Filter(
+                new_filter = cls._rebind_filter(
+                    filter_op,
                     predicate_expr=predicate_expr,
-                    input_dependencies=[input_op.input_dependencies[0]],
+                    input_op=input_op.input_dependencies[0],
                 )
                 pushed_filter = cls._try_push_down_predicate(new_filter)
 
@@ -353,8 +380,10 @@ class PredicatePushdown(Rule):
                 # Apply filter to each branch and recursively push down
                 new_inputs = []
                 for branch_op in input_op.input_dependencies:
-                    branch_filter = Filter(
-                        predicate_expr=predicate_expr, input_dependencies=[branch_op]
+                    branch_filter = cls._rebind_filter(
+                        filter_op,
+                        predicate_expr=predicate_expr,
+                        input_op=branch_op,
                     )
                     pushed_branch = cls._try_push_down_predicate(branch_filter)
                     new_inputs.append(pushed_branch)
@@ -432,14 +461,10 @@ class PredicatePushdown(Rule):
         for branch_idx, conjuncts in enumerate(pushed):
             if not conjuncts:
                 continue
-            # `replace` copies every field of `filter_op`; reset the two that
-            # only make sense above the join(`per_block_limit` and `processed_join_conjuncts`).
-            branch_filter = replace(
+            branch_filter = cls._rebind_filter(
                 filter_op,
                 predicate_expr=_combine_predicate_chain(conjuncts, Operation.AND),
-                input_dependencies=[new_inputs[branch_idx]],
-                per_block_limit=None,
-                processed_join_conjuncts=(),
+                input_op=new_inputs[branch_idx],
             )
             branch_filter = cls._try_fuse_filters(branch_filter)
             new_inputs[branch_idx] = cls._try_push_down_predicate(branch_filter)
