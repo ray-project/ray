@@ -194,6 +194,23 @@ def test_dead_worker_log_is_untracked_after_moving_to_old(log_monitor):
     assert log_monitor.closed_file_infos == []
 
 
+def test_dead_worker_log_stays_tracked_if_move_fails(log_monitor):
+    """A log that could not be moved to old/ must not be picked up and re-read."""
+    # There is no old/ directory, so the move fails with ENOENT.
+    _write_worker_log(log_monitor, "hello")
+    log_monitor.update_log_filenames()
+    log_monitor.open_closed_files()
+
+    log_monitor.is_proc_alive_fn = lambda pid: False
+    log_monitor._close_all_files()
+    log_monitor.update_log_filenames()
+
+    assert log_monitor.log_filenames == {
+        os.path.join(log_monitor.logs_dir, "worker-01000000-1234.out")
+    }
+    assert log_monitor.closed_file_infos == []
+
+
 def _write_worker_log(monitor, line):
     with open(os.path.join(monitor.logs_dir, "worker-01000000-1234.out"), "a") as f:
         print(line, file=f)
