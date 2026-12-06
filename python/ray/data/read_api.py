@@ -4591,8 +4591,10 @@ def read_hive(
         block errors, execution can skip failed output and return an
         incomplete result. For table reads, Ray pushes required columns and
         ``Dataset.limit()`` into HiveServer2 when the operation order permits.
-        Dataset filters run in Ray and prevent a later limit from moving ahead
-        of them. Ray sends query SQL unchanged.
+        Ray also pushes complete predicates made of supported integer comparisons,
+        equality between Hive STRING columns and string literals, and null checks
+        on simple column names. A filter with any unsupported part runs in Ray,
+        before any later limit. Ray sends query SQL unchanged.
         The ``limit`` argument adds a SQL ``LIMIT`` for table reads.
         The HiveServer2 reader ignores ``override_num_blocks`` with a warning
         to preserve streaming. Output blocks follow Ray's normal block-sizing
