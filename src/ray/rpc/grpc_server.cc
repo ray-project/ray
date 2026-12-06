@@ -86,7 +86,9 @@ void GrpcServer::Run() {
   builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, keepalive_time_ms_);
   builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS,
                              RayConfig::instance().grpc_keepalive_timeout_ms());
-  builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 0);
+  builder.AddChannelArgument(
+      GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS,
+      RayConfig::instance().grpc_server_keepalive_permit_without_calls() ? 1 : 0);
   builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
   builder.AddChannelArgument(GRPC_ARG_HTTP2_WRITE_BUFFER_SIZE,
                              RayConfig::instance().grpc_stream_buffer_size());
@@ -103,6 +105,25 @@ void GrpcServer::Run() {
       // "too_many_pings" GOAWAY; the client then throttles its keepalive and reconnects.
       std::min(static_cast<int64_t>(60000),
                RayConfig::instance().grpc_client_keepalive_time_ms()));
+  // Server-side connection lifecycle management. All default to disabled
+  // (RayConfig default -1 keeps gRPC's infinite default) so behavior is
+  // unchanged unless explicitly opted in. See ray_config_def.h for details.
+  if (RayConfig::instance().grpc_server_max_connection_idle_ms() >= 0) {
+    builder.AddChannelArgument(
+        GRPC_ARG_MAX_CONNECTION_IDLE_MS,
+        static_cast<int>(RayConfig::instance().grpc_server_max_connection_idle_ms()));
+  }
+  if (RayConfig::instance().grpc_server_max_connection_age_ms() >= 0) {
+    builder.AddChannelArgument(
+        GRPC_ARG_MAX_CONNECTION_AGE_MS,
+        static_cast<int>(RayConfig::instance().grpc_server_max_connection_age_ms()));
+  }
+  if (RayConfig::instance().grpc_server_max_connection_age_grace_ms() >= 0) {
+    builder.AddChannelArgument(
+        GRPC_ARG_MAX_CONNECTION_AGE_GRACE_MS,
+        static_cast<int>(
+            RayConfig::instance().grpc_server_max_connection_age_grace_ms()));
+  }
   if (RayConfig::instance().USE_TLS()) {
     // Create credentials from locations specified in config
     std::string rootcert = ReadCert(RayConfig::instance().TLS_CA_CERT());
