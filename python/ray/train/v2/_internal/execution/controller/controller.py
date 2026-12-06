@@ -19,7 +19,7 @@ from ray.train.health import (
     Reattempt,
 )
 from ray.train.health._internal.manager import HealthManager
-from ray.train.health.nccl_ras.check import nccl_hang_check
+from ray.train.health.nccl_ras.check import nccl_hang_checks
 from ray.train.v2._internal.callbacks.health_callback import HealthCallback
 from ray.train.v2._internal.constants import (
     DEFAULT_ENABLE_CONTROLLER_LOGGING,
@@ -277,7 +277,7 @@ class TrainController:
         #  `health_config` already has one, so the detector doesn't run twice.
         if not ray_constants.env_bool(ENABLE_NCCL_HANG_DETECTOR_ENV_VAR, False):
             return []
-        return [nccl_hang_check(self._train_run_context, self.get_worker_group)]
+        return nccl_hang_checks(self._train_run_context, self.get_worker_group)
 
     def _run_controller_hook(
         self,
