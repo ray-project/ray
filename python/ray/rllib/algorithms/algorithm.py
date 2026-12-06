@@ -2696,6 +2696,7 @@ class Algorithm(Checkpointable, Trainable):
             self.eval_env_runner_group.sync_weights(
                 from_worker_or_learner_group=self.learner_group,
                 inference_only=True,
+                timeout_seconds=self.config.env_runner_health_probe_timeout_s,
             )
 
         return multi_rl_module_spec
@@ -3390,6 +3391,7 @@ class Algorithm(Checkpointable, Trainable):
                 self.eval_env_runner_group.sync_weights(
                     from_worker_or_learner_group=self.learner_group,
                     inference_only=True,
+                    timeout_seconds=self.config.env_runner_health_probe_timeout_s,
                 )
 
         # TODO (sven): Make `MetricsLogger` a Checkpointable.

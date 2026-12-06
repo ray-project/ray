@@ -216,6 +216,7 @@ class TestAlgorithm(unittest.TestCase):
             ppo.PPOConfig()
             .environment(env="multi_cart", env_config={"num_agents": 2})
             .env_runners(num_env_runners=1, num_cpus_per_env_runner=0.1)
+            .evaluation(evaluation_num_env_runners=1)
             .training(train_batch_size=100, minibatch_size=50, num_epochs=1)
             .rl_module(
                 model_config=DefaultModelConfig(
@@ -241,12 +242,18 @@ class TestAlgorithm(unittest.TestCase):
         )
 
         expected = p0.get_state()
+
+        def get_p1(env_runner):
+            return env_runner.module["p1"].get_state()
+
         remote_p1 = algo.env_runner_group.foreach_env_runner(
-            lambda env_runner: env_runner.module["p1"].get_state(),
-            local_env_runner=False,
+            get_p1, local_env_runner=False
         )[0]
-        local_p1 = algo.env_runner.module["p1"].get_state()
-        for p1 in [remote_p1, local_p1]:
+        eval_p1 = algo.eval_env_runner_group.foreach_env_runner(
+            get_p1, local_env_runner=False
+        )[0]
+        local_p1 = get_p1(algo.env_runner)
+        for p1 in [remote_p1, eval_p1, local_p1]:
             self.assertEqual(p1.keys(), expected.keys())
             for key, value in p1.items():
                 np.testing.assert_allclose(value, expected[key])
