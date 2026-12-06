@@ -68,7 +68,8 @@ DEFAULT_SESSION_AFFINITY_TTL_S = 1800.0
 SESSION_AFFINITY_MODE = "soft"
 
 # routing_stats keys for an LLMRouter's replica mesh endpoint and an LLMServer's
-# lifecycle event endpoint.
+# lifecycle event endpoint. The mesh key is suffixed with the tracked
+# deployment's name, since a P/D router has one mesh per stage.
 KV_REPLICA_SYNC_METADATA_KEY = "kv_replica_sync_metadata"
 KV_LIFECYCLE_METADATA_KEY = "kv_lifecycle_metadata"
 

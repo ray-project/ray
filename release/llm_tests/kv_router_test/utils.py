@@ -18,6 +18,9 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     SELECTION_MODEL_NAME,
     SELECTION_ROUTING_GROUP,
 )
+from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
+    get_kv_token_tracker,
+)
 from ray.llm._internal.serve.routing_policies.kv_aware.vllm.kv_events import (
     configure_kv_events_for_kv_routing,
 )
@@ -125,8 +128,8 @@ class LLMRouter(_LLMRouter):
         # Record KVAwareRouter's choices so tests can see where each session
         # turn routed. Selections a test makes through ``select_worker`` skip
         # the record.
-        tracker = self._kv_token_tracker
-        self._select_worker = select_worker = tracker.select_worker
+        self._tracker = get_kv_token_tracker(self._handle.deployment_id)
+        self._select_worker = select_worker = self._tracker.select_worker
 
         async def recorded_select_worker(request_id, *args, session_id=None, **kwargs):
             selection = await select_worker(
@@ -141,7 +144,7 @@ class LLMRouter(_LLMRouter):
             )
             return selection
 
-        tracker.select_worker = recorded_select_worker
+        self._tracker.select_worker = recorded_select_worker
 
     def _push_prompt_tokens(self, *, token_endpoint, replica_id, request_token_ids):
         key = super()._push_prompt_tokens(
@@ -161,7 +164,7 @@ class LLMRouter(_LLMRouter):
         """(Test only) Mark this router's booking of ``request_id`` prefilled.
         Returns whether it held one."""
         try:
-            await self._kv_token_tracker._svc.prefill_complete(request_id)
+            await self._tracker._svc.prefill_complete(request_id)
             return True
         except Exception:
             return False
@@ -170,7 +173,7 @@ class LLMRouter(_LLMRouter):
         """(Test only) Free this router's booking of ``request_id``. Returns
         whether it held one."""
         try:
-            await self._kv_token_tracker._svc.free_reservation(request_id)
+            await self._tracker._svc.free_reservation(request_id)
             return True
         except Exception:
             return False
@@ -189,15 +192,15 @@ class LLMRouter(_LLMRouter):
 
     def get_kv_event_worker_replicas(self):
         """(Test only) Registered Dynamo worker id -> replica full id mapping."""
-        return dict(self._kv_token_tracker._replica_id_by_worker)
+        return dict(self._tracker._replica_id_by_worker)
 
     def get_candidate_worker_ids(self):
         """(Test only) Workers currently tracked from running replicas."""
-        return sorted(self._kv_token_tracker._replica_id_by_worker)
+        return sorted(self._tracker._replica_id_by_worker)
 
     def get_registered_worker_ids(self):
         """(Test only) Worker ids the selection service can currently schedule."""
-        svc = self._kv_token_tracker._svc
+        svc = self._tracker._svc
         if svc is None:
             return []
         workers = svc.list_workers(
@@ -221,7 +224,7 @@ class LLMRouter(_LLMRouter):
         service salts its KV hashes with it, so the base model and each adapter
         see disjoint blocks for the same tokens.
         """
-        svc = self._kv_token_tracker._svc
+        svc = self._tracker._svc
         if svc is None:
             return {}
         scores = await svc.overlap_scores(
@@ -237,7 +240,7 @@ class LLMRouter(_LLMRouter):
     async def get_worker_active_requests(self, worker_id):
         """(Test only) In-flight requests the service tracks as active load on
         ``worker_id`` -- the count scoring factors in."""
-        svc = self._kv_token_tracker._svc
+        svc = self._tracker._svc
         if svc is None:
             return 0
         for model in svc.loads(
@@ -252,7 +255,7 @@ class LLMRouter(_LLMRouter):
         """(Test only) Full tracked load for ``worker_id`` (active requests plus
         potential prefill tokens and decode blocks -- the token-load state
         scoring consumes), or ``None`` when the worker is untracked."""
-        svc = self._kv_token_tracker._svc
+        svc = self._tracker._svc
         if svc is None:
             return None
         for model in svc.loads(
@@ -295,12 +298,12 @@ class LLMRouter(_LLMRouter):
 
     def get_replica_mesh_peers(self):
         """(Test only) Mesh endpoints registered with this router's selector."""
-        return self._kv_token_tracker._svc.list_replica_peers()
+        return self._tracker._svc.list_replica_peers()
 
     def get_lifecycle_sources(self):
         """(Test only) Engine lifecycle endpoints this router's selector
         subscribes to."""
-        return self._kv_token_tracker._svc.list_worker_publishers()
+        return self._tracker._svc.list_worker_publishers()
 
     async def select_worker(
         self,
@@ -340,7 +343,7 @@ class LLMRouter(_LLMRouter):
 
         A query: it neither binds the session nor books load.
         """
-        selection = await self._kv_token_tracker._svc.select(
+        selection = await self._tracker._svc.select(
             {
                 "model_name": SELECTION_MODEL_NAME,
                 "routing_group": SELECTION_ROUTING_GROUP,

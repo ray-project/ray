@@ -65,6 +65,8 @@ class Application:
         self._bound_deployment = bound_deployment
         # Optional peer ingress request router for ingress bypass mode.
         self._ingress_request_router: Optional["Application"] = None
+        # Whether a router application picks this application's ingress replicas.
+        self._router_application_target = False
 
     def _with_ingress_request_router(
         self, ingress_request_router: "Application"
@@ -72,6 +74,13 @@ class Application:
         # Internal-only, unstable hook for the Serve LLM direct-ingress stack.
         # This is not a stable public Serve API.
         self._ingress_request_router = ingress_request_router
+        return self
+
+    def _with_router_application_target(self) -> "Application":
+        # Internal-only hook for the Serve LLM direct-ingress stack.
+        # A router application picks this ingress's replicas through its custom
+        # request router, so the ingress needs no ingress request router.
+        self._router_application_target = True
         return self
 
 
