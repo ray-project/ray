@@ -1,6 +1,9 @@
 import logging
+import posixpath
 from types import ModuleType
 from typing import Dict, Optional, Union
+
+import pyarrow.fs
 
 import ray
 from ray.air._internal import usage as air_usage
@@ -11,6 +14,7 @@ from ray.tune.logger import LoggerCallback
 from ray.tune.result import TIMESTEPS_TOTAL
 from ray.tune.trainable.trainable_fn_utils import _in_tune_session
 from ray.util.annotations import PublicAPI
+from ray.util.debug import log_once
 
 try:
     import mlflow
@@ -225,9 +229,16 @@ class MLflowLoggerCallback(LoggerCallback):
         tags: An optional dictionary of string keys and values to set
             as tags on the run
         tracking_token: Tracking token used to authenticate with MLflow.
-        save_artifact: If set to True, automatically save the entire
-            contents of the Tune local_dir as an artifact to the
-            corresponding run in MlFlow.
+        save_artifact: If set to True, automatically save the trial's
+            checkpoints and the files Tune writes for the trial, such as
+            ``result.json`` and ``progress.csv``, as artifacts to the
+            corresponding run in MLflow when the trial ends. Each checkpoint
+            that Tune keeps for the trial goes to a directory named after it,
+            such as ``checkpoint_000001``: its best checkpoints, up to
+            ``CheckpointConfig(num_to_keep=...)``, and its latest checkpoint.
+            With the default ``num_to_keep=None``, that's every checkpoint the
+            trial reported. The driver downloads checkpoints in remote
+            storage, such as S3, before saving them.
         log_params_on_trial_end: If set to True, log parameters to MLflow
             at the end of the trial instead of at the beginning
 
@@ -328,8 +339,12 @@ class MLflowLoggerCallback(LoggerCallback):
     def log_trial_end(self, trial: "Trial", failed: bool = False):
         run_id = self._trial_runs[trial]
 
-        # Log the artifact if set_artifact is set to True.
+        # Log the trial's files as artifacts if save_artifact is set to True.
         if self.should_save_artifact:
+            checkpoints = self._get_trial_checkpoints(trial)
+            for name, checkpoint in sorted(checkpoints.items()):
+                self._save_checkpoint_artifact(trial, run_id, name, checkpoint)
+            # The files Tune writes for the trial on the driver.
             self.mlflow_util.save_artifacts(run_id=run_id, dir=trial.local_path)
 
         # Stop the run once trial finishes.
@@ -341,3 +356,51 @@ class MLflowLoggerCallback(LoggerCallback):
             self.mlflow_util.log_params(run_id=run_id, params_to_log=config)
 
         self.mlflow_util.end_run(run_id=run_id, status=status)
+
+    @staticmethod
+    def _get_trial_checkpoints(trial: "Trial") -> Dict[str, "ray.tune.Checkpoint"]:
+        """Returns the trial's own best and latest checkpoints, keyed by name.
+
+        These are the checkpoints in the trial's ``Result``, except a latest
+        checkpoint that PBT took from another trial.
+        """
+        checkpoint_manager = trial.run_metadata.checkpoint_manager
+        checkpoint_results = list(checkpoint_manager.best_checkpoint_results)
+        if checkpoint_manager.latest_checkpoint_result:
+            checkpoint_results.append(checkpoint_manager.latest_checkpoint_result)
+
+        checkpoints = {}
+        for checkpoint_result in checkpoint_results:
+            checkpoint = checkpoint_result.checkpoint
+            if checkpoint is None:
+                continue
+            parent, name = posixpath.split(checkpoint.path)
+            # PBT can make a trial continue from a better trial's checkpoint,
+            # and then points the trial's latest checkpoint at that one.
+            if parent == trial.path:
+                checkpoints[name] = checkpoint
+        return checkpoints
+
+    def _save_checkpoint_artifact(
+        self,
+        trial: "Trial",
+        run_id: str,
+        name: str,
+        checkpoint: "ray.tune.Checkpoint",
+    ) -> None:
+        try:
+            # Tune can still list a checkpoint that's no longer in storage, for
+            # example after restoring an experiment whose driver crashed.
+            file_info = checkpoint.filesystem.get_file_info(checkpoint.path)
+            if file_info.type != pyarrow.fs.FileType.Directory:
+                return
+            with checkpoint.as_directory() as checkpoint_dir:
+                self.mlflow_util.save_artifacts(
+                    run_id=run_id, dir=checkpoint_dir, artifact_path=name
+                )
+        except Exception as e:
+            logger.warning(
+                f"Failed to save checkpoint {checkpoint.path} of trial {trial} "
+                f"to MLflow: {e!r}",
+                exc_info=log_once("mlflow_save_checkpoint_artifact"),
+            )
