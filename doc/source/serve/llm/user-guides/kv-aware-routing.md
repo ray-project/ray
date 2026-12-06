@@ -225,6 +225,62 @@ Serve runs one ingress replica per proxy node by default. Raise `RAY_SERVE_INGRE
 
 Ray Serve LLM keeps the KV cache and token load views synchronized across ingress replicas. These views are **eventually consistent**: token load and engine updates are propagated in the background, so an ingress replica may briefly make routing decisions based on a slightly stale KV cache or token load view.
 
+## Prefill/decode disaggregation
+
+`KVAwareRouter` also routes {ref}`prefill/decode disaggregated <prefill-decode-guide>` deployments. Set it as the request router of both the prefill and the decode config, and deploy two applications from the same arguments: the prefill and decode deployments, and a router application in front of them.
+
+```yaml
+applications:
+  # The router application routes to the application with this name.
+  - name: pd-backend
+    route_prefix: /pd-backend
+    import_path: ray.serve.llm:build_pd_openai_app
+    args: &pd_args
+      prefill_config: &llm_config
+        model_loading_config:
+          model_id: qwen3-0.6b
+          model_source: Qwen/Qwen3-0.6B
+        deployment_config:
+          num_replicas: 2
+          request_router_config:
+            request_router_class: ray.serve.llm.request_router.KVAwareRouter
+        engine_kwargs:
+          kv_transfer_config:
+            kv_connector: NixlConnector
+            kv_role: kv_both
+      decode_config: *llm_config
+  - name: pd-router
+    route_prefix: /
+    import_path: ray.llm._internal.serve.serving_patterns.prefill_decode.builder:build_pd_router_app
+    args:
+      <<: *pd_args
+      ingress_deployment_config:
+        num_replicas: 2
+```
+
+For each chat or completions request, a router replica:
+
+1. Tokenizes the prompt once, for both stages.
+1. Selects a prefill replica by its queued prefill tokens plus the request's uncached tokens, then runs prefill on it. Decode load doesn't affect this choice.
+1. Selects a decode replica by decode load alone. KV cache overlap doesn't affect this choice, because the decode replica receives the prompt's KV cache from the prefill replica.
+1. Returns the decode replica to HAProxy, which forwards the request to it. The decode replica streams the response directly to the client.
+
+Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load.
+
+The router splits only chat and completions requests that carry a single prompt. A decode replica serves any other request by itself.
+
+The router application supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
+
+Prefill runs before the router returns its decision, so HAProxy waits for it. Set `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S` above your longest expected prefill, including queueing. The default is 5 seconds. For example, to allow 30 seconds:
+
+```bash
+export RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S=30
+```
+
+A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. So does a request that the router sends to a decode replica that just started and that HAProxy hasn't loaded yet. Retry these requests.
+
+The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
+
 ## Router availability
 
 If the ingress router fails to route a request, Ray Serve LLM can send it to an available model replica. These requests may not follow KV-aware routing, reducing cache reuse until the router recovers. Fallback is automatic. Set `RAY_SERVE_INGRESS_REQUEST_ROUTER_METRICS_ENABLED=1` to monitor router failures and fallback requests.
@@ -233,7 +289,6 @@ If the ingress router fails to route a request, Ray Serve LLM can send it to an 
 
 - **Direct streaming only.** `KVAwareRouter` inherits direct streaming's constraints, including one model per application and no LoRA- or multiplex-aware routing. See {ref}`direct-streaming-limitations`.
 - **No data-parallel deployments.** The router doesn't yet score individual data-parallel ranks. Support is planned.
-- **No prefill-decode disaggregation.** The router doesn't yet support disaggregated prefill and decode. Support is planned.
 
 ## See also
 
