@@ -9,6 +9,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileManifest,
 )
 from ray.data.block import BlockAccessor
+from ray.data.context import DataContext
 
 
 def _run(
@@ -144,6 +145,13 @@ def _rows(manifest: FileManifest) -> list[tuple[str, Optional[list[int]]]]:
     ]
 
 
+def _set_preserve_order(monkeypatch: pytest.MonkeyPatch, preserve_order: bool) -> None:
+    # The packer reads ordering from the DataContext on its first input.
+    monkeypatch.setattr(
+        DataContext.get_current().execution_options, "preserve_order", preserve_order
+    )
+
+
 def test_duplicated_file_keeps_one_row_per_copy() -> None:
     # The same path listed twice (``read_parquet([p, p])``): both copies land
     # in one bin, but their runs overlap, so the bin keeps one row per copy
@@ -157,6 +165,45 @@ def test_duplicated_file_keeps_one_row_per_copy() -> None:
     manifest = packer.next_partition()
     assert not packer.has_partition()
     assert _rows(manifest) == [("a", [0, 1]), ("a", [0, 1])]
+
+
+@pytest.mark.parametrize(
+    "manifests, max_bin_bytes, expected_bins",
+    [
+        pytest.param(
+            # All three fit in one bin, but the second copy of ``a`` starts a
+            # new bin instead of merging with the first ahead of ``b``.
+            [_units("a", [10, 10]), _units("b", [10]), _units("a", [10, 10])],
+            1000,
+            [[("a", [0, 1]), ("b", [0])], [("a", [0, 1])]],
+            id="repeated-path",
+        ),
+        pytest.param(
+            # The second copy's unit 0 starts a new bin instead of joining the
+            # first copy's unit 2, which would read unit 0 first.
+            [_units("a", [10, 10, 10]), _units("a", [10, 10, 10])],
+            20,
+            [[("a", [0, 1])], [("a", [2])], [("a", [0, 1])], [("a", [2])]],
+            id="consecutive-repeated-path",
+        ),
+    ],
+)
+def test_preserve_order_keeps_rows_in_listing_order(
+    manifests: list[FileManifest],
+    max_bin_bytes: int,
+    expected_bins: list[list[tuple[str, Optional[list[int]]]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_preserve_order(monkeypatch, True)
+    packer = OnlineBinPacker(max_bin_bytes=max_bin_bytes)
+    for manifest in manifests:
+        packer.add_input(manifest)
+    packer.finalize()
+
+    bins = []
+    while packer.has_partition():
+        bins.append(_rows(packer.next_partition()))
+    assert bins == expected_bins
 
 
 @pytest.mark.parametrize("split_coalesced", [False, True])
@@ -273,10 +320,14 @@ def test_whole_file_rows_pack_by_file_size() -> None:
     assert dict(zip(bins[2].paths, bins[2].file_sizes)) == {"a": 60, "b": 30}
 
 
-def test_packed_run_rows_keep_on_disk_file_size() -> None:
+@pytest.mark.parametrize("preserve_order", [False, True])
+def test_packed_run_rows_keep_on_disk_file_size(
+    preserve_order: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # A packed row's ``__file_size`` is still the on-disk size the listing gave
     # it; the run's bytes live in its chunk metadata.
     packer = OnlineBinPacker(max_bin_bytes=100)
+    _set_preserve_order(monkeypatch, preserve_order)
     packer.add_input(_file("f", 1000, [_run((0,), 60), _run((1,), 30)]))
     packer.finalize()
     manifest = packer.next_partition()
@@ -410,9 +461,13 @@ def test_source_columns_survive_packing() -> None:
     assert dict(zip(paths, state)) == {"a": "a-state", "b": "b-state"}
 
 
-def test_source_columns_survive_a_split_run() -> None:
+@pytest.mark.parametrize("preserve_order", [False, True])
+def test_source_columns_survive_a_split_run(
+    preserve_order: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Splitting a file's run at unit boundaries copies its columns to each piece."""
     packer = OnlineBinPacker(100, split_coalesced=True)
+    _set_preserve_order(monkeypatch, preserve_order)
     packer.add_input(
         _with_extra(
             _file(
@@ -434,9 +489,13 @@ def test_source_columns_survive_a_split_run() -> None:
         assert manifest.as_block()["__src"].to_pylist() == ["f-state"]
 
 
-def test_bin_spanning_two_inputs_keeps_source_columns() -> None:
+@pytest.mark.parametrize("preserve_order", [False, True])
+def test_bin_spanning_two_inputs_keeps_source_columns(
+    preserve_order: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A bin holding rows from two ``add_input`` calls keeps each row's columns."""
     packer = OnlineBinPacker(100)
+    _set_preserve_order(monkeypatch, preserve_order)
     for path in ["a", "b"]:
         packer.add_input(
             _with_extra(

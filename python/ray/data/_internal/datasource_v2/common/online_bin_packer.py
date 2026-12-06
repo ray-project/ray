@@ -18,6 +18,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     sum_peak_decoded_memory_bytes,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import FilePartitioner
+from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +253,20 @@ class _SingleFileBinPool(_BinPool):
             self.flush()
             self._path = path
 
+    def would_reorder(self, item: BinItem) -> bool:
+        # ``_bin_to_manifest`` merges a file's runs in one bin into rows read
+        # in unit id order, so a file may appear in a bin only as one
+        # ascending stretch of runs. A path listed again breaks that, as in
+        # ``[a, b, a]`` or a second copy of ``a`` restarting at unit 0.
+        if self._bin is None or not self._bin.items:
+            return False
+        last = self._bin.items[-1]
+        if last.file == item.file and last.run is not None and item.run is not None:
+            return min(item.run.unit_ids, default=0) <= max(
+                last.run.unit_ids, default=-1
+            )
+        return any(placed.file == item.file for placed in self._bin.items)
+
     def acquire(self, prefix_sums: List[int], start: int) -> Tuple[_OpenBin, int]:
         if self._bin is None:
             self._bin = _OpenBin()
@@ -384,6 +399,10 @@ class OnlineBinPacker(FilePartitioner):
         # heavy pool seals its bin on every file switch, which would shred that
         # input into one-run bins and undo the shuffle's cross-file mixing.
         self._isolate_heavy_files = isolate_heavy_files
+        # Read from the listing task's DataContext on the first input, so it
+        # reflects the dataset's execution options, including ordering that
+        # ``zip()`` enables.
+        self._preserve_order: Optional[bool] = None
 
         self._seen_bytes_by_path: dict = {}  # running w(f) per file
         self._output: Deque[Bin] = deque()  # sealed bins awaiting drain
@@ -399,6 +418,10 @@ class OnlineBinPacker(FilePartitioner):
     # === Feeding ===
 
     def add_input(self, input_manifest: FileManifest) -> None:
+        if self._preserve_order is None:
+            self._preserve_order = (
+                DataContext.get_current().execution_options.preserve_order
+            )
         for item in _bin_items(input_manifest):
             self._place(item)
 
@@ -417,6 +440,13 @@ class OnlineBinPacker(FilePartitioner):
             # A whole file of unknown size can't be budgeted against the
             # others, so it gets its own bin, one read task per file.
             self._output.append(Bin((item,), 0))
+            return
+        if self._preserve_order:
+            # Next fit: fill one open bin in listing order and seal it when the
+            # next item doesn't fit, so bins and their rows keep listing order.
+            if self._heavy.would_reorder(item):
+                self._heavy.flush()
+            self._pack(item, self._heavy)
             return
         item_bytes = item.size_bytes
         seen_bytes = self._seen_bytes_by_path.get(item.file.path, 0)
