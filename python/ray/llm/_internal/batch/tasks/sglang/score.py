@@ -6,7 +6,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
-from ray.llm._internal.batch.constants import SGLANG_MIS_DELIMITER_TOKEN_ID
+from ray.llm._internal.batch.constants import (
+    SGLANG_MIS_DELIMITER_TOKEN_ID,
+    SGLangTaskType,
+)
 from ray.llm._internal.batch.processor.utils import build_cpu_stage_map_kwargs
 from ray.llm._internal.batch.stages.base import StatefulStage
 from ray.llm._internal.batch.stages.common import (
@@ -15,7 +18,10 @@ from ray.llm._internal.batch.stages.common import (
     to_token_id_list,
 )
 from ray.llm._internal.batch.stages.configs import TokenizerStageConfig
-from ray.llm._internal.batch.tasks.sglang.base import _SGLangTask
+from ray.llm._internal.batch.tasks.sglang.base import (
+    _SGLangTask,
+    require_engine_kwargs,
+)
 from ray.llm._internal.common.base_pydantic import BaseModelExtended
 
 if TYPE_CHECKING:
@@ -95,9 +101,14 @@ class _SGLangScoreTask(_SGLangTask):
     }
     # There is no chat to template and nothing to detokenize.
     unsupported_stages = ("chat_template_stage", "detokenize_stage")
-    # The score task always passes token IDs to the engine.
-    forced_engine_kwargs = {"skip_tokenizer_init": True}
     options_model = SGLangScoreOptions
+
+    @classmethod
+    def resolve_engine_kwargs(cls, engine_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        # The score task always passes token IDs to the engine.
+        return require_engine_kwargs(
+            SGLangTaskType.SCORE, engine_kwargs, skip_tokenizer_init=True
+        )
 
     @classmethod
     def prepare_config(
