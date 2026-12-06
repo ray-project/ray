@@ -16,6 +16,11 @@ KV_TOKEN_KEY_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-token-key"
 # to LLMRouter.
 KV_TOKEN_METADATA_KEY = "kv_token_metadata"
 
+# P/D: header the router stamps on every request it sends to a decode replica.
+# It carries prefill's KV transfer params (base64 JSON), or is empty when the
+# router didn't run prefill and decode should serve the whole request.
+KV_TRANSFER_PARAMS_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-transfer-params"
+
 # Prompt-token channel resource bounds. Sending is best effort: if a ZMQ
 # pipe is unavailable or backed up, the router omits the token key and the
 # engine falls back to normal tokenization.

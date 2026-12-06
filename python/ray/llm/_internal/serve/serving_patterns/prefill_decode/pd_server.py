@@ -5,9 +5,12 @@ decode deployment owns a real engine and orchestrates remote prefill.
 """
 
 import asyncio
+import base64
 import contextlib
+import json
 import logging
 import uuid
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 
 from fastapi.routing import APIRoute
@@ -32,6 +35,9 @@ from ray.llm._internal.serve.core.ingress.utils import (
 from ray.llm._internal.serve.core.protocol import RawRequestInfo
 from ray.llm._internal.serve.core.server.llm_server import LLMServer
 from ray.llm._internal.serve.engines.vllm.kv_transfer.base import BaseConnectorBackend
+from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    KV_TRANSFER_PARAMS_HEADER,
+)
 from ray.llm._internal.serve.serving_patterns.data_parallel.dp_server import DPServer
 from ray.llm._internal.serve.utils.broadcast import broadcast
 from ray.serve._private.http_util import session_id_from_headers
@@ -41,6 +47,15 @@ from ray.serve.handle import DeploymentHandle
 logger = logging.getLogger(__name__)
 
 RequestType = Union[ChatCompletionRequest, CompletionRequest]
+
+# The routes the KV-aware P/D router runs prefill for, and their request types.
+# A decode replica serves every other route by itself.
+PD_REQUEST_TYPES = {
+    "/v1/chat/completions": ChatCompletionRequest,
+    "/v1/completions": CompletionRequest,
+}
+# KV transfer params for the decode replica, or the engine's error for the client.
+PrefillResult = Union[Dict[str, Any], ErrorResponse]
 
 _PREWARM_PROMPT = " x"
 _PREWARM_MAX_TOKENS = 1
@@ -91,6 +106,20 @@ async def _pd_http_response(gen) -> Response:
 # ---------------------------------------------------------------------------
 # Mixin: PD Orchestration Logic
 # ---------------------------------------------------------------------------
+
+
+def _forward_prompt_token_ids(request: RequestType, ids: Optional[list]) -> None:
+    """Hand ``ids`` to vLLM's native token reuse so the engine skips tokenizing."""
+    if not ids or not PDOrchestratorMixin._can_reuse_prompt_token_ids(request):
+        return
+    if isinstance(request, CompletionRequest):
+        request.prompt = ids
+        return
+    kv_transfer_params = getattr(request, "kv_transfer_params", None)
+    if not isinstance(kv_transfer_params, dict):
+        kv_transfer_params = {}
+        request.kv_transfer_params = kv_transfer_params
+    kv_transfer_params["prompt_token_ids"] = ids
 
 
 class PDOrchestratorMixin:
@@ -230,17 +259,7 @@ class PDOrchestratorMixin:
 
     def _forward_prefill_token_ids(self, decode_request, prefill_chunk) -> None:
         """Forward prefill ids through vLLM's native reuse interface."""
-        ids = self._decode_reuse_ids(prefill_chunk)
-        if not ids or not self._can_reuse_prompt_token_ids(decode_request):
-            return
-        if isinstance(decode_request, CompletionRequest):
-            decode_request.prompt = ids
-            return
-        kv_transfer_params = getattr(decode_request, "kv_transfer_params", None)
-        if not isinstance(kv_transfer_params, dict):
-            kv_transfer_params = {}
-            decode_request.kv_transfer_params = kv_transfer_params
-        kv_transfer_params["prompt_token_ids"] = ids
+        _forward_prompt_token_ids(decode_request, self._decode_reuse_ids(prefill_chunk))
 
     # ---- Orchestrated Request Flow ----
 
@@ -272,6 +291,22 @@ class PDOrchestratorMixin:
             method = "completions"
         else:
             raise ValueError(f"Unsupported request type: {type(request)}")
+
+        headers = raw_request_info.headers if raw_request_info is not None else {}
+        transfer_params = headers.get(KV_TRANSFER_PARAMS_HEADER)
+        if transfer_params is not None:
+            # The KV-aware P/D router sent this request. If it ran prefill,
+            # decode here with the KV transfer params it got back. Otherwise
+            # it's a request P/D doesn't split, so serve all of it here.
+            if transfer_params:
+                request.kv_transfer_params = json.loads(
+                    base64.b64decode(transfer_params)
+                )
+            async for chunk in await getattr(super(), method)(
+                request, raw_request_info
+            ):
+                yield chunk
+            return
 
         backend = self._get_connector_backend()
 
@@ -660,8 +695,41 @@ class PDPrefillServer(LLMServer):
     """Prefill-side LLM server for P/D disaggregation.
 
     This is a standard LLMServer with an additional ``prewarm_prefill``
-    method used during the pre-warm handshake.
+    method used during the pre-warm handshake, and a ``prefill`` method the
+    KV-aware P/D router calls to run prefill here.
     """
+
+    async def prefill(
+        self, payload: SimpleNamespace, path: str, request_token_ids: List[int]
+    ) -> PrefillResult:
+        """Run prefill for the KV-aware P/D router.
+
+        ``payload`` is the client's request body and ``path`` the API route it
+        was sent to. ``request_token_ids`` are the prompt token IDs the router
+        picked this replica with. The engine reuses them instead of tokenizing
+        again.
+
+        Returns the KV transfer params the decode replica needs, or the
+        engine's ``ErrorResponse`` for the router to send back to the client.
+        """
+        # The router already validated the body when it tokenized the prompt.
+        request = PD_REQUEST_TYPES[path].model_validate(vars(payload))
+        if isinstance(request, ChatCompletionRequest):
+            request = _sanitize_chat_completion_request(request)
+        backend = self._llm_config.kv_connector_backend
+        prefill_request = backend.prepare_prefill_request(request=request, peer=None)
+        _forward_prompt_token_ids(prefill_request, request_token_ids)
+        method = (
+            self.chat
+            if isinstance(request, ChatCompletionRequest)
+            else self.completions
+        )
+        transfer_params = None
+        async for chunk in await method(prefill_request):
+            if isinstance(chunk, ErrorResponse):
+                return chunk
+            transfer_params = chunk.kv_transfer_params
+        return transfer_params
 
     async def record_replica_metadata(self) -> Dict[str, Any]:
         """Publish this prefill replica's connector coordination metadata.
