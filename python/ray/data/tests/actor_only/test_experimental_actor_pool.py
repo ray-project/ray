@@ -2169,12 +2169,17 @@ def test_expired_pending_actor_is_released_and_killed(monkeypatch):
     removed_committed = []
     pool._remove_committed_usage = lambda node, u: removed_committed.append((node, u))
 
+    def expire(now: float) -> int:
+        return pool.release_expired_pending_actors(
+            expiry_s=300.0, now=now, is_initializing=lambda _: False
+        )
+
     # Before the bound: nothing happens.
-    assert pool.release_expired_pending_actors(expiry_s=300.0, now=1200.0) == 0
+    assert expire(now=1200.0) == 0
     assert pool.num_pending_actors() == 1
 
     # Past the bound: released, killed, bookkeeping unwound.
-    assert pool.release_expired_pending_actors(expiry_s=300.0, now=1301.0) == 1
+    assert expire(now=1301.0) == 1
     assert pool.num_pending_actors() == 0
     assert killed == [actor]
     assert removed_committed == [("nodeA", usage)]
@@ -2182,6 +2187,63 @@ def test_expired_pending_actor_is_released_and_killed(monkeypatch):
     assert not pool.get_resource_requests()
     assert pool._pending_usage.cpu == 0
     assert actor not in pool._actor_to_id
+
+
+def test_failed_gcs_lookup_counts_as_not_initializing(monkeypatch):
+    # The expiry check runs in the scheduling loop, so a GCS error must not
+    # escape it; the actor is then treated as stuck and expires as before.
+    import ray._private.state
+    from ray.data._internal.experimental.execution.operators.actor_pool import (
+        _actor_is_initializing,
+    )
+
+    def _fail(actor_id: str) -> None:
+        raise ConnectionError("GCS unavailable")
+
+    monkeypatch.setattr(ray._private.state.state, "actor_table", _fail)
+    assert _actor_is_initializing("aa" * 16) is False
+
+
+def test_pending_actor_running_init_gets_another_expiry_window(monkeypatch):
+    # A pending actor whose worker is running a long __init__ (a model load) is
+    # not stuck: killing it restarts the load. Each expiry check that finds it
+    # initializing restarts its clock instead.
+    from ray.data._internal.experimental.execution.operators.actor_pool import (
+        _ExperimentalActorPool,
+    )
+    from ray.data._internal.experimental.execution.operators.actor_pool_models import (  # noqa: E501
+        _PendingActorInfo,
+    )
+
+    monkeypatch.setattr(ray, "kill", lambda a: None)
+    pool = cast(Any, object.__new__(_ExperimentalActorPool))
+    actor, ref = object(), object()
+    usage = ExecutionResources(cpu=1)
+    pool._pending_actors = {ref: actor}
+    pool._pending_actor_info = {
+        ref: _PendingActorInfo(actor_id="la-1", target_node_id=None, created_at=0.0)
+    }
+    pool._actor_resource_usage = {actor: usage}
+    pool._actor_resource_requests = {}
+    pool._total_usage = usage
+    pool._pending_usage = usage
+    pool._actor_to_id = {actor: "la-1"}
+    checked = []
+
+    def expire(now: float, initializing: bool) -> int:
+        def is_initializing(actor_id: str) -> bool:
+            checked.append(actor_id)
+            return initializing
+
+        return pool.release_expired_pending_actors(
+            expiry_s=300.0, now=now, is_initializing=is_initializing
+        )
+
+    assert expire(now=301.0, initializing=True) == 0
+    # The clock restarted at 301, so nothing is checked before 601.
+    assert expire(now=600.0, initializing=False) == 0
+    assert checked == ["la-1"]
+    assert expire(now=602.0, initializing=False) == 1
 
 
 def test_input_queue_bytes_by_node_tracks_queued_bundles():
@@ -2293,7 +2355,12 @@ def test_exact_resource_requests_lifecycle(pool_cls, removal, monkeypatch):
     elif removal == "all_pending":
         pool._release_pending_actors(force=True)
     elif removal == "expired":
-        assert pool.release_expired_pending_actors(now=float("inf")) == 1
+        assert (
+            pool.release_expired_pending_actors(
+                now=float("inf"), is_initializing=lambda _: False
+            )
+            == 1
+        )
     elif removal == "init_failed":
         monkeypatch.setattr(
             ray, "get", mock.Mock(side_effect=ValueError("init failed"))
