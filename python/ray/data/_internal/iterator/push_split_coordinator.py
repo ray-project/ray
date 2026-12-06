@@ -498,7 +498,9 @@ class PushSplitCoordinator:
                     if self._teardown_error is not None:
                         raise self._teardown_error
                     ds = self._base_dataset
-                    self._current_executor = ds._create_executor()
+                    self._current_executor = ds._create_executor(
+                        has_external_consumer=True
+                    )
                     self._output_iterator = ds._build_bundle_iterator(
                         self._current_executor
                     )
