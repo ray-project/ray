@@ -1,6 +1,7 @@
 import logging
 import math
 import secrets
+import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import pyarrow as pa
@@ -84,7 +85,12 @@ from ray.data._internal.planner.repartition import generate_repartition_fn
 from ray.data._internal.planner.sort import generate_sort_fn
 from ray.data._internal.planner.top_n import plan_top_n_op
 from ray.data._internal.random_config import get_single_integer_random_seed
-from ray.data.context import DataContext, ShuffleStrategy
+from ray.data.context import (
+    OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE,
+    DataContext,
+    ShuffleStrategy,
+)
+from ray.util.annotations import RayDeprecationWarning
 
 logger = logging.getLogger(__name__)
 
@@ -342,7 +348,21 @@ def _select_shuffle_v2_op_classes(
     """
     if data_context.use_disk_based_hash_shuffle:
         return plan_disk_hash_shuffle_map, plan_disk_hash_shuffle_reduce, "Disk"
+    _warn_object_store_shuffle_deprecated()
     return ShuffleMapOp, ShuffleReduceOp, ""
+
+
+def _warn_object_store_shuffle_deprecated() -> None:
+    """Warn that the plan being built shuffles through the object store.
+
+    Emitted at plan time, so a job that turned the object-store path on
+    through the environment variable (never assigning the ``DataContext``
+    flag itself) still sees the deprecation where it bites. The
+    ``RayDeprecationWarning`` filter shows it once per process.
+    """
+    warnings.warn(
+        OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE, RayDeprecationWarning, stacklevel=3
+    )
 
 
 def _plan_gpu_shuffle_repartition(
@@ -519,6 +539,7 @@ def _plan_sort_v2(
 
     # The object-store map partitions its input, so it needs the boundaries
     # first: the sampling op holds every input until they are computed.
+    _warn_object_store_shuffle_deprecated()
     map_input_op = input_physical_op
     if not sort_key.boundaries and num_partitions > 1:
         map_input_op = SortSamplingOp(

@@ -57,6 +57,9 @@ _SHUFFLE_REDUCE_RUNTIME_ENV = {"env_vars": {"POLARS_MAX_THREADS": "1"}}
 class ShuffleReduceOp(PhysicalOperator):
     """Reduce phase of a shuffle.
 
+    Deprecated with the object-store shuffle v2 transport, removed in Ray
+    2.64; ``DiskHashShuffleReduceOp`` is the disk-based replacement.
+
     Supports one or more co-partitioned upstream `ShuffleMapOp`s.  With a single
     input this is the unary reduce used by repartition/sort.  With multiple
     inputs (e.g. join) every input must be partitioned into the same
