@@ -34,6 +34,7 @@ from ray.util.annotations import DeveloperAPI
 logger = logging.getLogger(SERVE_LOGGER_NAME)
 
 _INTERNAL_REPLICA_CONTEXT: "ReplicaContext" = None
+_replica_user_code_event_loop: Optional[asyncio.AbstractEventLoop] = None
 _INTERNAL_DEPLOYMENT_ACTOR_CONTEXT: "DeploymentActorContext" = None
 _global_client: ServeControllerClient = None
 # Ray job id (driver session) that created the cached client above. ray.shutdown()
@@ -192,6 +193,10 @@ def _get_internal_replica_context():
     return _INTERNAL_REPLICA_CONTEXT
 
 
+def _get_replica_user_code_event_loop() -> asyncio.AbstractEventLoop:
+    return _replica_user_code_event_loop or asyncio.get_running_loop()
+
+
 def _get_internal_deployment_actor_context():
     global _INTERNAL_DEPLOYMENT_ACTOR_CONTEXT
 
@@ -247,8 +252,10 @@ def _set_internal_replica_context(
     handle_registration_callback: Optional[Callable[[str, str], None]] = None,
     gang_context: Optional[GangContext] = None,
     code_version: Optional[str] = None,
+    user_code_event_loop: Optional[asyncio.AbstractEventLoop] = None,
 ):
-    global _INTERNAL_REPLICA_CONTEXT
+    global _INTERNAL_REPLICA_CONTEXT, _replica_user_code_event_loop
+    _replica_user_code_event_loop = user_code_event_loop
     _INTERNAL_REPLICA_CONTEXT = ReplicaContext(
         replica_id=replica_id,
         servable_object=servable_object,
