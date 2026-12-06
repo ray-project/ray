@@ -243,6 +243,9 @@ class LogMonitor:
                             )
                         else:
                             raise e
+                    # The file is no longer tracked, so forget its name too.
+                    # Otherwise log_filenames grows by one entry per dead worker.
+                    self.log_filenames.discard(file_info.filename)
 
             if proc_alive:
                 self.closed_file_infos.append(file_info)
