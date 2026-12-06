@@ -51,9 +51,10 @@ _REPLICA_SYNC_BIND_ATTEMPTS = 3
 _ENDPOINT_SYNC_RETRY_INITIAL_S = 1.0
 _ENDPOINT_SYNC_RETRY_MAX_S = 30.0
 
-# Status code of the selection service's error for booking a request that is
-# already booked.
+# Status codes of the selection service's errors for booking a request that is
+# already booked, and for freeing one that isn't booked.
 _ALREADY_BOOKED_STATUS_CODE = 409
+_NOT_BOOKED_STATUS_CODE = 404
 
 
 @contextlib.contextmanager
@@ -688,12 +689,25 @@ class KVTokenTracker:
         # id can't release a later request's booking that reused this id.
         try:
             await self._svc.free_reservation(request_id)
-        except Exception:
+        except Exception as e:
+            if getattr(e, "status_code", None) == _NOT_BOOKED_STATUS_CODE:
+                return  # release_request freed it first.
             logger.warning(
                 "Failed to free the reservation of abandoned request %s.",
                 request_id,
                 exc_info=True,
             )
+
+    def release_request(self, request_id: str) -> None:
+        """Free ``request_id``'s booking without waiting. For a request the
+        engine may never report, e.g. one that failed before reaching it."""
+
+        async def free() -> None:
+            # Fails if the engine did report the request, which already freed it.
+            with contextlib.suppress(Exception):
+                await self._svc.free_reservation(request_id)
+
+        self._schedule(free())
 
 
 # Keyed by the tracked deployment, so a P/D router can track prefill and decode.
