@@ -3,7 +3,6 @@
 import copy
 import io
 import logging
-from functools import cached_property
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 import pandas as pd
@@ -149,12 +148,6 @@ class JsonFileReader(LineChunkableFileReader):
         self._read_options = read_options
         self._parse_options = parse_options
 
-    @cached_property
-    def _file_dataset_schema(self) -> Optional[pa.Schema]:
-        # An explicit schema keeps ``pds.dataset`` from inspecting a file,
-        # which fails for a top-level JSON array.
-        return super()._file_dataset_schema or pa.schema([])
-
     @override
     def _make_format(self) -> pds.JsonFileFormat:
         return pds.JsonFileFormat(
@@ -168,7 +161,7 @@ class JsonFileReader(LineChunkableFileReader):
         scanner_kwargs: dict,
     ) -> Iterator[pa.Table]:
         unit = fragment_to_read.unit
-        if unit.id != unit.source:
+        if not self._is_whole_file_unit(unit):
             yield from super()._iter_unit_tables(fragment_to_read, scanner_kwargs)
             return
         if self._streams_in_pieces(unit.source):
@@ -255,11 +248,6 @@ class PandasJsonLinesFileReader(LineChunkableFileReader):
     def __init__(self, **line_chunkable_kwargs: Any):
         super().__init__(FileFormat.JSON, **line_chunkable_kwargs)
 
-    @cached_property
-    def _file_dataset_schema(self) -> Optional[pa.Schema]:
-        # An explicit schema keeps ``pds.dataset`` from inspecting a file.
-        return super()._file_dataset_schema or pa.schema([])
-
     @override
     def read(self, input_split: FileManifest) -> Iterator[pd.DataFrame]:
         if len(input_split) == 0:
@@ -309,7 +297,7 @@ class PandasJsonLinesFileReader(LineChunkableFileReader):
     ) -> Iterator[pd.DataFrame]:
         unit = fragment_to_read.unit
         target = DataContext.get_current().target_max_block_size
-        if unit.id != unit.source:
+        if not self._is_whole_file_unit(unit):
             lines, _ = self._read_chunk_lines(fragment_to_read)
             if lines:
                 with pa.BufferReader(pa.py_buffer(lines)) as file:
