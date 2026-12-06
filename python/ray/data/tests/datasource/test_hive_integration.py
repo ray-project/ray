@@ -110,6 +110,8 @@ def _temporary_table(options, columns, insert_clause, storage_clause=""):
 
 
 def test_hive_table_query_limit_and_ignored_block_hint(tmp_path, shutdown_only):
+    from ray.data.expressions import col
+
     options = _connection_options()
     connection_factory = _make_connection_factory(options)
     with _temporary_table(
@@ -178,6 +180,22 @@ def test_hive_table_query_limit_and_ignored_block_hint(tmp_path, shutdown_only):
             assert len(rows) == 1 and set(rows[0]) == {"name"}
             assert trace.read_text() == f"SELECT `name` FROM {table_sql} LIMIT 1\n"
 
+            rows = (
+                source()
+                .filter(expr=(col("id") >= 2) & (col("id") <= 2))
+                .select_columns(["name"])
+                .limit(1)
+                .take_all()
+            )
+            assert [dict(row) for row in rows] == [{"name": "b"}]
+            assert trace.read_text() == (
+                f"SELECT `name` FROM {table_sql} "
+                "WHERE ((`id` >= CAST('2' AS BIGINT)) AND (`id` <= CAST('2' AS BIGINT))) LIMIT 1\n"
+            )
+            rows = source(1).filter(expr=col("id") > 2).take_all()
+            assert rows == []
+            assert trace.read_text() == f"SELECT * FROM {table_sql} LIMIT 1\n"
+
             result = source().select_columns([]).materialize()
             assert result.count() == 2 and result.schema().names == []
             assert (
@@ -185,6 +203,23 @@ def test_hive_table_query_limit_and_ignored_block_hint(tmp_path, shutdown_only):
             )
             assert source().limit(0).take_all() == []
             assert trace.read_text() == ""
+
+            cursor.execute(f"INSERT INTO TABLE {table} VALUES (NULL, 'missing')")
+            rows = source().filter(expr=col("id").is_null()).take_all()
+            assert [dict(row) for row in rows] == [{"id": None, "name": "missing"}]
+            assert (
+                trace.read_text() == f"SELECT * FROM {table_sql} WHERE (`id` IS NULL)\n"
+            )
+            rows = (
+                source()
+                .filter(expr=~((col("id") < 2) | col("id").is_null()))
+                .take_all()
+            )
+            assert [dict(row) for row in rows] == [{"id": 2, "name": "b"}]
+            assert trace.read_text() == (
+                f"SELECT * FROM {table_sql} "
+                "WHERE (NOT ((`id` < CAST('2' AS BIGINT)) OR (`id` IS NULL)))\n"
+            )
 
             with _temporary_table(
                 options,

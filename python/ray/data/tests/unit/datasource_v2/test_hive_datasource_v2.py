@@ -2,6 +2,7 @@
 
 import os
 import sys
+from dataclasses import asdict
 
 import pyarrow as pa
 import pytest
@@ -17,6 +18,7 @@ from ray.data._internal.datasource_v2.formats.hive.hive_datasource_v2 import (
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import DatasourceCategory
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
+from ray.data.expressions import col, lit
 
 
 def _query_spec():
@@ -25,6 +27,36 @@ def _query_spec():
         query="SELECT id FROM events",
         schema=pa.schema([("id", pa.int64())]),
     )
+
+
+@pytest.mark.parametrize(
+    "predicate, sql",
+    [
+        pytest.param(lit(2) < col("id"), "(`id` > CAST('2' AS BIGINT))", id="reverse"),
+        pytest.param(col("id") <= 2, "(`id` <= CAST('2' AS BIGINT))", id="less_equal"),
+        pytest.param(col("id") != 2, "(`id` <> CAST('2' AS BIGINT))", id="not_equal"),
+        pytest.param(col("flag") == lit(True), None, id="boolean_column"),
+        pytest.param(col("id") == lit(True), None, id="boolean_literal"),
+        pytest.param(col("id").is_not_null(), "(`id` IS NOT NULL)", id="not_null"),
+        pytest.param(col("id") == 2**63, None, id="out_of_range"),
+        pytest.param(col("a+b").is_null(), None, id="special_name"),
+        pytest.param((col("id") == 2) | (col("name") == "x"), None, id="mixed_or"),
+        pytest.param(~(col("name") == "x"), None, id="unsupported_not"),
+        pytest.param((col("id") != 0) & (lit(4) / col("id") > 1), None, id="mixed_and"),
+    ],
+)
+def test_table_filter_translation(predicate, sql):
+    from ray.data._internal.datasource_v2.formats.hive.hive_sql import filter_sql
+
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("flag", pa.bool_()),
+            ("name", pa.string()),
+            ("a+b", pa.int64()),
+        ]
+    )
+    assert filter_sql(predicate, schema) == sql
 
 
 def test_datasource_has_one_opaque_read_unit(monkeypatch):
@@ -107,6 +139,9 @@ def test_table_schema_uses_hive_metadata(monkeypatch):
     scanner = scanner.prune_columns(["id"])
     schema = cloudpickle.loads(cloudpickle.dumps(scanner)).read_schema()
     assert schema.equals(expected.remove(1), check_metadata=True)
+    scanner, residual = scanner.push_filters(col("id") == 123456789)
+    assert residual is None
+    assert "123456789" not in str(asdict(scanner))
 
 
 @pytest.mark.parametrize("paths", [[], ["other://read"], ["hive://read"] * 2])

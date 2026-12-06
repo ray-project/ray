@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass, replace
-from typing import AbstractSet, Iterable, Iterator, List, Optional
+from typing import AbstractSet, Iterable, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 
@@ -13,6 +13,7 @@ from ray.data._internal.datasource_v2.formats.hive.hive_hs2 import (
     read_hs2_batches,
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_sql import (
+    filter_sql,
     quote_identifier,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
@@ -27,9 +28,11 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsColumnPruning,
     SupportsLimitPushdown,
+    _SupportsWholeFilterPushdown,
 )
 from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
+from ray.data.expressions import Expr
 
 _READ_UNIT = "hive://read"
 
@@ -94,10 +97,11 @@ class _HiveScanner(Scanner[FileManifest]):
 
 
 class _ProtectedHiveReadSpec:
-    """Keep connection settings out of dataclass-based metadata exports."""
+    """Keep connection settings and predicates out of metadata exports."""
 
-    def __init__(self, spec: HiveReadSpec):
+    def __init__(self, spec: HiveReadSpec, predicate_sql: Optional[str] = None):
         self.spec = spec
+        self.predicate_sql = predicate_sql
 
     def __repr__(self) -> str:
         return "<Hive read spec>"
@@ -111,9 +115,10 @@ class _ProtectedHiveReadSpec:
 class _HiveTableScanner(
     Scanner[FileManifest],
     SupportsColumnPruning,
+    _SupportsWholeFilterPushdown,
     SupportsLimitPushdown,
 ):
-    """Immutable table scan with projection and limit pushdown."""
+    """Immutable table scan with projection, filter, and limit pushdown."""
 
     _protected_spec: _ProtectedHiveReadSpec
     _schema: pa.Schema
@@ -144,6 +149,25 @@ class _HiveTableScanner(
             return self
         return super().push_limit(limit)
 
+    def push_filters(
+        self, predicate: Expr
+    ) -> Tuple["_HiveTableScanner", Optional[Expr]]:
+        # A SQL WHERE would otherwise execute before an existing limit.
+        if self._spec.limit is not None or self.limit is not None:
+            return self, predicate
+        sql = filter_sql(predicate, self.read_schema())
+        if sql is None:
+            return self, predicate
+        previous = self._protected_spec.predicate_sql
+        combined = f"({previous} AND {sql})" if previous is not None else sql
+        return (
+            replace(self, _protected_spec=_ProtectedHiveReadSpec(self._spec, combined)),
+            None,
+        )
+
+    # The single-unit Hive indexer can't use a predicate for listing. Keep the
+    # mixin's default pushed_predicate() so literals aren't exported there.
+
     def pushed_limit(self) -> Optional[int]:
         limits = [
             limit for limit in (self._spec.limit, self.limit) if limit is not None
@@ -166,6 +190,8 @@ class _HiveTableScanner(
         if self.columns == ():
             projection = f"1 AS {quote_identifier(_EMPTY_PROJECTION_COLUMN)}"
         statement = f"SELECT {projection} FROM {quote_identifier(database)}.{quote_identifier(table)}"
+        if self._protected_spec.predicate_sql is not None:
+            statement += f" WHERE {self._protected_spec.predicate_sql}"
         limit = self.pushed_limit()
         if limit is not None:
             statement += f" LIMIT {limit}"

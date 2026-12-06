@@ -56,6 +56,10 @@ class SupportsFilterPushdown(ABC):
         return None
 
 
+class _SupportsWholeFilterPushdown(SupportsFilterPushdown):
+    """Receive the full predicate and either accept it or leave it in Ray."""
+
+
 @DeveloperAPI
 @dataclass(frozen=True)
 class SupportsColumnPruning(ABC):
