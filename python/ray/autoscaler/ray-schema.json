@@ -393,6 +393,32 @@
 							   }
 						   }
                        },
+                       "replica_config": {
+                           "type": "object",
+                           "description": "Worker replica sizing, locality domain, and runtime label/resource metadata.",
+                           "properties": {
+                               "workers_per_replica": {
+                                   "type": "integer",
+                                   "minimum": 1
+                               },
+                               "domain_label_key": {
+                                   "type": ["string", "null"],
+                                   "minLength": 1
+                               },
+                               "worker_index_label_key": {
+                                   "type": ["string", "null"],
+                                   "minLength": 1
+                               },
+                               "head_resources": {
+                                   "type": "array",
+                                   "items": {
+                                       "type": "string",
+                                       "minLength": 1
+                                   }
+                               }
+                           },
+                           "additionalProperties": false
+                       },
                        "initialization_commands": {
                            "$ref": "#/definitions/commands",
                            "description": "List of commands that will be run before `setup_commands`. If docker is enabled, these commands will run outside the container and before docker is setup."

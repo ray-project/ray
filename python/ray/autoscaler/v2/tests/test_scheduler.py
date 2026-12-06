@@ -7,13 +7,30 @@ import time
 from contextlib import contextmanager
 
 # coding: utf-8
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 import pytest
 
 import ray
 from ray.autoscaler.v2.event_logger import AutoscalerEventLogger
+from ray.autoscaler.v2.instance_manager.config import (
+    AutoscalingConfig,
+    WorkerReplicaConfig,
+)
+from ray.autoscaler.v2.instance_manager.instance_manager import InstanceManager
+from ray.autoscaler.v2.instance_manager.instance_storage import InstanceStorage
+from ray.autoscaler.v2.instance_manager.node_provider import CloudInstance
+from ray.autoscaler.v2.instance_manager.reconciler import Reconciler
+from ray.autoscaler.v2.instance_manager.replica_view import (
+    ACTIVE_CID_STATUSES,
+    TERMINAL_INSTANCE_STATUSES,
+    MultiHostReplicaView,
+)
+from ray.autoscaler.v2.instance_manager.storage import InMemoryStorage
+from ray.autoscaler.v2.instance_manager.subscribers.cloud_resource_monitor import (
+    CloudResourceMonitor,
+)
 from ray.autoscaler.v2.scheduler import (
     NodeTypeConfig,
     ResourceDemandScheduler,
@@ -35,10 +52,12 @@ from ray.autoscaler.v2.tests.util import MockEventLogger, make_autoscaler_instan
 from ray.autoscaler.v2.utils import ResourceRequestUtil
 from ray.core.generated.autoscaler_pb2 import (
     ClusterResourceConstraint,
+    ClusterResourceState,
     GangResourceRequest,
     NodeState,
     NodeStatus,
     ResourceRequest,
+    ResourceRequestByCount,
 )
 from ray.core.generated.common_pb2 import LabelSelectorOperator
 from ray.core.generated.instance_manager_pb2 import (
@@ -52,6 +71,73 @@ ResourceMap = Dict[str, float]
 logger.setLevel("DEBUG")
 
 event_logger = AutoscalerEventLogger(MockEventLogger(logger))
+
+
+def _synthetic_replica_view(
+    node_type_configs: Dict[NodeType, NodeTypeConfig],
+    instances: Sequence[AutoscalerInstance],
+) -> Optional[MultiHostReplicaView]:
+    """Build a `MultiHostReplicaView` from standalone test `AutoscalerInstance`s,
+    matching `Reconciler._scale_cluster` for direct `ResourceDemandScheduler` tests."""
+    replica_sizes = {
+        nt: cfg.workers_per_replica
+        for nt, cfg in node_type_configs.items()
+        if cfg.is_multi_worker_replica
+    }
+    if not replica_sizes or not instances:
+        return None
+    active_nt_cids = {
+        (inst.im_instance.instance_type, inst.im_instance.cloud_instance_id)
+        for inst in instances
+        if inst.im_instance is not None
+        and inst.im_instance.node_kind != NodeKind.HEAD
+        and inst.im_instance.instance_type in replica_sizes
+        and inst.im_instance.cloud_instance_id
+        and inst.im_instance.status in ACTIVE_CID_STATUSES
+    }
+    active_nt_rids = {
+        (inst.im_instance.instance_type, inst.cloud_instance_replica_id)
+        for inst in instances
+        if inst.im_instance is not None
+        and inst.im_instance.node_kind != NodeKind.HEAD
+        and inst.im_instance.instance_type in replica_sizes
+        and inst.im_instance.status not in TERMINAL_INSTANCE_STATUSES
+        and inst.cloud_instance_replica_id
+    }
+    im_instances = []
+    cloud_instances = {}
+    for inst in instances:
+        im = inst.im_instance
+        if im is None:
+            continue
+        im_instances.append(im)
+        cid = inst.cloud_instance_id or im.cloud_instance_id
+        if (
+            not cid
+            or im.node_kind == NodeKind.HEAD
+            or im.instance_type not in replica_sizes
+        ):
+            continue
+        prov_rid = inst.cloud_instance_replica_id or None
+        if im.status not in TERMINAL_INSTANCE_STATUSES or (
+            prov_rid is not None
+            and (im.instance_type, prov_rid) in active_nt_rids
+            and (im.instance_type, cid) not in active_nt_cids
+        ):
+            existing = cloud_instances.get(cid)
+            if (
+                existing is None
+                or im.status not in TERMINAL_INSTANCE_STATUSES
+                or (existing.replica_id is None and prov_rid is not None)
+            ):
+                cloud_instances[cid] = CloudInstance(
+                    cloud_instance_id=cid,
+                    node_type=im.instance_type,
+                    node_kind=im.node_kind,
+                    is_running=True,
+                    replica_id=prov_rid,
+                )
+    return MultiHostReplicaView.build(im_instances, cloud_instances, replica_sizes)
 
 
 def sched_request(
@@ -107,6 +193,7 @@ def sched_request(
         ippr_specs=ippr_specs,
         ippr_statuses=ippr_statuses,
         cloud_resource_availabilities=cloud_resource_availabilities,
+        replica_view=_synthetic_replica_view(node_type_configs, instances),
     )
 
 
@@ -4804,8 +4891,8 @@ def test_label_selector_existing_nodes_fallback_and_revisit():
             n.node_type: len(n.get_sched_requests(src)) for n in nodes_out
         } == expected_per_node
 
-    # 3. Existing node A picked in Round 1 stays a candidate via _can_host_more and
-    # hosts a deferred [B, A] fallback request once running node B is full.
+        # 3. Existing node A picked in Round 1 stays a candidate via _can_host_more and
+        # hosts a deferred [B, A] fallback request once running node B is full.
     res_revisit = {"A": {"CPU": 2, "special": 1}, "B": {"CPU": 1}}
     reply_revisit = scheduler.schedule(
         sched_request(
@@ -5096,7 +5183,7 @@ def test_label_selector_fallback_reservation_permutations_and_contracts():
             assert _launch_and_terminate(reply)[0] == {"B": 1, "C": 1, "U": 1}
             assert not reply.infeasible_resource_requests
 
-    # MRV fallback tie-break: [C, B] takes C while [C, {}] falls back onto U.
+            # MRV fallback tie-break: [C, B] takes C while [C, {}] falls back onto U.
     r_cb, r_c_any = _req(2, "C", "B"), _req(2, "C", "")
     cfgs_mrv = _nts(("B", 2, "B", 0), ("C", 2, "C", 1), ("U", 2, None, 1))
     for req_order in ([r_c_any, r_cb], [r_cb, r_c_any]):
@@ -5106,7 +5193,7 @@ def test_label_selector_fallback_reservation_permutations_and_contracts():
         assert _launch_and_terminate(reply_mrv)[0] == {"C": 1, "U": 1}
         assert not reply_mrv.infeasible_resource_requests
 
-    # Exhausted primary [{zone: q}, {}] plans identically to [] and [[]].
+        # Exhausted primary [{zone: q}, {}] plans identically to [] and [[]].
     cfgs_eq = _nts(("big", 8, "B", 1), ("small", 2, "A", 3))
     req_ba_1cpu = _req(1, "B", "A")
     outcomes = [
@@ -5329,7 +5416,7 @@ def test_label_selector_dynamic_anti_affinity_overlap():
         rem, score, constrained = node.try_schedule([first, mut, req_u], src)
         assert rem == expected_rem and len(score) == 4 and constrained is True
 
-    # NOT_IN evaluated before anti-affinity label mutation still flags constrained.
+        # NOT_IN evaluated before anti-affinity label mutation still flags constrained.
     node_notin = SchedulingNode.from_node_config(
         _nt("t", {"CPU": 4}, max_workers=2),
         SchedulingNodeStatus.TO_LAUNCH,
@@ -5385,7 +5472,7 @@ def test_label_selector_dynamic_anti_affinity_overlap():
     assert not rep_promo.infeasible_resource_requests
 
     # Pass 2 runs when scheduled_constrained is False despite fitting deferred fallback.
-    best_b5, rem_b5, _ = ResourceDemandScheduler._sched_best_node(
+    best_unlock, rem_unlock, _ = ResourceDemandScheduler._sched_best_node(
         [
             _req(1, constraints=[(_ANTI, "pg", "1")]),
             _req(1, selectors=[[("pg", _IN, ["1"])], [("alt", _IN, ["1"])]]),
@@ -5398,10 +5485,14 @@ def test_label_selector_dynamic_anti_affinity_overlap():
         {},
         {},
     )
-    assert best_b5 is not None and best_b5.ray_node_id == "r-unlock" and rem_b5 == []
+    assert (
+        best_unlock is not None
+        and best_unlock.ray_node_id == "r-unlock"
+        and rem_unlock == []
+    )
 
     # Uncached score[0] == 1 beats committed score[0] == 0 even at 100% utilization.
-    best_s70, _, _ = ResourceDemandScheduler._sched_best_node(
+    best_uncomm, _, _ = ResourceDemandScheduler._sched_best_node(
         [_req(1, "B"), _req(1)],
         [
             _make_running_node("r-comm", 1, 1),
@@ -5413,7 +5504,7 @@ def test_label_selector_dynamic_anti_affinity_overlap():
         attempts=None,
         num_committed=1,
     )
-    assert best_s70 is not None and best_s70.ray_node_id == "r-uncomm"
+    assert best_uncomm is not None and best_uncomm.ray_node_id == "r-uncomm"
 
     # Infeasible dynamic-overlap request does not launch a spurious 0-request node.
     req_inf = _req(
@@ -5894,7 +5985,7 @@ def test_label_selector_attempt_cache_invalidation_and_blockers(monkeypatch):
         assert c_out == u_out and not rem_out and not rem_u
         assert copies_out == expected_copies
 
-    # Dual blockers r_ab and r_cb on n_b: c_rejected invalidates n_b in Round 2.
+        # Dual blockers r_ab and r_cb on n_b: c_rejected invalidates n_b in Round 2.
     reqs_dual = [_req(2, "B"), _req(1, "A", "B"), _req(1, "A", "B"), _req(1, "C", "B")]
     nodes_dual = [
         _make_running_node("n_a", 8, 1, {"accel": "A"}),
@@ -5962,8 +6053,8 @@ def test_sched_best_node_filters_scheduled_constrained():
         assert best_fb is not None and best_fb.ray_node_id == "n_high"
         assert rem_fb == []
 
-    # 4) Precedence with num_committed: constrained beats committed unconstrained,
-    # while committed beats uncommitted when neither schedules a constrained request.
+        # 4) Precedence with num_committed: constrained beats committed unconstrained,
+        # while committed beats uncommitted when neither schedules a constrained request.
     n_com_un = _make_running_node("n_com_un", {"CPU": 4})
     n_uncom_con = _make_running_node(
         "n_uncom_con", {"CPU": 2, "GPU": 1}, labels={"accel": "A"}
@@ -5991,6 +6082,136 @@ def test_sched_best_node_filters_scheduled_constrained():
         num_committed=1,
     )
     assert best_com is not None and best_com.ray_node_id == "n_com_low"
+
+
+def test_sched_best_node_preferred_node_ids_precedence():
+    """preferred_node_ids ranks strictly between gpu_ok (score[0]) and utilization
+    (score[1:]), below scheduled_constrained and num_committed."""
+    src = ResourceRequestSource.PENDING_DEMAND
+    req_u = _req(1)
+    req_a = _req(1, "A")
+
+    for attempts_arg in (None, {}):
+        # 1) preferred_node_ids beats higher utilization at equal gpu_ok.
+        n_tight = _make_running_node("n_tight", {"CPU": 1})
+        n_pref = _make_running_node("n_pref", {"CPU": 4})
+        best_pref, _, _ = ResourceDemandScheduler._sched_best_node(
+            [req_u],
+            [n_tight, n_pref],
+            src,
+            {},
+            {},
+            attempts=attempts_arg if attempts_arg is None else {},
+            preferred_node_ids={id(n_pref)},
+        )
+        assert best_pref is not None and best_pref.ray_node_id == "n_pref"
+
+        # Counter-case: without preferred_node_ids, higher utilization wins.
+        best_no_pref, _, _ = ResourceDemandScheduler._sched_best_node(
+            [req_u],
+            [n_tight, n_pref],
+            src,
+            {},
+            {},
+            attempts=attempts_arg if attempts_arg is None else {},
+        )
+        assert best_no_pref is not None and best_no_pref.ray_node_id == "n_tight"
+
+        # 2) gpu_ok beats preferred_node_ids (CPU-only work still conserves GPU nodes).
+        n_pref_gpu = _make_running_node("n_pref_gpu", {"CPU": 1, "GPU": 1})
+        n_cpu = _make_running_node("n_cpu", {"CPU": 4})
+        best_gpu, _, _ = ResourceDemandScheduler._sched_best_node(
+            [req_u],
+            [n_pref_gpu, n_cpu],
+            src,
+            {},
+            {},
+            attempts=attempts_arg if attempts_arg is None else {},
+            preferred_node_ids={id(n_pref_gpu)},
+        )
+        assert best_gpu is not None and best_gpu.ray_node_id == "n_cpu"
+
+        # Counter-case: when demand requires GPU, preferred GPU node beats CPU node
+        # and beats an equally fitting higher-utilization non-preferred GPU node.
+        req_gpu = _req(1, extra={"GPU": 1})
+        n_pref_gpu_wide = _make_running_node("n_pref_gpu_wide", {"CPU": 4, "GPU": 2})
+        n_tight_gpu = _make_running_node("n_tight_gpu", {"CPU": 1, "GPU": 1})
+        best_gpu_req, _, _ = ResourceDemandScheduler._sched_best_node(
+            [req_gpu],
+            [n_cpu, n_tight_gpu, n_pref_gpu_wide],
+            src,
+            {},
+            {},
+            attempts=attempts_arg if attempts_arg is None else {},
+            preferred_node_ids={id(n_pref_gpu_wide)},
+        )
+        assert (
+            best_gpu_req is not None and best_gpu_req.ray_node_id == "n_pref_gpu_wide"
+        )
+
+        # 3) scheduled_constrained beats preferred_node_ids.
+        n_pref_un = _make_running_node("n_pref_un", {"CPU": 1})
+        n_con = _make_running_node("n_con", {"CPU": 4}, labels={"accel": "A"})
+        best_con, _, _ = ResourceDemandScheduler._sched_best_node(
+            [req_a, req_u],
+            [n_pref_un, n_con],
+            src,
+            {},
+            {},
+            attempts=attempts_arg if attempts_arg is None else {},
+            preferred_node_ids={id(n_pref_un)},
+        )
+        assert best_con is not None and best_con.ray_node_id == "n_con"
+
+        # 4) num_committed beats preferred_node_ids.
+        n_com = _make_running_node("n_com", {"CPU": 4})
+        n_pref_uncom = _make_running_node("n_pref_uncom", {"CPU": 1})
+        best_com, _, _ = ResourceDemandScheduler._sched_best_node(
+            [req_u],
+            [n_com, n_pref_uncom],
+            src,
+            {},
+            {},
+            attempts=attempts_arg if attempts_arg is None else {},
+            num_committed=1,
+            preferred_node_ids={id(n_pref_uncom)},
+        )
+        assert best_com is not None and best_com.ray_node_id == "n_com"
+
+        # 5) Pending QUEUED/ALLOCATED NodeStateCache deduplication preserves
+        # preferred_node_ids even when an identical non-preferred pending node precedes it.
+        for pend_st in (Instance.QUEUED, Instance.ALLOCATED):
+            p_other = SchedulingNode(
+                node_type="cpu_p",
+                total_resources={"CPU": 4.0},
+                available_resources={"CPU": 4.0},
+                labels={},
+                status=SchedulingNodeStatus.SCHEDULABLE,
+                im_instance_id=f"p_other_{pend_st}",
+                im_instance_status=pend_st,
+            )
+            p_pref = SchedulingNode(
+                node_type="cpu_p",
+                total_resources={"CPU": 4.0},
+                available_resources={"CPU": 4.0},
+                labels={},
+                status=SchedulingNodeStatus.SCHEDULABLE,
+                im_instance_id=f"p_pref_{pend_st}",
+                im_instance_status=pend_st,
+            )
+            best_pend, _, _ = ResourceDemandScheduler._sched_best_node(
+                [req_u],
+                [p_other, p_pref],
+                src,
+                {},
+                {},
+                attempts=attempts_arg if attempts_arg is None else {},
+                preferred_node_ids={id(p_pref)},
+            )
+            assert (
+                best_pend is not None
+                and best_pend.im_instance_id == p_pref.im_instance_id
+            )
 
 
 def _random_scenario(rng: random.Random):
@@ -6058,6 +6279,3545 @@ def test_attempt_cache_matches_uncached_scheduling(seed):
         == _run_best_node_rounds(nodes, requests, False, num_committed=num_committed)[
             :2
         ]
+    )
+
+
+def test_attempt_cache_resets_when_candidate_schedules_nothing(monkeypatch):
+    """Verify `_sched_best_node` resets a cached `_NodeAttempt` when filtered
+    `node_requests` is empty so idle nodes do not re-burn `copy.deepcopy` on
+    subsequent rounds."""
+    # Cached CPU-only node clears its stale attempt once CPU work finishes and
+    # does not re-deepcopy across subsequent GPU rounds.
+    n_cpu_big = _make_running_node("cpu_big", {"CPU": 4})
+    n_cpu_small = _make_running_node("cpu_small", {"CPU": 1})
+    gpu_nodes = [_make_running_node(f"gpu_{i}", {"GPU": 1}) for i in range(4)]
+    reqs = [_req(1), *[_req(0, extra={"GPU": 1}) for _ in range(4)]]
+    c_out, c_rem, copies = _run_best_node_rounds(
+        [n_cpu_big, n_cpu_small, *gpu_nodes],
+        reqs,
+        True,
+        monkeypatch,
+        "cpu_big",
+    )
+    u_out, u_rem, _ = _run_best_node_rounds(
+        [n_cpu_big, n_cpu_small, *gpu_nodes], reqs, False
+    )
+    assert c_out == u_out and not c_rem and not u_rem
+    assert copies == 1
+
+
+def test_try_schedule_skips_label_restart_without_dynamic_overlap(monkeypatch):
+    """STRICT_SPREAD anti-affinity placements without dynamic label-selector
+    overlap must not discard `precomputed_matches` or restart Pass 1, while
+    dynamic-overlap requests still restart and promote."""
+    src = ResourceRequestSource.PENDING_DEMAND
+
+    # 1. Ten distinct STRICT_SPREAD PG bundles plus duplicate bundles from the
+    # same PGs: `_first_matching_selector` runs only once per unique shape
+    # during initial `_schedulable_selector` (10 calls total, 0 inside
+    # `try_schedule`), and duplicate anti-affinity bundles are still rejected.
+    pg_reqs = [_req(1, constraints=[(_ANTI, f"_PG_{i}", "")]) for i in range(10)] + [
+        _req(1, constraints=[(_ANTI, f"_PG_{i}", "")]) for i in range(3)
+    ]
+    node = _make_running_node("n_pg", {"CPU": 10})
+
+    orig_fms = SchedulingNode._first_matching_selector
+    fms_calls = [0]
+
+    def _counting_fms(self, r):
+        fms_calls[0] += 1
+        return orig_fms(self, r)
+
+    monkeypatch.setattr(SchedulingNode, "_first_matching_selector", _counting_fms)
+    best, rem, _ = ResourceDemandScheduler._sched_best_node(
+        pg_reqs, [node], src, {}, {}, attempts={}
+    )
+    assert best is not None and best.ray_node_id == "n_pg"
+    assert len(best.get_sched_requests(src)) == 10
+    assert len(rem) == 3
+    assert fms_calls[0] == 10
+
+    # 2. Negative counter-case: when a label selector reads an anti-affinity
+    # label (`dynamic_overlap=True`), `_sched_best_node` and direct
+    # `try_schedule()` still restart Pass 1 and schedule both requests; passing
+    # `allow_label_restart=False` explicitly skips the restart.
+    req_anti = _req(1, constraints=[(_ANTI, "pg_dyn", "1")])
+    req_sel = _req(1, selectors=[[("pg_dyn", _IN, ["1"])]])
+    best_dyn, rem_dyn, _ = ResourceDemandScheduler._sched_best_node(
+        [req_anti, req_sel],
+        [_make_running_node("n_dyn", {"CPU": 2})],
+        src,
+        {},
+        {},
+        attempts={},
+    )
+    assert best_dyn is not None and rem_dyn == []
+
+    direct_default = _make_running_node("n_direct_default", {"CPU": 2})
+    rem_default, _, _ = direct_default.try_schedule([req_anti, req_sel], src)
+    assert rem_default == []
+
+    direct_no_restart = _make_running_node("n_direct_no_restart", {"CPU": 2})
+    rem_no_restart, _, _ = direct_no_restart.try_schedule(
+        [req_anti, req_sel], src, allow_label_restart=False
+    )
+    assert len(rem_no_restart) == 1
+
+
+_IN = LabelSelectorOperator.LABEL_OPERATOR_IN
+_NOT_IN = LabelSelectorOperator.LABEL_OPERATOR_NOT_IN
+_ANTI = ResourceRequestUtil.PlacementConstraintType.ANTI_AFFINITY
+_AFF = ResourceRequestUtil.PlacementConstraintType.AFFINITY
+_SLICE, _WID = "ray.io/tpu-slice-name", "ray.io/tpu-worker-id"
+_POD, _ACC = "ray.io/tpu-pod-type", "ray.io/accelerator-type"
+_TOPO = "ray.io/tpu-topology"
+_H16, _RK = "TPU-v6e-16-head", "ray.io/rack"
+_C4, _C8 = {"CPU": 4}, {"CPU": 8}
+_T4, _T8 = {"CPU": 4, "TPU": 4}, {"CPU": 8, "TPU": 4}
+_G4R, _G8R, _CG4 = {"CPU": 8, "GPU": 4}, {"CPU": 8, "GPU": 8}, {"CPU": 4, "GPU": 4}
+_mk_req = ResourceRequestUtil.make
+
+
+def _spread_reqs(res, count, pg_key, *, label_selectors=None):
+    return [
+        _mk_req(res, [(_ANTI, pg_key, "")], label_selectors=label_selectors)
+        for _ in range(count)
+    ]
+
+
+def _run_node(nt, iid, total, labels, used=None, idle_ms=0, rep=None, lid=None):
+    used, nid = used or {}, iid.encode()
+    im = Instance(
+        instance_type=nt,
+        status=Instance.RAY_RUNNING,
+        instance_id=iid,
+        node_id=nid,
+        launch_request_id=lid or "",
+    )
+    avail = {k: v - used.get(k, 0) for k, v in total.items()}
+    st = NodeStatus.IDLE if idle_ms and not used else NodeStatus.RUNNING
+    rn = NodeState(
+        node_id=nid,
+        ray_node_type_name=nt,
+        total_resources=total,
+        available_resources=avail,
+        labels=labels,
+        status=st,
+        idle_duration_ms=idle_ms,
+    )
+    inst = make_autoscaler_instance(
+        im_instance=im, ray_node=rn, cloud_instance_id=f"cloud-{iid}"
+    )
+    inst.cloud_instance_replica_id = rep
+    return inst
+
+
+def _pending_node(nt, iid, status=Instance.REQUESTED, rep=None, lid=None):
+    im = Instance(
+        instance_type=nt, status=status, instance_id=iid, launch_request_id=lid or ""
+    )
+    inst = make_autoscaler_instance(
+        im_instance=im, cloud_instance_id=f"cloud-{iid}" if rep else None
+    )
+    inst.cloud_instance_replica_id = rep
+    return inst
+
+
+def _resource_request(res, count=1, sel=None):
+    return ResourceRequestByCount(
+        request=_mk_req(res, label_selectors=sel), count=count
+    )
+
+
+_SCHED_KEY_MAP = {
+    "gangs": "gang_resource_requests",
+    "reqs": "resource_requests",
+    "crc": "cluster_resource_constraints",
+    "max_nodes": "max_num_nodes",
+    "idle_s": "idle_timeout_s",
+    "pending_idle_s": "pending_idle_timeout_s",
+    "avail": "cloud_resource_availabilities",
+    "ippr_specs": "ippr_specs",
+    "ippr_statuses": "ippr_statuses",
+}
+
+
+def _sched(cfgs, insts=None, *, sched=None, unneeded=None, **kw) -> SchedulingReply:
+    s, cur = sched or ResourceDemandScheduler(event_logger), insts or []
+    if unneeded is not None:
+        if isinstance(unneeded, int):
+            unneeded = {next(iter(cfgs)): [0.0] * unneeded}
+        s._pending_unneeded_since_s = {k: list(v) for k, v in unneeded.items()}
+    rkw = {_SCHED_KEY_MAP[k]: v for k, v in kw.items() if v is not None}
+    rv = _synthetic_replica_view(cfgs, cur)
+    return s.schedule(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=cfgs,
+            current_instances=cur,
+            replica_view=rv,
+            **rkw,
+        )
+    )
+
+
+def _schedule_gangs(cfgs, gangs, insts=None, avail=None):
+    rep = _sched(cfgs, insts, gangs=gangs, avail=avail)
+    return _launch_and_terminate(rep)[0], len(rep.infeasible_gang_resource_requests)
+
+
+def _mk_ctx(cfgs, insts, gangs=None, max_num_nodes=None):
+    req = SchedulingRequest(
+        disable_launch_config_check=True,
+        node_type_configs=cfgs,
+        current_instances=insts,
+        gang_resource_requests=gangs or [],
+        max_num_nodes=max_num_nodes,
+        replica_view=_synthetic_replica_view(cfgs, insts),
+    )
+    return ResourceDemandScheduler.ScheduleContext.from_schedule_request(req)
+
+
+def _replica_node_type(
+    name,
+    res,
+    *,
+    size=None,
+    min_w=0,
+    max_w=8,
+    dom=None,
+    wid=None,
+    heads=(),
+    labels=None,
+    idle_s=None,
+    prio=0,
+    hash_="",
+):
+    has_rc = size is not None or dom is not None or wid is not None or heads
+    rc = WorkerReplicaConfig(size or 1, dom, wid, tuple(heads)) if has_rc else None
+    return NodeTypeConfig(
+        name=name,
+        resources=dict(res),
+        labels=dict(labels or {}),
+        min_worker_nodes=min_w,
+        max_worker_nodes=max_w,
+        idle_timeout_s=idle_s,
+        priority=prio,
+        launch_config_hash=hash_,
+        replica_config=rc,
+    )
+
+
+def _ippr_spec(min_cpu=4, max_cpu=8, min_mem=0, max_mem=0, timeout=60):
+    return IPPRGroupSpec(min_cpu, max_cpu, min_mem, max_mem, timeout)
+
+
+def _head_inst(
+    nt="head", iid="head-0", cpu=2.0, *, hash_="", cid=None, status=NodeStatus.IDLE
+):
+    nid, cid = iid.encode().ljust(28, b"\0"), cid or f"cloud-{iid}"
+    im = Instance(
+        instance_id=iid,
+        instance_type=nt,
+        status=Instance.RAY_RUNNING,
+        node_kind=NodeKind.HEAD,
+        node_id=nid.hex(),
+        cloud_instance_id=cid,
+        launch_config_hash=hash_,
+    )
+    rn = NodeState(
+        node_id=nid,
+        instance_id=cid,
+        ray_node_type_name=nt,
+        total_resources={"CPU": cpu},
+        available_resources={"CPU": cpu},
+        status=status,
+    )
+    return make_autoscaler_instance(im_instance=im, ray_node=rn, cloud_instance_id=cid)
+
+
+def _status_row(nt, iid, status, *, rep=None, lid="", cid=None, history=()):
+    cid = cid or f"cloud-{iid}"
+    im = Instance(
+        instance_id=iid,
+        instance_type=nt,
+        status=status,
+        cloud_instance_id=cid,
+        launch_request_id=lid,
+        node_kind=NodeKind.WORKER,
+    )
+    for st, ts in history:
+        im.status_history.add(instance_status=st, timestamp_ns=ts)
+    return AutoscalerInstance(
+        im_instance=im, cloud_instance_id=cid, cloud_instance_replica_id=rep
+    )
+
+
+def _tpu_slice(
+    p, sl, *, wids=(0, 1, 2, 3), used=None, idle_ms=0, rep=None, lid=None, head0=False
+):
+    out = []
+    for w in wids:
+        ai = _tpu_host(
+            f"{p}-{w}", sl, w, used, idle_ms, head=(head0 and w == 0), rep=rep
+        )
+        if lid:
+            ai.im_instance.launch_request_id = lid
+        out.append(ai)
+    return out
+
+
+def _pending_batch(nt, prefix, n, status=Instance.ALLOCATED, *, rep=None, lid=None):
+    return [
+        _pending_node(nt, f"{prefix}-{i}", status, rep=rep, lid=lid) for i in range(n)
+    ]
+
+
+def _tids(rep: SchedulingReply) -> List[str]:
+    return sorted(t.instance_id for t in rep.to_terminate)
+
+
+def _check(
+    cfgs,
+    insts=None,
+    *,
+    launch=None,
+    term=None,
+    cause=None,
+    inf_g=None,
+    inf_r=None,
+    inf_c=None,
+    pending_idle_s=None,
+    unneeded=None,
+    ippr=None,
+    **kw,
+):
+    if pending_idle_s is not None:
+        kw["pending_idle_s"] = pending_idle_s
+    if unneeded is not None:
+        kw["unneeded"] = unneeded
+    if ippr is not None:
+        kw["ippr_specs"], kw["ippr_statuses"] = ippr
+    rep = _sched(cfgs, insts, **kw)
+    got_l, got_t = _launch_and_terminate(rep)
+    if launch is not None:
+        assert got_l == launch
+    if term is not None:
+        assert (
+            len(got_t) == term if isinstance(term, int) else _tids(rep) == sorted(term)
+        )
+    if cause is not None:
+        assert rep.to_terminate and all(t.cause == cause for t in rep.to_terminate)
+    if inf_g is not None:
+        assert len(rep.infeasible_gang_resource_requests) == inf_g
+    if inf_r is not None:
+        assert len(rep.infeasible_resource_requests) == inf_r
+    if inf_c is not None:
+        assert len(rep.infeasible_cluster_resource_constraints) == inf_c
+    return rep
+
+
+def _tpu_nt(name="tpu", sz=4, mx=8, mn=0, res=_T8, head=None, **kw):
+    r, hs = {**res, **({head: 1} if head else {})}, (head,) if head else ()
+    nt = _replica_node_type(
+        name, r, size=sz, min_w=mn, max_w=mx, dom=_SLICE, wid=_WID, heads=hs, **kw
+    )
+    return {name: nt}
+
+
+def _slice_hosts(
+    nt, p, sl, ws=(0, 1, 2, 3), res=_T8, used=None, idle=0, rep=None, lid="", extra=None
+):
+    out = []
+    for w in ws:
+        lbl = {_SLICE: sl, _WID: str(w), **(extra or {})}
+        out.append(_run_node(nt, f"{p}-{w}", res, lbl, used, idle, rep=rep, lid=lid))
+    return out
+
+
+def _ok(cfgs, insts=None, **kw):
+    return _check(cfgs, insts, launch={}, term=[], inf_g=0, **kw)
+
+
+def _td_row(nt, iid, lid, cid="cloud-dead", rep=None):
+    sts = (
+        Instance.RAY_RUNNING,
+        Instance.RAY_STOPPED,
+        Instance.TERMINATING,
+        Instance.TERMINATED,
+    )
+    hist = [(st, 1_000_000 + i * 1_000) for i, st in enumerate(sts)]
+    return _status_row(
+        nt, iid, Instance.TERMINATED, rep=rep, lid=lid, cid=cid, history=hist
+    )
+
+
+def _life_rep(
+    rep,
+    status=Instance.RAY_RUNNING,
+    size=4,
+    busy=False,
+    count=4,
+    idle_ms=0,
+    with_rep=True,
+    lid="",
+):
+    used, r_id, out = (
+        _T4 if busy else None,
+        rep if (size > 1 and with_rep) else None,
+        [],
+    )
+    for h in range(count):
+        lbl = {_SLICE: rep, _WID: str(h)} if size > 1 else {}
+        ai = _run_node("tpu", f"{rep}-{h}", _T4, lbl, used, idle_ms, rep=r_id, lid=lid)
+        ai.im_instance.status = status
+        ai.ray_node.status = NodeStatus.RUNNING if busy else NodeStatus.IDLE
+        ai.im_instance.status_history.add(
+            instance_status=status, timestamp_ns=time.time_ns()
+        )
+        out.append(ai)
+    return out
+
+
+def _life_cfg(size=4, min_w=0, max_w=16):
+    if size > 1:
+        return _tpu_nt("tpu", size, max_w, min_w, _T4, labels={_SLICE: "", _WID: ""})
+    return {"tpu": _replica_node_type("tpu", _T4, min_w=min_w, max_w=max_w)}
+
+
+def _seam_ns(nt, cid, res, lbls, busy_keys=(), idle_ms=0, nid=None):
+    st = NodeStatus.RUNNING if busy_keys else NodeStatus.IDLE
+    avail = {**res, **{k: 0.0 for k in busy_keys}}
+    return NodeState(
+        node_id=nid or cid.encode().ljust(28, b"\0"),
+        instance_id=cid,
+        ray_node_type_name=nt,
+        status=st,
+        idle_duration_ms=0 if busy_keys else idle_ms,
+        total_resources=res,
+        available_resources=avail,
+        labels=lbls,
+    )
+
+
+class _SpyScheduler(ResourceDemandScheduler):
+    def __init__(self):
+        super().__init__()
+        self.seen_requests: List[SchedulingRequest] = []
+
+    def schedule(self, request: SchedulingRequest) -> SchedulingReply:
+        self.seen_requests.append(request)
+        return super().schedule(request)
+
+
+def _seam_wg(base, name, hosts, max_r, lim, sel=None, ann=None):
+    wg = copy.deepcopy(base)
+    wg.update(
+        groupName=name,
+        replicas=0,
+        minReplicas=0,
+        maxReplicas=max_r,
+        numOfHosts=hosts,
+        rayStartParams={},
+    )
+    wg["template"].setdefault("metadata", {})["annotations"] = ann or {}
+    wg["template"]["spec"]["nodeSelector"] = sel or {}
+    wg["template"]["spec"]["containers"][0]["resources"] = {
+        "limits": lim,
+        "requests": lim,
+    }
+    return wg
+
+
+def _seam_cr_acfg(build_wgs, name=None):
+    from ray.autoscaler._private.kuberay.autoscaling_config import (
+        _derive_autoscaling_config_from_ray_cr,
+    )
+    from ray.tests.kuberay.test_autoscaling_config import get_basic_ray_cr
+
+    cr = get_basic_ray_cr()
+    cr["metadata"]["namespace"] = "default"
+    if name:
+        cr["metadata"]["name"] = name
+    cr["spec"]["headGroupSpec"]["rayStartParams"] = {"num-cpus": "0"}
+    cr["spec"]["workerGroupSpecs"] = build_wgs(cr["spec"]["workerGroupSpecs"][0])
+    acfg = AutoscalingConfig(
+        _derive_autoscaling_config_from_ray_cr(cr), skip_content_hash=True
+    )
+    return cr, acfg, acfg.get_node_type_configs()
+
+
+def _make_seam_im(cluster_id: str):
+    storage = InstanceStorage(cluster_id=cluster_id, storage=InMemoryStorage())
+    im = InstanceManager(
+        instance_storage=storage, instance_status_update_subscribers=[]
+    )
+    hnid = b"h".ljust(28, b"\0")
+    hkw = dict(
+        instance_id="h0",
+        instance_type="headgroup",
+        status=Instance.RAY_RUNNING,
+        node_kind=NodeKind.HEAD,
+        node_id=hnid.hex(),
+        cloud_instance_id="hpod",
+        version=0,
+    )
+    assert storage.batch_upsert_instances(
+        [Instance(**hkw)], expected_storage_version=0
+    )[0]
+    hns = NodeState(
+        node_id=hnid,
+        instance_id="hpod",
+        ray_node_type_name="headgroup",
+        status=NodeStatus.RUNNING,
+    )
+    return storage, im, hns
+
+
+def _seam_reconcile(im, scheduler, provider, acfg, cloud, ns_list, gangs=(), tasks=()):
+    crs = ClusterResourceState(
+        node_states=ns_list,
+        pending_gang_resource_requests=list(gangs),
+        pending_resource_requests=list(tasks),
+    )
+    Reconciler.reconcile(
+        im, scheduler, provider, CloudResourceMonitor(), crs, cloud, acfg
+    )
+
+
+def _cnt_by_type(insts, st):
+    from collections import Counter
+
+    ts = [
+        i.instance_type
+        for i in insts.values()
+        if i.node_kind != NodeKind.HEAD and i.status == st
+    ]
+    return dict(Counter(ts))
+
+
+TPU_LABELS = {_ACC: "TPU-V6E", _TOPO: "4x4", _POD: "v6e-16"}
+_TOPO_CHIPS = {"4x4": 16, "2x4": 8, "2x2": 4, "2x2x2": 8}
+_HEAD_RES = {"CPU": 4, "TPU": 4, _H16: 1}
+
+
+def _tpu_config(
+    name="tpu_4x4",
+    min_workers=0,
+    max_workers=16,
+    resources=None,
+    labels=None,
+    workers_per_replica=-1,
+    priority=0,
+):
+    res, lbls = resources or _T4, TPU_LABELS if labels is None else labels
+    if workers_per_replica == -1:
+        topo, tpu_n = lbls.get(_TOPO), int(res.get("TPU", 0))
+        ok = topo in _TOPO_CHIPS and tpu_n > 0
+        workers_per_replica = max(1, _TOPO_CHIPS[topo] // tpu_n) if ok else None
+    heads = tuple(
+        sorted(k for k in res if k.startswith("TPU-") and k.endswith("-head"))
+    )
+    return _replica_node_type(
+        name,
+        res,
+        size=workers_per_replica,
+        min_w=min_workers,
+        max_w=max_workers,
+        dom=_SLICE if workers_per_replica is not None else None,
+        wid=_WID if workers_per_replica is not None else None,
+        heads=heads if workers_per_replica is not None else (),
+        labels=lbls,
+        prio=priority,
+    )
+
+
+TPU_CONFIGS, TPU_LAUNCH_4 = {"tpu_4x4": _tpu_config()}, {"tpu_4x4": 4}
+TPU_SINGLE = _tpu_config(
+    "tpu_single",
+    0,
+    4,
+    {"CPU": 4, "TPU": 8},
+    {_ACC: "TPU-V6E", _TOPO: "2x4", _POD: "v6e-8"},
+)
+_CPU_AND_TPU = {**TPU_CONFIGS, "cpu": _tpu_config("cpu", 0, 8, _C8, {})}
+
+
+def _tpu_host(iid, s, w=0, used=None, idle_ms=0, head=False, rep=None, **extra):
+    res, lbl = {**_T4, **({_H16: 1} if head else {}), **extra}, {
+        **TPU_LABELS,
+        _SLICE: s,
+        _WID: str(w),
+    }
+    return _run_node("tpu_4x4", iid, res, lbl, used, idle_ms, rep=rep)
+
+
+def _pending_tpu(iid, status=Instance.ALLOCATED, nt="tpu_4x4", rep=None):
+    return _pending_node(nt, iid, status, rep=rep)
+
+
+PENDING_TPU_SLICE = [_pending_tpu(f"p{w}") for w in range(4)]
+TPU_MIN_4_CONFIG = {"tpu_4x4": _tpu_config(min_workers=4)}
+TPU_MAX_4_CONFIG = {"tpu_4x4": _tpu_config(max_workers=4)}
+TPU_SINGLE_CONFIG = {"tpu_single": TPU_SINGLE}
+
+
+def test_multihost_tpu_demands_spread_availability_crc_and_ippr():
+    """Whole-replica multi-host TPU launches work with mixed demand, STRICT_SPREAD,
+    availability tie-breaks, cluster resource constraints, and IPPR caps."""
+    reqs = [_resource_request({"TPU": 4}, 5), _resource_request(_C8, 2)]
+    expected = {"tpu_4x4": 4, "cpu": 2}
+    _check(_CPU_AND_TPU, reqs=reqs, max_nodes=6, launch=expected, term=[], inf_r=1)
+    sp = GangResourceRequest(requests=[_mk_req({"TPU": 4}, [(_ANTI, "sp", "1")])] * 4)
+    assert _schedule_gangs(TPU_CONFIGS, [sp]) == (TPU_LAUNCH_4, 0)
+    avail_cfgs = {"spot": _tpu_config("spot"), "od": _tpu_config("od")}
+    assert _schedule_gangs(avail_cfgs, [sp], avail={"spot": 0.0, "od": 1.0}) == (
+        {"od": 4},
+        0,
+    )
+    crc = [ClusterResourceConstraint(resource_requests=[_resource_request({"TPU": 4})])]
+    _check(TPU_CONFIGS, gangs=[sp], crc=crc, launch=TPU_LAUNCH_4, term=[])
+    specs = IPPRSpecs(groups={"tpu_4x4": _ippr_spec(4, 8, 1000, 2000)})
+    sp8 = GangResourceRequest(requests=[_mk_req(_T8, [(_ANTI, "sp8", "1")])] * 4)
+    _check(TPU_CONFIGS, gangs=[sp8], ippr_specs=specs, launch=TPU_LAUNCH_4, term=[])
+
+
+def test_multihost_tpu_idle_and_max_cap_subslice_protection():
+    """Idle and max-worker caps terminate whole idle slices without breaking a busy
+    slice, and prefer cancelable pending replicas before in-flight requests."""
+    hcfg = {"tpu_4x4": _tpu_config(resources=_HEAD_RES)}
+    s0 = _tpu_slice("s0", "slice-0", idle_ms=90_000)
+    s1 = [
+        _tpu_host(f"s1-{w}", "slice-1", w, {"TPU": 4}, 0)
+        if w < 2
+        else _tpu_host(f"s1-{w}", "slice-1", w, None, 90_000)
+        for w in range(4)
+    ]
+    s0_ids = [f"s0-{w}" for w in range(4)]
+    c4_busy = [_run_node("cpu", f"c{i}", _C8, {}, _C8) for i in range(4)]
+    tc = TerminationRequest.Cause
+    rows = (
+        (TPU_CONFIGS, s0 + s1, dict(idle_s=60.0), tc.IDLE),
+        (TPU_MAX_4_CONFIG, s0 + s1, {}, tc.MAX_NUM_NODE_PER_TYPE),
+        (_CPU_AND_TPU, s0 + c4_busy, dict(max_nodes=6), tc.MAX_NUM_NODES),
+    )
+    for cfgs, insts, kw, cause in rows:
+        r = _check(cfgs, insts, term=s0_ids, **kw)
+        assert all(t.cause == cause for t in r.to_terminate)
+    _check(
+        TPU_MAX_4_CONFIG, s0[:3] + PENDING_TPU_SLICE, term=[f"p{i}" for i in range(4)]
+    )
+    ri4 = [_pending_tpu(f"ri{i}", Instance.RAY_INSTALLING) for i in range(4)]
+    q4 = [_pending_tpu(f"q{i}", Instance.QUEUED) for i in range(4)]
+    rm = _check(hcfg, ri4 + q4, max_nodes=4, term=[f"q{i}" for i in range(4)])
+    assert rm.cluster_resources[_H16] == 1.0
+    rq4 = [_pending_tpu(f"rq{i}", Instance.REQUESTED) for i in range(4)]
+    al4 = [_pending_tpu(f"al{i}", Instance.ALLOCATED) for i in range(4)]
+    _check(hcfg, rq4 + al4, max_nodes=4, term=[f"al{i}" for i in range(4)])
+    cpu1 = {"cpu": _replica_node_type("cpu", {"CPU": 2}, max_w=1)}
+    _check(
+        cpu1,
+        [
+            _pending_node("cpu", "rq", Instance.REQUESTED),
+            _pending_node("cpu", "al", Instance.ALLOCATED),
+        ],
+        term=["al"],
+    )
+
+
+def test_multihost_tpu_idle_scale_down_whole_and_min_workers():
+    """Idle scale-down removes whole slices (including unlabeled buckets) while
+    preserving `min_worker_nodes`."""
+    hcfg = {"tpu_4x4": _tpu_config(resources=_HEAD_RES)}
+    al8 = [_pending_tpu(f"p{i}") for i in range(8)]
+    for s0_n, s1_n in ((4, 3), (3, 3), (3, 0)):
+        xs = _tpu_slice("s0", "slice-0", wids=range(s0_n), idle_ms=90_000, head0=True)
+        xs += _tpu_slice("s1", "slice-1", wids=range(s1_n), used={"TPU": 4}, head0=True)
+        _check(hcfg, xs, idle_s=30.0, term=[f"s0-{w}" for w in range(s0_n)])
+    s_a = _tpu_slice("s0", "slice-0", idle_ms=60_000)
+    s_b = _tpu_slice("s1", "slice-1", idle_ms=60_001)
+    un8 = [
+        _run_node("tpu_4x4", f"u{i}", _T4, dict(TPU_LABELS), idle_ms=90_000)
+        for i in range(8)
+    ]
+    _check(TPU_MIN_4_CONFIG, s_a + s_b, idle_s=30.0, term=4)
+    _check(TPU_MIN_4_CONFIG, un8, idle_s=30.0, term=4)
+    for min_w, exp_n in ((4, 4), (0, 8)):
+        c = {"tpu_4x4": _tpu_config(min_workers=min_w)}
+        _check(c, al8, pending_idle_s=10.0, unneeded=8, term=exp_n)
+
+
+def test_multihost_tpu_pending_idle_priority_and_timestamp_release():
+    """Idle termination prioritizes QUEUED pending replicas before running slices
+    and releases only the terminated pending nodes' unneeded timestamps."""
+    q4 = [_pending_tpu(f"q{i}", Instance.QUEUED) for i in range(4)]
+    s0_i = _tpu_slice("s0", "slice-0", idle_ms=90_000)
+    _check(
+        TPU_MIN_4_CONFIG,
+        s0_i + q4,
+        idle_s=10.0,
+        pending_idle_s=10.0,
+        unneeded=4,
+        term=[f"q{i}" for i in range(4)],
+    )
+    cpu1 = {"cpu": _replica_node_type("cpu", _C4, min_w=1, max_w=4)}
+    c_in = [
+        _run_node("cpu", "c0", _C4, {}, idle_ms=90_000),
+        _pending_node("cpu", "cq0", Instance.QUEUED),
+    ]
+    _check(cpu1, c_in, idle_s=10.0, pending_idle_s=10.0, unneeded=1, term=["cq0"])
+    sj = ResourceDemandScheduler(event_logger)
+    exp_j = [f"s0-{w}" for w in range(3)] + [f"p{i}" for i in range(4)]
+    _check(
+        TPU_CONFIGS,
+        s0_i[:3] + PENDING_TPU_SLICE,
+        idle_s=10.0,
+        pending_idle_s=10.0,
+        unneeded=4,
+        sched=sj,
+        term=exp_j,
+    )
+    assert sj._pending_unneeded_since_s["tpu_4x4"] == []
+    now = time.monotonic()
+    old_ts, fresh_ts = now - 500.0, now - 2.0
+    sp2 = ResourceDemandScheduler(event_logger)
+    q8 = [_pending_tpu(f"q{i}", Instance.QUEUED) for i in range(8)]
+    ts = {"tpu_4x4": [fresh_ts] * 4 + [old_ts] * 4}
+    _check(TPU_CONFIGS, q8, pending_idle_s=10.0, unneeded=ts, sched=sp2, term=4)
+    assert sp2._pending_unneeded_since_s["tpu_4x4"] == [fresh_ts] * 4
+
+
+def test_multihost_tpu_staggered_boot_protects_busy_slice():
+    """Unattributed booting pods are held when an incomplete running slice is still
+    busy or recently active so staggered multi-host boots are not torn down."""
+    al8 = [_pending_tpu(f"p{i}") for i in range(8)]
+    s0_2 = [
+        _tpu_host("s0-0", "slice-0", 0, {"TPU": 4}, head=True),
+        _tpu_host("s0-1", "slice-0", 1, {"TPU": 4}),
+    ]
+    for mx in (16, 4):
+        c = {"tpu_4x4": _tpu_config(max_workers=mx, resources=_HEAD_RES)}
+        _check(
+            c,
+            s0_2 + PENDING_TPU_SLICE[:2],
+            idle_s=30.0,
+            pending_idle_s=10.0,
+            unneeded=2,
+            term=[],
+        )
+    p1 = [_tpu_host("s1-0", "slice-1", 0, {"TPU": 4})]
+    p1 += _tpu_slice("s2", "slice-2", wids=(0, 1, 2), idle_ms=5_000) + PENDING_TPU_SLICE
+    _check(
+        TPU_CONFIGS,
+        p1,
+        idle_s=30.0,
+        pending_idle_s=10.0,
+        unneeded=4,
+        launch={},
+        term=[],
+    )
+    amb = al8[:6] + [
+        _tpu_host("s2-0", "slice-2", 0, idle_ms=75_000),
+        _tpu_host("s2-1", "slice-2", 1, idle_ms=10_000),
+    ]
+    _check(
+        TPU_CONFIGS,
+        amb,
+        reqs=[_resource_request({"CPU": 1, "TPU": 4}, 1, [[(_WID, _IN, ["0"])]])],
+        idle_s=60.0,
+        pending_idle_s=30.0,
+        unneeded=6,
+        launch={},
+        term=[],
+    )
+
+
+def test_multihost_tpu_head_resources_and_queued_crc_retention():
+    """Head-resource demands and worker-0 selectors retain whole queued replicas
+    and scale exact replica counts."""
+    hcfg = {"tpu_4x4": _tpu_config(resources=_HEAD_RES)}
+    for mn in (0, 4):
+        c = {"tpu_4x4": _tpu_config(min_workers=mn, resources=_HEAD_RES)}
+        _check(
+            c,
+            reqs=[_resource_request({_H16: 1}, 4)],
+            launch={"tpu_4x4": 16},
+            term=[],
+        )
+    ch = _mk_req({"CPU": 1, "TPU": 1, _H16: 1})
+    gs = [
+        GangResourceRequest(
+            requests=[_mk_req({"CPU": 1, "TPU": 1}, [(_ANTI, "s1", "1")])] * 2
+        ),
+        GangResourceRequest(requests=[ch]),
+    ]
+    c4h = {"tpu_4x4": _tpu_config(max_workers=4, resources=_HEAD_RES)}
+    _check(c4h, gangs=gs, launch=TPU_LAUNCH_4, term=[], inf_g=0)
+    q16 = [_pending_tpu(f"q-{i}", Instance.QUEUED) for i in range(16)]
+    w0, h3 = [[(_WID, _IN, ["0"])]], [_resource_request({_H16: 1}, 3)]
+    rows = (
+        (h3, [], 4),
+        ([], [ClusterResourceConstraint(resource_requests=h3)], 4),
+        ([_resource_request({"TPU": 4}, 3, w0)], [], 4),
+        ([_resource_request({"TPU": 1}, 4, w0)], [], 12),
+    )
+    for reqs, crc, exp_t in rows:
+        _check(
+            hcfg,
+            q16,
+            reqs=reqs,
+            crc=crc,
+            pending_idle_s=10.0,
+            unneeded=16,
+            term=exp_t,
+        )
+
+
+def test_multihost_tpu_slot_normalization_and_worker_id_selectors():
+    """Head-resource counts and worker-id IN / NOT_IN selectors preserve exact
+    per-replica slot bijections."""
+    m8 = {"tpu_4x4": _tpu_config(min_workers=8, max_workers=24, resources=_HEAD_RES)}
+    c24 = {"tpu_4x4": _tpu_config(max_workers=24, resources=_HEAD_RES)}
+    c8 = {"tpu_4x4": _tpu_config(max_workers=8, resources=_HEAD_RES)}
+    for cnt, exp_l, exp_h, cfgs in (
+        (0, 4, 2.0, m8),
+        (5, 16, 5.0, m8),
+        (4, 12, 4.0, c24),
+    ):
+        reqs = [_resource_request({_H16: 1}, cnt)] if cnt else []
+        r = _check(
+            cfgs, PENDING_TPU_SLICE, reqs=reqs, launch={"tpu_4x4": exp_l}, term=[]
+        )
+        assert r.cluster_resources[_H16] == exp_h
+    s0 = [[(_WID, _IN, ["0"]), (_POD, _IN, ["v6e-16"])]]
+    g_h0 = [GangResourceRequest(requests=[_mk_req({_H16: 1}, label_selectors=s0)])]
+    assert (
+        _check(c8, gangs=g_h0, launch=TPU_LAUNCH_4, term=[]).cluster_resources[_H16]
+        == 1.0
+    )
+    r_ni0 = [_resource_request({"TPU": 4}, 2, [[(_WID, _NOT_IN, ["0"])]])]
+    _check(TPU_SINGLE_CONFIG, reqs=r_ni0, launch={}, term=[], inf_r=2)
+    for op, val, cnt, exp_l, exp_h in (
+        (_IN, "2", 2, 8, 2.0),
+        (_NOT_IN, "0", 3, 4, 1.0),
+    ):
+        reqs = [_resource_request({"TPU": 4}, cnt, [[(_WID, op, [val])]])]
+        r = _check(c8, reqs=reqs, launch={"tpu_4x4": exp_l}, term=[])
+        assert r.cluster_resources[_H16] == exp_h
+
+
+def test_multihost_tpu_slot_progression_and_head_normalization():
+    """Queued slot packing, memory-constrained head placement, and booting worker-3
+    filling preserve exact slot progression."""
+    q8 = [_pending_tpu(f"q{i}", Instance.QUEUED) for i in range(8)]
+    _check(
+        TPU_CONFIGS,
+        q8,
+        reqs=[_resource_request({"TPU": 4}, 1, [[(_WID, _IN, ["0"])]])],
+        pending_idle_s=1.0,
+        unneeded=8,
+        term=4,
+        inf_r=0,
+    )
+    r_m = {**_HEAD_RES, "memory": 100}
+    c_mem = {"tpu_4x4": _tpu_config(max_workers=4, resources=r_m)}
+    rm_req = [
+        _resource_request({"CPU": 4, "memory": 100}),
+        _resource_request({"CPU": 1, _H16: 1}),
+    ]
+    _check(c_mem, reqs=rm_req, launch=TPU_LAUNCH_4, term=[], inf_r=0)
+    sel_sb = [[(_SLICE, _IN, ["s-b"]), (_WID, _IN, ["3"])]]
+    sub_g = GangResourceRequest(requests=[_mk_req({"TPU": 4}, label_selectors=sel_sb)])
+    for u, ims in (({"TPU": 4}, 0), (None, 90_000)):
+        si = _tpu_slice("sp", "s-b", wids=(0, 1, 2), used=u, idle_ms=ims, rep="s-b")
+        _ok(
+            TPU_CONFIGS,
+            si + [_pending_tpu("boot", rep="s-b")],
+            gangs=[sub_g],
+            idle_s=60.0,
+        )
+
+
+def test_multihost_tpu_fallback_capacity_and_provider_boundary():
+    """Fallback selectors, multi-slice queued eviction, provider replica boundaries,
+    and single-host GCP TPU configs preserve exact head and slot counts."""
+    hcfg = {"tpu_4x4": _tpu_config(resources=_HEAD_RES)}
+    q8 = [_pending_tpu(f"q{i}", Instance.QUEUED) for i in range(8)]
+    w_fb = [[(_WID, _IN, ["0"])], [(_WID, _IN, ["0", "1", "2", "3"])]]
+    fb = _check(
+        hcfg,
+        q8,
+        reqs=[_resource_request({"TPU": 4}, 2, w_fb)],
+        pending_idle_s=1.0,
+        unneeded=8,
+        term=[],
+    )
+    assert fb.cluster_resources[_H16] == 2.0
+    r4b_i = [_tpu_host("s1-0", "s-1", 0, {"TPU": 4}, head=True)]
+    r4b_i += (
+        _tpu_slice("s1", "s-1", wids=(1, 2))
+        + [_tpu_host("s2-0", "s-2", 0, {"TPU": 4}, head=True)]
+        + q8
+    )
+    r4b = _check(hcfg, r4b_i, pending_idle_s=1.0, unneeded=8, term=8)
+    assert r4b.cluster_resources == {"CPU": 16.0, "TPU": 16.0, _H16: 2.0}
+    c2x4 = {"tpu_2x4": _tpu_config("tpu_2x4", 6, 6, labels=TPU_SINGLE.labels)}
+    r5a_i = []
+    for s, ws in (("s0", (1,)), ("s1", (1,)), ("s2", (0, 1))):
+        r5a_i += _slice_hosts("tpu_2x4", s, s, ws, _T4, rep=s, extra=TPU_SINGLE.labels)
+    _check(
+        c2x4,
+        r5a_i,
+        reqs=[_resource_request({"TPU": 4}, 4, [[(_WID, _NOT_IN, ["0"])]])],
+        launch={},
+        term=[],
+        inf_r=1,
+    )
+    nl_w0 = GangResourceRequest(
+        requests=[_mk_req(_T4, label_selectors=[[(_WID, _IN, ["0"])]])]
+    )
+    r5b_i = [
+        _tpu_host("s1-0", "s-1", 0, {"TPU": 4}, head=True, rep="s-1"),
+        _tpu_host("s1-1", "s-1", 1, rep="s-1"),
+        _tpu_host("s2-3", "s-2", 3, rep="s-2"),
+        *_pending_batch("tpu_4x4", "ri", 2, Instance.RAY_INSTALLING, rep="s-1"),
+        _pending_tpu("a0", rep="s-2"),
+        *_pending_batch("tpu_4x4", "rq", 2, Instance.REQUESTED, rep="s-2"),
+    ]
+    c8h = {"tpu_4x4": _tpu_config(max_workers=8, resources=_HEAD_RES)}
+    r5b = _check(c8h, r5b_i, gangs=[nl_w0], launch={}, term=[], inf_g=0)
+    assert r5b.cluster_resources[_H16] == 2.0
+    r_gcp, l_gcp = {**_T8, "TPU-v4-16-head": 1}, {_TOPO: "2x2x2", _POD: "v4-16"}
+    gcp = {
+        "gcp": _tpu_config(
+            "gcp",
+            max_workers=1,
+            resources=r_gcp,
+            labels=l_gcp,
+            workers_per_replica=None,
+        )
+    }
+    _check(
+        gcp,
+        reqs=[_resource_request({"TPU-v4-16-head": 1})],
+        launch={"gcp": 1},
+        term=[],
+        inf_r=0,
+    )
+
+
+GPU_LABELS = {_ACC: "GB200"}
+
+
+def test_generic_worker_replica_config_divisibility():
+    """`min_worker_nodes` and `max_worker_nodes` must be multiples of
+    `workers_per_replica`."""
+    for mn, mx in ((2, 8), (0, 6)):
+        with pytest.raises(ValueError, match="workers_per_replica"):
+            _replica_node_type("x", _C4, size=4, min_w=mn, max_w=mx)
+
+
+def test_generic_domainless_replica_group_scaling():
+    """Domainless multi-worker groups (e.g., GPU LWS) scale and idle-terminate as
+    whole replicas and preserve provider replica boundaries."""
+
+    def _lws(sz=4, mn=0, mx=12):
+        return {
+            "lws": _replica_node_type(
+                "lws", _G8R, size=sz, min_w=mn, max_w=mx, labels=GPU_LABELS
+            )
+        }
+
+    def _lp(iid, busy=False, rep=None):
+        used, ims = ({"GPU": 8}, 0) if busy else (None, 90_000)
+        return _run_node("lws", iid, _G8R, dict(GPU_LABELS), used, ims, rep=rep)
+
+    _check(
+        _lws(),
+        reqs=[_resource_request({"CPU": 1, "GPU": 4}, 2)],
+        launch={"lws": 4},
+        term=[],
+    )
+    da = [_lp("g0", True), _lp("g1", True)] + [
+        _pending_node("lws", f"a{i}") for i in range(4)
+    ]
+    _check(_lws(mn=4), da[:2], launch={"lws": 4}, term=[])
+    _check(_lws(mn=8), da, launch={"lws": 4}, term=[])
+    _check(_lws(mn=12), da, launch={"lws": 4}, term=[])
+    b1_i3 = [_lp("A"), _lp("B"), _lp("C", True), _lp("D")]
+    _check(_lws(2, 0, 8), b1_i3, idle_s=10.0, term=[])
+    _check(_lws(2, 2, 8), b1_i3, idle_s=10.0, term=[])
+    i4 = [_lp(c) for c in "ABCD"]
+    _check(_lws(2, 2, 8), i4, idle_s=10.0, term=2)
+    _check(_lws(2, 0, 8), i4, idle_s=10.0, term=4)
+    c_plain = {"lws": _replica_node_type("lws", _G8R, max_w=8, labels=GPU_LABELS)}
+    _check(c_plain, b1_i3, idle_s=10.0, term=["A", "B", "D"])
+    rq_i = [_lp(f"g{i}") for i in range(4)] + [
+        _pending_tpu(f"q{i}", Instance.QUEUED, "lws") for i in range(4)
+    ]
+    _check(
+        _lws(4, 4),
+        rq_i,
+        idle_s=60.0,
+        pending_idle_s=10.0,
+        unneeded=4,
+        term=[f"q{i}" for i in range(4)],
+    )
+    lws_lab = [
+        _lp("A", rep="rep-0"),
+        _lp("B", rep="rep-0"),
+        _lp("C", True, "rep-1"),
+        _lp("D", rep="rep-1"),
+    ]
+    _check(_lws(2, 2, 8), lws_lab, idle_s=10.0, term=["A", "B"])
+    reshuf = [
+        _pending_tpu(
+            f"p{i}",
+            Instance.RAY_INSTALLING if i in (1, 6) else Instance.ALLOCATED,
+            rep="G1" if i < 4 else "G2",
+        )
+        for i in range(8)
+    ]
+    g1, g2 = {f"p{i}" for i in range(4)}, {f"p{i}" for i in range(4, 8)}
+    assert set(_tids(_sched(TPU_MAX_4_CONFIG, reshuf))) in (g1, g2)
+    now = time.monotonic()
+    un = {"tpu_4x4": [now - 100.0] * 4 + [now] * 4}
+    assert set(
+        _tids(_sched(TPU_CONFIGS, reshuf, pending_idle_s=30.0, unneeded=un))
+    ) in (
+        g1,
+        g2,
+    )
+    half_r = reshuf[:2] + [
+        _pending_tpu("r2", Instance.REQUESTED),
+        _pending_tpu("r3", Instance.REQUESTED),
+    ]
+    _check(
+        {"tpu_4x4": _tpu_config(max_workers=8)},
+        half_r,
+        reqs=[_resource_request({"CPU": 1, "TPU": 4}, 4)],
+        launch={},
+        term=[],
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="KubeRay config skipped on Windows")
+def test_kuberay_cr_to_scheduler_and_reconciler_full_stack_seam(monkeypatch):
+    """Unmocked seam: RayCluster CR -> AutoscalingConfig -> Scheduler -> Reconciler."""
+    from collections import Counter, defaultdict
+
+    from ray.autoscaler.v2.instance_manager.node_provider import ICloudInstanceProvider
+
+    class _SeamProvider(ICloudInstanceProvider):
+        def __init__(self, instances):
+            self._instances, self.begin_steps, self.end_steps = instances, 0, 0
+
+        def reconcile_step(self, step_ctx):
+            @contextmanager
+            def _cm():
+                self.begin_steps += 1
+                try:
+                    yield
+                finally:
+                    self.end_steps += 1
+
+            return _cm()
+
+        def update_reconcile_step(self, step_ctx) -> None:
+            self.begin_steps += 1
+
+        def get_non_terminated(self):
+            return dict(self._instances)
+
+        def terminate(self, ids, request_id):
+            return None
+
+        def launch(self, shape, request_id):
+            return None
+
+        def poll_errors(self):
+            return []
+
+    acc, topo = (
+        "cloud.google.com/gke-tpu-accelerator",
+        "cloud.google.com/gke-tpu-topology",
+    )
+    t_lim = {"cpu": "8", "memory": "16Gi", "google.com/tpu": "4"}
+    v4_lim = {"cpu": "4", "memory": "8Gi", "google.com/tpu": "4"}
+    g_lim = {"cpu": "8", "memory": "16Gi", "nvidia.com/gpu": "8"}
+    ann7 = {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"}
+    _, acfg, nts = _seam_cr_acfg(
+        lambda b: [
+            _seam_wg(b, "v6e-16", 4, 3, t_lim, {acc: "tpu-v6e-slice", topo: "4x4"}),
+            _seam_wg(b, "tpu7x-ds", 2, 2, t_lim, {acc: "tpu7x"}, ann7),
+            _seam_wg(b, "v6e-4", 1, 2, v4_lim, {acc: "tpu-v6e-slice", topo: "2x2"}),
+            _seam_wg(b, "gpu-lws", 4, 2, g_lim),
+        ]
+    )
+    monkeypatch.delenv("AUTOSCALER_MAX_CONCURRENT_LAUNCHES", raising=False)
+    assert acfg.get_max_concurrent_launches() == sys.maxsize
+    monkeypatch.setenv("AUTOSCALER_MAX_CONCURRENT_LAUNCHES", "10")
+    assert acfg.get_max_concurrent_launches() == 10
+    assert nts["v6e-16"].replica_config == WorkerReplicaConfig(4, _SLICE, _WID, (_H16,))
+    assert nts["tpu7x-ds"].replica_config == WorkerReplicaConfig(
+        2, _SLICE, _WID, ("TPU-v7x-16-head",)
+    )
+    assert nts["v6e-4"].replica_config == WorkerReplicaConfig(
+        1, _SLICE, _WID, ("TPU-v6e-4-head",)
+    )
+    assert nts["gpu-lws"].replica_config == WorkerReplicaConfig(4)
+    sh_sel = [[(_TOPO, _IN, ["2x2"]), (_ACC, _IN, ["TPU-V6E"]), (_WID, _IN, ["0"])]]
+    v6_reqs = [
+        _mk_req(
+            {"CPU": 1, "TPU": 4},
+            [(_ANTI, "_pg_v6", "")],
+            label_selectors=[[(_POD, _IN, ["v6e-16"]), (_WID, _IN, [str(w)])]],
+        )
+        for w in range(4)
+    ]
+    v7_reqs = [
+        _mk_req(
+            {"CPU": 1, "TPU": 4},
+            [(_ANTI, "_pg_v7", "")],
+            label_selectors=[[(_POD, _IN, ["v7x-16"]), (_WID, _IN, [str(w)])]],
+        )
+        for w in range(2)
+    ]
+    gangs = [
+        GangResourceRequest(requests=v6_reqs),
+        GangResourceRequest(requests=v7_reqs),
+        GangResourceRequest(
+            requests=[_mk_req({"CPU": 1, "TPU": 4}, [(_AFF, "sh", "")], sh_sel)]
+        ),
+    ]
+    tasks = [_resource_request({_H16: 1}, 2), _resource_request({"GPU": 8})]
+    storage, im, hns = _make_seam_im("seam")
+    cloud = {"hpod": CloudInstance("hpod", "headgroup", NodeKind.HEAD, True)}
+    provider, spy = _SeamProvider(cloud), _SpyScheduler()
+    p_idx, rep_seq = 0, defaultdict(int)
+
+    def _tick(ns_list, demand=True):
+        gs, ts = (gangs, tasks) if demand else ((), ())
+        _seam_reconcile(im, spy, provider, acfg, cloud, ns_list, gs, ts)
+        return storage.get_instances()[0]
+
+    def _alloc(insts):
+        nonlocal p_idx
+        by_b: Dict[Tuple[str, str], List[Instance]] = defaultdict(list)
+        for i in sorted(insts.values(), key=lambda x: x.instance_id):
+            if i.status == Instance.REQUESTED:
+                by_b[(i.instance_type, i.launch_request_id)].append(i)
+        for (nt, lid), grp in sorted(by_b.items()):
+            sz = nts[nt].workers_per_replica
+            for start in range(0, len(grp), sz):
+                rid = f"{nt}-rep-{rep_seq[nt]}"
+                rep_seq[nt] += 1
+                for _ in grp[start : start + sz]:
+                    p_idx += 1
+                    cid = f"{nt}-p{p_idx}"
+                    cloud[cid] = CloudInstance(
+                        cid, nt, NodeKind.WORKER, True, lid or None, rid
+                    )
+
+    i1 = _tick([hns])
+    assert _cnt_by_type(i1, Instance.REQUESTED) == {"v6e-16": 8, "tpu7x-ds": 2}
+    assert _cnt_by_type(i1, Instance.QUEUED) == {"gpu-lws": 4, "v6e-4": 1}
+    v6_lids = Counter(
+        i.launch_request_id
+        for i in i1.values()
+        if i.instance_type == "v6e-16" and i.status == Instance.REQUESTED
+    )
+    assert all(lid and cnt % 4 == 0 for lid, cnt in v6_lids.items())
+    for exp_al, exp_rq in ((10, {"gpu-lws": 4, "v6e-4": 1}), (15, {})):
+        _alloc(i1)
+        i1 = _tick([hns])
+        if exp_rq:
+            assert _cnt_by_type(i1, Instance.ALLOCATED) == {"v6e-16": 8, "tpu7x-ds": 2}
+            assert _cnt_by_type(i1, Instance.REQUESTED) == exp_rq
+        else:
+            assert _cnt_by_type(i1, Instance.ALLOCATED) == {
+                "v6e-16": 8,
+                "tpu7x-ds": 2,
+                "gpu-lws": 4,
+                "v6e-4": 1,
+            }
+            assert _cnt_by_type(i1, Instance.REQUESTED) == {}
+        seen = [
+            a
+            for a in spy.seen_requests[-1].current_instances
+            if a.im_instance
+            and a.im_instance.status == Instance.ALLOCATED
+            and a.im_instance.node_kind == NodeKind.WORKER
+        ]
+        assert len(seen) == exp_al and all(
+            a.cloud_instance_replica_id
+            and a.cloud_instance_replica_id == cloud[a.cloud_instance_id].replica_id
+            for a in seen
+        )
+    cids: Dict[str, List[str]] = defaultdict(list)
+
+    def _cid_key(x):
+        c = cloud.get(x.cloud_instance_id)
+        return (c.replica_id or "" if c else "", x.cloud_instance_id)
+
+    for i in sorted(i1.values(), key=_cid_key):
+        if i.node_kind != NodeKind.HEAD and i.status == Instance.ALLOCATED:
+            cids[i.instance_type].append(i.cloud_instance_id)
+    m16, m8 = float(16 * 1024**3), float(8 * 1024**3)
+    base_r = {"CPU": 8.0, "TPU": 4.0, "memory": m16}
+    ns_all = [hns]
+    for s in range(2):
+        for w in range(4):
+            r = {**base_r, **({_H16: 1.0} if w == 0 else {})}
+            lbl = {**nts["v6e-16"].labels, _SLICE: f"vs-{s}", _WID: str(w)}
+            bk = ("TPU",) if (s == 0 and w == 3) else ()
+            ns_all.append(
+                _seam_ns("v6e-16", cids["v6e-16"][s * 4 + w], r, lbl, bk, 600_000)
+            )
+    for w, cid in enumerate(cids["tpu7x-ds"]):
+        r = {**base_r, **({"TPU-v7x-16-head": 1.0} if w == 0 else {})}
+        lbl = {**nts["tpu7x-ds"].labels, _SLICE: "ds-0", _WID: str(w)}
+        ns_all.append(_seam_ns("tpu7x-ds", cid, r, lbl, ("TPU",)))
+    for cid in cids["v6e-4"]:
+        r = {"CPU": 4.0, "TPU": 4.0, "TPU-v6e-4-head": 1.0, "memory": m8}
+        lbl = {**nts["v6e-4"].labels, _SLICE: "v4-0", _WID: "0"}
+        ns_all.append(_seam_ns("v6e-4", cid, r, lbl, ("TPU",)))
+    gr = {"CPU": 8.0, "GPU": 8.0, "memory": m16}
+    ns_all += [_seam_ns("gpu-lws", c, gr, {}, (), 600_000) for c in cids["gpu-lws"]]
+    i4 = _tick(ns_all, demand=False)
+    stop_exp = set(cids["v6e-16"][4:]) | set(cids["gpu-lws"])
+    assert {
+        i.cloud_instance_id
+        for i in i4.values()
+        if i.status == Instance.RAY_STOP_REQUESTED
+    } == stop_exp
+    assert _cnt_by_type(i4, Instance.RAY_RUNNING) == {
+        "v6e-16": 4,
+        "tpu7x-ds": 2,
+        "v6e-4": 1,
+    }
+    assert provider.begin_steps >= 4 and provider.end_steps == 4
+
+
+@pytest.mark.parametrize("workers_per_replica", [1, 4])
+def test_stop_requested_replica_occupancy_and_min_workers(workers_per_replica):
+    wpr = workers_per_replica
+    busy_dr = _life_rep("rep-0", Instance.RAY_RUNNING, wpr, True) + _life_rep(
+        "rep-1", Instance.RAY_STOP_REQUESTED, wpr, False
+    )
+    _check(
+        _life_cfg(wpr, max_w=8),
+        busy_dr,
+        reqs=[_resource_request({"TPU": 4}, 4)],
+        launch={},
+    )
+    idle_dr = _life_rep(
+        "rep-0", Instance.RAY_STOP_REQUESTED, wpr, False, idle_ms=60_000
+    )
+    idle_dr += _life_rep("rep-1", Instance.RAY_RUNNING, wpr, False, idle_ms=60_000)
+    _check(_life_cfg(wpr, min_w=4, max_w=8), idle_dr, idle_s=10, launch={}, term=[])
+
+
+def test_multihost_staggered_materialization_and_degraded_termination():
+    """Verify staggered multi-host materialization, unattributed/provider degraded
+    idle termination, and booting sibling shielding."""
+    c12, c8, c16 = _life_cfg(4, max_w=12), _life_cfg(4, max_w=8), _life_cfg()
+    for l0, l1 in (("lid-0", "lid-1"), ("lid-batch", "lid-batch")):
+        xs = _life_rep("rep-0", busy=True, count=1, lid=l0)
+        xs += [_pending_node("tpu", "r1-0", Instance.ALLOCATED, rep="rep-1", lid=l1)]
+        xs += _pending_batch(
+            "tpu", "req-0", 3, Instance.REQUESTED, lid=l0
+        ) + _pending_batch("tpu", "req-1", 3, Instance.REQUESTED, lid=l1)
+        _check(
+            c12,
+            xs,
+            reqs=[_resource_request({"TPU": 4}, 11)],
+            launch={"tpu": 4},
+            term=[],
+        )
+    mixed = _life_rep("rep-healthy", busy=True, with_rep=False)
+    mixed += _life_rep("rep-0", count=2, idle_ms=60_000, with_rep=False)
+    mixed += [
+        _pending_node("tpu", i, Instance.ALLOCATED) for i in ("a0", "a1", "stray")
+    ]
+    t_mix = ["a0", "a1", "rep-0-0", "rep-0-1", "stray"]
+    _check(c12, mixed, idle_s=10, pending_idle_s=10, unneeded=3, term=t_mix)
+    full_deg = _life_rep("full", idle_ms=60_000) + _life_rep(
+        "deg", count=3, idle_ms=60_000
+    )
+    d_ids = ["deg-0", "deg-1", "deg-2"]
+    _check(_life_cfg(4, max_w=4), full_deg, term=d_ids)
+    req4 = _pending_batch("tpu", "req", 4, Instance.REQUESTED, lid="lid-new")
+    req2_h = _pending_batch("tpu", "req-h", 2, Instance.REQUESTED, lid="lid-half")
+    exp = time.monotonic() - 100.0
+    u1, u2, u4 = {"tpu": [exp]}, {"tpu": [exp, exp]}, {"tpu": [exp] * 4}
+    t_ah = ["a-0", "a-1", "half-0", "half-1"]
+    for wr in (True, False):
+        deg = _life_rep("deg", count=3, idle_ms=60_000, with_rep=wr, lid="lid-deg")
+        _check(c16, deg + req4, idle_s=10, term=d_ids)
+        half = _life_rep("half", count=2, idle_ms=60_000, with_rep=wr, lid="lid-half")
+        _check(c16, half + req2_h, idle_s=10, pending_idle_s=10, term=[])
+        al2 = _pending_batch("tpu", "a", 2, rep="half" if wr else None, lid="lid-half")
+        _check(c16, half + al2, idle_s=10, pending_idle_s=10, unneeded=u2, term=t_ah)
+    deg_p = _life_rep("deg", count=3, idle_ms=60_000, lid="lid-d")
+    half_al = _pending_batch("tpu", "g1", 2, rep="G1", lid="lid-g1")
+    half_al += _pending_batch("tpu", "req-g1", 2, Instance.REQUESTED, lid="lid-g1")
+    _check(c8, deg_p + half_al, idle_s=10, pending_idle_s=10, unneeded=u2, term=d_ids)
+    stray, deg_b = _pending_node("tpu", "stray", Instance.ALLOCATED), _life_rep(
+        "deg", busy=True, count=3
+    )
+    _check(
+        c8, deg_b + [stray], idle_s=10, pending_idle_s=10, unneeded=u1, term=["stray"]
+    )
+    req_d = _pending_node("tpu", "req-d-0", Instance.REQUESTED, lid="lid-d")
+    _check(
+        c8,
+        deg_p + [stray, req_d],
+        idle_s=10,
+        pending_idle_s=10,
+        unneeded=u1,
+        term=["stray"],
+    )
+    deg_ab = _life_rep("deg-a", count=3, idle_ms=90_000)
+    deg_ab += _life_rep("deg-b", count=3, idle_ms=60_000)
+    da_ids, cm4 = ["deg-a-0", "deg-a-1", "deg-a-2"], _life_cfg(4, min_w=4)
+    _check(
+        cm4,
+        deg_ab + [stray],
+        idle_s=10,
+        pending_idle_s=10,
+        unneeded=1,
+        term=da_ids + ["stray"],
+    )
+    _check(cm4, deg_ab + [stray], idle_s=10, pending_idle_s=10, term=da_ids)
+    _check(c16, half_al, pending_idle_s=10, unneeded=u2, term=[])
+    full_al = _pending_batch("tpu", "g1", 4, rep="G1") + req4
+    _check(
+        c16,
+        full_al,
+        pending_idle_s=10,
+        unneeded=u4,
+        term=["g1-0", "g1-1", "g1-2", "g1-3"],
+    )
+    _check(c16, half_al[:2], pending_idle_s=10, unneeded=u2, term=["g1-0", "g1-1"])
+
+
+def test_multihost_draining_spare_priority_and_head_recovery():
+    """Verify draining replicas never absorb launches or wedge pending termination,
+    and domain-only replicas without worker_index_label_key recover missing head
+    resources."""
+    exp, c8 = time.monotonic() - 100.0, _life_cfg(4, max_w=8)
+    stop_r = _pending_batch(
+        "tpu", "stop", 2, Instance.RAY_STOP_REQUESTED, rep="stop-rep", lid="lid-s"
+    )
+    boot_h = _life_rep("boot-1", count=2, idle_ms=60_000, lid="lid-b")
+    req2 = _pending_batch("tpu", "req", 2, Instance.REQUESTED, lid="lid-b")
+    _check(c8, stop_r + boot_h + req2, idle_s=10, pending_idle_s=10, term=[])
+    exp_ids, u4, u2 = (
+        [f"exp-{i}" for i in range(4)],
+        {"tpu": [exp] * 4},
+        {"tpu": [exp] * 2},
+    )
+    _check(
+        c8,
+        stop_r + _pending_batch("tpu", "exp", 4),
+        idle_s=10,
+        pending_idle_s=10,
+        unneeded=u4,
+        term=exp_ids,
+    )
+    stop_u, uq = _pending_batch(
+        "tpu", "s", 2, Instance.RAY_STOP_REQUESTED
+    ), _pending_batch("tpu", "uq", 2, Instance.QUEUED)
+    _check(
+        c8,
+        stop_u + uq,
+        idle_s=10,
+        pending_idle_s=10,
+        unneeded=u2,
+        term=["uq-0", "uq-1"],
+    )
+    r_npu, r_ldr = {"CPU": 4, "NPU": 2}, {"CPU": 4, "NPU": 2, "ldr": 1}
+    rcfg = {
+        "r4": _replica_node_type(
+            "r4", r_ldr, size=4, max_w=8, dom="v/rack", heads=("ldr",)
+        )
+    }
+    insts = [
+        _run_node("r4", f"r-{i}", r_npu, {"v/rack": "rk0"}, rep="rep-0") for i in (0, 1)
+    ]
+    insts += _pending_batch("r4", "p", 2, rep="rep-0")
+    _check(rcfg, insts, reqs=[_resource_request({"ldr": 1})], launch={}, term=[])
+
+
+def test_non_locality_requests_on_multihost_replicas():
+    """Committed multi-host replica hosts (including slot 0 with head_resources)
+    are consumed before launching a fresh replica without regressing label tiers."""
+    res8 = {"CPU": 8, "TPU": 4, _H16: 1}
+    cfgs = {"tpu_4x4": _tpu_config("tpu_4x4", max_workers=8, resources=res8)}
+    for cnt, exp_l, exp_inf, exp_h in ((4, 4, 0, 1.0), (5, 8, 0, 2.0), (9, 8, 1, None)):
+        l = {"tpu_4x4": exp_l}
+        r = _check(
+            cfgs,
+            [],
+            reqs=[_resource_request(_T8, cnt)],
+            launch=l,
+            term=[],
+            inf_r=exp_inf,
+        )
+        if exp_h is not None:
+            assert r.cluster_resources[_H16] == exp_h
+    for cnt in (4, 8):
+        crc = [
+            ClusterResourceConstraint(resource_requests=[_resource_request(_T8, cnt)])
+        ]
+        _check(cfgs, [], crc=crc, launch={"tpu_4x4": cnt}, term=[], inf_c=0)
+    pg1 = GangResourceRequest(requests=_spread_reqs({"CPU": 1, "TPU": 4}, 4, "_pg1"))
+    pg2 = GangResourceRequest(requests=_spread_reqs({"CPU": 1, "TPU": 4}, 4, "_pg2"))
+    for gs, exp_l in (([pg1], 4), ([pg1, pg2], 8)):
+        _check(cfgs, [], gangs=gs, launch={"tpu_4x4": exp_l}, term=[], inf_g=0)
+    _check(
+        cfgs,
+        [],
+        reqs=[_resource_request(_T4, 4), _resource_request({_H16: 1}, 1)],
+        launch=TPU_LAUNCH_4,
+        term=[],
+        inf_r=0,
+    )
+    r2h = _check(
+        cfgs, [], reqs=[_resource_request({_H16: 1}, 2)], launch={"tpu_4x4": 8}, term=[]
+    )
+    assert r2h.cluster_resources[_H16] == 2.0
+    tier_cfgs = {
+        f"tpu_{t}": _tpu_config(f"tpu_{t}", 0, 8, res8, {**TPU_LABELS, "tier": t})
+        for t in ("fb", "pref")
+    }
+    reqs_t = [
+        _resource_request(_T8, 1, [[("tier", _IN, ["fb"])]]),
+        _resource_request(_T8, 1, [[("tier", _IN, ["pref"])], [("tier", _IN, ["fb"])]]),
+    ]
+    _check(tier_cfgs, [], reqs=reqs_t, launch={"tpu_fb": 4, "tpu_pref": 4}, term=[])
+
+
+def test_partial_replica_slot0_head_resource_gating_and_empty_labels():
+    """Partial replicas reserve slot 0 (and head_resources) until the final slot,
+    never merge distinct partial replicas, and overwrite empty placeholder labels."""
+    lbl = {**TPU_LABELS, _SLICE: "", _WID: ""}
+    cfgs = {"tpu_4x4": _tpu_config("tpu_4x4", 0, 16, _HEAD_RES, lbl)}
+    for cnt, exp_h in ((1, 0.0), (2, 0.0), (3, 0.0), (4, 1.0)):
+        ctx = _mk_ctx(cfgs, _pending_batch("tpu_4x4", "p", cnt))
+        assert ctx.get_cluster_resources().get(_H16, 0.0) == exp_h
+        for n in ctx.get_nodes():
+            assert n.labels.get(_SLICE) and n.labels.get(_WID) in {"0", "1", "2", "3"}
+        if cnt < 4:
+            assert all(n.labels.get(_WID) != "0" for n in ctx.get_nodes())
+        else:
+            assert sum(n.labels.get(_WID) == "0" for n in ctx.get_nodes()) == 1
+    run_nh = _tpu_slice("r", "s0", wids=(1, 2), rep="rep-s0")
+    for k, exp_h in ((1, 0.0), (2, 1.0)):
+        xs = run_nh + _pending_batch("tpu_4x4", "p", k, rep="rep-s0")
+        assert _mk_ctx(cfgs, xs).get_cluster_resources().get(_H16, 0.0) == exp_h
+    two_p = _pending_batch("tpu_4x4", "r0-p", 3, rep="rep-0", lid="L0")
+    two_p += [_pending_node("tpu_4x4", "r0-req", Instance.REQUESTED, lid="L0")]
+    two_p += _pending_batch("tpu_4x4", "r1-p", 3, rep="rep-1", lid="L1")
+    ctx_t = _mk_ctx(cfgs, two_p)
+    assert ctx_t.get_cluster_resources().get(_H16, 0.0) == 1.0
+    all_n = ctx_t.get_nodes()
+    r1_n = [n for n in all_n if n.provider_replica_id == "rep-1"]
+    assert len(all_n) == 7 and len(r1_n) == 3
+    assert all(n.labels.get(_WID) != "0" for n in r1_n)
+    w4_gang = GangResourceRequest(
+        requests=[
+            _mk_req({"CPU": 1, "TPU": 4}, label_selectors=[[(_WID, _IN, [str(w)])]])
+            for w in range(4)
+        ]
+    )
+    _ok(cfgs, two_p, gangs=[w4_gang])
+
+
+def test_draining_exclusion_lrid_matching_and_placeholders():
+    """Draining isolation, non-poisoning counter-cases, exact launch_request_id
+    attachment, vanished-batch cleanup, outdated cleanup, and degraded min_workers."""
+    cfgs = {"tpu_4x4": _tpu_config(max_workers=12)}
+    g4 = GangResourceRequest(
+        requests=[
+            _mk_req({"CPU": 1, "TPU": 4}, label_selectors=[[(_WID, _IN, [str(w)])]])
+            for w in range(4)
+        ]
+    )
+    for st in (Instance.RAY_STOPPING, Instance.TERMINATING, Instance.RAY_STOPPED):
+        dr = _tpu_slice("d", "s0", wids=(0, 1), rep="rep-0")
+        dr += [_status_row("tpu_4x4", f"d-term-{w}", st, rep="rep-0") for w in (0, 1)]
+        _check(cfgs, dr, gangs=[g4], launch=TPU_LAUNCH_4, term=[], inf_g=0)
+    old_sh = _status_row(
+        "tpu_4x4", "sh-old", Instance.RAY_STOPPED, rep="rep-0", cid="cloud-sh-0"
+    )
+    _check(
+        cfgs,
+        _tpu_slice("sh", "s0", rep="rep-0") + [old_sh],
+        gangs=[g4],
+        launch={},
+        term=[],
+    )
+    restarted = _tpu_slice("rs", "s0", wids=(0, 1), rep="rep-0", lid="lr-rs")
+    for inst in restarted:
+        inst.im_instance.status_history.add(
+            instance_status=Instance.ALLOCATED, timestamp_ns=200
+        )
+    rs_old = _status_row(
+        "tpu_4x4",
+        "rs-old",
+        Instance.TERMINATED,
+        rep="rep-0",
+        lid="lr-rs",
+        cid="cloud-rs-0",
+        history=[(Instance.RAY_RUNNING, 100), (Instance.TERMINATED, 150)],
+    )
+    restarted += [
+        rs_old,
+        *_pending_batch("tpu_4x4", "rs-req", 2, Instance.REQUESTED, lid="lr-rs"),
+    ]
+    _check(cfgs, restarted, gangs=[g4], launch={}, term=[])
+    af = _tpu_slice("af", "s0", rep="rep-0", lid="lr-af")
+    af += [_status_row("tpu_4x4", "af-fail", Instance.ALLOCATION_FAILED, lid="lr-af")]
+    _check(cfgs, af, gangs=[g4], launch={}, term=[])
+    conc = _tpu_slice("c0", "s0", wids=(0, 1), used={"TPU": 4}, rep="rep-0", lid="lr-0")
+    conc += _tpu_slice("c1", "s1", wids=(0, 1), rep="rep-1", lid="lr-1")
+    conc += _pending_batch(
+        "tpu_4x4", "p0", 2, Instance.REQUESTED, lid="lr-0"
+    ) + _pending_batch("tpu_4x4", "p1", 2, Instance.REQUESTED, lid="lr-1")
+    _ok(cfgs, conc, gangs=[g4])
+    dr_lr = _tpu_slice("dl", "s0", wids=(0,), rep="rep-drain", lid="lr-drain")
+    dr_lr += [
+        _status_row(
+            "tpu_4x4", "dl-1", Instance.TERMINATING, rep="rep-drain", lid="lr-drain"
+        )
+    ]
+    dr_lr += _pending_batch("tpu_4x4", "dl-req", 2, Instance.REQUESTED, lid="lr-drain")
+    _check(cfgs, dr_lr, gangs=[g4], launch=TPU_LAUNCH_4, term=[])
+    min4 = {"tpu_4x4": _tpu_config(min_workers=4, max_workers=8)}
+    van4 = [
+        _status_row(
+            "tpu_4x4",
+            f"va-{i}",
+            Instance.TERMINATED,
+            lid="lr-dead",
+            history=[(Instance.ALLOCATED, 100)],
+        )
+        for i in range(4)
+    ]
+    _check(min4, van4, gangs=[g4], launch=TPU_LAUNCH_4, term=[])
+    out_cfg = _tpu_config(min_workers=4, max_workers=8)
+    out_cfg.launch_config_hash = "hash-new"
+    old_h = _tpu_slice("old", "s-old", wids=(0, 1, 2), rep="rep-old")
+    for oh in old_h:
+        oh.im_instance.launch_config_hash = "hash-old"
+    out_req = SchedulingRequest(
+        disable_launch_config_check=False,
+        node_type_configs={"tpu_4x4": out_cfg},
+        current_instances=old_h,
+        replica_view=_synthetic_replica_view({"tpu_4x4": out_cfg}, old_h),
+    )
+    ro = ResourceDemandScheduler(event_logger).schedule(out_req)
+    assert _launch_and_terminate(ro)[0] == TPU_LAUNCH_4 and _tids(ro) == [
+        "old-0",
+        "old-1",
+        "old-2",
+    ]
+    assert all(t.instance_id for t in ro.to_terminate)
+    deg4 = [
+        _tpu_host(f"deg-{r}-1", f"sd-{r}", 1, idle_ms=60_000 + r * 1000, rep=f"deg-{r}")
+        for r in range(4)
+    ]
+    rn6 = _check(min4, deg4, idle_s=10, launch={}, term=3)
+    assert all(t.instance_id for t in rn6.to_terminate)
+
+
+def test_stop_requested_and_stopping_live_sibling_subtraction_min_workers():
+    """Live siblings of draining replicas (RAY_STOP_REQUESTED and RAY_STOPPING)
+    are subtracted from min_worker_nodes headroom so healthy replicas survive."""
+    cfgs = _life_cfg(4, min_w=4, max_w=16)
+
+    def _dr(prefix: str, st):
+        s0 = _status_row("tpu", f"{prefix}-0", st, rep=prefix)
+        return [
+            s0,
+            *_slice_hosts(
+                "tpu", prefix, prefix, (1, 2, 3), _T4, idle=60_000, rep=prefix
+            ),
+        ]
+
+    r0, r1 = _dr("rep-0", Instance.RAY_STOP_REQUESTED), _dr(
+        "rep-1", Instance.RAY_STOPPING
+    )
+    r2, r3 = _life_rep("rep-2", idle_ms=60_000), _life_rep("rep-3", idle_ms=90_000)
+    _check(cfgs, r0 + r1 + r2, idle_s=10, launch={}, term=[])
+    r3_ids = ["rep-3-0", "rep-3-1", "rep-3-2", "rep-3-3"]
+    _check(cfgs, r0 + r1 + r2 + r3, idle_s=10, launch={}, term=r3_ids)
+
+
+def test_max_workers_pending_replica_cancelability_and_completeness_order():
+    """Verify max-worker scale-down prioritizes cancelable pending states ahead of
+    REQUESTED and incomplete replicas ahead of complete ones."""
+    c4 = TPU_MAX_4_CONFIG
+    al3 = _pending_batch("tpu_4x4", "alloc", 3, rep="rep-alloc")
+    rq4 = _pending_batch("tpu_4x4", "req", 4, Instance.REQUESTED, lid="lid-req")
+    al_ids = ["alloc-0", "alloc-1", "alloc-2"]
+    max_nt_cause = TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE
+    _check(c4, al3 + rq4, launch={}, term=al_ids, cause=max_nt_cause)
+    _check(
+        c4,
+        _pending_batch("tpu_4x4", "full", 4, rep="rep-full") + al3,
+        term=al_ids,
+        cause=max_nt_cause,
+    )
+
+
+def test_enforce_min_workers_ippr_keeps_baseline_resources():
+    """min_worker_nodes launches on IPPR-enabled types keep baseline cfg.resources,
+    while demand-driven launches still apply IPPR max caps."""
+    mb, mm = 4 * 1024**3, 16 * 1024**3
+    ips = IPPRSpecs(groups={"cpu_ippr": _ippr_spec(2.0, 8.0, mb, mm)})
+    res, r6 = {"CPU": 2.0, "memory": float(mb)}, [_resource_request({"CPU": 6.0})]
+    min_c = {"cpu_ippr": _replica_node_type("cpu_ippr", res, min_w=1, max_w=2)}
+    dem_c = {"cpu_ippr": _replica_node_type("cpu_ippr", res, min_w=0, max_w=2)}
+    r1 = _check(min_c, ippr_specs=ips, launch={"cpu_ippr": 1}, term=[])
+    r2 = _check(
+        min_c, reqs=r6, ippr_specs=ips, launch={"cpu_ippr": 2}, term=[], inf_r=0
+    )
+    r3 = _check(dem_c, reqs=r6, ippr_specs=ips, launch={"cpu_ippr": 1}, term=[])
+    assert [r.cluster_resources["CPU"] for r in (r1, r2, r3)] == [2.0, 10.0, 8.0]
+
+
+def test_partial_ray_stop_requested_slice_keeps_single_draining_replica_slot():
+    """Partially RAY_STOP_REQUESTED slice stays grouped as 1 draining replica and
+    remains isolated from scheduling demand."""
+    mixed = _tpu_slice("s0", "slice-draining")
+    for w in range(2):
+        mixed[w].im_instance.status = Instance.RAY_STOP_REQUESTED
+    c8 = {"tpu_4x4": _tpu_config(max_workers=8)}
+    _check(
+        c8,
+        mixed,
+        reqs=[_resource_request({"TPU": 4}, 4)],
+        launch=TPU_LAUNCH_4,
+        term=[],
+        inf_r=0,
+    )
+    _check(
+        TPU_MAX_4_CONFIG,
+        mixed,
+        reqs=[_resource_request({"TPU": 4}, 4)],
+        launch={},
+        term=[],
+        inf_r=4,
+    )
+
+
+@pytest.mark.parametrize("dom_key", [None, _SLICE])
+def test_domainless_and_missing_label_multihost_lrid_idle_scaledown(dom_key):
+    """Missing runtime domain labels (or dom_key=None) scale down complete idle
+    launch_request_id batches while keeping oversized mixed/unattributed batches safe."""
+    cfgs = {"lws": _replica_node_type("lws", _G4R, size=2, max_w=12, dom=dom_key)}
+    min2 = {
+        "lws": _replica_node_type("lws", _G4R, size=2, min_w=2, max_w=12, dom=dom_key)
+    }
+
+    def _ln(iid, busy=False, lid=""):
+        u, ims = ({"GPU": 4}, 0) if busy else (None, 60_000)
+        return _run_node("lws", iid, _G4R, {}, u, ims, lid=lid)
+
+    xs1 = [
+        _ln("a0", True, "lid-0"),
+        _ln("a1", False, "lid-0"),
+        _ln("b0", False, "lid-1"),
+        _ln("b1", False, "lid-1"),
+    ]
+    _check(cfgs, xs1, idle_s=10.0, term=["b0", "b1"])
+    m4 = [_ln(f"m{i}", i == 3, "lid-mix") for i in range(4)]
+    _check(cfgs, m4, idle_s=10.0, term=[])
+    xs2 = [
+        _ln("a0", True, "lid-mix"),
+        _ln("a1", False, "lid-mix"),
+        _ln("b0", True, "lid-mix"),
+        _ln("b1", False, "lid-mix"),
+    ]
+    _check(cfgs, xs2, idle_s=10.0, term=[])
+    idle4 = [_ln(f"m{i}", False, "lid-mix") for i in range(4)]
+    _check(min2, idle4, idle_s=10.0, term=2)
+    _check(cfgs, idle4, idle_s=10.0, term=["m0", "m1", "m2", "m3"])
+    _check(cfgs, [_ln(f"u{i}", i == 2) for i in range(4)], idle_s=10.0, term=[])
+
+
+def test_replica_grouper_exclusive_domain_mixed_and_colliding_provider_ids():
+    """Mixed non-provider + provider hosts on an exclusive domain merge cleanly
+    when compatible, propagate draining both ways, and keep incompatible or
+    colliding provider replicas separate."""
+    c = _tpu_nt("tpu2", 2, 8, res=_T4, head="TPU-v5p-8-head")
+
+    def _h(iid, wid, *, rep=None, used=None, idle=0, head=False):
+        res = {**_T4, **({"TPU-v5p-8-head": 1} if head else {})}
+        return _run_node(
+            "tpu2", iid, res, {_SLICE: "slice-0", _WID: str(wid)}, used, idle, rep=rep
+        )
+
+    def _s0_req(n):
+        return [_resource_request(_T4, n, [[(_SLICE, _IN, ["slice-0"])]])]
+
+    mixed2 = [_h("i1", 0, head=True), _h("i2", 1, rep="prov-1")]
+    _check(c, mixed2, reqs=_s0_req(2), launch={}, term=[], inf_r=0)
+    _check(c, mixed2, reqs=_s0_req(3), launch={}, term=[], inf_r=1)
+    t_row = _status_row(
+        "tpu2", "i3-term", Instance.TERMINATING, rep="prov-1", cid="c-i3-term"
+    )
+    _check(c, mixed2 + [t_row], reqs=_s0_req(1), launch={}, term=[], inf_r=1)
+    i1_stop = _h("i1-stop", 0)
+    i1_stop.im_instance.status = Instance.RAY_STOP_REQUESTED
+    # Compatible merge propagates draining from non-provider host into provider replica.
+    _check(
+        c,
+        [i1_stop, _h("i2-run", 1, rep="prov-1")],
+        reqs=_s0_req(1),
+        launch={},
+        term=[],
+        inf_r=1,
+    )
+    # A complete healthy provider replica sharing the domain label is not poisoned
+    # by a separate non-provider draining host that cannot merge into it.
+    xs_dr = [
+        i1_stop,
+        _h("i2-run", 1, rep="prov-1"),
+        _pending_node("tpu2", "i3-boot", Instance.ALLOCATED, rep="prov-1"),
+    ]
+    _check(c, xs_dr, reqs=_s0_req(2), launch={}, term=[], inf_r=0)
+    coll = [
+        _h("p1-0", 0, rep="prov-1"),
+        _pending_node("tpu2", "p1-1", Instance.ALLOCATED, rep="prov-1"),
+    ]
+    coll += [
+        _h("p2-0", 0, rep="prov-2"),
+        _pending_node("tpu2", "p2-1", Instance.ALLOCATED, rep="prov-2"),
+    ]
+    _check(c, coll, reqs=_s0_req(4), launch={}, term=[], inf_r=0)
+    _check(c, coll, reqs=_s0_req(5), launch={}, term=[], inf_r=1)
+    _check(c, coll + [i1_stop], reqs=_s0_req(4), launch={}, term=[], inf_r=0)
+    n_idle = [_h(f"n{w}", w, idle=60_000) for w in (0, 1)]
+    p_idle = [_h(f"p{w}", w, rep="prov-1", idle=60_000) for w in (0, 1)]
+    p_busy = [_h(f"p{w}", w, rep="prov-1", used={"TPU": 4}) for w in (0, 1)]
+    n_busy = [_h(f"n{w}", w, used={"TPU": 4}) for w in (0, 1)]
+    p_boot = [
+        _h("p0", 0, rep="prov-1", used={"TPU": 4}),
+        _pending_node("tpu2", "p1", Instance.ALLOCATED, rep="prov-1"),
+    ]
+    c_26 = {"tpu2": _tpu_config("tpu2", 2, 6, workers_per_replica=2)}
+    c_02 = {"tpu2": _tpu_config("tpu2", 0, 2, workers_per_replica=2)}
+    c_06 = {"tpu2": _tpu_config("tpu2", 0, 6, workers_per_replica=2)}
+    _check(c_26, n_idle + p_idle, idle_s=10.0, term=2)
+    _check(c_02, n_idle + p_busy, idle_s=10.0, term=["n0", "n1"])
+    _check(
+        c_06,
+        n_busy + p_boot,
+        reqs=[_resource_request(_T4)] * 3,
+        launch={"tpu2": 2},
+        term=[],
+        inf_r=0,
+    )
+    dup_w = [
+        _h("n0", 0),
+        _h("p0", 0, rep="prov-1"),
+        _pending_node("tpu2", "p1", Instance.ALLOCATED, rep="prov-1"),
+    ]
+    _check(c, dup_w, reqs=_s0_req(3), launch={}, term=[], inf_r=0)
+    _check(c, dup_w, reqs=_s0_req(4), launch={}, term=[], inf_r=1)
+
+
+def test_multireplica_midboot_odd_counts_and_staggered_boot():
+    """Domainless multi-replica shared-lid batches preserve modulo-size deficit math
+    on odd mid-boot counts (3 running + 1 booting) and staggered 2+2 registration."""
+    hr, r_h = "clique-head", {**_CG4, "clique-head": 1}
+
+    def _cfg(mn=0, mx=6):
+        return {
+            "mw": _replica_node_type("mw", r_h, size=2, min_w=mn, max_w=mx, heads=(hr,))
+        }
+
+    def _mn(iid, r="rack-0", *, used=None, idle=0, lid="L1", head=False):
+        return _run_node(
+            "mw", iid, r_h if head else _CG4, {_RK: r}, used, idle, lid=lid
+        )
+
+    r0 = _mn("r0", used={"GPU": 4}, head=True)
+    r1, r2 = _mn("r1", used={"GPU": 4}), _mn("r2", used={"GPU": 4})
+    b3 = _pending_node("mw", "b3", Instance.ALLOCATED, lid="L1")
+    xs = [r0, r1, r2, b3]
+    _check(_cfg(), xs, reqs=[_resource_request(r_h)], launch={}, term=[], inf_r=0)
+    _check(
+        _cfg(),
+        xs,
+        reqs=[_resource_request(_CG4)] * 2,
+        launch={"mw": 2},
+        term=[],
+        inf_r=0,
+    )
+    r0_s = _mn("r0", used={"GPU": 4}, head=True)
+    r0_s.im_instance.status = Instance.RAY_STOP_REQUESTED
+    _check(
+        _cfg(0, 4), [r0_s, r1, r2, b3], reqs=[_resource_request(_CG4)], term=[], inf_r=1
+    )
+    stag = [
+        _mn("a0", idle=20_000, lid="lid-shared", head=True),
+        _mn("b0", idle=20_000, lid="lid-shared", head=True),
+        _pending_node("mw", "a1", Instance.RAY_INSTALLING, lid="lid-shared"),
+        _pending_node("mw", "b1", Instance.RAY_INSTALLING, lid="lid-shared"),
+    ]
+    _check(_cfg(2, 4), stag, idle_s=10.0, term=[])
+
+
+def test_complete_replicas_outrank_degraded_replicas():
+    """Complete running replicas outrank degraded sub-replicas even when
+    live hosts carry extra runtime resources like object_store_memory and node:<ip>."""
+    live = {"CPU": 8, "TPU": 4, "memory": 64e9, "object_store_memory": 19e9}
+    cfgs = _tpu_nt("tpu", 4, 12, res={"CPU": 8, "TPU": 4, "memory": 64e9}, head=_H16)
+    r0, r1 = [], []
+    for w in range(4):
+        res = {**live, f"node:10.0.0.{w}": 1, **({_H16: 1} if w == 0 else {})}
+        lbl = {_SLICE: "slice-0", _WID: str(w)}
+        r0.append(
+            _run_node("tpu", f"a{w}", res, lbl, idle_ms=600_000, rep="R0", lid="L0")
+        )
+    for w in (1, 2, 3):
+        res = {**live, f"node:10.0.1.{w}": 1}
+        lbl = {_SLICE: "slice-1", _WID: str(w)}
+        r1.append(
+            _run_node("tpu", f"b{w}", res, lbl, idle_ms=1_000, rep="R1", lid="L1")
+        )
+    _check(
+        cfgs,
+        r0 + r1,
+        reqs=[_resource_request({"TPU": 4})],
+        idle_s=60.0,
+        term=[],
+        inf_r=0,
+    )
+    g_h = [GangResourceRequest(requests=[_mk_req({_H16: 1})])]
+    _check(cfgs, r0 + r1, gangs=g_h, idle_s=60.0, term=[], inf_g=0)
+
+
+def test_idle_termination_prefers_degraded_subreplicas_under_min_workers():
+    """Idle termination under min_worker_nodes terminates degraded sub-replica units
+    before complete replicas whether placeholders are present or torn down."""
+    cfgs = _tpu_nt("tpu", 4, 12, mn=4)
+    full_s0 = _slice_hosts(
+        "tpu", "a", "slice-0", range(4), idle=600_000, rep="R0", lid="L0"
+    )
+    deg_b = _slice_hosts(
+        "tpu", "b", "slice-1", (1, 2, 3), idle=120_000, rep="R1", lid="L1"
+    )
+    _check(cfgs, full_s0 + deg_b, idle_s=60.0, term=["b-1", "b-2", "b-3"])
+    td_xs = full_s0 + _slice_hosts(
+        "tpu", "c", "slice-1", range(2), idle=120_000, lid="L1"
+    )
+    td_xs += _slice_hosts("tpu", "d", "slice-2", range(2), idle=120_000, lid="L2")
+    td_xs += [
+        _td_row("tpu", "dead1", "L1", "c-dead1"),
+        _td_row("tpu", "dead2", "L2", "c-dead2"),
+    ]
+    _check(cfgs, td_xs, idle_s=60.0, term=["c-0", "c-1", "d-0", "d-1"])
+
+
+def test_domainless_stop_requested_propagates_replica_draining():
+    """Domainless RAY_STOP_REQUESTED nodes enter Stage 1 and mark incomplete peers draining."""
+    mw = {"mw": _replica_node_type("mw", _CG4, size=2, max_w=2)}
+    r0 = _run_node("mw", "r0", _CG4, {}, lid="L1")
+    r0.im_instance.status = Instance.RAY_STOP_REQUESTED
+    for peer in (
+        _run_node("mw", "r1", _CG4, {}, lid="L1"),
+        _pending_node("mw", "b1", Instance.ALLOCATED, lid="L1"),
+    ):
+        _check(mw, [r0, peer], reqs=[_resource_request({"GPU": 4})], term=[], inf_r=1)
+
+
+def test_legacy_unattributed_combined_units_chunk_cleanly():
+    """Legacy unattributed running + pending pools chunk multi-replica pools above min_workers."""
+    tpu2_m = _tpu_nt("tpu2", 2, 4, mn=2, res=_T4)
+    r_id = _run_node("tpu2", "r0", _T4, {_SLICE: "s0", _WID: "0"}, idle_ms=120_000)
+    _check(
+        tpu2_m,
+        [r_id, *_pending_batch("tpu2", "up", 3)],
+        idle_s=60.0,
+        pending_idle_s=10.0,
+        unneeded=3,
+        term=2,
+    )
+
+
+def test_kuberay_domainless_multihost_cr_seam():
+    """Unmocked KubeRay CR -> AutoscalingConfig -> ResourceDemandScheduler seam for
+    a non-TPU numOfHosts=2 GPU worker group."""
+    lim = {"cpu": "4", "nvidia.com/gpu": "1"}
+
+    def _wgs(b):
+        w2 = _seam_wg(b, "gpu-2h", 2, 2, lim)
+        w2.update(replicas=2, minReplicas=1)
+        return [w2]
+
+    _, _, nts = _seam_cr_acfg(_wgs, name="seam-test")
+    gr = {"CPU": 4, "GPU": 1}
+    b3 = _pending_node("gpu-2h", "b3", Instance.ALLOCATED, lid="L1")
+    r3_i = [
+        _run_node("gpu-2h", f"gi{i}", gr, {_RK: "rack-0"}, idle_ms=120_000, lid="L1")
+        for i in range(3)
+    ]
+    _check(
+        {"gpu-2h": nts["gpu-2h"]},
+        r3_i + [b3],
+        idle_s=60.0,
+        pending_idle_s=10.0,
+        unneeded=1,
+        term=2,
+    )
+
+
+def test_duplicate_worker_indices_preserve_head_slot_and_max_workers():
+    """Duplicate worker_index_label_key values preserve slot 0 and head_resources on
+    total_target <= size, cap placeholders at max_worker_nodes, and ignore backfill placeholders."""
+    excl = _tpu_nt("tpu", 4, 4, head=_H16)
+    dup = [
+        _run_node("tpu", f"d{i}", _T8, {_SLICE: "slice-0", _WID: "1"}, lid="L1")
+        for i in range(2)
+    ]
+    reqs_h0 = [
+        _resource_request({"TPU": 4, _H16: 1}, 1, [[(_WID, _IN, ["0"])]]),
+        _resource_request({"TPU": 4}, 3),
+    ]
+    _check(
+        excl,
+        dup + _pending_batch("tpu", "p", 2, lid="L1"),
+        reqs=reqs_h0,
+        launch={},
+        inf_r=0,
+    )
+    leaving = _run_node(
+        "tpu", "stop-0", _T8, {_SLICE: "old-slice", _WID: "0"}, rep="R_old", lid="L_old"
+    )
+    leaving.im_instance.status = Instance.RAY_STOP_REQUESTED
+    r0_3 = _slice_hosts(
+        "tpu", "r0", "slice-0", (1, 2, 3), used={"TPU": 4}, rep="R0", lid="L0"
+    )
+    _check(excl, [leaving, *r0_3], term=[])
+    excl8 = {
+        "head": _replica_node_type("head", {"CPU": 2}, max_w=0),
+        **_tpu_nt("tpu", 4, 8),
+    }
+    two2 = _slice_hosts(
+        "tpu", "r0", "slice-0", (0, 1), used={"TPU": 4}, rep="R0", lid="L0"
+    )
+    two2 += _slice_hosts(
+        "tpu", "r1", "slice-1", (0, 1), used={"TPU": 4}, rep="R1", lid="L1"
+    )
+    _check(excl8, [_head_inst("head", "h0", cpu=2.0), *two2], max_nodes=5, term=[])
+
+
+def test_max_worker_termination_emits_non_empty_instance_ids():
+    """Degraded multi-host max-worker terminations always carry non-empty IDs."""
+    c8 = _tpu_nt("tpu", 4, 8)
+    xs_o = _slice_hosts("tpu", "dp", "s-deg", range(3), rep="R_deg") + _slice_hosts(
+        "tpu", "full", "s-full", range(4), used={"TPU": 4}, rep="R_full"
+    )
+    ro = _check(c8, xs_o, max_nodes=4, term=["dp-0", "dp-1", "dp-2"])
+    assert all(t.instance_id for t in ro.to_terminate)
+
+
+def test_max_workers_terminating_occupancy():
+    """Max-worker enforcement accounts for omitted and draining stopping slots."""
+
+    def _stop(nt, iid, sl):
+        ai = _run_node(nt, iid, _T8, {_SLICE: sl})
+        ai.im_instance.status, ai.ray_node.status = (
+            Instance.RAY_STOPPING,
+            NodeStatus.DRAINING,
+        )
+        for st in (
+            Instance.RAY_RUNNING,
+            Instance.RAY_STOP_REQUESTED,
+            Instance.RAY_STOPPING,
+        ):
+            ai.im_instance.status_history.add(instance_status=st)
+        return ai
+
+    xs4 = [_stop("tpu", f"st-{k}", "s0") for k in range(4)] + _pending_batch(
+        "tpu", "sq", 4, Instance.QUEUED
+    )
+    _check(_tpu_nt("tpu", 4, 4), xs4, term=[f"sq-{k}" for k in range(4)])
+    cfgs_g = {**_tpu_nt("tpu_a", 4, 8, mn=4), **_tpu_nt("tpu_b", 4, 8)}
+    st5 = [_stop("tpu_b", f"sb-st-{k}", f"sb-{k // 4}") for k in range(5)]
+    _check(cfgs_g, st5, max_nodes=8, launch={})
+
+
+def test_replica_label_delivery_failure_stops_simulation_and_partial_stays_fail_open():
+    """Full RAY_RUNNING replicas missing declared replica labels stop simulated
+    scale-up for those keys across ticks, while partial or incomplete replicas stay fail-open."""
+    cfgs = _tpu_nt("v6e-16", 4, 16)
+    wid_reqs = [
+        _resource_request({"TPU": 4}, 1, [[(_WID, _IN, [str(w)])]]) for w in range(4)
+    ]
+
+    def _mk_r(p, lbl=None, used=None, rep=None, lid=""):
+        return [
+            _run_node("v6e-16", f"{p}-{w}", _T8, lbl or {}, used, rep=rep, lid=lid)
+            for w in range(4)
+        ]
+
+    unlab, sched_mt = _mk_r("u"), ResourceDemandScheduler()
+    for tick in (unlab, unlab + _mk_r("u2")):
+        _check(cfgs, tick, reqs=wid_reqs, sched=sched_mt, launch={}, inf_r=4)
+    for insts in (_mk_r("pm", rep="rep-pm"), _mk_r("wm", {_SLICE: "slice-wm"})):
+        _check(cfgs, insts, reqs=wid_reqs, launch={}, inf_r=4)
+    part = _slice_hosts(
+        "v6e-16", "p", "slice-p", (0, 1), used={"TPU": 4}, rep="rep-part"
+    )
+    part += [_run_node("v6e-16", f"p-{w}", _T8, {}, rep="rep-part") for w in (2, 3)]
+    inc = [_run_node("v6e-16", f"inc-{w}", _T8, {}, lid="L_inc") for w in (0, 1)]
+    inc += _pending_batch("v6e-16", "inc", 2, lid="L_inc")
+    mix = _slice_hosts(
+        "v6e-16", "ml", "slice-ml", range(4), used={"TPU": 4}, rep="rep-ml"
+    )
+    mix += _mk_r("mu", used={"TPU": 4}, rep="rep-mu")
+    for insts in (part, inc, mix):
+        _check(cfgs, insts, reqs=wid_reqs, launch={"v6e-16": 4}, term=[], inf_r=0)
+
+
+def test_unlabeled_multireplica_partial_idle_scale_down():
+    """Domainless all-idle multi-replica batch splits healthy multiples so 1 idle
+    replica scales down cleanly while siblings host active tasks."""
+    cfgs = {
+        "gpu-plain": _replica_node_type("gpu-plain", _G4R, size=3, max_w=6, idle_s=60.0)
+    }
+    ns = [
+        _run_node("gpu-plain", f"p-{w}", _G4R, {}, idle_ms=120_000, lid="L_batch")
+        for w in range(6)
+    ]
+    t3 = ["p-3", "p-4", "p-5"]
+    _check(
+        cfgs,
+        ns,
+        reqs=[_resource_request({"GPU": 4}, 3)],
+        idle_s=60.0,
+        launch={},
+        term=t3,
+    )
+
+
+def test_min_workers_capped_by_per_type_max_workers_post_min():
+    """Enforcing max_worker_nodes after min_worker_nodes clamps min-worker additions."""
+    cfgs = _tpu_nt("tpu", 4, 4, mn=4)
+    pod = _run_node("tpu", "p-0", _T8, {_SLICE: "slice-0", _WID: "0"}, rep="rep-0")
+    s = ResourceDemandScheduler()
+    _check(cfgs, [pod], sched=s, max_nodes=8, launch={})
+    _check(cfgs, [pod], sched=s, max_nodes=8, launch={}, term=[])
+    cfgs_h, sh = {
+        **cfgs,
+        "cpu": _replica_node_type("cpu", {"CPU": 4, "HELPER": 1}, max_w=4),
+    }, ResourceDemandScheduler()
+    _sched(cfgs_h, [pod], sched=sh, max_nodes=8)
+    r_h = [_resource_request({"HELPER": 1}, 4)]
+    _check(
+        cfgs_h,
+        [pod],
+        reqs=r_h,
+        sched=sh,
+        max_nodes=8,
+        launch={"cpu": 4},
+        term=[],
+        inf_r=0,
+    )
+
+
+def test_healed_labeled_replica_with_retained_terminal_sibling_idle_and_demand():
+    """A healed labeled multi-host replica retaining a 24h TERMINATED sibling row
+    must neither poison active draining checks nor suppress newer batches."""
+    excl = _tpu_nt("tpu", 4, 4)
+    r4 = [_resource_request({"TPU": 4.0}, 4)]
+
+    def _pod(iid, cid, wid, *, lid="", idle_ms=0, free=False):
+        used = None if (idle_ms or free) else _T8
+        lbl = {_SLICE: "slice-0", _WID: str(wid)}
+        ai = _run_node("tpu", iid, _T8, lbl, used, idle_ms, rep="rep-0", lid=lid)
+        ai.cloud_instance_id = ai.im_instance.cloud_instance_id = cid
+        ai.ray_node.instance_id = cid
+        return ai
+
+    for mode, h_cid in (("new-pod", "c-new"), ("same-cid", "c-dead")):
+        for ims in (5_000, 0):
+            fr = ims == 0
+            xs = [
+                _pod(f"w-{mode}-{w}", f"c-{w}", w, lid="L1", idle_ms=ims, free=fr)
+                for w in range(3)
+            ]
+            xs.append(_pod(f"w-{mode}-3", h_cid, 3, idle_ms=ims, free=fr))
+            xs.append(_td_row("tpu", "t-dead", "L1", "c-dead", rep="rep-0"))
+            view = _synthetic_replica_view(excl, xs)
+            assert view is not None and view.non_fillable_reps == set()
+            if mode == "new-pod":
+                live_c = {
+                    i.cloud_instance_id: CloudInstance(
+                        i.cloud_instance_id,
+                        "tpu",
+                        NodeKind.WORKER,
+                        True,
+                        replica_id="rep-0",
+                    )
+                    for i in xs[:-1]
+                }
+                mv = MultiHostReplicaView.build(
+                    [i.im_instance for i in xs], live_c, {"tpu": 4}
+                )
+                assert mv.non_fillable_reps == set()
+                if ims:
+                    rkw = dict(
+                        disable_launch_config_check=True,
+                        node_type_configs=excl,
+                        current_instances=xs[:-1],
+                        idle_timeout_s=1.0,
+                        replica_view=mv,
+                    )
+                    assert (
+                        len(
+                            ResourceDemandScheduler(event_logger)
+                            .schedule(SchedulingRequest(**rkw))
+                            .to_terminate
+                        )
+                        == 4
+                    )
+            assert all(not n.is_draining_replica for n in _mk_ctx(excl, xs).get_nodes())
+            if ims:
+                ri = _check(excl, xs, idle_s=1.0, term=4)
+                assert all(
+                    t.cause == TerminationRequest.Cause.IDLE for t in ri.to_terminate
+                )
+            else:
+                _check(excl, xs, reqs=r4, launch={}, inf_r=0)
+    bf = [
+        _pod("b0", "cb0", 0, lid="L1", free=True),
+        _pod("b1", "cb1", 1, lid="L1", free=True),
+        _td_row("tpu", "b-dead", "L1", "cb-dead", rep="rep-0"),
+        _status_row("tpu", "b2", Instance.ALLOCATED, rep="rep-0", lid="L2", cid="cb2"),
+        _pending_node("tpu", "b3", Instance.REQUESTED, lid="L2"),
+    ]
+    bfv = _synthetic_replica_view(excl, bf)
+    assert bfv is not None and bfv.owed_batch_slots("tpu", "rep-0", "L1", 4) == 0
+    assert bfv.owed_batch_slots("tpu", "rep-0", "L2", 4) == 1
+    _check(excl, bf, reqs=r4, launch={}, inf_r=0)
+
+
+def test_global_max_workers_canceling_unlabeled_min_launches_preserves_valid_queued():
+    """Canceling speculative unlabeled min-worker launches for global max_num_nodes
+    must immediately drop their alignment tax so valid sibling QUEUED batches survive."""
+
+    def _mk(min_a):
+        return {
+            "tpu_a": _replica_node_type(
+                "tpu_a", {"CPU": 1, "TPU_A": 1}, size=4, min_w=min_a, max_w=12
+            ),
+            "tpu_b": _replica_node_type(
+                "tpu_b", {"CPU": 1, "TPU_B": 1}, size=2, max_w=8
+            ),
+            "cpu": _replica_node_type("cpu", {"CPU": 1}, max_w=8),
+        }
+
+    r_a = {"CPU": 1.0, "TPU_A": 1.0}
+    base = [_run_node("tpu_a", "ta0", r_a, {}, r_a, lid="La0")]
+    base += [
+        _run_node("cpu", f"c{i}", {"CPU": 1.0}, {}, {"CPU": 1.0}) for i in range(3)
+    ]
+    gb = GangResourceRequest(
+        requests=[ResourceRequest(resources_bundle={"TPU_B": 1.0}) for _ in range(2)]
+    )
+    _check(_mk(0), base, gangs=[gb], max_nodes=8, launch={"tpu_b": 2}, term=[], inf_g=0)
+    _ok(
+        _mk(8),
+        base + _pending_batch("tpu_b", "qb", 2, Instance.QUEUED),
+        gangs=[gb],
+        max_nodes=8,
+    )
+
+
+def test_unlabeled_legacy_multihost_opaque_whole_replica_contract():
+    """Legacy unlabeled multi-host node types stay safe as opaque whole-replica counts:
+    no crash, zero placeholders, strict workers_per_replica multiples, atomic idle scale-down."""
+
+    def _mk(mx):
+        return {
+            "tpu_u": _replica_node_type("tpu_u", _T8, size=4, max_w=mx, idle_s=60.0)
+        }
+
+    cfgs = _mk(8)
+    mixed = [
+        _run_node("tpu_u", f"r-{i}", _T8, {}, {"TPU": 4}, lid="L0") for i in range(3)
+    ]
+    mixed += [
+        _pending_node("tpu_u", "d-0", Instance.RAY_STOP_REQUESTED, lid="L1"),
+        _pending_node("tpu_u", "b-0", Instance.ALLOCATED, lid="L2"),
+    ]
+    ctx = _mk_ctx(cfgs, mixed, max_num_nodes=8)
+    assert (
+        len(ctx.peek_nodes()) == len(mixed)
+        and not ctx.get_missing_replica_slots_for_max()
+    )
+    assert all(n.im_instance_id for n in ctx.peek_nodes())
+    dem = [_resource_request({"TPU": 4}, 2)]
+    _check(cfgs, mixed, reqs=dem, max_nodes=8, launch={}, term=[])
+    _check(_mk(12), mixed, reqs=dem, max_nodes=12, launch={"tpu_u": 4}, term=[])
+    mix_i = [_run_node("tpu_u", "m-0", _T8, {}, {"TPU": 4}, lid="L_mix")]
+    mix_i += [
+        _run_node("tpu_u", f"m-{i}", _T8, {}, idle_ms=120_000, lid="L_mix")
+        for i in (1, 2, 3)
+    ]
+    _check(cfgs, mix_i, idle_s=60.0, term=[])
+    idle8 = [
+        _run_node("tpu_u", f"i-{i}", _T8, {}, idle_ms=120_000, lid="L_idle")
+        for i in range(8)
+    ]
+    _check(cfgs, idle8, reqs=[_resource_request({"TPU": 4}, 4)], idle_s=60.0, term=4)
+    _check(cfgs, idle8, idle_s=60.0, term=8)
+
+
+def test_max_workers_shrink_prioritizes_draining_or_incomplete_replica_first():
+    """When maxReplicas shrinks while one multi-host slice is partially draining
+    or incomplete and another slice is healthy, evict the draining/incomplete slice
+    first so shrinking never destroys both slices; keep healthy tie-breaking intact."""
+    c4 = TPU_MAX_4_CONFIG
+    healthy = _tpu_slice("h", "slice-healthy", idle_ms=60_000, rep="rep-healthy")
+    h_ids = [f"h-{i}" for i in range(4)]
+    max_nt_cause = TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE
+    max_glob_cause = TerminationRequest.Cause.MAX_NUM_NODES
+
+    # 1. Partially draining slice (3 busy RAY_RUNNING + 1 RAY_STOPPING omitted pod)
+    # vs healthy idle slice -> evicts draining slice regardless of input order.
+    drain_stop = _tpu_slice(
+        "d", "slice-drain", wids=(0, 1, 2), used=_T4, rep="rep-drain"
+    ) + [_pending_node("tpu_4x4", "d-3", Instance.RAY_STOPPING, rep="rep-drain")]
+    d_ids = ["d-0", "d-1", "d-2"]
+    for insts in (drain_stop + healthy, healthy + drain_stop):
+        rc = _check(c4, insts, launch={}, term=d_ids, cause=max_nt_cause)
+        assert not (set(_tids(rc)) & set(h_ids))
+
+        # 2. Partially draining slice via RAY_STOP_REQUESTED (full len==4, is_leaving=True)
+        # vs healthy idle slice -> evicts draining slice first.
+    drain_sr = _tpu_slice("sr", "slice-sr", used=_T4, rep="rep-sr")
+    drain_sr[3].im_instance.status = Instance.RAY_STOP_REQUESTED
+    sr_ids = [f"sr-{i}" for i in range(4)]
+    for insts in (drain_sr + healthy, healthy + drain_sr):
+        _check(c4, insts, launch={}, term=sr_ids, cause=max_nt_cause)
+
+        # 3. Incomplete degraded slice (3 busy RAY_RUNNING pods, len < size) vs healthy
+        # idle slice -> evicts incomplete slice first.
+    inc3 = _tpu_slice("inc", "slice-inc", wids=(0, 1, 2), used=_T4, rep="rep-inc")
+    for insts in (inc3 + healthy, healthy + inc3):
+        _check(
+            c4, insts, launch={}, term=["inc-0", "inc-1", "inc-2"], cause=max_nt_cause
+        )
+
+        # 4. Global max_num_nodes shrink also prioritizes draining slice first.
+    c8 = {"tpu_4x4": _tpu_config(max_workers=8)}
+    _check(
+        c8,
+        healthy + drain_stop,
+        max_nodes=4,
+        launch={},
+        term=d_ids,
+        cause=max_glob_cause,
+    )
+
+    # 5. Negative counter-case: two healthy complete slices preserve existing
+    # idle/utilization tie-breaking (evict idle ahead of busy, low util ahead of high).
+    busy = _tpu_slice("b", "slice-busy", used=_T4, rep="rep-busy")
+    half = _tpu_slice("m", "slice-half", used={"CPU": 2, "TPU": 2}, rep="rep-half")
+    _check(c4, busy + healthy, launch={}, term=h_ids, cause=max_nt_cause)
+    _check(
+        c4,
+        busy + half,
+        launch={},
+        term=[f"m-{i}" for i in range(4)],
+        cause=max_nt_cause,
+    )
+
+    # 6. Negative counter-case: cancelable QUEUED slice still evicts ahead of draining.
+    q4 = _pending_batch("tpu_4x4", "q", 4, Instance.QUEUED)
+    _check(
+        c4,
+        drain_stop + q4,
+        launch={},
+        term=[f"q-{i}" for i in range(4)],
+        cause=max_nt_cause,
+    )
+
+    # 7. Negative counter-case: cancelable ALLOCATED slice still evicts ahead of
+    # non-cancelable partial REQUESTED batch.
+    al4 = _pending_batch("tpu_4x4", "al", 4, Instance.ALLOCATED, rep="rep-al")
+    rq3 = _pending_batch("tpu_4x4", "rq", 3, Instance.REQUESTED, lid="lid-rq")
+    _check(
+        c4, al4 + rq3, launch={}, term=[f"al-{i}" for i in range(4)], cause=max_nt_cause
+    )
+
+    # 8. Cross-tier: unpinned actively draining RAY_RUNNING slices evict ahead
+    # of a complete healthy booting ALLOCATED slice on maxReplicas shrink, while a
+    # non-draining incomplete running slice stays protected behind booting ALLOCATED.
+    for insts in (drain_sr + al4, al4 + drain_sr):
+        _check(c4, insts, launch={}, term=sr_ids, cause=max_nt_cause)
+    for insts in (drain_stop + al4, al4 + drain_stop):
+        _check(c4, insts, launch={}, term=d_ids, cause=max_nt_cause)
+    _check(
+        c4,
+        inc3 + al4,
+        launch={},
+        term=[f"al-{i}" for i in range(4)],
+        cause=max_nt_cause,
+    )
+
+
+def test_missing_replica_slots_leaving_provider_replica_excluded_from_min():
+    """Leaving provider replicas count toward missing_for_max but not missing_for_min."""
+    c4 = {
+        "tpu_a": _replica_node_type("tpu_a", _T8, size=4, min_w=4, max_w=8, dom=_SLICE)
+    }
+    # End-to-end schedule(): prov-0 has 1 RAY_STOP_REQUESTED + 1 ALLOCATED pod.
+    # Excluding leaving prov-0 from missing_for_min ensures min_worker_nodes launches
+    # a full 4-node replacement while max_worker_nodes accounts for the 2 missing slots.
+    cur = [
+        _pending_node("tpu_a", "s-0", Instance.RAY_STOP_REQUESTED, rep="prov-0"),
+        _pending_node("tpu_a", "a-0", Instance.ALLOCATED, rep="prov-0"),
+    ]
+    ctx = _mk_ctx(c4, cur, max_num_nodes=8)
+    assert ctx.get_missing_replica_slots_for_max() == {"tpu_a": 2}
+    assert ctx.get_missing_replica_slots_for_min() == {}
+    _check(c4, cur, launch={"tpu_a": 4}, term=[])
+
+
+def test_exhausted_sibling_still_commits_multihost_replica_for_preferred_node_ids():
+    """A multi-host replica whose running sibling is filled to 0 available resources
+    before regular request scheduling must still commit the replica so its remaining
+    idle sibling receives `preferred_node_ids` and an unrelated idle replica can
+    idle-terminate cleanly."""
+    cfgs = _tpu_nt("tpu2", sz=2, mx=8, res=_T8)
+    # Place rep-1 BEFORE rep-0 in current_instances so tie-breaking without
+    # preferred_node_ids would spill onto rep-1 and prevent rep-1 from terminating.
+    rep1 = _slice_hosts("tpu2", "r1", "slice-1", (0, 1), _T8, idle=60_000, rep="rep-1")
+    rep0 = _slice_hosts("tpu2", "r0", "slice-0", (0, 1), _T8, idle=60_000, rep="rep-0")
+
+    # 1) Gang fills rep-0 host 0 completely to 0 available resources, so host 0 is
+    # filtered into `exhausted_nodes` inside `_sched_resource_requests`. The regular
+    # CPU/TPU demand must still prefer rep-0 host 1 so rep-1 idle-terminates.
+    pin_r0_w0 = GangResourceRequest(
+        requests=[
+            _mk_req(
+                _T8, label_selectors=[[(_SLICE, _IN, ["slice-0"]), (_WID, _IN, ["0"])]]
+            )
+        ]
+    )
+    _check(
+        cfgs,
+        rep1 + rep0,
+        gangs=[pin_r0_w0],
+        reqs=[_resource_request({"CPU": 4, "TPU": 4})],
+        idle_s=10.0,
+        launch={},
+        term=["r1-0", "r1-1"],
+        cause=TerminationRequest.Cause.IDLE,
+        inf_g=0,
+        inf_r=0,
+    )
+
+    # 2) Counter-case: when rep-0 is draining, it is excluded from committed_replicas
+    # so regular demand lands on healthy rep-1 instead (rep-1 stays alive).
+    rep0_draining = _slice_hosts(
+        "tpu2", "r0", "slice-0", (0, 1), _T8, idle=60_000, rep="rep-0"
+    )
+    rep0_draining[0].im_instance.status = Instance.RAY_STOP_REQUESTED
+    _check(
+        cfgs,
+        rep1 + rep0_draining,
+        reqs=[_resource_request({"CPU": 4, "TPU": 4})],
+        idle_s=10.0,
+        launch={},
+        term=[],
+        inf_r=0,
+    )
+
+
+def test_zero_resource_requests_preserve_node_state_cache_and_launch_binpacking():
+    """Zero-resource requests (`{}` and `{"GPU": 0}`) must not collapse distinct
+    pending node states in `NodeStateCache`, and new-node launch binpacking must
+    keep `best_node` at index 0 so subsequent rounds co-pack onto it instead of
+    spilling onto an untouched sibling."""
+    src = ResourceRequestSource.PENDING_DEMAND
+
+    # 1) NodeStateCache: two identical pending GPU nodes where p1 already holds
+    # `{"GPU": 0}` and p0 is untouched (or holds `{}`). Scheduling a CPU-only
+    # request must not deduplicate p1 away; p1 wins via gpu_ok=True.
+    for p0_init in (None, ResourceRequest(resources_bundle={})):
+        p0 = SchedulingNode(
+            node_type="gpu_p",
+            total_resources={"CPU": 4.0, "GPU": 1.0},
+            available_resources={"CPU": 4.0, "GPU": 1.0},
+            labels={},
+            status=SchedulingNodeStatus.SCHEDULABLE,
+            im_instance_id="p0",
+            im_instance_status=Instance.ALLOCATED,
+        )
+        p1 = SchedulingNode(
+            node_type="gpu_p",
+            total_resources={"CPU": 4.0, "GPU": 1.0},
+            available_resources={"CPU": 4.0, "GPU": 1.0},
+            labels={},
+            status=SchedulingNodeStatus.SCHEDULABLE,
+            im_instance_id="p1",
+            im_instance_status=Instance.ALLOCATED,
+        )
+        if p0_init is not None:
+            assert p0.try_schedule([p0_init], src)[0] == []
+        assert (
+            p1.try_schedule([ResourceRequest(resources_bundle={"GPU": 0.0})], src)[0]
+            == []
+        )
+
+        for attempts_arg in (None, {}):
+            best, rem, _ = ResourceDemandScheduler._sched_best_node(
+                [_req(1)],
+                [p0, p1],
+                src,
+                {},
+                {},
+                attempts=attempts_arg,
+            )
+            assert best is not None and best.im_instance_id == "p1" and rem == []
+
+            # 2) New-node launch binpacking (`launched_nodes.insert(0, best_node)`):
+            # scaling from zero on a 2-host CPU replica + 1-host GPU helper node where
+            # Round 1 schedules `{}` on replica host 0 while Round 2 exhausts the GPU
+            # helper and Round 3 places the fallback CPU demand. Host 0 stays at index 0
+            # ahead of untouched sibling host 1, so host 1 remains empty (0 scheduled
+            # requests) instead of splitting across hosts.
+    cfgs = {
+        "rep2": _replica_node_type("rep2", _C4, size=2, max_w=2, dom=_SLICE, wid=_WID),
+        "gpu1": _replica_node_type(
+            "gpu1", {"CPU": 2, "GPU": 1}, max_w=1, labels={"b": "1"}
+        ),
+    }
+    req_zero = _mk_req({}, label_selectors=[[(_WID, _IN, ["0"])]])
+    req_gpu_fill = _mk_req({"CPU": 2}, label_selectors=[[("b", _IN, ["1"])]])
+    req_fallback = _mk_req({"CPU": 1}, label_selectors=[[("b", _IN, ["1"])], []])
+    ctx = _mk_ctx(cfgs, [])
+    nodes, inf = ResourceDemandScheduler._try_schedule(
+        ctx, [req_zero, req_gpu_fill, req_fallback], src
+    )
+    assert not inf
+    rep_nodes = [n for n in nodes if n.node_type == "rep2"]
+    assert len(rep_nodes) == 2
+    by_wid = {n.labels[_WID]: len(n.get_sched_requests(src)) for n in rep_nodes}
+    assert by_wid == {"0": 2, "1": 0}
+
+
+def test_shared_domain_label_does_not_poison_healthy_provider_replica():
+    """A draining provider replica must not mark a separate healthy provider
+    replica as draining even when both share the same domain label value; a
+    non-provider replica without provider_replica_id sharing a draining domain
+    label still remains isolated."""
+    cfgs = _tpu_nt("tpu2", sz=2, mx=8, res=_T8)
+    # Provider replica A is draining (1 RAY_STOP_REQUESTED + 1 RAY_RUNNING),
+    # while healthy provider replica B has a distinct provider_replica_id yet
+    # shares the same slice label value.
+    rep_a = _slice_hosts("tpu2", "a", "shared-slice", (0, 1), _T8, rep="prov-a")
+    rep_a[0].im_instance.status = Instance.RAY_STOP_REQUESTED
+    rep_b = _slice_hosts(
+        "tpu2", "b", "shared-slice", (0, 1), _T8, idle=60_000, rep="prov-b"
+    )
+    ctx = _mk_ctx(cfgs, rep_a + rep_b)
+    by_rep = {
+        n.provider_replica_id: n.is_draining_replica
+        for n in ctx.peek_nodes()
+        if n.provider_replica_id
+    }
+    assert by_rep == {"prov-a": True, "prov-b": False}
+
+    g2 = GangResourceRequest(
+        requests=[
+            _mk_req(_T8, label_selectors=[[(_WID, _IN, ["0"])]]),
+            _mk_req(_T8, label_selectors=[[(_WID, _IN, ["1"])]]),
+        ]
+    )
+    _check(cfgs, rep_a + rep_b, gangs=[g2], launch={}, term=[], inf_g=0)
+
+    # Counter-case: non-provider replicas (no provider_replica_id) sharing a
+    # draining slice label are still treated as draining and trigger a launch.
+    no_prov = _slice_hosts("tpu2", "np", "shared-slice", (0, 1), _T8, rep=None)
+    no_prov[0].im_instance.status = Instance.RAY_STOP_REQUESTED
+    _check(cfgs, no_prov, gangs=[g2], launch={"tpu2": 2}, term=[], inf_g=0)
+
+
+def test_committed_pending_siblings_preferred_when_headgroup_running():
+    """A running headgroup (or unrelated CPU pool) in `existing_nodes` must not
+    disable `preferred_node_ids` for pending siblings of a committed multi-host
+    TPU replica, so an unrelated idle TPU replica still terminates."""
+    cfgs = {
+        "headgroup": _replica_node_type("headgroup", _C4, max_w=0),
+        "tpu": _tpu_config("tpu", max_workers=8),
+    }
+    head = _run_node("headgroup", "head-0", _C4, {})
+    head.im_instance.node_kind = NodeKind.HEAD
+    # Place the idle pending replica first so tie-breaking picks it unless
+    # preferred_node_ids steers TPU work onto the committed replica's siblings.
+    idle_rep = _pending_batch(
+        "tpu", "idle", 4, Instance.ALLOCATED, rep="rep-idle", lid="L-idle"
+    )
+    comm_h0 = _run_node(
+        "tpu",
+        "comm-0",
+        {"CPU": 4, "TPU": 4, "TPU-v6e-16-head": 1},
+        {_SLICE: "slice-comm", _WID: "0"},
+        used={"CPU": 4, "TPU": 4},
+        rep="rep-comm",
+        lid="L-comm",
+    )
+    comm_pend = _pending_batch(
+        "tpu", "comm-p", 3, Instance.ALLOCATED, rep="rep-comm", lid="L-comm"
+    )
+    current_instances = [head] + idle_rep + [comm_h0] + comm_pend
+    req = SchedulingRequest(
+        node_type_configs=cfgs,
+        current_instances=current_instances,
+        resource_requests=[
+            ResourceRequestByCount(
+                request=_mk_req(
+                    {"TPU-v6e-16-head": 1},
+                    label_selectors=[[(_WID, _IN, ["0"])]],
+                ),
+                count=1,
+            ),
+            ResourceRequestByCount(request=_mk_req({"CPU": 4, "TPU": 4}), count=1),
+            ResourceRequestByCount(request=_mk_req({"CPU": 1}), count=1),
+        ],
+        idle_timeout_s=10.0,
+        pending_idle_timeout_s=1.0,
+        disable_launch_config_check=True,
+        replica_view=_synthetic_replica_view(cfgs, current_instances),
+    )
+    sched = ResourceDemandScheduler(event_logger)
+    with patch("ray.autoscaler.v2.scheduler.time.monotonic", return_value=100.0):
+        sched.schedule(req)
+    with patch("ray.autoscaler.v2.scheduler.time.monotonic", return_value=200.0):
+        reply = sched.schedule(req)
+    assert sorted(t.instance_id for t in reply.to_terminate) == [
+        f"idle-{i}" for i in range(4)
+    ]
+    assert all(t.cause == TerminationRequest.Cause.IDLE for t in reply.to_terminate)
+
+
+def test_gcs_busy_host_marks_multihost_replica_committed_for_idle_siblings():
+    """A RAY_RUNNING host that is already busy in GCS (`total > avail`, empty
+    `sched_requests`) marks its multi-host replica committed so Tick 2+ tasks
+    pack onto its idle siblings instead of spilling onto an idle slice."""
+    cfgs = {"tpu_4x4": _tpu_config(max_workers=8)}
+    # Put the fully idle slice first so tie-breaking spills onto it unless the
+    # busy slice is recognized as committed.
+    idle_slice = _tpu_slice("idle", "slice-idle", idle_ms=60_000, rep="rep-idle")
+    busy_slice = _tpu_slice("busy", "slice-busy", idle_ms=60_000, rep="rep-busy")
+    busy_slice[0].ray_node.available_resources["CPU"] = 0.0
+    busy_slice[0].ray_node.available_resources["TPU"] = 0.0
+    busy_slice[0].ray_node.idle_duration_ms = 0
+    reply = _check(
+        cfgs,
+        idle_slice + busy_slice,
+        reqs=[_resource_request({"CPU": 4, "TPU": 4})],
+        idle_s=10.0,
+        launch={},
+        term=[f"idle-{i}" for i in range(4)],
+        inf_r=0,
+    )
+    assert all(t.cause == TerminationRequest.Cause.IDLE for t in reply.to_terminate)
+
+
+def test_non_provider_node_merging_into_provider_replica_preserves_draining_domain():
+    """When a non-provider running node merges into a provider replica sharing
+    its domain label, a RAY_STOPPING non-provider sibling must still mark the
+    merged replica draining without poisoning separate pure-provider replicas."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=12, res=_T8)
+    n_nonprov = _run_node(
+        "tpu4", "np-0", _T8, {_SLICE: "slice-mix", _WID: "0"}, rep=None
+    )
+    n_stopping = _run_node(
+        "tpu4", "np-1", _T8, {_SLICE: "slice-mix", _WID: "1"}, rep=None
+    )
+    n_stopping.im_instance.status = Instance.RAY_STOPPING
+    n_prov = _run_node(
+        "tpu4", "p-2", _T8, {_SLICE: "slice-mix", _WID: "2"}, rep="prov-mix"
+    )
+    insts = [n_nonprov, n_stopping, n_prov]
+
+    ctx = _mk_ctx(cfgs, insts)
+    draining_by_id = {n.im_instance_id: n.is_draining_replica for n in ctx.peek_nodes()}
+    assert draining_by_id == {"np-0": True, "p-2": True}
+
+    _check(
+        cfgs, insts, reqs=[_resource_request(_T8)], launch={"tpu4": 4}, term=[], inf_r=0
+    )
+
+    # Counter-case: an unrelated healthy pure-provider replica on the same slice
+    # label is not poisoned by the non-provider RAY_STOPPING sibling.
+    healthy_prov = _slice_hosts(
+        "tpu4", "hp", "slice-mix", (0, 1, 2, 3), _T8, rep="prov-ok"
+    )
+    ctx_ok = _mk_ctx(cfgs, [n_stopping] + healthy_prov)
+    assert all(not n.is_draining_replica for n in ctx_ok.peek_nodes())
+
+
+def test_to_terminate_outdated_node_does_not_absorb_pending_demand():
+    """An outdated node marked TO_TERMINATE must not absorb new pending demand;
+    the scheduler launches a fresh node instead."""
+    cfgs = {"cpu": _replica_node_type("cpu", _C4, max_w=4)}
+    cfgs["cpu"].launch_config_hash = "current-hash"
+    outdated = _run_node("cpu", "old-0", _C4, {}, idle_ms=0)
+    outdated.im_instance.launch_config_hash = "stale-hash"
+    reply = ResourceDemandScheduler(event_logger).schedule(
+        SchedulingRequest(
+            node_type_configs=cfgs,
+            current_instances=[outdated],
+            resource_requests=[_resource_request({"CPU": 1})],
+            disable_launch_config_check=False,
+        )
+    )
+    assert [t.instance_id for t in reply.to_terminate] == ["old-0"]
+    assert [(r.instance_type, r.count) for r in reply.to_launch] == [("cpu", 1)]
+
+
+def test_idle_running_node_preserved_when_only_queued_nodes_satisfy_min_workers():
+    """When min_worker_nodes=1 and only a QUEUED node exists alongside an idle
+    RAY_RUNNING node, the running node must not be idle-terminated."""
+    cfgs = {"cpu": _replica_node_type("cpu", _C4, min_w=1, max_w=4)}
+    running_idle = _run_node("cpu", "run-0", _C4, {}, idle_ms=60_000)
+    queued = _pending_node("cpu", "q-0", Instance.QUEUED)
+    reply = ResourceDemandScheduler(event_logger).schedule(
+        SchedulingRequest(
+            node_type_configs=cfgs,
+            current_instances=[running_idle, queued],
+            idle_timeout_s=10.0,
+            pending_idle_timeout_s=100.0,
+            disable_launch_config_check=True,
+        )
+    )
+    assert [t.instance_id for t in reply.to_terminate] == []
+
+
+def test_gcs_busy_host_protects_pending_siblings_past_pending_idle_timeout():
+    """Pending siblings of GCS-busy RAY_RUNNING hosts (with zero new
+    sched_requests) must not accumulate unneeded-pending timestamps that later
+    prematurely expire a newly arrived pending replica."""
+    cfgs = {"tpu": _tpu_config("tpu", max_workers=12)}
+    busy_a_h0 = _run_node(
+        "tpu",
+        "busy-a-0",
+        _T4,
+        {_SLICE: "slice-a", _WID: "0"},
+        used={"CPU": 4, "TPU": 4},
+        rep="rep-a",
+        lid="L-a",
+    )
+    busy_a_pend = _pending_batch(
+        "tpu", "busy-a-p", 3, Instance.ALLOCATED, rep="rep-a", lid="L-a"
+    )
+    busy_b_h0 = _run_node(
+        "tpu",
+        "busy-b-0",
+        _T4,
+        {_SLICE: "slice-b", _WID: "0"},
+        used={"CPU": 4, "TPU": 4},
+        rep="rep-b",
+        lid="L-b",
+    )
+    busy_b_pend = _pending_batch(
+        "tpu", "busy-b-p", 3, Instance.ALLOCATED, rep="rep-b", lid="L-b"
+    )
+    busy_only = [busy_a_h0] + busy_a_pend + [busy_b_h0] + busy_b_pend
+
+    sched = ResourceDemandScheduler(event_logger)
+    with patch("ray.autoscaler.v2.scheduler.time.monotonic", return_value=100.0):
+        rep1 = sched.schedule(
+            SchedulingRequest(
+                node_type_configs=cfgs,
+                current_instances=busy_only,
+                resource_requests=[],
+                idle_timeout_s=10.0,
+                pending_idle_timeout_s=50.0,
+                disable_launch_config_check=True,
+                replica_view=_synthetic_replica_view(cfgs, busy_only),
+            )
+        )
+    assert rep1.to_terminate == []
+
+    # At t=200.0, a brand-new idle pending replica arrives. It must not inherit
+    # stale t=100.0 timestamps from busy_a_pend / busy_b_pend and expire early.
+    fresh_rep = _pending_batch(
+        "tpu", "fresh", 4, Instance.ALLOCATED, rep="rep-fresh", lid="L-fresh"
+    )
+    all_insts = busy_only + fresh_rep
+    all_view = _synthetic_replica_view(cfgs, all_insts)
+    with patch("ray.autoscaler.v2.scheduler.time.monotonic", return_value=200.0):
+        rep2 = sched.schedule(
+            SchedulingRequest(
+                node_type_configs=cfgs,
+                current_instances=all_insts,
+                resource_requests=[],
+                idle_timeout_s=10.0,
+                pending_idle_timeout_s=50.0,
+                disable_launch_config_check=True,
+                replica_view=all_view,
+            )
+        )
+    assert rep2.to_terminate == []
+
+    # After pending_idle_timeout_s elapses from t=200.0, only fresh_rep expires.
+    with patch("ray.autoscaler.v2.scheduler.time.monotonic", return_value=260.0):
+        rep3 = sched.schedule(
+            SchedulingRequest(
+                node_type_configs=cfgs,
+                current_instances=all_insts,
+                resource_requests=[],
+                idle_timeout_s=10.0,
+                pending_idle_timeout_s=50.0,
+                disable_launch_config_check=True,
+                replica_view=all_view,
+            )
+        )
+    assert sorted(t.instance_id for t in rep3.to_terminate) == [
+        f"fresh-{i}" for i in range(4)
+    ]
+    assert all(t.cause == TerminationRequest.Cause.IDLE for t in rep3.to_terminate)
+
+
+def test_multihost_scheduling_request_fails_closed_without_replica_view():
+    """Passing multi-worker instances without a `replica_view` must fail closed."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    insts = _slice_hosts("tpu4", "s0", "slice-0", (0, 1, 2, 3), _T8, rep="rep-0")
+    with pytest.raises(ValueError, match="replica_view is required"):
+        ResourceDemandScheduler(event_logger).schedule(
+            SchedulingRequest(
+                node_type_configs=cfgs,
+                current_instances=insts,
+                disable_launch_config_check=True,
+                replica_view=None,
+            )
+        )
+
+
+def test_ray_stop_requested_strips_missing_head_resources_on_non_head_workers():
+    """Non-head `RAY_STOP_REQUESTED` workers must not synthesize `head_resources`
+    that were absent on their `ray_node`, avoiding false head collisions and
+    inflated cluster head counts."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8, head=_H16)
+    head_res = {**_T8, _H16: 1}
+    # 1) Mixed provider + non-provider slice: w0 (provider, head) + w1 (non-provider,
+    # RAY_STOP_REQUESTED without head) + w2, w3 (provider, ALLOCATED). Without
+    # stripping synthetic head resources from w1, can_merge_existing falsely detects a
+    # head collision, splits the slice, leaves w0 non-draining, and fails to launch.
+    w0 = _run_node("tpu4", "w0", head_res, {_SLICE: "slice-0", _WID: "0"}, rep="prov-0")
+    w1 = _run_node("tpu4", "w1", _T8, {_SLICE: "slice-0", _WID: "1"}, rep=None)
+    w1.im_instance.status = Instance.RAY_STOP_REQUESTED
+    w2_w3 = _pending_batch("tpu4", "a", 2, Instance.ALLOCATED, rep="prov-0")
+    _check(
+        cfgs,
+        [w0, w1] + w2_w3,
+        reqs=[_resource_request(_T8)],
+        launch={"tpu4": 4},
+        term=[],
+    )
+
+    # 2) Non-provider slice with 1 running head + 3 non-head RAY_STOP_REQUESTED
+    # workers must report only 1.0 head resource, not 4.0.
+    non_prov = [_run_node("tpu4", "np0", head_res, {_SLICE: "slice-1", _WID: "0"})]
+    for wid in (1, 2, 3):
+        worker = _run_node("tpu4", f"np{wid}", _T8, {_SLICE: "slice-1", _WID: str(wid)})
+        worker.im_instance.status = Instance.RAY_STOP_REQUESTED
+        non_prov.append(worker)
+    ctx = _mk_ctx(cfgs, non_prov)
+    assert ctx.get_cluster_resources()[_H16] == 1.0
+
+
+def test_single_host_max_workers_evicts_ray_stop_requested_before_booting():
+    """On single-host max_worker_nodes shrink, an already-stopping RAY_STOP_REQUESTED
+    node must be evicted ahead of a healthy booting ALLOCATED node regardless of order."""
+    cfgs = {"cpu": _replica_node_type("cpu", _C4, max_w=3)}
+    stopping = _run_node("cpu", "stop-0", _C4, {})
+    stopping.im_instance.status = Instance.RAY_STOP_REQUESTED
+    booting = _pending_node("cpu", "alloc-0", Instance.ALLOCATED)
+    busy = [_run_node("cpu", f"busy-{i}", _C4, {}, used=_C4) for i in range(2)]
+    for ordered in ([stopping, booting] + busy, [booting, stopping] + busy):
+        _check(
+            cfgs,
+            ordered,
+            launch={},
+            term=["stop-0"],
+            cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+        )
+
+
+def test_degraded_provider_replica_counts_missing_slots_toward_min_workers():
+    """A healthy non-leaving degraded provider replica (3/4 hosts) already satisfies
+    `min_worker_nodes=4` via its missing slot and must not launch a full extra replica."""
+    cfgs = _tpu_nt("tpu4", sz=4, mn=4, mx=8, res=_T8)
+    degraded = _slice_hosts("tpu4", "s0", "slice-0", (0, 1, 2), _T8, rep="prov-0")
+    _check(cfgs, degraded, launch={}, term=[])
+
+
+def test_missing_replica_slots_excludes_to_terminate_replica_from_min():
+    """When `max_num_nodes` marks incomplete provider replicas `TO_TERMINATE`,
+    subsequent `min_worker_nodes` idle accounting excludes their missing slots from
+    `missing_for_min` so one healthy replica stays to satisfy `min_worker_nodes=4`."""
+    cfgs = _tpu_nt("tpu4", sz=4, mn=4, mx=16, res=_T8)
+    healthy, degraded = [], []
+    for name in ("h1", "h2"):
+        healthy += _slice_hosts(
+            "tpu4",
+            name,
+            f"slice-{name}",
+            (0, 1, 2, 3),
+            _T8,
+            idle=60_000,
+            rep=f"prov-{name}",
+        )
+    for name in ("d1", "d2"):
+        degraded += _slice_hosts(
+            "tpu4", name, f"slice-{name}", (0, 1), _T8, idle=60_000, rep=f"prov-{name}"
+        )
+    rep = _sched(cfgs, healthy + degraded, max_nodes=8, idle_s=10.0)
+    idle_ids = sorted(
+        t.instance_id
+        for t in rep.to_terminate
+        if t.cause == TerminationRequest.Cause.IDLE
+    )
+    cap_ids = sorted(
+        t.instance_id
+        for t in rep.to_terminate
+        if t.cause == TerminationRequest.Cause.MAX_NUM_NODES
+    )
+    assert cap_ids == ["d1-0", "d1-1", "d2-0", "d2-1"]
+    assert idle_ids == ["h1-0", "h1-1", "h1-2", "h1-3"]
+
+
+def test_non_provider_slice_draining_domain_triggers_replacement_launch():
+    """A non-provider multi-host slice with an omitted `RAY_STOPPING` sibling is
+    marked draining via `draining_domains`, so new demand launches a fresh slice."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    live_siblings = _slice_hosts("tpu4", "s0", "slice-dying", (0, 1, 2), _T8, rep=None)
+    stopping = _run_node(
+        "tpu4", "s0-3", _T8, {_SLICE: "slice-dying", _WID: "3"}, rep=None
+    )
+    stopping.im_instance.status = Instance.RAY_STOPPING
+    _check(
+        cfgs,
+        live_siblings + [stopping],
+        reqs=[_resource_request(_T8)],
+        launch={"tpu4": 4},
+        term=[],
+        inf_r=0,
+    )
+
+
+def test_doomed_requested_batch_frees_capacity_for_same_tick_replacement():
+    """At `max_worker_nodes=8`, in-flight `REQUESTED` rows whose launch batch already
+    has a torn-down sibling are excluded from capacity so a replacement slice launches
+    in the same tick instead of failing as infeasible."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    healthy = _slice_hosts(
+        "tpu4", "h", "slice-h", (0, 1, 2, 3), _T8, used=_T8, rep="prov-h"
+    )
+    torn_down = _td_row("tpu4", "dead-0", lid="lid-doomed")
+    doomed_req = _pending_batch("tpu4", "req", 3, Instance.REQUESTED, lid="lid-doomed")
+    _check(
+        cfgs,
+        healthy + [torn_down] + doomed_req,
+        reqs=[_resource_request(_T8)],
+        launch={"tpu4": 4},
+        term=[],
+        inf_r=0,
+    )
+
+
+@pytest.mark.parametrize("dom_key", [None, _SLICE])
+def test_unlabeled_multi_replica_head_floor_prevents_synthetic_third_head(dom_key):
+    """When two unlabeled running heads share an `allow_multi_replica` bucket with
+    pending siblings from the same launch batch, open slots reserve full sibling space
+    for both heads instead of synthesizing a third head resource."""
+    head_res = {**_T8, _H16: 1}
+    cfgs = {
+        "tpu_u": _replica_node_type(
+            "tpu_u", head_res, size=4, max_w=12, dom=dom_key, wid=_WID, heads=(_H16,)
+        )
+    }
+    heads = [
+        _run_node("tpu_u", f"h-{i}", head_res, {}, lid="L-shared") for i in range(2)
+    ]
+    pending = _pending_batch("tpu_u", "p", 6, Instance.ALLOCATED, lid="L-shared")
+    ctx = _mk_ctx(cfgs, heads + pending, max_num_nodes=12)
+    assert ctx.get_cluster_resources()[_H16] == 2.0
+    _check(
+        cfgs,
+        heads + pending,
+        reqs=[_resource_request({_H16: 1}, count=3)],
+        max_nodes=12,
+        launch={"tpu_u": 4},
+        term=[],
+        inf_r=0,
+    )
+
+
+def test_distinct_provider_replicas_sharing_recycled_slice_stay_separate():
+    """Two distinct provider replicas with sub-replica pod counts sharing a recycled
+    slice label must stay separate replicas."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    p_a = _run_node("tpu4", "pa-0", _T8, {_SLICE: "shared", _WID: "0"}, rep="prov-a")
+    p_b = _run_node("tpu4", "pb-1", _T8, {_SLICE: "shared", _WID: "1"}, rep="prov-b")
+    ctx = _mk_ctx(cfgs, [p_a, p_b])
+    by_id = {n.im_instance_id: n.replica_id for n in ctx.peek_nodes()}
+    assert by_id["pa-0"] != by_id["pb-1"]
+
+
+def test_non_provider_and_provider_worker_index_collision_prevents_merge():
+    """A non-provider worker-0 and provider worker-0 sharing a slice label must not merge."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    np_0 = _run_node("tpu4", "np-0", _T8, {_SLICE: "shared", _WID: "0"}, rep=None)
+    p_0 = _run_node("tpu4", "p-0", _T8, {_SLICE: "shared", _WID: "0"}, rep="prov-0")
+    ctx = _mk_ctx(cfgs, [np_0, p_0])
+    by_id = {n.im_instance_id: n.replica_id for n in ctx.peek_nodes()}
+    assert by_id["np-0"] != by_id["p-0"]
+
+
+def test_non_provider_and_provider_head_collision_prevents_merge():
+    """A non-provider head and provider head sharing a slice label without worker-index
+    labels must stay separate replicas."""
+    head_res = {**_T8, _H16: 1}
+    cfgs = {
+        "tpu4": _replica_node_type(
+            "tpu4", head_res, size=4, max_w=8, dom=_SLICE, heads=(_H16,)
+        )
+    }
+    np_head = _run_node("tpu4", "np-h", head_res, {_SLICE: "shared"}, rep=None)
+    p_head = _run_node("tpu4", "p-h", head_res, {_SLICE: "shared"}, rep="prov-0")
+    ctx = _mk_ctx(cfgs, [np_head, p_head])
+    by_id = {n.im_instance_id: n.replica_id for n in ctx.peek_nodes()}
+    assert by_id["np-h"] != by_id["p-h"]
+
+
+def test_provider_replica_transient_overflow_assigns_all_replica_ids():
+    """Transient provider pod overflow (> workers_per_replica) assigns a replica ID
+    to every pod without dropping overflow pods."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    overflow = _pending_batch("tpu4", "ov", 5, Instance.ALLOCATED, rep="prov-ov")
+    ctx = _mk_ctx(cfgs, overflow)
+    assert all(n.replica_id is not None for n in ctx.peek_nodes())
+
+
+def test_all_stopping_provider_replica_occupies_full_size_against_max():
+    """An all-stopping provider replica still occupies its full replica size against
+    `max_worker_nodes`."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=4, res=_T8)
+    all_stop = _slice_hosts("tpu4", "st", "slice-st", (0, 1, 2, 3), _T8, rep="prov-st")
+    for inst in all_stop:
+        inst.im_instance.status = Instance.RAY_STOPPING
+    _check(cfgs, all_stop, reqs=[_resource_request(_T8)], launch={}, term=[], inf_r=1)
+
+
+def test_single_host_leaving_node_excluded_from_non_queued_min_guard():
+    """A single-host `RAY_STOP_REQUESTED` worker does not count toward non-queued
+    `min_worker_nodes`, protecting an idle running worker when only a queued one remains."""
+    cpu_cfg = {"cpu": _replica_node_type("cpu", _C4, min_w=1, max_w=4)}
+    leaving = _run_node("cpu", "sr-0", _C4, {}, idle_ms=0)
+    leaving.im_instance.status = Instance.RAY_STOP_REQUESTED
+    idle_run = _run_node("cpu", "run-0", _C4, {}, idle_ms=60_000)
+    queued = _pending_node("cpu", "q-0", Instance.QUEUED)
+    _check(
+        cpu_cfg, [leaving, idle_run, queued], idle_s=10.0, pending_idle_s=100.0, term=[]
+    )
+
+
+def test_cap_shrink_unlabeled_multi_replica_evicts_only_excess_idle_chunk():
+    """Lowering `max_worker_nodes` on an unlabeled multi-replica group evicts only the
+    excess idle replica chunk instead of every worker in the shared bucket."""
+    cfgs = {"lws": _replica_node_type("lws", _G4R, size=2, max_w=6)}
+    busy = [_run_node("lws", f"busy-{i}", _G4R, {}, used={"GPU": 4}) for i in range(4)]
+    idle = [_run_node("lws", f"idle-{i}", _G4R, {}, idle_ms=60_000) for i in range(4)]
+    _check(
+        cfgs,
+        busy + idle,
+        launch={},
+        term=["idle-0", "idle-1"],
+        cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+    # Odd unlabeled bucket (5 workers, cap=4): evicts only the 1 most-idle worker.
+    odd_cfgs = {"lws": _replica_node_type("lws", _G4R, size=2, max_w=4)}
+    odd_busy = [_run_node("lws", f"b-{i}", _G4R, {}, used={"GPU": 4}) for i in range(2)]
+    odd_idle = [
+        _run_node("lws", f"i-{i}", _G4R, {}, idle_ms=10_000 * (i + 1)) for i in range(3)
+    ]
+    _check(
+        odd_cfgs,
+        odd_busy + odd_idle,
+        launch={},
+        term=["i-2"],
+        cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+
+def test_cap_shrink_shared_domain_label_evicts_only_excess_idle_chunk():
+    """Lowering `max_worker_nodes` when multiple replicas share one non-unique domain
+    label evicts only one idle replica chunk and keeps busy replicas intact."""
+    dom = "topology.kubernetes.io/zone"
+    cfgs = {
+        "lws": _replica_node_type(
+            "lws", _G4R, size=2, max_w=6, dom=dom, labels={dom: "zone-a"}
+        )
+    }
+    busy = [
+        _run_node(
+            "lws", f"busy-{i}", _G4R, {dom: "zone-a"}, used={"GPU": 4}, lid=f"L{i // 2}"
+        )
+        for i in range(4)
+    ]
+    idle = [
+        _run_node(
+            "lws",
+            f"idle-{i}",
+            _G4R,
+            {dom: "zone-a"},
+            idle_ms=60_000,
+            lid=f"L{2 + i // 2}",
+        )
+        for i in range(4)
+    ]
+    _check(
+        cfgs,
+        busy + idle,
+        launch={},
+        term=["idle-0", "idle-1"],
+        cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+
+def test_running_node_preferred_over_pending_sibling_of_committed_replica():
+    """When a healthy running node of the same type can take new demand, scheduling
+    prefers it over pending siblings of another committed replica."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    s2_idle = _slice_hosts(
+        "tpu4", "s2", "slice-2", (0, 1, 2, 3), _T8, idle=60_000, rep="prov-2"
+    )
+    s1_busy = _slice_hosts("tpu4", "s1", "slice-1", (0, 1), _T8, used=_T8, rep="prov-1")
+    s1_pend = _pending_batch("tpu4", "s1p", 2, Instance.ALLOCATED, rep="prov-1")
+    # Demand lands on running s2 (protecting s2 from idle termination) rather than
+    # s1's pending ALLOCATED siblings because tpu4 has running candidates.
+    _check(
+        cfgs,
+        s2_idle + s1_busy + s1_pend,
+        reqs=[_resource_request(_T8)],
+        idle_s=10.0,
+        launch={},
+        term=[],
+    )
+
+
+def test_torn_down_batch_splits_doomed_requested_from_cloud_backed_siblings():
+    """When a launch batch is torn down, remaining `REQUESTED` rows are split off as
+    draining instead of attaching to a live replica alongside cloud-backed siblings."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    running = _slice_hosts("tpu4", "s0", "slice-0", (0,), _T8, rep=None, lid="L-td")
+    dead = _td_row("tpu4", "dead-0", lid="L-td")
+    alloc = _pending_node("tpu4", "alloc-1", Instance.ALLOCATED, lid="L-td")
+    doomed = _pending_batch("tpu4", "req", 2, Instance.REQUESTED, lid="L-td")
+    # Only 2 non-doomed hosts remain (s0-0 + alloc-1), so a 4-host STRICT_SPREAD gang
+    # cannot pack onto the 2 doomed REQUESTED rows and launches a fresh slice.
+    gang = GangResourceRequest(requests=_spread_reqs(_T8, 4, "pg-td"))
+    _check(
+        cfgs,
+        running + [dead, alloc] + doomed,
+        gangs=[gang],
+        launch={"tpu4": 4},
+        term=[],
+        inf_g=0,
+    )
+
+
+def test_booting_sibling_prefers_healthy_replica_over_draining_replica_sharing_lid():
+    """When two replicas share a `launch_request_id`, a booting sibling attaches to
+    the healthy open replica rather than a lexicographically earlier draining replica."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=12, res=_T8)
+    # slice-a is lexicographically first but draining (has a RAY_STOP_REQUESTED host).
+    draining = _slice_hosts("tpu4", "a", "slice-a", (0, 1), _T8, rep=None, lid="L-m")
+    stop_a = _run_node(
+        "tpu4", "a-2", _T8, {_SLICE: "slice-a", _WID: "2"}, rep=None, lid="L-m"
+    )
+    stop_a.im_instance.status = Instance.RAY_STOP_REQUESTED
+    # slice-b is healthy with 3 busy hosts and 1 open slot.
+    healthy = _slice_hosts(
+        "tpu4", "b", "slice-b", (0, 1, 2), _T8, used=_T8, rep=None, lid="L-m"
+    )
+    booting = _pending_node("tpu4", "p-0", Instance.ALLOCATED, lid="L-m")
+    # Attaching booting to healthy slice-b lets it absorb 1 TPU request without launch.
+    _check(
+        cfgs,
+        draining + [stop_a] + healthy + [booting],
+        reqs=[_resource_request(_T8)],
+        launch={},
+        term=[],
+        inf_r=0,
+    )
+
+
+def test_non_fillable_provider_replica_lid_marks_remaining_requested_doomed():
+    """If a provider replica is non-fillable (`RAY_STOP_REQUESTED`), remaining
+    unattached `REQUESTED` rows from the same launch batch are marked draining."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=12, res=_T8)
+    # Full provider replica prov-0 has 1 RAY_STOP_REQUESTED pod (non-fillable, not in
+    # view.torn_down_lids) and shares lid="L-nf" with 4 unattached REQUESTED rows.
+    prov_live = _slice_hosts(
+        "tpu4", "p0", "slice-0", (0, 1, 2), _T8, rep="prov-0", lid="L-nf"
+    )
+    prov_stop = _run_node(
+        "tpu4", "p0-3", _T8, {_SLICE: "slice-0", _WID: "3"}, rep="prov-0", lid="L-nf"
+    )
+    prov_stop.im_instance.status = Instance.RAY_STOP_REQUESTED
+    rem_req = _pending_batch("tpu4", "req", 4, Instance.REQUESTED, lid="L-nf")
+    # Remaining REQUESTED rows must be marked draining via non_fillable_reps rep_lids,
+    # so demand launches a fresh slice instead of scheduling onto them.
+    _check(
+        cfgs,
+        prov_live + [prov_stop] + rem_req,
+        reqs=[_resource_request(_T8)],
+        launch={"tpu4": 4},
+        term=[],
+        inf_r=0,
+    )
+
+
+def test_static_domain_label_in_node_config_not_overwritten_on_pending_nodes():
+    """A static `domain_label_key` value declared in `cfg.labels` must be preserved
+    on pending nodes instead of overwritten with synthetic replica IDs."""
+    dom = "topology.kubernetes.io/zone"
+    cfgs = {
+        "lws": _replica_node_type(
+            "lws", _G4R, size=2, max_w=4, dom=dom, labels={dom: "zone-a"}
+        )
+    }
+    pending = _pending_batch("lws", "p", 2, Instance.ALLOCATED)
+    req = _resource_request(_G4R, sel=[[(dom, _IN, ["zone-a"])]])
+    _check(cfgs, pending, reqs=[req], launch={}, term=[], inf_r=0)
+
+
+def test_doomed_requested_excluded_from_cluster_shape_triggers_min_worker_launch():
+    """Doomed `REQUESTED` rows from a torn-down batch are excluded from cluster shape
+    so `min_worker_nodes` launches a replacement slice in the same tick."""
+    cfgs = _tpu_nt("tpu4", sz=4, mn=4, mx=8, res=_T8)
+    dead = _td_row("tpu4", "dead-0", lid="L-min-td")
+    doomed = _pending_batch("tpu4", "req", 4, Instance.REQUESTED, lid="L-min-td")
+    _check(cfgs, [dead] + doomed, launch={"tpu4": 4}, term=[])
+
+
+def test_size_one_replica_suppresses_absent_runtime_labels_on_pending_nodes():
+    """For `workers_per_replica == 1` configs whose live running workers omit a runtime
+    replica label, pending and `TO_LAUNCH` nodes suppress that label instead of
+    advertising a phantom match."""
+    cfgs = {"t1": _replica_node_type("t1", _T8, size=1, max_w=2, dom=_SLICE, wid=_WID)}
+    running_no_lbl = _run_node("t1", "r-0", _T8, {}, used=_T8)
+    pending = _pending_node("t1", "p-0", Instance.ALLOCATED)
+    req = _resource_request(_T8, sel=[[(_WID, _IN, ["0"])]])
+    _check(cfgs, [running_no_lbl, pending], reqs=[req], launch={}, term=[], inf_r=1)
+
+
+def test_ippr_skips_to_terminate_and_draining_replica_nodes():
+    """IPPR must not resize up a draining multi-host replica or a `TO_TERMINATE` node."""
+    spec = _ippr_spec(min_cpu=4, max_cpu=8, min_mem=0, max_mem=0)
+    specs = IPPRSpecs(groups={"tpu4": spec, "cpu": spec})
+
+    # 1) Draining multi-host slice must not be upsized via IPPR; launch fresh slice.
+    tpu_cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T4)
+    live = _slice_hosts("tpu4", "s0", "slice-0", (0, 1, 2), _T4, rep="prov-0")
+    stop = _run_node("tpu4", "s0-3", _T4, {_SLICE: "slice-0", _WID: "3"}, rep="prov-0")
+    stop.im_instance.status = Instance.RAY_STOP_REQUESTED
+    tpu_statuses = {
+        inst.cloud_instance_id: IPPRStatus(
+            cloud_instance_id=inst.cloud_instance_id,
+            spec=spec,
+            current_cpu=4,
+            current_memory=0,
+            desired_cpu=4,
+            desired_memory=0,
+        )
+        for inst in live
+    }
+    rep = _check(
+        tpu_cfgs,
+        live + [stop],
+        reqs=[_resource_request({"CPU": 8})],
+        ippr=(specs, tpu_statuses),
+        launch={"tpu4": 4},
+        term=[],
+    )
+    assert rep.to_ippr == []
+
+    # 2) Node marked TO_TERMINATE by max_worker_nodes=0 must not be upsized via IPPR.
+    cpu_cfgs = {"cpu": _replica_node_type("cpu", _C4, max_w=0)}
+    capped = _run_node("cpu", "c-0", _C4, {})
+    cpu_status = {
+        capped.cloud_instance_id: IPPRStatus(
+            cloud_instance_id=capped.cloud_instance_id,
+            spec=spec,
+            current_cpu=4,
+            current_memory=0,
+            desired_cpu=4,
+            desired_memory=0,
+        )
+    }
+    rep_cpu = _check(
+        cpu_cfgs,
+        [capped],
+        reqs=[_resource_request({"CPU": 8})],
+        ippr=(specs, cpu_status),
+        launch={},
+        term=["c-0"],
+        inf_r=1,
+    )
+    assert rep_cpu.to_ippr == []
+
+
+def _pending_idle_two_ticks(cfgs, insts, *, term, cause=None, **kw):
+    sched = ResourceDemandScheduler(event_logger)
+    with patch("time.monotonic", return_value=100.0):
+        _check(cfgs, insts, sched=sched, pending_idle_s=10.0, launch={}, term=[], **kw)
+    with patch("time.monotonic", return_value=120.0):
+        _check(
+            cfgs,
+            insts,
+            sched=sched,
+            pending_idle_s=10.0,
+            launch={},
+            term=term,
+            cause=cause,
+            **kw,
+        )
+
+
+def test_idle_unit_sort_terminates_less_progressed_pending_replica_first():
+    """At equal pending-idle duration and `min_worker_nodes=4`, the `ALLOCATED` replica
+    is evicted before the more-progressed `RAY_INSTALLING` replica."""
+    cfgs = _tpu_nt("tpu4", sz=4, mn=4, mx=8, res=_T8)
+    installing = _pending_batch("tpu4", "a", 4, Instance.RAY_INSTALLING, rep="prov-a")
+    allocated = _pending_batch("tpu4", "b", 4, Instance.ALLOCATED, rep="prov-b")
+    _pending_idle_two_ticks(
+        cfgs,
+        installing + allocated,
+        term=["b-0", "b-1", "b-2", "b-3"],
+        cause=TerminationRequest.Cause.IDLE,
+    )
+
+
+def test_unlabeled_idle_bucket_sorts_by_idle_duration_and_protects_used_resources():
+    """An all-idle unlabeled bucket listed in interleaved order still terminates the
+    oldest-idle replica chunk first, and never splits when any member holds used resources."""
+    cfgs = {"lws": _replica_node_type("lws", _G4R, size=2, min_w=2, max_w=4)}
+    newer = [_run_node("lws", f"new-{i}", _G4R, {}, idle_ms=30_000) for i in range(2)]
+    older = [_run_node("lws", f"old-{i}", _G4R, {}, idle_ms=90_000) for i in range(2)]
+    _check(
+        cfgs,
+        [newer[0], older[0], newer[1], older[1]],
+        idle_s=10.0,
+        launch={},
+        term=["old-0", "old-1"],
+        cause=TerminationRequest.Cause.IDLE,
+    )
+    # Stale idle_duration_ms with non-zero used resources blocks splitting on entry so
+    # scheduling 1 request onto any member protects the entire unlabeled bucket.
+    no_min = {"lws": _replica_node_type("lws", _G4R, size=2, min_w=0, max_w=4)}
+    stale_busy = [
+        _run_node("lws", "busy-0", _G4R, {}, used={"GPU": 4}, idle_ms=90_000),
+        _run_node("lws", "idle-1", _G4R, {}, idle_ms=90_000),
+    ]
+    _check(
+        no_min,
+        stale_busy + older,
+        reqs=[_resource_request({"GPU": 4})],
+        idle_s=10.0,
+        launch={},
+        term=[],
+    )
+
+
+def test_provider_replica_inherits_launch_ids_from_replica_view():
+    """When a provider replica's live running hosts have no `launch_request_id` but
+    an omitted sibling recorded `lid` in `replica_view.rep_lids`, remaining `REQUESTED`
+    siblings attach to that provider replica."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    live = _slice_hosts("tpu4", "p0", "slice-0", (0, 1), _T8, rep="prov-0", lid="")
+    # Omitted RAY_STOPPED row on the same provider replica carries lid="L-view"
+    # shadowed by active p0-0 so prov-0 stays healthy while rep_lids records "L-view".
+    shadowed = _status_row(
+        "tpu4",
+        "old-0",
+        Instance.RAY_STOPPED,
+        rep="prov-0",
+        lid="L-view",
+        cid=live[0].cloud_instance_id,
+    )
+    req_rows = _pending_batch("tpu4", "r", 2, Instance.REQUESTED, lid="L-view")
+    ctx = _mk_ctx(cfgs, live + [shadowed] + req_rows)
+    by_id = {n.im_instance_id: n.replica_id for n in ctx.peek_nodes()}
+    assert by_id["r-0"] == by_id["p0-0"]
+    assert by_id["r-1"] == by_id["p0-0"]
+
+
+def _unattributed_workers(
+    shared_domain, prefix, n, status=Instance.RAY_RUNNING, used=None, idle=0
+):
+    zone = "topology.kubernetes.io/zone"
+    lbl = {zone: "zone-a"} if shared_domain else {}
+    out = [
+        _run_node("lws", f"{prefix}-{i}", _G4R, dict(lbl), used=used, idle_ms=idle)
+        for i in range(n)
+    ]
+    for inst in out:
+        inst.im_instance.status = status
+    return out
+
+
+def _unattributed_bucket(shared_domain, status):
+    """4 busy and 2 idle healthy workers, plus one replica-size chunk in `status`."""
+    busy = _unattributed_workers(shared_domain, "busy", 4, used={"GPU": 4})
+    idle = _unattributed_workers(shared_domain, "idle", 2, idle=5_000)
+    leaving = _unattributed_workers(shared_domain, "stop", 2, status, idle=60_000)
+    return busy, idle, leaving
+
+
+def _unattributed_cfgs(shared_domain, max_w=16):
+    zone = "topology.kubernetes.io/zone"
+    kw = {"dom": zone, "labels": {zone: "zone-a"}} if shared_domain else {}
+    return {"lws": _replica_node_type("lws", _G4R, size=2, max_w=max_w, **kw)}
+
+
+@pytest.mark.parametrize(
+    "shared_domain,status",
+    [
+        (False, Instance.RAY_STOP_REQUESTED),
+        (True, Instance.RAY_STOP_REQUESTED),
+        (True, Instance.RAY_STOPPING),
+        (True, Instance.TERMINATING),
+    ],
+)
+def test_stopping_chunk_does_not_drain_rest_of_unattributed_bucket(
+    shared_domain, status
+):
+    """While one replica-size chunk of an unlabeled or shared-domain bucket leaves,
+    the remaining idle workers of that bucket still take new demand."""
+    busy, idle, leaving = _unattributed_bucket(shared_domain, status)
+    _check(
+        _unattributed_cfgs(shared_domain, 16),
+        busy + idle + leaving,
+        reqs=[_resource_request({"GPU": 4})],
+        launch={},
+        term=[],
+        inf_r=0,
+    )
+
+
+@pytest.mark.parametrize("shared_domain", [False, True])
+def test_cap_shrink_while_chunk_stops_keeps_busy_workers(shared_domain):
+    """A `max_worker_nodes` shrink that arrives while one chunk is stopping evicts the
+    booting replica before any busy worker of the same bucket."""
+    busy, _, leaving = _unattributed_bucket(shared_domain, Instance.RAY_STOP_REQUESTED)
+    booting = _pending_batch("lws", "boot", 2, Instance.ALLOCATED)
+    _check(
+        _unattributed_cfgs(shared_domain, 4),
+        busy + leaving + booting,
+        launch={},
+        term=["boot-0", "boot-1", "stop-0", "stop-1"],
+        cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+
+def test_cap_shrink_keeps_overflowing_provider_replica_whole():
+    """A provider replica reporting more pods than `workers_per_replica` is never
+    split by a `max_worker_nodes` shrink: the idle provider replica leaves whole."""
+    cfgs = _tpu_nt("tpu4", sz=4, mx=8, res=_T8)
+    busy = [
+        _run_node(
+            "tpu4",
+            f"a-{w}",
+            _T8,
+            {_SLICE: "slice-a", _WID: str(w % 4)},
+            used={"TPU": 4},
+            rep="prov-a",
+        )
+        for w in range(5)
+    ]
+    idle = _slice_hosts(
+        "tpu4", "b", "slice-b", (0, 1, 2, 3), _T8, idle=60_000, rep="prov-b"
+    )
+    _check(
+        cfgs,
+        busy + idle,
+        launch={},
+        term=["b-0", "b-1", "b-2", "b-3"],
+        cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+
+def test_pending_idle_holds_allocated_worker_while_a_launch_is_in_flight():
+    """An unattached `ALLOCATED` worker is not pending-idle terminated while another
+    launch of the same type is still `REQUESTED`."""
+    cfgs = {"lws": _replica_node_type("lws", _G4R, size=2, max_w=4)}
+    insts = [
+        _pending_node("lws", "a-0", Instance.ALLOCATED, lid="L0"),
+        _pending_node("lws", "r-0", Instance.REQUESTED, lid="L1"),
+    ]
+    _pending_idle_two_ticks(cfgs, insts, term=[])
+
+
+def test_idle_holds_running_worker_while_launch_sibling_is_queued_for_retry():
+    """A running idle worker is kept while the sibling of its launch is `QUEUED`
+    again for a retry and still carries the shared `launch_request_id`."""
+    cfgs = {"lws": _replica_node_type("lws", _G4R, size=2, max_w=4)}
+    running = _run_node("lws", "run-0", _G4R, {}, idle_ms=61_000, lid="L0")
+    retried = _pending_node("lws", "q-0", Instance.QUEUED, lid="L0")
+    _check(
+        cfgs, [running, retried], idle_s=10.0, pending_idle_s=10.0, launch={}, term=[]
+    )
+
+
+def test_pending_idle_keeps_ragged_unattributed_pool_when_domain_key_is_set():
+    """With a domain label key, three unattributed `ALLOCATED` workers of a size-2 type
+    stay one unit, so `min_worker_nodes=2` keeps all of them."""
+    cfgs = {
+        "lws": _replica_node_type("lws", _G4R, size=2, min_w=2, max_w=4, dom=_SLICE)
+    }
+    _pending_idle_two_ticks(
+        cfgs, _pending_batch("lws", "a", 3, Instance.ALLOCATED), term=[]
+    )
+
+
+def test_idle_keeps_unlabeled_running_orphan_with_booting_pair_when_domain_key_is_set():
+    """With a domain label key, an unlabeled running worker and an unattached booting
+    pair stay one unit, so `min_worker_nodes=2` keeps all three."""
+    cfgs = {
+        "lws": _replica_node_type("lws", _G4R, size=2, min_w=2, max_w=8, dom=_SLICE)
+    }
+    insts = [
+        _run_node("lws", "run-0", _G4R, {}, idle_ms=61_000, lid="L2"),
+        _pending_node("lws", "b-0", Instance.RAY_INSTALLING, lid="L1"),
+        _pending_node("lws", "b-1", Instance.ALLOCATED, lid="L1"),
+    ]
+    _pending_idle_two_ticks(cfgs, insts, term=[], idle_s=10.0)
+
+
+def test_pending_idle_terminates_launch_paired_booting_replica_whole():
+    """Two booting replicas paired by `launch_request_id`, each with one
+    `RAY_INSTALLING` and one `ALLOCATED` worker: `min_worker_nodes=2` keeps one launch
+    pair whole and terminates the other whole."""
+    cfgs = {"lws": _replica_node_type("lws", _G4R, size=2, min_w=2, max_w=4)}
+    insts = [
+        _pending_node("lws", "a-0", Instance.RAY_INSTALLING, lid="L0"),
+        _pending_node("lws", "a-1", Instance.ALLOCATED, lid="L0"),
+        _pending_node("lws", "b-0", Instance.RAY_INSTALLING, lid="L1"),
+        _pending_node("lws", "b-1", Instance.ALLOCATED, lid="L1"),
+    ]
+    _pending_idle_two_ticks(
+        cfgs, insts, term=["a-0", "a-1"], cause=TerminationRequest.Cause.IDLE
+    )
+
+
+def test_pending_idle_keeps_whole_launch_pair_over_leftover_worker():
+    """A leftover `ALLOCATED` worker of one launch and a whole `ALLOCATED` pair of
+    another: `min_worker_nodes=2` keeps the whole pair and terminates the leftover."""
+    cfgs = {"lws": _replica_node_type("lws", _G4R, size=2, min_w=2, max_w=4)}
+    insts = [
+        _pending_node("lws", "a-0", Instance.ALLOCATED, lid="L0"),
+        _pending_node("lws", "b-0", Instance.ALLOCATED, lid="L1"),
+        _pending_node("lws", "b-1", Instance.ALLOCATED, lid="L1"),
+    ]
+    _pending_idle_two_ticks(
+        cfgs, insts, term=["a-0"], cause=TerminationRequest.Cause.IDLE
+    )
+
+
+@pytest.mark.parametrize("shared_domain", [False, True])
+def test_unevenly_draining_chunk_does_not_drain_rest_of_bucket(shared_domain):
+    """One worker of a stopped chunk is still `RAY_STOP_REQUESTED` while its sibling
+    is already `RAY_STOPPING`: the idle workers of the bucket still take new demand."""
+    busy = _unattributed_workers(shared_domain, "busy", 4, used={"GPU": 4})
+    idle = _unattributed_workers(shared_domain, "idle", 2, idle=5_000)
+    stop_requested = _unattributed_workers(
+        shared_domain, "sr", 1, Instance.RAY_STOP_REQUESTED
+    )
+    stopping = _unattributed_workers(shared_domain, "st", 1, Instance.RAY_STOPPING)
+    _check(
+        _unattributed_cfgs(shared_domain),
+        busy + idle + stop_requested + stopping,
+        reqs=[_resource_request({"GPU": 4})],
+        launch={},
+        term=[],
+        inf_r=0,
+    )
+
+
+@pytest.mark.parametrize(
+    "shared_domain,status",
+    [
+        (False, Instance.RAY_STOP_REQUESTED),
+        (True, Instance.RAY_STOP_REQUESTED),
+        (True, Instance.RAY_STOPPING),
+        (True, Instance.TERMINATING),
+    ],
+)
+def test_survivors_of_one_replica_size_still_take_demand(shared_domain, status):
+    """A bucket reduced to exactly one replica's worth of healthy workers still takes
+    new demand while the stopped chunk leaves."""
+    idle = _unattributed_workers(shared_domain, "idle", 2, idle=5_000)
+    leaving = _unattributed_workers(shared_domain, "gone", 2, status)
+    _check(
+        _unattributed_cfgs(shared_domain),
+        idle + leaving,
+        reqs=[_resource_request({"GPU": 4})],
+        launch={},
+        term=[],
+        inf_r=0,
+    )
+
+
+@pytest.mark.parametrize("shared_domain", [False, True])
+def test_stop_requested_workers_are_not_capacity_for_new_demand(shared_domain):
+    """Workers being stopped do not absorb a new request: with every healthy worker
+    busy, the request launches a replica."""
+    busy = _unattributed_workers(shared_domain, "busy", 4, used={"GPU": 4})
+    stop_requested = _unattributed_workers(
+        shared_domain, "sr", 2, Instance.RAY_STOP_REQUESTED
+    )
+    _check(
+        _unattributed_cfgs(shared_domain),
+        busy + stop_requested,
+        reqs=[_resource_request({"GPU": 4})],
+        launch={"lws": 2},
+        term=[],
+        inf_r=0,
+    )
+
+
+def test_cap_shrink_keeps_busy_leftover_worker_while_chunk_stops():
+    """One busy worker is left of its replica while a whole chunk of the same
+    unlabeled bucket is stopping: a `max_worker_nodes` shrink evicts the booting
+    pair, not the busy worker."""
+    busy = _unattributed_workers(False, "busy", 1, used={"GPU": 4})
+    stop_requested = _unattributed_workers(False, "sr", 2, Instance.RAY_STOP_REQUESTED)
+    booting = _pending_batch("lws", "boot", 2, Instance.ALLOCATED)
+    _check(
+        _unattributed_cfgs(False, max_w=2),
+        busy + stop_requested + booting,
+        launch={},
+        term=["boot-0", "boot-1", "sr-0", "sr-1"],
+        cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
     )
 
 

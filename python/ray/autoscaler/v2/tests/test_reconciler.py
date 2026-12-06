@@ -11,7 +11,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from ray._common.utils import binary_to_hex
-from ray.autoscaler.v2.instance_manager.config import InstanceReconcileConfig, Provider
+from ray.autoscaler.v2.instance_manager.config import (
+    InstanceReconcileConfig,
+    NodeTypeConfig,
+    Provider,
+)
 from ray.autoscaler.v2.instance_manager.instance_manager import InstanceManager
 from ray.autoscaler.v2.instance_manager.instance_storage import InstanceStorage
 from ray.autoscaler.v2.instance_manager.node_provider import (  # noqa
@@ -2556,12 +2560,12 @@ class TestReconciler:
             autoscaling_config=MockAutoscalingConfig(
                 configs={
                     "node_type_configs": {
-                        "type-1": {
-                            "name": "type-1",
-                            "resources": {"CPU": 1},
-                            "min_worker_nodes": 0,
-                            "max_worker_nodes": 0,
-                        }
+                        "type-1": NodeTypeConfig(
+                            name="type-1",
+                            resources={"CPU": 1},
+                            min_worker_nodes=0,
+                            max_worker_nodes=0,
+                        )
                     },
                 }
             ),
@@ -2639,12 +2643,12 @@ class TestReconciler:
             autoscaling_config=MockAutoscalingConfig(
                 configs={
                     "node_type_configs": {
-                        "type-1": {
-                            "name": "type-1",
-                            "resources": {"CPU": 1},
-                            "min_worker_nodes": 0,
-                            "max_worker_nodes": 0,
-                        }
+                        "type-1": NodeTypeConfig(
+                            name="type-1",
+                            resources={"CPU": 1},
+                            min_worker_nodes=0,
+                            max_worker_nodes=0,
+                        )
                     },
                 }
             ),
@@ -2726,12 +2730,12 @@ class TestReconciler:
             autoscaling_config=MockAutoscalingConfig(
                 configs={
                     "node_type_configs": {
-                        "type-1": {
-                            "name": "type-1",
-                            "resources": {"CPU": 1},
-                            "min_worker_nodes": 0,
-                            "max_worker_nodes": 0,
-                        }
+                        "type-1": NodeTypeConfig(
+                            name="type-1",
+                            resources={"CPU": 1},
+                            min_worker_nodes=0,
+                            max_worker_nodes=0,
+                        )
                     },
                 }
             ),
@@ -2744,7 +2748,7 @@ class TestReconciler:
 
     @staticmethod
     def test_terminate_ray_stopping_and_stale_stop_error(setup):
-        """TG8: TerminationRequest for a RAY_STOPPING row is skipped cleanly, and
+        """TerminationRequest for a RAY_STOPPING row is skipped cleanly, and
         a RayStopError whose ray node already vanished from GCS does not assert."""
         instance_manager, instance_storage, _, cloud_resource_monitor = setup
         TestReconciler._add_instances(
@@ -2809,6 +2813,76 @@ class TestReconciler:
         instances, _ = instance_storage.get_instances()
         assert instances["i-stopping"].status == Instance.RAY_STOPPING
         assert instances["i-vanished-stop"].status == Instance.TERMINATING
+
+    @staticmethod
+    def test_step_next_reuses_im_state(setup):
+        instance_manager, instance_storage, _, cloud_resource_monitor = setup
+        TestReconciler._add_instances(
+            instance_storage,
+            [
+                create_instance(
+                    "head",
+                    status=Instance.RAY_RUNNING,
+                    node_kind=NodeKind.HEAD,
+                    cloud_instance_id="c-head",
+                    ray_node_id=binary_to_hex(b"r-head"),
+                ),
+            ],
+        )
+        cloud_instances = {
+            "c-head": CloudInstance("c-head", "head", NodeKind.HEAD, True),
+        }
+        orig_get_im = Reconciler._get_im_instances
+        orig_head_check = Reconciler._is_head_node_running
+        orig_scale = Reconciler._scale_cluster
+        reads = []
+        reads_at_head_check = []
+        reads_after_scale = []
+
+        def tracked_get_im(im):
+            reads.append(1)
+            return orig_get_im(im)
+
+        def tracked_head_check(*args, **kwargs):
+            try:
+                return orig_head_check(*args, **kwargs)
+            finally:
+                reads_at_head_check.append(len(reads))
+
+        def tracked_scale(*args, **kwargs):
+            try:
+                return orig_scale(*args, **kwargs)
+            finally:
+                reads_after_scale.append(len(reads))
+
+        with mock.patch.object(
+            Reconciler, "_get_im_instances", side_effect=tracked_get_im
+        ), mock.patch.object(
+            Reconciler, "_is_head_node_running", side_effect=tracked_head_check
+        ), mock.patch.object(
+            Reconciler, "_scale_cluster", side_effect=tracked_scale
+        ):
+            Reconciler._step_next(
+                autoscaling_state=AutoscalingState(),
+                instance_manager=instance_manager,
+                scheduler=MockScheduler(),
+                cloud_provider=MagicMock(),
+                cloud_resource_monitor=cloud_resource_monitor,
+                ray_cluster_resource_state=ClusterResourceState(
+                    node_states=[
+                        NodeState(
+                            node_id=b"r-head",
+                            status=NodeStatus.RUNNING,
+                            instance_id="c-head",
+                        )
+                    ]
+                ),
+                non_terminated_cloud_instances=cloud_instances,
+                autoscaling_config=MockAutoscalingConfig(),
+            )
+        # Head check, reconcile step context, and _scale_cluster reuse the same snapshot.
+        assert len(reads_at_head_check) == 1
+        assert reads_after_scale == reads_at_head_check
 
 
 if __name__ == "__main__":
