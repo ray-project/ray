@@ -3651,9 +3651,16 @@ class Dataset:
                 correspond to ``*other`` in order. If ``None``, defaults
                 to equal weight per dataset. Weights are normalized
                 internally so they don't need to sum to 1.
+                For deficit comparisons, Python and NumPy floating-point
+                weights use the decimal string representations of their
+                original scalar types.
             stopping_condition: Controls when the pipeline terminates.
                 See :class:`~ray.data.MixStoppingCondition` for options.
                 Defaults to ``STOP_ON_LONGEST_DROP``.
+                With ``STOP_ON_SHORTEST``, output waits until every input
+                has produced at least one row. If any input finishes without
+                producing rows, the result is empty and retains an available
+                input schema, even if that input produces no blocks.
 
         Returns:
             A new dataset whose rows are interleaved from the input datasets
