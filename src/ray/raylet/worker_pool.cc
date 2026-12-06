@@ -1589,8 +1589,10 @@ void WorkerPool::PrestartWorkers(const LeaseSpecification &lease_spec,
   }
 
   auto &state = GetStateForLanguage(lease_spec.GetLanguage());
-  // The number of available workers that can be used for this lease spec.
-  int num_usable_workers = state.idle.size();
+  // The number of available workers that can be used for this lease spec, including
+  // prestarts whose runtime env is still being created.
+  int64_t num_usable_workers =
+      static_cast<int64_t>(state.idle.size()) + state.num_prestarts_pending_runtime_env;
   for (auto &entry : state.worker_processes) {
     num_usable_workers += entry.second.is_pending_registration ? 1 : 0;
   }
@@ -1620,7 +1622,9 @@ void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
       continue;
     }
 
-    // Prestart worker with runtime env.
+    // Prestart worker with runtime env. Count it until the agent replies, so that
+    // PrestartWorkers doesn't prestart it again for the next lease request.
+    GetStateForLanguage(lease_spec.GetLanguage()).num_prestarts_pending_runtime_env++;
     GetOrCreateRuntimeEnv(
         lease_spec.SerializedRuntimeEnv(),
         lease_spec.RuntimeEnvConfig(),
@@ -1628,6 +1632,8 @@ void WorkerPool::PrestartWorkersInternal(const LeaseSpecification &lease_spec,
         [this, lease_spec = lease_spec](bool successful,
                                         const std::string &serialized_runtime_env_context,
                                         const std::string &setup_error_message) {
+          GetStateForLanguage(lease_spec.GetLanguage())
+              .num_prestarts_pending_runtime_env--;
           if (!successful) {
             RAY_LOG(ERROR) << "Fails to create or get runtime env "
                            << setup_error_message;

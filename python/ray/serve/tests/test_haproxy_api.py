@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import socketserver
 import stat
 import subprocess
@@ -59,7 +60,7 @@ from ray.serve._private.routing_config import (
     RoutingConfigSnapshot,
     RoutingConfigVersion,
 )
-from ray.serve.config import HTTPOptions
+from ray.serve.config import HTTPOptions, gRPCOptions
 from ray.serve.context import _get_global_client
 from ray.serve.schema import ServeDeploySchema, Target, TargetGroup
 
@@ -540,6 +541,124 @@ def test_generate_config_close_spread_time(haproxy_api_cleanup):
 
         assert "close-spread-time 60s" in generate_config(60)
         assert "close-spread-time" not in generate_config(None)
+
+
+_GRPC_SERVICER = (
+    "ray.serve.generated.serve_pb2_grpc.add_UserDefinedServiceServicer_to_server"
+)
+
+
+def _grpc_frontend_section(cfg: str) -> str:
+    """The `frontend grpc_frontend` block: its header up to the next section."""
+    lines = cfg.split("frontend grpc_frontend\n", 1)[1].splitlines()
+    end = next(
+        (i for i, line in enumerate(lines) if line and not line[0].isspace()),
+        len(lines),
+    )
+    return "\n".join(lines[:end])
+
+
+@pytest.mark.parametrize("client_fin_ms", [100, 0])
+def test_generate_config_grpc_timeout_client_fin(client_fin_ms):
+    """`timeout client-fin` is rendered in the gRPC frontend only, and omitted at 0."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        config_file_path = os.path.join(temp_dir, "haproxy.cfg")
+        config_stub = HAProxyConfig(
+            socket_path=os.path.join(temp_dir, "admin.sock"),
+            grpc_timeout_client_fin_ms=client_fin_ms,
+            http_options=HTTPOptions(host="0.0.0.0", port=8000),
+            grpc_options=gRPCOptions(
+                port=9000, grpc_servicer_functions=[_GRPC_SERVICER]
+            ),
+            has_received_routes=True,
+            has_received_servers=True,
+        )
+        with mock.patch(
+            "ray.serve._private.constants.RAY_SERVE_HAPROXY_CONFIG_FILE_LOC",
+            config_file_path,
+        ):
+            api = HAProxyApi(
+                cfg=config_stub, backend_configs={}, config_file_path=config_file_path
+            )
+            api._generate_config_file_internal()
+        with open(config_file_path, "r") as f:
+            cfg = f.read()
+
+    if client_fin_ms:
+        assert f"timeout client-fin {client_fin_ms}ms" in _grpc_frontend_section(cfg)
+        assert cfg.count("timeout client-fin") == 1
+    else:
+        assert "timeout client-fin" not in cfg
+
+
+_H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+_H2_SETTINGS = 0x4
+_H2_GOAWAY = 0x7
+_H2_FLAG_ACK = 0x1
+
+
+def _h2_empty_frame(frame_type: int, flags: int = 0) -> bytes:
+    return bytes([0, 0, 0, frame_type, flags, 0, 0, 0, 0])
+
+
+def _h2_frames(data: bytes) -> list:
+    """(type, flags) of the complete HTTP/2 frames in data."""
+    frames, i = [], 0
+    while i + 9 <= len(data):
+        length = int.from_bytes(data[i : i + 3], "big")
+        frames.append((data[i + 3], data[i + 4]))
+        i += 9 + length
+    return frames
+
+
+def _read_until_closed(sock: socket.socket, timeout_s: float) -> bytes:
+    """Read until the peer closes, acking its SETTINGS like a real client
+    (HAProxy keeps the connection open until then). Raises socket.timeout if
+    it stays open."""
+    sock.settimeout(timeout_s)
+    data, acked = b"", False
+    while chunk := sock.recv(65536):
+        data += chunk
+        if not acked and (_H2_SETTINGS, 0) in _h2_frames(data):
+            sock.sendall(_h2_empty_frame(_H2_SETTINGS, _H2_FLAG_ACK))
+            acked = True
+    return data
+
+
+@pytest.mark.asyncio
+async def test_grpc_goaway_connection_closed_after_reload(haproxy_api_cleanup):
+    """A gRPC connection the old worker accepted, but first reads while
+    soft-stopping, gets GOAWAY and must then be closed. grpcio >= 1.83 never
+    sends a pending call on such a connection, so left open it hangs."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        grpc_port = find_free_port()
+        config = HAProxyConfig(
+            http_options=HTTPOptions(host="127.0.0.1", port=find_free_port()),
+            grpc_options=gRPCOptions(
+                port=grpc_port, grpc_servicer_functions=[_GRPC_SERVICER]
+            ),
+            stats_port=find_free_port(),
+            socket_path=os.path.join(temp_dir, "admin.sock"),
+        )
+        api = HAProxyApi(
+            cfg=config,
+            backend_configs={},
+            config_file_path=os.path.join(temp_dir, "haproxy.cfg"),
+        )
+        haproxy_api_cleanup(api)
+        await api.start()
+
+        # Accepted by the current worker; it sees no bytes until it soft-stops.
+        sock = socket.create_connection(("127.0.0.1", grpc_port))
+        try:
+            await asyncio.sleep(0.2)
+            await api._graceful_reload()
+            sock.sendall(_H2_PREFACE + _h2_empty_frame(_H2_SETTINGS))
+            received = await asyncio.to_thread(_read_until_closed, sock, 5)
+        finally:
+            sock.close()
+
+        assert _H2_GOAWAY in [frame_type for frame_type, _ in _h2_frames(received)]
 
 
 def test_generate_backends_in_order(haproxy_api_cleanup):

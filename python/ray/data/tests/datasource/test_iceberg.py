@@ -1,8 +1,10 @@
 import json
+import math
 import os
 import random
 import sys
 import threading
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Dict, Generator, List, Tuple, Type
@@ -10,6 +12,7 @@ from typing import Any, Dict, Generator, List, Tuple, Type
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pyiceberg import (
     catalog as pyi_catalog,
@@ -30,11 +33,13 @@ from ray.data import read_iceberg
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.iceberg_datasource import (
     IcebergDatasource,
-    _estimate_inmemory_file_size,
     _get_read_task,
 )
 from ray.data._internal.datasource.parquet_datasource import (
     PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT,
+)
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    _estimate_inmemory_file_size,
 )
 from ray.data._internal.logical.operators import Filter, Project, Read
 from ray.data._internal.logical.optimizers import LogicalOptimizer
@@ -42,6 +47,7 @@ from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.expressions import col
 from ray.data.tests.test_util import (
@@ -344,13 +350,18 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
     poisoned = pa.table(
         {"value": [1, 2], "evil": ArrowPythonObjectArray.from_objects([Exploit()] * 2)}
     )
+    # pyiceberg reads data files with pyarrow. Mimic that by reading a real
+    # parquet file inside the scan so the pickled-object type is rebuilt during
+    # the read, where it is refused.
+    path = tmp_path / "data.parquet"
+    pq.write_table(poisoned, path)
 
     class FakeArrowScan:
         def __init__(self, **kwargs):
             pass
 
         def to_table(self, tasks):
-            return poisoned
+            return pq.read_table(path)
 
     monkeypatch.setattr(pyi_pa_io, "ArrowScan", FakeArrowScan)
 
@@ -360,19 +371,21 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
         )
     )
 
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(
-            _get_read_task(
-                tasks=("file-1",),
-                table_io=object(),
-                table_metadata=object(),
-                row_filter=object(),
-                case_sensitive=True,
-                limit=None,
-                schema=schema,
-                read_file_tasks_sequentially=False,
-            )
+    def read():
+        return _get_read_task(
+            tasks=("file-1",),
+            table_io=object(),
+            table_metadata=object(),
+            row_filter=object(),
+            case_sensitive=True,
+            limit=None,
+            schema=schema,
+            read_file_tasks_sequentially=False,
         )
+
+    # Run the read function the way the read operator does: under the guard.
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        list(guard_iterator(read))
 
     assert not marker.exists(), "pickle.load executed attacker code"
 
@@ -1385,22 +1398,14 @@ def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
     Iceberg's expression language has no arithmetic, so ``col_a * 2 <= 100``
     has no equivalent to push. What must not happen is the predicate being
     dropped: whatever the scanner declines to take has to come back as a
-    ``Filter``, or the read returns rows the user filtered out.
-
-    Not a parity test: V1 has no residual mechanism at all, so it raises on the
-    whole query rather than filtering above the read. Pinned here so that the
-    difference is deliberate and so V1's behaviour cannot change unnoticed.
+    ``Filter``, or the read returns rows the user filtered out. V1 never receives
+    arithmetic, so both readers keep it as a ``Filter``.
     """
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
         catalog_kwargs=_CATALOG_KWARGS.copy(),
     )
     filtered_ds = ds.filter(expr=(col("col_c") >= 3) & (col("col_a") * 2 <= 100))
-
-    if not both_iceberg_readers:
-        with pytest.raises(ValueError, match="Arithmetic operations"):
-            filtered_ds.to_pandas()
-        return
 
     result = filtered_ds.to_pandas()
 
@@ -3402,23 +3407,6 @@ def test_read_orc_data_files(both_iceberg_readers, tmp_path):
     catalog.drop_table(identifier)
 
 
-def _optimized_count_plan(ds):
-    """The plan ``Dataset.count()`` executes, without executing it.
-
-    ``Dataset.count()`` builds this internally and never exposes it, so tests
-    reconstruct it to assert on the optimizer's output.
-    """
-    from ray.data._internal.logical.interfaces import LogicalPlan
-    from ray.data._internal.logical.operators.count_operator import Count
-
-    count_op = Count(
-        input_dependencies=[
-            Project(exprs=[], input_dependencies=[ds._logical_plan.dag])
-        ]
-    )
-    return LogicalOptimizer().optimize(LogicalPlan(count_op, ds.context))
-
-
 def _walk(op):
     yield op
     for child in op.input_dependencies:
@@ -3428,10 +3416,11 @@ def _walk(op):
 class TestIcebergDatasourceV2:
     """Tests for the V2-only machinery, which has no V1 counterpart.
 
-    The parity tests above cover behavior shared with V1; these cover the two
+    The parity tests above cover behavior shared with V1; these cover the three
     pieces V2 adds: the manifest that carries per-file Iceberg state from the
-    listing task to the read tasks, and the bin packing that decides how many
-    read tasks there are.
+    listing task to the read tasks, the bin packing that decides how many read
+    tasks there are, and the ``count()`` that takes a file's row count from
+    that manifest instead of reading the file, when every row passes.
     """
 
     @staticmethod
@@ -3441,19 +3430,38 @@ class TestIcebergDatasourceV2:
         )
 
     @classmethod
-    def _indexer(cls):
+    def _indexer(cls, reads_footers=False):
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
             IcebergFileIndexer,
         )
 
         table = cls._load_table()
-        return IcebergFileIndexer(
+        indexer = IcebergFileIndexer(
             table_metadata=table.metadata,
             io=table.io,
             scan_kwargs={},
             snapshot_id=None,
             row_filter=pyi_expr.AlwaysTrue(),
         )
+        if not reads_footers:
+            # Size files from Iceberg's metadata alone.
+            indexer._sampled_bytes_per_row = lambda *args: None
+        return indexer
+
+    @classmethod
+    def _listed_chunks(cls, columns, reads_footers=True):
+        """Each listed file's ``FileChunk``, by path."""
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+
+        return {
+            path: FileChunk.from_metadata(metadata)
+            for manifest in cls._indexer(reads_footers=reads_footers).list_files(
+                None, filesystem=None, projected_columns=columns
+            )
+            for path, metadata in zip(manifest.paths, manifest.file_chunk_metadatas)
+        }
 
     def test_manifest_preserves_every_field_the_reader_uses(self):
         """A manifest round trip must return each scan task field-for-field."""
@@ -3593,7 +3601,7 @@ class TestIcebergDatasourceV2:
             row_filter=pyi_expr.AlwaysTrue(),
         )
         with pytest.raises(ValueError, match="arrow_pickled_object"):
-            list(reader.read(manifest))
+            list(guard_iterator(lambda: reader.read(manifest)))
         assert not marker.exists()
 
     def test_listing_skips_excluded_read_units(self):
@@ -3686,6 +3694,183 @@ class TestIcebergDatasourceV2:
         assert ServerSidePlanning.for_table(rest_table) is None
         assert ServerSidePlanning.for_table(self._load_table()) is None
 
+    @_requires_server_side_planning
+    def test_count_matches_the_read_when_the_server_plans(
+        self, fake_rest_catalog, restore_data_context
+    ):
+        """A filtered ``count()`` agrees with the read when the server plans.
+
+        The fake server sends no residual, which PyIceberg reads as
+        ``AlwaysTrue``.
+        """
+        restore_data_context._use_iceberg_datasource_v2 = True
+        path = fake_rest_catalog.planned_path.removeprefix("file://")
+        values = sorted(
+            pq.ParquetFile(path).read(columns=["col_a"])["col_a"].to_pylist()
+        )
+        row_filter = pyi_expr.GreaterThanOrEqual("col_a", values[len(values) // 2])
+
+        def read():
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs={
+                    "name": "fake_rest",
+                    "type": "rest",
+                    "uri": fake_rest_catalog.uri,
+                    **_SERVER_SIDE_PLANNING_ON,
+                },
+                row_filter=row_filter,
+            )
+
+        # A fresh Dataset each time: one that has been read counts its rows.
+        assert read().count() == len(read().take_all())
+
+    @pytest.mark.parametrize(
+        "row_filter, day, every_row_matches",
+        [
+            ("ts >= '2026-11-02T12:00:00'", "2026-11-03", True),
+            ("ts >= '2026-11-02T12:00:00'", "2026-11-02", False),
+            ("ts != '2026-11-02T11:00:00'", "2026-11-02", False),
+        ],
+    )
+    def test_server_planned_residual_comes_from_the_partition(
+        self, row_filter, day, every_row_matches
+    ):
+        """A server-planned file's residual comes from its partition values.
+
+        The REST spec sends a ``day(ts)`` value as a string, which PyIceberg
+        compares as days since 1970.
+        """
+        from pyiceberg.expressions.parser import parse
+        from pyiceberg.io import load_file_io
+        from pyiceberg.manifest import DataFileContent
+        from pyiceberg.table import DataScan
+        from pyiceberg.table.metadata import new_table_metadata
+        from pyiceberg.table.sorting import UNSORTED_SORT_ORDER
+        from pyiceberg.transforms import DayTransform
+        from pyiceberg.typedef import Record
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
+            _residual_from_partition,
+        )
+
+        metadata = new_table_metadata(
+            pyi_schema.Schema(
+                pyi_types.NestedField(
+                    1, "ts", pyi_types.TimestampType(), required=False
+                )
+            ),
+            PartitionSpec(
+                PartitionField(
+                    source_id=1, field_id=1000, transform=DayTransform(), name="ts_day"
+                )
+            ),
+            UNSORTED_SORT_ORDER,
+            "file:///unused",
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path="file:///unused/f.parquet",
+            file_format=FileFormat.PARQUET,
+            partition=Record(day),
+            record_count=1,
+            file_size_in_bytes=1,
+        )
+        data_file.spec_id = metadata.default_spec_id
+        scan = DataScan(
+            table_metadata=metadata, io=load_file_io(), row_filter=parse(row_filter)
+        )
+
+        residual = _residual_from_partition(scan, FileScanTask(data_file))
+
+        assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
+
+    def test_listing_sizes_files_by_the_columns_read(self):
+        """Without footer reads, a file is its read columns' bytes times 5, as in V1."""
+
+        def sizes(columns):
+            return {
+                path: chunk.size_bytes
+                for path, chunk in self._listed_chunks(
+                    columns, reads_footers=False
+                ).items()
+            }
+
+        files = [task.file for task in self._load_table().scan().plan_files()]
+        assert sizes(["col_a"]) == {
+            file.file_path: file.column_sizes[1]
+            * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+            for file in files
+        }
+        assert sizes(None) == {
+            file.file_path: sum(file.column_sizes.values())
+            * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+            for file in files
+        }
+
+    def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
+        """A Parquet file is sized at its rows times the most decoded bytes per row
+        among the sampled files, with the memory decoding takes."""
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_footer_sizing,
+        )
+
+        monkeypatch.setattr(iceberg_footer_sizing, "_SAMPLED_FOOTERS", 100)
+        chunks = self._listed_chunks(["col_a"])
+        assert chunks, "fixture table should plan at least one file"
+        # A fixed-width column, so the footer estimate is exact.
+        bytes_per_row = max(
+            Fraction(
+                pq.ParquetFile(path.removeprefix("file://"))
+                .read(columns=["col_a"])
+                .nbytes,
+                chunk.num_rows,
+            )
+            for path, chunk in chunks.items()
+        )
+        for chunk in chunks.values():
+            assert chunk.size_bytes == math.ceil(bytes_per_row * chunk.num_rows)
+            assert chunk.peak_decoded_memory_bytes > chunk.size_bytes
+
+    def test_listing_sizes_a_renamed_column_from_its_footer(self):
+        """A column the files store under an old name is found by its field id."""
+        before = self._listed_chunks(["col_b"])
+        table = self._load_table()
+        table.update_schema().rename_column("col_b", "col_b_renamed").commit()
+
+        assert self._listed_chunks(["col_b_renamed"]) == before
+
+    def test_read_unit_requests_the_memory_its_files_take(self):
+        """A packed read unit carries its files' summed decode memory to its task."""
+        from ray.data._internal.datasource_v2.common.online_bin_packer import (
+            OnlineBinPacker,
+        )
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+        from ray.data.block import CONSUMER_MEMORY_BYTES_METADATA_KEY
+
+        manifests = list(
+            self._indexer(reads_footers=True).list_files(
+                None, filesystem=None, projected_columns=["col_a"]
+            )
+        )
+        packer = OnlineBinPacker(max_bin_bytes=1 << 30)
+        for manifest in manifests:
+            packer.add_input(manifest)
+        packer.finalize()
+        (read_unit,) = [
+            packer.next_partition() for _ in iter(packer.has_partition, False)
+        ]
+
+        metadata = read_unit.as_block().schema.metadata
+        memory = sum(
+            FileChunk.from_metadata(chunk).peak_decoded_memory_bytes
+            for manifest in manifests
+            for chunk in manifest.file_chunk_metadatas
+        )
+        assert int(metadata[CONSUMER_MEMORY_BYTES_METADATA_KEY]) == memory
+
     def test_select_columns_keeps_the_requested_order(self, restore_data_context):
         """Rows come back in the order ``select_columns`` asked for.
 
@@ -3756,38 +3941,197 @@ class TestIcebergDatasourceV2:
         assert datasource.infer_schema(None).names == ["col_a", "col_b", "col_c"]
         assert datasource.resolve_partitioning(None) is None
 
-    def test_count_declines_the_metadata_pushdown(self, restore_data_context):
-        """Iceberg answers neither count hook yet, so the rule declines.
+    def test_count_opens_no_file_whose_rows_all_match(
+        self, restore_data_context, clean_table
+    ):
+        """``count()`` sums ``record_count`` for files every row of which passes.
 
-        ``PushdownCountFiles`` asks two questions -- is the metadata row count
-        exact under this scan, and can the listing emit one row per file -- and
-        both default to "no". Neither ``IcebergScanner`` nor
-        ``IcebergFileIndexer`` overrides them, so ``count()`` keeps its
-        ``ReadFiles`` and gets the answer by reading. That is the fail-closed
-        default doing its job with a real datasource behind it rather than a
-        stub, and it is what a later change deliberately flips.
+        Their data files are gone, so opening one would fail the count.
         """
-        from ray.data._internal.logical.operators.read_operator import ReadFiles
-
+        _, table = clean_table
+        _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
+        _append_files(table, [{"col_a": 3, "col_c": 2}])
+        for task in table.scan().plan_files():
+            os.remove(task.file.file_path.removeprefix("file://"))
         restore_data_context._use_iceberg_datasource_v2 = True
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
+            row_filter=pyi_expr.EqualTo("col_c", 1),
         )
-        plan = _optimized_count_plan(ds)
-        assert any(isinstance(op, ReadFiles) for op in _walk(plan.dag)), (
-            "the count must still go through a read, got operators: "
-            f"{_get_operator_types(plan)}"
+
+        assert ds.count() == 2
+
+    def test_count_under_a_limit(self, restore_data_context):
+        """A limit caps the rows taken from ``record_count`` too."""
+        restore_data_context._use_iceberg_datasource_v2 = True
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        ).limit(7)
+
+        assert ds.count() == 7
+
+    @pytest.mark.parametrize(
+        "row_filter",
+        [
+            pyi_expr.NotEqualTo("col_c", 3),
+            pyi_expr.Not(pyi_expr.EqualTo("col_c", 3)),
+        ],
+        ids=["not_equal", "not_of_equal"],
+    )
+    def test_count_agrees_with_the_read_on_a_null_partition(
+        self, restore_data_context, clean_table, row_filter
+    ):
+        """``count()`` doesn't take ``record_count`` for a null partition under ``!=``.
+
+        Iceberg gives that file an ``AlwaysTrue`` residual, but ``ArrowScan``
+        drops its row, since ``null != 3`` is null in PyArrow.
+        """
+        _, table = clean_table
+        _append_files(
+            table,
+            [
+                {"col_a": 1, "col_b": "a", "col_c": 3},
+                {"col_a": 2, "col_b": "b", "col_c": None},
+                {"col_a": 3, "col_b": "c", "col_c": 4},
+            ],
         )
-        # The fixture deletes rows after writing them, so the count must reflect
-        # the delete.
-        catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
-        expected = len(
-            catalog.load_table(f"{_DB_NAME}.{_TABLE_NAME}").scan().to_arrow()
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        def read():
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+                row_filter=row_filter,
+            )
+
+        assert len(read().take_all()) == 1
+        assert read().count() == 1
+
+    def test_file_without_its_partition_column(
+        self, restore_data_context, clean_table, tmp_path
+    ):
+        """A file lacking its identity-partition column filters on the partition value.
+
+        A table migrated from Hive keeps that value only in the partition, and
+        PyIceberg fills the column from it only when the column is read.
+        """
+        from pyiceberg.manifest import DataFileContent
+        from pyiceberg.typedef import Record
+
+        _, table = clean_table
+        path = tmp_path / "part-0.parquet"
+        pq.write_table(
+            pa.table(
+                {"col_a": [1, 2, 3], "col_b": ["x", "y", "z"]},
+                schema=pa.schema(
+                    [
+                        pa.field(
+                            "col_a", pa.int32(), metadata={"PARQUET:field_id": "1"}
+                        ),
+                        pa.field(
+                            "col_b", pa.string(), metadata={"PARQUET:field_id": "2"}
+                        ),
+                    ]
+                ),
+            ),
+            path,
         )
-        assert expected < len(create_pa_table())
-        assert ds.count() == expected
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path=f"file://{path}",
+            file_format=FileFormat.PARQUET,
+            partition=Record(2),
+            record_count=3,
+            file_size_in_bytes=path.stat().st_size,
+        )
+        data_file.spec_id = table.metadata.default_spec_id
+        with table.transaction() as tx:
+            with tx.update_snapshot().fast_append() as append:
+                append.append_data_file(data_file)
+        restore_data_context._use_iceberg_datasource_v2 = True
+
+        def read(row_filter):
+            return read_iceberg(
+                table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+                catalog_kwargs=_CATALOG_KWARGS.copy(),
+                row_filter=row_filter,
+            )
+
+        on_partition = pyi_expr.EqualTo("col_c", 2)
+        both = pyi_expr.And(on_partition, pyi_expr.GreaterThan("col_a", 1))
+        assert read(both).count() == 2
+        rows = read(on_partition).select_columns(["col_a"]).take_all()
+        assert sorted(row["col_a"] for row in rows) == [1, 2, 3]
+        assert all(set(row) == {"col_a"} for row in rows)
+
+    def test_count_subtracts_deleted_rows(self, tmp_path):
+        """A read of no columns applies a file's delete files.
+
+        ``record_count`` counts rows the file holds, including ones a delete
+        file removes, so the reader never takes it for such a file and decodes
+        the file instead.
+        """
+        from pyiceberg.manifest import DataFileContent
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+            scan_tasks_from_manifest,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+            _get_empty_projection_schema,
+        )
+
+        table = self._load_table()
+        task = list(table.scan().plan_files())[0]
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=_get_empty_projection_schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+            drop_all_columns=True,
+        )
+
+        def count(scan_task) -> int:
+            manifest = manifest_from_scan_tasks([scan_task])
+            return sum(block.num_rows for block in reader.read(manifest))
+
+        clean_count = count(task)
+        assert clean_count == task.file.record_count
+
+        deleted_positions = [0, 2]
+        delete_path = tmp_path / "count-pos-deletes.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "file_path": pa.array(
+                        [task.file.file_path] * len(deleted_positions), pa.string()
+                    ),
+                    "pos": pa.array(deleted_positions, pa.int64()),
+                }
+            ),
+            delete_path,
+        )
+        delete_file = DataFile.from_args(
+            content=DataFileContent.POSITION_DELETES,
+            file_path=f"file://{delete_path}",
+            file_format=FileFormat.PARQUET,
+            partition=task.file.partition,
+            record_count=len(deleted_positions),
+            file_size_in_bytes=delete_path.stat().st_size,
+        )
+        dirty = FileScanTask(task.file, delete_files={delete_file})
+
+        assert count(dirty) == clean_count - len(deleted_positions)
+        # The carried task still has the pre-delete number, so the subtraction
+        # is the reader's doing, not the encoder's.
+        (carried,) = scan_tasks_from_manifest(manifest_from_scan_tasks([dirty]))
+        assert carried.file.record_count == clean_count
 
 
 if __name__ == "__main__":
