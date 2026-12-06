@@ -23,10 +23,11 @@ from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import
     InMemorySizeEstimator,
 )
 from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitioner
+from ray.data.context import DataContext
 
 
 @pytest.mark.parametrize(
-    "num_paths, expected_partitions",
+    "num_paths, preserve_order, expected_partitions",
     (
         # These diagrams represent the state before leftover paths are yielded. Each
         # column represent a bucket, the height represent the max bucket size, and
@@ -36,27 +37,30 @@ from ray.data._internal.weighted_round_robin import WeightedRoundRobinPartitione
         # | | | |  Yeilds [1].
         # | | | |
         # |1| | |
-        [1, [["1"]]],
+        [1, False, [["1"]]],
         # | | | |  Move to the second bucket because ther first one exceeds the min
         # | | | |  bucket size (1).
         # |1| |2|
-        [2, [["1"], ["2"]]],
+        [2, False, [["1"], ["2"]]],
         # |5| | |    | | | |  Continue spreading paths because all buckets contain the
         # |3| |4| -> | | |4|  min bucket size. Once the first bucket is full, yield the
         # |1| |2|    | | |2|  paths, clear the bucket, and move to the second bucket.
-        [5, [["1", "3", "5"], ["2", "4"]]],
+        [5, False, [["1", "3", "5"], ["2", "4"]]],
         # | | |6|    | | | |  The second bucket is full, so we yield the paths, clear
         # | | |4| -> | | | |  the bucket, and move back to the first.
         # | | |2|    | | | |
-        [6, [["1", "3", "5"], ["2", "4", "6"]]],
+        [6, False, [["1", "3", "5"], ["2", "4", "6"]]],
         # | | | |  Repeat.
         # | | | |
         # |7| | |
-        [7, [["1", "3", "5"], ["2", "4", "6"], ["7"]]],
+        [7, False, [["1", "3", "5"], ["2", "4", "6"], ["7"]]],
+        pytest.param(
+            7, True, [["1", "2", "3"], ["4", "5", "6"], ["7"]], id="preserve-order"
+        ),
     ),
 )
 def test_round_robin_partitioner_produces_correct_partitions(
-    num_paths, expected_partitions
+    num_paths, preserve_order, expected_partitions, monkeypatch
 ):
     input_table = pa.Table.from_pydict(
         {
@@ -73,14 +77,15 @@ def test_round_robin_partitioner_produces_correct_partitions(
         ) -> np.ndarray:
             return np.ones(len(manifest))
 
-    outputs = partition_files(
-        iter([input_table]),
-        MagicMock(),
-        partitioner=RoundRobinPartitioner(
-            in_memory_size_estimator=StubInMemorySizeEstimator(),
-            hints=PartitionHints(min_bucket_size=1, max_bucket_size=3, num_buckets=2),
-        ),
+    partitioner = RoundRobinPartitioner(
+        in_memory_size_estimator=StubInMemorySizeEstimator(),
+        hints=PartitionHints(min_bucket_size=1, max_bucket_size=3, num_buckets=2),
     )
+    # Set after construction: the listing task reads it on first input.
+    monkeypatch.setattr(
+        DataContext.get_current().execution_options, "preserve_order", preserve_order
+    )
+    outputs = partition_files(iter([input_table]), MagicMock(), partitioner=partitioner)
 
     partitions = [output[PATH_COLUMN_NAME].to_pylist() for output in outputs]
     assert partitions == expected_partitions

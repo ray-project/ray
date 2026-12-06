@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Tuple
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
     combine_predicates,
+    has_arithmetic,
 )
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
@@ -26,10 +27,6 @@ from ray.data._internal.logical.operators import (
     Repartition,
     Union,
 )
-from ray.data._internal.logical.rules.operator_fusion import (
-    FuseOperators,
-    are_op_remote_args_compatible,
-)
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     _ColumnSubstitutionVisitor,
     get_column_references,
@@ -37,7 +34,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 from ray.data.expressions import BinaryExpr, Expr, Operation, col
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
-    _flatten_predicate_chain,
+    _flatten_and_split_predicate_chain,
 )
 
 __all__ = [
@@ -117,28 +114,6 @@ class PredicatePushdown(Rule):
         if not cls._is_valid_filter_operator(input_op):
             return op
 
-        # Compatibility canonicalizes nested resources in-place. Give it copies
-        # so even rejected fusion leaves the caller's resource requests intact.
-        compatibility_ops = [
-            replace(
-                filter_op,
-                ray_remote_args={
-                    **filter_op.ray_remote_args,
-                    "resources": filter_op.ray_remote_args["resources"].copy(),
-                },
-            )
-            if "resources" in filter_op.ray_remote_args
-            else filter_op
-            for filter_op in (input_op, op)
-        ]
-        if not are_op_remote_args_compatible(*compatibility_ops):
-            return op
-        fused_compute = FuseOperators._fuse_compute_strategy(
-            input_op.compute, op.compute
-        )
-        if fused_compute is None:
-            return op
-
         # Do not fuse across a non-idempotent predicate (random/uuid/
         # monotonically_increasing_id): combining moves where a predicate is
         # evaluated (and thus which rows it sees), changing results.
@@ -152,13 +127,9 @@ class PredicatePushdown(Rule):
         combined_predicate = op.predicate_expr & input_op.predicate_expr
 
         # Create new filter on the input of the lower filter
-        return replace(
-            op,
+        return Filter(
             predicate_expr=combined_predicate,
             input_dependencies=[input_op.input_dependencies[0]],
-            compute=fused_compute,
-            ray_remote_args=input_op.ray_remote_args.copy(),
-            per_block_limit=None,
             processed_join_conjuncts=op.processed_join_conjuncts
             + input_op.processed_join_conjuncts,
         )
@@ -277,15 +248,20 @@ class PredicatePushdown(Rule):
         return visitor.visit(predicate_expr)
 
     @classmethod
-    def _split_by_convertibility(cls, predicate: Expr) -> _ConvertibilitySplit:
+    def _split_by_convertibility(
+        cls, predicate: Expr, pushes_arithmetic: bool
+    ) -> _ConvertibilitySplit:
         """Split the top level ``AND`` chain into PyArrow-convertible conjuncts and the rest.
 
-        A conjunct with ``/`` stays, since PyArrow would truncate integer division.
+        Arithmetic is pushed only into a V2 file read, which types it with the
+        read's schema; untyped, PyArrow computes it differently from Ray.
         """
         convertible: List[Expr] = []
         residual: List[Expr] = []
-        for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
-            if conjunct._is_pyarrow_convertible() and not conjunct._has_division():
+        for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
+            if conjunct._is_pyarrow_convertible() and (
+                pushes_arithmetic or not has_arithmetic(expr=conjunct)
+            ):
                 convertible.append(conjunct)
             else:
                 residual.append(conjunct)
@@ -317,7 +293,10 @@ class PredicatePushdown(Rule):
             # stay as a Filter. Split the top level AND chain so the convertible
             # conjuncts can still be pushed while the residual ones are kept as
             # a Filter above the read.
-            split = cls._split_by_convertibility(predicate_expr)
+            split = cls._split_by_convertibility(
+                predicate=predicate_expr,
+                pushes_arithmetic=input_op.supports_arithmetic_pushdown(),
+            )
 
             if split.convertible is None:
                 return filter_op
@@ -449,7 +428,7 @@ class PredicatePushdown(Rule):
         # Step 2: Sort the AND conjuncts. A side that can evaluate one as is
         # takes it and the rest stays above the join, but each side still gets the
         # weaker predicate such a conjunct implies about that side alone.
-        for conjunct in _flatten_predicate_chain(
+        for conjunct in _flatten_and_split_predicate_chain(
             filter_op.predicate_expr, Operation.AND
         ):
             movable = any(
@@ -564,7 +543,9 @@ class PredicatePushdown(Rule):
                 cls._derive_one_sided_predicate(
                     conjunct, join, output_to_input_by_side, side
                 )
-                for conjunct in _flatten_predicate_chain(predicate, Operation.AND)
+                for conjunct in _flatten_and_split_predicate_chain(
+                    predicate, Operation.AND
+                )
             ]
             return _combine_predicate_chain(
                 [d for d in derived_conjuncts if d is not None], Operation.AND
@@ -572,7 +553,7 @@ class PredicatePushdown(Rule):
 
         if predicate.op == Operation.OR:
             derived_branches: List[Expr] = []
-            for branch in _flatten_predicate_chain(predicate, Operation.OR):
+            for branch in _flatten_and_split_predicate_chain(predicate, Operation.OR):
                 derived_branch = cls._derive_one_sided_predicate(
                     branch, join, output_to_input_by_side, side
                 )

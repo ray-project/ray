@@ -235,6 +235,14 @@ class LogicalOperatorSupportsPredicatePushdown(LogicalOperator):
     def supports_predicate_pushdown(self) -> bool:
         return False
 
+    def supports_arithmetic_pushdown(self) -> bool:
+        """Whether the read computes pushed arithmetic with its columns' types.
+
+        Untyped, PyArrow computes arithmetic differently from Ray's row filter,
+        so the optimizer keeps it in a ``Filter`` above the read.
+        """
+        return False
+
     def get_current_predicate(self) -> Optional[Expr]:
         return None
 
@@ -248,14 +256,10 @@ class LogicalOperatorSupportsPredicatePushdown(LogicalOperator):
             predicate_expr: Predicate offered for pushdown.
 
         Returns:
-            ``self`` when no pushdown is applied, so the caller keeps the original
-            Filter. Otherwise, a replacement subtree that applies the full
-            predicate, including any unpushed conjuncts.
-
-            A top-level expression Filter must represent only the residual
-            predicate. The caller may combine it with other residuals and rebind
-            it using the original filter's execution options. This residual
-            wrapper must not require independent execution options.
+            1. ``self``: no pushdown; the caller keeps the original Filter.
+            2. Replacement subtree without a top-level Filter: full predicate accepted.
+            3. Expression Filter wrapper: only the residual predicate; the caller
+               rebinds it using the original filter's execution options.
         """
         return self
 
