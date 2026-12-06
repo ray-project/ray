@@ -20,6 +20,27 @@ KV_TOKEN_METADATA_KEY = "kv_token_metadata"
 # It carries prefill's KV transfer params (base64 JSON), or is empty when the
 # router didn't run prefill and decode should serve the whole request.
 KV_TRANSFER_PARAMS_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-transfer-params"
+# P/D: name of the backend application the P/D router application routes to.
+PD_BACKEND_APP_NAME = "pd-backend"
+
+# How each P/D stage's selection service costs a replica. The lowest cost wins.
+# - Prefill: queued prefill tokens plus the request's uncached tokens. The scale
+#   makes them outweigh the replica's booked KV blocks, which only break ties.
+# - Decode: booked KV blocks only. Decode pulls the prompt's KV from prefill, so
+#   cache overlap earns no credit and the prompt adds no prefill load.
+# The selection service reads its router config from DYN_ROUTER_* env vars once,
+# at construction, and takes these knobs from nowhere else.
+# TODO (jeffreywang): Pass these to SelectionService directly once it accepts a
+# router config, and turn off active-block tracking for prefill instead of
+# scaling its load once SelectionService honors that.
+PREFILL_SELECTION_SVC_ENV = {
+    "DYN_ROUTER_PREFILL_LOAD_SCALE": "1000000",
+}
+DECODE_SELECTION_SVC_ENV = {
+    "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0",
+    "DYN_ROUTER_ASSUME_KV_REUSE": "false",
+    "DYN_ROUTER_TRACK_PREFILL_TOKENS": "false",
+}
 
 # Prompt-token channel resource bounds. Sending is best effort: if a ZMQ
 # pipe is unavailable or backed up, the router omits the token key and the
