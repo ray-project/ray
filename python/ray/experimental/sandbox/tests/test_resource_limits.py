@@ -1,4 +1,4 @@
-"""Kernel enforcement tests requiring delegated cgroup v2 and real gVisor."""
+"""Kernel enforcement tests requiring delegated cgroup v2, run on every backend."""
 
 import json
 import os
@@ -9,8 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.experimental.sandbox.backend.base import SandboxStatus
+from ray.experimental.sandbox.exceptions import SandboxError
 from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.experimental.sandbox.tests._backends import (
+    make_backend,
+    running,
+    sandbox_host_pids,
+)
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux" or not os.environ.get("RAY_SANDBOX_CGROUP_PATH"),
@@ -36,11 +42,12 @@ def _cpu_seconds(cgroup):
     return int(stat["usage_usec"]) / 1e6
 
 
-def _create(network, **kwargs):
+def _create(network, backend="gvisor", **kwargs):
     runtime = SandboxRuntime()
     sid = runtime.create(
         os.environ.get("RAY_SANDBOX_TEST_IMAGE", "python:3.12-slim"),
         network=network,
+        backend=backend,
         timeout_seconds=300,
         env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
         **kwargs,
@@ -49,13 +56,13 @@ def _create(network, **kwargs):
 
 
 @pytest.mark.parametrize("network", ["none", "public"])
-def test_busy_workers_cannot_exceed_cpu_bandwidth(network, request):
+def test_busy_workers_cannot_exceed_cpu_bandwidth(sandbox_backend, network, request):
     if network == "public":
         request.getfixturevalue("ensure_slirp4netns")
-    runtime, sid = _create(network, cpu=1, memory="512Mi")
+    runtime, sid = _create(network, sandbox_backend, cpu=1, memory="512Mi")
     try:
         runtime.write_file(sid, "/tmp/burn.py", _BURN)
-        cgroup = runtime.backend._sandbox_metadata[sid]["cgroup"].path
+        cgroup = runtime.get_backend(sid)._sandbox_metadata[sid]["cgroup"].path
         # A new sandbox's first run is slow enough to hide the slowdown on a
         # fast CPU, so time a second one.
         burn = ["python3", "/tmp/burn.py"]
@@ -76,14 +83,14 @@ def test_busy_workers_cannot_exceed_cpu_bandwidth(network, request):
 
 
 @pytest.mark.parametrize("network", ["none", "public"])
-def test_shared_sandbox_reports_its_cpu_budget(network, request):
+def test_shared_sandbox_reports_its_cpu_budget(sandbox_backend, network, request):
     """nproc reports max(2, ceil(cpu)) instead of every CPU on the node."""
     if network == "public":
         request.getfixturevalue("ensure_slirp4netns")
     if len(os.sched_getaffinity(0)) <= 3:
         pytest.skip("Needs more than three CPUs")
     for cpu, expected in ((1, "2"), (2.5, "3")):
-        runtime, sid = _create(network, cpu=cpu)
+        runtime, sid = _create(network, sandbox_backend, cpu=cpu)
         try:
             assert runtime.exec(sid, "nproc").stdout.strip() == expected
         finally:
@@ -91,10 +98,12 @@ def test_shared_sandbox_reports_its_cpu_budget(network, request):
 
 
 @pytest.mark.parametrize("network", ["none", "public"])
-def test_memory_limit_contains_oom_and_preserves_worker(network, request):
+def test_memory_limit_contains_oom_and_preserves_worker(
+    sandbox_backend, network, request
+):
     if network == "public":
         request.getfixturevalue("ensure_slirp4netns")
-    runtime, sid = _create(network, cpu=1, memory="512Mi")
+    runtime, sid = _create(network, sandbox_backend, cpu=1, memory="512Mi")
     try:
         result = runtime.exec(
             sid,
@@ -103,15 +112,19 @@ def test_memory_limit_contains_oom_and_preserves_worker(network, request):
         )
         assert result.exit_code != 0
         assert "exceeded limit" not in result.stdout
+        assert runtime.get_status(sid) == SandboxStatus.TERMINATED
         assert (
             runtime.get_termination_reason(sid)
             == "Sandbox exceeded its enforced memory limit"
         )
+        with pytest.raises(SandboxError, match="memory limit"):
+            runtime.exec(sid, "true")
     finally:
         runtime.delete(sid)
     # A new sandbox proves the hosting worker and its runtime remain usable.
     next_sid = runtime.create(
         os.environ.get("RAY_SANDBOX_TEST_IMAGE", "python:3.12-slim"),
+        backend=sandbox_backend,
         cpu=1,
         memory="512Mi",
         timeout_seconds=300,
@@ -126,21 +139,21 @@ def test_memory_limit_contains_oom_and_preserves_worker(network, request):
         runtime.delete(next_sid)
 
 
-def test_memory_limit_in_si_units_starts():
+def test_memory_limit_in_si_units_starts(sandbox_backend):
     """The kernel rounds memory.max down to whole pages, and 1GB isn't a
     whole number of pages."""
-    runtime, sid = _create("none", memory="1GB")
+    runtime, sid = _create("none", sandbox_backend, memory="1GB")
     try:
         assert runtime.exec(sid, ["true"]).exit_code == 0
     finally:
         runtime.delete(sid)
 
 
-def test_fractional_cpu_quota_is_exact():
-    runtime, sid = _create("none", cpu=0.25, memory="512Mi")
+def test_fractional_cpu_quota_is_exact(sandbox_backend):
+    runtime, sid = _create("none", sandbox_backend, cpu=0.25, memory="512Mi")
     try:
         runtime.write_file(sid, "/tmp/burn.py", _BURN)
-        cgroup = runtime.backend._sandbox_metadata[sid]["cgroup"].path
+        cgroup = runtime.get_backend(sid)._sandbox_metadata[sid]["cgroup"].path
         before = _cpu_seconds(cgroup)
         started = time.monotonic()
         result = runtime.exec(sid, ["python3", "/tmp/burn.py", "1"], timeout=120)
@@ -159,9 +172,14 @@ _OWNER = """
 import os, signal, sys
 from pathlib import Path
 from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.experimental.sandbox.tests._backends import (
+    make_backend,
+    running,
+    sandbox_host_pids,
+)
 runtime = SandboxRuntime()
 sid = runtime.create(os.environ.get('RAY_SANDBOX_TEST_IMAGE', 'python:3.12-slim'),
-                     cpu=1, memory='512Mi', timeout_seconds=300,
+                     backend=sys.argv[2], cpu=1, memory='512Mi', timeout_seconds=300,
                      env={'PATH':'/usr/local/bin:/usr/bin:/bin'})
 print(sid, flush=True)
 if sys.argv[1] == 'kill-children':
@@ -181,13 +199,13 @@ def _populated(cgroup: Path) -> bool:
 
 
 @pytest.mark.parametrize("exit_mode", ["kill-children", "exit"])
-def test_reclaim_removes_a_dead_owners_cgroup(exit_mode):
+def test_reclaim_removes_a_dead_owners_cgroup(sandbox_backend, exit_mode):
     """A Ray worker's sandbox stops when the worker's children are killed, so
     its cgroup empties at once. A driver's sandbox keeps running in its cgroup
     after the driver exits. Either way the next reclaim pass removes the
     cgroup with the sandbox's runsc state and bundle."""
     result = subprocess.run(
-        [sys.executable, "-c", _OWNER, exit_mode],
+        [sys.executable, "-c", _OWNER, exit_mode, sandbox_backend],
         capture_output=True,
         text=True,
         timeout=300,
@@ -203,13 +221,17 @@ def test_reclaim_removes_a_dead_owners_cgroup(exit_mode):
     else:
         assert _populated(cgroup_path)
 
-    assert sid in GVisorSandboxBackend()._reclaim_unowned_bundles()
+    backend = make_backend(sandbox_backend)
+    assert sid in backend._reclaim_unowned_bundles()
     assert not cgroup_path.exists(), f"Orphaned sandbox cgroup: {cgroup_path}"
-    assert not (Path("/tmp/ray/sandbox") / sid).exists()
-    state = subprocess.run(
-        ["runsc", "--root", "/tmp/runsc", "state", sid], capture_output=True
-    )
-    assert state.returncode != 0, "runsc still has the orphan's container state"
+    assert not os.path.exists(os.path.join("/tmp/ray/sandbox", sid))
+    assert not os.path.exists(os.path.join("/tmp/ray/sandbox/vm", sid))
+    assert not running(sandbox_host_pids(sid)), "The orphan's processes still run"
+    if sandbox_backend == "gvisor":
+        state = subprocess.run(
+            ["runsc", "--root", "/tmp/runsc", "state", sid], capture_output=True
+        )
+        assert state.returncode != 0, "runsc still has the orphan's container state"
 
 
 if __name__ == "__main__":

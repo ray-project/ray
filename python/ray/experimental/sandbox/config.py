@@ -413,14 +413,15 @@ class SandboxConfig:
             with the sandbox. Writes past the cap fail with ENOSPC inside
             the sandbox, and the sandbox keeps running. Zero (default) means
             no cap. In-memory mounts such as /dev/shm count toward the
-            sandbox's memory instead.
+            sandbox's memory instead. backend="cloud-hypervisor" doesn't
+            support it yet.
         gpu_ids: GPU ids or UUIDs, in the format ``ray.get_gpu_ids()`` uses,
             to expose inside the sandbox through CDI. None (default) gives no
             GPU access. Every id must be one Ray assigned the calling actor or
             task, so request GPUs with ``num_gpus``. The backend checks this
             against ``ray.get_gpu_ids()`` when it creates the sandbox. Integer
             ids are stored as strings.
-        mounts: Host paths to show inside a gVisor sandbox, read-only, as
+        mounts: Host paths to show inside the sandbox, read-only, as
             {sandbox path: host path}. Files added under a mounted host
             directory later appear inside the sandbox too, so one sandbox can
             be handed data after it starts; it can never write there.
@@ -430,6 +431,14 @@ class SandboxConfig:
             killed). None inherits the creating process's value. Set to 0
             to avoid inheriting a protected manager's OOM immunity.
             Lowering the value may require CAP_SYS_RESOURCE.
+        backend: How the sandbox is isolated. "gvisor" (default) runs it in
+            gVisor, which intercepts its system calls in a user-space
+            kernel. "cloud-hypervisor" boots it as a microVM with a Linux
+            kernel of its own under KVM, isolated by hardware
+            virtualization; it needs /dev/kvm and a Kata Containers install
+            on the node (see ``backend.vm.assets``). It refuses
+            network="host", which a VM can't share, and ``disk`` and GPUs,
+            which it doesn't support yet, when the config is built.
     """
 
     image: str
@@ -453,6 +462,7 @@ class SandboxConfig:
     disk: Union[str, int, float] = 0
     mounts: Optional[Dict[str, str]] = None
     oom_score_adj: Optional[int] = None
+    backend: str = "gvisor"
 
     def __post_init__(self):
         self.cpu = 0.0 if self.cpu is None else float(self.cpu)
@@ -490,14 +500,6 @@ class SandboxConfig:
                 f"Invalid network mode '{self.network}'. "
                 f"Expected one of {VALID_NETWORK_MODES}."
             )
-        if self.network == "sandbox" and self.rootless:
-            # runsc only rejects this at container start, after the pull.
-            raise ValueError(
-                "network='sandbox' requires rootless=False; runsc does not "
-                "support the sandbox netstack in rootless mode. Use "
-                "network='public' or network='host' for a rootless sandbox "
-                "with network access."
-            )
         if self.dns is not None and self.network not in ("public", "host"):
             raise ValueError(
                 "dns is only valid with network='public' or network='host'; "
@@ -515,6 +517,11 @@ class SandboxConfig:
         if disk_bytes < 0:
             raise ValueError("disk must be non-negative")
         self._validate_gpu_ids()
+        # Imported here: the registry imports the backends, which import
+        # this module.
+        from ray.experimental.sandbox.backend.registry import backend_class
+
+        backend_class(self.backend).validate_config(self)
 
     def _validate_gpu_ids(self):
         if self.gpu_ids is None:

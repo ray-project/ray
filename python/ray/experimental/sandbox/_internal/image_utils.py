@@ -1010,7 +1010,14 @@ def _remove_stale_deletions(images_dir: str) -> None:
     ``_rename_for_deletion``)."""
     for name in os.listdir(images_dir):
         if name.startswith(".deleting."):
-            shutil.rmtree(os.path.join(images_dir, name), ignore_errors=True)
+            path = os.path.join(images_dir, name)
+            shutil.rmtree(path, ignore_errors=True)
+            if os.path.lexists(path):
+                # An image extracted in a user namespace is owned by its ids
+                # (see overlayfs._extract_image_rootfs).
+                from ray.experimental.sandbox._internal import overlayfs
+
+                overlayfs.remove_layers(path)
 
 
 def evict_least_recently_used_images(
