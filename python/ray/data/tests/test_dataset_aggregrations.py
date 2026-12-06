@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 
 import ray
+from ray.data._internal.util import rows_same
+from ray.data.aggregate import Max, Min, Sum
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import (
     CoreExecutionMetrics,
@@ -48,6 +50,34 @@ def test_count_after_caching_after_execution(ray_start_regular):
     list(ds.iter_internal_ref_bundles())
     assert ds.count() == DS_ROW_COUNT
     assert ds._cache._num_rows == DS_ROW_COUNT
+
+
+def test_aggregate_collision_chain(
+    ray_start_regular_shared_2_cpus, configure_shuffle_method
+):
+    ds = (
+        ray.data.from_items(
+            [{"k": "x", "v": 1}, {"k": "x", "v": 3}, {"k": "y", "v": 7}],
+            override_num_blocks=2,
+        )
+        .groupby("k", num_partitions=2)
+        .aggregate(
+            Sum("v", alias_name="a"),
+            Max("v", alias_name="a_2"),
+            Min("v", alias_name="a"),
+        )
+    )
+    inferred_names = ds.schema(fetch_if_missing=False).names
+    # Compare both the inferred names and the worker-produced rows: vectorized
+    # finalization used to overwrite a_2 with the third aggregation's value.
+    expected = pd.DataFrame(
+        [
+            {"k": "x", "a": 4, "a_2": 3, "a_3": 1},
+            {"k": "y", "a": 7, "a_2": 7, "a_3": 7},
+        ]
+    )
+    assert rows_same(ds.to_pandas(), expected)
+    assert inferred_names == list(expected.columns)
 
 
 @pytest.mark.parametrize("num_parts", [1, 30])
