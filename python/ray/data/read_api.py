@@ -93,6 +93,7 @@ from ray.data._internal.logical.operators import (
 from ray.data._internal.remote_fn import cached_remote_fn
 from ray.data._internal.stats import DatasetStats
 from ray.data._internal.tensor_extensions.utils import _create_possibly_ragged_ndarray
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import (
     _autodetect_parallelism,
     _normalize_paths_to_strings,
@@ -118,7 +119,7 @@ from ray.data.datasource import (
     Datasource,
     PathPartitionFilter,
 )
-from ray.data.datasource.datasource import Reader
+from ray.data.datasource.datasource import Reader, _DuckTypedReader
 from ray.data.datasource.file_based_datasource import (
     FileShuffleConfig,
     _validate_shuffle_arg,
@@ -624,13 +625,16 @@ def _read_datasource_v2(
     if datasource.schema_needs_file_sample:
         # Full-schema mode retains the discovered files for execution. The
         # default bounded sample is listed again by ListFiles as before.
-        sample = sample_files(
-            indexer,
-            datasource.paths,
-            filesystem,
-            pruners,
-            max_files=None if sample_all_files_for_schema else 16,
-        )
+        # Sampling, schema inference and partition discovery parse file bytes
+        # on the driver, so they run with the forbid flag set.
+        with forbid_untrusted_unpickling():
+            sample = sample_files(
+                indexer,
+                datasource.paths,
+                filesystem,
+                pruners,
+                max_files=None if sample_all_files_for_schema else 16,
+            )
         if len(sample) == 0:
             raise ValueError(
                 f"no files found under {datasource.paths!r}. Check the path and any "
@@ -652,14 +656,20 @@ def _read_datasource_v2(
         time.perf_counter() - listing_started if listing_started is not None else None
     )
     schema_started = time.perf_counter() if sample_all_files_for_schema else None
-    if sample_all_files_for_schema and isinstance(datasource, FileDataSourceV2):
-        assert sample is not None
-        schema = datasource.infer_full_schema(sample, ray_remote_args=ray_remote_args)
-    else:
-        schema = datasource.infer_schema(sample)
+    with forbid_untrusted_unpickling():
+        if sample_all_files_for_schema and isinstance(datasource, FileDataSourceV2):
+            assert sample is not None
+            schema = datasource.infer_full_schema(
+                sample, ray_remote_args=ray_remote_args
+            )
+        else:
+            schema = datasource.infer_schema(sample)
     schema_elapsed = (
         time.perf_counter() - schema_started if schema_started is not None else None
     )
+    # The listing op's indexer sizes files as they will decode, which can depend on
+    # the schema; until here it only listed the sample's paths.
+    indexer = indexer.with_read_schema(schema)
     prelisted_file_infos = None
     if sample_all_files_for_schema:
         assert sample is not None
@@ -697,7 +707,8 @@ def _read_datasource_v2(
     # here (rather than mutating ``datasource._partitioning`` inside
     # ``infer_schema``) leaves the datasource instance immutable across
     # reads.
-    resolved_partitioning = datasource.resolve_partitioning(sample)
+    with forbid_untrusted_unpickling():
+        resolved_partitioning = datasource.resolve_partitioning(sample)
     scanner = datasource.create_scanner(
         schema=schema,
         filesystem=filesystem,
@@ -902,7 +913,9 @@ def read_datasource(
     )
 
     # TODO(hchen/chengsu): Remove the duplicated get_read_tasks call here
-    read_tasks = datasource_or_legacy_reader.get_read_tasks(requested_parallelism)
+    read_tasks = datasource_or_legacy_reader.guarded_get_read_tasks(
+        requested_parallelism
+    )
 
     stats = DatasetStats(
         metadata={
@@ -1228,6 +1241,14 @@ def read_zarr(
     ray_remote_args: Optional[Dict[str, Any]] = None,
 ):
     """Creates a :class:`~ray.data.Dataset` from a Zarr v2 store.
+
+    .. warning::
+
+        Arrays whose metadata declares the numcodecs ``pickle`` codec are
+        refused, because decoding them unpickles chunk bytes from the store,
+        which can execute arbitrary code. Set
+        ``RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1`` on all nodes only for
+        stores you trust.
 
     **Output schemas.** ``read_zarr`` produces one of two schemas, selected by
     ``align_axis_0``: long-form or wide-form.
@@ -2360,9 +2381,11 @@ def read_json(
         types per piece, so a column of whole numbers early in a file and
         decimals later is int64 in some blocks and double in others. Pass
         ``parse_options=pyarrow.json.ParseOptions(explicit_schema=...)`` to pin
-        the types. A ``.jsonl`` file larger than the chunk size is parsed only
-        as JSON Lines: unlike a whole file, a chunk can't fall back to
-        ``json.load``, so a ``.jsonl`` file holding one array raises.
+        the types. A ``.jsonl`` file is expected to hold newline-delimited JSON
+        objects, one per line. A top-level JSON array, where the whole file is
+        one array instead of one object per line, is read only from a small
+        uncompressed ``.jsonl`` file; a compressed, unknown-size or split one
+        raises.
 
         With ``lines=True`` it parses with ``pandas.read_json``, as V1 does,
         and produces pandas blocks, so the schema is known only once a block is
@@ -2600,6 +2623,7 @@ def read_csv(
     ignore_missing_paths: bool = False,
     shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
     file_extensions: Optional[List[str]] = None,
+    validate_chunk_boundaries: bool = True,
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
     # Advanced Ray remote parameters
@@ -2624,11 +2648,11 @@ def read_csv(
         Column types are inferred per piece, so :meth:`Dataset.schema` before
         execution is a guess from the first about 1 MiB of up to 16 sampled
         files, and one file's pieces can produce different types for the same
-        column. A newline inside a quoted or escaped value isn't supported in
-        split reads: a piece cut at one fails to parse (pass
-        ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)`` to
-        read such files whole) or can return wrong rows.
-        ``arrow_open_stream_args``, and CSV options other than
+        column. By default, a boundary between pieces that falls inside a quoted
+        value raises ``ValueError``. PyArrow handles the final record at EOF.
+        Pass ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)``
+        to read files containing quoted newlines without splitting them.
+        ``arrow_open_stream_args``, and PyArrow CSV options other than
         ``read_options``, ``parse_options`` and ``convert_options``, use the V1
         reader. To use the V1 reader everywhere, set
         ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
@@ -2750,6 +2774,12 @@ def read_csv(
             If setting to :class:`~ray.data.FileShuffleConfig`, you can pass a seed to
             shuffle the input files. Defaults to not shuffle with ``None``.
         file_extensions: A list of file extensions to filter files by.
+        validate_chunk_boundaries: Check whether a boundary between byte-range
+            chunks falls inside a quoted field. Defaults to True. Set to False
+            to skip this check when the producer guarantees one physical line
+            per record. If a quoted field spans a chunk boundary, disabling the
+            check can silently produce incorrect rows. Applies only to DataSourceV2
+            split reads.
         concurrency: The maximum number of Ray tasks to run concurrently. Set this
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
@@ -2781,6 +2811,9 @@ def read_csv(
         CsvDatasourceV2,
     )
 
+    if not isinstance(validate_chunk_boundaries, bool):
+        raise TypeError("validate_chunk_boundaries must be a bool")
+
     if (
         DataContext.get_current().use_datasource_v2
         and not arrow_open_stream_args
@@ -2789,6 +2822,7 @@ def read_csv(
         datasource_v2 = CsvDatasourceV2(
             paths=paths if isinstance(paths, list) else [paths],
             arrow_csv_args=arrow_csv_args,
+            validate_chunk_boundaries=validate_chunk_boundaries,
             filesystem=filesystem,
             partitioning=partitioning,
             file_extensions=file_extensions,
@@ -6334,6 +6368,12 @@ def read_iceberg(
     which can be requested from this interface or automatically chosen if
     unspecified.
 
+    If the table's REST catalog plans scans on its server, the task that lists
+    the files calls the catalog too. Every node then needs the driver's access
+    to the catalog: network, credentials, and files such as a CA bundle.
+
+    Requires PyIceberg 0.11.0 or later.
+
     .. tip::
 
         For more details on PyIceberg, see
@@ -6433,6 +6473,40 @@ def read_iceberg(
             catalog_kwargs = resolved.catalog_kwargs or {}
             if resolved.table_identifier is not None:
                 table_identifier = resolved.table_identifier
+
+    if DataContext.get_current()._use_iceberg_datasource_v2:
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_datasource_v2 import (  # noqa: E501
+            IcebergDatasourceV2,
+        )
+
+        # Under V2 the task count comes from bin-packing the planned files by
+        # size, so there is no knob for it to override.
+        if parallelism != -1 or override_num_blocks is not None:
+            logger.warning(
+                "`parallelism` and `override_num_blocks` are ignored by the "
+                "DataSourceV2 Iceberg reader; the number of read tasks is "
+                "determined by the size of the files being read."
+            )
+        return _read_datasource_v2(
+            IcebergDatasourceV2(
+                table_identifier=table_identifier,
+                row_filter=row_filter,
+                selected_fields=selected_fields,
+                snapshot_id=snapshot_id,
+                scan_kwargs=scan_kwargs,
+                catalog_kwargs=catalog_kwargs,
+            ),
+            num_cpus=num_cpus,
+            num_gpus=num_gpus,
+            memory=memory,
+            label_selector=label_selector,
+            fallback_strategy=fallback_strategy,
+            max_calls=max_calls,
+            resources=resources,
+            accelerator_type=accelerator_type,
+            runtime_env=runtime_env,
+            ray_remote_args=ray_remote_args,
+        )
 
     # Setup the Datasource
     datasource = IcebergDatasource(
@@ -7060,6 +7134,7 @@ def read_delta(
                 columns=columns,
                 include_paths=include_paths,
                 shuffle=shuffle,
+                version_pinned_by_caller=version is not None,
             )
             return _read_datasource_v2(
                 datasource_v2,
@@ -7382,7 +7457,12 @@ def _get_datasource_or_legacy_reader(
             "`Datasource.estimate_inmemory_data_size`.",
             RayDeprecationWarning,
         )
-        datasource_or_legacy_reader = ds.create_reader(**kwargs)
+        with forbid_untrusted_unpickling():
+            datasource_or_legacy_reader = ds.create_reader(**kwargs)
+        if not isinstance(datasource_or_legacy_reader, Reader):
+            # A reader written to the interface without subclassing ``Reader``
+            # lacks the guarded entry points the framework calls.
+            datasource_or_legacy_reader = _DuckTypedReader(datasource_or_legacy_reader)
     else:
         datasource_or_legacy_reader = ds
 

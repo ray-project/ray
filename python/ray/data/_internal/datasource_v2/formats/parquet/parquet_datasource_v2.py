@@ -47,6 +47,7 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.util import (
+    MiB,
     RetryingPyFileSystem,
     _is_local_scheme,
     _normalize_paths_to_strings,
@@ -67,6 +68,9 @@ if TYPE_CHECKING:
 
     from ray.data._internal.datasource_v2.common.online_bin_packer import (
         OnlineBinPacker,
+    )
+    from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
+        PartitionHints,
     )
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
 
@@ -287,12 +291,17 @@ class ParquetDatasourceV2(FileDataSourceV2):
             ),
             partitioning=self._partitioning,
             logical_schema=self._user_schema,
+            format_kwargs=self._parquet_format_kwargs,
+            synthesized_columns=[c.name for c in self._synthesized_columns],
         )
 
-    def get_file_partitioner(self, **kwargs):
+    @override
+    def get_file_partitioner(
+        self, *, hints: Optional["PartitionHints"] = None
+    ) -> "OnlineBinPacker":
         # Listing rows carry per-row-group stats, so bin-pack them into read
         # units instead of size-estimating whole files.
-        return make_row_group_bin_packer(self._shuffle)
+        return make_row_group_bin_packer(shuffle=self._shuffle)
 
     @override
     def resolve_partitioning(
@@ -463,6 +472,11 @@ class ParquetDatasourceV2(FileDataSourceV2):
         )
 
 
+# Estimated decoded bytes one read task is packed to. It is set apart from the
+# block size: tasks of one block were so short that their startup cost slowed reads.
+DEFAULT_BIN_PACKING_BYTES = 512 * MiB
+
+
 def make_row_group_bin_packer(
     shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]],
 ) -> "OnlineBinPacker":
@@ -479,10 +493,12 @@ def make_row_group_bin_packer(
     from ray.data._internal.datasource_v2.common.online_bin_packer import (
         OnlineBinPacker,
     )
-    from ray.data._internal.util import MiB
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
 
-    max_bin_bytes = env_integer("RAY_DATA_PARQUET_BIN_PACKING_BYTES", 128 * MiB)
+    # Bins are budgeted on the estimated decoded size, whatever the block size.
+    max_bin_bytes = env_integer(
+        "RAY_DATA_PARQUET_BIN_PACKING_BYTES", DEFAULT_BIN_PACKING_BYTES
+    )
     max_shared_open_bins = env_integer(
         "RAY_DATA_PARQUET_BIN_PACKING_MAX_SHARED_OPEN_BINS", 16
     )
