@@ -12,6 +12,11 @@ import ray.rllib.algorithms.dqn as dqn
 import ray.rllib.algorithms.ppo as ppo
 from ray.rllib.algorithms.algorithm import Algorithm
 from ray.rllib.algorithms.bc import BCConfig
+from ray.rllib.core import (
+    COMPONENT_LEARNER,
+    COMPONENT_LEARNER_GROUP,
+    COMPONENT_RL_MODULE,
+)
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
@@ -202,6 +207,49 @@ class TestAlgorithm(unittest.TestCase):
                 mapped=[i - 1],
                 not_mapped=[i, i + 1],
             )
+
+        algo.stop()
+
+    def test_cloned_module_reaches_env_runners_before_next_train(self):
+        """Regression test for https://github.com/ray-project/ray/issues/61960."""
+        config = (
+            ppo.PPOConfig()
+            .environment(env="multi_cart", env_config={"num_agents": 2})
+            .env_runners(num_env_runners=1, num_cpus_per_env_runner=0.1)
+            .training(train_batch_size=100, minibatch_size=50, num_epochs=1)
+            .rl_module(
+                model_config=DefaultModelConfig(
+                    fcnet_hiddens=[5], fcnet_activation="linear"
+                ),
+            )
+            .multi_agent(policies={"p0"}, policy_mapping_fn=lambda *a, **kw: "p0")
+        )
+        algo = config.build_algo()
+        # After training, the Learner and the EnvRunners hold the same, non-zero
+        # weights version.
+        algo.train()
+
+        # Clone p0 into a new module, as `SelfPlayLeagueBasedCallback` does.
+        p0 = algo.get_module("p0")
+        algo.add_module(module_id="p1", module_spec=RLModuleSpec.from_module(p0))
+        algo.set_state(
+            {
+                COMPONENT_LEARNER_GROUP: {
+                    COMPONENT_LEARNER: {COMPONENT_RL_MODULE: {"p1": p0.get_state()}}
+                }
+            }
+        )
+
+        expected = p0.get_state()
+        remote_p1 = algo.env_runner_group.foreach_env_runner(
+            lambda env_runner: env_runner.module["p1"].get_state(),
+            local_env_runner=False,
+        )[0]
+        local_p1 = algo.env_runner.module["p1"].get_state()
+        for p1 in [remote_p1, local_p1]:
+            self.assertEqual(p1.keys(), expected.keys())
+            for key, value in p1.items():
+                np.testing.assert_allclose(value, expected[key])
 
         algo.stop()
 
