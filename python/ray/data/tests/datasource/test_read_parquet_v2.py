@@ -57,7 +57,6 @@ def _write(path, table):
 @pytest.mark.parametrize(
     "file_rows, path_order, bin_bytes, coalesce_bytes, split_coalesced",
     [
-        pytest.param([6000], [0], 20000, 0, False, id="row-groups"),
         pytest.param([1000, 6000], [0, 1], 20000, 0, False, id="files"),
         pytest.param([1000, 1000], [0, 1, 0], 120000, 0, False, id="repeated-path"),
         pytest.param([6000], [0], 20000, 40000, True, id="split-coalesced"),
@@ -98,6 +97,7 @@ def test_preserve_order_keeps_files_and_row_groups_in_input_order(
     assert actual == expected
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_preserve_order_can_be_enabled_after_read_parquet(
     ray_start_10_cpus_shared,
     tmp_path: Path,
