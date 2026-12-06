@@ -35,7 +35,6 @@ from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
     build_kv_token_tracker,
     get_kv_token_tracker,
     get_worker_id,
-    set_kv_token_tracker,
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.lifecycle import (
     LifecycleEvent,
@@ -62,9 +61,12 @@ import psutil
 
 @pytest.fixture(autouse=True)
 def reset_process_global():
-    set_kv_token_tracker(None)
+    kv_token_tracker._KV_TOKEN_TRACKERS.clear()
     yield
-    set_kv_token_tracker(None)
+    kv_token_tracker._KV_TOKEN_TRACKERS.clear()
+
+
+_ENGINE_DEPLOYMENT_ID = DeploymentID(name="LLMServer", app_name="app")
 
 
 class _SpyTracker:
@@ -76,16 +78,19 @@ class _SpyTracker:
         indexer_threads,
         serve_deployment_id,
         session_affinity_ttl_s,
+        selection_svc_env,
     ):
         self.indexer_threads = indexer_threads
         self.serve_deployment_id = serve_deployment_id
         self.session_affinity_ttl_s = session_affinity_ttl_s
+        self.selection_svc_env = selection_svc_env
 
 
 class _StandaloneTracker(KVTokenTracker):
     """Supply the Serve context normally provided by the LLMRouter replica."""
 
     def __init__(self, *args, **kwargs):
+        kwargs.setdefault("serve_deployment_id", _ENGINE_DEPLOYMENT_ID)
         with patch.object(serve, "get_replica_context") as get_context:
             get_context.return_value.replica_id = _router_replica_id("standalone")
             super().__init__(*args, **kwargs)
@@ -118,11 +123,15 @@ def _llm_config(experimental_configs=None) -> LLMConfig:
 
 def test_build_registers_tracker(monkeypatch):
     """build_kv_token_tracker builds the tracker with the explicit deployment
-    id and registers it so the same-process router/ingress can reach it."""
+    id and selection service env, and registers it under that deployment so
+    the same-process router/ingress can reach it."""
     monkeypatch.setattr(kv_token_tracker, "KVTokenTracker", _SpyTracker)
-    tracker = build_kv_token_tracker(_llm_config(), "dep-id")
-    assert get_kv_token_tracker() is tracker
+    selection_svc_env = {"DYN_ROUTER_PREFILL_LOAD_SCALE": "2"}
+    tracker = build_kv_token_tracker(_llm_config(), "dep-id", selection_svc_env)
+    assert get_kv_token_tracker("dep-id") is tracker
+    assert get_kv_token_tracker("other-dep-id") is None
     assert tracker.serve_deployment_id == "dep-id"
+    assert tracker.selection_svc_env == selection_svc_env
 
 
 def test_indexer_threads_from_config(monkeypatch):
@@ -167,8 +176,9 @@ def test_session_ttl_config(monkeypatch, ttl_s, as_object):
 def test_router_binds_tracker():
     """KVAwareRouter picks up the tracker the LLMRouter registered."""
     sentinel = object()
-    set_kv_token_tracker(sentinel)
+    kv_token_tracker._KV_TOKEN_TRACKERS["dep"] = sentinel
     router = KVAwareRouter.__new__(KVAwareRouter)
+    router._deployment_id = "dep"
     router.initialize_state()
     assert router._kv_token_tracker is sentinel
 
@@ -425,9 +435,7 @@ async def _check_router_shutdown():
     for _ in range(6):
         # Keep the real LongPoll client; only the controller RPC is stubbed.
         with patch.object(ray, "get_actor"):
-            tracker = _StandaloneTracker(
-                serve_deployment_id=DeploymentID(name="LLMServer", app_name="app")
-            )
+            tracker = _StandaloneTracker()
         sender = TokenSender()
         tracker.subscribe_token_endpoints(sender.connect)
         tracker.set_autoscaling_metrics_callback(lambda snapshot: None)
@@ -470,7 +478,7 @@ async def _check_router_shutdown():
         finally:
             publisher.close()
             await LLMRouter.__del__(
-                SimpleNamespace(_kv_token_tracker=tracker, _token_sender=sender)
+                SimpleNamespace(_kv_token_trackers=[tracker], _token_sender=sender)
             )
         await asyncio.sleep(0)
         assert not tracker._pending_tasks
@@ -551,7 +559,7 @@ def _router_targets(endpoints_by_id):
                 actor_name=f"actor-{uid}",
                 max_ongoing_requests=1000,
                 routing_stats=(
-                    {"kv_replica_sync_metadata": {"endpoint": endpoint}}
+                    {"kv_replica_sync_metadata:LLMServer": {"endpoint": endpoint}}
                     if endpoint
                     else {}
                 ),
@@ -958,7 +966,7 @@ class ReplicaMeshDeployment:
     each other through routing stats like LLMRouter replicas."""
 
     async def __init__(self):
-        self._tracker = _RouterMeshTracker()
+        self._tracker = _RouterMeshTracker(serve_deployment_id=_ENGINE_DEPLOYMENT_ID)
         self._tracker._register_block_size(16, "replicated-engine-worker")
         await self._tracker._upsert_worker(
             _REPLICATION_WORKER_ID,
