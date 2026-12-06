@@ -2745,6 +2745,61 @@ def test_threaded_metadata_fetcher_propagates_unexpected_thread_failure():
         fetcher.stop()
 
 
+def test_process_completed_tasks_emits_submitted_pair_in_same_call(
+    ray_start_regular_shared, monkeypatch
+):
+    """A pair whose metadata fetch finishes during the call is emitted in that
+    same ``process_completed_tasks`` call, not held until the next
+    ``ray.wait()``. A later ``submit`` re-arms the wait."""
+    from types import SimpleNamespace
+
+    import ray.data._internal.execution.streaming_executor_state as ses
+
+    monkeypatch.setattr(ses, "WAIT_FOR_METADATA_TIMEOUT_S", 5)
+
+    op = MagicMock()
+    op.name = "test_op"
+    op.get_active_tasks.return_value = []
+    op.has_next.return_value = False
+    op.metrics = SimpleNamespace(num_outputs_taken=0, num_tasks_finished=0)
+    topology = {op: MagicMock()}
+
+    outputs = []
+    fetcher = ThreadedMetadataFetcher()
+    fetcher.start()
+    try:
+        for i in range(2):
+            gen = create_stub_streaming_gen(block_nbytes=[100])
+            task = DataOpTask(
+                i,
+                gen,
+                BlockRefCounter(),
+                "test_op",
+                output_ready_callback=outputs.append,
+            )
+            ray.wait([gen], fetch_local=False)
+            deadline = time.time() + 30
+            while not task.is_drained() and time.time() < deadline:
+                task.on_data_ready(
+                    max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+                )
+                time.sleep(0.01)
+            fetcher.submit("test_op", [task])
+
+            start = time.perf_counter()
+            process_completed_tasks(
+                topology,
+                backpressure_policies=[],
+                max_errored_blocks=0,
+                output_backpressure_guard=MagicMock(),
+                metadata_fetcher=fetcher,
+            )
+            assert time.perf_counter() - start < 4
+            assert len(outputs) == i + 1
+    finally:
+        fetcher.stop()
+
+
 if __name__ == "__main__":
     import sys
 
