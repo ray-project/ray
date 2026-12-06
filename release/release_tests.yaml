@@ -5276,6 +5276,11 @@
         cluster_compute: ../cluster_compute/2xh100.yaml
       run:
         script: pytest -vs . --ignore=test_token_channel_cross_node.py --ignore=test_frontend_config.py -m "requires_2GPU"
+    - __suffix__: 4gpu
+      cluster:
+        cluster_compute: ../cluster_compute/4xh100.yaml
+      run:
+        script: pytest -vs . --ignore=test_token_channel_cross_node.py --ignore=test_frontend_config.py -m "requires_4GPU"
 
 - name: llm_serve_kv_router_frontend_config
   frequency: manual

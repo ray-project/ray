@@ -125,6 +125,9 @@ class KVAwareRouter(MultiplexMixin, RequestRouter):
         if not token_ids or self._kv_token_tracker is None:
             return [[random.choice(candidate_replicas)]] if candidate_replicas else []
 
+        # Every candidate is scored in one pick. If Serve asks for another pick
+        # because this one can't take the request, it should wait first.
+        pending_request.routing_context.should_backoff = True
         worker_id_to_replica = {
             get_worker_id(replica.replica_id.unique_id): replica
             for replica in candidate_replicas
