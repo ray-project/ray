@@ -991,6 +991,7 @@ def shuffle(block: "pyarrow.Table", seed: Optional[int] = None) -> "pyarrow.Tabl
 
 def _concat_cols_with_null_list(
     col_chunked_arrays: List["pyarrow.ChunkedArray"],
+    target_type: Optional["pyarrow.DataType"] = None,
 ) -> "pyarrow.ChunkedArray":
     """Concatenate chunked arrays where at least one has type ``list<null>``.
 
@@ -999,12 +1000,16 @@ def _concat_cols_with_null_list(
     a concrete type for the same column (``binary``, ``list<float32>``, etc.).
     ``pa.concat_tables`` can promote ``list<null>`` to ``list<X>`` natively,
     but cannot merge ``list<null>`` with a non-list type like ``binary``.
-    This function resolves both cases (for simplicity) by casting or replacing
-    ``list<null>`` arrays to match the concrete type found in other blocks.
+    This function resolves both cases by casting or replacing ``list<null>``
+    and promotable arrays to match ``target_type`` (or the first concrete type
+    found in ``col_chunked_arrays`` if ``target_type`` is omitted).
 
     Args:
         col_chunked_arrays: Chunked arrays (one per block) for a single
             column, where at least one has type ``list<item: null>``.
+        target_type: Unified Arrow target type for the column (e.g. from
+            ``unify_schemas``). If omitted, inferred from the first non-``list<null>``
+            chunked array.
 
     Returns:
         A single concatenated ``ChunkedArray`` with a consistent type.
@@ -1020,29 +1025,36 @@ def _concat_cols_with_null_list(
     """
     import pyarrow as pa
 
-    # For each opaque list column, iterate through all schemas until
-    # we find a valid value_type that can be used to override the
-    # column types in the following for-loop.
-    value_type = None
-    for arr in col_chunked_arrays:
-        if not pa.types.is_list(arr.type) or not pa.types.is_null(arr.type.value_type):
-            value_type = arr.type
-            break
+    has_explicit_target = target_type is not None
+    if not has_explicit_target:
+        # Infer a concrete type when called without a pre-unified schema.
+        for arr in col_chunked_arrays:
+            if not pa.types.is_list(arr.type) or not pa.types.is_null(
+                arr.type.value_type
+            ):
+                target_type = arr.type
+                break
 
-    if value_type is not None:
+    if target_type is not None:
+        is_target_list = pa.types.is_list(target_type) or pa.types.is_large_list(
+            target_type
+        )
         for c_idx in range(len(col_chunked_arrays)):
             c = col_chunked_arrays[c_idx]
+            if c.type == target_type:
+                continue
             if pa.types.is_list(c.type) and pa.types.is_null(c.type.value_type):
-                if pa.types.is_list(value_type):
-                    # If we are dealing with a list input,
-                    # cast the array to the value_type found above.
-                    col_chunked_arrays[c_idx] = c.cast(value_type)
+                if is_target_list:
+                    # Cast null-typed lists (e.g. empty lists) to target_type.
+                    col_chunked_arrays[c_idx] = c.cast(target_type)
                 else:
-                    # If we are dealing with a single value, construct
-                    # a new array with null values filled.
+                    # Replace null-typed lists with null scalars of non-list target_type.
                     col_chunked_arrays[c_idx] = pa.chunked_array(
-                        [pa.nulls(c.length(), type=value_type)]
+                        [pa.nulls(c.length(), type=target_type)]
                     )
+            elif has_explicit_target and not pa.types.is_null(c.type):
+                # Promote concrete chunks to the pre-unified target_type.
+                col_chunked_arrays[c_idx] = c.cast(target_type)
 
     return _concatenate_chunked_arrays(col_chunked_arrays)
 
@@ -1397,7 +1409,8 @@ def _concat_mismatched_blocks(
 
         if col_name in cols_with_null_list:
             concatenated_cols[col_name] = _concat_cols_with_null_list(
-                [block.column(col_name) for block in blocks]
+                [block.column(col_name) for block in blocks],
+                target_type=col_type,
             )
         elif isinstance(col_type, (*tensor_types, ArrowPythonObjectType)):
             concat_fn = (

@@ -2283,6 +2283,118 @@ def test_unify_schemas_null_list_arm_is_order_independent_when_promoting():
         assert unified.field("col").type == pa.list_(pa.int64())
 
 
+@pytest.mark.parametrize(
+    "block_specs,expected_type",
+    [
+        pytest.param(
+            [
+                (pa.list_(pa.null()), [[], None, [None]]),
+                (pa.list_(pa.int32()), [[1, None], []]),
+                (pa.list_(pa.int64()), [[2], [3, 4]]),
+            ],
+            pa.list_(pa.int64()),
+            id="null_list_int32_int64",
+        ),
+        pytest.param(
+            [
+                (pa.list_(pa.null()), [[], None, [None]]),
+                (pa.list_(pa.int64()), [[1, None], []]),
+                (pa.list_(pa.float64()), [[1.5], [2.5, 3.0]]),
+            ],
+            pa.list_(pa.float64()),
+            id="null_list_int64_float64",
+        ),
+        pytest.param(
+            [
+                (pa.null(), [None]),
+                (pa.list_(pa.null()), [[], [None]]),
+                (pa.list_(pa.int64()), [[1]]),
+                (pa.list_(pa.float64()), [[1.5]]),
+            ],
+            pa.list_(pa.float64()),
+            id="null_and_null_list_int64_float64",
+        ),
+        pytest.param(
+            [
+                (pa.list_(pa.int32()), [[1, None], []]),
+                (pa.list_(pa.int64()), [[2], [3, 4]]),
+            ],
+            pa.list_(pa.int64()),
+            id="int32_int64_without_null_list",
+        ),
+        pytest.param(
+            [
+                (pa.list_(pa.int64()), [[1, None], []]),
+                (pa.list_(pa.float64()), [[1.5], [2.5, 3.0]]),
+            ],
+            pa.list_(pa.float64()),
+            id="int64_float64_without_null_list",
+        ),
+    ],
+)
+def test_concat_null_list_promotes_numeric_lists(block_specs, expected_type):
+    """Concatenating promotable numeric lists works with or without list<null> in any order."""
+    tables_with_expected = [
+        (pa.table({"col": pa.array(values, type=dtype)}), values)
+        for dtype, values in block_specs
+    ]
+
+    for perm in itertools.permutations(tables_with_expected):
+        blocks = [table for table, _ in perm]
+        expected_values = [row for _, values in perm for row in values]
+        result = concat(blocks, promote_types=True, preserve_order=True)
+        assert result.schema.field("col").type == expected_type
+        assert result.column("col").to_pylist() == expected_values
+
+
+def test_concat_all_null_lists_preserves_null_list_type():
+    """All-null-list columns stay list<null> even when another column mismatches."""
+    t1 = pa.table(
+        {
+            "other": pa.array([1, 2], type=pa.int32()),
+            "col": pa.array([[], None], type=pa.list_(pa.null())),
+        }
+    )
+    t2 = pa.table(
+        {
+            "other": pa.array([3], type=pa.int64()),
+            "col": pa.array([[None]], type=pa.list_(pa.null())),
+        }
+    )
+
+    result = concat([t1, t2], promote_types=True, preserve_order=True)
+
+    assert result.schema == pa.schema(
+        [("other", pa.int64()), ("col", pa.list_(pa.null()))]
+    )
+    assert result.column("other").to_pylist() == [1, 2, 3]
+    assert result.column("col").to_pylist() == [[], None, [None]]
+
+
+@pytest.mark.parametrize(
+    "narrow_type,narrow_vals,wide_type,wide_vals",
+    [
+        (pa.int32(), [[1]], pa.int64(), [[2]]),
+        (pa.int64(), [[1]], pa.float64(), [[1.5]]),
+    ],
+)
+@pytest.mark.parametrize("include_null_list", [False, True])
+def test_concat_null_list_rejects_conflicting_types_without_promotion(
+    narrow_type, narrow_vals, wide_type, wide_vals, include_null_list
+):
+    """With promote_types=False, conflicting numeric lists still fail to unify."""
+    tables = [
+        pa.table({"col": pa.array(narrow_vals, type=pa.list_(narrow_type))}),
+        pa.table({"col": pa.array(wide_vals, type=pa.list_(wide_type))}),
+    ]
+    if include_null_list:
+        tables.append(pa.table({"col": pa.array([[]], type=pa.list_(pa.null()))}))
+
+    for perm in itertools.permutations(tables):
+        with pytest.raises(ArrowConversionError):
+            concat(list(perm), promote_types=False)
+
+
 def test_unify_schemas_null_list_reconciled_when_pyarrow_cannot_unify():
     """Null-list reconciliation must also run when another field forces it.
 
