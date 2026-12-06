@@ -945,6 +945,63 @@ class TestReadFootersBatching:
         assert paths == [f.path for f in three_files]
 
 
+def test_plain_comparison_runs_one_split_pass(four_row_groups, monkeypatch):
+    """A plain comparison is pruned in one pass, and skips the rewrite.
+
+    The derived-predicate rewrite is a plan-time rule (see
+    'derived_predicates.py'); the footer read itself only splits by row
+    group. This pins that layering: the reader prunes with one filter pass
+    plus one negation pass, and never invokes the rewrite.
+    """
+    from ray.data._internal.datasource_v2.formats.parquet import footer_reader
+    from ray.data._internal.logical.rules import derived_predicates
+
+    split_calls = []
+    original_split = footer_reader.FooterReader._try_split_by_row_group
+
+    def counting_split(self, fragment, expr, path):
+        split_calls.append(expr)
+        return original_split(self, fragment, expr, path)
+
+    monkeypatch.setattr(
+        footer_reader.FooterReader, "_try_split_by_row_group", counting_split
+    )
+    rewrite_calls = []
+
+    def recording_rewrite(expr, schema):
+        rewrite_calls.append(expr)
+        return expr
+
+    monkeypatch.setattr(derived_predicates, "_rewrite", recording_rewrite)
+
+    path, size = four_row_groups
+    chunks = _reader(filter_expr=col("id") >= 50)._read_and_chunk(FileInfo(path, size))
+
+    assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
+    # One pruning pass plus one negation pass.
+    assert len(split_calls) == 2
+    # The rewrite never ran: it lives in the logical rule, not the reader.
+    assert rewrite_calls == []
+
+
+def test_derived_predicate_failure_falls_back_to_original(four_row_groups):
+    """A predicate the rewrite leaves alone must not leak out of the read.
+
+    The rewrite is a plan-time rule, so the reader can still see the plain
+    derived predicate -- when the schema is unknown at plan time, or the rule
+    declines the leaf. PyArrow cannot evaluate arithmetic against statistics,
+    so the split fails closed and every row group survives -- the same
+    outcome an unevaluable filter gets without the rewrite.
+    """
+    path, size = four_row_groups
+    predicate = (col("id") + 1) >= 50
+
+    # The reader is driven directly, as it is when the plan-level rewrite
+    # did not apply, so the derived predicate arrives unrewritten.
+    chunks = _reader(filter_expr=predicate)._read_and_chunk(FileInfo(path, size))
+    assert [rg.unit_ids[0] for rg in chunks.row_groups] == [0, 1, 2, 3]
+
+
 if __name__ == "__main__":
     import sys
 

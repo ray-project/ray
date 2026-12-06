@@ -162,6 +162,45 @@ def _arithmetic_filter_case(draw):
     return rows, functools.reduce(operator.and_, conjuncts)
 
 
+def _stays_arithmetic(ds: Dataset) -> bool:
+    """Whether the rewrite leaves arithmetic in the dataset's filter.
+
+    Mirrors the rule's own decision: when the plan can infer the schema,
+    ``(x ± c) OP t`` leaves become plain comparisons, which the V1 read
+    pushes like any other; division, modulo, and float offsets stay
+    arithmetic, and those keep the Filter.
+    """
+    from ray.data._internal.logical.rules.derived_predicates import _rewrite
+    from ray.data.expressions import BinaryExpr, Operation, UnaryExpr
+
+    arithmetic = {
+        Operation.ADD,
+        Operation.SUB,
+        Operation.MUL,
+        Operation.DIV,
+        Operation.MOD,
+        Operation.FLOORDIV,
+    }
+
+    def has_arithmetic(expr):
+        if isinstance(expr, BinaryExpr):
+            if expr.op in arithmetic:
+                return True
+            return has_arithmetic(expr.left) or has_arithmetic(expr.right)
+        if isinstance(expr, UnaryExpr):
+            return has_arithmetic(expr.operand)
+        return False
+
+    dag = ds._logical_plan.dag
+    assert isinstance(dag, Filter)
+    predicate = dag.predicate_expr
+    assert predicate is not None
+    schema = dag.input_dependencies[0].infer_schema()
+    if not isinstance(schema, pa.Schema):
+        return True
+    return has_arithmetic(_rewrite(predicate, schema))
+
+
 @pytest.mark.parametrize(
     "file_format,use_datasource_v2",
     [("parquet", False), ("parquet", True), ("orc", True)],
@@ -186,7 +225,11 @@ def test_arithmetic_filter_matches_in_memory_filter(
     use_datasource_v2,
     case,
 ):
-    """A V2 read takes the whole arithmetic filter and keeps Ray's rows."""
+    """A V2 read takes the whole arithmetic filter and keeps Ray's rows.
+
+    A V1 read takes what the derived-predicate rewrite turns into plain
+    comparisons; the arithmetic the rewrite leaves stays as a Filter.
+    """
     rows, predicate = case
     monkeypatch.setattr(
         ray.data.DataContext.get_current(), "use_datasource_v2", use_datasource_v2
@@ -209,12 +252,13 @@ def test_arithmetic_filter_matches_in_memory_filter(
     )
 
     pushed = ds.filter(expr=predicate)
+    stays_arithmetic = _stays_arithmetic(pushed)
     in_memory = ds.materialize().filter(expr=predicate)
     assert sorted((row["x"], row["p"]) for row in pushed.take_all()) == sorted(
         (row["x"], row["p"]) for row in in_memory.take_all()
     )
     keeps_filter = "Filter" in _get_optimized_plan(pushed)
-    assert keeps_filter == (not use_datasource_v2)
+    assert keeps_filter == ((not use_datasource_v2) and stays_arithmetic)
 
 
 @pytest.mark.parametrize(

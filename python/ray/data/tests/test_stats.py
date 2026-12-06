@@ -1623,7 +1623,11 @@ def test_dataset_stats_zip(ray_start_regular_shared):
     assert "Zip" in op.operator_name
 
 
-def test_dataset_stats_sort(ray_start_regular_shared):
+def test_dataset_stats_sort(ray_start_regular_shared, restore_data_context):
+    # The disk-based sort shuffle (the default) plans sort as map -> reduce,
+    # with no sampling stage; the three-operator chain asserted below
+    # describes the object-store shuffle's plan.
+    restore_data_context.use_disk_based_hash_shuffle = False
     ds = ray.data.range(1000, override_num_blocks=10)
     ds = ds.sort("id")
     mds = ds.materialize()
