@@ -265,7 +265,7 @@ For each chat or completions request, a router replica:
 1. Selects a decode replica by decode load alone. KV cache overlap doesn't affect this choice, because the decode replica receives the prompt's KV cache from the prefill replica.
 1. Returns the decode replica to HAProxy, which forwards the request to it. The decode replica streams the response directly to the client.
 
-Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load.
+Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load. As with other `KVAwareRouter` deployments, HAProxy uses consistent hashing to send a session's requests to the same router replica, which can reuse the tokenized conversation prefix across turns.
 
 The router splits only chat and completions requests that carry a single prompt. A decode replica serves any other request by itself.
 
