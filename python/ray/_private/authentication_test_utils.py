@@ -1,15 +1,43 @@
+import hashlib
+import json
 import os
 import shutil
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from ray._raylet import AuthenticationTokenLoader, Config
 
-_AUTH_ENV_VARS = ("RAY_AUTH_MODE", "RAY_AUTH_TOKEN", "RAY_AUTH_TOKEN_PATH")
+_AUTH_ENV_VARS = (
+    "RAY_AUTH_MODE",
+    "RAY_AUTH_TOKEN",
+    "RAY_AUTH_TOKEN_PATH",
+    "RAY_AUTH_ADDITIONAL_TOKENS_PATH",
+)
 _DEFAULT_AUTH_TOKEN_RELATIVE_PATH = Path(".ray") / "auth_token"
+
+
+def write_additional_tokens_file(
+    path: Path, tokens: Dict[str, Tuple[str, str]]
+) -> None:
+    """Write a RAY_AUTH_ADDITIONAL_TOKENS_PATH file.
+
+    Args:
+        path: Where to write the file.
+        tokens: Maps each entry's name to its role and raw token. The file holds
+            the token's SHA-256, as Ray expects.
+    """
+    entries = [
+        {
+            "name": name,
+            "role": role,
+            "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+        }
+        for name, (role, token) in tokens.items()
+    ]
+    Path(path).write_text(json.dumps({"tokens": entries}))
 
 
 def reset_auth_token_state() -> None:

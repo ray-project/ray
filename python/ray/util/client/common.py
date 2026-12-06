@@ -46,6 +46,13 @@ GRPC_UNRECOVERABLE_ERRORS = (
     grpc.StatusCode.ABORTED,
 )
 
+# A rejected token, or one whose scope doesn't cover the call, stays rejected, so
+# these end every retry and reconnect loop with AuthenticationError.
+GRPC_AUTH_REJECTION_CODES = (
+    grpc.StatusCode.UNAUTHENTICATED,
+    grpc.StatusCode.PERMISSION_DENIED,
+)
+
 # TODO: Instead of just making the max message size large, the right thing to
 # do is to split up the bytes representation of serialized data into multiple
 # messages and reconstruct them on either end. That said, since clients are
