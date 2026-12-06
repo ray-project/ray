@@ -1073,6 +1073,27 @@ def test_path_partition_filter_hive(fs, base_dir):
 
 
 @pytest.mark.parametrize(
+    "unpartitioned_path",
+    [
+        pytest.param("events/root.csv", id="inside_base_dir"),
+        pytest.param("events/misc/root.csv", id="non_partition_subdir"),
+        pytest.param("other/root.csv", id="outside_base_dir"),
+    ],
+)
+def test_path_partition_filter_typed_unpartitioned_file(unpartitioned_path):
+    partition_filter = PathPartitionFilter.of(
+        filter_fn=lambda partitions: partitions.get("year") == 2026,
+        base_dir="events",
+        field_types={"year": int},
+    )
+    partitioned_path = "events/year=2026/data.csv"
+
+    filtered_paths = partition_filter([unpartitioned_path, partitioned_path])
+
+    assert filtered_paths == [partitioned_path]
+
+
+@pytest.mark.parametrize(
     "fs,base_dir",
     [
         (None, None),
