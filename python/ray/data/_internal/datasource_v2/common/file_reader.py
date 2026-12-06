@@ -332,7 +332,9 @@ class FileReader(Reader[FileManifest]):
         # (hive partition keys, ``path``, ``row_hash``). ``self._columns
         # is None`` means "no projection" — read every file column and
         # synthesize every available partition/synthesized column.
-        on_disk_column_names = self._on_disk_column_names(dataset)
+        on_disk_column_names = self._on_disk_column_names(dataset) - {
+            c.name for c in self._synthesized_columns
+        }
         if self._columns is None:
             columns_to_read_from_file: Optional[List[str]] = None
             columns_to_synthesize: Optional[Set[str]] = None

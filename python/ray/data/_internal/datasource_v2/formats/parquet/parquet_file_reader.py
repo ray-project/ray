@@ -37,6 +37,10 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
 )
+from ray.data._internal.datasource_v2.common.synthesized_columns import (
+    INCLUDE_PATHS_COLUMN_NAME,
+    PathColumn,
+)
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     _column_leaves,
 )
@@ -448,6 +452,15 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         )
 
         values = self._get_partition_values(fragment.path)
+        if values and any(
+            isinstance(column, PathColumn)
+            and column.name != INCLUDE_PATHS_COLUMN_NAME
+            and column.name in values
+            for column in self._synthesized_columns
+        ):
+            raise ValueError(
+                "`include_paths` column name conflicts with a partition column."
+            )
         file_dataset_schema = self._file_dataset_schema
         schema = (
             file_dataset_schema
