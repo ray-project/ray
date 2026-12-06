@@ -424,6 +424,11 @@ class PDRouter(LLMPDRouter):
 
         tracker.select_worker = select_and_record
 
+    async def __del__(self):
+        # patch_ingress makes cloudpickle ship an inherited method by reference
+        # to this class, which breaks the base's super(). Overriding avoids it.
+        await super().__del__()
+
     def _tracker(self, stage):
         return self._prefill_tracker if stage == "prefill" else self._kv_token_tracker
 
