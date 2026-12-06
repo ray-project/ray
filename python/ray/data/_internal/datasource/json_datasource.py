@@ -59,6 +59,19 @@ def read_with_python_json(
                 "Please check that the file uses a valid text encoding."
             ),
         ) from decode_error
+    if (
+        isinstance(parsed_json, list)
+        and parsed_json
+        and all(isinstance(row, dict) for row in parsed_json)
+    ):
+        # Arrow takes the table's column names from the first row. Include keys
+        # introduced by later rows in the order they appear in the document.
+        fields = dict.fromkeys(key for row in parsed_json for key in row)
+        if not fields:
+            # A zero-column table built from a list of empty dicts loses its rows.
+            return pa.Table.from_struct_array(pa.array(parsed_json, type=pa.struct([])))
+        first_row = parsed_json[0]
+        parsed_json[0] = {key: first_row.get(key) for key in fields}
     return pa.Table.from_pylist(parsed_json)
 
 
