@@ -1,0 +1,32 @@
+# KV-aware prefill/decode (P/D) disaggregation with data parallelism: one
+# data-parallel group of two ranks per stage. Each rank is a replica the router
+# picks on its own.
+applications:
+  - name: pd-backend
+    route_prefix: /pd-backend
+    import_path: ray.serve.llm:build_pd_openai_app
+    args: &pd_args
+      prefill_config: &llm_config
+        model_loading_config:
+          # A small MoE model, which data parallel is for. It needs full
+          # attention: the router doesn't index the KV cache of a model with a
+          # sliding attention window, such as Phi-tiny-MoE.
+          model_id: granite-moe
+          model_source: ibm-granite/granite-3.1-1b-a400m-instruct
+        deployment_config:
+          # Data-parallel groups, each of data_parallel_size replicas.
+          num_replicas: 1
+          request_router_config:
+            request_router_class: ray.serve.llm.request_router.KVAwareRouter
+        engine_kwargs:
+          data_parallel_size: 2
+          max_model_len: 2048
+          enable_prompt_tokens_details: true
+          kv_transfer_config:
+            kv_connector: NixlConnector
+            kv_role: kv_both
+      decode_config: *llm_config
+  - name: pd-router
+    route_prefix: /
+    import_path: ray.llm._internal.serve.serving_patterns.prefill_decode.builder:build_pd_router_app
+    args: *pd_args
