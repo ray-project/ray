@@ -1,16 +1,19 @@
+import math
 from typing import Any, Dict, Iterable, List, Optional, Tuple, cast
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 
+from ray.data._internal.arrow_block import get_concat_and_sort_transform
 from ray.data._internal.arrow_ops import transform_pyarrow
 from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks import (
     PartitionFn,
     ReduceFn,
 )
-from ray.data._internal.planner.exchange.sort_task_spec import SortKey
-from ray.data.block import BlockAccessor
+from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
+from ray.data._internal.table_block import TableBlockAccessor
+from ray.data.block import BlockAccessor, BlockType
 from ray.data.context import DataContext
 
 _SAMPLE_ROWS_COLUMN = "__sort_sample_rows__"
@@ -135,6 +138,12 @@ def plan_range_partitions(
     return boundaries, estimated_rows, estimated_bytes
 
 
+# Sample rows per output block when choosing the keys that cut the sorted inputs,
+# and the cap per input run that keeps the pooled sample small for tiny targets.
+_MERGE_SAMPLES_PER_BLOCK = 20
+_MERGE_MAX_SAMPLES_PER_RUN = 256
+
+
 def make_range_partition_fn(
     boundaries: List,
     sort_key: SortKey,
@@ -152,11 +161,64 @@ def make_range_partition_fn(
     return _partition
 
 
+def merge_sorted_runs(
+    runs: List[pa.Table], sort_key: SortKey, target_bytes: Optional[int]
+) -> Iterable[pa.Table]:
+    """Merge tables that are each sorted by ``sort_key`` into sorted blocks of
+    about ``target_bytes``, yielded in key order.
+
+    Each run is cut once at keys sampled from all runs, then each block is the
+    concatenation and sort of its slices. Peak memory is the inputs plus one
+    block, instead of the inputs plus a concatenated and a sorted copy of all
+    of them.
+    """
+    runs = [run for run in runs if run.num_rows > 0]
+    if not runs:
+        return
+    runs = cast(
+        List[pa.Table], TableBlockAccessor.normalize_block_types(runs, BlockType.ARROW)
+    )
+    total_bytes = sum(run.nbytes for run in runs)
+    total_rows = sum(run.num_rows for run in runs)
+    num_blocks = (
+        1 if not target_bytes else max(1, math.ceil(total_bytes / target_bytes))
+    )
+    concat_and_sort = get_concat_and_sort_transform(DataContext.get_current())
+    if num_blocks == 1:
+        yield concat_and_sort(runs, sort_key, promote_types=True)
+        return
+
+    # The rows at a sorted run's interior quantiles sample its distribution, so
+    # pooling them, weighted by run length, approximates the partition's cuts.
+    columns = sort_key.get_columns()
+    samples = []
+    for run in runs:
+        n = max(
+            num_blocks - 1,
+            round(_MERGE_SAMPLES_PER_BLOCK * num_blocks * run.num_rows / total_rows),
+        )
+        n = min(n, _MERGE_MAX_SAMPLES_PER_RUN, run.num_rows)
+        positions = (np.arange(1, n + 1) * run.num_rows // (n + 1)).astype(np.int64)
+        samples.append(transform_pyarrow.take_table(run.select(columns), positions))
+    cuts = SortTaskSpec.get_boundaries_from_samples(samples, sort_key, num_blocks)
+
+    slices_by_run = [
+        BlockAccessor.for_block(run)._find_partitions_sorted(cuts, sort_key)
+        for run in runs
+    ]
+    for block_idx in range(num_blocks):
+        block = [slices[block_idx] for slices in slices_by_run]
+        block = [piece for piece in block if piece.num_rows > 0]
+        if block:
+            yield concat_and_sort(block, sort_key, promote_types=True)
+
+
 def make_sort_reduce_fn(
     sort_key: SortKey,
     data_context: DataContext,
 ) -> ReduceFn:
-    """Return a reducer that produces one sorted table for a range partition."""
+    """Return a reducer that merges a range partition's sorted shards into
+    sorted tables of about ``target_max_block_size``."""
 
     def _reduce(
         partition_id: int, tables_by_input: List[List[pa.Table]]
@@ -168,9 +230,8 @@ def make_sort_reduce_fn(
             yield tables[0]
             return
         with DataContext.current(data_context):
-            block, _ = BlockAccessor.for_block(tables[0]).merge_sorted_blocks(
-                tables, sort_key
+            yield from merge_sorted_runs(
+                tables, sort_key, data_context.target_max_block_size
             )
-        yield block
 
     return _reduce

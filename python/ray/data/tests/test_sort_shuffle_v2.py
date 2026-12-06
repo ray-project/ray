@@ -1,5 +1,6 @@
 import os
 import random
+from typing import List
 from unittest import mock
 
 import pyarrow as pa
@@ -26,6 +27,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduc
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
     _decode_records,
+    _KeyRange,
     _partition_input,
     _run_chunk_ranges,
     _RunTable,
@@ -51,6 +53,7 @@ from ray.data._internal.execution.operators.shuffle_operators.sort_shuffle_map_o
 )
 from ray.data._internal.execution.operators.sort_shuffle import (
     make_sort_reduce_fn,
+    merge_sorted_runs,
     plan_range_partitions,
 )
 from ray.data._internal.execution.util import make_ref_bundles
@@ -853,6 +856,87 @@ def test_sort_shuffle_v2_duplicate_and_null_keys(
 
     # An empty input with no columns sorts to nothing.
     assert ray.data.from_arrow(pa.table({})).sort("k").take_all() == []
+
+
+def _sorted_runs(rows, sort_key, num_runs, seed=0) -> List[pa.Table]:
+    """Split ``rows`` at random into ``num_runs`` tables, each sorted."""
+    rows = list(rows)
+    random.Random(seed).shuffle(rows)
+    order = sort_key.to_arrow_sort_args()
+    return [
+        pa.Table.from_pylist(rows[i::num_runs]).sort_by(order) for i in range(num_runs)
+    ]
+
+
+@pytest.mark.parametrize(
+    "rows, sort_key",
+    [
+        pytest.param(
+            [{"a": i} for i in range(5000)], SortKey("a"), id="ascending_ints"
+        ),
+        pytest.param(
+            [{"a": i % 7, "b": -i} for i in range(5000)],
+            SortKey(["a", "b"], [False, True]),
+            id="multi_column_mixed_direction",
+        ),
+        pytest.param(
+            [{"a": None if i % 10 == 0 else i, "b": i} for i in range(5000)],
+            SortKey("a"),
+            id="null_keys",
+        ),
+    ],
+)
+def test_merge_sorted_runs_emits_sorted_blocks_near_target(rows, sort_key):
+    runs = _sorted_runs(rows, sort_key, num_runs=64)
+    target_bytes = sum(run.nbytes for run in runs) // 10
+
+    blocks = list(merge_sorted_runs(runs, sort_key, target_bytes))
+
+    expected = pa.concat_tables(runs).sort_by(sort_key.to_arrow_sort_args())
+    assert pa.concat_tables(blocks).to_pylist() == expected.to_pylist()
+    assert 7 <= len(blocks) <= 10
+    assert max(block.nbytes for block in blocks) <= 2 * target_bytes
+
+
+def test_merge_sorted_runs_cuts_only_between_distinct_keys():
+    sort_key = SortKey("a")
+    runs = _sorted_runs(({"a": i % 3, "b": i} for i in range(5000)), sort_key, 8)
+
+    blocks = list(merge_sorted_runs(runs, sort_key, target_bytes=1024))
+
+    # Equal keys cannot be split across blocks, so three keys give three blocks.
+    assert [block["a"].unique().to_pylist() for block in blocks] == [[0], [1], [2]]
+    assert sum(block.num_rows for block in blocks) == 5000
+
+
+def test_merge_sorted_runs_holds_about_one_block_beyond_its_inputs():
+    sort_key = SortKey("a")
+    runs = _sorted_runs(({"a": i} for i in range(200_000)), sort_key, num_runs=16)
+    input_bytes = sum(run.nbytes for run in runs)
+    target_bytes = input_bytes // 10
+
+    base = pa.total_allocated_bytes()
+    peaks = []
+    for block in merge_sorted_runs(runs, sort_key, target_bytes):
+        peaks.append(pa.total_allocated_bytes() - base)
+        del block
+
+    # Concatenating and sorting everything at once would hold 2x the inputs.
+    assert max(peaks) <= 2 * target_bytes + input_bytes // 10
+
+
+def test_key_range_trims_records_into_one_table_per_run():
+    key_range = _KeyRange(SortKey("a"), lower=(3,), upper=(8,))
+
+    def chunks(*ranges):
+        return [pa.table({"a": list(range(*r))}) for r in ranges]
+
+    records = [(1, t) for t in chunks((0, 3), (3, 6), (6, 9))]
+    records += [(2, t) for t in chunks((2, 5), (5, 7), (7, 12))]
+
+    tables = key_range.trim_records(records)
+
+    assert [t["a"].to_pylist() for t in tables] == [[3, 4, 5, 6, 7], [3, 4, 5, 6, 7]]
 
 
 def test_sort_reduce_fn_keeps_schema_for_empty_partition():
