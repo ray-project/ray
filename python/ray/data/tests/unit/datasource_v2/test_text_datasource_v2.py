@@ -12,8 +12,8 @@ from pyarrow.fs import HadoopFileSystem, LocalFileSystem
 
 import ray.data.read_api as read_api
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
+from ray.data._internal.datasource_v2.common.open_stream import decompress_snappy
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
-from ray.data._internal.datasource_v2.formats.text import text_reader as text_reader_mod
 from ray.data._internal.datasource_v2.formats.text.text_datasource_v2 import (
     TextDatasourceV2,
 )
@@ -256,6 +256,24 @@ def test_reader_decompresses_by_extension(tmp_path, suffix, compress):
     assert _lines(TextReader(), path) == ["a", "b"]
 
 
+def test_reader_decompresses_snappy_named_in_open_stream_args(tmp_path):
+    path = tmp_path / "data.txt"
+    path.write_bytes(_snappy_stream_compress("a\nb\n".encode("utf-8")))
+
+    reader = TextReader(open_stream_args={"compression": "snappy"})
+
+    assert _lines(reader, path) == ["a", "b"]
+
+
+def test_reader_open_stream_args_compression_wins_over_extension(tmp_path):
+    path = tmp_path / "data.txt.bz2"
+    path.write_bytes(gzip.compress("a\nb\n".encode("utf-8")))
+
+    reader = TextReader(open_stream_args={"compression": "gzip"})
+
+    assert _lines(reader, path) == ["a", "b"]
+
+
 def test_decompress_snappy_uses_hadoop_framing_for_hdfs():
     data = b"a\nb\n"
     framed = io.BytesIO()
@@ -264,9 +282,9 @@ def test_decompress_snappy_uses_hadoop_framing_for_hdfs():
     )
     hdfs = Mock(spec=HadoopFileSystem)
 
-    assert (
-        text_reader_mod._decompress_snappy(io.BytesIO(framed.getvalue()), hdfs) == data
-    )
+    decompressed = decompress_snappy(io.BytesIO(framed.getvalue()), hdfs)
+
+    assert decompressed.to_pybytes() == data
 
 
 def test_reader_retries_transient_errors(tmp_path, monkeypatch):
@@ -463,6 +481,7 @@ def test_read_text_routes_to_v2_and_forwards_read_options(monkeypatch, tmp_path)
         concurrency=4,
         parallelism=2,
         override_num_blocks=3,
+        arrow_open_stream_args={"compression": "gzip"},
     )
 
     datasource = captured["datasource"]
@@ -472,7 +491,8 @@ def test_read_text_routes_to_v2_and_forwards_read_options(monkeypatch, tmp_path)
     assert datasource.file_extensions == ["txt"]
     schema = datasource.infer_schema(None)
     assert schema.names == [TEXT_COLUMN_NAME, "path"]
-    path = _write(tmp_path / "data.txt", "café\n\n", encoding="latin-1")
+    path = tmp_path / "data.txt"
+    path.write_bytes(gzip.compress("café\n\n".encode("latin-1")))
     reader = datasource.create_scanner(schema).create_reader()
     assert pa.concat_tables(list(reader.read(_manifest(path)))).to_pylist() == [
         {TEXT_COLUMN_NAME: "café", "path": str(path)},
@@ -483,12 +503,8 @@ def test_read_text_routes_to_v2_and_forwards_read_options(monkeypatch, tmp_path)
     assert captured["kwargs"]["partition_filter"] is partition_filter
 
 
-@pytest.mark.parametrize(
-    "use_v2, open_stream_args",
-    [(False, None), (True, {"compression": "gzip"})],
-    ids=["v2_disabled", "open_stream_args"],
-)
-def test_read_text_routes_to_v1(monkeypatch, tmp_path, use_v2, open_stream_args):
+def test_read_text_routes_to_v1_when_v2_is_disabled(monkeypatch, tmp_path):
+    open_stream_args = {"compression": "gzip"}
     result = object()
     captured = {}
     path = str(tmp_path)
@@ -509,7 +525,7 @@ def test_read_text_routes_to_v1(monkeypatch, tmp_path, use_v2, open_stream_args)
     monkeypatch.setattr(read_api, "TextDatasource", FakeTextDatasource)
     monkeypatch.setattr(read_api, "read_datasource", _read_datasource)
     monkeypatch.setattr(read_api, "_read_datasource_v2", _unexpected_v2)
-    monkeypatch.setattr(read_api.DataContext.get_current(), "use_datasource_v2", use_v2)
+    monkeypatch.setattr(read_api.DataContext.get_current(), "use_datasource_v2", False)
 
     actual = read_api.read_text(
         path,
