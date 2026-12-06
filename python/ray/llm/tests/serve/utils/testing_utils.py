@@ -12,6 +12,7 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     CompletionResponse,
     DetokenizeResponse,
     EmbeddingResponse,
+    RerankResponse,
     ScoreResponse,
     TokenizeResponse,
     TranscriptionResponse,
@@ -111,6 +112,14 @@ class LLMResponseValidator:
             assert score_data.object == "score"
             assert isinstance(score_data.score, float)
             assert score_data.index == i  # Index should match position in list
+
+    @staticmethod
+    def validate_rerank_response(response: RerankResponse, num_documents: int):
+        """Validate rerank responses."""
+        assert isinstance(response, RerankResponse)
+        assert len(response.results) == num_documents
+        assert all(isinstance(r.relevance_score, float) for r in response.results)
+        assert sorted(r.index for r in response.results) == list(range(num_documents))
 
     @staticmethod
     def validate_tokenize_response(

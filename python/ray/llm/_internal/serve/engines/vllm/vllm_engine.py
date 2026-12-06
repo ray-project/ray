@@ -42,6 +42,8 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     EmbeddingResponse,
     ErrorInfo,
     ErrorResponse,
+    RerankRequest,
+    RerankResponse,
     ScoreRequest,
     ScoreResponse,
     TokenizeRequest,
@@ -553,7 +555,7 @@ class VLLMEngine(LLMEngine):
         if self._oai_serving_scores is None:
             return self._make_error(
                 "This model does not support the 'score' task. "
-                "The score endpoint is not available for this model."
+                "The score and rerank endpoints are not available for this model."
             )
 
     def _validate_openai_serving_tokenization(self) -> Optional[ErrorResponse]:
@@ -856,6 +858,33 @@ class VLLMEngine(LLMEngine):
 
         content = json.loads(score_response.body)
         yield ScoreResponse(**content)
+
+    async def rerank(
+        self,
+        request: RerankRequest,
+        raw_request_info: Optional[RawRequestInfo] = None,
+    ) -> AsyncGenerator[Union[RerankResponse, ErrorResponse], None]:
+        # vLLM serves rerank with the same handler as score.
+        if error := self._validate_openai_serving_scores():
+            yield error
+            return
+
+        raw_request_info = _canonicalize_request_id_header(request, raw_request_info)
+        raw_request: Optional[Request] = RawRequestInfo.to_starlette_request_optional(
+            raw_request_info
+        )
+        try:
+            assert self._oai_serving_scores is not None
+            rerank_response = await self._oai_serving_scores(
+                request,
+                raw_request=raw_request,
+            )
+        except (ValueError, VLLMClientError) as e:
+            yield self._make_error_response(self._oai_serving_scores, e)
+            return
+
+        content = json.loads(rerank_response.body)
+        yield RerankResponse(**content)
 
     async def tokenize(
         self,
