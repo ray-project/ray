@@ -2349,10 +2349,11 @@ class Dataset:
             Repartitioning with ``keys`` or ``shuffle=True`` shuffles the whole dataset.
             Under ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
             :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
-            bounded by the cluster's aggregate object-store memory. To shuffle
-            through the object store instead, set
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``.
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
             >>> import ray
@@ -3721,10 +3722,11 @@ class Dataset:
             Joins hash-shuffle both input datasets by key. Under
             ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
             :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
-            bounded by the cluster's aggregate object-store memory. To shuffle
-            through the object store instead, set
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``.
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Args:
             ds: Other dataset to join against
@@ -3911,10 +3913,11 @@ class Dataset:
             Grouping hash-shuffles the dataset by key. Under
             ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
             :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
-            bounded by the cluster's aggregate object-store memory. To shuffle
-            through the object store instead, set
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``.
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
 

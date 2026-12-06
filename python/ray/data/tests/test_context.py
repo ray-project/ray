@@ -1,3 +1,6 @@
+import logging
+import warnings
+
 import pytest
 
 import ray
@@ -60,6 +63,53 @@ def test_data_context_current_context_manager():
             raise ValueError("boom")
 
     assert DataContext.get_current() is original
+
+
+def test_use_disk_based_hash_shuffle_deprecation(caplog, monkeypatch):
+    """Turning the object-store shuffle v2 path on is deprecated: every
+    explicit assignment of the flag warns, and so does the environment
+    variable; the untouched default stays silent."""
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RayDeprecationWarning)
+        ctx = ray.data.DataContext()
+    assert ctx.use_disk_based_hash_shuffle is True
+
+    with pytest.warns(RayDeprecationWarning, match="object store") as record:
+        ctx.use_disk_based_hash_shuffle = False
+    assert ctx.use_disk_based_hash_shuffle is False
+    assert record[0].filename == __file__
+
+    # Setting it back warns too: the flag itself goes away with the path.
+    with pytest.warns(RayDeprecationWarning, match="use_disk_based_hash_shuffle"):
+        ctx.use_disk_based_hash_shuffle = True
+
+    monkeypatch.setenv("RAY_DATA_ENABLE_DISK_SHUFFLE", "0")
+    with caplog.at_level(logging.WARNING, logger="ray.data"):
+        assert _deduce_default_enable_disk_shuffle() is False
+    assert "deprecated" in caplog.text and "object store" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "attr, value",
+    [
+        ("shuffle_input_batch_bytes", 0),
+        ("hash_shuffle_reduce_batch_size", 4),
+        ("hash_shuffle_reduce_get_timeout_s", 1.0),
+    ],
+)
+def test_object_store_shuffle_knobs_emit_deprecation_warning(attr, value):
+    """The knobs only the object-store shuffle v2 path reads warn when set;
+    constructing a context with their defaults does not."""
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RayDeprecationWarning)
+        ctx = ray.data.DataContext()
+
+    with pytest.warns(RayDeprecationWarning, match=rf"DataContext\.{attr}") as record:
+        setattr(ctx, attr, value)
+    assert getattr(ctx, attr) == value
+    assert record[0].filename == __file__
 
 
 def test_hash_shuffle_v2_strategy_alias():
