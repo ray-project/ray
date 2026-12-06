@@ -15,6 +15,7 @@ from ray.data.datasource.file_meta_provider import DefaultFileMetadataProvider
 
 if TYPE_CHECKING:
     import pyarrow
+    from PIL import Image
 
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ class ImageDatasource(FileBasedDatasource):
         paths: Union[str, List[str]],
         size: Optional[Tuple[int, int]] = None,
         mode: Optional[str] = None,
+        read_all_tiff_pages: bool = False,
         **file_based_datasource_kwargs,
     ):
         super().__init__(paths, **file_based_datasource_kwargs)
@@ -60,6 +62,7 @@ class ImageDatasource(FileBasedDatasource):
 
         self.size = size
         self.mode = mode
+        self.read_all_tiff_pages = read_all_tiff_pages
 
         meta_provider = file_based_datasource_kwargs.get("meta_provider", None)
         if isinstance(meta_provider, ImageFileMetadataProvider):
@@ -85,19 +88,49 @@ class ImageDatasource(FileBasedDatasource):
                 f"decodes these image formats: {_ALLOWED_PIL_FORMATS}."
             ) from e
 
-        if self.size is not None and image.size != tuple(reversed(self.size)):
-            height, width = self.size
-            image = image.resize((width, height), resample=Image.BILINEAR)
-        if self.mode is not None and image.mode != self.mode:
-            image = image.convert(self.mode)
+        with image:
+            if self.read_all_tiff_pages and image.format == "TIFF":
+                array = self._read_tiff_pages(image, path)
+            else:
+                array = self._page_to_array(image)
 
         builder = DelegatingBlockBuilder()
-        array = np.asarray(image)
-        item = {"image": array}
-        builder.add(item)
-        block = builder.build()
+        builder.add({"image": array})
+        yield builder.build()
 
-        yield block
+    def _read_tiff_pages(self, image: "Image.Image", path: str) -> np.ndarray:
+        page = self._page_to_array(image)
+        num_pages = image.n_frames
+        if num_pages == 1:
+            return page[np.newaxis]
+
+        stack = np.empty((num_pages, *page.shape), dtype=page.dtype)
+        stack[0] = page
+        del page
+        for i in range(1, num_pages):
+            image.seek(i)
+            page = self._page_to_array(image)
+            if page.shape != stack.shape[1:] or page.dtype != stack.dtype:
+                raise ValueError(
+                    f"TIFF page {i} in '{path}' has shape {page.shape} and "
+                    f"dtype {page.dtype}. Expected {stack.shape[1:]} and "
+                    f"{stack.dtype}. Set size and mode to align pages."
+                )
+            stack[i] = page
+            del page
+        return stack
+
+    def _page_to_array(self, image: "Image.Image") -> np.ndarray:
+        from PIL import Image
+
+        if self.size is not None:
+            height, width = self.size
+            target_size = (width, height)
+            if image.size != target_size:
+                image = image.resize(target_size, resample=Image.BILINEAR)
+        if self.mode is not None and image.mode != self.mode:
+            image = image.convert(self.mode)
+        return np.asarray(image)
 
     def _rows_per_file(self):
         return 1
@@ -126,7 +159,11 @@ class ImageDatasource(FileBasedDatasource):
             )
             return IMAGE_ENCODING_RATIO_ESTIMATE_DEFAULT
 
-        if self.size is not None and self.mode is not None:
+        if (
+            self.size is not None
+            and self.mode is not None
+            and not self.read_all_tiff_pages
+        ):
             # Use image size and mode to calculate data size for all images,
             # because all images are homogeneous with same size after resizing.
             # Resizing is enforced when reading every image in `ImageDatasource`

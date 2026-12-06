@@ -29,6 +29,11 @@ Ray Data can read images in many formats. For the full list of supported file fo
 
 To load raw images such as JPEG files, call {func}`~ray.data.read_images`. The column name in the schema defaults to `image`.
 
+For microscopy TIFF stacks, pass `read_all_tiff_pages=True` to return one tensor per
+file in Pillow page order, with the page number as its first dimension. For example, three grayscale
+pages of height 32 and width 48 produce a tensor of shape `(3, 32, 48)`.
+Use `size` and `mode` to align pages with different dimensions or pixel types.
+
 :::{note}
 {func}`~ray.data.read_images` uses [Pillow](https://pillow.readthedocs.io/en/stable/index.html). For a list of supported file formats, see [Image file formats](https://pillow.readthedocs.io/en/stable/handbook/image-file-formats.html).
 :::
