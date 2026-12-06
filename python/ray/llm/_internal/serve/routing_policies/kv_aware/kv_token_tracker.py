@@ -51,6 +51,11 @@ _REPLICA_SYNC_BIND_ATTEMPTS = 3
 _ENDPOINT_SYNC_RETRY_INITIAL_S = 1.0
 _ENDPOINT_SYNC_RETRY_MAX_S = 30.0
 
+# Status codes of the selection service's errors for booking a request that is
+# already booked, and for freeing one that isn't booked.
+_ALREADY_BOOKED_STATUS_CODE = 409
+_NOT_BOOKED_STATUS_CODE = 404
+
 
 @contextlib.contextmanager
 def _override_env(overrides: Dict[str, str]):
@@ -640,7 +645,7 @@ class KVTokenTracker:
             "lora_name": lora_name,
             "session_id": session_id,
         }
-        reserve = asyncio.ensure_future(self._svc.select_and_reserve(request))
+        reserve = asyncio.ensure_future(self._select_and_reserve(request))
         try:
             selection = await asyncio.shield(reserve)
         except asyncio.CancelledError:
@@ -657,6 +662,21 @@ class KVTokenTracker:
             "effective_prefill_tokens": selection["effective_prefill_tokens"],
         }
 
+    async def _select_and_reserve(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Pick a worker for ``request`` and book the request on it.
+
+        Serve asks for another pick when the first one can't take the request,
+        for example because that replica died. The request is still booked on
+        the first pick, so move its booking to the new one.
+        """
+        try:
+            return await self._svc.select_and_reserve(request)
+        except Exception as e:
+            if getattr(e, "status_code", None) != _ALREADY_BOOKED_STATUS_CODE:
+                raise
+        await self._svc.free_reservation(request["selection_id"])
+        return await self._svc.select_and_reserve(request)
+
     async def _free_abandoned_reservation(
         self, request_id: str, reserve: "asyncio.Future"
     ) -> None:
@@ -669,12 +689,25 @@ class KVTokenTracker:
         # id can't release a later request's booking that reused this id.
         try:
             await self._svc.free_reservation(request_id)
-        except Exception:
+        except Exception as e:
+            if getattr(e, "status_code", None) == _NOT_BOOKED_STATUS_CODE:
+                return  # release_request freed it first.
             logger.warning(
                 "Failed to free the reservation of abandoned request %s.",
                 request_id,
                 exc_info=True,
             )
+
+    def release_request(self, request_id: str) -> None:
+        """Free ``request_id``'s booking without waiting. For a request the
+        engine may never report, e.g. one that failed before reaching it."""
+
+        async def free() -> None:
+            # Fails if the engine did report the request, which already freed it.
+            with contextlib.suppress(Exception):
+                await self._svc.free_reservation(request_id)
+
+        self._schedule(free())
 
 
 # Keyed by the tracked deployment, so a P/D router can track prefill and decode.
