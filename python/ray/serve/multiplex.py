@@ -5,9 +5,9 @@ import logging
 import threading
 import time
 import weakref
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Callable, Deque, Dict, List, Set
+from typing import Any, AsyncIterator, Callable, Dict, List, Set
 
 from ray.serve import metrics
 from ray.serve._private.common import ReplicaID, RequestRoutingInfo
@@ -170,7 +170,7 @@ class _ModelMultiplexWrapper:
         self._deferred_gauge_clears: set[str] = set()
         self._gauge_clear_retries: set[str] = set()
         self._clearing_gauges: Counter[str] = Counter()
-        self._cache_turns: Deque[asyncio.Future] = deque()
+        self._cache_turns: OrderedDict[asyncio.Future, str] = OrderedDict()
         self._model_load_tasks: Counter[str] = Counter()
 
         self.metrics_pusher = MetricsPusher()
@@ -285,13 +285,40 @@ class _ModelMultiplexWrapper:
         if not waiter.done():
             waiter.set_result(None)
 
+    def _remove_cache_turn(self, turn: asyncio.Future) -> None:
+        # Called under _state_lock for both normal exits and abandoned waiters.
+        model_id = self._cache_turns.pop(turn)
+        self._model_load_tasks[model_id] -= 1
+        if not self._model_load_tasks[model_id]:
+            del self._model_load_tasks[model_id]
+            if model_id not in self.models:
+                self._push_multiplexed_replica_info = True
+
+    def _wake_next_cache_waiter(self, loop: asyncio.AbstractEventLoop) -> None:
+        # Called under _state_lock. Each failed handoff removes a closed waiter.
+        while self._cache_turns:
+            waiter = next(iter(self._cache_turns))
+            waiter_loop = waiter.get_loop()
+            if waiter_loop is loop:
+                self._wake_waiter(waiter)
+                return
+            try:
+                waiter_loop.call_soon_threadsafe(
+                    self._wake_waiter, waiter, context=contextvars.Context()
+                )
+                return
+            except RuntimeError:
+                if not waiter_loop.is_closed():
+                    raise
+            self._remove_cache_turn(waiter)
+
     @asynccontextmanager
     async def _cache_turn(self, model_id: str) -> AsyncIterator[None]:
         loop = asyncio.get_running_loop()
         turn = loop.create_future()
         with self._state_lock:
             must_wait = bool(self._cache_turns)
-            self._cache_turns.append(turn)
+            self._cache_turns[turn] = model_id
             self._model_load_tasks[model_id] += 1
             self._push_multiplexed_replica_info = True
         try:
@@ -300,24 +327,12 @@ class _ModelMultiplexWrapper:
             yield
         finally:
             with self._state_lock:
-                if self._cache_turns[0] is turn:
-                    self._cache_turns.popleft()
-                    if self._cache_turns:
-                        waiter = self._cache_turns[0]
-                        waiter_loop = waiter.get_loop()
-                        if waiter_loop is loop:
-                            self._wake_waiter(waiter)
-                        else:
-                            waiter_loop.call_soon_threadsafe(
-                                self._wake_waiter, waiter, context=contextvars.Context()
-                            )
-                else:
-                    self._cache_turns.remove(turn)
-                self._model_load_tasks[model_id] -= 1
-                if not self._model_load_tasks[model_id]:
-                    del self._model_load_tasks[model_id]
-                    if model_id not in self.models:
-                        self._push_multiplexed_replica_info = True
+                # A closed loop's waiter may be finalized after we skipped it.
+                if turn in self._cache_turns:
+                    was_head = next(iter(self._cache_turns)) is turn
+                    self._remove_cache_turn(turn)
+                    if was_head:
+                        self._wake_next_cache_waiter(loop)
 
     async def shutdown(self):
         """Unload all the models when the model multiplexer is deleted."""

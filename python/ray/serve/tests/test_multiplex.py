@@ -1088,6 +1088,53 @@ class TestCrossLoopCache:
 
         await asyncio.to_thread(asyncio.run, request())
 
+    async def test_closed_waiter_loop_yields_to_next_request(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        loads = []
+
+        async def load(model_id):
+            loads.append(model_id)
+            started.set()
+            await release.wait()
+            return object()
+
+        wrapper = _ModelMultiplexWrapper(load, None, 2)
+        first = asyncio.create_task(wrapper.load_model("shared"))
+        await started.wait()
+        abandoned = wrapper.load_model("abandoned")
+
+        def close_loop_with_waiter():
+            async def enqueue():
+                # Suspend the real request at its first await. Keep its coroutine
+                # so the test can finalize it explicitly after closing the loop.
+                waiter = abandoned.send(None)
+                assert waiter.get_loop() is asyncio.get_running_loop()
+                assert not waiter.done()
+
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(enqueue())
+            finally:
+                loop.close()
+
+        await asyncio.to_thread(close_loop_with_waiter)
+        following = asyncio.create_task(wrapper.load_model("shared"))
+        try:
+            await asyncio.sleep(0)  # Queue C behind B before A finishes.
+            assert wrapper._model_load_tasks == {"shared": 2, "abandoned": 1}
+            release.set()
+            a, c = await asyncio.wait_for(asyncio.gather(first, following), timeout=5)
+            assert a is c
+            assert loads == ["shared"]
+            assert not wrapper._cache_turns
+            assert not wrapper._model_load_tasks
+            assert wrapper._get_loading_and_loaded_model_ids() == ["shared"]
+        finally:
+            release.set()
+            abandoned.close()
+            following.cancel()
+            await asyncio.gather(first, following, return_exceptions=True)
+
     async def test_cancelled_waiter_yields_to_next_loop(self):
         owner = asyncio.get_running_loop()
         started = asyncio.Event()
