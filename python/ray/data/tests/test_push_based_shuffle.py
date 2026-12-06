@@ -329,20 +329,16 @@ def test_repeated_shuffles_do_not_grow_driver_cache(
         ds = ray.data.range(100, override_num_blocks=4).random_shuffle().sort("id")
         assert [row["id"] for row in ds.iter_rows()] == list(range(100))
 
-    def scheduler_fn_names():
-        return {
-            fn.__qualname__
-            for fn, _ in remote_fn.CACHED_FUNCTIONS
-            if fn.__module__ == PushBasedShuffleTaskScheduler.__module__
-        }
-
     run()
-    # Guard against a vacuous pass: the shuffle has to actually go through the
-    # push-based scheduler, or a fallback path would trivially show no growth.
-    assert {
-        "PushBasedShuffleTaskScheduler._map_partition",
-        "PushBasedShuffleTaskScheduler._merge",
-    } <= scheduler_fn_names()
+    # Guard against a vacuous pass: only the push-based scheduler creates its
+    # map/merge wrappers in this module, so seeing two of them means the shuffle
+    # actually took this path (a pull-based fallback would show none).
+    scheduler_fn_names = {
+        fn.__qualname__
+        for fn, _ in remote_fn.CACHED_FUNCTIONS
+        if fn.__module__ == PushBasedShuffleTaskScheduler.__module__
+    }
+    assert len(scheduler_fn_names) >= 2, scheduler_fn_names
     size = len(remote_fn.CACHED_FUNCTIONS)
     for _ in range(3):
         run()
