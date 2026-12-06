@@ -17,6 +17,7 @@ import pyarrow as pa
 from typing_extensions import override
 
 from ray._common.utils import env_bool, env_integer
+from ray.data._internal.arrow_block import _is_user_visible_column
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     resolve_partitioning,
 )
@@ -123,8 +124,8 @@ class ParquetDatasourceV2(FileDataSourceV2):
         ignore_missing_paths: Whether to ignore missing input paths.
         skip_paths: Exact paths to exclude from the read.
         include_paths: Whether to add paths, or a nonempty output column name.
-            An empty name or a name matching an enabled ``row_hash`` column
-            raises ValueError. Non-default names must not match partition fields.
+            Empty names, reserved names, and enabled ``row_hash`` conflicts
+            raise ValueError. Non-default names must not match partition fields.
         include_row_hash: Whether to add deterministic row hashes.
         shuffle: File or row-group shuffle configuration.
         arrow_parquet_args: Parquet arguments retained by the datasource.
@@ -207,17 +208,14 @@ class ParquetDatasourceV2(FileDataSourceV2):
             if isinstance(include_paths, str)
             else INCLUDE_PATHS_COLUMN_NAME
         )
-        self._custom_path_column_name = (
-            path_column_name
-            if isinstance(include_paths, str)
-            and path_column_name != INCLUDE_PATHS_COLUMN_NAME
-            else None
-        )
+        self._path_column_name = path_column_name if include_paths else None
         # ``include_paths`` / ``include_row_hash`` become the columns the
         # reader appends to every batch; the scanner and reader only ever see
         # this tuple.
         synthesized_columns: List[SynthesizedColumn] = []
         if include_paths:
+            if not _is_user_visible_column(path_column_name):
+                raise ValueError("`include_paths` cannot use a reserved column name.")
             if include_row_hash and path_column_name == ROW_HASH_COLUMN_NAME:
                 raise ValueError(
                     "`include_paths` column name conflicts with `row_hash`."
@@ -403,11 +401,10 @@ class ParquetDatasourceV2(FileDataSourceV2):
     def _without_path_column(self, schema: pa.Schema) -> pa.Schema:
         # A synthesized path replaces the physical column after reading, so
         # its physical types need not be compatible across files.
-        for column in self._synthesized_columns:
-            if isinstance(column, PathColumn):
-                index = schema.get_field_index(column.name)
-                if index != -1:
-                    return schema.remove(index)
+        if self._path_column_name is not None:
+            index = schema.get_field_index(self._path_column_name)
+            if index != -1:
+                return schema.remove(index)
         return schema
 
     def _augment_schema(self, schema: pa.Schema, sample: FileManifest) -> pa.Schema:
@@ -423,18 +420,12 @@ class ParquetDatasourceV2(FileDataSourceV2):
                     pa_type = partition_pa_schema.field(field_name).type
                     schema = schema.append(pa.field(field_name, pa_type))
 
+        # Append synthesized fields in the same order as the reader.
         for column in self._synthesized_columns:
-            # Synthesized columns (``path``, ``row_hash``) are appended
-            # post-read with the column's own type. Replace the field type
-            # when the file already has a column of that name (matches V1
-            # ``_derive_schema`` for ``row_hash``); otherwise append.
             idx = schema.get_field_index(column.name)
-            if idx == -1:
-                schema = schema.append(pa.field(column.name, column.type))
-            else:
-                # The reader appends synthesized columns after the file columns.
-                # Keep the inferred order consistent when a name collides.
-                schema = schema.remove(idx).append(pa.field(column.name, column.type))
+            if idx != -1:
+                schema = schema.remove(idx)
+            schema = schema.append(pa.field(column.name, column.type))
 
         check_for_legacy_tensor_type(schema)
         return schema
@@ -451,10 +442,11 @@ class ParquetDatasourceV2(FileDataSourceV2):
         # constructor-provided one for direct users of this API.
         partitioning = options.get("partitioning", self._partitioning)
         if (
-            self._custom_path_column_name is not None
+            self._path_column_name is not None
+            and self._path_column_name != INCLUDE_PATHS_COLUMN_NAME
             and partitioning is not None
             and partitioning.field_names is not None
-            and self._custom_path_column_name in partitioning.field_names
+            and self._path_column_name in partitioning.field_names
         ):
             raise ValueError(
                 "`include_paths` column name conflicts with a partition column."

@@ -59,16 +59,19 @@ def _compute_row_hashes(file_path: str, start_row: int, num_rows: int) -> np.nda
 
 
 @DeveloperAPI
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class PathColumn(SynthesizedColumn):
     """Source file path, named ``path`` by default.
 
     Args:
-        name: Name of the path column in the output schema.
+        name: Output column name. Defaults to the class's column name.
     """
 
     name: str = INCLUDE_PATHS_COLUMN_NAME
     type = pa.string()
+
+    def __init__(self, name: str | None = None) -> None:
+        object.__setattr__(self, "name", type(self).name if name is None else name)
 
     def compute(self, position: ReadUnitPosition, num_rows: int) -> pa.Array:
         return pa.repeat(pa.scalar(position.unit.source, type=pa.string()), num_rows)

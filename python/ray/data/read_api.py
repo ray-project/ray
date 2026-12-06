@@ -1825,7 +1825,7 @@ def read_parquet(
             shuffle the input files. Defaults to not shuffle with ``None``.
         include_paths: If ``True``, include each file's path in the ``'path'``
             column. With DataSourceV2, pass a nonempty string to use it as the
-            column name instead. An empty string raises ``ValueError``; a
+            column name instead. Empty and reserved names raise ``ValueError``; a
             nonempty string with DataSourceV1 raises ``NotImplementedError``.
             ``False`` omits the path column. The path column overwrites a
             same-named file column. For an unpartitioned

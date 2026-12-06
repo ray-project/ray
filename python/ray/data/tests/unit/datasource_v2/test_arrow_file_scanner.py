@@ -58,6 +58,10 @@ def test_prune_input_split_matching_no_file():
     assert len(scanner.prune_input_split(manifest)) == 0
 
 
+class _SourceFileColumn(PathColumn):
+    name = "source_file"
+
+
 @pytest.mark.parametrize("scanner_cls", [ParquetScanner, OrcScanner])
 @pytest.mark.parametrize(
     "columns, projection, predicate, accepted, residual",
@@ -99,7 +103,7 @@ def test_prune_input_split_matching_no_file():
             col("path") == col("x"),
         ),
         (
-            (PathColumn(name="source_file"),),
+            (_SourceFileColumn(),),
             True,
             col("source_file") == "P",
             None,

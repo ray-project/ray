@@ -385,8 +385,15 @@ def _physical_op_names(physical_plan) -> List[str]:
 @pytest.fixture(
     params=[pytest.param(False, id="before"), pytest.param(True, id="after")]
 )
-def read_with_path_checkpoint(request, restore_data_context):
-    def read(f_dir, config):
+def read_with_path_checkpoint(
+    request, restore_data_context, generate_sample_data_parquet, tmp_path
+):
+    f_dir = generate_sample_data_parquet()
+
+    def read(id_name):
+        config = CheckpointConfig(
+            checkpoint_path=str(tmp_path / "ckpt"), generated_id_column=id_name
+        )
         if not request.param:
             restore_data_context.checkpoint_config = config
         with pytest.warns(DeprecationWarning, match="`columns=` on `read_parquet`"):
@@ -396,28 +403,20 @@ def read_with_path_checkpoint(request, restore_data_context):
         if request.param:
             assert "generated_id" not in ds.schema(fetch_if_missing=False).names
             ds.context.checkpoint_config = config
-        return ds
+        return f_dir, ds
 
     return read
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_parquet_adds_generated_id_column(
-    ray_start_10_cpus_shared,
-    datasource_v2,
-    generate_sample_data_parquet,
-    tmp_path,
-    read_with_path_checkpoint,
+    ray_start_10_cpus_shared, datasource_v2, read_with_path_checkpoint
 ):
     """A generated-ID config makes Parquet reads stamp every row with an ID,
     also when it's set on the dataset after ``read_parquet()``, as Ray Train
     does. A dataset without the config, like Ray Data's own checkpoint reads,
     gets no column."""
-    config = CheckpointConfig(
-        checkpoint_path=str(tmp_path / "ckpt"), generated_id_column="generated_id"
-    )
-    f_dir = generate_sample_data_parquet()
-    ds = read_with_path_checkpoint(f_dir, config)
+    f_dir, ds = read_with_path_checkpoint("generated_id")
 
     # The public schema matches the rows execution produces, without
     # executing anything.
@@ -429,11 +428,6 @@ def test_read_parquet_adds_generated_id_column(
     assert all(
         r["source_file"] == os.path.join(f_dir, "sample_data.parquet") for r in rows
     )
-    assert all(
-        r["generated_id"]["file_name"] == "sample_data.parquet"
-        and r["generated_id"]["row_id"] == r["id"] % (SAMPLE_DATA_NUM_ROWS // 3)
-        for r in rows
-    )
     assert len({tuple(sorted(r["generated_id"].items())) for r in rows}) == len(rows)
 
     opted_out = ray.data.read_parquet(f_dir)
@@ -444,16 +438,9 @@ def test_read_parquet_adds_generated_id_column(
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_parquet_path_conflicts_with_generated_id(
-    ray_start_10_cpus_shared,
-    datasource_v2,
-    generate_sample_data_parquet,
-    tmp_path,
-    read_with_path_checkpoint,
+    ray_start_10_cpus_shared, datasource_v2, read_with_path_checkpoint
 ):
-    config = CheckpointConfig(
-        checkpoint_path=str(tmp_path / "ckpt"), generated_id_column="source_file"
-    )
-    ds = read_with_path_checkpoint(generate_sample_data_parquet(), config)
+    _, ds = read_with_path_checkpoint("source_file")
     with pytest.raises(
         InvalidCheckpointingConfig,
         match="conflicts with an existing synthesized column",

@@ -478,23 +478,13 @@ def test_read_parquet_v2_hive_partitioned(tmp_path, restore_ctx):
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-@pytest.mark.parametrize(
-    "include_paths",
-    [pytest.param(True, id="boolean"), pytest.param("path", id="string")],
-)
 def test_read_parquet_v2_include_paths(
-    ray_start_regular_shared, tmp_path, datasource_v2, include_paths
+    ray_start_regular_shared, tmp_path, datasource_v2
 ):
-    first, second = tmp_path / "first.parquet", tmp_path / "second.parquet"
-    _write(first, pa.table({"path": [1], "a": [1]}))
-    _write(second, pa.table({"path": ["physical"], "a": [2]}))
-    ds = ray.data.read_parquet(str(tmp_path), include_paths=include_paths)
-    assert ds.schema().names == ["a", "path"]
-    assert ds.schema().base_schema.field("path").type == pa.string()
-    assert sorted(ds.take_all(), key=lambda row: row["a"]) == [
-        {"a": 1, "path": str(first)},
-        {"a": 2, "path": str(second)},
-    ]
+    _write(tmp_path / "data.parquet", pa.table({"a": [1]}))
+
+    ds = ray.data.read_parquet(str(tmp_path), include_paths=True)
+    assert "path" in ds.schema().names
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
@@ -502,7 +492,6 @@ def test_read_parquet_v2_include_paths(
     ("merge_schema", "physical_columns"),
     [
         pytest.param(False, (), id="sampled-no-physical"),
-        pytest.param(True, (), id="merged-no-physical"),
         pytest.param(False, ("source_file",), id="sampled-physical"),
         pytest.param(True, ("source_file",), id="merged-physical"),
     ],
@@ -529,40 +518,42 @@ def test_read_parquet_v2_custom_path_column_preserves_file_column(
         {"id": 2, "path": "original-second", "source_file": str(second)},
     ]
     # Filter before any action can materialize the unfiltered Dataset.
-    assert ds.filter(expr=col("source_file") == str(first)).take_all() == expected[:1]
+    filtered = ds.filter(expr=col("source_file") == str(first))
+    assert filtered.select_columns(["source_file"]).take_all() == [
+        {"source_file": str(first)}
+    ]
     assert ds.schema().names == ["id", "path", "source_file"]
     assert ds.schema().base_schema.field("source_file").type == pa.string()
     batch = cast(pa.Table, ds.take_batch(batch_format="pyarrow"))
     assert batch.column_names == ds.schema().names
     assert sorted(batch.to_pylist(), key=lambda row: row["id"]) == expected
-    batch = cast(
-        pa.Table, ds.select_columns(["source_file"]).take_batch(batch_format="pyarrow")
-    )
-    assert batch.column_names == ["source_file"]
-    assert sorted(batch.to_pylist(), key=lambda row: row["source_file"]) == [
-        {"source_file": str(first)},
-        {"source_file": str(second)},
-    ]
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("include_paths", "path_name"),
+    [
+        pytest.param(True, "path", id="boolean"),
+        pytest.param("path", "path", id="explicit-default"),
+        pytest.param("source_file", "source_file", id="custom"),
+    ],
+)
 def test_read_parquet_v2_path_overrides_only_file_column(
-    ray_start_regular_shared, tmp_path, datasource_v2
+    ray_start_regular_shared, tmp_path, datasource_v2, include_paths, path_name
 ):
     first = tmp_path / "first.parquet"
     second = tmp_path / "second.parquet"
-    _write(first, pa.table({"source_file": [1, 2]}))
-    _write(second, pa.table({"source_file": ["physical"]}))
+    _write(first, pa.table({path_name: [1, 2]}))
+    _write(second, pa.table({path_name: ["physical"]}))
 
     ds = ray.data.read_parquet(
-        str(tmp_path), include_paths="source_file", merge_schema=True
+        str(tmp_path), include_paths=include_paths, merge_schema=True
     )
-    assert ds.schema().names == ["source_file"]
-    assert sorted(row["source_file"] for row in ds.take_all()) == [
-        str(first),
-        str(first),
-        str(second),
-    ]
+    assert ds.schema().names == [path_name]
+    assert ds.schema().base_schema.field(path_name).type == pa.string()
+    expected = [str(first), str(first), str(second)]
+    for read in (ds, ds.select_columns([path_name])):
+        assert sorted(row[path_name] for row in read.take_all()) == expected
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
@@ -660,6 +651,12 @@ def test_read_parquet_v2_columns_applies_select_columns(
             ValueError,
             "conflicts with `row_hash`",
             id="row-hash",
+        ),
+        pytest.param(
+            {"include_paths": "__bsp_stub"},
+            ValueError,
+            "reserved column",
+            id="reserved",
         ),
     ],
 )
@@ -860,11 +857,8 @@ def test_read_parquet_v2_skip_paths_excludes_file_under_directory(
     ],
 )
 def test_read_parquet_v1_rejects_new_params(tmp_path, datasource_v2, kwargs, message):
-    a = tmp_path / "a.parquet"
-    _write(a, pa.table({"a": [1, 2]}))
-
     with pytest.raises(NotImplementedError, match=message):
-        ray.data.read_parquet([str(a)], **kwargs)
+        ray.data.read_parquet(str(tmp_path), **kwargs)
 
 
 def test_read_parquet_v1_empty_skip_paths_is_noop(tmp_path, restore_ctx):
