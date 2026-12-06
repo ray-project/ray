@@ -1795,7 +1795,16 @@ def _create_pyarrow_wrapper(
 
         # Convert result back to pandas if input was pandas
         if input_was_pandas and isinstance(result, (pa.Array, pa.ChunkedArray)):
-            result = result.to_pandas()
+            # Keep list results Arrow-backed. A plain to_pandas() yields ragged
+            # object ndarrays, which Ray casts to TensorDtype(object) and then
+            # can't convert back to Arrow.
+            result = result.to_pandas(
+                types_mapper=lambda t: pd.ArrowDtype(t)
+                if pa.types.is_list(t)
+                or pa.types.is_large_list(t)
+                or pa.types.is_fixed_size_list(t)
+                else None
+            )
 
         return result
 
