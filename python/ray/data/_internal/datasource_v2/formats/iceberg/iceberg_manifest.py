@@ -106,10 +106,7 @@ def manifest_from_scan_tasks(
 
     if fully_matched is None:
         fully_matched = [False] * len(tasks)
-    pickled_tasks = [
-        zlib.compress(cloudpickle.dumps(_without_column_stats(task)), 1)
-        for task in tasks
-    ]
+    pickled_tasks = [pickle_scan_task(task) for task in tasks]
     chunks: List[Optional[Dict[str, Any]]] = []
     for task, pickled, matched in zip(tasks, pickled_tasks, fully_matched):
         if reads_no_columns and matched:
@@ -145,11 +142,24 @@ def manifest_from_scan_tasks(
     )
 
 
+def pickle_scan_task(task: "FileScanTask") -> bytes:
+    """``task`` as a manifest row carries it."""
+    return zlib.compress(cloudpickle.dumps(_without_column_stats(task)), 1)
+
+
 def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]:
     """Unpickle each manifest row's scan task, in row order."""
+    for task in scan_tasks_by_row(manifest):
+        assert task is not None, "a row-group run without deletes has no scan task"
+        yield task
+
+
+def scan_tasks_by_row(manifest: FileManifest) -> Iterator[Optional["FileScanTask"]]:
+    """Each row's scan task, ``None`` for a row-group run without deletes."""
     for data in manifest.as_block()[SCAN_TASK_COLUMN_NAME].to_pylist():
-        # Rows ``iceberg_parquet_route`` listed carry none.
-        assert data is not None, "a row-group run has no scan task"
+        if data is None:
+            yield None
+            continue
         # Ray pickled these on the driver, so they may be unpickled inside the
         # read's guard. Yield outside the block so the consumer stays guarded.
         with allow_unsafe_unpickling():

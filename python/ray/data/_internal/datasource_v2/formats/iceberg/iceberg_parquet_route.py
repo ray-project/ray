@@ -23,13 +23,21 @@ it when:
   ``a_x2Db``, which a read by name misses.
 
 A file then takes it when it is Parquet, lives on the filesystem of the table's
-location, has no delete files, and its manifest stats list every
-identity-partition column the read uses. A migrated file may leave that column
-out; ``ArrowScan`` fills it from the partition, Ray's reader would read nulls.
-Every other file is listed and read through ``ArrowScan`` as before. Footer
-pruning and the Parquet reader's filter use only the predicate parts PyArrow's
-statistics handle (``iceberg_filter_pushdown``); Ray applies the rest after the
-read on both routes.
+location, has no delete files but position deletes, and its manifest stats list
+every identity-partition column the read uses. A migrated file may leave that
+column out; ``ArrowScan`` fills it from the partition, Ray's reader would read
+nulls. Every other file, such as one with equality deletes, is listed and read
+through ``ArrowScan`` as before. Footer pruning and the Parquet reader's filter
+use only the predicate parts PyArrow's statistics handle
+(``iceberg_filter_pushdown``); Ray applies the rest after the read on both
+routes.
+
+A routed file with position deletes keeps its scan task on its rows, and its
+row counts are not exact. Its row groups are read unfiltered with a file
+position column, so the rows its delete files name can be dropped by
+position; the filter runs after that, as ``ArrowScan`` does with deletes.
+Delete files are decoded by PyIceberg's ``_read_deletes``, so Parquet, ORC and
+Puffin ones all work; a PyIceberg without it routes no file with deletes.
 """
 
 from __future__ import annotations
@@ -39,24 +47,35 @@ from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
+    Callable,
     Dict,
     FrozenSet,
     Iterator,
     List,
     Optional,
     Sequence,
+    Tuple,
 )
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ray._common.utils import env_integer
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     SCAN_TASK_COLUMN_NAME,
+    pickle_scan_task,
+    scan_tasks_by_row,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
+)
+from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
+    ReadUnitPosition,
+    SynthesizedColumn,
 )
 
 if TYPE_CHECKING:
@@ -88,6 +107,7 @@ class IcebergParquetRoute:
         self._io_properties = io_properties
         # Per spec ID, the identity-partition columns the read uses.
         self._partition_sources = partition_sources
+        self._reads_position_deletes = _read_deletes_function() is not None
 
     @classmethod
     def create(
@@ -138,14 +158,22 @@ class IcebergParquetRoute:
     def file_path(self, task: "FileScanTask") -> Optional[str]:
         """``task``'s path on the route's filesystem, or ``None`` if it can't go."""
         from pyiceberg.io.pyarrow import PyArrowFileIO
-        from pyiceberg.manifest import FileFormat
+        from pyiceberg.manifest import DataFileContent, FileFormat
 
-        if task.file.file_format != FileFormat.PARQUET or task.delete_files:
+        if task.file.file_format != FileFormat.PARQUET:
             return None
         value_counts = task.file.value_counts or {}
         if any(
             field_id not in value_counts
             for field_id in self._partition_sources.get(task.file.spec_id, ())
+        ):
+            return None
+        if task.delete_files and (
+            not self._reads_position_deletes
+            or any(
+                delete_file.content != DataFileContent.POSITION_DELETES
+                for delete_file in task.delete_files
+            )
         ):
             return None
         scheme, netloc, path = PyArrowFileIO.parse_location(
@@ -189,10 +217,16 @@ class IcebergParquetRoute:
             coalesce_bytes=env_integer("RAY_DATA_PARQUET_FOOTER_COALESCE_BYTES", 0),
         )
         file_infos = []
+        tasks_with_deletes: Dict[str, "FileScanTask"] = {}
         for task in tasks:
             path = self.file_path(task)
             assert path is not None, task.file.file_path
             file_infos.append(FileInfo(path=path, size=task.file.file_size_in_bytes))
+            if task.delete_files:
+                tasks_with_deletes[path] = task
+        if tasks_with_deletes:
+            # The footer indexer would count rows the deletes remove.
+            limit = None
         for manifest in indexer.list_files_from_file_infos(
             file_infos,
             filesystem=self._filesystem,
@@ -201,7 +235,11 @@ class IcebergParquetRoute:
             projected_columns=projected_columns,
             excluded_read_unit_ids=excluded_read_unit_ids,
         ):
-            yield _as_routed_rows(manifest, exact_counts=exact_counts)
+            yield _as_routed_rows(
+                manifest,
+                exact_counts=exact_counts,
+                tasks_with_deletes=tasks_with_deletes,
+            )
 
 
 def is_routed_row(chunk_metadata: Optional[dict]) -> bool:
@@ -214,6 +252,7 @@ def read_routed_rows(
     manifest: FileManifest,
     *,
     io: "FileIO",
+    delete_io: "FileIO",
     table_location: str,
     columns: List[str],
     predicate: Optional["Expr"],
@@ -224,6 +263,7 @@ def read_routed_rows(
     Args:
         manifest: Rows ``is_routed_row`` accepts.
         io: The table's ``FileIO``, a ``PyArrowFileIO``.
+        delete_io: The ``FileIO`` to read delete files through.
         table_location: The table's location, whose filesystem holds the rows.
         columns: The columns to read.
         predicate: The filter ``list_files`` pruned with.
@@ -234,20 +274,126 @@ def read_routed_rows(
     """
     from pyiceberg.io.pyarrow import PyArrowFileIO
 
+    assert isinstance(io, PyArrowFileIO), type(io)
+    scheme, netloc, _ = PyArrowFileIO.parse_location(table_location, io.properties)
+    filesystem = io.fs_by_scheme(scheme, netloc)
+    rows_read = 0
+    for rows, task in _rows_by_task(manifest):
+        remaining = None if limit is None else limit - rows_read
+        if remaining is not None and remaining <= 0:
+            return
+        if task is None:
+            tables = _parquet_reader(
+                filesystem, columns=columns, predicate=predicate, limit=remaining
+            ).read(rows)
+        else:
+            tables = _read_with_position_deletes(
+                rows,
+                task,
+                filesystem=filesystem,
+                delete_io=delete_io,
+                columns=columns,
+                predicate=predicate,
+                limit=remaining,
+            )
+        for table in tables:
+            rows_read += table.num_rows
+            yield from table.to_batches()
+
+
+def _parquet_reader(filesystem: "FileSystem", **kwargs):
     from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import (  # noqa: E501
         ParquetFileReader,
     )
 
-    assert isinstance(io, PyArrowFileIO), type(io)
-    scheme, netloc, _ = PyArrowFileIO.parse_location(table_location, io.properties)
-    reader = ParquetFileReader(
-        columns=columns,
-        predicate=predicate,
-        limit=limit,
-        filesystem=io.fs_by_scheme(scheme, netloc),
+    return ParquetFileReader(filesystem=filesystem, **kwargs)
+
+
+def _rows_by_task(
+    manifest: FileManifest,
+) -> Iterator[Tuple[FileManifest, Optional["FileScanTask"]]]:
+    """Runs of rows without a scan task, and each row with one, in order."""
+    block = manifest.as_block()
+    assert isinstance(block, pa.Table)
+    start = 0
+    for index, task in enumerate(scan_tasks_by_row(manifest)):
+        if task is None:
+            continue
+        if start < index:
+            yield FileManifest(block.slice(start, index - start)), None
+        yield FileManifest(block.slice(index, 1)), task
+        start = index + 1
+    if start < block.num_rows:
+        yield FileManifest(block.slice(start)), None
+
+
+class _FilePosition(SynthesizedColumn):
+    """Each row's position in its file, which position deletes name."""
+
+    name = "__ib_file_position"
+    type = pa.int64()
+    requires_read_unit_boundaries = True
+
+    def compute(self, position: ReadUnitPosition, num_rows: int) -> pa.Array:
+        # Read unfiltered, so ``rows_before`` counts every row of the unit.
+        start = position.unit_start_row + position.rows_before
+        return pa.array(np.arange(start, start + num_rows, dtype=np.int64))
+
+
+def _read_with_position_deletes(
+    row: FileManifest,
+    task: "FileScanTask",
+    *,
+    filesystem: "FileSystem",
+    delete_io: "FileIO",
+    columns: List[str],
+    predicate: Optional["Expr"],
+    limit: Optional[int],
+) -> Iterator[pa.Table]:
+    deleted = _deleted_positions(task, delete_io)
+    reader = _parquet_reader(
+        filesystem,
+        columns=columns + [_FilePosition.name],
+        predicate=None,
+        synthesized_columns=[_FilePosition()],
     )
-    for table in reader.read(manifest):
-        yield from table.to_batches()
+    rows_read = 0
+    for table in reader.read(row):
+        # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
+        deleted_rows = pc.is_in(table[_FilePosition.name], value_set=deleted)
+        # pyrefly: ignore[missing-attribute]  # pc functions are runtime-generated.
+        table = table.filter(pc.invert(deleted_rows)).drop([_FilePosition.name])
+        if predicate is not None:
+            table = ArrowBlockAccessor(table).filter(predicate)
+        if limit is not None:
+            table = table.slice(0, limit - rows_read)
+        rows_read += table.num_rows
+        yield table
+        if limit is not None and rows_read >= limit:
+            return
+
+
+def _deleted_positions(task: "FileScanTask", io: "FileIO") -> pa.Array:
+    """The positions ``task``'s delete files remove from its data file."""
+    read_deletes = _read_deletes_function()
+    assert read_deletes is not None
+    chunks = []
+    for delete_file in task.delete_files:
+        positions = read_deletes(io, delete_file).get(task.file.file_path)
+        if positions is not None:
+            chunks.extend(positions.cast(pa.int64()).chunks)
+    if not chunks:
+        return pa.array([], type=pa.int64())
+    return pa.concat_arrays(chunks)
+
+
+def _read_deletes_function() -> Optional[Callable]:
+    """PyIceberg's position delete decoder, private to it, if it has one."""
+    try:
+        from pyiceberg.io.pyarrow import _read_deletes
+    except ImportError:
+        return None
+    return _read_deletes
 
 
 def _same_in_every_schema(table_metadata: "TableMetadata", name: str) -> bool:
@@ -303,16 +449,35 @@ def _top_level_field(schema, name: str):
     return next((field for field in schema.columns if field.name == name), None)
 
 
-def _as_routed_rows(manifest: FileManifest, *, exact_counts: bool) -> FileManifest:
-    """``manifest`` with an empty scan-task column, as Iceberg's rows carry one."""
-    chunks = [FileChunk.from_metadata(chunk) for chunk in manifest.file_chunk_metadatas]
-    if not exact_counts:
-        chunks = [replace(chunk, fully_matched=False) for chunk in chunks]
+def _as_routed_rows(
+    manifest: FileManifest,
+    *,
+    exact_counts: bool,
+    tasks_with_deletes: Dict[str, "FileScanTask"],
+) -> FileManifest:
+    """``manifest`` with Iceberg's scan-task column, empty for a file without
+    deletes."""
+    paths = [str(path) for path in manifest.paths]
+    tasks = [tasks_with_deletes.get(path) for path in paths]
+    chunks = [
+        FileChunk.from_metadata(chunk)
+        if exact_counts and task is None
+        else replace(FileChunk.from_metadata(chunk), fully_matched=False)
+        for chunk, task in zip(manifest.file_chunk_metadatas, tasks)
+    ]
     return FileManifest.construct_manifest(
-        paths=[str(path) for path in manifest.paths],
+        paths=paths,
         sizes=[int(size) for size in manifest.file_sizes],
         chunk_metadatas=[chunk.to_metadata() for chunk in chunks],
         extra_columns=pa.table(
-            {SCAN_TASK_COLUMN_NAME: pa.nulls(len(chunks), type=pa.large_binary())}
+            {
+                SCAN_TASK_COLUMN_NAME: pa.array(
+                    [
+                        None if task is None else pickle_scan_task(task)
+                        for task in tasks
+                    ],
+                    type=pa.large_binary(),
+                )
+            }
         ),
     )
