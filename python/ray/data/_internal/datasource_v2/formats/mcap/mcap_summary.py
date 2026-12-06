@@ -63,7 +63,7 @@ _MESSAGE_RECORD_HEADER_BYTES = 31
 _PARSED_MESSAGE_BYTES = 295
 # Bytes one entry of the log-time merge's heap holds, beyond the path in its
 # ``row_id`` (``mcap_chunks``).
-_HEAP_ENTRY_BYTES = 250
+_HEAP_ENTRY_BYTES = 255
 # Most spare capacity of a ``bytearray`` grown by ``+=``, as a share of its bytes.
 _BUFFER_GROWTH = 1 / 8
 

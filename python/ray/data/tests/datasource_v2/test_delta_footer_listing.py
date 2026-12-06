@@ -16,6 +16,9 @@ import pytest
 from ray.data._internal.datasource_v2.formats.delta.delta_datasource_v2 import (
     DeltaDatasourceV2,
 )
+from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
+    PARTITION_VALUES_COLUMN,
+)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_utils import (
     _row_group_unit_id,
 )
@@ -39,7 +42,11 @@ def row_group_table(tmp_path) -> str:
 
 
 def _list_files(path: str, **kwargs) -> List[Dict[str, Any]]:
-    indexer = DeltaDatasourceV2(deltalake.DeltaTable(path))._get_file_indexer()
+    datasource = DeltaDatasourceV2(deltalake.DeltaTable(path))
+    # As ``read_delta`` does: the listing sizes files as cast to the table's schema.
+    indexer = datasource._get_file_indexer().with_read_schema(
+        datasource.infer_schema(None)
+    )
     rows = []
     for manifest in indexer.list_files(pa.array(["label"]), filesystem=None, **kwargs):
         block = manifest.as_block()
@@ -75,6 +82,26 @@ def test_filter_prunes_row_groups(ray_start_regular_shared, row_group_table):
     rows = _list_files(row_group_table, predicate=col("x") >= 80)
 
     assert _row_groups(rows) == [4]
+
+
+def test_partition_column_is_sized_by_the_logs_value(
+    ray_start_regular_shared, tmp_path
+):
+    """A partition column's text is the log's value: a longer one sizes larger."""
+    path = str(tmp_path / "partitioned")
+    rows, short, long = 1000, "a", "a" * 41
+    deltalake.write_deltalake(
+        path,
+        pa.table({"x": list(range(2 * rows)), "p": [short] * rows + [long] * rows}),
+        partition_by=["p"],
+    )
+
+    sizes = {
+        row[PARTITION_VALUES_COLUMN]["p"]: row["__file_chunk_metadata"]["size_bytes"]
+        for row in _list_files(path)
+    }
+
+    assert sizes[long] - sizes[short] == (len(long) - len(short)) * rows
 
 
 if __name__ == "__main__":
