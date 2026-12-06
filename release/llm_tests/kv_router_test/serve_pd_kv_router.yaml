@@ -1,0 +1,37 @@
+# KV-aware prefill/decode (P/D) disaggregation: a backend application with two
+# prefill and two decode replicas, and a router application in front of it.
+#
+# Requires RAY_SERVE_ENABLE_HA_PROXY=1 and
+# RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING=1. The router runs prefill before it
+# answers HAProxy, so keep RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S
+# above your longest prefill.
+applications:
+  # The router application routes to the application with this name.
+  - name: pd-backend
+    route_prefix: /pd-backend
+    import_path: ray.serve.llm:build_pd_openai_app
+    args: &pd_args
+      prefill_config: &llm_config
+        model_loading_config:
+          model_id: qwen
+          model_source: Qwen/Qwen3-0.6B
+        deployment_config:
+          num_replicas: 2
+          request_router_config:
+            request_router_class: ray.serve.llm.request_router.KVAwareRouter
+        engine_kwargs:
+          max_model_len: 4096
+          enable_prompt_tokens_details: true
+          kv_transfer_config:
+            kv_connector: NixlConnector
+            kv_role: kv_both
+      decode_config: *llm_config
+  - name: pd-router
+    route_prefix: /
+    import_path: ray.llm._internal.serve.serving_patterns.prefill_decode.builder:build_pd_router_app
+    args:
+      <<: *pd_args
+      # Two router replicas. Their prefill trackers sync over one replica
+      # mesh and their decode trackers over another.
+      ingress_deployment_config:
+        num_replicas: 2
