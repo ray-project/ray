@@ -583,5 +583,54 @@ def test_count_possible_workers_tpu_slice_rounding(
     assert policy._count_possible_workers(reserved_resources) == expected_workers
 
 
+@patch("ray.util.tpu.get_num_tpu_slices", return_value=2)
+def test_count_possible_workers_tpu_chips_per_vm_override(mock_get_intact_slices):
+    """Elastic slice alignment honors ScalingConfig._workers_per_slice with chips_per_vm overrides."""
+    scaling_config = ScalingConfig(
+        use_tpu=True,
+        accelerator_type="TPU-V6E",
+        topology="4x4",
+        chips_per_vm=8,
+        num_workers=(2, 6),
+    )
+    assert scaling_config._workers_per_slice == 2
+    policy = ElasticScalingPolicy(scaling_config)
+    reserved_resources = _make_reserved({"TPU": 8, "CPU": 1}, 5)
+    assert policy._count_possible_workers(reserved_resources) == 4
+    mock_get_intact_slices.assert_called_once_with(
+        topology="4x4",
+        accelerator_type="TPU-V6E",
+        tpu_resource_per_chip=1,
+        chips_per_vm=8,
+    )
+
+
+@patch("ray.util.tpu.get_num_tpu_slices", return_value=2)
+def test_elastic_scaling_policy_forwards_tpu_resource_per_chip_under_env_skew(
+    mock_get_intact_slices, monkeypatch
+):
+    """ElasticScalingPolicy forwards driver-captured _tpu_resource_per_chip and chips_per_vm."""
+    monkeypatch.setenv("RAY_TPU_RESOURCE_PER_CHIP", "2")
+    scaling_config = ScalingConfig(
+        use_tpu=True,
+        accelerator_type="TPU-V7X",
+        topology="2x2x2",
+        num_workers=(2, 4),
+    )
+    assert scaling_config._tpu_resource_per_chip == 2
+
+    # Skew controller environment back to 1.
+    monkeypatch.setenv("RAY_TPU_RESOURCE_PER_CHIP", "1")
+    policy = ElasticScalingPolicy(scaling_config)
+    reserved_resources = _make_reserved({"TPU": 8, "CPU": 1}, 4)
+    assert policy._count_possible_workers(reserved_resources) == 4
+    mock_get_intact_slices.assert_called_once_with(
+        topology="2x2x2",
+        accelerator_type="TPU-V7X",
+        tpu_resource_per_chip=2,
+        chips_per_vm=None,
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

@@ -1,9 +1,10 @@
 import decimal
 import json
 import logging
+import re
 import time
 from itertools import chain
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
@@ -41,6 +42,8 @@ RAYCLUSTER_FETCH_RETRY_S = 5
 # Logical group name for the KubeRay head group.
 # Used as the name of the "head node type" by the autoscaler.
 _HEAD_GROUP_NAME = "headgroup"
+
+_NODE_LABEL_FIELD_PATH_RE = re.compile(r"\Ametadata\.labels\['([^']+)'\]\Z")
 
 
 class AutoscalingConfigProducer:
@@ -185,6 +188,78 @@ def _generate_legacy_autoscaling_config_fields() -> Dict[str, Any]:
     }
 
 
+def _parse_worker_group_label_refs(
+    group_spec: Dict[str, Any],
+    group_name: Optional[str] = None,
+) -> List[str]:
+    """Parse workerGroupSpecs[].labelRefs into delivered Ray label keys.
+
+    Args:
+        group_spec: Worker group specification dictionary from the RayCluster CR.
+        group_name: Optional worker group name for warning context.
+
+    Returns:
+        The deduplicated list of delivered Ray label keys preserving
+        first-seen order.
+    """
+    raw_refs = group_spec.get("labelRefs")
+    if not isinstance(raw_refs, list):
+        return []
+
+    wg_label = group_name or group_spec.get("groupName") or "<unknown>"
+
+    def _warn_skipped(idx: int, reason: str) -> None:
+        if log_once(f"kuberay_invalid_label_ref:{wg_label}:{idx}:{reason}"):
+            logger.warning(
+                f"Skipping workerGroupSpecs[{wg_label!r}].labelRefs[{idx}]: {reason}"
+            )
+
+    delivered_keys: List[str] = []
+    seen_delivered: Set[str] = set()
+
+    for idx, ref in enumerate(raw_refs):
+        if not isinstance(ref, dict):
+            _warn_skipped(idx, "entry is not a mapping")
+            continue
+        value_from = ref.get("valueFrom")
+        node_ref = value_from.get("nodeRef") if isinstance(value_from, dict) else None
+        field_path = node_ref.get("fieldPath") if isinstance(node_ref, dict) else None
+        if not isinstance(field_path, str):
+            _warn_skipped(idx, "missing string valueFrom.nodeRef.fieldPath")
+            continue
+        match = _NODE_LABEL_FIELD_PATH_RE.match(field_path)
+        if not match:
+            _warn_skipped(
+                idx,
+                f"unsupported fieldPath {field_path!r} (expected metadata.labels['<key>'])",
+            )
+            continue
+        node_label_key = match.group(1)
+        if not node_label_key.strip() or any(c.isspace() for c in node_label_key):
+            _warn_skipped(idx, f"invalid node label key {node_label_key!r}")
+            continue
+
+        raw_name = ref.get("name")
+        if raw_name is None or raw_name == "":
+            delivered_key = node_label_key
+        elif (
+            isinstance(raw_name, str)
+            and raw_name.strip()
+            and not any(c.isspace() for c in raw_name)
+        ):
+            delivered_key = raw_name
+        else:
+            _warn_skipped(idx, f"invalid target label name {raw_name!r}")
+            continue
+
+        if delivered_key in seen_delivered:
+            continue
+        seen_delivered.add(delivered_key)
+        delivered_keys.append(delivered_key)
+
+    return delivered_keys
+
+
 def _generate_available_node_types_from_ray_cr_spec(
     ray_cr_spec: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -204,7 +279,8 @@ def _generate_available_node_types_from_ray_cr_spec(
 
 
 def _node_type_from_group_spec(
-    group_spec: Dict[str, Any], is_head: bool
+    group_spec: Dict[str, Any],
+    is_head: bool,
 ) -> Dict[str, Any]:
     """Converts CR group spec to autoscaler node type."""
     group_name = _HEAD_GROUP_NAME if is_head else group_spec["groupName"]
@@ -215,8 +291,10 @@ def _node_type_from_group_spec(
     else:
         # `minReplicas` and `maxReplicas` are required fields for each workerGroupSpec.
         # numOfHosts specifies the number of workers per replica in KubeRay v1.1+.
-        min_workers = group_spec["minReplicas"] * group_spec.get("numOfHosts", 1)
-        max_workers = group_spec["maxReplicas"] * group_spec.get("numOfHosts", 1)
+        raw_num_hosts = group_spec.get("numOfHosts")
+        num_of_hosts = 1 if raw_num_hosts is None else max(0, int(raw_num_hosts))
+        min_workers = group_spec["minReplicas"] * num_of_hosts
+        max_workers = group_spec["maxReplicas"] * num_of_hosts
 
     resources = _get_ray_resources_from_group_spec(group_spec, is_head)
     labels = _get_labels_from_group_spec(group_spec, group_name, resources)
@@ -230,6 +308,48 @@ def _node_type_from_group_spec(
         "resources": resources,
         "labels": labels,
     }
+
+    if not is_head:
+        node_selector, pod_annotations = _get_pod_scheduling_metadata(group_spec)
+        delivered_label_ref_keys = _parse_worker_group_label_refs(
+            group_spec, group_name=group_name
+        )
+        replica_meta: Dict[str, Any] = {}
+        if num_of_hosts > 0:
+            for accelerator_manager in sorted(
+                get_all_accelerator_managers(), key=lambda m: m.__name__
+            ):
+                meta = accelerator_manager.get_node_group_replica_metadata(
+                    dict(resources),
+                    node_selector,
+                    pod_annotations,
+                    group_name=group_name,
+                )
+                if meta:
+                    replica_meta = meta
+                    break
+
+            if replica_meta or num_of_hosts > 1:
+                node_type["replica_config"] = {
+                    **replica_meta,
+                    "workers_per_replica": num_of_hosts,
+                }
+
+        runtime_label_keys = list(
+            dict.fromkeys(
+                key
+                for key in chain(
+                    delivered_label_ref_keys,
+                    (
+                        replica_meta.get("domain_label_key"),
+                        replica_meta.get("worker_index_label_key"),
+                    ),
+                )
+                if key and key not in labels
+            )
+        )
+        if runtime_label_keys:
+            node_type["runtime_label_keys"] = runtime_label_keys
 
     idle_timeout_s = group_spec.get(IDLE_SECONDS_KEY)
     if idle_timeout_s is not None:
@@ -451,7 +571,15 @@ def _get_pod_scheduling_metadata(
     raw_annotations = (
         metadata.get("annotations") if isinstance(metadata, dict) else None
     )
-    annotations = raw_annotations if isinstance(raw_annotations, dict) else {}
+    annotations = (
+        {
+            k: v
+            for k, v in raw_annotations.items()
+            if isinstance(k, str) and isinstance(v, str)
+        }
+        if isinstance(raw_annotations, dict)
+        else {}
+    )
     return node_selector, annotations
 
 
@@ -503,38 +631,24 @@ def _get_ray_resources_from_group_spec(
     resources.update(custom_resource_dict)
 
     node_selector, annotations = _get_pod_scheduling_metadata(group_spec)
-    base_resources = dict(resources)
-    derived_resource_owners: Dict[str, str] = {}
+    derived_resources: Dict[str, int] = {}
     for accelerator_manager in sorted(
         get_all_accelerator_managers(), key=lambda m: m.__name__
     ):
         additional = accelerator_manager.get_node_group_additional_resources(
-            dict(base_resources), node_selector, annotations, group_name=group_name
+            dict(resources), node_selector, annotations, group_name=group_name
         )
-        if additional:
-            for key, val in additional.items():
-                if key in derived_resource_owners:
-                    logger.warning(
-                        "Accelerator manager '%s' attempted to set additional "
-                        "resource '%s' already set by '%s' for group '%s'; "
-                        "keeping existing value.",
-                        accelerator_manager.__name__,
-                        key,
-                        derived_resource_owners[key],
-                        group_name,
-                    )
-                    continue
-                if key not in resources:
-                    derived_resource_owners[key] = accelerator_manager.__name__
-                    resources[key] = val
+        for key, val in (additional or {}).items():
+            derived_resources.setdefault(key, val)
+    # Explicit group resources take precedence over derived ones.
+    for key, val in derived_resources.items():
+        resources.setdefault(key, val)
 
     return resources
 
 
 def _get_labels_from_group_spec(
-    group_spec: Dict[str, Any],
-    group_name: str,
-    resources: Dict[str, Any],
+    group_spec: Dict[str, Any], group_name: str, resources: Dict[str, Any]
 ) -> Dict[str, str]:
     """Parses Ray node labels for the autoscaling config based on the following
     priority:
@@ -582,30 +696,15 @@ def _get_labels_from_group_spec(
 
     node_selector, annotations = _get_pod_scheduling_metadata(group_spec)
     derived_labels: Dict[str, str] = {}
-    derived_label_owners: Dict[str, str] = {}
     for accelerator_manager in sorted(
         get_all_accelerator_managers(), key=lambda m: m.__name__
     ):
         accel_labels = accelerator_manager.get_node_group_accelerator_labels(
             dict(resources), node_selector, annotations, group_name=group_name
         )
-        if accel_labels:
-            for key, val in accel_labels.items():
-                if key in derived_labels:
-                    logger.warning(
-                        "Accelerator manager '%s' attempted to set label '%s' "
-                        "already set by '%s' for group '%s'; keeping existing value.",
-                        accelerator_manager.__name__,
-                        key,
-                        derived_label_owners[key],
-                        group_name,
-                    )
-                    continue
-                derived_labels[key] = val
-                derived_label_owners[key] = accelerator_manager.__name__
-
-    if derived_labels:
-        validate_node_label_syntax(derived_labels)
+        for key, val in (accel_labels or {}).items():
+            derived_labels.setdefault(key, val)
+    validate_node_label_syntax(derived_labels)
 
     # Explicit group labels take precedence over derived ones.
     return {**derived_labels, **explicit_labels}
