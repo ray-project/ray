@@ -96,6 +96,8 @@ def iter_threaded(
                 except StopIteration:
                     return
             yield item
+            # Release the transferred item before blocking on the next one.
+            del item
 
     def _acquire_slot() -> bool:
         # Block until a slot is acquired or the consumer has stopped.
@@ -118,8 +120,7 @@ def iter_threaded(
                 slot_acquired = _acquire_slot()
                 if not slot_acquired:
                     break
-                item = next(fn_iter)
-                result_queue.put(item)
+                result_queue.put(next(fn_iter))
                 # The consumer pulling from the result_queue will release the slot.
                 # Resetting here prevents the finally block from double-releasing.
                 slot_acquired = False
@@ -156,6 +157,8 @@ def iter_threaded(
             # Release one slot at yield time so a worker can run `fn` for the next item.
             slots.release()
             yield item
+            # Release the transferred item before blocking on the next one.
+            del item
     finally:
         stopped.set()
 
@@ -253,6 +256,9 @@ def resolve_block_refs(
         else:
             stage_timings = None
         yield ResolvedBlock(block=block, stage_timings=stage_timings)
+        # Both the ObjectRef and zero-copy plasma buffers keep the block alive.
+        # Release them before blocking on the next reference.
+        del block_ref, block
 
     if stats:
         stats.iter_blocks_local = hits
@@ -362,6 +368,9 @@ class _BatchingIterator(Iterator[Batch]):
                             block_result.stage_timings
                         )
                     self._batcher.add(block_result.block)
+                    # The batcher now owns any rows still needed. In particular,
+                    # an empty block must not survive a blocking next().
+                    del block_result
                 except StopIteration:
                     self._batcher.done_adding()
                     self._done_adding = True
