@@ -1,9 +1,13 @@
 import asyncio
+import contextvars
 import inspect
 import logging
+import threading
 import time
-from collections import OrderedDict
-from typing import Any, Callable, List, Set
+import weakref
+from collections import Counter, OrderedDict, deque
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Callable, Deque, Dict, List, Set
 
 from ray.serve import metrics
 from ray.serve._private.common import ReplicaID, RequestRoutingInfo
@@ -14,7 +18,12 @@ from ray.serve._private.constants import (
 )
 from ray.serve._private.metrics_utils import MetricsPusher
 from ray.serve._private.usage import ServeUsageTag
-from ray.serve.context import _get_global_client, _get_internal_replica_context
+from ray.serve.context import (
+    _get_global_client,
+    _get_internal_replica_context,
+    _get_replica_user_code_event_loop,
+)
+from ray.util.debug import log_once
 
 logger = logging.getLogger(SERVE_LOGGER_NAME)
 
@@ -35,6 +44,53 @@ class _ModelMultiplexWrapper:
     """
 
     _PUSH_MULTIPLEXED_MODEL_IDS_TASK_NAME = "push_multiplexed_model_ids"
+
+    _creation_lock = threading.Lock()
+    _pending_creations: Dict[int, Set[asyncio.Future]] = {}
+
+    @classmethod
+    async def get_or_create(cls, multiplex_object, func, self_arg, capacity):
+        attr = "__serve_multiplex_wrapper"
+        while True:
+            wrapper = getattr(multiplex_object, attr, None)
+            if wrapper is not None:
+                return wrapper
+            # Only protect the registry. User attribute hooks can enter other
+            # caches, and waiting for this cache must leave the caller's loop free.
+            key = id(multiplex_object)
+            waiter = asyncio.get_running_loop().create_future()
+            with cls._creation_lock:
+                waiters = cls._pending_creations.get(key)
+                if waiters is None:
+                    cls._pending_creations[key] = set()
+                    break
+                waiters.add(waiter)
+            try:
+                await waiter
+            finally:
+                with cls._creation_lock:
+                    waiters.discard(waiter)
+
+        try:
+            # Another caller may have published between the lookup and our claim.
+            wrapper = getattr(multiplex_object, attr, None)
+            if wrapper is None:
+                wrapper = cls(func, self_arg, capacity)
+                setattr(multiplex_object, attr, wrapper)
+            return wrapper
+        finally:
+            with cls._creation_lock:
+                pending = tuple(cls._pending_creations.pop(key))
+            for waiter in pending:
+                loop = waiter.get_loop()
+                try:
+                    loop.call_soon_threadsafe(
+                        cls._wake_waiter, waiter, context=contextvars.Context()
+                    )
+                except RuntimeError:
+                    # A cancelled waiter's loop may close after the snapshot.
+                    if not loop.is_closed():
+                        raise
 
     def __init__(
         self,
@@ -107,62 +163,170 @@ class _ModelMultiplexWrapper:
         # Whether to push the multiplexed replica info to the controller.
         self._push_multiplexed_replica_info: bool = False
 
-        # Model cache lock to ensure that only one model is loading/unloading at a time.
-        self._model_cache_lock = asyncio.Lock()
-        # The set of model IDs that are being loaded. This is used to early push
-        # model ids info to the controller. The tasks will be added when there is cache
-        # miss, and will be removed when the model is loaded successfully or
-        # failed to load.
-        self._model_load_tasks: Set[str] = set()
+        # Protect short cache/queue operations. Only the head of the queue may
+        # load or evict; user code always runs outside the mutex.
+        self._state_lock = threading.Lock()
+        self._refreshing_gauges: set[str] | None = None
+        self._deferred_gauge_clears: set[str] = set()
+        self._gauge_clear_retries: set[str] = set()
+        self._clearing_gauges: Counter[str] = Counter()
+        self._cache_turns: Deque[asyncio.Future] = deque()
+        self._model_load_tasks: Counter[str] = Counter()
 
         self.metrics_pusher = MetricsPusher()
-        self.metrics_pusher.register_or_update_task(
-            self._PUSH_MULTIPLEXED_MODEL_IDS_TASK_NAME,
-            self._push_model_ids_info,
+        loop = _get_replica_user_code_event_loop()
+        # Reporting belongs to the replica, even if the first caller's loop
+        # and request context only live for the duration of one asyncio.run().
+        owner = weakref.ref(self)
+        if loop is asyncio.get_running_loop():
+            contextvars.Context().run(self._start_metrics, owner)
+        else:
+            loop.call_soon_threadsafe(
+                self._start_metrics, owner, context=contextvars.Context()
+            )
+
+    @staticmethod
+    def _start_metrics(owner):
+        wrapper = owner()
+        if wrapper is None:
+            return
+        pusher = wrapper.metrics_pusher
+
+        def report():
+            wrapper = owner()
+            if wrapper is None:
+                pusher.stop_event.set()
+            else:
+                wrapper._push_model_ids_info()
+
+        pusher.register_or_update_task(
+            wrapper._PUSH_MULTIPLEXED_MODEL_IDS_TASK_NAME,
+            report,
             PUSH_MULTIPLEXED_MODEL_IDS_INTERVAL_S,
         )
-        self.metrics_pusher.start()
+        pusher.start()
 
     def _get_loading_and_loaded_model_ids(self) -> List[str]:
         """Get the model IDs of the loaded models & loading models in the replica.
         This is to push the model id information early to the controller, so that
         requests can be routed to the replica.
         """
-        models_list = set(self.models.keys())
-        models_list.update(self._model_load_tasks)
-        return list(models_list)
+        with self._state_lock:
+            return list(self.models.keys() | self._model_load_tasks.keys())
+
+    def _refresh_cache_gauges(self, count: int, cached_ids: Set[str]) -> None:
+        try:
+            self.num_models_gauge.set(count)
+        except Exception:
+            if log_once("serve_multiplexed_model_count_gauge_refresh_error"):
+                logger.warning(
+                    "Failed to refresh the multiplexed model count.", exc_info=True
+                )
+
+        for model_id in cached_ids:
+            try:
+                self.registered_model_gauge.set(1, tags={"model_id": model_id})
+            except Exception:
+                if log_once("serve_multiplexed_model_id_gauge_refresh_error"):
+                    logger.warning(
+                        "Failed to refresh the gauge for cached model %r.",
+                        model_id,
+                        exc_info=True,
+                    )
 
     def _push_model_ids_info(self):
-        """Push the multiplexed replica info to the controller."""
+        should_push = False
         try:
-            self.num_models_gauge.set(len(self.models))
+            with self._state_lock:
+                # An eviction of an ID in this snapshot defers its 0 until
+                # the reporter finishes writing 1 for the cached IDs.
+                if self._refreshing_gauges is not None:
+                    return
+                count = len(self.models)
+                cached_ids = set(self.models)
+                cached_ids.difference_update(self._clearing_gauges)
+                self._refreshing_gauges = cached_ids
+                # Failures during this refresh belong to the next one.
+                retry_clears = tuple(self._gauge_clear_retries)
+                self._gauge_clear_retries.clear()
+                should_push = self._push_multiplexed_replica_info
+                self._push_multiplexed_replica_info = False
 
-            for model_id in self.models:
-                self.registered_model_gauge.set(1, tags={"model_id": model_id})
+            try:
+                for model_id in retry_clears:
+                    self._clear_evicted_model_gauge(model_id, retry_on_failure=False)
+                self._refresh_cache_gauges(count, cached_ids)
+            finally:
+                with self._state_lock:
+                    self._refreshing_gauges = None
+                    deferred = tuple(self._deferred_gauge_clears)
+                    self._deferred_gauge_clears.clear()
+                for model_id in deferred:
+                    self._clear_evicted_model_gauge(model_id)
 
-            if self._push_multiplexed_replica_info:
+            if should_push:
                 _get_global_client().record_request_routing_info(
                     RequestRoutingInfo(
                         replica_id=self._replica_id,
                         multiplexed_model_ids=self._get_loading_and_loaded_model_ids(),
                     )
                 )
-                self._push_multiplexed_replica_info = False
         except Exception as e:
+            if should_push:
+                with self._state_lock:
+                    self._push_multiplexed_replica_info = True
             logger.warning(
-                "Failed to push the multiplexed replica info "
-                f"to the controller. Error: {e}"
+                f"Failed to push the multiplexed replica info to the controller. Error: {e}"
             )
+
+    @staticmethod
+    def _wake_waiter(waiter: asyncio.Future) -> None:
+        # A cancellation can reach the waiter's loop before a cross-loop wakeup.
+        if not waiter.done():
+            waiter.set_result(None)
+
+    @asynccontextmanager
+    async def _cache_turn(self, model_id: str) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        turn = loop.create_future()
+        with self._state_lock:
+            must_wait = bool(self._cache_turns)
+            self._cache_turns.append(turn)
+            self._model_load_tasks[model_id] += 1
+            self._push_multiplexed_replica_info = True
+        try:
+            if must_wait:
+                await turn
+            yield
+        finally:
+            with self._state_lock:
+                if self._cache_turns[0] is turn:
+                    self._cache_turns.popleft()
+                    if self._cache_turns:
+                        waiter = self._cache_turns[0]
+                        waiter_loop = waiter.get_loop()
+                        if waiter_loop is loop:
+                            self._wake_waiter(waiter)
+                        else:
+                            waiter_loop.call_soon_threadsafe(
+                                self._wake_waiter, waiter, context=contextvars.Context()
+                            )
+                else:
+                    self._cache_turns.remove(turn)
+                self._model_load_tasks[model_id] -= 1
+                if not self._model_load_tasks[model_id]:
+                    del self._model_load_tasks[model_id]
+                    if model_id not in self.models:
+                        self._push_multiplexed_replica_info = True
 
     async def shutdown(self):
         """Unload all the models when the model multiplexer is deleted."""
-        while len(self.models) > 0:
+        while True:
             try:
-                await self.unload_model_lru()
+                if not await self.unload_model_lru():
+                    return
             except Exception as e:
-                logger.exception(
-                    f"Failed to unload model. Error: {e}",
-                )
+                logger.exception(f"Failed to unload model. Error: {e}")
 
     async def load_model(self, model_id: str) -> Any:
         """Load the model if it is not loaded yet, and return
@@ -174,7 +338,6 @@ class _ModelMultiplexWrapper:
         Returns:
             The user-constructed model object.
         """
-
         if not isinstance(model_id, str):
             raise TypeError("The model ID must be a string.")
 
@@ -182,81 +345,99 @@ class _ModelMultiplexWrapper:
             raise ValueError("The model ID cannot be empty.")
 
         self.get_model_requests_counter.inc()
+        with self._state_lock:
+            if model_id in self.models:
+                self.models.move_to_end(model_id)
+                return self.models[model_id]
 
-        if model_id in self.models:
-            # Move the model to the end of the OrderedDict to mark it as
-            # most-recently-used. Using move_to_end() instead of pop()+reinsert
-            # avoids a race condition where concurrent coroutines could see the
-            # key as missing during the brief window between pop and reinsert.
-            self.models.move_to_end(model_id)
-            return self.models[model_id]
-        else:
-            # Set the flag to push the multiplexed replica info to the controller
-            # before loading the model. This is to make sure we can push the model
-            # id info to the controller/router early, so that requests can be routed to
-            # the replica.
-            self._push_multiplexed_replica_info = True
-            self._model_load_tasks.add(model_id)
-            async with self._model_cache_lock:
-                # Check if the model has been loaded by another request.
+        async with self._cache_turn(model_id):
+            with self._state_lock:
                 if model_id in self.models:
                     return self.models[model_id]
-                try:
-                    # If the number of models per replica is specified, check
-                    # if the number of models on the current replica has
-                    # reached the limit.
-                    if (
-                        self.max_num_models_per_replica > 0
-                        and len(self.models) >= self.max_num_models_per_replica
-                    ):
-                        # Unload the least recently used model.
-                        await self.unload_model_lru()
-                        self._push_multiplexed_replica_info = True
+                at_capacity = (
+                    self.max_num_models_per_replica > 0
+                    and len(self.models) >= self.max_num_models_per_replica
+                )
+            try:
+                if at_capacity:
+                    await self.unload_model_lru()
 
-                    # Load the model.
-                    logger.debug(f"Loading model '{model_id}'.")
-                    self.models_load_counter.inc()
-                    load_start_time = time.time()
-                    if self.self_arg is None:
-                        self.models[model_id] = await self._func(model_id)
-                    else:
-                        self.models[model_id] = await self._func(
-                            self.self_arg, model_id
-                        )
-                    load_latency_ms = (time.time() - load_start_time) * 1000.0
-                    logger.debug(
-                        f"Successfully loaded model '{model_id}' in "
-                        f"{load_latency_ms:.1f}ms."
-                    )
-                    self._model_load_tasks.discard(model_id)
-                    self.model_load_latency_ms.observe(load_latency_ms)
+                logger.debug(f"Loading model '{model_id}'.")
+                self.models_load_counter.inc()
+                load_start_time = time.time()
+                if self.self_arg is None:
+                    model = await self._func(model_id)
+                else:
+                    model = await self._func(self.self_arg, model_id)
+                with self._state_lock:
+                    self.models[model_id] = model
+                    self._gauge_clear_retries.discard(model_id)
+                load_latency_ms = (time.time() - load_start_time) * 1000.0
+                logger.debug(
+                    f"Successfully loaded model '{model_id}' in {load_latency_ms:.1f}ms."
+                )
+                self.model_load_latency_ms.observe(load_latency_ms)
+                # Shutdown on another loop may already have removed the model.
+                with self._state_lock:
                     return self.models[model_id]
-                except Exception as e:
-                    logger.error(
-                        f"Failed to load model '{model_id}'. Error: {e}",
-                    )
-                    self._model_load_tasks.discard(model_id)
-                    raise e
+            except Exception as e:
+                logger.error(f"Failed to load model '{model_id}'. Error: {e}")
+                raise
 
-    async def unload_model_lru(self) -> None:
-        """Unload the least recently used model."""
+    async def unload_model_lru(self) -> bool:
+        """Unload the least recently used model. Return False if the cache is empty."""
+        with self._state_lock:
+            if not self.models:
+                return False
+            model_id, model = self.models.popitem(last=False)
+            self._push_multiplexed_replica_info = True
 
-        self.models_unload_counter.inc()
+        try:
+            self.models_unload_counter.inc()
+        except Exception:
+            # The model has left the cache and this call owns its cleanup.
+            logger.warning(
+                "Failed to record unload count for model %r.", model_id, exc_info=True
+            )
         unload_start_time = time.time()
-        model_id, model = self.models.popitem(last=False)
         logger.debug(f"Unloading model '{model_id}'.")
-
-        # If the model has __del__ attribute, call it.
-        # This is to clean up the model resources eagerly.
         if hasattr(model, "__del__"):
-            if not inspect.iscoroutinefunction(model.__del__):
-                await asyncio.get_running_loop().run_in_executor(None, model.__del__)
-            else:
+            if inspect.iscoroutinefunction(model.__del__):
                 await model.__del__()
+            else:
+                await asyncio.get_running_loop().run_in_executor(None, model.__del__)
             model.__del__ = lambda _: None
+
         unload_latency_ms = (time.time() - unload_start_time) * 1000.0
         self.model_unload_latency_ms.observe(unload_latency_ms)
         logger.debug(
             f"Successfully unloaded model '{model_id}' in {unload_latency_ms:.1f}ms."
         )
-        self.registered_model_gauge.set(0, tags={"model_id": model_id})
+        self._clear_evicted_model_gauge(model_id)
+        return True
+
+    def _clear_evicted_model_gauge(
+        self, model_id: str, *, retry_on_failure: bool = True
+    ) -> None:
+        with self._state_lock:
+            if model_id in self.models:
+                return
+            if self._refreshing_gauges and model_id in self._refreshing_gauges:
+                self._deferred_gauge_clears.add(model_id)
+                return
+            self._clearing_gauges[model_id] += 1
+        try:
+            self.registered_model_gauge.set(0, tags={"model_id": model_id})
+        except Exception:
+            if retry_on_failure:
+                with self._state_lock:
+                    if model_id not in self.models:
+                        self._gauge_clear_retries.add(model_id)
+            logger.warning(
+                "Failed to clear gauge for evicted model %r.", model_id, exc_info=True
+            )
+        finally:
+            with self._state_lock:
+                self._clearing_gauges[model_id] -= 1
+                if not self._clearing_gauges[model_id]:
+                    del self._clearing_gauges[model_id]

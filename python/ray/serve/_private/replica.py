@@ -1370,6 +1370,7 @@ class Replica:
             handle_registration_callback=register_handle_callback,  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]
             gang_context=self._gang_context,
             code_version=code_version,
+            user_code_event_loop=self._user_callable_wrapper.event_loop,
         )
 
     def _configure_logger_and_profilers(
