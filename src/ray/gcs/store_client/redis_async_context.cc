@@ -14,9 +14,11 @@
 
 #include "ray/gcs/store_client/redis_async_context.h"
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifndef _WIN32
 #include <netinet/in.h>
@@ -49,6 +51,71 @@ void MarkerReplyFn(redisAsyncContext * /*context*/,
         << ". Until a later marker gets through, a reconnect may report lost writes "
            "that Redis still has.";
   }
+}
+
+class PendingRedisAuth : public std::enable_shared_from_this<PendingRedisAuth> {
+ public:
+  PendingRedisAuth(instrumented_io_context &io,
+                   ClockInterface &clock,
+                   absl::Time expires_at,
+                   std::function<void(Status)> callback)
+      : io_(io),
+        clock_(clock),
+        expires_at_(expires_at),
+        callback_(std::move(callback)),
+        timer_(io) {}
+
+  void StartTimeout(int64_t timeout_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!callback_) {
+      return;
+    }
+    timer_.expires_after(std::chrono::milliseconds(timeout_ms));
+    timer_.async_wait([self =
+                           shared_from_this()](const boost::system::error_code &error) {
+      if (error == boost::asio::error::operation_aborted) {
+        return;
+      }
+      self->Complete(error ? Status::IOError("Redis AUTH timer failed")
+                           : Status::TimedOut("Timed out waiting for Redis AUTH reply"));
+    });
+  }
+
+  void Complete(Status status) {
+    std::function<void(Status)> callback;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!callback_) {
+        return;
+      }
+      if (status.ok() && expires_at_ <= clock_.Now()) {
+        status =
+            Status::InvalidArgument("Redis credentials expired before AUTH completed");
+      }
+      boost::system::error_code error;
+      timer_.cancel(error);
+      if (error) {
+        RAY_LOG(ERROR) << "Failed to cancel Redis AUTH timer: " << error.message();
+      }
+      callback = std::move(callback_);
+    }
+    io_.post([callback = std::move(callback), status]() mutable { callback(status); },
+             "RedisAsyncContext.Authenticate");
+  }
+
+ private:
+  instrumented_io_context &io_;
+  ClockInterface &clock_;
+  const absl::Time expires_at_;
+  std::mutex mutex_;
+  std::function<void(Status)> callback_;
+  boost::asio::steady_timer timer_;
+};
+
+void RedisAuthReply(redisAsyncContext *, void *reply, void *data) {
+  std::unique_ptr<std::shared_ptr<PendingRedisAuth>> pending(
+      static_cast<std::shared_ptr<PendingRedisAuth> *>(data));
+  (*pending)->Complete(RedisAuthReplyStatus(static_cast<redisReply *>(reply)));
 }
 
 }  // namespace
@@ -125,6 +192,52 @@ void RedisAsyncContext::AttachLocked(
 
   // C wrapper functions will use this pointer to call class members.
   redis_async_context_->ev.data = this;
+}
+
+void RedisAsyncContext::Authenticate(const RedisCredentials &credentials,
+                                     ClockInterface &clock,
+                                     int64_t timeout_ms,
+                                     std::function<void(Status)> callback) {
+  RAY_CHECK(callback);
+  auto status = ValidateRedisCredentials(credentials, clock.Now());
+  if (status.ok() && timeout_ms <= 0) {
+    status = Status::InvalidArgument("Redis AUTH timeout must be positive");
+  }
+  if (status.ok()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!redis_async_context_) {
+      status = Status::Disconnected("Redis connection unavailable for AUTH");
+    }
+  }
+  const auto args = RedisAuthArgs(credentials);
+  if (!status.ok() || args.empty()) {
+    io_service_.post(
+        [callback = std::move(callback), status]() mutable { callback(status); },
+        "RedisAsyncContext.Authenticate");
+    return;
+  }
+  auto request = std::make_shared<PendingRedisAuth>(
+      io_service_, clock, credentials.expires_at, std::move(callback));
+  // Connect can queue AUTH before the GCS event loop starts. Do not charge
+  // unrelated synchronous startup work against the async response timeout.
+  io_service_.post([request, timeout_ms]() { request->StartTimeout(timeout_ms); },
+                   "RedisAsyncContext.AuthTimeout");
+  auto pending = std::make_unique<std::shared_ptr<PendingRedisAuth>>(request);
+  std::vector<const char *> argv;
+  std::vector<size_t> lengths;
+  for (const auto &arg : args) {
+    argv.push_back(arg.data());
+    lengths.push_back(arg.size());
+  }
+  status = RedisAsyncCommandArgv(
+      RedisAuthReply, pending.get(), argv.size(), argv.data(), lengths.data());
+  if (status.ok()) {
+    pending.release();
+  } else {
+    request->Complete(status.IsDisconnected()
+                          ? Status::Disconnected("Redis connection unavailable for AUTH")
+                          : Status::RedisError("Failed to submit Redis AUTH"));
+  }
 }
 
 redisAsyncContext *RedisAsyncContext::GetRawRedisAsyncContext() {

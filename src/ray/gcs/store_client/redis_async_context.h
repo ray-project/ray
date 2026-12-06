@@ -33,6 +33,8 @@
 #include "absl/time/time.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/status.h"
+#include "ray/gcs/store_client/redis_auth.h"
+#include "ray/util/clock.h"
 
 // These are forward declarations from hiredis.
 extern "C" {
@@ -76,7 +78,17 @@ class RedisAsyncContext {
       instrumented_io_context &io_service,
       std::unique_ptr<redisAsyncContext, RedisContextDeleter> redis_async_context);
 
+  /// Destruction must be serialized with the event loop, or follow its shutdown.
   ~RedisAsyncContext();
+
+  /// AUTH has a dedicated, sanitized reply path. The callback is posted exactly
+  /// once, outside the hiredis lock, after acknowledgement, timeout or disconnect.
+  /// The clock and io_service must outlive this context and its pending callbacks.
+  /// On failure the caller must retire the connection, not assume its auth state.
+  void Authenticate(const RedisCredentials &credentials,
+                    ClockInterface &clock,
+                    int64_t timeout_ms,
+                    std::function<void(Status)> callback);
 
   /// Get the raw 'redisAsyncContext' pointer.
   ///
