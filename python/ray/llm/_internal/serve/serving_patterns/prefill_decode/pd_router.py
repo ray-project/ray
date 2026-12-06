@@ -70,6 +70,7 @@ class LLMPDRouter(LLMRouter):
                 decode_deployment, app_name=PD_BACKEND_APP_NAME
             ),
             decode_config,
+            base_model_id=decode_config.model_id if decode_config.lora_config else None,
             selection_svc_env=DECODE_SELECTION_SVC_ENV,
         )
         self._prefill_tracker = self._build_kv_token_tracker(
@@ -90,9 +91,10 @@ class LLMPDRouter(LLMRouter):
         # The client's path without the router's route prefix or the query.
         path = request.headers.get(SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER, "")
         path = path.split("?", 1)[0]
+        multiplexed_model_id = self._get_multiplexed_model_id(body)
         # Each stage's tracker binds the session to its own replica.
         session_id = session_id_from_headers(request.headers)
-        decode = _with_request_options(self._handle, session_id=session_id)
+        decode = _with_request_options(self._handle, multiplexed_model_id, session_id)
 
         routing_payload = _get_routing_payload_from_body(body)
         token_ids = None
@@ -103,7 +105,7 @@ class LLMPDRouter(LLMRouter):
         transfer_params = None
         if token_ids:
             transfer_params = await self._run_prefill(
-                path, routing_payload, token_ids, session_id
+                path, routing_payload, token_ids, multiplexed_model_id, session_id
             )
             if isinstance(transfer_params, ErrorResponse):
                 # P's error (e.g. an invalid request) goes back to the client.
@@ -116,6 +118,7 @@ class LLMPDRouter(LLMRouter):
             decode, routing_payload, token_ids
         )
         headers = self._build_request_headers(
+            multiplexed_model_id,
             replica_id=replica_id,
             token_endpoint=token_endpoint,
             request_token_ids=token_ids,
@@ -139,6 +142,7 @@ class LLMPDRouter(LLMRouter):
         path: str,
         routing_payload: SimpleNamespace,
         token_ids: List[int],
+        multiplexed_model_id: str,
         session_id: Optional[str],
     ) -> PrefillResult:
         """Run prefill on a P replica.
@@ -146,7 +150,7 @@ class LLMPDRouter(LLMRouter):
         The prefill handle's request router picks the replica and books the
         request's prefill load on it.
         """
-        prefill = _with_request_options(self._prefill, session_id=session_id)
+        prefill = _with_request_options(self._prefill, multiplexed_model_id, session_id)
         # P's request router picks on the token IDs. P builds the request from
         # the payload, so the router doesn't build one just to send it.
         response = prefill.prefill.remote(
