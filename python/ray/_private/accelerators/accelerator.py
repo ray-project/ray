@@ -206,6 +206,23 @@ class AcceleratorManager(ABC):
         return None
 
     @staticmethod
+    def get_node_group_resources_from_container_limits(
+        container_limits: Dict[str, int],
+    ) -> Optional[Dict[str, int]]:
+        """Get Ray resources for a node group derived from the Kubernetes
+        resource limits of its Ray container.
+
+        Args:
+            container_limits: Kubernetes resource limits of the Ray container,
+                with quantities rounded up to integers (for example
+                `{"aws.amazon.com/neuroncore": 2}`).
+
+        Returns:
+            A dictionary of derived Ray resources, or None if not applicable.
+        """
+        return None
+
+    @staticmethod
     def get_cdi_kind() -> Optional[str]:
         """Get the CDI (Container Device Interface) kind for this
         accelerator family, e.g. "nvidia.com/gpu".

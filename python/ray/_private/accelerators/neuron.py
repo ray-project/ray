@@ -3,7 +3,7 @@ import logging
 import os
 import subprocess
 import sys
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from ray._private.accelerators.accelerator import AcceleratorManager
 from ray._private.ray_constants import env_bool
@@ -11,6 +11,8 @@ from ray._private.ray_constants import env_bool
 logger = logging.getLogger(__name__)
 
 NEURON_RT_VISIBLE_CORES_ENV_VAR = "NEURON_RT_VISIBLE_CORES"
+# Kubernetes extended resource that KubeRay maps to the `neuron_cores` Ray resource.
+NEURON_CORE_K8S_RESOURCE = "aws.amazon.com/neuroncore"
 NOSET_AWS_NEURON_RT_VISIBLE_CORES_ENV_VAR = (
     "RAY_EXPERIMENTAL_NOSET_NEURON_RT_VISIBLE_CORES"
 )
@@ -35,6 +37,16 @@ class NeuronAcceleratorManager(AcceleratorManager):
     @staticmethod
     def get_resource_name() -> str:
         return "neuron_cores"
+
+    @staticmethod
+    def get_node_group_resources_from_container_limits(
+        container_limits: Dict[str, int],
+    ) -> Optional[Dict[str, int]]:
+        """Derive `neuron_cores` from the `aws.amazon.com/neuroncore` limit."""
+        num_cores = container_limits.get(NEURON_CORE_K8S_RESOURCE, 0)
+        if num_cores <= 0:
+            return None
+        return {NeuronAcceleratorManager.get_resource_name(): num_cores}
 
     @staticmethod
     def get_visible_accelerator_ids_env_var() -> str:
