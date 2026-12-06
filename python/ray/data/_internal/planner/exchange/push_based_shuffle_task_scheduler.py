@@ -250,10 +250,11 @@ class _PipelinedStageExecutor:
 
 
 class _MapStageIterator:
-    def __init__(self, input_blocks_list, shuffle_map, map_args):
+    def __init__(self, input_blocks_list, shuffle_map, map_fn, map_args):
         self._input_blocks_list = deque(input_blocks_list)
         input_blocks_list.clear()
         self._shuffle_map = shuffle_map
+        self._map_fn = map_fn
         self._map_args = map_args
 
         self._mapper_idx = 0
@@ -273,6 +274,7 @@ class _MapStageIterator:
         # in case the caller or Ray has a better scheduling strategy, e.g.,
         # based on data locality.
         map_result = self._shuffle_map.remote(
+            self._map_fn,
             self._mapper_idx,
             block,
             *self._map_args,
@@ -293,11 +295,13 @@ class _MergeStageIterator:
         self,
         map_stage_iter: _MapStageIterator,
         shuffle_merge,
+        reduce_fn,
         stage: _PushBasedShuffleStage,
         reduce_args,
     ):
         self._map_stage_iter = map_stage_iter
         self._shuffle_merge = shuffle_merge
+        self._reduce_fn = reduce_fn
         self._stage = stage
         self._reduce_args = reduce_args
 
@@ -331,6 +335,7 @@ class _MergeStageIterator:
             num_returns=1 + num_merge_returns,
             **self._stage.get_merge_task_options(self._merge_idx),
         ).remote(
+            self._reduce_fn,
             *merge_args,
             reduce_args=self._reduce_args,
         )
@@ -532,16 +537,15 @@ class PushBasedShuffleTaskScheduler(ExchangeTaskScheduler):
         # See https://github.com/ray-project/ray/issues/42002.
         logger.debug(f"Push-based shuffle schedule:\n{stage}")
 
-        map_fn = self._map_partition
-        merge_fn = self._merge
+        # The exchange functions are passed as task arguments rather than closed
+        # over, so the remote wrappers below are the same objects on every
+        # execution. A per-execution closure would add an entry to
+        # `cached_remote_fn`'s `CACHED_FUNCTIONS` cache (and a new remote function
+        # export) each time the same pipeline runs.
+        map_fn = self._exchange_spec.map
+        reduce_fn = self._exchange_spec.reduce
 
-        def map_partition(*args, **kwargs):
-            return map_fn(self._exchange_spec.map, *args, **kwargs)
-
-        def merge(*args, **kwargs):
-            return merge_fn(self._exchange_spec.reduce, *args, **kwargs)
-
-        shuffle_map = cached_remote_fn(map_partition)
+        shuffle_map = cached_remote_fn(self._map_partition)
         shuffle_map = shuffle_map.options(
             **map_ray_remote_args,
             num_returns=1 + stage.merge_schedule.num_merge_tasks_per_round,
@@ -553,6 +557,7 @@ class PushBasedShuffleTaskScheduler(ExchangeTaskScheduler):
         map_stage_iter = _MapStageIterator(
             input_blocks_list,
             shuffle_map,
+            map_fn,
             [output_num_blocks, stage.merge_schedule, *self._exchange_spec._map_args],
         )
 
@@ -564,9 +569,13 @@ class PushBasedShuffleTaskScheduler(ExchangeTaskScheduler):
             map_stage_iter, stage.num_map_tasks_per_round, progress_bar=map_bar
         )
 
-        shuffle_merge = cached_remote_fn(merge)
+        shuffle_merge = cached_remote_fn(self._merge)
         merge_stage_iter = _MergeStageIterator(
-            map_stage_iter, shuffle_merge, stage, self._exchange_spec._reduce_args
+            map_stage_iter,
+            shuffle_merge,
+            reduce_fn,
+            stage,
+            self._exchange_spec._reduce_args,
         )
         merge_stage_executor = _PipelinedStageExecutor(
             merge_stage_iter,
