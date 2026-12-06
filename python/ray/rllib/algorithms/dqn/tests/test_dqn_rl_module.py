@@ -2,7 +2,6 @@ import dataclasses
 
 import numpy as np
 import pytest
-import tree
 from gymnasium.spaces import Box, Dict, Discrete
 
 from ray.rllib.algorithms.dqn.dqn_catalog import DQNCatalog
@@ -12,6 +11,7 @@ from ray.rllib.algorithms.dqn.torch.default_dqn_torch_rl_module import (
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.models.base import ENCODER_OUT
 from ray.rllib.core.rl_module.default_model_config import DefaultModelConfig
+from ray.rllib.utils import tree
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.torch_utils import convert_to_torch_tensor
 

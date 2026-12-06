@@ -13,7 +13,7 @@ from ray.data._internal.planner.exchange.interfaces import ExchangeTaskSpec
 from ray.data._internal.planner.exchange.shuffle_task_spec import ShuffleTaskSpec
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
 from ray.data._internal.random_config import RandomSeedConfig
-from ray.data.aggregate import AggregateFn, AggregateFnV2
+from ray.data.aggregate import AggregateFn, AggregateFnV2, Count
 from ray.data.block import BlockMetadata
 
 if TYPE_CHECKING:
@@ -324,6 +324,10 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
             target = agg.get_target_column()
             if target is not None:
                 required.add(target)
+            elif not isinstance(agg, Count):
+                # An aggregation without a target column (e.g. a custom one
+                # with on=None) reads whole rows.
+                return None
         if not required:
             return None
         return [required]
