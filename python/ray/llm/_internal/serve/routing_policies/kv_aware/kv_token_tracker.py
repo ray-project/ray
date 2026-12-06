@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import hashlib
 import logging
+import os
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -29,7 +31,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     SELECTION_ROUTING_GROUP,
     SESSION_AFFINITY_MODE,
 )
-from ray.serve._private.common import DeploymentTargetInfo
+from ray.serve._private.common import DeploymentID, DeploymentTargetInfo
 from ray.serve._private.constants import (
     SERVE_CONTROLLER_NAME,
     SERVE_LOGGER_NAME,
@@ -48,6 +50,21 @@ _REPLICA_SYNC_BIND_ATTEMPTS = 3
 # Backoff bounds for retrying a failed endpoint update.
 _ENDPOINT_SYNC_RETRY_INITIAL_S = 1.0
 _ENDPOINT_SYNC_RETRY_MAX_S = 30.0
+
+
+@contextlib.contextmanager
+def _override_env(overrides: Dict[str, str]):
+    """Set ``overrides`` in os.environ within the block, then restore them."""
+    saved = {name: os.environ.get(name) for name in overrides}
+    os.environ.update(overrides)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def get_worker_id(replica_unique_id: str) -> int:
@@ -201,17 +218,25 @@ class KVTokenTracker:
     sent after a subscription connects are delivered; the selection service
     expires a booking DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS (300 s by default)
     after it's made.
+
+    A P/D router builds one tracker per stage. Each has its own selection
+    service, so prefill trackers only mesh with prefill trackers and only hear
+    prefill replicas' lifecycle events, and likewise for decode.
     """
 
     def __init__(
         self,
         indexer_threads: int = DEFAULT_KV_INDEXER_THREADS,
-        serve_deployment_id: Optional[Any] = None,
+        serve_deployment_id: Optional[DeploymentID] = None,
         session_affinity_ttl_s: float = DEFAULT_SESSION_AFFINITY_TTL_S,
+        selection_svc_env: Optional[Dict[str, str]] = None,
     ):
         # The tracked LLMServer deployment id, passed in by the LLMRouter
         # that builds the tracker.
         self._serve_deployment_id = serve_deployment_id
+        # DYN_ROUTER_* router config of this tracker's selection service, e.g.
+        # a P/D stage's cost model.
+        self._selection_svc_env = selection_svc_env or {}
         # The other replicas of this LLMRouter deployment are its mesh peers.
         self._router_replica_id = serve.get_replica_context().replica_id
         # Set with the selection service.
@@ -311,12 +336,15 @@ class KVTokenTracker:
         for attempt in range(1, _REPLICA_SYNC_BIND_ATTEMPTS + 1):
             self._replica_sync_port = find_free_port()
             try:
-                self._svc = SelectionService(
-                    indexer_threads=self._indexer_threads,
-                    replica_sync_port=self._replica_sync_port,
-                    session_affinity_ttl_secs=self._session_affinity_ttl_s or None,
-                    session_affinity_mode=SESSION_AFFINITY_MODE,
-                )
+                # The selection service reads its router config from the
+                # environment once, at construction.
+                with _override_env(self._selection_svc_env):
+                    self._svc = SelectionService(
+                        indexer_threads=self._indexer_threads,
+                        replica_sync_port=self._replica_sync_port,
+                        session_affinity_ttl_secs=self._session_affinity_ttl_s or None,
+                        session_affinity_mode=SESSION_AFFINITY_MODE,
+                    )
                 break
             except Exception as e:
                 if attempt == _REPLICA_SYNC_BIND_ATTEMPTS:
@@ -487,23 +515,28 @@ class KVTokenTracker:
             await self._svc.shutdown_async()
             self._svc = None
 
+    @property
+    def _replica_sync_key(self) -> str:
+        """routing_stats key of this tracker's mesh endpoint. It names the
+        tracked deployment, so a P/D router's prefill and decode trackers
+        advertise separately and each only peers with its own stage."""
+        return f"{KV_REPLICA_SYNC_METADATA_KEY}:{self._serve_deployment_id.name}"
+
     def replica_sync_routing_stats(self) -> Dict[str, Any]:
-        """Routing stats advertising this router's replica mesh endpoint."""
+        """Routing stats advertising this tracker's replica mesh endpoint."""
         if self._svc is None:
             return {}
         endpoint = f"tcp://{ray.util.get_node_ip_address()}:{self._replica_sync_port}"
-        return {KV_REPLICA_SYNC_METADATA_KEY: {"endpoint": endpoint}}
+        return {self._replica_sync_key: {"endpoint": endpoint}}
 
     def _on_router_targets(self, target_info: DeploymentTargetInfo) -> None:
         """LongPoll listener: sync the replica mesh peers with the other running
-        LLMRouter replicas."""
+        LLMRouter replicas' trackers of the same deployment."""
         if self._stopping or self._replica_peers is None:
             return
         peers: Set[str] = set()
         for replica in target_info.running_replicas:
-            endpoint = _get_endpoint(
-                replica.routing_stats, KV_REPLICA_SYNC_METADATA_KEY
-            )
+            endpoint = _get_endpoint(replica.routing_stats, self._replica_sync_key)
             if endpoint and replica.replica_id != self._router_replica_id:
                 peers.add(endpoint)
         self._replica_peers.update(peers)
@@ -644,24 +677,23 @@ class KVTokenTracker:
             )
 
 
-_KV_TOKEN_TRACKER: Optional["KVTokenTracker"] = None
+# Keyed by the tracked deployment, so a P/D router can track prefill and decode.
+_KV_TOKEN_TRACKERS: Dict[DeploymentID, "KVTokenTracker"] = {}
 
 
-def set_kv_token_tracker(tracker: "KVTokenTracker") -> None:
-    global _KV_TOKEN_TRACKER
-    _KV_TOKEN_TRACKER = tracker
-
-
-def get_kv_token_tracker() -> Optional["KVTokenTracker"]:
-    return _KV_TOKEN_TRACKER
+def get_kv_token_tracker(deployment_id: DeploymentID) -> Optional["KVTokenTracker"]:
+    return _KV_TOKEN_TRACKERS.get(deployment_id)
 
 
 def build_kv_token_tracker(
-    llm_config: "LLMConfig", serve_deployment_id: Any
+    llm_config: "LLMConfig",
+    serve_deployment_id: DeploymentID,
+    selection_svc_env: Optional[Dict[str, str]] = None,
 ) -> "KVTokenTracker":
-    """Build the ``KVTokenTracker`` and register it in this process's global
-    so the same-process ``KVAwareRouter`` can reach it. Must be called from the
-    ingress replica's event loop (the tracker binds a LongPollClient to it).
+    """Build the ``KVTokenTracker`` of ``serve_deployment_id`` and register it in
+    this process so that deployment's same-process ``KVAwareRouter`` can reach
+    it. Must be called from the ingress replica's event loop (the tracker binds
+    a LongPollClient to it).
     """
     router_config = llm_config.deployment_config.get("request_router_config") or {}
     router_kwargs = (
@@ -677,6 +709,7 @@ def build_kv_token_tracker(
             KV_INDEXER_THREADS_KEY, DEFAULT_KV_INDEXER_THREADS
         ),
         serve_deployment_id=serve_deployment_id,
+        selection_svc_env=selection_svc_env,
     )
-    set_kv_token_tracker(tracker)
+    _KV_TOKEN_TRACKERS[serve_deployment_id] = tracker
     return tracker
