@@ -198,6 +198,9 @@ class _FakePool:
         self.draining_usage: Dict[str, ExecutionResources] = {}
         self.reclaimable = 0
         self.upkeep_calls = 0
+        # How many of ``pending`` have no target node (e.g. initial actors):
+        # they commit nothing anywhere until Ray places them.
+        self.untargeted = 0
 
     def scale(self, request):
         self.scaled.append(request)
@@ -208,7 +211,10 @@ class _FakePool:
             return self.committed_override
         if self.node is None:
             return {}
-        return {self.node: self._per_actor.scale(self.total_size())}
+        return {self.node: self._per_actor.scale(self.total_size() - self.untargeted)}
+
+    def untargeted_pending_ids(self):
+        return [f"untargeted-{i}" for i in range(self.untargeted)]
 
     def draining_usage_by_node(self):
         return self.draining_usage
@@ -283,8 +289,11 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
         committed: Optional[Dict[str, ExecutionResources]] = None,
         # The part of ``committed`` held by draining actors.
         draining: Optional[Dict[str, ExecutionResources]] = None,
+        # No input bundle queued yet (the sizer starts no actors until one).
+        awaiting_first_input=False,
     ):
         self._fake_name = name
+        self.pending_first_input = awaiting_first_input
         self._name = name
         self._id = name
         self._user_set_ray_remote_args = dict(user_ray_remote_args or {})
@@ -372,6 +381,9 @@ class _FakeOp(ExperimentalActorPoolMapOperator):
 
     def wait_for_min_actors(self):
         self.waited_for_min_actors = True
+
+    def awaiting_first_input(self):
+        return self.pending_first_input
 
     def process_draining_actors(self):
         return 0
@@ -462,9 +474,11 @@ class _TestSizer(OperatorSizer):
         return self._ticker.next_tick(self.reporter.view)
 
     def how_many(self, *, force: bool = True) -> PerOpSizingRequest:
-        """One scale_how_many evaluation."""
+        """One scale_how_many evaluation, after the step's first-input releases."""
+        self._release_started_ops()
         ctx = self.next_tick(force=force)
         assert ctx is not None
+        self._record_held_actors(ctx)
         return self._per_op_how_many(ctx)
 
     @property
@@ -611,6 +625,116 @@ def _linear_pipeline(running=1):
 
 
 # --- bootstrap and validation --------------------------------------------------
+
+
+def test_op_awaiting_first_input_gets_no_actors_until_it_arrives():
+    # No op starts actors before its first input. For a write this is
+    # required: creating an actor serializes the MapTransformer, so an actor
+    # created before ``on_write_start`` ships a datasink without the state it
+    # sets (Iceberg: table metadata is None). The op stays at zero actors,
+    # through initial sizing and the warm loop, until that input arrives.
+    read = _FakeOp("read", _FakePool(min_size=1, max_size=10, cpu=1))
+    write = _write_op(
+        "write",
+        _FakePool(min_size=1, max_size=10, cpu=1),
+        inputs=[read],
+        awaiting_first_input=True,
+    )
+    sizer, _ = _bootstrapped(read, write)
+
+    sizer.initial_sizing_request()
+    assert len(read._pool.scaled) == 1
+    assert write._pool.scaled == []
+    assert not write.waited_for_min_actors
+    assert write not in _tick(sizer).request
+
+    write.pending_first_input = False
+    assert _tick(sizer).request[write].delta >= 1
+
+
+def test_hold_leaves_room_for_untargeted_pending_actors():
+    # A GPU op's initial actors are untargeted pendings, so free capacity does
+    # not count them. Write, held until its first input, must not take the
+    # GPU node's CPUs before them: write's input comes through the GPU op,
+    # which could then never place its actors.
+    gpu_pool = _FakePool(min_size=4, max_size=4, cpu=1, gpu=1, pending=4)
+    gpu_pool.untargeted = 4
+    infer = _FakeOp("infer", gpu_pool, node=None)
+    write = _write_op(
+        "write",
+        _FakePool(min_size=1, max_size=10, cpu=1),
+        inputs=[infer],
+        awaiting_first_input=True,
+        node=None,
+    )
+    view = DatasetAllocationView(
+        reserved_by_node={
+            "cpu_node": ExecutionResources(cpu=2),
+            "gpu_node": ExecutionResources(cpu=4, gpu=4),
+        },
+        labels_by_node={"cpu_node": {}, "gpu_node": {}},
+    )
+    sizer, _ = _bootstrapped(infer, write, view=view)
+
+    snapshot = _snapshot_of(sizer)
+    gpu_free = snapshot.free_by_node["gpu_node"]
+    assert (gpu_free.cpu, gpu_free.gpu) == (0, 0)
+    # Write's hold fits only on the CPU node.
+    assert snapshot.held_actors_by_op[write] <= 2
+
+
+@pytest.mark.parametrize(
+    "memory, held, free_after",
+    [
+        # 8 CPU: equal share = (8 - floors 2) x 0.8 / 2 ops = 2.4 -> 2 actors,
+        # held whole: 2 CPU and 2 x 3 memory.
+        (10, 2, (5, 2)),
+        # Memory for only one write actor after read's: only what fits is held.
+        (7, 1, (6, 2)),
+    ],
+    ids=["share-fits", "share-clamped-to-what-fits"],
+)
+def test_op_awaiting_first_input_has_its_share_held_until_it_arrives(
+    memory, held, free_after
+):
+    # An op held at zero actors until its first input arrives must still find
+    # room when it does. Ops that started earlier would otherwise take every
+    # node's space, and the only way back is draining actors whose outputs
+    # clear through this op. Its warmup equal share stays out of the tick's
+    # free capacity, memory included, with no actor started; once its input
+    # arrives it grows straight to the held count.
+    read = _FakeOp(
+        "read", _FakePool(min_size=1, max_size=10, cpu=1, memory=2, running=1)
+    )
+    write = _write_op(
+        "write",
+        _FakePool(min_size=1, max_size=10, cpu=1, memory=3),
+        inputs=[read],
+        awaiting_first_input=True,
+    )
+    view = DatasetAllocationView(
+        reserved_by_node={"node0": ExecutionResources(cpu=8, memory=memory)},
+        labels_by_node={"node0": {}},
+    )
+    sizer, _ = _bootstrapped(read, write, view=view)
+
+    assert write not in _tick(sizer).request  # no actor while held
+    snapshot = _snapshot_of(sizer)
+    assert snapshot.held_actors_by_op == {write: held}
+    free = snapshot.free_by_node["node0"]
+    assert (free.cpu, free.memory) == free_after
+
+    # Read's first output ends warmup and is what reaches write: the hold is
+    # gone, and write grows to the held count in one grant
+    # (warmup sizing is over by then), ahead of read (it is below min size).
+    read.metrics.num_task_outputs_generated = 1
+    write.pending_first_input = False
+    request = _tick(sizer).request
+    assert request[write].delta == held
+    assert request[write].reason == "held share (first input)"
+    # One-time: the next tick sizes write from its own signals again (the
+    # fake pool applies nothing, so it is still below min size).
+    assert _tick(sizer).request[write].reason == "below min size"
 
 
 def test_warmup_latches_off_on_critical_op_first_output():
@@ -1183,6 +1307,31 @@ def test_latch_waits_for_every_branch_of_a_union():
     left.metrics.num_task_outputs_generated = 1
     assert in_warmup_after_tick()  # right is still cold
     right.metrics.num_task_outputs_generated = 1
+    assert not in_warmup_after_tick()
+
+
+@pytest.mark.parametrize("release", ["input_arrives", "op_completes"])
+def test_latch_waits_for_ops_awaiting_first_input(release):
+    """A write held at zero actors until its first input is not a critical
+    op, but warmup must not end before it can scale: otherwise the warm phase
+    sizes its upstream from feedback while the write has no actors at all. An
+    op that completes without ever getting input does not hold warmup open."""
+    read = _FakeOp("Read", _FakePool(min_size=1, max_size=4, cpu=1))
+    write = _write_op(
+        "Write",
+        _FakePool(min_size=1, max_size=4, cpu=1),
+        inputs=[read],
+        awaiting_first_input=True,
+    )
+    ticker, in_warmup_after_tick = _ticker(_topology(read, write))
+
+    assert ticker.critical_ops == (read,)
+    read.metrics.num_task_outputs_generated = 1
+    assert in_warmup_after_tick()  # write has no input yet
+    if release == "input_arrives":
+        write.pending_first_input = False
+    else:
+        write._completed = True
     assert not in_warmup_after_tick()
 
 
@@ -2145,6 +2294,42 @@ def test_gpu_nodes_are_scarce_in_node_pressure():
     snap = _snapshot_of(sizer)
     assert snap.constrained_op_count_by_node.get("g1", 0) == 1
     assert snap.constrained_op_count_by_node.get("n1", 0) == 0
+
+
+def test_contention_weighs_ops_by_how_few_nodes_they_can_use():
+    """Two label-selected ops share 10 CPU nodes (2/10 each); only the GPU op
+    can use the 2 GPU nodes (1/2 each). The GPU nodes are the scarce ones,
+    though fewer ops can use them."""
+    cpu_nodes = [f"c{i}" for i in range(10)]
+    reserved = {n: ExecutionResources(cpu=8) for n in cpu_nodes}
+    reserved.update({g: ExecutionResources(cpu=4, gpu=4) for g in ("g1", "g2")})
+    labels = {n: {"node-pool": "cpu"} for n in cpu_nodes}
+    labels.update({"g1": {}, "g2": {}})
+    view = DatasetAllocationView(reserved_by_node=reserved, labels_by_node=labels)
+    cpu_only = {"label_selector": {"node-pool": "cpu"}}
+    gen = _FakeOp(
+        "gen_data",
+        _FakePool(min_size=1, max_size=100, cpu=1, running=1),
+        node=None,
+        ray_remote_args=cpu_only,
+    )
+    cpu_process = _FakeOp(
+        "cpu_process",
+        _FakePool(min_size=1, max_size=100, cpu=1, running=1),
+        inputs=[gen],
+        node=None,
+        ray_remote_args=cpu_only,
+    )
+    gpu = _FakeOp(
+        "FakeGPUInference",
+        _FakePool(min_size=1, max_size=8, cpu=1, gpu=1, running=1),
+        inputs=[cpu_process],
+        node=None,
+    )
+    sizer, _ = _bootstrapped(gen, cpu_process, gpu, view=view)
+    contention = _snapshot_of(sizer).constrained_op_count_by_node
+    assert contention["c0"] == pytest.approx(0.2)
+    assert contention["g1"] == pytest.approx(0.5)
 
 
 # --- reclaiming a shrunk allocation ------------------------------------------
