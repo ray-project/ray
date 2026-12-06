@@ -53,6 +53,68 @@ def _write(path, table):
     pq.write_table(table, str(path))
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "file_rows, path_order, bin_bytes, coalesce_bytes, split_coalesced",
+    [
+        pytest.param([1000, 6000], [0, 1], 20000, 0, False, id="files"),
+        pytest.param([1000, 1000], [0, 1, 0], 120000, 0, False, id="repeated-path"),
+        pytest.param([6000], [0], 20000, 40000, True, id="split-coalesced"),
+    ],
+)
+def test_preserve_order_keeps_files_and_row_groups_in_input_order(
+    ray_start_10_cpus_shared,
+    tmp_path: Path,
+    datasource_v2: bool,
+    restore_data_context: DataContext,
+    monkeypatch: pytest.MonkeyPatch,
+    file_rows: list[int],
+    path_order: list[int],
+    bin_bytes: int,
+    coalesce_bytes: int,
+    split_coalesced: bool,
+) -> None:
+    restore_data_context.execution_options.preserve_order = True
+    monkeypatch.setenv("RAY_DATA_PARQUET_BIN_PACKING_BYTES", str(bin_bytes))
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_COALESCE_BYTES", str(coalesce_bytes))
+    monkeypatch.setenv(
+        "RAY_DATA_PARQUET_FOOTER_SPLIT_COALESCED", str(int(split_coalesced))
+    )
+    tables = []
+    paths = []
+    for index, num_rows in enumerate(file_rows):
+        ids = np.arange(num_rows) + index * 10000
+        table = pa.table(
+            {"id": ids, "pad": np.random.default_rng(index).random(num_rows)}
+        )
+        path = tmp_path / f"{index}.parquet"
+        pq.write_table(table, path, row_group_size=1000)
+        tables.append(table)
+        paths.append(str(path))
+
+    actual = ray.data.read_parquet([paths[index] for index in path_order]).take_all()
+    expected = pa.concat_tables([tables[index] for index in path_order]).to_pylist()
+    assert actual == expected
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_zip_preserves_parquet_file_and_row_group_order(
+    ray_start_10_cpus_shared,
+    tmp_path: Path,
+    datasource_v2: bool,
+    restore_data_context: DataContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restore_data_context.execution_options.preserve_order = False
+    monkeypatch.setenv("RAY_DATA_PARQUET_BIN_PACKING_BYTES", "20000")
+    _write_global_ids(tmp_path, num_files=2, rows_per_file=6000, row_group_size=1000)
+    ds = ray.data.read_parquet(str(tmp_path)).zip(
+        ray.data.range(12000).rename_columns({"id": "expected_id"})
+    )
+
+    assert ds.take_all() == [{"id": i, "expected_id": i} for i in range(12000)]
+
+
 def _native_filter(table: pa.Table, expr: Expr) -> pa.Table:
     # The per-block filter an in-memory ``Dataset.filter(expr=...)`` runs,
     # without a Ray Data execution: each one costs over a second in CI, and
