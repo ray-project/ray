@@ -87,8 +87,11 @@ def _build_direct_streaming_llm_deployment(
 
 
 def _get_tokenizing_router_runtime_env(*llm_configs: LLMConfig) -> dict:
-    """Runtime env of a router that tokenizes for ``llm_configs``: their env
-    vars, later configs winning, plus a default tokenizer cache budget."""
+    """Runtime env for a router that tokenizes for ``llm_configs``.
+
+    Their env vars are merged in order, so a later config overrides an earlier
+    one on a shared key. A default tokenizer cache budget is added.
+    """
     env_vars = {}
     for llm_config in llm_configs:
         env_vars.update((llm_config.runtime_env or {}).get("env_vars", {}))

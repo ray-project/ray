@@ -235,7 +235,7 @@ class KVTokenTracker:
         # that builds the tracker.
         self._serve_deployment_id = serve_deployment_id
         # DYN_ROUTER_* router config of this tracker's selection service, e.g.
-        # a P/D stage's cost model.
+        # a P/D stage's scoring objective.
         self._selection_svc_env = selection_svc_env or {}
         # The other replicas of this LLMRouter deployment are its mesh peers.
         self._router_replica_id = serve.get_replica_context().replica_id
@@ -517,9 +517,10 @@ class KVTokenTracker:
 
     @property
     def _replica_sync_key(self) -> str:
-        """routing_stats key of this tracker's mesh endpoint. It names the
-        tracked deployment, so a P/D router's prefill and decode trackers
-        advertise separately and each only peers with its own stage."""
+        """routing_stats key of this tracker's mesh endpoint. The key includes
+        the tracked deployment's name, so a P/D router's prefill and decode
+        trackers advertise separate endpoints and each peers only with its own
+        stage."""
         return f"{KV_REPLICA_SYNC_METADATA_KEY}:{self._serve_deployment_id.name}"
 
     def replica_sync_routing_stats(self) -> Dict[str, Any]:

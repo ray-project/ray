@@ -77,7 +77,7 @@ class Application:
         return self
 
     def _with_router_application_target(self) -> "Application":
-        # Internal-only, unstable hook for the Serve LLM direct-ingress stack.
+        # Internal-only hook for the Serve LLM direct-ingress stack.
         # A router application picks this ingress's replicas through its custom
         # request router, so the ingress needs no ingress request router.
         self._router_application_target = True
