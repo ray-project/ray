@@ -232,6 +232,25 @@ def test_custom_kbins_discretizer(
     assert rows_same(out_df, expected_df)
 
 
+@pytest.mark.parametrize(
+    "integer_dtypes",
+    [pytest.param({}, id="implicit"), pytest.param({"B": int}, id="explicit")],
+)
+def test_kbins_discretizer_defaults_unlisted_dtypes_to_bin_indices(integer_dtypes):
+    categorical_dtype = pd.CategoricalDtype(["low", "high"], ordered=True)
+    discretizer = CustomKBinsDiscretizer(
+        columns=["A", "B"],
+        bins=[0, 1, 2],
+        dtypes={"A": categorical_dtype, **integer_dtypes},
+    )
+    batch = pd.DataFrame({"A": [0.5, 1.5], "B": [1.5, 0.5]})
+    expected = pd.DataFrame(
+        {"A": pd.Categorical(["low", "high"], dtype=categorical_dtype), "B": [1, 0]}
+    )
+
+    pd.testing.assert_frame_equal(discretizer.transform_batch(batch), expected)
+
+
 def test_custom_kbins_discretizer_serialization():
     """Test CustomKBinsDiscretizer serialization and deserialization functionality."""
     from ray.data.preprocessor import SerializablePreprocessorBase
