@@ -65,7 +65,7 @@ def test_data_context_current_context_manager():
     assert DataContext.get_current() is original
 
 
-def test_use_disk_based_hash_shuffle_deprecation(caplog, monkeypatch):
+def test_use_disk_based_hash_shuffle_deprecation(caplog, monkeypatch, propagate_logs):
     """Turning the object-store shuffle v2 path on is deprecated: every
     explicit assignment of the flag warns, and so does the environment
     variable; the untouched default stays silent."""
