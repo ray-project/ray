@@ -457,9 +457,9 @@ class PDRouter(LLMPDRouter):
         selector subscribes to."""
         return self._tracker(stage)._svc.list_worker_publishers()
 
-    async def get_kv_overlap_blocks(self, stage, prompt):
+    async def get_kv_overlap_blocks(self, stage, prompt, lora_name=None):
         """(Test only) {replica: device-tier KV blocks of ``prompt`` it has
-        cached}."""
+        cached}. ``lora_name`` is the adapter the prompt ran with, if any."""
         token_ids = await self._tokenizer.tokenize(
             {"prompt": prompt}, request_path="/v1/completions"
         )
@@ -468,6 +468,7 @@ class PDRouter(LLMPDRouter):
                 "model_name": SELECTION_MODEL_NAME,
                 "routing_group": SELECTION_ROUTING_GROUP,
                 "token_ids": token_ids,
+                "lora_name": lora_name,
             }
         )
         return {
@@ -603,13 +604,15 @@ def pd_free(stage, *request_ids):
         pd_broadcast("free_reservation", stage, request_id)
 
 
-def wait_until_pd_cached(stage, prompt, replica):
+def wait_until_pd_cached(stage, prompt, replica, lora_name=None):
     """Wait until every router has indexed ``replica``'s KV-cache events for
     ``prompt``."""
     wait_for_condition(
         lambda: all(
             overlap[replica] > 0
-            for overlap in pd_broadcast("get_kv_overlap_blocks", stage, prompt)
+            for overlap in pd_broadcast(
+                "get_kv_overlap_blocks", stage, prompt, lora_name
+            )
         ),
         timeout=30,
     )

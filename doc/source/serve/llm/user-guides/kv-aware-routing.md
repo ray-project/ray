@@ -269,9 +269,11 @@ Requests with the same `x-session-id` stay on one prefill replica, which holds t
 
 The router splits only chat and completions requests that carry a single prompt. A decode replica serves any other request by itself.
 
+{doc}`Multi-LoRA <multi-lora>` and {ref}`data parallel attention <data-parallel-attention-guide>` work with the router application, as they do without disaggregation. The router tracks KV cache overlap per adapter, and selects each data-parallel rank as its own replica.
+
 The router application supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
 
-Prefill runs before the router returns its decision, so HAProxy waits for it. Set `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S` above your longest expected prefill, including queueing. The default is 5 seconds. For example, to allow 30 seconds:
+Prefill runs before the router returns its decision, so HAProxy waits for it. Set `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S` above your longest expected prefill, including queueing and the time a prefill replica takes to download an adapter on its first request for it. The default is 5 seconds. For example, to allow 30 seconds:
 
 ```bash
 export RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S=30
@@ -287,8 +289,7 @@ If the ingress router fails to route a request, Ray Serve LLM can send it to an 
 
 ## Limitations
 
-- **Direct streaming only.** `KVAwareRouter` inherits direct streaming's constraints, including one model per application and no LoRA- or multiplex-aware routing. See {ref}`direct-streaming-limitations`.
-- **No data-parallel deployments.** The router doesn't yet score individual data-parallel ranks. Support is planned.
+- **Direct streaming only.** `KVAwareRouter` inherits direct streaming's constraints, including one model per application. See {ref}`direct-streaming-limitations`.
 
 ## See also
 
