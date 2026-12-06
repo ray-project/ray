@@ -51,6 +51,10 @@ _REPLICA_SYNC_BIND_ATTEMPTS = 3
 _ENDPOINT_SYNC_RETRY_INITIAL_S = 1.0
 _ENDPOINT_SYNC_RETRY_MAX_S = 30.0
 
+# Status code of the selection service's error for booking a request that is
+# already booked.
+_ALREADY_BOOKED_STATUS_CODE = 409
+
 
 @contextlib.contextmanager
 def _override_env(overrides: Dict[str, str]):
@@ -640,7 +644,7 @@ class KVTokenTracker:
             "lora_name": lora_name,
             "session_id": session_id,
         }
-        reserve = asyncio.ensure_future(self._svc.select_and_reserve(request))
+        reserve = asyncio.ensure_future(self._select_and_reserve(request))
         try:
             selection = await asyncio.shield(reserve)
         except asyncio.CancelledError:
@@ -656,6 +660,21 @@ class KVTokenTracker:
             "overlap_tokens": selection["overlap"]["longest_matched"],
             "effective_prefill_tokens": selection["effective_prefill_tokens"],
         }
+
+    async def _select_and_reserve(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Pick a worker for ``request`` and book the request on it.
+
+        Serve asks for another pick when the first one can't take the request,
+        for example because that replica died. The request is still booked on
+        the first pick, so move its booking to the new one.
+        """
+        try:
+            return await self._svc.select_and_reserve(request)
+        except Exception as e:
+            if getattr(e, "status_code", None) != _ALREADY_BOOKED_STATUS_CODE:
+                raise
+        await self._svc.free_reservation(request["selection_id"])
+        return await self._svc.select_and_reserve(request)
 
     async def _free_abandoned_reservation(
         self, request_id: str, reserve: "asyncio.Future"
