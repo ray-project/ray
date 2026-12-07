@@ -30,7 +30,7 @@ def _post(route, **body):
 
 
 @pytest.mark.requires_4GPU
-class TestPDKvServeConfig:
+class TestPDKVServeConfig:
     @pytest.fixture(scope="class")
     def model(self):
         config, model = load_pd_config("serve_pd_kv_router.yaml")

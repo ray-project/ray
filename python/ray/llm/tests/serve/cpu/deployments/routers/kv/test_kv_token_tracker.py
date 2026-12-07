@@ -26,6 +26,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware import kv_token_tracker
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_LIFECYCLE_METADATA_KEY,
     OUTSTANDING_EFFECTIVE_PREFILL_TOKENS,
+    REQUEST_TOKEN_IDS_KWARG,
     SELECTION_MODEL_NAME,
     SELECTION_ROUTING_GROUP,
 )
@@ -42,9 +43,11 @@ from ray.llm._internal.serve.routing_policies.kv_aware.lifecycle import (
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.token_channel import TokenSender
 from ray.serve._private.common import (
+    DeploymentHandleSource,
     DeploymentID,
     DeploymentTargetInfo,
     ReplicaID,
+    RequestMetadata,
     RunningReplicaInfo,
 )
 from ray.serve._private.constants import SERVE_CONTROLLER_NAME, SERVE_NAMESPACE
@@ -53,6 +56,8 @@ from ray.serve._private.long_poll import (
     LongPollNamespace,
     UpdatedObject,
 )
+from ray.serve._private.request_router import PendingRequest
+from ray.serve._private.test_utils import FakeRunningReplica
 from ray.serve.config import RequestRouterConfig
 from ray.serve.llm.request_router import KVAwareRouter
 
@@ -411,19 +416,58 @@ async def test_raising_autoscaling_callback_does_not_fail_selection():
 
 
 @pytest.mark.asyncio
-async def test_reselect_moves_booking():
-    """Serve picks again when a request's first pick can't take it. The request
-    stays booked once, on the new pick."""
+async def test_full_replica_waits_and_books_once():
+    """While the picked replica is full, Serve keeps asking KVAwareRouter again,
+    backing off in between, until the caller gives up or a replica has room.
+    The request stays booked once."""
     pytest.importorskip("dynamo.llm")
     tracker = _NoLongPollTracker()
-    worker_ids = await _register_workers(tracker, ["repick-r0", "repick-r1"])
+    worker_ids = await _register_workers(tracker, ["full-r0", "full-r1"])
+    replicas = [
+        FakeRunningReplica("full-r0", max_ongoing_requests=1),
+        FakeRunningReplica("full-r1", max_ongoing_requests=1),
+    ]
+    router = KVAwareRouter(
+        deployment_id=_ENGINE_DEPLOYMENT_ID,
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+        initial_backoff_s=0.05,
+        backoff_multiplier=1,
+        max_backoff_s=0.05,
+    )
+    router.initialize_state()
+    router._kv_token_tracker = tracker
+    router.update_replicas(replicas)
+    picks = 0
+    select_worker = tracker.select_worker
+
+    async def count_picks(*args, **kwargs):
+        nonlocal picks
+        picks += 1
+        return await select_worker(*args, **kwargs)
+
+    tracker.select_worker = count_picks
+    for replica in replicas:
+        replica.set_queue_len_response(1)
+    pending = PendingRequest(
+        args=[],
+        kwargs={REQUEST_TOKEN_IDS_KWARG: _turn(1)},
+        metadata=RequestMetadata(request_id="a", internal_request_id="a"),
+    )
     try:
-        first = (await tracker.select_worker("a", _turn(1), worker_ids))["worker_id"]
-        other = _other(worker_ids, first)
-        second = await tracker.select_worker("a", _turn(1), [other])
-        assert second["worker_id"] == other
-        assert _active_requests(tracker, first) == 0
-        assert _active_requests(tracker, other) == 1
+        routing = asyncio.ensure_future(router._choose_replica_for_request(pending))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(routing), timeout=0.5)
+        # Without backoff, Serve picks thousands of times a second.
+        assert 2 <= picks <= 20
+        assert sum(_active_requests(tracker, w) for w in worker_ids) == 1
+
+        for replica in replicas:
+            replica.set_queue_len_response(0)
+        routed = await asyncio.wait_for(routing, timeout=5)
+        routed_worker = get_worker_id(routed.replica_id.unique_id)
+        assert _active_requests(tracker, routed_worker) == 1
+        assert _active_requests(tracker, _other(worker_ids, routed_worker)) == 0
     finally:
         await tracker.shutdown()
 
