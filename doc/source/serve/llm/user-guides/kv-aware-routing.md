@@ -265,21 +265,18 @@ For each chat or completions request, a router replica:
 1. Selects a decode replica by decode load alone. KV cache overlap doesn't affect this choice, because the decode replica receives the prompt's KV cache from the prefill replica.
 1. Returns the decode replica to HAProxy, which forwards the request to it. The decode replica streams the response directly to the client.
 
-Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load.
+### Behavior and limits
 
-The router splits only chat and completions requests that carry a single prompt. A decode replica serves any other request by itself.
+1. **Sessions**: Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load.
+1. **Requests the router doesn't split**: The router splits only chat and completions requests that carry a single prompt. A decode replica serves any other request by itself.
+1. **Connectors**: The router supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
+1. **Routing timeout**: Prefill runs before the router returns its decision, so HAProxy waits for it. Set `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S` above your longest expected prefill, including queueing. The default is 5 seconds. For example, to allow 10 minutes:
 
-The router application supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
+   ```bash
+   export RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S=600
+   ```
 
-Prefill runs before the router returns its decision, so HAProxy waits for it. Set `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S` above your longest expected prefill, including queueing. The default is 5 seconds. For example, to allow 30 seconds:
-
-```bash
-export RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S=30
-```
-
-A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. So does a request that the router sends to a decode replica that just started and that HAProxy hasn't loaded yet. Retry these requests.
-
-The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
+1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. So does a request that the router sends to a decode replica that just started and that HAProxy hasn't loaded yet. Retry these requests.
 
 ## Router availability
 
