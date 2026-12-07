@@ -941,6 +941,8 @@ TEST_F(NodeManagerTest, TestHandleObjectLocalSkipsMovedObjectWithoutOwner) {
 TEST_F(NodeManagerTest, TestHandleObjectLocalKeepsRecordAfterPinMiss) {
   const rpc::Address owner_addr = MakeOwnerAddress();
   const WorkerID consumer = WorkerID::FromRandom();
+  fake_worker_pool_.registered_worker_by_id =
+      std::make_shared<raylet::FakeWorker>(consumer, 0, io_service_);
   const ObjectID evicted = ObjectID::FromRandom();
   const ObjectID present = ObjectID::FromRandom();
   const ObjectID freed = ObjectID::FromRandom();
@@ -984,6 +986,23 @@ TEST_F(NodeManagerTest, TestHandleObjectLocalKeepsRecordAfterPinMiss) {
   EXPECT_EQ(local_object_manager_->pinned_objects, std::vector<ObjectID>{present});
   EXPECT_EQ(fake_object_manager_->cancel_pull_calls.size(), 4u);
   EXPECT_FALSE(fake_object_manager_->IsMovePull(freed_and_evicted));
+}
+
+/// After a pin miss, no record is written back for a requester that has already
+/// disconnected: its sweep has run, so nothing would ever erase the record.
+TEST_F(NodeManagerTest, TestHandleObjectLocalDropsRecordOfDisconnectedRequester) {
+  const rpc::Address owner_addr = MakeOwnerAddress();
+  const WorkerID consumer = WorkerID::FromRandom();
+  const ObjectID evicted = ObjectID::FromRandom();
+  rpc::ObjectReference ref;
+  ref.set_object_id(evicted.Binary());
+  *ref.mutable_owner_address() = owner_addr;
+  lease_dependency_manager_->StartOrUpdateWaitRequest(consumer, {ref});
+  fake_object_manager_->MarkMovePull(evicted, consumer);
+
+  node_manager_->HandleObjectLocal(MakeObjectInfo(evicted, owner_addr));
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(evicted));
 }
 
 /// Each moved arg of an actor task is handled once, before the wait that

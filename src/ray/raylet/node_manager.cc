@@ -2436,9 +2436,12 @@ void NodeManager::HandleMovedActorCallArgs(const WorkerID &worker_id,
     }
     const ObjectID object_id = ObjectRefToId(refs[i]);
     if (local_object_manager_.HoldsPrimaryCopy(object_id)) {
-      // This node already holds the primary copy; there is nothing to move.
+      // This node already holds the primary copy, in memory or spilled; there is
+      // nothing to move. A plasma lookup alone would miss a spilled primary.
       continue;
     }
+    // The store is asked only when the raylet believes a copy is here, so the common
+    // cross-node case skips a plasma round trip on the main thread.
     if (lease_dependency_manager_.CheckObjectLocal(object_id)) {
       const MovedObjectPinResult result =
           PinAndReportMovedObject(object_id, refs[i].owner_address());
@@ -2463,6 +2466,13 @@ void NodeManager::HandleMovedActorCallArgs(const WorkerID &worker_id,
     // and pulls it, and the record makes that pull a move. Until that pull
     // starts the record belongs to no pull; DisconnectClient erases it if the
     // worker dies first.
+    //
+    // Known gaps of a record that no pull owns, left for a follow-up that ties
+    // these records to the task attempt: if the task never fetches its args
+    // (cancelled or failed first), the record stays until the worker exits, and a
+    // later plain pull of the object here is pinned as a move; and if another pull
+    // of the object is cancelled before the object arrives, CancelPull erases the
+    // record and the move doesn't happen.
     object_manager_.MarkMovePull(object_id, worker_id);
   }
 }
@@ -2560,7 +2570,7 @@ void NodeManager::HandleObjectLocal(const ObjectInfo &object_info) {
   }
   // Notify the task dependency manager that this object is local.
   const auto ready_lease_ids = lease_dependency_manager_.HandleObjectLocal(object_id);
-  if (pin_missed) {
+  if (pin_missed && worker_pool_.GetRegisteredWorker(*move_requester) != nullptr) {
     // The pin missed because the copy is no longer in the store. This happens
     // when the copy was sealed as a plain copy, so nothing held it in the
     // store, and it was evicted before the pull manager could pin it; the
@@ -2570,7 +2580,8 @@ void NodeManager::HandleObjectLocal(const ObjectInfo &object_info) {
     // record, so a record written earlier would be lost. The worker's own fetch
     // of its args finds the object missing and pulls it again, and the record
     // makes that pull a move. Until then the record belongs to no pull;
-    // DisconnectClient erases it if the worker dies first.
+    // DisconnectClient erases it if the worker dies first. A worker that has
+    // already disconnected gets no record, since its sweep has already run.
     object_manager_.MarkMovePull(object_id, *move_requester);
   }
   RAY_LOG(DEBUG).WithField(object_id).WithField(self_node_id_)

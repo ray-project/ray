@@ -185,6 +185,12 @@ def test_consume_of_local_copy_pins_it_without_transfer(two_worker_nodes, as_byt
     assert {node_a.node_id, node_b.node_id} <= set(ray.get(owner.locations.remote())[0])
 
 
+@pytest.mark.parametrize(
+    "ray_start_cluster",
+    # Without spilling, the store must evict the plain copy to make room.
+    [{"_system_config": {"automatic_object_spilling_enabled": False}}],
+    indirect=True,
+)
 def test_consume_of_evicted_local_copy_pulls_it_as_move(two_worker_nodes):
     """A plain copy that the store evicted is pulled again and pinned."""
     _, node_a, node_b = two_worker_nodes
@@ -266,17 +272,27 @@ def test_consumer_death_mid_move_keeps_object(two_worker_nodes):
 
     count = 4
     refs = [
-        producer.produce.options(_consume_once=True).remote(20 * MiB)
+        producer.produce.options(_consume_once=True).remote(40 * MiB)
         for _ in range(count)
     ]
     ray.wait(refs, num_returns=count, fetch_local=False)
     copies_a = _num_primary_copies(node_a.node_id)
+    used_b = _store_stats(node_b.node_id).object_store_bytes_used
 
     results = [consumer.consume.remote(ref) for ref in refs]
+    # Kill the consumer once its args have started arriving on its node.
+    wait_for_condition(
+        lambda: _store_stats(node_b.node_id).object_store_bytes_used > used_b,
+        retry_interval_ms=10,
+    )
     ray.kill(consumer, no_restart=True)
-    with pytest.raises(ray.exceptions.RayActorError):
-        ray.get(results)
-    assert [int(a.sum()) for a in ray.get(refs)] == [20 * MiB] * count
+    # A move that finished before the kill returns its result; the others fail.
+    for result in results:
+        try:
+            assert ray.get(result) == 40 * MiB
+        except ray.exceptions.RayActorError:
+            pass
+    assert [int(a.sum()) for a in ray.get(refs)] == [40 * MiB] * count
     assert _num_primary_copies(node_a.node_id) == copies_a
 
     # The node still serves moves after the sweep of the dead worker's records.
