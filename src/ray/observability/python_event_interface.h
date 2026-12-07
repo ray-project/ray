@@ -85,6 +85,10 @@ class PythonRayEvent : public RayEventInterface {
   int nested_event_field_number_;
   std::string event_id_;
   absl::Time event_timestamp_;
+  // Hostname and PID of the process that created this event. Empty hostname if the
+  // lookup failed.
+  std::string source_hostname_;
+  int32_t source_pid_;
 };
 
 /// Factory function to create a PythonRayEvent. This is the function that
@@ -160,11 +164,6 @@ class PythonEventRecorder {
   std::unique_ptr<RayEventRecorder> recorder_;
 };
 
-/// Serialize Python-emitted events directly to a JSON array string.
-///
-/// Each event is serialized through RayEventInterface::Serialize, then converted
-/// to JSON via protobuf's MessageToJsonString. Events that fail to serialize are
-/// skipped with an error log. Returns a JSON array string (e.g., "[{...}, {...}]").
 std::string SerializeEventsToRayEventsDataJson(
     std::vector<std::unique_ptr<RayEventInterface>> &&events);
 

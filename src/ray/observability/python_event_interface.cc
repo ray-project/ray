@@ -51,7 +51,17 @@ PythonRayEvent::PythonRayEvent(rpc::events::RayEvent::SourceType source_type,
       nested_event_field_number_(nested_event_field_number),
       event_id_(event_id),
       event_timestamp_(timestamp_ns == 0 ? absl::Now()
-                                         : absl::FromUnixNanos(timestamp_ns)) {}
+                                         : absl::FromUnixNanos(timestamp_ns)),
+      source_pid_(GetPID()) {
+  // Capture the source process metadata at creation, like the timestamp, so the
+  // values describe the process that created the event and stay the same if the
+  // event is serialized more than once.
+  boost::system::error_code ec;
+  std::string hostname = boost::asio::ip::host_name(ec);
+  if (!ec) {
+    source_hostname_ = std::move(hostname);
+  }
+}
 
 std::string PythonRayEvent::GetEntityId() const { return entity_id_; }
 
@@ -74,13 +84,8 @@ StatusSetOr<rpc::events::RayEvent, StatusT::Invalid> PythonRayEvent::Serialize()
   event.mutable_timestamp()->CopyFrom(AbslTimeNanosToProtoTimestamp(
       absl::ToInt64Nanoseconds(event_timestamp_ - absl::UnixEpoch())));
 
-  // Set source process metadata.
-  boost::system::error_code ec;
-  std::string hostname = boost::asio::ip::host_name(ec);
-  if (!ec) {
-    event.set_source_hostname(hostname);
-  }
-  event.set_source_pid(GetPID());
+  event.set_source_hostname(source_hostname_);
+  event.set_source_pid(source_pid_);
 
   // Use protobuf reflection to set the nested event message by field number.
   // this way, adding new Python event types will not require C++ changes.
@@ -210,7 +215,8 @@ std::string SerializeEventsToRayEventsDataJson(
   std::vector<std::string> json_parts;
   json_parts.reserve(events.size());
   for (std::unique_ptr<RayEventInterface> &event : events) {
-    auto ray_event_or = std::move(*event).Serialize();
+    StatusSetOr<rpc::events::RayEvent, StatusT::Invalid> ray_event_or =
+        std::move(*event).Serialize();
     if (ray_event_or.has_error()) {
       RAY_LOG(WARNING) << "Skipping event that failed to serialize: "
                        << ray_event_or.message();
@@ -220,6 +226,9 @@ std::string SerializeEventsToRayEventsDataJson(
     auto status = google::protobuf::util::MessageToJsonString(
         ray_event_or.value(), &json_str, options);
     if (!status.ok()) {
+      // TODO: We can support an input param to control whether we raise an exception
+      // here or fail silently like we do today. Also we can emit a metric to track how
+      // many events failed to serialize to JSON.
       RAY_LOG(WARNING) << "Skipping event that failed to serialize to JSON: "
                        << status.message();
       continue;
