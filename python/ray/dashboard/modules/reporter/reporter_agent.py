@@ -8,7 +8,7 @@ import sys
 import traceback
 from collections import defaultdict, namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import requests
 from grpc.aio import ServicerContext
@@ -63,6 +63,10 @@ from ray.dashboard.consts import (
     COMPONENT_GPU_TAG_KEYS,
     COMPONENT_METRICS_TAG_KEYS,
     GCS_RPC_TIMEOUT_SECONDS,
+    GPU_CLOCK_EVENT_REASON_TAG_KEYS,
+    GPU_ECC_ERRORS_TAG_KEYS,
+    GPU_REMAPPED_ROWS_TAG_KEYS,
+    GPU_RETIRED_PAGES_TAG_KEYS,
     GPU_TAG_KEYS,
     NODE_TAG_KEYS,
     NPU_TAG_KEYS,
@@ -259,6 +263,68 @@ METRICS_GAUGES = {
         "Current GPU temperature in Celsius",
         "celsius",
         GPU_TAG_KEYS,
+    ),
+    # GPU hardware health metrics. The device owns each count, and a count can
+    # reset, for example when the driver reloads. Each gauge therefore holds
+    # the device's own cumulative value.
+    "node_gpu_ecc_errors": Gauge(
+        "node_gpu_ecc_errors",
+        "ECC memory errors that the GPU counted. ErrorType is corrected or "
+        "uncorrected. The volatile Counter resets when the driver reloads, and "
+        "the aggregate Counter persists for the lifetime of the GPU. Holds the "
+        "GPU's own cumulative count.",
+        "count",
+        GPU_ECC_ERRORS_TAG_KEYS,
+    ),
+    "node_gpu_retired_pages": Gauge(
+        "node_gpu_retired_pages",
+        "GPU memory pages retired because of ECC errors. Cause is single_bit "
+        "(multiple single-bit errors) or double_bit. Holds the GPU's own "
+        "cumulative count.",
+        "count",
+        GPU_RETIRED_PAGES_TAG_KEYS,
+    ),
+    "node_gpu_retired_pages_pending": Gauge(
+        "node_gpu_retired_pages_pending",
+        "1 if the GPU has memory pages that it retires at the next reboot, "
+        "0 otherwise",
+        "count",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_remapped_rows": Gauge(
+        "node_gpu_remapped_rows",
+        "GPU memory rows remapped because of memory errors. ErrorType is "
+        "correctable or uncorrectable. Holds the GPU's own cumulative count.",
+        "count",
+        GPU_REMAPPED_ROWS_TAG_KEYS,
+    ),
+    "node_gpu_remapped_rows_pending": Gauge(
+        "node_gpu_remapped_rows_pending",
+        "1 if the GPU has memory rows that it remaps at the next GPU reset, "
+        "0 otherwise",
+        "count",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_remapped_rows_failure": Gauge(
+        "node_gpu_remapped_rows_failure",
+        "1 if the GPU failed to remap a memory row, 0 otherwise",
+        "count",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_pcie_replay_count": Gauge(
+        "node_gpu_pcie_replay_count",
+        "PCIe replays, which are retransmissions on the link between the GPU "
+        "and the host. Holds the GPU's own cumulative count.",
+        "count",
+        GPU_TAG_KEYS,
+    ),
+    "node_gpu_clock_event_reason": Gauge(
+        "node_gpu_clock_event_reason",
+        "1 while the GPU runs at reduced clocks for the Reason, such as "
+        "gpu_idle, sw_power_cap or hw_thermal_slowdown, and 0 once the reason "
+        "clears",
+        "count",
+        GPU_CLOCK_EVENT_REASON_TAG_KEYS,
     ),
     # Ascend NPU metrics
     "node_npus_available": Gauge(
@@ -602,6 +668,11 @@ class ReporterAgent(
         # The last reported worker proc names (e.g., ray::*).
         self._latest_worker_proc_names = set()
         self._latest_gpu_worker_proc_names = set()
+        # The GPU health series that the last report recorded, by gauge name
+        # and tags.
+        self._latest_gpu_health_series: Dict[
+            Tuple[str, Tuple[Tuple[str, str], ...]], Dict[str, str]
+        ] = {}
         self._latest_npu_worker_proc_names = set()
         self._network_stats_hist = [(0, (0.0, 0.0))]  # time, (sent, recv)
         self._disk_io_stats_hist = [
@@ -1636,6 +1707,92 @@ class ReporterAgent(
 
         return records
 
+    def _generate_gpu_health_records(
+        self, gpu_health: dict, gpu_tags: Dict[str, str]
+    ) -> List[Record]:
+        """Return the Records of the hardware health of one GPU.
+
+        Args:
+            gpu_health: The health values that the GPU reported. A GPU leaves
+                out what it doesn't support.
+            gpu_tags: The tags that identify the GPU.
+
+        Returns:
+            A list of Record instances, one for each value in ``gpu_health``.
+        """
+        records = []
+
+        def add(gauge_name: str, value: Optional[int], **tags: str) -> None:
+            if value is not None:
+                records.append(
+                    Record(
+                        gauge=METRICS_GAUGES[gauge_name],
+                        value=int(value),
+                        tags={**gpu_tags, **tags},
+                    )
+                )
+
+        for error_type in ("corrected", "uncorrected"):
+            for counter in ("volatile", "aggregate"):
+                add(
+                    "node_gpu_ecc_errors",
+                    gpu_health.get(f"ecc_{error_type}_{counter}"),
+                    ErrorType=error_type,
+                    Counter=counter,
+                )
+        add(
+            "node_gpu_retired_pages",
+            gpu_health.get("retired_pages_sbe"),
+            Cause="single_bit",
+        )
+        add(
+            "node_gpu_retired_pages",
+            gpu_health.get("retired_pages_dbe"),
+            Cause="double_bit",
+        )
+        add("node_gpu_retired_pages_pending", gpu_health.get("retired_pages_pending"))
+        for error_type in ("correctable", "uncorrectable"):
+            add(
+                "node_gpu_remapped_rows",
+                gpu_health.get(f"remapped_rows_{error_type}"),
+                ErrorType=error_type,
+            )
+        add("node_gpu_remapped_rows_pending", gpu_health.get("remapped_rows_pending"))
+        add("node_gpu_remapped_rows_failure", gpu_health.get("remapped_rows_failure"))
+        add("node_gpu_pcie_replay_count", gpu_health.get("pcie_replay_count"))
+        for reason in gpu_health.get("clock_event_reasons") or []:
+            add("node_gpu_clock_event_reason", 1, Reason=reason)
+
+        return records
+
+    def _generate_reseted_gpu_health_records(
+        self, gpu_health_records: List[Record]
+    ) -> List[Record]:
+        """Return a list of Record that will reset the GPU health series
+        that the last report recorded and this one doesn't.
+
+        A series stops when its clock event reason clears, or when its GPU
+        disappears or no longer reports the value. Without a reset, the
+        series would keep its last value.
+
+        Args:
+            gpu_health_records: The GPU health Records of this report.
+
+        Returns:
+            A list of Record instances of GPU health metrics with all values 0.
+        """
+        gpu_health_series = {
+            (record.gauge.name, tuple(sorted(record.tags.items()))): record.tags
+            for record in gpu_health_records
+        }
+        records = [
+            Record(gauge=METRICS_GAUGES[series[0]], value=0, tags=tags)
+            for series, tags in self._latest_gpu_health_series.items()
+            if series not in gpu_health_series
+        ]
+        self._latest_gpu_health_series = gpu_health_series
+        return records
+
     def _generate_reseted_gpu_stats_record(self, component_name: str) -> List[Record]:
         """Return a list of Record that will reset
         the GPU metrics of a given component name.
@@ -1924,6 +2081,7 @@ class ReporterAgent(
         # -- GPU per node --
         gpus = stats["gpus"]
         gpus_available = len(gpus)
+        gpu_health_records = []
 
         if gpus_available:
             for gpu in gpus:
@@ -1938,6 +2096,7 @@ class ReporterAgent(
                 gpu_uuid = gpu.get("uuid")
                 gpu_power_mw = gpu.get("power_mw")
                 gpu_temperature_c = gpu.get("temperature_c")
+                gpu_health = gpu.get("health")
 
                 gram_available = gram_total - gram_used
 
@@ -1992,7 +2151,16 @@ class ReporterAgent(
                                 tags=gpu_tags,
                             )
                         )
+                    if gpu_health:
+                        gpu_health_records.extend(
+                            self._generate_gpu_health_records(gpu_health, gpu_tags)
+                        )
                     records_reported.extend(gpu_records_to_add)
+
+        records_reported.extend(gpu_health_records)
+        records_reported.extend(
+            self._generate_reseted_gpu_health_records(gpu_health_records)
+        )
 
         # -- Ascend NPU per node --
         for npu in stats.get("npus", []):

@@ -11,14 +11,25 @@ import os
 import re
 import subprocess
 import time
-from typing import Dict, List, Optional, Set, Tuple, TypedDict, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    TypedDict,
+    TypeVar,
+    Union,
+)
 
 try:
     from typing import NotRequired
 except ImportError:
     from typing_extensions import NotRequired
 
-from ray._common.utils import env_bool
+from ray._common.utils import env_bool, env_integer
 from ray.util.debug import log_once
 
 logger = logging.getLogger(__name__)
@@ -32,11 +43,33 @@ RAY_SKIP_PROCESS_UTIL_API_DEVICE_NAMES = "RAY_SKIP_PROCESS_UTIL_API_DEVICE_NAMES
 # unrelated names such as XPPU are not classified as unsafe.
 _UNSAFE_PROCESS_UTIL_NAME_PATTERNS = (re.compile(r"(?<!\w)PPU", re.IGNORECASE),)
 _PROCESS_UTIL_DETECTION_LOG_INTERVAL_S = 60.0
+# Set to 0 to stop the NVIDIA provider from making any GPU health query.
+RAY_DASHBOARD_ENABLE_GPU_HEALTH_METRICS = "RAY_DASHBOARD_ENABLE_GPU_HEALTH_METRICS"
+# GPU health counters change rarely, so the provider refreshes them once every
+# this many collection cycles and returns the cached values in between.
+RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS = (
+    "RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS"
+)
+_DEFAULT_GPU_HEALTH_POLL_EVERY_N_REPORTS = 6
+# NVML clock event reason bits, by the name of the pynvml constant, and the
+# name each one is reported under.
+_NVML_CLOCK_EVENT_REASONS = (
+    ("nvmlClocksEventReasonGpuIdle", "gpu_idle"),
+    ("nvmlClocksEventReasonApplicationsClocksSetting", "applications_clocks_setting"),
+    ("nvmlClocksEventReasonSwPowerCap", "sw_power_cap"),
+    ("nvmlClocksEventReasonHwSlowdown", "hw_slowdown"),
+    ("nvmlClocksEventReasonSyncBoost", "sync_boost"),
+    ("nvmlClocksEventReasonSwThermalSlowdown", "sw_thermal_slowdown"),
+    ("nvmlClocksEventReasonHwThermalSlowdown", "hw_thermal_slowdown"),
+    ("nvmlClocksEventReasonHwPowerBrakeSlowdown", "hw_power_brake_slowdown"),
+    ("nvmlClocksEventReasonDisplayClockSetting", "display_clock_setting"),
+)
 
 # Types
 Percentage = int
 Megabytes = int
 Bytes = int
+T = TypeVar("T")
 
 
 class GpuProviderType(enum.Enum):
@@ -54,6 +87,35 @@ class ProcessGPUInfo(TypedDict):
     gpu_utilization: Optional[Percentage]
 
 
+class GpuHealthInfo(TypedDict, total=False):
+    """Hardware health of a single GPU device.
+
+    Every key is optional. A device leaves out what it doesn't support.
+    """
+
+    # ECC memory errors. Volatile counts reset when the driver reloads, and
+    # aggregate counts persist for the lifetime of the device.
+    ecc_corrected_volatile: int
+    ecc_uncorrected_volatile: int
+    ecc_corrected_aggregate: int
+    ecc_uncorrected_aggregate: int
+    # Memory pages retired after single-bit (sbe) and double-bit (dbe) ECC errors.
+    retired_pages_sbe: int
+    retired_pages_dbe: int
+    # True if a page retirement takes effect only after the next reboot.
+    retired_pages_pending: bool
+    # Memory rows remapped after correctable and uncorrectable errors.
+    remapped_rows_correctable: int
+    remapped_rows_uncorrectable: int
+    # True if a remapping takes effect only after the next GPU reset.
+    remapped_rows_pending: bool
+    # True if a remapping failed.
+    remapped_rows_failure: bool
+    pcie_replay_count: int
+    # Reasons the GPU clocks are currently reduced, e.g. ["gpu_idle"].
+    clock_event_reasons: List[str]
+
+
 class GpuUtilizationInfo(TypedDict):
     """GPU utilization information for a single GPU device."""
 
@@ -67,6 +129,8 @@ class GpuUtilizationInfo(TypedDict):
     # Optional: power in milliwatts, temperature in Celsius (e.g. from NVIDIA/AMD)
     power_mw: NotRequired[Optional[int]]
     temperature_c: NotRequired[Optional[int]]
+    # Optional: hardware health (e.g. from NVIDIA)
+    health: NotRequired[Optional[GpuHealthInfo]]
 
 
 # tpu utilization for google tpu
@@ -145,6 +209,20 @@ class NvidiaGpuProvider(GpuProvider):
         self._force_fallback_this_cycle = False
         self._process_util_detection_failure_count = 0
         self._last_process_util_detection_failure_log_ts = 0.0
+        self._health_enabled = env_bool(RAY_DASHBOARD_ENABLE_GPU_HEALTH_METRICS, True)
+        self._health_poll_every_n_reports = max(
+            1,
+            env_integer(
+                RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS,
+                _DEFAULT_GPU_HEALTH_POLL_EVERY_N_REPORTS,
+            ),
+        )
+        self._health_report_count = 0
+        self._refresh_health_this_cycle = False
+        # The three below are keyed by GPU UUID.
+        self._health_cache: Dict[str, GpuHealthInfo] = {}
+        self._health_unsupported_queries: Dict[str, Set[str]] = {}
+        self._health_uuids_this_cycle: Set[str] = set()
 
     def get_provider_name(self) -> GpuProviderType:
         return GpuProviderType.NVIDIA
@@ -267,6 +345,11 @@ class NvidiaGpuProvider(GpuProvider):
 
         gpu_utilizations = []
         self._force_fallback_this_cycle = False
+        self._refresh_health_this_cycle = (
+            self._health_report_count % self._health_poll_every_n_reports == 0
+        )
+        self._health_report_count += 1
+        self._health_uuids_this_cycle = set()
 
         try:
             try:
@@ -297,6 +380,8 @@ class NvidiaGpuProvider(GpuProvider):
                 gpu_info = self._get_gpu_info(gpu_handle, i)
                 if gpu_info:
                     gpu_utilizations.append(gpu_info)
+
+            self._forget_health_of_missing_gpus()
 
         except Exception as e:
             logger.warning(f"Error getting NVIDIA GPU utilization: {e}")
@@ -509,21 +594,197 @@ class NvidiaGpuProvider(GpuProvider):
                 if log_once("gpu_temperature"):
                     logger.info(f"Failed to retrieve GPU temperature: {e}")
 
+            gpu_name = self._decode(self._pynvml.nvmlDeviceGetName(gpu_handle))
+            gpu_uuid = self._decode(self._pynvml.nvmlDeviceGetUUID(gpu_handle))
+
             return GpuUtilizationInfo(
                 index=gpu_index,
-                name=self._decode(self._pynvml.nvmlDeviceGetName(gpu_handle)),
-                uuid=self._decode(self._pynvml.nvmlDeviceGetUUID(gpu_handle)),
+                name=gpu_name,
+                uuid=gpu_uuid,
                 utilization_gpu=utilization,
                 memory_used=int(memory_info.used) // MB,
                 memory_total=int(memory_info.total) // MB,
                 processes_pids=processes_pids,
                 power_mw=power_mw,
                 temperature_c=temperature_c,
+                health=self._get_gpu_health(gpu_handle, gpu_name, gpu_uuid),
             )
 
         except Exception as e:
             logger.debug(f"Error getting GPU info: {e}")
             return None
+
+    def _get_gpu_health(
+        self, gpu_handle: Any, gpu_name: str, gpu_uuid: str
+    ) -> Optional[GpuHealthInfo]:
+        """Get the hardware health of a regular (non-MIG) GPU.
+
+        The values are refreshed once every
+        ``RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS`` collection cycles, and
+        the cached values are returned in between.
+
+        Args:
+            gpu_handle: The NVML handle of the GPU.
+            gpu_name: The device name of the GPU.
+            gpu_uuid: The UUID of the GPU.
+
+        Returns:
+            The health values that the GPU supports, or None if health isn't
+            collected for this GPU.
+        """
+        if not self._health_enabled:
+            return None
+        # A third-party NVML-compatible library can terminate the process on
+        # a call that it doesn't implement, which no except clause can catch.
+        if any(
+            pattern.search(gpu_name) for pattern in _UNSAFE_PROCESS_UTIL_NAME_PATTERNS
+        ):
+            return None
+
+        self._health_uuids_this_cycle.add(gpu_uuid)
+        cached_health = self._health_cache.get(gpu_uuid)
+        if cached_health is not None and not self._refresh_health_this_cycle:
+            return cached_health
+
+        pynvml = self._pynvml
+        health = GpuHealthInfo()
+
+        for error_type_name, error_type in (
+            ("corrected", pynvml.NVML_MEMORY_ERROR_TYPE_CORRECTED),
+            ("uncorrected", pynvml.NVML_MEMORY_ERROR_TYPE_UNCORRECTED),
+        ):
+            for counter_name, counter_type in (
+                ("volatile", pynvml.NVML_VOLATILE_ECC),
+                ("aggregate", pynvml.NVML_AGGREGATE_ECC),
+            ):
+                key = f"ecc_{error_type_name}_{counter_name}"
+                count = self._query_gpu_health(
+                    gpu_uuid,
+                    key,
+                    pynvml.nvmlDeviceGetTotalEccErrors,
+                    gpu_handle,
+                    error_type,
+                    counter_type,
+                )
+                if count is not None:
+                    health[key] = int(count)
+
+        for key, cause in (
+            (
+                "retired_pages_sbe",
+                pynvml.NVML_PAGE_RETIREMENT_CAUSE_MULTIPLE_SINGLE_BIT_ECC_ERRORS,
+            ),
+            (
+                "retired_pages_dbe",
+                pynvml.NVML_PAGE_RETIREMENT_CAUSE_DOUBLE_BIT_ECC_ERROR,
+            ),
+        ):
+            # NVML returns the addresses of the retired pages.
+            pages = self._query_gpu_health(
+                gpu_uuid, key, pynvml.nvmlDeviceGetRetiredPages, gpu_handle, cause
+            )
+            if pages is not None:
+                health[key] = len(pages)
+
+        retired_pages_pending = self._query_gpu_health(
+            gpu_uuid,
+            "retired_pages_pending",
+            pynvml.nvmlDeviceGetRetiredPagesPendingStatus,
+            gpu_handle,
+        )
+        if retired_pages_pending is not None:
+            health["retired_pages_pending"] = bool(retired_pages_pending)
+
+        remapped_rows = self._query_gpu_health(
+            gpu_uuid, "remapped_rows", pynvml.nvmlDeviceGetRemappedRows, gpu_handle
+        )
+        if remapped_rows is not None:
+            health["remapped_rows_correctable"] = int(remapped_rows[0])
+            health["remapped_rows_uncorrectable"] = int(remapped_rows[1])
+            health["remapped_rows_pending"] = bool(remapped_rows[2])
+            health["remapped_rows_failure"] = bool(remapped_rows[3])
+
+        pcie_replay_count = self._query_gpu_health(
+            gpu_uuid,
+            "pcie_replay_count",
+            pynvml.nvmlDeviceGetPcieReplayCounter,
+            gpu_handle,
+        )
+        if pcie_replay_count is not None:
+            health["pcie_replay_count"] = int(pcie_replay_count)
+
+        clock_event_reasons = self._query_gpu_health(
+            gpu_uuid,
+            "clock_event_reasons",
+            self._get_clock_event_reasons,
+            gpu_handle,
+        )
+        if clock_event_reasons is not None:
+            health["clock_event_reasons"] = [
+                reason_name
+                for constant_name, reason_name in _NVML_CLOCK_EVENT_REASONS
+                if clock_event_reasons & getattr(pynvml, constant_name)
+            ]
+
+        self._health_cache[gpu_uuid] = health
+        return health
+
+    def _query_gpu_health(
+        self, gpu_uuid: str, name: str, nvml_call: Callable[..., T], *args: Any
+    ) -> Optional[T]:
+        """Make one GPU health query, or return None if the GPU can't answer it.
+
+        Each query fails on its own, so that one failing query drops neither
+        the other health values nor the utilization data.
+
+        Args:
+            gpu_uuid: The UUID of the GPU.
+            name: The name that identifies the query.
+            nvml_call: The NVML function to call.
+            *args: The arguments of ``nvml_call``.
+
+        Returns:
+            What ``nvml_call`` returned, or None if it failed or if the GPU is
+            known not to support it.
+        """
+        unsupported_queries = self._health_unsupported_queries.setdefault(
+            gpu_uuid, set()
+        )
+        if name in unsupported_queries:
+            return None
+        try:
+            return nvml_call(*args)
+        except self._pynvml.NVMLError as e:
+            if getattr(e, "value", None) in (
+                self._pynvml.NVML_ERROR_NOT_SUPPORTED,
+                self._pynvml.NVML_ERROR_FUNCTION_NOT_FOUND,
+            ):
+                # Neither the device nor the driver changes while the agent
+                # runs, so don't ask again.
+                unsupported_queries.add(name)
+            else:
+                logger.debug(
+                    f"Failed to retrieve GPU health value {name} of GPU "
+                    f"{gpu_uuid}: {e}"
+                )
+            return None
+
+    def _get_clock_event_reasons(self, gpu_handle: Any) -> int:
+        """Get the bitmask of the reasons the GPU clocks are currently reduced."""
+        try:
+            return self._pynvml.nvmlDeviceGetCurrentClocksEventReasons(gpu_handle)
+        except self._pynvml.NVMLError as e:
+            if getattr(e, "value", None) != self._pynvml.NVML_ERROR_FUNCTION_NOT_FOUND:
+                raise
+        # Older drivers have this API only under its previous name. The
+        # reason bits are the same.
+        return self._pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(gpu_handle)
+
+    def _forget_health_of_missing_gpus(self) -> None:
+        """Drop the cached health state of GPUs that this cycle didn't report."""
+        for cache in (self._health_cache, self._health_unsupported_queries):
+            for gpu_uuid in set(cache) - self._health_uuids_this_cycle:
+                del cache[gpu_uuid]
 
 
 class AmdGpuProvider(GpuProvider):
