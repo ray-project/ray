@@ -63,7 +63,12 @@ from ray.data._internal.util import (
     unify_schemas_with_validation,
 )
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ObjectLostError, RayActorError, UserCodeException
+from ray.exceptions import (
+    ObjectLostError,
+    RayActorError,
+    RayTaskError,
+    UserCodeException,
+)
 from ray.experimental.locations import get_local_object_locations
 
 if TYPE_CHECKING:
@@ -756,9 +761,10 @@ def _reconstruct_lost_object(
     and resubmits them to the source operator. Only the branches on the
     path to the lost object are re-executed -- outputs the plan does not need are
     dropped as ``OBJECT_PRUNED`` rather than re-emitted. With
-    ``FT_REUSE_SURVIVING_INPUTS``, the failed task's inputs that are still alive
+    ``FT_TRACK_SURVIVING_INPUTS``, the failed task's inputs that are still alive
     are kept for its re-run, and only the lost ones are traced (see
-    ``_plan_input_reuse``).
+    ``_plan_input_reuse``). If none is lost, the task re-runs on its own input
+    and nothing else re-runs.
 
     Args:
         topology: The executor's operator topology, searched for the operator
@@ -789,7 +795,7 @@ def _reconstruct_lost_object(
             lineage_tracker=lineage_tracker,
             lost_error=lost_error,
         )
-        if execution_flags.FT_REUSE_SURVIVING_INPUTS
+        if execution_flags.FT_TRACK_SURVIVING_INPUTS
         else None
     )
     reused_inputs = frozenset(reuse.reused) if reuse is not None else frozenset()
@@ -856,6 +862,24 @@ def _reconstruct_lost_object(
             ) from lost_error
         resubmissions.append((seed_id, seed_op, seed_input))
 
+    restart_input = reuse.restart_input if reuse is not None else None
+    if (
+        reuse is not None
+        and restart_input is not None
+        and reuse.consumer_op.join_queued_reconstruction_task(
+            task.lineage_task_id, reconstruction_plan_ids
+        )
+    ):
+        # A queued re-run of this task already holds its input.
+        _drop_input_reuse(reuse, task)
+        reuse = restart_input = None
+        logger.info(
+            "[lineage-reconstruction] Plan(s) %s joined the queued reconstruction "
+            "task of task %s on operator %r.",
+            plans_str,
+            task.lineage_task_id,
+            state.op.name,
+        )
     if reuse is not None:
         # The abort must keep the claimed inputs charged instead of releasing
         # them.
@@ -869,6 +893,15 @@ def _reconstruct_lost_object(
     # Abort the task so the operator releases every resource it reserved. It's
     # not counted as failed since its lost output is being reconstructed.
     task.mark_aborted(lost_error, aborted_for_reconstruction=True)
+    if reuse is not None and restart_input is not None:
+        _requeue_failed_task(
+            topology=topology,
+            op=reuse.consumer_op,
+            lineage_task_id=task.lineage_task_id,
+            reconstruction_plan_ids=reconstruction_plan_ids,
+            restart_input=restart_input,
+        )
+        return
     if reuse is not None:
         # The plan's re-run of the failed task waits for its lost inputs and
         # takes the surviving ones from here.
@@ -944,12 +977,46 @@ class _InputReuse:
     consumer_op: LineageReconstructionMixin
     # The operator that produced every input of the task.
     producer_op: LineageReconstructionMixin
+    # The task's whole input, in its original order, when every input is kept:
+    # the task re-runs on it directly instead of waiting for a rebuild.
+    restart_input: Optional[RefBundle] = None
 
 
 def _drop_input_reuse(reuse: Optional[_InputReuse], task: DataOpTask) -> None:
     """Give up the claim of a reconstruction that can't start."""
     if reuse is not None:
         reuse.consumer_op.drop_claimed_inputs(task.task_index())
+
+
+def _requeue_failed_task(
+    *,
+    topology: Topology,
+    op: LineageReconstructionMixin,
+    lineage_task_id: "LineageTaskId",
+    reconstruction_plan_ids: Set[str],
+    restart_input: RefBundle,
+) -> None:
+    """Queue a failed task's re-run on its own input, which it kept whole."""
+    _clear_downstream_completion_state(topology, op)
+    stamped = op.stamp_restart_task(
+        lineage_task_id, reconstruction_plan_ids, restart_input
+    )
+    topology[op.input_dependencies[0]].add_output(stamped)
+    logger.info(
+        "[lineage-reconstruction] Re-queued task %s on operator %r on its own "
+        "%d input block(s), all still alive, for plan(s) %s.",
+        lineage_task_id,
+        op.name,
+        len(restart_input.blocks),
+        ", ".join(sorted(reconstruction_plan_ids)),
+    )
+
+
+def _is_own_actor_death(error: Exception) -> bool:
+    """Whether ``error`` is the death of the failed task's own actor. An input
+    whose producer died raises the death wrapped in a ``RayTaskError``, and the
+    input holds that error, so re-running on it would fail again."""
+    return isinstance(error, RayActorError) and not isinstance(error, RayTaskError)
 
 
 def _failed_object_hex(error: Exception) -> Optional[str]:
@@ -972,13 +1039,16 @@ def _plan_input_reuse(
     alive, so they stay charged until its re-run takes them, and only the lost
     inputs are rebuilt.
 
+    If no input is lost because the task's own actor died, and every input
+    can be claimed, the task re-runs on its whole input (``restart_input``).
+
     Returns ``None`` to reconstruct every input as before, which happens when:
       - the operator doesn't keep the task's input, or the task serves more
         than one plan;
       - the input doesn't match the task's recorded dependencies, or comes from
         more than one operator;
-      - no input is lost (the task's own actor died), or none survives that
-        the operator can claim.
+      - no input is lost and the task's own actor didn't die;
+      - no input survives that the operator can claim.
     """
     if not isinstance(op, LineageReconstructionMixin):
         return None
@@ -996,6 +1066,8 @@ def _plan_input_reuse(
 
     if len(task.reconstruction_plan_ids) > 1:
         return declined("it serves %d plans.", len(task.reconstruction_plan_ids))
+    if len(op.input_dependencies) != 1:
+        return declined("it reads from %d operators.", len(op.input_dependencies))
     task_index = task.task_index()
     inputs = op.running_task_input(task_index)
     if inputs is None or not inputs.blocks:
@@ -1067,9 +1139,11 @@ def _plan_input_reuse(
                 node_ids=frozenset(node_ids),
             )
         )
-    if num_lost == 0:
+    if num_lost == 0 and not _is_own_actor_death(lost_error):
         return declined(
-            "all %d input block(s) still have their primary copy.", len(refs)
+            "all %d input block(s) still have their primary copy, but its own "
+            "actor didn't die.",
+            len(refs),
         )
 
     claimed = op.claim_surviving_inputs(
@@ -1088,6 +1162,9 @@ def _plan_input_reuse(
         reused={s.dependency: s.bundle for s in survivors if s.dependency in claimed},
         consumer_op=op,
         producer_op=producer_op,
+        restart_input=(
+            inputs if num_lost == 0 and len(claimed) == len(survivors) else None
+        ),
     )
 
 

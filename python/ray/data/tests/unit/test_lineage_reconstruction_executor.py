@@ -22,7 +22,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
 )
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ObjectLostError
+from ray.exceptions import ActorDiedError, ObjectLostError, RayTaskError
 
 
 def _lost_error() -> ObjectLostError:
@@ -398,7 +398,7 @@ def _reuse_setup(
     from ray.data._internal.execution.lineage_tracker import ParentBlockOutput
     from ray.data.block import BlockMetadata
 
-    monkeypatch.setattr(execution_flags, "FT_REUSE_SURVIVING_INPUTS", True)
+    monkeypatch.setattr(execution_flags, "FT_TRACK_SURVIVING_INPUTS", True)
     deps = [ParentBlockOutput(f"seed:{i}", 0) for i in range(3)]
     meta = BlockMetadata(
         num_rows=1, size_bytes=8, exec_stats=None, input_files=None, node_id="node_a"
@@ -434,8 +434,10 @@ def _reuse_setup(
         }
     )
     consumer.commit_claimed_inputs.side_effect = lambda i: calls.append("commit")
+    consumer.join_queued_reconstruction_task.return_value = False
     producer = MagicMock(spec=LineageReconstructionMixin)
     producer.owns_data_task.side_effect = lambda tid: tid.startswith("seed:")
+    consumer.input_dependencies = [producer]
 
     def task_done_callback(exc, worker_stats, driver_stats, aborted):
         calls.append("abort")
@@ -517,7 +519,7 @@ def test_input_lost_despite_a_live_copy(monkeypatch, how):
 @pytest.mark.parametrize("case", ["no_claim", "nothing_lost", "flag_off"])
 def test_reconstructs_every_input_without_reuse(monkeypatch, case):
     """Nothing is reused when the consumer claims no survivor, when no input is
-    lost (the task's own actor died), or when the flag is off."""
+    lost but the task's own actor didn't die, or when the flag is off."""
     from ray.data._internal.execution import execution_flags
 
     _, _, consumer, producer, task, tracker, state, topology, calls = _reuse_setup(
@@ -526,7 +528,7 @@ def test_reconstructs_every_input_without_reuse(monkeypatch, case):
         claim=set() if case == "no_claim" else {0},
     )
     if case == "flag_off":
-        monkeypatch.setattr(execution_flags, "FT_REUSE_SURVIVING_INPUTS", False)
+        monkeypatch.setattr(execution_flags, "FT_TRACK_SURVIVING_INPUTS", False)
 
     _reconstruct_lost_object(topology, tracker, state, task, _lost_error())
 
@@ -539,6 +541,85 @@ def test_reconstructs_every_input_without_reuse(monkeypatch, case):
         consumer.claim_surviving_inputs.assert_not_called()
     consumer.commit_claimed_inputs.assert_not_called()
     producer.seed_reused_inputs.assert_not_called()
+    assert calls == ["abort"]
+
+
+def test_own_actor_death_reruns_the_task_on_its_own_input(monkeypatch):
+    """The task's own actor died and every input is alive and claimed: the task
+    re-runs on its whole input, which stays charged, and nothing else re-runs."""
+    (
+        deps,
+        inputs,
+        consumer,
+        producer,
+        task,
+        tracker,
+        state,
+        topology,
+        calls,
+    ) = _reuse_setup(monkeypatch, lost=set(), claim={0, 1, 2})
+
+    _reconstruct_lost_object(topology, tracker, state, task, ActorDiedError())
+
+    kwargs = tracker.register_task_failed.call_args.kwargs
+    assert kwargs["reused_inputs"] == frozenset(deps)
+    assert calls == ["commit", "abort"]
+    consumer.stamp_restart_task.assert_called_once_with("child:0", {"plan_a"}, inputs)
+    topology[producer].add_output.assert_called_once_with(
+        consumer.stamp_restart_task.return_value
+    )
+    producer.seed_reused_inputs.assert_not_called()
+
+
+def test_own_actor_death_rebuilds_inputs_it_cannot_keep(monkeypatch):
+    """The task's own actor died, but input 2 can't be charged to a live
+    producer: the task keeps inputs 0 and 1 and waits for input 2's rebuild."""
+    deps, _, consumer, producer, task, tracker, state, topology, calls = _reuse_setup(
+        monkeypatch, lost=set(), claim={0, 1}
+    )
+
+    _reconstruct_lost_object(topology, tracker, state, task, ActorDiedError())
+
+    kwargs = tracker.register_task_failed.call_args.kwargs
+    assert kwargs["reused_inputs"] == frozenset(deps[:2])
+    assert calls == ["commit", "abort"]
+    assert list(producer.seed_reused_inputs.call_args.kwargs["reused"]) == deps[:2]
+    consumer.stamp_restart_task.assert_not_called()
+
+
+def test_input_producer_death_reuses_nothing(monkeypatch):
+    """A death wrapped in ``RayTaskError`` came from an input's producer, and
+    the input holds that error, so the task doesn't re-run on it."""
+    _, _, consumer, _, task, tracker, state, topology, calls = _reuse_setup(
+        monkeypatch, lost=set(), claim={0, 1, 2}
+    )
+    error = RayTaskError("consume", "traceback", ActorDiedError()).as_instanceof_cause()
+
+    _reconstruct_lost_object(topology, tracker, state, task, error)
+
+    assert tracker.register_task_failed.call_args.kwargs["reused_inputs"] == (
+        frozenset()
+    )
+    consumer.claim_surviving_inputs.assert_not_called()
+    consumer.stamp_restart_task.assert_not_called()
+    assert calls == ["abort"]
+
+
+def test_own_actor_death_joins_a_queued_rerun(monkeypatch):
+    """A re-run of the task is already queued: the plan joins it, and the
+    failed attempt keeps nothing."""
+    _, _, consumer, _, task, tracker, state, topology, calls = _reuse_setup(
+        monkeypatch, lost=set(), claim={0, 1, 2}
+    )
+    consumer.join_queued_reconstruction_task.return_value = True
+
+    _reconstruct_lost_object(topology, tracker, state, task, ActorDiedError())
+
+    consumer.join_queued_reconstruction_task.assert_called_once_with(
+        "child:0", {"plan_a"}
+    )
+    consumer.drop_claimed_inputs.assert_called_once_with(5)
+    consumer.stamp_restart_task.assert_not_called()
     assert calls == ["abort"]
 
 

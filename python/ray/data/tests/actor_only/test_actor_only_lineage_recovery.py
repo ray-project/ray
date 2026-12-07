@@ -113,7 +113,7 @@ def test_lost_input_reuses_the_surviving_ones(
     three seeds re-run."""
     from ray.data._internal.execution import execution_flags, streaming_executor_state
 
-    monkeypatch.setattr(execution_flags, "FT_REUSE_SURVIVING_INPUTS", reuse)
+    monkeypatch.setattr(execution_flags, "FT_TRACK_SURVIVING_INPUTS", reuse)
     lost = []
     original_on_data_ready = DataOpTask.on_data_ready
     original_locations = streaming_executor_state.get_local_object_locations
@@ -183,6 +183,56 @@ def test_dead_actor_work_is_reconstructed(ray_with_data_reconstruction, tmp_path
 
     _assert_every_row_once(ds)
     assert os.path.exists(marker)
+
+
+class _ConsumeDieOnce:
+    """Kills its actor process on its first batch."""
+
+    def __init__(self, marker: str):
+        self._marker = marker
+
+    def __call__(self, batch):
+        if not os.path.exists(self._marker):
+            open(self._marker, "w").close()
+            os._exit(1)
+        return {"id": batch["id"]}
+
+
+@pytest.mark.parametrize("track", [False, True])
+def test_dead_consumer_reruns_on_its_own_input(
+    ray_with_data_reconstruction, monkeypatch, caplog, propagate_logs, tmp_path, track
+):
+    """A consumer task's own actor dies while all of its inputs are alive. With
+    tracking, the task re-runs on its own input and no seed re-runs; without
+    it, the seeds of its inputs re-run."""
+    from ray.data._internal.execution import execution_flags
+
+    monkeypatch.setattr(execution_flags, "FT_TRACK_SURVIVING_INPUTS", track)
+    marker = str(tmp_path / "died")
+    ds = (
+        ray.data.range(NUM_ROWS, override_num_blocks=20)
+        .map_batches(
+            _SlowAddOne, batch_size=10, compute=ray.data.ActorPoolStrategy(size=2)
+        )
+        .map_batches(
+            _ConsumeDieOnce,
+            fn_constructor_kwargs={"marker": marker},
+            batch_size=30,
+            compute=ray.data.ActorPoolStrategy(size=1),
+            # Different remote args keep the two stages unfused.
+            num_cpus=0.5,
+        )
+    )
+    with caplog.at_level(logging.INFO, logger="ray.data"):
+        _assert_every_row_once(ds)
+
+    assert os.path.exists(marker)
+    seed_reruns = caplog.text.count("Re-injected seed task")
+    if track:
+        assert "Re-queued task" in caplog.text
+        assert seed_reruns == 0
+    else:
+        assert seed_reruns > 0
 
 
 if __name__ == "__main__":

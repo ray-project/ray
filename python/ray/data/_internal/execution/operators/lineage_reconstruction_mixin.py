@@ -304,6 +304,44 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             ),
         )
 
+    def stamp_restart_task(
+        self,
+        lineage_task_id: LineageTaskId,
+        reconstruction_plan_ids: Iterable[ReconstructionPlanId],
+        task_input: RefBundle,
+    ) -> RefBundle:
+        """Prepare a failed task's own input, kept whole, to re-run the task
+        for ``reconstruction_plan_ids``.
+
+        Like a released child input, the queued input's blocks are recorded,
+        so a plan that later releases the same blocks to this task keeps them
+        live.
+
+        Args:
+            lineage_task_id: The ID of the failed task.
+            reconstruction_plan_ids: The reconstruction plans the re-run serves.
+            task_input: The failed task's input, in its original order.
+
+        Returns:
+            The input, stamped for re-injection.
+        """
+        plan_ids = frozenset(reconstruction_plan_ids)
+        assert plan_ids, lineage_task_id
+        self._queue_reconstruction_task(
+            lineage_task_id,
+            frozenset(
+                ref.hex()  # pyrefly: ignore[missing-attribute]
+                for ref in task_input.block_refs
+            ),
+        )
+        return replace(
+            task_input,
+            reconstruction_stamp=ReconstructionStamp(
+                lineage_task_id=lineage_task_id,
+                reconstruction_plan_ids=plan_ids,
+            ),
+        )
+
     def _queue_reconstruction_task(
         self,
         lineage_task_id: LineageTaskId,

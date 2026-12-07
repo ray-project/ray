@@ -605,7 +605,9 @@ class LineageTracker:
             reused_inputs: Input blocks of the failed task that are still alive
                 and are reused as they are. The plan owes only the other inputs,
                 and a parent whose inputs to the failed task are all reused is
-                not traced. At least one input must still be owed.
+                not traced. If every input is reused, nothing is traced: the
+                plan re-runs only the failed task, and the caller must resubmit
+                it on its own input.
 
         Returns:
             A tuple of the lineage task IDs of the seed tasks to resubmit for
@@ -613,12 +615,12 @@ class LineageTracker:
             ID associated with this reconstruction attempt. The caller must
             resubmit every returned seed task for the plan. The seed task list is
             empty when queued reconstruction tasks of the plan already
-            re-produce every output the failed task needs.
+            re-produce every output the failed task needs, or when every input
+            is reused.
 
         Raises:
             ValueError: If the task, or a child of a task along the failed path,
-                is not registered, or if ``reused_inputs`` covers every input of
-                the task.
+                is not registered.
                 Invariant: the task must always be registered before a terminal
                 state is reached.
         """
@@ -627,13 +629,6 @@ class LineageTracker:
             raise ValueError(
                 f"Expected task {lineage_task_id} to be registered before getting "
                 "a failure status but was not."
-            )
-        if reused_inputs and reused_inputs >= set(
-            task_node.ordered_parent_block_dependencies
-        ):
-            raise ValueError(
-                f"Task {lineage_task_id} reuses every input, so there is nothing "
-                "to reconstruct."
             )
         logger.debug(
             "Registering failed task for task %s with reconstruction plan id %s",
@@ -734,6 +729,13 @@ class LineageTracker:
                     _trace_parent_for_reconstruction(parent_task_node, node)
 
         _trace_parent_for_reconstruction(task_node)
+        if reused_inputs and reused_inputs >= set(
+            task_node.ordered_parent_block_dependencies
+        ):
+            # The caller resubmits the failed task itself on its own input.
+            task_node.plans_with_queued_reconstruction_task.add(
+                reconstruction_plan_id_to_attach
+            )
         # The caller resubmits every returned seed task for the plan, so each one now
         # has a queued reconstruction task.
         for seed_task_id in seed_task_ids:

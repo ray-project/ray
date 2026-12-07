@@ -1182,12 +1182,19 @@ def test_parent_with_one_lost_output_is_traced():
     tracker.register_block_queued(_REUSE_SEEDS[0], 1, plan)
 
 
-def test_reusing_every_input_is_rejected():
+def test_reusing_every_input_reruns_only_the_failed_task():
+    """With every input kept, nothing is traced: the plan's only re-run is the
+    failed task itself, on its own input."""
     tracker = LineageTracker()
     deps = _fan_in_three_seeds(tracker)
 
-    with pytest.raises(ValueError, match="reuses every input"):
-        tracker.register_task_failed(_REUSE_CHILD, reused_inputs=set(deps))
+    seeds, plan = tracker.register_task_failed(_REUSE_CHILD, reused_inputs=set(deps))
+
+    assert seeds == []
+    for seed in _REUSE_SEEDS:
+        assert tracker.get_pending_children(seed, plan) == {}
+    # The failed task re-runs for the plan without waiting for any input.
+    tracker.register_task_submission(_REUSE_CHILD, deps, plan)
 
 
 def test_task_input_dependencies():
