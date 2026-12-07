@@ -37,6 +37,7 @@ def _query_spec():
         pytest.param(col("id") != 2, "(`id` <> CAST('2' AS BIGINT))", id="not_equal"),
         pytest.param(col("flag") == lit(True), None, id="boolean_column"),
         pytest.param(col("id") == lit(True), None, id="boolean_literal"),
+        pytest.param(col("unsigned") == -5, None, id="unsigned_column"),
         pytest.param(col("id").is_not_null(), "(`id` IS NOT NULL)", id="not_null"),
         pytest.param(col("id") == 2**63, None, id="out_of_range"),
         pytest.param(col("a+b").is_null(), None, id="special_name"),
@@ -58,6 +59,7 @@ def test_table_filter_translation(predicate, sql):
     schema = pa.schema(
         [
             ("id", pa.int64()),
+            ("unsigned", pa.uint32()),
             ("flag", pa.bool_()),
             ("name", pa.string()),
             ("bounded", pa.string()),

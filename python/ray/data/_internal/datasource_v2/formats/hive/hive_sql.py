@@ -62,7 +62,7 @@ def filter_sql(
     if not _safe_column(column.name, schema):
         return None
     field_type = schema.field(column.name).type
-    if pa.types.is_integer(field_type) and type(literal.value) is int:
+    if pa.types.is_signed_integer(field_type) and type(literal.value) is int:
         bits = field_type.bit_width
         if not -(1 << (bits - 1)) <= literal.value < (1 << (bits - 1)):
             return None
