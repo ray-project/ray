@@ -731,13 +731,16 @@ class SlicePlacementGroup:
         topology: The TPU topology string (e.g. "2x2x2").
         accelerator_version: The TPU accelerator generation (e.g. "v6e", "v5p", "v4").
         resources_per_bundle: Optionally specify the resources to include in every worker bundle.
-            Defaults to ``{"CPU": 1, "TPU": <devices_per_host>}`` (one whole-host bundle per
-            TPU host; ``"CPU"`` also defaults to 1 if omitted from a custom dict).
-            When scheduling multiple per-device actors on a bundle (which default to
-            ``num_cpus=1`` in Ray), set ``@ray.remote(num_cpus=0, resources={"TPU": 1})``
-            (compatible with default whole-host bundles or
-            ``resources_per_bundle={"TPU": 1, "CPU": 0}``), or specify a higher ``"CPU"``
-            count in ``resources_per_bundle`` so actors do not remain pending on CPU.
+            Defaults to ``{"CPU": 1, "TPU": <devices_per_host>}`` (one whole-host bundle
+            per TPU host; ``"CPU"`` also defaults to 1 if omitted from a custom dict).
+            In Ray, an actor specifying ``resources={"TPU": 1}`` without ``num_cpus``
+            reserves 1 CPU for its lifetime. When placing multiple per-device actors
+            (e.g. ``torch_tpu``) into one bundle, set
+            ``@ray.remote(num_cpus=0, resources={"TPU": 1})`` (works with default
+            bundles or ``resources_per_bundle={"TPU": 1, "CPU": 0}``), set ``"CPU"`` to
+            at least ``actors_per_bundle * num_cpus`` in ``resources_per_bundle``, or
+            use per-device bundles (``resources_per_bundle={"TPU": 1}``). Otherwise
+            actors after the first remain ``PENDING`` on CPU.
             The TPU count per bundle must evenly divide the TPU devices on one host.
         strategy: PlacementGroup parameter. The strategy to create the placement group. Currently default to "SPREAD"
 
@@ -1359,16 +1362,20 @@ def slice_placement_group(
         topology: The desired TPU pod topology (e.g. "4x4", "2x4").
         accelerator_version: The TPU accelerator generation, (e.g. "v4", "v5p", "v6e").
         resources_per_bundle: Specify the number of resources to reserve per bundle.
-            When unspecified, SlicePlacementGroup defaults to reserving 1 whole-host bundle
-            per TPU host with ``{"CPU": 1, "TPU": <devices_per_host>}`` (``"CPU"`` also
-            defaults to 1 if omitted from a custom dict).
-            Ex: Specifying ``{"TPU": 1}`` for a 4x4 topology results in 16 bundles, each with
-            1 TPU and 1 CPU. If ``resources_per_bundle=None`` for the same topology, there are
-            4 bundles with ``{"CPU": 1, "TPU": 4}`` each.
-            To avoid per-device actors (which default to ``num_cpus=1`` in Ray) staying pending
-            on CPU, use ``@ray.remote(num_cpus=0, resources={"TPU": 1})`` (with default
-            whole-host bundles or ``resources_per_bundle={"TPU": 1, "CPU": 0}``), or set a
-            custom ``"CPU"`` count in ``resources_per_bundle``.
+            When unspecified, SlicePlacementGroup defaults to reserving 1 whole-host
+            bundle per TPU host with ``{"CPU": 1, "TPU": <devices_per_host>}``
+            (``"CPU"`` also defaults to 1 if omitted from a custom dict).
+            Ex: Specifying ``{"TPU": 1}`` for a 4x4 topology results in 16 per-device
+            bundles, each with ``{"CPU": 1, "TPU": 1}``. If
+            ``resources_per_bundle=None`` for the same topology, there are 4 whole-host
+            bundles with ``{"CPU": 1, "TPU": 4}`` each.
+            In Ray, an actor with ``resources={"TPU": 1}`` and no ``num_cpus`` reserves
+            1 CPU for its lifetime. When launching multiple per-device actors
+            (e.g. ``torch_tpu``) into one bundle, set
+            ``@ray.remote(num_cpus=0, resources={"TPU": 1})`` (compatible with low-CPU
+            pods and ``resources_per_bundle={"TPU": 1, "CPU": 0}``), size ``"CPU"`` to
+            at least ``actors_per_bundle * num_cpus``, or use per-device bundles
+            (``{"TPU": 1}``) so extra actors do not remain ``PENDING`` on CPU.
             The TPU count per bundle must evenly divide the TPU devices on one host.
         num_slices: The number of tpu slices within the placement group.
         chips_per_vm: An optional override for the number of chips per TPU VM.
@@ -2792,14 +2799,16 @@ def subslice_placement_group(
         chips_per_vm: Optional override for chips per VM. Useful for
             ambiguous topologies like v6e 2x4 which can be 1 VM (8 chips)
             or 2 VMs (4 chips each).
-        resources_per_bundle: Per-bundle resources. Defaults to one whole-host
-            bundle per host with ``{"CPU": 1, "TPU": <devices_per_host>}``
+        resources_per_bundle: Per-bundle resources. Defaults to one bundle per
+            host with ``CPU: 1`` and the subslice's logical TPU devices on that host
             (``"CPU"`` also defaults to 1 if omitted from a custom dict).
-            To avoid per-device actors (which default to ``num_cpus=1`` in Ray)
-            staying pending on CPU, use
-            ``@ray.remote(num_cpus=0, resources={"TPU": 1})`` (with default
-            whole-host bundles or ``resources_per_bundle={"TPU": 1, "CPU": 0}``),
-            or set a custom ``"CPU"`` count in ``resources_per_bundle``.
+            In Ray, an actor with ``resources={"TPU": 1}`` and no ``num_cpus``
+            reserves 1 CPU for its lifetime. When placing multiple per-device actors
+            (e.g. ``torch_tpu``) into one bundle, set
+            ``@ray.remote(num_cpus=0, resources={"TPU": 1})`` (works with default
+            bundles or ``resources_per_bundle={"TPU": 1, "CPU": 0}``), size ``"CPU"``
+            to at least ``actors_per_bundle * num_cpus``, or use per-device bundles
+            (``{"TPU": 1}``) so extra actors do not remain ``PENDING`` on CPU.
         strategy: Placement group strategy (default ``"SPREAD"``).
         name: Optional placement group name.
         lifetime: Placement group lifetime (``None`` or ``"detached"``).
