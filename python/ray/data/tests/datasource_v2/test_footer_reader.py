@@ -7,6 +7,7 @@ these drive it directly against local Parquet fixtures. No Ray cluster needed.
 import operator
 import tempfile
 import time
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import Mock, PropertyMock
 
@@ -355,6 +356,19 @@ class TestReadAndChunk:
         chunks = _reader(filter_expr=col("id") >= 50)._read_and_chunk(
             FileInfo(path, size)
         )
+
+        assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
+
+    def test_midnight_datetime_prunes_date_row_groups(self, tmp_path):
+        # Two days per row group (Jan 1-2, 3-4, 5-6, 7-8): with one, PyArrow
+        # prunes even by a timestamp.
+        days = [date(1995, 1, 1 + 2 * (i // 25) + i % 2) for i in range(100)]
+        table = pa.table({"d": pa.array(days, pa.date32())})
+        path, size = _write(tmp_path / "data.parquet", table, row_group_size=25)
+
+        chunks = _reader(
+            filter_expr=col("d") >= datetime(1995, 1, 5), read_schema=table.schema
+        )._read_and_chunk(FileInfo(path, size))
 
         assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
 
