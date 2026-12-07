@@ -1156,17 +1156,17 @@ google-auth-httplib2==0.3.1 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
     #   google-api-python-client
-google-cloud-certificate-manager==1.10.2 \
-    --hash=sha256:0da76de0ad60627840488f50aa2496c6314b112f613ef153d101e372b0b66cd0 \
-    --hash=sha256:c13ab6773c77e2eb65eade38c724b5fa98e8cb5e6f3a1bb5c5c04dd02353ac27
+google-cloud-certificate-manager==1.16.0 \
+    --hash=sha256:d50e9fa0d54275a2d6637997cc94e2089b8af940952fafd0ff20ae10d0b9f527 \
+    --hash=sha256:dcca27f4e84522723090325f1e6c57e1912f7787e172730d2804745caad74d8f
     # via anyscale
-google-cloud-common==1.5.2 \
-    --hash=sha256:1cdb57a491ee2676dd1733a35a1108b922a74b55c3c6d4b5571e1ae62af49ff7 \
-    --hash=sha256:f5ca4035ee723fc9ae569e835e04ef6260ea6ecd5e9256854cd2e4a11d42ee7f
+google-cloud-common==1.11.0 \
+    --hash=sha256:35ff3ed9125c3d3811b441a77f6632265bc75a78d033b6b5a004c0736501a27c \
+    --hash=sha256:886fabd7f755e45ecc9cee8ab9063816e7412128d12c1debb07beeff8d1d80fa
     # via google-cloud-filestore
-google-cloud-compute==1.37.0 \
-    --hash=sha256:27f029432b52930379f589cf3fa5e33ace966a339ea54cd644b2b5f9e0a481e3 \
-    --hash=sha256:a11edd6bf74d4e7f5d7400e60b10ab0d1d7e951bb405721f95a138879e68e7af
+google-cloud-compute==1.59.0 \
+    --hash=sha256:c104060d09ed42e43d7e6a89314d433e2d7ac863280324337b7362181e959a75 \
+    --hash=sha256:fd231e51b4ae616bdb665785c5384297e2d714a769bbbfdb88be69210069e5d1
     # via anyscale
 google-cloud-core==2.5.1 \
     --hash=sha256:3dc94bdec9d05a31d9f355045ed0f369fbc0d8c665076c734f065d729800f811 \
@@ -1174,21 +1174,21 @@ google-cloud-core==2.5.1 \
     # via
     #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
     #   google-cloud-storage
-google-cloud-filestore==1.13.2 \
-    --hash=sha256:2561a003e4ede5942fe06cd2ac0dd66e354e00b57756e1184c5619f9abe50d9a \
-    --hash=sha256:d6cf7dcc5bdd4318df882f47485989be56b53924284356cdf71d683de5bd6444
+google-cloud-filestore==1.18.0 \
+    --hash=sha256:38b7e29e7d57464859b1649f62d8b861174d75e0ee412862da38c91d98d60355 \
+    --hash=sha256:a7073903db750d7d27dbdebe3e0e541ab92ef6e47ed38da9666b120f4471743f
     # via anyscale
-google-cloud-redis==2.18.1 \
-    --hash=sha256:a3ae15d8a2ff1a67a0d8b3974775c2b06ca97f84f3f33c87628222191efeac9c \
-    --hash=sha256:e21bf4483666639ce119816a23815667a8749c38d317b253ba75c57e65038f50
+google-cloud-redis==2.23.0 \
+    --hash=sha256:578dae5d878ba0b98ec2e5d4e523d291706ad3218d2c0377b1104f4d62a1f026 \
+    --hash=sha256:996a28964d9ac49aeb4870799500ed7a6e2afb028eeefd69da237c09f755267e
     # via anyscale
-google-cloud-resource-manager==1.14.2 \
-    --hash=sha256:962e2d904c550d7bac48372607904ff7bb3277e3bb4a36d80cc9a37e28e6eb74 \
-    --hash=sha256:d0fa954dedd1d2b8e13feae9099c01b8aac515b648e612834f9942d2795a9900
+google-cloud-resource-manager==1.19.0 \
+    --hash=sha256:68e5d28ed9091ab1adf04a77876b09d553e97a440fba78163f6ce2b5fe5f2558 \
+    --hash=sha256:74f94950288ff3d04082b4bd514af0632c74b507601e68d0399f35ae2cc8cc2e
     # via anyscale
-google-cloud-secret-manager==2.24.0 \
-    --hash=sha256:9bea1254827ecc14874bc86c63b899489f8f50bfe1442bfb2517530b30b3a89b \
-    --hash=sha256:ce573d40ffc2fb7d01719243a94ee17aa243ea642a6ae6c337501e58fbf642b5
+google-cloud-secret-manager==2.33.0 \
+    --hash=sha256:70c5cd2fa17ca62521b9090237222a4c861688f30784ddb7c2ddbb8e728a3e2f \
+    --hash=sha256:d94deb78a4f12b7edc4978cb5a41c9f4b66d77662cfd5897ecf57a19a0b3e8fb
     # via anyscale
 google-cloud-storage==2.14.0 \
     --hash=sha256:2d23fcf59b55e7b45336729c148bb1c464468c69d5efbaee30f7201dd90eb97e \
@@ -1252,9 +1252,9 @@ googleapis-common-protos==1.74.0 \
     #   google-api-core
     #   grpc-google-iam-v1
     #   grpcio-status
-grpc-google-iam-v1==0.14.2 \
-    --hash=sha256:a3171468459770907926d56a440b2bb643eec1d7ba215f48f3ecece42b4d8351 \
-    --hash=sha256:b3e1fc387a1a329e41672197d0ace9de22c78dd7d215048c4c78712073f7bd20
+grpc-google-iam-v1==0.14.6 \
+    --hash=sha256:042705a3ce306f289b9c6eafc3453b23f953bab955adcac3c36545758ccd681a \
+    --hash=sha256:fc0a683ace0a149184fcd08d667dd64d51ae65e5698e86f7136aa6002a8b5373
     # via
     #   google-cloud-resource-manager
     #   google-cloud-secret-manager
@@ -1324,72 +1324,93 @@ grpcio==1.85.0 \
     #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
     #   -r docker/base-extra/requirements.in
     #   google-api-core
+    #   google-cloud-certificate-manager
+    #   google-cloud-common
+    #   google-cloud-compute
+    #   google-cloud-filestore
+    #   google-cloud-redis
+    #   google-cloud-resource-manager
+    #   google-cloud-secret-manager
     #   googleapis-common-protos
     #   grpc-google-iam-v1
     #   grpcio-reflection
     #   grpcio-status
     #   grpcio-tools
     #   ray
-grpcio-reflection==1.75.0 \
-    --hash=sha256:60bb9865f5411ad589420eadcdd7e0c338c0aabedf5d4cd07363d5bf7da9c972 \
-    --hash=sha256:cef02b79eea9a1a5e379e13e503a5eaa32a4bc1ad2f1c24d3a6e28a95db5569f
-    # via ray
-grpcio-status==1.75.0 \
-    --hash=sha256:69d5b91be1b8b926f086c1c483519a968c14640773a0ccdd6c04282515dbedf7 \
-    --hash=sha256:de62557ef97b7e19c3ce6da19793a12c5f6c1fbbb918d233d9671aba9d9e1d78
-    # via google-api-core
-grpcio-tools==1.75.0 \
-    --hash=sha256:05087b1879b3f32a2182f1365e34233236c22e1a1e8cc448b5d29ea58d661846 \
-    --hash=sha256:08cc1b8a1364a5b8f975e6a7273684d13630caab76c209a201464ad05f826eb9 \
-    --hash=sha256:0a0c899175dd23e96f61b3ab8153642e0ae0182b9c9a582cd0cc4702a056d845 \
-    --hash=sha256:0f4f31035a5178acd924a052b8954d5ac71319092b57e3711438ca6518b71017 \
-    --hash=sha256:1241f8c65f2429f00d9e15e819aca2138c5aa571f0ac644ab658a0281dc177d9 \
-    --hash=sha256:16a9597d1bd4143a71bfae341a32952a64c094a63d3d0bdd24b21fdc8b843846 \
-    --hash=sha256:186c11fe9c8ef90b0862013b61876693644c952fda8fffef6ab0de0a83f90479 \
-    --hash=sha256:193ce6aef33417849289cbb518402fe60c00d0fa66d68ea9a30c98cb8818280c \
-    --hash=sha256:26f1f3cedebe465f97b5aad312fb775a4bd53a0e88d08c4000e588c195519eca \
-    --hash=sha256:3072b10f4ad82739650aa9d667b536de8d4973083236215b7bf2389ba75bb507 \
-    --hash=sha256:3351acef4b8897e99bdceae5cfcc300e1e5c1d88c0fc2ffc2b5ca1bd5ce4ced8 \
-    --hash=sha256:35d4368794506db2b0acde60e7e2bae21255cc0d05db9ffc078510ab6a84ff4f \
-    --hash=sha256:39c6ff052960a3301cd920549384a2ad7cb3165c778feed601cae2a2131b63f8 \
-    --hash=sha256:3ac8a663e955bf3188f76d93d7fdc656f346ff54ea7e512eb034374c6fd61b50 \
-    --hash=sha256:3c30cb36ae1a4ed5fb1960f4bc0000548fecb9ff21a51d78a1f54e3424f971c0 \
-    --hash=sha256:495ce168f996d4c42328e17b788d51d808fc585a80612fe70943c00ac16d0fca \
-    --hash=sha256:4d28cb03efb871a0ce13dc0fe1416c237ed6d70c42f19a64cef24aba88dd7c5f \
-    --hash=sha256:509ec0ce7c4269c2bea6015efcdcde00a5d55d97c88ad17587b4247cdc3d2fe8 \
-    --hash=sha256:53c116d0d5df70845330eefb98ef4242ff09be264a22bc5e18f171a3047c9e66 \
-    --hash=sha256:5c5465cd7b83c34f3c987a235fe3b04012411502d4bc66de5a34b238617ded4c \
-    --hash=sha256:5ca29b0ae735044c6a48072cf7bf53e34ce9ab03eec66acaf2173071d4f66d8a \
-    --hash=sha256:5e0c8d5d4bdce7f32e2fef3e2304cdca1fbb16a6469c7d3bce38884ee4c449d1 \
-    --hash=sha256:60bd449814fe3cebeda11c0cda3a3adffd81941559aa254e6d153751baa0cffc \
-    --hash=sha256:688668666265a8f3e5eb86f73694e8adac2d2cc5f40c90249ce80bf6c6cec9ea \
-    --hash=sha256:69742254df93323275b7ee5ac017e3b9fdba8ecc6dca00bd6b2cd1c70c80a9c2 \
-    --hash=sha256:6c3b8dbe8b2ad7df4ba661b5ee29ae8fe79d2715aade519847deaef26f5c1a06 \
-    --hash=sha256:6ded12c79fb56ceae0ce60e653453159bfc2ccb044922b7e7d721de6c8e04506 \
-    --hash=sha256:7154a35243a49704782b39e8780d9a0adb393a9cedba2ab65c352e94ff42fe8c \
-    --hash=sha256:82692be482cdcf7ac9b79563dbea99333835aaa3f5e7f0641689766b64b91543 \
-    --hash=sha256:8707b63acb1e08c4031e959936af45487bc185a3fa1ae37fdac465e8ab311774 \
-    --hash=sha256:899c46520446ad1935f5899729746b390e13085e9757d043401298b18fa37d99 \
-    --hash=sha256:9083fe53cbe17b972d9ede47b1e6c82ec532a91770d41c790c4f9b39291041c3 \
-    --hash=sha256:91e430e9368afc38e94645f744840ab06995cfb7312233623c5d7370f8c0dd7c \
-    --hash=sha256:93b297f77a3f9fe99ea30597e98fd62d3d40bc2520f3e6c6c12b202710a2581d \
-    --hash=sha256:990d183fee5a2ef9d4f3a220b6506f5da740271da175efcb7e4e34ebc3191a12 \
-    --hash=sha256:9a620de24caa85b102d2416c3f679260d1d4103edcc2806d7dda43aad1913e01 \
-    --hash=sha256:a07aa71ad96103b18bb84dc069dd139897356116d2aaa68d3df84d4d59701ae8 \
-    --hash=sha256:a68a8dcbcbd1df33e7c08c2ceeb69ed8fd53e235784ac680dfe3fc1e89aac2ac \
-    --hash=sha256:aaec9c9b1cb0ff3823961e74b6cf0a1e6b0e7a82fa2fb0b2bc7b312978bd34f7 \
-    --hash=sha256:b9f64ab078f1e8ea09ceb72c3f7a55b9cbec515fd20e804aea78491adf785503 \
-    --hash=sha256:c2bad23bd0d43acd9d7032b6ffb04f5eb176d853cd32967eb2c4a39044c81cfe \
-    --hash=sha256:c42fc86ab55018ba5afe2aa95d6d34e2e763da06eff23c08bed487a556341071 \
-    --hash=sha256:c49649d2b46a5a09419631adec105b05bcb016e5727c8f1b08ac8e16d9b0e3e0 \
-    --hash=sha256:c944610bc009185f3da399030a2a8a9d550ae3246f93ad20ff63593fa883ddfb \
-    --hash=sha256:cdbccc5a4809ef9414b7c434dd1aabc94b66a01c01c13ecc1edba9f8f4277b44 \
-    --hash=sha256:d1a224887f70981683dfcaacc253c08f3680b919c0b2353fbb57f89b27e1c9b9 \
-    --hash=sha256:dcfb12654fb1d6ce84f4a55d3dfbc267a04d53dc9b52ee0974b2110d02f68dac \
-    --hash=sha256:eb5e4025034d92da3c81fd5e3468c33d5ae7571b07a72c385b5ec1746658573f \
-    --hash=sha256:ebdac7cc820459874f3b19eddddae19c0c7e7cdf228aee8e7567cec1fddb2ae3 \
-    --hash=sha256:edefbb90bb7ddc4eadac3463d5f7084e1d43b1d713254f668dd55c25db5b5ef2 \
-    --hash=sha256:fd038847974aeb883ee0f3b5b535d85618ad32789c15c9bf24af6c12a44f67f1
+grpcio-reflection==1.85.0 \
+    --hash=sha256:1e8cee7917c62bc2f0ee2c41774869598ba9e1bdb947530ac4275f414feff568 \
+    --hash=sha256:b50383d750c2bbddb9c2b163b41de2219550e4393e1f1e0fb0080b8e1284fdd2
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
+    #   ray
+grpcio-status==1.85.0 \
+    --hash=sha256:b7b99c00a7a908e685094f67c241ea4e9126e22a8cb8505b15702726239df2af \
+    --hash=sha256:f77368f05d20a0c2d5ac26aff71e688b5888256953add52b2d334a67ecd931ce
+    # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
+    #   google-api-core
+grpcio-tools==1.85.0 \
+    --hash=sha256:00738caaaee0827b2da0e6dbc76166067b27813b47d8dc817f4ef665d743c049 \
+    --hash=sha256:00b55fbd8444d5184b81d1ed69572e8ba6644bbb9177e852a5c938f9664458d2 \
+    --hash=sha256:05e060cc23752f9caeb9af9b514b88187f546246b729ee4287add7e54d398836 \
+    --hash=sha256:0bd6e7508cba5d37e933fe93f05019ac483858fbff954a6145715b729a6b1d15 \
+    --hash=sha256:0d81d493212ec87f919d2de41c37a91e54065a916a1ee0c5849fce39bef78765 \
+    --hash=sha256:0f0c275d40d8e47cdb6d7f2bcd5cc8a0b60d0c6020a6fc92ead5ec8fea8d2824 \
+    --hash=sha256:11ec760ba73ae9948a18ce04fed08c0d899408f4fe5dccb342eda986dda0e874 \
+    --hash=sha256:1583807d0245a7c4e12837b652516b7a62683f9c9174889b4ad1001ec30a74d6 \
+    --hash=sha256:1726373ac7f37ab23a79c895f6f9eb80b3414c6fe8da628139bd1736186fa36e \
+    --hash=sha256:177d32833814d530778270c999ee6dacbd5f97377b3dbc3da33e4ebc96593350 \
+    --hash=sha256:1a066afb1e67eedbf75dfd68722a4e3d3983a8bafded1167fc9b0b048cea95e5 \
+    --hash=sha256:1f24615b638a82cc21320143d3d9d681fc845f153dc8edc42e87d6e2b61c8746 \
+    --hash=sha256:2108ae8df01b6ba84907562c9c6547f58c4c530e6f77dfbd4e786ba3dc86e928 \
+    --hash=sha256:22ce316966e76e50e93a01ffb4d89c4137249e0b3ac8ef69d4baa0f19184b3b9 \
+    --hash=sha256:22fd9a1a03e81d67ef5e93914ceeb7846a9d2d7db0a2998e7c919c5088b551d9 \
+    --hash=sha256:2678b767235979c481b1020ac3a59e79243cacfce9f1aebed6510e27b0f462fa \
+    --hash=sha256:278cf080e2a85403163529b09e74402b7a534bab36be3d1fa02e9e35c91139f7 \
+    --hash=sha256:29d281aa7d8773d4f993f04d0417239a5bd37df237090f5c245be2e81220a663 \
+    --hash=sha256:2c7f18ab8ab413d950bfd3c5b08db4b942907cf7ee7744558c63da651f58ddf5 \
+    --hash=sha256:2eedc78a2ad5ffac9a9811903c35eda533d9335fdeaa8211d425e615dcdece20 \
+    --hash=sha256:3246ed14cc86136723febc9671723cb80b2a03cb3ef30c410b106ce252b31546 \
+    --hash=sha256:37c9b1025707283d033c5675a0081fed73f9ac2d52ba275740386943b7c45ba5 \
+    --hash=sha256:40b83867c3709f46f690790c9146c63f3ea6e433aa2747d1463521b8a29bfb88 \
+    --hash=sha256:421fef974047b7aa95406373d0514cc888a6ffbc42812a15282ed56c520e0a7a \
+    --hash=sha256:523226ff887d7b519c3d265f8ac5c3f02c5c8122fb5485212b107b3123032790 \
+    --hash=sha256:555d17ee02d03497fe0b02f37fe8dcf4a222559b7a862dda1c4cd96ea8ee831f \
+    --hash=sha256:57d2049a0b34114a79ac4cdece948bacc1de118ce1ee966dcf8adaf30ba8c231 \
+    --hash=sha256:58fe3636160675b1a1fea1c4af01816f3143bd757455fff11046bd6832cb1e43 \
+    --hash=sha256:5a3ada7677e0188cf6de6f9218d89fafb918de40db86c351825153e5f80aa79d \
+    --hash=sha256:5e34d39aea0ed409271aa99103c396698bada764df8bc01c1d92e6220c8de99e \
+    --hash=sha256:60882d882c969cd0f6ef72be4b226485671208374e89882322c2abb9d7b031ee \
+    --hash=sha256:60ace7f8c00e43adde8125f5c398c6d9e891909f2bf31340481a854335f305c7 \
+    --hash=sha256:674dc2603426a9540d7514cedbdd1836deea9e327d47f7aaf5746ca72c3ba075 \
+    --hash=sha256:6f9659c2b6380f62d00658d2272a7650cc7f61b9f52996e4cecbcb29522cc117 \
+    --hash=sha256:7023b2dd4c9addfefd09a86728bad917c151aca5b72931532feb031b42f4a90c \
+    --hash=sha256:711ef3d561d0ca7ab52a1bd8de0c2a2dd34140cbd8d1ad5c5f366bcef3f122e7 \
+    --hash=sha256:736e222b29d2a3297dc3830485114dc14cc290cddf611ab4d454e5b835ae4bab \
+    --hash=sha256:7707479abb1169b8935e740699673f6e0ec0eb14f5ea92ce167a46ab0cd55c60 \
+    --hash=sha256:7a91076153c0d1589549efa481b1143e581c54c0b454b2c6dec2aed91a15eb78 \
+    --hash=sha256:85c9dbaa04832786ae8cf520bfcf0d10c6d7ced59a30f3c4715131d27ee5c056 \
+    --hash=sha256:8beedd5b7578f71d095a1579cb02a216e11e24f425ade7be15208c49b64c6141 \
+    --hash=sha256:8f1fb03fac0ce0821e8d089dd65e94ad965d1207bec560512c5f40c614b63b8c \
+    --hash=sha256:93d979b6d44c822380a84fe54e995ca085449d3ed33f871e93138963643badce \
+    --hash=sha256:998edfc52a7894c419c645d879835342dece34c397b60b756b2c7006cbbee50c \
+    --hash=sha256:a8bde97aea0dd025ff7b7137b318f5fb7fc219eb12fcde6666dfb4bd1cb1ba25 \
+    --hash=sha256:b8ba719ebb28aae5073ac70e4b7ee765441f8b6af788ca83b2004f5ab622f7c0 \
+    --hash=sha256:c760f9c9508f9c60c144ca3859502c05a7cd71fdbb345a4191011b47cf251a8f \
+    --hash=sha256:c97d1f312b6fb56703e43505f0e1a47a32ae7273e98c79a5a913e0e061f8602d \
+    --hash=sha256:ccffc910e5b3fa60bb49ed69330ff1a221735415bc5cdcaa3b33f0dbb928fe30 \
+    --hash=sha256:d08cf27319533a8046321b713710b9dae1b6021e8edef852b554df581af7014c \
+    --hash=sha256:d5995c18864d88a91aac6b9540dfe5ad9f4cacf1bf7a6a41fb1ee5882cbbe62d \
+    --hash=sha256:da6c18e2a7d8c2035db20ef3f29cf0f8ce3a3f09fc0e6db01f067ba61074e0ab \
+    --hash=sha256:ded26aae71db736ac1cd804998eba92f881c8230bf7e6fcf71ea086fb922a397 \
+    --hash=sha256:ded3e21934f566cc9bdb265b9f425ab2cd640e9295639b89c0c3d0441e60df56 \
+    --hash=sha256:e25e2974333abe850b594054f36dee4589957f2aabdd8c98ba8c7060c2dd9b65 \
+    --hash=sha256:e413474f82b7a8b177bf4e130a92a43e481f9553d00b9ec4769dd1987940fdcf \
+    --hash=sha256:e51e3f58a03b048d4ede87b172caa9000d57e304157290667512c8421d6861b4 \
+    --hash=sha256:eb4388290bd25c4ecc3978831c8fd145e6f00b89a28b8c1b78e1a3318a8cb1b6 \
+    --hash=sha256:f39a1d4e34e9822a72951bfcbaff7693753af62a99be340cdb020efa6cf6333c \
+    --hash=sha256:f74c46d24b3ca4b81595633db5ebe9ad502adba8e7772de4ed66a1481afcfb70 \
+    --hash=sha256:fcfdab3a046c431c10a851068205a4870cca377aaaf702ed960e02a85af87093
     # via -r docker/base-extra/requirements.in
 gymnasium==1.2.2 \
     --hash=sha256:46d927328f8518bb5a689dbe270d228c1da2b08bcb71ae0152c10aa66f48d530 \
@@ -2369,6 +2390,7 @@ numpy==2.2.6 \
     --hash=sha256:fe27749d33bb772c80dcd84ae7e8df2adc920ae8297400dabec45f0dedb3f6de \
     --hash=sha256:fee4236c876c4e8369388054d02d0e9bb84821feb1a64dd59e137e6511a551f8
     # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
     #   -r docker/base-deps/requirements.in
     #   cupy-cuda12x
     #   datasketches
@@ -2864,18 +2886,17 @@ proto-plus==1.27.2 \
     #   google-cloud-redis
     #   google-cloud-resource-manager
     #   google-cloud-secret-manager
-protobuf==6.33.6 \
-    --hash=sha256:0cd27b587afca21b7cfa59a74dcbd48a50f0a6400cfb59391340ad729d91d326 \
-    --hash=sha256:77179e006c476e69bf8e8ce866640091ec42e1beb80b213c3900006ecfba6901 \
-    --hash=sha256:7d29d9b65f8afef196f8334e80d6bc1d5d4adedb449971fefd3723824e6e77d3 \
-    --hash=sha256:9720e6961b251bde64edfdab7d500725a2af5280f3f4c87e57c0208376aa8c3a \
-    --hash=sha256:a6768d25248312c297558af96a9f9c929e8c4cee0659cb07e780731095f38135 \
-    --hash=sha256:bd56799fb262994b2c2faa1799693c95cc2e22c62f56fb43af311cae45d26f0e \
-    --hash=sha256:c96c37eec15086b79762ed265d59ab204dabc53056e3443e702d2681f4b39ce3 \
-    --hash=sha256:e2afbae9b8e1825e3529f88d514754e094278bb95eadc0e199751cdd9a2e82a2 \
-    --hash=sha256:e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593 \
-    --hash=sha256:f443a394af5ed23672bc6c486be138628fbe5c651ccbc536873d7da23d1868cf
+protobuf==7.36.2 \
+    --hash=sha256:497d0463ff3316681da6c0b9e8d06cb465d61abce00b613ab42226175644d1bb \
+    --hash=sha256:89f23aa53c24553a2416fd4fd1ec06f74fa42b14b546d8883128813f775bbfd2 \
+    --hash=sha256:912c1221170e16c08d1f086762f563dd61ff83c18b5fa6652952dfaded66f728 \
+    --hash=sha256:a300819d441e078a5608c0d3c709796bb548136058fda017ae51d425b44fd353 \
+    --hash=sha256:bdb3a345d48db958e6ce1f18e508beb0cc981d64f24088427549c866cd039f1e \
+    --hash=sha256:cbc70b17ee27e28894c7fee8bb04be1abead49e936bc70eb60052531eee2079e \
+    --hash=sha256:e11e1f0180583a2af89db6a2ecd9e8dc40aa6d2988ca175bfd0e6d12ea72d74e \
+    --hash=sha256:f4fee11ec330d238b34a05c9b675f693c20415d1c5bd7d5320cc2f8a798eb9cf
     # via
+    #   -c /tmp/ray-deps/requirements_compiled_py3.12.txt
     #   google-api-core
     #   google-cloud-certificate-manager
     #   google-cloud-common
