@@ -220,17 +220,21 @@ def build_pd_openai_app(pd_serving_args: dict) -> Application:
     )
 
     if RAY_SERVE_LLM_ENABLE_DIRECT_STREAMING:
+        pd_router_target = is_kv_aware(pd_config.prefill_config) and is_kv_aware(
+            pd_config.decode_config
+        )
         # Direct streaming makes decode the ASGI ingress, so it must be built
         # with the ASGI wrapper while still receiving the prefill backend.
         decode_deployment = _build_direct_streaming_llm_deployment(
             pd_config.decode_config,
             name_prefix="Decode:",
-            bind_kwargs={"prefill_server": prefill_deployment},
+            bind_kwargs={
+                "prefill_server": prefill_deployment,
+                "pd_router_target": pd_router_target,
+            },
             deployment_cls=decode_cls,
         )
-        if is_kv_aware(pd_config.prefill_config) and is_kv_aware(
-            pd_config.decode_config
-        ):
+        if pd_router_target:
             # The router application from build_pd_router_app picks the prefill
             # and decode replicas, so decode needs no ingress request router.
             return decode_deployment._with_router_application_target()
