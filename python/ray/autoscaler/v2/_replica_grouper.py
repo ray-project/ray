@@ -1,9 +1,9 @@
 """Multi-worker replica grouping, slot assignment, and eviction unit builders.
 
-group_replicas groups provider replicas and fallback unlabeled running buckets
-by launch_request_id, returning a mapping from synthetic replica ID to provider
-replica ID, then attaches pending siblings by launch_request_id and chunks
-remaining pending nodes into planned replica slots.
+group_replicas groups provider-labeled replicas (returning a mapping from
+synthetic replica ID to provider replica ID), attaches pending siblings by
+launch_request_id, and chunks remaining pending nodes into planned replica
+slots. Running multi-worker pods without a provider replica ID stay ungrouped.
 
 assign_planned_slots fills non-head indices 1..size-1 before slot 0 and
 strips head_resources from non-zero slots so partial replicas do not advertise
@@ -13,6 +13,7 @@ group multi-worker nodes for cap enforcement and idle scale-down.
 
 from __future__ import annotations
 
+import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import (
@@ -30,6 +31,9 @@ from ray.autoscaler.v2.instance_manager.config import NodeTypeConfig
 from ray.autoscaler.v2.instance_manager.replica_view import MultiHostReplicaView
 from ray.autoscaler.v2.schema import NodeType
 from ray.core.generated.instance_manager_pb2 import Instance
+from ray.util.debug import log_once
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ray.autoscaler.v2.scheduler import SchedulingNode
@@ -220,7 +224,8 @@ def group_replicas(
             pending.append(node)
 
     # Stage 1: Provider replicas. Give each its own synthetic replica ID while
-    # keeping the runtime domain label so recycled labels do not merge replicas.
+    # keeping the runtime domain label so pinned or recycled labels do not merge
+    # replicas.
     prov_pending_batches: List[Tuple[_ReplicaBucket, List[SchedulingNode]]] = []
     for prov_id, p_nodes in sorted(by_prov.items()):
         prov_running: List[SchedulingNode] = []
@@ -249,19 +254,18 @@ def group_replicas(
         if prov_pending:
             prov_pending_batches.append((bucket, prov_pending))
 
-    # Stage 2: Fallback unlabeled running buckets grouped by launch_request_id.
-    by_lid: Dict[Optional[str], List[SchedulingNode]] = defaultdict(list)
-    for node in running_unlabeled:
-        by_lid[node.launch_request_id].append(node)
-    for lid, nodes in sorted(
-        by_lid.items(), key=lambda kv: (kv[0] is None, kv[0] or "")
+    # Stage 2: Leave running pods without provider_replica_id ungrouped so
+    # CloudInstance.replica_id is the single activation gate for whole-replica
+    # grouping of running pods.
+    if running_unlabeled and log_once(
+        f"multihost_missing_provider_replica_id:{node_type}"
     ):
-        bucket = _new_bucket(lids={lid} if lid else ())
-        for node in nodes:
-            node.replica_id = bucket.rid
-            bucket.members.append(node)
-        if any(m.im_instance_status == Instance.RAY_STOP_REQUESTED for m in nodes):
-            bucket.mark_draining()
+        logger.warning(
+            "Node type %s has %d running multi-worker pod(s) without a provider "
+            "replica ID; skipping whole-replica grouping.",
+            node_type,
+            len(running_unlabeled),
+        )
 
     full_running = [
         m
@@ -269,6 +273,9 @@ def group_replicas(
         if len(running := [m for m in bucket.members if m.is_running]) >= size
         for m in running
     ]
+    unlabeled_running = [m for m in running_unlabeled if m.is_running]
+    if len(unlabeled_running) >= size:
+        full_running.extend(unlabeled_running)
     suppressed = _suppressed_keys(full_running, dom_key, wid_key)
 
     def _assign_to_bucket(bucket: _ReplicaBucket, nodes: List[SchedulingNode]) -> None:

@@ -1,6 +1,6 @@
 import os
 import sys
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from unittest.mock import patch
 
 import pytest
@@ -655,6 +655,8 @@ def test_pending_domain_cache_collapses_unpinned_and_preserves_pinned():
         )
         for i in range(3)
     ]
+    for i, node in enumerate(nodes):
+        node.replica_id = f"{_PENDING_DOMAIN_PREFIX}tpu:{i}"
     cache = NodeStateCache(
         ResourceRequestSource.PENDING_DEMAND, frozenset({pinned_dom})
     )
@@ -679,7 +681,12 @@ def test_domainless_stop_requested_drains_booting_sibling():
     res = {"CPU": 4, "GPU": 4}
     configs = node_cfg("mw", res, workers_per_replica=2, max_workers=2)
     stopping = worker(
-        "mw", "r0", res, status=Instance.RAY_STOP_REQUESTED, launch_id="L1"
+        "mw",
+        "r0",
+        res,
+        status=Instance.RAY_STOP_REQUESTED,
+        replica_id="rep-0",
+        launch_id="L1",
     )
     booting = im_worker("mw", "b1", launch_id="L1")
     assert_schedule(
@@ -1707,6 +1714,97 @@ def test_single_host_replica_runtime_label_visibility(
         requests=[demand],
         idle_timeout_s=idle_timeout_s,
         infeasible_requests=infeasible,
+    )
+
+
+def test_unlabeled_running_pods_without_provider_replica_id_stay_ungrouped():
+    """After a head restart on clusters without provider replica IDs, running
+    multi-worker pods with no launch_request_id must stay ungrouped (emitting a
+    one-time warning per node type) instead of collapsing into one bucket."""
+    nt = "tpu_unlabeled_post_restart"
+    busy = slice_workers(nt, "busy", "slice-a", used={"TPU": 4})
+    idle = slice_workers(nt, "idle", "slice-b", idle_ms=120_000)
+    idle_ids = [f"idle-{i}" for i in range(4)]
+
+    with patch("ray.autoscaler.v2._replica_grouper.logger.warning") as mock_warn:
+        # (a) Idle sibling slice scales down even while another slice is busy at min=4.
+        assert_schedule(
+            tpu_cfg(nt, min_workers=4, max_workers=8),
+            busy + idle,
+            idle_timeout_s=60.0,
+            terminate=idle_ids,
+            cause=TerminationRequest.Cause.IDLE,
+        )
+        # (b) Shrinking max_workers from 8 to 4 terminates only the 4 idle nodes.
+        assert_schedule(
+            tpu_cfg(nt, max_workers=4),
+            busy + idle,
+            terminate=idle_ids,
+            cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+        )
+    assert mock_warn.call_count == 1
+    msg = mock_warn.call_args.args[0] % mock_warn.call_args.args[1:]
+    assert nt in msg and "without a provider replica ID" in msg
+
+    # (c) One RAY_STOP_REQUESTED host neither drains nor blocks the sibling slice.
+    stopping = worker(
+        nt,
+        "a-0",
+        TPU_8CPU,
+        slice_name="slice-a",
+        worker_id=0,
+        status=Instance.RAY_STOP_REQUESTED,
+    )
+    rest_a = slice_workers(nt, "a", "slice-a", worker_ids=(1, 2, 3), idle_ms=120_000)
+    healthy_b = slice_workers(nt, "b", "slice-b", idle_ms=120_000)
+    assert_schedule(
+        tpu_cfg(nt, max_workers=8),
+        [stopping, *rest_a, *healthy_b],
+        requests=[
+            req(TPU_8CPU, 4, label_selectors=[[(SLICE_LABEL, OP_IN, ["slice-b"])]])
+        ],
+        idle_timeout_s=60.0,
+        terminate=["a-1", "a-2", "a-3"],
+        infeasible_requests=0,
+    )
+
+
+def test_pending_node_cache_handles_non_string_label_values():
+    """Direct NodeTypeConfig callers with non-string label values do not fail in
+    NodeStateCache for either replica or non-replica pending nodes."""
+    tpu_labels: Dict[str, Any] = {"tier": 1}
+    cpu_labels: Dict[str, Any] = {"tier": 2}
+    configs = {
+        **tpu_cfg("tpu", max_workers=8, labels=tpu_labels),
+        "cpu": NodeTypeConfig(
+            name="cpu",
+            min_worker_nodes=0,
+            max_worker_nodes=4,
+            resources={"CPU": 4},
+            labels=cpu_labels,
+        ),
+    }
+    instances = im_workers("tpu", "tp", 8) + im_workers("cpu", "cp", 2)
+    assert_schedule(
+        configs,
+        instances,
+        requests=[req(TPU_8CPU), req({"CPU": 4})],
+        infeasible_requests=0,
+    )
+    # Also cover debug logging when positive global headroom cannot fit a full replica.
+    with patch.object(logger, "debug") as mock_debug:
+        assert_schedule(
+            tpu_cfg("tpu", max_workers=8),
+            (),
+            requests=[req(TPU_8CPU, 4)],
+            max_nodes=2,
+            launch={},
+            infeasible_requests=4,
+        )
+    assert any(
+        "below workers_per_replica"
+        in (c.args[0] % c.args[1:] if len(c.args) > 1 else c.args[0])
+        for c in mock_debug.call_args_list
     )
 
 

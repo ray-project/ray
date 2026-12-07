@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from typing import (
     Callable,
     Collection,
@@ -248,6 +249,26 @@ def _can_fit_any_request(
     return False
 
 
+@lru_cache(maxsize=4096)
+def _collapse_pending_labels(
+    raw_labels: FrozenSet[Tuple[str, object]],
+    pinned_pending_domains: FrozenSet[str],
+) -> FrozenSet[Tuple[str, object]]:
+    """Collapse unpinned synthetic pending domains so identical replicas share a key."""
+    prefix = _PENDING_DOMAIN_PREFIX
+    return frozenset(
+        (
+            k,
+            prefix
+            if isinstance(v, str)
+            and v.startswith(prefix)
+            and v not in pinned_pending_domains
+            else v,
+        )
+        for k, v in raw_labels
+    )
+
+
 class NodeStateCache:
     """Caches the scheduling states of nodes to avoid redundant try_schedule calls
     for identical nodes.
@@ -286,17 +307,11 @@ class NodeStateCache:
             return False
 
         avail_res = node.get_available_resources(self.source)
-        # Collapse unpinned synthetic pending domains so identical pending
-        # replicas share one cache key.
-        labels_key = frozenset(
-            (
-                k,
-                _PENDING_DOMAIN_PREFIX
-                if v.startswith(_PENDING_DOMAIN_PREFIX)
-                and v not in self.pinned_pending_domains
-                else v,
-            )
-            for k, v in node.labels.items()
+        raw_labels = frozenset(node.labels.items())
+        labels_key = (
+            raw_labels
+            if node.replica_id is None
+            else _collapse_pending_labels(raw_labels, self.pinned_pending_domains)
         )
         state_key = (
             node.node_type,
@@ -2544,6 +2559,16 @@ class ResourceDemandScheduler(IResourceScheduler):
                 num_committed=num_committed,
             )
             if best_node is None:
+                rem_headroom = None if headroom is None else headroom - launched_count
+                if rem_headroom is not None and any(
+                    0 < rem_headroom < replica_sizes.get(nt, 1) <= avail
+                    for nt, avail in node_type_available.items()
+                ):
+                    logger.debug(
+                        "Remaining global node headroom (%d) is below "
+                        "workers_per_replica; cannot launch a whole replica.",
+                        rem_headroom,
+                    )
                 break
 
             picked_committed = num_committed > 0 and (
@@ -2662,13 +2687,17 @@ class ResourceDemandScheduler(IResourceScheduler):
         results: List[_ScheduleResult] = []
         preferred: Collection[int] = preferred_node_ids or ()
 
-        pinned_pending_domains = frozenset(
-            v
-            for r in requests_by_key.values()
-            for s in r.label_selectors
-            for c in s.label_constraints
-            for v in c.label_values
-            if v.startswith(_PENDING_DOMAIN_PREFIX)
+        pinned_pending_domains = (
+            frozenset(
+                v
+                for r in requests_by_key.values()
+                for s in r.label_selectors
+                for c in s.label_constraints
+                for v in c.label_values
+                if v.startswith(_PENDING_DOMAIN_PREFIX)
+            )
+            if any(n.replica_id is not None for n in nodes)
+            else frozenset()
         )
         node_cache = NodeStateCache(resource_request_source, pinned_pending_domains)
         candidates = [
@@ -3103,7 +3132,8 @@ class ResourceDemandScheduler(IResourceScheduler):
         units: List[List[SchedulingNode]] = [
             [n]
             for n in nodes
-            if n.node_type not in replica_sizes and id(n) in expired_ids
+            if (n.node_type not in replica_sizes or n.replica_id is None)
+            and id(n) in expired_ids
         ]
         for node_type in replica_sizes:
             units.extend(

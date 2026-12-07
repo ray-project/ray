@@ -4150,9 +4150,10 @@ class TestReconcilerMultiHost:
         )
 
     def test_multitick_unlabeled_multihost_reconcile_seam_active_to_idle(self):
-        """Multi-tick Reconciler.reconcile + ResourceDemandScheduler seam: an active
-        launch_request_id peer protects its sibling while an idle peer scales down,
-        and excess demand launches one whole 2-host replica through the provider."""
+        """Multi-tick Reconciler.reconcile + ResourceDemandScheduler seam: running
+        pods without provider replica IDs stay ungrouped (even when sharing a
+        launch_request_id), scaling down idle nodes individually while keeping
+        busy nodes up and aligning backfill demand through the reconciler."""
         worker_keys = ("b0", "b1", "i0", "i1")
         tpu_res = {"CPU": 4.0, "TPU": 4.0}
         cloud = _clouds(
@@ -4220,30 +4221,31 @@ class TestReconcilerMultiHost:
         )
         assert {k: env.insts()[k].status for k in worker_keys} == {
             "b0": S_RUN,
-            "b1": S_RUN,
+            "b1": S_STOP_REQ,
             "i0": S_STOP_REQ,
             "i1": S_STOP_REQ,
         }
         provider.launch_many.assert_not_called()
 
         remaining_cloud = {
-            cid: ci for cid, ci in cloud.items() if cid not in {"pod-i0", "pod-i1"}
+            cid: ci
+            for cid, ci in cloud.items()
+            if cid not in {"pod-b1", "pod-i0", "pod-i1"}
         }
         _tick(
             _crs(
                 head_node,
                 _worker_node("b0"),
-                _worker_node("b1"),
                 pending=[_pending({"TPU": 4}, 3)],
             ),
             remaining_cloud,
         )
-        assert {env.insts()["i0"].status, env.insts()["i1"].status} == {S_TERM}
-        assert _count(env.store, S_REQ, "tpu") == 2
+        assert {env.insts()[k].status for k in ("b1", "i0", "i1")} == {S_TERM}
+        assert _count(env.store, S_REQ, "tpu") == 1
         provider.launch_many.assert_called_once()
         assert (
             sum(shape["tpu"] for shape in provider.launch_many.call_args[0][0].values())
-            == 2
+            == 1
         )
 
     def test_extra_cloud_instance_adoption_counts_labeled_multihost_replicas(self):
@@ -4711,6 +4713,48 @@ class TestReconcilerMultiHost:
             "tpu7x-ds": 2,
             "v6e-4": 1,
         }
+
+    def test_reconcile_torn_down_requested_rows_launch_replacement_on_tick_one(self):
+        """When one ALLOCATED host hits ALLOCATION_TIMEOUT mid-tick while its 3
+        REQUESTED siblings remain, Reconciler.reconcile() drops the torn REQUESTED
+        rows via replica_view.torn_down_lids and launches the replacement replica
+        into REQUESTED on tick 1 at a 1-replica cap."""
+        provider = _noop_provider()
+        head_node = _node("head", "c-head", nt="")
+        env = self._env(
+            "reconcile_torn_down_lids",
+            [
+                _head("head", "head", "c-head", _nid_hex("head")),
+                _inst(
+                    "td-0", S_ALLOC, cid="c-td-0", lid="lid-td", times=[(S_ALLOC, 1)]
+                ),
+                *_reqs("td-req-", 3, "lid-td"),
+            ],
+            extra_nts={
+                "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                "tpu": _nt_cfg("tpu", 4, 4, res={"CPU": 4, "TPU": 4}),
+            },
+            subs=[CloudInstanceUpdater(provider)],
+        )
+        self.run_tick(
+            env.im,
+            env.cfg,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=provider,
+            ray_state=_crs(head_node, pending=[_pending({"TPU": 4}, 1)]),
+            cloud_instances=_clouds([("c-td-0", None)], head=("c-head", "head")),
+        )
+        insts = env.insts()
+        assert insts["td-0"].status == Instance.TERMINATING
+        assert all(insts[f"td-req-{i}"].status == S_ALLOC_FAIL for i in range(3))
+        replacement = [
+            i
+            for i in insts.values()
+            if i.instance_type == "tpu"
+            and i.status == S_REQ
+            and i.launch_request_id != "lid-td"
+        ]
+        assert len(replacement) == 4
 
 
 if __name__ == "__main__":
