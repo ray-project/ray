@@ -228,6 +228,7 @@ def _plan_join_shuffle_v2(
         right_columns_suffix=logical_op.right_columns_suffix,
         left_condition_key_col_names=logical_op.left_condition_key_columns,
         right_condition_key_col_names=logical_op.right_condition_key_columns,
+        condition=logical_op.condition,
         left_schema=logical_op.input_dependencies[0].infer_schema(),
         right_schema=logical_op.input_dependencies[1].infer_schema(),
     )
@@ -249,34 +250,12 @@ def _plan_join_shuffle_v2(
     )
 
 
-def _unsupported_join_condition_error(logical_op: Join) -> Exception:
-    """``ExtractEquiJoinKeys`` turns the equality conjuncts of a join
-    ``condition`` into condition keys; a condition still on the operator at
-    planning time is either unresolvable (unknown input schemas) or a residual
-    nothing can execute yet."""
-    if logical_op.resolve_condition() is None:
-        return ValueError(
-            "Cannot resolve the columns of the join `condition` "
-            f"{logical_op.condition} because the schema of at least one join "
-            "input could not be inferred. Pass the equality keys through "
-            "`on`/`right_on` instead."
-        )
-    return NotImplementedError(
-        "Only equalities between a column of the left input and a column of "
-        "the right input are supported in a join `condition`; the remainder "
-        f"{logical_op.condition} is not. Apply it with `filter()` after the "
-        "join instead."
-    )
-
-
 def plan_join_op(
     logical_op: Join,
     physical_children: List[PhysicalOperator],
     data_context: DataContext,
 ) -> PhysicalOperator:
     assert len(physical_children) == 2
-    if logical_op.condition is not None:
-        raise _unsupported_join_condition_error(logical_op)
     if data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:
         return _plan_join_shuffle_v2(logical_op, physical_children, data_context)
     return JoinOperator(
@@ -288,6 +267,7 @@ def plan_join_op(
         right_key_columns=logical_op.right_key_columns,
         left_condition_key_columns=logical_op.left_condition_key_columns,
         right_condition_key_columns=logical_op.right_condition_key_columns,
+        condition=logical_op.condition,
         left_columns_suffix=logical_op.left_columns_suffix,
         right_columns_suffix=logical_op.right_columns_suffix,
         num_partitions=logical_op.num_outputs,
