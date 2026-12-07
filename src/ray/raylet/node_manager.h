@@ -315,8 +315,9 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
     /// The copy is not in the store, so a later pull of the object can still
     /// bring it here as a move.
     kNotInStore,
-    /// The owner is missing or dead, or the object is being freed, so the object
-    /// must not be pinned and no later pull will bring it here.
+    /// The owner is missing or dead, the object is being freed, or the copy here
+    /// holds an error, so the object must not be pinned and no later pull will bring
+    /// it here.
     kNotPinnable,
   };
 
@@ -386,6 +387,7 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
 
   FRIEND_TEST(NodeManagerStaticTest, TestHandleReportWorkerBacklog);
   FRIEND_TEST(NodeManagerTest, TestHandleMovedActorCallArgs);
+  FRIEND_TEST(NodeManagerTest, TestHandleMovedActorCallArgsSkipsErrorObject);
   FRIEND_TEST(NodeManagerTest, TestPinAndReportMovedObject);
 
   /// Handle an accepted client connection.
@@ -1031,8 +1033,8 @@ class NodeManager : public rpc::NodeManagerServiceHandler,
 
   /// Moved objects pinned here as the new primary copy, and moved objects that were
   /// not pinned because no later pull will bring them here: the owner is missing or
-  /// dead, or the object is pending deletion. A copy that left the store before its
-  /// pin is pulled again and counted when it lands.
+  /// dead, the object is pending deletion, or the copy holds an error. A copy that
+  /// left the store before its pin is pulled again and counted when it lands.
   uint64_t num_moved_objects_pinned_ = 0;
   uint64_t num_moved_objects_pin_failed_ = 0;
 

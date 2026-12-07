@@ -2856,6 +2856,13 @@ NodeManager::MovedObjectPinResult NodeManager::PinAndReportMovedObject(
     RAY_LOG(DEBUG).WithField(object_id) << "Moved object is not in the object store";
     return MovedObjectPinResult::kNotInStore;
   }
+  // An error value, such as the one a timed-out fetch of a lost object leaves here,
+  // has no data to move.
+  if (results[0]->IsException()) {
+    RAY_LOG(DEBUG).WithField(object_id) << "Not pinning moved object that holds an error";
+    num_moved_objects_pin_failed_++;
+    return MovedObjectPinResult::kNotPinnable;
+  }
   local_object_manager_.PinObjectsAndWaitForFree(
       object_ids, std::move(results), owner_address, /*generator_id=*/ObjectID::Nil());
   object_directory_.ReportObjectPrimaryMoved(object_id, self_node_id_, owner_address);

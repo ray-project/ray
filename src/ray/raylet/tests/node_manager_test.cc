@@ -1052,6 +1052,35 @@ TEST_F(NodeManagerTest, TestHandleMovedActorCallArgs) {
   EXPECT_EQ(fake_object_manager_->GetMovePullRequester(remote), consumer);
 }
 
+/// A local copy that holds an error, such as the one a timed-out fetch of a lost
+/// object leaves behind, is neither pinned nor recorded, even though the owner
+/// address from the task's arg is valid.
+TEST_F(NodeManagerTest, TestHandleMovedActorCallArgsSkipsErrorObject) {
+  const rpc::Address owner_addr = MakeOwnerAddress();
+  const WorkerID consumer = WorkerID::FromRandom();
+  const ObjectID lost = ObjectID::FromRandom();
+  const std::string meta = std::to_string(static_cast<int>(rpc::ErrorType::OBJECT_LOST));
+  RAY_UNUSED(fake_store_client_->TryCreateImmediately(
+      lost,
+      rpc::Address(),
+      0,
+      reinterpret_cast<const uint8_t *>(meta.data()),
+      meta.size(),
+      nullptr,
+      plasma::flatbuf::ObjectSource::ErrorStoredByRaylet,
+      0));
+  RAY_UNUSED(lease_dependency_manager_->HandleObjectLocal(lost));
+
+  rpc::ObjectReference ref;
+  ref.set_object_id(lost.Binary());
+  *ref.mutable_owner_address() = owner_addr;
+  node_manager_->HandleMovedActorCallArgs(consumer, {ref}, {true});
+
+  EXPECT_TRUE(local_object_manager_->pinned_objects.empty());
+  EXPECT_TRUE(fake_object_directory_->primary_moved_objects.empty());
+  EXPECT_FALSE(fake_object_manager_->IsMovePull(lost));
+}
+
 TEST_F(NodeManagerTest, TestConsumeSyncMessages) {
   // Create and wrap a mock resource view sync message.
   syncer::ResourceViewSyncMessage payload;
