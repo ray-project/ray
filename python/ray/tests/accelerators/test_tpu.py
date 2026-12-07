@@ -1441,6 +1441,12 @@ def test_base_accelerator_manager_hooks_are_none():
         )
         is None
     )
+    assert (
+        AcceleratorManager.get_node_group_replica_metadata(
+            {"GPU": 8}, {}, {}, group_name="gpu-group"
+        )
+        is None
+    )
     assert tpu.GKE_TPU_SLICE_TOPOLOGY_ANNOTATION == (
         "cloud.google.com/gke-tpu-slice-topology"
     )
@@ -1518,6 +1524,15 @@ def test_static_tpu_labels_match_runtime_defaults(
         resources, selector, annotations
     )
     assert static_additional == runtime_head_resources
+
+    replica_meta = TPUAcceleratorManager.get_node_group_replica_metadata(
+        {**resources, **static_additional}, selector, annotations or {}
+    )
+    assert replica_meta == {
+        "domain_label_key": "ray.io/tpu-slice-name",
+        "worker_index_label_key": "ray.io/tpu-worker-id",
+        "head_resources": list(runtime_head_resources),
+    }
 
 
 @pytest.mark.parametrize(
@@ -1956,6 +1971,42 @@ def test_query_local_tpu_chip_coordinates_raises(
     monkeypatch.setitem(sys.modules, "jax", jax_module)
     with pytest.raises(RuntimeError, match=match):
         tpu._query_local_tpu_chip_coordinates(num_hosts=4)
+
+
+def test_get_node_group_replica_metadata_non_tpu_and_default_head():
+    selector = {
+        "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+        "cloud.google.com/gke-tpu-topology": "4x4",
+    }
+    assert (
+        TPUAcceleratorManager.get_node_group_replica_metadata({"CPU": 4}, selector, {})
+        is None
+    )
+    assert TPUAcceleratorManager.get_node_group_replica_metadata(
+        {"TPU": 4}, selector, {}
+    ) == {
+        "domain_label_key": "ray.io/tpu-slice-name",
+        "worker_index_label_key": "ray.io/tpu-worker-id",
+        "head_resources": ["TPU-v6e-16-head"],
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_head",
+    [0, -1, True, False, "1", float("nan"), float("inf"), None],
+)
+def test_get_node_group_replica_metadata_edge_cases(bad_head):
+    selector = {
+        "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+        "cloud.google.com/gke-tpu-topology": "4x4",
+    }
+    assert TPUAcceleratorManager.get_node_group_replica_metadata(
+        {"TPU": 4, "TPU-v6e-16-head": bad_head}, selector, {}
+    ) == {
+        "domain_label_key": "ray.io/tpu-slice-name",
+        "worker_index_label_key": "ray.io/tpu-worker-id",
+        "head_resources": [],
+    }
 
 
 if __name__ == "__main__":
