@@ -103,16 +103,15 @@ class ArrowFileScanner(
     def push_filters(
         self, predicate: "Expr"
     ) -> Tuple["ArrowFileScanner", Optional["Expr"]]:
-        """Push physical-column conjuncts down and retain synthesized filters.
+        """Push the conjuncts the reader can evaluate and return the rest.
 
         ANDs accepted conjuncts with any existing predicate. The Ray ``Expr`` is
         retained as the source of truth so the reader can introspect filter
         columns; conversion to a PyArrow expression happens at the
         scanner-kwargs boundary in :class:`FileReader`.
 
-        This method handles data-column predicates only. Partition predicates
-        should be pushed via :meth:`prune_partitions` instead; the optimizer
-        is responsible for splitting them before calling either method.
+        The optimizer sends conjuncts over partition columns alone to
+        :meth:`prune_partitions`, and the data and mixed ones here.
         Predicates referencing enabled synthesized columns must run after the
         reader computes them, and so must those referencing partition columns
         unless :attr:`reader_filters_partition_columns` is set. Only top-level
