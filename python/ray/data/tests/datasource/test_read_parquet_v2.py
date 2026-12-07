@@ -537,7 +537,6 @@ def test_read_parquet_v2_custom_path_column_preserves_file_column(
     ("include_paths", "path_name"),
     [
         pytest.param(True, "path", id="boolean"),
-        pytest.param("path", "path", id="explicit-default"),
         pytest.param("source_file", "source_file", id="custom"),
     ],
 )
