@@ -9,7 +9,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, Union
 
-from ray._common.utils import env_bool, env_float, env_integer
+from ray._common.utils import env_bool, env_float, env_integer, env_tuple
 from ray._private.worker import global_worker
 from ray.data._internal.logging import update_dataset_logger_for_worker
 from ray.data.checkpoint import CheckpointBackend, CheckpointConfig
@@ -160,7 +160,7 @@ DEFAULT_SHUFFLE_INPUT_BATCH_BYTES = env_integer(
 
 
 def _deduce_default_enable_disk_shuffle() -> bool:
-    legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", False)
+    legacy = env_bool("RAY_DATA_ENABLE_EXTERNAL_SHUFFLE", True)
     if "RAY_DATA_ENABLE_EXTERNAL_SHUFFLE" in os.environ:
         logger.warning(
             "RAY_DATA_ENABLE_EXTERNAL_SHUFFLE is deprecated, please use "
@@ -278,22 +278,30 @@ DEFAULT_WRITE_FILE_RETRY_ON_ERRORS = (
     "AWS Error UNKNOWN (HTTP status 503)",
 )
 
-DEFAULT_RETRIED_IO_ERRORS = (
-    "AWS Error INTERNAL_FAILURE",
-    "AWS Error NETWORK_CONNECTION",
-    "AWS Error SLOW_DOWN",
-    "AWS Error UNKNOWN (HTTP status 503)",
-    "AWS Error SERVICE_UNAVAILABLE",
-    # PyArrow's S3FileSystem surfaces a transient credential-lookup failure
-    # (e.g. an empty IMDS response under load) as ACCESS_DENIED on the
-    # bucket-existence check that `create_dir` runs before a write, e.g.
-    # "AWS Error ACCESS_DENIED during HeadBucket operation" (DATA-3602).
-    # Deliberately not the bare "AWS Error ACCESS_DENIED": a genuine per-object
-    # denial (HeadObject) on a read must still fail fast so the credentials hint
-    # in `_handle_read_os_error` is shown promptly instead of after ~3 minutes
-    # of retries.
-    "AWS Error ACCESS_DENIED during HeadBucket operation",
+DEFAULT_RETRIED_IO_ERRORS = env_tuple(
+    "RAY_DATA_RETRIED_IO_ERRORS",
+    (
+        "AWS Error INTERNAL_FAILURE",
+        "AWS Error NETWORK_CONNECTION",
+        "AWS Error SLOW_DOWN",
+        "AWS Error UNKNOWN (HTTP status 429)",
+        "AWS Error UNKNOWN (HTTP status 503)",
+        "AWS Error SERVICE_UNAVAILABLE",
+        # PyArrow's S3FileSystem surfaces a transient credential-lookup failure
+        # (e.g. an empty IMDS response under load) as ACCESS_DENIED on the
+        # bucket-existence check that `create_dir` runs before a write, e.g.
+        # "AWS Error ACCESS_DENIED during HeadBucket operation" (DATA-3602).
+        # Deliberately not the bare "AWS Error ACCESS_DENIED": a genuine per-object
+        # denial (HeadObject) on a read must still fail fast so the credentials hint
+        # in `_handle_read_os_error` is shown promptly instead of after ~3 minutes
+        # of retries.
+        "AWS Error ACCESS_DENIED during HeadBucket operation",
+    ),
 )
+
+# Maximum total attempts (first try + retries) for the shared Ray Data IO retry
+# wrappers (filesystem operations, stream reads, per-file writes).
+DEFAULT_IO_RETRY_MAX_ATTEMPTS = env_integer("RAY_DATA_IO_RETRY_MAX_ATTEMPTS", 10)
 
 DEFAULT_ICEBERG_WRITE_FILE_MAX_ATTEMPTS = env_integer(
     "RAY_DATA_ICEBERG_WRITE_FILE_MAX_ATTEMPTS", 10
@@ -412,6 +420,7 @@ DEFAULT_WAIT_FOR_MIN_ACTORS_S = env_integer(
     "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", -1
 )
 
+
 DEFAULT_ACTOR_MAX_TASKS_IN_FLIGHT_TO_MAX_CONCURRENCY_FACTOR = env_integer(
     "RAY_DATA_ACTOR_DEFAULT_MAX_TASKS_IN_FLIGHT_TO_MAX_CONCURRENCY_FACTOR", 2
 )
@@ -433,6 +442,10 @@ DEFAULT_ISOLATE_READ_WORKERS = env_bool("RAY_DATA_ISOLATE_READ_WORKERS", False)
 
 DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED = env_bool(
     "RAY_DATA_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED", False
+)
+
+DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED = env_bool(
+    "RAY_DATA_READ_TASK_MEMORY_ESTIMATE_ENABLED", True
 )
 
 DEFAULT_MIN_HASH_SHUFFLE_AGGREGATOR_WAIT_TIME_IN_S = env_integer(
@@ -737,12 +750,14 @@ class DataContext:
             instead.
         read_op_min_num_blocks: Minimum number of read output blocks for a dataset.
         use_datasource_v2: When True, ``ray.data.read_parquet()``,
-            ``ray.data.read_orc()``, ``ray.data.read_mcap()`` and
-            ``ray.data.read_text()`` route through the DataSourceV2 pipeline.
+            ``ray.data.read_orc()``, ``ray.data.read_mcap()``, ``ray.data.read_csv()``,
+            ``ray.data.read_text()``, ``ray.data.read_json()`` and
+            ``ray.data.read_webdataset()`` route through the DataSourceV2 pipeline.
             Defaults to True; override with ``RAY_DATA_USE_DATASOURCE_V2``
             (``0`` for V1, ``1`` for V2).
-        small_shuffle_chunk_size: Target uncompressed size in bytes of the row-group
-            runs that ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
+        small_shuffle_chunk_size: Target size in bytes, as estimated once decoded
+            to Arrow, of the row-group runs that
+            ``FileShuffleConfig(small_chunks_shuffle=True)`` shuffles.
             Contiguous row groups are coalesced up to this size; a single row group
             larger than it is shuffled on its own.
         enable_tensor_extension_casting: Whether to automatically cast NumPy ndarray
@@ -897,7 +912,11 @@ class DataContext:
         s3_try_create_dir: If ``True``, try to create directories on S3 when a write
             call is made with a S3 URI.
         wait_for_min_actors_s: The default time to wait for minimum requested
-            actors to start before raising a timeout, in seconds.
+            actors to start before raising a timeout, in seconds. When unset
+            (<= 0) and the actor-only backend is enabled, the wait budget is
+            derived from the number of actors being waited on (see
+            ``wait_for_min_actors_budget_s`` in the experimental actor-pool
+            operator) and the wait also aborts early when actor startup stalls.
         max_tasks_in_flight_per_actor: Max number of tasks that could be submitted
             for execution to individual actor at the same time. Note that only up to
             `max_concurrency` number of these tasks will be executing concurrently
@@ -908,7 +927,17 @@ class DataContext:
         retried_io_errors: A list of patterns to match against error messages that should
             trigger a retry when reading or writing files. Each pattern is first checked
             as a substring, then as a regex. This is useful for handling
-            transient errors when reading from remote storage systems.
+            transient errors when reading from remote storage systems. The default
+            can be replaced by ``RAY_DATA_RETRIED_IO_ERRORS``, a JSON array of
+            strings read at module import. An empty array clears this list;
+            connector-specific retry patterns may still apply.
+        io_retry_max_attempts: Maximum number of total attempts (the first try plus
+            retries) for Ray Data's shared IO retry wrappers and Parquet reads.
+            Defaults to the ``RAY_DATA_IO_RETRY_MAX_ATTEMPTS`` environment variable,
+            or 10 if unset. Must be at least 1. Set this before creating a Dataset;
+            existing filesystem wrappers retain their configured retry budget.
+            Explicit retry counts and independent datasource or datasink retry
+            settings take precedence over this value.
         lance_config: Configuration for Lance datasource and datasink operations
             including retry settings for read and write operations. See
             :class:`LanceConfig` for details.
@@ -945,7 +974,9 @@ class DataContext:
             ``repartition()`` with keys or shuffle, aggregations, and joins under
             the ``SHUFFLE_V2`` strategy use the disk-based (file-transport)
             shuffle instead of the object store. Defaults to the ``RAY_DATA_ENABLE_DISK_SHUFFLE``
-            environment variable (``False`` when unset). Deprecated
+            environment variable (``True`` when unset). Set it to ``False``, or
+            ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``, to shuffle through the object
+            store instead. Deprecated
             aliases: ``use_external_hash_shuffle`` and the
             ``RAY_DATA_ENABLE_EXTERNAL_SHUFFLE`` environment variable.
         enable_aggregate_shuffle_elimination: Whether a group-by skips its shuffle
@@ -1054,6 +1085,10 @@ class DataContext:
             otherwise, the system launches map tasks and actors with no logical
             ``memory``. Enabling this flag can avoid OOMs when you specify ``memory``
             for some APIs but not others. Defaults to ``False``.
+        read_task_memory_estimate_enabled: If ``True``, a DataSource V2 read task
+            whose input carries a memory estimate, such as a Parquet read's
+            estimated decode peak, requests it as its logical ``memory``, unless
+            you specified ``memory`` for the read. Defaults to ``True``.
         enable_ray_data_reconstruction: Whether Ray Data reconstructs lost objects
             itself rather than relying on Ray Core lineage reconstruction.
             This parameter should only be set using the job config. Explicitly setting
@@ -1190,6 +1225,12 @@ class DataContext:
     min_parallelism: int = DEFAULT_MIN_PARALLELISM
     read_op_min_num_blocks: int = DEFAULT_READ_OP_MIN_NUM_BLOCKS
     use_datasource_v2: bool = DEFAULT_USE_DATASOURCE_V2
+    # Temporary: routes ``read_delta()`` through DataSourceV2 while the Delta
+    # reader lands. Deleted when V2 becomes the default for Delta.
+    _use_delta_datasource_v2: bool = False
+    # Temporary: routes ``read_iceberg()`` through DataSourceV2. Deleted in
+    # Iceberg DSv2 [7/15], which makes V2 the default.
+    _use_iceberg_datasource_v2: bool = False
     small_shuffle_chunk_size: int = DEFAULT_SMALL_SHUFFLE_CHUNK_SIZE
     enable_tensor_extension_casting: bool = DEFAULT_ENABLE_TENSOR_EXTENSION_CASTING
     arrow_fixed_shape_tensor_format: "FixedShapeTensorFormat" = field(
@@ -1249,6 +1290,7 @@ class DataContext:
     retried_io_errors: List[str] = field(
         default_factory=lambda: list(DEFAULT_RETRIED_IO_ERRORS)
     )
+    io_retry_max_attempts: int = DEFAULT_IO_RETRY_MAX_ATTEMPTS
     lance_config: LanceConfig = field(default_factory=LanceConfig)
     iceberg_config: IcebergConfig = field(default_factory=IcebergConfig)
     delta_config: DeltaConfig = field(default_factory=DeltaConfig)
@@ -1292,6 +1334,10 @@ class DataContext:
 
     _checkpoint_config: Optional[CheckpointConfig] = None
 
+    # Per-dataset override of ``RAY_DATA_ACTOR_ONLY_BACKEND``; ``None`` defers to
+    # the env var. Scoped to one dataset so concurrent executors are unaffected.
+    _actor_only_backend_override: Optional[bool] = None
+
     custom_execution_callback_classes: List[Type["ExecutionCallback"]] = field(
         default_factory=list
     )
@@ -1299,6 +1345,8 @@ class DataContext:
     default_map_logical_memory_enabled: bool = (
         DEFAULT_DEFAULT_MAP_LOGICAL_MEMORY_ENABLED
     )
+
+    read_task_memory_estimate_enabled: bool = DEFAULT_READ_TASK_MEMORY_ESTIMATE_ENABLED
 
     _enable_ray_data_reconstruction: Optional[bool] = None
 
@@ -1310,6 +1358,11 @@ class DataContext:
     ] = DEFAULT_OBJECT_STORE_MEMORY_PRESSURE_FRACTION
 
     def __post_init__(self):
+        if self.io_retry_max_attempts < 1:
+            raise ValueError(
+                "`io_retry_max_attempts` must be at least 1, got "
+                f"{self.io_retry_max_attempts}."
+            )
         # The additonal ray remote args that should be added to
         # the task-pool-based data tasks.
         self._task_pool_data_task_remote_args: Dict[str, Any] = {}
@@ -1332,6 +1385,12 @@ class DataContext:
         self._max_num_blocks_in_streaming_gen_buffer = (
             DEFAULT_MAX_NUM_BLOCKS_IN_STREAMING_GEN_BUFFER
         )
+
+        # When True, map actor tasks yield block + metadata as one grouped
+        # streaming-generator tuple (``_num_objects_per_yield=2``). Set by the
+        # actor pool operator on the driver and propagated to workers via the
+        # serialized DataContext ref.
+        self._use_grouped_streaming_generator_yields = False
 
         # Unique id of the current execution of the data pipeline.
         # This value increments only upon re-execution of the exact same pipeline.
