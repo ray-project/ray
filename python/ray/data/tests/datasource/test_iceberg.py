@@ -1,8 +1,10 @@
 import json
+import math
 import os
 import random
 import sys
 import threading
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Dict, Generator, List, Tuple, Type
@@ -31,19 +33,20 @@ from ray.data import read_iceberg
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.iceberg_datasource import (
     IcebergDatasource,
-    _estimate_inmemory_file_size,
     _get_read_task,
 )
 from ray.data._internal.datasource.parquet_datasource import (
     PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT,
 )
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
+    _estimate_inmemory_file_size,
+)
 from ray.data._internal.logical.operators import Filter, Project, Read
 from ray.data._internal.logical.optimizers import LogicalOptimizer
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
-from ray.data._internal.planner.plan_expression.expression_visitors import (
-    get_column_references,
-)
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
+from ray.data.block import BlockAccessor
 from ray.data.expressions import col
 from ray.data.tests.test_util import (
     get_operator_types as _get_operator_types,
@@ -154,22 +157,11 @@ def both_iceberg_readers(request, restore_data_context):
     return reader_v2
 
 
-def _assert_filter_placement(plan, reader_v2: bool) -> None:
-    """V1 pushes a Ray filter into the read; V2 takes none yet, so it stays above."""
-    assert (
-        _has_operator_type(plan, Filter) == reader_v2
+def _assert_filter_placement(plan) -> None:
+    """Both readers push a filter Iceberg can express into the read."""
+    assert not _has_operator_type(
+        plan, Filter
     ), f"got operators: {_get_operator_types(plan)}"
-
-
-def _skip_v2_filter_on_dropped_column(reader_v2, selected, filter_expr) -> None:
-    """V2 filters after the select, so it can't see a column the select dropped."""
-    if (
-        reader_v2
-        and selected is not None
-        and filter_expr is not None
-        and not set(get_column_references(filter_expr)) <= set(selected)
-    ):
-        pytest.skip("needs filter pushdown, which V2 Iceberg doesn't have yet")
 
 
 @pytest.fixture
@@ -345,13 +337,18 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
     poisoned = pa.table(
         {"value": [1, 2], "evil": ArrowPythonObjectArray.from_objects([Exploit()] * 2)}
     )
+    # pyiceberg reads data files with pyarrow. Mimic that by reading a real
+    # parquet file inside the scan so the pickled-object type is rebuilt during
+    # the read, where it is refused.
+    path = tmp_path / "data.parquet"
+    pq.write_table(poisoned, path)
 
     class FakeArrowScan:
         def __init__(self, **kwargs):
             pass
 
         def to_table(self, tasks):
-            return poisoned
+            return pq.read_table(path)
 
     monkeypatch.setattr(pyi_pa_io, "ArrowScan", FakeArrowScan)
 
@@ -361,19 +358,21 @@ def test_get_read_task_rejects_pickle_object_columns(monkeypatch, tmp_path):
         )
     )
 
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(
-            _get_read_task(
-                tasks=("file-1",),
-                table_io=object(),
-                table_metadata=object(),
-                row_filter=object(),
-                case_sensitive=True,
-                limit=None,
-                schema=schema,
-                read_file_tasks_sequentially=False,
-            )
+    def read():
+        return _get_read_task(
+            tasks=("file-1",),
+            table_io=object(),
+            table_metadata=object(),
+            row_filter=object(),
+            case_sensitive=True,
+            limit=None,
+            schema=schema,
+            read_file_tasks_sequentially=False,
         )
+
+    # Run the read function the way the read operator does: under the guard.
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        list(guard_iterator(read))
 
     assert not marker.exists(), "pickle.load executed attacker code"
 
@@ -957,7 +956,8 @@ def test_write_concurrency():
     assert df["col_a"].tolist() == [1, 2, 3, 4]
 
 
-def test_predicate_pushdown(both_iceberg_readers):
+@pytest.mark.usefixtures("both_iceberg_readers")
+def test_predicate_pushdown():
     """Test that predicate pushdown works correctly with Iceberg datasource."""
     # Read the table and apply filters using Ray Data expressions
     ds = ray.data.read_iceberg(
@@ -973,7 +973,7 @@ def test_predicate_pushdown(both_iceberg_readers):
     logical_plan = filtered_ds._logical_plan
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
-    _assert_filter_placement(optimized_plan, both_iceberg_readers)
+    _assert_filter_placement(optimized_plan)
 
     # Verify the results are correct
     result = filtered_ds.to_pandas()
@@ -991,7 +991,8 @@ def test_predicate_pushdown(both_iceberg_readers):
     assert rows_same(result, expected_table)
 
 
-def test_predicate_pushdown_with_initial_filter(both_iceberg_readers):
+@pytest.mark.usefixtures("both_iceberg_readers")
+def test_predicate_pushdown_with_initial_filter():
     """Test that predicate pushdown works when combined with initial row_filter."""
     # Read with an initial PyIceberg filter
     initial_filter = pyi_expr.LessThan("col_a", 50)
@@ -1011,7 +1012,7 @@ def test_predicate_pushdown_with_initial_filter(both_iceberg_readers):
     logical_plan = filtered_ds._logical_plan
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
-    _assert_filter_placement(optimized_plan, both_iceberg_readers)
+    _assert_filter_placement(optimized_plan)
 
     # Verify the results satisfy both conditions
     result = filtered_ds.to_pandas()
@@ -1105,11 +1106,11 @@ def test_projection_pushdown():
         ),
     ],
 )
+@pytest.mark.usefixtures("both_iceberg_readers")
 def test_projection_and_predicate_pushdown(
-    selected_cols, filter_expr, pyi_filter, expected_cols, both_iceberg_readers
+    selected_cols, filter_expr, pyi_filter, expected_cols
 ):
     """Test that both projection and predicate pushdown work together."""
-    _skip_v2_filter_on_dropped_column(both_iceberg_readers, selected_cols, filter_expr)
     # Read the table
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -1130,7 +1131,7 @@ def test_projection_and_predicate_pushdown(
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
     if filter_expr is not None:
-        _assert_filter_placement(optimized_plan, both_iceberg_readers)
+        _assert_filter_placement(optimized_plan)
     assert not _has_operator_type(
         optimized_plan, Project
     ), f"Projection should be pushed down, got operators: {_get_operator_types(optimized_plan)}"
@@ -1238,16 +1239,15 @@ def test_projection_and_predicate_pushdown(
         ),
     ],
 )
+@pytest.mark.usefixtures("both_iceberg_readers")
 def test_rename_select_filter_combinations(
     rename_map,
     select_cols,
     filter_expr,
     pyi_filter,
     expected_cols,
-    both_iceberg_readers,
 ):
     """Test all combinations of rename_columns, select_columns, and filter operations."""
-    _skip_v2_filter_on_dropped_column(both_iceberg_readers, select_cols, filter_expr)
     # Read the table
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -1271,7 +1271,7 @@ def test_rename_select_filter_combinations(
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
     if filter_expr is not None:
-        _assert_filter_placement(optimized_plan, both_iceberg_readers)
+        _assert_filter_placement(optimized_plan)
 
     # Pure column selection (no renames) is subsumed by the scan's column
     # pruning, so no ``Project`` remains. Renames stay as a ``Project`` of
@@ -1330,7 +1330,8 @@ def test_rename_select_filter_combinations(
     assert rows_same(result, expected_table)
 
 
-def test_predicate_pushdown_complex_expression(both_iceberg_readers):
+@pytest.mark.usefixtures("both_iceberg_readers")
+def test_predicate_pushdown_complex_expression():
     """Test predicate pushdown with complex expressions."""
     # Apply a complex filter expression
     ds = ray.data.read_iceberg(
@@ -1352,7 +1353,7 @@ def test_predicate_pushdown_complex_expression(both_iceberg_readers):
     logical_plan = filtered_ds._logical_plan
     optimized_plan = LogicalOptimizer().optimize(logical_plan)
 
-    _assert_filter_placement(optimized_plan, both_iceberg_readers)
+    _assert_filter_placement(optimized_plan)
     assert not _has_operator_type(
         optimized_plan, Project
     ), f"Projection should be pushed down, got operators: {_get_operator_types(optimized_plan)}"
@@ -1386,11 +1387,8 @@ def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
     Iceberg's expression language has no arithmetic, so ``col_a * 2 <= 100``
     has no equivalent to push. What must not happen is the predicate being
     dropped: whatever the scanner declines to take has to come back as a
-    ``Filter``, or the read returns rows the user filtered out.
-
-    Not a parity test: V1 has no residual mechanism at all, so it raises on the
-    whole query rather than filtering above the read. Pinned here so that the
-    difference is deliberate and so V1's behaviour cannot change unnoticed.
+    ``Filter``, or the read returns rows the user filtered out. V1 never receives
+    arithmetic, so both readers keep it as a ``Filter``.
     """
     ds = ray.data.read_iceberg(
         table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -1398,18 +1396,12 @@ def test_predicate_pushdown_with_untranslatable_conjunct(both_iceberg_readers):
     )
     filtered_ds = ds.filter(expr=(col("col_c") >= 3) & (col("col_a") * 2 <= 100))
 
-    if not both_iceberg_readers:
-        with pytest.raises(ValueError, match="Arithmetic operations"):
-            filtered_ds.to_pandas()
-        return
-
     result = filtered_ds.to_pandas()
 
+    # Only the arithmetic part stays above the read; ``col_c >= 3`` is pushed.
     optimized_plan = LogicalOptimizer().optimize(filtered_ds._logical_plan)
-    assert _has_operator_type(optimized_plan, Filter), (
-        "the untranslatable conjunct has to survive as a Filter, got operators: "
-        f"{_get_operator_types(optimized_plan)}"
-    )
+    (filter_op,) = [op for op in _walk(optimized_plan.dag) if isinstance(op, Filter)]
+    assert filter_op.predicate_expr.structurally_equals(col("col_a") * 2 <= 100)
 
     sql_catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
     expected = sql_catalog.load_table(f"{_DB_NAME}.{_TABLE_NAME}").scan().to_pandas()
@@ -3403,6 +3395,69 @@ def test_read_orc_data_files(both_iceberg_readers, tmp_path):
     catalog.drop_table(identifier)
 
 
+@pytest.fixture
+def nan_null_iceberg_table() -> Generator[Tuple[str, pa.Table], None, None]:
+    """Three files: NaN and null in the first, the rest plain.
+
+    The first file's ``f`` bounds are ``[0.1, 0.1]``, since Iceberg and Parquet
+    both leave NaN out of them, so a filter planned on bounds alone skips it.
+    """
+    catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    identifier = f"{_DB_NAME}.ray_nan_null"
+    if (_DB_NAME, "ray_nan_null") in catalog.list_tables(_DB_NAME):
+        catalog.drop_table(identifier)
+    table = catalog.create_table(
+        identifier,
+        schema=pyi_schema.Schema(
+            pyi_types.NestedField(
+                field_id=1, name="f", field_type=pyi_types.DoubleType(), required=False
+            ),
+            pyi_types.NestedField(
+                field_id=2, name="x", field_type=pyi_types.LongType(), required=False
+            ),
+        ),
+    )
+    arrow_schema = table.schema().as_arrow()
+    for f, x in [
+        ([0.1, float("nan")], [1, None]),
+        ([0.2, 0.3], [1, 1]),
+        ([2.0, 3.0], [2, 3]),
+    ]:
+        table.append(pa.table({"f": f, "x": x}, schema=arrow_schema))
+    yield identifier, table.scan().to_arrow()
+    catalog.drop_table(identifier)
+
+
+@pytest.fixture
+def widened_iceberg_table() -> Generator[Tuple[str, pa.Table], None, None]:
+    """Two files: ``w`` is an ``int`` in the first and a ``long`` in the second."""
+    catalog = pyi_catalog.load_catalog(**_CATALOG_KWARGS)
+    identifier = f"{_DB_NAME}.ray_widened"
+    if (_DB_NAME, "ray_widened") in catalog.list_tables(_DB_NAME):
+        catalog.drop_table(identifier)
+    table = catalog.create_table(
+        identifier,
+        schema=pyi_schema.Schema(
+            pyi_types.NestedField(
+                field_id=1, name="i", field_type=pyi_types.IntegerType(), required=False
+            ),
+            pyi_types.NestedField(
+                field_id=2, name="w", field_type=pyi_types.IntegerType(), required=False
+            ),
+        ),
+    )
+    table.append(
+        pa.table({"i": [0, None], "w": [1, None]}, schema=table.schema().as_arrow())
+    )
+    with table.update_schema() as update:
+        update.update_column("w", pyi_types.LongType())
+    table.append(
+        pa.table({"i": [1, 2], "w": [2**40, 3]}, schema=table.schema().as_arrow())
+    )
+    yield identifier, table.scan().to_arrow()
+    catalog.drop_table(identifier)
+
+
 def _walk(op):
     yield op
     for child in op.input_dependencies:
@@ -3426,19 +3481,38 @@ class TestIcebergDatasourceV2:
         )
 
     @classmethod
-    def _indexer(cls):
+    def _indexer(cls, reads_footers=False):
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_indexer import (  # noqa: E501
             IcebergFileIndexer,
         )
 
         table = cls._load_table()
-        return IcebergFileIndexer(
+        indexer = IcebergFileIndexer(
             table_metadata=table.metadata,
             io=table.io,
             scan_kwargs={},
             snapshot_id=None,
             row_filter=pyi_expr.AlwaysTrue(),
         )
+        if not reads_footers:
+            # Size files from Iceberg's metadata alone.
+            indexer._sampled_bytes_per_row = lambda *args: None
+        return indexer
+
+    @classmethod
+    def _listed_chunks(cls, columns, reads_footers=True):
+        """Each listed file's ``FileChunk``, by path."""
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+
+        return {
+            path: FileChunk.from_metadata(metadata)
+            for manifest in cls._indexer(reads_footers=reads_footers).list_files(
+                None, filesystem=None, projected_columns=columns
+            )
+            for path, metadata in zip(manifest.paths, manifest.file_chunk_metadatas)
+        }
 
     def test_manifest_preserves_every_field_the_reader_uses(self):
         """A manifest round trip must return each scan task field-for-field."""
@@ -3578,7 +3652,7 @@ class TestIcebergDatasourceV2:
             row_filter=pyi_expr.AlwaysTrue(),
         )
         with pytest.raises(ValueError, match="arrow_pickled_object"):
-            list(reader.read(manifest))
+            list(guard_iterator(lambda: reader.read(manifest)))
         assert not marker.exists()
 
     def test_listing_skips_excluded_read_units(self):
@@ -3762,6 +3836,92 @@ class TestIcebergDatasourceV2:
 
         assert isinstance(residual, pyi_expr.AlwaysTrue) == every_row_matches
 
+    def test_listing_sizes_files_by_the_columns_read(self):
+        """Without footer reads, a file is its read columns' bytes times 5, as in V1."""
+
+        def sizes(columns):
+            return {
+                path: chunk.size_bytes
+                for path, chunk in self._listed_chunks(
+                    columns, reads_footers=False
+                ).items()
+            }
+
+        files = [task.file for task in self._load_table().scan().plan_files()]
+        assert sizes(["col_a"]) == {
+            file.file_path: file.column_sizes[1]
+            * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+            for file in files
+        }
+        assert sizes(None) == {
+            file.file_path: sum(file.column_sizes.values())
+            * PARQUET_ENCODING_RATIO_ESTIMATE_DEFAULT
+            for file in files
+        }
+
+    def test_listing_sizes_parquet_files_from_their_footers(self, monkeypatch):
+        """A Parquet file is sized at its rows times the most decoded bytes per row
+        among the sampled files, with the memory decoding takes."""
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_footer_sizing,
+        )
+
+        monkeypatch.setattr(iceberg_footer_sizing, "_SAMPLED_FOOTERS", 100)
+        chunks = self._listed_chunks(["col_a"])
+        assert chunks, "fixture table should plan at least one file"
+        # A fixed-width column, so the footer estimate is exact.
+        bytes_per_row = max(
+            Fraction(
+                pq.ParquetFile(path.removeprefix("file://"))
+                .read(columns=["col_a"])
+                .nbytes,
+                chunk.num_rows,
+            )
+            for path, chunk in chunks.items()
+        )
+        for chunk in chunks.values():
+            assert chunk.size_bytes == math.ceil(bytes_per_row * chunk.num_rows)
+            assert chunk.peak_decoded_memory_bytes > chunk.size_bytes
+
+    def test_listing_sizes_a_renamed_column_from_its_footer(self):
+        """A column the files store under an old name is found by its field id."""
+        before = self._listed_chunks(["col_b"])
+        table = self._load_table()
+        table.update_schema().rename_column("col_b", "col_b_renamed").commit()
+
+        assert self._listed_chunks(["col_b_renamed"]) == before
+
+    def test_read_unit_requests_the_memory_its_files_take(self):
+        """A packed read unit carries its files' summed decode memory to its task."""
+        from ray.data._internal.datasource_v2.common.online_bin_packer import (
+            OnlineBinPacker,
+        )
+        from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+            FileChunk,
+        )
+        from ray.data.block import CONSUMER_MEMORY_BYTES_METADATA_KEY
+
+        manifests = list(
+            self._indexer(reads_footers=True).list_files(
+                None, filesystem=None, projected_columns=["col_a"]
+            )
+        )
+        packer = OnlineBinPacker(max_bin_bytes=1 << 30)
+        for manifest in manifests:
+            packer.add_input(manifest)
+        packer.finalize()
+        (read_unit,) = [
+            packer.next_partition() for _ in iter(packer.has_partition, False)
+        ]
+
+        metadata = read_unit.as_block().schema.metadata
+        memory = sum(
+            FileChunk.from_metadata(chunk).peak_decoded_memory_bytes
+            for manifest in manifests
+            for chunk in manifest.file_chunk_metadatas
+        )
+        assert int(metadata[CONSUMER_MEMORY_BYTES_METADATA_KEY]) == memory
+
     def test_select_columns_keeps_the_requested_order(self, restore_data_context):
         """Rows come back in the order ``select_columns`` asked for.
 
@@ -3849,10 +4009,53 @@ class TestIcebergDatasourceV2:
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
-            row_filter=pyi_expr.EqualTo("col_c", 1),
-        )
+        ).filter(expr=col("col_c") == 1)
 
         assert ds.count() == 2
+
+    @pytest.mark.parametrize(
+        "predicate,free",
+        [
+            (col("col_c") == 3, True),
+            (col("col_a") < 50, False),
+            (col("col_b") == "a", False),
+        ],
+        ids=["partition_column", "data_column", "unprojected_data_column"],
+    )
+    def test_count_under_a_filter(self, restore_data_context, predicate, free):
+        """A filtered ``count()`` agrees with the read.
+
+        Iceberg plans a residual per file, the part of the filter the file's
+        partition values don't already satisfy, so a filter on the partition
+        column leaves every listed file countable from its ``record_count``.
+        Files with a data-column residual are decoded instead.
+        """
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            scan_tasks_from_manifest,
+        )
+
+        restore_data_context._use_iceberg_datasource_v2 = True
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        ).filter(expr=predicate)
+
+        # ``count()`` first, on a fresh ``Dataset``: a materialized one answers
+        # from the blocks it already holds.
+        counted = ds.count()
+        expected = len(ds.take_all())
+        assert expected > 0, "predicate must match something to be a real test"
+        assert counted == expected
+
+        # The count was free exactly when every file's residual is ``AlwaysTrue``.
+        residuals = [
+            isinstance(task.residual, pyi_expr.AlwaysTrue)
+            for manifest in self._indexer().list_files(
+                None, filesystem=None, predicate=predicate
+            )
+            for task in scan_tasks_from_manifest(manifest)
+        ]
+        assert residuals and all(residuals) == free
 
     def test_count_under_a_limit(self, restore_data_context):
         """A limit caps the rows taken from ``record_count`` too."""
@@ -4023,6 +4226,146 @@ class TestIcebergDatasourceV2:
         # is the reader's doing, not the encoder's.
         (carried,) = scan_tasks_from_manifest(manifest_from_scan_tasks([dirty]))
         assert carried.file.record_count == clean_count
+
+    @pytest.mark.parametrize("one_file_per_call", [True, False])
+    @pytest.mark.parametrize(
+        "predicate",
+        [
+            ~(col("f") < 1.0),
+            col("f") != 0.1,
+            (col("f") > 0.15) & ~(col("f") < 1.0),
+            ~col("x").is_in([1]),
+            (~col("x").is_in([1])).alias("keep"),
+            col("x").not_in([1]),
+        ],
+        ids=[
+            "not_less_than",
+            "not_equal",
+            "mixed",
+            "not_is_in",
+            "aliased_not_is_in",
+            "not_in",
+        ],
+    )
+    def test_pushed_filter_keeps_nan_and_null_rows(
+        self, restore_data_context, nan_null_iceberg_table, predicate, one_file_per_call
+    ):
+        """A pushed filter returns exactly the rows Ray's own filter keeps.
+
+        Ray keeps the NaN row for ``~(f < 1.0)`` and ``f != 0.1``, and the null
+        row for ``~x.is_in([1])``, aliased or not; file bounds, row-group
+        statistics and PyIceberg's one-value ``NotIn`` would each drop it.
+        """
+        identifier, full_table = nan_null_iceberg_table
+        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.iceberg_config.read_file_tasks_sequentially = (
+            one_file_per_call
+        )
+        ds = read_iceberg(
+            table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+        ).filter(expr=predicate)
+
+        _assert_filter_placement(LogicalOptimizer().optimize(ds._logical_plan))
+        expected = BlockAccessor.for_block(full_table).filter(predicate).to_pandas()
+        assert len(expected) > 0
+        assert rows_same(ds.to_pandas(), expected)
+        assert ds.count() == len(expected)
+
+    @pytest.mark.parametrize(
+        "predicate",
+        [
+            col("i") < 2**40,
+            (col("i") < 2**40).alias("keep"),
+            col("i").alias("j") < 2**40,
+            col("w") != 2**40,
+            col("i").not_in([float("nan")]),
+            col("i").is_in([0, 0.0]),
+        ],
+        ids=[
+            "literal_out_of_range",
+            "aliased_filter",
+            "aliased_column",
+            "widened_column",
+            "not_in_nan",
+            "mixed_in_list",
+        ],
+    )
+    def test_filter_literal_pyiceberg_binds_differently(
+        self, restore_data_context, widened_iceberg_table, predicate
+    ):
+        """A literal PyIceberg binds unlike Ray still gives Ray's rows and count.
+
+        PyIceberg turns ``i < 2**40`` on an ``int`` into always-true, which keeps
+        the null row, keeps the old file's null row for ``w != 2**40``, and has
+        no literal for NaN or for ``0.0`` on an ``int``. An alias on the filter
+        or on its column changes none of this.
+        """
+        identifier, full_table = widened_iceberg_table
+        restore_data_context._use_iceberg_datasource_v2 = True
+        ds = read_iceberg(
+            table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+        ).filter(expr=predicate)
+
+        expected = BlockAccessor.for_block(full_table).filter(predicate).to_pandas()
+        assert len(expected) > 0
+        assert rows_same(ds.to_pandas(), expected)
+        assert ds.count() == len(expected)
+
+    def test_after_read_filter_columns_are_dropped(
+        self, restore_data_context, nan_null_iceberg_table
+    ):
+        """A column read only for the after-read filter isn't returned."""
+        identifier, full_table = nan_null_iceberg_table
+        restore_data_context._use_iceberg_datasource_v2 = True
+        predicate = ~(col("f") < 1.0)
+        ds = (
+            read_iceberg(
+                table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+            )
+            .filter(expr=predicate)
+            .select_columns(["x"])
+        )
+
+        expected = BlockAccessor.for_block(full_table).filter(predicate).to_pandas()
+        assert rows_same(ds.to_pandas(), expected[["x"]])
+        assert ds.schema().names == ["x"]
+
+    def test_after_read_filter_stops_at_the_limit(
+        self, restore_data_context, nan_null_iceberg_table
+    ):
+        """The limit counts rows after the after-read filter, not before."""
+        identifier, _ = nan_null_iceberg_table
+        restore_data_context._use_iceberg_datasource_v2 = True
+        ds = (
+            read_iceberg(
+                table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
+            )
+            .filter(expr=col("f") != 0.1)
+            .limit(2)
+        )
+
+        rows = ds.take_all()
+        assert len(rows) == 2
+        assert all(row["f"] != 0.1 for row in rows)
+
+    def test_filter_that_does_not_bind_stays_above_the_read(self, restore_data_context):
+        """``col_a >= 1.5`` on an ``int`` column fails Iceberg's bind, so Ray keeps it."""
+        restore_data_context._use_iceberg_datasource_v2 = True
+        predicate = (col("col_c") >= 3) & (col("col_a") >= 1.5)
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        ).filter(expr=predicate)
+
+        optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
+        (filter_op,) = [
+            op for op in _walk(optimized_plan.dag) if isinstance(op, Filter)
+        ]
+        assert filter_op.predicate_expr.structurally_equals(col("col_a") >= 1.5)
+        expected = self._load_table().scan().to_pandas()
+        expected = expected[(expected["col_c"] >= 3) & (expected["col_a"] >= 1.5)]
+        assert len(expected) > 0
+        assert rows_same(ds.to_pandas(), expected)
 
 
 if __name__ == "__main__":

@@ -266,7 +266,9 @@ def _uuid_fingerprint_key(expr: "UUIDExpr") -> Hashable:
     return ("uuid", _data_type_key(expr))
 
 
-def _flatten_predicate_chain(predicate: "Expr", op: "Operation") -> Iterable["Expr"]:
+def _flatten_and_split_predicate_chain(
+    predicate: "Expr", op: "Operation"
+) -> Iterable["Expr"]:
     """Operands of ``predicate``'s top level ``op`` chain, left to right (iterative)."""
     from ray.data.expressions import BinaryExpr
 

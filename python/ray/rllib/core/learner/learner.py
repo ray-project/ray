@@ -20,7 +20,6 @@ from typing import (
 )
 
 import numpy
-import tree
 
 import ray
 from ray._common.deprecation import Deprecated
@@ -43,6 +42,7 @@ from ray.rllib.core.rl_module.multi_rl_module import (
 from ray.rllib.core.rl_module.rl_module import RLModule, RLModuleSpec
 from ray.rllib.policy.policy import PolicySpec
 from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import (
     ExperimentalAPI,
     OverrideToImplementCustomLogic,

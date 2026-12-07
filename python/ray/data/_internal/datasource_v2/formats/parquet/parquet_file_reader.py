@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from ray.data.datasource.partitioning import Partitioning
 
 from ray._common.utils import env_integer
+from ray.data._internal.arrow_block import ArrowBlockAccessor
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
@@ -67,7 +68,6 @@ from ray.data._internal.datasource_v2.interfaces.supports_metadata import (
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import MiB
 from ray.data.block import BlockMetadata
 from ray.data.expressions import Expr
@@ -458,7 +458,13 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         physical_predicate = self._predicate
         residual_predicate = None
         if self._predicate is not None:
-            split = _split_predicate_by_columns(self._predicate, set(values))
+            # Conditions ``schema`` can't type, like ``col("part").abs() * 2``,
+            # filter after the read.
+            split = _split_predicate_by_columns(
+                predicate=self._predicate,
+                partition_columns=set(values),
+                schema=schema,
+            )
             physical_predicate = split.data_predicate
             residual_predicate = split.residual_predicate
             if split.partition_predicate is not None and (
@@ -500,24 +506,22 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             )
             local_kwargs["columns"] = physical_columns
         local_kwargs["filter"] = (
-            physical_predicate.to_pyarrow() if physical_predicate is not None else None
+            physical_predicate.to_pyarrow(schema=schema)
+            if physical_predicate is not None
+            else None
         )
         needed = (
             None if self._columns is None else set(self._columns) | residual_columns
         )
-        for table in self._iter_fragment_tables_without_pickle_check(
+        for table in self._iter_physical_fragment_tables(
             fragment, local_kwargs, schema, physical_predicate
         ):
-            # When you unpickle untrusted data, attackers can execute arbitrary
-            # code. To avoid exposing our users, raise unless the user has
-            # explicitly opted in.
-            raise_on_pickle_object_columns(table)
             table = self._apply_partition_values(table, values, required_columns=needed)
             if residual_predicate is not None:
-                table = table.filter(residual_predicate.to_pyarrow())
+                table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
 
-    def _iter_fragment_tables_without_pickle_check(
+    def _iter_physical_fragment_tables(
         self,
         fragment: pds.Fragment,
         scanner_kwargs: dict,
@@ -771,6 +775,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                 lambda: fragment.metadata,
                 description=f"read Parquet footer for {path}",
                 match=retried_io_errors,
+                max_attempts=DataContext.get_current().io_retry_max_attempts,
             )
             return metadata.num_rows
 

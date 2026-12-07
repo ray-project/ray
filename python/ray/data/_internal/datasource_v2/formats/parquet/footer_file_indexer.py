@@ -45,6 +45,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     PATH_COLUMN_NAME,
     FileManifest,
 )
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 
 if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
@@ -174,6 +175,8 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         max_inflight_batches: Optional[int] = None,
         partitioning: Optional[Partitioning] = None,
         logical_schema: Optional[pa.Schema] = None,
+        retried_io_errors: Optional[List[str]] = None,
+        io_retry_max_attempts: Optional[int] = None,
     ):
         super().__init__(
             ignore_missing_paths=ignore_missing_paths,
@@ -184,6 +187,14 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         self._coalesce_bytes = coalesce_bytes
         self._partitioning = partitioning
         self._logical_schema = logical_schema
+        self._retried_io_errors = (
+            list(retried_io_errors) if retried_io_errors is not None else None
+        )
+        if io_retry_max_attempts is None:
+            from ray.data.context import DEFAULT_IO_RETRY_MAX_ATTEMPTS
+
+            io_retry_max_attempts = DEFAULT_IO_RETRY_MAX_ATTEMPTS
+        self._io_retry_max_attempts = io_retry_max_attempts
         # Coalesce target used instead of ``coalesce_bytes`` (when larger) for a
         # row-group shuffle, so the shuffle unit is a ~chunk-sized run rather
         # than a single, possibly tiny, row group.
@@ -363,6 +374,8 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             read_schema=self._read_schema,
             synthesized_columns=self._synthesized_columns,
             sizing_config=self._sizing_config,
+            retried_io_errors=self._retried_io_errors,
+            io_retry_max_attempts=self._io_retry_max_attempts,
         ) as pool:
             manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:
@@ -399,7 +412,11 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             pool, self._batches(file_infos), submit, window=window
         ):
             for ref in gen:  # blocks until this generator's next result lands
-                for chunked_file in ray.get(ref):
+                # Actor results, so they may be unpickled inside the guard. Fetch
+                # before yielding so the consumer doesn't run with the flag lifted.
+                with allow_unsafe_unpickling():
+                    chunked_files = ray.get(ref)
+                for chunked_file in chunked_files:
                     yield _chunked_file_to_manifest(chunked_file)
                     if limit is not None:
                         # Count only fully-matched (exact-survivor) rows so
