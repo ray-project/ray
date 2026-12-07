@@ -27,6 +27,56 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _label_selectors_to_dicts(request: ResourceRequest) -> List[List[Dict]]:
+    """Convert a request's label selectors (fallback options, in order) to lists
+    of label constraint dicts."""
+    return [
+        [
+            {
+                "label_key": constraint.label_key,
+                "operator": LabelSelectorOperator.Name(constraint.operator),
+                "values": list(constraint.label_values),
+            }
+            for constraint in selector.label_constraints
+        ]
+        for selector in request.label_selectors
+    ]
+
+
+def _resource_requests_to_bundle_dicts(
+    requests: List[ResourceRequest],
+) -> List[Dict]:
+    """Group resource requests by shape into resource bundle dicts."""
+    bundles = []
+    for req_count in ResourceRequestUtil.group_by_count(requests):
+        bundle = {
+            "resources": ResourceRequestUtil.to_resource_map(req_count.request),
+            "count": req_count.count,
+        }
+        label_selectors = _label_selectors_to_dicts(req_count.request)
+        if label_selectors:
+            bundle["label_selectors"] = label_selectors
+        bundles.append(bundle)
+    return bundles
+
+
+def _gang_request_to_dict(gang_request: GangResourceRequest) -> Dict:
+    """Convert a gang request to a dict with one list of bundle dicts per bundle
+    selector (fallback option)."""
+    # GCS fills both `bundle_selectors` and the deprecated `requests` field.
+    # Fall back to `requests` for senders that only fill the deprecated field.
+    selector_requests = [
+        selector.resource_requests for selector in gang_request.bundle_selectors
+    ] or [gang_request.requests]
+    return {
+        "bundle_selectors": [
+            _resource_requests_to_bundle_dicts(requests)
+            for requests in selector_requests
+        ],
+        "details": gang_request.details,
+    }
+
+
 class AutoscalerEventLogger:
     """
     Logs events related to the autoscaler.
@@ -172,7 +222,7 @@ class AutoscalerEventLogger:
             for req in launch_requests:
                 launch_type_count[req.instance_type] += req.count
             launch_actions = [
-                {"instance_type": instance_type, "count": count}
+                {"ray_node_type_name": instance_type, "count": count}
                 for instance_type, count in launch_type_count.items()
             ]
 
@@ -184,7 +234,7 @@ class AutoscalerEventLogger:
             terminate_actions = [
                 {
                     "cause": cause,
-                    "instance_type": instance_type,
+                    "ray_node_type_name": instance_type,
                     "count": count,
                 }
                 for (
@@ -193,51 +243,13 @@ class AutoscalerEventLogger:
                 ), count in termination_by_causes_and_type.items()
             ]
 
-        infeasible_resource_dicts = []
-        if infeasible_requests:
-            requests_by_count = ResourceRequestUtil.group_by_count(infeasible_requests)
-            for req_count in requests_by_count:
-                request_entry = {
-                    "resources": ResourceRequestUtil.to_resource_map(req_count.request),
-                    "count": req_count.count,
-                }
-                if req_count.request.label_selectors:
-                    selector_strs = []
-                    for selector in req_count.request.label_selectors:
-                        for constraint in selector.label_constraints:
-                            selector_strs.append(
-                                {
-                                    "label_key": constraint.label_key,
-                                    "operator": LabelSelectorOperator.Name(
-                                        constraint.operator
-                                    ),
-                                    "values": list(constraint.label_values),
-                                }
-                            )
-                    if selector_strs:
-                        request_entry["label_constraints"] = selector_strs
-                infeasible_resource_dicts.append(request_entry)
-
-        infeasible_gang_dicts = []
-        if infeasible_gang_requests:
-            for gang_request in infeasible_gang_requests:
-                requests_by_count = ResourceRequestUtil.group_by_count(
-                    gang_request.requests
-                )
-                infeasible_gang_dicts.append(
-                    {
-                        "details": gang_request.details,
-                        "bundles": [
-                            {
-                                "resources": ResourceRequestUtil.to_resource_map(
-                                    req_count.request
-                                ),
-                                "count": req_count.count,
-                            }
-                            for req_count in requests_by_count
-                        ],
-                    }
-                )
+        infeasible_resource_dicts = _resource_requests_to_bundle_dicts(
+            infeasible_requests or []
+        )
+        infeasible_gang_dicts = [
+            _gang_request_to_dict(gang_request)
+            for gang_request in infeasible_gang_requests or []
+        ]
 
         infeasible_constraint_dicts = []
         if infeasible_cluster_resource_constraints:
@@ -307,7 +319,9 @@ class AutoscalerEventLogger:
             for req in launch_requests:
                 launch_type_count[req.instance_type] += req.count
             for instance_type, count in sorted(launch_type_count.items()):
-                launch_actions.append({"instance_type": instance_type, "count": count})
+                launch_actions.append(
+                    {"ray_node_type_name": instance_type, "count": count}
+                )
 
         # Convert TerminationRequest protos to dicts for the builder.
         # TerminationRequest.Cause enum values match the
@@ -324,7 +338,7 @@ class AutoscalerEventLogger:
                 terminate_actions.append(
                     {
                         "cause": cause,
-                        "instance_type": instance_type,
+                        "ray_node_type_name": instance_type,
                         "count": count,
                     }
                 )
@@ -332,53 +346,19 @@ class AutoscalerEventLogger:
         # Convert infeasible ResourceRequest protos to grouped resource dicts
         # with label constraints preserved. Grouping by count (same as the
         # legacy path) normalizes order so the downstream hash is stable.
-        infeasible_resource_dicts = []
-        if infeasible_requests:
-            requests_by_count = ResourceRequestUtil.group_by_count(infeasible_requests)
-            for req_count in requests_by_count:
-                entry = {
-                    "resources": ResourceRequestUtil.to_resource_map(req_count.request),
-                    "count": req_count.count,
-                }
-                label_constraints = []
-                for selector in req_count.request.label_selectors:
-                    for constraint in selector.label_constraints:
-                        label_constraints.append(
-                            {
-                                "label_key": constraint.label_key,
-                                "operator": LabelSelectorOperator.Name(
-                                    constraint.operator
-                                ),
-                                "values": list(constraint.label_values),
-                            }
-                        )
-                if label_constraints:
-                    entry["label_constraints"] = label_constraints
-                infeasible_resource_dicts.append(entry)
-            # Full-content sort key so the dedup hash below is stable across
-            # iterations.
-            infeasible_resource_dicts.sort(key=lambda d: json.dumps(d, sort_keys=True))
+        infeasible_resource_dicts = _resource_requests_to_bundle_dicts(
+            infeasible_requests or []
+        )
+        # Full-content sort key so the dedup hash below is stable across
+        # iterations.
+        infeasible_resource_dicts.sort(key=lambda d: json.dumps(d, sort_keys=True))
 
-        # Convert infeasible gang requests, grouping bundles within each gang.
-        infeasible_gang_dicts = []
-        if infeasible_gang_requests:
-            for gang in infeasible_gang_requests:
-                requests_by_count = ResourceRequestUtil.group_by_count(gang.requests)
-                infeasible_gang_dicts.append(
-                    {
-                        "bundles": [
-                            {
-                                "resources": ResourceRequestUtil.to_resource_map(
-                                    req_count.request
-                                ),
-                                "count": req_count.count,
-                            }
-                            for req_count in requests_by_count
-                        ],
-                        "details": gang.details,
-                    }
-                )
-            infeasible_gang_dicts.sort(key=lambda d: d.get("details", ""))
+        # Convert infeasible gang requests, grouping bundles within each bundle
+        # selector.
+        infeasible_gang_dicts = [
+            _gang_request_to_dict(gang) for gang in infeasible_gang_requests or []
+        ]
+        infeasible_gang_dicts.sort(key=lambda d: d.get("details", ""))
 
         # Convert infeasible cluster resource constraints.
         infeasible_constraint_dicts = []
@@ -483,12 +463,10 @@ class AutoscalerEventLogger:
         for node_type_name, nt_cfg in node_type_configs.items():
             available_node_types.append(
                 {
-                    "node_type_name": node_type_name,
+                    "ray_node_type_name": node_type_name,
                     "min_worker_nodes": nt_cfg.min_worker_nodes,
                     "max_worker_nodes": nt_cfg.max_worker_nodes,
-                    "idle_timeout_s": nt_cfg.idle_timeout_s
-                    if nt_cfg.idle_timeout_s is not None
-                    else -1,
+                    "idle_timeout_s": nt_cfg.idle_timeout_s,
                     "resources": dict(nt_cfg.resources),
                     "labels": dict(nt_cfg.labels),
                 }

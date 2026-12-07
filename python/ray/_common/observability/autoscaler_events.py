@@ -82,9 +82,10 @@ class AutoscalerConfigDefinitionEventBuilder(InternalEventBuilder):
                 ("aws", "gcp", etc).
             max_workers: The maximum number of workers.
             available_node_types: List of dicts, each with keys
-                ``node_type_name``, ``min_worker_nodes``,
-                ``max_worker_nodes``, ``idle_timeout_s``,
-                ``resources`` (dict), and ``labels`` (dict).
+                ``ray_node_type_name``, ``min_worker_nodes``,
+                ``max_worker_nodes``, ``idle_timeout_s`` (float, or None to
+                inherit the cluster-wide idle timeout), ``resources`` (dict),
+                and ``labels`` (dict).
             upscaling_speed: The upscaling speed.
             session_name: The Ray session name.
         """
@@ -112,10 +113,11 @@ class AutoscalerConfigDefinitionEventBuilder(InternalEventBuilder):
 
         for nt in self._available_node_types:
             cfg = event.available_node_types.add()
-            cfg.node_type_name = nt.get("node_type_name", "")
+            cfg.ray_node_type_name = nt.get("ray_node_type_name", "")
             cfg.min_worker_nodes = nt.get("min_worker_nodes", 0)
             cfg.max_worker_nodes = nt.get("max_worker_nodes", 0)
-            cfg.idle_timeout_s = nt.get("idle_timeout_s", -1)
+            if nt.get("idle_timeout_s") is not None:
+                cfg.idle_timeout_s = nt["idle_timeout_s"]
             for k, v in nt.get("resources", {}).items():
                 cfg.resources[k] = v
             for k, v in nt.get("labels", {}).items():
@@ -127,6 +129,23 @@ class AutoscalerConfigDefinitionEventBuilder(InternalEventBuilder):
 # ---------------------------------------------------------------------------
 # AutoscalerScalingDecisionEvent
 # ---------------------------------------------------------------------------
+
+
+def _fill_resource_bundle(
+    bundle: AutoscalerScalingDecisionEvent.ResourceBundle, bundle_dict: Dict
+) -> None:
+    """Fill a ResourceBundle proto from a resource bundle dict (see
+    ``AutoscalerScalingDecisionEventBuilder`` for the dict format)."""
+    for k, v in bundle_dict.get("resources", {}).items():
+        bundle.resources[k] = v
+    bundle.count = bundle_dict.get("count", 1)
+    for selector in bundle_dict.get("label_selectors", []):
+        selector_msg = bundle.label_selectors.add()
+        for label_constraint in selector:
+            constraint = selector_msg.label_constraints.add()
+            constraint.label_key = label_constraint.get("label_key", "")
+            constraint.operator = label_constraint.get("operator", "")
+            constraint.values.extend(label_constraint.get("values", []))
 
 
 class AutoscalerScalingDecisionEventBuilder(InternalEventBuilder):
@@ -149,18 +168,20 @@ class AutoscalerScalingDecisionEventBuilder(InternalEventBuilder):
         """Initialize the scaling decision event builder.
 
         Args:
-            launch_actions: List of dicts with ``instance_type``
+            launch_actions: List of dicts with ``ray_node_type_name``
                 and ``count`` keys.
             terminate_actions: List of dicts with ``cause``
-                (TerminationCause enum int), ``instance_type``,
+                (TerminationCause enum int), ``ray_node_type_name``,
                 and ``count`` keys.
             cluster_resources_after: Resource name to amount mapping.
-            infeasible_resource_requests: List of dicts with
-                ``resources`` (dict) and optional
-                ``label_constraints`` (list of dicts with
-                ``label_key``, ``operator``, ``values``).
+            infeasible_resource_requests: List of resource bundle dicts
+                with ``resources`` (dict), ``count`` (int) and optional
+                ``label_selectors``: a list of selectors, each a list of
+                dicts with ``label_key``, ``operator`` and ``values``.
+                Multiple selectors are fallback options.
             infeasible_gang_resource_requests: List of dicts with
-                ``bundles`` (list) and ``details`` (str) keys.
+                ``bundle_selectors`` (a list of fallback options, each a
+                list of resource bundle dicts) and ``details`` (str) keys.
             infeasible_cluster_resource_constraints: List of dicts
                 with ``resource_requests`` containing request/count
                 pairs.
@@ -191,37 +212,27 @@ class AutoscalerScalingDecisionEventBuilder(InternalEventBuilder):
 
         for launch_action in self._launch_actions:
             action = event.launch_actions.add()
-            action.instance_type = launch_action.get("instance_type", "")
+            action.ray_node_type_name = launch_action.get("ray_node_type_name", "")
             action.count = launch_action.get("count", 0)
 
         for terminate_action in self._terminate_actions:
             action = event.terminate_actions.add()
             action.cause = terminate_action.get("cause", 0)
-            action.instance_type = terminate_action.get("instance_type", "")
+            action.ray_node_type_name = terminate_action.get("ray_node_type_name", "")
             action.count = terminate_action.get("count", 0)
 
         for k, v in self._cluster_resources_after.items():
             event.cluster_resources_after[k] = v
 
         for req in self._infeasible_resource_requests:
-            bundle = event.infeasible_resource_requests.add()
-            for k, v in req.get("resources", {}).items():
-                bundle.resources[k] = v
-            bundle.count = req.get("count", 1)
-            for label_constraint in req.get("label_constraints", []):
-                constraint = bundle.label_constraints.add()
-                constraint.label_key = label_constraint.get("label_key", "")
-                constraint.operator = label_constraint.get("operator", "")
-                for val in label_constraint.get("values", []):
-                    constraint.values.append(val)
+            _fill_resource_bundle(event.infeasible_resource_requests.add(), req)
 
         for gang in self._infeasible_gang_resource_requests:
             gang_msg = event.infeasible_gang_resource_requests.add()
-            for b in gang.get("bundles", []):
-                bundle = gang_msg.bundles.add()
-                for k, v in b.get("resources", {}).items():
-                    bundle.resources[k] = v
-                bundle.count = b.get("count", 1)
+            for bundles in gang.get("bundle_selectors", []):
+                selector_msg = gang_msg.bundle_selectors.add()
+                for b in bundles:
+                    _fill_resource_bundle(selector_msg.bundles.add(), b)
             gang_msg.details = gang.get("details", "")
 
         for constraint in self._infeasible_cluster_resource_constraints:

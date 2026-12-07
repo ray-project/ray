@@ -176,7 +176,7 @@ def test_config_definition_event(autoscaling_cluster, httpserver):
         len(node_types) >= 2
     ), f"Expected at least 2 node types (head + type-1), got {len(node_types)}"
 
-    type_by_name = {nt["nodeTypeName"]: nt for nt in node_types}
+    type_by_name = {nt["rayNodeTypeName"]: nt for nt in node_types}
 
     # Validate the worker node type "type-1".
     assert (
@@ -219,7 +219,7 @@ def test_scaling_decision_event(autoscaling_cluster, httpserver):
     launch_actions = nested["launchActions"]
     assert len(launch_actions) >= 1
     for action in launch_actions:
-        assert action.get("instanceType"), "instanceType must be non-empty"
+        assert action.get("rayNodeTypeName"), "rayNodeTypeName must be non-empty"
         assert isinstance(action.get("count"), int)
         assert action["count"] > 0
 
@@ -282,7 +282,7 @@ def test_config_change_emits_new_event(autoscaling_cluster, httpserver):
     # Wait for a new config definition event with the updated value.
     def _has_updated_type1(nested: dict) -> bool:
         for nt in nested.get("availableNodeTypes", []):
-            if nt.get("nodeTypeName") == "type-1" and nt.get("maxWorkerNodes") == 5:
+            if nt.get("rayNodeTypeName") == "type-1" and nt.get("maxWorkerNodes") == 5:
                 return True
         return False
 
@@ -300,7 +300,7 @@ def test_config_change_emits_new_event(autoscaling_cluster, httpserver):
     # The updated event should still carry the full config.
     assert nested["autoscalerVersion"] == "V2"
     type_by_name = {
-        nt["nodeTypeName"]: nt for nt in nested.get("availableNodeTypes", [])
+        nt["rayNodeTypeName"]: nt for nt in nested.get("availableNodeTypes", [])
     }
     assert type_by_name["type-1"]["maxWorkerNodes"] == 5
     assert "ray.head.default" in type_by_name
