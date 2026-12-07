@@ -3107,6 +3107,10 @@ TEST_F(GcsActorManagerTest, TestRemovedPlacementGroupDestroysRunningActor) {
             rpc::ActorDiedErrorContext::PLACEMENT_GROUP_REMOVED);
   ASSERT_EQ(raylet_client_->killed_actors, std::vector<ActorID>{actor->GetActorID()});
   ASSERT_EQ(other_actor->GetState(), rpc::ActorTableData::ALIVE);
+  // The destroyed actor leaves the index; the other actor stays in it.
+  ASSERT_FALSE(
+      gcs_actor_manager_->placement_group_to_actors_.contains(placement_group_id));
+  ASSERT_EQ(gcs_actor_manager_->placement_group_to_actors_.size(), 1);
 
   // The raylet reports the death of the actor's worker afterwards.
   gcs_actor_manager_->OnWorkerDead(actor->GetNodeID(),
@@ -3142,6 +3146,34 @@ TEST_F(GcsActorManagerTest, TestRemovedPlacementGroupDestroysOutOfScopeActor) {
       request, &reply, [](auto, auto, auto) {});
   ASSERT_EQ(reply.status().code(), static_cast<int>(StatusCode::Invalid));
   ASSERT_TRUE(fake_actor_scheduler_->actors.empty());
+}
+
+TEST_F(GcsActorManagerTest, TestPlacementGroupIndexTracksRegisteredActors) {
+  // Tests that the placement group index holds exactly the registered actors that
+  // require a placement group, and drops an actor once it's destroyed for any reason.
+  auto job_id = JobID::FromInt(1);
+  auto placement_group_id = PlacementGroupID::Of(job_id);
+  auto actor = CreateActorInPlacementGroup(placement_group_id, /*max_restarts=*/0);
+  auto other_actor = CreateActorInPlacementGroup(placement_group_id, /*max_restarts=*/0);
+  // An actor without a placement group is not indexed.
+  RegisterActor(job_id);
+  ASSERT_EQ(gcs_actor_manager_->placement_group_to_actors_.size(), 1);
+  const absl::flat_hash_set<ActorID> expected_actor_ids{actor->GetActorID(),
+                                                        other_actor->GetActorID()};
+  ASSERT_EQ(gcs_actor_manager_->placement_group_to_actors_.at(placement_group_id),
+            expected_actor_ids);
+
+  // Destroying the actor for a reason other than placement group removal drops it.
+  gcs_actor_manager_->DestroyActor(actor->GetActorID(), rpc::ActorDeathCause());
+  ASSERT_EQ(gcs_actor_manager_->placement_group_to_actors_.at(placement_group_id),
+            absl::flat_hash_set<ActorID>{other_actor->GetActorID()});
+
+  gcs_actor_manager_->OnPlacementGroupRemoved(placement_group_id);
+  ASSERT_EQ(other_actor->GetState(), rpc::ActorTableData::DEAD);
+  ASSERT_TRUE(gcs_actor_manager_->placement_group_to_actors_.empty());
+
+  // Removing a placement group with no actors is a no-op.
+  gcs_actor_manager_->OnPlacementGroupRemoved(PlacementGroupID::Of(job_id));
 }
 
 TEST_F(GcsActorManagerTest, TestCreateActorInRemovedPlacementGroup) {

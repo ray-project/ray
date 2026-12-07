@@ -440,6 +440,21 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
    */
   bool RequiresRemovedPlacementGroup(const rpc::ActorTableData &actor_data) const;
 
+  /**
+   * @brief Add a registered actor to `placement_group_to_actors_` if it requires a
+   * placement group.
+   *
+   * @param actor The registered actor.
+   */
+  void AddActorToPlacementGroupIndex(const GcsActor &actor);
+
+  /**
+   * @brief Remove an actor from `placement_group_to_actors_`. No-op if it isn't there.
+   *
+   * @param actor The actor being removed from `registered_actors_`.
+   */
+  void RemoveActorFromPlacementGroupIndex(const GcsActor &actor);
+
   /// Remove a pending actor.
   ///
   /// \param actor The actor to be removed.
@@ -491,6 +506,11 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   /// All registered actors (unresolved and pending actors are also included).
   /// TODO(swang): Use unique_ptr instead of shared_ptr.
   absl::flat_hash_map<ActorID, std::shared_ptr<GcsActor>> registered_actors_;
+  /// Maps a placement group ID to the registered actors that require it, so that
+  /// removing a placement group does not scan all registered actors. Kept in sync with
+  /// `registered_actors_`.
+  absl::flat_hash_map<PlacementGroupID, absl::flat_hash_set<ActorID>>
+      placement_group_to_actors_;
   /// Lightweight observability snapshots of destroyed actors. Stores only
   /// `ActorTableData` (not the full `GcsActor` with `task_spec_`/`lease_spec_`)
   /// so that the heavy heap state is freed when `registered_actors_` releases
@@ -618,6 +638,8 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
   FRIEND_TEST(GcsActorManagerTest, TestIdempotencyOfRestartActorForLineageReconstruction);
   FRIEND_TEST(GcsActorManagerTest, TestDestroyActorWhenActorIsCreating);
   FRIEND_TEST(GcsActorManagerTest, TestRestartPreemptedActor);
+  FRIEND_TEST(GcsActorManagerTest, TestRemovedPlacementGroupDestroysRunningActor);
+  FRIEND_TEST(GcsActorManagerTest, TestPlacementGroupIndexTracksRegisteredActors);
   FRIEND_TEST(GcsActorManagerTest, TestGetAllActorInfoLimit);
   FRIEND_TEST(GcsActorManagerTest, TestDestroyWhileRegistering);
   FRIEND_TEST(GcsActorManagerTest, TestNodeFailureDestroysAllOwnedActors);

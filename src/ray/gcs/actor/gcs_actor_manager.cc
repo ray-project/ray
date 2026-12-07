@@ -772,6 +772,7 @@ Status GcsActorManager::RegisterActor(const ray::rpc::RegisterActorRequest &requ
 
   actor_to_register_callbacks_[actor_id].push_back(std::move(register_callback));
   registered_actors_.emplace(actor->GetActorID(), actor);
+  AddActorToPlacementGroupIndex(*actor);
   function_manager_.AddJobReference(actor_id.JobId());
 
   const auto &owner_address = actor->GetOwnerAddress();
@@ -1168,6 +1169,7 @@ void GcsActorManager::DestroyActor(const ActorID &actor_id,
     // shared_ptr in registered_actors_. The heavy GcsActor (with task_spec_
     // and lease_spec_) is freed at this point since it has no other owner.
     registered_actors_.erase(it);
+    RemoveActorFromPlacementGroupIndex(*actor);
     function_manager_.RemoveJobReference(actor_id.JobId());
     RemoveActorNameFromRegistry(actor);
     // Clean up the client to the actor's owner, if necessary.
@@ -1690,16 +1692,40 @@ bool GcsActorManager::RequiresRemovedPlacementGroup(
          !is_placement_group_registered_(placement_group_id);
 }
 
+void GcsActorManager::AddActorToPlacementGroupIndex(const GcsActor &actor) {
+  const auto placement_group_id =
+      PlacementGroupID::FromBinary(actor.GetActorTableData().placement_group_id());
+  if (!placement_group_id.IsNil()) {
+    placement_group_to_actors_[placement_group_id].insert(actor.GetActorID());
+  }
+}
+
+void GcsActorManager::RemoveActorFromPlacementGroupIndex(const GcsActor &actor) {
+  const auto placement_group_id =
+      PlacementGroupID::FromBinary(actor.GetActorTableData().placement_group_id());
+  auto it = placement_group_to_actors_.find(placement_group_id);
+  if (it == placement_group_to_actors_.end()) {
+    return;
+  }
+  it->second.erase(actor.GetActorID());
+  if (it->second.empty()) {
+    placement_group_to_actors_.erase(it);
+  }
+}
+
 void GcsActorManager::OnPlacementGroupRemoved(
     const PlacementGroupID &placement_group_id) {
-  // DestroyActor erases from registered_actors_, so do not destroy while iterating it.
+  auto pg_it = placement_group_to_actors_.find(placement_group_id);
+  if (pg_it == placement_group_to_actors_.end()) {
+    return;
+  }
+  // DestroyActor erases from placement_group_to_actors_, so do not destroy while
+  // iterating it.
   std::vector<std::shared_ptr<GcsActor>> actors_to_destroy;
-  const std::string placement_group_id_binary = placement_group_id.Binary();
-  for (const auto &[actor_id, actor] : registered_actors_) {
-    const auto &actor_data = actor->GetActorTableData();
-    if (actor_data.placement_group_id() == placement_group_id_binary &&
-        (actor->GetState() != rpc::ActorTableData::DEAD ||
-         IsActorRestartable(actor_data))) {
+  for (const auto &actor_id : pg_it->second) {
+    const auto &actor = map_find_or_die(registered_actors_, actor_id);
+    if (actor->GetState() != rpc::ActorTableData::DEAD ||
+        IsActorRestartable(actor->GetActorTableData())) {
       actors_to_destroy.push_back(actor);
     }
   }
@@ -1859,6 +1885,7 @@ void GcsActorManager::Initialize(const GcsInitData &gcs_init_data) {
                                               ray_event_recorder_,
                                               session_name_);
       registered_actors_.emplace(actor_id, actor);
+      AddActorToPlacementGroupIndex(*actor);
       function_manager_.AddJobReference(actor->GetActorID().JobId());
       if (!actor->GetName().empty()) {
         named_actors_[actor->GetRayNamespace()][actor->GetName()] = actor->GetActorID();
