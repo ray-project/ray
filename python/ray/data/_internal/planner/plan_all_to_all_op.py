@@ -1,26 +1,49 @@
 import logging
-from typing import List, Tuple, Type
+import math
+import secrets
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+import pyarrow as pa
 
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.operators.base_physical_operator import (
     AllToAllOperator,
 )
 from ray.data._internal.execution.operators.hash_aggregate_v2 import (
+    PartialAggMode,
+    PartialAggPolicy,
     _make_aggregating_reduce_fn,
     _make_aggregating_transformer,
 )
 from ray.data._internal.execution.operators.hash_shuffle_v2 import (
-    _SHUFFLE_MAP_RUNTIME_ENV,
     _concat_reduce,
     _make_hash_partition_fn,
     _make_slice_partition_fn,
     _sort_reduce,
 )
-from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_map_operator import (  # noqa: E501
-    DiskHashShuffleMapOp,
+from ray.data._internal.execution.operators.map_operator import MapOperator
+from ray.data._internal.execution.operators.map_transformer import (
+    BlockMapTransformFn,
+    MapTransformer,
+)
+from ray.data._internal.execution.operators.random_shuffle import (
+    _RANDOM_SHUFFLE_REDUCE_PEAK_MEMORY_MULTIPLIER,
+    RandomShufflePartitioner,
+    make_random_shuffle_reduce_fn,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduce_operator import (  # noqa: E501
     DiskHashShuffleReduceOp,
+    DiskHashShuffleRegroupOp,
+    DiskRangeShuffleRegroupOp,
+)
+from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
+    disk_shuffle_dirs,
+)
+from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_tasks import (  # noqa: E501
+    BlockTransformer,
+    DiskShuffleWriteFn,
+    DiskSortRunWriteFn,
+    PartitionFn,
 )
 from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operator import (  # noqa: E501
     ShuffleMapOp,
@@ -32,25 +55,35 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
     SHUFFLE_PEAK_MEMORY_MULTIPLIER,
 )
 from ray.data._internal.execution.operators.shuffle_operators.sort_sampling_operator import (  # noqa: E501
+    SORT_SAMPLE_ROWS_PER_BLOCK,
     SortSamplingOp,
 )
 from ray.data._internal.execution.operators.shuffle_operators.sort_shuffle_map_operator import (  # noqa: E501
     SortShuffleMapOp,
 )
-from ray.data._internal.execution.operators.sort_shuffle import make_sort_reduce_fn
+from ray.data._internal.execution.operators.sort_shuffle import (
+    make_sort_reduce_fn,
+    user_boundaries,
+)
+from ray.data._internal.logical.interfaces import HashPartitioning
 from ray.data._internal.logical.operators import (
     AbstractAllToAll,
     Aggregate,
+    DiskShuffleMap,
     RandomizeBlocks,
     RandomShuffle,
     Repartition,
     Sort,
+    TopN,
 )
 from ray.data._internal.planner.aggregate import generate_aggregate_fn
+from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
 from ray.data._internal.planner.random_shuffle import generate_random_shuffle_fn
 from ray.data._internal.planner.randomize_blocks import generate_randomize_blocks_fn
 from ray.data._internal.planner.repartition import generate_repartition_fn
 from ray.data._internal.planner.sort import generate_sort_fn
+from ray.data._internal.planner.top_n import plan_top_n_op
+from ray.data._internal.random_config import get_single_integer_random_seed
 from ray.data.context import DataContext, ShuffleStrategy
 
 logger = logging.getLogger(__name__)
@@ -64,17 +97,251 @@ logger = logging.getLogger(__name__)
 _SORT_REDUCE_PEAK_MEMORY_MULTIPLIER = 3
 
 
+def plan_disk_hash_shuffle_map(
+    input_op: PhysicalOperator,
+    data_context: DataContext,
+    *,
+    num_partitions: int,
+    partition_fn: PartitionFn,
+    block_transformer: Optional[BlockTransformer] = None,
+    map_cpus: float = ShuffleMapOp._DEFAULT_SHUFFLE_MAP_TASK_NUM_CPUS,
+    ray_remote_args: Optional[Dict[str, Any]] = None,
+    name: str = "DiskHashShuffleMap",
+    on_start: Optional[Callable[[Optional[pa.Schema]], None]] = None,
+) -> MapOperator:
+    """Plan the disk-shuffle map stage: a task-pool ``MapOperator`` whose
+    transform partitions each input bundle into one local file and yields a
+    one-row handle block for ``DiskHashShuffleRegroupOp``. The handle reports
+    the rows and bytes written as its stats, so the stage's stats and progress
+    describe the shuffled data.
+
+    Being a plain task-pool map tagged with its own ``DiskShuffleMap`` logical
+    op, the upstream read or map fuses into it through the generic map-fusion
+    rule, so one task reads, maps and writes its shuffle file. The writer
+    therefore adds no runtime env of its own; the polars thread cap is set
+    inside the task (``cap_polars_threads``), since a runtime env would make
+    its remote args differ from the upstream op's and refuse fusion.
+
+    Args:
+        input_op: Upstream physical operator.
+        data_context: Runtime configuration.
+        num_partitions: Total number of output partitions.
+        partition_fn: Function mapping a pa.Table to Dict[int, pa.Table].
+        block_transformer: Optional transform applied to the concatenation of
+            each task's input blocks before partitioning (e.g. map-side
+            partial aggregation). May change the block schema.
+        map_cpus: CPU request per map task.
+        ray_remote_args: User ``ray.remote`` options for the map tasks; they
+            override the defaults, and ``runtime_env`` merges with the
+            shuffle's own. ``None`` values mean "unset", as in ``ray.remote``.
+        name: Display name of the map operator.
+        on_start: Called with the first input's schema before any map task is
+            submitted, i.e. before ``partition_fn`` is shipped to the tasks.
+
+    Returns:
+        The map operator writing this shuffle's mapper files.
+    """
+    return _plan_disk_shuffle_writer(
+        input_op,
+        data_context,
+        make_write_fn=lambda map_dir, shuffle_id: DiskShuffleWriteFn(
+            partition_fn=partition_fn,
+            num_partitions=num_partitions,
+            out_dir=map_dir,
+            shuffle_id=shuffle_id,
+            compression=data_context.shuffle_compression,
+            block_transformer=block_transformer,
+        ),
+        map_cpus=map_cpus,
+        ray_remote_args=ray_remote_args,
+        name=name,
+        on_start=on_start,
+    )
+
+
+def plan_disk_sort_shuffle_map(
+    input_op: PhysicalOperator,
+    data_context: DataContext,
+    *,
+    num_partitions: int,
+    sort_key: SortKey,
+    estimated_num_input_blocks: Optional[int] = None,
+    map_cpus: float = ShuffleMapOp._DEFAULT_SHUFFLE_MAP_TASK_NUM_CPUS,
+    name: str = "DiskSortShuffleMap",
+) -> MapOperator:
+    """Plan the disk sort shuffle's map stage: a task-pool ``MapOperator``
+    whose transform sorts each input bundle into one local file, written
+    whole in chunks (``DiskSortRunWriteFn``), and yields a one-row handle
+    block for ``DiskRangeShuffleRegroupOp``. Nothing waits for range
+    boundaries: the regroup computes them from the handles' key samples.
+
+    Args:
+        input_op: Upstream physical operator.
+        data_context: Runtime configuration.
+        num_partitions: Total number of output partitions.
+        sort_key: Sort columns and directions; validated against the first
+            input's schema before any task runs.
+        estimated_num_input_blocks: Sizes each task's key sample so the
+            dataset contributes about ``SORT_SAMPLE_POINTS_PER_PARTITION``
+            samples per partition, as the object-store sort samples.
+        map_cpus: CPU request per map task.
+        name: Display name of the map operator.
+
+    Returns:
+        The map operator writing this sort's run files.
+    """
+    if estimated_num_input_blocks:
+        sample_rows = math.ceil(
+            SortTaskSpec.SORT_SAMPLE_POINTS_PER_PARTITION
+            * num_partitions
+            / estimated_num_input_blocks
+        )
+    else:
+        sample_rows = SORT_SAMPLE_ROWS_PER_BLOCK
+    return _plan_disk_shuffle_writer(
+        input_op,
+        data_context,
+        make_write_fn=lambda map_dir, shuffle_id: DiskSortRunWriteFn(
+            sort_key=sort_key,
+            num_partitions=num_partitions,
+            sample_rows=max(1, sample_rows),
+            max_chunk_bytes=data_context.target_max_block_size,
+            out_dir=map_dir,
+            shuffle_id=shuffle_id,
+            compression=data_context.shuffle_compression,
+        ),
+        map_cpus=map_cpus,
+        name=name,
+        on_start=sort_key.validate_schema,
+    )
+
+
+def _plan_disk_shuffle_writer(
+    input_op: PhysicalOperator,
+    data_context: DataContext,
+    *,
+    make_write_fn: Callable[[str, str], Callable],
+    map_cpus: float,
+    name: str,
+    on_start: Optional[Callable[[Optional[pa.Schema]], None]],
+    ray_remote_args: Optional[Dict[str, Any]] = None,
+) -> MapOperator:
+    """A task-pool ``MapOperator`` running the block transform
+    ``make_write_fn(map_dir, shuffle_id)`` builds, for a fresh shuffle id."""
+    shuffle_id = secrets.token_hex(8)
+    map_dir, _ = disk_shuffle_dirs(shuffle_id)
+    write_fn = make_write_fn(map_dir, shuffle_id)
+    user_args = {k: v for k, v in (ray_remote_args or {}).items() if v is not None}
+    remote_args: Dict[str, Any] = {"num_cpus": map_cpus, **user_args}
+    map_op = MapOperator.create(
+        MapTransformer(
+            [
+                BlockMapTransformFn(
+                    write_fn,
+                    disable_block_shaping=True,
+                    should_report_custom_op_stats=True,
+                )
+            ]
+        ),
+        input_op,
+        data_context,
+        name=name,
+        ray_remote_args=remote_args,
+        on_start=on_start,
+    )
+    # Tag the writer as a map of its own (the planner would tag it with the
+    # shuffle's logical op) so map fusion treats it like any other map. The
+    # input is already planned, hence tagged, when this runs.
+    input_logical_ops = input_op._logical_operators
+    map_op.set_logical_operators(
+        DiskShuffleMap(
+            name,
+            input_logical_ops[-1] if input_logical_ops else None,
+            ray_remote_args=remote_args,
+        )
+    )
+    return map_op
+
+
+def plan_disk_hash_shuffle_reduce(
+    input_op: Union[PhysicalOperator, List[PhysicalOperator]],
+    data_context: DataContext,
+    *,
+    num_partitions: int,
+    **reduce_kwargs: Any,
+) -> DiskHashShuffleReduceOp:
+    """Plan the disk-shuffle reduce stage over the writer(s) from
+    ``plan_disk_hash_shuffle_map`` with a ``DiskHashShuffleRegroupOp`` that turns
+    their handles into one bundle per partition, then the reduce.
+
+    Args:
+        input_op: The writer, or one writer per input (e.g. join).
+        data_context: Runtime configuration.
+        num_partitions: Total number of output partitions.
+        **reduce_kwargs: Forwarded to ``DiskHashShuffleReduceOp``.
+
+    Returns:
+        The reduce operator.
+    """
+    input_ops = [input_op] if isinstance(input_op, PhysicalOperator) else input_op
+    regroup_op = DiskHashShuffleRegroupOp(
+        input_ops, data_context, num_partitions=num_partitions
+    )
+    return DiskHashShuffleReduceOp(
+        regroup_op, data_context, num_partitions=num_partitions, **reduce_kwargs
+    )
+
+
+def plan_disk_sort_shuffle_reduce(
+    input_op: PhysicalOperator,
+    data_context: DataContext,
+    *,
+    num_partitions: int,
+    sort_key: SortKey,
+    **reduce_kwargs: Any,
+) -> DiskHashShuffleReduceOp:
+    """Plan the disk sort shuffle's reduce stage over the writer from
+    ``plan_disk_sort_shuffle_map``: a ``DiskRangeShuffleRegroupOp`` that
+    computes the range boundaries and turns the handles into one bundle per
+    partition, then the reduce.
+
+    Args:
+        input_op: The writer.
+        data_context: Runtime configuration.
+        num_partitions: Total number of output partitions.
+        sort_key: Sort columns, directions and any user boundaries.
+        **reduce_kwargs: Forwarded to ``DiskHashShuffleReduceOp``.
+
+    Returns:
+        The reduce operator.
+    """
+    regroup_op = DiskRangeShuffleRegroupOp(
+        input_op,
+        data_context,
+        num_partitions=num_partitions,
+        sort_key=sort_key,
+        boundaries=user_boundaries(sort_key),
+        name=f"DiskRangeShuffleRegroup(partitions={num_partitions})",
+    )
+    return DiskHashShuffleReduceOp(
+        regroup_op, data_context, num_partitions=num_partitions, **reduce_kwargs
+    )
+
+
 def _select_shuffle_v2_op_classes(
     data_context: DataContext,
-) -> Tuple[Type[PhysicalOperator], Type[PhysicalOperator], str]:
+) -> Tuple[Callable[..., PhysicalOperator], Callable[..., PhysicalOperator], str]:
     """Pick the SHUFFLE_V2 map/reduce op family: disk-based (file-transport) or
     object-store, per ``data_context.use_disk_based_hash_shuffle``.
 
-    Returns ``(map_cls, reduce_cls, name_prefix)`` where ``name_prefix`` is
-    ``"Disk"`` or ``""``, to be prepended to the op display names.
+    Returns ``(build_map, reduce_cls, name_prefix)``. ``build_map`` takes
+    ``(input_op, data_context, *, num_partitions, partition_fn,
+    block_transformer, name)`` and returns the operator the reduce consumes.
+    ``name_prefix`` is ``"Disk"`` or ``""``, to be prepended to the op display
+    names.
     """
     if data_context.use_disk_based_hash_shuffle:
-        return DiskHashShuffleMapOp, DiskHashShuffleReduceOp, "Disk"
+        return plan_disk_hash_shuffle_map, plan_disk_hash_shuffle_reduce, "Disk"
     return ShuffleMapOp, ShuffleReduceOp, ""
 
 
@@ -136,7 +403,6 @@ def _plan_hash_shuffle_repartition_v2(
         data_context,
         num_partitions=target_num_partitions,
         partition_fn=partition_fn,
-        map_runtime_env=_SHUFFLE_MAP_RUNTIME_ENV,
         name=(
             f"{prefix}HashShuffleMap(keys={tuple(key_list)}, "
             f"partitions={target_num_partitions})"
@@ -173,7 +439,6 @@ def _plan_shuffle_repartition_v2(
         data_context,
         num_partitions=num_partitions,
         partition_fn=_make_slice_partition_fn(num_partitions),
-        map_runtime_env=_SHUFFLE_MAP_RUNTIME_ENV,
         name=f"{prefix}SliceShuffleMap(partitions={num_partitions})",
     )
     return reduce_cls(
@@ -214,19 +479,48 @@ def _plan_sort_v2(
     input_physical_op: PhysicalOperator,
 ) -> PhysicalOperator:
     sort_key = logical_op.sort_key
-    user_boundaries = sort_key.boundaries
     estimated_num_input_blocks = logical_op.input_dependencies[
         0
     ].estimated_num_outputs()
-    if user_boundaries:
-        num_partitions = len(user_boundaries) + 1
+    if sort_key.boundaries:
+        num_partitions = len(sort_key.boundaries) + 1
     else:
         num_partitions = (
             estimated_num_input_blocks or data_context.default_hash_shuffle_parallelism
         )
 
+    reduce_kwargs = dict(
+        num_partitions=num_partitions,
+        reduce_fn=make_sort_reduce_fn(sort_key, data_context),
+        # Reduce output is split to ``target_max_block_size``; the splits of a
+        # partition are emitted in order under the same partition key.
+        preserve_partition_order=True,
+        peak_memory_multiplier=_SORT_REDUCE_PEAK_MEMORY_MULTIPLIER,
+        reduce_ray_remote_args=logical_op.ray_remote_args,
+    )
+    if data_context.use_disk_based_hash_shuffle:
+        # The writers sort and write their input whole; the regroup computes
+        # the boundaries afterwards, so no op holds the input back meanwhile.
+        map_op = plan_disk_sort_shuffle_map(
+            input_physical_op,
+            data_context,
+            num_partitions=num_partitions,
+            sort_key=sort_key,
+            estimated_num_input_blocks=estimated_num_input_blocks,
+            name=f"DiskSortShuffleMap(partitions={num_partitions})",
+        )
+        return plan_disk_sort_shuffle_reduce(
+            map_op,
+            data_context,
+            sort_key=sort_key,
+            name=f"DiskSortShuffleReduce(partitions={num_partitions})",
+            **reduce_kwargs,
+        )
+
+    # The object-store map partitions its input, so it needs the boundaries
+    # first: the sampling op holds every input until they are computed.
     map_input_op = input_physical_op
-    if not user_boundaries and num_partitions > 1:
+    if not sort_key.boundaries and num_partitions > 1:
         map_input_op = SortSamplingOp(
             input_physical_op,
             data_context,
@@ -235,26 +529,95 @@ def _plan_sort_v2(
             estimated_num_input_blocks=estimated_num_input_blocks,
             name=f"SortSample(partitions={num_partitions})",
         )
-
     map_op = SortShuffleMapOp(
         map_input_op,
         data_context,
         num_partitions=num_partitions,
         sort_key=sort_key,
-        map_runtime_env=_SHUFFLE_MAP_RUNTIME_ENV,
         name=f"SortShuffleMap(partitions={num_partitions})",
     )
     return ShuffleReduceOp(
         map_op,
         data_context,
-        num_partitions=num_partitions,
-        reduce_fn=make_sort_reduce_fn(sort_key, data_context),
-        # Reduce output is split to ``target_max_block_size``; the splits of a
-        # partition are emitted in order under the same partition key.
-        preserve_partition_order=True,
-        peak_memory_multiplier=_SORT_REDUCE_PEAK_MEMORY_MULTIPLIER,
-        reduce_ray_remote_args=logical_op.ray_remote_args,
         name=f"SortShuffleReduce(partitions={num_partitions})",
+        **reduce_kwargs,
+    )
+
+
+def _plan_random_shuffle_v2(
+    data_context: DataContext,
+    logical_op: RandomShuffle,
+    input_physical_op: PhysicalOperator,
+) -> PhysicalOperator:
+    """Build the disk Map -> Reduce DAG for a SHUFFLE_V2 random shuffle."""
+    # Pinned at plan time so retried tasks reproduce their output.
+    seed = get_single_integer_random_seed(logical_op.seed_config, data_context)
+    num_partitions = (
+        logical_op.input_dependencies[0].estimated_num_outputs()
+        or data_context.default_hash_shuffle_parallelism
+    )
+
+    map_op = plan_disk_hash_shuffle_map(
+        input_physical_op,
+        data_context,
+        num_partitions=num_partitions,
+        partition_fn=RandomShufflePartitioner(num_partitions, seed),
+        ray_remote_args=logical_op.ray_remote_args,
+        name=f"DiskRandomShuffleMap(partitions={num_partitions})",
+    )
+    return plan_disk_hash_shuffle_reduce(
+        map_op,
+        data_context,
+        num_partitions=num_partitions,
+        reduce_fn=make_random_shuffle_reduce_fn(seed),
+        # A user seed promises the same output across runs, so partitions must
+        # come out in order. ``seed`` is never None: unseeded uses a timestamp.
+        preserve_partition_order=(
+            logical_op.seed_config.seed is not None
+            or data_context.execution_options.preserve_order
+        ),
+        peak_memory_multiplier=_RANDOM_SHUFFLE_REDUCE_PEAK_MEMORY_MULTIPLIER,
+        reduce_ray_remote_args=logical_op.ray_remote_args,
+        name=f"DiskRandomShuffleReduce(partitions={num_partitions})",
+    )
+
+
+def _choose_partial_agg_policy(data_context: DataContext) -> PartialAggPolicy:
+    """Picks how the map side of a SHUFFLE_V2 aggregation pre-aggregates."""
+    try:
+        mode = PartialAggMode(data_context.partial_aggregation_mode)
+    except ValueError:
+        raise ValueError(
+            "DataContext.partial_aggregation_mode must be one of "
+            f"{[m.value for m in PartialAggMode]}, got "
+            f"{data_context.partial_aggregation_mode!r}"
+        ) from None
+    if mode != PartialAggMode.ESTIMATE:
+        return PartialAggPolicy(mode=mode)
+    sample_rows = data_context.adaptive_partial_aggregation_sample_rows
+    if (
+        isinstance(sample_rows, bool)
+        or not isinstance(sample_rows, int)
+        or (sample_rows <= 0)
+    ):
+        raise ValueError(
+            "DataContext.adaptive_partial_aggregation_sample_rows must be a "
+            f"positive integer, got {sample_rows!r}"
+        )
+    threshold = data_context.adaptive_partial_aggregation_unique_ratio_threshold
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not 0 <= threshold <= 1
+    ):
+        raise ValueError(
+            "DataContext.adaptive_partial_aggregation_unique_ratio_threshold "
+            f"must be a number between 0 and 1, got {threshold!r}"
+        )
+    return PartialAggPolicy(
+        mode=PartialAggMode.ESTIMATE,
+        sample_rows=sample_rows,
+        unique_ratio_threshold=float(threshold),
     )
 
 
@@ -279,10 +642,22 @@ def _plan_hash_shuffle_aggregate_v2(
         num_partitions = 1
 
     partition_fn = _make_hash_partition_fn(key_list, num_partitions)
-    block_transformer = _make_aggregating_transformer(key_columns, aggs)
+    block_transformer = _make_aggregating_transformer(
+        key_columns, aggs, policy=_choose_partial_agg_policy(data_context)
+    )
     reduce_fn = _make_aggregating_reduce_fn(key_columns, aggs)
 
     map_cls, reduce_cls, prefix = _select_shuffle_v2_op_classes(data_context)
+
+    # Partitioned by the group-by keys; a global aggregation has none. An
+    # aggregation named after a key overwrites that column (see
+    # _finalize_aggregates), so the output isn't partitioned by it either.
+    output_partitioning = None
+    agg_names = {agg.name for agg in aggs}
+    if key_columns and not any(column in agg_names for column in key_columns):
+        output_partitioning = HashPartitioning(
+            columns=key_columns, num_partitions=num_partitions
+        )
 
     map_op = map_cls(
         input_physical_op,
@@ -290,7 +665,6 @@ def _plan_hash_shuffle_aggregate_v2(
         num_partitions=num_partitions,
         partition_fn=partition_fn,
         block_transformer=block_transformer,
-        map_runtime_env=_SHUFFLE_MAP_RUNTIME_ENV,
         name=(
             f"{prefix}HashAggregateMap(key_columns={key_columns}, "
             f"num_partitions={num_partitions})"
@@ -311,6 +685,7 @@ def _plan_hash_shuffle_aggregate_v2(
             f"{prefix}HashAggregateReduce(key_columns={key_columns}, "
             f"num_partitions={num_partitions})"
         ),
+        output_partitioning=output_partitioning,
     )
     return reduce_op
 
@@ -406,6 +781,13 @@ def plan_all_to_all_op(
         # want to inherit the upstream op's target max block size.
 
     elif isinstance(op, RandomShuffle):
+        # Only the disk transport gets a v2 random shuffle; the object-store
+        # transport is being retired, so it keeps the legacy all-to-all op.
+        if (
+            data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2
+            and data_context.use_disk_based_hash_shuffle
+        ):
+            return _plan_random_shuffle_v2(data_context, op, input_physical_dag)
         debug_limit_shuffle_execution_to_num_blocks = data_context.get_config(
             "debug_limit_shuffle_execution_to_num_blocks", None
         )
@@ -455,6 +837,15 @@ def plan_all_to_all_op(
             data_context,
             debug_limit_shuffle_execution_to_num_blocks,
         )
+
+    elif isinstance(op, TopN):
+        if data_context.shuffle_strategy != ShuffleStrategy.SHUFFLE_V2:
+            raise ValueError(
+                "TopN is only supported with "
+                "`DataContext.shuffle_strategy=SHUFFLE_V2` "
+                f"(got {data_context.shuffle_strategy})."
+            )
+        return plan_top_n_op(op, data_context, input_physical_dag)
 
     elif isinstance(op, Sort):
         if data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:

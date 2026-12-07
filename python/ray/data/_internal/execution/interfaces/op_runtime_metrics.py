@@ -17,7 +17,7 @@ from ray.data._internal.execution.interfaces.distribution_tracker import (
 )
 from ray.data._internal.execution.interfaces.ref_bundle import RefBundle
 from ray.data._internal.memory_tracing import trace_allocation
-from ray.data.block import BlockMetadata, TaskExecWorkerStats
+from ray.data.block import UNKNOWN_NODE_ID, TaskExecWorkerStats
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.interfaces.physical_operator import (
@@ -36,8 +36,6 @@ _METRIC_FIELD_METRICS_ARGS_KEY = "__metric_metrics_args"
 _METRIC_FIELD_IS_MAP_ONLY_KEY = "__metric_is_map_only"
 
 _METRICS: List["MetricDefinition"] = []
-
-NODE_UNKNOWN = "unknown"
 
 
 class MetricsGroup(Enum):
@@ -143,11 +141,10 @@ class RunningTaskInfo:
     cum_block_gen_time_s: float
     cum_block_ser_time_s: float
     task_id: ray.TaskID
-    # Node IDs derived from the input blocks' exec_stats at task submission time.
+    # Node IDs derived from the input blocks' node_id at task submission time.
     # Used to determine cache hits: if the task's first output block was produced
     # on a node that already held an input block, it's a "cache hit" (the task
-    # ran where its data lived). For source operators (e.g., ReadRange), input
-    # blocks lack exec_stats, so input_node_ids will contain NODE_UNKNOWN and
+    # ran where its data lived).
     # all tasks will be classified as cache misses.
     input_node_ids: Set[str] = field(default_factory=set)
     last_updated: float = field(init=False, default_factory=lambda: time.perf_counter())
@@ -184,14 +181,6 @@ class OpRuntimesMetricsMeta(type):
                     map_only=value.metadata[_METRIC_FIELD_IS_MAP_ONLY_KEY],
                 )
                 _METRICS.append(metric)
-
-
-def node_id_from_block_metadata(meta: BlockMetadata) -> str:
-    if meta.exec_stats is not None and meta.exec_stats.node_id is not None:
-        node_id = meta.exec_stats.node_id
-    else:
-        node_id = NODE_UNKNOWN
-    return node_id
 
 
 def _is_object_lost_error(exception: BaseException) -> bool:
@@ -597,6 +586,20 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
         description="Byte size of used memory in object store.",
         metrics_group=MetricsGroup.OBJECT_STORE_MEMORY,
     )
+    bytes_remote_inputs_read: int = metric_field(
+        default=0,
+        description="Cumulative input bytes this operator's actors read from a "
+        "node other than the actor's node (cross-node object transfer).",
+        metrics_group=MetricsGroup.OBJECT_STORE_MEMORY,
+        map_only=True,
+    )
+    num_remote_blocks_read: int = metric_field(
+        default=0,
+        description="Cumulative number of input blocks this operator's actors "
+        "read cross-node (from a node other than the actor's node).",
+        metrics_group=MetricsGroup.OBJECT_STORE_MEMORY,
+        map_only=True,
+    )
 
     def __init__(self, op: "PhysicalOperator"):
         from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -642,11 +645,14 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
     def as_dict(
         self,
         skip_internal_metrics: bool = False,
+        include_resource_usage: bool = True,
     ) -> Dict[str, Any]:
         """Return a dict representation of the metrics.
 
         Args:
             skip_internal_metrics: Whether to skip internal metrics.
+            include_resource_usage: Whether to include the owning operator's
+                current CPU, GPU and memory usage.
 
         Returns:
             A dict representation of the metrics.
@@ -663,16 +669,17 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
                 value = value.as_dict()
             result.append((metric.name, value))
 
-        # TODO: record resource usage in OpRuntimeMetrics,
-        # avoid calling self._op.current_logical_usage()
-        resource_usage = self._op.current_logical_usage()
-        result.extend(
-            [
-                ("cpu_usage", resource_usage.cpu or 0),
-                ("gpu_usage", resource_usage.gpu or 0),
-                ("memory_usage", resource_usage.memory or 0),
-            ]
-        )
+        if include_resource_usage:
+            # TODO: record resource usage in OpRuntimeMetrics,
+            # avoid calling self._op.current_logical_usage()
+            resource_usage = self._op.current_logical_usage()
+            result.extend(
+                [
+                    ("cpu_usage", resource_usage.cpu or 0),
+                    ("gpu_usage", resource_usage.gpu or 0),
+                    ("memory_usage", resource_usage.memory or 0),
+                ]
+            )
         result.extend(self._extra_metrics.items())
         return dict(result)
 
@@ -965,7 +972,7 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
     def on_input_received(self, input: RefBundle):
         """Callback when the operator receives a new input."""
         self.num_inputs_received += 1
-        self.num_row_inputs_received += input.num_rows() or 0
+        self.num_row_inputs_received += input.reported_num_rows() or 0
         self.bytes_inputs_received += input.size_bytes()
 
     def on_input_queued(self, input: RefBundle, *, input_index: int):
@@ -1025,7 +1032,9 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
         """Callback when an output is taken from the operator."""
         self.num_outputs_taken += 1
         self.block_outputs_taken += len(output)
-        self.row_outputs_taken += output.num_rows() or 0
+        # Rows are the rows the output represents (a stand-in block can report
+        # more than it holds); bytes are object store bytes.
+        self.row_outputs_taken += output.reported_num_rows() or 0
         self.bytes_outputs_taken += output.size_bytes()
 
     def on_task_submitted(
@@ -1038,11 +1047,9 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
         self.num_tasks_submitted += 1
         self.num_tasks_running += 1
         self.bytes_inputs_of_submitted_tasks += inputs.size_bytes()
-        self.rows_inputs_of_submitted_tasks += inputs.num_rows() or 0
+        self.rows_inputs_of_submitted_tasks += inputs.reported_num_rows() or 0
         self._pending_task_inputs.add(inputs)
-        input_node_ids = {
-            node_id_from_block_metadata(entry.metadata) for entry in inputs.blocks
-        }
+        input_node_ids = {entry.metadata.node_id for entry in inputs.blocks}
         self._running_tasks[task_index] = RunningTaskInfo(
             inputs=inputs,
             num_outputs=0,
@@ -1058,8 +1065,11 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
     def on_task_output_generated(self, task_index: int, output: RefBundle):
         """Callback when a new task generates an output."""
         num_outputs = len(output)
+        # Bytes are object store bytes, which resource accounting reads. Rows
+        # are the rows the output represents (a stand-in block can report more
+        # than it holds), which only progress and estimates read.
         output_bytes = output.size_bytes()
-        num_rows_produced = output.num_rows()
+        num_rows_produced = output.reported_num_rows() or 0
 
         self.num_task_outputs_generated += num_outputs
         self.bytes_task_outputs_generated += output_bytes
@@ -1067,8 +1077,8 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
         for block in output.metadata:
             if block.size_bytes is not None:
                 self.block_size_bytes.observe(block.size_bytes)
-            if block.num_rows is not None:
-                self.block_size_rows.observe(block.num_rows)
+            if block.reported_num_rows is not None:
+                self.block_size_rows.observe(block.reported_num_rows)
 
         task_info = self._running_tasks[task_index]
 
@@ -1120,7 +1130,7 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
 
             trace_allocation(block_ref, "operator_output")
 
-            output_node_id = node_id_from_block_metadata(meta)
+            output_node_id = meta.node_id
             if first_output_node_id is None:
                 first_output_node_id = output_node_id
 
@@ -1139,7 +1149,7 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
             # Classify the task as cache hit/miss based on first output block
             is_hit = (
                 first_output_node_id is not None
-                and first_output_node_id != NODE_UNKNOWN
+                and first_output_node_id != UNKNOWN_NODE_ID
                 and first_output_node_id in task_info.input_node_ids
             )
             task_info.is_task_locality_hit = is_hit
@@ -1154,7 +1164,7 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
         if self._per_node_metrics_enabled:
             for entry in output.blocks:
                 meta = entry.metadata
-                node_id = node_id_from_block_metadata(meta)
+                node_id = meta.node_id
                 node_metrics = self._per_node_metrics[node_id]
 
                 node_metrics.bytes_outputs_of_finished_tasks += meta.size_bytes
@@ -1276,11 +1286,11 @@ class OpRuntimeMetrics(metaclass=OpRuntimesMetricsMeta):
             node_ids = set()
             for entry in inputs.blocks:
                 meta = entry.metadata
-                node_id = node_id_from_block_metadata(meta)
+                node_id = meta.node_id
                 node_metrics = self._per_node_metrics[node_id]
 
                 # Stats to update once per node id or if node id is unknown
-                if node_id not in node_ids or node_id == NODE_UNKNOWN:
+                if node_id not in node_ids or node_id == UNKNOWN_NODE_ID:
                     node_metrics.num_tasks_finished += 1
 
                 # Keep track of node ids to ensure we don't double count

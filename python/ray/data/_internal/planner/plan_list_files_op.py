@@ -24,6 +24,7 @@ import numpy as np
 import pyarrow as pa
 
 import ray
+from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.datasource_v2.common.listing_utils import (
     list_files_for_each_block,
     partition_files,
@@ -44,16 +45,37 @@ from ray.data._internal.execution.operators.map_transformer import (
     MapTransformFn,
 )
 from ray.data._internal.logical.operators import ListFiles
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data.block import Block, BlockAccessor
 from ray.data.context import DataContext
 from ray.types import ObjectRef
 
 logger = logging.getLogger(__name__)
 
+
+def _guarded_list_files_for_each_block(blocks, ctx, **kwargs):
+    # Listing tasks parse file footers: set the forbid flag.
+    yield from guard_iterator(partial(list_files_for_each_block, blocks, ctx, **kwargs))
+
+
 # Cap on the number of parallel listing tasks. In practice most reads
 # pass a single directory (one task); this matters when users hand in
 # thousands of explicit paths.
 DEFAULT_MAX_NUM_LIST_FILES_TASKS = 200
+
+
+def _num_listing_tasks(num_paths: int, should_parallelize: bool) -> int:
+    """Number of parallel listing tasks = one listing block per worker.
+
+    Used for BOTH the input-bundle split and the ListFiles pool size cap, so
+    they stay in sync. Without the pool cap the actor-only backend's sizer gives
+    this trivial source a full equal-share warmup target (observed ~479 actors
+    at scale); capping it at the listing-block count is the genuine parallelism.
+    A single prefix (the common case) lists in one task -> 1.
+    """
+    if should_parallelize and num_paths:
+        return min(DEFAULT_MAX_NUM_LIST_FILES_TASKS, num_paths)
+    return 1
 
 
 def plan_list_files_op(
@@ -72,10 +94,17 @@ def plan_list_files_op(
 
     shuffle_config = op.shuffle_config_factory()
 
+    # Cap the ListFiles pool at the listing-block count (see _num_listing_tasks).
+    # maybe_promote_compute_strategy turns TaskPoolStrategy(size=N) into a fixed
+    # ActorPoolStrategy(size=N) under the actor-only backend; for the common
+    # single-prefix read N=1, so ListFiles becomes a (1,1) pool the sizer leaves
+    # alone. TaskPool mode is unaffected in type (just a max-concurrency cap).
+    num_list_tasks = _num_listing_tasks(len(op.paths), shuffle_config is None)
+
     transform_fns: List[MapTransformFn] = [
         BlockMapTransformFn(
             partial(
-                list_files_for_each_block,
+                _guarded_list_files_for_each_block,
                 indexer=indexer,
                 filesystem=filesystem,
                 prelisted_file_infos=op.prelisted_file_infos is not None,
@@ -124,7 +153,10 @@ def plan_list_files_op(
         name="ListFiles",
         # Listing is extremely fast; default backpressure would starve the
         # downstream reader of inputs.
-        ray_remote_args={"_generator_backpressure_num_objects": -1},
+        generator_backpressure_disabled=True,
+        # One worker per listing block; never the sizer's equal share (see
+        # num_list_tasks above).
+        compute_strategy=TaskPoolStrategy(size=num_list_tasks),
         # Don't fuse into the downstream ``ReadFiles`` — listing and reading
         # have different resource profiles.
         supports_fusion=False,
@@ -168,7 +200,7 @@ def _create_input_data_buffer(
     if should_parallelize and op.paths:
         path_splits = np.array_split(
             list(op.paths),
-            min(DEFAULT_MAX_NUM_LIST_FILES_TASKS, len(op.paths)),
+            _num_listing_tasks(len(op.paths), should_parallelize),
         )
     else:
         path_splits = [list(op.paths)]
