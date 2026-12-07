@@ -551,9 +551,9 @@ _GRPC_SERVICER = (
 )
 
 
-def _grpc_frontend_section(cfg: str) -> str:
-    """The `frontend grpc_frontend` block: its header up to the next section."""
-    lines = cfg.split("frontend grpc_frontend\n", 1)[1].splitlines()
+def _config_section(cfg: str, header: str) -> str:
+    """The block under `header`, up to the next section."""
+    lines = cfg.split(f"{header}\n", 1)[1].splitlines()
     end = next(
         (i for i, line in enumerate(lines) if line and not line[0].isspace()),
         len(lines),
@@ -588,10 +588,114 @@ def test_generate_config_grpc_timeout_client_fin(client_fin_ms):
             cfg = f.read()
 
     if client_fin_ms:
-        assert f"timeout client-fin {client_fin_ms}ms" in _grpc_frontend_section(cfg)
+        assert f"timeout client-fin {client_fin_ms}ms" in _config_section(
+            cfg, "frontend grpc_frontend"
+        )
         assert cfg.count("timeout client-fin") == 1
     else:
         assert "timeout client-fin" not in cfg
+
+
+def test_generate_config_failed_ingress_fails_fast():
+    """A backend whose ingress failed answers HTTP and gRPC requests with an error
+    itself, and healthz counts replicas but not the fallback proxy."""
+    fallback = ServerConfig(name="fallback", host="127.0.0.1", port=8500)
+    backend_configs = {}
+    for protocol, prefix in [
+        (RequestProtocol.HTTP, "http"),
+        (RequestProtocol.GRPC, "grpc"),
+    ]:
+        for backend in [
+            BackendConfig(
+                name=f"{prefix}-up",
+                path_prefix="/up",
+                app_name="up",
+                protocol=protocol,
+                servers=[
+                    ServerConfig(name=f"{prefix}-r1", host="127.0.0.1", port=8001),
+                    ServerConfig(name=f"{prefix}-r2", host="127.0.0.1", port=8002),
+                ],
+                fallback_server=fallback,
+            ),
+            # Scaled to zero.
+            BackendConfig(
+                name=f"{prefix}-zero",
+                path_prefix="/zero",
+                app_name="zero",
+                protocol=protocol,
+                fallback_server=fallback,
+            ),
+            BackendConfig(
+                name=f"{prefix}-failed",
+                path_prefix="/failed",
+                app_name="failed",
+                protocol=protocol,
+                ingress_unhealthy=True,
+            ),
+        ]:
+            backend_configs[backend.name] = backend
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        config_file_path = os.path.join(temp_dir, "haproxy.cfg")
+        config_stub = HAProxyConfig(
+            socket_path=os.path.join(temp_dir, "admin.sock"),
+            http_options=HTTPOptions(host="0.0.0.0", port=8000),
+            grpc_options=gRPCOptions(
+                port=9000, grpc_servicer_functions=[_GRPC_SERVICER]
+            ),
+            has_received_routes=True,
+            has_received_servers=True,
+        )
+        with mock.patch(
+            "ray.serve._private.constants.RAY_SERVE_HAPROXY_CONFIG_FILE_LOC",
+            config_file_path,
+        ):
+            api = HAProxyApi(
+                cfg=config_stub,
+                backend_configs=backend_configs,
+                config_file_path=config_file_path,
+            )
+            api._generate_config_file_internal()
+        result = subprocess.run(
+            [haproxy.get_haproxy_binary(), "-c", "-f", config_file_path],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        with open(config_file_path, "r") as f:
+            cfg = f.read()
+
+    http_frontend = _config_section(cfg, "frontend http_frontend")
+    grpc_frontend = _config_section(cfg, "frontend grpc_frontend")
+    for prefix, frontend in [("http", http_frontend), ("grpc", grpc_frontend)]:
+        up_acl = f"acl backend_{prefix}-up_server_up"
+        assert f"{up_acl} srv_is_up({prefix}-up/{prefix}-r1)" in frontend
+        assert f"{up_acl} srv_is_up({prefix}-up/{prefix}-r2)" in frontend
+        assert f"{up_acl} srv_is_up({prefix}-up/fallback)" not in frontend
+        assert f"nbsrv({prefix}-up)" not in frontend
+        assert f"nbsrv({prefix}-zero) ge 1" in frontend
+        assert f"nbsrv({prefix}-failed) ge 1" in frontend
+
+    http_failed = _config_section(cfg, "backend http-failed")
+    assert (
+        "http-request return status 503 content-type text/plain string "
+        '"Service Unavailable: no healthy replicas"'
+    ) in http_failed
+    assert not any(
+        line.lstrip().startswith("server ") for line in http_failed.splitlines()
+    )
+    grpc_failed = _config_section(cfg, "backend grpc-failed")
+    assert (
+        "http-request return status 200 content-type application/grpc "
+        'hdr grpc-status 14 hdr grpc-message "Service Unavailable: no healthy replicas"'
+    ) in grpc_failed
+    assert not any(
+        line.lstrip().startswith("server ") for line in grpc_failed.splitlines()
+    )
+    for name in ["http-up", "http-zero", "grpc-up", "grpc-zero"]:
+        section = _config_section(cfg, f"backend {name}")
+        assert "no healthy replicas" not in section
+        assert "server fallback 127.0.0.1:8500" in section
 
 
 _H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -3534,6 +3638,68 @@ async def test_serving_waits_for_expected_routing_config_version(
         expected_routing_config_version=RoutingConfigVersion(generation=1, sequence=2)
     )
     assert sleep_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_serving_ignores_failed_ingress_backend():
+    """A backend whose ingress failed has no servers by design, so it doesn't
+    keep serving() waiting."""
+    manager = _bare_haproxy_manager()
+    manager._received_target_groups_broadcast = True
+    manager._draining_start_time = None
+    manager._grpc_options = mock.Mock(port=0, grpc_servicer_functions=[])
+    manager._http_fallback_target = None
+    manager._grpc_fallback_target = None
+
+    up_target = Target(ip="127.0.0.1", port=8001, instance_id="node", name="replica")
+    up = TargetGroup(
+        targets=[up_target],
+        route_prefix="/up",
+        protocol=RequestProtocol.HTTP,
+        app_name="up",
+    )
+    failed = TargetGroup(
+        targets=[],
+        route_prefix="/failed",
+        protocol=RequestProtocol.HTTP,
+        app_name="failed",
+        ingress_unhealthy=True,
+    )
+    manager._applied_target_groups = [up, failed]
+    manager._applied_target_groups_version = None
+    manager._haproxy = mock.Mock()
+    manager._haproxy.get_all_stats = mock.AsyncMock(
+        return_value={
+            manager._generate_backend_name(up): {
+                manager._generate_server_name(up_target): mock.Mock(is_up=True)
+            },
+            manager._generate_backend_name(failed): {},
+        }
+    )
+
+    await asyncio.wait_for(manager.serving(), timeout=5)
+
+
+@pytest.mark.parametrize("protocol", [RequestProtocol.HTTP, RequestProtocol.GRPC])
+@pytest.mark.parametrize("ingress_unhealthy", [True, False])
+def test_create_backend_config_drops_fallback_for_failed_ingress(
+    protocol: RequestProtocol, ingress_unhealthy: bool
+):
+    manager = _bare_haproxy_manager()
+    manager._node_ip_address = "10.0.0.1"
+    target_group = TargetGroup(
+        targets=[],
+        route_prefix="/",
+        protocol=protocol,
+        app_name="app",
+        ingress_unhealthy=ingress_unhealthy,
+    )
+    fallback = Target(ip="10.0.0.1", port=8500, instance_id="node", name="proxy")
+
+    backend = manager._create_backend_config(target_group, fallback_target=fallback)
+
+    assert backend.ingress_unhealthy is ingress_unhealthy
+    assert (backend.fallback_server is None) is ingress_unhealthy
 
 
 @pytest.mark.asyncio

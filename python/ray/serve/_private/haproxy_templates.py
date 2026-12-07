@@ -344,6 +344,10 @@ backend {{ backend.name }}-ingress-request-routers
 {%- set hc = item.health_config %}
 backend {{ backend.name or 'unknown' }}
     log global
+    {%- if backend.ingress_unhealthy %}
+    # The app's ingress replicas failed and none are running.
+    http-request return status 503 content-type text/plain string "Service Unavailable: no healthy replicas"
+    {%- endif %}
     {%- if backend.ingress_router_fallback %}
     balance random(1)
     {%- endif %}
@@ -520,6 +524,11 @@ backend default_grpc_backend
 backend {{ backend.name or 'unknown' }}
     mode http
     log global
+    {%- if backend.ingress_unhealthy %}
+    # The app's ingress replicas failed and none are running. Trailers-only
+    # UNAVAILABLE, matching what the Serve proxy returns.
+    http-request return status 200 content-type application/grpc hdr grpc-status 14 hdr grpc-message "Service Unavailable: no healthy replicas"
+    {%- endif %}
     http-reuse always
     {%- if backend.timeout_connect_s is not none %}
     timeout connect {{ backend.timeout_connect_s }}s

@@ -2,6 +2,7 @@ import pytest
 
 from ray.serve._private.common import (
     DeploymentID,
+    DeploymentStatus,
     ReplicaID,
     RequestProtocol,
     RunningReplicaInfo,
@@ -223,6 +224,44 @@ def test_get_target_groups_app_with_no_running_replicas(
             targets=[],
         ),
     ]
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        (DeploymentStatus.UNHEALTHY, True),
+        (DeploymentStatus.DEPLOY_FAILED, True),
+        # Scaled to zero, or replicas starting: requests still use the fallback.
+        (DeploymentStatus.HEALTHY, False),
+        (DeploymentStatus.UPSCALING, False),
+        (DeploymentStatus.DOWNSCALING, False),
+        (DeploymentStatus.UPDATING, False),
+    ],
+)
+def test_get_target_groups_flags_failed_ingress_without_replicas(
+    haproxy_controller: FakeHAProxyController,
+    status: DeploymentStatus,
+    expected: bool,
+):
+    """An app with no running replicas flags its HTTP and gRPC target groups
+    only when its ingress deployment failed."""
+    deployment_id = DeploymentID(name="app1_ingress", app_name="app1")
+    haproxy_controller.application_state_manager = FakeApplicationStateManager(
+        app_statuses={"app1": {}},
+        route_prefixes={"app1": "/app1"},
+        ingress_deployments={"app1": "app1_ingress"},
+    )
+    haproxy_controller.deployment_state_manager = FakeDeploymentStateManager(
+        running_replica_infos={deployment_id: []},
+        deployment_statuses={deployment_id: status},
+    )
+
+    target_groups = haproxy_controller.get_target_groups(from_proxy_manager=True)
+
+    assert {tg.protocol: tg.ingress_unhealthy for tg in target_groups} == {
+        RequestProtocol.HTTP: expected,
+        RequestProtocol.GRPC: expected,
+    }
 
 
 def test_broadcast_fallback_targets(

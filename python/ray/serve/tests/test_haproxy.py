@@ -7,6 +7,7 @@ import threading
 import time
 from tempfile import NamedTemporaryFile
 
+import grpc
 import httpx
 import pytest
 import requests
@@ -15,7 +16,7 @@ from starlette.requests import Request
 
 import ray
 from ray import serve
-from ray._common.network_utils import get_all_interfaces_ip
+from ray._common.network_utils import find_free_port, get_all_interfaces_ip
 from ray._common.test_utils import (
     SignalActor,
     wait_for_condition,
@@ -51,11 +52,13 @@ from ray.serve._private.test_utils import (
     alive_actor_counts,
     expected_proxy_actors,
     get_application_url,
+    ping_grpc_healthz,
 )
 from ray.serve.config import HTTPOptions, RequestRouterConfig
 from ray.serve.context import _get_global_client
 from ray.serve.exceptions import RayServeException
 from ray.serve.experimental.round_robin_router import RoundRobinRouter
+from ray.serve.generated import serve_pb2, serve_pb2_grpc
 from ray.serve.request_router import RequestRouter
 from ray.serve.schema import (
     ProxyStatus,
@@ -63,6 +66,7 @@ from ray.serve.schema import (
     ServeInstanceDetails,
 )
 from ray.serve.tests.conftest import *  # noqa
+from ray.serve.tests.conftest import TEST_GRPC_SERVICER_FUNCTIONS
 from ray.serve.tests.test_cli_2 import ping_endpoint
 from ray.tests.conftest import call_ray_stop_only  # noqa: F401
 from ray.util.state import list_actors
@@ -1312,6 +1316,100 @@ def test_scale_from_zero_via_fallback_proxy(ray_shutdown):
     )
     assert response.text == "hello from scale-to-zero"
 
+    serve.shutdown()
+
+
+def test_unhealthy_app_without_replicas_fails_fast(ray_shutdown):
+    """While Serve replaces ingress replicas that failed health checks, HTTP and
+    gRPC requests fail fast instead of waiting on the fallback proxy, and both
+    healthz endpoints fail."""
+    ray.init(num_cpus=4)
+    grpc_port = find_free_port()
+    serve.start(
+        grpc_options={
+            "port": grpc_port,
+            "grpc_servicer_functions": TEST_GRPC_SERVICER_FUNCTIONS,
+        }
+    )
+
+    # Set while the model is healthy.
+    healthy = SignalActor.remote()
+    ray.get(healthy.send.remote())
+
+    @serve.deployment(health_check_period_s=1, health_check_timeout_s=1)
+    class Model:
+        def __init__(self, healthy: ActorHandle):
+            self._healthy = healthy
+            # Replacements block here while broken, like an LLM replica reloading
+            # weights.
+            ray.get(healthy.wait.remote())
+
+        async def check_health(self):
+            # A broken engine stops answering, so the health check times out.
+            await self._healthy.wait.remote()
+
+        def __call__(self):
+            return "ok"
+
+        def Method1(
+            self, request: serve_pb2.UserDefinedMessage
+        ) -> serve_pb2.UserDefinedResponse:
+            return serve_pb2.UserDefinedResponse(greeting="ok")
+
+    channel = grpc.insecure_channel(f"localhost:{grpc_port}")
+
+    def grpc_code(method, request) -> grpc.StatusCode:
+        try:
+            _, call = method.with_call(
+                request, metadata=(("application", "app"),), timeout=5
+            )
+            return call.code()
+        except grpc.RpcError as e:
+            return e.code()
+
+    def app_grpc_code() -> grpc.StatusCode:
+        stub = serve_pb2_grpc.UserDefinedServiceStub(channel)
+        return grpc_code(stub.Method1, serve_pb2.UserDefinedMessage())
+
+    serve.run(Model.bind(healthy), name="app", route_prefix="/app")
+    wait_for_condition(
+        lambda: httpx.get("http://localhost:8000/app").status_code == 200
+        and app_grpc_code() == grpc.StatusCode.OK
+    )
+
+    # Break the model.
+    ray.get(healthy.send.remote(clear=True))
+    wait_for_condition(
+        lambda: httpx.get("http://localhost:8000/app", timeout=5).status_code == 503,
+        timeout=30,
+    )
+    assert app_grpc_code() == grpc.StatusCode.UNAVAILABLE
+    assert httpx.get("http://localhost:8000/-/healthz").status_code == 503
+    healthz_stub = serve_pb2_grpc.RayServeAPIServiceStub(channel)
+    assert (
+        grpc_code(healthz_stub.Healthz, serve_pb2.HealthzRequest())
+        == grpc.StatusCode.UNAVAILABLE
+    )
+
+    # Other apps still deploy and serve while this one is down.
+    @serve.deployment
+    def other():
+        return "other"
+
+    serve.run(other.bind(), name="other", route_prefix="/other")
+    assert httpx.get("http://localhost:8000/other").text == "other"
+
+    # Recover the model.
+    ray.get(healthy.send.remote())
+    wait_for_condition(
+        lambda: httpx.get("http://localhost:8000/app").status_code == 200
+        and app_grpc_code() == grpc.StatusCode.OK,
+        timeout=30,
+    )
+    assert httpx.get("http://localhost:8000/-/healthz").status_code == 200
+    ping_grpc_healthz(channel)
+
+    channel.close()
     serve.shutdown()
 
 

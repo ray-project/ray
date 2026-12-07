@@ -27,6 +27,7 @@ from ray.serve._private.application_state import ApplicationStateManager, Status
 from ray.serve._private.autoscaling_state import AutoscalingStateManager
 from ray.serve._private.common import (
     DeploymentID,
+    DeploymentStatus,
     HandleMetricReport,
     NodeId,
     ReplicaID,
@@ -1849,6 +1850,16 @@ class ServeController:
         is_router_application = self.application_state_manager.is_router_application(
             app_name
         )
+        # Fail fast only when the ingress failed. An app that scaled to zero is
+        # healthy, and one whose replicas are starting is upscaling or updating, so
+        # both keep the fallback proxy.
+        ingress_unhealthy = bool(ingress_deployment_name) and any(
+            status_info.status
+            in (DeploymentStatus.UNHEALTHY, DeploymentStatus.DEPLOY_FAILED)
+            for status_info in self.deployment_state_manager.get_deployment_statuses(
+                [DeploymentID(name=ingress_deployment_name, app_name=app_name)]
+            )
+        )
 
         if self._ha_proxy_enabled:
             http_targets = []
@@ -1872,6 +1883,7 @@ class ServeController:
                     ingress_request_router_targets=[],
                     ingress_deployment_name=ingress_deployment_name,
                     is_router_application=is_router_application,
+                    ingress_unhealthy=ingress_unhealthy,
                 )
             )
         if include_grpc:
@@ -1883,6 +1895,7 @@ class ServeController:
                     app_name=app_name,
                     ingress_request_router_targets=[],
                     ingress_deployment_name=ingress_deployment_name,
+                    ingress_unhealthy=ingress_unhealthy,
                 )
             )
 
