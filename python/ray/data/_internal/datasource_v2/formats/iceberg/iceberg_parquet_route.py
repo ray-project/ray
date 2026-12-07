@@ -68,6 +68,11 @@ if TYPE_CHECKING:
 
     from ray.data.expressions import Expr
 
+# Up to this many routed files, the listing task reads their footers itself, in
+# one round of the footer reader's default concurrent reads, instead of
+# starting the footer reader actors (0.3-2 s per listing).
+_FOOTERS_READ_HERE = 128
+
 
 class IcebergParquetRoute:
     """Which of a read's files Ray's Parquet code lists and reads, and how."""
@@ -183,16 +188,17 @@ class IcebergParquetRoute:
             FooterFileIndexer,
         )
 
-        indexer = FooterFileIndexer(
-            ignore_missing_paths=False,
-            # Same default as ``ParquetDatasourceV2``.
-            coalesce_bytes=env_integer("RAY_DATA_PARQUET_FOOTER_COALESCE_BYTES", 0),
-        )
         file_infos = []
         for task in tasks:
             path = self.file_path(task)
             assert path is not None, task.file.file_path
             file_infos.append(FileInfo(path=path, size=task.file.file_size_in_bytes))
+        indexer = FooterFileIndexer(
+            ignore_missing_paths=False,
+            # Same default as ``ParquetDatasourceV2``.
+            coalesce_bytes=env_integer("RAY_DATA_PARQUET_FOOTER_COALESCE_BYTES", 0),
+            num_actors=0 if len(file_infos) <= _FOOTERS_READ_HERE else None,
+        )
         for manifest in indexer.list_files_from_file_infos(
             file_infos,
             filesystem=self._filesystem,
