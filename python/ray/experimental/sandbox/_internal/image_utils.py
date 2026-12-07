@@ -458,6 +458,17 @@ def _snapshot_mtime(mtimes: Dict[str, int], dir_path: str) -> None:
             pass
 
 
+def _drop_mtimes(mtimes: Dict[str, int], dir_path: str, keep_self: bool) -> None:
+    """Forget recorded mtimes under ``dir_path`` (and its own unless
+    ``keep_self``): the layer removed those directories, and an entry that
+    replaces one keeps its own archived mtime."""
+    prefix = dir_path.rstrip("/") + "/"
+    for path in [p for p in mtimes if p.startswith(prefix)]:
+        del mtimes[path]
+    if not keep_self:
+        mtimes.pop(dir_path, None)
+
+
 def _restore_mtimes(mtimes: Dict[str, int]) -> None:
     """Put back the directory mtimes ``_snapshot_mtime`` recorded."""
     for dir_path, mtime_ns in mtimes.items():
@@ -598,6 +609,7 @@ def extract_tar_layer(
                 if opaque_attrs is not None:
                     dir_attrs[parent_rel] = opaque_attrs
                 _drop_created(created, parent_rel, keep_self=True)
+                _drop_mtimes(parent_mtimes, parent_dir, keep_self=True)
                 if os.path.isdir(parent_dir):
                     for item in os.listdir(parent_dir):
                         item_path = os.path.join(parent_dir, item)
@@ -623,6 +635,7 @@ def extract_tar_layer(
                     _drop_ownership_subtree(modes, del_rel)
                 _drop_ownership_subtree(dir_attrs, del_rel)
                 _drop_created(created, del_rel, keep_self=False)
+                _drop_mtimes(parent_mtimes, del_path, keep_self=False)
                 if os.path.isdir(del_path) and not os.path.islink(del_path):
                     shutil.rmtree(del_path, ignore_errors=True)
                 elif os.path.exists(del_path) or os.path.islink(del_path):
@@ -648,6 +661,7 @@ def extract_tar_layer(
                     except OSError:
                         pass
                     _drop_created(created, rel, keep_self=False)
+                    _drop_mtimes(parent_mtimes, target_path, keep_self=False)
                 else:
                     # If target_path is a directory or a symlink to an existing directory
                     # inside dest_dir, preserve it (e.g. UsrMerge /bin -> usr/bin).
@@ -749,10 +763,16 @@ def extract_tar_layer(
                     else:
                         # A later layer re-shipping the path as root wins.
                         ownership.pop(rel, None)
+                # A directory entry over a preserved symlink (UsrMerge's
+                # bin -> usr/bin) leaves the symlink's mode alone, as it
+                # does its dir_attrs.
                 if (
                     modes is not None
                     and rel != "."
-                    and (member.isreg() or member.isdir())
+                    and (
+                        member.isreg()
+                        or (member.isdir() and not os.path.islink(target_path))
+                    )
                 ):
                     modes[rel] = stat.S_IMODE(member.mode)
             # The layer ships this path: it keeps the archived mtime.
@@ -1076,6 +1096,11 @@ def build_erofs_image(
             stdin=subprocess.PIPE,
             stdout=output,
             stderr=subprocess.STDOUT,
+            # mkfs.erofs reads SOURCE_DATE_EPOCH, which would override -T0
+            # and clamp file mtimes (or fail the build when malformed), so
+            # an ambient value from a worker image or runtime_env would make
+            # this node's build differ from every other.
+            env={k: v for k, v in os.environ.items() if k != "SOURCE_DATE_EPOCH"},
         )
         try:
             try:

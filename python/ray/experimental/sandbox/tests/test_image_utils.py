@@ -1126,6 +1126,135 @@ def test_later_layers_keep_the_mtimes_of_directories_they_change(tmp_path):
         assert tree[name].mtime == _MEMBER_MTIME
 
 
+_REPLACED_MTIME = _MEMBER_MTIME + 50_000_000
+
+
+@pytest.mark.parametrize(
+    "layers",
+    [
+        pytest.param(
+            [
+                [
+                    (
+                        "app",
+                        {"typ": tarfile.DIRTYPE, "mode": 0o755, "mtime": _MEMBER_MTIME},
+                    ),
+                    ("app/old", b"o", {}),
+                ],
+                [
+                    ("app/.wh.old", {}),
+                    ("app", b"new", {"mtime": _REPLACED_MTIME}),
+                ],
+            ],
+            id="whiteout-then-file",
+        ),
+        pytest.param(
+            [
+                [
+                    (
+                        "app",
+                        {"typ": tarfile.DIRTYPE, "mode": 0o755, "mtime": _MEMBER_MTIME},
+                    ),
+                    ("app/old", b"o", {}),
+                ],
+                [
+                    ("app/.wh..wh..opq", {}),
+                    (
+                        "app",
+                        {
+                            "typ": tarfile.SYMTYPE,
+                            "linkname": "/opt/real_app",
+                            "mtime": _REPLACED_MTIME,
+                        },
+                    ),
+                ],
+            ],
+            id="opaque-then-symlink",
+        ),
+        pytest.param(
+            [
+                [
+                    (
+                        "app",
+                        {"typ": tarfile.DIRTYPE, "mode": 0o755, "mtime": _MEMBER_MTIME},
+                    ),
+                    ("app/old", b"o", {}),
+                ],
+                [
+                    ("app/.wh.old", {}),
+                    (".wh.app", {}),
+                    ("app", b"new", {"mtime": _REPLACED_MTIME}),
+                ],
+            ],
+            id="parent-whiteout-then-file",
+        ),
+        pytest.param(
+            [
+                [
+                    ("app/a", b"a", {}),
+                    ("app/b", b"b", {}),
+                    ("app", b"new", {"mtime": _REPLACED_MTIME}),
+                ]
+            ],
+            id="implied-dir-then-file",
+        ),
+    ],
+)
+def test_an_entry_replacing_a_changed_directory_keeps_its_mtime(tmp_path, layers):
+    """A directory a layer changed, then removed or replaced, doesn't pass
+    the mtime recorded for it to the entry that takes its path: that entry
+    keeps its archived mtime, not the extraction's wall-clock time."""
+    tree = _build_layers(tmp_path, *layers)
+    assert not tree["app"].isdir()
+    assert tree["app"].mtime == _REPLACED_MTIME
+
+
+def test_a_directory_entry_over_a_symlink_leaves_its_mode(tmp_path):
+    """A directory entry matching a preserved symlink (UsrMerge's
+    bin -> usr/bin) records no mode for it, as it records no dir_attrs."""
+    dest = tmp_path / "rootfs"
+    dest.mkdir()
+    modes = {}
+    for members in (
+        [
+            ("usr/bin", {"typ": tarfile.DIRTYPE, "mode": 0o755}),
+            ("bin", {"typ": tarfile.SYMTYPE, "linkname": "usr/bin", "mode": 0o777}),
+        ],
+        [("bin", {"typ": tarfile.DIRTYPE, "mode": 0o700})],
+    ):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for member in members:
+                _add_member(tar, *member[:-1], **member[-1])
+        extract_tar_layer(buf.getvalue(), str(dest), modes=modes)
+    assert os.path.islink(dest / "bin")
+    assert "bin" not in modes
+    assert modes["usr/bin"] == 0o755
+
+
+def test_mkfs_ignores_an_ambient_source_date_epoch(
+    tmp_path, fake_mkfs_erofs, monkeypatch
+):
+    """mkfs.erofs honors SOURCE_DATE_EPOCH over -T0 and clamps file mtimes
+    with it, so a worker's ambient value must not reach it."""
+    script = fake_mkfs_erofs / "mkfs.erofs"
+    script.write_text(
+        script.read_text().replace(
+            'echo "$@" > "$(dirname "$0")/mkfs.args"\n',
+            'echo "$@" > "$(dirname "$0")/mkfs.args"\n'
+            'echo "${SOURCE_DATE_EPOCH-unset}" > "$(dirname "$0")/mkfs.epoch"\n',
+        )
+    )
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1234567890")
+    local_tar = tmp_path / "sample.tar"
+    with tarfile.open(str(local_tar), "w") as tar:
+        _add_member(tar, "etc/f", b"z", mtime=_MEMBER_MTIME)
+    pull_and_extract_container_image(
+        str(local_tar), images_dir=str(tmp_path / "images")
+    )
+    assert (fake_mkfs_erofs / "mkfs.epoch").read_text().strip() == "unset"
+
+
 def test_pull_modes_do_not_depend_on_the_umask(tmp_path):
     """Under a restrictive umask, the entries Ray creates keep fixed modes:
     the image, and its superblock, stay the same."""
