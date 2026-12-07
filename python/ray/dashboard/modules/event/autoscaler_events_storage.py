@@ -94,7 +94,7 @@ class AutoscalerEventsStorage:
             cluster_resources=dict(scaling_event.cluster_resources_after),
             launch_actions=[
                 {
-                    "instance_type": action.instance_type,
+                    "ray_node_type_name": action.ray_node_type_name,
                     "count": action.count,
                 }
                 for action in scaling_event.launch_actions
@@ -102,7 +102,7 @@ class AutoscalerEventsStorage:
             terminate_actions=[
                 {
                     "cause": action.cause,
-                    "instance_type": action.instance_type,
+                    "ray_node_type_name": action.ray_node_type_name,
                     "count": action.count,
                 }
                 for action in scaling_event.terminate_actions
@@ -116,9 +116,12 @@ class AutoscalerEventsStorage:
             infeasible_gang_resource_requests=[
                 {
                     "details": gang_request.details,
-                    "bundles": group_resource_bundle_dicts(
-                        [self._resource_bundle_to_dict(b) for b in gang_request.bundles]
-                    ),
+                    "bundle_selectors": [
+                        group_resource_bundle_dicts(
+                            [self._resource_bundle_to_dict(b) for b in selector.bundles]
+                        )
+                        for selector in gang_request.bundle_selectors
+                    ],
                 }
                 for gang_request in scaling_event.infeasible_gang_resource_requests
             ],
@@ -151,13 +154,16 @@ class AutoscalerEventsStorage:
     def _resource_bundle_to_dict(bundle) -> dict:
         d = {
             "resources": dict(bundle.resources),
-            "label_constraints": [
-                {
-                    "label_key": constraint.label_key,
-                    "operator": constraint.operator,
-                    "values": list(constraint.values),
-                }
-                for constraint in bundle.label_constraints
+            "label_selectors": [
+                [
+                    {
+                        "label_key": constraint.label_key,
+                        "operator": constraint.operator,
+                        "values": list(constraint.values),
+                    }
+                    for constraint in selector.label_constraints
+                ]
+                for selector in bundle.label_selectors
             ],
         }
         # Omit count when 0 (proto default for events published before the

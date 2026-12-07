@@ -755,7 +755,7 @@ async def test_report_external_ray_events_caches_autoscaler_events(monkeypatch):
     event = _make_scaling_decision_event(
         launch_actions=[
             events_autoscaler_scaling_decision_event_pb2.AutoscalerScalingDecisionEvent.LaunchAction(
-                instance_type="type-1",
+                ray_node_type_name="type-1",
                 count=1,
             )
         ],
@@ -841,7 +841,7 @@ async def test_get_event_includes_autoscaler_cached_events_in_global_bucket():
             _make_scaling_decision_event(
                 launch_actions=[
                     events_autoscaler_scaling_decision_event_pb2.AutoscalerScalingDecisionEvent.LaunchAction(
-                        instance_type="a",
+                        ray_node_type_name="a",
                         count=1,
                     )
                 ],
@@ -909,7 +909,7 @@ def test_autoscaler_events_storage_replaces_duplicate_event_id():
             _make_scaling_decision_event(
                 launch_actions=[
                     events_autoscaler_scaling_decision_event_pb2.AutoscalerScalingDecisionEvent.LaunchAction(
-                        instance_type="a",
+                        ray_node_type_name="a",
                         count=1,
                     )
                 ],
@@ -922,7 +922,7 @@ def test_autoscaler_events_storage_replaces_duplicate_event_id():
             _make_scaling_decision_event(
                 launch_actions=[
                     events_autoscaler_scaling_decision_event_pb2.AutoscalerScalingDecisionEvent.LaunchAction(
-                        instance_type="b",
+                        ray_node_type_name="b",
                         count=1,
                     )
                 ],
@@ -938,6 +938,69 @@ def test_autoscaler_events_storage_replaces_duplicate_event_id():
         ("INFO", "Adding 1 node(s) of type b."),
         ("INFO", "Resized to 2 CPUs."),
         ("DEBUG", "Current cluster resources: {'CPU': 2.0}."),
+    ]
+
+
+def test_autoscaler_events_storage_renders_fallback_options():
+    """Fallback label selectors and gang bundle selectors are rendered as
+    options joined by "or"."""
+    decision_pb2 = (
+        events_autoscaler_scaling_decision_event_pb2.AutoscalerScalingDecisionEvent
+    )
+
+    def selector(*constraints):
+        return decision_pb2.LabelSelector(
+            label_constraints=[
+                decision_pb2.LabelConstraint(
+                    label_key=key, operator="LABEL_OPERATOR_IN", values=values
+                )
+                for key, values in constraints
+            ]
+        )
+
+    event = _make_scaling_decision_event(
+        infeasible_resource_requests=[
+            decision_pb2.ResourceBundle(
+                resources={"CPU": 1},
+                count=1,
+                label_selectors=[
+                    selector(("zone", ["us-west-1a"]), ("gpu", ["A100"])),
+                    selector(("zone", ["us-west-1b"])),
+                ],
+            )
+        ],
+    )
+    event.autoscaler_scaling_decision_event.infeasible_gang_resource_requests.append(
+        decision_pb2.GangResourceBundle(
+            details="STRICT_PACK",
+            bundle_selectors=[
+                decision_pb2.BundleSelector(
+                    bundles=[
+                        decision_pb2.ResourceBundle(
+                            resources={"GPU": 8},
+                            count=2,
+                            label_selectors=[selector(("gpu", ["H100"]))],
+                        )
+                    ]
+                ),
+                decision_pb2.BundleSelector(
+                    bundles=[decision_pb2.ResourceBundle(resources={"GPU": 4}, count=4)]
+                ),
+            ],
+        )
+    )
+    storage = AutoscalerEventsStorage(max_size_bytes=4096)
+    storage.add_events([event])
+
+    assert [row["message"] for row in storage.get_event_values()] == [
+        "No available node types can fulfill resource requests {'CPU': 1.0}*1 "
+        "with label selectors: [zone LABEL_OPERATOR_IN [us-west-1a]; "
+        "gpu LABEL_OPERATOR_IN [A100]] or [zone LABEL_OPERATOR_IN [us-west-1b]]. "
+        "Add suitable node types to this cluster to resolve this issue.",
+        "No available node types can fulfill placement group requests "
+        "(detail=STRICT_PACK): {'GPU': 8.0}*2 with label selectors: "
+        "[gpu LABEL_OPERATOR_IN [H100]] or {'GPU': 4.0}*4. "
+        "Add suitable node types to this cluster to resolve this issue.",
     ]
 
 
@@ -974,7 +1037,7 @@ async def test_list_cluster_events_includes_autoscaler_cached_events():
                 timestamp_seconds=2,
                 launch_actions=[
                     events_autoscaler_scaling_decision_event_pb2.AutoscalerScalingDecisionEvent.LaunchAction(
-                        instance_type="type-1",
+                        ray_node_type_name="type-1",
                         count=1,
                     )
                 ],
