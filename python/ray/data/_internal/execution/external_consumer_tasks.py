@@ -25,11 +25,14 @@ from typing import (
     NamedTuple,
     Optional,
     Set,
-    Tuple,
 )
 
 from ray.data._internal.execution.interfaces import RefBundle
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
+from ray.data._internal.execution.lineage_tracker import (
+    LineageTaskId,
+    ReconstructionPlanId,
+)
 from ray.exceptions import ObjectLostError
 from ray.types import ObjectRef
 
@@ -45,10 +48,22 @@ class ExternalTaskLostInput(NamedTuple):
     """An external task whose input was lost, to be reconstructed by the
     executor."""
 
-    lineage_task_id: str
+    lineage_task_id: LineageTaskId
     # The plans the task served, or empty for a fresh task.
-    reconstruction_plan_ids: FrozenSet[str]
+    reconstruction_plan_ids: FrozenSet[ReconstructionPlanId]
     error: ObjectLostError
+    # The output split the task's input went to, if the executor's output is
+    # split. The re-produced input goes back to it.
+    output_split_idx: Optional[int] = None
+
+
+class _RegisteredTask(NamedTuple):
+    """An external task registered with the lineage tracker, whose outcome
+    isn't applied yet."""
+
+    lineage_task_id: LineageTaskId
+    reconstruction_plan_ids: FrozenSet[ReconstructionPlanId]
+    output_split_idx: Optional[int]
 
 
 class _ExternalTaskEventType(enum.Enum):
@@ -67,6 +82,7 @@ class _ExternalTaskEvent(NamedTuple):
     # Set for SUBMITTED.
     block_ref: Optional[ObjectRef] = None
     stamp: Optional[ReconstructionStamp] = None
+    output_split_idx: Optional[int] = None
     # Set for INPUT_LOST.
     error: Optional[ObjectLostError] = None
 
@@ -93,11 +109,9 @@ class ExternalConsumerTasks:
         # Output splits whose consumer stopped early.
         self._finished_splits: Set[int] = set()
 
-        # Executor thread only. The lineage task and reconstruction plans of
-        # each registered task whose outcome isn't applied yet.
-        self._registered_tasks: Dict[
-            ExternalTaskHandle, Tuple[str, FrozenSet[str]]
-        ] = {}
+        # Executor thread only. Each registered task whose outcome isn't
+        # applied yet.
+        self._registered_tasks: Dict[ExternalTaskHandle, _RegisteredTask] = {}
 
     def track_output_awaiting_submission(
         self, bundle: RefBundle, output_split_idx: Optional[int] = None
@@ -128,7 +142,10 @@ class ExternalConsumerTasks:
                 self._outputs_awaiting_submission[entry.ref] = output_split_idx
 
     def report_submission(
-        self, block_ref: ObjectRef, stamp: Optional[ReconstructionStamp]
+        self,
+        block_ref: ObjectRef,
+        stamp: Optional[ReconstructionStamp],
+        output_split_idx: Optional[int] = None,
     ) -> ExternalTaskHandle:
         """The consumer submitted an external task that consumes a block the
         executor handed out.
@@ -139,6 +156,8 @@ class ExternalConsumerTasks:
             stamp: The ``reconstruction_stamp`` of the bundle the block came in.
                 Set when the block is the re-produced input of a failed external
                 task, which this task then retries.
+            output_split_idx: The output split that took the block, if the
+                executor's output is split.
 
         Returns:
             A handle to report the task's outcome with.
@@ -154,6 +173,7 @@ class ExternalConsumerTasks:
                     handle,
                     block_ref=block_ref,
                     stamp=stamp,
+                    output_split_idx=output_split_idx,
                 )
             )
             return handle
@@ -168,8 +188,7 @@ class ExternalConsumerTasks:
         self, handle: ExternalTaskHandle, error: ObjectLostError
     ) -> None:
         """The external task's input was lost before it was received. The
-        executor re-produces it and hands it out again, possibly to a different
-        split.
+        executor re-produces it and hands it out again to the same split.
 
         Only for a lost input. Report any other failure with
         ``report_other_failure``, since reconstruction can't help it.
@@ -220,21 +239,22 @@ class ExternalConsumerTasks:
     def update_lineage(
         self, lineage_tracker: Optional["LineageTracker"]
     ) -> List[ExternalTaskLostInput]:
-        """Update the lineage external consumer task status since the last call.
-        Executor thread only.
+        """Apply the queued external task events to the lineage tracker.
+        These events are reported by external consumer threads.
+        Returns the tasks whose input was lost, for the caller
+        to reconstruct or count against ``max_errored_blocks``. Executor thread
+        only.
 
-        Registers submitted tasks and completes completed ones with
-        ``lineage_tracker``, if there is one, which garbage collects them. Drops
-        failed ones without telling the tracker. Returns the lost inputs
-        reported with them. Their tasks are registered by then, since a task is
-        always submitted before its input can be reported lost.
+        Registers submitted tasks and completed ones with
+        ``lineage_tracker``, which also garbage collects them accordingly. Completes
+        failed ones as well, as these are unreconstructable.
 
         Args:
             lineage_tracker: The executor's lineage tracker, or None if lineage
                 reconstruction is disabled.
 
         Returns:
-            The tasks whose input was lost, for the executor to reconstruct.
+            The tasks whose input was lost.
         """
         with self._lock:
             events, self._events = self._events, []
@@ -254,8 +274,8 @@ class ExternalConsumerTasks:
 
         A submitted task is registered in the tracker as a child of the task that
         produced its block. A completed one is registered as complete in the tracker, and
-        can be garbage collected. A failed one is dropped without telling the
-        tracker.
+        can be garbage collected. A failed one is completed the same way, since
+        reconstruction can't help it.
 
         Args:
             event: The event to apply.
@@ -272,7 +292,9 @@ class ExternalConsumerTasks:
                 plan_ids = event.stamp.reconstruction_plan_ids
             else:
                 lineage_task_id, plan_ids = f"consumer:{event.handle}", frozenset()
-            self._registered_tasks[event.handle] = (lineage_task_id, plan_ids)
+            self._registered_tasks[event.handle] = _RegisteredTask(
+                lineage_task_id, plan_ids, event.output_split_idx
+            )
             if lineage_tracker is not None:
                 dependencies = lineage_tracker.resolve_dependencies(
                     [event.block_ref.hex()]  # pyrefly: ignore[missing-attribute]
@@ -286,16 +308,25 @@ class ExternalConsumerTasks:
         # The task was registered by an earlier event, and this is its only
         # outcome.
         assert event.handle in self._registered_tasks, event
-        lineage_task_id, plan_ids = self._registered_tasks.pop(event.handle)
-        if event.type is _ExternalTaskEventType.COMPLETED:
+        lineage_task_id, plan_ids, output_split_idx = self._registered_tasks.pop(
+            event.handle
+        )
+        if event.type in (
+            _ExternalTaskEventType.COMPLETED,
+            _ExternalTaskEventType.FAILED,
+        ):
             if lineage_tracker is not None:
                 # The task produces nothing, so completing it garbage collects
-                # it and whatever lineage only it still needed.
+                # it and whatever lineage only it still needed. A failed task is
+                # completed too. Reconstruction can't help it, so nothing will
+                # need its input again.
                 for plan_id in sorted(plan_ids) or [None]:
                     lineage_tracker.register_task_complete(
                         lineage_task_id, num_outputs=0, reconstruction_plan_id=plan_id
                     )
         elif event.type is _ExternalTaskEventType.INPUT_LOST:
             assert event.error is not None, event
-            return ExternalTaskLostInput(lineage_task_id, plan_ids, event.error)
+            return ExternalTaskLostInput(
+                lineage_task_id, plan_ids, event.error, output_split_idx
+            )
         return None

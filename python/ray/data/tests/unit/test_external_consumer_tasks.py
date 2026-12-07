@@ -16,6 +16,10 @@ from ray.data._internal.execution.interfaces.ref_bundle import (
     RefBundle,
 )
 from ray.data._internal.execution.lineage_tracker import LineageTracker
+from ray.data._internal.execution.streaming_executor_state import (
+    _reconstruct_lost_object,
+)
+from ray.data.exceptions import LineageReconstructionError
 from ray.exceptions import ObjectLostError
 from ray.types import ObjectRef
 
@@ -107,6 +111,42 @@ def test_lost_input_without_lineage_tracker_is_returned():
     ]
 
 
+def test_lost_input_goes_back_to_its_split_even_if_the_split_finished():
+    """The re-produced input goes back to the split that took the lost one, even
+    if that split finished before the task was submitted. Sending it to another
+    split would break an equal split's row counts."""
+    external_tasks = ExternalConsumerTasks()
+    ref = _ref("block")
+    external_tasks.track_output_awaiting_submission(_bundle([ref]), 1)
+    external_tasks.finish_split(1)
+    handle = external_tasks.report_submission(ref, None, output_split_idx=1)
+    external_tasks.report_lost_input(handle, _lost_error())
+
+    [lost] = external_tasks.update_lineage(None)
+
+    assert lost.output_split_idx == 1
+
+
+def test_lost_input_without_recorded_lineage_cannot_be_reconstructed():
+    """A block no tracked task produced, such as one an equal split sliced at
+    the end of the epoch, has no lineage to re-produce it from, so its loss
+    can't be reconstructed and fails the dataset."""
+    tracker = LineageTracker()
+    external_tasks = ExternalConsumerTasks()
+    handle = _take_and_submit(external_tasks, _ref("sliced"))
+    external_tasks.report_lost_input(handle, _lost_error())
+    [lost] = external_tasks.update_lineage(tracker)
+
+    with pytest.raises(LineageReconstructionError):
+        _reconstruct_lost_object(
+            {},
+            tracker,
+            lost.lineage_task_id,
+            lost.reconstruction_plan_ids,
+            lost.error,
+        )
+
+
 def test_reproduced_block_resubmits_under_its_stamp():
     tracker = LineageTracker()
     [ref] = _produce(tracker, "seed", 1)
@@ -147,7 +187,7 @@ def test_unresolved_until_the_drain_applies_the_outcome():
     assert not external_tasks.has_unresolved()
 
 
-def test_failed_task_is_not_reconstructed():
+def test_failed_task_releases_its_lineage_without_reconstruction():
     tracker = LineageTracker()
     [ref] = _produce(tracker, "seed", 1)
     external_tasks = ExternalConsumerTasks()
@@ -157,8 +197,8 @@ def test_failed_task_is_not_reconstructed():
 
     assert external_tasks.update_lineage(tracker) == []
     assert not external_tasks.has_unresolved()
-    # A failed task never completes, so its lineage is kept.
-    assert _task_ids(tracker) == ["consumer:0", "seed"]
+    # A failed task is completed, so its lineage is collected.
+    assert _task_ids(tracker) == []
 
 
 def test_lost_input_reported_after_update_waits_for_the_next_update():

@@ -58,6 +58,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     build_streaming_topology,
     format_op_state_summary,
     process_completed_tasks,
+    process_external_consumer_tasks,
     select_operator_to_run,
     update_operator_states,
 )
@@ -135,13 +136,15 @@ def _reconstruction_unsupported_reason(
     """Why Ray Data lineage reconstruction can't run this plan, or ``None``.
 
     Only plans made entirely of map operators fed by a source are supported,
-    optionally ending in a non-equal split whose consumers report the tasks
-    that consume its outputs.
+    optionally ending in a split whose consumers report the tasks that consume
+    its outputs.
 
     A map operator whose bundler slices blocks (strict streaming repartition) is
     not supported either: it splits one block across several tasks, but the
     lineage graph records whole-block dependencies, so reconstructing any of
-    those tasks would drop or duplicate rows.
+    those tasks would drop or duplicate rows. An equal split also slices blocks,
+    but in a task that writes each slice to a new block. The lineage graph has
+    no record of those blocks, so losing one fails the dataset instead.
 
     ``preserve_order`` is not supported either. A reconstruction attempt is
     submitted under a fresh task index, so the ordered output queue would emit
@@ -166,15 +169,9 @@ def _reconstruction_unsupported_reason(
             op._block_ref_bundler._strategy, ExactMultipleSize
         ):
             continue
-        # A non-equal split only routes whole blocks. An equal split
-        # slices blocks in untracked tasks, so it stays unsupported. A split's
-        # outputs are only covered when its consumers report the tasks that
-        # consume them, so a pull-based split stays unsupported too.
-        if (
-            isinstance(op, OutputSplitter)
-            and not op._equal
-            and tracks_external_consumer_tasks
-        ):
+        # A split's outputs are only covered when its consumers report the
+        # tasks that consume them, so a pull-based split stays unsupported.
+        if isinstance(op, OutputSplitter) and tracks_external_consumer_tasks:
             continue
         return f"it contains operator {op.name!r}"
     return None
@@ -219,14 +216,22 @@ def _disable_data_reconstruction_if_unsupported(
     return True
 
 
-def _mark_external_consumer_producer(dag: PhysicalOperator) -> None:
-    """Mark the operator whose outputs leave the executor to external consumer
-    tasks, so its reconstructed outputs aren't released to an operator.
+def _set_up_external_consumer_reconstruction(
+    dag: PhysicalOperator, external_consumer_tasks: ExternalConsumerTasks
+) -> None:
+    """Set up lineage reconstruction for the plan's external consumer tasks.
+
+    Marks the operator whose outputs leave the executor to them, so its
+    reconstructed outputs aren't released to an operator.
 
     Args:
         dag: The physical plan's output operator.
+        external_consumer_tasks: The tasks that consume the executor's outputs.
     """
-    producer = dag.input_dependencies[0] if isinstance(dag, OutputSplitter) else dag
+    if isinstance(dag, OutputSplitter):
+        producer = dag.input_dependencies[0]
+    else:
+        producer = dag
     # A producer that isn't lineage-tracked runs no tasks to reconstruct.
     if isinstance(producer, LineageReconstructionMixin):
         producer.set_has_external_consumer()
@@ -396,7 +401,9 @@ class StreamingExecutor(Executor, threading.Thread):
         ):
             self._lineage_tracker = LineageTracker()
             if self._external_consumer_tasks is not None:
-                _mark_external_consumer_producer(dag)
+                _set_up_external_consumer_reconstruction(
+                    dag, self._external_consumer_tasks
+                )
         self._block_ref_counter = BlockRefCounter()
         self._topology = build_streaming_topology(
             dag,
@@ -711,6 +718,10 @@ class StreamingExecutor(Executor, threading.Thread):
         self._external_consumer_tasks = ExternalConsumerTasks()
         return self._external_consumer_tasks
 
+    def _output_splitter(self) -> Optional[OutputSplitter]:
+        output_op, _ = self._output_node
+        return output_op if isinstance(output_op, OutputSplitter) else None
+
     def _has_unresolved_external_consumer_tasks(self) -> bool:
         external_tasks = self._external_consumer_tasks
         if external_tasks is None:
@@ -790,11 +801,21 @@ class StreamingExecutor(Executor, threading.Thread):
             output_backpressure_guard=self._output_backpressure_guard,
             lineage_tracker=self._lineage_tracker,
             metadata_fetcher=self._metadata_fetcher,
-            external_consumer_tasks=self._external_consumer_tasks,
         )
         if self._max_errored_blocks > 0:
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
+        if self._external_consumer_tasks is not None:
+            num_errored_blocks = process_external_consumer_tasks(
+                topology,
+                self._lineage_tracker,
+                self._external_consumer_tasks,
+                self._output_splitter(),
+                self._max_errored_blocks,
+            )
+            if self._max_errored_blocks > 0:
+                self._max_errored_blocks -= num_errored_blocks
+            self._num_errored_blocks += num_errored_blocks
 
         self._resource_manager.update_usages()
         # Dispatch as many operators as we can for completed tasks.

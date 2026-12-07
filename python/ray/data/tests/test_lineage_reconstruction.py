@@ -12,7 +12,10 @@ from ray.data import ActorPoolStrategy, Dataset
 from ray.data._internal.datasource.parquet_datasink import ParquetDatasink
 from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
-from ray.data._internal.execution.lineage_tracker import LineageTracker
+from ray.data._internal.execution.lineage_tracker import (
+    LineageTracker,
+    parse_lineage_task_id,
+)
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
@@ -139,15 +142,8 @@ def _lose(topology: Dict, tracker: LineageTracker, lost_task_id: str) -> None:
         tracker: The lineage tracker the operators share.
         lost_task_id: The lineage task ID of the task whose output was lost.
     """
-    task = DataOpTask(
-        0, MagicMock(), MagicMock(), "lost_op", lineage_task_id=lost_task_id
-    )
     _reconstruct_lost_object(
-        topology,
-        tracker,
-        MagicMock(),
-        task,
-        _lost_error(),
+        topology, tracker, lost_task_id, frozenset(), _lost_error()
     )
 
 
@@ -343,21 +339,13 @@ def test_seed_re_execution_is_stamped_only_with_plans_that_traced_to_it(
     }
 
     def lose(lost_task_id, plan_ids):
-        task = DataOpTask(
-            0,
-            MagicMock(),
-            MagicMock(),
-            "lost_op",
-            lineage_task_id=lost_task_id,
-            reconstruction_plan_ids=frozenset(plan_ids),
-        )
         calls = topology[source_op].add_output.call_args_list
         num_calls = len(calls)
         _reconstruct_lost_object(
             topology,
             tracker,
-            MagicMock(),
-            task,
+            lost_task_id,
+            frozenset(plan_ids),
             ObjectLostError(ray.ObjectRef.nil().hex(), None, "injected by test"),
         )
         # The seed's re-injected input, or None if the loss joined a queued one.
@@ -700,12 +688,16 @@ def test_lost_reconstruction_task_is_re_traced_under_its_plan(
     assert consumer_task.reconstruction_plan_ids == frozenset({leaf_task_id})
 
     # The consumer's reconstruction task loses its input as well.
+    lost_error = _lost_error()
     _reconstruct_lost_object(
         topology,
         tracker,
-        MagicMock(),
-        consumer_task,
-        _lost_error(),
+        consumer_task_id,
+        consumer_task.reconstruction_plan_ids,
+        lost_error,
+        abort_failed_task=lambda: consumer_task.mark_aborted(
+            lost_error, aborted_for_reconstruction=True
+        ),
     )
 
     # The seed is re-injected again, under the leaf's plan.
@@ -730,8 +722,16 @@ def test_failed_reconstruction_aborts_the_lost_task_once(
     DataContext.get_current().max_errored_blocks = 1
     reconstruction_attempts = []
 
-    def fail_reconstruction(topology, lineage_tracker, state, task, lost_error):
-        reconstruction_attempts.append(task.task_index())
+    def fail_reconstruction(
+        topology,
+        lineage_tracker,
+        lineage_task_id,
+        failed_plan_ids,
+        lost_error,
+        abort_failed_task=None,
+    ):
+        _, task_index = parse_lineage_task_id(lineage_task_id)
+        reconstruction_attempts.append(task_index)
         raise LineageReconstructionError(lost_error, "failed by test")
 
     def lost_output(self, max_to_read, metadata_fetcher):

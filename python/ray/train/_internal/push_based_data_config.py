@@ -44,8 +44,9 @@ class PushBasedDataConfig(DataConfig):
             execution_options: Same as :class:`~ray.train.DataConfig`.
             enable_shard_locality: Same as :class:`~ray.train.DataConfig`.
             equal: Whether every train worker gets the same number of rows.
-                Ray Data lineage reconstruction only covers an unequal split,
-                since an equal split slices blocks in untracked tasks. With
+                An equal split slices a few blocks at the end of each epoch in
+                tasks Ray Data lineage reconstruction doesn't track, so losing
+                one of those fails the dataset. With
                 ``equal=False``, workers can get different numbers of batches,
                 so a training loop that runs collectives every step must stop
                 every worker at the same batch count.

@@ -569,6 +569,13 @@ class PushSplitCoordinator:
                         raise self._teardown_error
                     ds = self._base_dataset
                     self._current_executor = ds._create_executor()
+                    # Track pushes whenever Ray Data reconstruction is on, even
+                    # if execute() turns it off for an unsupported plan. Ray Core
+                    # reconstruction is off for the job then, so nothing can
+                    # recover a lost pushed block. Tracking detects the
+                    # loss, and allows the executor to fail the dataset. Without
+                    # tracking, the receiver would wait on the lost block's seq
+                    # forever.
                     self._external_consumer_tasks = (
                         self._current_executor.enable_external_consumer_tasks()
                         if self._data_context.enable_ray_data_reconstruction
@@ -720,7 +727,7 @@ class PushSplitCoordinator:
                         # Created with the external tasks for each epoch.
                         assert pending_push_q is not None
                         external_task = external_tasks.report_submission(
-                            entry.ref, bundle.reconstruction_stamp
+                            entry.ref, bundle.reconstruction_stamp, split_idx
                         )
                         pending_push_q.put(
                             (
@@ -784,6 +791,28 @@ class PushSplitCoordinator:
         TODO(push-split): a push whose input dies mid-fetch can hang without
         resolving. It needs a deadline plus a location check.
         """
+        try:
+            self._watch_pushes(epoch_id, external_tasks, pending_push_q)
+        except Exception as e:
+            with self._lock:
+                # The epoch was torn down, so there is nothing left to fail.
+                if self._pending_push_q is not pending_push_q:
+                    return
+            # The pushes this thread was waiting on are never reported, so the
+            # executor would wait on them forever. Fail every split and finish
+            # it, which shuts the executor down.
+            logger.exception("Push watcher thread terminated unexpectedly.")
+            error = _ExecutorError(RuntimeError(f"Push watcher thread failed: {e!r}"))
+            for split_idx, (consumer, key) in self._consumers.items():
+                consumer._push_split_deliver_error.remote(key, epoch_id, error)
+                self._finish_split(epoch_id, split_idx)
+
+    def _watch_pushes(
+        self,
+        epoch_id: int,
+        external_tasks: "ExternalConsumerTasks",
+        pending_push_q: queue_module.Queue,
+    ) -> None:
         from ray.exceptions import ObjectLostError, RayTaskError
 
         pending_pushes: Dict[ray.ObjectRef, _PendingPush] = {}

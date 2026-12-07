@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Callable,
     DefaultDict,
     Dict,
     FrozenSet,
@@ -42,6 +43,10 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     Waitable,
     is_data_lineage_recoverable_error,
 )
+from ray.data._internal.execution.lineage_tracker import (
+    LineageTaskId,
+    ReconstructionPlanId,
+)
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
@@ -67,6 +72,7 @@ if TYPE_CHECKING:
     )
     from ray.data._internal.execution.lineage_tracker import LineageTracker
     from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
+    from ray.data._internal.execution.operators.output_splitter import OutputSplitter
     from ray.data._internal.execution.resource_bank import ResourceBankBase
     from ray.data.block import Schema
 
@@ -743,11 +749,12 @@ def _clear_downstream_completion_state(
 def _reconstruct_lost_object(
     topology: Topology,
     lineage_tracker: "LineageTracker",
-    state: "OpState",
-    task: OpTask,
+    lineage_task_id: LineageTaskId,
+    failed_plan_ids: FrozenSet[ReconstructionPlanId],
     lost_error: Exception,
+    abort_failed_task: Optional[Callable[[], None]] = None,
 ) -> None:
-    """Plan and trigger a reconstruction for a lost task output.
+    """Plan and trigger a reconstruction for a task that hit a lost object.
 
     Walks the failed task's dependencies to its seed tasks, gets their retained seed inputs,
     and resubmits them to the source operator. Only the branches on the
@@ -758,9 +765,13 @@ def _reconstruct_lost_object(
         topology: The executor's operator topology, searched for the operator
             that retained each seed task's input.
         lineage_tracker: The tracker recording the dataset's task lineage.
-        state: The state of the operator whose task output was lost.
-        task: The task whose output was lost.
-        lost_error: The error raised when reading the lost output.
+        lineage_task_id: The task that hit the lost object.
+        failed_plan_ids: The plans the task served, or empty for a fresh attempt.
+        lost_error: The error raised when reading the lost object.
+        abort_failed_task: Called once reconstruction can start, before any seed
+            input is re-injected. Not called if reconstruction can't start.
+            External consumer tasks run outside the executor and have no task to
+            abort, so they leave it unset.
 
     Raises:
         LineageReconstructionError: If reconstruction cannot start. It is the
@@ -768,75 +779,14 @@ def _reconstruct_lost_object(
             executor thread, so the caller catches it and falls back to the error
             path rather than tearing down the whole dataset.
     """
-    if not isinstance(task, DataOpTask) or not task.is_lineage_tracked:
-        raise LineageReconstructionError(
-            lost_error,
-            f"task {task.task_index()} on operator {state.op.name!r} is not tracked "
-            "by the lineage graph.",
-        ) from lost_error
-
-    plan = _plan_reconstruction(
-        topology,
-        lineage_tracker,
-        task.lineage_task_id,
-        task.reconstruction_plan_ids,
-        lost_error,
-        description=f"task {task.lineage_task_id} on operator {state.op.name!r}",
-    )
-
-    # Abort the task so the operator releases every resource it reserved. It's
-    # not counted as failed since its lost output is being reconstructed.
-    task.mark_aborted(lost_error, aborted_for_reconstruction=True)
-
-    _reinject_seed_inputs(topology, plan)
-
-
-class _ReconstructionPlan(NamedTuple):
-    """The seeds to re-inject for a task that hit a lost object, and the plans
-    they serve."""
-
-    # Names the task in logs.
-    description: str
-    reconstruction_plan_ids: Set[str]
-    # A ``(seed_task_id, seed_operator, retained_input, seed_plan_ids)`` tuple per
-    # seed. ``seed_plan_ids`` are the plans whose trace returned the seed.
-    resubmissions: List[Tuple[str, LineageReconstructionMixin, RefBundle, Set[str]]]
-
-
-def _plan_reconstruction(
-    topology: Topology,
-    lineage_tracker: "LineageTracker",
-    lineage_task_id: str,
-    failed_plan_ids: FrozenSet[str],
-    lost_error: ObjectLostError,
-    description: str,
-) -> _ReconstructionPlan:
-    """Open the reconstruction plans for a task that hit a lost object, and get
-    the retained input of each seed task they trace back to.
-
-    Args:
-        topology: The executor's operator topology, searched for the operator
-            that retained each seed task's input.
-        lineage_tracker: The tracker recording the dataset's task lineage.
-        lineage_task_id: The task that hit the lost object.
-        failed_plan_ids: The plans the task served, or empty for a fresh attempt.
-        lost_error: The error raised when reading the lost object.
-        description: Names the task in logs and errors.
-
-    Returns:
-        The plan to pass to ``_reinject_seed_inputs``.
-
-    Raises:
-        LineageReconstructionError: If reconstruction cannot start.
-    """
     # A retry of a failed reconstruction attempt reuses the reconstruction plans it served; a fresh failure
     # opens a new one. Plans keep separate buckets on shared ancestors, so concurrent
     # plans do not interfere.
     # A plan's trace can stop at a task with a queued reconstruction task and return
     # no seeds, while another plan of the same task reaches a seed. So each seed is
     # re-executed only for the plans whose trace returned it.
-    seed_to_plan_ids: Dict[str, Set[str]] = defaultdict(set)
-    reconstruction_plan_ids: Set[str] = set()
+    seed_to_plan_ids: Dict[LineageTaskId, Set[ReconstructionPlanId]] = defaultdict(set)
+    reconstruction_plan_ids: Set[ReconstructionPlanId] = set()
     try:
         if failed_plan_ids:
             for failed_plan_id in sorted(failed_plan_ids):
@@ -856,10 +806,11 @@ def _plan_reconstruction(
     except ValueError as err:
         raise LineageReconstructionError(
             lost_error,
-            f"{description} is not registered with the lineage graph ({err}).",
+            f"task {lineage_task_id} is not registered with the lineage graph ({err}).",
         ) from lost_error
 
     seed_task_ids = sorted(seed_to_plan_ids)
+    plans_str = ", ".join(sorted(reconstruction_plan_ids))
 
     # Get each seed's retained input from the tracker, and the operator that ran the
     # seed, which is where the input is re-injected.
@@ -884,18 +835,16 @@ def _plan_reconstruction(
             raise LineageReconstructionError(
                 lost_error, f"no operator owns seed task {seed_id}."
             ) from lost_error
-        resubmissions.append((seed_id, seed_op, seed_input, seed_to_plan_ids[seed_id]))
-    return _ReconstructionPlan(description, reconstruction_plan_ids, resubmissions)
+        resubmissions.append((seed_id, seed_op, seed_input))
 
+    if abort_failed_task is not None:
+        abort_failed_task()
 
-def _reinject_seed_inputs(topology: Topology, plan: _ReconstructionPlan) -> None:
-    """Re-inject each seed's retained input, stamped for the plans it serves."""
-    reconstruction_plan_ids = plan.reconstruction_plan_ids
-    plans_str = ", ".join(sorted(reconstruction_plan_ids))
-    for seed_id, seed_op, seed_input, seed_plan_ids in plan.resubmissions:
+    for seed_id, seed_op, seed_input in resubmissions:
         # Clear the completion state of the seed op and everything downstream so a
         # re-injected seed input can flow through again.
         _clear_downstream_completion_state(topology, seed_op)
+        seed_plan_ids = seed_to_plan_ids[seed_id]
         seed_plans_str = ", ".join(sorted(seed_plan_ids))
         # If a reconstruction task for this seed is already queued, these plans join it.
         if seed_op.join_queued_reconstruction_task(seed_id, seed_plan_ids):
@@ -927,19 +876,19 @@ def _reinject_seed_inputs(topology: Topology, plan: _ReconstructionPlan) -> None
             seed_plans_str,
         )
 
-    if not plan.resubmissions:
+    if not seed_task_ids:
         logger.warning(
-            "Reconstructing lost object for %s via plan(s) %s from pending "
+            "Reconstructing lost object for task %s via plan(s) %s from pending "
             "reconstruction tasks. No seed task is resubmitted.",
-            plan.description,
+            lineage_task_id,
             plans_str,
         )
         return
     logger.warning(
-        "Reconstructing lost object for %s via plan(s) %s from seed task(s) %s.",
-        plan.description,
+        "Reconstructing lost object for task %s via plan(s) %s from seed task(s) %s.",
+        lineage_task_id,
         plans_str,
-        ", ".join(seed_id for seed_id, _, _, _ in plan.resubmissions),
+        ", ".join(seed_task_ids),
     )
 
 
@@ -1026,7 +975,18 @@ def recover_or_count_lost_output(
     )
     lineage_tracker.num_object_reconstruction_attempts += 1
     try:
-        _reconstruct_lost_object(topology, lineage_tracker, state, task, error)
+        _reconstruct_lost_object(
+            topology,
+            lineage_tracker,
+            task.lineage_task_id,
+            task.reconstruction_plan_ids,
+            error,
+            # Abort the task so the operator releases every resource it reserved. It's
+            # not counted as failed since its lost output is being reconstructed.
+            abort_failed_task=lambda: task.mark_aborted(
+                error, aborted_for_reconstruction=True
+            ),
+        )
     except LineageReconstructionError as recon_error:
         # Reconstruction could not start: abort the task once and count it.
         task.mark_aborted(recon_error)
@@ -1111,7 +1071,6 @@ def process_completed_tasks(
     output_backpressure_guard: OutputBackpressureGuard,
     metadata_fetcher: "MetadataFetcher",
     lineage_tracker: Optional["LineageTracker"] = None,
-    external_consumer_tasks: Optional["ExternalConsumerTasks"] = None,
 ) -> CompletedTasks:
     """Process any newly completed tasks. To update operator
     states, call `update_operator_states()` afterwards.
@@ -1131,9 +1090,6 @@ def process_completed_tasks(
         lineage_tracker: Optional tracker for experimental lineage reconstruction.
             When set, a lost task output is reconstructed from its lineage instead
             of counting as an errored block. ``None`` disables reconstruction.
-        external_consumer_tasks: Optional tracker of the tasks outside the
-            executor that consume its outputs. A lost input of one is
-            reconstructed like a lost task output.
 
     Returns:
         The number of errored blocks, and whether the call was idle.
@@ -1316,38 +1272,6 @@ def process_completed_tasks(
         num_errored_blocks=num_errored_blocks,
     )
 
-    # Register the external tasks consumers reported. One whose input was lost
-    # is reconstructed like a task inside the executor.
-    if external_consumer_tasks is not None:
-        for lost in external_consumer_tasks.update_lineage(lineage_tracker):
-            if lineage_tracker is None:
-                num_errored_blocks = _handle_data_op_task_exception(
-                    lost.error,
-                    _EXTERNAL_CONSUMER_NAME,
-                    max_errored_blocks,
-                    num_errored_blocks,
-                )
-                continue
-            lineage_tracker.num_object_reconstruction_attempts += 1
-            try:
-                plan = _plan_reconstruction(
-                    topology,
-                    lineage_tracker,
-                    lost.lineage_task_id,
-                    lost.reconstruction_plan_ids,
-                    lost.error,
-                    description=f"external task {lost.lineage_task_id}",
-                )
-            except LineageReconstructionError as recon_error:
-                num_errored_blocks = _handle_data_op_task_exception(
-                    recon_error,
-                    _EXTERNAL_CONSUMER_NAME,
-                    max_errored_blocks,
-                    num_errored_blocks,
-                )
-                continue
-            _reinject_seed_inputs(topology, plan)
-
     # Pull any operator outputs into the streaming op state.
     for op, op_state in topology.items():
         while op.has_next():
@@ -1356,6 +1280,70 @@ def process_completed_tasks(
     return CompletedTasks(
         num_errored_blocks, idle=not waitables and num_bytes_read == 0
     )
+
+
+def process_external_consumer_tasks(
+    topology: Topology,
+    lineage_tracker: Optional["LineageTracker"],
+    external_consumer_tasks: "ExternalConsumerTasks",
+    output_splitter: Optional["OutputSplitter"],
+    max_errored_blocks: int,
+) -> int:
+    """Process the tasks external consumers reported since the last step. A task
+    whose input was lost is reconstructed like a task inside the executor, or
+    counted as an errored block if it can't be reconstructed.
+
+    Call after ``process_completed_tasks()``, with the errored-block budget it
+    left.
+
+    Args:
+        topology: The executor's operator topology.
+        lineage_tracker: Optional tracker for experimental lineage reconstruction.
+            ``None`` counts every lost input as an errored block.
+        external_consumer_tasks: The tasks outside the executor that consume
+            its outputs.
+        output_splitter: The executor's output operator, if it splits the
+            output. A block reconstructed for an external task goes back to the
+            split that received the original block.
+        max_errored_blocks: Max number of errored blocks to allow, unlimited if
+            negative.
+
+    Returns:
+        The number of errored blocks.
+    """
+    num_errored_blocks = 0
+    for lost_input in external_consumer_tasks.update_lineage(lineage_tracker):
+        if lineage_tracker is None:
+            num_errored_blocks = _handle_data_op_task_exception(
+                lost_input.error,
+                _EXTERNAL_CONSUMER_NAME,
+                max_errored_blocks,
+                num_errored_blocks,
+            )
+            continue
+        lineage_tracker.num_object_reconstruction_attempts += 1
+        try:
+            _reconstruct_lost_object(
+                topology,
+                lineage_tracker,
+                lost_input.lineage_task_id,
+                lost_input.reconstruction_plan_ids,
+                lost_input.error,
+            )
+        except LineageReconstructionError as recon_error:
+            num_errored_blocks = _handle_data_op_task_exception(
+                recon_error,
+                _EXTERNAL_CONSUMER_NAME,
+                max_errored_blocks,
+                num_errored_blocks,
+            )
+            continue
+        if lost_input.output_split_idx is not None:
+            assert output_splitter is not None, lost_input
+            output_splitter.route_reconstructed_block_to_split(
+                lost_input.lineage_task_id, lost_input.output_split_idx
+            )
+    return num_errored_blocks
 
 
 def update_operator_states(topology: Topology) -> None:
