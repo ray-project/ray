@@ -433,6 +433,8 @@ class GcsActorManager : public rpc::ActorInfoGcsServiceHandler,
 
   /**
    * @brief Check whether an actor requires a placement group that has been removed.
+   * GcsPlacementGroupManager::Initialize must run before this, or every placement group
+   * looks removed.
    *
    * @param actor_data The table data of the actor.
    * @return True if the actor requires a placement group and that placement group is
