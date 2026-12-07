@@ -27,6 +27,14 @@ Ray uses an optional NVML API to collect per-process GPU SM utilization. Ray aut
 These variables must be set in the Ray node and Dashboard Reporter process environment before `ray start` (for example, in the Pod environment when using KubeRay). They are not applied through `runtime_env`. Ray continues to report GPU process IDs, allocated GPU memory, and device-level utilization, memory, power, and temperature metrics. Only per-process GPU utilization is unavailable.
 :::
 
+:::{note}
+Ray reads the GPU hardware health metrics, from `ray_node_gpu_ecc_errors` to `ray_node_gpu_clock_event_reason`, from NVIDIA GPUs through NVML. A GPU reports only the metrics that it supports. For example, GPUs without error-correcting code (ECC) memory report no ECC errors, and only A100 and newer data center GPUs remap rows. Ray reports no health metrics for Multi-Instance GPU (MIG) devices, or for devices whose name matches a known PPU device-name pattern.
+
+The GPU keeps each count itself, and a count can reset, for example when the driver reloads. Ray therefore exports each count as a gauge that holds the GPU's own cumulative value. When a GPU disappears or a clock event reason clears, its series returns to `0`.
+
+Ray refreshes these metrics once every 6 reports, which is every 30 seconds by default. To change the number of reports, set `RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS`. To turn the metrics off, set `RAY_DASHBOARD_ENABLE_GPU_HEALTH_METRICS=0`. Set these variables in the environment of the Ray node before `ray start`.
+:::
+
 (ascend-npu-monitoring)=
 ## Monitor Huawei Ascend NPUs
 
@@ -198,6 +206,30 @@ All node-level NPU metrics have the following Ray labels. Prometheus normally ad
 * - `ray_node_gpu_temperature_celsius`
   - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`
   - The current GPU temperature per GPU, in Celsius.
+* - `ray_node_gpu_ecc_errors`
+  - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`, `ErrorType`, `Counter`
+  - The number of ECC memory errors per GPU. `ErrorType` is `corrected` or `uncorrected`. `Counter` is `volatile` for the count since the driver last loaded, or `aggregate` for the count over the lifetime of the GPU.
+* - `ray_node_gpu_retired_pages`
+  - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`, `Cause`
+  - The number of memory pages that the GPU retired because of ECC errors. `Cause` is `single_bit` for multiple single-bit errors, or `double_bit` for a double-bit error.
+* - `ray_node_gpu_retired_pages_pending`
+  - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`
+  - `1` if the GPU has memory pages that it retires at the next reboot, `0` otherwise.
+* - `ray_node_gpu_remapped_rows`
+  - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`, `ErrorType`
+  - The number of memory rows that the GPU remapped because of memory errors. `ErrorType` is `correctable` or `uncorrectable`.
+* - `ray_node_gpu_remapped_rows_pending`
+  - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`
+  - `1` if the GPU has memory rows that it remaps at the next GPU reset, `0` otherwise.
+* - `ray_node_gpu_remapped_rows_failure`
+  - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`
+  - `1` if the GPU failed to remap a memory row, `0` otherwise.
+* - `ray_node_gpu_pcie_replay_count`
+  - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`
+  - The number of PCI Express (PCIe) replays per GPU. A replay is a retransmission on the link between the GPU and the host.
+* - `ray_node_gpu_clock_event_reason`
+  - `instance`, `GpuDeviceName`, `GpuIndex`, `GpuUuid`, `Reason`
+  - `1` while the GPU runs at reduced clocks for `Reason`, and `0` after the reason clears. `Reason` is one of `gpu_idle`, `applications_clocks_setting`, `sw_power_cap`, `hw_slowdown`, `sync_boost`, `sw_thermal_slowdown`, `hw_thermal_slowdown`, `hw_power_brake_slowdown`, and `display_clock_setting`.
 * - `ray_tpu_tensorcore_utilization`
   - `instance`, `TpuIndex`, `TpuDeviceName`, `TpuType`, `TpuTopology`
   - The TensorCore utilization percentage per TPU device (0.\.100). Exported on Google Cloud TPU nodes when the GKE TPU device plugin metric server is active. See {ref}`What the KubeRay TPU webhook configures <kuberay-tpu-webhook-config>`.

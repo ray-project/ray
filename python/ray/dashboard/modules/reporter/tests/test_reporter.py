@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Process
+from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -970,6 +971,155 @@ def test_report_stats_gpu_without_power_temperature(tmp_path):
 
     assert len(power_records) == 0
     assert len(temp_records) == 0
+
+
+def _make_reporter_agent(tmp_path) -> ReporterAgent:
+    dashboard_agent = MagicMock()
+    dashboard_agent.gcs_address = build_address("127.0.0.1", 6379)
+    dashboard_agent.session_dir = str(tmp_path)
+    dashboard_agent.node_id = ray.NodeID.from_random().hex()
+    agent = ReporterAgent(dashboard_agent, MagicMock())
+    agent._is_head_node = True
+    return agent
+
+
+def _make_gpu_stats(index: int, health: Optional[dict] = None) -> dict:
+    gpu = {
+        "index": index,
+        "uuid": f"GPU-{index}",
+        "name": "NVIDIA A100",
+        "utilization_gpu": 10,
+        "memory_used": 100,
+        "memory_total": 1024,
+        "processes": [],
+    }
+    if health is not None:
+        gpu["health"] = health
+    return gpu
+
+
+def _gpu_health_records(agent: ReporterAgent, gpus: list) -> dict:
+    """Report the GPUs and return the value of each GPU health series.
+
+    A series is keyed by its metric name, its GPU index, and the tags that
+    only GPU health metrics have.
+    """
+    stats = copy.deepcopy(STATS_TEMPLATE)
+    stats["gpus"] = gpus
+    health_tag_keys = ("ErrorType", "Counter", "Cause", "Reason")
+    values = {}
+    for record in agent._to_records(stats, {}):
+        name = record.gauge.name
+        if name.startswith("node_gpu_") and name not in (
+            "node_gpu_power_milliwatts",
+            "node_gpu_temperature_celsius",
+        ):
+            assert record.tags["GpuDeviceName"] == "NVIDIA A100"
+            assert record.tags["GpuUuid"] == f"GPU-{record.tags['GpuIndex']}"
+            series = (
+                name,
+                record.tags["GpuIndex"],
+                *(record.tags[key] for key in health_tag_keys if key in record.tags),
+            )
+            assert series not in values
+            values[series] = record.value
+    return values
+
+
+def test_report_stats_gpu_health(tmp_path):
+    """Test that every GPU health value is reported with its tags."""
+    agent = _make_reporter_agent(tmp_path)
+    health = {
+        "ecc_corrected_volatile": 1,
+        "ecc_corrected_aggregate": 2,
+        "ecc_uncorrected_volatile": 3,
+        "ecc_uncorrected_aggregate": 4,
+        "retired_pages_sbe": 5,
+        "retired_pages_dbe": 6,
+        "retired_pages_pending": True,
+        "remapped_rows_correctable": 7,
+        "remapped_rows_uncorrectable": 8,
+        "remapped_rows_pending": False,
+        "remapped_rows_failure": True,
+        "pcie_replay_count": 9,
+        "clock_event_reasons": ["gpu_idle", "sw_power_cap"],
+    }
+
+    assert _gpu_health_records(agent, [_make_gpu_stats(0, health)]) == {
+        ("node_gpu_ecc_errors", "0", "corrected", "volatile"): 1,
+        ("node_gpu_ecc_errors", "0", "corrected", "aggregate"): 2,
+        ("node_gpu_ecc_errors", "0", "uncorrected", "volatile"): 3,
+        ("node_gpu_ecc_errors", "0", "uncorrected", "aggregate"): 4,
+        ("node_gpu_retired_pages", "0", "single_bit"): 5,
+        ("node_gpu_retired_pages", "0", "double_bit"): 6,
+        ("node_gpu_retired_pages_pending", "0"): 1,
+        ("node_gpu_remapped_rows", "0", "correctable"): 7,
+        ("node_gpu_remapped_rows", "0", "uncorrectable"): 8,
+        ("node_gpu_remapped_rows_pending", "0"): 0,
+        ("node_gpu_remapped_rows_failure", "0"): 1,
+        ("node_gpu_pcie_replay_count", "0"): 9,
+        ("node_gpu_clock_event_reason", "0", "gpu_idle"): 1,
+        ("node_gpu_clock_event_reason", "0", "sw_power_cap"): 1,
+    }
+
+
+@pytest.mark.parametrize("health", [None, {}, {"clock_event_reasons": []}])
+def test_report_stats_gpu_without_health(tmp_path, health):
+    """Test that a GPU that reports no health value has no health series."""
+    agent = _make_reporter_agent(tmp_path)
+
+    assert _gpu_health_records(agent, [_make_gpu_stats(0, health)]) == {}
+
+
+def test_report_stats_gpu_health_only_supported_values(tmp_path):
+    """Test that a GPU has a series only for the health values it reports."""
+    agent = _make_reporter_agent(tmp_path)
+    health = {"ecc_uncorrected_volatile": 0, "retired_pages_pending": False}
+
+    assert _gpu_health_records(agent, [_make_gpu_stats(0, health)]) == {
+        ("node_gpu_ecc_errors", "0", "uncorrected", "volatile"): 0,
+        ("node_gpu_retired_pages_pending", "0"): 0,
+    }
+
+
+def test_report_stats_gpu_health_resets_stale_series(tmp_path):
+    """Test that a GPU health series returns to zero when it stops."""
+    agent = _make_reporter_agent(tmp_path)
+
+    assert _gpu_health_records(
+        agent,
+        [
+            _make_gpu_stats(
+                0, {"pcie_replay_count": 2, "clock_event_reasons": ["sw_power_cap"]}
+            ),
+            _make_gpu_stats(1, {"pcie_replay_count": 3}),
+        ],
+    ) == {
+        ("node_gpu_pcie_replay_count", "0"): 2,
+        ("node_gpu_clock_event_reason", "0", "sw_power_cap"): 1,
+        ("node_gpu_pcie_replay_count", "1"): 3,
+    }
+
+    # The clock event reason of GPU 0 clears, and GPU 1 disappears.
+    remaining_gpus = [
+        _make_gpu_stats(0, {"pcie_replay_count": 2, "clock_event_reasons": []})
+    ]
+    assert _gpu_health_records(agent, remaining_gpus) == {
+        ("node_gpu_pcie_replay_count", "0"): 2,
+        ("node_gpu_clock_event_reason", "0", "sw_power_cap"): 0,
+        ("node_gpu_pcie_replay_count", "1"): 0,
+    }
+
+    # A series is reset once.
+    assert _gpu_health_records(agent, remaining_gpus) == {
+        ("node_gpu_pcie_replay_count", "0"): 2,
+    }
+
+    # The reset series are forgotten even if no GPU is left.
+    assert _gpu_health_records(agent, []) == {
+        ("node_gpu_pcie_replay_count", "0"): 0,
+    }
+    assert _gpu_health_records(agent, []) == {}
 
 
 def test_get_tpu_usage(tmp_path):
