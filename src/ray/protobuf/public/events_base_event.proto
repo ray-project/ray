@@ -139,10 +139,12 @@ message RayEvent {
   AutoscalerScalingDecisionEvent autoscaler_scaling_decision_event = 27;
   AutoscalerNodeProvisioningEvent autoscaler_node_provisioning_event = 28;
 
-  // Hostname of the process that emitted this event.
-  // Currently only populated by events emitted through the Python event path.
+  // Hostname and PID of the process that created this event. Currently only set
+  // for events created through the Python event path. Unlike `node_id`, which is
+  // set by the Ray node's event recorder that exports the event, these are also
+  // set for events from components that publish from outside a Ray node, e.g. the
+  // autoscaler, which can run outside the Ray cluster and publishes through the
+  // dashboard head without a `node_id`.
   string source_hostname = 29;
-  // PID of the process that emitted this event.
-  // Currently only populated by events emitted through the Python event path.
   int32 source_pid = 30;
 }

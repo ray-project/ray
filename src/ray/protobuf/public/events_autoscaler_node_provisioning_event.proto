@@ -24,7 +24,10 @@ message AutoscalerNodeProvisioningEvent {
   // Lifecycle: LaunchAction -> RequestedInstance -> AllocatedInstance ->
   //            NodeDefinitionEvent / FailedInstance
   message RequestedInstance {
+    // Cloud instance type, e.g. "m5.xlarge".
     string instance_type_name = 1;
+    // Ray node type, matching a key of `available_node_types` in the autoscaler
+    // config.
     string ray_node_type_name = 2;
     int32 count = 3;
     google.protobuf.Timestamp request_ts = 4;
@@ -32,7 +35,10 @@ message AutoscalerNodeProvisioningEvent {
 
   // Instances allocated by cloud provider but Ray not yet running.
   message AllocatedInstance {
+    // Cloud instance type, e.g. "m5.xlarge".
     string instance_type_name = 1;
+    // Ray node type, matching a key of `available_node_types` in the autoscaler
+    // config.
     string ray_node_type_name = 2;
     string instance_id = 3;
     string ip_address = 4;
@@ -40,7 +46,10 @@ message AutoscalerNodeProvisioningEvent {
 
   // Instance launch requests that failed.
   message FailedInstance {
+    // Cloud instance type, e.g. "m5.xlarge".
     string instance_type_name = 1;
+    // Ray node type, matching a key of `available_node_types` in the autoscaler
+    // config.
     string ray_node_type_name = 2;
     int32 count = 3;
     string reason = 4;

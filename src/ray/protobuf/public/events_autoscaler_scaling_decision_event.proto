@@ -19,7 +19,9 @@ package ray.rpc.events;
 // Emitted for every autoscaler scaling decision.
 message AutoscalerScalingDecisionEvent {
   message LaunchAction {
-    string instance_type = 1;
+    // Ray node type, matching a key of `available_node_types` in the autoscaler
+    // config.
+    string ray_node_type_name = 1;
     int32 count = 2;
   }
 
@@ -32,7 +34,9 @@ message AutoscalerScalingDecisionEvent {
       OUTDATED = 4;
     }
     TerminationCause cause = 1;
-    string instance_type = 2;
+    // Ray node type, matching a key of `available_node_types` in the autoscaler
+    // config.
+    string ray_node_type_name = 2;
     int32 count = 3;
   }
 
@@ -44,17 +48,33 @@ message AutoscalerScalingDecisionEvent {
     repeated string values = 3;
   }
 
+  // A set of label constraints that must all hold (AND semantics).
+  message LabelSelector {
+    repeated LabelConstraint label_constraints = 1;
+  }
+
   message ResourceBundle {
     map<string, double> resources = 1;
-    // Label constraints from the original resource request, if any.
-    repeated LabelConstraint label_constraints = 2;
+    // Label selectors from the original resource request, if any. Mirrors
+    // `ResourceRequest.label_selectors` in autoscaler.proto: multiple selectors are
+    // fallback options tried in order. Inside a BundleSelector the fallback is done
+    // at the BundleSelector level, so there this holds at most one selector.
+    repeated LabelSelector label_selectors = 2;
     // Number of identical bundles with this shape. Defaults to 0;
     // callers should treat 0 as 1 for backward compatibility.
     int64 count = 3;
   }
 
-  message GangResourceBundle {
+  // A set of bundles that must be allocated together (all or nothing).
+  message BundleSelector {
     repeated ResourceBundle bundles = 1;
+  }
+
+  message GangResourceBundle {
+    // Mirrors `GangResourceRequest.bundle_selectors` in autoscaler.proto: multiple
+    // selectors are fallback options tried in order.
+    repeated BundleSelector bundle_selectors = 1;
+    // Metadata about the request, e.g. the placement group's strategy.
     string details = 2;
   }
 

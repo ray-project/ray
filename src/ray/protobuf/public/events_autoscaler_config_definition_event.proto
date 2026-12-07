@@ -19,11 +19,14 @@ package ray.rpc.events;
 // Emitted when there is a change in autoscaler configuration.
 message AutoscalerConfigDefinitionEvent {
   message NodeTypeConfig {
-    string node_type_name = 1;
+    // Ray node type, matching a key of `available_node_types` in the autoscaler
+    // config.
+    string ray_node_type_name = 1;
     int32 min_worker_nodes = 2;
     int32 max_worker_nodes = 3;
-    // Per-type idle timeout (seconds). -1 if not set.
-    int32 idle_timeout_s = 4;
+    // Per-type idle timeout in seconds. Unset when the node type inherits the
+    // cluster-wide idle timeout.
+    optional double idle_timeout_s = 4;
     // Resource shape for this node type.
     map<string, double> resources = 5;
     // Node labels.

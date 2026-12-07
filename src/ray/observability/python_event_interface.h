@@ -85,6 +85,10 @@ class PythonRayEvent : public RayEventInterface {
   int nested_event_field_number_;
   std::string event_id_;
   absl::Time event_timestamp_;
+  // Hostname and PID of the process that created this event. Empty hostname if the
+  // lookup failed.
+  std::string source_hostname_;
+  int32_t source_pid_;
 };
 
 /// Factory function to create a PythonRayEvent. This is the function that
