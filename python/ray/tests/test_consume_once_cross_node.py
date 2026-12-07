@@ -99,9 +99,10 @@ def _num_created_objects(node_id):
 
 
 @pytest.fixture
-def two_worker_nodes(ray_start_cluster):
+def two_worker_nodes(request, ray_start_cluster):
     cluster = ray_start_cluster
-    cluster.add_node(num_cpus=0)
+    # An optional system config for the cluster, which only the head node takes.
+    cluster.add_node(num_cpus=0, _system_config=getattr(request, "param", {}))
     ray.init(address=cluster.address)
     node_a = cluster.add_node(
         num_cpus=2, resources={"node_a": 10}, object_store_memory=200 * MiB
@@ -186,9 +187,9 @@ def test_consume_of_local_copy_pins_it_without_transfer(two_worker_nodes, as_byt
 
 
 @pytest.mark.parametrize(
-    "ray_start_cluster",
+    "two_worker_nodes",
     # Without spilling, the store must evict the plain copy to make room.
-    [{"_system_config": {"automatic_object_spilling_enabled": False}}],
+    [{"automatic_object_spilling_enabled": False}],
     indirect=True,
 )
 def test_consume_of_evicted_local_copy_pulls_it_as_move(two_worker_nodes):
@@ -208,6 +209,8 @@ def test_consume_of_evicted_local_copy_pulls_it_as_move(two_worker_nodes):
     wait_for_condition(
         lambda: node_b.node_id not in ray.get(owner.locations.remote())[0]
     )
+    # Spilling is off, so the room came from evicting the plain copy.
+    assert _num_spilled_objects(node_b.node_id) == 0
     copies_a = _num_primary_copies(node_a.node_id)
     copies_b = _num_primary_copies(node_b.node_id)
 
@@ -458,14 +461,9 @@ def test_topology_move_survives_producer_node_death(
     assert ray.get(owner.read.remote(), timeout=60) == MiB
 
 
-@pytest.mark.parametrize(
-    "ray_start_cluster",
-    [{"_system_config": {"object_spilling_threshold": 0.5}}],
-    indirect=True,
-)
 def test_cross_node_move_of_spilled_object(ray_start_cluster):
     cluster = ray_start_cluster
-    cluster.add_node(num_cpus=0)
+    cluster.add_node(num_cpus=0, _system_config={"object_spilling_threshold": 0.5})
     ray.init(address=cluster.address)
     node_a = cluster.add_node(
         num_cpus=2, resources={"node_a": 10}, object_store_memory=75 * MiB
@@ -491,14 +489,9 @@ def test_cross_node_move_of_spilled_object(ray_start_cluster):
     )
 
 
-@pytest.mark.parametrize(
-    "ray_start_cluster",
-    [{"_system_config": {"object_spilling_threshold": 0.5}}],
-    indirect=True,
-)
 def test_same_node_consume_of_spilled_primary_is_not_a_move(ray_start_cluster):
     cluster = ray_start_cluster
-    cluster.add_node(num_cpus=0)
+    cluster.add_node(num_cpus=0, _system_config={"object_spilling_threshold": 0.5})
     ray.init(address=cluster.address)
     node_b = cluster.add_node(
         num_cpus=2, resources={"node_b": 10}, object_store_memory=75 * MiB
