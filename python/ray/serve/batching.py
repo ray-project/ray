@@ -433,7 +433,11 @@ class _BatchQueue:
                     if future is FINISHED_TOKEN:
                         # This caller has already terminated.
                         futures.append(FINISHED_TOKEN)
-                    elif result in USER_CODE_STREAMING_SENTINELS:
+                    # Compare by identity: `in` uses `==`, which is elementwise
+                    # for results like numpy arrays and raises when truth-tested.
+                    elif any(
+                        result is sentinel for sentinel in USER_CODE_STREAMING_SENTINELS
+                    ):
                         # User's code returned sentinel. No values left
                         # for caller. Terminate iteration for caller.
                         _set_exception_if_not_done(future, StopAsyncIteration)
