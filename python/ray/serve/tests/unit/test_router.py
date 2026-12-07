@@ -51,7 +51,12 @@ from ray.serve._private.router import (
     RouterMetricsManager,
     SingletonThreadRouter,
 )
-from ray.serve._private.test_utils import FakeCounter, FakeGauge, MockTimer
+from ray.serve._private.test_utils import (
+    FakeCounter,
+    FakeGauge,
+    FakeRunningReplica,
+    MockTimer,
+)
 from ray.serve._private.utils import (
     Semaphore,
     decompress_metric_report,
@@ -61,6 +66,7 @@ from ray.serve.config import AutoscalingConfig, RequestRouterConfig
 from ray.serve.exceptions import (
     BackPressureError,
     DeploymentUnavailableError,
+    RayServeException,
     ReplicaUnavailableError,
 )
 
@@ -1001,6 +1007,57 @@ class TestAssignRequest:
         replica_result = await router.assign_request(request_metadata)
         assert not replica_result._is_generator_object
         assert replica_result._replica_id == r1_id
+
+    @pytest.mark.parametrize(
+        "error",
+        [ValueError("no prompt"), ActorDiedError()],
+        ids=["value", "actor_died"],
+    )
+    async def test_request_router_error_fails_request(self, error: Exception):
+        """An error from the request router's `choose_replicas` fails the request.
+
+        It must not hang, and an `ActorDiedError` from the routing policy (e.g.,
+        from an actor it calls) must not be taken for a replica failure and
+        retried.
+        """
+        num_calls = 0
+
+        class RaisingRequestRouter(RequestRouter):
+            async def choose_replicas(self, candidate_replicas, pending_request=None):
+                nonlocal num_calls
+                num_calls += 1
+                raise error
+
+        request_router = RaisingRequestRouter(
+            deployment_id=DeploymentID(name="test-deployment"),
+            handle_source=DeploymentHandleSource.UNKNOWN,
+            self_actor_id="test-node-id",
+            self_actor_handle=None,
+        )
+        request_router.update_replicas([FakeRunningReplica("test-replica-1")])
+        router = AsyncioRouter(
+            controller_handle=Mock(),
+            deployment_id=DeploymentID(name="test-deployment"),
+            handle_id="test-handle-id",
+            self_actor_id="test-node-id",
+            handle_source=DeploymentHandleSource.UNKNOWN,
+            event_loop=get_or_create_event_loop(),
+            enable_strict_max_ongoing_requests=False,
+            request_router=request_router,
+            node_id="test-node-id",
+            availability_zone="test-az",
+            prefer_local_node_routing=False,
+            _request_router_initialized_event=asyncio.Event(),
+        )
+        try:
+            with pytest.raises(RayServeException) as exc_info:
+                await asyncio.wait_for(
+                    router.assign_request(dummy_request_metadata()), timeout=2
+                )
+            assert exc_info.value.__cause__ is error
+            assert num_calls == 1
+        finally:
+            await router.shutdown()
 
     async def test_max_queued_requests_no_limit(
         self, setup_router: Tuple[AsyncioRouter, FakeRequestRouter]

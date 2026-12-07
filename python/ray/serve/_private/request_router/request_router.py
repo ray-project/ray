@@ -44,6 +44,7 @@ from ray.serve._private.request_router.common import (
     ReplicaQueueLengthCache,
 )
 from ray.serve._private.request_router.replica_wrapper import RunningReplica
+from ray.serve.exceptions import RayServeException
 from ray.util import metrics
 from ray.util.annotations import PublicAPI
 
@@ -1259,6 +1260,27 @@ class RequestRouter(ABC):
         ):
             routing_task.cancel()
 
+    def _fail_pending_request(self, pending_request: PendingRequest, exc: Exception):
+        """Fail a request whose routing raised, so its caller doesn't wait forever.
+
+        The error is wrapped in a `RayServeException` so the caller doesn't take
+        it for a replica failure (e.g., an `ActorDiedError` from an actor that the
+        routing policy calls) and retry the request in a loop.
+        """
+        logger.error(
+            f"Failed to route request {pending_request.metadata.request_id}.",
+            exc_info=exc,
+        )
+        if pending_request.future.done():
+            return
+        error = RayServeException(
+            f"{type(self).__name__} failed to choose a replica for request "
+            f"{pending_request.metadata.request_id}: {exc!r}"
+        )
+        error.__cause__ = exc
+        pending_request.future.set_exception(error)
+        self._remove_pending_request_from_indices(pending_request)
+
     def _fulfill_next_pending_request(
         self,
         replica: RunningReplica,
@@ -1445,6 +1467,10 @@ class RequestRouter(ABC):
                                         f"{request_metadata.multiplexed_model_id}."
                                     )
                             logger.warning(warning_log)
+                except Exception as e:
+                    # E.g., `choose_replicas` raised. Fail the request instead of
+                    # leaving it pending, then move on to the next one.
+                    self._fail_pending_request(pending_request, e)
                 finally:
                     if (
                         self._routing_task_by_pending_request_future.get(

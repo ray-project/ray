@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from ray.exceptions import ActorDiedError
 from ray.serve._private.common import (
     DeploymentHandleSource,
     DeploymentID,
@@ -16,6 +17,7 @@ from ray.serve._private.request_router.request_router import (
 )
 from ray.serve._private.test_utils import FakeRunningReplica
 from ray.serve._private.utils import generate_request_id
+from ray.serve.exceptions import RayServeException
 
 
 def fake_pending_request() -> PendingRequest:
@@ -383,6 +385,60 @@ async def test_multiplexed_model_id_index_is_cleared(mixins, cancel):
         assert router._pending_requests_by_id == {}
     finally:
         release_selection.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        routing_tasks = list(router._routing_tasks)
+        for task in routing_tasks:
+            task.cancel()
+        await asyncio.gather(*routing_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixins", [(), (FIFOMixin,)], ids=["base", "fifo"])
+@pytest.mark.parametrize(
+    "error", [ValueError("no prompt"), ActorDiedError()], ids=["value", "actor_died"]
+)
+async def test_choose_replicas_error_fails_request(mixins, error):
+    """An error from `choose_replicas` fails that request instead of hanging it.
+
+    Other requests are still routed, and the routing task exits once idle.
+    """
+    failing_request = fake_pending_request()
+    num_failing_calls = 0
+
+    class Router(*mixins, RequestRouter):
+        async def choose_replicas(self, candidate_replicas, pending_request=None):
+            nonlocal num_failing_calls
+            if pending_request is failing_request:
+                num_failing_calls += 1
+                raise error
+            return [candidate_replicas]
+
+    router = Router(
+        deployment_id=DeploymentID(name="TEST_DEPLOYMENT"),
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+        self_actor_handle=None,
+        use_replica_queue_len_cache=True,
+    )
+    replica = FakeRunningReplica("replica")
+    replica.set_queue_len_response(0)
+    router.update_replicas([replica])
+    tasks = [
+        asyncio.create_task(router._choose_replica_for_request(request))
+        for request in (failing_request, fake_pending_request())
+    ]
+    try:
+        with pytest.raises(RayServeException) as exc_info:
+            await asyncio.wait_for(tasks[0], timeout=2)
+        assert exc_info.value.__cause__ is error
+        # The failed request is not routed again.
+        assert num_failing_calls == 1
+        assert await asyncio.wait_for(tasks[1], timeout=2) == replica
+        assert router.curr_num_routing_tasks == 0
+        assert router._pending_requests_by_id == {}
+    finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
