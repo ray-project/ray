@@ -1853,7 +1853,7 @@ def read_parquet(
             file, ``include_paths="source_file"`` preserves an existing
             ``'path'`` column and stores file paths in ``'source_file'``. A
             custom name other than ``'path'`` raises ``ValueError`` if it
-            matches a path-derived partition column, ``'row_hash'`` when
+            matches a path-derived partition column or ``'row_hash'`` when
             ``include_row_hash=True``. An enabled checkpoint generated ID
             column must have a distinct name; a collision raises
             ``InvalidCheckpointingConfig`` when the execution plan is built.
