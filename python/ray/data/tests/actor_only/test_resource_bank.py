@@ -103,6 +103,10 @@ class _FakeActorOp:
             "_actor_generator_backpressure_num_objects": prebuffered_outputs * 2,
         }
         self._ray_actor_task_remote_args = {}
+        # No target block size, so the cold estimate falls through to the
+        # 128 MiB default unless a test sets one.
+        self.target_max_block_size_override: int | None = None
+        self.data_context = DataContext(target_max_block_size=None)
         self._actor_pool = _FakeActorPool(
             max_concurrency=max_concurrency,
             active_actors_by_node=active_actors_by_node,
@@ -316,20 +320,31 @@ def test_uncapped_prebuffer_estimate_uses_finished_task_average(
 
 
 @pytest.mark.parametrize(
-    "pool_estimate, expected_bytes_per_block",
+    "pool_estimate, target_override, context_target, expected_bytes_per_block",
     [
-        pytest.param(4 << 20, 4 << 20, id="pool-estimate"),
-        pytest.param(None, DEFAULT_BYTES_PER_OUTPUT, id="default"),
+        pytest.param(4 << 20, 2 << 20, 8 << 20, 4 << 20, id="pool-estimate"),
+        pytest.param(None, 2 << 20, 8 << 20, 2 << 20, id="op-target"),
+        pytest.param(None, None, 8 << 20, 8 << 20, id="context-target"),
+        pytest.param(None, None, None, DEFAULT_BYTES_PER_OUTPUT, id="default"),
     ],
 )
-def test_prebuffer_bytes_before_any_output_use_the_pools_node_estimate(
-    pool_estimate: float | None, expected_bytes_per_block: int
+def test_prebuffer_bytes_before_any_output_use_the_cold_estimate(
+    pool_estimate: float | None,
+    target_override: int | None,
+    context_target: int | None,
+    expected_bytes_per_block: int,
 ):
+    """Before any output is measured, an actor's prebuffer is charged at the
+    pool's estimate for its node. Without one (every actor on the node has an
+    unlimited budget), the operator's target block size, then 128 MiB."""
     bank = ResourceBank()
     op = _make_op(
         prebuffered_outputs=2,
         bytes_per_output_by_node={NODE: pool_estimate} if pool_estimate else None,
     )
+    fake_op = cast(_FakeActorOp, op)
+    fake_op.target_max_block_size_override = target_override
+    fake_op.data_context.target_max_block_size = context_target
     bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
     bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
 

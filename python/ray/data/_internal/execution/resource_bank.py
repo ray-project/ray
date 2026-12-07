@@ -824,8 +824,8 @@ class PerOpNodeStats(PerOpStats):
     def bytes_per_output_estimate(self) -> float:
         """Expected bytes of one output block of this operator on this node.
 
-        Uses the mean measured on this node. Before the first output, uses the
-        actor pool's estimate for this node, then ``DEFAULT_BYTES_PER_OUTPUT``.
+        Uses the mean measured on this node. Before the first output, see
+        ``cold_bytes_per_output``.
         """
         return self.average_bytes_per_output() or cold_bytes_per_output(
             op=self.op, node_id=self.node_id
@@ -1662,12 +1662,21 @@ def _prebuffer_blocks_from_object_cap(*, raw: Any) -> int:
 
 def cold_bytes_per_output(*, op: PhysicalOperator, node_id: NodeIdStr) -> float:
     """Expected bytes of one output block of ``op`` on ``node_id`` before any
-    output is measured: the actor pool's estimate for that node, else
-    ``DEFAULT_BYTES_PER_OUTPUT``."""
+    output is measured.
+
+    Uses the actor pool's estimate for that node, then the operator's target
+    block size, then ``DEFAULT_BYTES_PER_OUTPUT``. The pool has no estimate
+    when every actor on the node has an unlimited output budget.
+    """
     estimate = None
     if isinstance(op, ActorPoolOperator):
         estimate = op.actor_pool.estimate_bytes_per_output(node_id=node_id)
-    return estimate or DEFAULT_BYTES_PER_OUTPUT
+    return (
+        estimate
+        or op.target_max_block_size_override
+        or op.data_context.target_max_block_size
+        or DEFAULT_BYTES_PER_OUTPUT
+    )
 
 
 def num_prebuffered_objects(*, op: PhysicalOperator) -> int:
