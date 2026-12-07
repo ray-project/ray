@@ -9,6 +9,7 @@ from .configure_map_task_memory import (
     ConfigureMapTaskMemoryUsingOutputSize,
 )
 from .derive_list_files_pushdown import DeriveListFilesPushdown
+from .derived_predicates import RewriteDerivedPredicates
 from .eliminate_aggregate_shuffle import (
     EliminateAggregateShuffle,
     EnsureLocalAggregateReadsWholePartitions,
@@ -43,6 +44,7 @@ __all__ = [
     "PredicatePushdown",
     "ProjectionPushdown",
     "PushdownCountFiles",
+    "RewriteDerivedPredicates",
     "SetReadParallelismRule",
     "TopNRewriteRule",
     "are_remote_args_compatible",

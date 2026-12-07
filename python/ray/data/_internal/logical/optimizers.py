@@ -29,6 +29,7 @@ from ray.data._internal.logical.rules import (
     PredicatePushdown,
     ProjectionPushdown,
     PushdownCountFiles,
+    RewriteDerivedPredicates,
     SetReadParallelismRule,
     TopNRewriteRule,
 )
@@ -41,6 +42,7 @@ _LOGICAL_RULESET = Ruleset(
         ExtractEquiJoinKeys,
         LimitPushdownRule,
         ProjectionPushdown,
+        RewriteDerivedPredicates,
         PredicatePushdown,
         CombineShuffles,
         CombineDownloads,
