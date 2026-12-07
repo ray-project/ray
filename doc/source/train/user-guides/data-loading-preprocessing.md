@@ -398,6 +398,7 @@ of workers the same shard. With four workers, ranks 0 and 1 read one shard
 and ranks 2 and 3 read the other. Each rank computes one column's contribution
 to a linear layer. The pair sums its contributions with PyTorch Gloo and
 checks the result against the full layer, including the final partial batch.
+Input checkpointing with push-based ingestion requires `consumers_per_split=1`.
 
 From a Ray checkout with Ray Data, Ray Train, and PyTorch installed for this
 revision, run the example on a local machine:
@@ -532,7 +533,7 @@ This section covers tabular or structured data. To preprocess unstructured data,
 For tabular data, use Ray Data {ref}`preprocessors <preprocessor-ref>`, which implement common data preprocessing operations. To use them with Ray Train trainers, apply them to the dataset before you pass it to a trainer. The following example scales some columns, concatenates the results, and saves the fitted preprocessor with the training run:
 
 ```{testcode}
-import base64
+import os
 import numpy as np
 from tempfile import TemporaryDirectory
 
@@ -555,10 +556,7 @@ concatenator = Concatenator(columns=columns_to_concatenate, dtype=np.float32)
 dataset = scaler.fit_transform(dataset)
 dataset = concatenator.fit_transform(dataset)
 
-def train_loop_per_worker():
-    context = train.get_context()
-    print(context.get_metadata())  # prints {"preprocessor_pkl": ...}
-
+def train_loop_per_worker(config):
     # Get an iterator to the dataset we passed in below.
     it = train.get_dataset_shard("train")
     for _ in range(2):
@@ -566,33 +564,31 @@ def train_loop_per_worker():
         for batch in it.iter_batches(batch_size=128, prefetch_batches=10):
             print("Do some training on batch", batch)
 
-    # Save a checkpoint.
+    # Save a checkpoint from the rank 0 worker, including the fitted preprocessor.
     with TemporaryDirectory() as temp_dir:
-        train.report(
-            {"score": 2.0},
-            checkpoint=Checkpoint.from_directory(temp_dir),
-        )
-
-# Serialize the preprocessor. Since serialize() returns bytes,
-# convert to base64 string for JSON compatibility.
-serialized_preprocessor = base64.b64encode(scaler.serialize()).decode("ascii")
+        checkpoint = None
+        if train.get_context().get_world_rank() == 0:
+            with open(os.path.join(temp_dir, "preprocessor.bin"), "wb") as f:
+                f.write(config["serialized_preprocessor"])
+            checkpoint = Checkpoint.from_directory(temp_dir)
+        train.report({"score": 2.0}, checkpoint=checkpoint)
 
 my_trainer = TorchTrainer(
     train_loop_per_worker,
+    # Pass the serialized preprocessor to the training function.
+    train_loop_config={"serialized_preprocessor": scaler.serialize()},
     scaling_config=ScalingConfig(num_workers=2),
     datasets={"train": dataset},
-    metadata={"preprocessor_pkl": serialized_preprocessor},
 )
-
-# Get the fitted preprocessor back from the result metadata.
-metadata = my_trainer.fit().checkpoint.get_metadata()
-# Decode from base64 before deserializing
-serialized_data = base64.b64decode(metadata["preprocessor_pkl"])
-print(StandardScaler.deserialize(serialized_data))
+result = my_trainer.fit()
+# Get the fitted preprocessor back from the latest checkpoint.
+with result.latest_checkpoint.as_directory() as checkpoint_dir:
+    with open(os.path.join(checkpoint_dir, "preprocessor.bin"), "rb") as f:
+        print(StandardScaler.deserialize(f.read()))
 ```
 
 
-This example persists the fitted preprocessor with the `Trainer(metadata={...})` constructor argument. This argument specifies a dict that's available from `TrainContext.get_metadata()`, and from `checkpoint.get_metadata()` for checkpoints that the trainer saves. With this metadata, you can recreate the fitted preprocessor for inference.
+This example passes the serialized preprocessor to the training function through `train_loop_config` and saves it in the checkpoint directory. With the checkpoint, you can recreate the fitted preprocessor for inference.
 
 (train-debugging-data-loading-bottlenecks)=
 

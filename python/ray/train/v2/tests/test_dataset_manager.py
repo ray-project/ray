@@ -248,6 +248,21 @@ def test_push_based_config_requires_complete_replica_groups():
         config.configure({"train": MagicMock()}, 3, None, None)
 
 
+def test_push_based_config_checkpointing_requires_one_consumer_per_split():
+    from ray.train import DatasetCheckpointConfig
+    from ray.train._internal.push_based_data_config import PushBasedDataConfig
+
+    checkpoints = {"train": DatasetCheckpointConfig(id_column="id")}
+    config = PushBasedDataConfig("all", None, True, checkpoints)
+    assert config.dataset_checkpoint_configs == checkpoints
+    with pytest.raises(
+        ValueError, match="checkpointing requires consumers_per_split=1"
+    ):
+        PushBasedDataConfig(
+            dataset_checkpoint_configs=checkpoints, consumers_per_split=2
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("consumers_per_split", [1, 2])
 async def test_push_based_split_coordinators_are_cleaned_up(

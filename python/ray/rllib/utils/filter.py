@@ -2,9 +2,9 @@ import logging
 import threading
 
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray._common.deprecation import Deprecated, deprecation_warning
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack
 from ray.rllib.utils.numpy import (
     SMALL_NUMBER,

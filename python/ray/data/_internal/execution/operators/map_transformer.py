@@ -28,6 +28,7 @@ from ray.data.block import (
     BatchFormat,
     Block,
     BlockAccessor,
+    BlockStatsOverride,
     CustomOpStats,
     DataBatch,
 )
@@ -50,26 +51,52 @@ class CustomOpStatsReporter:
     reporter. Fused transforms each contribute one entry, so the reporter holds a
     list. ``_map_task`` reads :meth:`get_stats` after each output block and stamps
     the list onto the block metadata as part of ``TaskExecWorkerStats``
+
+    A :class:`BlockStatsOverride` is per block instead: it describes the next
+    block the task yields, so the reporter holds it in a one-shot slot that
+    ``_map_task`` empties (:meth:`pop_block_stats_override`) as each block
+    leaves the transform chain, and stamps it on that block's metadata only. ``MapTransformer``
+    lets only the last transform of the task, with block shaping disabled,
+    report one (see ``_reject_block_stats_override``).
     """
 
     def __init__(self) -> None:
         self._stats: List[CustomOpStats] = []
+        self._pending_block_stats_override: Optional[BlockStatsOverride] = None
 
     def report(self, stats: CustomOpStats) -> None:
-        """Append a producing transform's per-task CustomOpStats."""
-        self._stats.append(stats)
+        """Record a producing transform's stats: a ``BlockStatsOverride``
+        applies to the next block the task yields, anything else to the task."""
+        if not isinstance(stats, BlockStatsOverride):
+            self._stats.append(stats)
+            return
+        if self._pending_block_stats_override is not None:
+            raise RuntimeError(
+                "A BlockStatsOverride was reported twice before a block was "
+                "yielded. Report it immediately before yielding the block it "
+                "describes, from the last transform of the task."
+            )
+        self._pending_block_stats_override = stats
 
     def get_stats(self) -> List[CustomOpStats]:
-        """Return all reported CustomOpStats (empty if none were reported)."""
+        """Return all reported per-task CustomOpStats (empty if none were
+        reported)."""
         return self._stats
+
+    def pop_block_stats_override(self) -> Optional[BlockStatsOverride]:
+        """Take the override reported for the block just yielded, if any."""
+        override = self._pending_block_stats_override
+        self._pending_block_stats_override = None
+        return override
 
     def clear(self) -> None:
         """Drop any reported stats (called before each task attempt)."""
         self._stats = []
+        self._pending_block_stats_override = None
 
 
 # Narrow callback handed to producing transforms to report per-task
-# :class:`CustomOpStats`.
+# :class:`CustomOpStats`, or a per-block :class:`BlockStatsOverride`.
 CustomOpStatsReportFn = Callable[[CustomOpStats], None]
 
 
@@ -77,10 +104,30 @@ def _noop_report_custom_op_stats(stats: CustomOpStats) -> None:
     """Stateless default report callback for callers that don't collect stats."""
 
 
+def _reject_block_stats_override(
+    report_custom_op_stats: CustomOpStatsReportFn, transform_fn: "MapTransformFn"
+) -> CustomOpStatsReportFn:
+    """Wrap ``report_custom_op_stats`` for a transform that may not report a
+    ``BlockStatsOverride``: it isn't the last transform of the task, or it
+    reshapes its output. Per-task stats pass through unchanged."""
+
+    def report(stats: CustomOpStats) -> None:
+        if isinstance(stats, BlockStatsOverride):
+            raise RuntimeError(
+                f"{transform_fn!r} reported a BlockStatsOverride, but only the "
+                "last transform of a task with block shaping disabled may: any "
+                "other transform's blocks can be split or merged before they "
+                "leave the task, which would put the override on another block."
+            )
+        report_custom_op_stats(stats)
+
+    return report
+
+
 IN = TypeVar("IN")
 OUT = TypeVar("OUT")
 # A transform callable accepts either ``(data, ctx)`` or, when it reports
-# per-task CustomOpStats, ``(data, ctx, report_custom_op_stats)``.
+# CustomOpStats, ``(data, ctx, report_custom_op_stats)``.
 MapTransformCallable = Union[
     Callable[[Iterable[IN], TaskContext], Iterable[OUT]],
     Callable[[Iterable[IN], TaskContext, CustomOpStatsReportFn], Iterable[OUT]],
@@ -116,7 +163,8 @@ class MapTransformFn(ABC):
             output_block_size_option: (Optional) Output block size configuration.
             should_report_custom_op_stats: If ``True``, the wrapped callable accepts a
                 third ``report_custom_op_stats`` callback argument and may report
-                per-task :class:`CustomOpStats` to the driver. Defaults to
+                per-task :class:`CustomOpStats`, or a per-block
+                :class:`BlockStatsOverride`, to the driver. Defaults to
                 ``False``, in which case the callable is invoked with
                 ``(data, ctx)`` only.
         """
@@ -212,6 +260,13 @@ class MapTransformFn(ABC):
     @property
     def output_block_size_option(self):
         return self._output_block_size_option
+
+    @property
+    def passes_blocks_through(self) -> bool:
+        """Whether every block this transform's function yields leaves the
+        transform as is, neither split nor merged. Only such a transform, and
+        only as the last of its task, may report a ``BlockStatsOverride``."""
+        return False
 
     def override_target_max_block_size(self, target_max_block_size: Optional[int]):
         if self._output_block_size_option is not None and (
@@ -576,8 +631,15 @@ class MapTransformer:
         rewrite of the list rather than a second code path.
         """
         steps: List[Step] = []
+        last_stage_idx = len(self._transform_fns) - 1
         for stage_idx, transform_fn in enumerate(self._transform_fns):
-            stage_steps = transform_fn.steps(ctx, report_custom_op_stats, stage_idx)
+            # A BlockStatsOverride is matched to the next block leaving the
+            # chain, which is the block it describes only if no step after the
+            # reporting function splits or merges blocks.
+            report = report_custom_op_stats
+            if not (stage_idx == last_stage_idx and transform_fn.passes_blocks_through):
+                report = _reject_block_stats_override(report, transform_fn)
+            stage_steps = transform_fn.steps(ctx, report, stage_idx)
             if not decomposed:
                 stage_steps = [_coalesce_stage(stage_steps, transform_fn)]
             steps.extend(stage_steps)
@@ -817,7 +879,8 @@ class BlockMapTransformFn(MapTransformFn):
             output_block_size_option: (Optional) Configure output block sizing.
             should_report_custom_op_stats: If ``True``, ``block_fn`` accepts a third
                 ``report_custom_op_stats`` callback argument and may report
-                per-task :class:`CustomOpStats` to the driver.
+                per-task :class:`CustomOpStats`, or a per-block
+                :class:`BlockStatsOverride`, to the driver.
         """
 
         super().__init__(
@@ -836,6 +899,10 @@ class BlockMapTransformFn(MapTransformFn):
             return results
 
         return self._shape_blocks(results)
+
+    @property
+    def passes_blocks_through(self) -> bool:
+        return self._disable_block_shaping
 
     def __repr__(self) -> str:
         return f"BlockMapTransformFn({self._fn=}, {self._output_block_size_option=})"

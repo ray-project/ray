@@ -21,6 +21,8 @@ from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import
 )
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     _get_empty_projection_schema,
+    filter_fields,
+    with_fields,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
@@ -85,17 +87,31 @@ class IcebergScanner(
 
     def create_reader(self) -> IcebergFileReader:
         pruned = self._pruned_schema()
+        output_columns = [field.name for field in pruned.fields]
+        # PyIceberg fills a column a file lacks from the file's partition only
+        # when it is projected, so read the row filter's columns too.
+        read_schema = with_fields(
+            pruned,
+            filter_fields(
+                self.table_metadata.schema(),
+                self.row_filter,
+                case_sensitive=self.case_sensitive,
+            ),
+        )
+        # The reader drops columns read only for a filter.
+        drop_filter_columns = read_schema is not pruned
         # PyIceberg returns zero rows for an empty projection (``count()``), so
         # project V1's stub field: no file has it, so it reads as one null per row.
-        row_count_only = len(pruned.fields) == 0
-        if row_count_only:
-            pruned = _get_empty_projection_schema()
+        row_count_only = not output_columns
+        if len(read_schema.fields) == 0:
+            read_schema = _get_empty_projection_schema()
         return IcebergFileReader(
             table_metadata=self.table_metadata,
             io=self.io,
-            projected_schema=pruned,
+            projected_schema=read_schema,
             row_filter=self.row_filter,
             case_sensitive=self.case_sensitive,
             limit=self.limit,
             drop_all_columns=row_count_only,
+            output_columns=output_columns if drop_filter_columns else None,
         )

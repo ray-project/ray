@@ -783,10 +783,16 @@ def test_train_test_split(ray_start_regular_shared_2_cpus):
     assert extract_values("id", train.take()) == [0, 1, 2, 3, 4, 5]
     assert extract_values("id", test.take()) == [6, 7]
 
-    # shuffle
+    # shuffle: the seeded order depends on the shuffle backend and its
+    # partition count, so check the split and its reproducibility, not the order.
     train, test = ds.train_test_split(test_size=0.25, shuffle=True, seed=1)
-    assert extract_values("id", train.take()) == [7, 4, 6, 0, 5, 2]
-    assert extract_values("id", test.take()) == [1, 3]
+    train_ids = extract_values("id", train.take())
+    test_ids = extract_values("id", test.take())
+    assert len(train_ids) == 6 and len(test_ids) == 2
+    assert sorted(train_ids + test_ids) == list(range(8))
+    train_again, test_again = ds.train_test_split(test_size=0.25, shuffle=True, seed=1)
+    assert extract_values("id", train_again.take()) == train_ids
+    assert extract_values("id", test_again.take()) == test_ids
 
     # error handling
     with pytest.raises(TypeError):

@@ -22,6 +22,7 @@ from ray.train._internal.data_config import DataConfig
 
 if TYPE_CHECKING:
     from ray.data import DataIterator, Dataset, ExecutionOptions, NodeIdStr
+    from ray.data.checkpoint.interfaces import DatasetCheckpointConfig
 
 
 class PushBasedDataConfig(DataConfig):
@@ -36,6 +37,9 @@ class PushBasedDataConfig(DataConfig):
             Union["ExecutionOptions", Dict[str, "ExecutionOptions"]]
         ] = None,
         enable_shard_locality: bool = True,
+        dataset_checkpoint_configs: Optional[
+            Dict[str, "DatasetCheckpointConfig"]
+        ] = None,
         *,
         consumers_per_split: int = 1,
     ):
@@ -45,17 +49,23 @@ class PushBasedDataConfig(DataConfig):
             datasets_to_split: Same as :class:`~ray.train.DataConfig`.
             execution_options: Same as :class:`~ray.train.DataConfig`.
             enable_shard_locality: Same as :class:`~ray.train.DataConfig`.
+            dataset_checkpoint_configs: Same as :class:`~ray.train.DataConfig`.
+                Requires ``consumers_per_split=1``.
             consumers_per_split: Number of consecutive worker ranks that read
                 the same shard. Must divide the number of workers.
         """
         from ray.data._internal.util import validate_consumers_per_split
 
         validate_consumers_per_split(consumers_per_split)
+        if consumers_per_split > 1 and dataset_checkpoint_configs:
+            # The shared input is restored before rows are split among readers.
+            raise ValueError("Dataset checkpointing requires consumers_per_split=1")
         self._consumers_per_split = consumers_per_split
         super().__init__(
             datasets_to_split=datasets_to_split,
             execution_options=execution_options,
             enable_shard_locality=enable_shard_locality,
+            dataset_checkpoint_configs=dataset_checkpoint_configs,
         )
 
     def _streaming_split(
