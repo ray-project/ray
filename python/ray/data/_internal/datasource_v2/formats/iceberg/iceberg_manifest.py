@@ -75,8 +75,9 @@ def manifest_from_scan_tasks(
 
     Args:
         tasks: The planned scan tasks, one per data file.
-        projected_field_ids: Top-level field ids the read decodes, ``None`` for
-            every column. Sizes each row for the bin packer.
+        projected_field_ids: Primitive field ids the read decodes, the keys of
+            ``column_sizes``; ``None`` for every column. Sizes each row for the
+            bin packer.
         sampled_bytes_per_row: The most decoded bytes per row among a few
             sampled Parquet footers (``iceberg_footer_sizing``); each Parquet
             file is sized as that times its ``record_count``. Without it, or
