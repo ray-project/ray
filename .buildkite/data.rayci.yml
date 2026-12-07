@@ -110,7 +110,6 @@ steps:
   - label: ":database: data: arrow v25 tests"
     tags:
       - data
-      - skip-on-premerge
     instance_type: medium
     parallelism: 8
     commands:
