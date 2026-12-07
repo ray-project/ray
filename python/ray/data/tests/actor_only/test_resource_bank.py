@@ -11,6 +11,7 @@ from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
+    DEFAULT_BYTES_PER_OUTPUT,
     ActorPoolAccounting,
     ActorPoolOperator,
     LiveObjStore,
@@ -54,8 +55,10 @@ class _FakeActorPool:
         *,
         max_concurrency: int = 1,
         active_actors_by_node: Dict[str, int] | None = None,
+        bytes_per_output_by_node: Dict[str, float] | None = None,
     ):
         self._max_concurrency = max_concurrency
+        self._bytes_per_output_by_node = bytes_per_output_by_node or {}
         # Shaped like the real pool's index, since the fake op's
         # ``actor_counts_by_node`` derives its per-node status breakdown from
         # it -- the (op, node) scope's prebuffer estimate reads that.
@@ -73,14 +76,10 @@ class _FakeActorPool:
     def num_active_actors(self) -> int:
         return sum(len(states) for states in self._node_to_actor_states.values())
 
-    def average_bytes_per_output(self) -> float | None:
-        """The pool's sizing hint, from configured per-actor output budgets.
-
-        Optional on the accounting protocol -- the fake returns None so the
-        tests exercise the 128 MiB default, and
-        ``test_pool_sizing_hint_is_used_before_any_block_is_observed`` covers
-        the case where a pool does publish one.
-        """
+    def estimate_bytes_per_output(self, node_id: str) -> float | None:
+        """The pool's per-node block-size estimate. None unless the test sets
+        one, so most tests see the 128 MiB default."""
+        return self._bytes_per_output_by_node.get(node_id)
 
 
 class _FakeActorOp:
@@ -98,6 +97,7 @@ class _FakeActorOp:
         prebuffered_outputs: int = 0,
         max_concurrency: int = 1,
         active_actors_by_node: Dict[str, int] | None = None,
+        bytes_per_output_by_node: Dict[str, float] | None = None,
     ):
         self._ray_remote_args = {
             "_actor_generator_backpressure_num_objects": prebuffered_outputs * 2,
@@ -106,6 +106,7 @@ class _FakeActorOp:
         self._actor_pool = _FakeActorPool(
             max_concurrency=max_concurrency,
             active_actors_by_node=active_actors_by_node,
+            bytes_per_output_by_node=bytes_per_output_by_node,
         )
 
     @property
@@ -129,6 +130,7 @@ def _make_op(
     *,
     num_active_actors: int = 0,
     active_actors_by_node: Dict[str, int] | None = None,
+    bytes_per_output_by_node: Dict[str, float] | None = None,
 ) -> PhysicalOperator:
     """Build a fake actor operator, typed as ``PhysicalOperator``.
 
@@ -136,6 +138,7 @@ def _make_op(
         prebuffered_outputs: Generator backpressure cap, in outputs per actor.
         num_active_actors: Actors the pool reports as active, all on ``NODE``.
         active_actors_by_node: Per-node counts; overrides ``num_active_actors``.
+        bytes_per_output_by_node: The pool's per-node block-size estimates.
 
     Returns:
         The fake operator.
@@ -147,6 +150,7 @@ def _make_op(
         _FakeActorOp(
             prebuffered_outputs=prebuffered_outputs,
             active_actors_by_node=active_actors_by_node,
+            bytes_per_output_by_node=bytes_per_output_by_node,
         ),
     )
 
@@ -309,6 +313,54 @@ def test_uncapped_prebuffer_estimate_uses_finished_task_average(
 
     usage = bank.live_object_store(actor_id=ACTOR)
     assert usage.num_prebuffered_output_blocks == expected
+
+
+@pytest.mark.parametrize(
+    "pool_estimate, expected_bytes_per_block",
+    [
+        pytest.param(4 << 20, 4 << 20, id="pool-estimate"),
+        pytest.param(None, DEFAULT_BYTES_PER_OUTPUT, id="default"),
+    ],
+)
+def test_prebuffer_bytes_before_any_output_use_the_pools_node_estimate(
+    pool_estimate: float | None, expected_bytes_per_block: int
+):
+    bank = ResourceBank()
+    op = _make_op(
+        prebuffered_outputs=2,
+        bytes_per_output_by_node={NODE: pool_estimate} if pool_estimate else None,
+    )
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
+
+    usage = bank.live_object_store(actor_id=ACTOR)
+    assert usage.num_prebuffered_output_bytes == 2 * expected_bytes_per_block
+    assert bank.bytes_per_output_estimate(op=op, node_id=NODE) == (
+        expected_bytes_per_block
+    )
+
+
+def test_prebuffer_bytes_use_the_mean_measured_on_the_actors_node():
+    """A block size measured on one node must not stand in for another node's,
+    whose actors have a different output budget."""
+    bank = ResourceBank()
+    op = _make_op(
+        prebuffered_outputs=2,
+        bytes_per_output_by_node={NODE: 4 << 20, NODE_B: 8 << 20},
+    )
+    bank.maybe_register_actor(op=op, actor_id="actor-a", node_id=NODE)
+    bank.maybe_register_actor(op=op, actor_id="actor-b", node_id=NODE_B)
+    bank.on_task_submitted(actor_id="actor-a", task_id=_tid(1), input_bms=[])
+    bank.on_task_submitted(actor_id="actor-b", task_id=_tid(2), input_bms=[])
+
+    _new_output(bank, op, "out-a", task_id=_tid(1), node=NODE, size_bytes=300)
+
+    usage_a = bank.live_object_store(actor_id="actor-a")
+    usage_b = bank.live_object_store(actor_id="actor-b")
+    assert usage_a.num_prebuffered_output_bytes == 2 * 300
+    assert usage_b.num_prebuffered_output_bytes == 2 * (8 << 20)
+    assert bank.bytes_per_output_estimate(op=op, node_id=NODE) == 300
+    assert bank.bytes_per_output_estimate(op=op, node_id=NODE_B) == 8 << 20
 
 
 def test_source_output_created_consumed_and_duplicate_consumption_is_idempotent():

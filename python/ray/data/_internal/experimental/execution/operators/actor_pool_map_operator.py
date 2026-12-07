@@ -98,10 +98,7 @@ from ray.data._internal.execution.operators.actor_pool_map_operator import (
     ActorPoolMapOperator,
 )
 from ray.data._internal.execution.operators.map_operator import MapOperator
-from ray.data._internal.execution.resource_bank import (
-    DEFAULT_BYTES_PER_OUTPUT,
-    ResourceBankBase,
-)
+from ray.data._internal.execution.resource_bank import ResourceBankBase
 from ray.data._internal.execution.util import memory_string, merge_label_selector
 from ray.data._internal.experimental.execution.actor_only_op_metrics import (
     _ActorOnlyOpMetrics,
@@ -1358,7 +1355,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
         delta_bytes = max(
             _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES,
-            int(math.ceil(self._mean_output_bytes(best_node))),
+            int(
+                math.ceil(
+                    self.resource_bank.bytes_per_output_estimate(
+                        op=self, node_id=best_node
+                    )
+                )
+            ),
         )
         granted = self.actor_pool.grant_backpressure_deadlock_headroom(
             node_id=best_node,
@@ -1369,18 +1372,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             assert self._metrics_op_tag is not None
             metrics.record_backpressure_deadlock_grant(self._metrics_op_tag)
         return granted
-
-    def _mean_output_bytes(self, node_id: NodeIdStr) -> float:
-        """Expected size of one output block on ``node_id``. Block size is
-        derived per node (a CPU share of that node's object store): the node's
-        observed mean output first, then the pool's per-node estimate."""
-        return (
-            self.resource_bank.cumulative_object_store(
-                op=self, node_id=node_id
-            ).output_bytes.mean
-            or self.actor_pool.estimate_bytes_per_output(node_id=node_id)
-            or DEFAULT_BYTES_PER_OUTPUT
-        )
 
     def _is_stuck_on_withheld(self, actor_id: ActorId) -> bool:
         """Whether ``actor_id``'s pull budget is exhausted and stays so after
@@ -1542,7 +1533,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             actor_id,
             reason=HeadroomReason.WITHHELD_DEADLOCK,
             num_bytes=int(
-                math.ceil(max(0.0, stuck_bytes) + self._mean_output_bytes(node_id))
+                math.ceil(
+                    max(0.0, stuck_bytes)
+                    + self.resource_bank.bytes_per_output_estimate(
+                        op=self, node_id=node_id
+                    )
+                )
             ),
             num_outputs=max(0.0, stuck_blocks) + 1,
             funding=funding,
