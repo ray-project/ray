@@ -2942,6 +2942,38 @@ def _last_broadcast_target_info(ds: DeploymentState) -> DeploymentTargetInfo:
     raise AssertionError("DEPLOYMENT_TARGETS was never broadcast")
 
 
+def test_broadcast_unhealthy_deployment(mock_deployment_state_manager):
+    """Routers learn that the deployment is unhealthy, and that a redeploy
+    without running replicas is no longer unhealthy."""
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+
+    info_1, _ = deployment_info(num_replicas=1, version="1")
+    assert dsm.deploy(TEST_DEPLOYMENT_ID, info_1)
+    ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+    dsm.update()
+    ds._replicas.get()[0]._actor.set_ready()
+    dsm.update()
+    assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+    assert _last_broadcast_target_info(ds).is_unhealthy is False
+
+    _advance_until(dsm, lambda: ds._replicas.get()[0]._actor.health_check_called)
+    ds._replicas.get()[0]._actor.set_unhealthy()
+    _advance_until(dsm, lambda: ds._replicas.count(states=[ReplicaState.STOPPING]))
+    assert ds.curr_status_info.status == DeploymentStatus.UNHEALTHY
+    target_info = _last_broadcast_target_info(ds)
+    assert target_info.running_replicas == []
+    assert target_info.is_unhealthy is True
+
+    info_2, _ = deployment_info(num_replicas=1, version="2")
+    assert dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
+    dsm.update()
+    assert ds.curr_status_info.status == DeploymentStatus.UPDATING
+    target_info = _last_broadcast_target_info(ds)
+    assert target_info.running_replicas == []
+    assert target_info.is_unhealthy is False
+
+
 def test_terminally_failed_rolling_update_keeps_old_replicas_available(
     mock_deployment_state_manager, mock_max_per_replica_retry_count
 ):

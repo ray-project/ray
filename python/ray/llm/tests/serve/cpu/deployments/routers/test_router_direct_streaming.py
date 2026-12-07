@@ -274,6 +274,85 @@ async def test_ingress_router_fallback(
 
 
 @requires_direct_streaming
+@pytest.mark.asyncio
+async def test_ingress_router_fails_fast_without_healthy_replicas(
+    shutdown_ray_and_serve, disable_placement_bundles
+):
+    """Requests fail fast while the only replica is unhealthy and not replaced yet.
+
+    The replica fails its health checks and its replacement blocks in
+    ``__init__``. The router answers 503 right away instead of the request
+    queueing on the fallback proxy, healthz fails, and both recover once the
+    replacement starts.
+    """
+    ray.init(num_cpus=4, include_dashboard=False)
+    healthy = SignalActor.remote()
+    await healthy.send.remote()
+
+    class GatedHealthServer(LLMServer):
+        async def __init__(self, *args, **kwargs):
+            await healthy.wait.remote()
+            await super().__init__(*args, **kwargs)
+
+        async def check_health(self):
+            await healthy.wait.remote()
+            await super().check_health()
+
+    llm_config = LLMConfig(
+        model_loading_config=ModelLoadingConfig(model_id="test-model"),
+        accelerator_type=None,
+        runtime_env={
+            "env_vars": {
+                "RAYLLM_VLLM_ENGINE_CLS": "ray.llm.tests.serve.mocks.mock_vllm_engine.MockVLLMEngine",
+            }
+        },
+        deployment_config={
+            "num_replicas": 1,
+            "ray_actor_options": {"num_cpus": 0.1},
+            "health_check_period_s": 1,
+            "health_check_timeout_s": 1,
+            "graceful_shutdown_timeout_s": 1,
+            "graceful_shutdown_wait_loop_s": 0.1,
+        },
+        log_engine_metrics=False,
+    )
+    llm_config.server_cls = GatedHealthServer
+    serve.run(build_openai_app(LLMServingArgs(llm_configs=[llm_config])))
+
+    async def get_responses(timeout_s):
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            completion = await client.post(
+                "http://127.0.0.1:8000/v1/completions",
+                json={"model": "test-model", "prompt": "hello", "max_tokens": 1},
+            )
+            healthz = await client.get("http://127.0.0.1:8000/-/healthz")
+        return completion, healthz
+
+    async def serving():
+        completion, healthz = await get_responses(timeout_s=20)
+        assert completion.status_code == 200, completion.text
+        assert healthz.status_code == 200, healthz.text
+        return True
+
+    async def failing_fast():
+        completion, healthz = await get_responses(timeout_s=2)
+        assert completion.status_code == 503, completion.text
+        assert completion.headers["x-serve-reason"] == "ingress_unavailable"
+        assert healthz.status_code == 503, healthz.text
+        return True
+
+    try:
+        await async_wait_for_condition(serving, timeout=60)
+        await healthy.send.remote(clear=True)
+        await async_wait_for_condition(failing_fast, timeout=60)
+        await healthy.send.remote()
+        await async_wait_for_condition(serving, timeout=60)
+    finally:
+        await healthy.send.remote()
+        serve.shutdown()
+
+
+@requires_direct_streaming
 @pytest.mark.skipif(
     not RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY,
     reason="LoRA direct streaming requires "
