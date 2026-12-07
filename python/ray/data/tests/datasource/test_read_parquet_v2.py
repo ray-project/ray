@@ -481,9 +481,7 @@ def test_read_parquet_v2_hive_partitioned(tmp_path, restore_ctx):
 
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-def test_read_parquet_v2_include_paths(
-    ray_start_regular_shared, tmp_path, datasource_v2
-):
+def test_read_parquet_v2_include_paths(tmp_path, datasource_v2):
     _write(tmp_path / "data.parquet", pa.table({"a": [1]}))
 
     ds = ray.data.read_parquet(str(tmp_path), include_paths=True)
@@ -500,7 +498,7 @@ def test_read_parquet_v2_include_paths(
     ],
 )
 def test_read_parquet_v2_custom_path_column_preserves_file_column(
-    ray_start_regular_shared, tmp_path, datasource_v2, merge_schema, physical_columns
+    tmp_path, datasource_v2, merge_schema, physical_columns
 ):
     first = tmp_path / "first.parquet"
     second = tmp_path / "second.parquet"
@@ -541,7 +539,7 @@ def test_read_parquet_v2_custom_path_column_preserves_file_column(
     ],
 )
 def test_read_parquet_v2_path_overrides_only_file_column(
-    ray_start_regular_shared, tmp_path, datasource_v2, include_paths, path_name
+    tmp_path, datasource_v2, include_paths, path_name
 ):
     first = tmp_path / "first.parquet"
     second = tmp_path / "second.parquet"
@@ -564,7 +562,7 @@ def test_read_parquet_v2_path_overrides_only_file_column(
     [pytest.param(False, id="sampled"), pytest.param(True, id="merged")],
 )
 def test_read_parquet_v2_path_does_not_hide_other_schema_conflicts(
-    ray_start_regular_shared, tmp_path, datasource_v2, merge_schema
+    tmp_path, datasource_v2, merge_schema
 ):
     _write(tmp_path / "first.parquet", pa.table({"source_file": [1], "id": [1]}))
     _write(
@@ -601,15 +599,22 @@ def test_custom_path_column_rejects_partition_name(tmp_path):
         list(scanner.create_reader().read(sample))
 
 
-def test_read_parquet_v2_include_row_hash(tmp_path, restore_ctx):
-    _write(tmp_path / "data.parquet", pa.table({"a": [1, 2, 3]}))
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "merge_schema",
+    [pytest.param(False, id="sampled"), pytest.param(True, id="merged")],
+)
+def test_read_parquet_v2_include_row_hash(tmp_path, datasource_v2, merge_schema):
+    _write(tmp_path / "first.parquet", pa.table({"id": [1], "row_hash": [1]}))
+    _write(tmp_path / "second.parquet", pa.table({"id": [2], "row_hash": ["physical"]}))
 
-    restore_ctx.use_datasource_v2 = True
-    ds = ray.data.read_parquet(str(tmp_path), include_row_hash=True)
-    schema = ds.schema()
-    assert schema is not None
-    assert "row_hash" in schema.names
-    assert schema.types[schema.names.index("row_hash")] == pa.uint64()
+    ds = ray.data.read_parquet(
+        str(tmp_path), include_row_hash=True, merge_schema=merge_schema
+    )
+    assert ds.schema().base_schema.field("row_hash").type == pa.uint64()
+    batch = cast(pa.Table, ds.take_batch(batch_format="pyarrow"))
+    assert batch.schema.field("row_hash").type == pa.uint64()
+    assert sorted(batch["id"].to_pylist()) == [1, 2]
 
 
 @pytest.mark.parametrize("merge_schema", [False, True])

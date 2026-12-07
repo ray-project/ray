@@ -378,7 +378,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
                 sample_paths,
                 _read_schema,
                 format_name="Parquet",
-                transform_schema=self._without_path_column,
+                transform_schema=self._without_synthesized_columns,
             )
 
         return self._augment_schema(schema, sample)
@@ -401,19 +401,19 @@ class ParquetDatasourceV2(FileDataSourceV2):
             ray_remote_args=ray_remote_args,
             supports_distributed_reads=self.supports_distributed_reads,
             read_schema_metadata=_read_parquet_schema_metadata,
-            transform_schema=self._without_path_column,
+            transform_schema=self._without_synthesized_columns,
         )
         if schema is None:
             return self.infer_schema(sample)
         return self._augment_schema(schema, sample)
 
-    def _without_path_column(self, schema: pa.Schema) -> pa.Schema:
-        # A synthesized path replaces the physical column after reading, so
-        # its physical types need not be compatible across files.
-        if self._path_column_name is not None:
-            index = schema.get_field_index(self._path_column_name)
+    def _without_synthesized_columns(self, schema: pa.Schema) -> pa.Schema:
+        # Synthesized columns replace their physical counterparts, whose
+        # types can differ across files.
+        for column in self._synthesized_columns:
+            index = schema.get_field_index(column.name)
             if index != -1:
-                return schema.remove(index)
+                schema = schema.remove(index)
         return schema
 
     def _augment_schema(self, schema: pa.Schema, sample: FileManifest) -> pa.Schema:
