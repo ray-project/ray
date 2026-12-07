@@ -52,6 +52,7 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.execution.interfaces.task_context import TaskContext
+from ray.data.context import DEFAULT_IO_RETRY_MAX_ATTEMPTS
 from ray.data.expressions import col
 
 ROW_GROUP_SIZE = 25
@@ -255,6 +256,8 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
             "read_schema": None,
             "synthesized_columns": frozenset(),
             "sizing_config": RowGroupSizingConfig(),
+            "retried_io_errors": None,
+            "io_retry_max_attempts": DEFAULT_IO_RETRY_MAX_ATTEMPTS,
         }
     ]
     assert footer_batches == [[FileInfo(path_b, size_b)]]
