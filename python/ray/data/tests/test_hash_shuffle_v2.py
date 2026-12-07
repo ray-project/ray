@@ -51,6 +51,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     build_streaming_topology,
 )
 from ray.data._internal.execution.util import make_ref_bundles
+from ray.data._internal.logical.operators import DiskShuffleMap
 from ray.data._internal.logical.optimizers import get_execution_plan
 from ray.data._internal.planner.plan_all_to_all_op import (
     plan_disk_hash_shuffle_map,
@@ -1180,7 +1181,10 @@ def test_disk_shuffle_teardown_cleans_nodes_without_mapper_handles():
     )
     regroup_op = reduce_op.input_dependencies[0]
 
-    shuffle_id = writer._disk_shuffle_id
+    logical_op = writer._logical_operators[0]
+    assert isinstance(logical_op, DiskShuffleMap)
+
+    shuffle_id = logical_op.shuffle_id
 
     # Simulate cancellation before any mapper returns a handle.
     assert regroup_op._file_servers == {}
@@ -1226,8 +1230,14 @@ def test_disk_shuffle_teardown_cleans_nodes_without_mapper_handles():
         cleanup.assert_called_once_with(set(), completion_refs=())
 
 
-def test_disk_shuffle_cleanup_before_and_after_task_completion(tmp_path):
+@pytest.mark.parametrize(
+    "timed_out",
+    [False, True],
+    ids=["completed", "timed-out"],
+)
+def test_disk_shuffle_cleanup_before_and_after_task_completion(tmp_path, timed_out):
     from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (
+        _DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S,
         _cleanup_shuffle_dir,
     )
 
@@ -1243,18 +1253,19 @@ def test_disk_shuffle_cleanup_before_and_after_task_completion(tmp_path):
     completion_refs = (MagicMock(), MagicMock())
 
     def wait_for_completion(refs, **kwargs):
-        # Existing directories must already be removed before waiting,
-        # since the driver may exit while cleanup is still pending.
+        # Existing directories must already be removed before waiting.
         assert not map_dir.exists()
         assert not reduce_dir.exists()
 
-        # Simulate in-flight tasks recreating directories while
-        # cancellation is still in progress.
+        # Simulate tasks recreating directories during cancellation.
         map_dir.mkdir()
         reduce_dir.mkdir()
 
         (map_dir / "late_map.shf").touch()
         (reduce_dir / "late_reduce.bin").touch()
+
+        if timed_out:
+            return refs[:1], refs[1:]
 
         return refs, []
 
@@ -1272,10 +1283,11 @@ def test_disk_shuffle_cleanup_before_and_after_task_completion(tmp_path):
     wait.assert_called_once_with(
         list(completion_refs),
         num_returns=len(completion_refs),
+        timeout=_DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S,
         fetch_local=False,
     )
 
-    # Directories recreated during cancellation must also be removed.
+    # The second cleanup must run even if the wait times out.
     assert not map_dir.exists()
     assert not reduce_dir.exists()
 
@@ -1290,49 +1302,81 @@ def test_disk_shuffle_shutdown_completion_refs_are_reusable():
         num_partitions=2,
         partition_fn=lambda table: {0: table},
     )
-    reduce_op = plan_disk_hash_shuffle_reduce(
+    reduce_a = plan_disk_hash_shuffle_reduce(
         writer,
         ctx,
         num_partitions=2,
         reduce_fn=lambda *args: [],
     )
 
-    completion_refs = (MagicMock(), MagicMock())
-    tasks = []
+    # Simulate a reducer that also acts as the writer
+    # for the next disk shuffle.
+    reduce_b = plan_disk_hash_shuffle_reduce(
+        reduce_a,
+        ctx,
+        num_partitions=2,
+        reduce_fn=lambda *args: [],
+    )
 
-    for ref in completion_refs:
+    def make_task():
+        ref = MagicMock()
         generator = MagicMock(spec=ObjectRefGenerator)
         generator.completed.return_value = ref
 
         task = MagicMock()
         task.get_waitable.return_value = generator
+        return task, ref
 
-        def cancel(force):
-            # Completion refs must already be captured before
-            # cancellation starts.
-            assert set(reduce_op.get_shutdown_completion_refs()) == set(completion_refs)
+    writer_task, writer_ref = make_task()
+    shared_task, shared_ref = make_task()
+    reduce_task, reduce_ref = make_task()
 
+    writer_tasks = [writer_task]
+    reduce_a_tasks = [shared_task]
+    reduce_b_tasks = [reduce_task]
+
+    expected_a = {writer_ref, shared_ref}
+    expected_b = {shared_ref, reduce_ref}
+
+    def cancel(force):
+        # Both shuffle cleanups must already have captured
+        # their completion refs before cancellation starts.
+        assert set(reduce_a._shutdown_completion_refs) == expected_a
+        assert set(reduce_b._shutdown_completion_refs) == expected_b
+
+    for task in (writer_task, shared_task, reduce_task):
         task._cancel.side_effect = cancel
-        tasks.append(task)
 
-    with patch.object(
-        reduce_op,
-        "get_active_tasks",
-        return_value=tasks,
+    regroup_a = reduce_a.input_dependencies[0]
+    regroup_b = reduce_b.input_dependencies[0]
+
+    with (
+        patch.object(writer, "get_active_tasks", return_value=writer_tasks),
+        patch.object(reduce_a, "get_active_tasks", return_value=reduce_a_tasks),
+        patch.object(reduce_b, "get_active_tasks", return_value=reduce_b_tasks),
+        patch.object(regroup_a, "teardown") as cleanup_a,
+        patch.object(regroup_b, "teardown") as cleanup_b,
     ):
-        reduce_op._cancel_active_tasks(force=False)
+        reduce_a.capture_shutdown_completion_refs()
+        reduce_b.capture_shutdown_completion_refs()
 
-    # A fused reduce/writer can participate in two shuffle cleanups.
-    # Both consumers must receive the same completion refs.
-    first_cleanup_refs = reduce_op.get_shutdown_completion_refs()
-    second_cleanup_refs = reduce_op.get_shutdown_completion_refs()
+        assert set(reduce_a._shutdown_completion_refs) == expected_a
+        assert set(reduce_b._shutdown_completion_refs) == expected_b
 
-    assert set(first_cleanup_refs) == set(completion_refs)
-    assert first_cleanup_refs == second_cleanup_refs
+        writer._cancel_active_tasks(force=False)
+        writer_tasks.clear()
 
-    for task in tasks:
+        reduce_a._do_shutdown(force=False)
+        reduce_a_tasks.clear()
+
+        reduce_b._do_shutdown(force=False)
+
+        assert set(cleanup_a.call_args.kwargs["completion_refs"]) == expected_a
+
+        assert set(cleanup_b.call_args.kwargs["completion_refs"]) == expected_b
+
+    for task in (writer_task, shared_task, reduce_task):
         task._cancel.assert_called_once_with(force=False)
-        task.get_waitable.return_value.completed.assert_called_once()
 
 
 @pytest.mark.skipif(

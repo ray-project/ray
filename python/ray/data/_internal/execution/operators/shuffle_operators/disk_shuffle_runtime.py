@@ -612,11 +612,14 @@ class ShuffleFileServer:
         return _Endpoint(self._host, self._port, self._incarnation)
 
 
+_DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S = 60.0
+
+
 @ray.remote(num_cpus=0)
 def _cleanup_shuffle_dir(
     map_dir: str,
     reduce_dir: str,
-    completion_refs: Tuple[ray.ObjectRef, ...] = (),
+    completion_refs: Tuple[ray.ObjectRef, ...],
 ) -> None:
     """Best-effort cleanup after in-flight shuffle tasks terminate.
 
@@ -631,12 +634,21 @@ def _cleanup_shuffle_dir(
 
     if completion_refs:
         # Completion refs may contain cancellation errors. Wait for readiness
-        # instead of fetching their values.
-        ray.wait(
+        # instead of fetching their values. Bound the wait in case a task
+        # cannot be cancelled.
+        _, pending_refs = ray.wait(
             list(completion_refs),
             num_returns=len(completion_refs),
+            timeout=_DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S,
             fetch_local=False,
         )
+
+        if pending_refs:
+            logger.warning(
+                "Timed out waiting for %d disk shuffle task(s) to finish "
+                "before cleanup.",
+                len(pending_refs),
+            )
 
         # Remove directories that may have been created after the initial
         # cleanup by tasks still completing cancellation.

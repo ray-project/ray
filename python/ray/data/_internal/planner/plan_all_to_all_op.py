@@ -162,12 +162,9 @@ def plan_disk_hash_shuffle_map(
             name,
             input_logical_ops[-1] if input_logical_ops else None,
             ray_remote_args=remote_args,
+            shuffle_id=shuffle_id,
         )
     )
-
-    # Keep the shuffle identity on the driver independently of mapper results.
-    # A cancelled mapper might create its directory without returning a handle.
-    map_op._disk_shuffle_id = shuffle_id
 
     return map_op
 

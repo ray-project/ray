@@ -9,6 +9,7 @@ import pyarrow as pa
 
 import ray
 from ray import ObjectRef
+from ray._private.object_ref_generator import ObjectRefGenerator
 from ray.data._internal.execution.bundle_queue import (
     BaseBundleQueue,
     FIFOBundleQueue,
@@ -62,6 +63,7 @@ from ray.data._internal.execution.operators.task_pool_map_operator import (
 )
 from ray.data._internal.execution.util import merge_label_selector, merge_runtime_envs
 from ray.data._internal.logical.interfaces.partitioning import HashPartitioning
+from ray.data._internal.logical.operators import DiskShuffleMap
 from ray.data._internal.stats import StatsDict
 from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.block import BlockAccessor, BlockMetadata, BlockStats, TaskExecWorkerStats
@@ -141,9 +143,10 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         self._file_servers: Dict[Tuple[str, str], "ray.actor.ActorHandle"] = {}
         # Shuffle IDs are known at planning time, even if no mapper completes.
         self._planned_shuffle_ids = {
-            shuffle_id
+            logical_op.shuffle_id
             for op in input_ops
-            if (shuffle_id := getattr(op, "_disk_shuffle_id", None))
+            for logical_op in op._logical_operators
+            if isinstance(logical_op, DiskShuffleMap)
         }
         self._output_queue: deque = deque()
         self._estimated_num_output_bundles = num_partitions
@@ -412,6 +415,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             reduce_ray_remote_args or {}
         )
         self._shuffle_reduce_tasks: Dict[int, DataOpTask] = {}
+        self._shutdown_completion_refs: Optional[Tuple[ObjectRef, ...]] = None
         self._num_reduce_tasks_submitted: int = 0
         self._fused_output_map_transformer = fused_output_map_transformer
         self._fused_output_map_task_kwargs = fused_output_map_task_kwargs or {}
@@ -684,17 +688,19 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         if self._preserve_partition_order and partition_complete:
             self._output_queue.finalize(key=partition_id)
 
-    def _should_capture_shutdown_completion_refs(self) -> bool:
-        return True
-
     def has_execution_finished(self) -> bool:
         if self._shuffle_reduce_tasks or len(self._output_queue) > 0:
             return False
         return super().has_execution_finished()
 
     def _do_shutdown(self, force: bool = False) -> None:
-        # Cancel in-flight reducers before their mapper files go away. The
-        # executor shuts the regroup down first, so the reduce owns teardown.
+        # The executor normally captures these refs before shutting down
+        # any operator. Also support direct shutdown of this operator.
+        if self._shutdown_completion_refs is None:
+            self.capture_shutdown_completion_refs()
+
+        assert self._shutdown_completion_refs is not None
+
         try:
             super()._do_shutdown(force)
         finally:
@@ -705,15 +711,8 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             regroup_op = self.input_dependencies[0]
             assert isinstance(regroup_op, DiskHashShuffleRegroupOp)
 
-            # The upstream writers have already been shut down, but their
-            # streaming tasks may still be completing cancellation.
-            completion_refs = set(self.get_shutdown_completion_refs())
-
-            for writer in regroup_op.input_dependencies:
-                completion_refs.update(writer.get_shutdown_completion_refs())
-
             regroup_op.teardown(
-                completion_refs=tuple(completion_refs),
+                completion_refs=self._shutdown_completion_refs,
             )
 
     def _extra_metrics(self) -> Dict[str, Any]:
@@ -779,3 +778,18 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         submitted = self._num_reduce_tasks_submitted
         done = submitted - len(self._shuffle_reduce_tasks)
         return f"reduce: {done}/{submitted}"
+
+    def capture_shutdown_completion_refs(self) -> None:
+        """Capture task completion refs before operators release active tasks."""
+        regroup_op = self.input_dependencies[0]
+        assert isinstance(regroup_op, DiskHashShuffleRegroupOp)
+
+        completion_refs = set()
+
+        for op in (self, *regroup_op.input_dependencies):
+            for task in op.get_active_tasks():
+                waitable = task.get_waitable()
+                if isinstance(waitable, ObjectRefGenerator):
+                    completion_refs.add(waitable.completed())
+
+        self._shutdown_completion_refs = tuple(completion_refs)
