@@ -556,34 +556,22 @@ def test_ingress_name_got_modified():
     assert built_app.deployments[-1].name == "D_2"
 
 
-@pytest.fixture
-def multiplexed_ingress():
-    @serve.deployment
-    class Ingress:
-        @serve.multiplexed(max_num_models_per_replica=2)
-        async def load_model(self, model_id: str) -> str:
-            return model_id
-
-    return Ingress.bind()
-
-
-@pytest.mark.parametrize("auto_attach", [True, False])
 def test_build_app_keeps_ingress_request_router_separate_from_app_deployments(
-    monkeypatch, auto_attach, multiplexed_ingress
+    monkeypatch,
 ):
     monkeypatch.setattr("ray.serve._private.build_app.RAY_SERVE_ENABLE_HA_PROXY", True)
-    monkeypatch.setattr(
-        "ray.serve._private.build_app."
-        "RAY_SERVE_ENABLE_MULTIPLEXED_INGRESS_REQUEST_ROUTER",
-        auto_attach,
-    )
+
+    @serve.deployment
+    class Ingress:
+        pass
 
     @serve.deployment
     class IngressRequestRouter:
         pass
 
-    app = multiplexed_ingress._with_ingress_request_router(
-        IngressRequestRouter.bind(llm_deployment=multiplexed_ingress)
+    ingress_app = Ingress.bind()
+    app = ingress_app._with_ingress_request_router(
+        IngressRequestRouter.bind(llm_deployment=ingress_app)
     )
 
     built_app: BuiltApplication = build_app(
@@ -596,6 +584,40 @@ def test_build_app_keeps_ingress_request_router_separate_from_app_deployments(
     assert set(built_app.deployment_handles) == {"Ingress"}
     assert built_app.ingress_request_router_deployment is not None
     assert built_app.ingress_request_router_deployment.name == "IngressRequestRouter"
+
+
+@pytest.fixture
+def multiplexed_ingress():
+    @serve.deployment
+    class Ingress:
+        @serve.multiplexed(max_num_models_per_replica=2)
+        async def load_model(self, model_id: str) -> str:
+            return model_id
+
+    return Ingress.bind()
+
+
+@pytest.mark.parametrize("auto_attach", [True, False])
+def test_build_app_preserves_explicit_router_on_multiplexed_ingress(
+    monkeypatch, auto_attach, multiplexed_ingress
+):
+    monkeypatch.setattr("ray.serve._private.build_app.RAY_SERVE_ENABLE_HA_PROXY", True)
+    monkeypatch.setattr(
+        "ray.serve._private.build_app."
+        "RAY_SERVE_ENABLE_MULTIPLEXED_INGRESS_REQUEST_ROUTER",
+        auto_attach,
+    )
+
+    @serve.deployment
+    class CustomRouter:
+        pass
+
+    app = multiplexed_ingress._with_ingress_request_router(CustomRouter.bind())
+    built_app = build_app(
+        app, name="default", make_deployment_handle=FakeDeploymentHandle.from_deployment
+    )
+    assert built_app.ingress_request_router_deployment is not None
+    assert built_app.ingress_request_router_deployment.name == "CustomRouter"
 
 
 @pytest.mark.parametrize(
