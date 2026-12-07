@@ -1,5 +1,5 @@
 from collections import OrderedDict
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from ray.core.generated.instance_manager_pb2 import TerminationRequest
 
@@ -11,6 +11,41 @@ TERMINATION_CAUSE_REASON_MAP = {
     ),
     TerminationRequest.Cause.IDLE: "idle",
 }
+
+
+def _format_label_selectors(label_selectors: List[List[Dict]]) -> str:
+    """Format label selectors as ``[k1 IN [v1]; k2 ...] or [...]``.
+
+    Each selector is a list of constraints that must all hold. Multiple
+    selectors are fallback options, so they are joined with "or".
+    """
+    selector_strs = []
+    for selector in label_selectors:
+        constraint_strs = [
+            f"{constraint['label_key']} {constraint['operator']} "
+            f"[{','.join(constraint['values'])}]"
+            for constraint in selector
+        ]
+        if constraint_strs:
+            selector_strs.append("[" + "; ".join(constraint_strs) + "]")
+    return " or ".join(selector_strs)
+
+
+def _format_resource_bundles(bundles: List[Dict]) -> str:
+    """Format resource bundle dicts as ``{resources}*count, ...``, with each
+    bundle's label selectors appended when present."""
+    bundle_strs = []
+    for bundle in bundles:
+        bundle_str = (
+            f"{bundle['resources']}*{bundle['count']}"
+            if "count" in bundle
+            else str(bundle["resources"])
+        )
+        label_selectors_str = _format_label_selectors(bundle.get("label_selectors", []))
+        if label_selectors_str:
+            bundle_str += f" with label selectors: {label_selectors_str}"
+        bundle_strs.append(bundle_str)
+    return ", ".join(bundle_strs)
 
 
 def build_autoscaler_scheduling_update_rows(
@@ -38,7 +73,7 @@ def build_autoscaler_scheduling_update_rows(
                     "message": (
                         "Adding "
                         f"{launch_action['count']} node(s) of type "
-                        f"{launch_action['instance_type']}."
+                        f"{launch_action['ray_node_type_name']}."
                     ),
                 }
             )
@@ -54,7 +89,7 @@ def build_autoscaler_scheduling_update_rows(
                     "message": (
                         "Removing "
                         f"{terminate_action['count']} nodes of type "
-                        f"{terminate_action['instance_type']} ({cause_reason})."
+                        f"{terminate_action['ray_node_type_name']} ({cause_reason})."
                     ),
                 }
             )
@@ -75,48 +110,24 @@ def build_autoscaler_scheduling_update_rows(
         )
 
     if infeasible_resource_requests:
-        log_str = "No available node types can fulfill resource requests "
-        for idx, request in enumerate(infeasible_resource_requests):
-            log_str += (
-                f"{request['resources']}*{request['count']}"
-                if "count" in request
-                else str(request["resources"])
-            )
-            if idx < len(infeasible_resource_requests) - 1:
-                log_str += ", "
-
-            if request.get("label_constraints"):
-                selector_strs = []
-                for constraint in request["label_constraints"]:
-                    values = ",".join(constraint["values"])
-                    selector_strs.append(
-                        f"{constraint['label_key']} "
-                        f"{constraint['operator']} [{values}]"
-                    )
-                if selector_strs:
-                    log_str += (
-                        " with label selectors: [" + "; ".join(selector_strs) + "]"
-                    )
-
-        log_str += ". Add suitable node types to this cluster to resolve this issue."
+        log_str = (
+            "No available node types can fulfill resource requests "
+            + _format_resource_bundles(infeasible_resource_requests)
+            + ". Add suitable node types to this cluster to resolve this issue."
+        )
         rows.append({"severity": "WARNING", "message": log_str})
 
     if infeasible_gang_resource_requests:
         for gang_request in infeasible_gang_resource_requests:
+            # Multiple bundle selectors are fallback options.
             log_str = (
                 "No available node types can fulfill "
                 f"placement group requests (detail={gang_request['details']}): "
-            )
-            requests_by_count = gang_request["bundles"]
-            for idx, request in enumerate(requests_by_count):
-                log_str += (
-                    f"{request['resources']}*{request['count']}"
-                    if "count" in request
-                    else str(request["resources"])
+                + " or ".join(
+                    _format_resource_bundles(bundles)
+                    for bundles in gang_request["bundle_selectors"]
                 )
-                if idx < len(requests_by_count) - 1:
-                    log_str += ", "
-
+            )
             log_str += (
                 ". Add suitable node types to this cluster to resolve this issue."
             )
@@ -139,40 +150,49 @@ def build_autoscaler_scheduling_update_rows(
     return rows
 
 
+def _label_selectors_key(label_selectors: List[List[Dict]]) -> Tuple:
+    return tuple(
+        tuple(
+            (
+                constraint["label_key"],
+                constraint["operator"],
+                tuple(constraint["values"]),
+            )
+            for constraint in selector
+        )
+        for selector in label_selectors
+    )
+
+
 def group_resource_bundle_dicts(bundles: list[dict]) -> list[dict]:
-    """Group resource bundle dicts by (resources, label_constraints), summing counts.
+    """Group resource bundle dicts by (resources, label_selectors), summing counts.
 
     Each bundle dict is expected to have:
       - "resources": dict[str, float]
-      - "label_constraints": list[dict] (optional)
+      - "label_selectors": list[list[dict]] (optional). Each inner list is one
+        selector: label constraint dicts with "label_key", "operator" and
+        "values" keys that must all hold. Multiple selectors are fallback options.
       - "count": int (optional, defaults to 1; 0 is treated as 1 for backward compat)
 
     Returns a list of grouped dicts with "resources", "count", and optionally
-    "label_constraints".
+    "label_selectors".
     """
     grouped: "OrderedDict[tuple, dict]" = OrderedDict()
     for bundle in bundles:
         resources = bundle.get("resources", {})
-        label_constraints = bundle.get("label_constraints", [])
+        label_selectors = bundle.get("label_selectors", [])
         count = bundle.get("count", 1) or 1  # treat 0 as 1
 
         bundle_key = (
             tuple(sorted(resources.items())),
-            tuple(
-                (
-                    constraint["label_key"],
-                    constraint["operator"],
-                    tuple(constraint["values"]),
-                )
-                for constraint in label_constraints
-            ),
+            _label_selectors_key(label_selectors),
         )
         if bundle_key not in grouped:
             grouped[bundle_key] = {
                 "resources": resources,
                 "count": 0,
             }
-            if label_constraints:
-                grouped[bundle_key]["label_constraints"] = label_constraints
+            if label_selectors:
+                grouped[bundle_key]["label_selectors"] = label_selectors
         grouped[bundle_key]["count"] += count
     return list(grouped.values())
