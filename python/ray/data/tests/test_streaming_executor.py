@@ -719,7 +719,7 @@ def _make_ready_data_task(block_nbytes, outputs, raise_exception=None) -> DataOp
     streaming_gen = create_stub_streaming_gen(
         block_nbytes=block_nbytes, raise_exception=raise_exception
     )
-    ray.wait([streaming_gen], fetch_local=False)
+    wait_for_stub_gen(streaming_gen)
     return DataOpTask(
         0,
         streaming_gen,
@@ -1690,6 +1690,12 @@ def test_create_topology_metadata_with_sub_stages():
     assert sub_stage2.id.endswith("_sub_1")
 
 
+# Generators created by ``create_stub_streaming_gen``. They're cancelled after
+# each test so a generator that a failed test left running can't hold the only
+# CPU of the shared 1-CPU cluster and hang the tests after it.
+_stub_streaming_gens: List[ray.ObjectRefGenerator] = []
+
+
 def create_stub_streaming_gen(
     block_nbytes: List[int], raise_exception: Optional[Exception] = None
 ) -> ray.ObjectRefGenerator:
@@ -1744,8 +1750,28 @@ def create_stub_streaming_gen(
     streaming_gen = stub_map_task.options(
         _generator_backpressure_num_objects=generator_backpressure_num_objects
     ).remote()
+    _stub_streaming_gens.append(streaming_gen)
 
     return streaming_gen
+
+
+def wait_for_stub_gen(streaming_gen: ray.ObjectRefGenerator, timeout_s: float = 60):
+    """Wait for the next output (or end of stream) of a stub generator.
+
+    Fails instead of blocking forever if the generator never gets scheduled.
+    """
+    ready, _ = ray.wait([streaming_gen], fetch_local=False, timeout=timeout_s)
+    assert ready, f"Stub streaming generator produced no output in {timeout_s}s"
+
+
+@pytest.fixture(autouse=True)
+def _cancel_stub_streaming_gens():
+    yield
+    # Cancelling a finished task is a no-op. Skip if a test shut Ray down.
+    if ray.is_initialized():
+        for streaming_gen in _stub_streaming_gens:
+            ray.cancel(streaming_gen, force=True)
+    _stub_streaming_gens.clear()
 
 
 @pytest.fixture
@@ -1781,7 +1807,7 @@ class TestDataOpTask:
 
         bytes_read = 0
         while not data_op_task.has_finished:
-            ray.wait([streaming_gen], fetch_local=False)
+            wait_for_stub_gen(streaming_gen)
             nbytes_read = data_op_task.on_data_ready(
                 max_to_read=TaskPullRequest.inf(),
                 metadata_fetcher=InlineMetadataFetcher(),
@@ -1806,7 +1832,7 @@ class TestDataOpTask:
 
         bytes_read = 0
         while not data_op_task.has_finished:
-            ray.wait([streaming_gen], fetch_local=False)
+            wait_for_stub_gen(streaming_gen)
             nbytes_read = data_op_task.on_data_ready(
                 max_to_read=TaskPullRequest.inf(),
                 metadata_fetcher=InlineMetadataFetcher(),
@@ -1840,7 +1866,7 @@ class TestDataOpTask:
 
         with pytest.raises(AssertionError, match="Block generation failed"):
             while not data_op_task.has_finished:
-                ray.wait([streaming_gen], fetch_local=False)
+                wait_for_stub_gen(streaming_gen)
                 data_op_task.on_data_ready(
                     max_to_read=TaskPullRequest.inf(),
                     metadata_fetcher=InlineMetadataFetcher(),
@@ -1874,7 +1900,7 @@ class TestDataOpTask:
 
         with pytest.raises(ObjectLostError):
             while not data_op_task.has_finished:
-                ray.wait([streaming_gen], fetch_local=False)
+                wait_for_stub_gen(streaming_gen)
                 data_op_task.on_data_ready(
                     max_to_read=TaskPullRequest.inf(),
                     metadata_fetcher=InlineMetadataFetcher(),
@@ -1924,7 +1950,7 @@ class TestDataOpTask:
             assert streaming_gen._stream_exhausted()
         elif scenario == "unread_output":
             # Output is available but has not been read yet.
-            ray.wait([streaming_gen], fetch_local=False)
+            wait_for_stub_gen(streaming_gen)
         elif scenario == "pending_output":
             # Exhaust the generator, then pull the block + metadata refs while
             # pretending the metadata object is not available yet.
@@ -1943,7 +1969,9 @@ class TestDataOpTask:
                     == 0
                 )
 
-            assert streaming_gen._stream_exhausted()
+            # ``completed()`` can resolve before Ray core marks the end of the
+            # stream, so wait for the flag instead of asserting it right away.
+            wait_for_condition(streaming_gen._stream_exhausted)
             assert not task.pending_block_ref.is_nil()
             assert not task.pending_meta_ref.is_nil()
 
@@ -2014,7 +2042,7 @@ class TestDataOpTask:
             output_ready_callback=outputs.append,
         )
 
-        ray.wait([streaming_gen], fetch_local=False)
+        wait_for_stub_gen(streaming_gen)
         fetcher = ThreadedMetadataFetcher()
         task.on_data_ready(max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher)
 
@@ -2038,6 +2066,12 @@ class TestDataOpTask:
         (same sequence the synchronous replay would produce), and fires the
         postponed done callback only after all of a task's pairs are emitted."""
         gen_a = create_stub_streaming_gen(block_nbytes=[100, 200])
+        # Start gen_b only once gen_a is running. On the 1-CPU cluster only one
+        # generator runs at a time, and each yields as many objects as its
+        # backpressure limit, so it holds the CPU until it's consumed. If gen_b
+        # ran first, it would hold the CPU while the loop below drains task_a,
+        # and gen_a would never run.
+        wait_for_stub_gen(gen_a)
         gen_b = create_stub_streaming_gen(block_nbytes=[300, 400])
 
         outputs: list[tuple[int, int]] = []  # (task_idx, bytes)
@@ -2058,8 +2092,6 @@ class TestDataOpTask:
             output_ready_callback=lambda b: outputs.append((1, b.size_bytes())),
             task_done_callback=lambda *a: done.append(1),
         )
-
-        ray.wait([gen_a, gen_b], fetch_local=False)
 
         fetcher = ThreadedMetadataFetcher()
         fetcher.start()
@@ -2114,7 +2146,7 @@ class TestDataOpTask:
             output_ready_callback=lambda b: outputs.append(b),
         )
 
-        ray.wait([gen], fetch_local=False)
+        wait_for_stub_gen(gen)
         # Don't start the fetch thread: publish fetch results by hand to
         # control which pair's metadata is "fetched" first.
         fetcher = ThreadedMetadataFetcher()
@@ -2163,7 +2195,7 @@ class TestDataOpTask:
             operator_name="Map(fn)",
         )
 
-        ray.wait([gen], fetch_local=False)
+        wait_for_stub_gen(gen)
         fetcher = ThreadedMetadataFetcher()
         deadline = time.time() + 30
         while not task.is_drained() and time.time() < deadline:
@@ -2209,7 +2241,7 @@ class TestDataOpTask:
             task_done_callback=lambda *a: done.append(a),
         )
 
-        ray.wait([gen], fetch_local=False)
+        wait_for_stub_gen(gen)
         fetcher = ThreadedMetadataFetcher()
         fetcher.start()
         try:
@@ -2276,7 +2308,7 @@ class TestDataOpTask:
         gen = create_stub_streaming_gen(block_nbytes=[100])
         task = DataOpTask(0, gen, BlockRefCounter(), "test_op")
 
-        ray.wait([gen], fetch_local=False)
+        wait_for_stub_gen(gen)
 
         # Force the local-size lookup to miss (empty locations) so we always
         # take the metadata fallback. The injected get controls that fallback:
@@ -2330,7 +2362,7 @@ class TestDataOpTask:
         twice."""
         gen = create_stub_streaming_gen(block_nbytes=[100])
         task = DataOpTask(0, gen, BlockRefCounter(), "test_op")
-        ray.wait([gen], fetch_local=False)
+        wait_for_stub_gen(gen)
 
         meta_bytes = pickle.dumps(
             BlockMetadataWithSchema(
@@ -2401,7 +2433,7 @@ class TestDataOpTask:
             output_ready_callback=emits.append,
             task_done_callback=lambda *a: done.append(a),
         )
-        ray.wait([gen], fetch_local=False)
+        wait_for_stub_gen(gen)
         fake = FakeFetcher()
 
         # 1st call: fetcher reports not-ready -> nothing charged, not finished,
@@ -2420,7 +2452,7 @@ class TestDataOpTask:
         bytes_read = 0
         deadline = time.time() + 30
         while not task.has_finished and time.time() < deadline:
-            ray.wait([gen], fetch_local=False)
+            wait_for_stub_gen(gen)
             bytes_read += task.on_data_ready(
                 max_to_read=TaskPullRequest.inf(), metadata_fetcher=fake
             ).bytes_read
@@ -2567,7 +2599,7 @@ class TestDataOpTask:
         mock_perf_counter.return_value = clock
 
         # Wait for data to become available
-        ray.wait([streaming_gen], fetch_local=False)
+        wait_for_stub_gen(streaming_gen)
 
         # 1st backpressure period: 2.5s
         clock = 1.0
@@ -2602,7 +2634,7 @@ class TestDataOpTask:
 
         # Drain to completion
         while not data_op_task.has_finished:
-            ray.wait([streaming_gen], fetch_local=False)
+            wait_for_stub_gen(streaming_gen)
             data_op_task.on_data_ready(
                 max_to_read=TaskPullRequest.inf(),
                 metadata_fetcher=InlineMetadataFetcher(),
