@@ -266,6 +266,11 @@ class RichExecutionProgressManager(BaseExecutionProgressManager):
         if not self._live.is_started:
             self._live.start()
 
+    def should_refresh(self) -> bool:
+        # ``Live.refresh()`` redraws immediately; ``refresh_per_second`` only
+        # drives Live's own background thread, so every update is displayed.
+        return True
+
     def refresh(self):
         if self._live.is_started:
             self._live.refresh()

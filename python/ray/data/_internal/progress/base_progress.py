@@ -151,6 +151,17 @@ class BaseExecutionProgressManager(ABC):
         ...
 
     @abstractmethod
+    def should_refresh(self) -> bool:
+        """Whether progress should be updated and refreshed.
+
+        Returning ``False`` lets the executor skip the per-operator progress
+        updates as well as the refresh itself, so managers that throttle their
+        refreshes or have nothing to display should report it here rather than
+        building progress state that is then discarded.
+        """
+        ...
+
+    @abstractmethod
     def refresh(self) -> None:
         """Refresh displayed progress."""
         ...
@@ -248,6 +259,10 @@ class NoopExecutionProgressManager(BaseExecutionProgressManager):
 
     def start(self) -> None:
         pass
+
+    def should_refresh(self) -> bool:
+        # Nothing is displayed, so the executor can skip the operator walk.
+        return False
 
     def refresh(self) -> None:
         pass
