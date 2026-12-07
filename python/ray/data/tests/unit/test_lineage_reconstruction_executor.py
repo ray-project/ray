@@ -118,7 +118,7 @@ def test_aborted_drained_task_runs_done_callback_once():
     assert task not in fetcher._drained_tasks
 
 
-def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
+def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int, error=None):
     """Defer ``num_lost`` pairs of one tracked task whose metadata fetches all
     fail with ``ObjectLostError``, route them through
     ``route_metadata_fetch_failures`` with ``max_errored_blocks=0``, and return
@@ -141,7 +141,8 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
     )
     if drained:
         task._state = TaskGeneratorState.DRAINED
-    error = _lost_error()
+    if error is None:
+        error = _lost_error()
 
     fetcher = ThreadedMetadataFetcher()
     meta_refs = [MagicMock() for _ in range(num_lost)]
@@ -152,6 +153,7 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
     fetcher.submit("op", [task])
     with fetcher._results_lock:
         for ref in meta_refs:
+            ref.task_id.return_value = task.get_task_id()
             fetcher._results[ref] = error
 
     reconstructed = []
@@ -188,11 +190,21 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
     return calls, reconstructed, error, task
 
 
-def test_failed_fetch_of_a_drained_task_is_reconstructed(monkeypatch):
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(_lost_error(), id="lost-ref"),
+        pytest.param(
+            RayTaskError("producer", "traceback", _lost_error()).as_instanceof_cause(),
+            id="producer-raised-object-loss",
+        ),
+    ],
+)
+def test_failed_fetch_of_a_drained_task_is_reconstructed(monkeypatch, error):
     """A drained task whose last metadata fetch was lost is reconstructed, not
     marked done first and its loss counted as an errored block."""
     calls, reconstructed, error, task = _route_lost_fetches(
-        monkeypatch, drained=True, num_lost=1
+        monkeypatch, drained=True, num_lost=1, error=error
     )
     assert reconstructed == [task.lineage_task_id]
     # Fired once, by the abort; never by a `mark_done` with no error.

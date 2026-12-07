@@ -85,6 +85,7 @@ def test_skipped_metadata_failure_does_not_exhaust_error_budget(
         encode, batch_size=1, max_retries=0
     )
     assert dataset.take_all() == [{"id": 1}]
+    assert dataset.get_stats_summary().extra_metrics["num_tasks_failed"] == 1
 
 
 def test_map_retry_after_partial_output_returns_every_row_once(restore_data_context):
