@@ -24,7 +24,7 @@ You can use checkpoints for common downstream tasks such as {doc}`offline batch 
 
 ### Last saved checkpoint
 
-Use {attr}`Result.checkpoint <ray.train.Result>` to retrieve the last checkpoint.
+Use {attr}`Result.latest_checkpoint <ray.train.Result>` to retrieve the last checkpoint.
 
 ```{literalinclude} ../doc_code/key_concepts.py
 :language: python
@@ -64,13 +64,30 @@ Persisting free-floating metrics that you report through `ray.train.report(metri
 
 ### Metrics of the last checkpoint
 
-Use {attr}`Result.metrics <ray.train.Result>` to retrieve the metrics attached to the last saved checkpoint.
+Use {attr}`Result.latest_checkpoint_metrics <ray.train.Result>` to retrieve the metrics attached to the last saved checkpoint.
 
 ```{literalinclude} ../doc_code/key_concepts.py
 :language: python
 :start-after: __result_metrics_start__
 :end-before: __result_metrics_end__
 ```
+
+:::{important}
+`Result.latest_checkpoint_metrics` holds the metrics of the latest checkpoint, not the metrics of the latest `ray.train.report` call. Ray Train doesn't keep metrics that you report without a checkpoint, so metrics reported after the last checkpoint don't appear in the `Result`, as the following example shows:
+
+```python
+def train_fn():
+    ray.train.report({"loss": 1})                         # Not kept: no checkpoint.
+    ray.train.report({"loss": 2}, checkpoint=checkpoint)  # Kept with the checkpoint.
+    ray.train.report({"loss": 3})                         # Not kept: no checkpoint.
+
+result = trainer.fit()
+result.latest_checkpoint_metrics     # {"loss": 2}
+result.metrics_dataframe  # One row: loss=2
+```
+
+To get the final metrics in the `Result`, report them together with a checkpoint, or return them from the training function and read {ref}`Result.return_value <returned-data-from-train-function>`.
+:::
 
 ### DataFrame of all checkpoint metrics
 
