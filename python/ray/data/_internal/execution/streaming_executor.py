@@ -216,17 +216,12 @@ def _disable_data_reconstruction_if_unsupported(
     return True
 
 
-def _set_up_external_consumer_reconstruction(
-    dag: PhysicalOperator, external_consumer_tasks: ExternalConsumerTasks
-) -> None:
-    """Set up lineage reconstruction for the plan's external consumer tasks.
-
-    Marks the operator whose outputs leave the executor to them, so its
-    reconstructed outputs aren't released to an operator.
+def _mark_external_consumer_producer(dag: PhysicalOperator) -> None:
+    """Mark the operator whose outputs leave the executor to external consumer
+    tasks, so its reconstructed outputs aren't released to an operator.
 
     Args:
         dag: The physical plan's output operator.
-        external_consumer_tasks: The tasks that consume the executor's outputs.
     """
     if isinstance(dag, OutputSplitter):
         producer = dag.input_dependencies[0]
@@ -401,9 +396,7 @@ class StreamingExecutor(Executor, threading.Thread):
         ):
             self._lineage_tracker = LineageTracker()
             if self._external_consumer_tasks is not None:
-                _set_up_external_consumer_reconstruction(
-                    dag, self._external_consumer_tasks
-                )
+                _mark_external_consumer_producer(dag)
         self._block_ref_counter = BlockRefCounter()
         self._topology = build_streaming_topology(
             dag,
