@@ -137,6 +137,7 @@ class JaxTrainer(DataParallelTrainer):
         datasets: Optional[Dict[str, GenDataset]] = None,
         validation_config: Optional[ValidationConfig] = None,
     ):
+        scaling_config = scaling_config or ScalingConfig()
         if not jax_config:
             jax_config = JaxConfig(
                 use_tpu=scaling_config.use_tpu,
