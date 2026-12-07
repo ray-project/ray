@@ -52,11 +52,12 @@ class PushBasedDataConfig(DataConfig):
             dataset_checkpoint_configs: Same as :class:`~ray.train.DataConfig`.
                 Requires ``consumers_per_split=1``.
             consumers_per_split: Number of consecutive worker ranks that read
-                the same shard. Must divide the number of workers.
+                the same shard. Must be a positive integer, including NumPy
+                integer scalars, and divide the number of workers.
         """
-        from ray.data._internal.util import validate_consumers_per_split
+        from ray.data._internal.util import normalize_consumers_per_split
 
-        validate_consumers_per_split(consumers_per_split)
+        consumers_per_split = normalize_consumers_per_split(consumers_per_split)
         if consumers_per_split > 1 and dataset_checkpoint_configs:
             # The shared input is restored before rows are split among readers.
             raise ValueError("Dataset checkpointing requires consumers_per_split=1")

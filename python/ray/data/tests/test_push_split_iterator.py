@@ -5,6 +5,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
+import numpy as np
 import pytest
 
 import ray
@@ -220,10 +221,15 @@ def test_tensor_parallel_shards(ray_start_regular_shared, push):
         return row
 
     ds = ray.data.range(32, override_num_blocks=8).map(preprocess)
+    consumers_per_split = np.int64(2)
     if push:
-        readers = streaming_split_push_based(ds, 2, equal=True, consumers_per_split=2)
+        readers = streaming_split_push_based(
+            ds, 2, equal=True, consumers_per_split=consumers_per_split
+        )
     else:
-        readers = ds.streaming_split(2, equal=True, consumers_per_split=2)
+        readers = ds.streaming_split(
+            2, equal=True, consumers_per_split=consumers_per_split
+        )
     consumers = _make_consumers(readers)
 
     for epoch in (1, 2):

@@ -229,6 +229,7 @@ class PushBasedDataIterator(DataIterator):
         ``split_dataset`` must already be wrapped in a ``StreamingSplit``
         logical op (see ``create_streaming_split_dataset``).
         """
+        consumers_per_split = int(consumers_per_split)
         num_readers = n * consumers_per_split
         # pyrefly: ignore[missing-attribute]  # @ray.remote hides ActorClass.options
         coord_actor = PushSplitCoordinator.options(

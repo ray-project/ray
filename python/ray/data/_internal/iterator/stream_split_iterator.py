@@ -44,6 +44,7 @@ class StreamSplitDataIterator(DataIterator):
 
         See also: `Dataset.streaming_split`.
         """
+        consumers_per_split = int(consumers_per_split)
         num_readers = n * consumers_per_split
         # All readers can be blocked at the epoch barrier concurrently.
         # We add 1 to the concurrency to allow for a shutdown_executor thread to run.

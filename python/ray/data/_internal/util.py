@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from numbers import Integral
 from queue import Empty, Full, Queue
 from types import ModuleType
 from typing import (
@@ -2207,9 +2208,14 @@ def byte_ranges_size(ranges: List[Tuple[int, int]]) -> int:
     return size
 
 
-def validate_consumers_per_split(consumers_per_split: int) -> None:
-    if type(consumers_per_split) is not int or consumers_per_split < 1:
+def normalize_consumers_per_split(consumers_per_split: int) -> int:
+    if (
+        isinstance(consumers_per_split, bool)
+        or not isinstance(consumers_per_split, Integral)
+        or consumers_per_split < 1
+    ):
         raise ValueError("consumers_per_split must be a positive integer")
+    return int(consumers_per_split)
 
 
 def create_streaming_split_dataset(
@@ -2226,10 +2232,9 @@ def create_streaming_split_dataset(
     from ray.data._internal.logical.operators import StreamingSplit
     from ray.data.dataset import Dataset
 
-    validate_consumers_per_split(consumers_per_split)
     op = StreamingSplit(
         num_splits=n,
-        consumers_per_split=consumers_per_split,
+        consumers_per_split=normalize_consumers_per_split(consumers_per_split),
         equal=equal,
         input_dependencies=[dataset._logical_plan.dag],
         locality_hints=locality_hints,

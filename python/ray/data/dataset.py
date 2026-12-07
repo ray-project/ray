@@ -2843,7 +2843,8 @@ class Dataset:
         Args:
             n: Number of disjoint data splits.
             consumers_per_split: Number of independent iterators receiving the same
-                blocks from each split. Assign each iterator to one consumer per epoch.
+                blocks from each split. Must be a positive integer, including
+                NumPy integer scalars. Assign each iterator to one consumer per epoch.
                 Replicas preserve batch order after parallel formatting. Use matching
                 batch and local shuffle settings, including the shuffle seed, for
                 matching batches. Restart the group with a fresh split if a reader

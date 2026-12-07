@@ -1,6 +1,7 @@
 import asyncio
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 import ray
@@ -264,7 +265,9 @@ def test_push_based_config_checkpointing_requires_one_consumer_per_split():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("consumers_per_split", [1, 2])
+@pytest.mark.parametrize(
+    "consumers_per_split", [1, pytest.param(np.int64(2), id="numpy-integer")]
+)
 async def test_push_based_split_coordinators_are_cleaned_up(
     ray_start_4_cpus, consumers_per_split
 ):
