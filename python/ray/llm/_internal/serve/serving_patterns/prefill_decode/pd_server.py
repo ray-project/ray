@@ -294,14 +294,15 @@ class PDOrchestratorMixin:
 
         headers = raw_request_info.headers if raw_request_info is not None else {}
         transfer_params = headers.get(KV_TRANSFER_PARAMS_HEADER)
-        if transfer_params is not None:
+        if transfer_params is not None and self._pd_router_target:
             # The KV-aware P/D router sent this request. If it ran prefill,
             # decode here with the KV transfer params it got back. Otherwise
             # it's a request P/D doesn't split, so serve all of it here.
-            if transfer_params:
-                request.kv_transfer_params = json.loads(
-                    base64.b64decode(transfer_params)
-                )
+            request.kv_transfer_params = (
+                json.loads(base64.b64decode(transfer_params))
+                if transfer_params
+                else None
+            )
             async for chunk in await getattr(super(), method)(
                 request, raw_request_info
             ):
@@ -784,10 +785,14 @@ class PDDecodeServer(PDOrchestratorMixin, LLMServer):
         llm_config: LLMConfig,
         *,
         prefill_server: DeploymentHandle,
+        pd_router_target: bool = False,
         engine_cls=None,
         model_downloader=None,
     ):
         self._prefill_handle = prefill_server.options(stream=True)
+        # Only a decode deployment the KV-aware P/D router routes to trusts the
+        # router's KV transfer params header.
+        self._pd_router_target = pd_router_target
         await super().__init__(
             llm_config,
             engine_cls=engine_cls,
