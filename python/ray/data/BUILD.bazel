@@ -2352,6 +2352,20 @@ py_test(
 )
 
 py_test(
+    name = "test_untrusted_unpickling",
+    size = "small",
+    srcs = ["tests/test_untrusted_unpickling.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_util",
     size = "small",
     srcs = ["tests/test_util.py"],
@@ -2973,7 +2987,7 @@ py_test(
 
 py_test(
     name = "test_random_api",
-    size = "small",
+    size = "medium",
     srcs = ["tests/test_random_api.py"],
     tags = [
         "exclusive",

@@ -7,7 +7,10 @@ where the two could disagree.
 
 import datetime
 import os
+import posixpath
+import re
 import sys
+from decimal import Decimal
 from typing import Any, Dict, List
 
 import pyarrow as pa
@@ -17,6 +20,11 @@ import pytest
 
 import ray
 from ray.data import DataContext
+from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
+    resolve_data_file_path,
+)
+from ray.data.checkpoint import CheckpointConfig
+from ray.data.checkpoint.interfaces import InvalidCheckpointingConfig
 from ray.data.datasource.file_based_datasource import FileShuffleConfig
 from ray.data.datasource.partitioning import HIVE_DEFAULT_PARTITION
 from ray.data.expressions import col
@@ -279,6 +287,90 @@ def test_seeded_shuffle_permutes_the_files(tmp_path):
     assert read_order(shuffle=FileShuffleConfig(seed=11)) == shuffled
 
 
+_BIG_DECIMAL = 10**19
+
+
+@pytest.fixture
+def clustered_table(tmp_path) -> str:
+    """Four commits whose files hold disjoint ranges, like a Z-ordered table:
+    the log statistics can rule out whole files."""
+    path = str(tmp_path / "clustered")
+    for i, start in enumerate((0, 100, 200, 300)):
+        values = list(range(start, start + 10))
+        deltalake.write_deltalake(
+            path,
+            pa.table(
+                {
+                    "val": values,
+                    "name": [f"{chr(ord('a') + i)}{v:03d}" for v in values],
+                    "day": [datetime.date(2024, 1 + i, 1 + v % 10) for v in values],
+                    "score": [v / 3 if v % 7 else None for v in values],
+                    # Beyond int64: ``deltalake`` clamps its statistics.
+                    "big": pa.array(
+                        [Decimal(_BIG_DECIMAL + v) for v in values],
+                        pa.decimal128(38, 0),
+                    ),
+                }
+            ),
+            mode="append",
+        )
+    return path
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        col("val") > 250,
+        col("val") < 5,
+        col("val") > 1000,
+        col("val") >= 0,
+        col("val") != 3,
+        col("val").is_in([5, 305]),
+        (col("val") > 105) & (col("val") < 205),
+        (col("val") < 5) | (col("val") > 305),
+        col("name") < "b",
+        col("name") > "c050",
+        col("name") == "d305",
+        col("day") >= datetime.date(2024, 3, 1),
+        col("score") > 90.0,
+        col("big") == Decimal(_BIG_DECIMAL + 305),
+    ],
+    ids=str,
+)
+def test_log_statistics_pruning_keeps_every_matching_row(clustered_table, predicate):
+    """The V1 reader skips files with the same statistics, so compare with the
+    rows a filter on the materialized table keeps, with nothing pushed down."""
+    expected = _rows(_read(clustered_table).materialize().filter(expr=predicate))
+
+    assert _rows(_read(clustered_table).filter(expr=predicate)) == expected
+
+
+def test_millisecond_timestamp_statistics_keep_matching_rows(tmp_path):
+    """Spark and Databricks log timestamp statistics cut to milliseconds, so the
+    log says 12:00:00.000 for a file whose only row is at 12:00:00.000500."""
+    path = str(tmp_path / "table")
+    at = datetime.datetime(2024, 1, 1, 12, 0, 0, 500, tzinfo=datetime.timezone.utc)
+    for ts in (at, at.replace(hour=14)):
+        deltalake.write_deltalake(
+            path,
+            pa.table({"ts": pa.array([ts], pa.timestamp("us", tz="UTC"))}),
+            mode="append",
+        )
+    for name in os.listdir(os.path.join(path, "_delta_log")):
+        if name.endswith(".json"):
+            log = os.path.join(path, "_delta_log", name)
+            with open(log) as f:
+                text = f.read()
+            with open(log, "w") as f:
+                # ``...:00.000500Z`` -> ``...:00.000Z``, inside the stats JSON.
+                f.write(re.sub(r"(\.\d{3})\d+Z", r"\1Z", text))
+    predicate = col("ts") > at.replace(microsecond=100)
+
+    rows = _rows(_read(path).filter(expr=predicate))
+
+    assert [row["ts"] for row in rows] == [at, at.replace(hour=14)]
+
+
 @pytest.fixture
 def row_group_table(tmp_path) -> str:
     """One data file with 5 row groups of 20 rows."""
@@ -300,6 +392,99 @@ def test_row_groups_are_split_into_read_tasks(row_group_table, monkeypatch):
 
     assert ds.num_blocks() > 1
     assert sorted(row["x"] for row in ds.take_all()) == list(range(100))
+
+
+@pytest.fixture
+def checkpointed_table(tmp_path) -> str:
+    """Three commits of one file each, with two row groups of three rows; the
+    rows of commit ``f`` hold ``x = f * 100 + i``."""
+    path = str(tmp_path / "checkpointed")
+    for f in range(3):
+        deltalake.write_deltalake(
+            path,
+            pa.table({"x": [f * 100 + i for i in range(6)]}),
+            mode="append",
+            writer_properties=deltalake.WriterProperties(max_row_group_size=3),
+        )
+    return path
+
+
+def _checkpoint_config(tmp_path, **kwargs) -> CheckpointConfig:
+    return CheckpointConfig(
+        checkpoint_path=str(tmp_path / "ckpt"),
+        generated_id_column="generated_id",
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("version", [None, 0])
+def test_generated_id_warns_unless_the_version_is_pinned(
+    checkpointed_table, tmp_path, caplog, propagate_logs, version
+):
+    """The warning names the version read, which a resumed job may need."""
+    DataContext.get_current().checkpoint_config = _checkpoint_config(tmp_path)
+
+    _read(checkpointed_table, version=version).write_parquet(str(tmp_path / "out"))
+
+    assert ("pass `version=2` to `read_delta`" in caplog.text) is (version is None)
+
+
+def test_generated_ids_name_each_rows_place_in_its_data_file(
+    checkpointed_table, tmp_path
+):
+    ctx = DataContext.get_current()
+    ctx.checkpoint_config = _checkpoint_config(tmp_path)
+    out = str(tmp_path / "out")
+
+    _read(checkpointed_table, version=2).write_parquet(out)
+
+    ctx.checkpoint_config = None
+    ids = pq.read_table(out)["generated_id"].to_pylist()
+    log_paths = {
+        resolve_data_file_path(p)
+        for p in pa.table(
+            deltalake.DeltaTable(checkpointed_table).get_add_actions(flatten=True)
+        )["path"].to_pylist()
+    }
+    # Paths are relative to the table, as everywhere in the reader.
+    assert {posixpath.join(i["path_prefix"], i["file_name"]) for i in ids} == log_paths
+    assert sorted((i["file_name"], i["fragment"], i["row_id"]) for i in ids) == sorted(
+        (name, row_group, row)
+        for name in {i["file_name"] for i in ids}
+        for row_group in range(2)
+        for row in range(3)
+    )
+
+
+def test_generated_id_resume_of_the_latest_version(checkpointed_table, tmp_path):
+    """Without ``version=``, a resumed job reads the latest version. Appended
+    files are new work; files a compaction rewrote would be written again, so
+    the resumed job fails until it pins the version it read before."""
+    ctx = DataContext.get_current()
+    ctx.checkpoint_config = _checkpoint_config(
+        tmp_path, delete_checkpoint_on_success=False
+    )
+    out = str(tmp_path / "out")
+
+    def written_rows() -> int:
+        config, ctx.checkpoint_config = ctx.checkpoint_config, None
+        try:
+            return pq.read_table(out).num_rows
+        finally:
+            ctx.checkpoint_config = config
+
+    _read(checkpointed_table).write_parquet(out)
+    deltalake.write_deltalake(
+        checkpointed_table, pa.table({"x": [300, 301]}), mode="append"
+    )
+    _read(checkpointed_table).write_parquet(out)
+    assert written_rows() == 20
+
+    deltalake.DeltaTable(checkpointed_table).optimize.compact()
+    with pytest.raises(InvalidCheckpointingConfig, match="rewrote them"):
+        _read(checkpointed_table).write_parquet(out)
+    _read(checkpointed_table, version=3).write_parquet(out)
+    assert written_rows() == 20
 
 
 @pytest.mark.parametrize("deltalake_version", ["1.5.0", "1.6.6"])
