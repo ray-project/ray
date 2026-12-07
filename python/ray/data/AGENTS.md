@@ -166,12 +166,16 @@ explicit justification in the PR.
 - **Bounded memory.** Object store usage is budgeted per operator and enforced
   by backpressure. New operators must report usage and honor backpressure.
 - **Arrow-first, zero-copy.** Blocks are `pa.Table` by default; pandas is a
-  fallback. Slice, don't copy; avoid `to_pandas()`/`to_pylist()` on hot paths.
+  fallback behind `BlockAccessor`, so callers don't branch on block type.
+  Slice, don't copy; avoid `to_pandas()`/`to_pylist()` on hot paths.
 - **Immutable plans.** `Dataset` and logical operators are immutable; a
   transform returns a new `Dataset`, an optimizer rule returns a new DAG.
-- **Config lives in `DataContext`.** A dataset captures a copy of the context
-  at creation; internals pass that copy along instead of calling
-  `DataContext.get_current()` or reading env vars.
+  After a dataset runs, it holds the optimized plan, not the one its
+  transforms built.
+- **Config lives in `DataContext`.** Knobs are `DataContext` fields, not env
+  vars or module globals. A dataset captures a copy of the context at
+  creation, and its tasks run with that copy as `DataContext.get_current()`,
+  so changing the current context later doesn't affect an existing dataset.
 - **Fault tolerance stops at the driver.** Task, worker, actor, and lost
   objects are recovered (Ray Core retries/lineage, actor restarts,
   `max_errored_blocks`). Execution state lives only in driver memory, so a
@@ -179,32 +183,26 @@ explicit justification in the PR.
   not a bug to fix; the only recovery is job-level checkpointing (`ray.data.checkpoint`, enabled via `DataContext.checkpoint_config`, at-least-once, no join/aggregate state).
 - **Work stays off the driver.** Listing, reading, and per-block work run in
   tasks; the driver only schedules.
+- **Stable public API.** Public behavior changes only through deprecation.
+- **Observability is side-effect free.** Metrics, stats, and progress
+  reporting never fail a pipeline and stay off its hot paths.
 
 ## Key Modules
 
-Paths are relative to `python/ray/data/`. Each component's architecture
-(responsibility, design pattern, invariants) and the checks a change must pass
-live in the `REVIEW.md` named on its line. **Before writing or changing code in
-a component, read that `REVIEW.md` and treat its "Always check" items as coding
-requirements, not just review criteria.** The top-level `REVIEW.md` applies to
-every change.
+Paths are relative to `python/ray/data/`. Each component's design
+(responsibility, pattern, invariants) lives in the `AGENTS.md` named on its
+line, and the checks a change must pass live in the `REVIEW.md` next to it.
+**Before writing or changing code in a component, read both, and treat the
+`REVIEW.md` checks as coding requirements, not just review criteria.** The
+top-level `REVIEW.md` applies to every change.
 
-- **API** (`dataset.py`, `read_api.py`, `grouped_data.py`, `iterator.py`): lazy, immutable `Dataset`s that build a logical plan; consumption triggers execution. → `REVIEW.md`
-- **`DataContext`** (`context.py`): every config knob; copied into each dataset at creation and shipped to workers. → `REVIEW.md`
-- **Logical plan and optimizer** (`_internal/logical/`): frozen operator DAG rewritten by dependency-ordered rules run to a fixpoint. → `_internal/logical/REVIEW.md`
-- **Expressions** (`expressions.py`): immutable expression trees traversed by visitors; pushdown happens in logical rules. → `_internal/logical/REVIEW.md`
-- **Planner** (`_internal/planner/`): logical → physical translation through a registry of plan functions per op type. → `_internal/planner/REVIEW.md`
-- **Shuffle and aggregation** (`aggregate.py`, `_internal/planner/plan_all_to_all_op.py`, shuffle operators): `DataContext.shuffle_strategy` picks the implementation at planning time. → `_internal/planner/REVIEW.md`
-- **Streaming executor** (`_internal/execution/`): one scheduling-loop thread that dispatches tasks and moves `RefBundle`s between operators; never blocks. → `_internal/execution/REVIEW.md`
-- **Physical operators** (`_internal/execution/operators/`): stateful, driver-only stages over `RefBundle` streams (map, all-to-all, shuffle, split). → `_internal/execution/REVIEW.md`
-- **Resources and backpressure** (`_internal/execution/resource_manager.py`, `backpressure_policy/`, autoscalers): per-operator budgets, pluggable backpressure policies, and autoscaling strategies. → `_internal/execution/REVIEW.md`
-- **Lineage tracker** (`_internal/execution/lineage_tracker.py`): experimental, opt-in reconstruction of lost blocks by re-running the work that produced them. → `_internal/execution/REVIEW.md`
-- **Datasources: DSv2** (`_internal/datasource_v2/`): the current read path; layered interfaces (`Scanner` → `FileIndexer` → `FilePartitioner` → `Reader`) with opt-in pushdown mixins. → `_internal/datasource_v2/REVIEW.md`
-- **Datasources: v1** (`_internal/datasource/`): legacy readers, bound for deprecation; new read work goes to DSv2. → `_internal/datasource/REVIEW.md`
-- **Datasinks** (`datasource/datasink.py`, `_internal/datasource/*_datasink.py`): the write API; start → write per task → commit or fail lifecycle. → `datasource/REVIEW.md`
-- **Blocks** (`block.py`, `_internal/arrow_block.py`, `_internal/pandas_block.py`): Arrow-first `pa.Table | pd.DataFrame` blocks behind `BlockAccessor`. → `REVIEW.md`
-- **Observability** (`_internal/stats.py`, `_internal/progress/`, `_internal/issue_detection/`): metrics, stats, progress, and issue detection; never fails a pipeline. → `REVIEW.md`
-- **Iteration and splitting** (`_internal/iterator/`, `_internal/block_batching/`): background-thread batch pipeline and `streaming_split` coordination. → `_internal/iterator/REVIEW.md`
+- **Logical plan, optimizer and expressions** (`_internal/logical/`, `expressions.py`) → `_internal/logical/AGENTS.md`
+- **Planner, shuffle and aggregation** (`_internal/planner/`, `aggregate.py`) → `_internal/planner/AGENTS.md`
+- **Streaming executor, operators, resources and lineage** (`_internal/execution/`) → `_internal/execution/AGENTS.md`
+- **Datasources: DSv2** (`_internal/datasource_v2/`) → `_internal/datasource_v2/AGENTS.md`
+- **Datasources: v1** (`_internal/datasource/`) → `_internal/datasource/AGENTS.md`
+- **Datasource and datasink APIs** (`datasource/`) → `datasource/AGENTS.md`
+- **Iteration and splitting** (`_internal/iterator/`, `_internal/block_batching/`) → `_internal/iterator/AGENTS.md`
 
 ## Gotchas
 
@@ -214,18 +212,8 @@ every change.
 - **Tensor and extension columns.** Arrow tensor extension types don't
   survive naive `pa.concat_tables`, `to_pylist`, or pandas round-trips.
   Use the block accessor helpers.
-- **Pickled object columns are a security boundary.** Arrow tables from
-  external input must pass `raise_on_pickle_object_columns` before they are
-  yielded.
 - **`==` on an `Expr` builds an expression.** Use `structurally_equals` to
   compare expressions, and never use an `Expr` in a boolean context.
-- **Context capture.** Changing `DataContext.get_current()` after a dataset
-  is created does not affect that dataset. Workers see only the copy shipped
-  with the dataset.
-- **The optimizer returns a new plan.** It never edits operators in place; it
-  builds a new, optimized DAG, and the dataset then holds that DAG. After a
-  dataset runs, its plan is the optimized one, not the one its transforms
-  built.
 - **`stats.py` is not execution stats.** Those live in `_internal/stats.py`.
   `_internal/aggregate.py` is empty; aggregation lives in `aggregate.py`
   and the shuffle operators.
@@ -269,8 +257,9 @@ every change.
 
 ## Cross-Cutting Change Checklist
 
-Before opening a PR, answer each item that applies, and note the answers in
-the PR's Testing or After section.
+Work through this while planning and building a feature. Answer each item
+that applies before writing code, and recheck the answers before calling the
+work done.
 
 - **Metrics and stats:** does a new operator, queue, or resource need an
   `OpRuntimeMetrics` field, a stats summary entry, or a progress bar update?
