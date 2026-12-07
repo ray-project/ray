@@ -3,6 +3,7 @@ import random
 from unittest import mock
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -906,6 +907,43 @@ def test_sort_shuffle_v2_validates_sort_key(
         match="You specified the column 'missing'.*dataset has columns: \\['id'\\]",
     ):
         ray.data.range(10, override_num_blocks=2).sort("missing").take_all()
+
+
+@pytest.mark.parametrize("use_disk", _USE_DISK)
+def test_sort_shuffle_v2_validates_sort_key_after_fused_upstream(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    tmp_path,
+    use_disk,
+):
+    """The sort key is checked against the rows being sorted, not the input of
+    the ops fused ahead of the writer: a DataSource V2 read's file manifest or
+    the rows before a rename."""
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = use_disk
+    ctx.use_datasource_v2 = True
+
+    for i in range(2):
+        pq.write_table(
+            pa.table({"x": [3 + i, 1 + i, 2 + i]}), tmp_path / f"{i}.parquet"
+        )
+    ds = ray.data.read_parquet(str(tmp_path))
+    assert [r["x"] for r in ds.sort("x").take_all()] == [1, 2, 2, 3, 3, 4]
+    renamed = ds.rename_columns({"x": "y"}).sort("y", descending=True)
+    assert [r["y"] for r in renamed.take_all()] == [4, 3, 3, 2, 2, 1]
+    mapped = (
+        ray.data.from_items([{"a": i} for i in range(4)])
+        .map(lambda row: {"b": -row["a"]})
+        .sort("b")
+    )
+    assert [r["b"] for r in mapped.take_all()] == [-3, -2, -1, 0]
+
+    with pytest.raises(
+        ValueError,
+        match="You specified the column 'missing'.*dataset has columns: \\['x'\\]",
+    ):
+        ds.sort("missing").take_all()
 
 
 @pytest.mark.parametrize("use_disk", _USE_DISK)
