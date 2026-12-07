@@ -1,25 +1,18 @@
 """Rewrites filters that min/max statistics can't skip on into plain comparisons.
 
 PyArrow skips row groups and files for ``x >= 5`` but not for ``(x + 1) >= 6``
-or ``s.starts_with("a")``. This rule rewrites those into comparisons on the bare
-column that keep exactly the same rows, nulls included, before pushdown.
+or ``s.starts_with("a")``. ``PredicatePushdown`` calls
+``rewrite_derived_predicates`` on each filter it pushes into a V2 read, which
+turns those into comparisons on the bare column that keep exactly the same
+rows, nulls included.
 """
 
-import dataclasses
 import sys
-from typing import List, Optional, Type
+from typing import Optional
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ray.data._internal.logical.interfaces import (
-    LogicalOperator,
-    LogicalPlan,
-    Plan,
-    Rule,
-)
-from ray.data._internal.logical.operators import Filter, ReadFiles
-from ray.data._internal.logical.rules.predicate_pushdown import PredicatePushdown
 from ray.data.expressions import (
     BinaryExpr,
     ColumnExpr,
@@ -31,7 +24,7 @@ from ray.data.expressions import (
 )
 from ray.data.util.expression_utils import _combine_predicate_chain
 
-__all__ = ["RewriteDerivedPredicates"]
+__all__ = ["rewrite_derived_predicates"]
 
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 # Code points UTF-8 can't encode, so no Arrow string holds them.
@@ -47,50 +40,16 @@ _SWAPPED = {
 }
 
 
-class RewriteDerivedPredicates(Rule):
-    """Rewrites each expression ``Filter`` that reads straight from a V2 read."""
-
-    @classmethod
-    def dependents(cls) -> List[Type[Rule]]:
-        # Pushdown moves the ``Filter`` into the read, out of this rule's reach.
-        return [PredicatePushdown]
-
-    def apply(self, plan: Plan) -> Plan:
-        assert isinstance(plan, LogicalPlan)
-        dag = plan.dag
-        new_dag = dag._apply_transform(transform=self._rewrite_filter)
-        if new_dag is dag:
-            return plan
-        return LogicalPlan(dag=new_dag, context=plan.context)
-
-    @staticmethod
-    def _rewrite_filter(op: LogicalOperator) -> LogicalOperator:
-        if not (isinstance(op, Filter) and op.predicate_expr is not None):
-            return op
-        # Only a V2 read casts every block to its schema. A V1 read plans with
-        # the first file's types, so a later file's float block breaks the ranges.
-        read = op.input_dependencies[0]
-        if not isinstance(read, ReadFiles):
-            return op
-        schema = read.infer_schema()
-        if not isinstance(schema, pa.Schema):
-            return op
-        predicate = _rewrite(expr=op.predicate_expr, schema=schema)
-        if predicate is op.predicate_expr:
-            return op
-        return dataclasses.replace(op, predicate_expr=predicate)
-
-
-def _rewrite(expr: Expr, schema: pa.Schema) -> Expr:
+def rewrite_derived_predicates(expr: Expr, schema: pa.Schema) -> Expr:
     """``expr`` with every shape this module models rewritten, else ``expr``."""
     if isinstance(expr, BinaryExpr) and expr.op in (Operation.AND, Operation.OR):
-        left = _rewrite(expr=expr.left, schema=schema)
-        right = _rewrite(expr=expr.right, schema=schema)
+        left = rewrite_derived_predicates(expr=expr.left, schema=schema)
+        right = rewrite_derived_predicates(expr=expr.right, schema=schema)
         if left is expr.left and right is expr.right:
             return expr
         return left & right if expr.op == Operation.AND else left | right
     if isinstance(expr, UnaryExpr) and expr.op == Operation.NOT:
-        operand = _rewrite(expr=expr.operand, schema=schema)
+        operand = rewrite_derived_predicates(expr=expr.operand, schema=schema)
         return expr if operand is expr.operand else ~operand
     for rewrite_leaf in (_rewrite_shifted_comparison, _rewrite_starts_with):
         rewritten = rewrite_leaf(expr=expr, schema=schema)

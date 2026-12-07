@@ -411,11 +411,16 @@ def test_derived_predicate_skips_row_groups(
     monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
     x = list(range(1000))
     pq.write_table(
-        pa.table({"x": x, "s": [f"s{value:03d}" for value in x]}),
+        pa.table({"column0": x, "column1": [f"s{value:03d}" for value in x]}),
         tmp_path / "data.parquet",
         row_group_size=200,
     )
-    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=predicate)
+    # Renamed before the filter, as Ray's TPC-H benchmark does with every table.
+    ds = (
+        ray.data.read_parquet(str(tmp_path))
+        .rename_columns({"column0": "x", "column1": "s"})
+        .filter(expr=predicate)
+    )
 
     assert _num_listed_pieces(ds) == 1
 
