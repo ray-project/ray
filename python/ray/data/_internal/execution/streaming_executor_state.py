@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Any,
     DefaultDict,
     Dict,
     List,
@@ -18,10 +19,12 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    cast,
 )
 
 import ray
 from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import ActorPoolInfo
+from ray.data._internal.execution import execution_flags
 from ray.data._internal.execution.backpressure_policy import BackpressurePolicy
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
 from ray.data._internal.execution.bundle_queue import (
@@ -41,12 +44,14 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     Waitable,
     is_data_lineage_recoverable_error,
 )
+from ray.data._internal.execution.interfaces.ref_bundle import BlockSlice
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
     LineageReconstructionMixin,
+    SurvivingInput,
 )
 from ray.data._internal.execution.ranker import Ranker
 from ray.data._internal.execution.resource_manager import (
@@ -59,9 +64,14 @@ from ray.data._internal.util import (
 )
 from ray.data.exceptions import LineageReconstructionError
 from ray.exceptions import ObjectLostError, RayActorError, UserCodeException
+from ray.experimental.locations import get_local_object_locations
 
 if TYPE_CHECKING:
-    from ray.data._internal.execution.lineage_tracker import LineageTracker
+    from ray.data._internal.execution.lineage_tracker import (
+        LineageTaskId,
+        LineageTracker,
+        ParentBlockOutput,
+    )
     from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
     from ray.data._internal.execution.resource_bank import ResourceBankBase
     from ray.data.block import Schema
@@ -745,7 +755,10 @@ def _reconstruct_lost_object(
     Walks the failed task's dependencies to its seed tasks, gets their retained seed inputs,
     and resubmits them to the source operator. Only the branches on the
     path to the lost object are re-executed -- outputs the plan does not need are
-    dropped as ``OBJECT_PRUNED`` rather than re-emitted.
+    dropped as ``OBJECT_PRUNED`` rather than re-emitted. With
+    ``FT_REUSE_SURVIVING_INPUTS``, the failed task's inputs that are still alive
+    are kept for its re-run, and only the lost ones are traced (see
+    ``_plan_input_reuse``).
 
     Args:
         topology: The executor's operator topology, searched for the operator
@@ -768,6 +781,19 @@ def _reconstruct_lost_object(
             "by the lineage graph.",
         ) from lost_error
 
+    reuse = (
+        _plan_input_reuse(
+            topology=topology,
+            op=state.op,
+            task=task,
+            lineage_tracker=lineage_tracker,
+            lost_error=lost_error,
+        )
+        if execution_flags.FT_REUSE_SURVIVING_INPUTS
+        else None
+    )
+    reused_inputs = frozenset(reuse.reused) if reuse is not None else frozenset()
+
     # A retry of a failed reconstruction attempt reuses the reconstruction plans it served; a fresh failure
     # opens a new one. Plans keep separate buckets on shared ancestors, so concurrent
     # plans do not interfere.
@@ -780,19 +806,20 @@ def _reconstruct_lost_object(
         if task.reconstruction_plan_ids:
             for failed_plan_id in sorted(task.reconstruction_plan_ids):
                 seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
-                    task.lineage_task_id, failed_plan_id
+                    task.lineage_task_id, failed_plan_id, reused_inputs=reused_inputs
                 )
                 for seed_id in seed_ids:
                     seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
                 reconstruction_plan_ids.add(reconstruction_plan_id)
         else:
             seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
-                task.lineage_task_id
+                task.lineage_task_id, reused_inputs=reused_inputs
             )
             for seed_id in seed_ids:
                 seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
             reconstruction_plan_ids.add(reconstruction_plan_id)
     except ValueError as err:
+        _drop_input_reuse(reuse, task)
         raise LineageReconstructionError(
             lost_error,
             f"task {task.lineage_task_id} on operator {state.op.name!r} is not "
@@ -809,6 +836,7 @@ def _reconstruct_lost_object(
         try:
             seed_input = lineage_tracker.get_seed_input(seed_id)
         except ValueError as err:
+            _drop_input_reuse(reuse, task)
             raise LineageReconstructionError(
                 lost_error, f"no retained input for seed task {seed_id} ({err})."
             ) from lost_error
@@ -822,14 +850,34 @@ def _reconstruct_lost_object(
             None,
         )
         if seed_op is None:
+            _drop_input_reuse(reuse, task)
             raise LineageReconstructionError(
                 lost_error, f"no operator owns seed task {seed_id}."
             ) from lost_error
         resubmissions.append((seed_id, seed_op, seed_input))
 
+    if reuse is not None:
+        # The abort must keep the claimed inputs charged instead of releasing
+        # them.
+        reuse.consumer_op.commit_claimed_inputs(task.task_index())
+        logger.info(
+            "[lineage-reconstruction] Task %s keeps %d surviving input block(s) "
+            "for its re-run.",
+            task.lineage_task_id,
+            len(reuse.reused),
+        )
     # Abort the task so the operator releases every resource it reserved. It's
     # not counted as failed since its lost output is being reconstructed.
     task.mark_aborted(lost_error, aborted_for_reconstruction=True)
+    if reuse is not None:
+        # The plan's re-run of the failed task waits for its lost inputs and
+        # takes the surviving ones from here.
+        (reconstruction_plan_id,) = reconstruction_plan_ids
+        reuse.producer_op.seed_reused_inputs(
+            reconstruction_plan_id=reconstruction_plan_id,
+            failed_lineage_task_id=reuse.lineage_task_id,
+            reused=reuse.reused,
+        )
 
     for seed_id, seed_op, seed_input in resubmissions:
         # Clear the completion state of the seed op and everything downstream so a
@@ -880,6 +928,166 @@ def _reconstruct_lost_object(
         task.lineage_task_id,
         plans_str,
         ", ".join(seed_task_ids),
+    )
+
+
+@dataclass
+class _InputReuse:
+    """The surviving inputs a failed task reuses (see ``_plan_input_reuse``)."""
+
+    # The failed task.
+    lineage_task_id: "LineageTaskId"
+    # The claimed surviving inputs, each a one-block bundle. The plan withholds
+    # them until the lost inputs are rebuilt.
+    reused: Dict["ParentBlockOutput", RefBundle]
+    # The failed task's operator, which holds the claim.
+    consumer_op: LineageReconstructionMixin
+    # The operator that produced every input of the task.
+    producer_op: LineageReconstructionMixin
+
+
+def _drop_input_reuse(reuse: Optional[_InputReuse], task: DataOpTask) -> None:
+    """Give up the claim of a reconstruction that can't start."""
+    if reuse is not None:
+        reuse.consumer_op.drop_claimed_inputs(task.task_index())
+
+
+def _failed_object_hex(error: Exception) -> Optional[str]:
+    """The object a task failed to read its input from, if ``error`` names one."""
+    for candidate in (error, getattr(error, "cause", None)):
+        if isinstance(candidate, ObjectLostError):
+            return candidate.object_ref_hex
+    return None
+
+
+def _plan_input_reuse(
+    *,
+    topology: Topology,
+    op: PhysicalOperator,
+    task: DataOpTask,
+    lineage_tracker: "LineageTracker",
+    lost_error: Exception,
+) -> Optional[_InputReuse]:
+    """Let the failed task's operator claim the task's inputs that are still
+    alive, so they stay charged until its re-run takes them, and only the lost
+    inputs are rebuilt.
+
+    Returns ``None`` to reconstruct every input as before, which happens when:
+      - the operator doesn't keep the task's input, or the task serves more
+        than one plan;
+      - the input doesn't match the task's recorded dependencies, or comes from
+        more than one operator;
+      - no input is lost (the task's own actor died), or none survives that
+        the operator can claim.
+    """
+    if not isinstance(op, LineageReconstructionMixin):
+        return None
+    lineage_task_id = task.lineage_task_id
+    if lineage_task_id is None:
+        return None
+
+    def declined(reason: str, *args: Any) -> None:
+        logger.info(
+            "[lineage-reconstruction] Task %s reuses none of its inputs: " + reason,
+            lineage_task_id,
+            *args,
+        )
+        return None
+
+    if len(task.reconstruction_plan_ids) > 1:
+        return declined("it serves %d plans.", len(task.reconstruction_plan_ids))
+    task_index = task.task_index()
+    inputs = op.running_task_input(task_index)
+    if inputs is None or not inputs.blocks:
+        return declined("its input is not kept.")
+    try:
+        dependencies = lineage_tracker.task_input_dependencies(lineage_task_id)
+    except ValueError:
+        return declined("its dependencies are not tracked.")
+    if len(dependencies) != len(inputs.blocks):
+        return declined(
+            "%d input blocks but %d dependencies.",
+            len(inputs.blocks),
+            len(dependencies),
+        )
+    producer_ops = {
+        next(
+            (
+                other
+                for other in topology
+                if isinstance(other, LineageReconstructionMixin)
+                and other.owns_data_task(dependency.parent_lineage_task_id)
+            ),
+            None,
+        )
+        for dependency in dependencies
+    }
+    if len(producer_ops) != 1:
+        return declined("its inputs come from %d operators.", len(producer_ops))
+    (producer_op,) = producer_ops
+    if producer_op is None:
+        return declined("no operator owns its producer tasks.")
+
+    # The driver owns every block, so this is a local lookup. Core drops a dead
+    # node's copies when it learns of the death. A block whose primary copy (on
+    # the node that made it) is gone is lost even if other copies survive:
+    # without Core lineage reconstruction its owner marks it failed, and every
+    # later read raises. A block small enough to live in the driver's memory
+    # store reports no node either, so it is rebuilt, as without reuse.
+    # ``Any``: block refs are typed ``ray.types.ObjectRef``, which neither
+    # matches the ``ray.ObjectRef`` the lookup takes nor declares ``hex``.
+    refs: List[Any] = [entry.ref for entry in inputs.blocks]
+    locations: Dict[Any, Dict[str, Any]] = get_local_object_locations(refs)
+    failed_hex = _failed_object_hex(lost_error)
+    survivors: List[SurvivingInput] = []
+    num_lost = 0
+    # ``RefBundle.__post_init__`` always fills in ``slices``.
+    slices = cast(Tuple[Optional[BlockSlice], ...], inputs.slices)
+    for dependency, entry, block_slice, ref in zip(
+        dependencies, inputs.blocks, slices, refs
+    ):
+        node_ids = (locations.get(ref) or {}).get("node_ids") or []
+        primary = entry.metadata.node_id
+        if (
+            not node_ids
+            or (primary is not None and primary not in node_ids)
+            or ref.hex() == failed_hex
+        ):
+            num_lost += 1
+            continue
+        survivors.append(
+            SurvivingInput(
+                dependency=dependency,
+                bundle=RefBundle(
+                    blocks=(entry,),
+                    owns_blocks=inputs.owns_blocks,
+                    schema=inputs.schema,
+                    slices=(block_slice,),
+                ),
+                node_ids=frozenset(node_ids),
+            )
+        )
+    if num_lost == 0:
+        return declined(
+            "all %d input block(s) still have their primary copy.", len(refs)
+        )
+
+    claimed = op.claim_surviving_inputs(
+        task_index=task_index, survivors=survivors, producer_op=producer_op
+    )
+    if not claimed:
+        op.drop_claimed_inputs(task_index)
+        return declined(
+            "%d of %d block(s) are lost and none of the %d survivor(s) can be kept.",
+            num_lost,
+            len(refs),
+            len(survivors),
+        )
+    return _InputReuse(
+        lineage_task_id=lineage_task_id,
+        reused={s.dependency: s.bundle for s in survivors if s.dependency in claimed},
+        consumer_op=op,
+        producer_op=producer_op,
     )
 
 

@@ -1309,6 +1309,17 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """
         return actor_id in self._id_to_actor
 
+    def running_actor_ids_on_node(self, node_id: NodeIdStr) -> List[ActorId]:
+        """Alive actors on ``node_id`` that are not draining, fewest tasks in
+        flight first."""
+        states = [
+            state
+            for state in self._node_to_actor_states.get(node_id, {}).values()
+            if state.status != ActorStatus.DRAINING
+        ]
+        states.sort(key=lambda state: (state.num_tasks_in_flight, state.actor_id))
+        return [state.actor_id for state in states]
+
     def is_actor_draining(self, actor: ActorHandle) -> bool:
         """Whether this (still-running) actor is draining. False if released."""
         state = self._running_actors.get(actor)

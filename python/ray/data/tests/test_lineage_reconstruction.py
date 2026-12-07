@@ -617,6 +617,60 @@ def test_seed_targeted_by_one_plan_and_reused_by_another(
     assert _nodes(tracker)[seed_task_id].num_queued_outputs == 2
 
 
+@pytest.mark.parametrize("reused_index", [0, 1])
+def test_reused_input_is_released_with_the_rebuilt_one_in_input_order(
+    ray_start_regular_shared,  # noqa: F405
+    reused_index,
+):
+    """A child fans in one block from each of two seeds. One block is lost, the
+    other survives and is reused. Only the lost block's seed re-runs, and the
+    child is released once, on both blocks in their original order."""
+
+    producer, consumer, seed_input, tracker = _seed_and_consumer_ops()
+    seed_task_ids = [producer._lineage_task_id_for(index) for index in range(2)]
+    child_task_id = consumer._lineage_task_id_for(0)
+    first_run = _produced_bundles([[1], [2]])
+    for seed_task_id, bundle in zip(seed_task_ids, first_run):
+        block_id = bundle.block_refs[0].hex()  # pyrefly: ignore[missing-attribute]
+        tracker.register_task_submission(seed_task_id, [])
+        tracker.register_seed_input(seed_task_id, seed_input)
+        tracker.register_block_output(seed_task_id, block_id, 0)
+        tracker.register_block_queued(seed_task_id, 0)
+        tracker.register_task_complete(seed_task_id, num_outputs=1)
+    deps = tracker.resolve_dependencies(
+        [b.block_refs[0].hex() for b in first_run]  # pyrefly: ignore
+    )
+    tracker.register_task_submission(child_task_id, deps)
+
+    reused = deps[reused_index]
+    seeds, plan = tracker.register_task_failed(child_task_id, reused_inputs={reused})
+    assert seeds == [seed_task_ids[1 - reused_index]]
+    producer.seed_reused_inputs(
+        reconstruction_plan_id=plan,
+        failed_lineage_task_id=child_task_id,
+        reused={reused: first_run[reused_index]},
+    )
+    assert not producer.has_next()
+
+    stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
+    (rebuilt,) = _produced_bundles([[2 - reused_index]])
+    _run_to_completion(producer, stamped, [rebuilt])
+
+    (released,) = _drain(producer)
+    expected = [rebuilt, rebuilt]
+    expected[reused_index] = first_run[reused_index]
+    assert released.block_refs == [b.block_refs[0] for b in expected]
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        child_task_id, frozenset({plan})
+    )
+    assert producer._reconstruction_outputs == {}
+    assert producer._reused_reconstruction_inputs == {}
+    # The re-run of the child is accepted on its whole input under the plan,
+    # which then owes nothing more.
+    tracker.register_task_submission(child_task_id, deps, plan)
+    assert tracker.get_pending_children(seeds[0], plan) == {}
+
+
 def test_lost_reconstruction_task_is_re_traced_under_its_plan(
     ray_start_regular_shared,  # noqa: F405
 ):

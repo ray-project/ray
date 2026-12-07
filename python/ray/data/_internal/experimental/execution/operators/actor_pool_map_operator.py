@@ -32,6 +32,7 @@ import math
 import time
 import types
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -79,6 +80,10 @@ from ray.data._internal.execution.interfaces.common import ActorId, ActorStatus
 from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
 from ray.data._internal.execution.operators.actor_pool_map_operator import (
     ActorPoolMapOperator,
+)
+from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    LineageReconstructionMixin,
+    SurvivingInput,
 )
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
@@ -128,6 +133,7 @@ if TYPE_CHECKING:
         ParentBlockOutput,
         ReconstructionPlanId,
     )
+    from ray.data.block import BlockMetadata
     from ray.types import ObjectRef as BlockRef
 
 logger = logging.getLogger(__name__)
@@ -166,6 +172,18 @@ _IGNORED_SCHEDULING_STRATEGIES = frozenset({"DEFAULT", "SPREAD"})
 # node pin.
 # pyrefly: ignore[missing-attribute]  # Cython module attribute.
 _NODE_ID_LABEL_KEY: str = ray._raylet.RAY_NODE_ID_KEY
+
+
+@dataclass(frozen=True)
+class _InputClaim:
+    """A surviving input of a failed task, claimed for its re-run."""
+
+    ref: "BlockRef"
+    metadata: "BlockMetadata"
+    producer_op: PhysicalOperator
+    # The actor of ``producer_op`` the block is newly charged to, or None to
+    # leave it charged to the actor that produced it.
+    adopter: Optional[ActorId]
 
 
 def _ref_hex(ref: BlockRef) -> str:
@@ -273,6 +291,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._last_synced_draining_generation: int = -1
         # Ray task ids by task index, for ResourceBank attribution.
         self._task_ray_id: Dict[int, ray.TaskID] = {}
+        # Input bundles of running tasks by task index, so lineage
+        # reconstruction can reuse a failed task's surviving inputs.
+        self._task_inputs: Dict[int, RefBundle] = {}
+        # Surviving inputs of failed tasks claimed for reuse, by task index and
+        # ref hex, until the claim is committed (see ``claim_surviving_inputs``).
+        self._input_claims: Dict[int, Dict[str, _InputClaim]] = {}
+        # Committed claims: inputs a task aborted for reconstruction leaves
+        # charged in the bank instead of releasing.
+        self._kept_input_refs: Dict[int, Set[str]] = {}
         # Actor-only metrics, injected by the streaming executor (see
         # ``set_actor_only_metrics``); the operator runs without them.
         self._actor_only_metrics: Optional[_ActorOnlyOpMetrics] = None
@@ -1125,6 +1152,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         data_task = self._data_tasks[task_index]
         ray_task_id = data_task.get_task_id()
         self._task_ray_id[task_index] = ray_task_id
+        self._task_inputs[task_index] = bundle
         self.resource_bank.on_task_submitted(
             actor_id=actor_logical_id,
             task_id=ray_task_id,
@@ -1266,6 +1294,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         draining actor that dies on its last task records the drain as
         interrupted, not completed."""
         ray_task_id = self._task_ray_id.pop(task_index)
+        self._task_inputs.pop(task_index, None)
 
         self.resource_bank.on_task_completed(op=self, task_id=ray_task_id)
         if isinstance(exception, LineageReconstructionError):
@@ -1277,8 +1306,117 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
+        kept = self._kept_input_refs.pop(task_index, ())
         for entry in inputs.blocks:
+            if _ref_hex(entry.ref) in kept:
+                # Reused by the task's reconstruction, which releases it.
+                continue
             self.resource_bank.on_block_consumed(input_ref=entry.ref)
+
+    @override
+    def running_task_input(self, task_index: int) -> Optional[RefBundle]:
+        return self._task_inputs.get(task_index)
+
+    @override
+    def claim_surviving_inputs(
+        self,
+        task_index: int,
+        survivors: List[SurvivingInput],
+        producer_op: LineageReconstructionMixin,
+    ) -> Set["ParentBlockOutput"]:
+        """Claim the survivors that something keeps charged until the re-run
+        takes them; the rest are rebuilt.
+
+        - Cross-node input: the bank still charges it to its producer, and does
+          until the consumer task is done. It is kept while the producer is
+          alive (draining or not), so the producer stays until it is consumed.
+        - Same-node input: the bank stopped charging it when the task took it.
+          It is kept if an actor of the producer op on its node can be charged
+          for it (``ResourceBank.adopt_block``).
+        """
+        producer_pool = (
+            producer_op.actor_pool
+            if isinstance(producer_op, ExperimentalActorPoolMapOperator)
+            else None
+        )
+        claims: Dict[str, _InputClaim] = {}
+        claimed: Set["ParentBlockOutput"] = set()
+        rejected: Counter = Counter()
+        for survivor in survivors:
+            (entry,) = survivor.bundle.blocks
+            adopter: Optional[ActorId] = None
+            producer = self.resource_bank.producer_actor_id(ref=entry.ref)
+            if producer is not None:
+                if producer_pool is None or not producer_pool.has_actor(producer):
+                    rejected["cross-node, producer gone"] += 1
+                    continue
+            else:
+                node_id = entry.metadata.node_id
+                if node_id is None:
+                    rejected["no node to charge it on"] += 1
+                    continue
+                running_on_node = (
+                    producer_pool.running_actor_ids_on_node(node_id)
+                    if producer_pool is not None
+                    else []
+                )
+                adopter = next(
+                    (
+                        actor_id
+                        for actor_id in running_on_node
+                        if self.resource_bank.can_charge_actor(actor_id=actor_id)
+                    ),
+                    None,
+                )
+                if adopter is None:
+                    rejected["same-node, no actor to charge"] += 1
+                    continue
+            claims[_ref_hex(entry.ref)] = _InputClaim(
+                ref=entry.ref,
+                metadata=entry.metadata,
+                producer_op=producer_op,
+                adopter=adopter,
+            )
+            claimed.add(survivor.dependency)
+        if rejected:
+            logger.info(
+                "[lineage-reconstruction] Task %d of %s keeps %d of %d surviving "
+                "input(s); rebuilds the rest (%s).",
+                task_index,
+                self.name,
+                len(claimed),
+                len(survivors),
+                ", ".join(f"{n} {reason}" for reason, n in sorted(rejected.items())),
+            )
+        self._input_claims[task_index] = claims
+        return claimed
+
+    @override
+    def commit_claimed_inputs(self, task_index: int) -> None:
+        claims = self._input_claims.pop(task_index, {})
+        for claim in claims.values():
+            if claim.adopter is not None:
+                self.resource_bank.adopt_block(
+                    op=claim.producer_op,
+                    ref=claim.ref,
+                    bm=claim.metadata,
+                    actor_id=claim.adopter,
+                )
+        self._kept_input_refs[task_index] = set(claims)
+
+    @override
+    def drop_claimed_inputs(self, task_index: int) -> None:
+        self._input_claims.pop(task_index, None)
+
+    @override
+    def _on_reused_inputs_withheld(self, bundles: List[RefBundle]) -> None:
+        # Kept charged by the claim; now also withheld, like a re-made output.
+        for bundle in bundles:
+            for entry in bundle.blocks:
+                actor_id = self.resource_bank.producer_actor_id(ref=entry.ref)
+                assert actor_id is not None, _ref_hex(entry.ref)
+                self.resource_bank.on_output_withheld(ref=entry.ref)
+                self._withheld_producer[_ref_hex(entry.ref)] = actor_id
 
     def max_output_bytes_for_actor(self, actor_id: ActorId) -> float:
         """The (soft) maximum number of bytes that we can pull for this actor.
@@ -1449,14 +1587,21 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         lineage_tracker = self._lineage_tracker
         if lineage_tracker is None:
             return set()
-        missing: Set[LineageTaskId] = set()
+        children: Dict[LineageTaskId, List[ParentBlockOutput]] = {}
         for parent_id in {slot.parent_lineage_task_id for slot in held}:
-            children = lineage_tracker.get_pending_children(parent_id, plan_id)
-            for slots in children.values():
-                missing.update(
-                    slot.parent_lineage_task_id for slot in slots if slot not in held
-                )
-        return missing
+            children.update(lineage_tracker.get_pending_children(parent_id, plan_id))
+        # A reused input's parent isn't traced, so the task reusing it isn't a
+        # pending child of that parent: add it directly.
+        for child_id in set(
+            self._reused_reconstruction_inputs.get(plan_id, {}).values()
+        ):
+            children[child_id] = lineage_tracker.task_input_dependencies(child_id)
+        return {
+            slot.parent_lineage_task_id
+            for slots in children.values()
+            for slot in slots
+            if slot not in held
+        }
 
     def _withheld_bytes_by_producer(
         self, plan_ids: AbstractSet[str]

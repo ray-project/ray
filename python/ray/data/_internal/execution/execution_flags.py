@@ -48,6 +48,10 @@ BUDGET_BASED_BLOCK_SIZING: bool = env_bool(
     "RAY_DATA_ACTOR_ONLY_BUDGET_BASED_BLOCK_SIZING", False
 )
 
+# Whether lineage reconstruction keeps a failed task's input blocks that are
+# still alive and rebuilds only the lost ones, instead of rebuilding them all.
+FT_REUSE_SURVIVING_INPUTS: bool = env_bool("RAY_DATA_FT_REUSE_SURVIVING_INPUTS", False)
+
 # How long the withheld-deadlock escape hatch waits for a deadlocked actor's
 # node peers to free output budget by draining, before it grants the actor
 # bytes nothing backs (which can spill). Seconds.

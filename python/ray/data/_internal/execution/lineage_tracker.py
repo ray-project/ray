@@ -1,7 +1,16 @@
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from ray.data._internal.execution.interfaces.common import OperatorId, TaskIndex
 
@@ -584,6 +593,7 @@ class LineageTracker:
         self,
         lineage_task_id: LineageTaskId,
         reconstruction_plan_id: Optional[ReconstructionPlanId] = None,
+        reused_inputs: AbstractSet[ParentBlockOutput] = frozenset(),
     ) -> Tuple[List[LineageTaskId], ReconstructionPlanId]:
         """Mark a task as failed and begin reconstruction of it and its lineage.
 
@@ -592,6 +602,10 @@ class LineageTracker:
             reconstruction_plan_id: The reconstruction plan ID of the failed task if the task was a
                 re-execution attempt. If not provided, the task is assumed to be
                 the target of reconstruction from a fresh attempt.
+            reused_inputs: Input blocks of the failed task that are still alive
+                and are reused as they are. The plan owes only the other inputs,
+                and a parent whose inputs to the failed task are all reused is
+                not traced. At least one input must still be owed.
 
         Returns:
             A tuple of the lineage task IDs of the seed tasks to resubmit for
@@ -603,7 +617,8 @@ class LineageTracker:
 
         Raises:
             ValueError: If the task, or a child of a task along the failed path,
-                is not registered.
+                is not registered, or if ``reused_inputs`` covers every input of
+                the task.
                 Invariant: the task must always be registered before a terminal
                 state is reached.
         """
@@ -612,6 +627,13 @@ class LineageTracker:
             raise ValueError(
                 f"Expected task {lineage_task_id} to be registered before getting "
                 "a failure status but was not."
+            )
+        if reused_inputs and reused_inputs >= set(
+            task_node.ordered_parent_block_dependencies
+        ):
+            raise ValueError(
+                f"Task {lineage_task_id} reuses every input, so there is nothing "
+                "to reconstruct."
             )
         logger.debug(
             "Registering failed task for task %s with reconstruction plan id %s",
@@ -662,6 +684,12 @@ class LineageTracker:
                 for output_index in node.child_task_block_dependencies[
                     child_node.lineage_task_id
                 ]:
+                    if child_node is task_node and (
+                        ParentBlockOutput(node.lineage_task_id, output_index)
+                        in reused_inputs
+                    ):
+                        # The failed task keeps this input; nothing to re-produce.
+                        continue
                     child_block_lineages.add(
                         ChildBlockDependency(
                             child_lineage_task_id=child_node.lineage_task_id,
@@ -694,6 +722,15 @@ class LineageTracker:
                 seed_task_ids.add(node.lineage_task_id)
             else:
                 for parent_task_node in node.parent_tasks:
+                    if node is task_node and all(
+                        ParentBlockOutput(parent_task_node.lineage_task_id, index)
+                        in reused_inputs
+                        for index in parent_task_node.child_task_block_dependencies[
+                            node.lineage_task_id
+                        ]
+                    ):
+                        # The failed task keeps every input from this parent.
+                        continue
                     _trace_parent_for_reconstruction(parent_task_node, node)
 
         _trace_parent_for_reconstruction(task_node)
@@ -707,6 +744,25 @@ class LineageTracker:
             )
         # Sort to keep the order of the seed task IDs deterministic.
         return sorted(seed_task_ids), reconstruction_plan_id_to_attach
+
+    def task_input_dependencies(
+        self, lineage_task_id: LineageTaskId
+    ) -> List[ParentBlockOutput]:
+        """The blocks a task consumes, in the order its first attempt took them.
+
+        Args:
+            lineage_task_id: The ID of the data task.
+
+        Returns:
+            The parent outputs the task consumes, in its input order.
+
+        Raises:
+            ValueError: If the task is not registered.
+        """
+        task_node = self._lineage_task_id_to_task_node.get(lineage_task_id)
+        if task_node is None:
+            raise ValueError(f"Expected task {lineage_task_id} to be registered.")
+        return list(task_node.ordered_parent_block_dependencies)
 
     def register_seed_input(
         self, seed_task_id: LineageTaskId, seed_input: "RefBundle"

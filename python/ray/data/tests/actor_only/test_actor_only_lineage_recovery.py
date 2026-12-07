@@ -4,7 +4,9 @@ backend still runs, with a warning (its actors are never restarted by Ray
 core)."""
 import logging
 import os
+import time
 
+import numpy as np
 import pytest
 
 import ray
@@ -82,6 +84,81 @@ def test_lost_output_is_reconstructed(ray_with_data_reconstruction, monkeypatch)
 
     _assert_every_row_once(_two_stage_pipeline())
     assert lost == [1]
+
+
+class _SlowAddOne:
+    """Adds one, slowly enough that the producer's actors are still alive when
+    the consumer's first task fails. Each row carries a payload so the blocks
+    live in the object store: a block small enough to be inlined in the
+    driver's memory reports no node, and is rebuilt rather than reused."""
+
+    def __call__(self, batch):
+        time.sleep(0.1)
+        batch["id"] = batch["id"] + 1
+        batch["payload"] = np.zeros((len(batch["id"]), 32 * 1024), dtype=np.uint8)
+        return batch
+
+
+@pytest.mark.parametrize("reuse, expected_seed_reruns", [(False, 3), (True, 1)])
+def test_lost_input_reuses_the_surviving_ones(
+    ray_with_data_reconstruction,
+    monkeypatch,
+    caplog,
+    propagate_logs,
+    reuse,
+    expected_seed_reruns,
+):
+    """A consumer task on three producer blocks loses the first one. With reuse,
+    only that block's seed re-runs and the other two are kept; without it, all
+    three seeds re-run."""
+    from ray.data._internal.execution import execution_flags, streaming_executor_state
+
+    monkeypatch.setattr(execution_flags, "FT_REUSE_SURVIVING_INPUTS", reuse)
+    lost = []
+    original_on_data_ready = DataOpTask.on_data_ready
+    original_locations = streaming_executor_state.get_local_object_locations
+
+    def lose_once(self, *, max_to_read, metadata_fetcher):
+        if "consume" in self.operator_name and not lost and self.task_index() == 0:
+            lost.append(self.task_index())
+            raise ObjectLostError(ray.ObjectRef.nil().hex(), None, "injected by test")
+        return original_on_data_ready(
+            self, max_to_read=max_to_read, metadata_fetcher=metadata_fetcher
+        )
+
+    def first_block_has_no_copy(refs):
+        # One node can't lose a block, so report the first input as gone.
+        locations = original_locations(refs)
+        locations[refs[0]] = {"node_ids": []}
+        return locations
+
+    monkeypatch.setattr(DataOpTask, "on_data_ready", lose_once)
+    monkeypatch.setattr(
+        streaming_executor_state, "get_local_object_locations", first_block_has_no_copy
+    )
+
+    def consume(batch):
+        return {"id": batch["id"]}
+
+    ds = (
+        ray.data.range(NUM_ROWS, override_num_blocks=20)
+        .map_batches(
+            _SlowAddOne, batch_size=10, compute=ray.data.ActorPoolStrategy(size=2)
+        )
+        .map_batches(
+            consume,
+            batch_size=30,
+            compute=ray.data.ActorPoolStrategy(size=1),
+            # Different remote args keep the two stages unfused.
+            num_cpus=0.5,
+        )
+    )
+    with caplog.at_level(logging.INFO, logger="ray.data"):
+        _assert_every_row_once(ds)
+
+    assert lost == [0]
+    assert caplog.text.count("Re-injected seed task") == expected_seed_reruns
+    assert ("keeps 2 surviving input block(s)" in caplog.text) == reuse
 
 
 class _DieOnce:

@@ -2,6 +2,7 @@
 """
 
 import pickle
+from typing import Any, List, Optional, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,6 +14,9 @@ from ray.data._internal.execution.lineage_tracker import (
     LineageTracker,
     make_lineage_task_id,
     parse_lineage_task_id,
+)
+from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    LineageReconstructionMixin,
 )
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
@@ -371,6 +375,184 @@ def test_reconstruction_task_context_reuses_the_original_task_index():
     assert op._context_task_idx(None) == 7
     assert op._context_task_idx(rerun_of_task_2) == 2
     assert op._next_data_task_idx == 7
+
+
+# ---------------------------------------------------------------------------
+# Reusing a failed task's surviving inputs
+# ---------------------------------------------------------------------------
+
+
+def _reuse_setup(
+    monkeypatch, *, lost: set, claim: set, secondary: Optional[set] = None
+):
+    """A consumer task ``child:0`` on three blocks of ``seed:0..2``, each made
+    on ``node_a``.
+
+    Blocks at the indices in ``lost`` have no live copy, and those in
+    ``secondary`` only a copy on ``node_b``. The consumer claims the surviving
+    inputs at the indices in ``claim``.
+    """
+    from ray.data._internal.execution import execution_flags, streaming_executor_state
+    from ray.data._internal.execution.interfaces import RefBundle
+    from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry
+    from ray.data._internal.execution.lineage_tracker import ParentBlockOutput
+    from ray.data.block import BlockMetadata
+
+    monkeypatch.setattr(execution_flags, "FT_REUSE_SURVIVING_INPUTS", True)
+    deps = [ParentBlockOutput(f"seed:{i}", 0) for i in range(3)]
+    meta = BlockMetadata(
+        num_rows=1, size_bytes=8, exec_stats=None, input_files=None, node_id="node_a"
+    )
+    refs: List[Any] = [ray.ObjectRef.from_random() for _ in deps]
+    inputs = RefBundle(
+        blocks=tuple(BlockEntry(ref, meta) for ref in refs),
+        schema=None,
+        owns_blocks=True,
+    )
+
+    def locations(refs_):
+        def node_ids(i):
+            if i in lost:
+                return []
+            if i in (secondary or ()):
+                return ["node_b"]
+            return ["node_a", "node_b"]
+
+        return {ref: {"node_ids": node_ids(i)} for i, ref in enumerate(refs_)}
+
+    monkeypatch.setattr(
+        streaming_executor_state, "get_local_object_locations", locations
+    )
+
+    calls = []
+    consumer = MagicMock(spec=LineageReconstructionMixin)
+    consumer.owns_data_task.side_effect = lambda tid: tid.startswith("child:")
+    consumer.running_task_input.return_value = inputs
+    consumer.claim_surviving_inputs.side_effect = (
+        lambda task_index, survivors, producer_op: {
+            s.dependency for s in survivors if deps.index(s.dependency) in claim
+        }
+    )
+    consumer.commit_claimed_inputs.side_effect = lambda i: calls.append("commit")
+    producer = MagicMock(spec=LineageReconstructionMixin)
+    producer.owns_data_task.side_effect = lambda tid: tid.startswith("seed:")
+
+    def task_done_callback(exc, worker_stats, driver_stats, aborted):
+        calls.append("abort")
+
+    task = DataOpTask(
+        5,
+        MagicMock(),  # streaming_gen
+        MagicMock(),  # block_ref_counter
+        "child_op",
+        task_done_callback=task_done_callback,
+        lineage_task_id="child:0",
+    )
+    tracker = MagicMock()
+    tracker.task_input_dependencies.return_value = deps
+    tracker.register_task_failed.return_value = ([], "plan_a")
+    state = MagicMock()
+    state.op = consumer
+    topology = {consumer: state, producer: MagicMock()}
+    return deps, inputs, consumer, producer, task, tracker, state, topology, calls
+
+
+def test_lost_input_reuses_claimed_survivors(monkeypatch):
+    """Input 1 is lost; the consumer keeps input 0 only. The plan owes inputs 1
+    and 2, and the kept input is withheld for the re-run after the abort."""
+    (
+        deps,
+        inputs,
+        consumer,
+        producer,
+        task,
+        tracker,
+        state,
+        topology,
+        calls,
+    ) = _reuse_setup(monkeypatch, lost={1}, claim={0})
+
+    _reconstruct_lost_object(topology, tracker, state, task, _lost_error())
+
+    kwargs = tracker.register_task_failed.call_args.kwargs
+    assert kwargs["reused_inputs"] == frozenset({deps[0]})
+    consumer.running_task_input.assert_called_once_with(5)
+    claim = consumer.claim_surviving_inputs.call_args.kwargs
+    assert claim["task_index"] == 5 and claim["producer_op"] is producer
+    assert [s.dependency for s in claim["survivors"]] == [deps[0], deps[2]]
+    # The claim is committed before the abort releases the task's inputs.
+    assert calls == ["commit", "abort"]
+    seeded = producer.seed_reused_inputs.call_args.kwargs
+    assert seeded["reconstruction_plan_id"] == "plan_a"
+    assert seeded["failed_lineage_task_id"] == "child:0"
+    assert list(seeded["reused"]) == [deps[0]]
+    assert seeded["reused"][deps[0]].block_refs == [inputs.blocks[0].ref]
+
+
+@pytest.mark.parametrize("how", ["only_secondary_copy", "named_by_error"])
+def test_input_lost_despite_a_live_copy(monkeypatch, how):
+    """A block whose primary copy is gone, or that the task failed to read, is
+    lost even if a copy survives: its owner has marked it failed."""
+    deps, inputs, consumer, _, task, tracker, state, topology, _ = _reuse_setup(
+        monkeypatch,
+        lost=set(),
+        claim={0},
+        secondary={1} if how == "only_secondary_copy" else set(),
+    )
+    error = (
+        ObjectLostError(cast(Any, inputs.blocks[1].ref).hex(), None, "injected by test")
+        if how == "named_by_error"
+        else _lost_error()
+    )
+
+    _reconstruct_lost_object(topology, tracker, state, task, error)
+
+    survivors = consumer.claim_surviving_inputs.call_args.kwargs["survivors"]
+    assert [s.dependency for s in survivors] == [deps[0], deps[2]]
+    assert tracker.register_task_failed.call_args.kwargs["reused_inputs"] == (
+        frozenset({deps[0]})
+    )
+
+
+@pytest.mark.parametrize("case", ["no_claim", "nothing_lost", "flag_off"])
+def test_reconstructs_every_input_without_reuse(monkeypatch, case):
+    """Nothing is reused when the consumer claims no survivor, when no input is
+    lost (the task's own actor died), or when the flag is off."""
+    from ray.data._internal.execution import execution_flags
+
+    _, _, consumer, producer, task, tracker, state, topology, calls = _reuse_setup(
+        monkeypatch,
+        lost=set() if case == "nothing_lost" else {1},
+        claim=set() if case == "no_claim" else {0},
+    )
+    if case == "flag_off":
+        monkeypatch.setattr(execution_flags, "FT_REUSE_SURVIVING_INPUTS", False)
+
+    _reconstruct_lost_object(topology, tracker, state, task, _lost_error())
+
+    assert tracker.register_task_failed.call_args.kwargs["reused_inputs"] == (
+        frozenset()
+    )
+    if case == "no_claim":
+        consumer.drop_claimed_inputs.assert_called_once_with(5)
+    else:
+        consumer.claim_surviving_inputs.assert_not_called()
+    consumer.commit_claimed_inputs.assert_not_called()
+    producer.seed_reused_inputs.assert_not_called()
+    assert calls == ["abort"]
+
+
+def test_reuse_claim_dropped_when_reconstruction_cannot_start(monkeypatch):
+    _, _, consumer, _, task, tracker, state, topology, _ = _reuse_setup(
+        monkeypatch, lost={1}, claim={0}
+    )
+    tracker.register_task_failed.side_effect = ValueError("broken lineage")
+
+    with pytest.raises(LineageReconstructionError):
+        _reconstruct_lost_object(topology, tracker, state, task, _lost_error())
+
+    consumer.drop_claimed_inputs.assert_called_once_with(5)
+    consumer.commit_claimed_inputs.assert_not_called()
 
 
 if __name__ == "__main__":
