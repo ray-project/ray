@@ -735,7 +735,8 @@ def _plan_gpu_shuffle_aggregate(
         key_columns, aggregation_fns, input_schema=input_schema
     )
     if isinstance(aggregation_plan, str):
-        # Fall back to CPU hash aggregate if GPU aggregation plan is not supported.
+        # Fall back to the CPU SHUFFLE_V2 hash aggregate (disk-based per
+        # ``use_disk_based_hash_shuffle``) if the GPU plan is not supported.
         fallback_reason = aggregation_plan
         if any(isinstance(agg, GPUAggregateFn) for agg in aggregation_fns):
             raise ValueError(
@@ -745,13 +746,15 @@ def _plan_gpu_shuffle_aggregate(
             )
         logger.warning(
             "GPU aggregation plan is not supported for key=%s, aggs=%s: %s; "
-            "falling back to CPU hash aggregate.",
+            "falling back to CPU SHUFFLE_V2 hash aggregate.",
             logical_op.key,
             logical_op.aggs,
             fallback_reason,
         )
 
-        return _plan_hash_shuffle_aggregate(data_context, logical_op, input_physical_op)
+        return _plan_hash_shuffle_aggregate_v2(
+            data_context, logical_op, input_physical_op
+        )
 
     return GPUHashAggregateOperator(
         data_context,
@@ -783,8 +786,11 @@ def plan_all_to_all_op(
     elif isinstance(op, RandomShuffle):
         # Only the disk transport gets a v2 random shuffle; the object-store
         # transport is being retired, so it keeps the legacy all-to-all op.
+        # GPU_SHUFFLE has GPU ops only for keyed repartition and aggregate, so
+        # every other shuffle below plans on SHUFFLE_V2.
         if (
-            data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2
+            data_context.shuffle_strategy
+            in (ShuffleStrategy.SHUFFLE_V2, ShuffleStrategy.GPU_SHUFFLE)
             and data_context.use_disk_based_hash_shuffle
         ):
             return _plan_random_shuffle_v2(data_context, op, input_physical_dag)
@@ -822,7 +828,10 @@ def plan_all_to_all_op(
                     f"(got {data_context.shuffle_strategy})"
                 )
 
-        elif op.shuffle and data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:
+        elif op.shuffle and data_context.shuffle_strategy in (
+            ShuffleStrategy.SHUFFLE_V2,
+            ShuffleStrategy.GPU_SHUFFLE,
+        ):
             return _plan_shuffle_repartition_v2(data_context, op, input_physical_dag)
         elif op.shuffle:
             debug_limit_shuffle_execution_to_num_blocks = data_context.get_config(
@@ -839,16 +848,22 @@ def plan_all_to_all_op(
         )
 
     elif isinstance(op, TopN):
-        if data_context.shuffle_strategy != ShuffleStrategy.SHUFFLE_V2:
+        if data_context.shuffle_strategy not in (
+            ShuffleStrategy.SHUFFLE_V2,
+            ShuffleStrategy.GPU_SHUFFLE,
+        ):
             raise ValueError(
                 "TopN is only supported with "
-                "`DataContext.shuffle_strategy=SHUFFLE_V2` "
+                "`DataContext.shuffle_strategy=SHUFFLE_V2` or `GPU_SHUFFLE` "
                 f"(got {data_context.shuffle_strategy})."
             )
         return plan_top_n_op(op, data_context, input_physical_dag)
 
     elif isinstance(op, Sort):
-        if data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:
+        if data_context.shuffle_strategy in (
+            ShuffleStrategy.SHUFFLE_V2,
+            ShuffleStrategy.GPU_SHUFFLE,
+        ):
             return _plan_sort_v2(data_context, op, input_physical_dag)
         debug_limit_shuffle_execution_to_num_blocks = data_context.get_config(
             "debug_limit_shuffle_execution_to_num_blocks", None
