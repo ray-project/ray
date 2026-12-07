@@ -1067,8 +1067,9 @@ def test_streaming_split_materialize_reports_to_executor(
     assert shard._iter_stats.iter_prefetched_bytes == materialized.size_bytes()
 
     # Reading the materialized dataset must preserve the shard's progress.
+    rows_before = shard._iter_stats.iter_rows_total
     assert len(materialized.take_all()) == 200
-    assert shard._iter_stats.iter_rows_total == 200
+    assert shard._iter_stats.iter_rows_total == rows_before
     assert shard._iter_stats.iter_prefetched_bytes == materialized.size_bytes()
 
     materialized_again = shard.materialize()

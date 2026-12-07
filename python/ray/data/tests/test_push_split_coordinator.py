@@ -195,6 +195,8 @@ def test_teardown_failure_fails_epoch_for_all_splits(ray_start_regular_shared):
 
 def test_request_rows_only_updates_current_epoch(ray_start_regular_shared):
     coordinator, start = _make_coordinator()
+    _get(coordinator.request_rows.remote(0, -1, 999, 999, 999))
+    assert _get(coordinator.debug_state.remote()) == {}
     ray.get([start(i) for i in range(2)])
 
     _get(coordinator.request_rows.remote(0, 0, 400, 50, 500))
@@ -209,6 +211,7 @@ def test_request_rows_only_updates_current_epoch(ray_start_regular_shared):
 
     # A new epoch starts with fresh flow state.
     ray.get([start(i) for i in range(2)])
+    _get(coordinator.request_rows.remote(0, 0, 999, 999, 999))
     state = _get(coordinator.debug_state.remote())
     assert state["target_rows"] == {0: 0, 1: 0}
     assert state["rows_consumed"] == {0: 0, 1: 0}

@@ -229,7 +229,9 @@ class OutputBackpressureGuard:
             # Check the DAG root rather than the last eligible op because
             # consumers block in get_output_blocking on the root's OpState,
             # which may differ (e.g., OutputSplitter or LimitOperator).
-            return self._output_state.num_waiting_consumers > 0
+            output_op = terminal_operator_from_topology(self._topology)
+            output_op_state = self._topology[output_op]
+            return output_op_state.num_waiting_consumers > 0
 
         for downstream_op in downstream_eligible_ops:
             # To maintain liveness of the pipeline, we relax output backpressure
@@ -244,13 +246,6 @@ class OutputBackpressureGuard:
                 # In this case by relaxing output backpressure we allow upstream
                 # operator's task to complete sooner to free up resources.
                 if not self._can_submit_new_task(downstream_op):
-                    # The next stage already has input to drain. Let the idle
-                    # detector handle prolonged resource starvation.
-                    if (
-                        self._output_state.has_replicated_outputs
-                        and self._topology[op].output_queue
-                    ):
-                        continue
                     return True
 
                 # Case 2: Downstream operator
@@ -260,11 +255,7 @@ class OutputBackpressureGuard:
                 #
                 # In this case we relax output backpressure to produce at least
                 # 1 block for downstream operator.
-                elif downstream_op_state.total_enqueued_input_blocks() == 0 or (
-                    self._output_state.has_replicated_outputs
-                    and not downstream_op_state.has_pending_bundles()
-                ):
-                    # An idle batcher can hold partial input and need another block.
+                elif downstream_op_state.total_enqueued_input_blocks() == 0:
                     return True
 
         # As a last resort we check whether operator has been idling (ie not

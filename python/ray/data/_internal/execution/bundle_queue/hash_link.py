@@ -124,6 +124,8 @@ class HashLinkedQueue(QueueWithRemoval):
         self._bundle_to_nodes.clear()
         # Unlink neighboring nodes so block references are released immediately.
         while self._head is not None:
+            next_node = self._head.next
             self._head.prev = None
-            self._head = self._head.next
+            self._head.next = None
+            self._head = next_node
         self._tail = None

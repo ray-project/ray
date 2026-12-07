@@ -130,7 +130,9 @@ class StreamSplitDataIterator(DataIterator):
                         cur_epoch,
                         self._output_split_idx,
                         prefetched_bytes,
-                        self._iter_stats.iter_rows_total - initial_rows,
+                        self._iter_stats.iter_rows_total - initial_rows
+                        if for_batches
+                        else None,
                     )
                     yield RefBundle(
                         blocks=block_ref_and_md.blocks,

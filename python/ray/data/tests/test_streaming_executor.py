@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import List, Literal, Optional, Union
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pyarrow as pa
@@ -707,46 +707,25 @@ def test_split_consumer_backpressure_override(
     state.record_split_progress(0, consumed=8, delivered=16)
     assert not guard.should_unblock(producer)
 
-    # Either override can feed a different logical split's first training batch.
-    alloc = resource_manager.op_resource_allocator
-    alloc._op_budgets[producer] = ExecutionResources(cpu=1, object_store_memory=0)
-    topo[source].add_output(make_ref_bundle(0))
+    # A waiting rank can still need another block to complete its first batch.
     state._waiting_output_splits = {2, 3}
-    with patch.object(
-        type(producer.metrics),
-        "obj_store_mem_max_pending_output_per_task",
-        new_callable=PropertyMock,
-        return_value=1,
-    ):
-
-        def check_overrides(expected):
-            assert guard.should_unblock(producer) is expected
-            assert alloc.can_submit_new_task(producer) is expected
-
-        state.record_split_progress(1, consumed=0, delivered=8)
-        check_overrides(True)
-        # An exact reader can drain its queue without another task to fill a batch.
-        splitter.batch_readers = {0, 2, 3}
-        check_overrides(False)
-        splitter.batch_readers.add(1)
-        check_overrides(True)
-        # The next read task still needs its CPU, even if its per-op share is zero.
-        with patch.object(
-            resource_manager, "get_global_usage", return_value=ExecutionResources(cpu=2)
-        ):
-            assert not alloc.can_submit_new_task(producer)
-        # Once the applications have consumed more rows than slot 1 received,
-        # a different rank's ongoing requests must not feed the paused replica.
-        for slot in (2, 3):
-            state.record_split_progress(slot, consumed=16, delivered=24)
-        check_overrides(False)
-        state.discard_output_split(1)
-        state.add_output(delivery)
-        check_overrides(True)
-        for slot in (2, 3):
-            state.discard_output_split(slot)
-        check_overrides(False)
-        assert state.op.metrics.num_external_outqueue_bytes == 0
+    state.record_split_progress(1, consumed=0, delivered=8)
+    assert guard.should_unblock(producer)
+    # An exact reader can drain its queue without another block.
+    splitter.batch_readers = {0, 2, 3}
+    assert not guard.should_unblock(producer)
+    splitter.batch_readers.add(1)
+    assert guard.should_unblock(producer)
+    for slot in (2, 3):
+        state.record_split_progress(slot, consumed=16, delivered=24)
+    assert not guard.should_unblock(producer)
+    state.discard_output_split(1)
+    state.add_output(delivery)
+    assert guard.should_unblock(producer)
+    for slot in (2, 3):
+        state.discard_output_split(slot)
+    assert not guard.should_unblock(producer)
+    assert state.op.metrics.num_external_outqueue_bytes == 0
 
 
 class _OutputBudgetPolicy:

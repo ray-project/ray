@@ -131,6 +131,8 @@ class BatchIterator:
             This only takes effect in the case that the format/collate threadpool
             has more than one thread and the output batches have non-deterministic
             order.
+        prefetch_ready_batches: Buffer formatted batches asynchronously so a
+            replicated reader can reach its collective as soon as a batch is ready.
     """
 
     UPDATE_METRICS_INTERVAL_S: float = 5.0
@@ -152,6 +154,7 @@ class BatchIterator:
         prefetch_batches: int = 1,
         prefetch_bytes_callback: Optional[Callable[[int], None]] = None,
         preserve_order: bool = False,
+        prefetch_ready_batches: bool = False,
     ):
         self._ref_bundles = ref_bundles
         self._stats = stats
@@ -164,13 +167,18 @@ class BatchIterator:
         self._shuffle_buffer_min_size = shuffle_buffer_min_size
         self._shuffle_seed = shuffle_seed
         self._ensure_copy = ensure_copy
-        self._prefetch_batches = prefetch_batches
+        self._ref_prefetch_batches = 0 if prefetch_ready_batches else prefetch_batches
+        self._format_buffer_size = (
+            prefetch_batches
+            if prefetch_ready_batches
+            else min(DEFAULT_FORMAT_THREADPOOL_NUM_WORKERS, prefetch_batches)
+        )
         self._prefetch_bytes_callback = prefetch_bytes_callback
         self._preserve_order = preserve_order
 
         self._prefetcher: BlockPrefetcher
-        if prefetch_batches <= 0:
-            # Nothing is prefetched, so don't start a prefetcher thread.
+        if self._ref_prefetch_batches <= 0:
+            # No block references to prefetch.
             self._prefetcher = DisabledBlockPrefetcher()
         elif (
             DataContext.get_current().actor_prefetcher_enabled
@@ -192,7 +200,7 @@ class BatchIterator:
         return prefetch_batches_locally(
             ref_bundles=ref_bundles,
             prefetcher=self._prefetcher,
-            num_batches_to_prefetch=self._prefetch_batches,
+            num_batches_to_prefetch=self._ref_prefetch_batches,
             batch_size=self._batch_size,
             stats=self._stats,
         )
@@ -214,15 +222,12 @@ class BatchIterator:
         )
 
     def _format_batches(self, batches: Iterator[Batch]) -> Iterator[Batch]:
-        num_threadpool_workers = min(
-            DEFAULT_FORMAT_THREADPOOL_NUM_WORKERS, self._prefetch_batches
-        )
         return _format_in_threadpool(
             batch_iter=batches,
             stats=self._stats,
             batch_format=self._batch_format,
             collate_fn=self._collate_fn,
-            num_threadpool_workers=num_threadpool_workers,
+            buffer_size=self._format_buffer_size,
             ensure_copy=self._ensure_copy,
         )
 
@@ -410,7 +415,7 @@ def _format_in_threadpool(
     stats: DatasetStats,
     batch_format: Optional[str],
     collate_fn: Optional[Callable[[DataBatch], Any]],
-    num_threadpool_workers: int,
+    buffer_size: int,
     ensure_copy: bool = False,
 ) -> Iterator[Batch]:
     """Executes the batching, formatting, and collation logic in a threadpool.
@@ -425,7 +430,7 @@ def _format_in_threadpool(
             ``pyarrow.Table``, or None to use entire blocks
             as batches.
         collate_fn: A function to apply to each data batch before returning it.
-        num_threadpool_workers: The number of threads to use in the threadpool.
+        buffer_size: Maximum number of batches in flight in the formatting pool.
         ensure_copy: Whether batches are always copied from the underlying base
             blocks (not zero-copy views).
 
@@ -449,14 +454,15 @@ def _format_in_threadpool(
 
         return formatted_batch_iter
 
-    if num_threadpool_workers > 0:
+    num_workers = min(DEFAULT_FORMAT_THREADPOOL_NUM_WORKERS, buffer_size)
+    if num_workers > 0:
         # Output order is non-deterministic across workers and is restored
         # downstream by `restore_original_order`.
         collated_iter = iter_threaded(
             base_iterator=batch_iter,
             fn=threadpool_computations_format_collate,
-            num_workers=num_threadpool_workers,
-            output_buffer_size=num_threadpool_workers,
+            num_workers=num_workers,
+            output_buffer_size=buffer_size,
         )
     else:
         collated_iter = threadpool_computations_format_collate(batch_iter)

@@ -279,6 +279,7 @@ class DataIterator(abc.ABC):
 
         return BatchIterator(
             ref_bundles_iter,
+            prefetch_ready_batches=self._preserve_batch_order,
             prefetch_bytes_callback=prefetch_bytes_callback,
             **kwargs,
         )
@@ -1374,7 +1375,6 @@ class DataIterator(abc.ABC):
         ref_bundles = []
         for ref_bundle in ref_bundles_iter:
             stats.iter_prefetched_bytes += ref_bundle.size_bytes()
-            stats.iter_rows_total += ref_bundle.num_rows() or 0
             ref_bundles.append(ref_bundle)
         context = self.get_context()
         logical_plan = LogicalPlan(

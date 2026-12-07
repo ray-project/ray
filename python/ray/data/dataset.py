@@ -2816,22 +2816,12 @@ class Dataset:
 
             Consume data from iterators in parallel.
 
-            >>> @ray.remote(num_cpus=0)
+            >>> @ray.remote
             ... def consume(it):
             ...     for batch in it.iter_batches():
             ...         pass
             >>> ray.get([consume.remote(it1), consume.remote(it2)])
             [None, None]
-
-            Give two tensor-parallel ranks in each data-parallel group the
-            same input. Consecutive iterators read the same split.
-
-            >>> group0_rank0, group0_rank1, group1_rank0, group1_rank1 = (
-            ...     ds.streaming_split(2, consumers_per_split=2)
-            ... )
-            >>> ray.get([consume.remote(it) for it in
-            ...          (group0_rank0, group0_rank1, group1_rank0, group1_rank1)])
-            [None, None, None, None]
 
             You can loop over the iterators multiple times (multiple epochs).
 
@@ -2853,12 +2843,11 @@ class Dataset:
             n: Number of disjoint data splits.
             consumers_per_split: Number of independent iterators receiving the same
                 blocks from each split. Assign each iterator to one consumer per epoch.
-                Replicas preserve batch order after parallel formatting. Use the same
-                batch size and shuffle seed for matching batches across replicas.
-                All readers must start each epoch. A reader that dies before closing
-                its iterator can stall the others. Restart the group with a fresh split
-                if a reader is lost. Values greater than one are experimental and
-                require the default Ray Data execution backend.
+                Replicas preserve batch order after parallel formatting. Use matching
+                batch and local shuffle settings, including the shuffle seed, for
+                matching batches. Restart the group with a fresh split if a reader
+                is lost. Values greater than one are experimental and require the
+                default Ray Data execution backend.
             equal: If ``True``, each output iterator sees an exactly equal number
                 of rows, dropping data if necessary. If ``False``, some iterators may
                 see slightly more or less rows than others, but no data is dropped.

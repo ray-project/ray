@@ -129,10 +129,8 @@ class _SplitFlow:
 
     def __init__(
         self,
-        epoch_id: int = -1,
         record_progress: Optional[Callable[[int, int], None]] = None,
     ):
-        self.epoch_id = epoch_id
         self._record_progress = record_progress
         self.cond = threading.Condition()
         self.target_rows = 0
@@ -283,7 +281,7 @@ class PushSplitCoordinator:
 
         # Recreated every epoch, so a stale report can only land on the
         # previous epoch's discarded state.
-        self._flows: Dict[int, _SplitFlow] = {i: _SplitFlow() for i in range(n)}
+        self._flows: Dict[int, _SplitFlow] = {}
         # Serializes compute-and-report of external consumer bytes, so a
         # stale total can't overwrite a newer one.
         self._pacing_lock = threading.Lock()
@@ -337,17 +335,19 @@ class PushSplitCoordinator:
         downstream capacity, never less.
         """
         start_time = time.perf_counter()
-        if self._shutdown_error is not None:
-            # The initial window can arrive after shutdown, once the receiver
-            # is ready to accept messages for this epoch.
-            consumer, key = self._consumers[split_idx]
-            consumer._push_split_deliver_error.remote(
-                key, epoch_id, _ExecutorError(RuntimeError(self._shutdown_error))
-            )
-            return
-        flow = self._flows[split_idx]
-        if flow.epoch_id == epoch_id:
-            flow.report(target_rows, consumed_rows, consumed_bytes, rows_yielded)
+        with self._lock:
+            flow = self._flows.get(split_idx)
+            if epoch_id != self._cur_epoch or flow is None:
+                return
+            if self._shutdown_error is not None:
+                # The initial window can arrive after shutdown, once the
+                # receiver is ready to accept messages for this epoch.
+                consumer, key = self._consumers[split_idx]
+                consumer._push_split_deliver_error.remote(
+                    key, epoch_id, _ExecutorError(RuntimeError(self._shutdown_error))
+                )
+                return
+        flow.report(target_rows, consumed_rows, consumed_bytes, rows_yielded)
         self._coordinator_overhead_s += time.perf_counter() - start_time
 
     def notify_split_finished(self, epoch_id: int, split_idx: int) -> None:
@@ -361,7 +361,7 @@ class PushSplitCoordinator:
         self._finish_split(epoch_id, split_idx)
 
     def debug_state(self) -> Dict[str, Dict[int, Any]]:
-        """Snapshot of per-split flow-control state, for debugging/tests."""
+        """Snapshot of per-split flows, empty until an epoch starts."""
         state: Dict[str, Dict[int, Any]] = collections.defaultdict(dict)
         for i, flow in self._flows.items():
             state["target_rows"][i] = flow.target_rows
@@ -561,7 +561,6 @@ class PushSplitCoordinator:
                     )
                     self._flows = {
                         i: _SplitFlow(
-                            self._cur_epoch,
                             partial(self._current_executor.record_split_progress, i)
                             if self._consumers_per_split > 1
                             else None,
@@ -587,6 +586,7 @@ class PushSplitCoordinator:
 
     def _reset_state(self) -> None:
         self._consumers, self._next_consumers = self._next_consumers, {}
+        self._flows = {}
         self._finished_splits.clear()
         self._gen_epoch_error = None
 
@@ -692,10 +692,10 @@ class PushSplitCoordinator:
             # after its own start_epoch call has helped release the barrier
             # into epoch e + 1. The barrier already tore epoch e down, so
             # there is nothing left to finish.
-            if epoch_id != self._cur_epoch:
+            flow = self._flows.get(split_idx)
+            if epoch_id != self._cur_epoch or flow is None:
                 return
             self._finished_splits.add(split_idx)
-            flow = self._flows[split_idx]
             logger.debug(
                 f"Split {split_idx} epoch {epoch_id} finished; sent "
                 f"{flow.rows_pushed} rows, {flow.rows_consumed} consumed."
@@ -723,20 +723,21 @@ class PushSplitCoordinator:
         The row window only gates what's sent. Without this feed, a fast
         producer runs the whole epoch ahead of slow consumers and spills.
         """
-        executor = self._current_executor
-        if executor is None:
+        with self._lock:
+            executor, flows = self._current_executor, self._flows
+        if executor is None or not flows:
             return
         with self._pacing_lock:
             k = self._consumers_per_split
             if k == 1:
-                total = sum(flow.in_flight_bytes() for flow in self._flows.values())
+                total = sum(flow.in_flight_bytes() for flow in flows.values())
             else:
                 # Replicas of a shard receive the same ordered byte stream.
                 total = 0
                 for first in range(0, self._n, k):
                     windows = []
                     for slot in range(first, first + k):
-                        flow = self._flows[slot]
+                        flow = flows[slot]
                         with flow.cond:
                             windows.append((flow.bytes_consumed, flow.bytes_pushed))
                     total += byte_ranges_size(windows)
