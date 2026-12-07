@@ -121,13 +121,14 @@ def _get(ref: Any) -> Any:
     return ray.get(ref)
 
 
-def _make_coordinator(num_rows: int = 100, n: int = 2):
+def _make_coordinator(num_rows: int = 100, n: int = 2, *, consumers_per_split: int = 1):
     split_dataset = create_streaming_split_dataset(
-        ray.data.range(num_rows), n, equal=True
+        ray.data.range(num_rows), n, equal=True, consumers_per_split=consumers_per_split
     )
+    num_readers = n * consumers_per_split
     # pyrefly: ignore[missing-attribute]  # @ray.remote hides ActorClass.options
-    coordinator = PushSplitCoordinator.options(max_concurrency=n + 2).remote(
-        split_dataset, n
+    coordinator = PushSplitCoordinator.options(max_concurrency=num_readers + 2).remote(
+        split_dataset, num_readers
     )
     # pyrefly: ignore[missing-attribute]  # @ray.remote adds ActorClass.remote
     receiver = _Receiver.remote()
@@ -215,6 +216,15 @@ def test_request_rows_only_updates_current_epoch(ray_start_regular_shared):
     state = _get(coordinator.debug_state.remote())
     assert state["target_rows"] == {0: 0, 1: 0}
     assert state["rows_consumed"] == {0: 0, 1: 0}
+
+
+def test_shutdown_executor_before_first_replicated_epoch(ray_start_regular_shared):
+    coordinator, start = _make_coordinator(n=1, consumers_per_split=2)
+    _get(coordinator.shutdown_executor.remote())
+    with pytest.raises(
+        RuntimeError, match="Owner closed the replicated streaming split"
+    ):
+        _get(start(0))
 
 
 def test_shutdown_executor_stops_pushers(ray_start_regular_shared):

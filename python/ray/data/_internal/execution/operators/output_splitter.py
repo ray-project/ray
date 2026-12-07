@@ -390,12 +390,14 @@ class OutputSplitter(InternalQueueOperatorMixin, PhysicalOperator):
         # materialize(), need the original references and per-block schemas.
         batch_bundle = bundle
         if self.batch_readers and any(b.metadata.num_rows == 0 for b in bundle.blocks):
+            slices = bundle.slices
+            assert slices is not None  # RefBundle normalizes full-block slices.
             keep = [i for i, b in enumerate(bundle.blocks) if b.metadata.num_rows != 0]
             batch_bundle = (
                 replace(
                     bundle,
                     blocks=tuple(bundle.blocks[i] for i in keep),
-                    slices=tuple(bundle.slices[i] for i in keep),
+                    slices=tuple(slices[i] for i in keep),
                     _cached_object_meta=None,
                     _cached_preferred_locations=None,
                 )

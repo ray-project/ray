@@ -456,19 +456,22 @@ class OpState:
 
     def has_replica_demand(self) -> bool:
         """Whether a budget override can feed a waiting replicated reader."""
+        splitter = self.op
+        assert isinstance(splitter, OutputSplitter)
         with self._output_lock:
             waiting = self._waiting_output_splits - self._finished_output_splits
             if not waiting:
                 return False
             queued = {
                 i
-                for i in range(self.op.num_output_splits())
+                for i in range(splitter.num_output_splits())
                 if i not in self._finished_output_splits
                 and self.output_queue.has_next(i)
             }
             if not queued:
                 return True
-            if self.op.batch_readers is not None and queued - self.op.batch_readers:
+            batch_readers = splitter.batch_readers
+            if batch_readers is not None and queued - batch_readers:
                 # Exact block consumers can drain queued input without filling a
                 # batch. A stalled materializer must not accumulate empty blocks.
                 return False
@@ -665,7 +668,7 @@ class OpState:
                 if self._exception is not None:
                     raise self._exception
                 if output_split_idx in self._finished_output_splits:
-                    raise OutputSplitFinished
+                    raise OutputSplitFinished()
                 if self._finished and not self.output_queue.has_next(output_split_idx):
                     raise StopIteration()
                 ref = self.output_queue.pop(output_split_idx)

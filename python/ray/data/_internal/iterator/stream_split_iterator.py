@@ -426,7 +426,9 @@ class SplitCoordinator:
             output_iterator = self._output_iterator
             num_rows_dispatched = self._num_rows_dispatched[output_split_idx]
             if self._consumers_per_split > 1:
-                self._current_executor.record_split_progress(
+                executor = self._current_executor
+                assert executor is not None, "start_epoch() must create the executor"
+                executor.record_split_progress(
                     output_split_idx,
                     num_rows_dispatched if rows_consumed is None else rows_consumed,
                     num_rows_dispatched,
