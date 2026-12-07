@@ -772,6 +772,12 @@ RAY_SERVE_ENABLE_DIRECT_INGRESS = (
 # Feature flag to use HAProxy.
 RAY_SERVE_ENABLE_HA_PROXY = os.environ.get("RAY_SERVE_ENABLE_HA_PROXY", "0") == "1"
 
+# Set to "0" in the application build process to skip automatic router
+# attachment for multiplexed ingress deployments under HAProxy.
+RAY_SERVE_ENABLE_MULTIPLEXED_INGRESS_REQUEST_ROUTER = get_env_bool(
+    "RAY_SERVE_ENABLE_MULTIPLEXED_INGRESS_REQUEST_ROUTER", "1"
+)
+
 # Ingress request router replicas pinned to each proxy node.
 RAY_SERVE_INGRESS_ROUTER_REPLICAS_PER_NODE = get_env_int_positive(
     "RAY_SERVE_INGRESS_ROUTER_REPLICAS_PER_NODE", 1
