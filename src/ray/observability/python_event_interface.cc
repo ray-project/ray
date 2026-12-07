@@ -14,6 +14,8 @@
 
 #include "ray/observability/python_event_interface.h"
 
+#include <boost/asio/ip/host_name.hpp>
+
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "google/protobuf/descriptor.h"
@@ -24,6 +26,7 @@
 #include "ray/common/id.h"
 #include "ray/observability/metrics.h"
 #include "ray/util/logging.h"
+#include "ray/util/process_utils.h"
 
 namespace ray {
 namespace observability {
@@ -48,7 +51,17 @@ PythonRayEvent::PythonRayEvent(rpc::events::RayEvent::SourceType source_type,
       nested_event_field_number_(nested_event_field_number),
       event_id_(event_id),
       event_timestamp_(timestamp_ns == 0 ? absl::Now()
-                                         : absl::FromUnixNanos(timestamp_ns)) {}
+                                         : absl::FromUnixNanos(timestamp_ns)),
+      source_pid_(GetPID()) {
+  // Capture the source process metadata at creation, like the timestamp, so the
+  // values describe the process that created the event and stay the same if the
+  // event is serialized more than once.
+  boost::system::error_code ec;
+  std::string hostname = boost::asio::ip::host_name(ec);
+  if (!ec) {
+    source_hostname_ = std::move(hostname);
+  }
+}
 
 std::string PythonRayEvent::GetEntityId() const { return entity_id_; }
 
@@ -70,6 +83,9 @@ StatusSetOr<rpc::events::RayEvent, StatusT::Invalid> PythonRayEvent::Serialize()
   event.set_session_name(session_name_);
   event.mutable_timestamp()->CopyFrom(AbslTimeNanosToProtoTimestamp(
       absl::ToInt64Nanoseconds(event_timestamp_ - absl::UnixEpoch())));
+
+  event.set_source_hostname(source_hostname_);
+  event.set_source_pid(source_pid_);
 
   // Use protobuf reflection to set the nested event message by field number.
   // this way, adding new Python event types will not require C++ changes.
