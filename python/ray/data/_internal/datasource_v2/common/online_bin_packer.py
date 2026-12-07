@@ -344,7 +344,8 @@ def _group_disjoint_runs(runs: List[FileChunk]) -> List[List[FileChunk]]:
 
 
 def _merge_runs_by_stub(disjoint_runs: List[FileChunk]) -> Iterator[FileChunk]:
-    """Merge a copy's runs into at most one stubbed run and one run to read.
+    """Merge a copy's runs into at most one stubbed run and one run to read,
+    keeping each unit's ``fully_matched``.
 
     The reader answers the stubbed run without reading it, so row order does
     not matter.
@@ -353,13 +354,19 @@ def _merge_runs_by_stub(disjoint_runs: List[FileChunk]) -> Iterator[FileChunk]:
     to_read = [run for run in disjoint_runs if run.needs_read]
     for span in (stubbed, to_read):
         if span:
+            matched_by_unit = {
+                unit: run.fully_matched for run in span for unit in run.unit_ids
+            }
+            unit_ids = tuple(sorted(matched_by_unit))
+            flags = tuple(matched_by_unit[unit] for unit in unit_ids)
             yield FileChunk(
-                unit_ids=tuple(sorted(i for run in span for i in run.unit_ids)),
+                unit_ids=unit_ids,
                 num_rows=sum(run.num_rows for run in span),
                 size_bytes=sum(run.size_bytes for run in span),
                 peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes(span),
-                fully_matched=all(run.fully_matched for run in span),
+                fully_matched=all(flags),
                 matched_rows=sum_matched_rows(span),
+                unit_fully_matched=flags if len(set(flags)) > 1 else (),
             )
 
 

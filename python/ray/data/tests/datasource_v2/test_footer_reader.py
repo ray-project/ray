@@ -408,20 +408,18 @@ class TestReadAndChunk:
         assert by_idx[2] is True
         assert by_idx[3] is True
 
-    def test_stub_fully_matched_zeroes_only_matched_runs(self, four_row_groups):
+    def test_stub_columns_zeroes_only_matched_runs(self, four_row_groups):
         path, size = four_row_groups
 
-        def runs(stub_fully_matched):
-            reader = _reader(
-                filter_expr=col("id") >= 30, stub_fully_matched=stub_fully_matched
-            )
+        def runs(stub_columns):
+            reader = _reader(filter_expr=col("id") >= 30, stub_columns=stub_columns)
             chunked = reader._read_and_chunk(FileInfo(path, size))
             return {
                 rg.unit_ids[0]: (rg.size_bytes, rg.peak_decoded_memory_bytes)
                 for rg in chunked.row_groups
             }
 
-        read, stubbed = runs(False), runs(True)
+        read, stubbed = runs(None), runs(frozenset())
         # Row group 1 is partial, so it keeps its sizes; 2 and 3 cost nothing.
         assert (0, 0) not in read.values()
         assert stubbed == {1: read[1], 2: (0, 0), 3: (0, 0)}

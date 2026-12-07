@@ -4,8 +4,9 @@ The rule matches an ``Aggregate`` with no group key whose aggregates are all
 ``Min`` or ``Max``, directly over a ``ReadFiles``, and pushes their columns to
 the scanner through ``SupportsMinMaxPushdown``. The plan keeps its shape: the
 reader replaces each piece of a file whose statistics give the columns' min,
-max and nulls with a few stand-in rows, and reads the rest. The ``Aggregate`` is
-unchanged, so null handling, empty input, aliases and the result type are
+max and nulls with a few stand-in rows, and reads the rest. Under a pushed
+filter, only pieces whose every row passes it are replaced. The ``Aggregate``
+is unchanged, so null handling, empty input, aliases and the result type are
 those of a full read::
 
     Aggregate(Max("x"))                Aggregate(Max("x"))
