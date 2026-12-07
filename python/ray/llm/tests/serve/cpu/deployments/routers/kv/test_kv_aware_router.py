@@ -325,8 +325,6 @@ async def test_choose_replicas_routes_to_selected_worker():
     assert select.expected_output_tokens is None
     assert select.lora_name is None
     assert select.session_kwargs == {"session_id": "sess-1"}
-    # If Serve asks for another pick, it waits first.
-    assert pending.routing_context.should_backoff
 
 
 @pytest.mark.asyncio

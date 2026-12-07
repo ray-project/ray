@@ -34,7 +34,7 @@ def _new_prompt():
 
 
 @pytest.mark.requires_4GPU
-class TestPDKvRouting:
+class TestPDKVRouting:
     @pytest.fixture(scope="class")
     def model(self):
         model = deploy_pd_apps("serve_pd_kv_router.yaml")

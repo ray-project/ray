@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,6 +22,9 @@ from ray.llm._internal.serve.core.ingress.builder import (
 )
 from ray.llm._internal.serve.core.ingress.ingress import OpenAiIngress
 from ray.llm._internal.serve.core.server.llm_server import LLMServer
+from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    KV_TRANSFER_PARAMS_HEADER,
+)
 from ray.llm._internal.serve.serving_patterns.prefill_decode.builder import (
     PDServingArgs,
     build_pd_openai_app,
@@ -78,9 +83,9 @@ class _FakePrefillHandle:
         return self._method("completions")
 
 
-@pytest.mark.asyncio
-async def test_forwards_lora_id():
-    """Both P/D engines must resolve the adapter selected for the request."""
+def _decode_server() -> PDDecodeServer:
+    """A decode server with the default connector backend and a fake prefill
+    handle, without an engine."""
     from ray.llm._internal.serve.engines.vllm.kv_transfer.base import (
         DefaultConnectorBackend,
     )
@@ -93,6 +98,13 @@ async def test_forwards_lora_id():
         server._llm_config
     )
     server._prefill_handle = _FakePrefillHandle()
+    return server
+
+
+@pytest.mark.asyncio
+async def test_forwards_lora_id():
+    """Both P/D engines must resolve the adapter selected for the request."""
+    server = _decode_server()
 
     async def _fake_super_completions(self, req, raw_info):
         return _aiter(["decode-chunk"])
@@ -116,6 +128,49 @@ async def test_forwards_lora_id():
     assert (
         server._prefill_handle.calls[0]["multiplexed_model_id"] == multiplexed_model_id
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pd_router_target, header, client_params, decode_params, prefill_calls",
+    [
+        # The router ran prefill: decode with its params.
+        (True, {"remote_engine_id": "router"}, None, {"remote_engine_id": "router"}, 0),
+        # The router ran no prefill: serve the request here, ignoring the
+        # client's params.
+        (True, None, {"remote_host": "client"}, None, 0),
+        # No P/D router routes to this deployment: ignore the header and run
+        # prefill as usual.
+        (
+            False,
+            {"remote_engine_id": "client"},
+            None,
+            {"remote_engine_id": "prefill-1"},
+            1,
+        ),
+    ],
+)
+async def test_router_transfer_params_header(
+    pd_router_target, header, client_params, decode_params, prefill_calls
+):
+    server = _decode_server()
+    server._pd_router_target = pd_router_target
+    decoded = []
+
+    async def _fake_super_completions(self, req, raw_info):
+        decoded.append(req.kv_transfer_params)
+        return _aiter(["decode-chunk"])
+
+    request = CompletionRequest(model="test-model", prompt="hi")
+    request.kv_transfer_params = client_params
+    value = base64.b64encode(json.dumps(header).encode()).decode() if header else ""
+    raw_request_info = SimpleNamespace(headers={KV_TRANSFER_PARAMS_HEADER: value})
+    with patch.object(LLMServer, "completions", _fake_super_completions):
+        chunks = [c async for c in server._pd_handle_request(request, raw_request_info)]
+
+    assert chunks == ["decode-chunk"]
+    assert decoded == [decode_params]
+    assert len(server._prefill_handle.calls) == prefill_calls
 
 
 class TestPDServingArgs:
