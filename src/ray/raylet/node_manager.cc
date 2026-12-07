@@ -2467,12 +2467,11 @@ void NodeManager::HandleMovedActorCallArgs(const WorkerID &worker_id,
     // starts the record belongs to no pull; DisconnectClient erases it if the
     // worker dies first.
     //
-    // Known gaps of a record that no pull owns, left for a follow-up that ties
-    // these records to the task attempt: if the task never fetches its args
-    // (cancelled or failed first), the record stays until the worker exits, and a
-    // later plain pull of the object here is pinned as a move; and if another pull
-    // of the object is cancelled before the object arrives, CancelPull erases the
-    // record and the move doesn't happen.
+    // TODO(CORE-4991): a record that no pull owns has two known gaps. If the task
+    // never fetches its args (cancelled or failed before it runs), the record stays
+    // until the worker exits, and a later plain pull of the object here is pinned
+    // as a move. If another pull of the object is cancelled before the object
+    // arrives, CancelPull erases the record and the move doesn't happen.
     object_manager_.MarkMovePull(object_id, worker_id);
   }
 }
@@ -2580,8 +2579,8 @@ void NodeManager::HandleObjectLocal(const ObjectInfo &object_info) {
     // record, so a record written earlier would be lost. The worker's own fetch
     // of its args finds the object missing and pulls it again, and the record
     // makes that pull a move. Until then the record belongs to no pull;
-    // DisconnectClient erases it if the worker dies first. A worker that has
-    // already disconnected gets no record, since its sweep has already run.
+    // DisconnectClient erases it if the worker dies first. No record is written
+    // for a worker that is already dead, since it will never pull the object.
     object_manager_.MarkMovePull(object_id, *move_requester);
   }
   RAY_LOG(DEBUG).WithField(object_id).WithField(self_node_id_)
