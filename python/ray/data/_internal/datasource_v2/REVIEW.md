@@ -49,8 +49,9 @@ reader has to keep it.
   the `FileIndexer` so the file is never opened, not be re-evaluated per row
   in the reader.
 - **A read that needs no stored column still returns every row.** `count()`,
-  or selecting only `__path` or partition columns, must not prune the column
-  list down to nothing and yield zero rows or empty blocks.
+  or selecting only `path` (from `include_paths=True`) or partition columns,
+  must not prune the column list down to nothing and yield zero rows or empty
+  blocks.
 
 ## Listing, partitioning, and task sizing
 

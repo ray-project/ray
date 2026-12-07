@@ -22,5 +22,5 @@ partitioning/metadata helpers is Important.
   them. `_internal/datasource_v2/` is the current architecture;
   `_internal/datasource/` (v1) is deprecated and in maintenance mode, so new
   capability on this surface should be driven by v2's needs, not v1's.
-- Defaults stay safe: retry/recoverability defaults, `num_rows_per_write`,
+- Defaults stay safe: retry/recoverability defaults, `min_rows_per_write`,
   and filename providers must not change semantics for existing user code.
