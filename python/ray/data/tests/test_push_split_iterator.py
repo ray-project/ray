@@ -2,8 +2,8 @@
 
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, List, Optional
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -121,8 +121,6 @@ class _Consumer(PushSplitReceiverMixin):
         self._it = data_iterator
         self._thread: Optional[threading.Thread] = None
         self._result = None
-        # The ids of the rows read in the current epoch.
-        self._ids: List[int] = []
         # Fail the first block delivery with ObjectLostError, like a pushed
         # block lost before the delivery task could read it.
         self._lose_next_block = lose_first_block
@@ -142,21 +140,21 @@ class _Consumer(PushSplitReceiverMixin):
     ) -> None:
         assert self._thread is None or not self._thread.is_alive()
         self._result = None
-        self._ids = []
 
         def _run():
             try:
                 rows = 0
+                ids = []
                 for batch in self._it.iter_batches(
                     batch_size=batch_size, prefetch_batches=prefetch_batches
                 ):
                     rows += len(batch["id"])
-                    self._ids.extend(batch["id"].tolist())
+                    ids.extend(batch["id"].tolist())
                     if delay_s:
                         time.sleep(delay_s)
                     if max_rows is not None and rows >= max_rows:
                         break
-                self._result = {"rows": rows}
+                self._result = {"rows": rows, "ids": ids}
             except BaseException as e:  # noqa: BLE001 - surfaced via epoch_result
                 self._result = e
 
@@ -172,8 +170,9 @@ class _Consumer(PushSplitReceiverMixin):
             raise result
         return result
 
-    def ids(self) -> List[int]:
-        return list(self._ids)
+    def checkpointer_calls(self):
+        checkpointer = self._it._checkpointer
+        return checkpointer.events, checkpointer.recorded_ids
 
     def num_receivers(self) -> int:
         # Imported here so this reads the worker process's registry; a
@@ -300,12 +299,46 @@ def test_push_split_materialize_not_supported(ray_start_regular_shared):
         iterators[0].materialize()
 
 
-def test_push_split_checkpointing_not_supported(ray_start_regular_shared):
-    ds = ray.data.range(100)
-    iterators = streaming_split_push_based(ds, 1)
-    iterators[0]._enable_checkpointing(MagicMock())
-    with pytest.raises(NotImplementedError, match="checkpointing"):
-        next(iter(iterators[0].iter_batches(batch_size=10)))
+def test_push_split_checkpointing_records_yielded_row_ids(ray_start_regular_shared):
+    # Define the class in the test so cloudpickle sends it by value. The
+    # consumer actor can't import this test module.
+    class _RecordingCheckpointer:
+        """Stands in for ``RowIDBasedDataIteratorCheckpointer``. It records the
+        calls that ``CheckpointingBatchIterator`` makes, in the consumer actor."""
+
+        def __init__(self):
+            self._id_column = "id"
+            self._checkpoint_config = SimpleNamespace(generate_id_column=False)
+            self.events: List[str] = []
+            self.recorded_ids: List[int] = []
+
+        def start_epoch(self) -> None:
+            self.events.append("start_epoch")
+
+        def end_epoch(self) -> None:
+            self.events.append("end_epoch")
+
+        def record_yielded_batch(self, batch) -> None:
+            self.recorded_ids.extend(batch.metadata.row_ids.column("id").to_pylist())
+
+    ds = ray.data.range(1000, override_num_blocks=20)
+    iterators = streaming_split_push_based(ds, 2, equal=True)
+    for it in iterators:
+        it._enable_checkpointing(
+            _RecordingCheckpointer()  # pyrefly: ignore[bad-argument-type]
+        )
+    consumers = _make_consumers(iterators)
+
+    results = _run_epochs(consumers)
+
+    all_ids = []
+    for consumer, result in zip(consumers, results):
+        events, recorded_ids = ray.get(consumer.checkpointer_calls.remote())
+        assert events == ["start_epoch", "end_epoch"]
+        # Each split records exactly the row IDs it yielded, in order.
+        assert recorded_ids == result["ids"]
+        all_ids.extend(recorded_ids)
+    assert sorted(all_ids) == list(range(1000))
 
 
 def test_push_split_requires_actor_host(ray_start_regular_shared):
@@ -362,7 +395,8 @@ def test_push_split_dead_consumer_does_not_block_other_splits(
     wait_for_condition(dying_split_parked_with_rows_left)
     ray.kill(dying)
 
-    assert _wait_for_epoch_results([healthy], timeout_s=60) == [{"rows": 2000}]
+    (result,) = _wait_for_epoch_results([healthy], timeout_s=60)
+    assert result["rows"] == 2000
 
 
 @pytest.mark.parametrize(
@@ -408,9 +442,9 @@ def test_push_split_equal_reconstructs_lost_block_on_its_split(
         *_make_consumers(iterators[1:]),
     ]
 
-    assert _run_epochs(consumers) == [{"rows": 500}, {"rows": 500}]
-    ids = [ray.get(c.ids.remote()) for c in consumers]
-    assert sorted(ids[0] + ids[1]) == list(range(1000))
+    results = _run_epochs(consumers)
+    assert [r["rows"] for r in results] == [500, 500]
+    assert sorted(results[0]["ids"] + results[1]["ids"]) == list(range(1000))
 
 
 @pytest.mark.parametrize(

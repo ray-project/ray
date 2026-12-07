@@ -5,15 +5,15 @@ directly, like the MCAP reader. Line semantics match V1 ``TextDatasource``:
 ``str.splitlines()`` splits, and ``drop_empty_lines`` drops whitespace-only lines.
 """
 
-import io
 from functools import partial
-from typing import Any, Iterator, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
-from pyarrow.fs import FileSystem, HadoopFileSystem, LocalFileSystem
+from pyarrow.fs import FileSystem, LocalFileSystem
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.text_datasource import TEXT_COLUMN_NAME
+from ray.data._internal.datasource_v2.common.open_stream import open_file_stream
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     _evaluate_path_predicate,
 )
@@ -27,7 +27,7 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
-from ray.data._internal.util import infer_compression, iterate_with_retry
+from ray.data._internal.util import iterate_with_retry
 from ray.data.datasource.partitioning import (
     Partitioning,
     PathPartitionParser,
@@ -62,6 +62,7 @@ class TextReader(Reader[FileManifest]):
         partition_predicate: Optional[Expr] = None,
         synthesized_columns: Sequence[SynthesizedColumn] = (),
         schema: Optional[pa.Schema] = None,
+        open_stream_args: Optional[Dict[str, Any]] = None,
     ):
         """Initialize the reader.
 
@@ -78,6 +79,8 @@ class TextReader(Reader[FileManifest]):
             synthesized_columns: Columns appended to every table rather than
                 read, e.g. ``PathColumn`` for ``include_paths``.
             schema: Dataset schema, used to type partition columns.
+            open_stream_args: Arguments for ``open_input_stream``. A
+                ``compression`` given here wins over the file extension.
         """
         self._encoding = encoding
         self._drop_empty_lines = drop_empty_lines
@@ -92,6 +95,7 @@ class TextReader(Reader[FileManifest]):
             synthesized_columns
         )
         self._schema = schema
+        self._open_stream_args = open_stream_args or {}
 
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
         """Read the files named by ``input_split``, one table per file."""
@@ -143,25 +147,9 @@ class TextReader(Reader[FileManifest]):
         yield self._finish(table, path)
 
     def _read_bytes(self, path: str) -> bytes:
-        """Return the file's decompressed bytes, inferring the codec from its name."""
-        from ray.data.context import DataContext
-
+        """Return the file's decompressed bytes."""
         filesystem = self._filesystem or LocalFileSystem()
-        compression = infer_compression(path)
-        # Read in blocks of this size, as the V1 reader does. An HTTP server
-        # without range requests (such as ``python -m http.server``) then
-        # returns a file up to this size in one request; fsspec's own 5 MiB
-        # blocks would need a range request for anything larger.
-        buffer_size = DataContext.get_current().streaming_read_buffer_size
-        if compression == "snappy":
-            # Arrow's own codec detection raises on ``.snappy``; open raw.
-            with filesystem.open_input_stream(
-                path, compression=None, buffer_size=buffer_size
-            ) as f:
-                return _decompress_snappy(f, filesystem)
-        with filesystem.open_input_stream(
-            path, compression=compression, buffer_size=buffer_size
-        ) as f:
+        with open_file_stream(path, filesystem, self._open_stream_args) as f:
             return f.readall()
 
     def _partition_matches(self, path: str) -> bool:
@@ -255,19 +243,3 @@ class TextReader(Reader[FileManifest]):
     def _partition_value_array(self, name: str, value: Any, num_rows: int) -> pa.Array:
         """Broadcast one path-derived partition value, typed by the schema if known."""
         return _broadcast_partition_value(name, value, num_rows, self._schema)
-
-
-def _decompress_snappy(file: pa.NativeFile, filesystem: FileSystem) -> bytes:
-    """Decompress a snappy stream; HDFS writes the hadoop framing."""
-    import snappy
-
-    stream = io.BytesIO()
-    unwrap = getattr(filesystem, "unwrap", None)
-    base = unwrap() if callable(unwrap) else filesystem
-    decompressor_cls = (
-        snappy.HadoopStreamDecompressor
-        if isinstance(base, HadoopFileSystem)
-        else snappy.StreamDecompressor
-    )
-    snappy.stream_decompress(src=file, dst=stream, decompressor_cls=decompressor_cls)
-    return stream.getvalue()
