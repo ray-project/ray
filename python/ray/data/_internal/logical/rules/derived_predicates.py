@@ -45,12 +45,9 @@ def rewrite_derived_predicates(expr: Expr, schema: pa.Schema) -> Expr:
     if isinstance(expr, BinaryExpr) and expr.op in (Operation.AND, Operation.OR):
         left = rewrite_derived_predicates(expr=expr.left, schema=schema)
         right = rewrite_derived_predicates(expr=expr.right, schema=schema)
-        if left is expr.left and right is expr.right:
-            return expr
         return left & right if expr.op == Operation.AND else left | right
     if isinstance(expr, UnaryExpr) and expr.op == Operation.NOT:
-        operand = rewrite_derived_predicates(expr=expr.operand, schema=schema)
-        return expr if operand is expr.operand else ~operand
+        return ~rewrite_derived_predicates(expr=expr.operand, schema=schema)
     for rewrite_leaf in (_rewrite_shifted_comparison, _rewrite_starts_with):
         rewritten = rewrite_leaf(expr=expr, schema=schema)
         if rewritten is not None:
