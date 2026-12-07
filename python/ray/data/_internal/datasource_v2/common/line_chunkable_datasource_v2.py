@@ -84,7 +84,7 @@ if TYPE_CHECKING:
 
 
 # ``arrow_open_stream_args`` keys the CSV and JSON readers take.
-OPEN_STREAM_V2_ARGS = frozenset({"compression"})
+OPEN_STREAM_V2_ARGS = frozenset({"compression", "buffer_size"})
 
 
 def check_supported_args(
@@ -101,8 +101,7 @@ def check_supported_args(
     if unsupported:
         raise ValueError(
             f"DataSourceV2 doesn't support {arg_name} {unsupported}. Supported "
-            f"{arg_name}: {sorted(supported)}. To use the V1 reader, set "
-            "`ray.data.DataContext.get_current().use_datasource_v2 = False`."
+            f"{arg_name}: {sorted(supported)}."
         )
 
 
@@ -131,7 +130,7 @@ class LineChunkableDatasourceV2(FileDataSourceV2):
             "arrow_open_stream_args", arrow_open_stream_args, OPEN_STREAM_V2_ARGS
         )
         super().__init__(name=name, category=DatasourceCategory.FILE_BASED)
-        self._compression: Optional[str] = arrow_open_stream_args.get("compression")
+        self._open_stream_args: Dict[str, Any] = arrow_open_stream_args
         self._supports_distributed_reads = not _is_local_scheme(paths)
         resolved_paths, resolved_filesystem = _resolve_paths_and_filesystem(
             paths, filesystem
@@ -193,7 +192,7 @@ class LineChunkableDatasourceV2(FileDataSourceV2):
             return LineChunkFileIndexer(
                 chunk_size=self._chunk_size,
                 ignore_missing_paths=self._ignore_missing_paths,
-                compression=self._compression,
+                open_stream_args=self._open_stream_args,
             )
         return NonSamplingFileIndexer(ignore_missing_paths=self._ignore_missing_paths)
 

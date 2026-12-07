@@ -27,7 +27,7 @@ Design decisions:
   not to rely on it.
 """
 
-from typing import Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from typing_extensions import override
 
@@ -37,7 +37,7 @@ from ray.data._internal.datasource_v2.common.line_chunking import (
 from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
     NonSamplingFileIndexer,
 )
-from ray.data._internal.datasource_v2.common.util import resolve_compression
+from ray.data._internal.datasource_v2.common.open_stream import resolve_compression
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import ChunkMetadata
 from ray.data._internal.util import NumBytes
@@ -48,7 +48,8 @@ class LineChunkFileIndexer(NonSamplingFileIndexer):
 
     Use this indexer only when every newline ends a row. Keep
     ``NonSamplingFileIndexer`` for CSV read with ``newlines_in_values=True``.
-    A compressed file, by its extension or by ``compression``, is never split.
+    A compressed file, by its extension or by ``open_stream_args``, is never
+    split.
     """
 
     def __init__(
@@ -56,7 +57,7 @@ class LineChunkFileIndexer(NonSamplingFileIndexer):
         *,
         chunk_size: NumBytes,
         ignore_missing_paths: bool,
-        compression: Optional[str] = None,
+        open_stream_args: Optional[Dict[str, Any]] = None,
         skip_paths: Optional[Iterable[str]] = None,
         num_workers: Optional[int] = None,
         max_paths_per_output: Optional[int] = None,
@@ -67,8 +68,8 @@ class LineChunkFileIndexer(NonSamplingFileIndexer):
             chunk_size: Bytes per chunk. Set it to the partitioner's bin size so
                 each chunk fills one read task.
             ignore_missing_paths: Skip paths that don't exist instead of raising.
-            compression: Codec of every file, or ``None`` to infer each
-                file's codec from its extension.
+            open_stream_args: ``arrow_open_stream_args``; a ``compression``
+                there wins over each file's extension.
             skip_paths: Resolved paths to leave out of the listing.
             num_workers: Threads for directory traversal.
             max_paths_per_output: Manifest rows per listing output.
@@ -81,7 +82,7 @@ class LineChunkFileIndexer(NonSamplingFileIndexer):
         )
         assert chunk_size > 0, f"chunk_size must be positive, got {chunk_size}"
         self._chunk_size = chunk_size
-        self._compression = compression
+        self._open_stream_args = open_stream_args or {}
 
     def _is_chunked(self, file_info: FileInfo) -> bool:
         """Whether the file is listed as byte-range chunks, not read whole.
@@ -92,7 +93,7 @@ class LineChunkFileIndexer(NonSamplingFileIndexer):
         return (
             file_info.size is not None
             and file_info.size > self._chunk_size
-            and resolve_compression(file_info.path, self._compression) is None
+            and resolve_compression(file_info.path, self._open_stream_args) is None
         )
 
     @override

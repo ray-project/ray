@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
@@ -26,12 +26,14 @@ from ray.data._internal.datasource_v2.common.line_chunkable_datasource_v2 import
 from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
     LineChunkableFileReader,
 )
-from ray.data._internal.datasource_v2.common.util import resolve_compression
+from ray.data._internal.datasource_v2.common.open_stream import (
+    open_file_stream,
+    resolve_compression,
+)
 from ray.data._internal.datasource_v2.formats.json.json_file_reader import (
     JsonFileReader,
     PandasJsonLinesFileReader,
     is_json_lines_path,
-    open_json_stream,
     parse_json,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import (
@@ -71,7 +73,7 @@ class _JsonLinesFileIndexer(LineChunkFileIndexer):
 
 
 def _read_json_sample(
-    path: str, filesystem: "FileSystem", compression: Optional[str]
+    path: str, filesystem: "FileSystem", *, open_stream_args: Dict[str, Any]
 ) -> Tuple[pa.Buffer, bool]:
     """Return the file's first whole lines up to ``_SCHEMA_SAMPLE_BYTES``.
 
@@ -80,15 +82,15 @@ def _read_json_sample(
     Args:
         path: The file to sample.
         filesystem: The filesystem holding ``path``.
-        compression: The file's codec, or ``None`` to infer it from the
-            extension.
+        open_stream_args: ``arrow_open_stream_args``; a ``compression``
+            there wins over the file's extension.
 
     Returns:
         The sample, and whether it is the whole file.
     """
     parts: List[bytes] = []
     num_bytes = 0
-    with open_json_stream(path, filesystem, compression) as file:
+    with open_file_stream(path, filesystem, open_stream_args) as file:
         # A stream may return fewer bytes than asked, such as an HTTP body
         # without ``Content-Length``, so read until the sample is full.
         while num_bytes <= _SCHEMA_SAMPLE_BYTES:
@@ -116,7 +118,7 @@ class JsonScanner(ArrowFileScanner):
     lines: bool = False
     read_options: Optional[pajson.ReadOptions] = None
     parse_options: Optional[pajson.ParseOptions] = None
-    compression: Optional[str] = None
+    open_stream_args: Dict[str, Any] = field(default_factory=dict)
 
     @override
     def push_filters(
@@ -157,7 +159,7 @@ class JsonScanner(ArrowFileScanner):
     def create_reader(self) -> LineChunkableFileReader:
         reader_kwargs: Dict[str, Any] = dict(
             chunk_size=self.chunk_size,
-            compression=self.compression,
+            open_stream_args=self.open_stream_args,
             batch_size=self.batch_size or _ARROW_DEFAULT_BATCH_SIZE,
             columns=list(self.columns) if self.columns is not None else None,
             predicate=self.predicate,
@@ -223,17 +225,17 @@ class JsonDatasourceV2(LineChunkableDatasourceV2):
             return _JsonLinesFileIndexer(
                 chunk_size=self._chunk_size,
                 ignore_missing_paths=self._ignore_missing_paths,
-                compression=self._compression,
+                open_stream_args=self._open_stream_args,
             )
         return super()._get_file_indexer()
 
     @override
     def _read_file_schema(self, path: str) -> pa.Schema:
         # Sampling a Snappy file would decompress all of it on the driver.
-        if self._lines or resolve_compression(path, self._compression) == "snappy":
+        if self._lines or resolve_compression(path, self._open_stream_args) == "snappy":
             return pa.schema([])
         sample, is_whole_file = _read_json_sample(
-            path, self._filesystem, self._compression
+            path, self._filesystem, open_stream_args=self._open_stream_args
         )
         try:
             return self._schema_of(sample, path, python_fallback=is_whole_file)
@@ -275,5 +277,5 @@ class JsonDatasourceV2(LineChunkableDatasourceV2):
             lines=self._lines,
             read_options=self._read_options,
             parse_options=self._parse_options,
-            compression=self._compression,
+            open_stream_args=self._open_stream_args,
         )

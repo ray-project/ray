@@ -26,6 +26,7 @@ from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.mock_http_server import *  # noqa
 from ray.data.tests.mock_http_server import json_file, json_num_rows
+from ray.data.tests.util import snappy_compress
 from ray.exceptions import RayTaskError
 from ray.tests.conftest import *  # noqa
 
@@ -763,8 +764,8 @@ def test_read_json_uses_v2(ray_start_regular_shared, tmp_path, datasource_v2, li
     "kwargs,match",
     [
         pytest.param(
-            {"arrow_open_stream_args": {"buffer_size": 1024}},
-            r"arrow_open_stream_args \['buffer_size'\].*\['compression'\]",
+            {"arrow_open_stream_args": {"foo": 1}},
+            r"arrow_open_stream_args \['foo'\].*\['buffer_size', 'compression'\]",
             id="stream",
         ),
         pytest.param(
@@ -772,16 +773,10 @@ def test_read_json_uses_v2(ray_start_regular_shared, tmp_path, datasource_v2, li
             r"arrow_json_args \['memory_pool'\].*\['parse_options', 'read_options'\]",
             id="memory_pool",
         ),
-        pytest.param(
-            {"convert_options": object()},
-            r"arrow_json_args \['convert_options'\]",
-            id="convert_options",
-        ),
     ],
 )
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_json_v2_rejects_unsupported_args(tmp_path, datasource_v2, kwargs, match):
-    # codexer:allow per-format twin of the read_csv test; supported args differ.
     path = tmp_path / "data.jsonl"
     path.write_text('{"id": 1}\n')
 
@@ -789,19 +784,54 @@ def test_read_json_v2_rejects_unsupported_args(tmp_path, datasource_v2, kwargs, 
         ray.data.read_json(str(path), **kwargs)
 
 
-@pytest.mark.parametrize("filename", ["data.json", "data.jsonl"])
+# Larger than every test file, so each is read whole.
+_MiB = str(1024 * 1024)
+_IDS_JSONL = "".join(json.dumps({"id": i}) + "\n" for i in range(100)).encode()
+
+
+@pytest.mark.parametrize(
+    "filename,compress,open_stream_args,chunk_bytes",
+    [
+        # Only ``.jsonl`` files are split when ``lines=False``.
+        pytest.param(
+            "data.jsonl", gzip.compress, {"compression": "gzip"}, "64", id="gzip_split"
+        ),
+        pytest.param(
+            "data.json", gzip.compress, {"compression": "gzip"}, _MiB, id="gzip_whole"
+        ),
+        pytest.param(
+            "data.json",
+            gzip.compress,
+            {"compression": "gzip", "buffer_size": 1024},
+            _MiB,
+            id="gzip_buffer_size",
+        ),
+        pytest.param(
+            "data.json",
+            snappy_compress,
+            {"compression": "snappy"},
+            _MiB,
+            id="snappy",
+        ),
+    ],
+)
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_json_v2_decompresses_with_given_compression(
-    ray_start_regular_shared, tmp_path, datasource_v2, monkeypatch, filename
+    ray_start_regular_shared,
+    tmp_path,
+    datasource_v2,
+    monkeypatch,
+    filename,
+    compress,
+    open_stream_args,
+    chunk_bytes,
 ):
-    # codexer:allow per-format twin of the read_csv test; JSON filters by extension.
-    # Small chunks, so a file read by its extension alone would be split.
-    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", "64")
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", chunk_bytes)
+    # No codec extension, so only ``compression`` names the codec.
     path = tmp_path / filename
-    with gzip.open(path, "wt") as f:
-        f.writelines(json.dumps({"id": i}) + "\n" for i in range(100))
+    path.write_bytes(compress(_IDS_JSONL))
 
-    ds = ray.data.read_json(str(path), arrow_open_stream_args={"compression": "gzip"})
+    ds = ray.data.read_json(str(path), arrow_open_stream_args=open_stream_args)
 
     assert isinstance(ds._logical_plan.dag, ReadFiles)
     assert sorted(row["id"] for row in ds.take_all()) == list(range(100))

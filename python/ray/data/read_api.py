@@ -2380,13 +2380,10 @@ def read_json(
         objects, and a line that is an array becomes a row with columns ``"0"``,
         ``"1"``, and so on.
 
-        It supports only ``compression`` in ``arrow_open_stream_args``, and
-        only ``read_options`` and ``parse_options`` in ``**arrow_json_args``.
-        Any other key raises a ``ValueError`` that lists the supported ones.
-        To use the V1 reader, which takes them, set
-        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
-        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray.
+        It supports only ``compression`` and ``buffer_size`` in
+        ``arrow_open_stream_args``, and only ``read_options`` and
+        ``parse_options`` in ``**arrow_json_args``. Any other key raises a
+        ``ValueError`` that lists the supported ones.
 
     Examples:
         Read a JSON file in remote storage.
@@ -2452,7 +2449,9 @@ def read_json(
                     #pyarrow.fs.FileSystem.open_input_stream>`_.
             when opening input files to read. The DataSourceV2 reader supports
             only ``compression``, the codec of every file, which overrides the
-            codec inferred from the file extension. Other keys raise a
+            codec inferred from the file extension, and ``buffer_size``, which
+            applies to files read as a stream rather than in byte ranges.
+            Other keys raise a
             ``ValueError``. Not supported with ``lines=True``.
         partition_filter: A
             :class:`~ray.data.datasource.partitioning.PathPartitionFilter`.
@@ -2639,13 +2638,10 @@ def read_csv(
         value raises ``ValueError``. PyArrow handles the final record at EOF.
         Pass ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)``
         to read files containing quoted newlines without splitting them.
-        It supports only ``compression`` in ``arrow_open_stream_args``, and
-        only ``read_options``, ``parse_options`` and ``convert_options`` in
-        ``**arrow_csv_args``. Any other key raises a ``ValueError`` that lists
-        the supported ones. To use the V1 reader, which takes them, set
-        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
-        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray.
+        It supports only ``compression`` and ``buffer_size`` in
+        ``arrow_open_stream_args``, and only ``read_options``,
+        ``parse_options`` and ``convert_options`` in ``**arrow_csv_args``. Any
+        other key raises a ``ValueError`` that lists the supported ones.
 
     Examples:
         Read a file in remote storage.
@@ -2743,7 +2739,9 @@ def read_csv(
                     #pyarrow.fs.FileSystem.open_input_stream>`_.
             when opening input files to read. The DataSourceV2 reader supports
             only ``compression``, the codec of every file, which overrides the
-            codec inferred from the file extension. Other keys raise a
+            codec inferred from the file extension, and ``buffer_size``, which
+            applies to files read as a stream rather than in byte ranges.
+            Other keys raise a
             ``ValueError``.
         partition_filter: A
             :class:`~ray.data.datasource.partitioning.PathPartitionFilter`.

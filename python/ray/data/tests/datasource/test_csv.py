@@ -21,6 +21,7 @@ from ray.data.tests.mock_http_server import (
     no_ranges_file,
     no_ranges_num_lines,
 )
+from ray.data.tests.util import snappy_compress
 from ray.tests.conftest import *  # noqa
 
 
@@ -441,30 +442,85 @@ def test_read_csv_http_file_system(
     assert ds.count() == (num_lines - 1) * num_paths
 
 
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        pytest.param(
+            {"memory_pool": pa.default_memory_pool()},
+            r"arrow_csv_args \['memory_pool'\]"
+            r".*\['convert_options', 'parse_options', 'read_options'\]",
+            id="memory_pool",
+        ),
+        pytest.param(
+            {"arrow_open_stream_args": {"foo": 1}},
+            r"arrow_open_stream_args \['foo'\].*\['buffer_size', 'compression'\]",
+            id="stream",
+        ),
+    ],
+)
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-def test_read_csv_v2_rejects_unsupported_args(tmp_path, datasource_v2):
+def test_read_csv_v2_rejects_unsupported_args(tmp_path, datasource_v2, kwargs, match):
     path = _write_ids_csv(tmp_path / "data.csv", 1)
 
-    with pytest.raises(
-        ValueError,
-        match=r"arrow_csv_args \['memory_pool'\]"
-        r".*\['convert_options', 'parse_options', 'read_options'\]",
-    ):
-        ray.data.read_csv(path, memory_pool=pa.default_memory_pool())
+    with pytest.raises(ValueError, match=match):
+        ray.data.read_csv(path, **kwargs)
 
 
-@pytest.mark.parametrize("filename", ["data.csv", "data"])
+# Larger than every test file, so each is read whole.
+_MiB = str(1024 * 1024)
+_IDS_CSV = ("id,name\n" + "".join(f"{i},n{i}\n" for i in range(1000))).encode()
+
+
+@pytest.mark.parametrize(
+    "compress,open_stream_args,chunk_bytes",
+    [
+        pytest.param(gzip.compress, {"compression": "gzip"}, "256", id="gzip_split"),
+        pytest.param(gzip.compress, {"compression": "gzip"}, _MiB, id="gzip_whole"),
+        pytest.param(
+            gzip.compress,
+            {"compression": "gzip", "buffer_size": 1024},
+            _MiB,
+            id="gzip_buffer_size",
+        ),
+        pytest.param(snappy_compress, {"compression": "snappy"}, _MiB, id="snappy"),
+    ],
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_read_csv_v2_decompresses_with_given_compression(
-    ray_start_regular_shared, tmp_path, csv_v2_small_chunks, filename
+    ray_start_regular_shared,
+    tmp_path,
+    datasource_v2,
+    monkeypatch,
+    compress,
+    open_stream_args,
+    chunk_bytes,
 ):
-    path = tmp_path / filename
-    with gzip.open(path, "wt") as f:
-        f.write("id,name\n" + "".join(f"{i},n{i}\n" for i in range(1000)))
+    monkeypatch.setenv("RAY_DATA_LINE_CHUNK_BYTES", chunk_bytes)
+    # No codec extension, so only ``compression`` names the codec.
+    path = tmp_path / "data.csv"
+    path.write_bytes(compress(_IDS_CSV))
 
-    ds = ray.data.read_csv(str(path), arrow_open_stream_args={"compression": "gzip"})
+    ds = ray.data.read_csv(str(path), arrow_open_stream_args=open_stream_args)
 
     assert isinstance(ds._logical_plan.dag, ReadFiles)
     assert sorted(row["id"] for row in ds.take_all()) == list(range(1000))
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_csv_v2_given_compression_hive_partition(
+    ray_start_regular_shared, tmp_path, datasource_v2
+):
+    for k in range(2):
+        (tmp_path / f"k={k}").mkdir()
+        (tmp_path / f"k={k}" / "data.csv").write_bytes(
+            gzip.compress(f"id,name\n{k},n{k}\n".encode())
+        )
+
+    ds = ray.data.read_csv(
+        str(tmp_path), arrow_open_stream_args={"compression": "gzip"}
+    ).select_columns(["k", "id"])
+
+    assert rows_same(ds.to_pandas(), pd.DataFrame({"k": ["0", "1"], "id": [0, 1]}))
 
 
 if __name__ == "__main__":

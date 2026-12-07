@@ -77,7 +77,7 @@ from ray.data._internal.datasource_v2.common.line_chunking import (
     line_chunk_byte_range,
     read_line_aligned,
 )
-from ray.data._internal.datasource_v2.common.util import resolve_compression
+from ray.data._internal.datasource_v2.common.open_stream import resolve_compression
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
@@ -88,7 +88,6 @@ from ray.data._internal.datasource_v2.interfaces.read_units import (
 )
 from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
 from ray.data._internal.util import NumBytes, RetryingPyFileSystem
-from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import _decompress_snappy
 
 if TYPE_CHECKING:
@@ -103,23 +102,6 @@ def read_snappy_buffer(path: str, filesystem: "FileSystem") -> pa.Buffer:
         filesystem = filesystem.unwrap()
     with filesystem.open_input_stream(path, compression=None) as file:
         return pa.py_buffer(_decompress_snappy(file, filesystem).getbuffer())
-
-
-def open_buffered_stream(
-    path: str, filesystem: "FileSystem", compression: Optional[str] = None
-) -> pa.NativeFile:
-    """Open a file for reading its decompressed bytes, except a Snappy file's.
-
-    The codec is ``compression``, or else comes from the file's extension.
-    Reads go in blocks of ``streaming_read_buffer_size``, as the V1 reader
-    does, so an HTTP server without range requests returns a file up to that
-    size in one request.
-    """
-    return filesystem.open_input_stream(
-        path,
-        compression=resolve_compression(path, compression),
-        buffer_size=DataContext.get_current().streaming_read_buffer_size,
-    )
 
 
 # pyarrow's ``ReadOptions.block_size`` is a 32-bit int.
@@ -150,7 +132,7 @@ class LineChunkableFileReader(FileReader):
         format: FileFormat,
         *,
         chunk_size: NumBytes,
-        compression: Optional[str] = None,
+        open_stream_args: Optional[Dict[str, Any]] = None,
         **file_reader_kwargs: Any,
     ):
         """Initialize the reader.
@@ -159,15 +141,15 @@ class LineChunkableFileReader(FileReader):
             format: ``FileFormat.CSV`` or ``FileFormat.JSON``.
             chunk_size: Bytes per chunk. Must equal the indexer's
                 ``chunk_size`` so a unit id maps to the same byte range.
-            compression: Codec of every file, or ``None`` to infer each
-                file's codec from its extension.
+            open_stream_args: ``arrow_open_stream_args``; a ``compression``
+                there wins over each file's extension.
             **file_reader_kwargs: Passed to ``FileReader``.
         """
         super().__init__(format=format, **file_reader_kwargs)
         # TODO: Carry each chunk's byte range in the manifest instead, once
         # bin sizes can vary per file.
         self._chunk_size = chunk_size
-        self._compression = compression
+        self._open_stream_args = open_stream_args or {}
         self._file_sizes: Dict[str, Optional[int]] = {}
 
     @override
@@ -289,7 +271,7 @@ class LineChunkableFileReader(FileReader):
         path = fragment_to_read.unit.source
         size = self._file_sizes[path]
         if (
-            resolve_compression(path, self._compression) is not None
+            resolve_compression(path, self._open_stream_args) is not None
             or size is None
             or size > self._chunk_size
         ):

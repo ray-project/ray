@@ -4,7 +4,7 @@ import copy
 import io
 import logging
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional
 
 import pandas as pd
 import pyarrow as pa
@@ -22,11 +22,12 @@ from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
     _MAX_BLOCK_SIZE,
     LineChunkableFileReader,
     one_block_size,
-    open_buffered_stream,
-    read_snappy_buffer,
 )
 from ray.data._internal.datasource_v2.common.line_chunking import iter_line_pieces
-from ray.data._internal.datasource_v2.common.util import resolve_compression
+from ray.data._internal.datasource_v2.common.open_stream import (
+    open_file_stream,
+    resolve_compression,
+)
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnitFragment
 from ray.data._internal.util import infer_compression
@@ -49,25 +50,11 @@ def is_json_lines_path(path: str) -> bool:
     return stem.endswith(".jsonl")
 
 
-def open_json_stream(
-    path: str, filesystem: "FileSystem", compression: Optional[str] = None
-) -> pa.NativeFile:
-    """Open a file for reading its decompressed bytes.
-
-    The codec is ``compression``, or else comes from the file's extension. A
-    Snappy file is decompressed whole into memory, since pyarrow can't stream
-    it.
-    """
-    if resolve_compression(path, compression) == "snappy":
-        return pa.BufferReader(read_snappy_buffer(path, filesystem))
-    return open_buffered_stream(path, filesystem, compression)
-
-
 def read_whole_json_file(
-    path: str, filesystem: "FileSystem", compression: Optional[str] = None
+    path: str, filesystem: "FileSystem", *, open_stream_args: Dict[str, Any]
 ) -> pa.Buffer:
-    """Read a file into memory, decompressed as ``open_json_stream`` does."""
-    with open_json_stream(path, filesystem, compression) as file:
+    """Read a file into memory, decompressed as ``open_file_stream`` does."""
+    with open_file_stream(path, filesystem, open_stream_args) as file:
         return file.read_buffer()
 
 
@@ -181,7 +168,11 @@ class JsonFileReader(LineChunkableFileReader):
             yield from self._iter_streamed_unit_tables(fragment_to_read, scanner_kwargs)
             return
         table = parse_json(
-            read_whole_json_file(unit.source, self._filesystem, self._compression),
+            read_whole_json_file(
+                unit.source,
+                self._filesystem,
+                open_stream_args=self._open_stream_args,
+            ),
             unit.source,
             read_options=self._read_options,
             parse_options=self._parse_options,
@@ -200,7 +191,7 @@ class JsonFileReader(LineChunkableFileReader):
     ) -> Iterator[pa.Table]:
         """Read the stream in pieces of lines, each parsed like a split chunk."""
         path = fragment_to_read.unit.source
-        with open_json_stream(path, self._filesystem, self._compression) as file:
+        with open_file_stream(path, self._filesystem, self._open_stream_args) as file:
             for piece in iter_line_pieces(file, self._chunk_size):
                 fragment = self._make_chunk_fragment(
                     memoryview(piece), starts_at_file_start=False, path=path
@@ -219,7 +210,7 @@ class JsonFileReader(LineChunkableFileReader):
         if self._parse_options.newlines_in_values:
             return False
         return is_json_lines_path(path) and (
-            resolve_compression(path, self._compression) is not None
+            resolve_compression(path, self._open_stream_args) is not None
             or self._file_sizes[path] is None
         )
 
@@ -340,5 +331,5 @@ class PandasJsonLinesFileReader(LineChunkableFileReader):
     ) -> Iterator[pd.DataFrame]:
         path = fragment_to_read.unit.source
         target = DataContext.get_current().target_max_block_size
-        with open_json_stream(path, self._filesystem, self._compression) as file:
+        with open_file_stream(path, self._filesystem, self._open_stream_args) as file:
             yield from iter_json_lines_frames(file, path, target)

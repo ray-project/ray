@@ -13,10 +13,12 @@ from ray.data._internal.datasource_v2.common.file_reader import FileFormat
 from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
     LineChunkableFileReader,
     one_block_size,
-    open_buffered_stream,
     read_snappy_buffer,
 )
-from ray.data._internal.datasource_v2.common.util import resolve_compression
+from ray.data._internal.datasource_v2.common.open_stream import (
+    open_file_stream,
+    resolve_compression,
+)
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnitFragment
 from ray.data._internal.util import KiB
@@ -226,7 +228,7 @@ class CsvFileReader(LineChunkableFileReader):
         try:
             if (
                 unit.id == unit.source
-                and resolve_compression(unit.source, self._compression) == "snappy"
+                and resolve_compression(unit.source, self._open_stream_args) == "snappy"
             ):
                 buffer = read_snappy_buffer(unit.source, self._filesystem)
                 yield from self._iter_fragment_tables(
@@ -258,7 +260,7 @@ class CsvFileReader(LineChunkableFileReader):
             path, scanner_kwargs.get("columns")
         )
         assert self._filesystem is not None
-        with open_buffered_stream(path, self._filesystem, self._compression) as file:
+        with open_file_stream(path, self._filesystem, self._open_stream_args) as file:
             for batch in self._open_csv(file, convert_options):
                 # An in-memory dataset of one record batch has one fragment.
                 for fragment in pds.dataset(batch).get_fragments():
@@ -290,8 +292,8 @@ class CsvFileReader(LineChunkableFileReader):
         include = list(columns)
         if self._partition_keys.intersection(self._columns or ()):
             assert self._filesystem is not None
-            with open_buffered_stream(
-                path, self._filesystem, self._compression
+            with open_file_stream(
+                path, self._filesystem, self._open_stream_args
             ) as file:
                 names = self._open_csv(file, self._convert_options).schema.names
             include = self._with_file_partition_keys(include, names)
