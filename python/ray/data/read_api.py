@@ -6977,6 +6977,9 @@ def read_delta(
             of the inner ANDs (this form needs ``deltalake`` 1.6.6 or later).
             Every column must be a partition column, so the result is exact. To
             filter on other columns, use :meth:`~ray.data.Dataset.filter`.
+            Write values in the column type's standard form, for example
+            ``'2024-01-02'`` for a date and ``'2024-01-02 03:04:05'`` for a
+            timestamp in UTC; ``''`` stands for null. NaN isn't supported.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
         num_gpus: The number of GPUs to reserve for each parallel read worker. For
@@ -7062,14 +7065,7 @@ def read_delta(
 
     ctx = DataContext.get_current()
     dt = None
-    # The V2 reader doesn't turn ``partition_filters`` into partition pruning
-    # yet, so it would read every partition. Such a read goes to the V1
-    # reader without opening the table for the V2 checks.
-    if (
-        ctx.use_datasource_v2
-        and ctx._use_delta_datasource_v2
-        and partition_filters is None
-    ):
+    if ctx.use_datasource_v2 and ctx._use_delta_datasource_v2:
         import deltalake
         from packaging.version import parse as parse_version
 
@@ -7096,6 +7092,10 @@ def read_delta(
             arrow_parquet_args=arrow_parquet_args,
         )
         if unsupported_reason is None:
+            if partition_filters is not None:
+                # Rejects what the V1 reader rejects; the V2 listing then
+                # selects the files the V1 reader would read.
+                _delta_partition_filter_kwargs(checked_table, partition_filters)
             datasource_v2 = DeltaDatasourceV2(
                 checked_table,
                 storage_options=storage_options,
@@ -7104,6 +7104,7 @@ def read_delta(
                 include_paths=include_paths,
                 shuffle=shuffle,
                 version_pinned_by_caller=version is not None,
+                partition_filters=partition_filters,
             )
             return _read_datasource_v2(
                 datasource_v2,
@@ -7133,17 +7134,6 @@ def read_delta(
                 version=checked_table.version(),
                 storage_options=storage_options,
             )
-        )
-
-    elif (
-        ctx.use_datasource_v2
-        and ctx._use_delta_datasource_v2
-        and partition_filters is not None
-    ):
-        logger.info(
-            "Reading Delta table %r with the V1 reader: the DataSourceV2 reader "
-            "doesn't apply `partition_filters` yet.",
-            path,
         )
 
     if dt is None:
