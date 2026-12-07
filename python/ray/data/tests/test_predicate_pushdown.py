@@ -1642,6 +1642,28 @@ def test_limit_over_mixed_partition_filter(ray_start_regular_shared, tmp_path):
     assert rows == [(year, x) for year in ("2019", "2020") for x in range(45, 50)]
 
 
+def test_mixed_partition_filter_skips_ruled_out_folders(
+    ray_start_regular_shared, tmp_path
+):
+    """Folders no branch of a mixed ``OR`` names are never opened."""
+    for year in (2019, 2020, 2021):
+        (tmp_path / f"year={year}").mkdir()
+        pq.write_table(
+            pa.table({"x": list(range(50))}),
+            tmp_path / f"year={year}" / "data.parquet",
+        )
+    ds = ray.data.read_parquet(str(tmp_path)).filter(
+        expr=((col("year") == "2019") & (col("x") >= 45)) | (col("year") == "2020")
+    )
+    # Reading year=2021 now fails, so the read passes only if it skips that folder.
+    (tmp_path / "year=2021" / "data.parquet").write_bytes(b"not parquet")
+
+    rows = sorted((row["year"], row["x"]) for row in ds.take_all())
+    assert rows == [("2019", x) for x in range(45, 50)] + [
+        ("2020", x) for x in range(50)
+    ]
+
+
 def test_limit_over_partition_filter_prunes_before_listing(
     ray_start_regular_shared, tmp_path
 ):

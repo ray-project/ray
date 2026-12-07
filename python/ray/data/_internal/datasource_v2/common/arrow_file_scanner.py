@@ -12,12 +12,16 @@ from ray.data._internal.datasource_v2.common.file_scanner import FileScanner
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
+    derive_implied_predicate,
 )
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsColumnPruning,
     SupportsFilterPushdown,
     SupportsLimitPushdown,
+)
+from ray.data._internal.planner.plan_expression.expression_visitors import (
+    get_column_references,
 )
 from ray.data.expressions import Expr
 from ray.util.annotations import DeveloperAPI
@@ -115,7 +119,9 @@ class ArrowFileScanner(
         Predicates referencing enabled synthesized columns must run after the
         reader computes them, and so must those referencing partition columns
         unless :attr:`reader_filters_partition_columns` is set. Only top-level
-        AND conjuncts can be separated; a mixed OR or NOT stays intact.
+        AND conjuncts can be separated; a mixed OR or NOT stays intact. A
+        pushed OR whose every branch names a partition column also prunes the
+        partitions it rules out.
 
         Args:
             predicate: Ray Data expression to push down.
@@ -141,8 +147,22 @@ class ArrowFileScanner(
         if split.data_predicate is None:
             return self, residual
 
-        combined = combine_predicates(self.predicate, split.data_predicate)
-        return replace(self, predicate=combined), residual
+        def on_partition_columns(conjunct: Expr) -> bool:
+            columns = set(get_column_references(conjunct))
+            return bool(columns) and columns <= self.partition_columns
+
+        # A mixed OR whose every branch names a partition rules out the others.
+        implied = derive_implied_predicate(split.data_predicate, on_partition_columns)
+        return (
+            replace(
+                self,
+                predicate=combine_predicates(self.predicate, split.data_predicate),
+                partition_predicate=combine_predicates(
+                    self.partition_predicate, implied
+                ),
+            ),
+            residual,
+        )
 
     @override
     def pushed_predicate(self) -> Optional["Expr"]:

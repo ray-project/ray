@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
+    derive_implied_predicate,
     has_arithmetic,
 )
 from ray.data._internal.logical.interfaces import (
@@ -32,7 +33,6 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data.expressions import (
-    BinaryExpr,
     ColumnExpr,
     Expr,
     MonotonicallyIncreasingIdExpr,
@@ -524,48 +524,15 @@ class PredicatePushdown(Rule):
         output_to_input_by_side: Tuple[Dict[str, str], Dict[str, str]],
         side: JoinSide,
     ) -> Optional[Expr]:
-        """Derives the weaker predicate for each side.
+        """The weaker predicate ``predicate`` implies about ``side`` alone.
 
-        A predicate side can evaluate is returned as is. Otherwise there are
-        2 cases here:
-        1. If the predicate op is AND: keep the conjuncts that derive something
-           and AND them.
-
-        2. If the predicate op is OR: derive each branch for this side and OR
-        them; if any branch derives nothing, return None.
-
-        Anything else (NOT, a comparison across both sides) yields None.
+        See ``derive_implied_predicate``; NOT, or a comparison across both
+        sides, derives nothing.
         """
-        if cls._can_push_to_side(join, output_to_input_by_side, side, predicate):
-            return predicate
-        if not isinstance(predicate, BinaryExpr):
-            return None
-
-        if predicate.op == Operation.AND:
-            derived_conjuncts = [
-                cls._derive_one_sided_predicate(
-                    conjunct, join, output_to_input_by_side, side
-                )
-                for conjunct in _flatten_and_split_predicate_chain(
-                    predicate, Operation.AND
-                )
-            ]
-            return _combine_predicate_chain(
-                [d for d in derived_conjuncts if d is not None], Operation.AND
-            )
-
-        if predicate.op == Operation.OR:
-            derived_branches: List[Expr] = []
-            for branch in _flatten_and_split_predicate_chain(predicate, Operation.OR):
-                derived_branch = cls._derive_one_sided_predicate(
-                    branch, join, output_to_input_by_side, side
-                )
-                if derived_branch is None:
-                    return None
-                append_unique_predicate(derived_branches, derived_branch)
-            return _combine_predicate_chain(derived_branches, Operation.OR)
-
-        return None
+        return derive_implied_predicate(
+            predicate,
+            lambda p: cls._can_push_to_side(join, output_to_input_by_side, side, p),
+        )
 
     @classmethod
     def _clone_op_with_new_inputs(

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AbstractSet, List, Optional, Set
+from typing import TYPE_CHECKING, AbstractSet, Callable, List, Optional, Set
 
 import pyarrow as pa
 
@@ -115,6 +115,38 @@ def append_unique_predicate(predicates: List[Expr], predicate: Expr) -> None:
     """Append ``predicate`` unless a structurally equal one is already listed."""
     if not any(predicate.structurally_equals(existing) for existing in predicates):
         predicates.append(predicate)
+
+
+def derive_implied_predicate(
+    predicate: Expr, evaluable: Callable[[Expr], bool]
+) -> Optional[Expr]:
+    """The weaker predicate ``predicate`` implies, built from parts ``evaluable`` accepts.
+
+    An ``AND`` keeps the conjuncts that derive something; an ``OR`` needs every
+    branch to. With ``evaluable`` accepting predicates on ``p`` only,
+    ``((p == "a") & (x > 1)) | (p == "b")`` derives ``(p == "a") | (p == "b")``.
+    """
+    if evaluable(predicate):
+        return predicate
+    if not isinstance(predicate, BinaryExpr):
+        return None
+    if predicate.op == Operation.AND:
+        derived_conjuncts = [
+            derive_implied_predicate(conjunct, evaluable)
+            for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND)
+        ]
+        return _combine_predicate_chain(
+            [d for d in derived_conjuncts if d is not None], Operation.AND
+        )
+    if predicate.op == Operation.OR:
+        derived_branches: List[Expr] = []
+        for branch in _flatten_and_split_predicate_chain(predicate, Operation.OR):
+            derived_branch = derive_implied_predicate(branch, evaluable)
+            if derived_branch is None:
+                return None
+            append_unique_predicate(derived_branches, derived_branch)
+        return _combine_predicate_chain(derived_branches, Operation.OR)
+    return None
 
 
 # Comparisons that Parquet min/max statistics answer correctly for floats.
