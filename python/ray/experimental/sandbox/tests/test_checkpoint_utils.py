@@ -268,6 +268,24 @@ class TestCheckpointUtils(unittest.TestCase):
             with pytest.raises(SandboxError, match="no_root_squash"):
                 copy_fs_tree(src, os.path.join(self.temp_dir, "squash_dst"))
 
+    def test_copy_fs_tree_skips_owners_of_an_empty_tree(self):
+        # An EROFS sandbox's rootfs holds only the gVisor filestore, which the
+        # copy leaves out. Root-squashed storage must not fail it.
+        src = os.path.join(self.temp_dir, "erofs_src")
+        os.makedirs(src)
+        with open(os.path.join(src, ".gvisor.filestore.sb-1"), "w") as f:
+            f.write("x")
+        dst = os.path.join(self.temp_dir, "erofs_dst")
+        with (
+            patch("os.geteuid", return_value=0),
+            patch(
+                "os.lchown", side_effect=PermissionError(13, "Permission denied")
+            ) as mock_lchown,
+        ):
+            copy_fs_tree(src, dst, ignore_patterns=[".gvisor.filestore.*"])
+        assert os.listdir(dst) == []
+        assert not mock_lchown.called
+
     def test_staged_checkpoint_atomic_swap_and_rollback(self):
         target_dir = os.path.join(self.temp_dir, "bundle")
         os.makedirs(target_dir, exist_ok=True)

@@ -1774,6 +1774,13 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                 "mounts at the same path; the default location "
                 f"'{os.path.join(_RAY_SANDBOX_DIR, 'checkpoints')}' is node-local."
             )
+        if remote and not os.path.isabs(checkpoint_path):
+            # A relative or blank path resolves against this worker's cwd,
+            # which another node doesn't share.
+            raise SandboxError(
+                "remote=True needs an absolute checkpoint_path on storage that "
+                f"every node mounts at the same path, got {checkpoint_path!r}."
+            )
         if not checkpoint_path:
             chk_uuid = uuid.uuid4().hex[:8]
             checkpoint_path = os.path.join(

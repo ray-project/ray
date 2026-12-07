@@ -1561,6 +1561,12 @@ class TestCheckpointRestore(unittest.TestCase):
                 SandboxError, match="remote=True needs a checkpoint_path"
             ):
                 self.backend.checkpoint_sandbox(sandbox_id, remote=True)
+            # A blank or relative path resolves against this worker's cwd.
+            for path in ("   ", "rel_remote_ckpt"):
+                with pytest.raises(SandboxError, match="absolute checkpoint_path"):
+                    self.backend.checkpoint_sandbox(
+                        sandbox_id, checkpoint_path=path, remote=True
+                    )
         assert not self._runsc_calls(mock_run, "checkpoint")
 
     def test_remote_comes_after_timeout_seconds(self):
@@ -1605,6 +1611,64 @@ class TestCheckpointRestore(unittest.TestCase):
         assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
         assert call_kwargs["num_cpus"] == 2.0
         assert call_kwargs["memory"] == 2 * 1024**3
+
+    def _write_manifest(self, name, manifest):
+        ckpt_dir = os.path.join(self.temp_dir, name)
+        os.makedirs(os.path.join(ckpt_dir, "state"))
+        with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
+            json.dump(manifest, f)
+        return ckpt_dir
+
+    def test_top_level_restore_ignores_this_nodes_unrelated_local_checkpoint(self):
+        # Nodes A and B each keep a node-local checkpoint at the same path.
+        # Restoring B's from a task on A must not read A's manifest.
+        ckpt_dir = self._write_manifest(
+            "local_collision_slot",
+            {
+                "node_id": "a" * 56,
+                "remote": False,
+                "config": {"image": "alpine:3.20", "cpu": 0.5, "memory": "256Mi"},
+            },
+        )
+        cp_b = sandbox_api.CheckpointPath(
+            ckpt_dir, node_id="b" * 56, remote=False, cpu=1.5, memory="512Mi"
+        )
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            mock_options.return_value = MagicMock()
+            with patch.object(
+                sandbox_api, "get_current_node_id", return_value="a" * 56
+            ):
+                sandbox_api.restore(cp_b)
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
+            assert call_kwargs["num_cpus"] == 1.5
+            assert call_kwargs["memory"] == 512 * 1024**2
+
+            # From a third node, the manifest can only be on shared storage,
+            # where a later checkpoint replaced the one cp_b names.
+            with patch.object(
+                sandbox_api, "get_current_node_id", return_value="c" * 56
+            ):
+                sandbox_api.restore(cp_b)
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["scheduling_strategy"].node_id == "a" * 56
+            assert call_kwargs["num_cpus"] == 0.5
+
+    def test_top_level_restore_reads_a_manifest_without_remote_as_node_local(self):
+        # A manifest from before "remote" existed replaced a remote slot, as
+        # GVisorSandboxBackend.restore_sandbox() reads it.
+        ckpt_dir = self._write_manifest(
+            "pre_remote_slot",
+            {"node_id": "b" * 56, "config": {"cpu": 1.0, "memory": "1Gi"}},
+        )
+        stale = sandbox_api.CheckpointPath(
+            ckpt_dir, node_id="a" * 56, remote=True, cpu=1.0, memory="1Gi"
+        )
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(stale)
+        call_kwargs = mock_options.call_args[1]
+        assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
 
     def test_top_level_restore_falls_back_when_the_manifest_is_unreadable(self):
         # On shared storage, the manifest may belong to another user (0600).
@@ -1656,6 +1720,26 @@ class TestCheckpointRestore(unittest.TestCase):
             restore_kwargs = mock_rt.restore.call_args.kwargs
             assert "image" not in restore_kwargs
             assert "disk" not in restore_kwargs
+            assert "rootless" not in restore_kwargs
+
+    def test_sandbox_actor_forwards_rootless_on_restore(self):
+        actor_class = getattr(
+            sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
+        )
+        with (
+            patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls,
+            patch("ray.get_gpu_ids", return_value=[]),
+        ):
+            mock_rt = mock_rt_cls.return_value
+            mock_rt.restore.return_value = "sb-restored-id"
+            # Passed on, so that restore rejects it instead of ignoring it.
+            actor_class(restore_from="/test/ckpt", rootless=True)
+            assert mock_rt.restore.call_args.kwargs["rootless"] is True
+
+            # Create still defaults to rootless.
+            mock_rt.create.return_value = "sb-created-id"
+            actor_class(image="busybox:latest")
+            assert mock_rt.create.call_args.kwargs["rootless"] is True
 
 
 if __name__ == "__main__":

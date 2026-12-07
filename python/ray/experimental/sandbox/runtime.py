@@ -424,7 +424,8 @@ class SandboxRuntime:
             leave_running: If True, keep the sandbox running after checkpointing.
             timeout_seconds: Timeout for the checkpoint operation.
             remote: If True, mark checkpoint as remote/shared across VM nodes.
-                Requires a ``checkpoint_path`` on storage that every node mounts.
+                Requires an absolute ``checkpoint_path`` on storage that every
+                node mounts at the same path.
             **kwargs: Backend-specific arguments.
 
         Returns:

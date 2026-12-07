@@ -28,7 +28,8 @@ class Sandbox:
         ttl_seconds: Optional time-to-live in seconds, wall-clock from
             creation (not idle time). None (default) or <= 0 disables it.
         timeout_seconds: Timeout in seconds for sandbox creation.
-        rootless: If True, run gVisor in rootless mode.
+        rootless: If True, run gVisor in rootless mode. None (default) means
+            True on create, and on restore keeps the checkpoint's.
         network: Network mode ("none", "public", "host", "sandbox"); see
             :class:`~ray.experimental.sandbox.config.SandboxConfig`. "public"
             is the recommended internet-access mode.
@@ -65,7 +66,7 @@ class Sandbox:
         workdir: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
         timeout_seconds: float = 30.0,
-        rootless: bool = True,
+        rootless: Optional[bool] = None,
         network: Optional[str] = None,
         dns: Optional[List[str]] = None,
         cidr_allowlist: Optional[List[str]] = None,
@@ -115,6 +116,8 @@ class Sandbox:
                 restore_kwargs["capabilities"] = capabilities
             if disk is not None:
                 restore_kwargs["disk"] = disk
+            if rootless is not None:
+                restore_kwargs["rootless"] = rootless
             # Named parameters aren't in kwargs: pass the image on too, so
             # that restore rejects a different one instead of ignoring it.
             if image is not None:
@@ -147,7 +150,7 @@ class Sandbox:
                 workdir=workdir,
                 ttl_seconds=ttl_seconds,
                 timeout_seconds=timeout_seconds,
-                rootless=rootless,
+                rootless=rootless if rootless is not None else True,
                 network=network,
                 dns=dns,
                 cidr_allowlist=cidr_allowlist,
@@ -308,7 +311,8 @@ class Sandbox:
             leave_running: If True, keep the sandbox running after checkpointing.
             timeout_seconds: Timeout for the checkpoint operation.
             remote: If True, mark checkpoint as remote/shared across VM nodes.
-                Requires a ``checkpoint_path`` on storage that every node mounts.
+                Requires an absolute ``checkpoint_path`` on storage that every
+                node mounts at the same path.
             **kwargs: Additional parameters passed to runtime checkpoint.
 
         Returns:

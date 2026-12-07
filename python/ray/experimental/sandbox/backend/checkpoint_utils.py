@@ -35,6 +35,11 @@ def _copy_ownership(src: str, dst: str) -> None:
     """
     if os.geteuid() != 0:
         return
+    # An EROFS sandbox's rootfs holds only the gVisor filestore, which the
+    # copy leaves out, so dst is empty. Its owner doesn't matter, and setting
+    # it would fail on root-squashed storage.
+    if not os.listdir(dst):
+        return
     for dirpath, dirnames, filenames in os.walk(dst):
         rel = os.path.relpath(dirpath, dst)
         for name in [None, *dirnames, *filenames]:

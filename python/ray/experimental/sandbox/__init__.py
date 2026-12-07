@@ -9,6 +9,7 @@ from ray.experimental.sandbox.backend.base import (
 )
 from ray.experimental.sandbox.backend.checkpoint_utils import (
     CheckpointPath,
+    get_current_node_id,
     load_checkpoint_manifest,
 )
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
@@ -150,6 +151,27 @@ def create(
     )
 
 
+def _is_other_nodes_local_checkpoint(
+    checkpoint_path: Union[str, CheckpointPath], manifest: Dict
+) -> bool:
+    """Whether ``manifest`` is this node's local checkpoint at a path that a
+    ``CheckpointPath`` names on another node.
+
+    Node-local checkpoints of two nodes can share a path. A manifest that
+    either side marks remote is on shared storage, and stays authoritative.
+    """
+    if not isinstance(checkpoint_path, CheckpointPath):
+        return False
+    if checkpoint_path.remote or manifest.get("remote", False):
+        return False
+    manifest_node_id = manifest.get("node_id")
+    return (
+        checkpoint_path.node_id is not None
+        and manifest_node_id == get_current_node_id()
+        and checkpoint_path.node_id != manifest_node_id
+    )
+
+
 @PublicAPI(stability="alpha")
 def restore(
     checkpoint_path: Union[str, CheckpointPath],
@@ -172,7 +194,12 @@ def restore(
         checkpoint_path: Path to the checkpoint bundle directory, or a
             :class:`~ray.experimental.sandbox.backend.checkpoint_utils.CheckpointPath`
             instance returned by ``Sandbox.checkpoint()`` or
-            ``SandboxRuntime.checkpoint()``.
+            ``SandboxRuntime.checkpoint()``. When this process can't read
+            the manifest, the actor reserves the CheckpointPath's cpu and
+            memory, while the restored sandbox takes the limits of the
+            manifest that the worker reads. If a later checkpoint with other
+            limits replaced the one at that path, pass ``cpu`` and ``memory``,
+            or the newer checkpoint's CheckpointPath.
         cpu: Optional CPU override, for both the actor's Ray reservation and
             the restored sandbox's limit. Defaults to the checkpoint's.
         memory: Optional memory override, for both the actor's Ray reservation
@@ -214,11 +241,19 @@ def restore(
         unreadable = None
     except (SandboxError, OSError) as err:
         manifest, unreadable = None, err
+    if manifest is not None and _is_other_nodes_local_checkpoint(
+        checkpoint_path, manifest
+    ):
+        # Two nodes can each keep a node-local checkpoint at the same path.
+        # The one here is not the one the CheckpointPath names.
+        manifest = None
     if manifest is not None:
         recorded_config = manifest.get("config", {})
         recorded_cpu = recorded_config.get("cpu", recorded_cpu)
         recorded_memory = recorded_config.get("memory", recorded_memory)
-        manifest_remote = bool(manifest.get("remote", manifest_remote))
+        # As GVisorSandboxBackend.restore_sandbox() reads it: a manifest
+        # written before "remote" existed is node-local.
+        manifest_remote = bool(manifest.get("remote", False))
         target_node_id = manifest.get("node_id", target_node_id)
     elif not isinstance(checkpoint_path, CheckpointPath):
         if remote is not True:
