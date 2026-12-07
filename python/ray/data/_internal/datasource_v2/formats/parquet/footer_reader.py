@@ -35,6 +35,7 @@ from ray.data._internal.datasource_v2.common.partitioning_utils import (
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
+    has_arithmetic,
 )
 from ray.data._internal.datasource_v2.formats.parquet.decoded_size import (
     LeafProfile,
@@ -73,7 +74,11 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
 from ray.data._internal.util import call_with_retry, filesystem_for_sized_opens
 from ray.data.checkpoint.generated_id import GENERATED_ID_COLUMN_TYPE
 from ray.data.datasource.partitioning import Partitioning
-from ray.data.expressions import lit
+from ray.data.expressions import Operation, lit
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_and_split_predicate_chain,
+)
 
 if TYPE_CHECKING:
     import pyarrow.compute as pc
@@ -108,6 +113,28 @@ def _column_leaves(
                 indices.append(leaf_idx)
                 break
     return {name: indices for name, indices in leaves.items() if indices}
+
+
+def _names_in_file(
+    file_schema: pa.Schema, column_field_ids: Mapping[str, int]
+) -> dict[str, str]:
+    """The name ``file_schema`` gives each read column it names differently,
+    matched by Parquet field id."""
+    by_id = {}
+    for field in file_schema:
+        field_id = (field.metadata or {}).get(b"PARQUET:field_id")
+        if field_id is not None:
+            by_id[int(field_id)] = field.name
+    taken = set(by_id.values())
+    names = {}
+    for name, field_id in column_field_ids.items():
+        if field_id in by_id:
+            if by_id[field_id] != name:
+                names[name] = by_id[field_id]
+        elif name in taken:
+            # The file's column of this name is another column; this one is absent.
+            names[name] = f"{name}#{field_id}"
+    return names
 
 
 class _FileSizing(NamedTuple):
@@ -243,6 +270,20 @@ _FLOAT_PHYSICAL_TYPES = frozenset({"FLOAT", "DOUBLE"})
 _FLOAT16_LOGICAL_TYPE = "FLOAT16"
 
 
+def _read_schema_matches_physical_schema(
+    expr: "Expr", physical_schema: pa.Schema, read_schema: pa.Schema | None
+) -> bool:
+    """Whether the file stores every column of ``expr`` at the read's type."""
+    if read_schema is None:
+        return False
+    return all(
+        physical_schema.get_field_index(name) != -1
+        and read_schema.get_field_index(name) != -1
+        and physical_schema.field(name).type == read_schema.field(name).type
+        for name in get_column_references(expr)
+    )
+
+
 def _is_float_leaf(column: ColumnSchema) -> bool:
     """Whether a Parquet leaf holds floating-point values, and so maybe NaN."""
     if column.physical_type in _FLOAT_PHYSICAL_TYPES:
@@ -296,6 +337,7 @@ class FooterReader:
         synthesized_columns: Collection[str] = (),
         sizing_config: RowGroupSizingConfig | None = None,
         decode_threads: int = READER_CPU_COUNT,
+        column_field_ids: Mapping[str, int] | None = None,
     ):
         from ray.data.context import DEFAULT_RETRIED_IO_ERRORS
 
@@ -338,9 +380,12 @@ class FooterReader:
         pa.set_io_thread_count(io_concurrency)
         # Lower the Ray Data predicate to a native PyArrow compute expression once
         # (per actor) so it can be pushed into split_by_row_group for row-group
-        # pruning. ``None`` means "no predicate" -> keep every row group.
+        # pruning. ``None`` without a predicate, or when it has arithmetic,
+        # which ``_filter_for_file`` types per file.
         self.filter: "pc.Expression" | None = (
-            filter_expr.to_pyarrow() if filter_expr is not None else None
+            filter_expr.to_pyarrow()
+            if filter_expr is not None and not has_arithmetic(expr=filter_expr)
+            else None
         )
         # Top-level columns the predicate reads. A row group whose value in any
         # of them may be a null or a NaN cannot be an exact-survivor count --
@@ -359,9 +404,6 @@ class FooterReader:
             if projected_cols is not None
             else None
         )
-        self._read_names: frozenset[str] | None = (
-            None if self.read_order is None else frozenset(self.read_order)
-        )
         # Reused across files; make_fragment is what lets us apply
         # split_by_row_group.
         self.file_format = pds.ParquetFileFormat()
@@ -375,8 +417,18 @@ class FooterReader:
         self.sizing_config = sizing_config or RowGroupSizingConfig()
         # The CPU threads a read task decodes on; 0 or less is a thread a column.
         self.decode_threads = decode_threads
-        # ``_pin`` by partition keys, which a hive layout names per path.
-        self._pins: dict[frozenset[str], tuple[pa.Schema | None, dict]] = {}
+        # The Parquet field id of each column read. When given, a file's columns
+        # are matched to the read's by id, so a file written before a column was
+        # renamed is still sized. The predicate's columns aren't matched this way.
+        if column_field_ids is not None and self._predicate is not None:
+            raise ValueError("column_field_ids can't be combined with a predicate")
+        self.column_field_ids = column_field_ids
+        # ``_pin`` by partition keys, which a hive layout names per path, and by
+        # the read schema's names when ``column_field_ids`` renamed them for a file.
+        self._pins: dict[
+            tuple[frozenset[str], tuple[str, ...] | None],
+            tuple[pa.Schema | None, dict],
+        ] = {}
         # The last few ``_leaf_profiles``. The footer threads only ever swap in a
         # new list, so they need no lock.
         self._kept_profiles: list[_KeptProfiles] = []
@@ -388,7 +440,7 @@ class FooterReader:
         return self._partition_value_parser(path)
 
     def _pin(
-        self, partition_values: Mapping[str, Any]
+        self, partition_values: Mapping[str, Any], read_schema: pa.Schema | None
     ) -> tuple[pa.Schema | None, dict]:
         """The schema a read task casts a file's batches to, ``None`` if to none, and
         the ``ParquetFileFormat`` kwargs it passes, for a file with these values."""
@@ -398,15 +450,21 @@ class FooterReader:
             None if self.partitioning is None else self.partitioning.field_names
         )
         partition_keys = frozenset(field_names or partition_values)
-        pin = self._pins.get(partition_keys)
+        key = (
+            partition_keys,
+            None
+            if read_schema is None or read_schema is self.read_schema
+            else tuple(read_schema.names),
+        )
+        pin = self._pins.get(key)
         if pin is None:
             schema = file_dataset_schema(
-                schema=self.read_schema,
+                schema=read_schema,
                 partition_keys=partition_keys,
                 synthesized_columns=self.synthesized_columns,
             )
             kwargs = read_format_kwargs(kwargs=self.format_kwargs, pinned_schema=schema)
-            pin = self._pins[partition_keys] = schema, kwargs
+            pin = self._pins[key] = schema, kwargs
         return pin
 
     def _leaf_profiles(
@@ -470,7 +528,17 @@ class FooterReader:
         schema = metadata.schema
         columns = [schema.column(j) for j in range(len(schema))]
         file_names = [] if file_schema is None else list(file_schema.names)
-        names: Iterable[str] | None = self.read_order
+        read_order, read_schema = self.read_order, self.read_schema
+        if self.column_field_ids is not None and file_schema is not None:
+            # From here on the read's columns go by this file's names for them.
+            in_file = _names_in_file(file_schema, self.column_field_ids)
+            if in_file and read_order is not None:
+                read_order = [in_file.get(name, name) for name in read_order]
+            if in_file and read_schema is not None:
+                read_schema = pa.schema(
+                    [f.with_name(in_file.get(f.name, f.name)) for f in read_schema]
+                )
+        names: Iterable[str] | None = read_order
         if names is None:
             # Every column, the predicate's first. Without the file's schema, no
             # names: every leaf is sized below, not just the predicate's.
@@ -493,7 +561,7 @@ class FooterReader:
 
         if partition_values is None:
             partition_values = self._partition_values(path)
-        pinned, format_kwargs = self._pin(partition_values)
+        pinned, format_kwargs = self._pin(partition_values, read_schema)
         profiles = cast_profiles = None
         cast_leaves: dict[str, list[int]] = {}
         if file_schema is not None:
@@ -529,7 +597,11 @@ class FooterReader:
             cast_profiles=cast_profiles,
             file_schema=file_schema,
             read=self._added_bytes(
-                file_schema=file_schema, path=path, partition_values=partition_values
+                file_schema=file_schema,
+                path=path,
+                partition_values=partition_values,
+                read_order=read_order,
+                read_schema=read_schema,
             ),
         )
 
@@ -643,6 +715,7 @@ class FooterReader:
             self.partitioning is None
             and self.logical_schema is None
             and partition_values is None
+            and self.filter is not None
         ):
             return self.filter, set(self.filter_columns), True
         # A catalog's partition values take precedence over directory names.
@@ -674,8 +747,32 @@ class FooterReader:
                 physical, self._bind_partition_values(split.residual_predicate, values)
             )
         logical_schema = self.logical_schema
+        physical_schema = schema.to_arrow_schema()
+        if physical is not None and has_arithmetic(expr=physical):
+            # Arithmetic prunes a file only when the file stores the columns at
+            # the types the read computes with: a wider read changes the result.
+            arithmetic_schema = (
+                logical_schema if logical_schema is not None else self.read_schema
+            )
+            conjuncts = list(
+                _flatten_and_split_predicate_chain(physical, Operation.AND)
+            )
+            typed = [
+                conjunct
+                for conjunct in conjuncts
+                if not has_arithmetic(expr=conjunct)
+                or (
+                    _read_schema_matches_physical_schema(
+                        expr=conjunct,
+                        physical_schema=physical_schema,
+                        read_schema=arithmetic_schema,
+                    )
+                    and conjunct._is_pyarrow_convertible(schema=physical_schema)
+                )
+            ]
+            complete = complete and len(typed) == len(conjuncts)
+            physical = _combine_predicate_chain(typed, Operation.AND)
         if physical is not None and logical_schema is not None:
-            physical_schema = schema.to_arrow_schema()
             unsafe = {
                 name
                 for name in get_column_references(physical)
@@ -693,7 +790,9 @@ class FooterReader:
         if physical is None:
             return None, set(), complete
         expression = (
-            self.filter if physical is self._predicate else physical.to_pyarrow()
+            self.filter
+            if physical is self._predicate and self.filter is not None
+            else physical.to_pyarrow(schema=physical_schema)
         )
         return expression, set(get_column_references(physical)), complete
 
@@ -779,19 +878,22 @@ class FooterReader:
         file_schema: pa.Schema | None,
         path: str,
         partition_values: Mapping[str, Any],
+        read_order: list[str] | None,
+        read_schema: pa.Schema | None,
     ) -> Read:
         """:func:`added_bytes` of the dataset schema's columns the file lacks or holds
         as nulls, less those the projection drops; it never drops the checkpoint ID."""
-        if self.read_schema is None or file_schema is None:
+        if read_schema is None or file_schema is None:
             return Read()
+        read_names = None if read_order is None else frozenset(read_order)
         added = []
-        for field in self.read_schema:
+        for field in read_schema:
             idx = file_schema.get_field_index(field.name)
             if pa.types.is_null(field.type) or (
                 idx >= 0 and not pa.types.is_null(file_schema.field(idx).type)
             ):
                 continue
-            projected = self._read_names is None or field.name in self._read_names
+            projected = read_names is None or field.name in read_names
             if projected or field.type == GENERATED_ID_COLUMN_TYPE:
                 added.append(field)
         return added_bytes(added=added, path=path, partition_values=partition_values)

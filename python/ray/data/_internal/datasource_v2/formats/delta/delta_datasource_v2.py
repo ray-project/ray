@@ -255,7 +255,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
     ) -> "OnlineBinPacker":
         # The footer-read listing emits one row per row-group run with exact
         # sizes, as for Parquet.
-        return make_row_group_bin_packer(self._shuffle_config, hints=hints)
+        return make_row_group_bin_packer(shuffle=self._shuffle_config)
 
     @override
     def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:

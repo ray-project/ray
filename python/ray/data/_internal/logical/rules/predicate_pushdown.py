@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
+    has_arithmetic,
 )
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
@@ -40,7 +41,7 @@ from ray.data.expressions import (
 )
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
-    _flatten_predicate_chain,
+    _flatten_and_split_predicate_chain,
 )
 
 __all__ = [
@@ -253,15 +254,20 @@ class PredicatePushdown(Rule):
         return visitor.visit(predicate_expr)
 
     @classmethod
-    def _split_by_convertibility(cls, predicate: Expr) -> _ConvertibilitySplit:
+    def _split_by_convertibility(
+        cls, predicate: Expr, pushes_arithmetic: bool
+    ) -> _ConvertibilitySplit:
         """Split the top level ``AND`` chain into PyArrow-convertible conjuncts and the rest.
 
-        A conjunct with ``/`` stays, since PyArrow would truncate integer division.
+        Arithmetic is pushed only into a V2 file read, which types it with the
+        read's schema; untyped, PyArrow computes it differently from Ray.
         """
         convertible: List[Expr] = []
         residual: List[Expr] = []
-        for conjunct in _flatten_predicate_chain(predicate, Operation.AND):
-            if conjunct._is_pyarrow_convertible() and not conjunct._has_division():
+        for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
+            if conjunct._is_pyarrow_convertible() and (
+                pushes_arithmetic or not has_arithmetic(expr=conjunct)
+            ):
                 convertible.append(conjunct)
             else:
                 residual.append(conjunct)
@@ -298,7 +304,10 @@ class PredicatePushdown(Rule):
             if row_ids.found:
                 # Pushing any conjunct changes the remaining rows' IDs.
                 return filter_op
-            split = cls._split_by_convertibility(predicate_expr)
+            split = cls._split_by_convertibility(
+                predicate=predicate_expr,
+                pushes_arithmetic=input_op.supports_arithmetic_pushdown(),
+            )
 
             if split.convertible is None:
                 return filter_op
@@ -418,7 +427,7 @@ class PredicatePushdown(Rule):
         # Step 2: Sort the AND conjuncts. A side that can evaluate one as is
         # takes it and the rest stays above the join, but each side still gets the
         # weaker predicate such a conjunct implies about that side alone.
-        for conjunct in _flatten_predicate_chain(
+        for conjunct in _flatten_and_split_predicate_chain(
             filter_op.predicate_expr, Operation.AND
         ):
             movable = any(
@@ -537,7 +546,9 @@ class PredicatePushdown(Rule):
                 cls._derive_one_sided_predicate(
                     conjunct, join, output_to_input_by_side, side
                 )
-                for conjunct in _flatten_predicate_chain(predicate, Operation.AND)
+                for conjunct in _flatten_and_split_predicate_chain(
+                    predicate, Operation.AND
+                )
             ]
             return _combine_predicate_chain(
                 [d for d in derived_conjuncts if d is not None], Operation.AND
@@ -545,7 +556,7 @@ class PredicatePushdown(Rule):
 
         if predicate.op == Operation.OR:
             derived_branches: List[Expr] = []
-            for branch in _flatten_predicate_chain(predicate, Operation.OR):
+            for branch in _flatten_and_split_predicate_chain(predicate, Operation.OR):
                 derived_branch = cls._derive_one_sided_predicate(
                     branch, join, output_to_input_by_side, side
                 )
