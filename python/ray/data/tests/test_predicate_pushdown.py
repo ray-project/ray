@@ -1162,19 +1162,15 @@ class TestPassthroughWithSubstitutionBehavior:
             optimized_plan, Filter
         ), "All filters should be fused, rebound, and pushed into Read"
 
-    def test_rename_with_partition_residual_filter(
+    def test_rename_with_mixed_partition_filter(
         self, ray_start_regular_shared, tmp_path
     ):
-        """Residual Filter ends up below a rename Project, in original names.
+        """A mixed partition/data filter below a rename is pushed in on-disk names.
 
-        When a predicate mixes partition and data columns under OR, the
-        unsplittable part is wrapped in a Filter above ReadFiles by
-        ``ReadFiles.apply_predicate``. The read stage never renames
-        columns (renaming is always carried by a ``Project`` above the
-        read), so the residual Filter — which sits between the rename
-        ``Project`` and ``ReadFiles`` after predicate pushdown — must
-        reference the original on-disk column names that the scanner
-        produces, not the renamed ones the user wrote.
+        The read stage never renames columns (renaming is always carried by a
+        ``Project`` above the read), so the predicate pushed into ``ReadFiles``
+        must reference the original column names the scanner produces, not the
+        renamed ones the user wrote.
         """
         table = pa.table(
             {
@@ -1213,19 +1209,16 @@ class TestPassthroughWithSubstitutionBehavior:
         result = ds.to_pandas().rename(columns={"D1": "data1", "D2": "data2"})
         assert rows_same(result, expected.to_pandas())
 
-        # A residual Filter should remain below the rename ``Project``,
-        # and its predicate must reference the original on-disk column
-        # names (``data1``), not the renamed ones the user wrote.
+        # The Parquet reader evaluates partition columns, so nothing stays
+        # above the read.
         optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
-        residual_filters = get_operators_of_type(optimized_plan, Filter)
-        assert (
-            len(residual_filters) == 1
-        ), f"Expected one residual Filter, got plan: {optimized_plan.dag.dag_str}"
-        residual_expr_str = str(residual_filters[0].predicate_expr)
-        assert "data1" in residual_expr_str and "D1" not in residual_expr_str, (
-            f"Residual Filter predicate should reference original column 'data1', "
-            f"got: {residual_expr_str}"
-        )
+        assert not plan_has_operator(optimized_plan, Filter), optimized_plan.dag.dag_str
+        (read,) = get_operators_of_type(optimized_plan, ReadFiles)
+        assert set(get_column_references(read.get_current_predicate())) == {
+            "data1",
+            "data2",
+            "partition_col",
+        }
 
 
 class TestProjectionWithFilterEdgeCases:
@@ -1630,6 +1623,23 @@ def test_limit_over_partition_filter(ray_start_regular_shared, tmp_path):
 
     # Racy on master: it passed only when ``year=2020`` happened to land first.
     assert len(ds.take(5)) == 5
+
+
+def test_limit_over_mixed_partition_filter(ray_start_regular_shared, tmp_path):
+    """The reader drops the rows a pushed mixed filter rejects before the limit."""
+    for year in (2019, 2020):
+        (tmp_path / f"year={year}").mkdir()
+        pq.write_table(
+            pa.table({"x": list(range(50))}),
+            tmp_path / f"year={year}" / "data.parquet",
+        )
+
+    ds = ray.data.read_parquet(str(tmp_path)).filter(
+        expr=(col("year") == "2021") | (col("x") >= 45)
+    )
+
+    rows = sorted((row["year"], row["x"]) for row in ds.limit(10).take_all())
+    assert rows == [(year, x) for year in ("2019", "2020") for x in range(45, 50)]
 
 
 def test_limit_over_partition_filter_prunes_before_listing(

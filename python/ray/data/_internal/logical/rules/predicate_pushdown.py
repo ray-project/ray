@@ -294,16 +294,16 @@ class PredicatePushdown(Rule):
             isinstance(input_op, LogicalOperatorSupportsPredicatePushdown)
             and input_op.supports_predicate_pushdown()
         ):
-            # Datasources evaluate pushed predicates via PyArrow. A predicate
-            # that can't be lowered to PyArrow (e.g. it contains a UDF) must
-            # stay as a Filter. Split the top level AND chain so the convertible
-            # conjuncts can still be pushed while the residual ones are kept as
-            # a Filter above the read.
             row_ids = _MonotonicIdVisitor()
             row_ids.visit(predicate_expr)
             if row_ids.found:
                 # Pushing any conjunct changes the remaining rows' IDs.
                 return filter_op
+            # Datasources evaluate pushed predicates via PyArrow. A predicate
+            # that can't be lowered to PyArrow (e.g. it contains a UDF) must
+            # stay as a Filter. Split the top level AND chain so the convertible
+            # conjuncts can still be pushed while the residual ones are kept as
+            # a Filter above the read.
             split = cls._split_by_convertibility(
                 predicate=predicate_expr,
                 pushes_arithmetic=input_op.supports_arithmetic_pushdown(),

@@ -710,7 +710,11 @@ class FooterReader:
         schema: ParquetSchema,
         partition_values: Mapping[str, Any] | None = None,
     ) -> tuple[pc.Expression | None, set[str], bool]:
-        """Select safe physical conditions and whether they cover the full filter."""
+        """Select safe physical conditions and whether they cover the full filter.
+
+        ``partition_values`` are the file's when the listing brought them;
+        ``None`` parses them from ``path``.
+        """
         if self._predicate is None or (
             self.partitioning is None
             and self.logical_schema is None
@@ -718,7 +722,6 @@ class FooterReader:
             and self.filter is not None
         ):
             return self.filter, set(self.filter_columns), True
-        # A catalog's partition values take precedence over directory names.
         values = (
             self._partition_values(path)
             if partition_values is None
@@ -742,9 +745,11 @@ class FooterReader:
                 )
         physical = split.data_predicate
         if split.residual_predicate is not None:
-            # Bind partition columns so statistics prune by the remaining condition.
+            # Put in this file's partition values, so statistics prune by what
+            # is left: ``(p == "a") | (x > 1)`` under ``p=b`` becomes ``x > 1``.
             physical = combine_predicates(
-                physical, self._bind_partition_values(split.residual_predicate, values)
+                physical,
+                self._bind_partition_values(split.residual_predicate, values),
             )
         logical_schema = self.logical_schema
         physical_schema = schema.to_arrow_schema()
@@ -801,15 +806,13 @@ class FooterReader:
     ) -> Expr:
         """``predicate`` with each partition column replaced by this file's value."""
         names = [name for name in get_column_references(predicate) if name in values]
-        values = {name: values[name] for name in names}
-        schema = self.logical_schema or self.read_schema
-        if schema is not None:
-            # Type the values as the reader does; without a schema the parser's
-            # ``field_types`` already did.
-            row = _partition_table(values, schema)
-            values = {name: row[name][0] for name in names}
+        # Typed as the reader types them.
+        schema = (
+            self.logical_schema if self.logical_schema is not None else self.read_schema
+        )
+        row = _partition_table({name: values[name] for name in names}, schema)
         return _ColumnSubstitutionVisitor(
-            {name: lit(value) for name, value in values.items()}
+            {name: lit(row[name][0].as_py()) for name in names}
         ).visit(predicate)
 
     def _has_filter_nulls(
@@ -922,7 +925,7 @@ class FooterReader:
         # single schema, so resolve them once rather than rescanning every leaf
         # for each group.
         file_filter, filter_columns, complete_filter = self._filter_for_file(
-            path, metadata.schema, partition_values=partition_values
+            path, metadata.schema, partition_values
         )
         filter_leaves = self._locate_filter_columns(metadata.schema, filter_columns)
         unprocessed_rg_ids = [
@@ -957,11 +960,7 @@ class FooterReader:
             # out. For those, num_rows is an exact survivor count and can drive
             # the limit push-down. Any failure defaults to "not fully matched",
             # which is always safe (falls back to the post-filter stop).
-            not_fully_ids = (
-                self._try_split_by_row_group(fragment, ~file_filter, path)
-                if complete_filter
-                else None
-            )
+            not_fully_ids = self._try_split_by_row_group(fragment, ~file_filter, path)
             not_fully = set(rg_indices) if not_fully_ids is None else set(not_fully_ids)
             # The negation test alone is not sufficient: ``~filter`` can prune a
             # group that still holds a row the filter does not return, and then

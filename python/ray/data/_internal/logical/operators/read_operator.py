@@ -445,29 +445,33 @@ class ReadFiles(
             return Filter(predicate_expr=residual_unpushed, input_dependencies=[new_op])
 
         # Cuts the top-level ``AND`` chain into three buckets by referenced
-        # columns: partition-only, data-only, and mixed (bindable by neither).
+        # columns: partition-only, data-only, and mixed.
         split = _split_predicate_by_columns(predicate_expr, partition_cols)
 
         new_scanner = self.scanner
         # Only an ``AND`` chain is splittable: each conjunct must hold on its
         # own, so where each one is applied doesn't change the result.
-        residual_unpushed = split.residual_predicate
+        residual_unpushed = None
         if split.partition_predicate is not None:
             new_scanner = new_scanner.prune_partitions(split.partition_predicate)
-        if split.data_predicate is not None:
+        # Mixed conjuncts (e.g. an ``OR`` over partition and data columns) are
+        # offered with the data ones; a scanner whose reader can't evaluate
+        # partition columns declines them.
+        filter_predicate = combine_predicates(
+            split.data_predicate, split.residual_predicate
+        )
+        if filter_predicate is not None:
             if pushes_filters:
                 # ``push_filters`` may decline part of what it was offered; that
                 # leftover is another conjunct of the same chain, so it goes back
                 # into the residual.
-                new_scanner, declined = new_scanner.push_filters(split.data_predicate)
+                new_scanner, residual_unpushed = new_scanner.push_filters(
+                    filter_predicate
+                )
             else:
-                # No filter pushdown: the data-column conjuncts stay in a ``Filter``
-                # above the read, and only the partition ones move.
-                declined = split.data_predicate
-            residual_unpushed = combine_predicates(residual_unpushed, declined)
-        if split.residual_predicate is not None and pushes_filters:
-            # Mixed conjuncts stay in the ``Filter``; listing may still prune by them.
-            new_scanner = new_scanner.push_prune_predicate(split.residual_predicate)
+                # No filter pushdown: these conjuncts stay in a ``Filter`` above
+                # the read, and only the partition ones move.
+                residual_unpushed = filter_predicate
 
         if new_scanner is self.scanner:
             # Nothing was pushed (e.g. a data-only predicate on a scanner that
@@ -479,10 +483,8 @@ class ReadFiles(
         if residual_unpushed is None:
             return new_op
 
-        # Residual conjuncts can't be pushed through either ``push_filters``
-        # (pyarrow only binds data columns) or ``prune_partitions`` (path
-        # parser only binds partition columns), so re-emit them as a
-        # ``Filter`` above the new ``ReadFiles``. Without this, we'd keep
+        # Conjuncts the scanner declined still have to run, so re-emit them
+        # as a ``Filter`` above the new ``ReadFiles``. Without this, we'd keep
         # the splittable parts and silently drop the residual — letting
         # rows through that the original predicate would have rejected.
         return Filter(predicate_expr=residual_unpushed, input_dependencies=[new_op])

@@ -1,5 +1,5 @@
 from dataclasses import dataclass, replace
-from typing import List, Optional, Tuple
+from typing import ClassVar, List, Optional, Tuple
 
 import pyarrow as pa
 from pyarrow.fs import FileSystem
@@ -48,6 +48,9 @@ class ArrowFileScanner(
     predicate: Optional[Expr] = None
     filesystem: Optional[FileSystem] = None
     ignore_prefixes: Optional[List[str]] = None
+    # Whether the reader adds partition values before applying the pushed
+    # filter, so conjuncts over partition columns can be pushed.
+    reader_filters_partition_columns: ClassVar[bool] = False
 
     @override
     def _create_partition_pruner(self) -> Optional[FilePruner]:
@@ -111,8 +114,9 @@ class ArrowFileScanner(
         should be pushed via :meth:`prune_partitions` instead; the optimizer
         is responsible for splitting them before calling either method.
         Predicates referencing enabled synthesized columns must run after the
-        reader computes them. Only top-level AND conjuncts can be separated;
-        a mixed OR or NOT stays intact as a residual.
+        reader computes them, and so must those referencing partition columns
+        unless :attr:`reader_filters_partition_columns` is set. Only top-level
+        AND conjuncts can be separated; a mixed OR or NOT stays intact.
 
         Args:
             predicate: Ray Data expression to push down.
@@ -120,13 +124,16 @@ class ArrowFileScanner(
         Returns:
             A pair ``(scanner, residual)`` where ``scanner`` has accepted
             conjuncts merged into its PyArrow filter. ``residual`` contains
-            conjuncts requiring synthesized columns or using arithmetic the
+            the conjuncts that must run after the read or use arithmetic the
             schema can't type, or ``None`` if all conjuncts were accepted.
         """
+        unpushable = self._synthesized_column_names()
+        if not self.reader_filters_partition_columns:
+            unpushable |= self.partition_columns
         # The reader types the pushed arithmetic with this schema.
         split = _split_predicate_by_columns(
             predicate=predicate,
-            partition_columns=self._synthesized_column_names(),
+            partition_columns=unpushable,
             schema=self.schema,
         )
         residual = combine_predicates(
