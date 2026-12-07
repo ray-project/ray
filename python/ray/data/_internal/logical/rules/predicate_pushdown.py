@@ -7,9 +7,6 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
     combine_predicate_chain,
     flatten_predicate_chain,
 )
-from ray.data._internal.datasource_v2.interfaces.pushdown import (
-    _SupportsWholeFilterPushdown,
-)
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorSupportsPredicatePassThrough,
@@ -27,7 +24,6 @@ from ray.data._internal.logical.operators import (
     Limit,
     Project,
     RandomShuffle,
-    ReadFiles,
     Repartition,
     Union,
 )
@@ -264,16 +260,6 @@ class PredicatePushdown(Rule):
             isinstance(input_op, LogicalOperatorSupportsPredicatePushdown)
             and input_op.supports_predicate_pushdown()
         ):
-            if isinstance(input_op, ReadFiles) and isinstance(
-                input_op.scanner, _SupportsWholeFilterPushdown
-            ):
-                assert predicate_expr is not None
-                result = input_op.apply_predicate(predicate_expr)
-                # A rejected predicate keeps the original Filter and its settings.
-                if not isinstance(result, ReadFiles) or result is input_op:
-                    return filter_op
-                return result
-
             # Datasources evaluate pushed predicates via PyArrow. A predicate
             # that can't be lowered to PyArrow (e.g. it contains a UDF) must
             # stay as a Filter. Split the top level AND chain so the convertible

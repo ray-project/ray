@@ -6,6 +6,10 @@ from typing import AbstractSet, FrozenSet, Iterable, Iterator, List, Optional, T
 
 import pyarrow as pa
 
+from ray.data._internal.datasource_v2.common.pushdown_utils import (
+    combine_predicate_chain,
+    flatten_predicate_chain,
+)
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_hs2 import (
     _EMPTY_PROJECTION_COLUMN,
@@ -27,12 +31,12 @@ from ray.data._internal.datasource_v2.interfaces.file_indexer import (
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsColumnPruning,
+    SupportsFilterPushdown,
     SupportsLimitPushdown,
-    _SupportsWholeFilterPushdown,
 )
 from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
-from ray.data.expressions import Expr
+from ray.data.expressions import Expr, Operation
 
 _READ_UNIT = "hive://read"
 
@@ -115,7 +119,7 @@ class _ProtectedHiveReadSpec:
 class _HiveTableScanner(
     Scanner[FileManifest],
     SupportsColumnPruning,
-    _SupportsWholeFilterPushdown,
+    SupportsFilterPushdown,
     SupportsLimitPushdown,
 ):
     """Immutable table scan with projection, filter, and limit pushdown."""
@@ -156,14 +160,27 @@ class _HiveTableScanner(
         # A SQL WHERE would otherwise execute before an existing limit.
         if self._spec.limit is not None or self.limit is not None:
             return self, predicate
-        sql = filter_sql(predicate, self.read_schema(), self._string_columns)
-        if sql is None:
+        schema = self.read_schema()
+        pushed_sql: List[str] = []
+        residual: List[Expr] = []
+        for conjunct in flatten_predicate_chain(predicate, Operation.AND):
+            sql = filter_sql(conjunct, schema, self._string_columns)
+            if sql is None:
+                residual.append(conjunct)
+            else:
+                pushed_sql.append(sql)
+        if not pushed_sql:
             return self, predicate
+
         previous = self._protected_spec.predicate_sql
-        combined = f"({previous} AND {sql})" if previous is not None else sql
+        if previous is not None:
+            pushed_sql.insert(0, previous)
+        combined = " AND ".join(pushed_sql)
+        if len(pushed_sql) > 1:
+            combined = f"({combined})"
         return (
             replace(self, _protected_spec=_ProtectedHiveReadSpec(self._spec, combined)),
-            None,
+            combine_predicate_chain(residual, Operation.AND),
         )
 
     # The single-unit Hive indexer can't use a predicate for listing. Keep the

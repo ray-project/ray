@@ -59,11 +59,11 @@ def test_table_projection_through_public_api(hive_source):
         "SELECT `name` FROM `analytics`.`events` WHERE (`id` >= CAST('2' AS BIGINT)) LIMIT 1"
     )
     rows = (
-        ds.filter(expr=(col("id") >= 1) & col("name").str.match_regex("^missing$"))
+        ds.filter(expr=(col("id") >= 2) | col("name").str.match_regex("^missing$"))
         .limit(1)
         .take_all()
     )
-    assert rows == []
+    assert [dict(row) for row in rows] == [{"id": 2, "name": "b"}]
     assert trace.read_text() == "SELECT * FROM `analytics`.`events`"
     source_limited = read_hive("analytics.events", limit=2, connection_factory=factory)
     for limited in (source_limited, ds.limit(2)):
@@ -72,22 +72,26 @@ def test_table_projection_through_public_api(hive_source):
         assert trace.read_text() == "SELECT * FROM `analytics`.`events` LIMIT 2"
 
 
-def _batch_size(values):
-    return pa.array([len(values)] * len(values), type=pa.int64())
+def _name_is_a(values):
+    return pa.array([value == "a" for value in values.to_pylist()], type=pa.bool_())
 
 
-_batch_size = cast(
-    Callable[..., Any], udf(return_dtype=DataType.from_arrow(pa.int64()))(_batch_size)
+_name_is_a = cast(
+    Callable[..., Any], udf(return_dtype=DataType.from_arrow(pa.bool_()))(_name_is_a)
 )
 
 
-def test_table_filter_preserves_udf_batch(hive_source):
+def test_table_filter_pushes_comparison_before_udf(hive_source):
     dataset, trace, _ = hive_source
-    predicate = (col("id") >= 2) & (_batch_size(col("id")) == 2)
-    assert [dict(row) for row in dataset.filter(expr=predicate).take_all()] == [
-        {"id": 2, "name": "b"}
-    ]
-    assert trace.read_text() == "SELECT * FROM `analytics`.`events`"
+    rows = (
+        dataset.filter(expr=col("id") >= 2)
+        .filter(expr=_name_is_a(col("name")))
+        .take_all()
+    )
+    assert rows == []
+    assert trace.read_text() == (
+        "SELECT * FROM `analytics`.`events` WHERE (`id` >= CAST('2' AS BIGINT))"
+    )
 
 
 @pytest.mark.parametrize(

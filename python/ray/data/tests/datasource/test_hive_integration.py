@@ -240,6 +240,17 @@ def test_hive_table_query_limit_and_ignored_block_hint(tmp_path, shutdown_only):
                     f"WHERE ((`id` >= CAST('2' AS BIGINT)) AND (`name` = {sql_value}))\n"
                 )
 
+            rows = (
+                source()
+                .filter(expr=(col("id") >= 2) & col("name").str.match_regex("^b $"))
+                .limit(1)
+                .take_all()
+            )
+            assert [dict(row) for row in rows] == [{"id": 3, "name": "b "}]
+            assert trace.read_text() == (
+                f"SELECT * FROM {table_sql} WHERE (`id` >= CAST('2' AS BIGINT))\n"
+            )
+
             with _temporary_table(
                 options,
                 "`a+b` BIGINT, ab BIGINT, `类别` BIGINT, `a``b` BIGINT",
