@@ -397,13 +397,15 @@ def test_fused_map_runs_on_empty_partitions(
     assert _num_reduce_tasks(out) == 20
 
 
-# One partition takes hash_partition's single-partition shortcut, which doesn't
-# depend on the transport; eight partitions take the hashing path on both.
+# One partition takes hash_partition's single-partition shortcut; eight take the
+# hashing path. Both run on both transports (disk-1 is the only single-partition
+# disk repartition in this file).
 @pytest.mark.parametrize(
     "use_disk,num_partitions",
     [
         pytest.param(False, 1, id="object_store-1"),
         pytest.param(False, 8, id="object_store-8"),
+        pytest.param(True, 1, id="disk-1"),
         pytest.param(True, 8, id="disk-8"),
     ],
     indirect=["use_disk"],
@@ -1998,8 +2000,15 @@ def test_adaptive_partial_agg_e2e(
     ray_start_regular_shared_2_cpus, restore_data_context, use_disk, mode
 ):
     """One map task sees unique keys (skips), the other few keys (aggregates);
-    the result matches pandas either way. Covers the Arrow aggregations, Std,
-    AbsMax, Quantile and a Python aggregation with ``raw_to_partial``."""
+    the result matches pandas either way.
+
+    The main pipeline uses only vectorized aggregations (Arrow aggs, Std,
+    AbsMax, Quantile), so ``never`` and ``estimate`` really ship raw shards; on
+    disk, ``estimate`` mixes raw and pre-aggregated shards in the same
+    partition files. A Python aggregation would move the whole query to the
+    Python engine, where these built-ins have no ``raw_to_partial`` and nothing
+    is ever skipped, so the Python ``raw_to_partial`` path runs as its own
+    aggregation in the ``estimate`` cases."""
     import pandas as pd
 
     from ray.data.aggregate import Count, Max, Min
@@ -2041,7 +2050,6 @@ def test_adaptive_partial_agg_e2e(
             Std("v"),
             AbsMax("v"),
             Quantile("v", q=0.25),
-            SumOfSquares("v"),
         )
         .to_pandas()
         .sort_values("k")
@@ -2060,12 +2068,32 @@ def test_adaptive_partial_agg_e2e(
             "std(v)": grouped.std().values,
             "abs_max(v)": grouped.apply(lambda s: s.abs().max()).values,
             "quantile(v)": grouped.quantile(0.25).values,
-            "sum_sq(v)": grouped.apply(lambda s: (s * s).sum()).values,
         }
     )
     pd.testing.assert_frame_equal(
         actual, expected, check_exact=False, check_dtype=False
     )
+
+    if mode == "estimate":
+        # Python engine: SumOfSquares alone keeps ``raw_to_partial`` available,
+        # so the high-cardinality map task ships raw rows on this path too.
+        actual_sq = (
+            ray.data.from_pandas([high, low])
+            .groupby("k", num_partitions=4)
+            .aggregate(SumOfSquares("v"))
+            .to_pandas()
+            .sort_values("k")
+            .reset_index(drop=True)
+        )
+        expected_sq = pd.DataFrame(
+            {
+                "k": sorted(grouped.groups),
+                "sum_sq(v)": grouped.apply(lambda s: (s * s).sum()).values,
+            }
+        )
+        pd.testing.assert_frame_equal(
+            actual_sq, expected_sq, check_exact=False, check_dtype=False
+        )
 
 
 # --- Aggregations vectorized with list / value-count / Std state -------------

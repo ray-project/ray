@@ -222,7 +222,8 @@ def test_mixed_root_empty_projection_count(
 # The root file's position only matters to the default 16-file schema sample,
 # not to ``merge_schema=True``. These cases also stand in for root positions 0
 # and 18 of ``test_mixed_root_partition_filter_is_independent_of_sample_order``.
-# ``limit(3)`` is pushed into the scanner, after the row-group shuffle.
+# ``limit(60)`` is pushed into the scanner, after the row-group shuffle, and
+# spans several shuffled runs across files.
 @pytest.mark.parametrize(
     "root_first, merge_schema", [(False, False), (True, False), (False, True)]
 )
@@ -255,9 +256,9 @@ def test_mixed_root_small_chunks_shuffle_filter_projection_limit(
     assert {row["id"] for row in rows} == expected
     assert all(row["year"] == "2024" for row in rows)
     # The seed is fixed and order preserved, so the pushed-down limit must
-    # return the first rows of the full shuffled read above.
-    actual = read().select_columns(["id"]).limit(3).take_all()
-    assert actual == [{"id": row["id"]} for row in rows[:3]]
+    # return the first rows of the full shuffled read above, across runs.
+    actual = read().select_columns(["id"]).limit(60).take_all()
+    assert actual == [{"id": row["id"]} for row in rows[:60]]
 
 
 @pytest.mark.parametrize("merge_schema", [False, True])
@@ -1927,12 +1928,11 @@ def test_prelisted_partition_filter_uses_logical_types(tmp_path, restore_ctx, ye
     all_rows = filtered.take_all()
     assert sorted(row["id"] for row in all_rows) == expected_ids
 
-    # Keep the prelisted Limit path covered as well as the complete result set.
-    # With every file pruned there is nothing for the limit to stop.
-    if expected_ids:
-        rows = filtered.limit(2).take_all()
-        assert len(rows) == 2
-        assert all(row["id"] in expected_ids for row in rows)
+    # Keep the prelisted Limit path covered as well as the complete result set,
+    # including a limit over a listing where every file is pruned.
+    rows = filtered.limit(2).take_all()
+    assert len(rows) == min(2, len(expected_ids))
+    assert all(row["id"] in expected_ids for row in rows)
 
 
 @pytest.mark.parametrize(
