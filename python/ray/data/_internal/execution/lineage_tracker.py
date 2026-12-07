@@ -125,6 +125,14 @@ class TaskNode:
     # Maps a reconstruction plan ID to the child block dependencies the plan must re-produce.
     plan_to_child_block_lineages: Dict[ReconstructionPlanId, Set[ChildBlockDependency]]
 
+    # The child task that consumed each output, so finding what a plan owes for an
+    # output is one lookup instead of a scan of the plan's set. Only grows, since an
+    # output's consumer never changes. ``None`` marks an output consumed by more
+    # than one child, which falls back to the scan.
+    output_index_to_child: Dict[OutputIndex, Optional[LineageTaskId]] = field(
+        default_factory=dict
+    )
+
     # The blocks this task consumes (tuples of parent task ID and output index), in order as they were
     # consumed during the task's first attempt. A reconstruction re-runs the task on exactly this order,
     ordered_parent_block_dependencies: List[ParentBlockOutput] = field(
@@ -273,13 +281,8 @@ class LineageTracker:
         block_index_child_task_dependencies = (
             task_node.plan_to_child_block_lineages.get(reconstruction_plan_id, set())
         )
-        entry = next(
-            (
-                owed_block
-                for owed_block in block_index_child_task_dependencies
-                if owed_block.output_index == output_index
-            ),
-            None,
+        entry = self._owed_block(
+            task_node, block_index_child_task_dependencies, output_index
         )
         if entry is None:
             raise ValueError(
@@ -500,6 +503,13 @@ class LineageTracker:
             parent_task_node.child_tasks.append(task_node)
             block_dependencies = parent_task_node.child_task_block_dependencies
             block_dependencies[lineage_task_id] = output_indices
+            consumers = parent_task_node.output_index_to_child
+            for output_index in output_indices:
+                if (
+                    consumers.setdefault(output_index, lineage_task_id)
+                    != lineage_task_id
+                ):
+                    consumers[output_index] = None
 
     def register_task_complete(
         self,
@@ -683,11 +693,6 @@ class LineageTracker:
                         reconstruction_plan_id_to_attach,
                     )
                     return
-            logger.debug(
-                "Task %s has the following plan: %s",
-                node.lineage_task_id,
-                node.plan_to_child_block_lineages,
-            )
             if len(node.parent_tasks) == 0:
                 # Idempotent: a seed reached through multiple paths is recorded
                 # only once.
@@ -853,32 +858,19 @@ class LineageTracker:
         # A plan is keyed by the lineage task ID of the task whose failure opened it.
         is_reconstruction_target = reconstruction_plan_id == lineage_task_id
 
-        def _log_and_return(status: ObjectReuseStatus) -> ObjectReuseStatus:
-            logger.debug(
-                "Object reuse status for task %s at index %s with plan %s "
-                "(target=%s) -> %s gives %s",
-                lineage_task_id,
-                output_index,
-                reconstruction_plan_id,
-                is_reconstruction_target,
-                task_node.plan_to_child_block_lineages.get(
-                    reconstruction_plan_id, set()
-                ),
-                status.name,
-            )
-            return status
-
         if not is_reconstruction_target:
             if reconstruction_plan_id not in task_node.plan_to_child_block_lineages:
-                return _log_and_return(ObjectReuseStatus.OBJECT_UNRELATED)
+                return ObjectReuseStatus.OBJECT_UNRELATED
             # For all non-target tasks in the plan, only the outputs that the
             # plan needs should be reconstructed.
-            for block_lineage in task_node.plan_to_child_block_lineages[
-                reconstruction_plan_id
-            ]:
-                if block_lineage.output_index == output_index:
-                    return _log_and_return(ObjectReuseStatus.OBJECT_REUSED)
-            return _log_and_return(ObjectReuseStatus.OBJECT_PRUNED)
+            owed = self._owed_block(
+                task_node,
+                task_node.plan_to_child_block_lineages[reconstruction_plan_id],
+                output_index,
+            )
+            if owed is not None:
+                return ObjectReuseStatus.OBJECT_REUSED
+            return ObjectReuseStatus.OBJECT_PRUNED
 
         # If the output_index of the block that's being checked for this task is less than the number of
         # outputs queued by an earlier attempt of this task, this block is already downstream,
@@ -895,11 +887,35 @@ class LineageTracker:
         # lost outputs. Address it with the Train + Data FT effort, which needs
         # the same API for streaming_split consumers.
         if output_index < task_node.num_queued_outputs:
-            return _log_and_return(ObjectReuseStatus.OBJECT_PRUNED)
+            return ObjectReuseStatus.OBJECT_PRUNED
 
         # An output no earlier attempt queued has never been downstream, so the
         # target must queue it.
-        return _log_and_return(ObjectReuseStatus.OBJECT_NEW)
+        return ObjectReuseStatus.OBJECT_NEW
+
+    @staticmethod
+    def _owed_block(
+        task_node: TaskNode,
+        owed_blocks: Set[ChildBlockDependency],
+        output_index: OutputIndex,
+    ) -> Optional[ChildBlockDependency]:
+        """The entry of ``owed_blocks`` for ``output_index``, or None if not owed."""
+        if not owed_blocks:
+            return None
+        if output_index not in task_node.output_index_to_child:
+            # No child consumed this output, so no plan owes it.
+            return None
+        child_lineage_task_id = task_node.output_index_to_child[output_index]
+        if child_lineage_task_id is not None:
+            entry = ChildBlockDependency(
+                child_lineage_task_id=child_lineage_task_id,
+                output_index=output_index,
+            )
+            return entry if entry in owed_blocks else None
+        return next(
+            (owed for owed in owed_blocks if owed.output_index == output_index),
+            None,
+        )
 
     def _finish_attempt(self, task_node: TaskNode) -> None:
         """Mark an attempt running the given task node as finished.
