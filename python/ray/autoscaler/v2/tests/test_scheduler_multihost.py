@@ -2007,6 +2007,68 @@ def test_pending_domain_cache_literal_prefix_does_not_collide():
     assert cache.was_seen_or_mark(n_lit) is False
 
 
+def test_draining_requested_only_sibling_not_reemitted_under_missing_slots():
+    """Under missing_slots cap pressure (base_real <= limit < base_real + missing),
+    a draining replica holding only RAY_STOP_REQUESTED and REQUESTED rows must not
+    trigger a no-op re-emission, while a reverted RAY_RUNNING sibling still does."""
+    configs = tpu_cfg("tpu4", max_workers=4)
+    common = [
+        im_worker(
+            "tpu4",
+            "a-0",
+            Instance.RAY_STOP_REQUESTED,
+            replica_id="rep-a",
+            launch_id="lid-a",
+        ),
+        im_worker(
+            "tpu4",
+            "a-2",
+            Instance.RAY_STOP_REQUESTED,
+            replica_id="rep-a",
+            launch_id="lid-a",
+        ),
+        im_worker("tpu4", "b-0", Instance.ALLOCATED, replica_id="rep-b"),
+    ]
+
+    # Case 1: only RAY_STOP_REQUESTED + REQUESTED visible on rep-a -> no re-emit.
+    req_insts = [
+        *common,
+        im_worker(
+            "tpu4", "a-1", Instance.REQUESTED, replica_id=None, launch_id="lid-a"
+        ),
+    ]
+    rv_req = _build_replica_view(configs, req_insts)
+    reply_req = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            node_type_configs=configs,
+            current_instances=req_insts,
+            disable_launch_config_check=True,
+            replica_view=rv_req,
+        )
+    )
+    assert reply_req.to_terminate == []
+
+    # Case 2: reverted RAY_RUNNING sibling on rep-a -> still re-emitted, b-0 spared.
+    live_insts = [
+        *common,
+        worker(
+            "tpu4", "a-1", TPU_8CPU, slice_name="sa", worker_id=1, replica_id="rep-a"
+        ),
+    ]
+    rv_live = _build_replica_view(configs, live_insts)
+    reply_live = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            node_type_configs=configs,
+            current_instances=live_insts,
+            disable_launch_config_check=True,
+            replica_view=rv_live,
+        )
+    )
+    term_ids = {t.instance_id for t in reply_live.to_terminate}
+    assert "a-1" in term_ids
+    assert "b-0" not in term_ids
+
+
 if __name__ == "__main__":
     if os.environ.get("PARALLEL_CI"):
         sys.exit(pytest.main(["-n", "auto", "--boxed", "-vs", __file__]))

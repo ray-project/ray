@@ -1933,9 +1933,9 @@ class ResourceDemandScheduler(IResourceScheduler):
         ], "Other termination causes don't have to select nodes for termination."
 
         def _is_draining_reemit(node: SchedulingNode) -> bool:
-            return (
-                node.is_draining_replica
-                and node.im_instance_status != Instance.RAY_STOP_REQUESTED
+            return node.is_draining_replica and node.im_instance_status not in (
+                Instance.RAY_STOP_REQUESTED,
+                Instance.REQUESTED,
             )
 
         replica_sizes = ctx.get_multihost_replica_sizes()
@@ -2822,6 +2822,9 @@ class ResourceDemandScheduler(IResourceScheduler):
         constrained_results = [r for r in results if r.scheduled_constrained]
         pool = constrained_results or results
         if preferred:
+            # Prefer committed siblings within each node type, then compare
+            # utilization across node types so preference does not pull CPU work
+            # onto lower-utilization accelerator slices.
             best_by_type = {}
             for r in pool:
                 k = (
