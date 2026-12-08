@@ -5,7 +5,7 @@ from unittest import mock
 import pytest
 
 from ci.ray_ci.container import _DOCKER_ENV
-from ci.ray_ci.windows_container import WindowsContainer
+from ci.ray_ci.windows_container import _PREFER_IPV4_COMMAND, WindowsContainer
 
 
 def test_install_ray() -> None:
@@ -67,8 +67,11 @@ def test_get_run_command() -> None:
         "029272617770.dkr.ecr.us-west-2.amazonaws.com/rayproject/citemp:test",
         "bash",
         "-c",
-        "hi\nhello",
+        f"{_PREFER_IPV4_COMMAND}\nhi\nhello",
     ]
+    # The IPv4 preference must not write to stdout: callers such as the bazel
+    # query in the test sharding code parse the stdout of the script.
+    assert ">&2" in _PREFER_IPV4_COMMAND
 
 
 if __name__ == "__main__":
