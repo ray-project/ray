@@ -26,9 +26,10 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_reduc
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
     _decode_records,
+    _KeyRange,
     _partition_input,
-    _run_chunk_ranges,
-    _RunTable,
+    _read_run_index,
+    disk_shuffle_dirs,
     handle_to_block,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_tasks import (  # noqa: E501
@@ -335,22 +336,10 @@ def _read_chunks(handle, ranges, compression="lz4"):
 
 def _fetch_tables(handle, sort_key, lower, upper):
     """The tables a reducer for ``[lower, upper)`` gets from one run: the
-    regroup's cut of the chunk index, fetched and trimmed as the reducer does."""
-    boundaries = [b for b in (lower, upper) if b is not None]
-    partition_id = 1 if lower is not None else 0
-    ranges = _run_chunk_ranges(
-        handle["chunk_index"], handle["chunk_first_keys"], boundaries, sort_key
-    )
-    table = _RunTable(
-        ranges_by_run={},
-        committed_token_by_map_id={},
-        schema=handle["schema"],
-        sort_key=sort_key,
-        boundaries=boundaries,
-    )
-    key_range = _partition_input(table, partition_id).key_range
-    assert key_range is not None
-    offset, length = ranges[partition_id]
+    file server's cut of the run's chunk index, fetched and trimmed as the
+    reducer does."""
+    key_range = _KeyRange(sort_key, lower, upper)
+    offset, length = key_range.chunk_range(*_read_run_index(handle["path"]))
     return key_range.trim(_read_chunks(handle, [(offset, length)]) if length else [])
 
 
@@ -364,8 +353,9 @@ def _fetch_range(handle, sort_key, lower, upper):
 
 
 def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
-    """The run is sorted across input blocks and written in chunks whose
-    index gives each chunk's first key; the key sample is a random subset."""
+    """The run is sorted across input blocks and written in chunks; the index
+    file next to it gives each chunk's first key, and the handle carries a
+    random key sample but no per-chunk state."""
     sort_key = SortKey("k")
     blocks = [
         pa.table({"k": [42, 7, 19, 88], "v": [1, 2, 3, 4]}),
@@ -374,10 +364,12 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=3):
         handle = _write_sort_run(blocks, sort_key, str(tmp_path), sample_rows=4)
 
-    run = pa.concat_tables(_read_chunks(handle, handle["chunk_index"].tolist()))
+    chunk_index, chunk_first_keys = _read_run_index(handle["path"])
+    run = pa.concat_tables(_read_chunks(handle, chunk_index.tolist()))
     assert run.column("k").to_pylist() == [3, 7, 10, 19, 42, 55, 61, 88]
     assert run.column("v").to_pylist() == [5, 2, 8, 3, 1, 6, 7, 4]
-    assert handle["chunk_first_keys"].column("k").to_pylist() == [3, 19, 61]
+    assert chunk_first_keys.column("k").to_pylist() == [3, 19, 61]
+    assert "chunk_index" not in handle and "chunk_first_keys" not in handle
     sample = handle["key_sample"].column("k").to_pylist()
     assert len(sample) == 4 and sample == sorted(sample)
     assert set(sample) < set(run.column("k").to_pylist())
@@ -385,7 +377,7 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     other = _write_sort_run(blocks, sort_key, str(tmp_path), sample_rows=4, map_id=1)
     assert other["key_sample"].column("k").to_pylist() != sample
     assert handle["run_num_rows"] == 8
-    assert os.path.getsize(handle["path"]) == int(handle["chunk_index"][-1].sum())
+    assert os.path.getsize(handle["path"]) == int(chunk_index[-1].sum())
     assert handle["schema"] == blocks[0].schema
 
 
@@ -428,26 +420,23 @@ def test_key_range_sources_fetch_overlapping_chunks_and_trim(
     ]
     with mock.patch.object(disk_shuffle_tasks, "_sort_run_chunk_rows", return_value=2):
         handle = _write_sort_run(blocks, sort_key, str(tmp_path))
-    chunk_index = handle["chunk_index"]
-    assert len(chunk_index) == 6
-    file_size = int(chunk_index[-1].sum())
+    index = _read_run_index(handle["path"])
+    assert len(index[0]) == 6
+    file_size = int(index[0][-1].sum())
 
-    ranges = _run_chunk_ranges(
-        chunk_index, handle["chunk_first_keys"], [(boundary,)], sort_key
-    )
+    below = _KeyRange(sort_key, None, (boundary,)).chunk_range(*index)
+    above = _KeyRange(sort_key, (boundary,), None).chunk_range(*index)
     # Only the chunks that can hold the range are read, and the chunk
     # holding the boundary is read by both sides.
-    assert ranges[0, 1] < file_size and ranges[1, 1] < file_size
-    assert ranges[0, 1] + ranges[1, 1] >= file_size
+    assert below[1] < file_size and above[1] < file_size
+    assert below[1] + above[1] >= file_size
 
     assert _fetch_range(handle, sort_key, None, (boundary,)) == expected[0]
     assert _fetch_range(handle, sort_key, (boundary,), None) == expected[1]
     assert _fetch_range(handle, sort_key, None, None) == expected[0] + expected[1]
     # Repeated boundaries: an empty range reads nothing.
-    repeated = _run_chunk_ranges(
-        chunk_index, handle["chunk_first_keys"], [(boundary,), (boundary,)], sort_key
-    )
-    assert repeated[1].tolist() == [0, 0]
+    repeated = _KeyRange(sort_key, (boundary,), (boundary,)).chunk_range(*index)
+    assert repeated == (0, 0)
 
 
 def test_key_range_sources_multi_column_and_nulls(tmp_path):
@@ -532,18 +521,22 @@ def test_disk_range_regroup_computes_boundaries_from_handles(
     ray_start_regular_shared_2_cpus, tmp_path
 ):
     """The regroup pools the writers' key samples into boundaries and size
-    estimates, and hands each reduce task its key range."""
+    estimates, and hands each reduce task its key range; the reducer gets
+    its byte range of each run from the node's file server."""
     ctx = DataContext.get_current()
     sort_key = SortKey("k")
-    # The regroup pins a file server to each handle's node, so use a real one.
+    # The regroup pins a file server to each handle's node, so use a real one
+    # and write the runs where it serves them from.
     node_id = ray.get_runtime_context().get_node_id()
+    shuffle_id = f"regroup_{tmp_path.name}"
     handles = [
         _write_sort_run(
             [pa.table({"k": list(range(i, 40, 2))})],
             sort_key,
-            str(tmp_path),
+            disk_shuffle_dirs(shuffle_id)[0],
             node_id=node_id,
             map_id=i,
+            shuffle_id=shuffle_id,
         )
         for i in range(2)
     ]
@@ -576,6 +569,7 @@ def test_disk_range_regroup_computes_boundaries_from_handles(
     assert all(b.schema == handles[0]["schema"] for b in bundles)
     table = ray.get(bundles[0].blocks[0].ref)  # pyrefly: ignore[no-matching-overload]
     assert table["boundaries"] == regroup.boundaries
+    assert [run.map_id for run in table["runs"]] == [0, 1]
     inputs = [_partition_input(table, p) for p in range(4)]
     # Every run overlaps every partition here, so each reducer reads both.
     assert [len(inp.sources) for inp in inputs] == [2, 2, 2, 2]
