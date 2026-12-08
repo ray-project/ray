@@ -261,7 +261,7 @@ _ID_PREFIX = "rsb"
 # ``/path/to/file.py:attr``, a callable that takes the settings and returns a
 # client to use instead of ``ate_env_rl.Client``.
 _CLIENT_FACTORY_ENV = "_RAY_SUBSTRATE_CLIENT_FACTORY"
-SDK_MISSING = "pip install ate-env-rl to use the Substrate sandbox backend"
+SDK_MISSING_MESSAGE = "pip install ate-env-rl to use the Substrate sandbox backend"
 # ate-env-api SuspendMode values.
 _SUSPEND_DURABLE = 1
 _SUSPEND_LOCAL = 2
@@ -642,7 +642,7 @@ async def _make_client(settings: SubstrateSettings) -> Any:
     try:
         import ate_env_rl
     except ImportError as err:
-        raise ImportError(SDK_MISSING) from err
+        raise ImportError(SDK_MISSING_MESSAGE) from err
     # Built on the loop thread: a grpc.aio channel belongs to the loop that
     # creates it. One channel (one HTTP/2 connection) per process. An empty
     # token sends none; None would make the SDK read SUBSTRATE_ENV_AUTH_TOKEN,
@@ -1244,7 +1244,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         self._client = client
         if client is None and not self.settings.client_factory:
             if importlib.util.find_spec("ate_env_rl") is None:
-                raise ImportError(SDK_MISSING)
+                raise ImportError(SDK_MISSING_MESSAGE)
 
     # --- plumbing ---
 
