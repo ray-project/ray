@@ -1,35 +1,26 @@
-"""A fake ate-env-api client for test_substrate_backend.py.
+"""A fake ate-env-api client for test_substrate_backend.py (not a test module).
 
-Not a test module. The tests and the processes they start load it by path,
-through ``_RAY_SUBSTRATE_CLIENT_FACTORY=<this file>:fake_client_factory``.
+The tests, and the processes they start, select it by setting
+``_RAY_SUBSTRATE_CLIENT_FACTORY`` to its ``fake_client_factory``. Environments
+are directories under ``SUBSTRATE_FAKE_ROOT``, shared by threads and
+processes, and every call is logged to ``ops.log`` there. Knobs (environment
+variables):
 
-``FakeClient`` keeps each environment as a directory under
-``SUBSTRATE_FAKE_ROOT``, so threads and processes share one view the way they
-share one ate-env-api, and logs every call to ``ops.log`` there. Commands run
-with the host's /bin/sh, with ``/tmp/`` rewritten to the environment's own
-directory, so copies don't see each other's writes. A fork holds an operation
-lock on its source, so a concurrent fork of it fails with ABORTED, as on
-Substrate (the backend retries). ``SUBSTRATE_FAKE_LATENCY_S`` adds a sleep to every fork, and
-``SUBSTRATE_FAKE_CREATE_LATENCY_S`` one to every create (which, as on Substrate,
-still finishes when the client gives up).
-
-As on Substrate, an environment starts SUSPENDED and any guest call wakes it;
-a guest call on a deleted one fails with UNIMPLEMENTED ("actor ... not
-found", what the router answers), and a missing file with NotFound. With
-``SUBSTRATE_FAKE_NO_GOLDEN`` set, a fork of an environment that never woke
-fails with FailedPrecondition ("holds no external snapshot"), as on a
-template without a ready golden snapshot.
-
-The server lists ``fork_environment`` and ``egress_policy`` in its features
-(``SUBSTRATE_FAKE_FEATURES``, comma-separated, replaces them), and
-``create`` records the egress policy it gets. ``SUBSTRATE_FAKE_IMAGE_WORKDIR``
-is the image's WORKDIR: the guest's working directory, against which it
-resolves relative file paths and runs a command without ``cwd``.
-``SUBSTRATE_FAKE_STUCK_STREAM`` keeps a command's output stream open past its
-timeout, and ``kill`` is logged.
+* ``SUBSTRATE_FAKE_ROOT``: the directory (required).
+* ``SUBSTRATE_FAKE_LATENCY_S``: a sleep in every fork.
+* ``SUBSTRATE_FAKE_CREATE_LATENCY_S``: a sleep in every create, which still
+  finishes when the client gives up.
+* ``SUBSTRATE_FAKE_FEATURES``: the server's features, comma-separated
+  (default ``fork_environment,egress_policy``).
+* ``SUBSTRATE_FAKE_FORKLESS``: a client without ``fork``.
+* ``SUBSTRATE_FAKE_NO_GOLDEN``: a fork of an environment that never woke fails
+  with FailedPrecondition.
+* ``SUBSTRATE_FAKE_IMAGE_WORKDIR``: the image's WORKDIR.
+* ``SUBSTRATE_FAKE_STUCK_STREAM``: output streams stay open past the timeout.
 """
 
 import asyncio
+import enum
 import json
 import os
 import shutil
@@ -37,7 +28,16 @@ import threading
 import time
 from types import SimpleNamespace
 
-RUNNING, SUSPENDED = 2, 4
+
+class EnvironmentStatus(enum.IntEnum):
+    """Like ate_env_rl.EnvironmentStatus (the values the fake uses)."""
+
+    RUNNING = 2
+    SUSPENDED = 4
+    DELETING = 8
+
+
+RUNNING, SUSPENDED = EnvironmentStatus.RUNNING, EnvironmentStatus.SUSPENDED
 
 
 class NotFoundError(Exception):
@@ -71,15 +71,14 @@ def _write_json(path, data):
 class FakeProcess:
     """A process started by FakeEnv.start_process, like ate_env_rl.Process."""
 
-    def __init__(self, proc, timeout, client=None, env_id=None):
+    def __init__(self, proc, timeout, client, env_id):
         self._proc = proc
         self._timeout = timeout
         self._client = client
         self._env_id = env_id
 
     async def kill(self):
-        if self._client is not None:
-            self._client._log("kill", id=self._env_id, pid=self._proc.pid)
+        self._client._log("kill", id=self._env_id, pid=self._proc.pid)
         try:
             self._proc.kill()
         except ProcessLookupError:
@@ -229,9 +228,6 @@ class FakeClient:
             return set()
         return {n for n in os.listdir(d) if "." not in n}
 
-    def status(self, env_id, atespace="ate-env"):
-        return self._meta(atespace, env_id)["status"]
-
     def _meta(self, atespace, env_id):
         try:
             with open(os.path.join(self._dir(atespace, env_id), "meta.json")) as f:
@@ -256,8 +252,6 @@ class FakeClient:
             "SUBSTRATE_FAKE_FEATURES", "fork_environment,egress_policy"
         )
         features = tuple(f for f in features.split(",") if f)
-        if os.environ.get("SUBSTRATE_FAKE_NO_FORK_FEATURE"):
-            features = tuple(f for f in features if f != "fork_environment")
         return SimpleNamespace(server="fake", version="0", features=features)
 
     async def create(
@@ -310,7 +304,8 @@ class FakeClient:
         return self.env(env_id, atespace=atespace)
 
     async def get(self, env_id, *, atespace):
-        return SimpleNamespace(status=self._meta(atespace, env_id)["status"])
+        status = self._meta(atespace, env_id)["status"]
+        return SimpleNamespace(status=EnvironmentStatus(status))
 
     async def suspend(self, env_id, *, atespace, mode):
         self._log("suspend", id=env_id, mode=mode)

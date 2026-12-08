@@ -10,11 +10,9 @@ from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
-    check_local_resources,
 )
 from ray.experimental.sandbox.backend.registry import (
-    is_backend_name,
-    needs_image_manager,
+    BUILTIN_BACKENDS,
     resolve_backend_factory,
 )
 from ray.experimental.sandbox.config import (
@@ -29,12 +27,12 @@ from ray.util.annotations import PublicAPI
 def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
     """The backend that took a checkpoint, if this process can tell.
 
-    A ``<name>://`` handle names its backend when ``<name>`` is a registered
+    A ``<name>://`` handle names its backend when ``<name>`` is a built-in
     backend; other schemes are left to the backend.
     """
     if "://" in checkpoint_path:
         scheme = checkpoint_path.split("://", 1)[0].lower()
-        return scheme if is_backend_name(scheme) else None
+        return scheme if scheme in BUILTIN_BACKENDS else None
     try:
         with open(
             os.path.join(checkpoint_path, "manifest.json"), encoding="utf-8"
@@ -55,17 +53,13 @@ class SandboxRuntime:
             backend: A backend instance, or the name of one (see
                 ``ray.experimental.sandbox.backend.registry``). None reads
                 the ``RAY_SANDBOX_BACKEND`` environment variable and
-                defaults to gVisor. A backend that doesn't use a local image
-                cache (``needs_image_manager = False``) gets no
-                ``ImageManager``.
+                defaults to gVisor.
         """
         if backend is None or isinstance(backend, str):
-            factory = resolve_backend_factory(backend)
-            manager = ImageManager() if needs_image_manager(factory) else None
-            self._backend = factory(image_manager=manager)
+            self._backend = resolve_backend_factory(backend)()
         else:
             self._backend = backend
-        self._image_manager = getattr(self._backend, "image_manager", None)
+        self._image_manager = self._backend.image_manager
         self._ttl_timers: Dict[str, threading.Timer] = {}
 
     @property
@@ -105,14 +99,8 @@ class SandboxRuntime:
             cpu: CPU limit to enforce. Zero means no limit.
             memory: Memory limit to enforce, such as "512Mi". Zero means no limit.
         """
-        check = getattr(self._backend, "check_resources", None)
         try:
-            if check is not None:
-                check(cpu=cpu, memory=memory)
-            else:  # a backend that doesn't subclass BaseSandboxBackend
-                check_local_resources(cpu, memory)
-        except SandboxCreationError:
-            raise
+            self._backend.check_resources(cpu=cpu, memory=memory)
         except Exception as err:
             raise SandboxCreationError(
                 f"Cannot enforce sandbox resources: {err}"
@@ -429,16 +417,10 @@ class SandboxRuntime:
         Returns:
             The immutable ``registry/repo@sha256:...`` reference.
         """
-        for method in (
-            "get_config",
-            "sandbox_dir",
-            "export_rootfs_changes",
-            "mount_points",
-        ):
-            if not hasattr(self._backend, method):
-                raise NotImplementedError(
-                    f"{type(self._backend).__name__} does not support commit()"
-                )
+        if not hasattr(self._backend, "export_rootfs_changes"):
+            raise NotImplementedError(
+                f"{type(self._backend).__name__} does not support commit()"
+            )
         cfg = self._backend.get_config(instance_id)
         # Fail before the export, which pauses a running sandbox.
         image_push.validate_commit(cfg.image, image, self._image_manager.images_dir)

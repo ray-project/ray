@@ -890,11 +890,7 @@ If the sandbox can't reach any resolver, `network="host"` uses the node's own `/
 
 ## Sandbox backends
 
-`SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is one of the following:
-
-- `gvisor` or `substrate`
-- a name that a package registers in the `ray.sandbox_backends` entry point group
-- an import path, such as `my_pkg.backends:MyBackend`
+`SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `substrate`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`.
 
 A backend subclasses `ray.experimental.sandbox.backend.base.BaseSandboxBackend`. `RAY_SANDBOX_BACKEND` applies to every `SandboxRuntime` that the process builds, including the ones inside `Sandbox` actors and the HTTP API's `SandboxHost`.
 
@@ -930,7 +926,7 @@ Configure the backend with environment variables on the worker nodes. Every vari
 | `RAY_SUBSTRATE_SUSPEND_MODE` | `local` or `durable` snapshots. The default is `local`. |
 | `RAY_SUBSTRATE_RPC_TIMEOUT_S` | The deadline, in seconds, of a control call that has no timeout of its own, such as create, suspend, delete, status, and file calls. The default is 300. `exec()` without `timeout` has no deadline, as on gVisor. |
 
-To run each sandbox on the node of the Ray worker that creates it, set `RAY_SUBSTRATE_WORKER_SELECTOR` in each worker's environment to its node's placement domain, such as `ate-env/domain=d3`. Set `RAY_SUBSTRATE_TEMPLATE` to a template for that node's CPU family. The backend reads both variables when it starts in the worker process.
+To run each sandbox on the node of the Ray worker that creates it, set `RAY_SUBSTRATE_WORKER_SELECTOR` in each worker's environment to its node's placement domain, such as `ate-env/domain=d3`. Set `RAY_SUBSTRATE_TEMPLATE` to a template for that node's CPU family. The backend reads both variables when it starts in the worker process. Copies that `restore()` makes get the restoring worker's selector but keep the checkpoint's template, so restore checkpoints on nodes of the same CPU family.
 
 :::{warning}
 Don't use the backend before `os.fork()`. Its gRPC channel doesn't survive a fork, so in the child of a process that made calls, every call raises `SandboxError`. Fork before the first call, or start workers with the `spawn` start method.
@@ -954,7 +950,7 @@ A new sandbox starts suspended, so `get_status()` reports `PAUSED` until its fir
 
 #### Commands and files on Substrate
 
-A string command runs with the sandbox's shell, and a list command runs as given, without a shell. Output is raw bytes, and `combine_output` keeps the order in which the guest streams it. A missing file raises `SandboxError`, and `SandboxNotFoundError` means that the sandbox itself is gone. `exec(user=...)` isn't supported, and `pause()` suspends the sandbox.
+A string command runs with the sandbox's shell, and a list command runs as given, without a shell. Output is raw bytes, and `combine_output` keeps the order in which the guest streams it. A missing file raises `SandboxError`, and `SandboxNotFoundError` means that the sandbox itself is gone. `exec(user=...)` isn't supported. `pause()` suspends the sandbox, and `resume()` does nothing, because the next call wakes it. `write_file(append=True)` reads the file's size and then writes at that offset, so it isn't atomic against other writers.
 
 `exec()` fails at once when its `timeout` isn't positive. When the timeout expires, the guest kills the command, and the backend waits at most a few seconds for the command's output stream. Without a timeout, `exec()` waits as long as the stream stays open.
 

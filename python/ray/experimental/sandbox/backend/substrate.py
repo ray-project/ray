@@ -3,182 +3,21 @@
 ``SubstrateSandboxBackend`` runs ``SandboxRuntime`` sandboxes as Agent
 Substrate environments instead of gVisor sandboxes on the Ray node. Select it
 with ``RAY_SANDBOX_BACKEND=substrate`` or ``SandboxRuntime(backend="substrate")``.
-
 It needs the ``ate-env-rl`` Python package, which Ray does not install::
 
     pip install ate-env-rl
 
-Copy restores and ``checkpoint(leave_running=True)`` need ``Client.fork``
-(the ``ForkEnvironment`` RPC): an ate-env-rl release newer than 0.2.1 (the
-first with fork support; ``MIN_FORK_SDK_RELEASE`` names that release once there
-is one). They also check, once per client, that the
-server lists ``fork_environment`` in ``GetServerInfo``. The SDK needs
-``grpcio>=1.85.1`` and ``protobuf>=7.35``. The SDK is imported only
-when the backend first talks to ate-env-api: importing
-``ray.experimental.sandbox`` and the default gVisor backend never import it.
+The SDK is imported only when the backend first talks to ate-env-api, so
+importing ``ray.experimental.sandbox`` and the default gVisor backend never
+import it. Configuration, supported options, and the checkpoint and restore
+semantics are documented in ``doc/source/core/sandboxes.md``, section "Agent
+Substrate backend".
 
-Configuration, from the environment of the process that runs the backend:
-
-* ``RAY_SUBSTRATE_ENDPOINT``: ate-env-api ``host:port``; default
-  ``ate-env-api.ate-env.svc:7777``.
-* ``RAY_SUBSTRATE_AUTH_TOKEN_FILE`` or ``RAY_SUBSTRATE_AUTH_TOKEN``: bearer
-  token; the file wins. Surrounding whitespace (a Secret's trailing newline)
-  is stripped, and a blank value counts as unset.
-* ``RAY_SUBSTRATE_ATESPACE``: atespace of the environments; default ``ate-env``.
-* ``RAY_SUBSTRATE_TEMPLATE``: template of the environments this process
-  creates; unset, the server's default template.
-* ``RAY_SUBSTRATE_WORKER_SELECTOR``: worker selector of the environments this
-  process creates and copies, ``k=v,k2=v2`` or JSON; unset, none.
-* ``RAY_SUBSTRATE_SUSPEND_MODE``: ``local`` (default) or ``durable``.
-* ``RAY_SUBSTRATE_RPC_TIMEOUT_S``: deadline of a control call (create,
-  suspend, delete, status, files) that has no timeout of its own; default 300.
-  ``exec`` without ``timeout`` has no deadline, as on gVisor.
-
-Environment ids start with ``rsb-``.
-
-Processes: the backend's state is per process (one event loop thread, one
-gRPC channel per endpoint). A grpc.aio channel doesn't survive ``os.fork()``,
-so don't use the backend before forking: in the child of a process that had
-made calls, every call raises ``SandboxError`` (instead of crashing or
-hanging). A child forked before any call, or a spawned process, works.
-
-Placement: a create carries ``RAY_SUBSTRATE_WORKER_SELECTOR`` and
-``RAY_SUBSTRATE_TEMPLATE``, when set. A deployment that wants each sandbox on
-the node of the Ray worker that asks for it sets the worker's selector to
-that node's placement domain (for example ``ate-env/domain=d3``), and the
-template of that node's CPU family. Copies that ``restore`` makes get the
-restoring worker's selector; they keep the checkpoint's template, so restore
-on nodes of the same CPU family.
-
-Options: the Substrate template decides resources, network and isolation.
-``create`` raises ``SandboxCreationError`` for options the backend can't
-honor: ``mounts``, ``cidr_allowlist``, ``dns``, ``capabilities`` (other than
-Docker's defaults, ``DOCKER_DEFAULT_CAPABILITIES``, which the HTTP API passes
-when a request names none: those count as unset), ``gpu_ids``, a non-zero
-``disk``, ``oom_score_adj``, and a ``network`` other than the default
-``"none"``. With the default ``network="none"``, a create carries an egress
-policy that denies all egress when ate-env-api lists the ``egress_policy``
-feature and the SDK has ``EgressPolicy``. A server with a default egress policy
-(``default_egress_policy``) would give a sandbox created without one that
-policy, so with an SDK that can't send one, create raises. A server with
-neither feature leaves egress to the template (use one without egress where
-sandboxes must have none). Copies (restores and ``leave_running=True``
-checkpoints) get the source's egress policy.
-``cpu`` and ``memory`` are logged once and not enforced: callers always pass
-them (``Sandbox`` uses them for its Ray reservation), and they size the
-sandbox rather than isolate it. ``rootless`` and the private
-``_oci_spec_transform_fn`` and ``_ignore_cgroups`` have no Substrate meaning
-and are ignored. ``env``, ``workdir`` and ``shell`` are honored. Images must be
-pinned by digest (``repo@sha256:...``). ``restore`` applies the same rules to
-the options it is given, honors ``env``, an absolute ``workdir`` and ``shell``,
-and records ``cpu`` and ``memory``. A restored sandbox lives in its
-checkpoint's atespace, whatever ``RAY_SUBSTRATE_ATESPACE`` says.
-
-``workdir`` works as on gVisor: commands run there, relative file paths
-resolve against it, and a missing one is created (by the first command that
-finds it missing: one extra call, once). Without ``workdir``, commands and
-relative paths use ``/``, not the image's ``WORKDIR`` (the guest's default).
-
-Status: a new environment starts suspended, so ``get_status`` reports
-``PAUSED`` until its first command or file call wakes it (unlike gVisor's
-``RUNNING``); any call works either way. A suspended environment that never
-ran holds no snapshot on a template without a ready golden snapshot, so a
-fork of it (a ``leave_running=True`` checkpoint, or a copy of a
-``leave_running=False`` one) fails with FailedPrecondition: the backend then
-wakes it with one short command and forks again, once.
-
-Checkpoints and restores. A checkpoint is a suspended Substrate environment
-that belongs to the checkpoint:
-
-* ``checkpoint(leave_running=False)`` suspends the sandbox, which becomes the
-  checkpoint. Its id stops naming a usable sandbox in this process: exec on it
-  raises ``SandboxNotFoundError``, and ``delete`` of it does nothing, so the
-  checkpoint survives. (Another process that knows the id can still use it.)
-* ``checkpoint(leave_running=True)`` copies the sandbox (``ForkEnvironment``)
-  into a new environment, born suspended, which is the checkpoint. Later
-  commands in the sandbox don't change it. The fork suspends the sandbox for
-  the length of the call (its background processes pause), and its next call
-  wakes it.
-* ``restore`` makes a new sandbox, copied from the checkpoint with one
-  ``ForkEnvironment`` call, and leaves the checkpoint in place: restore it as
-  often as you like. Concurrent copies of one checkpoint serialize: Substrate
-  refuses a fork of a source that another fork holds (ABORTED), and the
-  backend retries with jittered exponential backoff until the restore's
-  ``timeout_seconds`` runs out. For a fan-out of N copies of one
-  checkpoint, give ``timeout_seconds`` of about N times the fork latency (the
-  top-level ``sandbox.restore()`` defaults to 30 s too). Concurrent forks of
-  one environment are serialized; server-side coalescing is planned. Deleting
-  a checkpoint environment that copies keep busy is retried the same way. A
-  fork that fails on the client side (a timeout) may still finish on the
-  server, so the backend deletes that copy once it exists.
-* ``restore(..., resume_in_place=True)`` hands the checkpoint environment
-  itself back, without any call: Substrate
-  wakes it on its next command. That uses the checkpoint up, and another
-  restore of it raises ``SandboxError``. It fits a loop that suspends a
-  sandbox between steps and resumes it once per step.
-* ``SandboxRuntime.delete_checkpoint(checkpoint)`` deletes a checkpoint's
-  environment and its files (not files written by a new checkpoint at the
-  same path meanwhile). Nothing else deletes it, except a new checkpoint
-  at the same ``checkpoint_path``, which replaces the earlier one there, and
-  resume-in-place, which turns it back into a sandbox. Flows that copy should
-  delete the checkpoints they no longer need.
-* ``checkpoint`` refuses a ``checkpoint_path`` that is a non-empty directory
-  without a checkpoint, as on gVisor.
-
-``checkpoint`` returns a ``CheckpointPath``. Without a ``checkpoint_path`` it
-is a ``substrate://<atespace>/<env-id>?g=...&c=...`` handle that carries the
-checkpoint's generation and the sandbox's config, and restores from any node
-(``remote=True``): ``ray.experimental.sandbox.restore()`` accepts it as a
-string too. Each checkpoint has its own handle, also the checkpoints of one
-sandbox that is resumed in place and checkpointed again. With one, the
-backend writes there a ``manifest.json`` (``create_manifest``'s format plus a
-``substrate`` section) and an empty ``state`` directory, so that
-``ray.experimental.sandbox.restore()`` and ``Sandbox(restore_from=...)``
-accept it. ``remote`` then says whether that path is on storage that every
-node mounts, as for gVisor: the environment itself is reachable from any node.
-``restore`` ignores its own ``remote`` argument. With the default local
-suspend mode, a snapshot reaches object storage in the background: until it
-does, losing the Substrate node loses the checkpoint.
-
-Coordination through ``checkpoint_path``: the checkpoint's authoritative
-state (environment, generation, and status: active, resumed or deleted) is
-the content of ``<checkpoint_path>/.substrate.lock`` (files 0600, directories
-0700, as gVisor's), read and written through
-an ``flock`` on that file (written with fsync under LOCK_EX). Writing,
-resuming in place and deleting a checkpoint take it exclusively; a copy takes
-it shared, briefly, before each fork attempt and after the fork, not across
-the fork. Taking the lock revalidates that file's cached data on NFS, where a
-lookup of ``manifest.json`` can see a stale directory entry for a few
-seconds; ``manifest.json`` is still written, for #67485's readers. So a resume
-never mixes a new checkpoint at the path with the old one, one checkpoint
-resumes once, and a copy copies the old checkpoint or the new one (whichever
-is there at that attempt), stops when the checkpoint was used up, and is
-deleted if the checkpoint changed while it forked (then the checkpoint there
-now is copied, while the timeout lasts). That works for the processes of one
-node, or on shared storage with POSIX locks (NFS, not gcsfuse; with several
-nodes, mounted with ``lookupcache=positive``, else a node can miss a lock file
-created after it looked). Handles coordinate within one process only: another
-process (another ``Sandbox`` actor) can resume a handle that one resumed or
-deleted.
-
-Commands: a string runs as ``[shell, "-c", command]`` with the ``shell`` of
-the call or of create (``/bin/bash`` by default), as on gVisor; a list runs as
-is, without a shell. An exec is two calls, StartProcess and its output
-stream (as in the SDK's ``Env.shell``); output is raw bytes, and
-``combine_output`` keeps the chunks in the order the guest streams them.
-``user`` is not supported. With a ``timeout``, the guest kills the command
-then, and the backend waits a few seconds more for the output stream (a
-descendant that left the command's session can hold it open), then kills the
-command; a timeout that isn't positive fails at once. The guest truncates
-output past 10 MiB (older guests fail a 4 MiB burst): read large output from a
-file. ``write_file(append=True)`` reads the size (``stat -L`` with
-``/bin/sh`` and the system PATH) and then writes at it: two calls, not atomic
-against other writers. A missing file is a ``SandboxError``;
-``SandboxNotFoundError`` means the environment itself is gone (checked with a
-status call when a guest call fails with NotFound, or with the router's
-UNIMPLEMENTED for a deleted environment, or one being deleted). ``pause``
-suspends (Substrate has no pause without a snapshot); ``resume`` does nothing,
-since the next command wakes the sandbox.
+The backend's state is per process: one event loop thread and one gRPC
+channel per endpoint. A grpc.aio channel doesn't survive ``os.fork()``, so
+don't use the backend before forking: in the child of a process that had
+made calls, every call raises ``SandboxError`` instead of crashing or
+hanging. A child forked before any call, or a spawned process, works.
 """
 
 import asyncio
@@ -188,9 +27,7 @@ import collections
 import concurrent.futures
 import errno
 import fcntl
-import functools
 import importlib.util
-import inspect
 import json
 import logging
 import math
@@ -241,14 +78,10 @@ DEFAULT_ENDPOINT = "ate-env-api.ate-env.svc:7777"
 DEFAULT_ATESPACE = "ate-env"
 DEFAULT_SHELL = "/bin/bash"
 DEFAULT_RPC_TIMEOUT_S = 300.0
-# The first ate-env-rl release with Client.fork (ForkEnvironment), newer than
-# 0.2.1. None until that release exists: until then the check is on
-# hasattr(Client, "fork") alone.
-MIN_FORK_SDK_RELEASE: Optional[str] = None
+# The ate-env-rl that has Client.fork (ForkEnvironment); the check is on
+# hasattr(Client, "fork"). Name the release here once it exists.
 FORK_SDK_REQUIREMENT = (
-    f"ate-env-rl>={MIN_FORK_SDK_RELEASE}"
-    if MIN_FORK_SDK_RELEASE
-    else "an ate-env-rl release newer than 0.2.1 (the first with fork support)"
+    "an ate-env-rl release newer than 0.2.1 (the first with fork support)"
 )
 SERVER_FORK_FEATURE = "fork_environment"
 # CreateEnvironment takes egress_policy.
@@ -257,9 +90,9 @@ SERVER_EGRESS_FEATURE = "egress_policy"
 SERVER_DEFAULT_EGRESS_FEATURE = "default_egress_policy"
 # Prefix of the environment ids (cleanup tooling matches it).
 _ID_PREFIX = "rsb"
-# Test hook, not a supported setting: ``package.module:attr`` or
-# ``/path/to/file.py:attr``, a callable that takes the settings and returns a
-# client to use instead of ``ate_env_rl.Client``.
+# Test hook, not a supported setting: ``package.module:attr``, a callable that
+# takes the settings and returns a client to use instead of
+# ``ate_env_rl.Client``.
 _CLIENT_FACTORY_ENV = "_RAY_SUBSTRATE_CLIENT_FACTORY"
 SDK_MISSING_MESSAGE = "pip install ate-env-rl to use the Substrate sandbox backend"
 # ate-env-api SuspendMode values.
@@ -291,15 +124,15 @@ _EVENTUAL_DELETE_FIRST_S = 1.0
 # Pause between those deletes while shutdown() waits for them.
 _DRAIN_PAUSE_S = 0.2
 
-# Options the backend can't honor, with the value that means "not set".
-_UNSUPPORTED = {
-    "mounts": None,
-    "cidr_allowlist": None,
-    "dns": None,
-    "capabilities": None,
-    "gpu_ids": None,
-    "oom_score_adj": None,
-}
+# Options the backend can't honor; None (or {}) means "not set".
+_UNSUPPORTED = (
+    "mounts",
+    "cidr_allowlist",
+    "dns",
+    "capabilities",
+    "gpu_ids",
+    "oom_score_adj",
+)
 # Options that are logged once and otherwise ignored, with their defaults.
 _IGNORED = {"cpu": 0.0, "memory": 0, "rootless": True}
 # The config that a checkpoint carries to its restores.
@@ -350,18 +183,7 @@ def _read_token(e: Mapping[str, str]) -> Optional[str]:
 
 
 class SubstrateSettings:
-    """Configuration of the Substrate backend; ``from_env`` reads it.
-
-    Args:
-        endpoint: ate-env-api ``host:port``.
-        auth_token: Bearer token, or None.
-        atespace: Atespace of the environments.
-        template: Template of new environments; None for the server's default.
-        worker_selector: Worker selector of new environments and copies.
-        suspend_mode: ``local`` or ``durable``.
-        rpc_timeout: Deadline of a control call without its own timeout.
-        client_factory: Test hook (see ``_RAY_SUBSTRATE_CLIENT_FACTORY``).
-    """
+    """Configuration of the Substrate backend; ``from_env`` reads it."""
 
     def __init__(
         self,
@@ -378,8 +200,8 @@ class SubstrateSettings:
         self.endpoint = endpoint
         self.auth_token = auth_token
         self.atespace = atespace
-        self.template = template
-        self.worker_selector = worker_selector
+        self.template = template or None
+        self.worker_selector = worker_selector or None
         self.suspend_mode = suspend_mode.lower()
         if self.suspend_mode not in ("local", "durable"):
             raise ValueError(
@@ -413,16 +235,6 @@ class SubstrateSettings:
             ),
             client_factory=e.get(_CLIENT_FACTORY_ENV) or None,
         )
-
-    def placement(self) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
-        """Return ``(worker_selector, template)`` for a create.
-
-        Returns:
-            The worker selector (None for no placement) and the template
-            (None for the server's default).
-        """
-        selector = dict(self.worker_selector) if self.worker_selector else None
-        return selector, self.template or None
 
 
 # ---------------------------------------------------------------------------
@@ -609,36 +421,11 @@ async def _pause(seconds: float) -> None:
             pass
 
 
-_factory_modules: Dict[str, Any] = {}
-
-
-def _load_factory(spec: str) -> Any:
-    """Load ``package.module:attr`` or ``/path/to/file.py:attr``."""
-    target, _, attr = spec.rpartition(":")
-    if target.endswith(".py") or os.sep in target:
-        with _lock:
-            module = _factory_modules.get(target)
-        if module is None:
-            name = (
-                "_substrate_client_factory_"
-                + uuid.uuid5(uuid.NAMESPACE_URL, target).hex
-            )
-            module_spec = importlib.util.spec_from_file_location(name, target)
-            module = importlib.util.module_from_spec(module_spec)
-            # Registered, as an import would: classes find their module.
-            sys.modules[name] = module
-            module_spec.loader.exec_module(module)
-            with _lock:
-                module = _factory_modules.setdefault(target, module)
-        return getattr(module, attr)
-    from ray.experimental.sandbox.backend.registry import load_import_path
-
-    return load_import_path(spec)
-
-
 async def _make_client(settings: SubstrateSettings) -> Any:
     if settings.client_factory:
-        return _load_factory(settings.client_factory)(settings)
+        from ray.experimental.sandbox.backend.registry import load_import_path
+
+        return load_import_path(settings.client_factory)(settings)
     try:
         import ate_env_rl
     except ImportError as err:
@@ -770,20 +557,6 @@ def _egress_policy_type(client: Any) -> Optional[type]:
     return getattr(module, "EgressPolicy", None)
 
 
-@functools.lru_cache(maxsize=None)
-def _create_takes_egress_policy(client_type: type) -> bool:
-    """Whether ``client_type.create`` takes ``egress_policy`` (asked once)."""
-    return _accepts(getattr(client_type, "create", None), "egress_policy")
-
-
-def _accepts(fn: Callable, name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return name in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
-
-
 def _check_timeout(timeout: Optional[float], default: float) -> float:
     """Return ``timeout`` (``default`` if None); a non-positive one expired."""
     if timeout is None:
@@ -816,11 +589,7 @@ def _is_not_found(err: BaseException) -> bool:
 
 
 def _is_aborted(err: BaseException) -> bool:
-    if _code_name(err) == "ABORTED":
-        return True
-    # Fallback for an error without a status code: ate-env-api relays
-    # Substrate's "another operation is in progress" for a busy source.
-    return "another operation is in progress" in str(err)
+    return _code_name(err) == "ABORTED"
 
 
 def _is_no_snapshot(err: BaseException) -> bool:
@@ -868,18 +637,7 @@ def _map_error(err: BaseException, default: type, what: str) -> SandboxError:
 
 
 def _sandbox_status(status: Any) -> SandboxStatus:
-    """Map an ate-env-api EnvironmentStatus (enum or int) to SandboxStatus."""
-    names = {
-        1: "RESUMING",
-        2: "RUNNING",
-        3: "SUSPENDING",
-        4: "SUSPENDED",
-        5: "PAUSING",
-        6: "PAUSED",
-        7: "CRASHED",
-        8: "DELETING",
-    }
-    name = getattr(status, "name", None) or names.get(int(status), "")
+    """Map an ate-env-api EnvironmentStatus (an IntEnum) to SandboxStatus."""
     return {
         "RUNNING": SandboxStatus.RUNNING,
         "RESUMING": SandboxStatus.PENDING,
@@ -889,7 +647,7 @@ def _sandbox_status(status: Any) -> SandboxStatus:
         "PAUSED": SandboxStatus.PAUSED,
         "CRASHED": SandboxStatus.ERROR,
         "DELETING": SandboxStatus.TERMINATED,
-    }.get(name, SandboxStatus.ERROR)
+    }.get(getattr(status, "name", None), SandboxStatus.ERROR)
 
 
 # ---------------------------------------------------------------------------
@@ -975,21 +733,6 @@ def _write_json(path: str, data: Any) -> None:
     with open(fd, "w", encoding="utf-8") as f:
         json.dump(data, f)
     os.replace(tmp, path)
-
-
-def _read_json(path: str) -> Optional[Dict[str, Any]]:
-    for attempt in range(2):
-        try:
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
-        except FileNotFoundError:
-            return None
-        except OSError as err:
-            # On NFS, a read that races another client's os.replace can get
-            # ESTALE once: the new file is there on a second look.
-            if err.errno != errno.ESTALE or attempt:
-                raise
-    return None
 
 
 class _HandleLock:
@@ -1107,14 +850,7 @@ class _FileLock:
 
     def read_state(self) -> Optional[Dict[str, Any]]:
         """The state in the lock file, or None if it holds none."""
-        chunks, offset = [], 0
-        while True:
-            chunk = os.pread(self._fd, 65536, offset)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            offset += len(chunk)
-        data = b"".join(chunks)
+        data = os.pread(self._fd, os.fstat(self._fd).st_size, 0)
         if not data.strip():
             return None
         try:
@@ -1166,8 +902,8 @@ def _make_checkpoint_dir(path: str) -> None:
     os.makedirs(path, mode=0o700, exist_ok=True)
 
 
-def _new_env_id(prefix: str) -> str:
-    return f"{prefix}-{uuid.uuid4().hex[:20]}"
+def _new_env_id() -> str:
+    return f"{_ID_PREFIX}-{uuid.uuid4().hex[:20]}"
 
 
 def _argv(command: Union[str, List[str]], shell: str) -> List[str]:
@@ -1226,10 +962,8 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     Args:
         image_manager: Unused; Substrate pulls images itself.
         settings: Configuration; None reads the environment.
-        client: A client object to use instead of the shared one.
     """
 
-    needs_image_manager = False
     checkpoint_format = "substrate"
 
     def __init__(
@@ -1237,12 +971,10 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         image_manager: Optional[Any] = None,
         *,
         settings: Optional[SubstrateSettings] = None,
-        client: Optional[Any] = None,
     ):
         super().__init__(image_manager=image_manager or _NoopImageManager())
         self.settings = settings or SubstrateSettings.from_env()
-        self._client = client
-        if client is None and not self.settings.client_factory:
+        if not self.settings.client_factory:
             if importlib.util.find_spec("ate_env_rl") is None:
                 raise ImportError(SDK_MISSING_MESSAGE)
 
@@ -1255,27 +987,18 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         The process-wide one is looked up on each use rather than kept, so
         that a backend built before ``os.fork()`` uses the child's client.
         """
-        if self._client is not None:
-            _tls.epoch = None
-            return self._client
         return _shared_client(self.settings)
 
     def _features(self, client: Any) -> Tuple[str, ...]:
         """The server's GetServerInfo features, asked once per client."""
         with _lock:
-            try:
-                features = _server_features.get(client)
-            except TypeError:  # not weakly referenceable: ask every time
-                features = None
+            features = _server_features.get(client)
         if features is not None:
             return features
         info = self._run(client.server_info())
         features = tuple(getattr(info, "features", ()) or ())
         with _lock:
-            try:
-                _server_features[client] = features
-            except TypeError:
-                pass
+            _server_features[client] = features
         return features
 
     def _egress_policy(self, client: Any) -> Dict[str, Any]:
@@ -1297,7 +1020,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             features = ()  # a server that predates GetServerInfo
         if SERVER_EGRESS_FEATURE in features:
             policy = _egress_policy_type(client)
-            if policy is not None and _create_takes_egress_policy(type(client)):
+            if policy is not None:
                 return {"egress_policy": policy()}
         if SERVER_DEFAULT_EGRESS_FEATURE in features:
             raise SandboxCreationError(
@@ -1312,12 +1035,15 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     def _require_fork(self) -> None:
         """Check, once per client, that the SDK and the server can fork."""
         client = self.client
+        need = (
+            "(ForkEnvironment), which copy restores and "
+            "checkpoint(leave_running=True) need: {}, or restore with "
+            "resume_in_place=True"
+        )
         if not hasattr(client, "fork"):
             raise SandboxError(
                 f"ate-env-rl {_sdk_version()} has no Client.fork "
-                "(ForkEnvironment), which copy restores and "
-                f"checkpoint(leave_running=True) need: install {FORK_SDK_REQUIREMENT}, "
-                "or restore with resume_in_place=True"
+                + need.format(f"install {FORK_SDK_REQUIREMENT}")
             )
         try:
             features = self._features(client)
@@ -1328,23 +1054,8 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             ) from err
         if SERVER_FORK_FEATURE not in features:
             raise SandboxError(
-                f"ate-env-api at {self.settings.endpoint} does not serve "
-                f"ForkEnvironment (its features lack {SERVER_FORK_FEATURE!r}), which "
-                "copy restores and checkpoint(leave_running=True) need: upgrade "
-                "ate-env-api, or restore with resume_in_place=True"
-            )
-
-    def _require_suspend_mode(self) -> None:
-        try:
-            params = inspect.signature(self.client.suspend).parameters
-        except (TypeError, ValueError):
-            return
-        if "mode" not in params and not any(
-            p.kind == p.VAR_KEYWORD for p in params.values()
-        ):
-            raise SandboxError(
-                f"ate-env-rl {_sdk_version()} has no Client.suspend(mode=...): "
-                "install a newer ate-env-rl"
+                f"ate-env-api at {self.settings.endpoint} lacks the "
+                f"{SERVER_FORK_FEATURE!r} feature " + need.format("upgrade ate-env-api")
             )
 
     def _run(
@@ -1366,12 +1077,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             raise SandboxTimeoutError(f"Timed out after {timeout}s") from err
         except concurrent.futures.CancelledError as err:
             raise _shut_down() from err
-
-    def _deadline(self, timeout: Optional[float]) -> float:
-        """How long a suspend may take: ``timeout`` plus grace."""
-        return _check_timeout(timeout, self.settings.rpc_timeout) + (
-            0.0 if timeout is None else _GRACE_S
-        )
 
     def _atespace(self, sandbox_id: str) -> str:
         """The atespace of a sandbox: a restore's is its checkpoint's."""
@@ -1472,9 +1177,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         # request names none, count as unset: the template decides. Restore
         # applies the same rules to the options it is given.
         bad = []
-        for name, unset in _UNSUPPORTED.items():
-            value = getattr(config, name, unset)
-            if value in (unset, {}):
+        for name in _UNSUPPORTED:
+            value = getattr(config, name, None)
+            if value is None or value == {}:
                 continue
             if name == "capabilities":
                 try:
@@ -1514,14 +1219,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
 
     def create_sandbox(self, config: SandboxConfig) -> str:
         self._validate_config(config)
-        selector, template = self.settings.placement()
-        if "@sha256:" not in config.image:
-            _warn_once(
-                "unpinned",
-                "image %r is not pinned by digest; ate-env-api needs repo@sha256:...",
-                config.image,
-            )
-        env_id = _new_env_id(_ID_PREFIX)
+        env_id = _new_env_id()
         timeout = config.timeout_seconds
         atespace = self.settings.atespace
         client = self.client
@@ -1532,9 +1230,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 client.create(
                     env_id,
                     atespace=atespace,
-                    template_name=template,
+                    template_name=self.settings.template,
                     rootfs_image=config.image,
-                    worker_selector=selector,
+                    worker_selector=self.settings.worker_selector,
                     **egress,
                 ),
                 timeout=timeout if timeout and timeout > 0 else None,
@@ -1621,18 +1319,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         return None
 
     def get_config(self, sandbox_id: str) -> SandboxConfig:
-        """Return the configuration of a sandbox this process tracks.
-
-        Args:
-            sandbox_id: The sandbox's id.
-
-        Returns:
-            The sandbox's image, cpu, memory, env, workdir and shell; other
-            options are at their defaults (the template decides them).
-
-        Raises:
-            SandboxNotFoundError: This process doesn't track the sandbox.
-        """
+        """The config of a sandbox this process tracks (others at defaults)."""
         self._check_live(sandbox_id)
         with _lock:
             meta = _meta.get(sandbox_id)
@@ -1679,22 +1366,18 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         cwd = cwd or workdir or ""
         t0 = time.monotonic()
         what = f"Substrate exec in {sandbox_id}"
-        try:
-            chunks, exit_info = self._exec(sandbox_id, argv, cwd, env, timeout)
-        except Exception as err:
-            if not (cwd == workdir and _is_missing_dir(err)):
-                raise self._guest_error(
-                    err, sandbox_id, SandboxExecError, what
-                ) from err
-            # gVisor creates a missing workdir; here the first command in it
-            # does (an RPC only when the directory is missing).
-            self._make_workdir(sandbox_id, workdir, err, what)
+        for attempt in (0, 1):
             try:
                 chunks, exit_info = self._exec(sandbox_id, argv, cwd, env, timeout)
-            except Exception as retry_err:
-                raise self._guest_error(
-                    retry_err, sandbox_id, SandboxExecError, what
-                ) from retry_err
+                break
+            except Exception as err:
+                if attempt or not (cwd == workdir and _is_missing_dir(err)):
+                    raise self._guest_error(
+                        err, sandbox_id, SandboxExecError, what
+                    ) from err
+                # gVisor creates a missing workdir; here the first command in
+                # it does (an RPC only when the directory is missing).
+                self._make_workdir(sandbox_id, workdir, err, what)
         duration = time.monotonic() - t0
         timed_out = getattr(exit_info, "timed_out", None)
         if timed_out is None:
@@ -1822,8 +1505,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         self, err: BaseException, sandbox_id: str, default: type, what: str
     ) -> SandboxError:
         """Map a guest call's error; SandboxNotFoundError only if the env is gone."""
-        if isinstance(err, SandboxError):
-            return _map_error(err, default, what)
         if _maybe_env_gone(err):
             try:
                 info = self._run(
@@ -1896,18 +1577,19 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     # --- checkpoint ---
 
     def _suspend(self, sandbox_id: str, timeout: Optional[float]) -> None:
-        self._require_suspend_mode()
-        mode = (
-            _SUSPEND_DURABLE
-            if self.settings.suspend_mode == "durable"
-            else _SUSPEND_LOCAL
-        )
+        # The suspend's own timeout, plus grace when one is given.
+        deadline = _check_timeout(timeout, self.settings.rpc_timeout)
+        if timeout is not None:
+            deadline += _GRACE_S
+        mode = {"durable": _SUSPEND_DURABLE, "local": _SUSPEND_LOCAL}[
+            self.settings.suspend_mode
+        ]
         try:
             self._run(
                 self.client.suspend(
                     sandbox_id, atespace=self._atespace(sandbox_id), mode=mode
                 ),
-                timeout=self._deadline(timeout),
+                timeout=deadline,
             )
         except Exception as err:
             raise _map_error(
@@ -1939,18 +1621,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     ) -> str:
         """Copy ``env_id`` once (ForkEnvironment, count 1); returns the copy.
 
-        Substrate refuses a fork of a source that another operation holds,
-        such as a concurrent fork of the same checkpoint, with ABORTED. Retry
-        that with jittered exponential backoff until ``timeout`` (default
-        ``RAY_SUBSTRATE_RPC_TIMEOUT_S``) runs out, or until ``deadline`` (a
-        ``time.monotonic()`` value), so concurrent copies of one checkpoint
-        serialize; an attempt in flight then gets grace to finish.
-        ``source``, if given,
-        is called before each attempt and returns the ``(env_id, atespace)``
-        to fork now (it raises if there is nothing left to fork). A source
-        that never ran, on a template without a ready golden snapshot, holds
-        no snapshot to copy (FailedPrecondition): it is woken once and the
-        fork retried.
+        Retries ABORTED (a busy source) with jittered backoff until
+        ``timeout`` or ``deadline`` (``time.monotonic()``). ``source``, if
+        given, returns the ``(env_id, atespace)`` to fork before each attempt.
         """
         if deadline is None:
             deadline = time.monotonic() + _check_timeout(
@@ -1958,7 +1631,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             )
         budget = deadline - time.monotonic()
         self._require_fork()
-        copy_id = _new_env_id(_ID_PREFIX)
+        copy_id = _new_env_id()
         delay = _FORK_BACKOFF_FIRST_S
         woken = False
         while True:
@@ -2003,15 +1676,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     raise SandboxError(
                         f"Substrate fork of {env_id}: the source stayed busy for "
                         f"{budget:.0f}s (concurrent forks of one environment are "
-                        f"serialized; server-side coalescing is planned): "
-                        f"{err}"
+                        f"serialized): {err}"
                     ) from err
                 raise _map_error(
                     err, SandboxError, f"Substrate fork of {env_id}"
                 ) from err
-            if env.id != copy_id:
-                self._delete_eventually([env.id, copy_id], atespace)
-                raise SandboxError(f"ForkEnvironment returned {env.id}, not {copy_id}")
             return env.id
 
     def checkpoint_sandbox(
@@ -2019,9 +1688,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         sandbox_id: str,
         checkpoint_path: Optional[str] = None,
         leave_running: bool = True,
-        compression: str = "none",
-        exclude_committed_zero_pages: bool = True,
-        direct: bool = False,
         timeout_seconds: float = 30.0,
         remote: bool = False,
         **kwargs,
@@ -2034,20 +1700,16 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 returns a ``substrate://`` handle instead.
             leave_running: Copy the sandbox into the checkpoint (True), or
                 suspend it and make it the checkpoint (False).
-            compression: Ignored: Substrate keeps the snapshot.
-            exclude_committed_zero_pages: Ignored.
-            direct: Ignored.
             timeout_seconds: How long the suspend or fork may take (plus
                 grace).
             remote: Whether ``checkpoint_path`` is on storage every node
                 mounts, recorded in the manifest as on gVisor.
-            **kwargs: Other gVisor options, ignored.
+            **kwargs: Other gVisor options, such as ``compression``; ignored.
 
         Returns:
             ``{"checkpoint_path": CheckpointPath, "env_id": <checkpoint env>}``.
         """
         self._check_live(sandbox_id)
-        _check_timeout(timeout_seconds, self.settings.rpc_timeout)
         if checkpoint_path:
             checkpoint_path = str(checkpoint_path)
             if "://" in checkpoint_path:
@@ -2132,15 +1794,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     def _checkpoint_lock(
         self, checkpoint: str, shared: bool = False, create: bool = False
     ):
-        """The lock of a checkpoint, which for a path holds its state.
-
-        For a path it is an ``flock`` on ``<path>/.substrate.lock``, whose
-        content is the checkpoint's authoritative state (see ``_FileLock``):
-        writing, resuming in place and deleting take it exclusively, a copy
-        takes it shared, briefly, before and after its fork (not across it).
-        ``manifest.json`` is written alongside, for ``#67485`` readers.
-        Handles change nothing on disk: their lock is in-process.
-        """
+        """A path's ``_FileLock`` (which holds its state), or a handle's lock."""
         if _is_handle(checkpoint):
             key = _handle_key(_parse_handle(checkpoint))
             with _lock:
@@ -2208,13 +1862,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     def _record(self, checkpoint: str, state: Optional[Dict[str, Any]]):
         """The record in a path checkpoint's state, or raise why there's none."""
         if state is None:
-            try:
-                manifest = _read_json(os.path.join(checkpoint, MANIFEST))
-            except NotADirectoryError:
-                manifest = None
-            if manifest is None:
-                raise SandboxError(f"No checkpoint at {checkpoint!r}")
-            raise SandboxError(f"{checkpoint!r} is not a Substrate checkpoint")
+            raise SandboxError(f"No Substrate checkpoint at {checkpoint!r}")
         status = state.get("status")
         if status != _ACTIVE:
             raise _used_up(checkpoint, status)
@@ -2269,7 +1917,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         and the checkpoint now there is copied, until ``timeout`` runs out.
         If the checkpoint was used up, the restore fails.
         """
-        selector = self.settings.placement()[0]
+        selector = self.settings.worker_selector
         current: Dict[str, Any] = {}
         deadline = time.monotonic() + _check_timeout(timeout, self.settings.rpc_timeout)
 
@@ -2308,10 +1956,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         checkpoint_path: str,
         cpu: Optional[float] = None,
         memory: Optional[Union[str, int, float]] = None,
-        background: Optional[bool] = None,
-        direct: bool = False,
         timeout_seconds: float = 30.0,
-        remote: Optional[bool] = None,
         resume_in_place: bool = False,
         **kwargs,
     ) -> str:
@@ -2322,24 +1967,14 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 ``checkpoint`` returned.
             cpu: Not enforced: the template decides resources.
             memory: Not enforced.
-            background: Ignored.
-            direct: Ignored.
             timeout_seconds: How long a copy may take, waiting for other
                 copies of the same checkpoint included (plus grace).
-            remote: Ignored: a Substrate checkpoint restores on any node that
-                can read its path or handle.
             resume_in_place: Hand back the checkpointed environment itself,
                 without a call, and use the checkpoint up, instead of making
                 a copy (the default).
-            **kwargs: ``env`` adds to the checkpoint's environment variables,
-                ``workdir`` (absolute) replaces its working directory, and
-                ``shell`` its shell. ``image``, if
-                given, must be the checkpoint's. The options that ``create``
-                can't honor (``network`` other than ``"none"``, ``dns``,
-                ``cidr_allowlist``, ``capabilities`` other than Docker's
-                defaults, ``mounts`` other than ``{}``, a non-zero ``disk``)
-                raise ``SandboxError``, as in ``create``. Others, such as
-                gVisor's ``_oci_spec_transform_fn``, are ignored.
+            **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
+                options ``create`` validates, as the docs describe; others,
+                such as ``remote``, are ignored.
 
         Returns:
             The restored sandbox's id.
@@ -2480,13 +2115,6 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     ) -> None:
         self._check_live(sandbox_id)
         # Substrate wakes a suspended environment on its next call.
-        return None
-
-    # --- extras ---
-
-    def server_info(self, timeout: float = 30.0) -> Any:
-        """Return ate-env-api's GetServerInfo answer."""
-        return self._run(self.client.server_info(), timeout=timeout)
 
 
 __all__ = [

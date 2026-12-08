@@ -55,12 +55,7 @@ class FakeBackend(BaseSandboxBackend):
         pass
 
 
-@pytest.fixture
-def fake_registered():
-    registry.register_backend("fake", FakeBackend)
-    yield
-    with registry._lock:
-        registry._factories.pop("fake", None)
+FAKE_BACKEND = f"{__name__}:FakeBackend"
 
 
 def test_default_is_gvisor(monkeypatch):
@@ -81,64 +76,21 @@ def test_backend_instance_argument():
     assert backend.created[0].image == "busybox"
 
 
-def test_backend_name_argument(fake_registered, monkeypatch):
+def test_backend_name_argument(monkeypatch):
     monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "gvisor")
-    rt = SandboxRuntime(backend="FAKE")
+    rt = SandboxRuntime(backend=FAKE_BACKEND)  # the argument wins
     assert isinstance(rt.backend, FakeBackend)
     assert rt.backend.image_manager is rt.image_manager
 
 
-def test_env_var_name(fake_registered, monkeypatch):
-    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "fake")
+def test_env_var_import_path(monkeypatch):
+    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, FAKE_BACKEND)
     rt = SandboxRuntime()
     assert isinstance(rt.backend, FakeBackend)
     assert rt.checkpoint(rt.create(image="busybox"), leave_running=False) == (
         "fake://fake-1"
     )
     assert rt.restore("fake://fake-1") == "restored"
-
-
-def test_env_var_import_path(monkeypatch):
-    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, f"{__name__}:FakeBackend")
-    assert isinstance(SandboxRuntime().backend, FakeBackend)
-
-
-def test_entry_point(monkeypatch):
-    class _EntryPoint:
-        name = "viaentrypoint"
-
-        def load(self):
-            return FakeBackend
-
-    def _entry_points(group):
-        assert group == registry.ENTRY_POINT_GROUP
-        return [_EntryPoint()]
-
-    monkeypatch.setattr(registry, "_entry_point_cache", {})
-    monkeypatch.setattr("importlib.metadata.entry_points", _entry_points)
-    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "viaentrypoint")
-    assert isinstance(SandboxRuntime().backend, FakeBackend)
-
-
-class NoImagesBackend(FakeBackend):
-    needs_image_manager = False
-
-    def __init__(self, image_manager=None):
-        self.got_image_manager = image_manager
-        super().__init__(image_manager=image_manager)
-
-
-def test_backend_without_image_manager(monkeypatch):
-    built = []
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.runtime.ImageManager",
-        lambda: built.append(1) or object(),
-    )
-    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, f"{__name__}:NoImagesBackend")
-    rt = SandboxRuntime()
-    assert rt.backend.got_image_manager is None
-    assert not built
-    assert rt.image_manager is rt.backend.image_manager
 
 
 def test_restore_replaces_the_ttl_timer_of_the_same_id():
@@ -161,26 +113,6 @@ def test_commit_needs_backend_support():
         rt.commit("fake-1", "registry.example/repo:tag")
 
 
-def test_entry_point_lookup_is_cached(monkeypatch):
-    calls = []
-
-    class _EntryPoint:
-        name = "cachedep"
-
-        def load(self):
-            return FakeBackend
-
-    def _entry_points(group):
-        calls.append(group)
-        return [_EntryPoint()]
-
-    monkeypatch.setattr(registry, "_entry_point_cache", {})
-    monkeypatch.setattr("importlib.metadata.entry_points", _entry_points)
-    for _ in range(3):
-        assert registry.resolve_backend_factory("cachedep") is FakeBackend
-    assert len(calls) == 1
-
-
 def test_check_resources_delegates_to_the_backend():
     class Checks(FakeBackend):
         def check_resources(self, cpu=0.0, memory=0):
@@ -196,7 +128,6 @@ def test_check_resources_delegates_to_the_backend():
 
     with pytest.raises(SandboxCreationError, match="no cgroup v2 here"):
         SandboxRuntime(backend=Fails()).check_resources(cpu=1.0)
-    assert BaseSandboxBackend.check_resources is not None  # the default exists
 
 
 def _checkpoint_dir(path, manifest=None):
@@ -237,22 +168,22 @@ def test_delete_checkpoint_refuses_what_isnt_one(tmp_path, monkeypatch):
     assert here.exists()
 
 
-def test_restore_refuses_another_backends_checkpoint(tmp_path, fake_registered):
+def test_restore_refuses_another_backends_checkpoint(tmp_path):
     class GVisorLike(FakeBackend):
         checkpoint_format = "gvisor"
 
     rt = SandboxRuntime(backend=GVisorLike())
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
-    (ckpt / "manifest.json").write_text(json.dumps({"backend": "fake"}))
-    for bad in (str(ckpt), "fake://env-1"):
-        with pytest.raises(SandboxError, match="taken by the fake"):
+    (ckpt / "manifest.json").write_text(json.dumps({"backend": "substrate"}))
+    for bad in (str(ckpt), "SUBSTRATE://ns/env-1?g=1"):
+        with pytest.raises(SandboxError, match="taken by the substrate"):
             rt.restore(bad)
-        with pytest.raises(SandboxError, match="taken by the fake"):
+        with pytest.raises(SandboxError, match="taken by the substrate"):
             rt.delete_checkpoint(bad)
     (ckpt / "manifest.json").write_text("{}")  # gVisor's: no "backend"
     assert rt.restore(str(ckpt)) == "restored"
-    # Only registered backend names count as schemes.
+    # Only built-in backend names count as schemes.
     assert rt.restore("file:///somewhere/ckpt") == "restored"
 
 
@@ -264,26 +195,9 @@ def test_unknown_backend(monkeypatch):
 
 def test_whitespace_env_var_means_the_default(monkeypatch):
     monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "   ")
-    assert registry.resolve_backend_factory() is registry._factories["gvisor"]
-
-
-def test_entry_point_backend_handles(monkeypatch):
-    from ray.experimental.sandbox.runtime import _checkpoint_format
-
-    def factory(image_manager=None):
-        return FakeBackend(image_manager)
-
-    factory.checkpoint_handle_info = lambda h: {"remote": True, "handle": h}
-    monkeypatch.setattr(registry, "_entry_point_cache", {"epx": factory})
-    info = registry.checkpoint_handle_info("EPX://ns/ep-1")
-    assert info == {"remote": True, "handle": "EPX://ns/ep-1"}
-    assert _checkpoint_format("epx://ns/ep-1") == "epx"
-
-    class GVisorLike(FakeBackend):
-        checkpoint_format = "gvisor"
-
-    with pytest.raises(SandboxError, match="taken by the epx"):
-        SandboxRuntime(backend=GVisorLike()).restore("epx://ns/ep-1")
+    assert registry.resolve_backend_factory() is GVisorSandboxBackend
+    # Built-in names are case-insensitive.
+    assert registry.resolve_backend_factory(" GVisor ") is GVisorSandboxBackend
 
 
 if __name__ == "__main__":

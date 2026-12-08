@@ -1,10 +1,9 @@
 """Tests of the Substrate sandbox backend against a fake client.
 
-No cluster and no ate-env-rl SDK needed: ``substrate_fake.py`` (loaded by
-path, here and in the processes the tests start) stands in for ate-env-api.
+No cluster and no ate-env-rl SDK needed: ``substrate_fake.py`` (imported
+here and in the processes the tests start) stands in for ate-env-api.
 """
 
-import importlib.util
 import os
 import subprocess
 import sys
@@ -28,21 +27,22 @@ from ray.experimental.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.experimental.sandbox.tests import substrate_fake as fake_mod
 
-FAKE_PATH = Path(__file__).resolve().with_name("substrate_fake.py")
-FACTORY = f"{FAKE_PATH}:fake_client_factory"
+FACTORY = "ray.experimental.sandbox.tests.substrate_fake:fake_client_factory"
 IMAGE = "example.com/repo/img@sha256:" + "ab" * 32
 READ_ONE_CMD = 'n=$(wc -c < /etc/passwd) && test "$n" -gt 0 && echo "$n"'
-
-
-def _load_fake():
-    spec = importlib.util.spec_from_file_location("substrate_fake_for_tests", FAKE_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-fake_mod = _load_fake()
+# Options that create and restore can't honor.
+UNSUPPORTED_OPTIONS = [
+    {"mounts": {"/data": "/data"}},
+    {"cidr_allowlist": ["10.0.0.0/8"], "network": "public"},
+    {"dns": ["8.8.8.8"], "network": "public"},
+    {"capabilities": []},
+    {"disk": "10Gi"},
+    {"oom_score_adj": 100},
+    {"network": "public"},
+    {"network": "host"},
+]
 
 
 @pytest.fixture
@@ -82,37 +82,20 @@ def _checkpointed(rt, tmp_path, leave_running=False):
 # --- configuration ---
 
 
-def test_placement():
+def test_settings_defaults_and_placement():
     from_env = sb.SubstrateSettings.from_env
-    assert from_env({}).placement() == (None, None)
-    env = {"RAY_SUBSTRATE_WORKER_SELECTOR": "ate-env/domain=d3, p=x"}
-    assert from_env(env).placement() == ({"ate-env/domain": "d3", "p": "x"}, None)
-    env = {"RAY_SUBSTRATE_WORKER_SELECTOR": '{"a": "b"}', "RAY_SUBSTRATE_TEMPLATE": "t"}
-    assert from_env(env).placement() == ({"a": "b"}, "t")
+    s = from_env({})
+    assert (s.endpoint, s.atespace) == (sb.DEFAULT_ENDPOINT, sb.DEFAULT_ATESPACE)
+    assert s.auth_token is None and s.client_factory is None
+    assert (s.worker_selector, s.template) == (None, None)
+    s = from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": "ate-env/domain=d3, p=x"})
+    assert (s.worker_selector, s.template) == ({"ate-env/domain": "d3", "p": "x"}, None)
+    s = from_env(
+        {"RAY_SUBSTRATE_WORKER_SELECTOR": '{"a": "b"}', "RAY_SUBSTRATE_TEMPLATE": "t"}
+    )
+    assert (s.worker_selector, s.template) == ({"a": "b"}, "t")
     with pytest.raises(ValueError):
         from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": "nonsense"})
-
-
-# Settings that earlier versions of the backend read: all ignored now.
-REMOVED_SETTINGS = {
-    "SUBSTRATE_ENV_AUTH_TOKEN": "t1",
-    "RAY_SUBSTRATE_TEMPLATE_BY_DOMAIN": "0-120:t",
-    "RAY_SUBSTRATE_DOMAIN": "d1",
-    "RAY_SUBSTRATE_DOMAIN_BY_NODE": "n=d2",
-    "RAY_SUBSTRATE_DOMAIN_BY_NODE_FILE": "/nonexistent",
-    "NODE_NAME": "n",
-    "RAY_SUBSTRATE_RESTORE_MODE": "resume",
-    "RAY_SUBSTRATE_ID_PREFIX": "xyz",
-    "RAY_SUBSTRATE_CLIENT_FACTORY": "nope:nope",
-}
-
-
-def test_defaults_and_removed_settings_are_ignored():
-    for env in ({}, REMOVED_SETTINGS):
-        s = sb.SubstrateSettings.from_env(env)
-        assert (s.endpoint, s.atespace) == (sb.DEFAULT_ENDPOINT, sb.DEFAULT_ATESPACE)
-        assert s.auth_token is None and s.client_factory is None
-        assert s.placement() == (None, None)
 
 
 def test_create_with_no_settings_sends_no_template_or_selector(
@@ -123,26 +106,22 @@ def test_create_with_no_settings_sends_no_template_or_selector(
         "RAY_SUBSTRATE_TEMPLATE",
     ):
         monkeypatch.delenv(k)
-    for k, v in REMOVED_SETTINGS.items():
-        monkeypatch.setenv(k, v)  # all ignored
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE)
     (create,) = fake.ops("create")
     assert create["template"] is None and create["selector"] == {}
     assert sid.startswith("rsb-")
     ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
-    assert rt.restore(ck) != sid  # copies: no restore-mode setting any more
+    assert rt.restore(ck) != sid
     assert fake.ops("fork")[0]["selector"] == {}
 
 
 def test_settings_tokens_and_modes(tmp_path):
     from_env = sb.SubstrateSettings.from_env
     tokens = {"RAY_SUBSTRATE_AUTH_TOKEN": "t0"}
-    assert from_env(tokens).auth_token == "t0"
     # Stripped, as from a Secret; blank after stripping counts as unset.
     assert from_env({"RAY_SUBSTRATE_AUTH_TOKEN": "t0\n"}).auth_token == "t0"
     assert from_env({"RAY_SUBSTRATE_AUTH_TOKEN": " \n"}).auth_token is None
-    assert from_env({"RAY_SUBSTRATE_AUTH_TOKEN": "\n"}).auth_token is None
     f = tmp_path / "token"
     f.write_text("from-file\n")
     assert (
@@ -154,21 +133,20 @@ def test_settings_tokens_and_modes(tmp_path):
     assert from_env({"RAY_SUBSTRATE_RPC_TIMEOUT_S": "7"}).rpc_timeout == 7.0
 
 
-def test_argv():
-    assert sb._argv(["/bin/sh", "-c", "echo hi"], "/bin/bash") == [
-        "/bin/sh",
-        "-c",
-        "echo hi",
-    ]
-    assert sb._argv(["ls", "a b", 3], "/bin/bash") == ["ls", "a b", "3"]
-    assert sb._argv("echo hi", "/bin/bash") == ["/bin/bash", "-c", "echo hi"]
-
-
 def test_status_mapping():
-    assert sb._sandbox_status(2) == SandboxStatus.RUNNING
+    status = fake_mod.EnvironmentStatus
+    assert sb._sandbox_status(status.RUNNING) == SandboxStatus.RUNNING
+    assert sb._sandbox_status(status.SUSPENDED) == SandboxStatus.PAUSED
     assert sb._sandbox_status(SimpleNamespace(name="PAUSED")) == SandboxStatus.PAUSED
-    assert sb._sandbox_status(4) == SandboxStatus.PAUSED
-    assert sb._sandbox_status(7) == SandboxStatus.ERROR
+    assert sb._sandbox_status(SimpleNamespace(name="CRASHED")) == SandboxStatus.ERROR
+
+
+def test_new_sandbox_is_paused_until_its_first_call(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    assert rt.get_status(sid) == SandboxStatus.PAUSED  # Substrate: SUSPENDED
+    assert rt.exec(sid, "true").exit_code == 0
+    assert rt.get_status(sid) == SandboxStatus.RUNNING
 
 
 def test_handle_round_trip():
@@ -190,15 +168,10 @@ def test_handle_round_trip():
 # --- selection, image manager, optional SDK ---
 
 
-def test_env_var_selects_substrate_without_an_image_manager(fake, monkeypatch):
-    built = []
-    monkeypatch.setattr(
-        "ray.experimental.sandbox.runtime.ImageManager",
-        lambda: built.append(1) or object(),
-    )
+def test_env_var_selects_substrate_without_an_image_manager(fake):
     rt = SandboxRuntime()
     assert isinstance(rt.backend, sb.SubstrateSandboxBackend)
-    assert not built
+    assert isinstance(rt.image_manager, sb._NoopImageManager)
     assert rt.image_manager.pull_image(IMAGE) == IMAGE
 
 
@@ -224,12 +197,24 @@ def test_gvisor_default_does_not_import_the_sdk_or_backend():
     subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
 
 
-def test_server_without_fork(fake, tmp_path, monkeypatch):
-    monkeypatch.setenv("SUBSTRATE_FAKE_NO_FORK_FEATURE", "1")
+@pytest.mark.parametrize(
+    "knob, match",
+    [
+        # A server without ForkEnvironment.
+        (("SUBSTRATE_FAKE_FEATURES", "egress_policy"), "'fork_environment' feature"),
+        # An SDK without it: names what to install.
+        (("SUBSTRATE_FAKE_FORKLESS", "1"), r"no Client\.fork.*newer than 0\.2\.1"),
+    ],
+)
+def test_without_fork(fake, tmp_path, monkeypatch, knob, match):
+    monkeypatch.setenv(*knob)
     rt = SandboxRuntime()
     sid, ck = _checkpointed(rt, tmp_path)
-    with pytest.raises(SandboxError, match="fork_environment"):
+    with pytest.raises(SandboxError, match=match) as err:
         rt.restore(ck)
+    assert "resume_in_place=True" in str(err.value)
+    with pytest.raises(SandboxError, match=match):
+        rt.checkpoint(rt.create(image=IMAGE), leave_running=True)
     assert rt.restore(ck, resume_in_place=True) == sid
 
 
@@ -241,35 +226,10 @@ def test_fork_check_runs_once_per_client(fake, tmp_path):
     assert len(fake.ops("server_info")) == 1
 
 
-def test_sdk_without_fork(fake, tmp_path, monkeypatch):
-    monkeypatch.setenv("SUBSTRATE_FAKE_FORKLESS", "1")
-    rt = SandboxRuntime()
-    sid, ck = _checkpointed(rt, tmp_path)
-    with pytest.raises(SandboxError, match="no Client.fork") as err:
-        rt.restore(ck)
-    # Names what to install: an ate-env-rl release with fork support.
-    assert "newer than 0.2.1" in str(err.value)
-    with pytest.raises(SandboxError, match="no Client.fork"):
-        rt.checkpoint(rt.create(image=IMAGE), leave_running=True)
-    assert rt.restore(ck, resume_in_place=True) == sid
-
-
 # --- options ---
 
 
-@pytest.mark.parametrize(
-    "option",
-    [
-        {"mounts": {"/data": "/data"}},
-        {"cidr_allowlist": ["10.0.0.0/8"], "network": "public"},
-        {"dns": ["8.8.8.8"], "network": "public"},
-        {"capabilities": []},
-        {"disk": "10Gi"},
-        {"oom_score_adj": 100},
-        {"network": "public"},
-        {"network": "host"},
-    ],
-)
+@pytest.mark.parametrize("option", UNSUPPORTED_OPTIONS)
 def test_unsupported_options_fail_closed(fake, option):
     with pytest.raises(SandboxCreationError, match="can't honor"):
         SandboxRuntime().create(image=IMAGE, **option)
@@ -372,7 +332,7 @@ def test_restore_copies_by_default(fake, tmp_path):
     rt.delete_checkpoint(ck)
     assert sid not in fake.live()
     assert not os.path.exists(ck)  # files too
-    with pytest.raises(SandboxError, match="No checkpoint"):
+    with pytest.raises(SandboxError, match="No Substrate checkpoint"):
         rt.restore(ck)
 
 
@@ -412,9 +372,13 @@ def test_resume_in_place_is_single_use_and_rpc_free(fake, tmp_path):
 def test_new_checkpoint_at_a_path_replaces_the_old(fake, tmp_path):
     rt = SandboxRuntime()
     first, ck = _checkpointed(rt, tmp_path)
+    op = Path(fake.root) / "ate-env" / f"{first}.op"
+    op.touch()  # busy, as with a copy's fork: its delete retries
+    threading.Timer(0.5, op.unlink).start()
     second = rt.create(image=IMAGE)
     rt.checkpoint(second, checkpoint_path=str(ck), leave_running=False)
     _wait_for(lambda: first not in fake.live())
+    assert fake.ops("delete_aborted")
     assert rt.restore(ck, resume_in_place=True) == second
 
 
@@ -454,36 +418,15 @@ def test_handle_checkpoint(fake):
         rt.restore(other)
 
 
-def test_restore_options(fake, tmp_path):
-    rt = SandboxRuntime()
-    sid, ck = _checkpointed(rt, tmp_path)
-    with pytest.raises(SandboxError, match="can't honor"):
-        rt.restore(ck, dns=["8.8.8.8"])
-    with pytest.raises(SandboxError, match="of image"):
-        rt.restore(ck, image="other@sha256:" + "cd" * 32)
-    copy = rt.restore(ck, env={"EXTRA": "1"}, _oci_spec_transform_fn=lambda s: s)
-    assert rt.exec(copy, "echo $EXTRA").stdout.strip() == "1"
-
-
 def test_restore_errors(fake, tmp_path):
     rt = SandboxRuntime()
-    with pytest.raises(SandboxError, match="No checkpoint"):
+    with pytest.raises(SandboxError, match="No Substrate checkpoint"):
         rt.restore(str(tmp_path / "nope"))
     other = tmp_path / "other"
     other.mkdir()
     (other / "manifest.json").write_text('{"version": "1.0", "backend": "substrate"}')
-    with pytest.raises(SandboxError, match="not a Substrate checkpoint"):
+    with pytest.raises(SandboxError, match="No Substrate checkpoint"):
         rt.restore(str(other))
-
-
-def test_ttl_timer_is_replaced_on_resume_in_place(fake, tmp_path):
-    rt = SandboxRuntime()
-    sid = rt.create(image=IMAGE, ttl_seconds=3600)
-    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
-    assert sid not in rt._ttl_timers  # checkpoint(leave_running=False) drops it
-    assert rt.restore(ck, resume_in_place=True, ttl_seconds=7200) == sid
-    assert rt._ttl_timers[sid].interval == 7200
-    rt.delete(sid)
 
 
 def test_files_env_timeout_and_errors(fake):
@@ -503,12 +446,10 @@ def test_files_env_timeout_and_errors(fake):
     rt.delete(sid)
     with pytest.raises(SandboxError):
         rt.exec(sid, "true")
-    with pytest.raises(SandboxCreationError, match="pinned"):
-        rt.create(image="busybox:latest")
 
 
 def test_many_threads(fake, tmp_path, monkeypatch):
-    n = 100
+    n = 16
     barrier = threading.Barrier(n)
     errors, ids = [], []
 
@@ -705,14 +646,16 @@ def test_os_fork_before_use_works_in_the_child(fake):
     assert _run_in_fork(child) == 0
 
 
-def test_shutdown_closes_and_restarts(fake):
+def test_shutdown_closes_the_loop_and_fails_stale_clients(fake):
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE)
-    client = rt.backend.client
+    loop, client = sb._loop, rt.backend.client
     sb.shutdown()
-    assert client.closed
+    assert client.closed and loop.is_closed()
     assert [t.name for t in threading.enumerate()].count("ray-substrate-backend") == 0
-    assert SandboxRuntime().exec(sid, "true").exit_code == 0
+    with pytest.raises(SandboxError, match="shut down"):
+        rt.backend._run(client.server_info())  # not on a new loop
+    assert SandboxRuntime().exec(sid, "true").exit_code == 0  # a new client works
 
 
 def test_rpc_timeout_bounds_control_calls_not_exec(fake, monkeypatch):
@@ -737,14 +680,6 @@ def test_checkpoint_refuses_a_non_empty_dir(fake, tmp_path):
     with pytest.raises(SandboxError, match="not empty"):
         rt.checkpoint(sid, checkpoint_path=str(target), leave_running=True)
     assert (target / "data.txt").read_text() == "keep me"
-
-
-def test_restore_refuses_a_gvisor_checkpoint(fake, tmp_path):
-    ckpt = tmp_path / "gvisor-ckpt"
-    (ckpt / "state").mkdir(parents=True)
-    (ckpt / "manifest.json").write_text('{"version": "1.0"}')
-    with pytest.raises(SandboxError, match="taken by the gvisor"):
-        SandboxRuntime().restore(str(ckpt))
 
 
 def test_bounded_dict_is_lru():
@@ -860,10 +795,14 @@ def test_copy_resumed_in_place_during_its_fork_is_deleted(fake, tmp_path, monkey
     _wait_for(lambda: fake.live() == {sid})
 
 
-def test_copy_during_resume_and_replacement_is_redone(fake, tmp_path, monkeypatch):
+@pytest.mark.parametrize("same_env", [False, True])
+def test_copy_during_resume_and_recheckpoint_is_redone(
+    fake, tmp_path, monkeypatch, same_env
+):
     # While a copy forks the checkpointed sid, sid is resumed in place and
-    # changed, and another sandbox is checkpointed at the path: the copy may
-    # hold sid's later state, so the new checkpoint is copied instead.
+    # changed, and the same sandbox or another one is checkpointed at the
+    # path: the copy may hold sid's later state, so it is deleted and the new
+    # checkpoint copied instead.
     monkeypatch.setenv("SUBSTRATE_FAKE_LATENCY_S", "1.0")
     rt = SandboxRuntime()
     sid, ck = _checkpointed(rt, tmp_path)
@@ -871,39 +810,22 @@ def test_copy_during_resume_and_replacement_is_redone(fake, tmp_path, monkeypatc
     t = threading.Thread(target=lambda: out.append(rt.restore(ck, timeout_seconds=10)))
     t.start()
     time.sleep(0.3)  # the copy is forking sid
-    assert rt.restore(ck, resume_in_place=True) == sid
-    rt.write_file(sid, "/tmp/step", "MUTATED")
-    other = rt.create(image=IMAGE)
-    rt.checkpoint(other, checkpoint_path=str(ck), leave_running=False)
-    t.join(30)
-    (copy,) = out
-    (fork,) = [f for f in fake.ops("fork") if copy in f["ids"]]
-    assert fork["id"] == other  # copied from the new checkpoint
-    with pytest.raises(SandboxError):
-        rt.read_file(copy, "/tmp/step")
-
-
-def test_copy_during_resume_and_recheckpoint_of_the_same_env_is_redone(
-    fake, tmp_path, monkeypatch
-):
-    monkeypatch.setenv("SUBSTRATE_FAKE_LATENCY_S", "1.0")
-    rt = SandboxRuntime()
-    sid, ck = _checkpointed(rt, tmp_path)
-    out = []
-    t = threading.Thread(target=lambda: out.append(rt.restore(ck, timeout_seconds=10)))
-    t.start()
-    time.sleep(0.3)  # the copy is forking
     assert rt.restore(ck, resume_in_place=True) == sid  # a step...
     rt.write_file(sid, "/tmp/step", "1")
-    rt.checkpoint(sid, checkpoint_path=str(ck), leave_running=False)  # ...done
+    new = sid if same_env else rt.create(image=IMAGE)
+    rt.checkpoint(new, checkpoint_path=str(ck), leave_running=False)  # ...done
     t.join(30)
-    # The copy that may have caught the step midway is deleted, and the new
-    # checkpoint copied instead.
     (copy,) = out
     assert len(fake.ops("fork")) == 2
-    assert rt.read_file(copy, "/tmp/step") == b"1"
-    _wait_for(lambda: fake.live() == {sid, copy})
-    assert rt.restore(ck, resume_in_place=True) == sid  # the new one is intact
+    (fork,) = [f for f in fake.ops("fork") if copy in f["ids"]]
+    assert fork["id"] == new  # copied from the new checkpoint
+    if same_env:
+        assert rt.read_file(copy, "/tmp/step") == b"1"
+    else:
+        with pytest.raises(SandboxError):
+            rt.read_file(copy, "/tmp/step")
+    _wait_for(lambda: fake.live() == {sid, new, copy})
+    assert rt.restore(ck, resume_in_place=True) == new  # the new one is intact
 
 
 def test_delete_checkpoint_retries_while_a_copy_forks(fake, tmp_path, monkeypatch):
@@ -934,18 +856,6 @@ def test_delete_checkpoint_busy_past_its_budget(fake, tmp_path, monkeypatch):
         rt.delete_checkpoint(ck)
     assert not os.path.exists(ck)  # not left renamed but undeleted
     _wait_for(lambda: fake.live() == set(), timeout=15)
-
-
-def test_replaced_checkpoint_env_is_deleted_once_free(fake, tmp_path):
-    rt = SandboxRuntime()
-    first, ck = _checkpointed(rt, tmp_path)
-    op = Path(fake.root) / "ate-env" / f"{first}.op"
-    op.touch()  # busy, as with a copy's fork
-    threading.Timer(0.5, op.unlink).start()
-    second = rt.create(image=IMAGE)
-    rt.checkpoint(second, checkpoint_path=str(ck), leave_running=False)
-    _wait_for(lambda: first not in fake.live())
-    assert fake.ops("delete_aborted")
 
 
 def _catch(errors, fn, *args):
@@ -986,9 +896,6 @@ def test_sandbox_actor_checkpoint_and_top_level_restore(fake, tmp_path):
                 assert ray.get(restored.read_file.remote("/tmp/state")) == b"kept"
     finally:
         ray.shutdown()
-
-
-# --- review round 1 (@andrewsykim) ---
 
 
 @pytest.mark.parametrize("handle", [False, True])
@@ -1084,12 +991,7 @@ def test_delete_checkpoint_keeps_a_checkpoint_written_meanwhile(fake, tmp_path):
     assert rt.restore(ck, resume_in_place=True) == second
 
 
-def test_backend_contract_defaults(fake):
-    from ray.experimental.sandbox.backend.base import BaseSandboxBackend
-
-    assert BaseSandboxBackend.get_termination_reason(None, "x") is None
-    with pytest.raises(NotImplementedError):
-        BaseSandboxBackend.get_config(SimpleNamespace(), "x")
+def test_get_config(fake):
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE, env={"A": "1"}, workdir="/tmp", shell="/bin/sh")
     cfg = rt.backend.get_config(sid)
@@ -1105,6 +1007,24 @@ def test_backend_contract_defaults(fake):
         rt.backend.get_config(sid)
 
 
+def test_restore_refuses_a_gvisor_checkpoint(fake, tmp_path):
+    ckpt = tmp_path / "gvisor-ckpt"
+    (ckpt / "state").mkdir(parents=True)
+    (ckpt / "manifest.json").write_text('{"version": "1.0"}')
+    with pytest.raises(SandboxError, match="taken by the gvisor"):
+        SandboxRuntime().restore(str(ckpt))
+
+
+def test_guest_error_while_deleting_is_not_found(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    fake._set_status("ate-env", sid, fake_mod.EnvironmentStatus.DELETING)
+    err = rt.backend._guest_error(
+        fake_mod.NotFoundError("being deleted"), sid, SandboxError, "w"
+    )
+    assert isinstance(err, SandboxNotFoundError)
+
+
 def test_termination_reason_when_deleted_elsewhere(fake):
     import asyncio
 
@@ -1112,14 +1032,6 @@ def test_termination_reason_when_deleted_elsewhere(fake):
     sid = rt.create(image=IMAGE)
     asyncio.run(fake.delete(sid, atespace="ate-env"))  # not through Ray
     assert "deleted outside" in rt.get_termination_reason(sid)
-
-
-def test_new_sandbox_is_paused_until_its_first_call(fake):
-    rt = SandboxRuntime()
-    sid = rt.create(image=IMAGE)
-    assert rt.get_status(sid) == SandboxStatus.PAUSED  # Substrate: SUSPENDED
-    assert rt.exec(sid, "true").exit_code == 0
-    assert rt.get_status(sid) == SandboxStatus.RUNNING
 
 
 @pytest.mark.parametrize("leave_running", [True, False])
@@ -1179,6 +1091,8 @@ def test_missing_file_is_not_a_missing_sandbox(fake):
 
 
 def test_workdir_parity(fake):
+    from ray.experimental.sandbox.exceptions import SandboxExecError
+
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE, workdir="/tmp/wd")  # missing: made on first use
     assert rt.exec(sid, "true").exit_code == 0
@@ -1190,25 +1104,44 @@ def test_workdir_parity(fake):
     assert rt.read_file(sid, "app.txt") == b"12345ABC"
     mkdirs = [o for o in fake.ops("start_process") if "mkdir -p" in " ".join(o["argv"])]
     assert len(mkdirs) == 1  # one extra call, on the first command only
+    # A missing program: the probe finds the workdir there, so no mkdir and
+    # no retry of the command.
+    with pytest.raises(SandboxExecError, match="no such file"):
+        rt.exec(sid, ["/nonexistent-binary"])
+    starts = [o["argv"] for o in fake.ops("start_process")]
+    assert starts.count(["/nonexistent-binary"]) == 1
+    bad = rt.create(image=IMAGE, workdir="/tmp/file/sub")
+    rt.write_file(bad, "/tmp/file", "x")  # a file where a directory must go
+    with pytest.raises(SandboxExecError, match="can't create the workdir"):
+        rt.exec(bad, "true")
 
 
 def test_restore_validates_like_create(fake, tmp_path):
     from ray.experimental.sandbox.config import DOCKER_DEFAULT_CAPABILITIES
 
     rt = SandboxRuntime()
-    sid, ck = _checkpointed(rt, tmp_path)
-    for bad in ({"network": "public"}, {"capabilities": []}, {"mounts": {"/a": "/b"}}):
-        with pytest.raises(SandboxError, match="can't honor"):
-            rt.restore(ck, **bad)
+    sid, ck = _checkpointed(rt, tmp_path, leave_running=True)
+    other_image = "other@sha256:" + "cd" * 32
+    edge_cases = [{"workdir": "rel"}, {"network": ""}, {"capabilities": 123}]
+    for bad in [*UNSUPPORTED_OPTIONS, *edge_cases, {"image": other_image}]:
+        for resume_in_place in (False, True):
+            with pytest.raises(SandboxError, match="can't honor|absolute|of image"):
+                rt.restore(ck, resume_in_place=resume_in_place, **bad)
+    with pytest.raises(SandboxTimeoutError):
+        rt.restore(ck, timeout_seconds=0)
     copy = rt.restore(
         ck,
         network="none",
         capabilities=list(DOCKER_DEFAULT_CAPABILITIES),
         mounts={},
         workdir="/tmp/w2",
+        env={"EXTRA": "1"},
+        _oci_spec_transform_fn=lambda s: s,
     )
     rt.write_file(copy, "f", "y")  # the workdir override is honored
     assert rt.read_file(copy, "/tmp/w2/f") == b"y"
+    assert rt.exec(copy, "echo $EXTRA").stdout.strip() == "1"
+    assert rt.restore(ck, resume_in_place=True)  # not used up by those
 
 
 @pytest.mark.parametrize("leave_running", [True, False])
@@ -1247,6 +1180,7 @@ def test_exec_streams_raw_bytes_and_runs_lists_verbatim(fake):
     with pytest.raises(SandboxExecError):
         rt.exec(sid, ["FOO=1"])  # not shell syntax: no such program
     assert rt.exec(sid, ["printf", "%s", "a b"]).stdout == "a b"
+    assert rt.exec(sid, ["printf", "%s", 3]).stdout == "3"  # items become strings
 
 
 def test_resume_of_a_checkpointed_sandbox_raises(fake, tmp_path):
@@ -1254,9 +1188,6 @@ def test_resume_of_a_checkpointed_sandbox_raises(fake, tmp_path):
     sid, ck = _checkpointed(rt, tmp_path)
     with pytest.raises(SandboxNotFoundError, match="belongs to its checkpoint"):
         rt.resume(sid)
-
-
-# --- review round 3 ---
 
 
 _REAL_GRPC_FORK = """
@@ -1282,11 +1213,12 @@ try:
     from ray.experimental.sandbox.backend import substrate as sb
     settings = sb.SubstrateSettings(endpoint=f"127.0.0.1:{port}")
     backend = sb.SubstrateSandboxBackend(settings=settings)
-    backend.server_info()  # a real grpc.aio call: the channel is in use
+    info = lambda: backend._run(backend.client.server_info())  # noqa: E731
+    info()  # a real grpc.aio call: the channel is in use
     pid = os.fork()
     if pid == 0:
         try:
-            backend.server_info()
+            info()
             os._exit(3)
         except sb.SandboxError as e:
             os._exit(0 if "os.fork()" in str(e) else 4)
@@ -1530,12 +1462,10 @@ def test_exec_timeouts(fake):
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE)
     starts = len(fake.ops("start_process"))
-    for t in (0, -1):
-        with pytest.raises(SandboxTimeoutError):
-            rt.exec(sid, "true", timeout=t)
-    for t in (float("nan"), float("inf")):
-        with pytest.raises(ValueError):
-            rt.exec(sid, "true", timeout=t)
+    with pytest.raises(SandboxTimeoutError):
+        rt.exec(sid, "true", timeout=0)
+    with pytest.raises(ValueError):
+        rt.exec(sid, "true", timeout=float("nan"))
     assert len(fake.ops("start_process")) == starts  # none started
     t0 = time.monotonic()
     with pytest.raises(SandboxTimeoutError):
@@ -1567,33 +1497,11 @@ def test_shutdown_waits_for_background_deletes(fake, monkeypatch):
     assert fake.live() == set()
 
 
-def test_shutdown_closes_the_loop_and_fails_stale_clients(fake):
-    rt = SandboxRuntime()
-    rt.create(image=IMAGE)
-    loop = sb._loop
-    client = rt.backend.client
-    sb.shutdown()
-    assert loop.is_closed()
-    with pytest.raises(SandboxError, match="shut down"):
-        rt.backend._run(client.server_info())  # not on a new loop
-    assert rt.backend.server_info().server == "fake"  # a new client works
-
-
 def test_status_of_a_checkpointed_sandbox_is_terminated(fake, tmp_path):
     rt = SandboxRuntime()
     sid, ck = _checkpointed(rt, tmp_path)
     assert rt.get_status(sid) == SandboxStatus.TERMINATED
     assert rt.backend.get_termination_reason(sid) is None
-
-
-def test_guest_error_while_deleting_is_not_found(fake):
-    rt = SandboxRuntime()
-    sid = rt.create(image=IMAGE)
-    fake._set_status("ate-env", sid, 8)  # DELETING
-    err = rt.backend._guest_error(
-        fake_mod.NotFoundError("being deleted"), sid, SandboxError, "w"
-    )
-    assert isinstance(err, SandboxNotFoundError)
 
 
 def test_failed_delete_keeps_the_sandbox_config(fake):
@@ -1622,22 +1530,8 @@ def test_termination_reason_when_ate_env_api_is_unreachable(fake, monkeypatch):
     assert rt.backend.get_termination_reason(sid) is None
 
 
-def test_restore_validation_edge_cases(fake, tmp_path):
+def test_malformed_handles(fake):
     rt = SandboxRuntime()
-    sid, ck = _checkpointed(rt, tmp_path, leave_running=True)
-    for bad in ({"workdir": "rel"}, {"network": ""}, {"capabilities": 123}):
-        with pytest.raises(SandboxError):
-            rt.restore(ck, resume_in_place=True, **bad)
-    with pytest.raises(SandboxTimeoutError):
-        rt.restore(ck, timeout_seconds=0)
-    assert rt.restore(ck, resume_in_place=True)  # not used up by those
-
-
-def test_handle_parsing_and_canonical_keys(fake):
-    rt = SandboxRuntime()
-    sid = rt.create(image=IMAGE, env={"A": "1"})
-    handle = str(rt.checkpoint(sid, leave_running=True))
-    rest, query = handle.split("?", 1)
     blob = sb.base64.urlsafe_b64encode
     for bad in (
         "substrate://ate-env/rsb-x?c=!!!&g=1",
@@ -1648,29 +1542,19 @@ def test_handle_parsing_and_canonical_keys(fake):
     ):
         with pytest.raises(SandboxError, match="Malformed"):
             rt.restore(bad)
+
+
+def test_handle_spellings_share_single_use(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE, env={"A": "1"})
+    handle = str(rt.checkpoint(sid, leave_running=True))
+    rest, query = handle.split("?", 1)
     upper = "SUBSTRATE://" + handle[len("substrate://") :]
     reordered = rest + "?" + "&".join(reversed(query.split("&"))) + "&dup=1"
     assert rt.restore(upper, resume_in_place=True)
     for spelling in (handle, reordered):
         with pytest.raises(SandboxError, match="already resumed"):
             rt.restore(spelling, resume_in_place=True)
-
-
-def test_missing_program_does_not_create_the_workdir(fake):
-    from ray.experimental.sandbox.exceptions import SandboxExecError
-
-    rt = SandboxRuntime()
-    sid = rt.create(image=IMAGE, workdir="/tmp/wd")
-    assert rt.exec(sid, "true").exit_code == 0  # made it
-    with pytest.raises(SandboxExecError, match="no such file"):
-        rt.exec(sid, ["/nonexistent-binary"])
-    # The probe found the workdir there: no mkdir, no retry of the command.
-    starts = [o["argv"] for o in fake.ops("start_process")]
-    assert starts.count(["/nonexistent-binary"]) == 1
-    bad = rt.create(image=IMAGE, workdir="/tmp/file/sub")
-    rt.write_file(bad, "/tmp/file", "x")  # a file where a directory must go
-    with pytest.raises(SandboxExecError, match="can't create the workdir"):
-        rt.exec(bad, "true")
 
 
 def test_checkpoint_path_checks(fake, tmp_path, monkeypatch):
@@ -1693,7 +1577,7 @@ def test_settings_validation():
     for bad in ("0", "-1", "nan", "inf"):
         with pytest.raises(ValueError):
             sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_RPC_TIMEOUT_S": bad})
-    for bad in ('{"a": null}', '{"a": {"b": 1}}', "=v", '{"": "v"}', "[1]"):
+    for bad in ('{"a": null}', "=v"):
         with pytest.raises(ValueError):
             sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": bad})
 

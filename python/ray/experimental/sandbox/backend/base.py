@@ -20,17 +20,6 @@ class SandboxStatus(Enum):
     ERROR = "ERROR"
 
 
-def check_local_resources(cpu: float = 0.0, memory: Union[str, int, float] = 0):
-    """Check that this node's cgroups can enforce ``cpu`` and ``memory``."""
-    from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
-    from ray.experimental.sandbox.config import parse_memory_bytes
-
-    config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
-    memory_bytes = parse_memory_bytes(config.memory) or 0
-    if config.cpu > 0 or memory_bytes > 0:
-        SandboxCgroupManager().check(config.cpu, memory_bytes)
-
-
 def refuse_unsafe_checkpoint_dir(path: str) -> str:
     """Return the real path of a directory to delete as a checkpoint, or raise.
 
@@ -56,34 +45,6 @@ def refuse_unsafe_checkpoint_dir(path: str) -> str:
     }
     if real in refused:
         raise SandboxError(f"Refusing to delete '{path}' as a checkpoint")
-    return real
-
-
-def validate_checkpoint_dir(path: str) -> str:
-    """Return the real path of a checkpoint directory, or raise.
-
-    A checkpoint directory has a ``manifest.json`` with ``version`` and
-    ``sandbox_id``, and a ``state`` directory. ``/``, the home directory and
-    the working directory are refused whatever they hold.
-
-    Args:
-        path: The directory to check.
-
-    Returns:
-        The directory's real path.
-
-    Raises:
-        SandboxError: ``path`` isn't a checkpoint directory.
-    """
-    from ray.experimental.sandbox.backend.checkpoint_utils import (
-        load_checkpoint_manifest,
-    )
-    from ray.experimental.sandbox.exceptions import SandboxError
-
-    real = refuse_unsafe_checkpoint_dir(path)
-    manifest, _ = load_checkpoint_manifest(real)
-    if not isinstance(manifest, dict) or not {"version", "sandbox_id"} <= set(manifest):
-        raise SandboxError(f"'{path}' is not a checkpoint directory")
     return real
 
 
@@ -119,11 +80,6 @@ ExecutionResult = ExecResult
 
 class BaseSandboxBackend(ABC):
     """Abstract Base Class defining the contract for Sandbox Backends."""
-
-    #: Whether the backend runs images from a local ``ImageManager`` cache. A
-    #: backend that sets it False gets ``image_manager=None`` from
-    #: ``SandboxRuntime`` and must provide its own ``image_manager``.
-    needs_image_manager: bool = True
 
     #: The ``backend`` that this backend's checkpoint manifests carry (a
     #: manifest without the field is gVisor's), or None to skip the check.
@@ -252,19 +208,6 @@ class BaseSandboxBackend(ABC):
         """
         return None
 
-    def get_config(self, sandbox_id: str) -> SandboxConfig:
-        """Return the configuration of a sandbox the backend tracks.
-
-        Args:
-            sandbox_id: Unique string identifier of the sandbox.
-
-        Returns:
-            The sandbox's SandboxConfig.
-        """
-        raise NotImplementedError(
-            f"{type(self).__name__} does not report sandbox configurations"
-        )
-
     def set_egress_allowlist(self, sandbox_id: str, cidrs: List[str]) -> None:
         """Replace the egress allowlist of a running sandbox.
 
@@ -358,18 +301,31 @@ class BaseSandboxBackend(ABC):
             cpu: CPU limit to enforce. Zero means no limit.
             memory: Memory limit to enforce, such as "512Mi". Zero means none.
         """
-        check_local_resources(cpu, memory)
+        from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
+        from ray.experimental.sandbox.config import parse_memory_bytes
+
+        config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
+        memory_bytes = parse_memory_bytes(config.memory) or 0
+        if config.cpu > 0 or memory_bytes > 0:
+            SandboxCgroupManager().check(config.cpu, memory_bytes)
 
     def delete_checkpoint(self, checkpoint_path: str) -> None:
-        """Delete a checkpoint; later restores of it fail.
-
-        The default removes the checkpoint directory, after checking that it
-        is one (see :func:`validate_checkpoint_dir`).
+        """Delete a checkpoint directory; later restores of it fail.
 
         Args:
             checkpoint_path: Path of the checkpoint, as ``checkpoint`` returned.
         """
-        path = validate_checkpoint_dir(str(checkpoint_path))
+        from ray.experimental.sandbox.backend.checkpoint_utils import (
+            load_checkpoint_manifest,
+        )
+        from ray.experimental.sandbox.exceptions import SandboxError
+
+        path = refuse_unsafe_checkpoint_dir(str(checkpoint_path))
+        manifest, _ = load_checkpoint_manifest(path)
+        if not isinstance(manifest, dict) or not {"version", "sandbox_id"} <= set(
+            manifest
+        ):
+            raise SandboxError(f"'{checkpoint_path}' is not a checkpoint directory")
         shutil.rmtree(path)
 
     @abstractmethod
