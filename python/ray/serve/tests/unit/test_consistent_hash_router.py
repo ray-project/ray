@@ -618,6 +618,46 @@ async def test_choose_replicas_error_fails_request(router, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_caller_cancel_while_choose_replicas_raises(router, monkeypatch, caplog):
+    """A request its caller cancelled is neither failed nor logged when
+    ``choose_replicas`` then raises. ``ConsistentHashRouter`` doesn't cancel
+    the routing task on caller cancellation, so the error arrives afterward."""
+    replicas = [FakeRunningReplica(f"r{i}") for i in range(3)]
+    for r in replicas:
+        r.set_queue_len_response(0)
+    router.update_replicas(replicas)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original_choose_replicas = router.choose_replicas
+    cancelled_request = _make_request("user_1")
+
+    async def choose_replicas(candidate_replicas, pending_request=None):
+        if pending_request is cancelled_request:
+            started.set()
+            await release.wait()
+            raise ValueError("ring lookup failed")
+        return await original_choose_replicas(candidate_replicas, pending_request)
+
+    monkeypatch.setattr(router, "choose_replicas", choose_replicas)
+
+    loop = get_or_create_event_loop()
+    task = loop.create_task(router._choose_replica_for_request(cancelled_request))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+
+    chosen = await asyncio.wait_for(
+        router._choose_replica_for_request(_make_request("user_2")), timeout=2
+    )
+    assert chosen.replica_id in {r.replica_id for r in replicas}
+    assert cancelled_request.future.cancelled()
+    assert "Failing request" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_two_routers_route_same_session_to_same_replica(router):
     """Two independent routers with the same replica set must pick the same
     replica for the same session_id."""

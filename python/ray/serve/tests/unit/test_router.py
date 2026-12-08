@@ -35,6 +35,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_COLLECT_AUTOSCALING_METRICS_ON_HANDLE,
     RAY_SERVE_METRICS_EXPORT_INTERVAL_MS,
 )
+from ray.serve._private.http_util import get_http_response_status
 from ray.serve._private.replica import Replica as ServeReplica
 from ray.serve._private.replica_result import ReplicaResult, gRPCReplicaResult
 from ray.serve._private.request_router import (
@@ -407,6 +408,42 @@ def dummy_request_metadata(is_streaming: bool = False) -> RequestMetadata:
         internal_request_id="test-internal-request-1",
         is_streaming=is_streaming,
     )
+
+
+def raising_request_router(error: Exception) -> Tuple[AsyncioRouter, List[Exception]]:
+    """An `AsyncioRouter` whose real `RequestRouter` raises `error` while choosing.
+
+    Returns the router and a list that records each `choose_replicas` call.
+    """
+    calls: List[Exception] = []
+
+    class RaisingRequestRouter(RequestRouter):
+        async def choose_replicas(self, candidate_replicas, pending_request=None):
+            calls.append(error)
+            raise error
+
+    request_router = RaisingRequestRouter(
+        deployment_id=DeploymentID(name="test-deployment"),
+        handle_source=DeploymentHandleSource.UNKNOWN,
+        self_actor_id="test-node-id",
+        self_actor_handle=None,
+    )
+    request_router.update_replicas([FakeRunningReplica("test-replica-1")])
+    router = AsyncioRouter(
+        controller_handle=Mock(),
+        deployment_id=DeploymentID(name="test-deployment"),
+        handle_id="test-handle-id",
+        self_actor_id="test-node-id",
+        handle_source=DeploymentHandleSource.UNKNOWN,
+        event_loop=get_or_create_event_loop(),
+        enable_strict_max_ongoing_requests=False,
+        request_router=request_router,
+        node_id="test-node-id",
+        availability_zone="test-az",
+        prefer_local_node_routing=False,
+        _request_router_initialized_event=asyncio.Event(),
+    )
+    return router, calls
 
 
 class FakeReplicaMetricsManager:
@@ -1020,42 +1057,34 @@ class TestAssignRequest:
         from an actor it calls) must not be taken for a replica failure and
         retried.
         """
-        num_calls = 0
-
-        class RaisingRequestRouter(RequestRouter):
-            async def choose_replicas(self, candidate_replicas, pending_request=None):
-                nonlocal num_calls
-                num_calls += 1
-                raise error
-
-        request_router = RaisingRequestRouter(
-            deployment_id=DeploymentID(name="test-deployment"),
-            handle_source=DeploymentHandleSource.UNKNOWN,
-            self_actor_id="test-node-id",
-            self_actor_handle=None,
-        )
-        request_router.update_replicas([FakeRunningReplica("test-replica-1")])
-        router = AsyncioRouter(
-            controller_handle=Mock(),
-            deployment_id=DeploymentID(name="test-deployment"),
-            handle_id="test-handle-id",
-            self_actor_id="test-node-id",
-            handle_source=DeploymentHandleSource.UNKNOWN,
-            event_loop=get_or_create_event_loop(),
-            enable_strict_max_ongoing_requests=False,
-            request_router=request_router,
-            node_id="test-node-id",
-            availability_zone="test-az",
-            prefer_local_node_routing=False,
-            _request_router_initialized_event=asyncio.Event(),
-        )
+        router, calls = raising_request_router(error)
         try:
             with pytest.raises(RayServeException) as exc_info:
                 await asyncio.wait_for(
                     router.assign_request(dummy_request_metadata()), timeout=2
                 )
             assert exc_info.value.__cause__ is error
-            assert num_calls == 1
+            assert calls == [error]
+        finally:
+            await router.shutdown()
+
+    async def test_request_router_serve_error_passes_through(self):
+        """A `RayServeException` from the request router reaches the caller as is,
+        so a `BackPressureError` still maps to a 503 with `Retry-After`."""
+        error = BackPressureError(
+            num_queued_requests=10, max_queued_requests=10, retry_after_s=2
+        )
+        router, calls = raising_request_router(error)
+        try:
+            with pytest.raises(BackPressureError) as exc_info:
+                await asyncio.wait_for(
+                    router.assign_request(dummy_request_metadata()), timeout=2
+                )
+            assert exc_info.value is error
+            assert calls == [error]
+            status = get_http_response_status(exc_info.value, None, "test-request-1")
+            assert status.code == 503
+            assert status.headers == [(b"retry-after", b"2")]
         finally:
             await router.shutdown()
 
@@ -1604,6 +1633,24 @@ class TestChooseReplica:
         with pytest.raises(BackPressureError):
             async with router.choose_replica(request_metadata):
                 pass
+
+    async def test_choose_replica_request_router_error_fails(self):
+        """An error from the request router fails `choose_replica` instead of
+        hanging it."""
+        error = ValueError("no prompt")
+        router, calls = raising_request_router(error)
+
+        async def choose():
+            async with router.choose_replica(dummy_request_metadata()):
+                pass
+
+        try:
+            with pytest.raises(RayServeException) as exc_info:
+                await asyncio.wait_for(choose(), timeout=2)
+            assert exc_info.value.__cause__ is error
+            assert calls == [error]
+        finally:
+            await router.shutdown()
 
     async def test_choose_without_dispatch_releases_slot(
         self, setup_router: Tuple[AsyncioRouter, FakeRequestRouter]
