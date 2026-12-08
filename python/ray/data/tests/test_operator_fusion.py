@@ -2,6 +2,8 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -12,6 +14,9 @@ from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.map_transformer import (
     BatchMapTransformFn,
     BlockMapTransformFn,
+)
+from ray.data._internal.execution.operators.task_pool_map_operator import (
+    TaskPoolMapOperator,
 )
 from ray.data._internal.logical.interfaces import LogicalPlan
 from ray.data._internal.logical.operators import (
@@ -87,6 +92,21 @@ def test_read_map_chain_operator_fusion(ray_start_regular_shared_2_cpus):
     assert len(physical_op.input_dependencies) == 1
     assert isinstance(physical_op.input_dependencies[0], InputDataBuffer)
     assert physical_op._logical_operators == [read_op, map1, map2, map3, map4]
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_fused_with_map_requests_memory_estimate(
+    tmp_path, ray_start_regular_shared_2_cpus, datasource_v2
+):
+    """A DSv2 read fused with the map after it still requests its input's estimate."""
+    pq.write_table(pa.table({"a": [1]}), str(tmp_path / "data.parquet"))
+    ds = ray.data.read_parquet(str(tmp_path)).map_batches(lambda batch: batch)
+
+    physical_plan, _ = get_execution_plan(ds._logical_plan)
+    fused_op = physical_plan.dag
+    assert isinstance(fused_op, TaskPoolMapOperator)
+    assert fused_op.name == "ReadFilesParquetV2->MapBatches(<lambda>)"
+    assert fused_op.memory_from_input_estimate
 
 
 def test_read_map_batches_operator_fusion_compatible_remote_args(
@@ -557,13 +577,19 @@ def test_read_map_batches_operator_fusion_with_random_shuffle_operator(
     ],
 )
 def test_random_shuffle_fuses_at_most_one_upstream_map(
-    ray_start_regular_shared_2_cpus, filter_kwargs, map_batches_kwargs
+    ray_start_regular_shared_2_cpus,
+    filter_kwargs,
+    map_batches_kwargs,
+    restore_data_context,
 ):
     from ray.data._internal.util import explain_plan
 
     # Two MapOperators left unfused by map fusion must not both be fused into the
     # shuffle: only one `ctx.upstream_map_transformer` survives, so the outer map
-    # (here, Filter) would be silently dropped.
+    # (here, Filter) would be silently dropped. This seam belongs to the
+    # object-store random shuffle; the disk-based one (the default) is a plain
+    # map fused by the generic rule.
+    restore_data_context.use_disk_based_hash_shuffle = False
     ds = ray.data.from_items(list(range(100)), override_num_blocks=10)
     ds = ds.filter(lambda r: r["item"] % 2 == 0, **filter_kwargs)
     ds = ds.map_batches(lambda b: b, **map_batches_kwargs)
@@ -663,6 +689,7 @@ def test_map_not_fused_into_shuffle_reduce_with_downstream_limit(
 ):
     ctx = DataContext.get_current()
     ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = False
 
     ds = (
         ray.data.range(100)
@@ -687,6 +714,7 @@ def test_concurrency_capped_map_not_fused_into_shuffle_reduce(
 ):
     ctx = DataContext.get_current()
     ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = False
 
     ds = (
         ray.data.range(100)
@@ -708,6 +736,7 @@ def test_non_file_datasink_write_not_fused_into_shuffle_reduce(
 
     ctx = DataContext.get_current()
     ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = False
 
     class _NoopDatasink(Datasink):
         def write(self, blocks, ctx):

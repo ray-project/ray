@@ -53,9 +53,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Bytes of on-disk data per read task. Iceberg records a data file's compressed
-# size and nothing more, so this budget is in compressed bytes -- adopting the
-# shared decoded-size estimator is a follow-up, not parity work.
+# Estimated decoded bytes per read task, as for Parquet. Every Parquet file is
+# sized as its rows times the most decoded bytes per row among a few sampled
+# footers; any other file, or every file without a sample, at its read columns'
+# bytes times 5.
 _BIN_PACKING_BYTES = env_integer("RAY_DATA_ICEBERG_BIN_PACKING_BYTES", 128 * MiB)
 
 
@@ -178,23 +179,18 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
             io=table.io,
             scan_kwargs=dict(self._scan_kwargs),
             snapshot_id=self.snapshot_id,
+            time_travel=self._time_travel,
             row_filter=self._row_filter,
             server_side_planning=ServerSidePlanning.for_table(table),
+            selected_fields=self._selected_fields,
         )
 
     @override
     def get_file_partitioner(
         self, *, hints: Optional[PartitionHints] = None
     ) -> OnlineBinPacker:
-        # Every listing row carries the file's own size out of Iceberg's
-        # manifests, so pack against a byte budget rather than estimate sizes
-        # from a sample. ``hints`` are sizing advice for an estimator and have
-        # nothing to add here; ``PartitionHints`` documents that a partitioner
-        # sizing from its own metadata ignores them.
-        #
-        # One Iceberg listing row is one whole file and carries no chunk
-        # metadata, so the packer never splits a file: each bin is a set of
-        # whole files whose compressed sizes sum to about the budget.
+        # Each row is one whole file with its estimated size, so pack whole
+        # files to the byte budget; ``hints`` only help a packer that estimates.
         return OnlineBinPacker(max_bin_bytes=self._bin_packing_bytes)
 
     def create_scanner(

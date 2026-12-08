@@ -388,6 +388,10 @@ class ReadFiles(
             self.scanner, (SupportsFilterPushdown, SupportsPartitionPruning)
         )
 
+    def supports_arithmetic_pushdown(self) -> bool:
+        # Readers type it with the read schema; partition pruning uses Ray's evaluator.
+        return True
+
     def get_current_predicate(self) -> Optional[Expr]:
         # Scanner predicate plus partition pruning: all this read enforces.
         predicate = (
