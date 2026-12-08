@@ -122,6 +122,15 @@ class LogicalOperator(Operator, ABC):
         args["_input_dependencies"] = []
         return args
 
+    def supports_metadata_only_schema_inference(self) -> bool:
+        """Whether this operator can infer its schema without additional I/O
+        or UDF execution.
+
+        This capability describes the operator itself, independently of its
+        input dependencies.
+        """
+        return False
+
     def infer_schema(self) -> Optional["Schema"]:
         """Returns the inferred schema of the output blocks."""
         return None

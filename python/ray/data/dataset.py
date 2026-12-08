@@ -6,6 +6,7 @@ import itertools
 import logging
 import time
 import warnings
+from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -95,7 +96,6 @@ from ray.data._internal.logical.operators import (
     Write,
     Zip,
 )
-from ray.data._internal.logical.operators.from_operators import AbstractFrom
 from ray.data._internal.pandas_block import PandasBlockBuilder, PandasBlockSchema
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 from ray.data._internal.random_config import RandomSeedConfig, get_timestamp_seed
@@ -8079,10 +8079,6 @@ class Dataset:
 
         bundle: RefBundle = copy._execute()
         blocks_with_metadata = bundle.blocks
-        schema = _reconcile_schema_with_logical_plan(
-            bundle.schema,
-            copy._logical_plan.dag,
-        )
 
         # TODO(hchen): Here we generate the same number of blocks as
         # the original Dataset. Because the old code path does this, and
@@ -8093,7 +8089,7 @@ class Dataset:
             RefBundle(
                 blocks=[block_with_metadata],
                 owns_blocks=False,
-                schema=schema,
+                schema=bundle.schema,
             )
             for block_with_metadata in blocks_with_metadata
         ]
@@ -8754,6 +8750,14 @@ class Dataset:
             collect_stats(stats)
 
             stats.dataset_uuid = self._uuid
+
+            schema = _reconcile_schema_with_logical_plan(
+                bundle.schema,
+                self._logical_plan.dag,
+            )
+            if schema is not bundle.schema:
+                bundle = replace(bundle, schema=schema)
+
             self._cache.set_bundle(self._logical_plan.dag, bundle)
             self._cache.set_stats(stats)
 
@@ -9030,14 +9034,13 @@ def _reconcile_schema_with_logical_plan(
     # Inferring schemas for other operators during consumption may
     # introduce additional datasource I/O or UDF invocations.
     if not all(
-        isinstance(op, (AbstractFrom, InputData, Project, Filter))
-        for op in dag.post_order_iter()
+        op.supports_metadata_only_schema_inference() for op in dag.post_order_iter()
     ):
         return runtime_schema
 
     try:
         logical_schema = dag.infer_schema()
-    except (pa.ArrowTypeError, pa.ArrowInvalid):
+    except (pa.ArrowTypeError, pa.ArrowInvalid, ValueError):
         # Logical inference may fail for heterogeneous blocks that
         # remain consumable with schema enforcement disabled.
         return runtime_schema
@@ -9053,7 +9056,7 @@ def _reconcile_schema_with_logical_plan(
 
     try:
         return unify_schemas_with_validation([runtime_schema, logical_schema])
-    except (pa.ArrowTypeError, pa.ArrowInvalid):
+    except (pa.ArrowTypeError, pa.ArrowInvalid, ValueError):
         return runtime_schema
 
 

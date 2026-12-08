@@ -95,6 +95,9 @@ class AbstractFrom(LogicalOperator, SourceOperator, metaclass=abc.ABCMeta):
     def infer_metadata(self) -> BlockMetadata:
         return self._cached_output_metadata
 
+    def supports_metadata_only_schema_inference(self) -> bool:
+        return True
+
     def infer_schema(self):
         return unify_ref_bundles_schema(self.input_data)
 
