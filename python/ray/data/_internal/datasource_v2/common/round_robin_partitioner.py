@@ -1,7 +1,6 @@
 import functools
 import logging
-
-import numpy as np
+from numbers import Integral
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
@@ -20,6 +19,11 @@ logger = logging.getLogger(__name__)
 # Assumed decoded size when an estimate is missing. Two such files fill a
 # bucket at the default 128 MiB target block size.
 _DEFAULT_UNKNOWN_FILE_SIZE_BYTES: NumBytes = 64 * MiB
+
+
+def _native_weight(estimate: float) -> float:
+    # A fixed-width scalar can narrow the running total for the entire bucket.
+    return int(estimate) if isinstance(estimate, Integral) else float(estimate)
 
 
 class RoundRobinPartitioner(FilePartitioner):
@@ -53,23 +57,18 @@ class RoundRobinPartitioner(FilePartitioner):
         in_memory_size_estimator: InMemorySizeEstimator,
         *,
         hints: PartitionHints,
-        default_unknown_file_size_bytes: float
-        | np.integer
-        | np.floating = _DEFAULT_UNKNOWN_FILE_SIZE_BYTES,
+        default_unknown_file_size_bytes: float = _DEFAULT_UNKNOWN_FILE_SIZE_BYTES,
     ):
         self._in_memory_size_estimator = in_memory_size_estimator
         fallback = hints.unknown_file_size_estimate_bytes
         if fallback is None:
             fallback = default_unknown_file_size_bytes
-        if isinstance(fallback, (np.integer, np.floating)):
-            # Use native scalars so bucket totals don't overflow the NumPy dtype.
-            fallback = fallback.item()
         if not (fallback > 0):
             raise ValueError(
                 "The size estimate for files without a size must be positive, "
                 f"got {fallback!r}"
             )
-        self._unknown_file_size_estimate_bytes = fallback
+        self._unknown_file_size_estimate_bytes = _native_weight(fallback)
         self._hints = hints
 
     @functools.cached_property
@@ -93,6 +92,10 @@ class RoundRobinPartitioner(FilePartitioner):
         in_memory_size_estimates = (
             self._in_memory_size_estimator.estimate_in_memory_sizes(input_manifest)
         )
+        # Numeric arrays share one scalar type. Object arrays can mix ints and floats.
+        to_weight = {"f": float, "i": int, "u": int}.get(
+            in_memory_size_estimates.dtype.kind, _native_weight
+        )
         for (
             file_path,
             file_size,
@@ -111,7 +114,7 @@ class RoundRobinPartitioner(FilePartitioner):
                 self._unknown_file_size_estimate_bytes
                 if in_memory_size_estimate is None
                 or in_memory_size_estimate != in_memory_size_estimate
-                else in_memory_size_estimate,
+                else to_weight(in_memory_size_estimate),
             )
 
     def has_partition(self) -> bool:

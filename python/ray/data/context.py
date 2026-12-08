@@ -9,8 +9,6 @@ import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, Union
 
-import numpy as np
-
 from ray._common.utils import env_bool, env_float, env_integer
 from ray._private.worker import global_worker
 from ray.data._internal.logging import update_dataset_logger_for_worker
@@ -1343,7 +1341,7 @@ class DataContext:
     object_store_memory_pressure_fraction: Optional[
         float
     ] = DEFAULT_OBJECT_STORE_MEMORY_PRESSURE_FRACTION
-    unknown_file_size_estimate_bytes: Optional[float | np.integer | np.floating] = None
+    unknown_file_size_estimate_bytes: Optional[float] = None
 
     def __post_init__(self):
         # The additonal ray remote args that should be added to

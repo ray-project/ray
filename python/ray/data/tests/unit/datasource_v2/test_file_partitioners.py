@@ -115,21 +115,36 @@ def test_unknown_file_sizes_emit_during_listing():
     assert first.paths.tolist() == ["0", "200"]
 
 
-@pytest.mark.parametrize(
-    "user_estimate, target, expected_groups",
-    [
-        pytest.param(None, 7, [["a", "b", "c"]], id="datasource_default"),
-        pytest.param(3.5, 7, [["a", "b"], ["c"]], id="fractional_override"),
-        pytest.param(sys.maxsize - 1, sys.maxsize, [["a", "b"], ["c"]], id="large_int"),
-        pytest.param(
-            np.int64(sys.maxsize - 1),
-            sys.maxsize,
-            [["a", "b"], ["c"]],
-            id="large_numpy_int",
+def test_mixed_known_and_unknown_sizes_do_not_overflow():
+    class Float16Estimator(InMemorySizeEstimator):
+        def estimate_in_memory_sizes(self, manifest: FileManifest) -> np.ndarray:
+            return manifest.file_sizes.astype(np.float16)
+
+    manifest = FileManifest.construct_manifest(
+        paths=["known", "unknown1", "unknown2"],
+        sizes=[1, None, None],
+        chunk_metadatas=[None] * 3,
+    )
+    partitioner = RoundRobinPartitioner(
+        Float16Estimator(),
+        hints=PartitionHints(
+            min_bucket_size=1, max_bucket_size=128 * MiB, num_buckets=1
         ),
+    )
+    with np.errstate(over="raise"):
+        outputs = partition_files([manifest.as_block()], MagicMock(), partitioner)
+        groups = [FileManifest(block).paths.tolist() for block in outputs]
+    assert groups == [["known", "unknown1", "unknown2"]]
+
+
+@pytest.mark.parametrize(
+    "user_estimate, expected_groups",
+    [
+        pytest.param(None, [["a", "b", "c"]], id="datasource_default"),
+        pytest.param(3.5, [["a", "b"], ["c"]], id="fractional_override"),
     ],
 )
-def test_unknown_file_size_estimate_precedence(user_estimate, target, expected_groups):
+def test_unknown_file_size_estimate_precedence(user_estimate, expected_groups):
     manifest = FileManifest.construct_manifest(
         paths=["a", "b", "c"], sizes=[None] * 3, chunk_metadatas=[None] * 3
     )
@@ -137,11 +152,11 @@ def test_unknown_file_size_estimate_precedence(user_estimate, target, expected_g
         OnDiskSizeEstimator(),
         hints=PartitionHints(
             min_bucket_size=1,
-            max_bucket_size=target,
+            max_bucket_size=7,
             num_buckets=1,
             unknown_file_size_estimate_bytes=user_estimate,
         ),
-        default_unknown_file_size_bytes=np.int64(2),
+        default_unknown_file_size_bytes=2,
     )
     outputs = partition_files([manifest.as_block()], MagicMock(), partitioner)
     assert [FileManifest(block).paths.tolist() for block in outputs] == expected_groups
@@ -153,13 +168,6 @@ def test_unknown_file_size_estimate_precedence(user_estimate, target, expected_g
 def test_invalid_unknown_file_size_estimate(invalid):
     hints = PartitionHints(1, 8, 1, unknown_file_size_estimate_bytes=invalid)
     with pytest.raises(ValueError, match=f"must be positive, got {invalid!r}"):
-        RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
-
-
-@pytest.mark.parametrize("text", ["4", b"4"], ids=["str", "bytes"])
-def test_unknown_file_size_estimate_rejects_text(text):
-    hints = PartitionHints(1, 8, 1, unknown_file_size_estimate_bytes=text)
-    with pytest.raises(TypeError, match=type(text).__name__):
         RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
 
 

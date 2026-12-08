@@ -2,8 +2,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Optional
 
-import numpy as np
-
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 
 
@@ -28,7 +26,7 @@ class PartitionHints:
     min_bucket_size: int
     max_bucket_size: int
     num_buckets: int
-    unknown_file_size_estimate_bytes: Optional[float | np.integer | np.floating] = None
+    unknown_file_size_estimate_bytes: Optional[float] = None
 
 
 class FilePartitioner(ABC):
