@@ -186,6 +186,23 @@ def test_priority_lane_after_removal_and_clear():
     assert list(queue) == [priority1, normal]
 
 
+def test_duplicate_bundle_in_both_lanes_keeps_queue_order():
+    queue = HashLinkedQueue()
+    bundle, other = _create_bundle("b"), _create_bundle("o")
+    queue.add(bundle)
+    queue.add(bundle, priority=True)
+    queue.add(other, priority=True)
+    assert list(queue) == [bundle, other, bundle]
+
+    # Pops and removes take the copy nearest the head.
+    assert queue.get_next() is bundle
+    assert list(queue) == [other, bundle]
+    queue.add(bundle, priority=True)
+    queue.remove(bundle)
+    assert list(queue) == [other, bundle]
+    assert [queue.get_next() for _ in range(2)] == [other, bundle]
+
+
 # CVGA-end
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ class _Node:
     value: RefBundle
     next: Optional[_Node] = None
     prev: Optional[_Node] = None
+    priority: bool = False
 
 
 class HashLinkedQueue(QueueWithRemoval):
@@ -38,7 +39,7 @@ class HashLinkedQueue(QueueWithRemoval):
         # We use a dictionary to keep track of the nodes corresponding to each bundle.
         # This allows us to remove a bundle from the queue in O(1) time. We need a list
         # because a bundle can be added to the queue multiple times. Nodes in each list
-        # are insertion-ordered.
+        # are in queue order, so the first one is the copy nearest the head.
         self._bundle_to_nodes: Dict[RefBundle, Deque[_Node]] = defaultdict(deque)
         # The last node of the priority bundles, which form a prefix of the queue.
         self._priority_tail: Optional[_Node] = None
@@ -49,12 +50,17 @@ class HashLinkedQueue(QueueWithRemoval):
 
     @override
     def _add_inner(self, bundle: RefBundle, priority: bool = False, **kwargs: Any):
+        nodes = self._bundle_to_nodes[bundle]
         if priority:
             new_node = self._insert_after(self._priority_tail, bundle)
+            new_node.priority = True
             self._priority_tail = new_node
+            # Ahead of this bundle's non-priority copies, behind its priority ones.
+            index = next((i for i, n in enumerate(nodes) if not n.priority), len(nodes))
+            nodes.insert(index, new_node)
         else:
             new_node = self._insert_after(self._tail, bundle)
-        self._bundle_to_nodes[bundle].append(new_node)
+            nodes.append(new_node)
 
     def _insert_after(self, prev: Optional[_Node], bundle: RefBundle) -> _Node:
         """Link a node for ``bundle`` after ``prev``, or at the head if ``prev``
