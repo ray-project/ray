@@ -269,61 +269,50 @@ METRICS_GAUGES = {
     # the device's own cumulative value.
     "node_gpu_ecc_errors": Gauge(
         "node_gpu_ecc_errors",
-        "ECC memory errors that the GPU counted. ErrorType is corrected or "
-        "uncorrected. The volatile Counter resets when the driver reloads, and "
-        "the aggregate Counter persists for the lifetime of the GPU. Holds the "
-        "GPU's own cumulative count.",
+        "GPU ECC memory errors, as counted by the GPU",
         "count",
         GPU_ECC_ERRORS_TAG_KEYS,
     ),
     "node_gpu_retired_pages": Gauge(
         "node_gpu_retired_pages",
-        "GPU memory pages retired because of ECC errors. Cause is single_bit "
-        "(multiple single-bit errors) or double_bit. Holds the GPU's own "
-        "cumulative count.",
+        "GPU memory pages retired because of ECC errors",
         "count",
         GPU_RETIRED_PAGES_TAG_KEYS,
     ),
     "node_gpu_retired_pages_pending": Gauge(
         "node_gpu_retired_pages_pending",
-        "1 if the GPU has memory pages that it retires at the next reboot, "
-        "0 otherwise",
-        "count",
+        "Whether GPU memory pages are waiting for retirement at the next reboot",
+        "state",
         GPU_TAG_KEYS,
     ),
     "node_gpu_remapped_rows": Gauge(
         "node_gpu_remapped_rows",
-        "GPU memory rows remapped because of memory errors. ErrorType is "
-        "correctable or uncorrectable. Holds the GPU's own cumulative count.",
+        "GPU memory rows remapped because of memory errors",
         "count",
         GPU_REMAPPED_ROWS_TAG_KEYS,
     ),
     "node_gpu_remapped_rows_pending": Gauge(
         "node_gpu_remapped_rows_pending",
-        "1 if the GPU has memory rows that it remaps at the next GPU reset, "
-        "0 otherwise",
-        "count",
+        "Whether GPU memory rows are waiting for remapping at the next GPU reset",
+        "state",
         GPU_TAG_KEYS,
     ),
     "node_gpu_remapped_rows_failure": Gauge(
         "node_gpu_remapped_rows_failure",
-        "1 if the GPU failed to remap a memory row, 0 otherwise",
-        "count",
+        "Whether the GPU failed to remap a memory row",
+        "state",
         GPU_TAG_KEYS,
     ),
     "node_gpu_pcie_replay_count": Gauge(
         "node_gpu_pcie_replay_count",
-        "PCIe replays, which are retransmissions on the link between the GPU "
-        "and the host. Holds the GPU's own cumulative count.",
+        "GPU PCIe replays, as counted by the GPU",
         "count",
         GPU_TAG_KEYS,
     ),
     "node_gpu_clock_event_reason": Gauge(
         "node_gpu_clock_event_reason",
-        "1 while the GPU runs at reduced clocks for the Reason, such as "
-        "gpu_idle, sw_power_cap or hw_thermal_slowdown, and 0 once the reason "
-        "clears",
-        "count",
+        "Whether the GPU runs at reduced clocks for the given reason",
+        "state",
         GPU_CLOCK_EVENT_REASON_TAG_KEYS,
     ),
     # Ascend NPU metrics
@@ -1768,9 +1757,9 @@ class ReporterAgent(
     def _generate_reseted_gpu_health_records(
         self, gpu_health_records: List[Record]
     ) -> List[Record]:
-        """Return a list of Record that will reset the clock event reason
-        series that the last report recorded and this one doesn't.
+        """Return records that reset the stale clock event reason series.
 
+        A stale series is one that the last report recorded and this one doesn't.
         A reason has a series only while it is active, so without a reset
         the series would stay at 1 after the reason clears or its GPU
         disappears. The other GPU health series aren't reset. They hold

@@ -27,13 +27,29 @@ Ray uses an optional NVML API to collect per-process GPU SM utilization. Ray aut
 These variables must be set in the Ray node and Dashboard Reporter process environment before `ray start` (for example, in the Pod environment when using KubeRay). They are not applied through `runtime_env`. Ray continues to report GPU process IDs, allocated GPU memory, and device-level utilization, memory, power, and temperature metrics. Only per-process GPU utilization is unavailable.
 :::
 
-:::{note}
+(gpu-health-monitoring)=
+## Monitor NVIDIA GPU health
+
 Ray reads the GPU hardware health metrics, from `ray_node_gpu_ecc_errors` to `ray_node_gpu_clock_event_reason`, from NVIDIA GPUs through NVML. A GPU reports only the metrics that it supports. For example, GPUs without error-correcting code (ECC) memory report no ECC errors, and only A100 and newer data center GPUs remap rows. Ray reports no health metrics for Multi-Instance GPU (MIG) devices, or for devices whose name matches a known PPU device-name pattern.
 
 The GPU keeps each count itself, and a count can reset, for example when the driver reloads. Ray therefore exports each count as a gauge that holds the GPU's own cumulative value. A `ray_node_gpu_clock_event_reason` series returns to `0` when its reason clears or its GPU disappears.
 
-Ray refreshes these metrics once every 6 reports, which is every 30 seconds by default. To change the number of reports, set `RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS`. To turn the metrics off, set `RAY_DASHBOARD_ENABLE_GPU_HEALTH_METRICS=0`. Set these variables in the environment of the Ray node before `ray start`.
-:::
+Ray refreshes these metrics once every six reports, which is every 30 seconds by default.
+
+### GPU health environment variables
+
+Set these variables in the environment of each Ray node before `ray start`, for example in the Pod environment when using KubeRay. Ray doesn't apply them through `runtime_env`.
+
+```{list-table}
+:header-rows: 1
+
+* - Environment variable
+  - Meaning
+* - `RAY_DASHBOARD_ENABLE_GPU_HEALTH_METRICS`
+  - Set to `0` to turn off the GPU health metrics. The default is `1`.
+* - `RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS`
+  - The number of reports between two refreshes of the GPU health metrics. The default is `6`.
+```
 
 (ascend-npu-monitoring)=
 ## Monitor Huawei Ascend NPUs
