@@ -2943,12 +2943,12 @@ def _last_broadcast_target_info(ds: DeploymentState) -> DeploymentTargetInfo:
 
 
 def test_broadcast_unhealthy_deployment(mock_deployment_state_manager):
-    """Routers learn that the deployment is unhealthy, and that a redeploy
-    without running replicas is no longer unhealthy."""
+    """Routers learn that the deployment is unhealthy, and that it's no longer
+    unhealthy once a redeploy starts, through to the redeploy becoming healthy."""
     create_dsm, _, _, _ = mock_deployment_state_manager
     dsm: DeploymentStateManager = create_dsm()
 
-    info_1, _ = deployment_info(num_replicas=1, version="1")
+    info_1, v1 = deployment_info(num_replicas=1, version="1")
     assert dsm.deploy(TEST_DEPLOYMENT_ID, info_1)
     ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
     dsm.update()
@@ -2965,12 +2965,35 @@ def test_broadcast_unhealthy_deployment(mock_deployment_state_manager):
     assert target_info.running_replicas == []
     assert target_info.is_unhealthy is True
 
-    info_2, _ = deployment_info(num_replicas=1, version="2")
+    info_2, v2 = deployment_info(num_replicas=1, version="2")
     assert dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
     dsm.update()
+    check_counts(
+        ds,
+        total=2,
+        by_state=[(ReplicaState.STOPPING, 1, v1), (ReplicaState.STARTING, 1, v1)],
+    )
     assert ds.curr_status_info.status == DeploymentStatus.UPDATING
     target_info = _last_broadcast_target_info(ds)
     assert target_info.running_replicas == []
+    assert target_info.is_unhealthy is False
+
+    # The failed replica stops, and the redeploy replaces its v1 replacement.
+    ds._replicas.get(states=[ReplicaState.STOPPING])[0]._actor.set_done_stopping()
+    dsm.update()
+    check_counts(
+        ds,
+        total=2,
+        by_state=[(ReplicaState.STOPPING, 1, v1), (ReplicaState.STARTING, 1, v2)],
+    )
+
+    ds._replicas.get(states=[ReplicaState.STOPPING])[0]._actor.set_done_stopping()
+    ds._replicas.get(states=[ReplicaState.STARTING])[0]._actor.set_ready()
+    dsm.update()
+    check_counts(ds, total=1, by_state=[(ReplicaState.RUNNING, 1, v2)])
+    assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+    target_info = _last_broadcast_target_info(ds)
+    assert len(target_info.running_replicas) == 1
     assert target_info.is_unhealthy is False
 
 
