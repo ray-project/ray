@@ -502,6 +502,7 @@ class ProjectionPushdown(Rule):
         if (
             isinstance(input_op, LogicalOperatorSupportsProjectionPushdown)
             and input_op.supports_projection_pushdown()
+            and input_op._can_pushdown_projection(current_project.exprs)
         ):
             # Collect the set of input columns this ``Project`` reads.
             # ``None`` means "all columns" (a ``StarExpr`` is present, so
@@ -543,15 +544,12 @@ class ProjectionPushdown(Rule):
                 _is_col_expr(e) for e in _filter_out_star(current_project.exprs)
             )
             is_pure_prune = not has_renames and all_col_refs
-            if is_pure_prune:
+            # Pushing columns into the scanner does not transfer a user's
+            # execution constraints to the read tasks.
+            if is_pure_prune and not current_project._has_explicit_scheduling():
                 return projected_input_op
 
-            return Project(
-                exprs=current_project.exprs,
-                input_dependencies=[projected_input_op],
-                compute=current_project.compute,
-                ray_remote_args=current_project.ray_remote_args,
-            )
+            return replace(current_project, input_dependencies=[projected_input_op])
 
         return current_project
 

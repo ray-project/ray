@@ -23,6 +23,7 @@ from ray.data._internal.logical.interfaces import (
     LogicalOperatorPreservesSchema,
     LogicalOperatorSupportsPredicatePassThrough,
     LogicalOperatorSupportsProjectionPassThrough,
+    LogicalOperatorSupportsProjectionPushdown,
     PredicatePassThroughBehavior,
 )
 from ray.data._internal.logical.operators.one_to_one_operator import AbstractOneToOne
@@ -648,6 +649,53 @@ class Project(
                 return False
         return True
 
+    def _has_explicit_scheduling(self) -> bool:
+        return (
+            self.compute != TaskPoolStrategy()
+            or bool(self.ray_remote_args)
+            or self.ray_remote_args_fn is not None
+        )
+
+    def _arrow_selection_columns(self) -> Optional[List[str]]:
+        """Use Arrow field-preserving selection on supported scan projections."""
+        from ray.data._internal.datasource.lance_datasource import LanceDatasource
+        from ray.data._internal.logical.operators.read_operator import Read
+
+        if (
+            self.get_common_sub_exprs()
+            or not self.exprs
+            or not all(isinstance(e, ColumnExpr) for e in self.exprs)
+        ):
+            return None
+        names = [e.name for e in self.exprs]
+        if len(names) != len(set(names)):
+            return None
+        source = self.input_dependencies[0]
+        # A scheduled Project kept over an already pruned read must retain
+        # the Arrow fields that removing this Project would have produced.
+        if (
+            self._has_explicit_scheduling()
+            and isinstance(source, LogicalOperatorSupportsProjectionPushdown)
+            and source.supports_projection_pushdown()
+            and set(source.get_projection_map() or ()) == set(names)
+        ):
+            return names
+        while isinstance(source, Filter) and source.is_expression_based():
+            source = source.input_dependencies[0]
+        if isinstance(source, Project):
+            visible = source._arrow_selection_columns()
+            return (
+                names if visible is not None and set(names).issubset(visible) else None
+            )
+        if (
+            isinstance(source, Read)
+            and isinstance(source.datasource, LanceDatasource)
+            and source.supports_projection_pushdown()
+            and source._can_pushdown_projection(self.exprs)
+        ):
+            return names
+        return None
+
     def infer_schema(self) -> Optional["Schema"]:
         import pyarrow as pa
 
@@ -657,6 +705,14 @@ class Project(
         # (``PandasBlockSchema`` chains fall back to ``limit(1)`` execution.)
         if not isinstance(input_schema, pa.Schema):
             return None
+        columns = self._arrow_selection_columns()
+        if columns is not None and all(
+            input_schema.get_field_index(c) >= 0 for c in columns
+        ):
+            return pa.schema(
+                [input_schema.field(name) for name in columns],
+                metadata=input_schema.metadata,
+            )
         working_schema = input_schema
         for common_expr in self.get_common_sub_exprs():
             field = common_expr.to_field(working_schema)

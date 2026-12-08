@@ -6536,9 +6536,14 @@ def read_lance(
         Filtered reads leave row-count metadata unknown without scanning the
         data during planning. ``count()`` executes the read. Non-stratified
         ``train_test_split()`` uses materialized rows to determine split sizes.
-        Count-only reads may still read payload columns because this reader
-        does not support automatic projection pushdown. Use ``columns`` to
-        explicitly limit the columns read when appropriate.
+        For ordinary scans with a known schema, Ray can push a downstream
+        selection of simple top-level columns into the Lance scanner. Columns
+        needed by a filter evaluated in Ray remain available until that filter
+        runs. When resuming from a checkpoint, the default filter also reads
+        its ID column. A custom checkpoint filter sees the original read
+        columns before the downstream selection is applied.
+        Count-only reads may still read payload columns. Use ``columns``
+        to explicitly limit the columns read when appropriate.
 
     Examples:
         >>> import ray

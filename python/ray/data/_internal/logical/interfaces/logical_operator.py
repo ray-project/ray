@@ -151,6 +151,10 @@ class LogicalOperatorSupportsProjectionPushdown(LogicalOperator):
     def supports_projection_pushdown(self) -> bool:
         return False
 
+    def _can_pushdown_projection(self, exprs: List[Expr]) -> bool:
+        """Whether this particular Project can supply a pruning request."""
+        return True
+
     def get_projection_map(self) -> Optional[Dict[str, str]]:
         return None
 

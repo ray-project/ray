@@ -161,6 +161,7 @@ def plan_project_op(
     # datasources with weak references, e.g., PyIceberg tables)
     projection_exprs = op.exprs
     common_sub_exprs = op.get_common_sub_exprs()
+    arrow_columns = op._arrow_selection_columns()
 
     compute = get_compute(op.compute)
 
@@ -173,6 +174,8 @@ def plan_project_op(
 
     def _project_block(block: Block) -> Block:
         try:
+            if arrow_columns is not None and isinstance(block, pa.Table):
+                return block.select(arrow_columns)
             from ray.data._internal.planner.plan_expression.expression_evaluator import (
                 eval_projection,
             )

@@ -1,10 +1,11 @@
 import os
 import pickle
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import lance
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import pytest
 from packaging.version import Version
 from pytest_lazy_fixtures import lf as lazy_fixture
@@ -20,10 +21,17 @@ from ray.data._internal.datasource.lance_datasink import (
     _write_fragment,
 )
 from ray.data._internal.datasource.lance_datasource import LanceDatasource
+from ray.data._internal.execution.operators.map_operator import MapOperator
+from ray.data._internal.logical.interfaces import LogicalPlan
+from ray.data._internal.logical.operators import Filter, Project, Read
+from ray.data._internal.logical.optimizers import LogicalOptimizer, get_execution_plan
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
+from ray.data.checkpoint import CheckpointConfig
+from ray.data.checkpoint.checkpoint_filter import NumpyArrayBasedCheckpointFilter
 from ray.data.datasource import SaveMode
 from ray.data.datasource.path_util import _unwrap_protocol
-from ray.data.expressions import col
+from ray.data.datatype import DataType
+from ray.data.expressions import UDFExpr, col
 
 # Skip tests for older pylance versions (<=0.3.19) due to incompatible lance API changes with pyarrow v9.0.0
 pytestmark = pytest.mark.skipif(
@@ -154,6 +162,14 @@ def test_read_lance_multi_uri_null_fills_missing_columns(
 
     ds = ray.data.read_lance([p1, p2])
     assert set(ds.schema().names) == {"a", "b", "c"}
+    projected = ds.select_columns(["c", "a"])
+    assert isinstance(LogicalOptimizer().optimize(projected._logical_plan).dag, Project)
+    assert sorted((r["a"], r["c"]) for r in projected.take_all()) == [
+        (1, None),
+        (2, None),
+        (3, True),
+        (4, False),
+    ]
 
     collected = ds.take_all()
     assert len(collected) == 4
@@ -597,6 +613,330 @@ def lance_count_dataset(tmp_path):
     path = str(tmp_path / "counts.lance")
     table = pa.table({"id": range(28)})
     return lance.write_dataset(table, path, max_rows_per_file=7, max_rows_per_group=7)
+
+
+def _run_task_and_capture_scanner_columns(task):
+    with patch.object(
+        lance.LanceDataset,
+        "scanner",
+        autospec=True,
+        side_effect=lance.LanceDataset.scanner,
+    ) as scanner:
+        blocks = list(task())
+    scanner.assert_called_once()
+    return blocks, scanner.call_args.kwargs.get("columns")
+
+
+def _only_arrow_batch(dataset):
+    (batch,) = dataset.iter_batches(batch_format="pyarrow")
+    assert isinstance(batch, pa.Table)
+    return batch
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_lance_projection_with_filter(tmp_path, ray_start_regular_shared, residual):
+    uri = str(tmp_path / "vectors.lance")
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata={b"unit": b"user"}),
+            pa.field("score", pa.int32(), metadata={b"scale": b"points"}),
+            pa.field("vector", pa.list_(pa.float64())),
+        ],
+        metadata={b"source": b"vectors"},
+    )
+    lance.write_dataset(
+        pa.Table.from_arrays([[1, 2, 3], [0, 1, 2], [[1.0]] * 3], schema=schema),
+        uri,
+    )
+
+    source = ray.data.read_lance(uri)
+    score = col("score")
+    predicate = (
+        UDFExpr(
+            fn=lambda values: pc.greater(values, 0),
+            args=[score],
+            kwargs={},
+            data_type=DataType.from_arrow(pa.bool_()),
+        )
+        if residual
+        else score > 0
+    )
+    ids = source.filter(expr=predicate).select_columns(["id"])
+    dag = LogicalOptimizer().optimize(ids._logical_plan).dag
+    (read,) = [op for op in dag.post_order_iter() if isinstance(op, Read)]
+    if residual:
+        assert isinstance(dag, Project)
+        expected = ["id", "score"]
+    else:
+        assert dag is read
+        assert read.get_current_predicate() is not None
+        expected = ["id"]
+    expected_schema = pa.schema(
+        [schema.field(c) for c in expected], metadata=schema.metadata
+    )
+    assert expected_schema.equals(read.infer_schema(), check_metadata=True)
+    (task,) = read.datasource.get_read_tasks(1)
+    assert expected_schema.equals(task.schema, check_metadata=True)
+    (block,), scanner_columns = _run_task_and_capture_scanner_columns(task)
+    assert scanner_columns == expected
+    assert block.schema.equals(expected_schema, check_metadata=True)
+    output = _only_arrow_batch(ids)
+    assert output.schema.equals(
+        pa.schema([schema.field("id")], metadata=schema.metadata), check_metadata=True
+    )
+    assert ids.take_all() == [{"id": 2}, {"id": 3}]
+    assert source.schema().names == ["id", "score", "vector"]
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [{}, {"concurrency": 2}, {"num_cpus": 0.5}, {"concurrency": 2, "num_cpus": 0.5}],
+)
+def test_lance_selection_scheduling_and_schema(
+    tmp_path, ray_start_regular_shared, schedule
+):
+    uri = str(tmp_path / "scheduled.lance")
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata={b"unit": b"user"}),
+            pa.field("other", pa.int16(), metadata={b"tag": b"optional"}),
+            pa.field("payload", pa.string()),
+        ],
+        metadata={b"source": b"scheduled"},
+    )
+    lance.write_dataset(
+        pa.Table.from_arrays([[1, 2], [None, 3], ["a", "b"]], schema=schema), uri
+    )
+    names = ["other", "id"]
+    expected = pa.schema([schema.field(c) for c in names], metadata=schema.metadata)
+    ds = ray.data.read_lance(uri).select_columns(names, **schedule)
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    assert isinstance(plan, LogicalPlan)
+    assert isinstance(plan.dag, Project if schedule else Read)
+    assert expected.equals(plan.dag.infer_schema(), check_metadata=True)
+    (read,) = [op for op in plan.dag.post_order_iter() if isinstance(op, Read)]
+    (task,) = read.datasource.get_read_tasks(1)
+    (block,), scanner_columns = _run_task_and_capture_scanner_columns(task)
+    assert scanner_columns == names
+    assert block.schema.equals(expected, check_metadata=True)
+    physical, _ = get_execution_plan(plan)
+    if schedule:
+        assert isinstance(physical.dag, MapOperator)
+        assert physical.dag.get_max_concurrency_limit() == schedule.get("concurrency")
+        if "num_cpus" in schedule:
+            assert physical.dag._ray_remote_args["num_cpus"] == schedule["num_cpus"]
+    manual = _only_arrow_batch(ray.data.read_lance(uri, columns=names))
+    actual = _only_arrow_batch(ds)
+    assert actual.equals(manual, check_metadata=True)
+    assert actual.schema.equals(expected, check_metadata=True)
+
+    if schedule == {"concurrency": 2}:
+        chained = ds.select_columns(["id"], concurrency=1)
+        chained_schema = pa.schema([schema.field("id")], metadata=schema.metadata)
+        output = _only_arrow_batch(chained)
+        assert output.schema.equals(chained_schema, check_metadata=True)
+
+
+@pytest.mark.parametrize(
+    "ray_start_regular_shared",
+    [{"num_cpus": 4, "resources": {"select_only": 1}}],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "has_checkpoint,explicit", [(False, True), (True, True), (True, False)]
+)
+def test_lance_restore_after_projected_read(
+    tmp_path, ray_start_regular_shared, has_checkpoint, explicit, monkeypatch
+):
+    original_columns = ["id", "shard"] if explicit else ["id", "shard", "payload"]
+
+    class ShardFilter(NumpyArrayBasedCheckpointFilter):
+        def filter_rows_for_block(self, block):
+            # The checkpoint covers the old partition. User-explicit columns
+            # must still bound the input, even during restore.
+            assert block.column_names == original_columns
+            if pc.all(pc.equal(block["shard"], "new")).as_py():
+                return block
+            return super().filter_rows_for_block(block)
+
+    uri = str(tmp_path / "input.lance")
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata={b"unit": b"user"}),
+            ("shard", pa.string()),
+            ("payload", pa.string()),
+        ],
+        metadata={b"source": b"checkpoint"},
+    )
+    lance.write_dataset(
+        pa.Table.from_arrays([[10, 20], ["old", "new"], ["a", "b"]], schema=schema), uri
+    )
+    ds = ray.data.read_lance(
+        uri, columns=original_columns if explicit else None, override_num_blocks=1
+    ).select_columns(["id"], concurrency=2, resources={"select_only": 1})
+    physical, _ = get_execution_plan(LogicalPlan(ds._logical_plan.dag, ds.context))
+    assert isinstance(physical.dag, MapOperator)
+    assert physical.dag.get_max_concurrency_limit() == 2
+    assert physical.dag._ray_remote_args["resources"] == {"select_only": 1}
+    expected = pa.schema([schema.field("id")], metadata=schema.metadata)
+    first = _only_arrow_batch(ds)
+    assert first.schema.equals(expected, check_metadata=True)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    if has_checkpoint:
+        pq.write_table(pa.table({"id": [10]}), checkpoint / "saved.parquet")
+    config = CheckpointConfig(
+        id_column="id",
+        checkpoint_path=str(checkpoint),
+        checkpoint_filter_cls=ShardFilter,
+    )
+    config.checkpoint_actor_pool_min_size = config.checkpoint_actor_pool_max_size = 1
+    config.checkpoint_actor_memory_bytes = 32 * 1024**2
+    monkeypatch.setattr(ds.context, "checkpoint_config", config)
+
+    # Inspect the actual scanner options of the read task selected for this
+    # execution. Driver patches are not inherited by remote workers.
+    get_tasks = LanceDatasource.get_read_tasks
+    seen = []
+
+    def observe_tasks(source, *args, **kwargs):
+        tasks = get_tasks(source, *args, **kwargs)
+        if kwargs.get("data_context") is not None:
+            _, columns = _run_task_and_capture_scanner_columns(tasks[0])
+            seen.append(columns)
+        return tasks
+
+    monkeypatch.setattr(LanceDatasource, "get_read_tasks", observe_tasks)
+    out = str(tmp_path / "out")
+    ds.write_parquet(out)
+    expected_columns = (
+        (original_columns if explicit else None) if has_checkpoint else ["id"]
+    )
+    assert seen == [expected_columns]
+    result = pq.read_table(out)
+    assert result.schema.equals(expected, check_metadata=True)
+    assert result["id"].to_pylist() == ([20] if has_checkpoint else [10, 20])
+    # The reusable plan still selects only id.
+    assert ds.take_all() == [{"id": 10}, {"id": 20}]
+
+
+@pytest.mark.parametrize("ray_start_regular_shared", [{"num_cpus": 4}], indirect=True)
+def test_default_checkpoint_filters_before_lance_selection(
+    tmp_path, ray_start_regular_shared
+):
+    uri = str(tmp_path / "input.lance")
+    lance.write_dataset(
+        pa.table({"id": [10, 20], "shard": ["old", "new"], "payload": ["a", "b"]}), uri
+    )
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    pq.write_table(pa.table({"id": [10]}), checkpoint / "saved.parquet")
+    ds = ray.data.read_lance(uri, override_num_blocks=1).select_columns(["shard"])
+    read = LogicalOptimizer().optimize(ds._logical_plan).dag
+    assert isinstance(read, Read)
+    assert isinstance(read.datasource, LanceDatasource)
+    restored = read.datasource._for_checkpoint_filter("id", custom_filter=False)
+    (task,) = restored.get_read_tasks(1)
+    _, columns = _run_task_and_capture_scanner_columns(task)
+    assert columns == ["shard", "id"]
+    config = CheckpointConfig(id_column="id", checkpoint_path=str(checkpoint))
+    config.checkpoint_actor_pool_min_size = config.checkpoint_actor_pool_max_size = 1
+    config.checkpoint_actor_memory_bytes = 32 * 1024**2
+    ds.context.checkpoint_config = config
+    (split,) = ds.streaming_split(1)
+    assert list(split.iter_rows()) == [{"shard": "new"}]
+
+
+def test_lance_projection_reorders_and_preserves_nulls(
+    tmp_path, ray_start_regular_shared
+):
+    uri = str(tmp_path / "evolved.lance")
+    original = lance.write_dataset(pa.table({"id": [1, 2], "payload": ["a", "b"]}), uri)
+    original.add_columns(pa.field("new_field", pa.int32()))
+    lance.write_dataset(
+        pa.table(
+            {"id": [3], "payload": ["c"], "new_field": pa.array([42], pa.int32())}
+        ),
+        uri,
+        mode="append",
+    )
+    options = {"batch_size": 8}
+    source = ray.data.read_lance(
+        uri, columns=["payload", "id", "new_field"], scanner_options=options
+    )
+    assert options == {"batch_size": 8}
+    assert source.schema().names == ["payload", "id", "new_field"]
+    ds = source.select_columns(["new_field", "id"])
+    dag = LogicalOptimizer().optimize(ds._logical_plan).dag
+    assert isinstance(dag, Read)
+    assert dag.infer_schema() == pa.schema(
+        [("new_field", pa.int32()), ("id", pa.int64())]
+    )
+    rows = ds.take_all()
+    assert list(rows[0]) == ["new_field", "id"]
+    assert sorted((r["id"], r["new_field"]) for r in rows) == [
+        (1, None),
+        (2, None),
+        (3, 42),
+    ]
+    # A later pushed filter must not re-introduce a field hidden by this Project.
+    hidden = ds.filter(expr=col("payload") == "a")
+    assert isinstance(LogicalOptimizer().optimize(hidden._logical_plan).dag, Filter)
+    reordered = dag.apply_projection({"id": "id", "new_field": "new_field"})
+    assert reordered.infer_schema() == pa.schema(
+        [("id", pa.int64()), ("new_field", pa.int32())]
+    )
+    assert dag.infer_schema() == pa.schema(
+        [("new_field", pa.int32()), ("id", pa.int64())]
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"nearest": {"column": "vector", "q": [1.0], "k": 1}},
+        {"with_row_id": True},
+        {"columns": {"id": "id + 1"}},
+    ],
+)
+def test_lance_special_scan_keeps_project(
+    lance_count_dataset, ray_start_regular_shared, options
+):
+    ds = ray.data.read_lance(
+        lance_count_dataset.uri, scanner_options=options
+    ).select_columns(["id"])
+    assert isinstance(LogicalOptimizer().optimize(ds._logical_plan).dag, Project)
+
+
+def test_lance_declines_computed_and_empty_projection(
+    lance_count_dataset, ray_start_regular_shared
+):
+    ds = ray.data.read_lance(lance_count_dataset.uri)
+    computed = ds.with_column("copy", col("id") + 1).select_columns(["copy"])
+    plan = LogicalOptimizer().optimize(computed._logical_plan)
+    assert isinstance(plan.dag, Project)
+    (read,) = plan.dag.input_dependencies
+    assert isinstance(read, Read)
+    assert read.get_projection_map() is None
+    assert computed.take(1) == [{"copy": 1}]
+    empty = Project(exprs=[], input_dependencies=[ds._logical_plan.dag])
+    assert isinstance(
+        LogicalOptimizer().optimize(LogicalPlan(empty, ds.context)).dag, Project
+    )
+
+
+def test_lance_blob_descriptor_keeps_project(tmp_path, ray_start_regular_shared):
+    uri = str(tmp_path / "blobs.lance")
+    blob = pa.field(
+        "blob", pa.large_binary(), metadata={b"lance-encoding:blob": b"true"}
+    )
+    schema = pa.schema([("id", pa.int64()), blob])
+    dataset = lance.write_dataset(
+        pa.Table.from_arrays([[1], [b"abc"]], schema=schema), uri
+    )
+    ds = ray.data.read_lance(uri).select_columns(["blob"])
+    assert isinstance(LogicalOptimizer().optimize(ds._logical_plan).dag, Project)
+    assert ds.take_all() == dataset.to_table(columns=["blob"]).to_pylist()
 
 
 @pytest.mark.parametrize("filter_kind", ["argument", "arrow", "pushdown", "combined"])
