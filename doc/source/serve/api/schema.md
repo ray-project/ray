@@ -86,6 +86,7 @@ The `ray.serve.schema` module defines the models that describe Serve's state and
    serve.schema.DeploymentTopology
    serve.schema.ControllerHealthMetrics
    serve.schema.DurationStats
+   serve.schema.ServeEnvVar
 
 .. autosummary::
    :nosignatures:

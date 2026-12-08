@@ -1,6 +1,6 @@
 import os
 import warnings
-from typing import Callable, List, Optional, Type, TypeVar, Union, overload
+from typing import Callable, Dict, List, Optional, Tuple, Type, TypeVar, Union, overload
 
 
 def str_to_list(s: str) -> List[str]:
@@ -70,6 +70,27 @@ def _validate_name(name: str) -> None:
         )
 
 
+# Serve environment variables that this process read while they were set, keyed
+# by name. Each entry holds the raw value from the environment and the default
+# the code passed, as strings. A later read of the same name replaces the entry,
+# so the default is the one that applies after the last read.
+_set_env_vars: Dict[str, Tuple[str, Optional[str]]] = {}
+
+
+def get_set_env_vars() -> Dict[str, Tuple[str, Optional[str]]]:
+    """Return the Serve environment variables this process read while set.
+
+    Only variables read through the ``get_env_*`` helpers are included, so the
+    result never holds unrelated environment variables.
+
+    Returns:
+        A dict from variable name to ``(value, default)``. ``value`` is the raw
+        string from the environment. ``default`` is the default as a string, or
+        None if the variable has no default.
+    """
+    return dict(_set_env_vars)
+
+
 def _get_env_value(
     name: str,
     default: Optional[T],
@@ -124,6 +145,12 @@ def _get_env_value(
         raise ValueError(
             f"Got unexpected value `{value}` for `{name}` environment variable! "
             f"Expected {expected_value_description} `{value_type.__name__}`."
+        )
+
+    if explicitly_defined_value is not None:
+        _set_env_vars[name] = (
+            explicitly_defined_value,
+            None if default is None else str(default),
         )
 
     return value

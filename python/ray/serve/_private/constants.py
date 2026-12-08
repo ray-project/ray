@@ -1042,7 +1042,7 @@ RAY_SERVE_HAPROXY_H2_FE_MAX_CONCURRENT_STREAMS = get_env_int(
 # Flip this to true if the configured request router needs the body for its
 # decision, e.g. prefix-aware / prefix-cache routing.
 RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY = get_env_bool(
-    "RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY", False  # type: ignore[arg-type]
+    "RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY", "0"
 )
 
 # Optional flat header map returned by /internal/route. HAProxy applies these
