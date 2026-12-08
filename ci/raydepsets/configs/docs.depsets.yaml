@@ -1,7 +1,4 @@
 build_arg_sets:
-  py310:
-    PYTHON_VERSION: "3.10"
-    PYTHON_SHORT: "310"
   py311:
     PYTHON_VERSION: "3.11"
     PYTHON_SHORT: "311"
@@ -58,7 +55,6 @@ depsets:
       - --python-platform=linux
       - --unsafe-package ray
     build_arg_sets:
-      - py310
       - py311
     pre_hooks:
       - ci/raydepsets/pre_hooks/remove-compiled-headers.sh 3.13
@@ -85,7 +81,6 @@ depsets:
       - --python-platform=linux
       - --unsafe-package ray
     build_arg_sets:
-      - py310
       - py311
     pre_hooks:
       - ci/raydepsets/pre_hooks/remove-compiled-headers.sh 3.13
@@ -100,5 +95,4 @@ depsets:
       - fastrlock
     output: python/deplocks/docs/docstring_examples_depset_py${PYTHON_VERSION}.lock
     build_arg_sets:
-      - py310
       - py311
