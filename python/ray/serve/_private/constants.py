@@ -1,5 +1,4 @@
 import logging
-import os
 from typing import List
 
 from ray._common.network_utils import get_all_interfaces_ip
@@ -887,10 +886,13 @@ RAY_SERVE_HAPROXY_LOG_TARGET = get_env_str(
 )
 
 # HAProxy timeout configurations (in seconds, None = no timeout)
+_RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S_ENV = get_env_str(
+    "RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S", None
+)
 RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S = (
     get_env_int("RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S", None)
     # An empty value means no timeout, same as leaving it unset.
-    if os.environ.get("RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S")
+    if _RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S_ENV
     else None
 )
 
