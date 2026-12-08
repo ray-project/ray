@@ -12,11 +12,11 @@ HAPROXY_HEALTHZ_RULES_TEMPLATE = """    # Health check endpoint
     # Override: force health checks to fail (used by drain/disable)
     http-request return status {{ health_info.status }} content-type text/plain string "{{ health_info.health_message }}" if healthcheck
 {%- elif backends %}
-    # 200 if any backend has at least one replica server UP. The fallback proxy is a
-    # backup server that stays UP while every replica is down, so it only counts when
-    # the backend lists no replica servers.
+    # 200 if any backend has a server UP. A backend with an ingress request router
+    # counts only replica servers, since the fallback proxy stays UP while every
+    # replica is down. Other backends count the fallback, matching the Serve proxy.
 {%-   for backend in backends %}
-{%-     if backend.servers %}
+{%-     if backend.servers and backend.ingress_router_fallback %}
 {%-       for server in backend.servers %}
     acl backend_{{ backend.name or 'unknown' }}_server_up srv_is_up({{ backend.name or 'unknown' }}/{{ server.name }})
 {%-       endfor %}
@@ -50,13 +50,7 @@ HAPROXY_GRPC_HEALTHZ_RULES_TEMPLATE = """    # Health check endpoint (gRPC `Heal
 {%- elif backends %}
     # OK if any backend has at least one server UP
 {%-   for backend in backends %}
-{%-     if backend.servers %}
-{%-       for server in backend.servers %}
-    acl backend_{{ backend.name or 'unknown' }}_server_up srv_is_up({{ backend.name or 'unknown' }}/{{ server.name }})
-{%-       endfor %}
-{%-     else %}
     acl backend_{{ backend.name or 'unknown' }}_server_up nbsrv({{ backend.name or 'unknown' }}) ge 1
-{%-     endif %}
 {%-   endfor %}
     # Any backend with a server UP passes the health check (OR logic)
 {%-   for backend in backends %}

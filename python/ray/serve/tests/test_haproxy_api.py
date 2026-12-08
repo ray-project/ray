@@ -380,12 +380,11 @@ frontend http_frontend
     # the healthz metric with should_record_access_log=False.
     http-request set-log-level debug if healthcheck
     http-request set-var-fmt(txn.serve_route) "/-/healthz" if healthcheck
-    # 200 if any backend has at least one replica server UP. The fallback proxy is a
-    # backup server that stays UP while every replica is down, so it only counts when
-    # the backend lists no replica servers.
-    acl backend_api_backend_server_up srv_is_up(api_backend/api_server1)
-    acl backend_api_backend_server_up srv_is_up(api_backend/api_server2)
-    acl backend_web_backend_server_up srv_is_up(web_backend/web_server1)
+    # 200 if any backend has a server UP. A backend with an ingress request router
+    # counts only replica servers, since the fallback proxy stays UP while every
+    # replica is down. Other backends count the fallback, matching the Serve proxy.
+    acl backend_api_backend_server_up nbsrv(api_backend) ge 1
+    acl backend_web_backend_server_up nbsrv(web_backend) ge 1
     # Any backend with a server UP passes the health check (OR logic)
     http-request return status 200 content-type text/plain string "success" if healthcheck backend_api_backend_server_up
     http-request return status 200 content-type text/plain string "success" if healthcheck backend_web_backend_server_up
@@ -598,7 +597,8 @@ def test_generate_config_grpc_timeout_client_fin(client_fin_ms):
 
 def test_generate_config_failed_ingress_fails_fast():
     """A backend whose ingress failed answers HTTP and gRPC requests with an error
-    itself, and healthz counts replicas but not the fallback proxy."""
+    itself. HTTP healthz ignores the fallback proxy only for backends with an
+    ingress request router."""
     fallback = ServerConfig(name="fallback", host="127.0.0.1", port=8500)
     backend_configs = {}
     for protocol, prefix in [
@@ -614,6 +614,18 @@ def test_generate_config_failed_ingress_fails_fast():
                 servers=[
                     ServerConfig(name=f"{prefix}-r1", host="127.0.0.1", port=8001),
                     ServerConfig(name=f"{prefix}-r2", host="127.0.0.1", port=8002),
+                ],
+                fallback_server=fallback,
+                # Only HTTP target groups carry an ingress request router.
+                ingress_router_fallback=protocol == RequestProtocol.HTTP,
+            ),
+            BackendConfig(
+                name=f"{prefix}-plain",
+                path_prefix="/plain",
+                app_name="plain",
+                protocol=protocol,
+                servers=[
+                    ServerConfig(name=f"{prefix}-p1", host="127.0.0.1", port=8003)
                 ],
                 fallback_server=fallback,
             ),
@@ -667,12 +679,15 @@ def test_generate_config_failed_ingress_fails_fast():
 
     http_frontend = _config_section(cfg, "frontend http_frontend")
     grpc_frontend = _config_section(cfg, "frontend grpc_frontend")
+    up_acl = "acl backend_http-up_server_up"
+    assert f"{up_acl} srv_is_up(http-up/http-r1)" in http_frontend
+    assert f"{up_acl} srv_is_up(http-up/http-r2)" in http_frontend
+    assert f"{up_acl} srv_is_up(http-up/fallback)" not in http_frontend
+    assert "nbsrv(http-up)" not in http_frontend
+    assert "srv_is_up(" not in grpc_frontend
+    assert "nbsrv(grpc-up) ge 1" in grpc_frontend
     for prefix, frontend in [("http", http_frontend), ("grpc", grpc_frontend)]:
-        up_acl = f"acl backend_{prefix}-up_server_up"
-        assert f"{up_acl} srv_is_up({prefix}-up/{prefix}-r1)" in frontend
-        assert f"{up_acl} srv_is_up({prefix}-up/{prefix}-r2)" in frontend
-        assert f"{up_acl} srv_is_up({prefix}-up/fallback)" not in frontend
-        assert f"nbsrv({prefix}-up)" not in frontend
+        assert f"nbsrv({prefix}-plain) ge 1" in frontend
         assert f"nbsrv({prefix}-zero) ge 1" in frontend
         assert f"nbsrv({prefix}-failed) ge 1" in frontend
 
@@ -4335,8 +4350,15 @@ def test_ingress_router_fallback_yaml(ray_shutdown):
 
 
 @pytest.mark.asyncio
-async def test_health_endpoint_ignores_fallback_when_replicas_down(haproxy_api_cleanup):
-    """Health is 503 when every replica server is down, even with the fallback proxy UP."""
+@pytest.mark.parametrize(
+    "has_ingress_request_router, expected_status", [(True, 503), (False, 200)]
+)
+async def test_health_endpoint_when_replicas_down(
+    haproxy_api_cleanup, has_ingress_request_router, expected_status
+):
+    """When every replica server is down, health is 503 for a backend with an
+    ingress request router. Other backends count the fallback proxy and stay 200,
+    like the Serve proxy."""
     with tempfile.TemporaryDirectory() as temp_dir:
         replica_port = 9994
         fallback_port = 9995
@@ -4357,6 +4379,7 @@ async def test_health_endpoint_ignores_fallback_when_replicas_down(haproxy_api_c
             health_check_fall=1,
             health_check_rise=1,
             health_check_inter="1s",
+            ingress_router_fallback=has_ingress_request_router,
         )
         replica_server, replica_thread = create_test_backend_server(replica_port)
         fallback_server, fallback_thread = create_test_backend_server(fallback_port)
@@ -4381,7 +4404,12 @@ async def test_health_endpoint_ignores_fallback_when_replicas_down(haproxy_api_c
             replica_server.should_exit = True
             replica_thread.join(timeout=5)
 
-            wait_for_condition(health_status, timeout=10, status_code=503)
+            async def replica_down():
+                stats = await api.get_all_stats()
+                return stats["backend"]["replica"].status == "DOWN"
+
+            await async_wait_for_condition(replica_down, timeout=10)
+            wait_for_condition(health_status, timeout=10, status_code=expected_status)
         finally:
             replica_server.should_exit = True
             fallback_server.should_exit = True
