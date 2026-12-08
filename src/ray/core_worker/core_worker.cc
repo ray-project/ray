@@ -4327,6 +4327,8 @@ void CoreWorker::HandleUpdateObjectLocationBatch(
               object_id,
               NodeID::FromBinary(object_location_update.primary_moved_to_node_id()));
       if (node_to_free.has_value()) {
+        // TODO(CORE-4992): reconstruction on the previous primary's node while this
+        // free is pending there can lose the new copy.
         FreeObjectOnNodesAsync(object_id, {*node_to_free});
       }
     }
