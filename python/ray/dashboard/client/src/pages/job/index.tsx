@@ -13,7 +13,7 @@ import {
 } from "@mui/material";
 import Autocomplete from "@mui/material/Autocomplete";
 import Pagination from "@mui/material/Pagination";
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { Outlet } from "react-router-dom";
 import Loading from "../../components/Loading";
 import { SearchInput } from "../../components/SearchComponent";
@@ -68,6 +68,23 @@ const JobList = () => {
     setPage,
   } = useJobList();
 
+  const [pageSizeInput, setPageSizeInput] = useState(String(page.pageSize));
+  useEffect(() => {
+    setPageSizeInput(String(page.pageSize));
+  }, [page.pageSize]);
+
+  const applyPageSize = () => {
+    const value = Number(pageSizeInput);
+    if (Number.isInteger(value) && value >= 1 && value <= 500) {
+      if (value !== page.pageSize) {
+        setPage("pageSize", value);
+      }
+      setPageSizeInput(String(value));
+    } else {
+      setPageSizeInput(String(page.pageSize));
+    }
+  };
+
   const maxPage = Math.max(1, Math.ceil(total / page.pageSize));
 
   return (
@@ -113,12 +130,17 @@ const JobList = () => {
               label="Page Size"
               size="small"
               type="number"
-              value={page.pageSize}
+              value={pageSizeInput}
               inputProps={{ min: 1, max: 500 }}
+              onChange={({ target: { value } }) => setPageSizeInput(value)}
+              onBlur={applyPageSize}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  applyPageSize();
+                }
+              }}
               InputProps={{
-                onChange: ({ target: { value } }) => {
-                  setPage("pageSize", Number(value));
-                },
                 endAdornment: (
                   <InputAdornment position="end">Per Page</InputAdornment>
                 ),

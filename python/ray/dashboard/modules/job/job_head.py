@@ -565,6 +565,7 @@ class JobHead(SubprocessModule):
             for submission_id, job in submission_jobs.items()
         ]
         jobs = [*submission_jobs, *driver_jobs.values()]
+        total = 0
         if paginated:
             filters = {
                 field: req.query[field]
