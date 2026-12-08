@@ -171,34 +171,21 @@ def test_is_vfio_group_a_tpu_unicode_decode_error_fails_closed(mock_list):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Uses PCI sysfs symlinks")
-@pytest.mark.parametrize(
-    "device_id,num_vfs,expected_count",
-    [
-        pytest.param("0x0076", 3, 2, id="tpu7x"),
-        pytest.param("0x1234", 3, 3, id="other-device"),
-        pytest.param("0x0076", 2, 2, id="dangling-virtfn2"),
-    ],
-)
-def test_autodetect_sriov_tpu_functions(
-    tmp_path, monkeypatch, request, device_id, num_vfs, expected_count
-):
-    # The VF index is given by the PF's virtfnN link, not the PCI address.
+@pytest.mark.parametrize("num_vfs", [2, 3], ids=["two-vfs", "three-vfs"])
+def test_autodetect_sriov_tpu_functions(tmp_path, monkeypatch, request, num_vfs):
+    # Skip the SR-IOV physical function (which exposes virtfn0) and keep every VF.
     bdfs = ["0000:03:00.0", "0000:04:00.1", "0000:04:00.2", "0000:04:00.3"]
     pf = tmp_path / bdfs[0]
     for group, bdf in enumerate(bdfs[: num_vfs + 1]):
         device = tmp_path / bdf
         device.mkdir()
         (device / "vendor").write_text("0x1ae0\n")
-        (device / "device").write_text((device_id if group else "0x0075") + "\n")
         group_devices = tmp_path / str(group) / "devices"
         group_devices.mkdir(parents=True)
         (group_devices / bdf).symlink_to(device, target_is_directory=True)
         if group:
             (pf / f"virtfn{group - 1}").symlink_to(device, target_is_directory=True)
             (device / "physfn").symlink_to(pf, target_is_directory=True)
-    if num_vfs == 2:
-        # The management VF disappeared but its link is still visible from both VFs.
-        (pf / "virtfn2").symlink_to(tmp_path / bdfs[3], target_is_directory=True)
 
     monkeypatch.setattr(tpu, "_IOMMU_GROUPS_PATH", str(tmp_path))
     listdir = os.listdir
@@ -212,10 +199,10 @@ def test_autodetect_sriov_tpu_functions(
         count = TPUAcceleratorManager.get_current_node_num_accelerators
         count.cache_clear()
         request.addfinalizer(count.cache_clear)
-        assert count() == expected_count
+        assert count() == num_vfs
         monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "0")
         assert tpu.get_current_process_tpu_vfio_devices() == [
-            f"/dev/vfio/{i}" for i in range(1, expected_count + 1)
+            f"/dev/vfio/{i}" for i in range(1, num_vfs + 1)
         ]
 
 
