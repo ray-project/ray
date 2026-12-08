@@ -353,13 +353,6 @@ def _select_shuffle_v2_op_classes(
 
 
 def _warn_object_store_shuffle_deprecated() -> None:
-    """Warn that the plan being built shuffles through the object store.
-
-    Emitted at plan time, so a job that turned the object-store path on
-    through the environment variable (never assigning the ``DataContext``
-    flag itself) still sees the deprecation where it bites. The
-    ``RayDeprecationWarning`` filter shows it once per process.
-    """
     warnings.warn(
         OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE, RayDeprecationWarning, stacklevel=3
     )

@@ -159,41 +159,26 @@ OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE = (
 )
 
 
-def _object_store_shuffle_knob_env(name: str, default: Any, parse: Any) -> Any:
-    """Return the environment override of a knob that only the deprecated
-    object-store shuffle reads, warning when the variable is set.
-
-    The knob disappears together with the object-store transport, so a
-    deployment that sets the variable must learn about it before then.
-    """
-    if name in os.environ:
-        logger.warning(
-            f"{name} only affects the deprecated object-store shuffle v2 path "
-            f"and will be removed with it in Ray "
-            f"{OBJECT_STORE_SHUFFLE_REMOVAL_VERSION}."
-        )
-
-    return parse(name, default)
-
-
-DEFAULT_HASH_SHUFFLE_REDUCE_BATCH_SIZE = _object_store_shuffle_knob_env(
-    "RAY_DATA_HASH_SHUFFLE_REDUCE_BATCH_SIZE", 16, env_integer
+DEFAULT_HASH_SHUFFLE_REDUCE_BATCH_SIZE = env_integer(
+    "RAY_DATA_HASH_SHUFFLE_REDUCE_BATCH_SIZE", 16
 )
 
-DEFAULT_HASH_SHUFFLE_REDUCE_GET_TIMEOUT_S = _object_store_shuffle_knob_env(
-    "RAY_DATA_HASH_SHUFFLE_REDUCE_GET_TIMEOUT_S", 1800.0, env_float
+DEFAULT_HASH_SHUFFLE_REDUCE_GET_TIMEOUT_S = env_float(
+    "RAY_DATA_HASH_SHUFFLE_REDUCE_GET_TIMEOUT_S", 1800.0
 )
 
-DEFAULT_SHUFFLE_INPUT_BATCH_BYTES = _object_store_shuffle_knob_env(
-    "RAY_DATA_SHUFFLE_INPUT_BATCH_BYTES", 1024 * 1024 * 1024, env_integer
+DEFAULT_SHUFFLE_INPUT_BATCH_BYTES = env_integer(
+    "RAY_DATA_SHUFFLE_INPUT_BATCH_BYTES", 1024 * 1024 * 1024
 )
 
 # DataContext fields that only the object-store shuffle v2 path reads, with
-# their defaults. Setting one warns that it goes away with that path.
+# their built-in defaults. Any other value warns that the knob goes away with
+# that path, whether assigned or set through the environment variable (which
+# the dataclass default then carries into ``__init__``).
 _OBJECT_STORE_SHUFFLE_KNOB_DEFAULTS = {
-    "hash_shuffle_reduce_batch_size": DEFAULT_HASH_SHUFFLE_REDUCE_BATCH_SIZE,
-    "hash_shuffle_reduce_get_timeout_s": DEFAULT_HASH_SHUFFLE_REDUCE_GET_TIMEOUT_S,
-    "shuffle_input_batch_bytes": DEFAULT_SHUFFLE_INPUT_BATCH_BYTES,
+    "hash_shuffle_reduce_batch_size": 16,
+    "hash_shuffle_reduce_get_timeout_s": 1800.0,
+    "shuffle_input_batch_bytes": 1024 * 1024 * 1024,
 }
 
 
@@ -205,11 +190,9 @@ def _deduce_default_enable_disk_shuffle() -> bool:
             "RAY_DATA_ENABLE_DISK_SHUFFLE instead"
         )
 
-    enabled = env_bool("RAY_DATA_ENABLE_DISK_SHUFFLE", legacy)
-    if not enabled:
-        logger.warning(OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE)
-
-    return enabled
+    # No log here: every worker imports this module too. The ``DataContext``
+    # built from this default warns once on the driver instead.
+    return env_bool("RAY_DATA_ENABLE_DISK_SHUFFLE", legacy)
 
 
 DEFAULT_ENABLE_DISK_SHUFFLE = _deduce_default_enable_disk_shuffle()
@@ -1481,8 +1464,6 @@ class DataContext:
                 DeprecationWarning,
             )
 
-        # Warn on every explicit assignment, and on a dataclass default that
-        # turned the object-store path on through the environment variable.
         elif name == "use_disk_based_hash_shuffle" and (
             name in self.__dict__ or not value
         ):
