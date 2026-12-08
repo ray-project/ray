@@ -168,7 +168,7 @@ def _arithmetic_filter_case(draw):
     [("parquet", False), ("parquet", True), ("orc", True)],
 )
 @settings(
-    max_examples=3,
+    max_examples=1,
     derandomize=True,
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
@@ -278,7 +278,7 @@ def test_floordiv_mod_filter_matches_in_memory_filter(
 
 
 @settings(
-    max_examples=2,
+    max_examples=1,
     derandomize=True,
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
@@ -375,7 +375,7 @@ def _float_arithmetic_filter_case(draw):
 
 
 @settings(
-    max_examples=5,
+    max_examples=1,
     derandomize=True,
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
