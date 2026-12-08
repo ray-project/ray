@@ -2,11 +2,12 @@ import logging
 import math
 import secrets
 import warnings
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import pyarrow as pa
 
-from ray.data._internal.execution.interfaces import PhysicalOperator
+from ray.data._internal.compute import TaskPoolStrategy
+from ray.data._internal.execution.interfaces import PhysicalOperator, TaskContext
 from ray.data._internal.execution.operators.base_physical_operator import (
     AllToAllOperator,
 )
@@ -15,6 +16,8 @@ from ray.data._internal.execution.operators.hash_aggregate_v2 import (
     PartialAggPolicy,
     _make_aggregating_reduce_fn,
     _make_aggregating_transformer,
+    _make_partial_aggregating_block_fn,
+    _make_partial_state_transformer,
 )
 from ray.data._internal.execution.operators.hash_shuffle_v2 import (
     _concat_reduce,
@@ -70,13 +73,16 @@ from ray.data._internal.logical.interfaces import HashPartitioning
 from ray.data._internal.logical.operators import (
     AbstractAllToAll,
     Aggregate,
+    AggregateMode,
     DiskShuffleMap,
+    PartialAggregate,
     RandomizeBlocks,
     RandomShuffle,
     Repartition,
     Sort,
     TopN,
 )
+from ray.data._internal.output_buffer import OutputBlockSizeOption
 from ray.data._internal.planner.aggregate import generate_aggregate_fn
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
 from ray.data._internal.planner.random_shuffle import generate_random_shuffle_fn
@@ -85,6 +91,7 @@ from ray.data._internal.planner.repartition import generate_repartition_fn
 from ray.data._internal.planner.sort import generate_sort_fn
 from ray.data._internal.planner.top_n import plan_top_n_op
 from ray.data._internal.random_config import get_single_integer_random_seed
+from ray.data.block import Block, BlockAccessor
 from ray.data.context import (
     OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE,
     DataContext,
@@ -653,6 +660,55 @@ def _choose_partial_agg_policy(data_context: DataContext) -> PartialAggPolicy:
     )
 
 
+def plan_partial_aggregate_op(
+    op: PartialAggregate,
+    physical_children: List[PhysicalOperator],
+    data_context: DataContext,
+) -> MapOperator:
+    """Plan a ``PartialAggregate`` as a task-pool map that aggregates each
+    block on its own, like the map side of a group-by's shuffle but without
+    the shuffle. Being a plain map, it fuses with the maps around it.
+    """
+    assert len(physical_children) == 1
+    key_columns = tuple(op.key)
+    partial_aggregate_fn = _make_partial_aggregating_block_fn(
+        key_columns, tuple(op.aggs), policy=_choose_partial_agg_policy(data_context)
+    )
+    # EagerAggregation only creates PartialAggregate for supported aggs.
+    assert partial_aggregate_fn is not None, op.aggs
+
+    def _partial_aggregate_blocks(
+        blocks: Iterable[Block], _: TaskContext
+    ) -> Iterable[Block]:
+        for block in blocks:
+            table = BlockAccessor.for_block(block).to_arrow()
+            if table.num_columns == 0:
+                # An upstream task that yields nothing emits one block with no
+                # rows and no columns, so no key columns to group by. Pass it
+                # on as is, as the join would have received it.
+                yield table
+            else:
+                yield partial_aggregate_fn(table)
+
+    map_transformer = MapTransformer(
+        [
+            BlockMapTransformFn(
+                _partial_aggregate_blocks,
+                output_block_size_option=OutputBlockSizeOption.of(
+                    target_max_block_size=data_context.target_max_block_size,
+                ),
+            )
+        ]
+    )
+    return MapOperator.create(
+        map_transformer,
+        physical_children[0],
+        data_context,
+        name=f"PartialAggregate(key_columns={key_columns})",
+        compute_strategy=TaskPoolStrategy(),
+    )
+
+
 def _plan_hash_shuffle_aggregate_v2(
     data_context: DataContext,
     logical_op: Aggregate,
@@ -674,9 +730,18 @@ def _plan_hash_shuffle_aggregate_v2(
         num_partitions = 1
 
     partition_fn = _make_hash_partition_fn(key_list, num_partitions)
-    block_transformer = _make_aggregating_transformer(
-        key_columns, aggs, policy=_choose_partial_agg_policy(data_context)
-    )
+    policy = _choose_partial_agg_policy(data_context)
+    if logical_op.mode is AggregateMode.FINAL:
+        # Input already holds partial state from PartialAggregate; the regular
+        # reduce function below merges partial shards regardless of source.
+        block_transformer = _make_partial_state_transformer(
+            key_columns, aggs, policy=policy
+        )
+        assert block_transformer is not None, aggs
+    else:
+        block_transformer = _make_aggregating_transformer(
+            key_columns, aggs, policy=policy
+        )
     reduce_fn = _make_aggregating_reduce_fn(key_columns, aggs)
 
     map_cls, reduce_cls, prefix = _select_shuffle_v2_op_classes(data_context)
@@ -911,6 +976,15 @@ def plan_all_to_all_op(
         )
 
     elif isinstance(op, Aggregate):
+        if (
+            op.mode is AggregateMode.FINAL
+            and data_context.shuffle_strategy != ShuffleStrategy.SHUFFLE_V2
+        ):
+            raise ValueError(
+                "An Aggregate in FINAL mode is only supported with "
+                "`DataContext.shuffle_strategy=SHUFFLE_V2` "
+                f"(got {data_context.shuffle_strategy})."
+            )
         if data_context.shuffle_strategy == ShuffleStrategy.GPU_SHUFFLE:
             return _plan_gpu_shuffle_aggregate(data_context, op, input_physical_dag)
         elif data_context.shuffle_strategy == ShuffleStrategy.SHUFFLE_V2:

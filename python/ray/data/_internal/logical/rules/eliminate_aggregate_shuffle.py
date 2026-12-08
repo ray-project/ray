@@ -4,6 +4,7 @@ from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.execution.interfaces import PhysicalOperator
 from ray.data._internal.execution.operators.hash_aggregate_v2 import (
     _make_complete_aggregating_block_fn,
+    _make_complete_merging_block_fn,
 )
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.map_transformer import (
@@ -21,7 +22,7 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_reduce_ope
     ShuffleReduceOp,
 )
 from ray.data._internal.logical.interfaces import PhysicalPlan, Plan, Rule
-from ray.data._internal.logical.operators import Aggregate
+from ray.data._internal.logical.operators import Aggregate, AggregateMode
 from ray.data._internal.logical.rules.configure_map_task_memory import (
     ConfigureMapTaskMemoryUsingOutputSize,
 )
@@ -131,9 +132,13 @@ class EliminateAggregateShuffle(Rule):
         ):
             return None
         key_columns = distribution.columns
-        aggregate_fn = _make_complete_aggregating_block_fn(
-            key_columns, tuple(aggregate.aggs)
+        # A FINAL aggregation's partitions hold partial state, not raw rows.
+        make_block_fn = (
+            _make_complete_merging_block_fn
+            if aggregate.mode is AggregateMode.FINAL
+            else _make_complete_aggregating_block_fn
         )
+        aggregate_fn = make_block_fn(key_columns, tuple(aggregate.aggs))
         if aggregate_fn is None:
             return None
 
@@ -152,7 +157,10 @@ class EliminateAggregateShuffle(Rule):
             source,
             reduce_op.data_context,
             target_max_block_size_override=reduce_op.target_max_block_size_override,
-            name=f"HashAggregate(key_columns={key_columns}, mode=complete)",
+            name=(
+                f"HashAggregate(key_columns={key_columns}, "
+                f"mode={aggregate.mode.value})"
+            ),
             compute_strategy=TaskPoolStrategy(),
             # Fused into the join's reduce tasks, it would add to their memory.
             supports_fusion=False,
