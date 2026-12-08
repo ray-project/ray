@@ -1045,12 +1045,13 @@ class _FakeAddCallback:
             self._callbacks.setdefault(ref.hex(), []).append(callback)
         return self._result
 
-    def free(self, bank: ResourceBank, ref: _FakeRef) -> None:
+    def free(self, bank: ResourceBank, ref: _FakeRef, drain: bool = True) -> None:
         """Fire every callback registered for ``ref``, as Core does when the
         object is freed, then let the executor thread apply them."""
         for callback in self._callbacks.pop(ref.hex()):
             callback(bytes.fromhex(ref.hex()))
-        bank.drain_consumed_blocks()
+        if drain:
+            bank.drain_consumed_blocks()
 
 
 def _watched_bank(add_callback: _FakeAddCallback) -> Tuple[ResourceBank, Any]:
@@ -1061,59 +1062,52 @@ def _watched_bank(add_callback: _FakeAddCallback) -> Tuple[ResourceBank, Any]:
     return bank, actor_op
 
 
-def _pulled_and_resident(bank: ResourceBank) -> Tuple[int, int]:
-    return (
-        bank.live_object_store(actor_id=ACTOR).num_pulled_output_bytes,
-        bank.resident_output_bytes(actor_id=ACTOR),
-    )
-
-
-def test_handed_on_output_stays_resident_until_core_frees_it():
-    add_callback = _FakeAddCallback()
-    bank, actor_op = _watched_bank(add_callback)
-    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
-    assert _pulled_and_resident(bank) == (100, 100)
-
-    # Handing it on returns the budget, but the object is still in the store.
-    _consume(bank, ref)
-    assert _pulled_and_resident(bank) == (0, 100)
-
-    add_callback.free(bank, ref)
-    assert _pulled_and_resident(bank) == (0, 0)
-    assert bank.live_block_refs == {}
-
-
-def test_output_freed_before_it_is_handed_on_keeps_its_budget():
-    add_callback = _FakeAddCallback()
-    bank, actor_op = _watched_bank(add_callback)
-    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
-
-    add_callback.free(bank, ref)
-    assert _pulled_and_resident(bank) == (100, 0)
-
-    _consume(bank, ref)
-    assert _pulled_and_resident(bank) == (0, 0)
-    assert bank.live_block_refs == {}
-
-
 @pytest.mark.parametrize(
-    "registration",
+    "registration, steps",
     [
-        pytest.param(False, id="already_freed"),
-        pytest.param(ValueError("not the owner"), id="not_owned"),
+        pytest.param(True, [("new", 100), ("consume", 100), ("free", 0)], id="watched"),
+        pytest.param(
+            True,
+            [("new", 100), ("free", 100), ("consume", 0)],
+            id="freed_before_consumed",
+        ),
+        pytest.param(False, [("new", 100), ("consume", 0)], id="already_freed"),
+        pytest.param(
+            ValueError("not the owner"), [("new", 100), ("consume", 0)], id="not_owned"
+        ),
+        pytest.param(
+            True,
+            [
+                ("new", 100),
+                ("consume", 100),
+                ("new", 100),
+                ("free", 100),
+                ("consume", 0),
+            ],
+            id="retried_after_consumed",
+        ),
     ],
 )
-def test_output_core_cannot_watch_is_dropped_when_handed_on(registration):
-    bank, actor_op = _watched_bank(_FakeAddCallback(registration))
-    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
-    assert _pulled_and_resident(bank) == (100, 0)
+def test_held_bytes_count_until_consumed_and_freed(registration, steps):
+    """An output is held from when it is pulled until it is both consumed and
+    freed, or until it is consumed if Core can't watch it. Then its entry goes."""
+    add_callback = _FakeAddCallback(registration)
+    bank, actor_op = _watched_bank(add_callback)
+    ref: Any = None
+    held = []
+    for step, _ in steps:
+        if step == "new":
+            ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
+        elif step == "consume":
+            _consume(bank, ref)
+        else:
+            add_callback.free(bank, ref)
+        held.append(bank.held_output_bytes(actor_id=ACTOR))
+    assert (held, bank.live_block_refs) == ([expected for _, expected in steps], {})
 
-    _consume(bank, ref)
-    assert bank.live_block_refs == {}
 
-
-def test_handed_on_output_no_longer_counts_as_the_producers():
-    """Until Core frees it, a handed-on block keeps its entry, but every reader
+def test_consumed_output_no_longer_counts_as_the_producers():
+    """Until Core frees it, a consumed block keeps its entry, but every reader
     of the budget side must treat it as gone."""
     add_callback = _FakeAddCallback()
     bank, actor_op = _watched_bank(add_callback)
@@ -1121,7 +1115,7 @@ def test_handed_on_output_no_longer_counts_as_the_producers():
     bank.on_output_withheld(ref=cast(ObjectRef[Block], ref))
     _consume(bank, ref)
 
-    # A second hand-on report (e.g. task completion after a local transfer)
+    # A second consumed report (e.g. task completion after a local transfer)
     # and a late withheld mark must not touch the budget again.
     _consume(bank, ref)
     bank.on_output_withheld(ref=cast(ObjectRef[Block], ref))
@@ -1136,20 +1130,29 @@ def test_handed_on_output_no_longer_counts_as_the_producers():
         )
 
 
-def test_retried_output_after_hand_on_is_charged_again_and_resident_once():
-    """A retried task re-yields the same ObjectRef. If the first copy was
-    already handed on, the rebuilt one is a new pulled output, but it is still
-    one object in the store."""
+def test_free_of_a_replaced_output_does_not_release_its_rebuilt_copy():
+    """A free Core reports for the first copy, but that the executor applies
+    only after a retry rebuilt the same ObjectRef, must not touch the rebuilt
+    copy."""
     add_callback = _FakeAddCallback()
     bank, actor_op = _watched_bank(add_callback)
     ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
     _consume(bank, ref)
+    add_callback.free(bank, ref, drain=False)
 
     _new_output(bank, actor_op, "aa01", task_id=TASK)
-    assert _pulled_and_resident(bank) == (100, 100)
-
-    # Both registrations fire when the object is freed; the budget stays held.
-    add_callback.free(bank, ref)
-    assert _pulled_and_resident(bank) == (100, 0)
+    bank.drain_consumed_blocks()
     _consume(bank, ref)
-    assert bank.live_block_refs == {}
+    assert bank.held_output_bytes(actor_id=ACTOR) == 100
+
+
+def test_frees_reported_after_finalize_are_dropped():
+    """Core keeps reporting frees for outputs a consumer holds after the
+    execution ends; nothing drains the queue then, so they must not pile up."""
+    add_callback = _FakeAddCallback()
+    bank, actor_op = _watched_bank(add_callback)
+    ref = _new_output(bank, actor_op, "aa01", task_id=TASK)
+    bank.finalize_dataset(ops=set())
+
+    add_callback.free(bank, ref, drain=False)
+    assert bank._freed_refs == []
