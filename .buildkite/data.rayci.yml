@@ -112,6 +112,8 @@ steps:
       - data
     instance_type: medium
     parallelism: 8
+    env:
+      RAYCI_DISABLE_TEST_DB: "1"
     commands:
       - bazel run //ci/ray_ci:test_in_docker -- //python/ray/data/... //python/ray/air/... data
         --workers "$${BUILDKITE_PARALLEL_JOB_COUNT}"
