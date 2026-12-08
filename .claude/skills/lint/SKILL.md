@@ -5,14 +5,18 @@ description: Run linting and formatting checks on Ray code
 
 # Lint Modified Files
 
-Run pre-commit on the files you changed:
+Run pre-commit on every file the branch changes, committed or not. `<master>` is
+ray-project/ray's master as your remote names it: `upstream/master` in a
+fork-based clone, `origin/master` in a direct clone (check `git remote -v`).
 
 ```bash
-pre-commit run --files $(git diff --name-only HEAD)
+pre-commit run --files $(git diff --name-only --diff-filter=d $(git merge-base <master> HEAD))
 ```
 
 `pre-commit run` without `--files` only operates on staged files, so pass the
-modified file list explicitly.
+modified file list explicitly. Diffing the working tree against the merge base
+covers both the branch's commits and uncommitted edits; `--diff-filter=d` drops
+deleted files, which pre-commit can't check.
 
 If pre-commit is not installed:
 ```bash
