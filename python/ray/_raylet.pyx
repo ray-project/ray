@@ -2493,13 +2493,13 @@ cdef void execute_task(
                         f"{returns[0].size()} return values already created. "
                         "This should only occur when using generator tasks.\n"
                         "See https://github.com/ray-project/ray/issues/28689.")
-            # A failure before the generator executor starts (for example a failed
-            # by-reference dependency) reports no stream item at all, so the owner
-            # needs this error to terminate the replay's missing stream returns. A
-            # retryable error is retried instead and never reaches the owner as a
-            # completion, so it is not carried here.
+            # A failure that reports no stream item (one before the generator
+            # executor starts, a BaseException, or a retryable error whose retries
+            # run out) still needs this error so the owner can terminate a replay's
+            # missing stream returns. A retryable error with retries left is
+            # resubmitted and never read as a completion, so carrying it here is
+            # harmless: the reply is discarded.
             if (is_reattempt and is_streaming_generator
-                    and not is_retryable_error[0]
                     and num_errors_stored > 0
                     and returns[0].size() > 0
                     and returns[0][0].second.get() != NULL):

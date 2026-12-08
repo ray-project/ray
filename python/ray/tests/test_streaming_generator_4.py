@@ -534,5 +534,79 @@ def test_failed_retry_keeps_generator_completion_none(shutdown_only, tmp_path):
     assert ray.get(gen_ref.completed()) is None
 
 
+def test_replay_retry_exhausted_preserves_error(ray_start_cluster):
+    """A replay that burns its last retry keeps its own error as the cause.
+
+    The first attempt yields three plasma values, so a replay has to reproduce
+    them. Every replay raises a retryable error before yielding; once the last
+    retry is burned the owner gets an ordinary completion whose return count is
+    0 against the 3 pinned by the first attempt. Without the serialized
+    completion error that reads as a non-deterministic generator, so every ref
+    raises ``StreamingGeneratorReplayInconsistentError`` instead of the
+    ``ValueError`` the replay actually raised.
+    """
+    from ray.exceptions import (
+        RayTaskError,
+        StreamingGeneratorReplayInconsistentError,
+    )
+
+    cluster = ray_start_cluster
+    cluster.add_node(
+        num_cpus=0,
+        resources={"head": 1},
+        _system_config=RECONSTRUCTION_CONFIG,
+        enable_object_reconstruction=True,
+    )
+    ray.init(address=cluster.address)
+    worker = cluster.add_node(num_cpus=1, resources={"worker": 1})
+    cluster.wait_for_nodes()
+
+    @ray.remote(num_cpus=0, resources={"head": 0.01})
+    class AttemptCounter:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def next(self) -> int:
+            self.n += 1
+            return self.n
+
+    AttemptCounter.options(name="counter", lifetime="detached").remote()
+
+    # Two retries: the third failing replay has none left, so its reply is
+    # completed by the owner instead of being retried again.
+    @ray.remote(
+        num_returns="streaming",
+        resources={"worker": 1},
+        max_retries=2,
+        retry_exceptions=True,
+    )
+    def gen():
+        if ray.get(ray.get_actor("counter").next.remote()) > 1:
+            raise ValueError("intentional retryable replay failure")
+        for i in range(3):
+            yield np.zeros(20_000, dtype=np.uint8) + i
+
+    gen_ref = gen.remote()
+    refs = list(gen_ref)
+    assert len(refs) == 3
+
+    # Drop the generator handle and kill the producing node so the plasma values
+    # are lost; reading them forces lineage reconstruction.
+    del gen_ref
+    cluster.remove_node(worker, allow_graceful=False)
+    cluster.add_node(num_cpus=1, resources={"worker": 1})
+    cluster.wait_for_nodes()
+
+    # Every pinned ref must terminate with the replay's own error, not with the
+    # object-count mismatch error a failed replay used to be mistaken for.
+    for ref in reversed(refs):
+        with pytest.raises(
+            RayTaskError, match="intentional retryable replay failure"
+        ) as exc:
+            ray.get(ref, timeout=60)
+        assert not isinstance(exc.value, StreamingGeneratorReplayInconsistentError)
+        assert isinstance(exc.value.cause, ValueError), exc.value
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
