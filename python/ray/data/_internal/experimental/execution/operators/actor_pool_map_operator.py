@@ -1620,20 +1620,22 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     def _actor_pull_budget(
         self, actor_id: ActorId, *, count_withheld: bool = True
     ) -> TaskPullRequest:
-        """Remaining per-actor pull budget: limit minus pulled and prebuffered
-        outputs, clamped at zero. All tasks on an actor share it.
+        """Remaining per-actor pull budget: limit minus held (pulled, or consumed
+        but not yet freed) and prebuffered outputs, clamped at zero. All tasks
+        on an actor share it.
 
         Outputs withheld by lineage reconstruction count as pulled. With
         ``count_withheld=False`` they are left out: the budget the actor would
         have once its plans release them."""
         actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
-        pulled_bytes = actor_object_store.num_pulled_output_bytes
+        # Charged until Ray Core frees the object, not when Ray Data consumes it.
+        held_bytes = self.resource_bank.held_output_bytes(actor_id=actor_id)
         pulled_blocks = actor_object_store.num_pulled_output_blocks
         if not count_withheld:
             # Withheld outputs are part of the pulled counts; take them out.
             # Clamp at zero so a negative difference can't inflate the budget.
-            pulled_bytes = max(
-                0, pulled_bytes - actor_object_store.num_withheld_output_bytes
+            held_bytes = max(
+                0, held_bytes - actor_object_store.num_withheld_output_bytes
             )
             pulled_blocks = max(
                 0, pulled_blocks - actor_object_store.num_withheld_output_blocks
@@ -1642,7 +1644,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         max_bytes_to_read = max(
             0.0,
             max_output_bytes_per_actor
-            - pulled_bytes
+            - held_bytes
             - actor_object_store.num_prebuffered_output_bytes,
         )
 
