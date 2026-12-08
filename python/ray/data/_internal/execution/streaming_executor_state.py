@@ -58,7 +58,7 @@ from ray.data._internal.util import (
     unify_schemas_with_validation,
 )
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ObjectLostError, RayActorError, UserCodeException
+from ray.exceptions import UserCodeException
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
@@ -934,7 +934,7 @@ def recover_or_count_lost_output(
     topology: Topology,
     lineage_tracker: Optional["LineageTracker"],
     state: "OpState",
-    task: OpTask,
+    task: DataOpTask,
     error: Exception,
     max_errored_blocks: int,
     num_errored_blocks: int,
@@ -942,17 +942,12 @@ def recover_or_count_lost_output(
     """Start lineage reconstruction for a task whose output was lost (or whose
     actor died), else count ``error`` against ``max_errored_blocks``.
 
-    Reconstruction applies only to a still-live, lineage-tracked task and a
-    recoverable error (see ``is_data_lineage_recoverable_error``). Returns the
-    updated errored-block count and whether a reconstruction started.
+    The caller checks that ``error`` is recoverable (see
+    ``is_data_lineage_recoverable_error``). Reconstruction applies only to a
+    still-live, lineage-tracked task. Returns the updated errored-block count and
+    whether a reconstruction started.
     """
-    if (
-        lineage_tracker is None
-        or not isinstance(task, DataOpTask)
-        or not task.is_lineage_tracked
-        or task.has_finished
-        or not is_data_lineage_recoverable_error(error)
-    ):
+    if lineage_tracker is None or not task.is_lineage_tracked or task.has_finished:
         num_errored_blocks = _handle_data_op_task_exception(
             error, state.op.name, max_errored_blocks, num_errored_blocks
         )
@@ -1000,7 +995,11 @@ def recover_or_count_fetch_failures(
         if task in reconstructed:
             continue
         state = state_by_op_id.get(task.producer_id)
-        if state is None or not isinstance(error, Exception):
+        if (
+            state is None
+            or not isinstance(error, Exception)
+            or not is_data_lineage_recoverable_error(error)
+        ):
             num_errored_blocks = _handle_data_op_task_exception(
                 error, task.operator_name, max_errored_blocks, num_errored_blocks
             )
@@ -1209,23 +1208,24 @@ def process_completed_tasks(
                                     0,
                                 )
                             op_data_tasks.append(task)
-                        except (ObjectLostError, RayActorError) as e:
-                            num_errored_blocks, _ = recover_or_count_lost_output(
-                                topology=topology,
-                                lineage_tracker=lineage_tracker,
-                                state=state,
-                                task=task,
-                                error=e,
-                                max_errored_blocks=max_errored_blocks,
-                                num_errored_blocks=num_errored_blocks,
-                            )
                         except Exception as e:
-                            num_errored_blocks = _handle_data_op_task_exception(
-                                e,
-                                state.op.name,
-                                max_errored_blocks,
-                                num_errored_blocks,
-                            )
+                            if is_data_lineage_recoverable_error(e):
+                                num_errored_blocks, _ = recover_or_count_lost_output(
+                                    topology=topology,
+                                    lineage_tracker=lineage_tracker,
+                                    state=state,
+                                    task=task,
+                                    error=e,
+                                    max_errored_blocks=max_errored_blocks,
+                                    num_errored_blocks=num_errored_blocks,
+                                )
+                            else:
+                                num_errored_blocks = _handle_data_op_task_exception(
+                                    e,
+                                    state.op.name,
+                                    max_errored_blocks,
+                                    num_errored_blocks,
+                                )
                     else:
                         assert isinstance(task, MetadataOpTask)
                         task.on_task_finished()

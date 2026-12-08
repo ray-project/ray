@@ -261,9 +261,11 @@ def _wrapped(cause: Exception) -> Exception:
     [
         pytest.param(_actor_died(), True, True, id="actor_died"),
         pytest.param(_wrapped(_actor_died()), True, True, id="wrapped_actor_died"),
-        pytest.param(OutOfMemoryError("oom"), True, True, id="oom_killed"),
+        # An OOM kill is an actor death, but resubmitted or counted, not
+        # reconstructed.
+        pytest.param(OutOfMemoryError("oom"), False, True, id="oom_killed"),
         pytest.param(
-            _wrapped(OutOfMemoryError("oom")), True, True, id="wrapped_oom_killed"
+            _wrapped(OutOfMemoryError("oom")), False, True, id="wrapped_oom_killed"
         ),
         pytest.param(_lost_error(), True, False, id="object_lost"),
         pytest.param(_wrapped(_lost_error()), True, False, id="wrapped_object_lost"),
@@ -283,8 +285,8 @@ def _wrapped(cause: Exception) -> Exception:
     ],
 )
 def test_error_classification(error, recoverable, actor_death):
-    """Any actor death is recoverable and counts as an actor death, wrapped in
-    ``RayTaskError`` or not."""
+    """Any actor death counts as an actor death, wrapped in ``RayTaskError`` or
+    not, and all but an OOM kill are recoverable."""
     assert (is_data_lineage_recoverable_error(error), is_actor_death(error)) == (
         recoverable,
         actor_death,

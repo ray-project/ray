@@ -228,10 +228,15 @@ def is_data_lineage_recoverable_error(error: BaseException) -> bool:
     Recoverable, wrapped in ``RayTaskError`` or not:
 
     - ``ObjectLostError``: an object the task read or produced is lost.
-    - Any actor death (see ``is_actor_death``): the actor that ran the task,
-      or the producer of one of its inputs.
+    - Any actor death (see ``is_actor_death``) other than an OOM kill: the actor
+      that ran the task, or the producer of one of its inputs.
 
     Not recoverable:
+
+    - An ``OutOfMemoryError``, plain or wrapped. The actor-only backend
+      resubmits a task whose own worker was OOM-killed (see
+      ``is_task_resubmittable_error``); any other OOM counts against
+      ``max_errored_blocks``.
 
     - A plain ``ActorUnavailableError``: the task's actor is only temporarily
       unreachable. With ``max_task_retries=-1`` (the actor-only default) core
@@ -240,7 +245,9 @@ def is_data_lineage_recoverable_error(error: BaseException) -> bool:
       input producer's death (see ``is_actor_death``).
     - Anything else, such as a ``RayTaskError`` wrapping a user exception.
     """
-    return isinstance(error, ObjectLostError) or is_actor_death(error)
+    return isinstance(error, ObjectLostError) or (
+        is_actor_death(error) and not isinstance(error, OutOfMemoryError)
+    )
 
 
 def is_task_resubmittable_error(error: BaseException) -> bool:
@@ -250,9 +257,9 @@ def is_task_resubmittable_error(error: BaseException) -> bool:
     True only when the task's own worker was OOM-killed: the memory monitor
     fails the task with a plain ``OutOfMemoryError``, and its input is intact.
     An ``OutOfMemoryError`` wrapped in ``RayTaskError`` came through an input
-    whose producer was OOM-killed, so the input itself is lost. Any other error
-    goes to lineage reconstruction (see ``is_data_lineage_recoverable_error``)
-    or counts against ``max_errored_blocks``.
+    whose producer was OOM-killed, so the input itself is lost. It counts against
+    ``max_errored_blocks``, like any error that isn't resubmittable or lineage
+    recoverable (see ``is_data_lineage_recoverable_error``).
 
     Args:
         error: The error the task failed with.

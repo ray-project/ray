@@ -28,6 +28,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     OpTask,
     TaskPullResponse,
     Waitable,
+    is_data_lineage_recoverable_error,
     is_task_resubmittable_error,
 )
 from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
@@ -44,7 +45,7 @@ from ray.data._internal.execution.streaming_executor_state import (
 from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
     ExperimentalActorPoolMapOperator,
 )
-from ray.exceptions import ObjectLostError, RayActorError, RayError
+from ray.exceptions import RayError
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.lineage_tracker import LineageTracker
@@ -220,16 +221,6 @@ def process_completed_tasks(
                         )
                         op_data_tasks.append(task)
                         num_blocks_read += response.blocks_read
-                    except (ObjectLostError, RayActorError) as e:
-                        num_errored_blocks, _ = recover_or_count_lost_output(
-                            topology=topology,
-                            lineage_tracker=lineage_tracker,
-                            state=state,
-                            task=task,
-                            error=e,
-                            max_errored_blocks=max_errored_blocks,
-                            num_errored_blocks=num_errored_blocks,
-                        )
                     except Exception as e:
                         if _can_resubmit(task, state, e):
                             resubmit_task(
@@ -238,13 +229,23 @@ def process_completed_tasks(
                                 task=task,
                                 error=e,
                             )
-                            continue
-                        num_errored_blocks = _handle_data_op_task_exception(
-                            e,
-                            state.op.name,
-                            max_errored_blocks,
-                            num_errored_blocks,
-                        )
+                        elif is_data_lineage_recoverable_error(e):
+                            num_errored_blocks, _ = recover_or_count_lost_output(
+                                topology=topology,
+                                lineage_tracker=lineage_tracker,
+                                state=state,
+                                task=task,
+                                error=e,
+                                max_errored_blocks=max_errored_blocks,
+                                num_errored_blocks=num_errored_blocks,
+                            )
+                        else:
+                            num_errored_blocks = _handle_data_op_task_exception(
+                                e,
+                                state.op.name,
+                                max_errored_blocks,
+                                num_errored_blocks,
+                            )
             finally:
                 # Hand this op's deferred pairs to the fetcher and register
                 # end-of-stream tasks for a postponed done-callback (a no-op in
