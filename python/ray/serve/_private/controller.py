@@ -1850,14 +1850,21 @@ class ServeController:
         is_router_application = self.application_state_manager.is_router_application(
             app_name
         )
-        # Fail fast only when the ingress failed. An app that scaled to zero is
-        # healthy, and one whose replicas are starting is upscaling or updating, so
-        # both keep the fallback proxy.
-        ingress_unhealthy = bool(ingress_deployment_name) and any(
-            status_info.status
-            in (DeploymentStatus.UNHEALTHY, DeploymentStatus.DEPLOY_FAILED)
-            for status_info in self.deployment_state_manager.get_deployment_statuses(
-                [DeploymentID(name=ingress_deployment_name, app_name=app_name)]
+        # Fail fast only when the ingress of an app with an ingress request router
+        # failed. Other apps, and apps that scaled to zero or whose replicas are
+        # starting, keep the fallback proxy.
+        ingress_unhealthy = (
+            bool(ingress_deployment_name)
+            and self.application_state_manager.get_ingress_request_router_deployment_name(
+                app_name
+            )
+            is not None
+            and any(
+                status_info.status
+                in (DeploymentStatus.UNHEALTHY, DeploymentStatus.DEPLOY_FAILED)
+                for status_info in self.deployment_state_manager.get_deployment_statuses(
+                    [DeploymentID(name=ingress_deployment_name, app_name=app_name)]
+                )
             )
         )
 

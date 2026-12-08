@@ -227,29 +227,36 @@ def test_get_target_groups_app_with_no_running_replicas(
 
 
 @pytest.mark.parametrize(
-    "status, expected",
+    "has_router, status, expected",
     [
-        (DeploymentStatus.UNHEALTHY, True),
-        (DeploymentStatus.DEPLOY_FAILED, True),
+        (True, DeploymentStatus.UNHEALTHY, True),
+        (True, DeploymentStatus.DEPLOY_FAILED, True),
         # Scaled to zero, or replicas starting: requests still use the fallback.
-        (DeploymentStatus.HEALTHY, False),
-        (DeploymentStatus.UPSCALING, False),
-        (DeploymentStatus.DOWNSCALING, False),
-        (DeploymentStatus.UPDATING, False),
+        (True, DeploymentStatus.HEALTHY, False),
+        (True, DeploymentStatus.UPSCALING, False),
+        (True, DeploymentStatus.DOWNSCALING, False),
+        (True, DeploymentStatus.UPDATING, False),
+        # Apps without an ingress request router keep the fallback.
+        (False, DeploymentStatus.UNHEALTHY, False),
+        (False, DeploymentStatus.DEPLOY_FAILED, False),
     ],
 )
 def test_get_target_groups_flags_failed_ingress_without_replicas(
     haproxy_controller: FakeHAProxyController,
+    has_router: bool,
     status: DeploymentStatus,
     expected: bool,
 ):
-    """An app with no running replicas flags its HTTP and gRPC target groups
-    only when its ingress deployment failed."""
+    """An app with an ingress request router and no running replicas flags its
+    HTTP and gRPC target groups only when its ingress deployment failed."""
     deployment_id = DeploymentID(name="app1_ingress", app_name="app1")
     haproxy_controller.application_state_manager = FakeApplicationStateManager(
         app_statuses={"app1": {}},
         route_prefixes={"app1": "/app1"},
         ingress_deployments={"app1": "app1_ingress"},
+        ingress_request_router_deployments=(
+            {"app1": "app1_router"} if has_router else None
+        ),
     )
     haproxy_controller.deployment_state_manager = FakeDeploymentStateManager(
         running_replica_infos={deployment_id: []},

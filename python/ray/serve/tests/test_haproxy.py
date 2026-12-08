@@ -1321,8 +1321,8 @@ def test_scale_from_zero_via_fallback_proxy(ray_shutdown):
 
 def test_unhealthy_app_without_replicas_fails_fast(ray_shutdown):
     """While Serve replaces ingress replicas that failed health checks, HTTP and
-    gRPC requests fail fast instead of waiting on the fallback proxy, and both
-    healthz endpoints fail."""
+    gRPC requests to an app with an ingress request router fail fast instead of
+    waiting on the fallback proxy, and both healthz endpoints fail."""
     ray.init(num_cpus=4)
     grpc_port = find_free_port()
     serve.start(
@@ -1347,6 +1347,11 @@ def test_unhealthy_app_without_replicas_fails_fast(ray_shutdown):
         async def check_health(self):
             # A broken engine stops answering, so the health check times out.
             await self._healthy.wait.remote()
+
+        # Multiplexing attaches an ingress request router to the app.
+        @serve.multiplexed
+        async def load(self, model_id: str) -> str:
+            return model_id
 
         def __call__(self):
             return "ok"
