@@ -23,6 +23,8 @@ class HashLinkedQueue(QueueWithRemoval):
     """A bundle queue that supports these operations quickly:
     - contains(bundle)
     - remove(bundle)
+    - add(bundle, priority=True): add ahead of every non-priority bundle, behind
+      the priority bundles already queued.
 
     NOTE: Not thread-safe
     """
@@ -38,25 +40,36 @@ class HashLinkedQueue(QueueWithRemoval):
         # because a bundle can be added to the queue multiple times. Nodes in each list
         # are insertion-ordered.
         self._bundle_to_nodes: Dict[RefBundle, Deque[_Node]] = defaultdict(deque)
+        # The last node of the priority bundles, which form a prefix of the queue.
+        self._priority_tail: Optional[_Node] = None
 
     @override
     def __contains__(self, bundle: RefBundle) -> bool:
         return bundle in self._bundle_to_nodes
 
     @override
-    def _add_inner(self, bundle: RefBundle, **kwargs: Any):
-        new_node = _Node(value=bundle, next=None, prev=self._tail)
-        # Case 1: The queue is empty.
-        if self._head is None:
-            assert self._tail is None
-            self._head = new_node
-            self._tail = new_node
-        # Case 2: The queue has at least one element.
+    def _add_inner(self, bundle: RefBundle, priority: bool = False, **kwargs: Any):
+        if priority:
+            new_node = self._insert_after(self._priority_tail, bundle)
+            self._priority_tail = new_node
         else:
-            self._tail.next = new_node
-            self._tail = new_node
-
+            new_node = self._insert_after(self._tail, bundle)
         self._bundle_to_nodes[bundle].append(new_node)
+
+    def _insert_after(self, prev: Optional[_Node], bundle: RefBundle) -> _Node:
+        """Link a node for ``bundle`` after ``prev``, or at the head if ``prev``
+        is None."""
+        next_node = self._head if prev is None else prev.next
+        new_node = _Node(value=bundle, next=next_node, prev=prev)
+        if prev is None:
+            self._head = new_node
+        else:
+            prev.next = new_node
+        if next_node is None:
+            self._tail = new_node
+        else:
+            next_node.prev = new_node
+        return new_node
 
     @override
     def _get_next_inner(self) -> RefBundle:
@@ -94,6 +107,8 @@ class HashLinkedQueue(QueueWithRemoval):
         return node.value
 
     def _remove_node(self, node: _Node) -> _Node:
+        if node is self._priority_tail:
+            self._priority_tail = node.prev
         # Case 2: The bundle is the only element in the queue.
         if self._head is self._tail:
             self._head = None
@@ -124,3 +139,4 @@ class HashLinkedQueue(QueueWithRemoval):
         self._bundle_to_nodes.clear()
         self._head = None
         self._tail = None
+        self._priority_tail = None

@@ -1,6 +1,7 @@
 """Tests for _ExperimentalActorPool heap-based scheduling."""
 
 import unittest
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple, cast
 from unittest import mock
 
@@ -23,7 +24,11 @@ from ray.data._internal.execution.execution_flags import (
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
 from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
-from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
+from ray.data._internal.execution.interfaces.ref_bundle import (
+    BlockEntry,
+    ReconstructionStamp,
+    RefBundle,
+)
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_transformer import (
     BlockMapTransformFn,
@@ -2200,6 +2205,30 @@ def test_input_queue_bytes_by_node_tracks_queued_bundles():
     assert queued is not None
     op._dequeue_bundle_for_dispatch(queued)
     assert op.input_queue_bytes_by_node() == {}
+
+
+def test_reconstruction_tasks_queue_ahead_of_normal_input():
+    """A lineage reconstruction task is dispatched before queued normal input,
+    and reconstruction tasks keep their arrival order among themselves."""
+    op = _make_actor_op({"num_cpus": 1})
+
+    def _stamped(task: str) -> RefBundle:
+        return replace(
+            _make_bundle(100),
+            reconstruction_stamp=ReconstructionStamp(task, frozenset({"plan"})),
+        )
+
+    normal1, normal2 = _make_bundle(100), _make_bundle(100)
+    rebuild1, rebuild2 = _stamped("task:1"), _stamped("task:2")
+    for bundle in (normal1, rebuild1, normal2, rebuild2):
+        op._add_input_inner(bundle, 0)
+
+    assert [op._bundle_queue.get_next() for _ in range(4)] == [
+        rebuild1,
+        rebuild2,
+        normal1,
+        normal2,
+    ]
 
 
 def test_backpressure_progress_str_reports_blocked_share():
