@@ -793,12 +793,8 @@ class TestProjectionFusion:
     @pytest.mark.parametrize(
         "key,value",
         [
-            pytest.param(
-                "scheduling_strategy", "SPREAD", id="scheduling_strategy"
-            ),
-            pytest.param(
-                "label_selector", {"zone": "a"}, id="label_selector"
-            ),
+            pytest.param("scheduling_strategy", "SPREAD", id="scheduling_strategy"),
+            pytest.param("label_selector", {"zone": "a"}, id="label_selector"),
         ],
     )
     def test_projection_fusion_keeps_upstream_inheritable_remote_args(
@@ -807,7 +803,7 @@ class TestProjectionFusion:
         """Regression test for #68780: fusing two Projects keeps an
         upstream-only scheduling_strategy / label_selector."""
         ds = (
-            ray.data.range(10)
+            ray.data.from_items([{"id": 1}])
             .with_column("a", col("id") + 1, **{key: value})
             .with_column("b", col("id") + 2)
         )
