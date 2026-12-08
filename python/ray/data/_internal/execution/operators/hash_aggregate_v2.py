@@ -351,10 +351,10 @@ def _key_and_target_columns(
 
 def _partial_state_columns(specs: List[ArrowAggSpec]) -> List[Tuple[str, ...]]:
     """Each agg's partial-state column names, ``__agg{i}_{component}``."""
-    comps: List[Tuple[str, ...]] = []
-    for i, spec in enumerate(specs):
-        comps.append(tuple(f"__agg{i}_{c}" for c in spec.components))
-    return comps
+    return [
+        tuple(f"__agg{i}_{c}" for c in spec.components)
+        for i, spec in enumerate(specs)
+    ]
 
 
 def _partial_state_specs(
