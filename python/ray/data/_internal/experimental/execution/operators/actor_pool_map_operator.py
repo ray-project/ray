@@ -1098,8 +1098,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         self._dequeue_bundle_for_dispatch(bundle)
         self.actor_pool.on_task_submitted(actor, input_bundle=bundle)
-        # _submit_data_task below assigns this task index, then increments.
-        task_index = self._next_data_task_idx
+        # _submit_data_task below assigns this task index: a rerun's own, else the
+        # next one.
+        task_index = (
+            bundle.rerun_stamp.task_index
+            if bundle.rerun_stamp is not None
+            else self._next_data_task_idx
+        )
 
         ctx = self._create_task_context(actor, bundle)
         gen = self._submit_to_actor(actor, bundle, ctx)
@@ -1117,7 +1122,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             task_done_callback=functools.partial(
                 self._on_task_done, actor_to_return=actor
             ),
-            actor_id=actor._actor_id.hex(),
         )
         data_task = self._data_tasks[task_index]
         ray_task_id = data_task.get_task_id()

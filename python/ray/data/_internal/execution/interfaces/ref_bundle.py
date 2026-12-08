@@ -44,6 +44,20 @@ class ReconstructionStamp(NamedTuple):
     reconstruction_plan_ids: FrozenSet[str]
 
 
+class RerunStamp(NamedTuple):
+    """Marks the input bundle of a task resubmitted on its own input after its
+    worker was OOM-killed. A rerun isn't lineage reconstruction: it serves no
+    plan, and it works with lineage tracking off."""
+
+    # Index of the task the rerun replaces. The rerun is submitted under it, so
+    # output file names, random seeds and the lineage task ID stay the same.
+    task_index: int
+    # How many outputs earlier attempts already queued downstream. The rerun
+    # drops its first ``num_outputs_to_skip`` outputs instead of queueing them
+    # again, so every output reaches the consumers exactly once.
+    num_outputs_to_skip: int
+
+
 @dataclass(frozen=True)
 class BlockSlice:
     """A slice of a block."""
@@ -124,6 +138,12 @@ class RefBundle:
     # Code that rebuilds a ref bundle field-by-field must also forward this attribute
     # for lineage reconstruction to keep track of the input bundle correctly.
     reconstruction_stamp: Optional[ReconstructionStamp] = None
+
+    # Set on the input bundle of a task resubmitted on its own input (see
+    # ``RerunStamp``). Like ``reconstruction_stamp``, a stamped bundle skips the
+    # consuming operator's bundler, and code that rebuilds a ref bundle
+    # field-by-field must forward it.
+    rerun_stamp: Optional[RerunStamp] = None
 
     # Object metadata (size, locations, spilling status)
     _cached_object_meta: Optional[Dict[ObjectRef, "_ObjectMetadata"]] = None
@@ -441,6 +461,7 @@ class RefBundle:
             and self.owns_blocks == other.owns_blocks
             and self.output_split_idx == other.output_split_idx
             and self.reconstruction_stamp == other.reconstruction_stamp
+            and self.rerun_stamp == other.rerun_stamp
         )
 
     def __hash__(self) -> int:
@@ -454,6 +475,7 @@ class RefBundle:
                 self.owns_blocks,
                 self.output_split_idx,
                 self.reconstruction_stamp,
+                self.rerun_stamp,
             )
         )
 

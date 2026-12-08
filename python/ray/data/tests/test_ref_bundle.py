@@ -9,6 +9,7 @@ from ray.data._internal.execution.interfaces import BlockSlice, RefBundle
 from ray.data._internal.execution.interfaces.ref_bundle import (
     BlockEntry,
     ReconstructionStamp,
+    RerunStamp,
 )
 from ray.data.block import BlockMetadata
 
@@ -489,6 +490,11 @@ def test_ref_bundle_eq_and_hash():
         ),
     )
     assert bundle != diff_bundle_5 and hash(bundle) != hash(diff_bundle_5)
+
+    diff_bundle_6 = replace(
+        bundle, rerun_stamp=RerunStamp(task_index=0, num_outputs_to_skip=1)
+    )
+    assert bundle != diff_bundle_6 and hash(bundle) != hash(diff_bundle_6)
 
     # Differing block ref
     diff_ref_bundle = replace(bundle, blocks=[BlockEntry(ref_b, meta)])

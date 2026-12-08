@@ -70,6 +70,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     estimate_total_num_of_blocks,
 )
 from ray.data._internal.execution.interfaces.ref_bundle import (
+    RerunStamp,
     _iter_sliced_blocks,
 )
 from ray.data._internal.execution.lineage_tracker import (
@@ -682,16 +683,35 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         """
         pass
 
-    @override
-    def available_task_inputs(
-        self, lineage_task_id: LineageTaskId
-    ) -> Optional[RefBundle]:
-        # A running task holds its input until it finishes.
-        for task_index, task in self._data_tasks.items():
-            if task.lineage_task_id == lineage_task_id:
-                return self._metrics._running_tasks[task_index].inputs
-        return None
+    def stamp_task_for_rerun(self, task: DataOpTask) -> RefBundle:
+        """Get a running task's input, stamped to resubmit the task on it.
 
+        Call this before aborting the task: aborting drops its input.
+
+        Args:
+            task: The running task whose own worker was OOM-killed.
+
+        Returns:
+            The task's input, stamped with the task's index and the number of
+            outputs earlier attempts already queued.
+        """
+        task_info = self._metrics._running_tasks[task.task_index()]
+        previous = task_info.inputs.rerun_stamp
+        # Outputs reach the output callback in index order, and each one is either
+        # skipped or queued. So this attempt's output count is how many outputs are
+        # downstream, unless it failed before passing an earlier attempt's count.
+        return replace(
+            task_info.inputs,
+            rerun_stamp=RerunStamp(
+                task_index=task.task_index(),
+                num_outputs_to_skip=max(
+                    previous.num_outputs_to_skip if previous is not None else 0,
+                    task_info.num_outputs,
+                ),
+            ),
+        )
+
+    @override
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
         self._output_queue.add(bundle, **self._output_add_kwargs(task_index))
         self._metrics.on_output_queued(bundle)
@@ -710,11 +730,15 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         names, random seeds and ``monotonically_increasing_id`` derive from this
         index, so a re-run overwrites and reproduces the original rather than
         writing a second file or drawing different values. The operator's own
-        bookkeeping keeps using the fresh ``_next_data_task_idx``.
+        bookkeeping keeps using the fresh ``_next_data_task_idx``, except for a
+        rerun, which is submitted under the index of the task it replaces.
         """
         stamp = inputs.reconstruction_stamp if inputs is not None else None
         if stamp is not None:
             return self._task_index_of(stamp.lineage_task_id)
+        rerun_stamp = inputs.rerun_stamp if inputs is not None else None
+        if rerun_stamp is not None:
+            return rerun_stamp.task_index
         return self._next_data_task_idx
 
     def _submit_data_task(
@@ -726,7 +750,6 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             Callable[[RefBundle, int, Optional[Exception]], None]
         ] = None,
         task_resource_request: Optional[Dict[str, float]] = None,
-        actor_id: Optional[str] = None,
     ):
         """Submit a new data-handling task."""
         # TODO(hchen):
@@ -734,8 +757,14 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         # 2. This method should only take a block-processing function as input,
         #    instead of a streaming generator. The logic of submitting ray tasks
         #    can also be capsulated in the base class.
-        task_index = self._next_data_task_idx
-        self._next_data_task_idx += 1
+        # A rerun is submitted under the index of the task it replaces, which was
+        # aborted and released that index (see ``RerunStamp``).
+        rerun_stamp = inputs.rerun_stamp
+        if rerun_stamp is not None:
+            task_index = rerun_stamp.task_index
+        else:
+            task_index = self._next_data_task_idx
+            self._next_data_task_idx += 1
 
         # Resolve this attempt's lineage identity up front so the callbacks below
         # can close over it. Both stay None when this operator has no lineage
@@ -747,6 +776,11 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
         # The last output this reconstruction task withholds for its child reconstruction tasks. Read
         # once at submission.
         last_withheld_output_index: Optional[int] = None
+        # A rerun drops the outputs earlier attempts already queued (see
+        # ``RerunStamp``), with or without a lineage tracker.
+        num_outputs_to_skip = (
+            rerun_stamp.num_outputs_to_skip if rerun_stamp is not None else 0
+        )
         if lineage_tracker is not None:
             (
                 lineage_task_id,
@@ -763,11 +797,13 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                 last_withheld_output_index = self._last_withheld_output_index(
                     lineage_task_id, reconstruction_plan_ids
                 )
-            else:
+            elif rerun_stamp is None:
                 lineage_tracker.register_task_submission(lineage_task_id, dependencies)
                 # A fresh seed task retains its input, so reconstruction can resubmit it.
                 if self._is_seed_operator():
                     lineage_tracker.register_seed_input(lineage_task_id, inputs)
+            # A rerun continues the attempt it replaces: that attempt was aborted
+            # without ending in the tracker, so the rerun registers nothing here.
 
         # This task's next output_index. A per-task closure local, so it is scoped
         # exactly right and resets naturally on a re-execution.
@@ -783,6 +819,11 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             output_index = next_output_index
             next_output_index += 1
             self._metrics.on_task_output_generated(task_index, output)
+
+            if output_index < num_outputs_to_skip:
+                # An earlier attempt already queued this output, so queueing it
+                # again would duplicate its rows.
+                return
 
             if lineage_tracker is not None:
                 if sorted_reconstruction_plan_ids:
@@ -939,7 +980,6 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
             operator_name=self.name,
             lineage_task_id=lineage_task_id,
             reconstruction_plan_ids=reconstruction_plan_ids,
-            actor_id=actor_id,
         )
         self._metrics.on_task_submitted(
             task_index, inputs, task_id=data_task.get_task_id()

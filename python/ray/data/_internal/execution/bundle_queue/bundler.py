@@ -288,7 +288,8 @@ class RebundleQueue(BaseBundleQueue):
         #
         # Merging, slicing or holding the refbundle back would run the child reconstruction task against the wrong blocks.
         # So we enqueue it as a ready bundle immediately.
-        if bundle.reconstruction_stamp is not None:
+        # A rerun's input is likewise the exact input of the task it re-runs.
+        if bundle.reconstruction_stamp is not None or bundle.rerun_stamp is not None:
             self._on_enqueue_bundle(bundle)
             self._ready_bundles.append(bundle)
             self._consumed_bundles_list.append([bundle])
