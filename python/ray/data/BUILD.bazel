@@ -2041,6 +2041,20 @@ py_test(
 )
 
 py_test(
+    name = "test_eager_aggregation",
+    size = "medium",
+    srcs = ["tests/test_eager_aggregation.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_top_n_rewrite",
     size = "medium",
     srcs = ["tests/test_top_n_rewrite.py"],
