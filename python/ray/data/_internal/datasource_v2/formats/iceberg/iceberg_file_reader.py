@@ -8,14 +8,18 @@ time, so deletes, schema evolution and partition backfill stay PyIceberg's job:
                  -> pickle check -> cast to the projected schema -> block
 
 The reader yields a block per record batch and stops once the pushed limit is
-reached. Columns read only for the row filter are then dropped. One file per
-call bounds memory but re-reads a delete file shared by several data files once
-per file; ``IcebergConfig.read_file_tasks_sequentially = False`` trades the
-other way, passing the whole unit in one call as V1 does.
+reached. Filter parts PyArrow's statistics could get wrong (see
+``iceberg_filter_pushdown``) are applied after ``ArrowScan``, with Ray's own
+evaluator, and the columns read only for them are then dropped.
+
+One file per call bounds memory but re-reads a delete file shared by several
+data files once per file; ``IcebergConfig.read_file_tasks_sequentially =
+False`` trades the other way, passing the whole unit in one call as V1 does.
 
 A read of no columns (``count()``) opens no file whose ``record_count`` is
-exact (no delete files, and an ``AlwaysTrue`` residual): those files become one
-block of that many null rows, and only the other files are read.
+exact (no delete files, an ``AlwaysTrue`` residual, and no after-read
+filter): those files become one block of that many null rows, and only the
+other files are read.
 """
 
 from __future__ import annotations
@@ -24,7 +28,10 @@ from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 
-from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
+from ray.data._internal.arrow_block import (
+    _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
+    ArrowBlockAccessor,
+)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
     scan_tasks_from_manifest,
 )
@@ -39,6 +46,8 @@ if TYPE_CHECKING:
     from pyiceberg.io.pyarrow import ArrowScan
     from pyiceberg.schema import Schema
     from pyiceberg.table.metadata import TableMetadata
+
+    from ray.data.expressions import Expr
 
 
 @DeveloperAPI
@@ -62,6 +71,7 @@ class IcebergFileReader(Reader[FileManifest]):
         case_sensitive: bool = True,
         limit: Optional[int] = None,
         drop_all_columns: bool = False,
+        after_read_filter: Optional["Expr"] = None,
         output_columns: Optional[List[str]] = None,
     ):
         self._table_metadata = table_metadata
@@ -72,6 +82,8 @@ class IcebergFileReader(Reader[FileManifest]):
         self._limit = limit
         # Zero columns were asked for; see ``IcebergScanner.create_reader``.
         self._drop_all_columns = drop_all_columns
+        # Applied by Ray after ``ArrowScan``; see ``iceberg_filter_pushdown``.
+        self._after_read_filter = after_read_filter
         # The columns to keep after reading, ``None`` for all of them.
         self._output_columns = output_columns
 
@@ -96,24 +108,42 @@ class IcebergFileReader(Reader[FileManifest]):
             self._projected_schema, include_field_ids=False
         )
 
-        limit = self._limit
+        rows_yielded = 0
         if self._drop_all_columns:
             input_split, exact_rows = self._without_exact_counts(input_split)
-            if limit is not None:
-                exact_rows = min(exact_rows, limit)
-                limit -= exact_rows
+            if self._limit is not None:
+                exact_rows = min(exact_rows, self._limit)
             if exact_rows:
                 yield _null_rows(exact_rows)
+                rows_yielded = exact_rows
+        # ``ArrowScan`` doesn't count the after-read filter, so it gets no limit
+        # then; this loop stops instead.
+        limit = (
+            None
+            if self._limit is None or self._after_read_filter is not None
+            else self._limit - rows_yielded
+        )
         for record_batch in self._record_batches(input_split, limit=limit):
+            if self._limit is not None and rows_yielded >= self._limit:
+                return
             table = pa.Table.from_batches([record_batch])
             # Before the cast, which fails opaquely on a pickled column.
             raise_on_pickle_object_columns(table)
             table = table.cast(target_schema)
-            if self._output_columns is not None:
-                table = table.select(self._output_columns)
+            table = self._apply_after_read_filter(table)
+            if self._limit is not None:
+                table = table.slice(0, self._limit - rows_yielded)
+            rows_yielded += table.num_rows
             if self._drop_all_columns:
                 table = _null_rows(table.num_rows)
             yield table
+
+    def _apply_after_read_filter(self, table: pa.Table) -> pa.Table:
+        if self._after_read_filter is not None:
+            table = ArrowBlockAccessor(table).filter(self._after_read_filter)
+        if self._output_columns is not None:
+            table = table.select(self._output_columns)
+        return table
 
     def _record_batches(
         self, input_split: FileManifest, *, limit: Optional[int]
@@ -144,11 +174,15 @@ class IcebergFileReader(Reader[FileManifest]):
         many rows those hold.
 
         A file's count is exact when it has no delete files and its residual is
-        ``AlwaysTrue``, under a filter ``_residuals_match_arrow`` accepts.
+        ``AlwaysTrue``, under a filter ``_residuals_match_arrow`` accepts. Not
+        under an after-read filter: its residual was planned with ``| is_nan``,
+        so it can keep rows Ray drops.
         """
         from pyiceberg.expressions import AlwaysTrue
 
-        trusted = _residuals_match_arrow(self._row_filter)
+        trusted = self._after_read_filter is None and _residuals_match_arrow(
+            self._row_filter
+        )
         tasks = list(scan_tasks_from_manifest(manifest=manifest))
         exact = [
             trusted and isinstance(task.residual, AlwaysTrue) and not task.delete_files

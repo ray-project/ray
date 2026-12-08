@@ -73,6 +73,7 @@ from ray.data.tests.conftest import noop_counter
 from ray.data.tests.util import run_op_tasks_sync
 from ray.exceptions import GetTimeoutError
 from ray.tests.conftest import *  # noqa: F401, F403
+from ray.util.annotations import RayDeprecationWarning
 
 
 def _keys_per_block(ds, columns):
@@ -471,10 +472,11 @@ def test_repartition_with_sort_produces_sorted_partitions(
             assert ids == sorted(ids)
 
 
-def test_sort_reduce_uses_higher_multiplier(ray_start_regular_shared_2_cpus, use_disk):
+def test_reduce_peak_memory_multipliers(ray_start_regular_shared_2_cpus, use_disk):
     """Sorted reduces request 3x their input (sort_by materializes a sorted
     copy on top of the concatenated shards); plain concat reduces keep the
-    2x default. ``isinstance`` doubles as the flag routing check."""
+    2x default; join reduces request 4x. ``isinstance`` doubles as the flag
+    routing check."""
     reduce_cls = DiskHashShuffleReduceOp if use_disk else ShuffleReduceOp
 
     sorted_dag = get_execution_plan(
@@ -494,6 +496,14 @@ def test_sort_reduce_uses_higher_multiplier(ray_start_regular_shared_2_cpus, use
     )[0].dag
     assert isinstance(plain_dag, reduce_cls)
     assert plain_dag._peak_memory_multiplier == SHUFFLE_PEAK_MEMORY_MULTIPLIER
+
+    join_dag = get_execution_plan(
+        ray.data.range(10)
+        .join(ray.data.range(10), "inner", 2, on=("id",))
+        ._logical_plan
+    )[0].dag
+    assert isinstance(join_dag, reduce_cls)
+    assert join_dag._peak_memory_multiplier == 4
 
 
 def test_get_shard_batch_no_timeout(ray_start_regular_shared_2_cpus):
@@ -747,7 +757,7 @@ def test_disk_shuffle_write_fn_caps_polars_threads_in_task(monkeypatch):
 
     def _fake_write(blocks, **kwargs):
         seen.append(os.environ.get("POLARS_MAX_THREADS"))
-        return {"path": "unused"}
+        return {"num_rows": np.zeros(1), "decoded_bytes": np.zeros(1)}
 
     ctx = TaskContext(task_idx=0, op_name="writer")
     with patch(
@@ -765,6 +775,35 @@ def test_disk_shuffle_write_fn_caps_polars_threads_in_task(monkeypatch):
     monkeypatch.delenv("POLARS_MAX_THREADS", raising=False)
     cap_polars_threads()
     assert os.environ["POLARS_MAX_THREADS"] == "1"
+
+
+def test_disk_shuffle_map_reports_shuffled_rows_and_bytes(
+    ray_start_regular_shared_2_cpus, data_context_shuffle_v2
+):
+    """The writer yields a one-row handle per task; its stats and progress row
+    count must describe the shuffled data instead (DATA-3860)."""
+    DataContext.get_current().use_disk_based_hash_shuffle = True
+    ds = (
+        ray.data.range(1000, override_num_blocks=4)
+        .repartition(3, keys=["id"])
+        .materialize()
+    )
+
+    stats = ds._raw_stats()
+    while "HashShuffleMap" not in stats.base_name:
+        assert len(stats.parents) == 1, f"no HashShuffleMap above {stats.base_name}"
+        if "Regroup" in stats.base_name:
+            regroup_rows_received = stats.extra_metrics["num_row_inputs_received"]
+        (stats,) = stats.parents
+    block_stats = [bs for bss in stats.metadata.values() for bs in bss]
+    # 1000 int64 ids, no nulls: 8 decoded bytes per row.
+    assert (
+        sum(bs.num_rows for bs in block_stats),
+        sum(bs.size_bytes for bs in block_stats),
+        stats.extra_metrics["row_outputs_taken"],
+        stats.extra_metrics["rows_task_outputs_generated"],
+        regroup_rows_received,
+    ) == (1000, 8000, 1000, 1000, 1000)
 
 
 def test_disk_regroup_folds_handles_into_node_file_sizes(
@@ -973,8 +1012,12 @@ def test_disk_flag_off_keeps_object_store_path(
         DiskShuffleWriteFn,
         "__init__",
         side_effect=AssertionError("disk-shuffle stage built with flag=False"),
-    ):
-        assert ray.data.range(200).repartition(4, keys=["id"]).count() == 200
+    ), pytest.warns(RayDeprecationWarning, match="object store"):
+        # Planning the object-store path warns that it is deprecated, even
+        # when the flag came from the environment and nothing assigned it.
+        # ``count()`` alone answers from metadata without planning the shuffle.
+        ds = ray.data.range(200).repartition(4, keys=["id"]).materialize()
+    assert ds.count() == 200
 
 
 def test_disk_regroup_emits_one_bundle_per_partition(
@@ -1029,9 +1072,10 @@ def test_disk_regroup_emits_one_bundle_per_partition(
 
 def test_disk_regroup_op_owns_file_servers(ray_start_regular_shared_2_cpus):
     """The regroup op, not the writer task, creates the per-node
-    ``ShuffleFileServer``: none exists after the writer ran, exactly one
-    (this node) exists once the regroup ingests the first handle, and it is
-    gone after the reduce op shuts down."""
+    ``ShuffleFileServer``: none exists after the writer ran or while the
+    handles are only buffered, exactly one (this node) exists once the
+    regroup folds them in ``all_inputs_done``, and it is gone after the
+    reduce op shuts down."""
     from ray._common.test_utils import wait_for_condition
     from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
         _SHUFFLE_FILE_SERVER_NAMESPACE,
@@ -1077,13 +1121,65 @@ def test_disk_regroup_op_owns_file_servers(ray_start_regular_shared_2_cpus):
 
     for bundle in handle_bundles:
         regroup_op.add_input(bundle, 0)
+    # Buffered, not folded: still no server.
+    assert not _server_registered()
+    assert regroup_op._file_servers == {}
+
+    regroup_op.all_inputs_done()
     assert list(regroup_op._file_servers) == [key]
     assert _server_registered()
 
-    regroup_op.all_inputs_done()
     reduce_op.shutdown(Timer(), force=True)
     assert regroup_op._file_servers == {}
     wait_for_condition(lambda: not _server_registered())
+
+
+def test_disk_regroup_op_folds_handles_in_all_inputs_done(
+    ray_start_regular_shared_2_cpus,
+):
+    """``add_input`` only buffers the handle bundles (no ``ray.get``, no
+    tallies); ``all_inputs_done`` fetches them in one ``ray.get`` and folds
+    them."""
+    ctx = DataContext.get_current()
+    writer = plan_disk_hash_shuffle_map(
+        InputDataBuffer(ctx, []), ctx, num_partitions=2, partition_fn=lambda t: {}
+    )
+    reduce_op = plan_disk_hash_shuffle_reduce(
+        writer, ctx, num_partitions=2, reduce_fn=lambda *args: []
+    )
+    regroup_op = reduce_op.input_dependencies[0]
+    writer.start(ExecutionOptions(), noop_counter())
+    regroup_op.start(ExecutionOptions(), noop_counter())
+
+    shuffle_id = f"shuffle-{uuid.uuid4().hex[:8]}"
+    try:
+        with patch("ray.get", wraps=ray.get) as get:
+            for map_id, rows, nbytes in ((0, [5, 0], [50, 0]), (1, [2, 3], [20, 30])):
+                regroup_op.add_input(
+                    _handle_bundle(
+                        {
+                            "shuffle_id": shuffle_id,
+                            "map_id": map_id,
+                            "num_rows": np.array(rows),
+                            "decoded_bytes": np.array(nbytes),
+                        }
+                    ),
+                    0,
+                )
+            # Buffered: nothing fetched or tallied yet.
+            assert get.call_count == 0
+            assert regroup_op.partition_bytes_by_input[0].tolist() == [0, 0]
+            assert regroup_op.metrics.obj_store_mem_internal_inqueue_blocks == 2
+
+            regroup_op.all_inputs_done()
+        assert get.call_count == 1
+        assert len(get.call_args.args[0]) == 2
+        assert regroup_op.metrics.obj_store_mem_internal_inqueue_blocks == 0
+        assert regroup_op.partition_bytes_by_input[0].tolist() == [70, 30]
+        assert regroup_op.num_output_rows_total() == 10
+        assert [b.num_rows() for b in regroup_op._output_queue] == [7, 3]
+    finally:
+        regroup_op.teardown()
 
 
 def test_disk_shuffle_leaves_no_file_server_actors(

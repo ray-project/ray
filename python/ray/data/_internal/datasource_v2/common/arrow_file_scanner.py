@@ -120,10 +120,15 @@ class ArrowFileScanner(
         Returns:
             A pair ``(scanner, residual)`` where ``scanner`` has accepted
             conjuncts merged into its PyArrow filter. ``residual`` contains
-            conjuncts requiring synthesized columns, or ``None`` if all
-            conjuncts were accepted.
+            conjuncts requiring synthesized columns or using arithmetic the
+            schema can't type, or ``None`` if all conjuncts were accepted.
         """
-        split = _split_predicate_by_columns(predicate, self._synthesized_column_names())
+        # The reader types the pushed arithmetic with this schema.
+        split = _split_predicate_by_columns(
+            predicate=predicate,
+            partition_columns=self._synthesized_column_names(),
+            schema=self.schema,
+        )
         residual = combine_predicates(
             split.partition_predicate, split.residual_predicate
         )

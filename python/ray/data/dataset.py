@@ -2347,11 +2347,13 @@ class Dataset:
         .. tip::
 
             Repartitioning with ``keys`` or ``shuffle=True`` shuffles the whole dataset.
-            Under ``ShuffleStrategy.SHUFFLE_V2``, if the dataset is much larger than
-            the cluster's aggregate object-store memory, enable
-            :ref:`disk-based shuffle <disk-based-shuffle>` by
-            setting ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Under ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
             >>> import ray
@@ -3717,11 +3719,14 @@ class Dataset:
 
         .. tip::
 
-            Joins hash-shuffle both input datasets by key. If the inputs are
-            much larger than the cluster's aggregate object-store memory,
-            enable :ref:`disk-based shuffle <disk-based-shuffle>` by setting
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Joins hash-shuffle both input datasets by key. Under
+            ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Args:
             ds: Other dataset to join against
@@ -3905,11 +3910,14 @@ class Dataset:
 
         .. tip::
 
-            Grouping hash-shuffles the dataset by key. If the dataset is much
-            larger than the cluster's aggregate object-store memory, enable
-            :ref:`disk-based shuffle <disk-based-shuffle>` by setting
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Grouping hash-shuffles the dataset by key. Under
+            ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
 
@@ -6288,8 +6296,12 @@ class Dataset:
             >>> db_dir.cleanup()
 
         Arguments:
-            sql: An ``INSERT INTO`` statement that specifies the table to write to. The
-                number of parameters must match the number of columns in the table.
+            sql: An ``INSERT INTO`` statement with one parameter per column, in the
+                dataset's known column order. Ray binds each block by column name
+                in that order. If the column order is unknown before execution,
+                all nonempty blocks must have the same column order. Use
+                :meth:`Dataset.select_columns` to set it explicitly. A mismatch
+                across write tasks is reported after those tasks may have committed.
             connection_factory: A function that takes no arguments and returns a
                 Python DB API2
                 `Connection object <https://peps.python.org/pep-0249/#connection-objects>`_.
@@ -6300,7 +6312,12 @@ class Dataset:
                 total number of tasks run. By default, concurrency is dynamically
                 decided based on the available resources.
         """  # noqa: E501
-        datasink = SQLDatasink(sql=sql, connection_factory=connection_factory)
+        datasink = SQLDatasink(
+            sql=sql,
+            connection_factory=connection_factory,
+            # Fetching a missing schema would run part of the dataset an extra time.
+            column_names=self.columns(fetch_if_missing=False),
+        )
         self.write_datasink(
             datasink,
             ray_remote_args=ray_remote_args,
@@ -8643,13 +8660,14 @@ class Dataset:
 
         record_operators_usage(self._logical_plan.dag)
 
+        # Enforce ordering for plans that require it (Zip, Sort). Do this before
+        # planning: planners read it, e.g. ListFiles sorts nested listings.
+        if preserve_order or self._logical_plan.require_preserve_order():
+            executor._options.preserve_order = True
+
         physical_plan, callbacks = get_execution_plan(self._logical_plan)
         dag = physical_plan.dag
         stats = self._initial_stats()
-
-        # Enforce ordering for plans that require it (Zip, Sort).
-        if preserve_order or self._logical_plan.require_preserve_order():
-            executor._options.preserve_order = True
 
         return executor.execute(dag, initial_stats=stats, callbacks=callbacks)
 
