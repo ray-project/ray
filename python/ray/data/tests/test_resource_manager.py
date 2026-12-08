@@ -602,9 +602,7 @@ class TestResourceManager:
         """Lineage reconstruction reopens a finished op to re-run the tasks behind a
         lost block. The reopened op must not take back a share of the reservation,
         or every op that still has work gets a smaller budget."""
-        resource_manager, topo, (first, second, third) = _build_reservation_allocator(
-            3
-        )
+        resource_manager, topo, (first, second, third) = _build_reservation_allocator(3)
         allocator = resource_manager.op_resource_allocator
         assert allocator._get_eligible_ops() == [first, second, third]
 
@@ -618,29 +616,80 @@ class TestResourceManager:
         assert allocator._get_eligible_ops() == [second, third]
 
     @pytest.mark.parametrize(
-        "active_tasks, third_usage, all_reopened, expected",
+        "active_tasks, third_usage, all_reopened, output_bytes, expected",
         [
-            pytest.param(0, ExecutionResources(cpu=8), False, True, id="idle_op_always_admitted"),
-            pytest.param(1, ExecutionResources(), False, True, id="shared_resources_free"),
+            pytest.param(
+                0,
+                ExecutionResources(cpu=8),
+                False,
+                None,
+                True,
+                id="idle_op_always_admitted",
+            ),
+            pytest.param(
+                1, ExecutionResources(), False, None, True, id="shared_resources_free"
+            ),
             # `third` spills 4 CPUs past its reservation and uses up the shared
             # resources. `second` keeps its 2 reserved CPUs idle, but those stay its own.
             pytest.param(
                 1,
                 ExecutionResources(cpu=6),
                 False,
+                None,
                 False,
                 id="shared_used_up_idle_reservation_not_taken",
             ),
             # Actors on a dead node still count, so GPU usage can exceed the limit.
             # The task needs no GPU, so that doesn't block it.
-            pytest.param(1, ExecutionResources(gpu=3), False, True, id="unneeded_gpu_overused"),
+            pytest.param(
+                1,
+                ExecutionResources(gpu=3),
+                False,
+                None,
+                True,
+                id="unneeded_gpu_overused",
+            ),
             # Every op still running is reopened, so nothing is reserved and the whole
             # limit not used by reconstruction is available.
-            pytest.param(1, ExecutionResources(cpu=6), True, True, id="no_op_left_eligible"),
+            pytest.param(
+                1, ExecutionResources(cpu=6), True, None, True, id="no_op_left_eligible"
+            ),
+            # 500 bytes of object store memory are shared. A task's outputs have to
+            # fit in them, as they do in an op's budget on the normal path.
+            pytest.param(
+                1,
+                ExecutionResources(),
+                False,
+                500,
+                True,
+                id="outputs_fit_shared_object_store",
+            ),
+            pytest.param(
+                1,
+                ExecutionResources(),
+                False,
+                501,
+                False,
+                id="outputs_exceed_shared_object_store",
+            ),
+            pytest.param(
+                0,
+                ExecutionResources(),
+                False,
+                501,
+                True,
+                id="idle_op_admitted_despite_outputs",
+            ),
         ],
     )
     def test_reopened_op_admits_reconstruction_tasks_against_unused_shared_resources(
-        self, restore_data_context, active_tasks, third_usage, all_reopened, expected
+        self,
+        restore_data_context,
+        active_tasks,
+        third_usage,
+        all_reopened,
+        output_bytes,
+        expected,
     ):
         """A reopened op has no reservation. Each reconstruction task has to fit in
         the shared resources no op is using, never in another op's reservation."""
@@ -661,11 +710,53 @@ class TestResourceManager:
         resource_manager.get_mem_op_internal = MagicMock(return_value=0)
         resource_manager.get_mem_op_outputs = MagicMock(return_value=0)
         # 8 CPUs: with `second` and `third` eligible, each reserves 2 and 4 are shared.
+        # Each reserves 250 of the 1000 bytes of object store memory, so 500 are shared.
         allocator.update_budgets(
             limits=ExecutionResources(cpu=8, gpu=2, object_store_memory=1000)
         )
 
-        assert allocator.can_submit_new_task(first) == expected
+        with patch.object(
+            type(first.metrics),
+            "obj_store_mem_max_pending_output_per_task",
+            new_callable=PropertyMock,
+            return_value=output_bytes,
+        ):
+            assert allocator.can_submit_new_task(first) == expected
+
+    @pytest.mark.parametrize(
+        "third_usage, expected_cpu",
+        [
+            # 4 shared CPUs, 1 used by the reopened op's own task.
+            pytest.param(ExecutionResources(), 3, id="shared_resources_free"),
+            pytest.param(ExecutionResources(cpu=6), 0, id="shared_used_up"),
+        ],
+    )
+    def test_reopened_op_budget_is_unused_shared_resources(
+        self, restore_data_context, third_usage, expected_cpu
+    ):
+        """A reopened actor pool op's tasks need no new resources, so the actor
+        autoscaler is what bounds it. It sizes the pool from the op's budget, so a
+        reopened op's budget must be the shared resources no op is using."""
+        resource_manager, topo, (first, second, third) = _build_reservation_allocator(
+            3, ray_remote_args={"num_cpus": 1}
+        )
+        allocator = resource_manager.op_resource_allocator
+        first.mark_execution_finished()
+        allocator._get_eligible_ops()
+        _clear_downstream_completion_state(topo, first)
+
+        usage = {first: ExecutionResources(cpu=1), third: third_usage}
+        resource_manager.get_op_usage = MagicMock(
+            side_effect=lambda op, **_: usage.get(op, ExecutionResources.zero())
+        )
+        resource_manager.get_mem_op_internal = MagicMock(return_value=0)
+        resource_manager.get_mem_op_outputs = MagicMock(return_value=0)
+        # 8 CPUs: with `second` and `third` eligible, each reserves 2 and 4 are shared.
+        allocator.update_budgets(
+            limits=ExecutionResources(cpu=8, gpu=2, object_store_memory=1000)
+        )
+
+        assert allocator.get_budget(first).cpu == expected_cpu
 
     def test_get_completed_ops_usage(self, restore_data_context):
         """Test that _get_completed_ops_usage returns total usage of completed ops."""

@@ -438,6 +438,11 @@ class ResourceManager:
 
     def is_op_eligible(self, op: PhysicalOperator) -> bool:
         """Whether the op is eligible for memory reservation."""
+        # NOTE: An op reopened by lineage reconstruction is eligible here, but
+        #       `OpResourceAllocator` keeps it out of the reservation. Its usage is
+        #       taken out of the shared resources in `update_budgets`. Counting it
+        #       as ineligible here too would also add its usage to the completed ops
+        #       usage, through `_get_downstream_ineligible_ops`, and count it twice.
         return (
             not op.throttling_disabled()
             # As long as the op has finished execution, even if there are still
@@ -579,6 +584,9 @@ class OpResourceAllocator(ABC):
         # can reopen a finished op to re-run the tasks behind a lost block. That
         # work doesn't need a share of the reservation.
         self._finished_ops: Set[PhysicalOperator] = set()
+        # Finished ops that lineage reconstruction reopened. Rebuilt by
+        # `_get_eligible_ops`, so the per-op checks are a set lookup.
+        self._reopened_ops: Set[PhysicalOperator] = set()
 
     @abstractmethod
     def update_budgets(
@@ -633,6 +641,7 @@ class OpResourceAllocator(ABC):
         first_pending_materializing_op_idx = _get_first_pending_materializing_op(
             self._topology
         )
+        self._reopened_ops.clear()
         return [
             op
             for idx, op in enumerate(self._topology)
@@ -655,7 +664,13 @@ class OpResourceAllocator(ABC):
         # non-taken outputs, we don't need to allocate resources for it.
         if op.has_execution_finished():
             self._finished_ops.add(op)
-        return not op.throttling_disabled() and op not in self._finished_ops
+            return False
+        if op.throttling_disabled():
+            return False
+        if op in self._finished_ops:
+            self._reopened_ops.add(op)
+            return False
+        return True
 
 
 class ReservationOpResourceAllocator(OpResourceAllocator):
@@ -834,28 +849,38 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
                 " The job may hang forever unless the cluster scales up."
             )
 
-    def _is_reopened(self, op: PhysicalOperator) -> bool:
-        """Whether lineage reconstruction reopened the op after it finished."""
-        return (
-            op in self._finished_ops
-            and not op.has_execution_finished()
-            and not op.throttling_disabled()
-        )
-
     def _can_submit_reconstruction_task(self, op: PhysicalOperator) -> bool:
         """Whether a reopened op can submit its next reconstruction task.
 
-        A reopened op has no reservation and no budget. Each task is admitted
-        against the shared resources that no op is using, so reconstruction never
-        takes another op's reservation, even an idle one. Object store memory isn't
-        checked, since it can be oversubscribed. With no task running, one task is
-        always admitted, so a busy cluster can't stall reconstruction.
+        A reopened op has no reservation. Each task is admitted against the shared
+        resources that no op is using, so reconstruction never takes another op's
+        reservation, even an idle one. The unused shared object store memory also has
+        to fit the task's expected outputs, as it does for the op's budget on the
+        normal path. With no task running, one task is always admitted, so a busy
+        cluster can't stall reconstruction.
+
+        An actor pool op's tasks need no new CPU or GPU, so only the object store
+        check limits them. Its actors are bounded by `get_budget`, which the actor
+        autoscaler uses to cap scaling up.
         """
         if op.num_active_tasks() == 0:
             return True
-        return op.incremental_resource_usage().satisfies_limit(
-            self._reconstruction_budget, ignore_object_store_memory=True
+        budget = self._reconstruction_budget
+        if not op.incremental_resource_usage().satisfies_limit(
+            budget, ignore_object_store_memory=True
+        ):
+            return False
+        return self._can_fit_task_outputs(op, budget)
+
+    def _can_fit_task_outputs(
+        self, op: PhysicalOperator, budget: ExecutionResources
+    ) -> bool:
+        """Whether the budget's object store memory fits the op's next task outputs."""
+        # The estimate is None until the op's first output, so admit the task then.
+        expected_output_bytes = (
+            op.metrics.obj_store_mem_max_pending_output_per_task or 0
         )
+        return budget.object_store_memory >= expected_output_bytes
 
     def can_submit_new_task(self, op: PhysicalOperator) -> bool:
         """Return whether the given operator can submit a new task based on budget.
@@ -865,7 +890,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         allowed one task, so it drains what it holds instead of upstream being
         relaxed to push more into an already-full store.
         """
-        if self._is_reopened(op):
+        if op in self._reopened_ops:
             return self._can_submit_reconstruction_task(op)
 
         budget = self.get_budget(op)
@@ -876,11 +901,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         if not op.incremental_resource_usage().satisfies_limit(budget):
             return False
 
-        # The estimate is None until the op's first output, so admit the task then.
-        expected_output_bytes = (
-            op.metrics.obj_store_mem_max_pending_output_per_task or 0
-        )
-        if budget.object_store_memory >= expected_output_bytes:
+        if self._can_fit_task_outputs(op, budget):
             return True
 
         # Object-store budget can't hold another task's outputs.
@@ -908,6 +929,10 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         )
 
     def get_budget(self, op: PhysicalOperator) -> Optional[ExecutionResources]:
+        # A reopened op has no budget of its own. It gets the shared resources no op
+        # is using, so the actor autoscaler can't scale its pool up past them.
+        if op in self._reopened_ops:
+            return self._reconstruction_budget
         return self._op_budgets.get(op)
 
     def get_output_budget(self, op: PhysicalOperator) -> Optional[int]:
@@ -1028,12 +1053,13 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
         self._op_budgets.clear()
         eligible_ops = self._get_eligible_ops()
-        reopened_usage = ExecutionResources.zero()
-        for op in self._topology:
-            if self._is_reopened(op):
-                reopened_usage = reopened_usage.add(
-                    self._resource_manager.get_op_usage(op)
-                )
+        # `_get_eligible_ops` above rebuilt `_reopened_ops`. Throttling-disabled ops
+        # right downstream of a reopened op, e.g. a limit, are counted with it, as
+        # they are for eligible ops.
+        reopened_usage = ExecutionResources.combine_sum(
+            self._resource_manager.get_op_usage(op, include_ineligible_downstream=True)
+            for op in self._reopened_ops
+        )
         if len(eligible_ops) == 0:
             # Nothing is reserved, so every resource the reopened ops aren't using
             # is shared. Usage can exceed the limits, e.g., actors on a dead node
@@ -1084,6 +1110,11 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         remaining_shared = remaining_shared.max(ExecutionResources.zero())
         # What's left of the shared resources after every op's usage. Reconstruction
         # tasks are admitted against this only, never against a reservation.
+        #
+        # NOTE: The loop below also hands these resources out to the eligible ops, so
+        #       reconstruction competes with them for the shared resources. That can
+        #       oversubscribe by at most the unused shared resources, while every
+        #       op's reservation stays its own.
         self._reconstruction_budget = remaining_shared
 
         # Throttled ops don't participate in the object-store shared reservation,
