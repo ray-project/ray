@@ -45,9 +45,11 @@ from ray._common.network_utils import (
 )
 from ray._common.utils import load_class
 from ray._private.authentication.http_token_authentication import (
+    format_authentication_http_error,
     get_auth_headers_if_auth_enabled,
 )
 from ray.autoscaler._private.spark.node_provider import HEAD_NODE_ID, HEAD_NODE_TYPE
+from ray.exceptions import AuthenticationError
 from ray.util.annotations import DeveloperAPI, PublicAPI
 
 _logger = logging.getLogger("ray.util.spark")
@@ -1659,6 +1661,11 @@ def _start_ray_worker_nodes(
                     "spark_job_group_id": spark_job_group_id,
                 },
             )
+            auth_error = format_authentication_http_error(
+                response.status_code, response.reason
+            )
+            if auth_error:
+                raise AuthenticationError(auth_error)
             if not response.json()["available"]:
                 # The case happens when a Ray node is down unexpected
                 # caused by spark worker node down and spark tries to

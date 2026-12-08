@@ -196,9 +196,10 @@ class SparkNodeProvider(NodeProvider):
                 }
             )
 
+            headers = get_auth_headers_if_auth_enabled({})
             try:
                 response = requests.post(
-                    headers=get_auth_headers_if_auth_enabled({}),
+                    headers=headers,
                     url=self.spark_job_server_url + "/create_node",
                     json={
                         "spark_job_group_id": self._gen_spark_job_group_id(node_id),
