@@ -89,6 +89,14 @@ class _RecordingResourceBank(ResourceBankBase):
         # Free object store per node, for escape-hatch grants; reservations
         # come out of it.
         self.free_bytes_by_node: Dict[str, float] = {}
+        # Consumed outputs Core hasn't freed yet, per actor.
+        self.data_released_bytes_by_actor: Dict[str, int] = {}
+
+    @override
+    def held_output_bytes(self, *, actor_id: str) -> int:
+        return self.live_object_store(
+            actor_id=actor_id
+        ).num_pulled_output_bytes + self.data_released_bytes_by_actor.get(actor_id, 0)
 
     @override
     def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
@@ -912,6 +920,33 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool._release_running_actor(lender)
         pool.release_output_headroom(borrower_id)
         assert self._cap(pool, borrower) == default
+
+    def test_peer_whose_budget_is_held_lends_nothing(self):
+        """A peer whose cap is filled by consumed outputs Core hasn't freed has
+        no budget to lend, even with nothing pulled. Lending it would raise the
+        borrower's cap without any memory behind it, so two such peers could
+        trade it back and forth with neither able to pull; the grant goes
+        unbacked instead."""
+        pool = self._create_pool()
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        lender = self._add_ready_actor(pool, node_id="node1")
+        default = self._cap(pool, borrower)
+        bank.data_released_bytes_by_actor[pool.get_actor_logical_id(lender)] = int(
+            default
+        )
+
+        pool.grant_output_headroom(
+            pool.get_actor_logical_id(borrower),
+            reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+            num_bytes=300,
+            num_outputs=1,
+        )
+
+        assert [self._cap(pool, borrower), self._cap(pool, lender)] == [
+            default + 300,
+            default,
+        ]
 
     def test_withheld_grant_waits_for_peers_before_oversubscribing(self):
         """A withheld-output grant waits while a neighbour's budget is busy
