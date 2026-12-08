@@ -62,13 +62,13 @@ from ray.serve._private.grpc_util import (
 )
 from ray.serve._private.http_util import (
     MessageQueue,
-    _matches_session_id_header,
     configure_http_middlewares,
     convert_object_to_asgi_messages,
     get_http_response_status,
     parse_disconnect_disabled_header,
     parse_request_timeout_header,
     receive_http_body,
+    select_session_id,
     send_http_response_on_exception,
     start_asgi_http_server,
 )
@@ -1201,12 +1201,15 @@ class HTTPProxy(GenericProxy):
                 multiplexed_model_id = value.decode()
                 handle = handle.options(multiplexed_model_id=multiplexed_model_id)
                 request_context_info["multiplexed_model_id"] = multiplexed_model_id
-            elif _matches_session_id_header(key.decode()):
-                session_id = value.decode()
-                handle = handle.options(session_id=session_id)
-                request_context_info["session_id"] = session_id
             if key.decode() == SERVE_HTTP_REQUEST_ID_HEADER:
                 request_context_info["request_id"] = value.decode()
+        session_id = select_session_id(
+            (key.decode(), value) for key, value in proxy_request.headers
+        )
+        if session_id is not None:
+            session_id = session_id.decode()
+            handle = handle.options(session_id=session_id)
+            request_context_info["session_id"] = session_id
         ray.serve.context._serve_request_context.set(
             ray.serve.context._RequestContext(**request_context_info)  # type: ignore[arg-type]
         )

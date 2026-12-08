@@ -93,6 +93,7 @@ from ray.serve._private.constants import (
     SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER,
     SERVE_ROUTER_APPLICATION_ORIGINAL_METHOD_HEADER,
     SERVE_SESSION_ID,
+    SERVE_SESSION_ID_HEADERS,
 )
 from ray.serve._private.haproxy_templates import (
     HAPROXY_CONFIG_TEMPLATE,
@@ -248,6 +249,12 @@ def _lua_str(value: str) -> str:
         for b in value.encode()
     )
     return f'"{escaped}"'
+
+
+def _format_session_headers_lua() -> str:
+    """Lua list of the configured session-id header names, lowercased."""
+    names = ", ".join(_lua_str(name.lower()) for name in SERVE_SESSION_ID_HEADERS)
+    return "{" + names + "}"
 
 
 def _format_router_application_pools_lua(
@@ -1387,6 +1394,7 @@ class HAProxyApi(ProxyApi):
             TIMEOUT_S=RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S,
             FORWARD_BODY=str(RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY).lower(),
             SESSION_HEADER=SERVE_SESSION_ID.lower(),
+            SESSION_HEADERS=_format_session_headers_lua(),
             REQUEST_PATH_HEADER=SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
             ROUTERS=_format_routers_lua(routers),
             ROUTER_SOCKET=_lua_str(self.cfg.ingress_router_socket_path),
@@ -1421,6 +1429,7 @@ class HAProxyApi(ProxyApi):
             ORIGINAL_METHOD_HEADER=SERVE_ROUTER_APPLICATION_ORIGINAL_METHOD_HEADER,
             REQUEST_PATH_HEADER=SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
             SESSION_HEADER=SERVE_SESSION_ID.lower(),
+            SESSION_HEADERS=_format_session_headers_lua(),
             ROUTERS=routers_lua,
             APPS=_format_router_target_apps_lua(backends),
         )
