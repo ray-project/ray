@@ -49,6 +49,7 @@ from ray.data._internal.logical.operators import (
     Limit,
     ListFiles,
     Mix,
+    PartialAggregate,
     Project,
     Read,
     ReadFiles,
@@ -70,6 +71,7 @@ from ray.data._internal.planner.plan_all_to_all_op import (
     LEGACY_HASH_SHUFFLE_PATH,
     _select_shuffle_v2_op_classes,
     plan_all_to_all_op,
+    plan_partial_aggregate_op,
     warn_shuffle_v1_deprecated,
 )
 from ray.data._internal.planner.plan_download_op import plan_download_op
@@ -356,6 +358,7 @@ class Planner:
         Limit: plan_limit_op,
         Count: plan_count_op,
         Project: plan_project_op,
+        PartialAggregate: plan_partial_aggregate_op,
         StreamingRepartition: plan_streaming_repartition_op,
         ShuffleBatches: plan_shuffle_batches_op,
         Join: plan_join_op,
