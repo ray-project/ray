@@ -31,6 +31,34 @@ def check_local_resources(cpu: float = 0.0, memory: Union[str, int, float] = 0):
         SandboxCgroupManager().check(config.cpu, memory_bytes)
 
 
+def refuse_unsafe_checkpoint_dir(path: str) -> str:
+    """Return the real path of a directory to delete as a checkpoint, or raise.
+
+    ``/``, the home directory and the working directory are refused, whatever
+    they hold. Nothing else is checked.
+
+    Args:
+        path: The directory.
+
+    Returns:
+        The directory's real path.
+
+    Raises:
+        SandboxError: ``path`` is one of the refused directories.
+    """
+    from ray.experimental.sandbox.exceptions import SandboxError
+
+    real = os.path.realpath(path)
+    refused = {
+        os.path.realpath(os.sep),
+        os.path.realpath(os.path.expanduser("~")),
+        os.path.realpath(os.getcwd()),
+    }
+    if real in refused:
+        raise SandboxError(f"Refusing to delete '{path}' as a checkpoint")
+    return real
+
+
 def validate_checkpoint_dir(path: str) -> str:
     """Return the real path of a checkpoint directory, or raise.
 
@@ -52,14 +80,7 @@ def validate_checkpoint_dir(path: str) -> str:
     )
     from ray.experimental.sandbox.exceptions import SandboxError
 
-    real = os.path.realpath(path)
-    refused = {
-        os.path.realpath(os.sep),
-        os.path.realpath(os.path.expanduser("~")),
-        os.path.realpath(os.getcwd()),
-    }
-    if real in refused:
-        raise SandboxError(f"Refusing to delete '{path}' as a checkpoint")
+    real = refuse_unsafe_checkpoint_dir(path)
     manifest, _ = load_checkpoint_manifest(real)
     if not isinstance(manifest, dict) or not {"version", "sandbox_id"} <= set(manifest):
         raise SandboxError(f"'{path}' is not a checkpoint directory")

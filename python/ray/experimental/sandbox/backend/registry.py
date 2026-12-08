@@ -113,7 +113,7 @@ def resolve_backend_factory(name: Optional[str] = None) -> Callable[..., Any]:
         A callable that builds the backend.
     """
     if name is None:
-        name = os.environ.get(RAY_SANDBOX_BACKEND_ENV, "") or DEFAULT_BACKEND
+        name = os.environ.get(RAY_SANDBOX_BACKEND_ENV, "").strip() or DEFAULT_BACKEND
     name = name.strip()
     if ":" in name:
         return load_import_path(name)
@@ -131,6 +131,22 @@ def resolve_backend_factory(name: Optional[str] = None) -> Callable[..., Any]:
             "'module:Class' import path"
         )
     return factory
+
+
+def is_backend_name(name: str) -> bool:
+    """Whether ``name`` names a backend: registered, or an entry point.
+
+    Args:
+        name: A backend name, any case.
+
+    Returns:
+        True if :func:`resolve_backend_factory` would find it by name.
+    """
+    key = name.strip().lower()
+    with _lock:
+        if key in _factories:
+            return True
+    return _load_entry_point(key) is not None
 
 
 def needs_image_manager(factory: Callable[..., Any]) -> bool:
@@ -155,8 +171,11 @@ def checkpoint_handle_info(checkpoint: str) -> Optional[Dict[str, Any]]:
     scheme, sep, _ = str(checkpoint).partition("://")
     if not sep:
         return None
+    key = scheme.lower()
     with _lock:
-        factory = _factories.get(scheme.lower())
+        factory = _factories.get(key)
+    if factory is None:
+        factory = _load_entry_point(key)
     info = getattr(factory, "checkpoint_handle_info", None)
     return info(str(checkpoint)) if info is not None else None
 

@@ -262,5 +262,29 @@ def test_unknown_backend(monkeypatch):
         SandboxRuntime()
 
 
+def test_whitespace_env_var_means_the_default(monkeypatch):
+    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "   ")
+    assert registry.resolve_backend_factory() is registry._factories["gvisor"]
+
+
+def test_entry_point_backend_handles(monkeypatch):
+    from ray.experimental.sandbox.runtime import _checkpoint_format
+
+    def factory(image_manager=None):
+        return FakeBackend(image_manager)
+
+    factory.checkpoint_handle_info = lambda h: {"remote": True, "handle": h}
+    monkeypatch.setattr(registry, "_entry_point_cache", {"epx": factory})
+    info = registry.checkpoint_handle_info("EPX://ns/ep-1")
+    assert info == {"remote": True, "handle": "EPX://ns/ep-1"}
+    assert _checkpoint_format("epx://ns/ep-1") == "epx"
+
+    class GVisorLike(FakeBackend):
+        checkpoint_format = "gvisor"
+
+    with pytest.raises(SandboxError, match="taken by the epx"):
+        SandboxRuntime(backend=GVisorLike()).restore("epx://ns/ep-1")
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))

@@ -19,6 +19,14 @@ found", what the router answers), and a missing file with NotFound. With
 ``SUBSTRATE_FAKE_NO_GOLDEN`` set, a fork of an environment that never woke
 fails with FailedPrecondition ("holds no external snapshot"), as on a
 template without a ready golden snapshot.
+
+The server lists ``fork_environment`` and ``egress_policy`` in its features
+(``SUBSTRATE_FAKE_FEATURES``, comma-separated, replaces them), and
+``create`` records the egress policy it gets. ``SUBSTRATE_FAKE_IMAGE_WORKDIR``
+is the image's WORKDIR: the guest's working directory, against which it
+resolves relative file paths and runs a command without ``cwd``.
+``SUBSTRATE_FAKE_STUCK_STREAM`` keeps a command's output stream open past its
+timeout, and ``kill`` is logged.
 """
 
 import asyncio
@@ -26,6 +34,7 @@ import json
 import os
 import shutil
 import threading
+import time
 from types import SimpleNamespace
 
 RUNNING, SUSPENDED = 2, 4
@@ -37,6 +46,13 @@ class NotFoundError(Exception):
 
 class FailedPreconditionError(Exception):
     """Named like ate_env_rl.FailedPreconditionError."""
+
+
+class EgressPolicy:
+    """Like ate_env_rl.EgressPolicy; no rules denies all egress."""
+
+    def __init__(self, rules=()):
+        self.rules = tuple(rules)
 
 
 class RpcError(Exception):
@@ -55,9 +71,19 @@ def _write_json(path, data):
 class FakeProcess:
     """A process started by FakeEnv.start_process, like ate_env_rl.Process."""
 
-    def __init__(self, proc, timeout):
+    def __init__(self, proc, timeout, client=None, env_id=None):
         self._proc = proc
         self._timeout = timeout
+        self._client = client
+        self._env_id = env_id
+
+    async def kill(self):
+        if self._client is not None:
+            self._client._log("kill", id=self._env_id, pid=self._proc.pid)
+        try:
+            self._proc.kill()
+        except ProcessLookupError:
+            pass
 
     async def output(self, *, follow=False):
         assert follow, "the backend follows the output to the end"
@@ -76,7 +102,10 @@ class FakeProcess:
             asyncio.ensure_future(pump("stderr", self._proc.stderr)),
         ]
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._timeout if self._timeout else None
+        # SUBSTRATE_FAKE_STUCK_STREAM: the stream outlives the timeout, as
+        # when a descendant that left the session holds it open.
+        stuck = os.environ.get("SUBSTRATE_FAKE_STUCK_STREAM")
+        deadline = loop.time() + self._timeout if self._timeout and not stuck else None
         timed_out, open_streams = False, 2
         try:
             while open_streams:
@@ -129,11 +158,16 @@ class FakeEnv:
             )
         return os.path.join(self._client._dir(self.atespace, self.id), "fs")
 
+    def _host(self, fs, path):
+        """The host path of a guest path; relative ones are the guest's."""
+        workdir = os.environ.get("SUBSTRATE_FAKE_IMAGE_WORKDIR", "/")
+        return os.path.join(fs, os.path.join(workdir, path).lstrip("/"))
+
     async def start_process(self, command, *, cwd="", env=None, timeout=None):
         self._client._log("start_process", id=self.id, argv=list(command))
         fs = self._fs()
         argv = [str(a).replace("/tmp/", f"{fs}/tmp/") for a in command]
-        host_cwd = os.path.join(fs, cwd.lstrip("/")) if cwd else fs
+        host_cwd = self._host(fs, cwd or ".")
         if not os.path.isdir(host_cwd):
             raise RpcError(f"chdir {cwd}: no such file or directory", "UNKNOWN")
         try:
@@ -147,17 +181,18 @@ class FakeEnv:
             )
         except (FileNotFoundError, PermissionError) as err:
             raise RpcError(f"fork/exec {argv[0]}: {err.strerror.lower()}", "UNKNOWN")
-        return FakeProcess(proc, timeout)
+        return FakeProcess(proc, timeout, self._client, self.id)
 
     async def read_file_bytes(self, path):
         try:
-            with open(os.path.join(self._fs(), path.lstrip("/")), "rb") as f:
+            with open(self._host(self._fs(), path), "rb") as f:
                 return f.read()
         except FileNotFoundError:
             raise NotFoundError(f'file "{path}" not found') from None
 
     async def write_file(self, path, data, *, mode=0o644, seek_offset=0):
-        host = os.path.join(self._fs(), path.lstrip("/"))
+        self._client._log("write_file", id=self.id, path=path, offset=seek_offset)
+        host = self._host(self._fs(), path)
         os.makedirs(os.path.dirname(host), exist_ok=True)
         with open(host, "r+b" if seek_offset and os.path.exists(host) else "wb") as f:
             f.seek(seek_offset)
@@ -217,12 +252,23 @@ class FakeClient:
 
     async def server_info(self):
         self._log("server_info")
-        no_fork = os.environ.get("SUBSTRATE_FAKE_NO_FORK_FEATURE")
-        features = () if no_fork else ("fork_environment",)
+        features = os.environ.get(
+            "SUBSTRATE_FAKE_FEATURES", "fork_environment,egress_policy"
+        )
+        features = tuple(f for f in features.split(",") if f)
+        if os.environ.get("SUBSTRATE_FAKE_NO_FORK_FEATURE"):
+            features = tuple(f for f in features if f != "fork_environment")
         return SimpleNamespace(server="fake", version="0", features=features)
 
     async def create(
-        self, env_id, *, atespace, template_name, rootfs_image, worker_selector
+        self,
+        env_id,
+        *,
+        atespace,
+        template_name,
+        rootfs_image,
+        worker_selector,
+        egress_policy=None,
     ):
         self._log(
             "create",
@@ -230,21 +276,37 @@ class FakeClient:
             template=template_name,
             image=rootfs_image,
             selector=dict(worker_selector or {}),
+            egress=None if egress_policy is None else list(egress_policy.rules),
         )
         if "@sha256:" not in rootfs_image:
             raise RpcError("image is not pinned by digest", "INVALID_ARGUMENT")
         d = self._dir(atespace, env_id)
 
-        async def _make():
-            delay = float(os.environ.get("SUBSTRATE_FAKE_CREATE_LATENCY_S", "0"))
-            if delay:
-                await asyncio.sleep(delay)
+        def _make():
             os.makedirs(os.path.join(d, "fs", "tmp"))
             # Born suspended, with no snapshot of its own until it first wakes.
             _write_json(os.path.join(d, "meta.json"), {"status": SUSPENDED})
 
-        # As on Substrate, a create the client gives up on still finishes.
-        await asyncio.shield(asyncio.ensure_future(_make()))
+        delay = float(os.environ.get("SUBSTRATE_FAKE_CREATE_LATENCY_S", "0"))
+        if not delay:
+            _make()
+            return self.env(env_id, atespace=atespace)
+        # As on Substrate, a create the client gives up on still finishes,
+        # also once the client's process has stopped its event loop: on a
+        # thread of the "server".
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+
+        def _later():
+            time.sleep(delay)
+            _make()
+            try:
+                loop.call_soon_threadsafe(lambda: done.done() or done.set_result(None))
+            except RuntimeError:  # the loop is closed
+                pass
+
+        threading.Thread(target=_later, daemon=True).start()
+        await asyncio.shield(done)
         return self.env(env_id, atespace=atespace)
 
     async def get(self, env_id, *, atespace):

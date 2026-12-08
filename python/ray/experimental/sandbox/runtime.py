@@ -13,8 +13,8 @@ from ray.experimental.sandbox.backend.base import (
     check_local_resources,
 )
 from ray.experimental.sandbox.backend.registry import (
+    is_backend_name,
     needs_image_manager,
-    registered_backends,
     resolve_backend_factory,
 )
 from ray.experimental.sandbox.config import (
@@ -34,7 +34,7 @@ def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
     """
     if "://" in checkpoint_path:
         scheme = checkpoint_path.split("://", 1)[0].lower()
-        return scheme if scheme in registered_backends() else None
+        return scheme if is_backend_name(scheme) else None
     try:
         with open(
             os.path.join(checkpoint_path, "manifest.json"), encoding="utf-8"
@@ -544,13 +544,13 @@ class SandboxRuntime:
             timeout_seconds=timeout_seconds,
             **kwargs,
         )
+        # A backend can hand back an id this runtime already tracks (one that
+        # resumes the checkpointed sandbox in place): its old timer must not
+        # delete the restored sandbox, whatever ttl_seconds is now.
+        old = self._ttl_timers.pop(instance_id, None)
+        if old is not None:
+            old.cancel()
         if ttl_seconds is not None and ttl_seconds > 0:
-            # A backend can hand back an id this runtime already tracks (one
-            # that resumes the checkpointed sandbox in place): its old timer
-            # must not delete the restored sandbox.
-            old = self._ttl_timers.pop(instance_id, None)
-            if old is not None:
-                old.cancel()
             timer = threading.Timer(ttl_seconds, self._expire, args=(instance_id,))
             timer.daemon = True
             self._ttl_timers[instance_id] = timer

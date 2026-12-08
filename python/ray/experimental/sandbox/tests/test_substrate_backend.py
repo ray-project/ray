@@ -593,7 +593,7 @@ def test_concurrent_copies_from_threads_all_succeed(
 
 
 def test_aborted_until_the_deadline_is_a_clear_error(fake, tmp_path, monkeypatch):
-    monkeypatch.setattr(sb, "_GRACE_S", 1.0)
+    monkeypatch.setattr(sb, "_GRACE_S", 5.0)
     rt = SandboxRuntime()
     sid, ck = _checkpointed(rt, tmp_path)
     op = Path(fake.root) / "ate-env" / f"{sid}.op"
@@ -606,9 +606,8 @@ def test_aborted_until_the_deadline_is_a_clear_error(fake, tmp_path, monkeypatch
     with pytest.raises(SandboxError, match="stayed busy") as err:
         rt.restore(ck, timeout_seconds=1.0)
     assert "serialized" in str(err.value)
-    # The 2 s budget, less the last attempt's minimum of 1 s and its jittered
-    # pause (up to 1.2 s): at least a few attempts, well within the budget.
-    assert time.monotonic() - t0 < 5
+    # Retried for the 1 s timeout, not the timeout plus grace.
+    assert time.monotonic() - t0 < 2.5
     assert len(fake.ops("fork_aborted")) > 2
     op.unlink()
     assert fake.live() == {sid, copy}
@@ -766,8 +765,10 @@ def test_fork_timeout_deletes_the_late_copy(fake, tmp_path, monkeypatch):
         rt.restore(ck, timeout_seconds=0.3)  # the client gives up mid-fork
     (fork,) = fake.ops("fork")
     # The server still makes the copy; the backend deletes it once it exists.
+    # (The fake's fork runs on the client's loop, so it may stop with the
+    # call: wait for the delete as well.)
+    _wait_for(lambda: set(fork["ids"]) & {o["id"] for o in fake.ops("delete")}, 15)
     _wait_for(lambda: fake.live() == {sid}, timeout=15)
-    assert set(fork["ids"]) & {o["id"] for o in fake.ops("delete")}
     assert rt.restore(ck) not in fork["ids"]
 
 
@@ -859,21 +860,49 @@ def test_copy_resumed_in_place_during_its_fork_is_deleted(fake, tmp_path, monkey
     _wait_for(lambda: fake.live() == {sid})
 
 
-def test_copy_during_resume_and_recheckpoint_of_the_same_env_is_deleted(
+def test_copy_during_resume_and_replacement_is_redone(fake, tmp_path, monkeypatch):
+    # While a copy forks the checkpointed sid, sid is resumed in place and
+    # changed, and another sandbox is checkpointed at the path: the copy may
+    # hold sid's later state, so the new checkpoint is copied instead.
+    monkeypatch.setenv("SUBSTRATE_FAKE_LATENCY_S", "1.0")
+    rt = SandboxRuntime()
+    sid, ck = _checkpointed(rt, tmp_path)
+    out = []
+    t = threading.Thread(target=lambda: out.append(rt.restore(ck, timeout_seconds=10)))
+    t.start()
+    time.sleep(0.3)  # the copy is forking sid
+    assert rt.restore(ck, resume_in_place=True) == sid
+    rt.write_file(sid, "/tmp/step", "MUTATED")
+    other = rt.create(image=IMAGE)
+    rt.checkpoint(other, checkpoint_path=str(ck), leave_running=False)
+    t.join(30)
+    (copy,) = out
+    (fork,) = [f for f in fake.ops("fork") if copy in f["ids"]]
+    assert fork["id"] == other  # copied from the new checkpoint
+    with pytest.raises(SandboxError):
+        rt.read_file(copy, "/tmp/step")
+
+
+def test_copy_during_resume_and_recheckpoint_of_the_same_env_is_redone(
     fake, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("SUBSTRATE_FAKE_LATENCY_S", "1.0")
     rt = SandboxRuntime()
     sid, ck = _checkpointed(rt, tmp_path)
-    errors = []
-    t = threading.Thread(target=lambda: _catch(errors, rt.restore, ck))
+    out = []
+    t = threading.Thread(target=lambda: out.append(rt.restore(ck, timeout_seconds=10)))
     t.start()
     time.sleep(0.3)  # the copy is forking
     assert rt.restore(ck, resume_in_place=True) == sid  # a step...
+    rt.write_file(sid, "/tmp/step", "1")
     rt.checkpoint(sid, checkpoint_path=str(ck), leave_running=False)  # ...done
     t.join(30)
-    assert len(errors) == 1 and "checkpointed again" in str(errors[0])
-    _wait_for(lambda: fake.live() == {sid})
+    # The copy that may have caught the step midway is deleted, and the new
+    # checkpoint copied instead.
+    (copy,) = out
+    assert len(fake.ops("fork")) == 2
+    assert rt.read_file(copy, "/tmp/step") == b"1"
+    _wait_for(lambda: fake.live() == {sid, copy})
     assert rt.restore(ck, resume_in_place=True) == sid  # the new one is intact
 
 
@@ -1159,7 +1188,7 @@ def test_workdir_parity(fake):
     rt.write_file(sid, "app.txt", "12345")
     rt.write_file(sid, "app.txt", "ABC", append=True)
     assert rt.read_file(sid, "app.txt") == b"12345ABC"
-    mkdirs = [o for o in fake.ops("start_process") if o["argv"][0] == "mkdir"]
+    mkdirs = [o for o in fake.ops("start_process") if "mkdir -p" in " ".join(o["argv"])]
     assert len(mkdirs) == 1  # one extra call, on the first command only
 
 
@@ -1225,6 +1254,448 @@ def test_resume_of_a_checkpointed_sandbox_raises(fake, tmp_path):
     sid, ck = _checkpointed(rt, tmp_path)
     with pytest.raises(SandboxNotFoundError, match="belongs to its checkpoint"):
         rt.resume(sid)
+
+
+# --- review round 3 ---
+
+
+_REAL_GRPC_FORK = """
+import os, subprocess, sys, textwrap, time
+SERVER = textwrap.dedent('''
+    import grpc
+    from concurrent import futures
+    from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc
+
+    class Servicer(env_pb2_grpc.EnvironmentServiceServicer):
+        def GetServerInfo(self, request, context):
+            return env_pb2.GetServerInfoResponse(server="t", version="0")
+
+    server = grpc.server(futures.ThreadPoolExecutor(2))
+    env_pb2_grpc.add_EnvironmentServiceServicer_to_server(Servicer(), server)
+    print(server.add_insecure_port("127.0.0.1:0"), flush=True)
+    server.start()
+    server.wait_for_termination()
+''')
+server = subprocess.Popen([sys.executable, "-c", SERVER], stdout=subprocess.PIPE)
+try:
+    port = int(server.stdout.readline())
+    from ray.experimental.sandbox.backend import substrate as sb
+    settings = sb.SubstrateSettings(endpoint=f"127.0.0.1:{port}")
+    backend = sb.SubstrateSandboxBackend(settings=settings)
+    backend.server_info()  # a real grpc.aio call: the channel is in use
+    pid = os.fork()
+    if pid == 0:
+        try:
+            backend.server_info()
+            os._exit(3)
+        except sb.SandboxError as e:
+            os._exit(0 if "os.fork()" in str(e) else 4)
+        except BaseException:
+            os._exit(5)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            print("child", os.waitstatus_to_exitcode(status), flush=True)
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        print("child hung", flush=True)
+finally:
+    server.kill()
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_os_fork_after_a_real_grpc_call_fails_fast_in_the_child():
+    # The real SDK and a real grpc.aio channel (the fake has none): the child
+    # must not destroy the inherited channel, which crashes or hangs it.
+    pytest.importorskip("ate_env_rl._gen.ateenv.v1alpha.env_pb2_grpc")
+    for _ in range(3):  # the crash was intermittent
+        out = subprocess.run(
+            [sys.executable, "-c", _REAL_GRPC_FORK],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert "child 0" in out.stdout, (out.stdout, out.stderr[-3000:])
+
+
+def test_relative_paths_without_workdir_resolve_against_root(fake, monkeypatch):
+    # The guest resolves relative paths against the image's WORKDIR, and
+    # commands without a workdir run in /: an append must not truncate.
+    # (The fake runs commands on the host, so the append's size probe can't
+    # see /rel.txt here; the paths sent show the resolution.)
+    monkeypatch.setenv("SUBSTRATE_FAKE_IMAGE_WORKDIR", "/tmp/app")
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    rt.write_file(sid, "rel.txt", "12345")
+    assert rt.read_file(sid, "/rel.txt") == b"12345"
+    assert rt.read_file(sid, "rel.txt") == b"12345"
+    with pytest.raises(SandboxError):
+        rt.read_file(sid, "/tmp/app/rel.txt")  # not the image's WORKDIR
+    assert [o["path"] for o in fake.ops("write_file")] == ["/rel.txt"]
+
+
+def test_append_follows_symlinks_and_ignores_the_sandbox_path(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE, env={"PATH": "/nonexistent"})
+    rt.write_file(sid, "/tmp/data", "0123456789ABCDEFGHIJ")
+    rt.exec(sid, ["/bin/ln", "-s", "/tmp/data", "/tmp/link"])
+    rt.write_file(sid, "/tmp/link", "XYZ", append=True)
+    assert rt.read_file(sid, "/tmp/data") == b"0123456789ABCDEFGHIJXYZ"
+    rt.write_file(sid, "/tmp/new", "a", append=True)  # missing: empty
+    assert rt.read_file(sid, "/tmp/new") == b"a"
+
+
+def test_append_fails_rather_than_truncate(fake, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    rt.write_file(sid, "/tmp/data", "keep")
+    monkeypatch.setattr(sb, "_SYSTEM_PATH", "/nonexistent")  # no stat
+    with pytest.raises(SandboxError, match="size to append at"):
+        rt.write_file(sid, "/tmp/data", "x", append=True)
+    assert rt.read_file(sid, "/tmp/data") == b"keep"
+
+
+def test_checkpoint_files_are_private(fake, tmp_path):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE, env={"SECRET": "s"})
+    ck = tmp_path / "ck"
+    rt.checkpoint(sid, checkpoint_path=str(ck), leave_running=True)
+    mode = lambda p: os.stat(p).st_mode & 0o777  # noqa: E731
+    assert mode(ck) == 0o700 and mode(ck / "state") == 0o700
+    assert mode(ck / "manifest.json") == 0o600
+    assert mode(ck / sb.LOCK_FILE) == 0o600
+
+
+def test_delete_removes_the_state_before_the_manifest(fake, tmp_path, monkeypatch):
+    rt = SandboxRuntime()
+    sid, ck = _checkpointed(rt, tmp_path)
+    rmtree, seen = sb.shutil.rmtree, []
+
+    def spy(path, *args, **kwargs):
+        if os.path.basename(path) == "state":
+            manifest = os.path.join(os.path.dirname(path), "manifest.json")
+            seen.append(os.path.exists(manifest))
+        return rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(sb.shutil, "rmtree", spy)
+    rt.delete_checkpoint(ck)
+    assert seen == [True]  # never a state directory without its manifest
+    assert not os.path.exists(str(ck))
+
+
+def test_creating_lock_recreates_a_removed_checkpoint_dir(fake, tmp_path):
+    path = tmp_path / "gone" / sb.LOCK_FILE  # its directory was rmdir'ed
+    with sb._FileLock(str(path), 5.0, create=True) as lock:
+        assert lock.read_state() is None
+    assert path.exists()
+
+
+def test_checkpoint_creates_state_only_under_the_lock(fake, tmp_path, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    ck = tmp_path / "ck"
+    write_json, seen = sb._write_json, []
+
+    def spy(path, data):
+        seen.append(os.path.exists(ck / "state"))
+        return write_json(path, data)
+
+    monkeypatch.setattr(sb, "_write_json", spy)
+    makedirs, calls = os.makedirs, []
+
+    def flaky(path, *args, **kwargs):  # an NFS negative dentry, once
+        calls.append(path)
+        if path == str(ck) and len(calls) == 1:
+            raise FileNotFoundError(2, "stale", path)
+        return makedirs(path, *args, **kwargs)
+
+    monkeypatch.setattr(sb.os, "makedirs", flaky)
+    rt.checkpoint(sid, checkpoint_path=str(ck), leave_running=False)
+    assert seen == [False] and (ck / "state").is_dir()
+
+
+def test_delete_checkpoint_without_a_client_keeps_it(fake, tmp_path, monkeypatch):
+    rt = SandboxRuntime()
+    sid, ck = _checkpointed(rt, tmp_path)
+
+    def no_client(settings):
+        raise SandboxError("no client")
+
+    monkeypatch.setattr(sb, "_shared_client", no_client)
+    with pytest.raises(SandboxError, match="no client"):
+        rt.delete_checkpoint(ck)
+    monkeypatch.undo()
+    assert rt.restore(ck, resume_in_place=True) == sid  # not marked deleted
+
+
+def test_half_deleted_checkpoint_can_be_deleted_or_reused(fake, tmp_path):
+    rt = SandboxRuntime()
+    for reuse in (False, True):
+        sid, ck = _checkpointed(rt, tmp_path)
+        os.unlink(os.path.join(str(ck), "manifest.json"))  # a crash midway
+        if reuse:
+            other = rt.create(image=IMAGE)
+            rt.checkpoint(other, checkpoint_path=str(ck), leave_running=False)
+            assert rt.restore(ck, resume_in_place=True) == other
+            rt.delete(other)
+            _wait_for(lambda: fake.live() == set())  # the replaced one too
+        else:
+            rt.delete_checkpoint(ck)
+            assert not os.path.exists(str(ck)) and fake.live() == set()
+
+
+def test_delete_checkpoint_through_a_symlink(fake, tmp_path):
+    rt = SandboxRuntime()
+    sid, ck = _checkpointed(rt, tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(str(ck))
+    rt.delete_checkpoint(str(link))
+    assert not os.path.lexists(link) and not os.path.exists(str(ck))
+    assert fake.live() == set()
+
+
+def test_restore_applies_cpu_memory_shell_and_atespace(fake, tmp_path, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE, cpu=1.0, memory="256Mi", workdir="/tmp")
+    ck = rt.checkpoint(sid, leave_running=False)  # a handle
+    # A runtime of another atespace restores it in the checkpoint's.
+    monkeypatch.setenv("RAY_SUBSTRATE_ATESPACE", "ate-env-alt")
+    rt2 = SandboxRuntime()
+    copy = rt2.restore(ck, cpu=2.0, memory="512Mi", shell="/bin/sh")
+    cfg = rt2.backend.get_config(copy)
+    assert (cfg.cpu, cfg.memory, cfg.shell) == (2.0, "512Mi", "/bin/sh")
+    assert rt2.exec(copy, "echo hi").stdout == "hi\n"
+    assert rt2.get_status(copy) == SandboxStatus.RUNNING
+    ck2 = rt2.checkpoint(copy, leave_running=True)
+    assert sb.handle_info(str(ck2)) == {"remote": True, "cpu": 2.0, "memory": "512Mi"}
+    assert str(ck2).startswith("substrate://ate-env/")
+    assert rt2.restore(ck, resume_in_place=True) == sid
+    rt2.write_file(sid, "f", "x")
+    assert rt2.read_file(sid, "/tmp/f") == b"x"
+    for i in (copy, sid):
+        rt2.delete(i)
+    rt2.delete_checkpoint(ck2)
+    assert fake.live() == set()  # deleted where they live
+
+
+def test_create_denies_egress_when_the_server_can_be_told(fake, monkeypatch):
+    rt = SandboxRuntime()
+    rt.create(image=IMAGE)
+    rt.create(image=IMAGE)
+    assert [o["egress"] for o in fake.ops("create")] == [[], []]  # deny-all
+    assert len(fake.ops("server_info")) == 1  # asked once per client
+    # A server without the feature: no policy (the template decides).
+    sb.shutdown()
+    monkeypatch.setenv("SUBSTRATE_FAKE_FEATURES", "fork_environment")
+    SandboxRuntime().create(image=IMAGE)
+    assert fake.ops("create")[-1]["egress"] is None
+    # A server with a default policy, and an SDK that can't send one: refused.
+    sb.shutdown()
+    monkeypatch.setenv("SUBSTRATE_FAKE_FEATURES", "egress_policy,default_egress_policy")
+    monkeypatch.setattr(sb, "_egress_policy_type", lambda client: None)
+    with pytest.raises(SandboxCreationError, match="deny-all"):
+        SandboxRuntime().create(image=IMAGE)
+    assert len(fake.ops("create")) == 3
+
+
+def test_auth_token_none_sends_no_token(monkeypatch):
+    import asyncio
+
+    seen = {}
+
+    class Client:
+        def __init__(self, endpoint, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setitem(sys.modules, "ate_env_rl", SimpleNamespace(Client=Client))
+    asyncio.run(sb._make_client(sb.SubstrateSettings()))
+    # "" sends none; None would make the SDK read SUBSTRATE_ENV_AUTH_TOKEN.
+    assert seen["auth_token"] == ""
+
+
+def test_ttl_timer_is_cancelled_on_resume_in_place_without_ttl(fake, tmp_path):
+    rt1, rt2 = SandboxRuntime(), SandboxRuntime()
+    sid = rt1.create(image=IMAGE, ttl_seconds=3600)
+    ck = rt2.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+    assert sid in rt1._ttl_timers
+    assert rt1.restore(ck, resume_in_place=True) == sid
+    assert sid not in rt1._ttl_timers  # the old one must not delete it
+
+
+def test_exec_timeouts(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    starts = len(fake.ops("start_process"))
+    for t in (0, -1):
+        with pytest.raises(SandboxTimeoutError):
+            rt.exec(sid, "true", timeout=t)
+    for t in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            rt.exec(sid, "true", timeout=t)
+    assert len(fake.ops("start_process")) == starts  # none started
+    t0 = time.monotonic()
+    with pytest.raises(SandboxTimeoutError):
+        rt.exec(sid, "sleep 5", timeout=1e-7)  # not rounded down to none
+    assert time.monotonic() - t0 < 4
+
+
+def test_exec_whose_stream_outlives_its_timeout(fake, monkeypatch):
+    monkeypatch.setenv("SUBSTRATE_FAKE_STUCK_STREAM", "1")
+    monkeypatch.setattr(sb, "_EXEC_GRACE_S", 0.3)
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    t0 = time.monotonic()
+    with pytest.raises(SandboxTimeoutError):
+        rt.exec(sid, "sleep 30", timeout=0.2)
+    assert time.monotonic() - t0 < 3  # not timeout + 30 s
+    _wait_for(lambda: fake.ops("kill"))  # and the command is killed
+
+
+def test_shutdown_waits_for_background_deletes(fake, monkeypatch):
+    monkeypatch.setenv("SUBSTRATE_FAKE_CREATE_LATENCY_S", "1.0")
+    rt = SandboxRuntime()
+    with pytest.raises(SandboxCreationError, match="timed out"):
+        rt.create(image=IMAGE, timeout_seconds=0.2)
+    t0 = time.monotonic()
+    sb.shutdown(timeout=10)  # as at exit, right after the call
+    assert time.monotonic() - t0 < 5  # it retries quickly meanwhile
+    time.sleep(1.0)  # past the create, which the server finishes anyway
+    assert fake.live() == set()
+
+
+def test_shutdown_closes_the_loop_and_fails_stale_clients(fake):
+    rt = SandboxRuntime()
+    rt.create(image=IMAGE)
+    loop = sb._loop
+    client = rt.backend.client
+    sb.shutdown()
+    assert loop.is_closed()
+    with pytest.raises(SandboxError, match="shut down"):
+        rt.backend._run(client.server_info())  # not on a new loop
+    assert rt.backend.server_info().server == "fake"  # a new client works
+
+
+def test_status_of_a_checkpointed_sandbox_is_terminated(fake, tmp_path):
+    rt = SandboxRuntime()
+    sid, ck = _checkpointed(rt, tmp_path)
+    assert rt.get_status(sid) == SandboxStatus.TERMINATED
+    assert rt.backend.get_termination_reason(sid) is None
+
+
+def test_guest_error_while_deleting_is_not_found(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    fake._set_status("ate-env", sid, 8)  # DELETING
+    err = rt.backend._guest_error(
+        fake_mod.NotFoundError("being deleted"), sid, SandboxError, "w"
+    )
+    assert isinstance(err, SandboxNotFoundError)
+
+
+def test_failed_delete_keeps_the_sandbox_config(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE, workdir="/tmp", env={"A": "1"})
+    op = Path(fake.root) / "ate-env" / f"{sid}.op"
+    op.touch()  # busy: delete is ABORTED
+    with pytest.raises(SandboxError):
+        rt.delete(sid)
+    op.unlink()
+    rt.write_file(sid, "f", "x")  # still in its workdir, with its env
+    assert rt.exec(sid, "cat f; echo $A").stdout == "x1\n"
+    assert rt.backend.get_config(sid).workdir == "/tmp"
+    rt.delete(sid)
+    assert rt.backend.get_termination_reason(sid) is None
+
+
+def test_termination_reason_when_ate_env_api_is_unreachable(fake, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+
+    def unreachable(sandbox_id):
+        raise SandboxError("Substrate get: RpcError: Socket closed")
+
+    monkeypatch.setattr(rt.backend, "get_status", unreachable)
+    assert rt.backend.get_termination_reason(sid) is None
+
+
+def test_restore_validation_edge_cases(fake, tmp_path):
+    rt = SandboxRuntime()
+    sid, ck = _checkpointed(rt, tmp_path, leave_running=True)
+    for bad in ({"workdir": "rel"}, {"network": ""}, {"capabilities": 123}):
+        with pytest.raises(SandboxError):
+            rt.restore(ck, resume_in_place=True, **bad)
+    with pytest.raises(SandboxTimeoutError):
+        rt.restore(ck, timeout_seconds=0)
+    assert rt.restore(ck, resume_in_place=True)  # not used up by those
+
+
+def test_handle_parsing_and_canonical_keys(fake):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE, env={"A": "1"})
+    handle = str(rt.checkpoint(sid, leave_running=True))
+    rest, query = handle.split("?", 1)
+    blob = sb.base64.urlsafe_b64encode
+    for bad in (
+        "substrate://ate-env/rsb-x?c=!!!&g=1",
+        "substrate://ate-env/rsb-x?c=" + blob(b"[1]").decode() + "&g=1",
+        "substrate://ate-env/rsb-x?c=" + blob(b'{"env": "x"}').decode() + "&g=1",
+        "substrate://ate-env/rsb-x/extra?g=1",
+        "substrate://ate-env/rsb-x",
+    ):
+        with pytest.raises(SandboxError, match="Malformed"):
+            rt.restore(bad)
+    upper = "SUBSTRATE://" + handle[len("substrate://") :]
+    reordered = rest + "?" + "&".join(reversed(query.split("&"))) + "&dup=1"
+    assert rt.restore(upper, resume_in_place=True)
+    for spelling in (handle, reordered):
+        with pytest.raises(SandboxError, match="already resumed"):
+            rt.restore(spelling, resume_in_place=True)
+
+
+def test_missing_program_does_not_create_the_workdir(fake):
+    from ray.experimental.sandbox.exceptions import SandboxExecError
+
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE, workdir="/tmp/wd")
+    assert rt.exec(sid, "true").exit_code == 0  # made it
+    with pytest.raises(SandboxExecError, match="no such file"):
+        rt.exec(sid, ["/nonexistent-binary"])
+    # The probe found the workdir there: no mkdir, no retry of the command.
+    starts = [o["argv"] for o in fake.ops("start_process")]
+    assert starts.count(["/nonexistent-binary"]) == 1
+    bad = rt.create(image=IMAGE, workdir="/tmp/file/sub")
+    rt.write_file(bad, "/tmp/file", "x")  # a file where a directory must go
+    with pytest.raises(SandboxExecError, match="can't create the workdir"):
+        rt.exec(bad, "true")
+
+
+def test_checkpoint_path_checks(fake, tmp_path, monkeypatch):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    for path in ("substrate://ate-env/rsb-fake", "SUBSTRATE://x/y"):
+        with pytest.raises(SandboxError, match="URL"):
+            rt.checkpoint(sid, checkpoint_path=path, leave_running=False)
+    with pytest.raises(SandboxError, match="absolute"):
+        rt.checkpoint(sid, checkpoint_path="rel", leave_running=True, remote=True)
+    assert not fake.ops("suspend") and not fake.ops("fork")
+    monkeypatch.chdir(tmp_path)
+    ck = rt.checkpoint(sid, checkpoint_path="rel", leave_running=True)
+    assert str(ck) == str(tmp_path / "rel")
+    with pytest.raises(SandboxTimeoutError):
+        rt.checkpoint(sid, checkpoint_path=str(tmp_path / "x"), timeout_seconds=0)
+
+
+def test_settings_validation():
+    for bad in ("0", "-1", "nan", "inf"):
+        with pytest.raises(ValueError):
+            sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_RPC_TIMEOUT_S": bad})
+    for bad in ('{"a": null}', '{"a": {"b": 1}}', "=v", '{"": "v"}', "[1]"):
+        with pytest.raises(ValueError):
+            sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": bad})
 
 
 if __name__ == "__main__":
