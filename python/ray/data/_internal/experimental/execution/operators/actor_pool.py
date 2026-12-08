@@ -1580,9 +1580,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         unused_by_lender: Dict[ActorId, int] = {}
         for lender in lenders:
             lender_live = self.resource_bank.live_object_store(actor_id=lender.actor_id)
+            # Held, not pulled, as in the pull budget: consumed outputs Core
+            # hasn't freed still fill the store, so they can't be lent.
             unused_by_lender[lender.actor_id] = int(
                 lender.max_num_output_bytes
-                - lender_live.num_pulled_output_bytes
+                - self.resource_bank.held_output_bytes(actor_id=lender.actor_id)
                 - lender_live.num_prebuffered_output_bytes
             )
         # Draining peers lend first: their budget is leaving the node anyway,
