@@ -171,15 +171,14 @@ DEFAULT_SHUFFLE_INPUT_BATCH_BYTES = env_integer(
     "RAY_DATA_SHUFFLE_INPUT_BATCH_BYTES", 1024 * 1024 * 1024
 )
 
-# DataContext fields that only the object-store shuffle v2 path reads, with
-# their built-in defaults. Any other value warns that the knob goes away with
-# that path, whether assigned or set through the environment variable (which
-# the dataclass default then carries into ``__init__``).
-_OBJECT_STORE_SHUFFLE_KNOB_DEFAULTS = {
-    "hash_shuffle_reduce_batch_size": 16,
-    "hash_shuffle_reduce_get_timeout_s": 1800.0,
-    "shuffle_input_batch_bytes": 1024 * 1024 * 1024,
-}
+# DataContext fields that only the object-store shuffle v2 path reads.
+_OBJECT_STORE_SHUFFLE_KNOBS = frozenset(
+    {
+        "hash_shuffle_reduce_batch_size",
+        "hash_shuffle_reduce_get_timeout_s",
+        "shuffle_input_batch_bytes",
+    }
+)
 
 
 def _deduce_default_enable_disk_shuffle() -> bool:
@@ -1474,9 +1473,7 @@ class DataContext:
                 stacklevel=2,
             )
 
-        elif name in _OBJECT_STORE_SHUFFLE_KNOB_DEFAULTS and (
-            name in self.__dict__ or value != _OBJECT_STORE_SHUFFLE_KNOB_DEFAULTS[name]
-        ):
+        elif name in _OBJECT_STORE_SHUFFLE_KNOBS and name in self.__dict__:
             warnings.warn(
                 f"`DataContext.{name}` only affects the deprecated object-store "
                 "shuffle v2 path and will be removed with it in Ray "
