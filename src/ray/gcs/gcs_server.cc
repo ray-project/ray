@@ -961,8 +961,11 @@ void GcsServer::InitGcsActorManager(
     ray::observability::MetricInterface &actor_by_state_gauge,
     ray::observability::MetricInterface &gcs_actor_by_state_gauge) {
   RAY_CHECK(gcs_table_storage_ && gcs_publisher_ && observability_publisher_ &&
-            gcs_node_manager_);
+            gcs_node_manager_ && gcs_placement_group_scheduler_);
   std::unique_ptr<GcsActorSchedulerInterface> scheduler;
+  auto get_committed_bundle_node = [this](const BundleID &bundle_id) {
+    return gcs_placement_group_scheduler_->GetCommittedBundleNode(bundle_id);
+  };
   auto schedule_failure_handler =
       [this](std::shared_ptr<GcsActor> actor,
              const rpc::RequestWorkerLeaseReply::SchedulingFailureType failure_type,
@@ -983,6 +986,7 @@ void GcsServer::InitGcsActorManager(
       std::make_unique<GcsActorScheduler>(io_context_provider_.GetDefaultIOContext(),
                                           gcs_table_storage_->ActorTable(),
                                           *gcs_node_manager_,
+                                          get_committed_bundle_node,
                                           schedule_failure_handler,
                                           schedule_success_handler,
                                           raylet_client_pool_,

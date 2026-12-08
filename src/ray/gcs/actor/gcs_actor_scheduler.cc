@@ -31,6 +31,7 @@ GcsActorScheduler::GcsActorScheduler(
     instrumented_io_context &io_context,
     GcsActorTable &gcs_actor_table,
     const GcsNodeManager &gcs_node_manager,
+    GetCommittedBundleNodeCallback get_committed_bundle_node,
     GcsActorSchedulerFailureCallback schedule_failure_handler,
     GcsActorSchedulerSuccessCallback schedule_success_handler,
     rpc::RayletClientPool &raylet_client_pool,
@@ -40,13 +41,16 @@ GcsActorScheduler::GcsActorScheduler(
     : io_context_(io_context),
       gcs_actor_table_(gcs_actor_table),
       gcs_node_manager_(gcs_node_manager),
+      get_committed_bundle_node_(std::move(get_committed_bundle_node)),
       schedule_failure_handler_(std::move(schedule_failure_handler)),
       schedule_success_handler_(std::move(schedule_success_handler)),
       raylet_client_pool_(raylet_client_pool),
       worker_client_pool_(worker_client_pool),
       scheduler_placement_time_ms_histogram_(scheduler_placement_time_ms_histogram),
       clock_(clock) {
-  RAY_CHECK(schedule_failure_handler_ != nullptr && schedule_success_handler_ != nullptr);
+  RAY_CHECK(get_committed_bundle_node_ != nullptr &&
+            schedule_failure_handler_ != nullptr &&
+            schedule_success_handler_ != nullptr);
 }
 
 void GcsActorScheduler::Schedule(std::shared_ptr<GcsActor> actor) {
@@ -117,6 +121,23 @@ NodeID GcsActorScheduler::SelectForwardingNode(std::shared_ptr<GcsActor> actor) 
     const auto node_id = lease_spec.GetNodeAffinitySchedulingStrategyNodeId();
     if (gcs_node_manager_.GetAliveNode(node_id).has_value()) {
       return node_id;
+    }
+  }
+
+  // If the actor targets a specific placement group bundle, forward the lease directly to
+  // the node the bundle is committed on. Only that node has the bundle's resources, so
+  // the raylet there either grants the lease or queues it until the bundle frees up, and
+  // never needs the cluster resource view to find the bundle's node. Otherwise the lease
+  // would go to the owner's node, which usually doesn't hold the bundle and must spill
+  // it back to the bundle's node, costing an extra hop. Fall back to the default logic
+  // if the bundle isn't committed yet (e.g. the placement group is still being
+  // scheduled or rescheduled) or its node is not alive.
+  if (const auto bundle_id = lease_spec.PlacementGroupBundleId();
+      !bundle_id.first.IsNil() && bundle_id.second >= 0) {
+    if (auto bundle_node_id = get_committed_bundle_node_(bundle_id);
+        bundle_node_id.has_value() &&
+        gcs_node_manager_.GetAliveNode(*bundle_node_id).has_value()) {
+      return *bundle_node_id;
     }
   }
 
