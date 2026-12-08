@@ -532,6 +532,22 @@ class JobHead(SubprocessModule):
     # that).
     @routes.get("/api/jobs/")
     async def list_jobs(self, req: Request) -> Response:
+        # Keep the unpaginated response used by the Jobs SDK and CLI unchanged.
+        # The dashboard opts in to pagination with limit/offset.
+        paginated = "limit" in req.query or "offset" in req.query
+        if paginated:
+            try:
+                limit = int(req.query.get("limit", "10"))
+                offset = int(req.query.get("offset", "0"))
+                if not 1 <= limit <= 500 or offset < 0:
+                    raise ValueError
+            except ValueError:
+                return Response(
+                    text="limit must be an integer between 1 and 500; "
+                    "offset must be a non-negative integer",
+                    status=aiohttp.web.HTTPBadRequest.status_code,
+                )
+
         (driver_jobs, submission_job_drivers), submission_jobs = await asyncio.gather(
             get_driver_jobs(self.gcs_client), self._job_info_client.get_all_jobs()
         )
@@ -548,20 +564,42 @@ class JobHead(SubprocessModule):
             )
             for submission_id, job in submission_jobs.items()
         ]
+        jobs = [*submission_jobs, *driver_jobs.values()]
+        if paginated:
+            filters = {
+                field: req.query[field]
+                for field in ("job_id", "submission_id", "name", "status")
+                if req.query.get(field)
+            }
+            jobs = [
+                job
+                for job in jobs
+                if all(
+                    value
+                    in (
+                        (job.metadata or {}).get("job_name", "")
+                        if field == "name"
+                        else getattr(job, field) or ""
+                    )
+                    for field, value in filters.items()
+                )
+            ]
+            # Use IDs to break ties so jobs with the same start time do not
+            # move between pages when GCS returns them in a different order.
+            jobs.sort(
+                key=lambda job: (
+                    -(job.start_time or 0),
+                    job.submission_id or "",
+                    job.job_id or "",
+                )
+            )
+            total = len(jobs)
+            jobs = jobs[offset : offset + limit]
+
         redact = should_redact_runtime_env(req)
+        result = [_job_details_to_dict(job, redact) for job in jobs]
         return Response(
-            text=json.dumps(
-                [
-                    *[
-                        _job_details_to_dict(submission_job, redact)
-                        for submission_job in submission_jobs
-                    ],
-                    *[
-                        _job_details_to_dict(job_info, redact)
-                        for job_info in driver_jobs.values()
-                    ],
-                ]
-            ),
+            text=json.dumps({"jobs": result, "total": total} if paginated else result),
             content_type="application/json",
         )
 
