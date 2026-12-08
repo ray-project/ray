@@ -26,6 +26,11 @@ class LinearModule(pl.LightningModule):
 
     def training_step(self, batch):
         if not self.restored and self.fail_epoch == self.current_epoch:
+            # Wait until the previous epoch's checkpoint is committed before
+            # raising exception to avoid losing it.
+            train.get_all_reported_checkpoints(
+                consistency_mode=train.CheckpointConsistencyMode.COMMITTED
+            )
             raise RuntimeError
 
         output = self.forward(batch)
