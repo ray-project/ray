@@ -73,6 +73,7 @@ from ray.data.tests.conftest import noop_counter
 from ray.data.tests.util import run_op_tasks_sync
 from ray.exceptions import GetTimeoutError
 from ray.tests.conftest import *  # noqa: F401, F403
+from ray.util.annotations import RayDeprecationWarning
 
 
 def _keys_per_block(ds, columns):
@@ -1011,8 +1012,12 @@ def test_disk_flag_off_keeps_object_store_path(
         DiskShuffleWriteFn,
         "__init__",
         side_effect=AssertionError("disk-shuffle stage built with flag=False"),
-    ):
-        assert ray.data.range(200).repartition(4, keys=["id"]).count() == 200
+    ), pytest.warns(RayDeprecationWarning, match="object store"):
+        # Planning the object-store path warns that it is deprecated, even
+        # when the flag came from the environment and nothing assigned it.
+        # ``count()`` alone answers from metadata without planning the shuffle.
+        ds = ray.data.range(200).repartition(4, keys=["id"]).materialize()
+    assert ds.count() == 200
 
 
 def test_disk_regroup_emits_one_bundle_per_partition(

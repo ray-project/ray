@@ -86,6 +86,7 @@ from ray.data._internal.planner.sort import generate_sort_fn
 from ray.data._internal.planner.top_n import plan_top_n_op
 from ray.data._internal.random_config import get_single_integer_random_seed
 from ray.data.context import (
+    OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE,
     DataContext,
     ShuffleStrategy,
     _shuffle_v1_deprecation_message,
@@ -367,7 +368,12 @@ def _select_shuffle_v2_op_classes(
     """
     if data_context.use_disk_based_hash_shuffle:
         return plan_disk_hash_shuffle_map, plan_disk_hash_shuffle_reduce, "Disk"
+    _warn_object_store_shuffle_deprecated()
     return ShuffleMapOp, ShuffleReduceOp, ""
+
+
+def _warn_object_store_shuffle_deprecated() -> None:
+    warnings.warn(OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE, RayDeprecationWarning)
 
 
 def _plan_gpu_shuffle_repartition(
@@ -544,6 +550,7 @@ def _plan_sort_v2(
 
     # The object-store map partitions its input, so it needs the boundaries
     # first: the sampling op holds every input until they are computed.
+    _warn_object_store_shuffle_deprecated()
     map_input_op = input_physical_op
     if not sort_key.boundaries and num_partitions > 1:
         map_input_op = SortSamplingOp(
