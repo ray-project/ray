@@ -8,6 +8,7 @@ import pathlib
 import posixpath
 import sys
 import time
+from http.cookies import CookieError, SimpleCookie
 from math import floor
 from typing import List
 
@@ -63,6 +64,21 @@ if FOLLOW_SYMLINKS_ENABLED:
         "build directory."
     )
 
+# Public endpoints that don't require authentication.
+# These are served locally by Ray so the dashboard can load and authenticate.
+PUBLIC_EXACT_PATHS = {
+    "/",  # Root index.html
+    "/favicon.ico",
+    "/api/authentication_mode",
+    "/api/authenticate",  # Token authentication endpoint
+    "/api/healthz",  # General healthcheck
+    "/api/gcs_healthz",  # GCS health check
+    "/api/local_raylet_healthz",  # Raylet health check
+    "/-/healthz",  # Serve health check
+}
+PUBLIC_PATH_PREFIXES = ("/static/",)  # Static assets (JS, CSS, images)
+PROXY_IGNORED_EXACT_PATHS = PUBLIC_EXACT_PATHS | {"/usage_stats_enabled"}
+
 
 def setup_static_dir():
     build_dir = os.path.join(
@@ -84,6 +100,22 @@ def setup_static_dir():
     static_dir = os.path.join(build_dir, "static")
     routes.static("/static", static_dir, follow_symlinks=FOLLOW_SYMLINKS_ENABLED)
     return build_dir
+
+
+def _strip_cookie(cookie_header: str, cookie_name: str) -> str:
+    """Remove named cookie entries using SimpleCookie to match aiohttp parsing."""
+    cookie = SimpleCookie()
+    try:
+        cookie.load(cookie_header)
+    except CookieError:
+        # Drop unparseable headers rather than risking leaking an auth cookie.
+        return ""
+    target = cookie_name.lower()
+    return "; ".join(
+        f"{name}={morsel.coded_value}"
+        for name, morsel in cookie.items()
+        if name.lower() != target
+    )
 
 
 class HttpServerDashboardHead:
@@ -300,17 +332,13 @@ class HttpServerDashboardHead:
         """Redirects the request to the proxy server if the related proxy server
         url env var is set.
         """
-        # paths/endpoints that should not be directed when RAY_API_PROXY_URL_ENV_VAR is set
-        ignored_path = (
-            "/api/gcs_healthz",
-            "/usage_stats_enabled",
-            "/api/healthz",
-            "/api/local_raylet_healthz",
-        )
-
         rel_path = str(request.rel_url)
         body_data = None
-        if self.proxy_server_url and not rel_path.startswith(ignored_path):
+        if (
+            self.proxy_server_url
+            and request.path not in PROXY_IGNORED_EXACT_PATHS
+            and not request.path.startswith(PUBLIC_PATH_PREFIXES)
+        ):
             logger.debug(f"Redirecting request to {self.proxy_server_url}")
             body_data = await request.read()
 
@@ -328,13 +356,22 @@ class HttpServerDashboardHead:
                 "proxy-authenticate",
                 "proxy-authorization",
                 "transfer-encoding",
+                authentication_constants.AUTHORIZATION_HEADER_NAME.lower(),
+                authentication_constants.RAY_AUTHORIZATION_HEADER_NAME.lower(),
             }
             # We have to use multidict here since there are multiple cookies being set
-            proxy_headers = multidict.CIMultiDict(
-                (k, v)
-                for k, v in request.headers.items()
-                if k.lower() not in headers_to_remove
-            )
+            proxy_headers = multidict.CIMultiDict()
+            for k, v in request.headers.items():
+                kl = k.lower()
+                if kl in headers_to_remove:
+                    continue
+                if kl == "cookie":
+                    v = _strip_cookie(
+                        v, authentication_constants.AUTHENTICATION_TOKEN_COOKIE_NAME
+                    )
+                    if not v:
+                        continue
+                proxy_headers.add(k, v)
 
             # This is to fix 415 error caused by content-type not in headers
             proxy_headers.setdefault("Content-Type", "application/json")
@@ -440,20 +477,6 @@ class HttpServerDashboardHead:
         for h in subprocess_module_handles:
             SubprocessRouteTable.bind(h)
 
-        # Public endpoints that don't require authentication.
-        # These are needed for the dashboard to load and request an auth token.
-        public_exact_paths = {
-            "/",  # Root index.html
-            "/favicon.ico",
-            "/api/authentication_mode",
-            "/api/authenticate",  # Token authentication endpoint
-            "/api/healthz",  # General healthcheck
-            "/api/gcs_healthz",  # GCS health check
-            "/api/local_raylet_healthz",  # Raylet health check
-            "/-/healthz",  # Serve health check
-        }
-        public_path_prefixes = ("/static/",)  # Static assets (JS, CSS, images)
-
         # Http server should be initialized after all modules loaded.
         # working_dir uploads for job submission can be up to 100MiB.
 
@@ -462,7 +485,12 @@ class HttpServerDashboardHead:
             middlewares=[
                 self.metrics_middleware,
                 get_token_auth_middleware(
-                    aiohttp, public_exact_paths, public_path_prefixes
+                    aiohttp,
+                    PUBLIC_EXACT_PATHS,
+                    PUBLIC_PATH_PREFIXES,
+                    unauthenticated_html_redirect_path=(
+                        "/" if self.proxy_server_url else None
+                    ),
                 ),
                 self.path_clean_middleware,
                 dashboard_optional_utils.get_browser_request_middleware(

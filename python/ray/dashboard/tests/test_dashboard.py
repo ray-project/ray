@@ -1766,6 +1766,125 @@ def test_middleware_with_httpserver_for_proxy_server_timeout(
     assert elapsed < 5.0
 
 
+@pytest.mark.skipif(
+    os.environ.get("RAY_MINIMAL") == "1",
+    reason="This test is not supposed to work for minimal installation.",
+)
+@pytest.mark.asyncio
+async def test_proxy_server_token_auth(monkeypatch):
+    """Test token auth redirects, local public/auth routes, and credential stripping."""
+    from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+
+    from ray._private.authentication import (
+        authentication_constants,
+        authentication_utils,
+    )
+    from ray._private.authentication.http_token_authentication import (
+        get_token_auth_middleware,
+    )
+    from ray.dashboard.http_server_head import (
+        PUBLIC_EXACT_PATHS,
+        PUBLIC_PATH_PREFIXES,
+        HttpServerDashboardHead,
+        _strip_cookie,
+    )
+
+    cookie = authentication_constants.AUTHENTICATION_TOKEN_COOKIE_NAME
+    assert _strip_cookie(f"c=1; {cookie}=s; s=2", cookie) == "c=1; s=2"
+    assert _strip_cookie(f"c=1, {cookie}=s", cookie) == "c=1,"
+    assert _strip_cookie(f"a(b=1; {cookie}=s", cookie) == ""
+
+    monkeypatch.setattr(authentication_utils, "is_token_auth_enabled", lambda: True)
+    monkeypatch.setattr(
+        authentication_utils, "validate_request_token", lambda h: h == "Bearer valid"
+    )
+
+    upstream_headers = []
+
+    async def upstream_handler(request):
+        upstream_headers.append({k.lower(): v for k, v in request.headers.items()})
+        return aiohttp.web.Response(text="upstream")
+
+    upstream_app = aiohttp.web.Application()
+    upstream_app.router.add_route("*", "/{tail:.*}", upstream_handler)
+
+    html = {"Accept": "text/html"}
+    async with TestServer(upstream_app) as upstream:
+        head = SimpleNamespace(
+            proxy_server_url=str(upstream.make_url("/")), proxy_server_timeout=5.0
+        )
+        auth_mw = get_token_auth_middleware(
+            aiohttp,
+            PUBLIC_EXACT_PATHS,
+            PUBLIC_PATH_PREFIXES,
+            unauthenticated_html_redirect_path="/",
+        )
+        proxy_mw = HttpServerDashboardHead.proxy_server_middleware.__get__(head)
+        app = aiohttp.web.Application(middlewares=[auth_mw, proxy_mw])
+        app.router.add_route(
+            "*", "/{tail:.*}", lambda _req: aiohttp.web.Response(text="local")
+        )
+
+        async with TestClient(TestServer(app)) as client:
+            # Public/auth routes stay local and never hit upstream.
+            for method, path in [
+                ("GET", "/"),
+                ("GET", "/static/app.js"),
+                ("GET", "/api/authentication_mode"),
+                ("POST", "/api/authenticate"),
+            ]:
+                r = await client.request(method, path)
+                assert r.status == 200 and await r.text() == "local"
+
+            # Unauthenticated HTML GET redirects; API and explicit header errors stay 401/403.
+            r = await client.get(
+                "/select_cluster?a=1", headers=html, allow_redirects=False
+            )
+            assert (
+                r.status == 302
+                and r.headers["Location"] == "/?next=%2Fselect_cluster%3Fa%3D1"
+            )
+            r = await client.get(
+                "/select_cluster",
+                headers={**html, "Cookie": f"{cookie}=stale"},
+                allow_redirects=False,
+            )
+            assert (
+                r.status == 302 and r.headers["Location"] == "/?next=%2Fselect_cluster"
+            )
+            assert (
+                await client.get("/clusters", headers={"Accept": "application/json"})
+            ).status == 401
+            assert (
+                await client.get(
+                    "/select_cluster", headers={**html, "Authorization": "Bearer bad"}
+                )
+            ).status == 403
+            assert upstream_headers == []
+
+            # Authenticated proxied request strips Ray credentials and keeps other cookies.
+            r = await client.get(
+                "/select_cluster",
+                headers={
+                    "Authorization": "Bearer valid",
+                    "X-Ray-Authorization": "Bearer valid",
+                    "Cookie": f"cluster_name=c1; {cookie}=valid; session_name=s1",
+                },
+            )
+            assert r.status == 200 and await r.text() == "upstream"
+            assert "authorization" not in upstream_headers[0]
+            assert "x-ray-authorization" not in upstream_headers[0]
+            assert upstream_headers[0]["cookie"] == "cluster_name=c1; session_name=s1"
+
+    # Without redirect enabled (default), HTML GET still returns 401.
+    default_mw = get_token_auth_middleware(aiohttp)
+    r = await default_mw(
+        make_mocked_request("GET", "/select_cluster", headers=html),
+        lambda _req: aiohttp.web.Response(),
+    )
+    assert r.status == 401
+
+
 def test_dashboard_not_included_ray_init(shutdown_only, capsys):
     addr = ray.init(include_dashboard=False, dashboard_port=8265)
     dashboard_url = addr["webui_url"]

@@ -1,6 +1,7 @@
 import logging
 import socket
 import threading
+import urllib.parse
 from http.cookies import CookieError, SimpleCookie
 from socketserver import ThreadingMixIn
 from types import ModuleType
@@ -31,6 +32,7 @@ def get_token_auth_middleware(
     aiohttp_module: ModuleType,
     whitelisted_exact_paths: Optional[List[str]] = None,
     whitelisted_path_prefixes: Optional[List[str]] = None,
+    unauthenticated_html_redirect_path: Optional[str] = None,
 ):
     """Internal helper to create token auth middleware with provided modules.
 
@@ -38,6 +40,8 @@ def get_token_auth_middleware(
         aiohttp_module: The aiohttp module to use
         whitelisted_exact_paths: List of exact paths that don't require authentication
         whitelisted_path_prefixes: List of path prefixes that don't require authentication
+        unauthenticated_html_redirect_path: Optional path (e.g. "/") to redirect
+            unauthenticated browser HTML GET navigations to with `?next=<rel_url>`.
     Returns:
         An aiohttp middleware function
     """
@@ -83,6 +87,8 @@ def get_token_auth_middleware(
                 authentication_constants.RAY_AUTHORIZATION_HEADER_NAME, ""
             )
 
+        from_header = bool(auth_header)
+
         if not auth_header:
             token = request.cookies.get(
                 authentication_constants.AUTHENTICATION_TOKEN_COOKIE_NAME
@@ -93,17 +99,32 @@ def get_token_auth_middleware(
                     authentication_constants.AUTHORIZATION_BEARER_PREFIX + token
                 )
 
+        if auth_header and auth_utils.validate_request_token(auth_header):
+            return await handler(request)
+
+        if (
+            unauthenticated_html_redirect_path
+            and not from_header
+            and request.method == "GET"
+            and request.path != unauthenticated_html_redirect_path
+            and "text/html" in request.headers.get("Accept", "").lower()
+        ):
+            next_param = urllib.parse.quote(str(request.rel_url), safe="")
+            return aiohttp_module.web.Response(
+                status=302,
+                headers={
+                    "Location": f"{unauthenticated_html_redirect_path}?next={next_param}"
+                },
+            )
+
         if not auth_header:
             return aiohttp_module.web.Response(
                 status=401, text="Unauthorized: Missing authentication token"
             )
 
-        if not auth_utils.validate_request_token(auth_header):
-            return aiohttp_module.web.Response(
-                status=403, text="Forbidden: Invalid authentication token"
-            )
-
-        return await handler(request)
+        return aiohttp_module.web.Response(
+            status=403, text="Forbidden: Invalid authentication token"
+        )
 
     return token_auth_middleware
 
