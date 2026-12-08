@@ -25,16 +25,16 @@ format whose every file holds the same number of rows, such as one binary blob
 or one image per file: ``count()`` then needs no file opened.
 """
 
-import io
 from abc import ABC, abstractmethod
 from functools import partial
 from typing import Any, Dict, Iterator, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
-from pyarrow.fs import FileSystem, HadoopFileSystem, LocalFileSystem
+from pyarrow.fs import FileSystem, LocalFileSystem
 from typing_extensions import override
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
+from ray.data._internal.datasource_v2.common.open_stream import open_file_stream
 from ray.data._internal.datasource_v2.common.partitioning_utils import (
     _evaluate_path_predicate,
 )
@@ -54,7 +54,6 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data._internal.util import (
-    infer_compression,
     iterate_with_retry,
 )
 from ray.data.block import BlockMetadata
@@ -200,32 +199,10 @@ class FileStreamReader(Reader[FileManifest], ABC):
                 yield table
 
     def _open_stream(self, path: str) -> pa.NativeFile:
-        """Open ``path`` for sequential reading, decompressed.
-
-        The codec comes from ``open_stream_args["compression"]`` or the path's
-        extension. Arrow cannot stream Snappy, so a Snappy file is read whole
-        and decompressed with python-snappy, as V1 does.
-        """
-        from ray.data.context import DataContext
-
-        filesystem = self._filesystem or LocalFileSystem()
-        open_args = dict(self._open_stream_args)
-        compression = open_args.pop("compression", None)
-        if compression is None:
-            compression = infer_compression(path)
-        # Read in blocks of this size, as the V1 reader does. An HTTP server
-        # without range requests (such as ``python -m http.server``) then
-        # returns a file up to this size in one request; fsspec's own 5 MiB
-        # blocks would need a range request for anything larger.
-        if open_args.get("buffer_size") is None:
-            open_args[
-                "buffer_size"
-            ] = DataContext.get_current().streaming_read_buffer_size
-        if compression == "snappy":
-            # Arrow's own codec detection raises on ``.snappy``; open raw.
-            with filesystem.open_input_stream(path, compression=None, **open_args) as f:
-                return pa.BufferReader(_decompress_snappy(f, filesystem))
-        return filesystem.open_input_stream(path, compression=compression, **open_args)
+        """Open ``path`` for sequential reading, decompressed."""
+        return open_file_stream(
+            path, self._filesystem or LocalFileSystem(), self._open_stream_args
+        )
 
     def _wants(self, column: str) -> bool:
         """Whether the projection keeps ``column``; ``True`` without one."""
@@ -325,9 +302,8 @@ class FixedRowsPerFileMetadata(SupportsMetadata):
     """``SupportsMetadata`` for a format whose every file holds the same number
     of rows, so ``count()`` is answered from the listing without opening a file.
 
-    Mix it into a :class:`FileStreamReader` and have the scanner's
-    ``metadata_row_count_is_exact`` return ``True`` whenever no pushdown on it
-    reduces rows.
+    Mix it into a :class:`FileStreamReader`; :class:`FileStreamScanner` already
+    declines the metadata count when a limit or partition predicate is pushed.
     """
 
     rows_per_file: int = 1
@@ -349,19 +325,3 @@ class FixedRowsPerFileMetadata(SupportsMetadata):
     @override
     def get_target_metadata_batch_size(self) -> Optional[int]:
         return None
-
-
-def _decompress_snappy(file: pa.NativeFile, filesystem: FileSystem) -> bytes:
-    """Decompress a snappy stream; HDFS writes the hadoop framing."""
-    import snappy
-
-    stream = io.BytesIO()
-    unwrap = getattr(filesystem, "unwrap", None)
-    base = unwrap() if callable(unwrap) else filesystem
-    decompressor_cls = (
-        snappy.HadoopStreamDecompressor
-        if isinstance(base, HadoopFileSystem)
-        else snappy.StreamDecompressor
-    )
-    snappy.stream_decompress(src=file, dst=stream, decompressor_cls=decompressor_cls)
-    return stream.getvalue()

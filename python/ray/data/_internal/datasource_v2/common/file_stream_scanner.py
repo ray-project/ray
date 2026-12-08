@@ -57,6 +57,15 @@ class FileStreamScanner(FileScanner, SupportsColumnPruning, SupportsLimitPushdow
         )
 
     @override
+    def metadata_row_count_is_exact(self) -> bool:
+        """``True`` when no row-reducing pushdown is set on this scanner.
+
+        Only consulted for a reader that mixes in ``SupportsMetadata``, such as
+        ``FixedRowsPerFileMetadata``.
+        """
+        return self.limit is None and self.partition_predicate is None
+
+    @override
     def read_schema(self) -> pa.Schema:
         """Return the dataset schema after column pruning."""
         if self.columns is None:

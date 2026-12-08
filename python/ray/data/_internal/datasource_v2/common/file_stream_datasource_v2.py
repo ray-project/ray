@@ -9,7 +9,6 @@ planning: read tasks are sized by bytes on disk.
 
 from __future__ import annotations
 
-import dataclasses
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -150,9 +149,6 @@ class FileStreamDatasourceV2(FileDataSourceV2):
     ) -> Optional[FilePartitioner]:
         if hints is None:
             return None
-        if DataContext.get_current().execution_options.preserve_order:
-            # One bucket fills in listing order; several deal files round-robin.
-            hints = dataclasses.replace(hints, num_buckets=1)
         # Sized by bytes on disk, as V1 does, without opening files.
         return RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
 

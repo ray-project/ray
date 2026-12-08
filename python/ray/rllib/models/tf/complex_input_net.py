@@ -1,5 +1,4 @@
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Box, Discrete, MultiDiscrete
 
 from ray.rllib.models.catalog import ModelCatalog
@@ -8,6 +7,7 @@ from ray.rllib.models.tf.misc import normc_initializer
 from ray.rllib.models.tf.tf_modelv2 import TFModelV2
 from ray.rllib.models.utils import get_filter_config
 from ray.rllib.policy.sample_batch import SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.framework import try_import_tf
 from ray.rllib.utils.spaces.space_utils import flatten_space

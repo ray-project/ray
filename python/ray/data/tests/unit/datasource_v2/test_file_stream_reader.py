@@ -1,7 +1,6 @@
 """Unit tests for the shared byte-stream reader, scanner and datasource,
 through a minimal format."""
 
-import gzip
 import io
 from pathlib import Path
 from typing import Any, Iterator, List, Optional
@@ -274,25 +273,10 @@ def test_reader_applies_partition_predicate_before_opening(tmp_path):
     assert opened == [str(root)]
 
 
-@pytest.mark.parametrize(
-    "suffix, compress, open_stream_args",
-    [
-        pytest.param(".txt.gz", gzip.compress, None, id="gzip_by_extension"),
-        pytest.param(".txt.snappy", _snappy_stream_compress, None, id="snappy_by_ext"),
-        pytest.param(
-            ".txt",
-            _snappy_stream_compress,
-            {"compression": "snappy"},
-            id="snappy_by_open_stream_args",
-        ),
-    ],
-)
-def test_reader_decompresses_by_extension_or_open_stream_args(
-    tmp_path, suffix, compress, open_stream_args
-):
-    path = _write_bytes(tmp_path / f"data{suffix}", compress(b"hello\n"))
+def test_reader_passes_open_stream_args_to_the_stream(tmp_path):
+    path = _write_bytes(tmp_path / "data.txt", _snappy_stream_compress(b"hello\n"))
 
-    rows = _rows(LineReader(open_stream_args=open_stream_args), path)
+    rows = _rows(LineReader(open_stream_args={"compression": "snappy"}), path)
 
     assert rows == [{"line": "hello"}]
 
@@ -306,6 +290,22 @@ def test_reader_rejects_pickled_object_columns(tmp_path):
 
     with pytest.raises(ValueError, match="arrow_pickled_object"):
         list(PickledReader().read(_manifest(path)))
+
+
+def test_scanner_metadata_row_count_is_exact_until_a_pushdown_drops_rows():
+    scanner = LineScanner(
+        schema=pa.schema([("line", pa.string()), ("year", pa.int64())]),
+        partitioning=Partitioning(
+            PartitionStyle.HIVE, base_dir="/data", field_names=["year"]
+        ),
+    )
+
+    assert scanner.metadata_row_count_is_exact()
+    assert scanner.prune_columns([]).metadata_row_count_is_exact()
+    assert not scanner.push_limit(1).metadata_row_count_is_exact()
+    assert not scanner.prune_partitions(
+        col("year") == 2024
+    ).metadata_row_count_is_exact()
 
 
 def test_fixed_rows_per_file_metadata_counts_without_opening_files(tmp_path):
