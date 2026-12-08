@@ -352,6 +352,17 @@ def test_schema_validation():
     invalid_test["python"] = "3.10"
     assert validate_test(invalid_test, schema)
 
+    # Python 3.15 only has the CPU release test image
+    valid_test = Test(**copy.deepcopy(VALID_TEST))
+    valid_test["cluster"]["byod"]["type"] = "cpu"
+    valid_test["python"] = "3.15"
+    assert not validate_test(valid_test, schema)
+
+    invalid_test = Test(**copy.deepcopy(VALID_TEST))
+    invalid_test["cluster"]["byod"]["type"] = "cu123"
+    invalid_test["python"] = "3.15"
+    assert validate_test(invalid_test, schema)
+
 
 def test_compute_config_invalid_ebs():
     compute_config = {

@@ -325,10 +325,14 @@ def validate_byod_type(byod_type: str, python_version: str) -> None:
         "3.12",
         "3.13",
         "3.14",
+        "3.15",
     ]:
         raise Exception(
             f"Invalid Python version for BYOD type {byod_type}: {python_version}"
         )
+    # Only the CPU release test image is built for Python 3.15.
+    if byod_type == "cu123" and python_version == "3.15":
+        raise Exception("cu123 BYOD tests cannot use Python 3.15")
 
 
 def validate_test_cluster_compute(
