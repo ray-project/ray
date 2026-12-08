@@ -27,6 +27,7 @@ from ray.data._internal.logical.interfaces import (
 )
 from ray.data._internal.logical.operators.one_to_one_operator import AbstractOneToOne
 from ray.data._internal.random_config import RandomSeedConfig
+from ray.data.aggregate import AggregateFnV2
 from ray.data.block import UserDefinedFunction
 from ray.data.expressions import (
     AliasExpr,
@@ -50,6 +51,7 @@ __all__ = [
     "FlatMap",
     "MapBatches",
     "MapRows",
+    "PartialAggregate",
     "Project",
     "StreamingRepartition",
     "ShuffleBatches",
@@ -670,6 +672,70 @@ class Project(
             temp_names = {expr.name for expr in self.get_common_sub_exprs()}
             fields = [field for field in fields if field.name not in temp_names]
         return pa.schema(fields)
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class PartialAggregate(AbstractMap, LogicalOperatorSupportsProjectionPassThrough):
+    """Aggregates each block by ``key`` into partial state, without a shuffle.
+
+    The output has the keys, then each aggregation's ``__agg{i}_*`` state
+    columns (e.g. a sum and a count for ``Mean``); a key can still span
+    several rows. An ``Aggregate`` in FINAL mode downstream merges the state.
+    ``EagerAggregation`` creates the pair around a join. Not user-facing.
+    """
+
+    key: List[str]
+    aggs: List[AggregateFnV2]
+    input_dependencies: List[LogicalOperator] = field(repr=False, kw_only=True)
+    compute: ComputeStrategy = field(init=False, default_factory=TaskPoolStrategy)
+    ray_remote_args: Dict[str, Any] = field(init=False, default_factory=dict)
+    ray_remote_args_fn: Optional[Callable[[], Dict[str, Any]]] = field(
+        init=False, default=None
+    )
+    # Collapses multiple rows per group, so Limit cannot push past it.
+    can_modify_num_rows: bool = field(init=False, default=True)
+    min_rows_per_bundled_input: Optional[int] = field(init=False, default=None)
+    per_block_limit: Optional[int] = field(init=False, default=None)
+
+    def __post_init__(self):
+        assert len(self.input_dependencies) == 1, len(self.input_dependencies)
+
+    def required_input_columns(
+        self, required_output_columns: Optional[Set[str]]
+    ) -> Optional[List[Optional[Set[str]]]]:
+        # Whatever the consumer asks for, the state is computed from the keys
+        # and every aggregation's target column.
+        required = set(self.key)
+        for agg in self.aggs:
+            target = agg.get_target_column()
+            if target is not None:
+                required.add(target)
+        return [required]
+
+    def infer_schema(self) -> Optional["Schema"]:
+        """Infer the output schema by running the per-block function on an
+        empty table of the input schema. The same function runs at execution
+        time, so plan-time and runtime schemas agree by construction.
+        """
+        import pyarrow as pa
+
+        from ray.data._internal.execution.operators.hash_aggregate_v2 import (
+            _make_partial_aggregating_block_fn,
+        )
+
+        input_schema = self.input_dependencies[0].infer_schema()
+        if not isinstance(input_schema, pa.Schema):
+            return None
+        partial_aggregate_fn = _make_partial_aggregating_block_fn(
+            tuple(self.key), tuple(self.aggs)
+        )
+        if partial_aggregate_fn is None:
+            return None
+        try:
+            return partial_aggregate_fn(input_schema.empty_table()).schema
+        except (KeyError, ValueError, pa.ArrowException):
+            # A missing column, or a type some aggregation can't take.
+            return None
 
 
 @dataclass(frozen=True, repr=False, eq=False)
