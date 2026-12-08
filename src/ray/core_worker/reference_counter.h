@@ -463,8 +463,9 @@ class ReferenceCounter : public ReferenceCounterInterface,
     /// Nodes whose copy is being freed because the object's primary moved away
     /// from them. Recovery must not pin these copies: the free can land right
     /// after the pin and delete the copy that is then recorded as the primary.
-    /// A node leaves the set when it reports the copy removed or dies, and the
-    /// set is cleared when the object goes out of scope.
+    /// A node leaves the set when it reports the copy removed, becomes the
+    /// primary again, or dies, and the set is cleared when the object goes out of
+    /// scope.
     absl::flat_hash_set<NodeID> locations_being_freed;
     /// Set once a raylet subscribes to this object's locations. This acts like a
     /// prefilter. Inline objects would never have a subscription, so those objects

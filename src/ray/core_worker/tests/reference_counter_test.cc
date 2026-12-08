@@ -3044,10 +3044,48 @@ TEST_F(ReferenceCountTest, TestUpdateObjectPrimaryMoved) {
   rc->RemoveLocalReference(id, nullptr);
 }
 
-/// Nothing is freed while there is no primary, for example while recovery is
-/// in flight.
-TEST_F(ReferenceCountTest, TestUpdateObjectPrimaryMovedWithoutPrimary) {
+/// A node that becomes the primary again, by a move back or by a pin, is no
+/// longer being freed.
+TEST_F(ReferenceCountTest, TestPrimaryIsNotBeingFreed) {
+  const NodeID producer = NodeID::FromRandom();
+  const NodeID consumer = NodeID::FromRandom();
+  auto add_moved_object = [&]() {
+    const ObjectID id = ObjectID::FromRandom();
+    rc->AddOwnedObject(id,
+                       {},
+                       rpc::Address(),
+                       "",
+                       0,
+                       LineageReconstructionEligibility::ELIGIBLE,
+                       /*add_local_ref=*/true,
+                       std::optional<NodeID>(producer));
+    rc->AddObjectLocation(id, producer);
+    rc->AddObjectLocation(id, consumer);
+    EXPECT_EQ(rc->UpdateObjectPrimaryMoved(id, consumer), producer);
+    return id;
+  };
+
+  const ObjectID moved_back = add_moved_object();
+  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(moved_back, producer), consumer);
+  EXPECT_EQ(PinnedAt(*rc, moved_back), producer);
+  EXPECT_EQ(*rc->GetObjectLocationsForRecovery(moved_back),
+            absl::flat_hash_set<NodeID>{producer});
+
+  const ObjectID pinned_back = add_moved_object();
+  rc->UpdateObjectPinnedAtRaylet(pinned_back, producer);
+  EXPECT_EQ(PinnedAt(*rc, pinned_back), producer);
+  EXPECT_EQ(*rc->GetObjectLocationsForRecovery(pinned_back),
+            (absl::flat_hash_set<NodeID>{producer, consumer}));
+
+  rc->RemoveLocalReference(moved_back, nullptr);
+  rc->RemoveLocalReference(pinned_back, nullptr);
+}
+
+/// When the producer's node dies before the move is reported, there is no
+/// primary and recovery has started, so the move frees nothing.
+TEST_F(ReferenceCountTest, TestUpdateObjectPrimaryMovedAfterProducerNodeDeath) {
   const ObjectID id = ObjectID::FromRandom();
+  const NodeID producer = NodeID::FromRandom();
   const NodeID consumer = NodeID::FromRandom();
   rc->AddOwnedObject(id,
                      {},
@@ -3055,7 +3093,12 @@ TEST_F(ReferenceCountTest, TestUpdateObjectPrimaryMovedWithoutPrimary) {
                      "",
                      0,
                      LineageReconstructionEligibility::ELIGIBLE,
-                     /*add_local_ref=*/true);
+                     /*add_local_ref=*/true,
+                     std::optional<NodeID>(producer));
+  rc->AddObjectLocation(id, producer);
+  rc->ResetObjectsOnRemovedNode(producer);
+  EXPECT_EQ(rc->FlushObjectsToRecover(), std::vector<ObjectID>{id});
+
   EXPECT_EQ(rc->UpdateObjectPrimaryMoved(id, consumer), std::nullopt);
   EXPECT_EQ(PinnedAt(*rc, id), consumer);
   rc->RemoveLocalReference(id, nullptr);

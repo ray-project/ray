@@ -968,6 +968,7 @@ void ReferenceCounter::UpdateObjectPinnedAtRaylet(const ObjectID &object_id,
       UpdateOwnedObjectCounters(object_id, it->second, /*decrement=*/true);
       if (!is_node_dead_(node_id)) {
         it->second.pinned_at_node_id_ = node_id;
+        it->second.locations_being_freed.erase(node_id);
       } else {
         UnsetObjectPrimaryCopy(it);
         MarkObjectForRecoveryInternal(it);
@@ -998,9 +999,10 @@ std::optional<NodeID> ReferenceCounter::UpdateObjectPrimaryMoved(
   const std::optional<NodeID> previous_primary = it->second.pinned_at_node_id_;
   UpdateOwnedObjectCounters(object_id, it->second, /*decrement=*/true);
   it->second.pinned_at_node_id_ = node_id;
+  it->second.locations_being_freed.erase(node_id);
   std::optional<NodeID> node_to_free;
   // The consumer's node is now the primary. There is nothing to free when there
-  // is no previous primary, This would happen when the producer (previous
+  // is no previous primary. This would happen when the producer (previous
   // primary) node died and recovery started. Previous primary is same as the current
   // node when the owner handles the same move twice after the raylet resends a location
   // batch whose reply was lost.
