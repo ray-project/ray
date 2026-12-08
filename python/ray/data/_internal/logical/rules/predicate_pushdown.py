@@ -8,6 +8,9 @@ from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
     has_arithmetic,
 )
+from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
+    ParquetScanner,
+)
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
     LogicalOperatorSupportsPredicatePassThrough,
@@ -292,8 +295,10 @@ class PredicatePushdown(Rule):
 
             convertible = split.convertible
             # Lets min/max statistics skip on ``(x + 1) > t`` and ``starts_with``.
-            # V2 only: its ranges need every block cast to the read's schema.
-            if isinstance(input_op, ReadFiles):
+            # Parquet V2 only: it casts every block to the schema the rewrite trusts.
+            if isinstance(input_op, ReadFiles) and isinstance(
+                input_op.scanner, ParquetScanner
+            ):
                 schema = input_op.infer_schema()
                 if isinstance(schema, pa.Schema):
                     convertible = rewrite_derived_predicates(

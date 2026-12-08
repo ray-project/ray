@@ -2,7 +2,7 @@
 
 PyArrow skips row groups and files for ``x >= 5`` but not for ``(x + 1) >= 6``
 or ``s.starts_with("a")``. ``PredicatePushdown`` calls
-``rewrite_derived_predicates`` on each filter it pushes into a V2 read, which
+``rewrite_derived_predicates`` on each filter it pushes into a Parquet V2 read, which
 turns those into comparisons on the bare column that keep exactly the same
 rows, nulls included.
 """
