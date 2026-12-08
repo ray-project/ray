@@ -223,6 +223,9 @@ class NvidiaGpuProvider(GpuProvider):
         self._health_cache: Dict[str, GpuHealthInfo] = {}
         self._health_unsupported_queries: Dict[str, Set[str]] = {}
         self._health_uuids_this_cycle: Set[str] = set()
+        # The names of the queries that failed in the current refresh of one
+        # GPU, other than the queries that the GPU doesn't support.
+        self._health_failed_queries: Set[str] = set()
 
     def get_provider_name(self) -> GpuProviderType:
         return GpuProviderType.NVIDIA
@@ -648,6 +651,7 @@ class NvidiaGpuProvider(GpuProvider):
 
         pynvml = self._pynvml
         health = GpuHealthInfo()
+        self._health_failed_queries = set()
 
         for error_type_name, error_type in (
             ("corrected", pynvml.NVML_MEMORY_ERROR_TYPE_CORRECTED),
@@ -726,6 +730,13 @@ class NvidiaGpuProvider(GpuProvider):
                 if clock_event_reasons & getattr(pynvml, constant_name)
             ]
 
+        # A query that fails for another reason than being unsupported keeps
+        # its last known values. Dropping them would make a count look as if
+        # it had restarted from zero once the query succeeds again.
+        for key, value in (cached_health or {}).items():
+            if key not in health and key.startswith(tuple(self._health_failed_queries)):
+                health[key] = value
+
         self._health_cache[gpu_uuid] = health
         return health
 
@@ -734,8 +745,8 @@ class NvidiaGpuProvider(GpuProvider):
     ) -> Optional[T]:
         """Make one GPU health query, or return None if the GPU can't answer it.
 
-        Each query fails on its own, so that one failing query drops neither
-        the other health values nor the utilization data.
+        Each query fails on its own, whatever it raises, so that one failing
+        query drops neither the other health values nor the utilization data.
 
         Args:
             gpu_uuid: The UUID of the GPU.
@@ -754,7 +765,7 @@ class NvidiaGpuProvider(GpuProvider):
             return None
         try:
             return nvml_call(*args)
-        except self._pynvml.NVMLError as e:
+        except Exception as e:
             if getattr(e, "value", None) in (
                 self._pynvml.NVML_ERROR_NOT_SUPPORTED,
                 self._pynvml.NVML_ERROR_FUNCTION_NOT_FOUND,
@@ -763,6 +774,7 @@ class NvidiaGpuProvider(GpuProvider):
                 # runs, so don't ask again.
                 unsupported_queries.add(name)
             else:
+                self._health_failed_queries.add(name)
                 logger.debug(
                     f"Failed to retrieve GPU health value {name} of GPU "
                     f"{gpu_uuid}: {e}"

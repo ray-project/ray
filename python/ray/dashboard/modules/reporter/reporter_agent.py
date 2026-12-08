@@ -668,10 +668,10 @@ class ReporterAgent(
         # The last reported worker proc names (e.g., ray::*).
         self._latest_worker_proc_names = set()
         self._latest_gpu_worker_proc_names = set()
-        # The GPU health series that the last report recorded, by gauge name
-        # and tags.
-        self._latest_gpu_health_series: Dict[
-            Tuple[str, Tuple[Tuple[str, str], ...]], Dict[str, str]
+        # The GPU clock event reason series that the last report recorded, by
+        # their tags.
+        self._latest_gpu_clock_event_reason_series: Dict[
+            Tuple[Tuple[str, str], ...], Dict[str, str]
         ] = {}
         self._latest_npu_worker_proc_names = set()
         self._network_stats_hist = [(0, (0.0, 0.0))]  # time, (sent, recv)
@@ -1768,29 +1768,35 @@ class ReporterAgent(
     def _generate_reseted_gpu_health_records(
         self, gpu_health_records: List[Record]
     ) -> List[Record]:
-        """Return a list of Record that will reset the GPU health series
-        that the last report recorded and this one doesn't.
+        """Return a list of Record that will reset the clock event reason
+        series that the last report recorded and this one doesn't.
 
-        A series stops when its clock event reason clears, or when its GPU
-        disappears or no longer reports the value. Without a reset, the
-        series would keep its last value.
+        A reason has a series only while it is active, so without a reset
+        the series would stay at 1 after the reason clears or its GPU
+        disappears. The other GPU health series aren't reset. They hold
+        counts and flags that the GPU keeps, and a GPU that can't be read for
+        one report would otherwise look as if its counts had restarted from
+        zero.
 
         Args:
             gpu_health_records: The GPU health Records of this report.
 
         Returns:
-            A list of Record instances of GPU health metrics with all values 0.
+            A list of Record instances of the clock event reason metric with
+            all values 0.
         """
-        gpu_health_series = {
-            (record.gauge.name, tuple(sorted(record.tags.items()))): record.tags
+        gauge = METRICS_GAUGES["node_gpu_clock_event_reason"]
+        clock_event_reason_series = {
+            tuple(sorted(record.tags.items())): record.tags
             for record in gpu_health_records
+            if record.gauge is gauge
         }
         records = [
-            Record(gauge=METRICS_GAUGES[series[0]], value=0, tags=tags)
-            for series, tags in self._latest_gpu_health_series.items()
-            if series not in gpu_health_series
+            Record(gauge=gauge, value=0, tags=tags)
+            for series, tags in self._latest_gpu_clock_event_reason_series.items()
+            if series not in clock_event_reason_series
         ]
-        self._latest_gpu_health_series = gpu_health_series
+        self._latest_gpu_clock_event_reason_series = clock_event_reason_series
         return records
 
     def _generate_reseted_gpu_stats_record(self, component_name: str) -> List[Record]:

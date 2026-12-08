@@ -30,7 +30,7 @@ These variables must be set in the Ray node and Dashboard Reporter process envir
 :::{note}
 Ray reads the GPU hardware health metrics, from `ray_node_gpu_ecc_errors` to `ray_node_gpu_clock_event_reason`, from NVIDIA GPUs through NVML. A GPU reports only the metrics that it supports. For example, GPUs without error-correcting code (ECC) memory report no ECC errors, and only A100 and newer data center GPUs remap rows. Ray reports no health metrics for Multi-Instance GPU (MIG) devices, or for devices whose name matches a known PPU device-name pattern.
 
-The GPU keeps each count itself, and a count can reset, for example when the driver reloads. Ray therefore exports each count as a gauge that holds the GPU's own cumulative value. When a GPU disappears or a clock event reason clears, its series returns to `0`.
+The GPU keeps each count itself, and a count can reset, for example when the driver reloads. Ray therefore exports each count as a gauge that holds the GPU's own cumulative value. A `ray_node_gpu_clock_event_reason` series returns to `0` when its reason clears or its GPU disappears.
 
 Ray refreshes these metrics once every 6 reports, which is every 30 seconds by default. To change the number of reports, set `RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS`. To turn the metrics off, set `RAY_DASHBOARD_ENABLE_GPU_HEALTH_METRICS=0`. Set these variables in the environment of the Ray node before `ray start`.
 :::

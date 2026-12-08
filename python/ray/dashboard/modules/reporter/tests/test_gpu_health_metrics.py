@@ -239,6 +239,36 @@ def test_failed_health_query_is_retried_unless_unsupported(make_provider):
     assert gpu["health"]["pcie_replay_count"] == 9
 
 
+def test_failed_health_query_keeps_the_last_known_values(make_provider):
+    provider, fake_pynvml = make_provider(
+        env={RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS: "1"}
+    )
+    (gpu,) = provider.get_gpu_utilization()
+    assert gpu["health"] == ALL_HEALTH
+
+    # A failure that isn't an NVML error must not drop the GPU either.
+    fake_pynvml.nvmlDeviceGetRemappedRows.side_effect = OSError("driver is busy")
+    fake_pynvml.nvmlDeviceGetTotalEccErrors.side_effect = FakeNVMLError(
+        fake_pynvml.NVML_ERROR_UNKNOWN
+    )
+    fake_pynvml.nvmlDeviceGetPcieReplayCounter.return_value = 10
+
+    (gpu,) = provider.get_gpu_utilization()
+
+    assert gpu["health"] == {**ALL_HEALTH, "pcie_replay_count": 10}
+    assert_utilization_reported(gpu)
+
+    # A query that turns out to be unsupported has no last known value.
+    fake_pynvml.nvmlDeviceGetRemappedRows.side_effect = FakeNVMLError(
+        fake_pynvml.NVML_ERROR_NOT_SUPPORTED
+    )
+
+    (gpu,) = provider.get_gpu_utilization()
+
+    assert not any(key.startswith("remapped_rows") for key in gpu["health"])
+    assert gpu["health"]["ecc_uncorrected_volatile"] == 3
+
+
 def test_health_is_refreshed_every_n_reports(make_provider):
     provider, fake_pynvml = make_provider(
         env={RAY_DASHBOARD_GPU_HEALTH_POLL_EVERY_N_REPORTS: "3"}

@@ -1082,8 +1082,8 @@ def test_report_stats_gpu_health_only_supported_values(tmp_path):
     }
 
 
-def test_report_stats_gpu_health_resets_stale_series(tmp_path):
-    """Test that a GPU health series returns to zero when it stops."""
+def test_report_stats_gpu_health_resets_cleared_clock_event_reasons(tmp_path):
+    """Test that a clock event reason series returns to zero when it stops."""
     agent = _make_reporter_agent(tmp_path)
 
     assert _gpu_health_records(
@@ -1092,32 +1092,32 @@ def test_report_stats_gpu_health_resets_stale_series(tmp_path):
             _make_gpu_stats(
                 0, {"pcie_replay_count": 2, "clock_event_reasons": ["sw_power_cap"]}
             ),
-            _make_gpu_stats(1, {"pcie_replay_count": 3}),
+            _make_gpu_stats(
+                1, {"pcie_replay_count": 3, "clock_event_reasons": ["hw_slowdown"]}
+            ),
         ],
     ) == {
         ("node_gpu_pcie_replay_count", "0"): 2,
         ("node_gpu_clock_event_reason", "0", "sw_power_cap"): 1,
         ("node_gpu_pcie_replay_count", "1"): 3,
+        ("node_gpu_clock_event_reason", "1", "hw_slowdown"): 1,
     }
 
-    # The clock event reason of GPU 0 clears, and GPU 1 disappears.
+    # The clock event reason of GPU 0 clears, and GPU 1 disappears. The count
+    # of GPU 1 isn't reset, so that it doesn't look as if it had restarted
+    # from zero when GPU 1 is only unreadable for one report.
     remaining_gpus = [
         _make_gpu_stats(0, {"pcie_replay_count": 2, "clock_event_reasons": []})
     ]
     assert _gpu_health_records(agent, remaining_gpus) == {
         ("node_gpu_pcie_replay_count", "0"): 2,
         ("node_gpu_clock_event_reason", "0", "sw_power_cap"): 0,
-        ("node_gpu_pcie_replay_count", "1"): 0,
+        ("node_gpu_clock_event_reason", "1", "hw_slowdown"): 0,
     }
 
     # A series is reset once.
     assert _gpu_health_records(agent, remaining_gpus) == {
         ("node_gpu_pcie_replay_count", "0"): 2,
-    }
-
-    # The reset series are forgotten even if no GPU is left.
-    assert _gpu_health_records(agent, []) == {
-        ("node_gpu_pcie_replay_count", "0"): 0,
     }
     assert _gpu_health_records(agent, []) == {}
 
