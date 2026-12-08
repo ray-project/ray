@@ -88,7 +88,7 @@ from ray.data._internal.random_config import get_single_integer_random_seed
 from ray.data.context import (
     DataContext,
     ShuffleStrategy,
-    shuffle_v1_deprecation_message,
+    _shuffle_v1_deprecation_message,
 )
 from ray.util.annotations import RayDeprecationWarning
 
@@ -106,7 +106,7 @@ def warn_shuffle_v1_deprecated(data_context: DataContext, path: str) -> None:
         # TODO(youcheng): route these to SHUFFLE_V2 in a follow-up PR.
         return
     warnings.warn(
-        shuffle_v1_deprecation_message(
+        _shuffle_v1_deprecation_message(
             f"The {path} used under `ShuffleStrategy.{strategy.name}`"
         ),
         RayDeprecationWarning,

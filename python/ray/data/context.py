@@ -84,7 +84,7 @@ _DEPRECATED_SHUFFLE_STRATEGIES = (
 )
 
 
-def shuffle_v1_deprecation_message(subject: str) -> str:
+def _shuffle_v1_deprecation_message(subject: str) -> str:
     return (
         f"{subject} is deprecated and will be removed in Ray "
         f"{SHUFFLE_V1_REMOVAL_VERSION}, after which `ShuffleStrategy.SHUFFLE_V2` "
@@ -686,7 +686,7 @@ def _execution_options_factory() -> "ExecutionOptions":
 def _deduce_default_shuffle_algorithm() -> ShuffleStrategy:
     if DEFAULT_USE_PUSH_BASED_SHUFFLE:
         logger.warning(
-            shuffle_v1_deprecation_message(
+            _shuffle_v1_deprecation_message(
                 "RAY_DATA_PUSH_BASED_SHUFFLE (`ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED`)"
             )
         )
@@ -707,7 +707,7 @@ def _deduce_default_shuffle_algorithm() -> ShuffleStrategy:
 
         if strategy in _DEPRECATED_SHUFFLE_STRATEGIES:
             logger.warning(
-                shuffle_v1_deprecation_message(
+                _shuffle_v1_deprecation_message(
                     f"RAY_DATA_DEFAULT_SHUFFLE_STRATEGY={strategy.value} "
                     f"(`ShuffleStrategy.{strategy.name}`)"
                 )
@@ -1490,7 +1490,7 @@ class DataContext:
 
         elif name == "shuffle_strategy" and value in _DEPRECATED_SHUFFLE_STRATEGIES:
             warnings.warn(
-                shuffle_v1_deprecation_message(
+                _shuffle_v1_deprecation_message(
                     f"`ShuffleStrategy.{ShuffleStrategy(value).name}`"
                 ),
                 RayDeprecationWarning,
@@ -1499,7 +1499,7 @@ class DataContext:
 
         elif name == "use_push_based_shuffle":
             warnings.warn(
-                shuffle_v1_deprecation_message("`use_push_based_shuffle`"),
+                _shuffle_v1_deprecation_message("`use_push_based_shuffle`"),
                 DeprecationWarning,
             )
 
@@ -1632,7 +1632,7 @@ class DataContext:
     @property
     def shuffle_strategy(self) -> ShuffleStrategy:
         if self.use_push_based_shuffle:
-            logger.warning(shuffle_v1_deprecation_message("`use_push_based_shuffle`"))
+            logger.warning(_shuffle_v1_deprecation_message("`use_push_based_shuffle`"))
 
             return ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED
 
