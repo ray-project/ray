@@ -303,10 +303,11 @@ def test_arithmetic_filter_on_files_of_different_widths(
         pq.write_table(pa.table({"x": pa.array([value], width)}), f"{root}/{name}")
     operation = _ARITHMETIC[symbol]
     predicate = operation(col("x"), col("x")) == operation(narrow, narrow)
-    ds = ray.data.read_parquet(root, file_extensions=None)
 
-    pushed = ds.filter(expr=predicate)
-    in_memory = ds.materialize().filter(expr=predicate)
+    pushed = ray.data.read_parquet(root, file_extensions=None).filter(expr=predicate)
+    # Both files' values as int64, the width the read gives ``x``.
+    widened = pa.table({"x": pa.array([narrow, wide], pa.int64())})
+    in_memory = ray.data.from_arrow(widened).filter(expr=predicate)
     assert sorted(row["x"] for row in pushed.take_all()) == sorted(
         row["x"] for row in in_memory.take_all()
     )
@@ -538,99 +539,104 @@ def csv_ds(ray_start_regular_shared):
     return ray.data.read_csv("example://iris.csv")
 
 
-def test_udf_and_expression_filter_pushdown(parquet_ds, iris):
-    """Expression filters push into the Read; UDF filters stay above it.
+@pytest.mark.parametrize(
+    "ds", [lazy_fixture("parquet_ds"), lazy_fixture("csv_ds")], ids=["parquet", "csv"]
+)
+def test_iris_files_read_as_in_memory_copy(ds, iris):
+    """Both iris files read back as the 150 rows the expected results come from."""
+    assert len(iris) == 150
+    assert ds.take_all() == iris.to_pylist()
 
-    The cases share one in-memory copy of the rows for their expected results,
-    so each case reads the file once.
-    """
 
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
+@udf(return_dtype=DataType.bool())
+def gt5(value: pa.Array) -> pa.Array:
+    return pa.compute.greater(value, 5.0)
 
-    rows = iris.to_pylist()
-    assert len(rows) == 150
-    assert sum(row["sepal.length"] > 5.0 for row in rows) == 118
 
-    udf_residual = "Filter[Filter(gt5(col('sepal.length')))]"
-    or_residual = (
-        "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]"
-    )
-    or_predicate = (col("sepal.width") > 3.0) | gt5(col("sepal.length"))
-    cases = [
-        # (case, filtered dataset, plan after the Read, rows it keeps)
-        (
-            "lambda_not_pushed",
-            parquet_ds.filter(lambda r: r["sepal.length"] > 5.0),
+_UDF_RESIDUAL = "Filter[Filter(gt5(col('sepal.length')))]"
+_OR_WITH_UDF = (col("sepal.width") > 3.0) | gt5(col("sepal.length"))
+_OR_RESIDUAL = "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]"
+
+
+@pytest.mark.parametrize(
+    "build,plan_suffix,keep",
+    [
+        pytest.param(
+            lambda ds: ds.filter(lambda r: r["sepal.length"] > 5.0),
             "Filter[Filter(<lambda>)]",
             lambda r: r["sepal.length"] > 5.0,
+            id="lambda_not_pushed",
         ),
-        (
-            "string_expression_pushed",
-            parquet_ds.filter(expr="sepal.length > 5.0"),
+        pytest.param(
+            lambda ds: ds.filter(expr="sepal.length > 5.0"),
             "",
             lambda r: r["sepal.length"] > 5.0,
+            id="string_expression_pushed",
         ),
-        (
-            "chained_expressions_pushed",
-            parquet_ds.filter(expr=col("sepal.length") > 1.0)
+        pytest.param(
+            lambda ds: ds.filter(expr=col("sepal.length") > 1.0)
             .filter(expr=col("sepal.length") > 2.0)
             .filter(expr=col("sepal.length") > 3.0)
             .filter(expr=col("sepal.length") > 3.0)
             .filter(expr=col("sepal.length") > 5.0),
             "",
             lambda r: r["sepal.length"] > 5.0,
+            id="chained_expressions_pushed",
         ),
-        (
-            "udf_expression_not_pushed",
-            parquet_ds.filter(expr=gt5(col("sepal.length"))),
-            udf_residual,
+        pytest.param(
+            lambda ds: ds.filter(expr=gt5(col("sepal.length"))),
+            _UDF_RESIDUAL,
             lambda r: r["sepal.length"] > 5.0,
+            id="udf_expression_not_pushed",
         ),
         # The ``sepal.width > 3.0`` conjunct pushes into the Read either way.
-        (
-            "udf_then_expression",
-            parquet_ds.filter(expr=gt5(col("sepal.length"))).filter(
+        pytest.param(
+            lambda ds: ds.filter(expr=gt5(col("sepal.length"))).filter(
                 expr=col("sepal.width") > lit(3.0)
             ),
-            udf_residual,
+            _UDF_RESIDUAL,
             lambda r: r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0,
+            id="udf_then_expression",
         ),
-        (
-            "expression_then_udf",
-            parquet_ds.filter(expr=col("sepal.width") > lit(3.0)).filter(
+        pytest.param(
+            lambda ds: ds.filter(expr=col("sepal.width") > lit(3.0)).filter(
                 expr=gt5(col("sepal.length"))
             ),
-            udf_residual,
+            _UDF_RESIDUAL,
             lambda r: r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0,
+            id="expression_then_udf",
         ),
-        (
-            "or_with_udf_not_pushed",
-            parquet_ds.filter(expr=or_predicate),
-            or_residual,
+        pytest.param(
+            lambda ds: ds.filter(expr=_OR_WITH_UDF),
+            _OR_RESIDUAL,
             lambda r: r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0,
+            id="or_with_udf_not_pushed",
         ),
         # ``sepal.length > 4.0`` pushes into the Read; the OR conjunct stays.
-        (
-            "and_wrapping_or_with_udf_splits",
-            parquet_ds.filter(expr=or_predicate & (col("sepal.length") > 4.0)),
-            or_residual,
+        pytest.param(
+            lambda ds: ds.filter(expr=_OR_WITH_UDF & (col("sepal.length") > 4.0)),
+            _OR_RESIDUAL,
             lambda r: (r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0)
             and r["sepal.length"] > 4.0,
+            id="and_wrapping_or_with_udf_splits",
         ),
-        (
-            "negated_udf_not_pushed",
-            parquet_ds.filter(expr=~gt5(col("sepal.length"))),
+        pytest.param(
+            lambda ds: ds.filter(expr=~gt5(col("sepal.length"))),
             "Filter[Filter(~gt5(col('sepal.length')))]",
             lambda r: r["sepal.length"] <= 5.0,
+            id="negated_udf_not_pushed",
         ),
-    ]
-    for case, filtered_ds, plan_suffix, keep in cases:
-        print(f"Checking case {case}")
-        _check_plan_with_flexible_read(
-            filtered_ds, plan_suffix, [row for row in rows if keep(row)]
-        )
+    ],
+)
+def test_udf_and_expression_filter_pushdown(parquet_ds, iris, build, plan_suffix, keep):
+    """Expression filters push into the Read; UDF filters stay above it.
+
+    Expected rows come from the in-memory ``iris`` copy, so each case reads the
+    file once.
+    """
+    _check_plan_with_flexible_read(
+        build(parquet_ds), plan_suffix, [row for row in iris.to_pylist() if keep(row)]
+    )
 
 
 def test_filter_pushdown_source_and_op(ray_start_regular_shared, iris):
@@ -848,17 +854,19 @@ def test_pushdown_with_rename_and_filter(
 ):
     """Test predicate pushdown with various combinations of rename and filter operations."""
     ds = operations(ray.data.read_parquet("example://iris.parquet"))
-    # The filter on the original names, kept in memory, then renamed.
-    expected = (
-        ray.data.from_arrow(iris)
+    # The filter on the original names, kept in memory, then renamed. Both sides
+    # come from ``take_all()``, so a null reads the same on each.
+    rename = {old: new for new, old in output_rename_map.items()}
+    expected = [
+        {rename.get(name, name): value for name, value in row.items()}
+        for row in ray.data.from_arrow(iris)
         .filter(expr=expected_filter_expr)
-        .to_pandas()
-        .rename(columns={old: new for new, old in output_rename_map.items()})
-    )
+        .take_all()
+    ]
 
     # Filters are pushed into the scan; renames stay as a ``Project`` of
     # ``AliasExpr``s above the pruned scan.
-    _check_plan_with_flexible_read(ds, "Project[Project]", expected.to_dict("records"))
+    _check_plan_with_flexible_read(ds, "Project[Project]", expected)
 
 
 def _get_optimized_plan(ds: Dataset) -> str:
