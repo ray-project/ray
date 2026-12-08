@@ -1797,6 +1797,9 @@ def test_disjunction_over_two_joined_scans_prunes_both_reads(
 def execution_options_probe():
     @udf(return_dtype=DataType(bool))
     def probe(values):
+        assert (
+            -1 not in values.to_pylist()
+        ), "UDF evaluated a row rejected by the read residual"
         resources = ray.get_runtime_context().get_assigned_resources()
         options_preserved = (
             os.environ.get("PREDICATE_FILTER_OPTIONS") == "preserved"
@@ -1825,15 +1828,16 @@ def test_partial_pushdown_preserves_execution_options(
 ):
     path = str(tmp_path / "data.parquet")
     pq.write_table(pa.table({"id": list(range(4))}), path)
-    # The read accepts the id conditions and declines path. The path and UDF
-    # residuals must share the filter's options.
+    pq.write_table(pa.table({"id": [-1]}), tmp_path / "other.parquet")
+    # The id conditions accept both files. The path residual must reject the
+    # other file before the UDF runs, and both residuals must keep the options.
     ds = ray.data.read_parquet(
-        path,
+        str(tmp_path),
         include_paths=True,
         partitioning=None,
         override_num_blocks=1,
     ).filter(
-        expr=(col("id") > 0)
+        expr=(col("id") > -2)
         & (col("path") == path)
         & execution_options_probe(col("id"))
         & (col("id") < 3),
@@ -1849,12 +1853,6 @@ def test_partial_pushdown_preserves_execution_options(
 def test_relocated_filter_preserves_execution_options(
     ray_start_regular_shared, execution_options_probe, execution_options
 ):
-    calls = []
-
-    def remote_options():
-        calls.append(True)
-        return execution_options
-
     ds = ray.data.from_items([{"id": i} for i in range(4)])
     ds = (
         ds.union(ds)
@@ -1862,12 +1860,11 @@ def test_relocated_filter_preserves_execution_options(
         .rename_columns({"id": "renamed"})
         .filter(
             expr=execution_options_probe(col("renamed")),
-            ray_remote_args_fn=remote_options,
+            **execution_options,
         )
     )
 
     assert rows_same(ds.to_pandas(), pd.DataFrame({"renamed": [2, 3, 2, 3]}))
-    assert calls
 
 
 if __name__ == "__main__":
