@@ -353,9 +353,7 @@ def _select_shuffle_v2_op_classes(
 
 
 def _warn_object_store_shuffle_deprecated() -> None:
-    warnings.warn(
-        OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE, RayDeprecationWarning, stacklevel=3
-    )
+    warnings.warn(OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE, RayDeprecationWarning)
 
 
 def _plan_gpu_shuffle_repartition(
