@@ -6063,8 +6063,9 @@ def test_attempt_cache_matches_uncached_scheduling(seed):
 
 @pytest.mark.parametrize("cached", [False, True])
 def test_sched_best_node_preferred_node_ids_precedence(cached):
-    """preferred_node_ids ranks strictly between score[0] gpu_ok and score[1:]
-    utilization, below scheduled_constrained and num_committed."""
+    """Within a node type, preferred_node_ids ranks between score[0] gpu_ok and
+    score[1:] utilization; across node types, utilization wins and preference
+    only breaks exact ties (preserving input order)."""
     source = ResourceRequestSource.PENDING_DEMAND
     cpu_req = _req(1)
     label_a_req = _req(1, "A")
@@ -6086,11 +6087,31 @@ def test_sched_best_node_preferred_node_ids_precedence(cached):
 
     tight = _make_running_node("n_tight", {"CPU": 1})
     preferred = _make_running_node("n_pref", {"CPU": 4})
+    tight.node_type = preferred.node_type = "t_shared"
     assert (
         _pick([cpu_req], [tight, preferred], preferred={id(preferred)}).ray_node_id
         == "n_pref"
     )
     assert _pick([cpu_req], [tight, preferred]).ray_node_id == "n_tight"
+
+    # Across distinct node types, tighter utilization beats preference.
+    cross_tight = _make_running_node("n_cross_tight", {"CPU": 1})
+    cross_pref = _make_running_node("n_cross_pref", {"CPU": 4})
+    assert (
+        _pick(
+            [cpu_req], [cross_tight, cross_pref], preferred={id(cross_pref)}
+        ).ray_node_id
+        == "n_cross_tight"
+    )
+    # Exact cross-type score ties prefer a committed sibling, then input order.
+    tie_a = _make_running_node("n_tie_a", {"CPU": 4})
+    tie_b = _make_running_node("n_tie_b", {"CPU": 4})
+    assert _pick([cpu_req], [tie_a, tie_b], preferred={id(tie_b)}).ray_node_id == (
+        "n_tie_b"
+    )
+    both = {id(tie_a), id(tie_b)}
+    assert _pick([cpu_req], [tie_a, tie_b], preferred=both).ray_node_id == "n_tie_a"
+    assert _pick([cpu_req], [tie_b, tie_a], preferred=both).ray_node_id == "n_tie_b"
 
     gpu_node = _make_running_node("n_gpu", {"CPU": 1, "GPU": 1})
     cpu_node = _make_running_node("n_cpu", {"CPU": 4})
@@ -6099,6 +6120,7 @@ def test_sched_best_node_preferred_node_ids_precedence(cached):
         == "n_cpu"
     )
     wide_gpu = _make_running_node("n_gpu_wide", {"CPU": 4, "GPU": 2})
+    gpu_node.node_type = wide_gpu.node_type = "t_gpu"
     assert (
         _pick(
             [gpu_req], [cpu_node, gpu_node, wide_gpu], preferred={id(wide_gpu)}

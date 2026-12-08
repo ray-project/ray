@@ -365,13 +365,18 @@ def build_termination_units(
         rid, unit = item
         size = replica_sizes.get(unit[0].node_type, 1)
         worst = max(base[id(m)] for m in unit)
-        # Tiers: 0 = locally cancelable, 1 = leaving, 2 = booting or REQUESTED,
-        # 3 = running Ray. In tiers 2 and 3, incomplete units that are not all
-        # REQUESTED evict before complete ones.
+        # Tiers: 0 = locally cancelable, 1 = leaving (units with live siblings first),
+        # 2 = booting or REQUESTED, 3 = running Ray. In tiers 2 and 3, incomplete
+        # units that are not all REQUESTED evict before complete ones.
         if all(m.is_locally_cancelable for m in unit):
             tier_key = (0, False, worst)
         elif any(m.is_leaving for m in unit):
-            tier_key = (1, False, worst)
+            has_live_drain = any(
+                m.im_instance_status
+                not in (Instance.RAY_STOP_REQUESTED, Instance.REQUESTED)
+                for m in unit
+            )
+            tier_key = (1, not has_live_drain, worst)
         else:
             tier = 3 if any(m.ray_node_id for m in unit) else 2
             is_incomplete = len(unit) < size and not all(

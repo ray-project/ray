@@ -34,9 +34,12 @@ from ray.autoscaler.v2.schema import (
 from ray.autoscaler.v2.tests.util import MockEventLogger, make_autoscaler_instance
 from ray.autoscaler.v2.utils import ResourceRequestUtil
 from ray.core.generated.autoscaler_pb2 import (
+    AntiAffinityConstraint,
+    ClusterResourceConstraint,
     GangResourceRequest,
     NodeState,
     NodeStatus,
+    PlacementConstraint,
     ResourceRequestByCount,
 )
 from ray.core.generated.common_pb2 import LabelSelectorOperator
@@ -1806,6 +1809,202 @@ def test_pending_node_cache_handles_non_string_label_values():
         in (c.args[0] % c.args[1:] if len(c.args) > 1 else c.args[0])
         for c in mock_debug.call_args_list
     )
+
+
+def test_cpu_only_demand_does_not_displace_tpu_or_drain_cpu_worker():
+    """Committed multi-host TPU preference stays scoped within the TPU node type
+    so CPU-only gangs and constraints stay on idle CPU workers."""
+    configs = {
+        **tpu_cfg("tpu4", max_workers=8),
+        "cpu": NodeTypeConfig(
+            name="cpu", min_worker_nodes=0, max_worker_nodes=4, resources={"CPU": 8}
+        ),
+    }
+    busy = worker(
+        "tpu4",
+        "s1-0",
+        TPU_8CPU,
+        slice_name="s1",
+        worker_id=0,
+        replica_id="rep-1",
+        used={"TPU": 4, "CPU": 1},
+    )
+    idle_sibs = slice_workers(
+        "tpu4", "s1", "s1", worker_ids=(1, 2, 3), replica_id="rep-1", idle_ms=120_000
+    )
+    cpu_idle = worker("cpu", "cpu-0", {"CPU": 8}, idle_ms=120_000)
+    insts = [busy, *idle_sibs, cpu_idle]
+    rv = _build_replica_view(configs, insts)
+    pg = ResourceRequestUtil.make({"CPU": 8})
+    pg.placement_constraints.append(
+        PlacementConstraint(
+            anti_affinity=AntiAffinityConstraint(label_name="pg", label_value="1")
+        )
+    )
+    reply = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            node_type_configs=configs,
+            current_instances=insts,
+            gang_resource_requests=[GangResourceRequest(requests=[pg, pg, pg])],
+            resource_requests=[req({"TPU": 4, "CPU": 1})],
+            idle_timeout_s=60.0,
+            disable_launch_config_check=True,
+            replica_view=rv,
+        )
+    )
+    assert reply.to_launch == []
+    assert reply.to_terminate == []
+
+    crc_reply = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            node_type_configs=configs,
+            current_instances=insts,
+            cluster_resource_constraints=[
+                ClusterResourceConstraint(resource_requests=[req({"CPU": 8})])
+            ],
+            idle_timeout_s=60.0,
+            disable_launch_config_check=True,
+            replica_view=rv,
+        )
+    )
+    assert crc_reply.to_terminate == []
+
+
+@pytest.mark.parametrize(
+    "extra_status", [Instance.RAY_STOP_REQUESTED, Instance.REQUESTED]
+)
+def test_tier1_live_draining_sibling_precedes_non_actionable_replica(extra_status):
+    """A draining replica with a reverted RAY_RUNNING sibling must sort ahead of
+    draining replicas containing only RAY_STOP_REQUESTED or REQUESTED rows."""
+    configs = {
+        **tpu_cfg("tpu4", max_workers=12),
+        "head": NodeTypeConfig(
+            name="head", min_worker_nodes=1, max_worker_nodes=1, resources={"CPU": 0}
+        ),
+    }
+    head = make_autoscaler_instance(
+        Instance(
+            instance_id="head",
+            instance_type="head",
+            status=Instance.RAY_RUNNING,
+            cloud_instance_id="cloud-head",
+            node_id="00" * 28,
+            node_kind=NodeKind.HEAD,
+        ),
+        NodeState(
+            node_id=b"\x00" * 28,
+            instance_id="cloud-head",
+            ray_node_type_name="head",
+            status=NodeStatus.IDLE,
+        ),
+    )
+    rep_a = [
+        im_worker(
+            "tpu4",
+            "a-0",
+            Instance.RAY_STOP_REQUESTED,
+            replica_id="rep-a",
+            launch_id="lid-a",
+        ),
+        im_worker(
+            "tpu4",
+            "a-1",
+            extra_status,
+            replica_id=None if extra_status == Instance.REQUESTED else "rep-a",
+            launch_id="lid-a",
+        ),
+        im_worker(
+            "tpu4",
+            "a-2",
+            Instance.RAY_STOP_REQUESTED,
+            replica_id="rep-a",
+            launch_id="lid-a",
+        ),
+        im_worker(
+            "tpu4",
+            "a-3",
+            Instance.RAY_STOP_REQUESTED,
+            replica_id="rep-a",
+            launch_id="lid-a",
+        ),
+    ]
+    rep_b = [
+        worker(
+            "tpu4", "b-0", TPU_8CPU, slice_name="sb", worker_id=0, replica_id="rep-b"
+        ),
+        *(
+            im_worker("tpu4", f"b-{i}", Instance.RAY_STOPPING, replica_id="rep-b")
+            for i in (1, 2, 3)
+        ),
+    ]
+    rep_c = slice_workers("tpu4", "c", "sc", replica_id="rep-c")
+    insts = [head, *rep_a, *rep_b, *rep_c]
+    rv = _build_replica_view(configs, insts)
+    assert rv is not None and ("tpu4", "rep-b") in rv.draining_reps
+    reply = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            node_type_configs=configs,
+            current_instances=[
+                x
+                for x in insts
+                if x.im_instance is not None
+                and x.im_instance.status != Instance.RAY_STOPPING
+            ],
+            max_num_nodes=9,
+            disable_launch_config_check=True,
+            replica_view=rv,
+        )
+    )
+    assert "b-0" in {t.instance_id for t in reply.to_terminate}
+
+
+def test_new_pending_domain_is_zero_padded_for_lexicographic_order():
+    """Ten or more synthetic pending replica IDs keep numeric order when sorted."""
+    ctx = ResourceDemandScheduler.ScheduleContext.from_schedule_request(
+        SchedulingRequest(
+            node_type_configs=tpu_cfg("tpu4", max_workers=48),
+            disable_launch_config_check=True,
+        )
+    )
+    domains = [ctx.new_pending_domain("tpu4") for _ in range(12)]
+    assert domains == sorted(domains)
+
+
+def test_pending_domain_cache_literal_prefix_does_not_collide():
+    """Collapsing an unpinned synthetic pending domain must not match a literal
+    pinned label equal to _PENDING_DOMAIN_PREFIX."""
+    n_gen1 = SchedulingNode(
+        node_type="tpu4",
+        total_resources={"CPU": 1},
+        available_resources={"CPU": 1},
+        labels={"k": f"{_PENDING_DOMAIN_PREFIX}tpu4:99"},
+        status=SchedulingNodeStatus.SCHEDULABLE,
+        node_kind=NodeKind.WORKER,
+    )
+    n_gen2 = SchedulingNode(
+        node_type="tpu4",
+        total_resources={"CPU": 1},
+        available_resources={"CPU": 1},
+        labels={"k": f"{_PENDING_DOMAIN_PREFIX}tpu4:100"},
+        status=SchedulingNodeStatus.SCHEDULABLE,
+        node_kind=NodeKind.WORKER,
+    )
+    n_lit = SchedulingNode(
+        node_type="tpu4",
+        total_resources={"CPU": 1},
+        available_resources={"CPU": 1},
+        labels={"k": _PENDING_DOMAIN_PREFIX},
+        status=SchedulingNodeStatus.SCHEDULABLE,
+        node_kind=NodeKind.WORKER,
+    )
+    for i, node in enumerate((n_gen1, n_gen2, n_lit)):
+        node.replica_id = f"{_PENDING_DOMAIN_PREFIX}tpu4:{i}"
+    cache = NodeStateCache(
+        ResourceRequestSource.PENDING_DEMAND, frozenset({_PENDING_DOMAIN_PREFIX})
+    )
+    assert cache.was_seen_or_mark(n_gen1) is False
+    assert cache.was_seen_or_mark(n_gen2) is True
+    assert cache.was_seen_or_mark(n_lit) is False
 
 
 if __name__ == "__main__":

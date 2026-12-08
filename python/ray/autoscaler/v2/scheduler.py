@@ -7,7 +7,6 @@ from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-from functools import lru_cache
 from typing import (
     Callable,
     Collection,
@@ -76,6 +75,7 @@ _LABEL_OPERATOR_NOT_IN = LabelSelectorOperator.LABEL_OPERATOR_NOT_IN
 
 # Prefix for synthetic pending replica IDs.
 _PENDING_DOMAIN_PREFIX = "\x00pending_domain_"
+_COLLAPSED_PENDING_DOMAIN = object()
 
 # Tolerance for floating-point resource usage checks.
 _RESOURCE_EPSILON = 1e-9
@@ -249,26 +249,6 @@ def _can_fit_any_request(
     return False
 
 
-@lru_cache(maxsize=4096)
-def _collapse_pending_labels(
-    raw_labels: FrozenSet[Tuple[str, object]],
-    pinned_pending_domains: FrozenSet[str],
-) -> FrozenSet[Tuple[str, object]]:
-    """Collapse unpinned synthetic pending domains so identical replicas share a key."""
-    prefix = _PENDING_DOMAIN_PREFIX
-    return frozenset(
-        (
-            k,
-            prefix
-            if isinstance(v, str)
-            and v.startswith(prefix)
-            and v not in pinned_pending_domains
-            else v,
-        )
-        for k, v in raw_labels
-    )
-
-
 class NodeStateCache:
     """Caches the scheduling states of nodes to avoid redundant try_schedule calls
     for identical nodes.
@@ -307,12 +287,21 @@ class NodeStateCache:
             return False
 
         avail_res = node.get_available_resources(self.source)
-        raw_labels = frozenset(node.labels.items())
-        labels_key = (
-            raw_labels
-            if node.replica_id is None
-            else _collapse_pending_labels(raw_labels, self.pinned_pending_domains)
-        )
+        # Synthetic pending-domain labels are only attached when replica_id is set.
+        if node.replica_id is None:
+            labels_key = frozenset(node.labels.items())
+        else:
+            prefix = _PENDING_DOMAIN_PREFIX
+            pinned = self.pinned_pending_domains
+            labels_key = frozenset(
+                (
+                    k,
+                    _COLLAPSED_PENDING_DOMAIN
+                    if isinstance(v, str) and v.startswith(prefix) and v not in pinned
+                    else v,
+                )
+                for k, v in node.labels.items()
+            )
         state_key = (
             node.node_type,
             node.node_kind,
@@ -1377,7 +1366,7 @@ class ResourceDemandScheduler(IResourceScheduler):
             return self._provider_rids_by_type
 
         def new_pending_domain(self, tag: str) -> str:
-            return f"{_PENDING_DOMAIN_PREFIX}{tag}:{next(self._pending_domain_ids)}"
+            return f"{_PENDING_DOMAIN_PREFIX}{tag}:{next(self._pending_domain_ids):06d}"
 
         def _init_replicas(self) -> None:
             """Group worker nodes of replica-configured types into fixed replicas."""
@@ -2831,15 +2820,28 @@ class ResourceDemandScheduler(IResourceScheduler):
 
         # Prefer nodes that scheduled at least one constrained label-selector request.
         constrained_results = [r for r in results if r.scheduled_constrained]
+        pool = constrained_results or results
+        if preferred:
+            best_by_type = {}
+            for r in pool:
+                k = (
+                    r.idx < num_committed,
+                    r.score[0],
+                    id(nodes[r.idx]) in preferred,
+                    r.score[1:],
+                )
+                cur = best_by_type.get(r.node.node_type)
+                if cur is None or k > cur[0]:
+                    best_by_type[r.node.node_type] = (k, r)
+            pool = sorted((r for _, r in best_by_type.values()), key=lambda r: r.idx)
         # Pick the result with the best score. Like a stable sort, max keeps the
         # first of equally scored results.
         best_result = max(
-            constrained_results or results,
+            pool,
             key=lambda r: (
                 r.idx < num_committed,
-                r.score[0],
+                r.score,
                 id(nodes[r.idx]) in preferred,
-                r.score[1:],
                 recoverable_resource_availabilities.get(r.node.node_type, 1.0),
                 r.node.priority,
                 cloud_resource_availabilities.get(r.node.node_type, 1.0),
