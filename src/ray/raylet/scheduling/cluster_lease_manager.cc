@@ -77,6 +77,13 @@ void ReplyCancelled(const internal::Work &work,
     reply_callback.send_reply_callback_(Status::OK(), nullptr, nullptr);
   }
 }
+
+void RejectLease(const internal::Work &work) {
+  for (const auto &reply_callback : work.reply_callbacks_) {
+    reply_callback.reply_->set_rejected(true);
+    reply_callback.send_reply_callback_(Status::OK(), nullptr, nullptr);
+  }
+}
 }  // namespace
 
 bool ClusterLeaseManager::CancelLeases(
@@ -210,6 +217,16 @@ void ClusterLeaseManager::ScheduleAndGrantLeases() {
       RayLease lease = work->lease_;
       RAY_LOG(DEBUG) << "Scheduling pending lease "
                      << lease.GetLeaseSpecification().LeaseId();
+      if (work->GrantOrRejectByLocalNode()) {
+        if (cluster_resource_scheduler_.IsSchedulableOnLocalNode(
+                lease.GetLeaseSpecification())) {
+          ScheduleOnNode(self_node_id_, work);
+        } else {
+          RejectLease(*work);
+        }
+        work_it = work_queue.erase(work_it);
+        continue;
+      }
       const auto result = cluster_resource_scheduler_.GetBestSchedulableNode(
           lease.GetLeaseSpecification(),
           /*preferred_node_id*/ work->PrioritizeLocalNode() ? self_node_id_.Binary()
@@ -420,10 +437,7 @@ void ClusterLeaseManager::ScheduleOnNode(const NodeID &spillback_to,
   }
 
   if (work->grant_or_reject_) {
-    for (const auto &reply_callback : work->reply_callbacks_) {
-      reply_callback.reply_->set_rejected(true);
-      reply_callback.send_reply_callback_(Status::OK(), nullptr, nullptr);
-    }
+    RejectLease(*work);
     return;
   }
 

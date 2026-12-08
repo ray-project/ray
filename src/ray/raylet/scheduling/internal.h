@@ -105,6 +105,18 @@ class Work {
     return grant_or_reject_ || is_selected_based_on_locality_;
   }
 
+  /// Whether this node grants or rejects the lease using only its local resource view.
+  /// An actor lease spilled to this node is granted if this node has the resources for
+  /// it, and rejected otherwise, so that its forwarding node schedules it again. It
+  /// never waits here for resources, and this node never needs the cluster resource
+  /// view to decide. A hard node affinity lease is excluded: this node is its target,
+  /// so it waits here as before.
+  bool GrantOrRejectByLocalNode() const {
+    const auto &lease_spec = lease_.GetLeaseSpecification();
+    return grant_or_reject_ && lease_spec.IsActorCreationTask() &&
+           !lease_spec.HasHardNodeAffinity();
+  }
+
   void IncrementPopWorkerRetries() { pop_worker_retries_++; }
 
   int GetPopWorkerRetries() const { return pop_worker_retries_; }

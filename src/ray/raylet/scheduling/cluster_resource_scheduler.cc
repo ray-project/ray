@@ -262,6 +262,26 @@ bool ClusterResourceScheduler::IsSchedulableOnNode(
   return IsSchedulable(resource_request, node_id);
 }
 
+bool ClusterResourceScheduler::IsSchedulableOnLocalNode(
+    const LeaseSpecification &lease_spec) {
+  const auto &resources = lease_spec.GetRequiredPlacementResources().GetResourceMap();
+  if (IsSchedulableOnNode(local_node_id_,
+                          resources,
+                          lease_spec.GetLabelSelector(),
+                          /*requires_object_store_memory=*/false)) {
+    return true;
+  }
+  for (const auto &fallback : lease_spec.GetFallbackStrategy()) {
+    if (IsSchedulableOnNode(local_node_id_,
+                            resources,
+                            fallback.label_selector,
+                            /*requires_object_store_memory=*/false)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
     const LeaseSpecification &lease_spec,
     const std::string &preferred_node_id,

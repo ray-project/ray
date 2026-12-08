@@ -313,13 +313,10 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
 
           // While we're over capacity and cannot grant the lease,
           // try to spill to a node that can.
-          const auto result = TrySpillback(work);
-          if (PickedOtherNode(result)) {
+          if (TrySpillback(work, &must_fail)) {
             work_it = leases_to_grant_queue.erase(work_it);
             continue;
           }
-
-          must_fail = MustFailWithoutNode(spec, result);
           break;
         }
       }
@@ -373,12 +370,10 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
         ReleaseLeaseArgs(lease_id);
         // The local node currently does not have the resources to grant the lease, so we
         // should try spilling to another node.
-        const auto result = TrySpillback(work);
-        if (!PickedOtherNode(result)) {
+        if (!TrySpillback(work, &must_fail)) {
           // There must not be any other available nodes in the cluster, so the lease
           // should stay on this node. We can skip the rest of the shape because the
           // scheduler will make the same decision.
-          must_fail = MustFailWithoutNode(spec, result);
           work->SetStateWaiting(
               internal::UnscheduledWorkCause::WAITING_FOR_RESOURCES_AVAILABLE);
           break;
@@ -530,28 +525,39 @@ bool LocalLeaseManager::PickedOtherNode(const NodeSchedulingResult &result) cons
   return result.IsScheduled() && result.node_id != self_scheduling_node_id_;
 }
 
-NodeSchedulingResult LocalLeaseManager::TrySpillback(
-    const std::shared_ptr<internal::Work> &work) {
+bool LocalLeaseManager::TrySpillback(const std::shared_ptr<internal::Work> &work,
+                                     bool *must_fail) {
   const auto &spec = work->lease_.GetLeaseSpecification();
-  const auto result = cluster_resource_scheduler_.GetBestSchedulableNode(
-      spec,
-      // We should prefer to stay local if possible
-      // to avoid unnecessary spillback
-      // since this node is already selected by the cluster scheduler.
-      /*preferred_node_id=*/self_node_id_.Binary(),
-      /*exclude_local_node=*/false,
-      /*requires_object_store_memory=*/false);
-  if (!PickedOtherNode(result)) {
-    return result;
+  *must_fail = false;
+  NodeID spillback_to = NodeID::Nil();
+  if (work->GrantOrRejectByLocalNode()) {
+    // Stay if this node still has the resources, otherwise reject the lease below.
+    if (cluster_resource_scheduler_.IsSchedulableOnLocalNode(spec)) {
+      return false;
+    }
+  } else {
+    const auto result = cluster_resource_scheduler_.GetBestSchedulableNode(
+        spec,
+        // We should prefer to stay local if possible
+        // to avoid unnecessary spillback
+        // since this node is already selected by the cluster scheduler.
+        /*preferred_node_id=*/self_node_id_.Binary(),
+        /*exclude_local_node=*/false,
+        /*requires_object_store_memory=*/false);
+    if (!PickedOtherNode(result)) {
+      *must_fail = MustFailWithoutNode(spec, result);
+      return false;
+    }
+    spillback_to = NodeID::FromBinary(result.node_id.Binary());
   }
 
-  NodeID node_id = NodeID::FromBinary(result.node_id.Binary());
-  Spillback(node_id, work);
+  // A grant-or-reject lease is rejected rather than spilled to `spillback_to`.
+  Spillback(spillback_to, work);
   num_unschedulable_lease_spilled_++;
   if (!spec.GetDependencies().empty()) {
     lease_dependency_manager_.RemoveLeaseDependencies(spec.LeaseId());
   }
-  return result;
+  return true;
 }
 
 bool LocalLeaseManager::PoppedWorkerHandler(

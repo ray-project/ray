@@ -2365,4 +2365,95 @@ TEST_F(ClusterResourceSchedulerTest, FallbackReturnsNilForGCSIfAllNodesUnavailab
   ASSERT_TRUE(result.node_id.IsNil());
 }
 
+TEST_F(ClusterResourceSchedulerTest, IsSchedulableOnLocalNodeTest) {
+  auto local_node_id = scheduling::NodeID(NodeID::FromRandom().Binary());
+  instrumented_io_context io_context;
+  ClusterResourceScheduler resource_scheduler(PeriodicalRunner::Create(io_context),
+                                              local_node_id,
+                                              {{"CPU", 1}},
+                                              is_node_available_fn_,
+                                              fake_gauge_,
+                                              clock_,
+                                              /*get_used_object_store_memory=*/nullptr,
+                                              /*get_pull_manager_at_capacity=*/nullptr,
+                                              /*shutdown_raylet_gracefully=*/
+                                              [](const rpc::NodeDeathInfo &) {},
+                                              {{"accelerator-type", "B200"}});
+
+  // A remote node that matches every lease below and has plenty of resources, so it
+  // shows the remote nodes are never considered.
+  absl::flat_hash_map<std::string, double> remote_resources({{"CPU", 8}});
+  auto remote_node_id = scheduling::NodeID(NodeID::FromRandom().Binary());
+  resource_scheduler.GetClusterResourceManager().AddOrUpdateNode(
+      remote_node_id, remote_resources, remote_resources);
+  resource_scheduler.GetClusterResourceManager().SetNodeLabels(
+      remote_node_id, {{"accelerator-type", "A100"}});
+
+  auto make_lease_spec = [](double num_cpus,
+                            const std::string &accelerator_type,
+                            const std::vector<std::string> &fallback_accelerator_types) {
+    std::vector<ray::FallbackOption> fallback_strategy;
+    for (const auto &fallback_accelerator_type : fallback_accelerator_types) {
+      fallback_strategy.push_back(ray::FallbackOption(
+          ray::LabelSelector(std::unordered_map<std::string, std::string>{
+              {"accelerator-type", fallback_accelerator_type}})));
+    }
+    TaskSpecBuilder spec_builder;
+    spec_builder.SetCommonTaskSpec(
+        RandomTaskId(),
+        "local_schedulability_test_task",
+        Language::PYTHON,
+        FunctionDescriptorBuilder::BuildPython("", "", "", ""),
+        RandomJobId(),
+        rpc::JobConfig(),
+        TaskID::Nil(),
+        0,
+        TaskID::Nil(),
+        rpc::Address(),
+        0,
+        false,
+        false,
+        -1,
+        {{"CPU", num_cpus}},
+        {},
+        "",
+        0,
+        TaskID::Nil(),
+        "",
+        nullptr,
+        "",
+        true,
+        {},
+        ray::LabelSelector(std::unordered_map<std::string, std::string>{
+            {"accelerator-type", accelerator_type}}),
+        fallback_strategy);
+    rpc::SchedulingStrategy scheduling_strategy;
+    scheduling_strategy.mutable_default_scheduling_strategy();
+    spec_builder.SetNormalTaskSpec(0, false, "", scheduling_strategy, ActorID::Nil());
+    return LeaseSpecification(std::move(spec_builder).ConsumeAndBuild().GetMessage());
+  };
+
+  // The primary label selector matches the local node.
+  ASSERT_TRUE(resource_scheduler.IsSchedulableOnLocalNode(
+      make_lease_spec(1, "B200", /*fallback_accelerator_types=*/{})));
+  // Only a fallback label selector matches the local node.
+  ASSERT_TRUE(
+      resource_scheduler.IsSchedulableOnLocalNode(make_lease_spec(1, "A100", {"B200"})));
+  // No label selector matches the local node.
+  ASSERT_FALSE(
+      resource_scheduler.IsSchedulableOnLocalNode(make_lease_spec(1, "A100", {"H100"})));
+  // The local node doesn't have enough available resources.
+  ASSERT_FALSE(
+      resource_scheduler.IsSchedulableOnLocalNode(make_lease_spec(2, "B200", {})));
+
+  // The local node is draining.
+  rpc::DrainRayletRequest drain_request;
+  drain_request.set_reason(
+      rpc::autoscaler::DrainNodeReason::DRAIN_NODE_REASON_PREEMPTION);
+  drain_request.set_deadline_timestamp_ms(std::numeric_limits<int64_t>::max());
+  resource_scheduler.GetLocalResourceManager().SetLocalNodeDraining(drain_request);
+  ASSERT_FALSE(
+      resource_scheduler.IsSchedulableOnLocalNode(make_lease_spec(1, "B200", {})));
+}
+
 }  // namespace ray
