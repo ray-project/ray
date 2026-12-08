@@ -10,7 +10,6 @@ Constructed from `read_api.read_parquet` when
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
@@ -49,13 +48,14 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.util import (
+    MiB,
     RetryingPyFileSystem,
     _is_local_scheme,
     _normalize_paths_to_strings,
     call_with_retry,
     filesystem_for_sized_opens,
 )
-from ray.data.context import DEFAULT_TARGET_MAX_BLOCK_SIZE, DataContext
+from ray.data.context import DataContext
 from ray.data.datasource.partitioning import (
     Partitioning,
     PartitionStyle,
@@ -83,7 +83,7 @@ def _read_parquet_metadata(
     filesystem: "FileSystem",
     size: Optional[int],
     *,
-    retried_io_errors: Optional[List[str]] = None,
+    context: Optional[DataContext] = None,
 ):
     import pyarrow.dataset as pds
     import pyarrow.parquet as pq
@@ -94,14 +94,13 @@ def _read_parquet_metadata(
     fragment = pds.ParquetFileFormat().make_fragment(
         path, filesystem=filesystem, file_size=size
     )
+    if context is None:
+        context = DataContext.get_current()
     return call_with_retry(
         lambda: fragment.metadata,
         description=f"read Parquet footer for {path}",
-        match=(
-            DataContext.get_current().retried_io_errors
-            if retried_io_errors is None
-            else retried_io_errors
-        ),
+        match=context.retried_io_errors,
+        max_attempts=context.io_retry_max_attempts,
     )
 
 
@@ -262,17 +261,18 @@ class ParquetDatasourceV2(FileDataSourceV2):
             FooterFileIndexer,
         )
 
+        ctx = DataContext.get_current()
         return FooterFileIndexer(
             ignore_missing_paths=self._ignore_missing_paths,
             skip_paths=self._skip_paths,
             coalesce_bytes=env_integer("RAY_DATA_PARQUET_FOOTER_COALESCE_BYTES", 0),
-            small_shuffle_chunk_size=(
-                DataContext.get_current().small_shuffle_chunk_size
-            ),
+            small_shuffle_chunk_size=ctx.small_shuffle_chunk_size,
             partitioning=self._partitioning,
             logical_schema=self._user_schema,
             format_kwargs=self._parquet_format_kwargs,
             synthesized_columns=[c.name for c in self._synthesized_columns],
+            retried_io_errors=ctx.retried_io_errors,
+            io_retry_max_attempts=ctx.io_retry_max_attempts,
         )
 
     @override
@@ -281,7 +281,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
     ) -> "OnlineBinPacker":
         # Listing rows carry per-row-group stats, so bin-pack them into read
         # units instead of size-estimating whole files.
-        return make_row_group_bin_packer(shuffle=self._shuffle, hints=hints)
+        return make_row_group_bin_packer(shuffle=self._shuffle)
 
     @override
     def resolve_partitioning(
@@ -398,14 +398,14 @@ class ParquetDatasourceV2(FileDataSourceV2):
         """Read each driver-side footer once for schema and row count."""
         paths = sample.paths.tolist()
         sizes = dict(zip(paths, sample.known_file_sizes))
-        retried_io_errors = DataContext.get_current().retried_io_errors
+        context = DataContext.get_current()
         total_rows: Optional[int] = 0
         lock = Lock()
 
         def read_schema(path: str) -> pa.Schema:
             nonlocal total_rows
             metadata = _read_parquet_metadata(
-                path, self._filesystem, sizes[path], retried_io_errors=retried_io_errors
+                path, self._filesystem, sizes[path], context=context
             )
             with lock:
                 if total_rows is not None:
@@ -494,9 +494,13 @@ class ParquetDatasourceV2(FileDataSourceV2):
         )
 
 
+# Estimated decoded bytes one read task is packed to. It is set apart from the
+# block size: tasks of one block were so short that their startup cost slowed reads.
+DEFAULT_BIN_PACKING_BYTES = 512 * MiB
+
+
 def make_row_group_bin_packer(
     shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]],
-    hints: Optional["PartitionHints"] = None,
 ) -> "OnlineBinPacker":
     """Bin packer for the per-row-group listing rows ``FooterFileIndexer`` emits.
 
@@ -504,7 +508,6 @@ def make_row_group_bin_packer(
 
     Args:
         shuffle: The read's shuffle setting.
-        hints: The read's sizing hints; ``max_bucket_size`` is the bin budget.
 
     Returns:
         The ``OnlineBinPacker``, configured from the environment.
@@ -514,14 +517,10 @@ def make_row_group_bin_packer(
     )
     from ray.data.datasource.file_based_datasource import FileShuffleConfig
 
-    # Bins are budgeted on the estimated decoded size, so a read task's output
-    # stays near ``target_max_block_size``. Without a block target ``read_api``
-    # passes ``sys.maxsize``, one bin for every file, so that takes the default.
-    # ``RAY_DATA_PARQUET_BIN_PACKING_BYTES`` overrides the budget, in decoded bytes.
-    budget = hints.max_bucket_size if hints is not None else None
-    if not budget or budget >= sys.maxsize:
-        budget = DEFAULT_TARGET_MAX_BLOCK_SIZE
-    max_bin_bytes = env_integer("RAY_DATA_PARQUET_BIN_PACKING_BYTES", budget)
+    # Bins are budgeted on the estimated decoded size, whatever the block size.
+    max_bin_bytes = env_integer(
+        "RAY_DATA_PARQUET_BIN_PACKING_BYTES", DEFAULT_BIN_PACKING_BYTES
+    )
     max_shared_open_bins = env_integer(
         "RAY_DATA_PARQUET_BIN_PACKING_MAX_SHARED_OPEN_BINS", 16
     )

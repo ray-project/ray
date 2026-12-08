@@ -5,6 +5,7 @@ import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import (
+    TYPE_CHECKING,
     Any,
     Generator,
     Iterable,
@@ -13,8 +14,10 @@ from typing import (
     Optional,
     Tuple,
     Union,
+    cast,
 )
 
+import numpy as np
 import pyarrow as pa
 
 import ray
@@ -23,12 +26,18 @@ from ray._raylet import (
 )
 from ray.data._internal.arrow_ops import transform_pyarrow
 from ray.data._internal.execution.interfaces.task_context import TaskContext
+from ray.data._internal.execution.operators.map_transformer import (
+    CustomOpStatsReportFn,
+    _noop_report_custom_op_stats,
+)
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E402,E501
     ShuffleDiskError,
     ShuffleHandle,
+    _append_record,
     _compute_prefetch_layout,
     _counts_to_array,
     _decode_records,
+    _encode_shard,
     _fetch_from_file_server,
     _group_by_server,
     _is_disk_exhausted,
@@ -38,6 +47,7 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _PartitionWriter,
     _PwriteSink,
     _record_ends,
+    _RunTable,
     disk_shuffle_dirs,
     handle_to_block,
 )
@@ -57,19 +67,31 @@ from ray.data._internal.output_buffer import (
     OutputBlockSizeOption,
 )
 from ray.data._internal.table_block import TableBlockAccessor
-from ray.data._internal.utils.transform_pyarrow import _create_empty_table
+from ray.data._internal.utils.transform_pyarrow import (
+    _create_empty_table,
+    _is_pa_extension_type,
+)
 from ray.data.block import (
     Block,
     BlockAccessor,
     BlockExecStats,
     BlockMetadataWithSchema,
+    BlockStatsOverride,
     BlockType,
     TaskExecWorkerStats,
 )
 from ray.data.context import DataContext
 
+if TYPE_CHECKING:
+    from ray.data._internal.planner.exchange.sort_task_spec import SortKey
+
 # CAP on fetch connections per reducer: n_threads = min(#file-servers, this).
 _DEFAULT_FETCH_THREADS = 16
+
+# Chunks per partition share of a sorted run: more chunks mean less over-fetch
+# (at most two partial chunks per run), fewer mean fewer IPC decodes per reducer.
+_SORT_RUN_CHUNKS_PER_PARTITION = 8
+_SORT_RUN_MIN_CHUNK_BYTES = 64 * 1024
 
 
 def _write_disk_shuffle_file(
@@ -182,6 +204,12 @@ class DiskShuffleWriteFn:
     """Block transform that closes a disk-shuffle map task: partition the
     task's blocks, append them to the node's per-partition files, and yield
     the handle block (``handle_to_block``).
+
+    The handle block is a one-row stand-in for the rows written to the files,
+    so the writer reports those rows and their decoded bytes as the block's
+    ``BlockStatsOverride``. Stats, progress bars and row estimates then
+    describe the shuffled data, while object store accounting still sees the
+    small handle.
     """
 
     def __init__(
@@ -205,7 +233,12 @@ class DiskShuffleWriteFn:
         self._compression = compression
         self._block_transformer = block_transformer
 
-    def __call__(self, blocks: Iterable[Block], ctx: "TaskContext") -> Iterator[Block]:
+    def __call__(
+        self,
+        blocks: Iterable[Block],
+        ctx: "TaskContext",
+        report_custom_op_stats: CustomOpStatsReportFn = _noop_report_custom_op_stats,
+    ) -> Iterator[Block]:
         # Set in the task, not through a runtime env, which would make the
         # writer unfusable with the upstream read or map.
         cap_polars_threads()
@@ -219,12 +252,221 @@ class DiskShuffleWriteFn:
             compression=self._compression,
             block_transformer=self._block_transformer,
         )
+        # Rows written, after any map-side combiner, and their decoded (not
+        # on-disk) bytes, the unit every other block's size is measured in.
+        # int(): the handle holds numpy sums, and BlockStats requires ints.
+        report_custom_op_stats(
+            BlockStatsOverride(
+                num_rows=int(handle["num_rows"].sum()),
+                size_bytes=int(handle["decoded_bytes"].sum()),
+            )
+        )
+        yield handle_to_block(handle)
+
+
+def _sort_run_chunk_rows(
+    num_rows: int, nbytes: int, num_partitions: int, max_chunk_bytes: Optional[int]
+) -> int:
+    """Rows per chunk of a sorted run (see ``_SORT_RUN_CHUNKS_PER_PARTITION``)."""
+    if num_rows == 0 or nbytes == 0:
+        return max(1, num_rows)
+    chunk_bytes = nbytes / (num_partitions * _SORT_RUN_CHUNKS_PER_PARTITION)
+    chunk_bytes = max(chunk_bytes, _SORT_RUN_MIN_CHUNK_BYTES)
+    if max_chunk_bytes is not None:
+        chunk_bytes = min(chunk_bytes, max_chunk_bytes)
+    return max(1, int(chunk_bytes * num_rows / nbytes))
+
+
+def _to_arrow(block: Block) -> pa.Table:
+    """Accept any Ray Data Block (Arrow / pandas / ...) at the boundary and
+    normalize to ``pa.Table``; downstream (sorting, IPC serialize) is
+    Arrow-only. No-op when already Arrow."""
+    if isinstance(block, pa.Table):
+        return block
+    return BlockAccessor.for_block(block).to_arrow()
+
+
+def _write_disk_sort_run(
+    blocks: Iterable[Block],
+    *,
+    sort_key: "SortKey",
+    num_partitions: int,
+    sample_rows: int,
+    max_chunk_bytes: Optional[int],
+    out_dir: str,
+    map_id: int,
+    shuffle_id: str,
+    compression: Optional[str],
+) -> ShuffleHandle:
+    """Sort ``blocks`` by ``sort_key`` and write the sorted run to its own
+    file in ``out_dir`` as consecutive chunk records, returning the
+    ``ShuffleHandle`` the regroup cuts into per-partition ranges.
+
+    Unlike ``_write_disk_shuffle_file`` the run is not partitioned: the range
+    boundaries are not known when the task runs. The handle instead carries a
+    chunk index with each chunk's first key, from which the regroup later
+    picks the chunks overlapping each partition's key range
+    (``_run_chunk_ranges``), and a key sample (``sample_rows`` keys of the
+    run at random positions) from which it computes the boundaries. Chunks
+    are records (``_append_record``) so reducers decode them like any
+    shuffle file; the file is this attempt's own, so a retried task never
+    appends to a dead attempt's file.
+
+    Args:
+        blocks: Input blocks; sorted together as one run.
+        sort_key: Sort columns and directions.
+        num_partitions: Number of reducers, which sizes the chunks.
+        sample_rows: Upper bound on the number of sampled keys.
+        max_chunk_bytes: Upper bound on a chunk's decoded size, or None for
+            no bound.
+        out_dir: This node's directory for the shuffle's files.
+        map_id: This map task's index.
+        shuffle_id: Unique per-shuffle id; part of the file server's actor name.
+        compression: Arrow IPC codec name (e.g. "lz4", "zstd") or None.
+
+    Returns:
+        ShuffleHandle describing the on-disk run.
+    """
+    node_id = ray.get_runtime_context().get_node_id()
+    output_schema: Optional[pa.Schema] = None
+    tables: List[pa.Table] = []
+    for block in blocks:
+        block = _to_arrow(block)
+        if output_schema is None:
+            output_schema = getattr(block, "schema", None)
+        if block.num_rows > 0:
+            tables.append(block)
+
+    key_columns = sort_key.get_columns()
+    if tables:
+        # Promote compatible schemas (e.g. null vs int64 column) as the
+        # partitioned writer does; plain ``pa.concat_tables`` would reject them.
+        run = (
+            transform_pyarrow.concat(tables, promote_types=True)
+            if len(tables) > 1
+            else tables[0]
+        )
+        del tables
+        # The op's on_start check sees no schema when a read is fused into
+        # this writer, so check here too for the same error message.
+        sort_key.validate_schema(run.schema)
+        run = cast(pa.Table, BlockAccessor.for_block(run).sort(sort_key))
+        output_schema = run.schema
+        keys = run.select(key_columns)
+    else:
+        run = None
+        # An empty input may have no columns at all (validate_schema allows it).
+        keys = (
+            _create_empty_table(output_schema).select(key_columns)
+            if output_schema is not None
+            and set(key_columns) <= set(output_schema.names)
+            else pa.table({})
+        )
+
+    os.makedirs(out_dir, exist_ok=True)
+    attempt_token = secrets.randbits(64)
+    path = os.path.join(out_dir, f"run_{map_id}_{attempt_token:016x}.shf")
+    chunk_index: List[Tuple[int, int]] = []
+    chunk_starts: List[int] = []
+    if run is not None:
+        rows_per_chunk = _sort_run_chunk_rows(
+            run.num_rows, run.nbytes, num_partitions, max_chunk_bytes
+        )
+        # Once per run: native combine is safe iff no column is an extension type.
+        combine_native_ok = not any(_is_pa_extension_type(f.type) for f in run.schema)
+        for start in range(0, run.num_rows, rows_per_chunk):
+            chunk = run.slice(start, rows_per_chunk)
+            buf = _encode_shard(chunk, compression, combine_native_ok)
+            chunk_index.append(_append_record(path, map_id, attempt_token, buf))
+            chunk_starts.append(start)
+
+    num_rows = run.num_rows if run is not None else 0
+    if num_rows > 0:
+        # Random positions, not every k-th row: runs with the same distribution
+        # would sample the same quantiles, leaving only k distinct boundaries.
+        rng = np.random.default_rng(map_id)
+        positions = rng.choice(
+            num_rows, min(max(1, sample_rows), num_rows), replace=False
+        )
+        key_sample = transform_pyarrow.take_table(keys, np.sort(positions))
+        chunk_first_keys = transform_pyarrow.take_table(keys, np.asarray(chunk_starts))
+    else:
+        key_sample = keys
+        chunk_first_keys = keys
+    return {
+        "path": path,
+        "shuffle_id": shuffle_id,
+        "node_id": node_id,
+        "map_id": map_id,
+        "attempt_token": attempt_token,
+        "schema": output_schema,
+        # [C, 2] (offset, length) of the run's chunk records, in key order.
+        "chunk_index": np.asarray(chunk_index, dtype=np.int64).reshape(-1, 2),
+        "chunk_first_keys": chunk_first_keys,
+        "key_sample": key_sample,
+        "run_num_rows": num_rows,
+        "run_decoded_bytes": run.nbytes if run is not None else 0,
+    }
+
+
+class DiskSortRunWriteFn:
+    """Block transform that closes a disk sort map task: sort the task's
+    blocks, write the run to its own file in chunk records, and yield the
+    handle block (``handle_to_block``). See ``_write_disk_sort_run``.
+    """
+
+    def __init__(
+        self,
+        *,
+        sort_key: "SortKey",
+        num_partitions: int,
+        sample_rows: int,
+        max_chunk_bytes: Optional[int],
+        out_dir: str,
+        shuffle_id: str,
+        compression: Optional[str],
+    ):
+        self._sort_key = sort_key
+        self._num_partitions = num_partitions
+        self._sample_rows = sample_rows
+        self._max_chunk_bytes = max_chunk_bytes
+        self._out_dir = out_dir
+        self._shuffle_id = shuffle_id
+        self._compression = compression
+
+    def __call__(
+        self,
+        blocks: Iterable[Block],
+        ctx: "TaskContext",
+        report_custom_op_stats: CustomOpStatsReportFn = _noop_report_custom_op_stats,
+    ) -> Iterator[Block]:
+        # Set in the task, not through a runtime env, which would make the
+        # writer unfusable with the upstream read or map.
+        cap_polars_threads()
+        handle = _write_disk_sort_run(
+            blocks,
+            sort_key=self._sort_key,
+            num_partitions=self._num_partitions,
+            sample_rows=self._sample_rows,
+            max_chunk_bytes=self._max_chunk_bytes,
+            out_dir=self._out_dir,
+            map_id=ctx.task_idx,
+            shuffle_id=self._shuffle_id,
+            compression=self._compression,
+        )
+        # The handle stands in for the sorted run, as in ``DiskShuffleWriteFn``.
+        report_custom_op_stats(
+            BlockStatsOverride(
+                num_rows=int(handle["run_num_rows"]),
+                size_bytes=int(handle["run_decoded_bytes"]),
+            )
+        )
         yield handle_to_block(handle)
 
 
 @ray.remote  # pyrefly: ignore[no-matching-overload]
 def _disk_shuffle_reduce_task(
-    *tables_by_input: _NodeTable,
+    *tables_by_input: Union[_NodeTable, _RunTable],
     partition_id: int,
     reduce_fn: ReduceFn,
     fetch_threads: int,
@@ -329,23 +571,23 @@ def _disk_shuffle_reduce_task(
             ):
                 yield from _yield_with_stats(out_block)
 
+    if num_inputs == 1:
+
+        def _no_input_blocks():
+            if not emit_empty_partition:
+                return
+            assert output_schema is not None
+            yield _create_empty_table(output_schema)
+
+    else:
+
+        def _no_input_blocks():
+            yield from reduce_fn(
+                partition_id,
+                _with_typed_empty_inputs([[] for _ in range(num_inputs)]),
+            )
+
     if not any(sources_by_input):
-        if num_inputs == 1:
-
-            def _no_input_blocks():
-                if not emit_empty_partition:
-                    return
-                assert output_schema is not None
-                yield _create_empty_table(output_schema)
-
-        else:
-
-            def _no_input_blocks():
-                yield from reduce_fn(
-                    partition_id,
-                    _with_typed_empty_inputs([[] for _ in range(num_inputs)]),
-                )
-
         yield from _emit_blocks(_no_input_blocks())
     else:
         shuffle_id = next(s for srcs in sources_by_input for s in srcs).shuffle_id
@@ -465,14 +707,26 @@ def _disk_shuffle_reduce_task(
 
                     accum_tables_by_input: List[List[pa.Table]] = []
                     start = 0
-                    for groups in groups_by_input:
+                    for inp, groups in zip(inputs, groups_by_input):
                         end = start + len(groups)
-                        accum_tables_by_input.append(
-                            _order_by_map_id(records_by_group[start:end])
-                        )
+                        if inp.key_range is None:
+                            tables = _order_by_map_id(records_by_group[start:end])
+                        else:
+                            records = [
+                                rec
+                                for group in records_by_group[start:end]
+                                for rec in group
+                            ]
+                            records.sort(key=lambda rec: rec[0])
+                            tables = inp.key_range.trim_records(records)
+                        accum_tables_by_input.append(tables)
                         start = end
+                    # Chunks that trim to nothing leave an empty partition,
+                    # the same as one with no sources.
                     if any(accum_tables_by_input):
                         yield from _flush(accum_tables_by_input)
+                    else:
+                        yield from _no_input_blocks()
                     if output_buffer is not None:
                         output_buffer.finalize()
                         yield from output_buffer.iter_ready_blocks()

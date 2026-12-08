@@ -144,7 +144,7 @@ def _read_schema_batch(
                 schema = read_schema(path, filesystem, size)
             else:
                 parquet_metadata = read_metadata(
-                    path, filesystem, size, retried_io_errors=context.retried_io_errors
+                    path, filesystem, size, context=context
                 )
                 schema = parquet_metadata.schema.to_arrow_schema()
                 metadata = parquet_metadata.num_rows
