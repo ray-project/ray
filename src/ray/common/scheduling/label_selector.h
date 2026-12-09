@@ -158,24 +158,55 @@ H AbslHashValue(H h, const LabelSelector &label_selector) {
   return H::combine(std::move(h), label_selector.GetConstraints());
 }
 
+// The node IDs in every in() on the node ID label, minus those in any !in(). Returns
+// nullopt when no in() names the node ID label.
 inline std::optional<absl::flat_hash_set<std::string>> GetHardNodeAffinityValues(
     const LabelSelector &label_selector) {
   const std::string hard_affinity_key(kLabelKeyNodeID);
+  std::optional<absl::flat_hash_set<std::string>> node_ids;
+  absl::flat_hash_set<std::string> excluded_node_ids;
 
   for (const auto &constraint : label_selector.GetConstraints()) {
-    if (constraint.GetLabelKey() == hard_affinity_key) {
-      if (constraint.GetOperator() == LabelSelectorOperator::LABEL_IN) {
-        return constraint.GetLabelValues();
+    if (constraint.GetLabelKey() != hard_affinity_key) {
+      continue;
+    }
+    const auto &values = constraint.GetLabelValues();
+    if (constraint.GetOperator() == LabelSelectorOperator::LABEL_IN) {
+      if (!node_ids.has_value()) {
+        node_ids = values;
+        continue;
       }
+      absl::flat_hash_set<std::string> in_both;
+      for (const auto &node_id : *node_ids) {
+        if (values.contains(node_id)) {
+          in_both.insert(node_id);
+        }
+      }
+      node_ids = std::move(in_both);
+    } else if (constraint.GetOperator() == LabelSelectorOperator::LABEL_NOT_IN) {
+      excluded_node_ids.insert(values.begin(), values.end());
     }
   }
-  return std::nullopt;
+  if (node_ids.has_value()) {
+    for (const auto &node_id : excluded_node_ids) {
+      node_ids->erase(node_id);
+    }
+  }
+  return node_ids;
 }
 
+// True when an in() names node IDs, even if !in() excludes all of them, so the lease
+// fails right away instead of waiting as infeasible.
 inline bool HasHardNodeAffinity(const LabelSelector &label_selector) {
-  const std::optional<absl::flat_hash_set<std::string>> hard_node_affinity_values =
-      GetHardNodeAffinityValues(label_selector);
-  return hard_node_affinity_values.has_value() && !hard_node_affinity_values->empty();
+  const std::string hard_affinity_key(kLabelKeyNodeID);
+  for (const auto &constraint : label_selector.GetConstraints()) {
+    if (constraint.GetLabelKey() == hard_affinity_key &&
+        constraint.GetOperator() == LabelSelectorOperator::LABEL_IN &&
+        !constraint.GetLabelValues().empty()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace ray

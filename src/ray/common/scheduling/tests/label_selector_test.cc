@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <random>
 #include <string>
 #include <utility>
@@ -434,6 +435,52 @@ TEST(LabelSelectorTest, ExpressionsOnOneKeyCompareAndHashTogether) {
   EXPECT_NE(absl::HashOf(in_only), absl::HashOf(with_not_in));
   EXPECT_EQ(with_not_in, reordered);
   EXPECT_EQ(absl::HashOf(with_not_in), absl::HashOf(reordered));
+}
+
+namespace {
+
+LabelSelector NodeIdSelector(const std::vector<std::string> &expressions) {
+  LabelSelector selector;
+  for (const auto &expression : expressions) {
+    selector.AddConstraint(std::string(kLabelKeyNodeID), expression);
+  }
+  return selector;
+}
+
+}  // namespace
+
+TEST(LabelSelectorTest, HardNodeAffinityWithOneExpression) {
+  using NodeIds = absl::flat_hash_set<std::string>;
+  EXPECT_EQ(GetHardNodeAffinityValues(NodeIdSelector({"n1"})), NodeIds({"n1"}));
+  EXPECT_EQ(GetHardNodeAffinityValues(NodeIdSelector({"in(n1,n2)"})),
+            NodeIds({"n1", "n2"}));
+  EXPECT_TRUE(HasHardNodeAffinity(NodeIdSelector({"in(n1,n2)"})));
+  EXPECT_EQ(GetHardNodeAffinityValues(NodeIdSelector({"!n1"})), std::nullopt);
+  EXPECT_FALSE(HasHardNodeAffinity(NodeIdSelector({"!n1"})));
+
+  LabelSelector other_key;
+  other_key.AddConstraint("zone", "in(n1)");
+  EXPECT_EQ(GetHardNodeAffinityValues(other_key), std::nullopt);
+  EXPECT_FALSE(HasHardNodeAffinity(other_key));
+}
+
+TEST(LabelSelectorTest, HardNodeAffinityDropsExcludedNodes) {
+  using NodeIds = absl::flat_hash_set<std::string>;
+  const auto selector = NodeIdSelector({"in(n1,n2)", "!n1"});
+  EXPECT_EQ(GetHardNodeAffinityValues(selector), NodeIds({"n2"}));
+  EXPECT_TRUE(HasHardNodeAffinity(selector));
+}
+
+TEST(LabelSelectorTest, HardNodeAffinityKeepsNodesInEveryIn) {
+  using NodeIds = absl::flat_hash_set<std::string>;
+  EXPECT_EQ(GetHardNodeAffinityValues(NodeIdSelector({"in(n1,n2)", "in(n2,n3)"})),
+            NodeIds({"n2"}));
+}
+
+TEST(LabelSelectorTest, HardNodeAffinityHoldsWhenEveryNodeIsExcluded) {
+  const auto selector = NodeIdSelector({"in(n1)", "!n1"});
+  EXPECT_EQ(GetHardNodeAffinityValues(selector), absl::flat_hash_set<std::string>());
+  EXPECT_TRUE(HasHardNodeAffinity(selector));
 }
 
 }  // namespace ray
