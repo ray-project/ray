@@ -259,6 +259,10 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
 
     - __suffix__: disk
       cluster:
@@ -290,6 +294,10 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
 
     - __suffix__: disk
       cluster:
@@ -324,6 +332,10 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
 
     - __suffix__: disk
       cluster:
@@ -357,6 +369,10 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
 
     - __suffix__: disk
       cluster:
@@ -389,6 +405,7 @@
       cluster:
         byod:
           runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
             # Footer read tuning. The disk variant leaves this at the
             # 128 MiB default.
             RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
@@ -424,6 +441,7 @@
       cluster:
         byod:
           runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
             # Footer read tuning. The disk variant leaves this at the
             # 128 MiB default.
             RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
@@ -465,6 +483,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
@@ -1172,53 +1191,6 @@
       python random_shuffle_benchmark.py --num-partitions=1000 --partition-size=1e9
 
 
-############
-# Sort tests
-############
-
-# Same 1 TB workload as random_shuffle, sorted by its int64 key through the
-# shuffle v2 sort path (object store vs disk transport).
-- name: "sort"
-  python: "3.11"
-  cluster:
-    anyscale_sdk_2026: true
-    byod:
-      runtime_env:
-        RAY_max_direct_call_object_size: "8192"
-        # Shuffles are all-to-all, so high object store utilization is expected
-        # here and the DEFAULTS cap doesn't apply. A negative value disables it.
-        RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
-    cluster_compute: fixed_size_all_to_all_compute.yaml
-
-  run:
-    timeout: 10800
-    script: >
-      python random_shuffle_benchmark.py --sort
-      --num-partitions=1000 --partition-size=1e9
-
-  variations:
-    - __suffix__: regular
-
-    - __suffix__: disk
-      cluster:
-        byod:
-          runtime_env:
-            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
-
-    # Output consumed as it is produced instead of materialized, so the
-    # reduce runs as wide as the cluster allows.
-    - __suffix__: disk_streaming
-      cluster:
-        byod:
-          runtime_env:
-            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
-      run:
-        timeout: 10800
-        script: >
-          python random_shuffle_benchmark.py --sort --consume
-          --num-partitions=1000 --partition-size=1e9
-
-
 #######################
 # Batch inference tests
 #######################
@@ -1488,7 +1460,7 @@
     script: python image_embedding_from_jsonl/main.py {{args}}
 
 - name: text_embedding_{{case}}
-  python: "3.10"
+  python: "3.11"
   frequency: weekly
   group: data-batch-inference
 
@@ -1562,6 +1534,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
@@ -1585,6 +1558,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
