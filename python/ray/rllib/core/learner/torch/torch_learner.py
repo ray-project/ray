@@ -259,20 +259,17 @@ class TorchLearner(Learner):
                     )
                     # Update the scaler.
                     scaler.update()
-                # `step` the optimizer (default), but only if all gradients are finite.
-                elif self.config.torch_skip_nan_gradients or all(
+                # `step` the optimizer (default). If `nan/inf` updates should be
+                # skipped, only step if all gradients are finite.
+                elif not self.config.torch_skip_nan_gradients or all(
                     param.grad is None or torch.isfinite(param.grad).all()
                     for group in optim.param_groups
                     for param in group["params"]
                 ):
                     optim.step()
-                # If gradients are not all finite warn the user that the update will be
-                # skipped.
-                elif not all(
-                    torch.isfinite(param.grad).all()
-                    for group in optim.param_groups
-                    for param in group["params"]
-                ):
+                # Otherwise, some gradients are not finite: warn the user that the
+                # update is skipped.
+                else:
                     logger.warning(
                         "Skipping this update. If updates with `nan/inf` gradients "
                         "should not be skipped entirely and instead `nan/inf` "
