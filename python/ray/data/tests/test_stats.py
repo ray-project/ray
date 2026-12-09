@@ -1629,9 +1629,12 @@ def test_dataset_stats_sort(ray_start_regular_shared):
     mds = ds.materialize()
 
     stats_summary = mds.get_stats_summary()
-    # Shuffle v2 plans sort as three operators: sample -> map -> reduce. The
-    # sampling op forwards blocks unchanged and reports no block stats.
-    find_stats_summary_in_parents(stats_summary, "SortSample")
+    if not DataContext.get_current().use_disk_based_hash_shuffle:
+        # The object-store shuffle v2 plans sort as sample -> map -> reduce. The
+        # sampling op forwards blocks unchanged and reports no block stats. The
+        # disk shuffle has no sampling op: its regroup op computes the
+        # boundaries from the samples the map stage writes.
+        find_stats_summary_in_parents(stats_summary, "SortSample")
     for name in ("SortShuffleMap", "SortShuffleReduce"):
         summary = find_stats_summary_in_parents(stats_summary, name)
         assert_operator_count(summary, expected_count=1)
