@@ -566,12 +566,14 @@ res = ray.get(resumed_sb.exec.remote("cat /workspace/state.txt"))
 
 :::{note}
 * **Rootless mode:** gVisor's checkpoint and restore mechanism requires `rootless=False` and `SYS_PTRACE` capabilities inside worker containers to dump process memory maps and namespaces.
-* **Node-local storage:** A checkpoint only resides on the worker node that took it, such as under `/tmp/ray` or on a local NVMe SSD. `sandbox.restore()` pins the restored actor to that node with Ray's `NodeAffinitySchedulingStrategy`, and reserves the checkpointed sandbox's CPU and memory unless you override them.
+* **Node-local vs. shared storage:**
+  * **Node-local storage (default, `remote=False`):** When saving to local disk or NVMe SSD (such as `/tmp/ray`), the checkpoint only resides on that worker node. `sandbox.restore()` pins the restored actor to that node with Ray's `NodeAffinitySchedulingStrategy`.
+  * **Shared storage (`remote=True`):** When saving to a filesystem that every node mounts at the same path (such as NFS, Filestore, or Cloud Storage FUSE), pass an absolute path and `remote=True`, as in `base_sb.checkpoint.remote(checkpoint_path, remote=True)`. Ray can then schedule restored sandboxes on any node in the cluster. Every node must build the sandbox's image identically (see the image builds note below), and host paths in `mounts` must exist on every node. Checkpoints keep the owners of the sandbox's files, so the storage must let root set owners: export NFS with `no_root_squash`.
 * **Overrides on restore:** `sandbox.restore()` accepts `cpu`, `memory`, `env`, `dns`, and `cidr_allowlist` overrides. The saved state depends on `image`, `network`, `workdir`, `capabilities`, `disk`, and `mounts`, so restore raises an error if you pass a different value for any of them. A sandbox created with an `_oci_spec_transform_fn` must be restored with the same function, because the checkpoint can't save it.
 * **Read-only sandboxes:** Earlier Ray versions could create a sandbox with a read-only root filesystem through `readonly=True`. Restore refuses a checkpoint of one, because its saved state depends on that root filesystem.
 * **Egress allowlist:** a checkpoint saves the allowlist in force when it's taken, including changes from `set_egress_allowlist()`.
 * **Checkpoint path:** `checkpoint()` replaces an earlier checkpoint at the same path, but refuses a non-empty directory that doesn't hold one.
-* **Image builds:** gVisor restores only onto the same build of the sandbox's image. If the image was evicted from the cache and rebuilt, or its tag moved, since the checkpoint, restore fails with an error that says so.
+* **Image builds:** gVisor restores only onto the same build of the sandbox's image. If the image was evicted from the cache and rebuilt, its tag moved, or another node built it differently, restore fails with an error that says so.
 * **Compression:** `checkpoint(compression="flate-best-speed")` writes a smaller checkpoint. gVisor loads guest memory in the background only from uncompressed checkpoints, so a sandbox restored from a compressed one starts after all of its memory is loaded.
 :::
 
@@ -641,7 +643,11 @@ ray.get(sb.delete.remote())
 
 ## Container images
 
-Sandboxes boot from OCI container images. The image manager pulls an image straight from the registry's HTTP API, with no Docker daemon, keeps its layers in a node-wide layer cache, flattens them, and caches the result under `/tmp/ray/sandbox/images` on the node for reuse by subsequent sandboxes on that node using the same image. References that name the same image share one cache entry, so `python:3.12-slim`, `library/python:3.12-slim`, and `docker.io/library/python:3.12-slim` pull and build it once. The cached root filesystem is a single EROFS image, built with `mkfs.erofs`, that gVisor mounts inside the Sentry, which keeps the image's file ownership intact. Each sandbox gets its own private writable overlay on top of the cached root filesystem, and Ray discards the overlay with the sandbox. A sandbox whose OCI spec has hooks that run on the host boots from an overlayfs root filesystem instead. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems). A cache left by an earlier Ray version, which extracted images into directories, is rebuilt on the next pull.
+Sandboxes boot from OCI container images. The image manager pulls an image straight from the registry's HTTP API, with no Docker daemon. It keeps the image's layers in a node-wide layer cache, flattens them, and caches the result under `/tmp/ray/sandbox/images` on the node. Later sandboxes on that node that use the same image reuse the cached result. References that name the same image share one cache entry, so `python:3.12-slim`, `library/python:3.12-slim`, and `docker.io/library/python:3.12-slim` pull and build it once. A cache left by an earlier Ray version, which extracted images into directories, is rebuilt on the next pull.
+
+The cached root filesystem is a single EROFS image, built with `mkfs.erofs`, that gVisor mounts inside the Sentry, which keeps the image's file ownership intact. Each sandbox gets its own private writable overlay on top of the cached root filesystem, and Ray discards the overlay with the sandbox. A sandbox whose OCI spec has hooks that run on the host boots from an overlayfs root filesystem instead. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems).
+
+With erofs-utils 1.8 or later, every build of an image is byte-identical while files keep their modification times. That holds on any node and after the image is evicted and rebuilt, as long as every node runs the same erofs-utils version. Different versions, such as 1.8 and 1.9, build different images from the same tree, so Ray rebuilds a cached image when the node's erofs-utils version changes. Versions before 1.8 build an identical layout but stamp each build with its own time.
 
 ### Pull from private registries
 

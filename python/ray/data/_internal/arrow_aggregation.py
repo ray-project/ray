@@ -207,9 +207,38 @@ def _narrow_ids(ids: np.ndarray, num_groups: int) -> np.ndarray:
     return ids
 
 
+# Arrow's ``sort_indices`` sorts integers whose values span a small range
+# with a counting sort: one linear pass, no comparisons. Measured on 20M ids,
+# it stays linear up to ~2K distinct values and is several times slower past
+# ~10K.
+_COUNTING_SORT_MAX_GROUPS = 2048
+# Wider ids are sorted one 11-bit digit (2048 values) at a time.
+_RADIX_DIGIT_BITS = 11
+
+
 def _group_order(ids: np.ndarray, num_groups: int) -> np.ndarray:
-    """Row indices ordered by group, keeping row order within a group."""
-    return np.argsort(_narrow_ids(ids, num_groups), kind="stable")
+    """Row indices ordered by group, keeping row order within a group.
+
+    A stable sort of the group ids, done as an LSD radix sort: Arrow's
+    counting sort orders the rows by the lowest 11 bits of their id, then
+    (stably) by the next 11 bits, and so on. Each pass is linear, so this is
+    O(rows * passes) with 1 pass for <= 2048 groups, 2 for <= 4M and 3
+    beyond. On 20M rows it's 1.3-8x faster than numpy's stable argsort,
+    which is a radix sort only for 8- and 16-bit ints and a merge sort
+    otherwise.
+    """
+    ids = _narrow_ids(ids, num_groups)
+    if num_groups <= _COUNTING_SORT_MAX_GROUPS:
+        return pc.sort_indices(pa.array(ids)).to_numpy()
+    digit_mask = (1 << _RADIX_DIGIT_BITS) - 1
+    order: Optional[np.ndarray] = None
+    for shift in range(0, int(num_groups - 1).bit_length(), _RADIX_DIGIT_BITS):
+        current = ids if order is None else ids[order]
+        digit = ((current >> shift) & digit_mask).astype(np.uint16)
+        step = pc.sort_indices(pa.array(digit)).to_numpy()
+        order = step if order is None else order[step]
+    assert order is not None
+    return order
 
 
 def lists_by_group(
@@ -227,15 +256,36 @@ def lists_by_group(
     ]
 
 
+def _list_lengths(column: Union["pa.Array", "pa.ChunkedArray"]) -> np.ndarray:
+    """Number of values in each list (0 for a null list)."""
+    lengths = pc.fill_null(pc.list_value_length(column), 0)
+    return _as_array(lengths).to_numpy(zero_copy_only=False).astype(np.int64)
+
+
 def flatten_lists(
     columns: List[Union["pa.Array", "pa.ChunkedArray"]], ids: np.ndarray
 ) -> Tuple[List["pa.Array"], np.ndarray]:
     """Inverse of ``lists_by_group`` for list columns with equal shapes: their
     flattened values, and the group of each value (``ids`` maps list rows to
-    groups)."""
-    lists = [_as_array(column) for column in columns]
-    parents = pc.list_parent_indices(lists[0]).to_numpy()
-    return [pc.list_flatten(column) for column in lists], ids[parents]
+    groups). A row's values are contiguous, so their groups are ``ids``
+    repeated by list length: a sequential pass, not a gather."""
+    flat = [_as_array(pc.list_flatten(column)) for column in columns]
+    return flat, np.repeat(ids, _list_lengths(columns[0]))
+
+
+def concat_lists_by_group(
+    column: Union["pa.Array", "pa.ChunkedArray"], ids: np.ndarray, num_groups: int
+) -> "pa.Array":
+    """One list per group: its rows' lists concatenated, in row order.
+
+    Orders the rows (lists), not the values: a reducer merging k shards sorts
+    about k rows per group, then copies every value once with ``take``.
+    """
+    order = pa.array(_group_order(ids, num_groups))
+    values = _as_array(pc.list_flatten(column.take(order)))
+    lengths = np.bincount(ids, weights=_list_lengths(column), minlength=num_groups)
+    offsets, list_cls = _list_offsets(lengths.astype(np.int64))
+    return list_cls.from_arrays(offsets, values)
 
 
 def _singleton_lists(
@@ -268,22 +318,35 @@ def _count_values_by_group(
     weights: Optional[Union["pa.Array", "pa.ChunkedArray"]] = None,
 ) -> List["pa.Array"]:
     """Per group, its distinct values and how often each occurs (summing
-    ``weights`` instead of counting rows when given), as two list columns."""
-    table = pa.table({"group": pa.array(ids), "value": values})
-    if weights is None:
-        counted = table.group_by(["group", "value"], use_threads=False).aggregate(
-            [([], "count_all")]
-        )
-        counts = counted["count_all"]
-    else:
-        table = table.append_column("weight", weights)
-        counted = table.group_by(["group", "value"], use_threads=False).aggregate(
-            [("weight", "sum")]
-        )
-        counts = counted["weight_sum"]
+    ``weights`` instead of counting rows when given), as two list columns.
+
+    Values are equal as in a ``group_by``: NaN equals NaN, -0.0 and 0.0
+    differ, and null is a value of its own. Rather than ``group_by`` on
+    (group, value), which is slow for floating-point values (5.7s for 500K
+    float64 rows), each value is replaced by a small integer code with
+    ``dictionary_encode`` (a hash table pass), and each (group, code) pair by
+    one int64, ``group * num_distinct + code``. Counting those pairs is a
+    second hash pass plus ``np.bincount``: ~25x faster.
+    """
+    values = _as_array(values)
+    encoded = pc.dictionary_encode(values, null_encoding="encode")
+    distinct = encoded.dictionary
+    codes = encoded.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+    pairs = pc.dictionary_encode(pa.array(ids.astype(np.int64) * len(distinct) + codes))
+    pair_of_row = pairs.indices.to_numpy(zero_copy_only=False)
+    pair_keys = pairs.dictionary.to_numpy()
+    weight = (
+        None if weights is None else _as_array(weights).to_numpy(zero_copy_only=False)
+    )
+    # bincount's weighted sums are float64: exact for counts below 2**53.
+    counts = np.bincount(pair_of_row, weights=weight, minlength=len(pair_keys))
+    num_distinct = max(len(distinct), 1)
     return lists_by_group(
-        [counted["value"], pc.cast(counts, pa.int64())],
-        _as_array(counted["group"]).to_numpy(),
+        [
+            distinct.take(pa.array(pair_keys % num_distinct)),
+            pa.array(counts.astype(np.int64)),
+        ],
+        pair_keys // num_distinct,
         num_groups,
     )
 
@@ -447,18 +510,38 @@ def _is_groupable(t: "pa.DataType") -> bool:
     return not (pa.types.is_nested(t) or isinstance(t, pa.ExtensionType))
 
 
+def _widen_float16(column):
+    """float16 as float32, exactly: Arrow has no ``dictionary_encode``,
+    sort or ``abs`` kernel for float16. Applied to every block, so float16
+    and float32 blocks of one column give partials of the same type."""
+    if pa.types.is_float16(column.type):
+        return pc.cast(column, pa.float32())
+    return column
+
+
 def _is_numeric_or_bool(t: "pa.DataType") -> bool:
     return _is_numeric(t) or is_boolean_arrow_type(t)
 
 
+def absmax_input_type(t: "pa.DataType") -> "pa.DataType":
+    """The type AbsMax takes ``abs`` in: signed integers narrower than 64 bits
+    widen to int64, since ``abs(-128)`` doesn't fit in int8, and float16 to
+    float32, which has an ``abs`` kernel. Other types are kept."""
+    if pa.types.is_signed_integer(t) and t.bit_width < 64:
+        return pa.int64()
+    if pa.types.is_float16(t):
+        return pa.float32()
+    return t
+
+
 def _abs_checked(column):
-    """``abs`` that raises on ``abs(INT_MIN)`` instead of wrapping. A null-typed
-    (all-null) column passes through: older pyarrow has no ``abs`` kernel for
-    it."""
+    """``abs`` that raises on ``abs(INT64_MIN)`` instead of wrapping. A
+    null-typed (all-null) column passes through: older pyarrow has no ``abs``
+    kernel for it."""
     column = _decode(column)
     if pa.types.is_null(column.type):
         return column
-    return pc.abs_checked(column)
+    return pc.abs_checked(pc.cast(column, absmax_input_type(column.type)))
 
 
 def absmax_spec() -> ArrowAggSpec:
@@ -526,19 +609,25 @@ def _merge_std(
     used = has_rows & ~mean_is_null
     weight = np.where(used, n, 0).astype(np.float64)
     total = np.bincount(ids, weights=weight, minlength=num_groups)
+    # Work with each partial's mean relative to one of its group's partial
+    # means. Averaging the raw means first rounds away the spread when
+    # |mean| >> std: partials 1e16 and 1e16 + 2 have mean 1e16 + 1, which
+    # rounds to 1e16, giving deviations 0 and 2 instead of -1 and 1. Any
+    # partial of the group works as the reference.
+    reference = np.zeros(num_groups)
+    reference[ids[used]] = mean[used]
+    offset = np.where(used, mean - reference[ids], 0.0)
     with np.errstate(invalid="ignore", divide="ignore"):
-        group_mean = (
-            np.bincount(
-                ids, weights=np.where(used, weight * mean, 0.0), minlength=num_groups
-            )
-            / total
+        mean_offset = (
+            np.bincount(ids, weights=weight * offset, minlength=num_groups) / total
         )
-        delta = np.where(used, mean - group_mean[ids], 0.0)
+        delta = np.where(used, offset - mean_offset[ids], 0.0)
         m2 = np.bincount(
             ids,
             weights=np.where(used, weight * (var + delta * delta), 0.0),
             minlength=num_groups,
         )
+        group_mean = reference + mean_offset
         group_var = m2 / total
     null = (total == 0) | (saw_null > 0)
     return [
@@ -568,26 +657,65 @@ def _finalize_std(ddof: int) -> Callable:
     return _finalize
 
 
+def _std_grouped_raw(
+    table: "pa.Table",
+    groups: Groups,
+    agg_index: int,
+    source_col: Optional[str],
+    options: ArrowAggOptions,
+) -> List["pa.Array"]:
+    """``(count, mean, population variance)`` of each group's raw values, as
+    Arrow's grouped ``count``, ``mean`` and ``variance`` would give, but
+    computed around one of the group's values (the "shifted data" method).
+    Two reasons not to use Arrow's ``variance``:
+
+    * It rounds the mean first, which loses the spread when |mean| >> std:
+      [1e16, 1e16 + 2] has mean 1e16 + 1, which isn't a double, so it gives
+      variance 2 instead of 1. Values relative to a group value are small and
+      exact.
+    * It slows down superlinearly with many groups: 25 s for 8M rows in ~6M
+      groups, against 4 s for ``max`` (pyarrow 23). This is 5 s.
+    """
+    column = _as_array(table[f"__d{agg_index}_std"])
+    ids, num_groups = groups.ids, groups.count
+    valid = _as_array(pc.is_valid(column)).to_numpy(zero_copy_only=False)
+    x = _as_array(pc.fill_null(column, 0.0)).to_numpy(zero_copy_only=False)
+    num_valid = np.bincount(ids, weights=valid, minlength=num_groups)
+    if options.ignore_nulls:
+        count, saw_null = num_valid, np.zeros(num_groups, dtype=bool)
+    else:
+        count = np.bincount(ids, minlength=num_groups).astype(np.float64)
+        saw_null = count > num_valid
+    # Any finite value of the group works; inf - inf would be NaN.
+    reference = np.zeros(num_groups)
+    finite = valid & np.isfinite(x)
+    reference[ids[finite]] = x[finite]
+    offset = np.where(valid, x - reference[ids], 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean_offset = np.bincount(ids, weights=offset, minlength=num_groups) / num_valid
+        deviation = np.where(valid, offset - mean_offset[ids], 0.0)
+        m2 = np.bincount(ids, weights=deviation * deviation, minlength=num_groups)
+        mean = reference + mean_offset
+        var = m2 / num_valid
+    null = (num_valid == 0) | saw_null
+    return [
+        pa.array(count.astype(np.int64)),
+        pa.array(mean, mask=null),
+        pa.array(var, mask=null),
+    ]
+
+
 def std_spec(ddof: int) -> ArrowAggSpec:
-    """State ``(count, mean, population variance)`` per group: Arrow's grouped
-    ``variance`` computes it on the map, and ``_merge_std`` combines it on the
-    reducer without the precision loss of sum / sum-of-squares."""
+    """State ``(count, mean, population variance)`` per group, computed from
+    raw rows by ``_std_grouped_raw`` and merged by ``_merge_std``, both
+    without the precision loss of sum / sum-of-squares."""
     return ArrowAggSpec(
         components=("count", "mean", "var"),
         prep=lambda agg_index, source_col, block: block.append_column(
             f"__d{agg_index}_std", _std_input(block[source_col])
         ),
-        raw_agg_specs=lambda agg_index, source_col, options: [
-            (f"__d{agg_index}_std", "count", options.count_opts),
-            (f"__d{agg_index}_std", "mean", options.value_opts),
-            (
-                f"__d{agg_index}_std",
-                "variance",
-                pc.VarianceOptions(
-                    ddof=0, skip_nulls=options.ignore_nulls, min_count=1
-                ),
-            ),
-        ],
+        raw_agg_specs=_no_kernels,
+        grouped_raw=_std_grouped_raw,
         grouped_merge=_merge_std,
         finalize=_finalize_std(ddof),
         raw_to_partial=lambda block, agg_index, source_col, options: [
@@ -616,8 +744,9 @@ def list_spec(ignore_nulls: bool) -> ArrowAggSpec:
         return lists_by_group([column], ids, groups.count)
 
     def _grouped_merge(table, groups, component_cols, options):
-        (values,), ids = flatten_lists([table[component_cols[0]]], groups.ids)
-        return lists_by_group([values], ids, groups.count)
+        return [
+            concat_lists_by_group(table[component_cols[0]], groups.ids, groups.count)
+        ]
 
     return ArrowAggSpec(
         components=("list",),
@@ -672,7 +801,7 @@ def _value_counts_spec(
     return ArrowAggSpec(
         components=("values", "counts"),
         prep=lambda agg_index, source_col, block: block.append_column(
-            _prepped(agg_index), prepare(_decode(block[source_col]))
+            _prepped(agg_index), prepare(_widen_float16(_decode(block[source_col])))
         ),
         raw_agg_specs=_no_kernels,
         grouped_raw=_grouped_raw,
@@ -747,31 +876,99 @@ def topk_unique_spec(k: int, ignore_nulls: bool) -> ArrowAggSpec:
     )
 
 
+def _starts(sizes: np.ndarray) -> np.ndarray:
+    """Where each group begins when groups of ``sizes`` are laid end to end."""
+    starts = np.zeros(len(sizes), dtype=np.int64)
+    np.cumsum(sizes[:-1], out=starts[1:])
+    return starts
+
+
+# Groups at least this large pick their quantile with np.partition (linear
+# time) one group at a time; smaller ones are sorted together in one pass.
+# The per-group Python loop then runs at most rows / 1024 times.
+_PARTITION_MIN_GROUP_SIZE = 1024
+
+
+def _values_at_ranks(
+    values: np.ndarray,
+    sizes: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """For each group g, its ``lower[g]``-th and ``upper[g]``-th smallest value
+    (0-based ranks within the group). ``values`` holds the groups' values back
+    to back, ``sizes[g]`` of them for group g. Empty groups get NaN.
+
+    Sorting every value costs O(n log n), but only two ranks per group are
+    needed. Each large group selects them with ``np.partition``, which is
+    linear. Small groups are sorted together by (group, value) in one Arrow
+    sort, so there's no Python loop over many groups.
+    """
+    num_groups = len(sizes)
+    starts = _starts(sizes)
+    low = np.full(num_groups, np.nan)
+    high = np.full(num_groups, np.nan)
+    large = sizes >= _PARTITION_MIN_GROUP_SIZE
+    for group in np.flatnonzero(large):
+        lo, hi = int(lower[group]), int(upper[group])
+        start = starts[group]
+        segment = np.partition(values[start : start + sizes[group]], [lo, hi])
+        low[group], high[group] = segment[lo], segment[hi]
+
+    small = (sizes > 0) & ~large
+    if small.any():
+        group_of_value = np.repeat(np.arange(num_groups), sizes)
+        if large.any():
+            keep = ~large[group_of_value]
+            small_values, small_groups = values[keep], group_of_value[keep]
+        else:
+            small_values, small_groups = values, group_of_value
+        order = pc.sort_indices(
+            pa.table(
+                {"group": _narrow_ids(small_groups, num_groups), "value": small_values}
+            ),
+            sort_keys=[("group", "ascending"), ("value", "ascending")],
+        ).to_numpy()
+        ordered = small_values[order]
+        small_starts = _starts(np.where(large, 0, sizes))
+        index = np.flatnonzero(small)
+        low[index] = ordered[small_starts[index] + lower[index]]
+        high[index] = ordered[small_starts[index] + upper[index]]
+    return low, high
+
+
 def _finalize_quantile(q: float, ignore_nulls: bool) -> Callable:
+    if not 0 <= q <= 1:
+        # pc.quantile's check; a negative q would index from the end.
+        raise ValueError(f"Quantile must be between 0 and 1, got {q}")
+
     def _finalize(merged: "pa.Table", component_cols: Tuple[str, ...]):
         values_col, nulls_col = component_cols
-        num_groups = merged.num_rows
-        (values,), parents = flatten_lists([merged[values_col]], np.arange(num_groups))
-        values = pc.cast(values, pa.float64()).to_numpy(zero_copy_only=False)
-        # Sort by value, then (stably) by group: sorted values per group.
-        # Much faster than np.lexsort.
-        by_value = np.argsort(values)
-        values = values[by_value[_group_order(parents[by_value], num_groups)]]
-
-        # Group g's values sit at [start[g], start[g] + size[g]) after sorting.
-        sizes = np.bincount(parents, minlength=num_groups)
-        starts = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
+        # One list per group, so the flattened values are already grouped.
+        # Large integers (beyond 2^53) round to the nearest double, as in
+        # pc.quantile. Rounding keeps the order, so the ranks pick the same
+        # values as on the integers.
+        values = _as_array(
+            pc.cast(pc.list_flatten(merged[values_col]), pa.float64(), safe=False)
+        )
+        values = values.to_numpy(zero_copy_only=False)
+        sizes = _list_lengths(merged[values_col])
+        # Linear interpolation between the two ranks around q * (n - 1), as
+        # pc.quantile and numpy's default method do.
         position = q * np.maximum(sizes - 1, 0)
         lower, upper = np.floor(position), np.ceil(position)
-        last = max(len(values) - 1, 0)
-
-        def _value_at(rank: np.ndarray) -> np.ndarray:
-            if not len(values):
-                return np.full(num_groups, np.nan)
-            return values[np.minimum(starts + rank.astype(np.int64), last)]
-
-        low_value, high_value = _value_at(lower), _value_at(upper)
-        result = low_value + (high_value - low_value) * (position - lower)
+        low_value, high_value = _values_at_ranks(
+            values, sizes, lower.astype(np.int64), upper.astype(np.int64)
+        )
+        # Linear interpolation written as pc.quantile computes it, so results
+        # match the Python engine bit for bit (a + (b - a) * t rounds
+        # differently, and turns (-inf, 1) into NaN instead of -inf).
+        fraction = position - lower
+        with np.errstate(invalid="ignore"):
+            result = (1 - fraction) * low_value + fraction * high_value
+        # Equal neighbors, e.g. a rank that lands exactly on a value, need no
+        # interpolation: inf * 0 would give NaN.
+        result = np.where(low_value == high_value, low_value, result)
         null = sizes == 0
         if not ignore_nulls:
             nulls = _as_array(merged[nulls_col]).to_numpy(zero_copy_only=False)
@@ -806,9 +1003,8 @@ def quantile_spec(q: float, ignore_nulls: bool) -> ArrowAggSpec:
 
     def _grouped_merge(table, groups, component_cols, options):
         values_col, nulls_col = component_cols
-        (values,), ids = flatten_lists([table[values_col]], groups.ids)
         nulls = _as_array(table[nulls_col]).to_numpy(zero_copy_only=False)
-        return lists_by_group([values], ids, groups.count) + [
+        return [concat_lists_by_group(table[values_col], groups.ids, groups.count)] + [
             pa.array(
                 np.bincount(groups.ids, weights=nulls, minlength=groups.count).astype(
                     np.int64
