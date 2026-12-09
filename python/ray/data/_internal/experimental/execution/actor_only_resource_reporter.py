@@ -341,7 +341,6 @@ class ActorOnlyResourceReporter:
             if pg is not None:
                 this_op_pgs.append(pg)
             this_op_pgs.extend(op.fn_placement_groups())
-            pg_ids = [pg.id.hex() for pg in this_op_pgs]
             for pg in this_op_pgs:
                 pg_id = pg.id.hex()
                 if pg_id in self._pg_bundles_by_id:
