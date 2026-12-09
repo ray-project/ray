@@ -38,11 +38,13 @@ logger = logging.getLogger(__name__)
 COSTS = "costs"
 COST_ADVANTAGES = "cost_advantages"
 COST_VALUE_TARGETS = "cost_value_targets"
+COST_VF_PREDS = "cost_vf_preds"
 
 def compute_cost_gae(
     costs: np.ndarray,
     dones: np.ndarray,
     cost_vf_preds: np.ndarray,
+    last_cost_vf: float,
     gamma: float,
     lambda_: float,
 ):
@@ -54,6 +56,7 @@ def compute_cost_gae(
         costs: per-step costs c_t.
         dones: terminal flags.
         cost_vf_preds: predicted cost values V_c(s_t).
+        last_cost_vf: bootstrap estimate V_c(s_{T}) for a truncated fragment.
         gamma: cost discount factor.
         lambda_: GAE lambda for cost.
 
@@ -70,7 +73,7 @@ def compute_cost_gae(
     for t in reversed(range(len(costs))):
         if t == len(costs) - 1:
             next_non_terminal = 1.0 - dones[t]
-            next_value = 0.0
+            next_value = float(last_cost_vf)
         else:
             next_non_terminal = 1.0 - dones[t]
             next_value = cost_vf_preds[t + 1]
@@ -126,6 +129,33 @@ class PPOTorchPolicy(
             config.get("normalize_lagrangian_advantage", True)
         )
         self.cost_key = config.get("cost_key", "cost")
+        self.require_cost_in_info = bool(
+            config.get("require_cost_in_info", True)
+        )
+        self.require_cost_critic = bool(
+            config.get("require_cost_critic", False)
+        )
+
+        if self.require_cost_critic and not hasattr(
+            self.model, "cost_value_function"
+        ):
+            raise ValueError(
+                "PPO-Lag was configured with require_cost_critic=True, "
+                "but the selected ModelV2 does not implement "
+                "cost_value_function()."
+            )
+
+        # Single-observation bootstrap helper for the cost critic.
+        if hasattr(self.model, "cost_value_function"):
+            def cost_value(**input_dict):
+                input_batch = SampleBatch(input_dict)
+                input_batch = self._lazy_tensor_dict(input_batch)
+                self.model(input_batch)
+                return self.model.cost_value_function()[0].item()
+
+            self._cost_value = cost_value
+        else:
+            self._cost_value = lambda **kwargs: 0.0
 
         # Lagrange multiplier.
         # We optimize an unconstrained parameter and obtain lambda >= 0 via softplus.
@@ -145,7 +175,35 @@ class PPOTorchPolicy(
             lr=self.lambda_lr,
         )
 
-        self._initialize_loss_from_dummy_batch()
+        # RLlib calls postprocess_trajectory() with an artificial batch while
+        # initializing the loss. That batch has no real environment infos and,
+        # consequently, no info["cost"]. Keep an explicit flag so that only
+        # this initialization batch may use zero costs.
+        self._initializing_dummy_batch = True
+        try:
+            self._initialize_loss_from_dummy_batch()
+        finally:
+            self._initializing_dummy_batch = False
+
+    @override(TorchPolicyV2)
+    def extra_action_out(
+        self,
+        input_dict,
+        state_batches,
+        model,
+        action_dist,
+    ):
+        outputs = super().extra_action_out(
+            input_dict,
+            state_batches,
+            model,
+            action_dist,
+        )
+
+        if hasattr(model, "cost_value_function"):
+            outputs[COST_VF_PREDS] = model.cost_value_function()
+
+        return outputs
 
     @override(TorchPolicyV2)
     def loss(
@@ -345,47 +403,43 @@ class PPOTorchPolicy(
             lagrangian_advantages
         )
 
-        return total_loss
-    
-    def update_lagrange_multiplier(self, observed_cost: float) -> float:
-        """Update lambda once using the full training-batch mean cost."""
-
-        if not np.isfinite(observed_cost):
-            raise ValueError(
-                f"observed_cost must be finite, received {observed_cost}"
-            )
-        
-        if self.use_cost_threshold:
-            # Original PPO-Lag behavior: update from J_C - d.
-            lambda_update_signal = observed_cost - self.cost_limit
-        else:
-            # No-threshold test: update from J_C directly.
-            lambda_update_signal = self.lambda_cost_scale * observed_cost
-
-        lambda_update_signal = torch.tensor(
-            lambda_update_signal,
-            dtype=self.lambda_param.dtype,
-            device=self.lambda_param.device,
+        reward_adv_abs_mean = reduce_mean_valid(
+            torch.abs(reward_advantages)
+        )
+        cost_adv_abs_mean = reduce_mean_valid(
+            torch.abs(cost_advantages)
+        )
+        weighted_cost_adv_abs_mean = reduce_mean_valid(
+            torch.abs(current_lambda_detached * cost_advantages)
+        )
+        cost_reward_ratio = weighted_cost_adv_abs_mean / (
+            reward_adv_abs_mean + 1e-8
         )
 
-        lambda_loss = -self.lambda_param * lambda_update_signal
+        model.tower_stats["reward_adv_abs_mean"] = reward_adv_abs_mean
+        model.tower_stats["cost_adv_abs_mean"] = cost_adv_abs_mean
+        model.tower_stats["weighted_cost_adv_abs_mean"] = (
+            weighted_cost_adv_abs_mean
+        )
+        model.tower_stats["cost_reward_ratio"] = cost_reward_ratio
+        model.tower_stats["cost_adv_std"] = torch.std(
+            cost_advantages, unbiased=False
+        )
 
-        # cost_difference = torch.tensor(
-        #     observed_cost - self.cost_limit, # [Jc - threshold]
-        #     dtype=self.lambda_param.dtype,
-        #     device=self.lambda_param.device,
-        # )
+        return total_loss
+    
 
-        # # Minimizing this loss increases lambda when cost > limit
-        # # and decreases lambda when cost < limit.
-        # lambda_loss = -self.lambda_param * cost_difference
+    def update_lagrange_multiplier(
+        self,
+        observed_cost: float,
+    ) -> float:
+        cost_gap = observed_cost - self.cost_limit
 
-        self.lambda_optimizer.zero_grad()
-        lambda_loss.backward()
-        self.lambda_optimizer.step()
-
-        # Project lambda onto [0, lambda_max].
         with torch.no_grad():
+            self.lambda_param.add_(
+                self.lambda_lr * cost_gap
+            )
+
             self.lambda_param.clamp_(
                 min=0.0,
                 max=self.lambda_max,
@@ -456,7 +510,7 @@ class PPOTorchPolicy(
                 ),
                 "entropy_coeff": self.entropy_coeff,
 
-                # PPO-Lag metrics.
+                # PPO-Lag metrics
                 "mean_cost": torch.mean(
                     torch.stack(self.get_tower_stats("mean_cost"))
                 ),
@@ -469,6 +523,23 @@ class PPOTorchPolicy(
                 "lagrangian_advantage_mean": torch.mean(
                     torch.stack(self.get_tower_stats("lagrangian_advantage_mean"))
                 ),
+                "reward_adv_abs_mean": torch.mean(
+                    torch.stack(self.get_tower_stats("reward_adv_abs_mean"))
+                ),
+                "cost_adv_abs_mean": torch.mean(
+                    torch.stack(self.get_tower_stats("cost_adv_abs_mean"))
+                ),
+                "weighted_cost_adv_abs_mean": torch.mean(
+                    torch.stack(
+                        self.get_tower_stats("weighted_cost_adv_abs_mean")
+                    )
+                ),
+                "cost_reward_ratio": torch.mean(
+                    torch.stack(self.get_tower_stats("cost_reward_ratio"))
+                ),
+                "cost_adv_std": torch.mean(
+                    torch.stack(self.get_tower_stats("cost_adv_std"))
+                ),
             }
         )
 
@@ -476,48 +547,213 @@ class PPOTorchPolicy(
     def postprocess_trajectory(
         self, sample_batch, other_agent_batches=None, episode=None
     ):
-        # PPO-Lag: extract per-step costs from infos.
-        # Your env must return:
-        #     infos[agent_id]["cost"] = ...
-        infos = sample_batch.get(SampleBatch.INFOS, None)
+        # RLlib invokes this method once with an artificial batch during
+        # _initialize_loss_from_dummy_batch(). That batch does not originate
+        # from env.step(), so it legitimately has no info["cost"].
+        #
+        # Real trajectories must still contain the configured cost field when
+        # require_cost_in_info=True.
+        is_dummy_batch = bool(
+            getattr(self, "_initializing_dummy_batch", False)
+        )
 
-        if infos is not None:
-            costs = np.array(
-                [
-                    float(info.get(self.cost_key, 0.0)) if isinstance(info, dict) else 0.0
-                    for info in infos
-                ],
+        # PPO-Lag: extract and temporally align per-step costs.
+        #
+        # On RLlib's old API stack, AgentCollector treats INFOS like OBS:
+        # the reset info is stored one position before action/reward data.
+        # Therefore, SampleBatch.INFOS[t] is the info associated with the
+        # observation before action t, not the info returned by that action.
+        # The correct action-cost sequence is:
+        #
+        #     raw_infos[1:] + [episode.last_info_for(agent_id)]
+        #
+        # Besides fixing the one-step shift, dropping raw_infos[0] avoids a
+        # Ray 2.55.1 old-stack reset path that may store the initial info in a
+        # nested per-env/per-agent structure.
+        rewards = np.asarray(
+            sample_batch[SampleBatch.REWARDS]
+        ).reshape(-1)
+
+        if is_dummy_batch:
+            costs = np.zeros_like(
+                rewards,
                 dtype=np.float32,
             )
         else:
-            costs = np.zeros_like(sample_batch[SampleBatch.REWARDS], dtype=np.float32)
+            raw_infos = sample_batch.get(
+                SampleBatch.INFOS,
+                None,
+            )
+
+            if raw_infos is None:
+                if self.require_cost_in_info:
+                    raise KeyError(
+                        "PPO-Lag requires SampleBatch.INFOS with a per-step "
+                        f"'{self.cost_key}' field."
+                    )
+
+                costs = np.zeros_like(
+                    rewards,
+                    dtype=np.float32,
+                )
+            else:
+                raw_infos = list(raw_infos)
+
+                if len(raw_infos) != rewards.shape[0]:
+                    raise ValueError(
+                        "PPO-Lag received different numbers of infos and "
+                        f"rewards: {len(raw_infos)} infos and "
+                        f"{rewards.shape[0]} rewards."
+                    )
+
+                if rewards.shape[0] == 0:
+                    aligned_infos = []
+                else:
+                    if episode is None:
+                        raise RuntimeError(
+                            "PPO-Lag cannot align environment costs without "
+                            "the EpisodeV2 object."
+                        )
+
+                    # Recover the agent ID represented by this per-agent batch.
+                    agent_id = None
+                    agent_indices = sample_batch.get(
+                        SampleBatch.AGENT_INDEX,
+                        None,
+                    )
+
+                    if agent_indices is not None and len(agent_indices) > 0:
+                        batch_agent_index = int(
+                            np.asarray(agent_indices).reshape(-1)[0]
+                        )
+
+                        for candidate_agent_id in episode.get_agents():
+                            if (
+                                episode.agent_index(candidate_agent_id)
+                                == batch_agent_index
+                            ):
+                                agent_id = candidate_agent_id
+                                break
+
+                    if agent_id is None:
+                        raise KeyError(
+                            "PPO-Lag could not identify the agent associated "
+                            "with the current SampleBatch."
+                        )
+
+                    final_info = episode.last_info_for(agent_id)
+
+                    if final_info is None:
+                        final_info = {}
+
+                    aligned_infos = raw_infos[1:] + [final_info]
+
+                parsed_costs = []
+
+                for timestep, info in enumerate(aligned_infos):
+                    has_cost = (
+                        isinstance(info, dict)
+                        and self.cost_key in info
+                    )
+
+                    if not has_cost:
+                        if self.require_cost_in_info:
+                            raise KeyError(
+                                "Missing PPO-Lag cost for action timestep "
+                                f"{timestep}: expected "
+                                f"info['{self.cost_key}']. "
+                                f"Received info={info!r}."
+                            )
+
+                        parsed_costs.append(0.0)
+                        continue
+
+                    value = float(info[self.cost_key])
+
+                    if not np.isfinite(value):
+                        raise ValueError(
+                            "PPO-Lag cost must be finite, received "
+                            f"{value} at timestep {timestep}."
+                        )
+
+                    parsed_costs.append(value)
+
+                costs = np.asarray(
+                    parsed_costs,
+                    dtype=np.float32,
+                ).reshape(-1)
+
+        if costs.shape[0] != rewards.shape[0]:
+            raise ValueError(
+                "PPO-Lag received different numbers of costs and rewards: "
+                f"{costs.shape[0]} costs and {rewards.shape[0]} rewards."
+            )
 
         sample_batch[COSTS] = costs
 
-        # Reward GAE remains unchanged.
-        # Do not modify rewards here; PPO-Lag uses a separate cost advantage.
+        # Reward GAE remains unchanged. PPO-Lag keeps reward and cost
+        # advantages separate until the policy loss.
         with torch.no_grad():
             sample_batch = compute_gae_for_sample_batch(
                 self, sample_batch, other_agent_batches, episode
             )
 
-        # Cost value predictions.
-        #
-        # In the old API, obtaining cost value predictions in postprocess is not as
-        # straightforward as reward value predictions.
-        #
-        # For now, this uses zero baseline, which still gives a valid cost-return
-        # advantage estimate.
-        #
-        # If your custom model implements a cost critic, we can later improve this
-        # part to use model.cost_value_function() predictions here.
-        cost_vf_preds = np.zeros_like(costs, dtype=np.float32)
+        # Use cost critic predictions collected by extra_action_out().
+        if COST_VF_PREDS in sample_batch:
+            cost_vf_preds = np.asarray(
+                sample_batch[COST_VF_PREDS],
+                dtype=np.float32,
+            ).reshape(-1)
+        else:
+            if self.require_cost_critic and not is_dummy_batch:
+                raise KeyError(
+                    "The trajectory does not contain cost_vf_preds even "
+                    "though require_cost_critic=True."
+                )
 
-        dones = sample_batch[SampleBatch.TERMINATEDS]
+            # The artificial initialization batch may use a zero baseline.
+            # Real batches are rejected above when a cost critic is required.
+            cost_vf_preds = np.zeros_like(
+                costs,
+                dtype=np.float32,
+            )
+
+        if cost_vf_preds.shape[0] != costs.shape[0]:
+            raise ValueError(
+                "PPO-Lag received different numbers of cost predictions "
+                f"and costs: {cost_vf_preds.shape[0]} predictions and "
+                f"{costs.shape[0]} costs."
+            )
+
+        dones = np.asarray(
+            sample_batch[SampleBatch.TERMINATEDS],
+            dtype=np.float32,
+        ).reshape(-1)
+
+        if dones.shape[0] != costs.shape[0]:
+            raise ValueError(
+                "PPO-Lag received different numbers of terminal flags and "
+                f"costs: {dones.shape[0]} flags and {costs.shape[0]} costs."
+            )
+
+        if len(dones) == 0 or bool(dones[-1]):
+            last_cost_vf = 0.0
+        elif COST_VF_PREDS in sample_batch:
+            input_dict = sample_batch.get_single_step_input_dict(
+                self.view_requirements,
+                index="last",
+            )
+            last_cost_vf = float(
+                self._cost_value(**input_dict)
+            )
+        else:
+            last_cost_vf = 0.0
+
         cost_advantages, cost_value_targets = compute_cost_gae(
             costs=costs,
             dones=dones,
             cost_vf_preds=cost_vf_preds,
+            last_cost_vf=last_cost_vf,
             gamma=self.cost_gamma,
             lambda_=self.cost_lambda,
         )
