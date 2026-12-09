@@ -80,6 +80,7 @@ from ray.data._internal.execution.lineage_tracker import (
 )
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
     LineageReconstructionMixin,
+    WithheldOutput,
 )
 from ray.data._internal.execution.operators.map_transformer import (
     BlockMapTransformFn,
@@ -817,8 +818,12 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
                                 output_index=output_index,
                             )
                             displaced = held.get(slot)
-                            held[slot] = output
-                            self._on_output_withheld(task_index, output, displaced)
+                            held[slot] = WithheldOutput(output)
+                            self._on_output_withheld(
+                                task_index,
+                                output,
+                                displaced.bundle if displaced is not None else None,
+                            )
                         # NEW: no earlier attempt delivered this output, so queue it now.
                         # Only the plan this task is the target of returns NEW, so this
                         # runs at most once per output. An output is never both NEW and

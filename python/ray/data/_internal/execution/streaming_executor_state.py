@@ -1151,7 +1151,6 @@ def _plan_input_reuse(
                     schema=inputs.schema,
                     slices=(block_slice,),
                 ),
-                node_ids=frozenset(node_ids),
             )
         )
     if num_lost == 0 and not _is_own_actor_death(lost_error):

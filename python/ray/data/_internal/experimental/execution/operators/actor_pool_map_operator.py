@@ -84,6 +84,7 @@ from ray.data._internal.execution.operators.lineage_reconstruction_mixin import 
     ClaimedInput,
     LineageReconstructionMixin,
     SurvivingInput,
+    WithheldOutput,
 )
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
@@ -1529,8 +1530,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             set
         )
         for plan_id, held in self._reconstruction_outputs.items():
-            for bundle in held.values():
-                for entry in bundle.blocks:
+            for withheld in held.values():
+                for entry in withheld.bundle.blocks:
                     # Every withheld block has a producer: recorded in
                     # ``_on_output_withheld`` when the block is withheld, and
                     # dropped when the block is released.
@@ -1584,7 +1585,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
 
     def _missing_parent_tasks(
-        self, plan_id: ReconstructionPlanId, held: Dict[ParentBlockOutput, RefBundle]
+        self,
+        plan_id: ReconstructionPlanId,
+        held: Dict[ParentBlockOutput, WithheldOutput],
     ) -> Set[LineageTaskId]:
         """Lineage ids of this operator's tasks whose outputs ``plan_id``'s
         pending children still need."""
@@ -1596,9 +1599,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             children.update(lineage_tracker.get_pending_children(parent_id, plan_id))
         # A reused input's parent isn't traced, so the task reusing it isn't a
         # pending child of that parent: add it directly.
-        for child_id in set(
-            self._reused_reconstruction_inputs.get(plan_id, {}).values()
-        ):
+        for child_id in {
+            withheld.reused_by
+            for withheld in held.values()
+            if withheld.reused_by is not None
+        }:
             children[child_id] = lineage_tracker.task_input_dependencies(child_id)
         return {
             slot.parent_lineage_task_id
@@ -1615,8 +1620,8 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         seen: Set[str] = set()
         bytes_by_producer: DefaultDict[ActorId, int] = defaultdict(int)
         for plan_id in plan_ids:
-            for bundle in self._reconstruction_outputs.get(plan_id, {}).values():
-                for entry in bundle.blocks:
+            for withheld in self._reconstruction_outputs.get(plan_id, {}).values():
+                for entry in withheld.bundle.blocks:
                     key = _ref_hex(entry.ref)
                     producer = self._withheld_producer.get(key)
                     if producer is None or key in seen:

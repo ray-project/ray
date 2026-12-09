@@ -13,6 +13,9 @@ from ray.data._internal.datasource.parquet_datasink import ParquetDatasink
 from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.lineage_tracker import LineageTracker
+from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    WithheldOutput,
+)
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
@@ -214,7 +217,9 @@ def test_losses_before_the_seed_is_submitted_share_one_reconstruction_task(
     task._output_ready_callback(second_run[0])
     assert not producer.has_next()
     assert producer._reconstruction_outputs == {
-        plan_ids[0]: {ParentBlockOutput(seed_task_id, 0): second_run[0]},
+        plan_ids[0]: {
+            ParentBlockOutput(seed_task_id, 0): WithheldOutput(second_run[0])
+        },
     }
 
     # The last withheld output releases each child once, under its own plan, before
@@ -664,7 +669,6 @@ def test_reused_input_is_released_with_the_rebuilt_one_in_input_order(
         child_task_id, frozenset({plan})
     )
     assert producer._reconstruction_outputs == {}
-    assert producer._reused_reconstruction_inputs == {}
     # The re-run of the child is accepted on its whole input under the plan,
     # which then owes nothing more.
     tracker.register_task_submission(child_task_id, deps, plan)

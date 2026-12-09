@@ -35,8 +35,17 @@ class SurvivingInput:
     dependency: ParentBlockOutput
     # The block, as a one-block bundle.
     bundle: RefBundle
-    # Nodes with a live copy.
-    node_ids: FrozenSet[str]
+
+
+@dataclass(frozen=True)
+class WithheldOutput:
+    """A block withheld for a plan until its child's whole input is ready."""
+
+    bundle: RefBundle
+    # The failed task whose surviving input this is, or None for a re-produced
+    # output. No plan owes a surviving input, so it is released without being
+    # registered as queued.
+    reused_by: Optional[LineageTaskId] = None
 
 
 @dataclass(frozen=True)
@@ -75,7 +84,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         # withheld output last hands over the input set for that plan as one bundle carrying the child reconstruction task's `ReconstructionStamp`.
         # See `_release_reconstruction_blocks_to_child` for more details.
         self._reconstruction_outputs: Dict[
-            ReconstructionPlanId, Dict[ParentBlockOutput, RefBundle]
+            ReconstructionPlanId, Dict[ParentBlockOutput, WithheldOutput]
         ] = {}
         # Mapping of lineage task ID -> the plans batched into its reconstruction task
         # while it is queued but not yet submitted. An entry in this dict exists exactly for the duration the task
@@ -93,13 +102,6 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         # plan joins the queued task, the parent's popped blocks can already be
         # in that queued input: they are still needed, not dropped.
         self._queued_input_block_ids: Dict[LineageTaskId, FrozenSet[BlockId]] = {}
-        # Mapping of reconstruction plan ID -> withheld slots that hold a failed
-        # task's surviving input rather than a re-produced block, each mapped to
-        # that failed task. No plan owes them, so they are released without
-        # being registered as queued.
-        self._reused_reconstruction_inputs: Dict[
-            ReconstructionPlanId, Dict[ParentBlockOutput, LineageTaskId]
-        ] = {}
         super().__init__(*args, **kwargs)
 
     def running_task_input(self, task_index: TaskIndex) -> Optional[RefBundle]:
@@ -156,14 +158,10 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 output of this operator's task it is.
         """
         held = self._reconstruction_outputs.setdefault(reconstruction_plan_id, {})
-        reused_slots = self._reused_reconstruction_inputs.setdefault(
-            reconstruction_plan_id, {}
-        )
         for slot, bundle in reused.items():
             assert self.owns_data_task(slot.parent_lineage_task_id), slot
             assert slot not in held, slot
-            held[slot] = bundle
-            reused_slots[slot] = failed_lineage_task_id
+            held[slot] = WithheldOutput(bundle, reused_by=failed_lineage_task_id)
         self._on_reused_inputs_withheld(list(reused.values()))
 
     def _on_reused_inputs_withheld(self, bundles: List[RefBundle]) -> None:
@@ -557,23 +555,27 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             # Pop the child reconstruction task's blocks from every ready plan. Plans that shared a parent's
             # reconstruction task hold the same blocks. Otherwise each plan holds its own copy of
             # the same rows, so the first plan's blocks serve all of them.
-            blocks_per_plan = [
+            withheld_per_plan = [
                 [
                     self._reconstruction_outputs[plan_id].pop(parent_block_dependency)
                     for parent_block_dependency in parent_block_dependencies
                 ]
                 for plan_id in ready_plan_ids
             ]
+            blocks_per_plan = [
+                [withheld.bundle for withheld in withheld_outputs]
+                for withheld_outputs in withheld_per_plan
+            ]
             # Register with the lineage tracker that all the blocks for this task are now
             # queued for each of the plans
-            for reconstruction_plan_id in ready_plan_ids:
-                reused_slots = self._reused_reconstruction_inputs.get(
-                    reconstruction_plan_id, {}
-                )
-                for parent_block_dependency in parent_block_dependencies:
-                    if parent_block_dependency in reused_slots:
+            for reconstruction_plan_id, withheld_outputs in zip(
+                ready_plan_ids, withheld_per_plan
+            ):
+                for parent_block_dependency, withheld in zip(
+                    parent_block_dependencies, withheld_outputs
+                ):
+                    if withheld.reused_by is not None:
                         # A surviving input: no plan owed it.
-                        del reused_slots[parent_block_dependency]
                         continue
                     lineage_tracker.register_block_queued(
                         parent_block_dependency.parent_lineage_task_id,
@@ -582,8 +584,6 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                     )
                 if not self._reconstruction_outputs[reconstruction_plan_id]:
                     del self._reconstruction_outputs[reconstruction_plan_id]
-                if not reused_slots:
-                    self._reused_reconstruction_inputs.pop(reconstruction_plan_id, None)
             # If the child reconstruction task is already queued, batch these plans into
             # it instead of queueing it again. The queued input holds the same
             # rows, so these blocks are dropped -- except the ones that are the
@@ -660,7 +660,8 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
     def _iter_reconstruction_outputs(self) -> Iterator[RefBundle]:
         """The re-produced outputs withheld for child reconstruction tasks not yet ready."""
         for held in self._reconstruction_outputs.values():
-            yield from held.values()
+            for withheld in held.values():
+                yield withheld.bundle
 
     @override
     def internal_output_queue_num_blocks(self) -> int:
@@ -676,4 +677,3 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         self._reconstruction_outputs.clear()
         self._batched_plans.clear()
         self._queued_input_block_ids.clear()
-        self._reused_reconstruction_inputs.clear()

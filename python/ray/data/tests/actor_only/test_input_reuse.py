@@ -12,6 +12,7 @@ from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry
 from ray.data._internal.execution.lineage_tracker import ParentBlockOutput
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
     SurvivingInput,
+    WithheldOutput,
 )
 from ray.data._internal.experimental.execution.operators.actor_pool import (
     _ExperimentalActorPool,
@@ -55,7 +56,6 @@ def _survivor(index: int, *, node: Optional[str] = NODE) -> SurvivingInput:
             schema=None,
             owns_blocks=True,
         ),
-        node_ids=frozenset({NODE}),
     )
 
 
@@ -157,7 +157,9 @@ def test_finished_task_leaves_inputs_another_reader_needs_charged():
     consumer._queued_input_block_ids["child:0"] = frozenset(
         {cast(Any, queued.bundle.blocks[0].ref).hex()}
     )
-    producer._reconstruction_outputs["plan_b"] = {withheld.dependency: withheld.bundle}
+    producer._reconstruction_outputs["plan_b"] = {
+        withheld.dependency: WithheldOutput(withheld.bundle)
+    }
     inputs = RefBundle(
         blocks=queued.bundle.blocks + withheld.bundle.blocks + released.bundle.blocks,
         schema=None,
@@ -205,11 +207,9 @@ def test_deadlock_check_sees_the_rebuild_a_reused_input_waits_on():
     assert seeds == ["S1"]
     producer = _op(MagicMock())
     producer._lineage_tracker = tracker
-    producer._reused_reconstruction_inputs = {plan: {deps[0]: "C"}}
+    held = {deps[0]: WithheldOutput(_survivor(0).bundle, reused_by="C")}
 
-    assert producer._missing_parent_tasks(plan, {deps[0]: _survivor(0).bundle}) == {
-        "S1"
-    }
+    assert producer._missing_parent_tasks(plan, held) == {"S1"}
 
 
 if __name__ == "__main__":
