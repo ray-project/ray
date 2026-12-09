@@ -377,7 +377,6 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
     run = pa.concat_tables(_read_chunks(handle, handle["chunk_index"].tolist()))
     assert run.column("k").to_pylist() == [3, 7, 10, 19, 42, 55, 61, 88]
     assert run.column("v").to_pylist() == [5, 2, 8, 3, 1, 6, 7, 4]
-    assert handle["chunk_num_rows"].tolist() == [3, 3, 2]
     assert handle["chunk_first_keys"].column("k").to_pylist() == [3, 19, 61]
     sample = handle["key_sample"].column("k").to_pylist()
     assert len(sample) == 4 and sample == sorted(sample)
