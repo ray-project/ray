@@ -580,12 +580,12 @@ class OpResourceAllocator(ABC):
     def __init__(self, resource_manager: "ResourceManager"):
         self._resource_manager = resource_manager
         self._topology = resource_manager._topology
-        # Ops that have finished execution at least once. Lineage reconstruction
-        # can reopen a finished op to re-run the tasks behind a lost block. That
-        # work doesn't need a share of the reservation.
+        # Ops that have finished execution at least once.
         self._finished_ops: Set[PhysicalOperator] = set()
         # Finished ops that lineage reconstruction reopened. Rebuilt by
-        # `_get_eligible_ops`, so the per-op checks are a set lookup.
+        # `_get_eligible_ops`, so the per-op checks are a set lookup. Lineage reconstruction
+        # can reopen a finished op to re-run the tasks behind a lost block. That
+        # work doesn't need a share of the reservation.
         self._reopened_ops: Set[PhysicalOperator] = set()
 
     @abstractmethod
