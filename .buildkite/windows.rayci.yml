@@ -1,13 +1,18 @@
+# TEMPORARILY DISABLED: every step below carries the `disabled` tag while the
+# Windows CI hosts are scaled down. Remove the tag from all steps to re-enable.
 group: windows tests
 sort_key: "~windows"
 steps:
   - name: windowsbuild
+    tags:
+      - disabled
     wanda: ci/docker/windows.build.wanda.yaml
     instance_type: builder-windows
 
   - label: ":ray: core: :windows: smoke test"
     if: build.env("BUILDKITE_PIPELINE_ID") == "0189942e-0876-4b8f-80a4-617f988ec59b" || build.env("BUILDKITE_PIPELINE_ID") == "018f4f1e-1b73-4906-9802-92422e3badaa"
     tags:
+      - disabled
       - core_cpp
       - windows
     job_env: WINDOWS
@@ -24,6 +29,8 @@ steps:
 
   # block full test suite on premerge and microcheck
   - block: "run windows tests"
+    tags:
+      - disabled
     key: block-windows-tests
     if: build.env("BUILDKITE_PIPELINE_ID") == "0189942e-0876-4b8f-80a4-617f988ec59b" || build.env("BUILDKITE_PIPELINE_ID") == "018f4f1e-1b73-4906-9802-92422e3badaa"
     depends_on: []
@@ -33,6 +40,7 @@ steps:
     # so using python and core_cpp here, to make sure at least it builds
     key: windows_wheels
     tags:
+      - disabled
       - oss
       - core_python
       - core_cpp
@@ -53,6 +61,7 @@ steps:
 
   - label: ":ray: core: :windows: cpp tests"
     tags:
+      - disabled
       - core_cpp
       - windows
     job_env: WINDOWS
@@ -73,6 +82,7 @@ steps:
 
   - label: ":ray: core: :windows: python tests"
     tags:
+      - disabled
       - core_python
       - windows
     job_env: WINDOWS
@@ -94,6 +104,7 @@ steps:
 
   - label: ":ray: core: :windows: enormous python tests"
     tags:
+      - disabled
       - core_python
       - windows
     job_env: WINDOWS
@@ -114,6 +125,7 @@ steps:
 
   - label: ":ray-serve: serve: :windows: tests"
     tags:
+      - disabled
       - serve
       - windows
     job_env: WINDOWS
@@ -135,6 +147,7 @@ steps:
 
   - label: ":ray-serve: serve: :windows: enormous tests"
     tags:
+      - disabled
       - serve
       - windows
     job_env: WINDOWS
@@ -155,6 +168,7 @@ steps:
 
   - label: ":train: ml: :windows: tests"
     tags:
+      - disabled
       - train
       - windows
     job_env: WINDOWS
@@ -174,6 +188,7 @@ steps:
   - label: "flaky :windows: core tests"
     key: windows_core_flaky_tests
     tags:
+      - disabled
       - flaky
       - windows
       - skip-on-premerge
@@ -199,6 +214,7 @@ steps:
   - label: "flaky :windows: serve tests"
     key: windows_serve_flaky_tests
     tags:
+      - disabled
       - flaky
       - windows
       - skip-on-premerge

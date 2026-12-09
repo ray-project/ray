@@ -336,14 +336,22 @@ class FooterReader:
         sizing_config: RowGroupSizingConfig | None = None,
         decode_threads: int = READER_CPU_COUNT,
         column_field_ids: Mapping[str, int] | None = None,
+        *,
+        io_retry_max_attempts: int | None = None,
     ):
-        from ray.data.context import DEFAULT_RETRIED_IO_ERRORS
+        from ray.data.context import (
+            DEFAULT_IO_RETRY_MAX_ATTEMPTS,
+            DEFAULT_RETRIED_IO_ERRORS,
+        )
 
         self.retried_io_errors = (
-            retried_io_errors
+            list(retried_io_errors)
             if retried_io_errors is not None
             else list(DEFAULT_RETRIED_IO_ERRORS)
         )
+        if io_retry_max_attempts is None:
+            io_retry_max_attempts = DEFAULT_IO_RETRY_MAX_ATTEMPTS
+        self._io_retry_max_attempts = io_retry_max_attempts
         # Coalescing target: merge contiguous row groups into chunks of
         # ~coalesce_bytes of decoded size before returning them, so the driver packs
         # fewer items. 0 disables coalescing (one chunk per physical row group).
@@ -379,9 +387,11 @@ class FooterReader:
         # Lower the Ray Data predicate to a native PyArrow compute expression once
         # (per actor) so it can be pushed into split_by_row_group for row-group
         # pruning. ``None`` without a predicate, or when it has arithmetic,
-        # which ``_filter_for_file`` types per file.
+        # which ``_filter_for_file`` types per file. The dataset schema gives a
+        # date column compared with a midnight ``datetime`` a date literal,
+        # which row-group statistics can prune by.
         self.filter: "pc.Expression" | None = (
-            filter_expr.to_pyarrow()
+            filter_expr.to_pyarrow(schema=read_schema)
             if filter_expr is not None and not has_arithmetic(expr=filter_expr)
             else None
         )
@@ -885,6 +895,7 @@ class FooterReader:
             lambda: fragment.metadata,
             description=f"read Parquet footer for {path}",
             match=self.retried_io_errors,
+            max_attempts=self._io_retry_max_attempts,
         )
         # The predicate's leaves are schema-derived, and a Parquet file has a
         # single schema, so resolve them once rather than rescanning every leaf

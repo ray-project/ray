@@ -1,12 +1,13 @@
 """Sizes an Iceberg read's Parquet files from a few sampled footers.
 
 Iceberg's manifests record each column's compressed bytes on disk
-(``column_sizes``) and nothing about its decoded size, which can be far larger:
-a string column of repeated text decodes to over 100 times its compressed
-bytes. Ray's Parquet decoded-size estimator reads a file's decoded bytes from
-its footer, so a read reads the footers of up to ``_SAMPLED_FOOTERS`` of its
-files, spread over the plan, and sizes every Parquet file as its own
-``record_count`` times the most decoded bytes per row among them:
+(``column_sizes``), and ``_estimate_inmemory_file_size`` multiplies them by a
+fixed 5. That can be far off: a string column of repeated text decodes to over
+100 times its compressed bytes. Ray's Parquet decoded-size estimator reads a
+file's decoded bytes from its footer, so a read reads the footers of up to
+``_SAMPLED_FOOTERS`` of its files, spread over the plan, and sizes every
+Parquet file as its own ``record_count`` times the most decoded bytes per row
+among them:
 
     plan_files() -> FileScanTasks -> FooterReader on up to 8 of them, in the
         listing task (each file's decoded bytes per row)
@@ -22,8 +23,8 @@ ids), and no schema the table has had named a field nested in a column the
 read uses differently. The footer reader finds each top-level column by its
 field id, so a file written before a rename can be sampled; nested fields it
 finds by name. A file can be sampled when it is Parquet and lives on the
-filesystem of the table's location. Without a sample, a Parquet file keeps its
-size on disk (``file_size_in_bytes``), as any other file does.
+filesystem of the table's location. Without a sample, a Parquet file keeps the
+``column_sizes`` estimate, as any other file does.
 
 The size is for what ``ArrowScan`` returns: the read schema is the projected
 Iceberg schema as Arrow types, which every batch is cast to. Delete files are
