@@ -419,6 +419,9 @@ class EnvRunnerV2:
                 hist_data=episode.hist_data,
                 media=episode.media,
                 connector_metrics=connector_metrics,
+                # PPO-Lag cost metrics.
+                episode_cost=episode.total_cost,
+                agent_costs=dict(episode.agent_costs),
             )
         ]
 

@@ -27,11 +27,14 @@ RolloutMetrics = OldAPIStack(
             "media",
             "episode_faulty",
             "connector_metrics",
+
+            # PPO-Lag.
+            "episode_cost",
+            "agent_costs",
         ],
     )
 )
-RolloutMetrics.__new__.__defaults__ = (0, 0, {}, {}, {}, {}, {}, False, {})
-
+RolloutMetrics.__new__.__defaults__ = (0,0,{},{},{},{},{},False,{},0,{})
 
 @OldAPIStack
 def get_learner_stats(grad_info: GradInfoDict) -> LearnerStatsDict:
@@ -151,8 +154,10 @@ def summarize_episodes(
         new_episodes = episodes
 
     episode_rewards = []
+    episode_costs = []
     episode_lengths = []
     policy_rewards = collections.defaultdict(list)
+    policy_costs = collections.defaultdict(list)
     custom_metrics = collections.defaultdict(list)
     perf_stats = collections.defaultdict(list)
     hist_stats = collections.defaultdict(list)
@@ -172,6 +177,7 @@ def summarize_episodes(
 
         episode_lengths.append(episode.episode_length)
         episode_rewards.append(episode.episode_reward)
+        episode_costs.append(episode.episode_cost)
         for k, v in episode.custom_metrics.items():
             custom_metrics[k].append(v)
         is_multi_agent = (
@@ -181,6 +187,10 @@ def summarize_episodes(
         if is_multi_agent:
             for (_, policy_id), reward in episode.agent_rewards.items():
                 policy_rewards[policy_id].append(reward)
+
+            # PPO-Lag costs.
+            for (_, policy_id), cost in episode.agent_costs.items():
+                policy_costs[policy_id].append(cost)
         for k, v in episode.hist_data.items():
             hist_stats[k] += v
         for k, v in episode.media.items():
@@ -200,6 +210,14 @@ def summarize_episodes(
         min_reward = float("nan")
         max_reward = float("nan")
         avg_reward = float("nan")
+    if episode_costs:
+        min_cost = min(episode_costs)
+        max_cost = max(episode_costs)
+        avg_cost = np.mean(episode_costs)
+    else:
+        min_cost = float("nan")
+        max_cost = float("nan")
+        avg_cost = float("nan")
     if episode_lengths:
         avg_length = np.mean(episode_lengths)
     else:
@@ -208,6 +226,7 @@ def summarize_episodes(
     # Show as histogram distributions.
     hist_stats["episode_reward"] = episode_rewards
     hist_stats["episode_lengths"] = episode_lengths
+    hist_stats["episode_cost"] = episode_costs
 
     policy_reward_min = {}
     policy_reward_mean = {}
@@ -219,6 +238,23 @@ def summarize_episodes(
 
         # Show as histogram distributions.
         hist_stats["policy_{}_reward".format(policy_id)] = rewards
+
+    # ---------------------------------------------------------
+    # PPO-Lag policy cost metrics.
+    # ---------------------------------------------------------
+
+    policy_cost_min = {}
+    policy_cost_mean = {}
+    policy_cost_max = {}
+
+    for policy_id, costs in (policy_costs.copy().items()):
+
+        policy_cost_min[policy_id] = np.min(costs)
+        policy_cost_mean[policy_id] = np.mean(costs)
+        policy_cost_max[policy_id] = np.max(costs)
+
+        # Per-episode cost distribution.
+        hist_stats["policy_{}_cost".format(policy_id)] = costs
 
     for k, v_list in custom_metrics.copy().items():
         filt = [v for v in v_list if not np.any(np.isnan(v))]
@@ -242,23 +278,31 @@ def summarize_episodes(
         mean_connector_metrics[k] = np.mean(v_list)
 
     return dict(
+        # Reward.
         episode_reward_max=max_reward,
         episode_reward_min=min_reward,
         episode_reward_mean=avg_reward,
+        # PPO-Lag cost.
+        episode_cost_max=max_cost,
+        episode_cost_min=min_cost,
+        episode_cost_mean=avg_cost,
+
         episode_len_mean=avg_length,
         episode_media=dict(episode_media),
         episodes_timesteps_total=sum(episode_lengths),
+        # Reward per policy.
         policy_reward_min=policy_reward_min,
         policy_reward_max=policy_reward_max,
         policy_reward_mean=policy_reward_mean,
+        # Cost per policy.
+        policy_cost_min=policy_cost_min,
+        policy_cost_max=policy_cost_max,
+        policy_cost_mean=policy_cost_mean,
         custom_metrics=dict(custom_metrics),
         hist_stats=dict(hist_stats),
         sampler_perf=dict(perf_stats),
         num_faulty_episodes=num_faulty_episodes,
         connector_metrics=mean_connector_metrics,
-        # Added these (duplicate) values here for forward compatibility with the new API
-        # stack's metrics structure. This allows us to unify our test cases and keeping
-        # the new API stack clean of backward-compatible keys.
         num_episodes=len(new_episodes),
         episode_return_max=max_reward,
         episode_return_min=min_reward,

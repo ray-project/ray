@@ -50,6 +50,8 @@ class EpisodeV2:
         self.env_id = env_id
         # Summed reward across all agents in this episode.
         self.total_reward: float = 0.0
+        # Summed PPO-Lag cost across all agents in this episode.
+        self.total_cost: float = 0.0
         # Active (uncollected) # of env steps taken by this episode.
         # Start from -1. After add_init_obs(), we will be at 0 step.
         self.active_env_steps: int = -1
@@ -90,6 +92,11 @@ class EpisodeV2:
         # Summed rewards broken down by agent.
         self.agent_rewards: Dict[Tuple[AgentID, PolicyID], float] = defaultdict(float)
         self._agent_reward_history: Dict[AgentID, List[int]] = defaultdict(list)
+
+        # Summed costs broken down by agent and policy.
+        self.agent_costs: Dict[
+            Tuple[AgentID, PolicyID], float
+        ] = defaultdict(float)
 
         self._has_init_obs: Dict[AgentID, bool] = {}
         self._last_terminateds: Dict[AgentID, bool] = {}
@@ -229,11 +236,66 @@ class EpisodeV2:
         # Add action/reward/next-obs (and other data) to Trajectory.
         self._agent_collectors[agent_id].add_action_reward_next_obs(values)
 
+        # # Keep track of agent reward history.
+        # reward = values[SampleBatch.REWARDS]
+        # self.total_reward += reward
+        # self.agent_rewards[(agent_id, self.policy_for(agent_id))] += reward
+        # self._agent_reward_history[agent_id].append(reward)
+
         # Keep track of agent reward history.
         reward = values[SampleBatch.REWARDS]
+        policy_id = self.policy_for(agent_id)
+
         self.total_reward += reward
-        self.agent_rewards[(agent_id, self.policy_for(agent_id))] += reward
-        self._agent_reward_history[agent_id].append(reward)
+        self.agent_rewards[
+            (agent_id, policy_id)
+        ] += reward
+
+        self._agent_reward_history[
+            agent_id
+        ].append(reward)
+
+
+        # ---------------------------------------------------------
+        # PPO-Lag cost
+        # ---------------------------------------------------------
+        # The info contained here belongs to the same environment
+        # transition as the reward above.
+        info = values.get(
+            SampleBatch.INFOS,
+            None,
+        )
+
+        policy = self.policy_map[policy_id]
+
+        # Only policies that define a cost key participate.
+        cost_key = policy.config.get(
+            "cost_key",
+            None,
+        )
+
+        if (
+            isinstance(info, dict)
+            and cost_key is not None
+            and cost_key in info
+        ):
+            cost = float(
+                info[cost_key]
+            )
+
+            if not np.isfinite(cost):
+                raise ValueError(
+                    "PPO-Lag episode cost must be finite, "
+                    f"received {cost} for agent "
+                    f"'{agent_id}' and policy "
+                    f"'{policy_id}'."
+                )
+
+            self.total_cost += cost
+
+            self.agent_costs[
+                (agent_id, policy_id)
+            ] += cost
 
         # Keep track of last terminated info for agent.
         if SampleBatch.TERMINATEDS in values:
