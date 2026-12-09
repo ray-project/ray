@@ -5743,7 +5743,7 @@ class TestPlacementGroupRules:
             {},
         ]
         assert pg_request.fallback_strategy == [
-            {"bundle_label_selector": [{ZONE: "exists(),!in(a)"}, {}]},
+            {"bundle_label_selector": [{ZONE: ["exists()", "!in(a)"]}, {}]},
             {"bundle_label_selector": [{}, {}]},
         ]
         r1 = ReplicaID("r1", DeploymentID(name="pg"))
@@ -5753,7 +5753,10 @@ class TestPlacementGroupRules:
         scheduler, requests, b1 = self._scheduler("STRICT_PACK")
         (pg_request,) = requests
         assert pg_request.target_node_id == b1
-        assert pg_request.bundle_label_selector == [{ZONE: "exists(),!in(a)"}, {}]
+        assert pg_request.bundle_label_selector == [
+            {ZONE: ["exists()", "!in(a)"]},
+            {},
+        ]
         assert pg_request.fallback_strategy == [{"bundle_label_selector": [{}, {}]}]
 
     def test_strict_pack_move_replacement_is_pinned_to_the_planned_node(self):

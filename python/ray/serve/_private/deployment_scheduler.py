@@ -1022,9 +1022,9 @@ class DeploymentScheduler:
                 if scheduling_request.placement_group_strategy
                 else "PACK"
             )
-            bundle_label_selector = (
-                scheduling_request.placement_group_bundle_label_selector
-            )
+            bundle_label_selector: Optional[
+                List[Dict[str, Any]]
+            ] = scheduling_request.placement_group_bundle_label_selector
             fallback_strategy = None
             if label_selector_chain:
                 rest = (
