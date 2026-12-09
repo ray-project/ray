@@ -153,6 +153,8 @@ class PPOConfig(AlgorithmConfig):
         self.vf_clip_param = 10.0
         self.grad_clip = None
         self.cost_key = "cost"
+        self.require_cost_in_info = True
+        self.require_cost_critic = False
 
         # Constraint threshold. The Lagrange multiplier increases when
         # mean_cost > cost_limit and decreases otherwise.
@@ -238,6 +240,8 @@ class PPOConfig(AlgorithmConfig):
         vf_clip_param: Optional[float] = NotProvided,
         grad_clip: Optional[float] = NotProvided,
         cost_key: Optional[str] = NotProvided,
+        require_cost_in_info: Optional[bool] = NotProvided,
+        require_cost_critic: Optional[bool] = NotProvided,
         cost_limit: Optional[float] = NotProvided,
         lambda_lr: Optional[float] = NotProvided,
         lambda_init: Optional[float] = NotProvided,
@@ -317,6 +321,10 @@ class PPOConfig(AlgorithmConfig):
             self.grad_clip = grad_clip
         if cost_key is not NotProvided:
             self.cost_key = cost_key
+        if require_cost_in_info is not NotProvided:
+            self.require_cost_in_info = require_cost_in_info
+        if require_cost_critic is not NotProvided:
+            self.require_cost_critic = require_cost_critic
         if cost_limit is not NotProvided:
             self.cost_limit = cost_limit
         if lambda_lr is not NotProvided:
@@ -585,14 +593,32 @@ class PPO(Algorithm):
         self,
         train_batch,
     ) -> Dict[str, Dict[str, float]]:
-        """Update one Lagrange multiplier per policy using the full batch."""
+        """Update the Lagrange multiplier only for PPO-Lag policies."""
 
         lagrange_stats = {}
 
         for policy_id, policy_batch in train_batch.policy_batches.items():
+            policy = self.get_policy(policy_id)
+
+            if policy is None:
+                raise RuntimeError(
+                    f"Could not find local policy '{policy_id}'."
+                )
+
+            # PPO convencional, como a política intra-slice,
+            # não possui multiplicador de Lagrange.
+            if not hasattr(policy, "update_lagrange_multiplier"):
+                logger.debug(
+                    "Skipping Lagrange update for policy '%s': "
+                    "policy has no update_lagrange_multiplier().",
+                    policy_id,
+                )
+                continue
+
+            # A partir deste ponto, a política deve ser PPO-Lag.
             if COSTS not in policy_batch:
                 logger.warning(
-                    "Policy %s does not contain the '%s' field. "
+                    "PPO-Lag policy %s does not contain the '%s' field. "
                     "Skipping Lagrange multiplier update.",
                     policy_id,
                     COSTS,
@@ -619,24 +645,8 @@ class PPO(Algorithm):
                     f"{invalid_costs[:10]}"
                 )
 
-            # Mean cost over the complete policy batch.
-            # observed_cost is the mean cost per agent transition.
+            # Média do custo do inter-slice no batch completo.
             observed_cost = float(np.mean(costs))
-
-            policy = self.get_policy(policy_id)
-
-            if policy is None:
-                raise RuntimeError(
-                    f"Could not find local policy '{policy_id}'."
-                )
-
-            if not hasattr(policy, "update_lagrange_multiplier"):
-                logger.debug(
-                    "Skipping Lagrange update for policy '%s': "
-                    "policy has no update_lagrange_multiplier().",
-                    policy_id,
-                )
-                continue
 
             new_lambda = policy.update_lagrange_multiplier(
                 observed_cost
