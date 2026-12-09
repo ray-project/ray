@@ -392,7 +392,7 @@ class MLflowLoggerCallback(LoggerCallback):
             # Tune can still list a checkpoint that's no longer in storage, for
             # example after restoring an experiment whose driver crashed.
             file_info = checkpoint.filesystem.get_file_info(checkpoint.path)
-            if file_info.type != pyarrow.fs.FileType.Directory:
+            if file_info.type == pyarrow.fs.FileType.NotFound:
                 return
             with checkpoint.as_directory() as checkpoint_dir:
                 self.mlflow_util.save_artifacts(
