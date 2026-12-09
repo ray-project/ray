@@ -35,20 +35,23 @@ steps:
     depends_on: raycpubase($)
 
   - name: raytpubase
-    label: "wanda: ray-py{{array.python}}-tpu-base"
+    label: "wanda: ray-py{{array.python}}-{{array.tpu}}-base"
     tags:
       - python_dependencies
       - docker
     wanda: docker/base-deps/tpu.wanda.yaml
     array:
       python:
-        - "3.10"
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+      tpu:
+        - "tpu-jax"
+        - "tpu-torch"
     env:
       PYTHON_VERSION: "{{array.python}}"
+      TPU_PLATFORM: "{{array.tpu}}"
       ARCH_SUFFIX: ""
 
   - name: raycudabase

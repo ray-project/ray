@@ -57,7 +57,7 @@ PIPELINE = {
             "key": "images_scan_tpu",
             "commands": [
                 "bazel run //ci/ray_ci/automation/trivy:scan_images --"
-                " --architecture x86_64 --platform tpu --image ray:3.11"
+                " --architecture x86_64 --platform tpu-jax --image ray:3.11"
             ],
         },
     ],
@@ -76,13 +76,13 @@ def test_expected_images_reads_plain_and_array_steps():
         "ray-extra-py3.12-cpu-aarch64",
         "ray-py3.12-cu12.8.1-cudnn-aarch64",
         "ray-extra-py3.12-cu12.8.1-cudnn-aarch64",
-        "ray-py3.11-tpu",
+        "ray-py3.11-tpu-jax",
     ]
     tpu = expected_images(PIPELINE)[-1]
     assert (tpu.image_type, tpu.python_version, tpu.platform, tpu.architecture) == (
         "ray",
         "3.11",
-        "tpu",
+        "tpu-jax",
         "x86_64",
     )
 
@@ -147,7 +147,7 @@ def test_the_scan_steps_cover_exactly_what_the_push_steps_publish():
         (i.image_type, i.python_version, i.platform, i.architecture)
         for i in expected_images(real_pipeline())
     }
-    assert len(published) == 184
+    assert len(published) == 188
     assert scanned == published
 
 
@@ -165,7 +165,7 @@ def test_only_the_known_pipeline_files_publish_images():
 def test_the_pipeline_asks_for_every_published_image_once():
     images = expected_images(real_pipeline())
     names = [image.name for image in images]
-    assert len(names) == 184
+    assert len(names) == 188
     assert len(set(names)) == len(names)
     for image in images:
         RayImage(
@@ -173,7 +173,8 @@ def test_the_pipeline_asks_for_every_published_image_once():
         ).validate()
     assert {
         "ray-py3.11-cpu",
-        "ray-py3.14-tpu",
+        "ray-py3.14-tpu-jax",
+        "ray-py3.14-tpu-torch",
         "ray-llm-extra-py3.12-cu13.0.0-cudnn",
         "ray-extra-py3.14-cu13.3.1-cudnn-aarch64",
     } <= set(names)
@@ -196,7 +197,7 @@ def test_the_report_waits_for_every_scan_step():
 SCAN = "bazel run //ci/ray_ci/automation/trivy:scan_images --"
 
 
-TPU_SCAN = f"{SCAN} --architecture x86_64 --platform tpu --image ray:3.12"
+TPU_SCAN = f"{SCAN} --architecture x86_64 --platform tpu-jax --image ray:3.12"
 
 
 @pytest.mark.parametrize(
@@ -212,12 +213,12 @@ def test_every_way_buildkite_takes_a_command_is_read(step: dict):
     """Buildkite takes `command` or `commands`, each a string or a list, and
     rayci passes them through; a form left unread would drop its images."""
     pipeline = {"steps": [{"key": "s", **step}]}
-    assert [i.name for i in expected_images(pipeline)] == ["ray-py3.12-tpu"]
+    assert [i.name for i in expected_images(pipeline)] == ["ray-py3.12-tpu-jax"]
 
 
 def test_a_step_that_is_not_a_mapping_scans_nothing():
     pipeline = {"steps": ["wait", {"key": "s", "command": TPU_SCAN}]}
-    assert [i.name for i in expected_images(pipeline)] == ["ray-py3.12-tpu"]
+    assert [i.name for i in expected_images(pipeline)] == ["ray-py3.12-tpu-jax"]
 
 
 def test_only_the_scan_command_is_parsed():
@@ -226,7 +227,9 @@ def test_only_the_scan_command_is_parsed():
         "key": "s",
         "commands": ["bazel run //x:setup -- --architecture aarch64", TPU_SCAN],
     }
-    assert [i.name for i in expected_images({"steps": [step]})] == ["ray-py3.12-tpu"]
+    assert [i.name for i in expected_images({"steps": [step]})] == [
+        "ray-py3.12-tpu-jax"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -243,7 +246,7 @@ def test_only_the_scan_command_is_parsed():
             id="unknown-option",
         ),
         pytest.param(
-            f"{SCAN} --architecture x86_64 --platform tpu --image",
+            f"{SCAN} --architecture x86_64 --platform tpu-jax --image",
             "Option '--image' requires an argument",
             id="option-without-value",
         ),
@@ -291,7 +294,7 @@ def test_a_scan_command_with_anything_unexpected_is_an_error(command: str, error
             id="no-separator",
         ),
         pytest.param(
-            {"commands": [f"{SCAN} --architecture x86_64 --platform tpu"] * 2},
+            {"commands": [f"{SCAN} --architecture x86_64 --platform tpu-jax"] * 2},
             "mentions scan_images 2 times",
             id="two-scans",
         ),
@@ -313,7 +316,7 @@ def test_a_scan_command_with_anything_unexpected_is_an_error(command: str, error
                 ],
                 "array": {
                     "platform": ["cpu"],
-                    "adjustments": [{"with": {"platform": "tpu"}}],
+                    "adjustments": [{"with": {"platform": "tpu-jax"}}],
                 },
             },
             "array keys this can't expand: ['adjustments']",
@@ -328,7 +331,7 @@ def test_a_scan_command_with_anything_unexpected_is_an_error(command: str, error
             {
                 "commands": [
                     "bazel run ci/ray_ci/automation/trivy:scan_images -- "
-                    "--architecture x86_64 --platform tpu --image ray:3.12"
+                    "--architecture x86_64 --platform tpu-jax --image ray:3.12"
                 ]
             },
             "names scan_images in a form this can't read",
@@ -337,7 +340,7 @@ def test_a_scan_command_with_anything_unexpected_is_an_error(command: str, error
         pytest.param(
             {
                 "commands": [
-                    f"{SCAN} --architecture riscv64 --platform tpu --image ray:3.12"
+                    f"{SCAN} --architecture riscv64 --platform tpu-jax --image ray:3.12"
                 ]
             },
             "'riscv64' is not one of",
@@ -367,7 +370,7 @@ def test_a_scan_command_with_anything_unexpected_is_an_error(command: str, error
         pytest.param(
             {
                 "commands": [
-                    f"{SCAN} --architecture x86_64 --platform tpu --image ray-llm:3.12"
+                    f"{SCAN} --architecture x86_64 --platform tpu-jax --image ray-llm:3.12"
                 ]
             },
             "ray-llm",
@@ -398,7 +401,9 @@ def test_a_scan_step_it_cannot_read_is_an_error(step: dict, error: str):
     ],
 )
 def test_an_image_scanned_twice_is_rejected(steps: list, where: str):
-    with pytest.raises(ValueError, match=f"ray-py3.12-tpu is scanned twice, {where}"):
+    with pytest.raises(
+        ValueError, match=f"ray-py3.12-tpu-jax is scanned twice, {where}"
+    ):
         expected_images({"steps": steps})
 
 
@@ -459,7 +464,7 @@ def test_main_reports_the_build_from_s3(tmp_path: Path):
     report = (tmp_path / "out" / "report.md").read_text()
     assert "Trivy 0.76.1" in report
     assert "`ray-py3.12-cu12.8.1-cudnn-aarch64`: crane pull failed" in report
-    for missing in ("ray-extra-py3.12-cu12.8.1-cudnn-aarch64", "ray-py3.11-tpu"):
+    for missing in ("ray-extra-py3.12-cu12.8.1-cudnn-aarch64", "ray-py3.11-tpu-jax"):
         assert f"`{missing}`: {MISSING_STATUS}" in report
     assert f"s3://{BUCKET}/{PREFIX}/report/" in report
 
@@ -493,7 +498,7 @@ def test_a_failed_report_upload_fails_a_clean_build(tmp_path: Path, caplog):
     s3 = FakeS3()
     put_metadata(s3)
     pipeline = {"steps": [PIPELINE["steps"][2]]}
-    put_scan(s3, "ray-py3.11-tpu", CLEAN_RESULT)
+    put_scan(s3, "ray-py3.11-tpu-jax", CLEAN_RESULT)
     s3.denied.add(f"{PREFIX}/report/summary.json")
     result = run(tmp_path, s3, pipeline)
     assert result.exit_code == 1, result.output
@@ -524,7 +529,7 @@ def test_a_failed_report_upload_keeps_the_findings_exit_code(tmp_path: Path):
     put_metadata(s3)
     pipeline = {"steps": [PIPELINE["steps"][2]]}
     findings = json.loads((FIXTURES / "ray-py3.12-cpu.json").read_text())
-    put_scan(s3, "ray-py3.11-tpu", findings)
+    put_scan(s3, "ray-py3.11-tpu-jax", findings)
     s3.denied.add(f"{PREFIX}/report/report.md")
     result = run(tmp_path, s3, pipeline)
     assert result.exit_code == EXIT_FINDINGS, result.output
@@ -546,7 +551,8 @@ def test_a_failed_report_still_leaves_a_warning_annotation(tmp_path: Path):
     body = annotation.read_text()
     assert "report failed" in body
     assert (
-        "ValueError: ray-py3.11-tpu is scanned twice, by step images_scan_tpu" in body
+        "ValueError: ray-py3.11-tpu-jax is scanned twice, by step images_scan_tpu"
+        in body
     )
 
 
@@ -561,7 +567,7 @@ def test_a_pipeline_file_without_scan_steps_fails_the_report(
     """Expecting no images would skip the coverage check."""
     s3 = FakeS3()
     put_metadata(s3)
-    put_scan(s3, "ray-py3.11-tpu", CLEAN_RESULT)
+    put_scan(s3, "ray-py3.11-tpu-jax", CLEAN_RESULT)
     result = run(tmp_path, s3, pipeline)
     assert result.exit_code == 1, result.output
     (annotation,) = (tmp_path / "annotations").iterdir()
@@ -598,7 +604,7 @@ def test_a_failed_download_is_named_on_its_image(tmp_path: Path):
     ) in report
     assert "InternalError" in report
     # Images with nothing in S3 keep the usual reason.
-    assert f"`ray-py3.11-tpu`: {MISSING_STATUS}" in report
+    assert f"`ray-py3.11-tpu-jax`: {MISSING_STATUS}" in report
 
 
 @pytest.mark.parametrize(
@@ -616,8 +622,8 @@ def test_a_failed_download_keeps_the_status_records_error(
     s3 = FakeS3()
     put_metadata(s3)
     pipeline = {"steps": [PIPELINE["steps"][2]]}
-    put_scan(s3, "ray-py3.11-tpu", None)
-    key = f"{PREFIX}/results/ray-py3.11-tpu"
+    put_scan(s3, "ray-py3.11-tpu-jax", None)
+    key = f"{PREFIX}/results/ray-py3.11-tpu-jax"
     if status is not None:
         s3.put(BUCKET, f"{key}.status.json", status)
     # A result left by an earlier attempt, whose download fails.
@@ -626,7 +632,7 @@ def test_a_failed_download_keeps_the_status_records_error(
     result = run(tmp_path, s3, pipeline)
     assert result.exit_code == EXIT_INCOMPLETE, result.output
     report = (tmp_path / "out" / "report.md").read_text()
-    assert f"`ray-py3.11-tpu`: {error}" in report
+    assert f"`ray-py3.11-tpu-jax`: {error}" in report
     assert "could not download" not in report
 
 
@@ -634,7 +640,7 @@ def test_a_failed_listing_is_named_on_every_image(tmp_path: Path):
     """Nothing was checked, so no image's line may say its job didn't run."""
     s3 = FakeS3()
     put_metadata(s3)
-    put_scan(s3, "ray-py3.11-tpu", CLEAN_RESULT)
+    put_scan(s3, "ray-py3.11-tpu-jax", CLEAN_RESULT)
     denied = ClientError(
         {"Error": {"Code": "AccessDenied", "Message": "Access Denied"}},
         "ListObjectsV2",
@@ -651,7 +657,7 @@ def test_a_failed_listing_is_named_on_every_image(tmp_path: Path):
 def test_unreadable_metadata_is_named_by_its_s3_url(tmp_path: Path):
     s3 = FakeS3()
     s3.put(BUCKET, f"{PREFIX}/db/metadata.json", b"[" * 100_000)
-    put_scan(s3, "ray-py3.11-tpu", CLEAN_RESULT)
+    put_scan(s3, "ray-py3.11-tpu-jax", CLEAN_RESULT)
     result = run(tmp_path, s3, {"steps": [PIPELINE["steps"][2]]})
     assert result.exit_code == EXIT_INCOMPLETE, result.output
     report = (tmp_path / "out" / "report.md").read_text()
@@ -663,8 +669,8 @@ def test_unreadable_metadata_is_named_by_its_s3_url(tmp_path: Path):
 def test_a_result_name_ending_in_a_newline_is_ignored(tmp_path: Path, caplog):
     s3 = FakeS3()
     put_metadata(s3)
-    put_scan(s3, "ray-py3.11-tpu", CLEAN_RESULT)
-    stray = f"{PREFIX}/results/ray-py3.11-tpu.status.json\n"
+    put_scan(s3, "ray-py3.11-tpu-jax", CLEAN_RESULT)
+    stray = f"{PREFIX}/results/ray-py3.11-tpu-jax.status.json\n"
     s3.put(BUCKET, stray, b"{}")
     s3.broken.add(stray)
     result = run(tmp_path, s3, {"steps": [PIPELINE["steps"][2]]})
@@ -676,7 +682,7 @@ def test_results_no_scan_step_asks_for_are_issues(tmp_path: Path):
     """The report can't vouch for them; each is named, and only once."""
     s3 = FakeS3()
     put_metadata(s3)
-    put_scan(s3, "ray-py3.11-tpu", CLEAN_RESULT)
+    put_scan(s3, "ray-py3.11-tpu-jax", CLEAN_RESULT)
     put_scan(s3, "ray-py3.10-cpu", CLEAN_RESULT)
     put_scan(s3, "ray-py3.10-gpu", CLEAN_RESULT)
     s3.broken.add(f"{PREFIX}/results/ray-py3.10-gpu.json.gz")
@@ -698,7 +704,7 @@ def test_an_old_annotation_file_cannot_replace_this_runs(tmp_path: Path):
     (annotations / "other.info.md").write_text("another context's")
     s3 = FakeS3()
     put_metadata(s3)
-    put_scan(s3, "ray-py3.11-tpu", CLEAN_RESULT)
+    put_scan(s3, "ray-py3.11-tpu-jax", CLEAN_RESULT)
     result = run(tmp_path, s3, {"steps": [PIPELINE["steps"][2]]})
     assert result.exit_code == EXIT_CLEAN, result.output
     names = sorted(p.name for p in annotations.iterdir())

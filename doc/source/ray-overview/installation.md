@@ -264,7 +264,7 @@ Users can pull a Docker image from the `rayproject/ray` [Docker Hub repository](
 :::{note}
 The `rayproject/ray-ml` images are deprecated. Ray no longer publishes them: the last standard release tag is `2.30.0`, and publishing stopped entirely as of Ray 2.50. The `latest` and `latest-gpu` tags still resolve, but they haven't moved since Ray 2.30.0, so a build that pulls them gets an old Ray without any error. See [Deprecating ray-ml images](https://github.com/ray-project/ray/issues/46378) for the reasoning.
 
-The `rayproject/ray` images don't ship machine learning libraries such as PyTorch, TensorFlow, or XGBoost. To get them, either build an image on a `rayproject/ray` base:
+Non-TPU `rayproject/ray` images don't ship machine learning libraries such as PyTorch, TensorFlow, or XGBoost. To get them, either build an image on a `rayproject/ray` base:
 
 ```dockerfile
 FROM rayproject/ray:2.57.0-py311-gpu
@@ -294,7 +294,7 @@ Images are `tagged` with the format `{Ray version}[-{Python version}][-{Platform
   - The most recent Ray development build (a recent commit from Github `master`)
 ```
 
-The optional `Python version` tag specifies the Python version in the image. All Python versions that Ray publishes images for are available, e.g. `py311`, `py312` and `py313`. If unspecified, the tag points to an image using `Python 3.11`. Starting with Ray 2.61, Ray doesn't publish `py310` images.
+The optional `Python version` tag specifies the Python version in the image. All Python versions that Ray publishes images for are available, such as `py311`, `py312`, and `py313`. If unspecified, non-TPU tags point to an image using `Python 3.11`, and TPU tags point to an image using `Python 3.12`. Starting with Ray 2.61, Ray doesn't publish `py310` images.
 
 The optional `Platform` tag specifies the platform where the image is intended for:
 
@@ -306,6 +306,12 @@ The optional `Platform` tag specifies the platform where the image is intended f
   - Description
 * - -cpu
   - These are based off of an Ubuntu image.
+* - -tpu-jax
+  - Based on an Ubuntu image with Google Cloud TPU dependencies for JAX, including JAX, `libtpu`, Flax, Optax, and Orbax. Ray publishes TPU images for `nightly` builds. When pairing a CPU head node with TPU worker nodes, use a matching Python version such as `-py312-cpu`.
+* - -tpu-torch
+  - Based on an Ubuntu image with Google Cloud TPU dependencies for PyTorch, including PyTorch, `torchvision`, TorchTPU, and `libtpu`. Ray publishes TPU images for `nightly` builds. Set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU worker nodes to avoid degraded host performance warnings. When pairing a CPU head node with TPU worker nodes, use a matching Python version such as `-py312-cpu`.
+* - -tpu
+  - Aliases to `-tpu-jax` tagged images.
 * - -cuXX
   - These are based off of an NVIDIA CUDA image with the specified CUDA version. They require the NVIDIA Docker Runtime.
 * - -gpu

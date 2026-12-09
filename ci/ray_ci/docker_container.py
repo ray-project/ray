@@ -6,6 +6,7 @@ from typing import Dict, List
 from ci.ray_ci.configs import (
     DEFAULT_ARCHITECTURE,
     DEFAULT_PYTHON_TAG_VERSION,
+    DEFAULT_TPU_PYTHON_TAG_VERSION,
     PYTHON_VERSIONS,
 )
 from ci.ray_ci.linux_container import LinuxContainer
@@ -20,6 +21,12 @@ PLATFORMS_RAY = get_platforms("ray")
 PLATFORMS_RAY_ML = get_platforms("ray-ml")
 PLATFORMS_RAY_LLM = get_platforms("ray-llm")
 GPU_PLATFORM = get_default("ray", "gpu_platform")
+TPU_PLATFORM = get_default("ray", "tpu_platform")
+
+
+def is_tpu_platform(platform: str) -> bool:
+    return platform.startswith("tpu-") and len(platform) > 4
+
 
 PYTHON_VERSIONS_RAY = get_python_versions("ray")
 PYTHON_VERSIONS_RAY_ML = get_python_versions("ray-ml")
@@ -144,8 +151,8 @@ class DockerContainer(LinuxContainer):
     def _get_platform_tag(self) -> str:
         if self.platform == "cpu":
             return "-cpu"
-        if self.platform == "tpu":
-            return "-tpu"
+        if is_tpu_platform(self.platform):
+            return f"-{self.platform}"
         versions = self.platform.split(".")
         return f"-{versions[0]}{versions[1]}"  # cu11.8.0 -> cu118
 
@@ -177,9 +184,17 @@ class DockerContainer(LinuxContainer):
             if self.image_type in [RayType.RAY_ML, RayType.RAY_ML_EXTRA]:
                 # no tag is alias to gpu for ray-ml image
                 platforms.append("")
+        elif self.platform == TPU_PLATFORM:
+            # tpu is alias to TPU_PLATFORM for ray image
+            platforms.append("-tpu")
 
+        default_python_version = (
+            DEFAULT_TPU_PYTHON_TAG_VERSION
+            if is_tpu_platform(self.platform)
+            else DEFAULT_PYTHON_TAG_VERSION
+        )
         py_versions = [self._get_python_version_tag()]
-        if self.python_version == DEFAULT_PYTHON_TAG_VERSION:
+        if self.python_version == default_python_version:
             py_versions.append("")
 
         variation = ""
