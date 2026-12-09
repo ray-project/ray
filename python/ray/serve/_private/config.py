@@ -672,22 +672,7 @@ def handle_num_replicas_auto(
     return max_ongoing_requests, autoscaling_config
 
 
-def _split_label_selector_value(value: str) -> List[str]:
-    """Splits a selector value at commas outside parentheses."""
-    expressions, depth, start = [], 0, 0
-    for i, char in enumerate(value):
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-        elif char == "," and depth == 0:
-            expressions.append(value[start:i].strip())
-            start = i + 1
-    expressions.append(value[start:].strip())
-    return [expression for expression in expressions if expression]
-
-
-def _allowed_label_values(value: str) -> Optional[Set[str]]:
+def _allowed_label_values(value: Union[str, List[str]]) -> Optional[Set[str]]:
     """The values a selector value allows, or None if it doesn't limit them."""
 
     def listed(expression: str) -> Set[str]:
@@ -697,7 +682,7 @@ def _allowed_label_values(value: str) -> Optional[Set[str]]:
 
     allowed: Optional[Set[str]] = None
     excluded: Set[str] = set()
-    for expression in _split_label_selector_value(value):
+    for expression in value if isinstance(value, list) else [value]:
         if expression == "!exists()":
             return set()
         if expression == "exists()":
