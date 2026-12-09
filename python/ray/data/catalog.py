@@ -11,8 +11,12 @@ from abc import ABC, abstractmethod
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version as package_version
+from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
-from urllib.parse import quote, urljoin, urlparse, urlsplit
+from urllib.error import URLError
+from urllib.parse import urljoin, urlparse, urlsplit
 
 from packaging.version import parse as parse_version
 
@@ -52,7 +56,7 @@ _AZURE_STORAGE_SAS_TOKEN_OPTION = "azure_storage_sas_token"
 
 # PyIceberg introduced Basic and noop REST auth managers in 0.10.0.
 _GRAVITINO_PYICEBERG_VERSION_MIN = "0.10.0"
-_GRAVITINO_MAIN_API_TIMEOUT_S = 10
+_GRAVITINO_SDK_VERSION = "2.0.0"
 
 
 def _parse_azure_url(url: str) -> Tuple[str, str, str]:
@@ -533,8 +537,8 @@ class GravitinoCatalog(Catalog):
 
     This adapter maps Gravitino table names to Ray Data reader/writer
     configuration. Iceberg uses an explicitly configured PyIceberg REST catalog.
-    Delta resolves registered external tables through the Gravitino main API.
-    Neither path requires the Gravitino Python SDK.
+    Delta resolves registered external tables through the Gravitino main API
+    using the optional ``apache-gravitino`` Python client.
 
     Resolving Iceberg tables requires PyIceberg 0.10.0 or later for REST authentication,
     including the default ``noop`` authentication manager. Install it with
@@ -747,40 +751,87 @@ class GravitinoCatalog(Catalog):
         )
 
     def _resolve_delta(self, table: str) -> ResolvedSource:
-        import requests
-
         catalog, schema, name = self._split_table_identifier(table)
         components = (self.metalake, catalog, schema, name)
         if any(part in (".", "..") for part in components):
             raise ValueError(
                 "Gravitino identifier components must not be dot segments."
             )
-        metalake, catalog, schema, name = (quote(part, safe="") for part in components)
-        catalog_path = f"api/metalakes/{metalake}/catalogs/{catalog}"
-        table_path = f"{catalog_path}/schemas/{schema}/tables/{name}"
-        headers = dict(self.main_api_headers or {})
-        # Set the protocol header even if the caller supplied a differently cased key.
-        headers = {k: v for k, v in headers.items() if k.lower() != "accept"}
-        headers["Accept"] = "application/vnd.gravitino.v1+json"
-
-        with requests.Session() as session:
-            # An explicit auth handler prevents requests from replacing supplied
-            # Authorization headers with ambient .netrc credentials.
-            session.auth = lambda request: request
-            catalog_response = self._get_main_api(session, catalog_path, headers)
-            catalog_info = catalog_response.get("catalog")
-            if not isinstance(catalog_info, dict):
-                raise ValueError("Gravitino catalog metadata is missing or invalid.")
-            if catalog_info.get("provider") != "lakehouse-generic":
-                raise ValueError(
-                    "Gravitino Delta requires a lakehouse-generic catalog."
+        requirement = f"apache-gravitino=={_GRAVITINO_SDK_VERSION}"
+        install_hint = f'Install it with `pip install "{requirement}"`.'
+        try:
+            installed_version = package_version("apache-gravitino")
+        except PackageNotFoundError:
+            raise ImportError(
+                "Gravitino Delta resolution requires the Gravitino Python client. "
+                f"{install_hint}"
+            ) from None
+        if installed_version != _GRAVITINO_SDK_VERSION:
+            raise ImportError(
+                f"Gravitino Delta resolution requires {requirement}, "
+                f"but {installed_version} is installed. {install_hint}"
+            )
+        sdk = import_module("gravitino")
+        errors = import_module("gravitino.exceptions.base")
+        # Let the SDK set the Gravitino protocol's Accept header.
+        headers = {
+            key: value
+            for key, value in (self.main_api_headers or {}).items()
+            if key.lower() != "accept"
+        }
+        try:
+            client = sdk.GravitinoClient(
+                self.uri, self.metalake, request_headers=headers
+            )
+            try:
+                catalog_info = client.load_catalog(catalog)
+                if catalog_info.provider() != "lakehouse-generic":
+                    raise ValueError(
+                        "Gravitino Delta requires a lakehouse-generic catalog."
+                    )
+                properties = (
+                    catalog_info.as_table_catalog()
+                    .load_table(sdk.NameIdentifier.of(schema, name))
+                    .properties()
                 )
-            table_response = self._get_main_api(session, table_path, headers)
+            finally:
+                client.close()
+        except (errors.UnauthorizedException, errors.ForbiddenException):
+            raise PermissionError("Gravitino main API denied access.") from None
+        except errors.NotFoundException:
+            raise FileNotFoundError(
+                "Gravitino catalog or table was not found."
+            ) from None
+        except errors.HTTPResponseException as exc:
+            if exc.status_code in (401, 403):
+                raise PermissionError("Gravitino main API denied access.") from None
+            if exc.status_code == 404:
+                raise FileNotFoundError(
+                    "Gravitino catalog or table was not found."
+                ) from None
+            raise RuntimeError(
+                f"Gravitino main API request failed (HTTP {exc.status_code})."
+            ) from None
+        except TimeoutError:
+            raise TimeoutError("Gravitino main API request timed out.") from None
+        except URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise TimeoutError("Gravitino main API request timed out.") from None
+            raise RuntimeError("Gravitino main API request failed.") from None
+        except JSONDecodeError:
+            raise ValueError("Gravitino main API returned invalid JSON.") from None
+        except (AttributeError, KeyError, TypeError):
+            raise ValueError(
+                "Gravitino main API returned an invalid response."
+            ) from None
+        except (
+            errors.GravitinoRuntimeException,
+            errors.RESTException,
+            errors.UnknownError,
+            OSError,
+        ):
+            raise RuntimeError("Gravitino main API request failed.") from None
 
-        table_info = table_response.get("table")
-        properties = (
-            table_info.get("properties") if isinstance(table_info, dict) else None
-        )
         if not isinstance(properties, dict):
             raise ValueError("Gravitino Delta table properties are missing or invalid.")
         table_format = properties.get("format")
@@ -793,45 +844,3 @@ class GravitinoCatalog(Catalog):
         if not isinstance(location, str) or not location.strip():
             raise ValueError("Gravitino Delta table location is missing or invalid.")
         return ResolvedSource(path=location, data_format=ReaderFormat.DELTA)
-
-    def _get_main_api(self, session: Any, path: str, headers: Dict[str, str]) -> dict:
-        import requests
-        from urllib3.exceptions import ReadTimeoutError
-
-        try:
-            response = session.get(
-                self.uri + path,
-                headers=headers,
-                timeout=_GRAVITINO_MAIN_API_TIMEOUT_S,
-                allow_redirects=False,
-            )
-        except requests.Timeout:
-            raise TimeoutError("Gravitino main API request timed out.") from None
-        except requests.ConnectionError as exc:
-            # Requests wraps response-body read timeouts in ConnectionError.
-            if exc.args and isinstance(exc.args[0], ReadTimeoutError):
-                raise TimeoutError("Gravitino main API request timed out.") from None
-            raise RuntimeError("Gravitino main API request failed.") from None
-        except requests.RequestException:
-            raise RuntimeError("Gravitino main API request failed.") from None
-        if response.status_code in (401, 403):
-            raise PermissionError(
-                f"Gravitino main API denied access (HTTP {response.status_code})."
-            )
-        if response.status_code == 404:
-            raise FileNotFoundError("Gravitino catalog or table was not found.")
-        if not 200 <= response.status_code < 300:
-            raise RuntimeError(
-                f"Gravitino main API request failed (HTTP {response.status_code})."
-            )
-        try:
-            payload = response.json()
-        except ValueError:
-            raise ValueError("Gravitino main API returned invalid JSON.") from None
-        if (
-            not isinstance(payload, dict)
-            or type(payload.get("code")) is not int
-            or payload["code"] != 0
-        ):
-            raise ValueError("Gravitino main API returned an invalid response.")
-        return payload
