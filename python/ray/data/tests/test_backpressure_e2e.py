@@ -49,8 +49,9 @@ def zero_terminal_output_budget(restore_data_context):  # noqa: F811
 
 
 def test_materialize_drains_zero_budget_terminal_output(
-    ray_start_regular_shared, zero_terminal_output_budget
+    shutdown_only, zero_terminal_output_budget  # noqa: F811
 ):
+    ray.init(num_cpus=4, object_store_memory=100 * MiB)
     zero_terminal_output_budget.target_max_block_size = 1
 
     def generate(batch):
@@ -64,8 +65,9 @@ def test_materialize_drains_zero_budget_terminal_output(
 
 
 def test_write_drains_zero_budget_terminal_output(
-    ray_start_regular_shared, zero_terminal_output_budget
+    shutdown_only, zero_terminal_output_budget  # noqa: F811
 ):
+    ray.init(num_cpus=4, object_store_memory=100 * MiB)
     sink = DummyOutputDatasink()
     ray.data.from_items(
         [{"id": i} for i in range(8)], override_num_blocks=4
