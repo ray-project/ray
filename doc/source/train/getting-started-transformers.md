@@ -8,11 +8,14 @@ myst:
 
 # Get started with distributed training using Hugging Face Transformers
 
+```{include} /_includes/train/v1_deprecation.md
+```
+
 This tutorial shows you how to convert an existing Hugging Face Transformers script to use Ray Train for distributed training.
 
 In this guide, you learn how to do the following:
 
-1. Configure a {ref}`training function <train-overview-training-function>` that reports metrics and saves checkpoints.
+1. Configure a {ref}`training function <train-overview-training-function>` that saves checkpoints so that training can recover from failures.
 1. Configure {ref}`scaling <train-overview-scaling-config>` and CPU or GPU resource requirements for your distributed training job.
 1. Launch a distributed training job with {class}`~ray.train.torch.TorchTrainer`.
 
@@ -30,9 +33,7 @@ pip install "ray[train]" torch "transformers[torch]" datasets evaluate numpy sci
 
 The final code has the following structure:
 
-```{testcode}
-:skipif: True
-
+```python
 from ray.train.torch import TorchTrainer
 from ray.train import ScalingConfig
 
@@ -151,7 +152,7 @@ ray_trainer = TorchTrainer(
 result: ray.train.Result = ray_trainer.fit()
 
 # [5] Load the trained model
-with result.checkpoint.as_directory() as checkpoint_dir:
+with result.latest_checkpoint.as_directory() as checkpoint_dir:
     checkpoint_path = os.path.join(
         checkpoint_dir,
         ray.train.huggingface.transformers.RayTrainReportCallback.CHECKPOINT_NAME,
@@ -164,9 +165,7 @@ with result.checkpoint.as_directory() as checkpoint_dir:
 :::{tab-item} Hugging Face Transformers
 <!-- This snippet isn't tested because it doesn't use any Ray code. -->
 
-```{testcode}
-:skipif: True
-
+```python
 # Adapted from Hugging Face tutorial: https://huggingface.co/docs/transformers/training
 
 import numpy as np
@@ -238,9 +237,9 @@ When you use Hugging Face Datasets or Evaluate, always call `datasets.load_datas
 :::
 
 
-### Report checkpoints and metrics
+### Save checkpoints for fault tolerance
 
-To persist checkpoints and monitor training progress, add a {class}`ray.train.huggingface.transformers.RayTrainReportCallback` utility callback to your Transformers `Trainer`:
+To persist checkpoints so that training can recover from failures, add a {class}`ray.train.huggingface.transformers.RayTrainReportCallback` utility callback to your Transformers `Trainer`:
 
 
 ```diff
@@ -303,9 +302,7 @@ Ray 2.7 introduced the unified {class}`~ray.train.torch.TorchTrainer` API. It al
 :::{tab-item} Deprecated `TransformersTrainer`
 <!-- This snippet isn't tested because it contains skeleton code. -->
 
-```{testcode}
-:skipif: True
-
+```python
 import transformers
 from transformers import AutoConfig, AutoModelForCausalLM
 from datasets import load_dataset
@@ -362,9 +359,7 @@ result = ray_trainer.fit()
 :::{tab-item} `TorchTrainer`
 <!-- This snippet isn't tested because it contains skeleton code. -->
 
-```{testcode}
-:skipif: True
-
+```python
 import transformers
 from transformers import AutoConfig, AutoModelForCausalLM
 from datasets import load_dataset

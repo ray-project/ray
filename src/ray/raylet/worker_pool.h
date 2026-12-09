@@ -285,7 +285,7 @@ class WorkerPool : public WorkerPoolInterface {
   void PushSpillWorker(const std::shared_ptr<WorkerInterface> &worker) override;
 
   /// Pop an idle spill I/O worker from the pool and trigger a callback when
-  /// an spill I/O worker is available.
+  /// a spill I/O worker is available.
   /// The caller is responsible for pushing the worker back onto the
   /// pool once the worker has completed its work.
   ///
@@ -299,7 +299,7 @@ class WorkerPool : public WorkerPoolInterface {
   void PushRestoreWorker(const std::shared_ptr<WorkerInterface> &worker) override;
 
   /// Pop an idle restore I/O worker from the pool and trigger a callback when
-  /// an restore I/O worker is available.
+  /// a restore I/O worker is available.
   /// The caller is responsible for pushing the worker back onto the
   /// pool once the worker has completed its work.
   ///
@@ -527,6 +527,11 @@ class WorkerPool : public WorkerPoolInterface {
     /// FIFO queue of pending requests with workers NOT STARTED due to
     /// maximum_startup_concurrency_.
     std::deque<std::shared_ptr<PopWorkerRequest>> pending_start_requests;
+    /// Number of prestarted workers still waiting for the runtime env agent to
+    /// create their runtime env. They have no process yet, so `PrestartWorkers` counts
+    /// them separately; otherwise every lease request that arrives before the agent
+    /// replies would prestart the same workers again.
+    int64_t num_prestarts_pending_runtime_env = 0;
     /// We'll push a warning to the user every time a multiple of this many
     /// worker processes has been started.
     int multiple_for_warning;

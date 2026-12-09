@@ -269,6 +269,11 @@ CONTROLLER_MAX_CONCURRENCY = get_env_int_positive(
 
 DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_S = 20
 DEFAULT_GRACEFUL_SHUTDOWN_WAIT_LOOP_S = 2
+#: `graceful_shutdown_wait_loop_s` may be 0. A draining replica still sleeps at
+#: least this long between checks, and logs that it is waiting at most once per
+#: `DRAIN_WAITING_LOG_INTERVAL_S`.
+MIN_GRACEFUL_SHUTDOWN_WAIT_LOOP_S = 0.01
+DRAIN_WAITING_LOG_INTERVAL_S = 1.0
 DEFAULT_HEALTH_CHECK_PERIOD_S = 10
 
 # Dependency ordered shutdown deletes deployments in tiers, callers before
@@ -450,8 +455,18 @@ SERVE_SESSION_ID = get_env_str("RAY_SERVE_SESSION_ID_HEADER_KEY", "x-session-id"
 # returned by /internal/route.
 SERVE_INGRESS_ROUTER_HEADER_PREFIX = "x-serve-router-"
 
-# Original client path forwarded by HAProxy to /internal/route. It identifies
-# the API when different endpoints accept the same request body.
+# Marks a router-application response that HAProxy should return directly to
+# the client instead of interpreting as an application/replica decision.
+SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER = "x-serve-router-direct-response"
+
+# Original client method forwarded to a router application's internal decision
+# request. The decision transport itself always uses POST so it can carry a body.
+SERVE_ROUTER_APPLICATION_ORIGINAL_METHOD_HEADER = (
+    SERVE_INGRESS_ROUTER_HEADER_PREFIX + "original-method"
+)
+
+# Original client request target forwarded by HAProxy to /internal/route. Router
+# applications receive the path and query; ingress request routers receive the path.
 SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER = (
     SERVE_INGRESS_ROUTER_HEADER_PREFIX + "request-path"
 )
@@ -762,6 +777,12 @@ RAY_SERVE_INGRESS_ROUTER_REPLICAS_PER_NODE = get_env_int_positive(
     "RAY_SERVE_INGRESS_ROUTER_REPLICAS_PER_NODE", 1
 )
 
+# HAProxy weight for every ingress request router on the session hash ring.
+# HAProxy places weight * 16 virtual nodes per router, so 16 gives 256 virual
+# nodes per router: enough for an even session spread without a large ring.
+# Every proxy must use the same value, or sessions map to different routers.
+HAPROXY_INGRESS_REQUEST_ROUTER_WEIGHT = 16
+
 # Feature flag to include client IP address in HTTP access logs.
 # Off by default for privacy; set to "1" to enable.
 RAY_SERVE_LOG_CLIENT_ADDRESS = (
@@ -853,6 +874,13 @@ RAY_SERVE_HAPROXY_METRICS_PORT = int(
 # HAProxy stats UI port
 RAY_SERVE_HAPROXY_STATS_PORT = get_env_int("RAY_SERVE_HAPROXY_STATS_PORT", 8404)
 
+# When metrics authentication is required, HAProxy serves the exporter and
+# stats page on this owner-only Unix socket. HAProxyManager exposes them on the
+# metrics port with Ray token authentication.
+RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH = os.environ.get(
+    "RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH", "/tmp/haproxy-serve/exporter.sock"
+)
+
 # Per-worker-node override for the proxy's HTTP/gRPC bind ports. Head node exempt.
 # Prefer http_options.port / grpc_options.port. This override only matters when
 # proxies are colocated on one machine and need distinct ports without SO_REUSEPORT.
@@ -902,6 +930,14 @@ RAY_SERVE_HAPROXY_TCP_NODELAY = get_env_bool("RAY_SERVE_HAPROXY_TCP_NODELAY", "1
 # HAProxy timeout client
 RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S = int(
     os.environ.get("RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S", "3600")
+)
+
+# HAProxy `timeout client-fin` on the gRPC frontend, in ms. After a reload the old
+# worker sends GOAWAY to idle gRPC connections but keeps them open; grpcio >= 1.83
+# then never sends a pending call. Closing them makes clients reconnect. Calls
+# still running are not affected. 0 omits it.
+RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS = get_env_int_non_negative(
+    "RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS", 100
 )
 
 # Number of consecutive failed server health checks that must occur
@@ -969,14 +1005,6 @@ RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S = get_env_int(
 # backpressure). Set RAY_SERVE_HAPROXY_RETRY_ON to override globally.
 RAY_SERVE_HAPROXY_RETRY_ON = get_env_str("RAY_SERVE_HAPROXY_RETRY_ON", "conn-failure")
 RAY_SERVE_HAPROXY_RETRIES = get_env_int_non_negative("RAY_SERVE_HAPROXY_RETRIES", None)
-# Same retry policy as above; defaults to the global value so the ingress
-# request router shares one policy unless explicitly overridden.
-RAY_SERVE_HAPROXY_INGRESS_RETRY_ON = get_env_str(
-    "RAY_SERVE_HAPROXY_INGRESS_RETRY_ON", RAY_SERVE_HAPROXY_RETRY_ON
-)
-RAY_SERVE_HAPROXY_INGRESS_RETRIES = get_env_int_non_negative(
-    "RAY_SERVE_HAPROXY_INGRESS_RETRIES", RAY_SERVE_HAPROXY_RETRIES
-)
 RAY_SERVE_HAPROXY_INGRESS_TIMEOUT_SERVER_S = get_env_int_non_negative(
     "RAY_SERVE_HAPROXY_INGRESS_TIMEOUT_SERVER_S", None
 )

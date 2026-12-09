@@ -8,14 +8,17 @@ myst:
 
 # Monitor and log metrics
 
-To attach metrics to {ref}`checkpoints <train-checkpointing>` from the training function, call {func}`ray.train.report(metrics, checkpoint) <ray.train.report>`. Ray Train collects the results from the distributed workers and passes them to the Ray Train driver process for bookkeeping.
+{func}`ray.train.report(metrics, checkpoint) <ray.train.report>` persists a {ref}`checkpoint <train-checkpointing>` so that Ray Train can {ref}`restore training after a failure <train-fault-tolerance>`. Ray Train attaches the metrics that you pass to `ray.train.report` to that checkpoint. Ray Train doesn't persist metrics reported without a checkpoint.
 
-Reporting has two primary use cases:
+Ray Train uses the metrics attached to checkpoints for the following:
 
-* Metrics, such as accuracy and loss, at the end of each training epoch. See {ref}`train-dl-saving-checkpoints` for usage examples.
-* Validating checkpoints on a validation set with a validation function that you define. See {ref}`train-validating-checkpoints` for usage examples.
+* Ranking checkpoints so that Ray Train keeps the best ones. See {ref}`train-dl-configure-checkpoints`.
+* Validating checkpoints on a validation set with a validation function that you define. See {ref}`train-validating-checkpoints`.
+* Returning the metrics of the latest and best checkpoints in the {class}`~ray.train.Result`. See {ref}`train-inspect-results`.
 
-Ray Train attaches only the result that the rank 0 worker reports to the checkpoint. However, `train.report()` acts as a barrier to ensure consistency, so you must call it on each worker. To aggregate results from multiple workers, see {ref}`train-aggregating-results`.
+To track metrics such as loss and accuracy over the course of training, log them from the workers to an experiment tracking tool such as MLflow or W&B. See {ref}`train-experiment-tracking-native`.
+
+Ray Train attaches only the metrics that the rank 0 worker reports to the checkpoint. However, `ray.train.report` acts as a barrier to ensure consistency, so you must call it on each worker. To aggregate results from multiple workers, see {ref}`train-aggregating-results`.
 
 
 (train-aggregating-results)=
@@ -44,15 +47,13 @@ The following example reports both the aggregated R2 score and the mean training
 
 (train-metric-only-reporting-deprecation)=
 
-## Deprecated: Reporting free-floating metrics
+## Metrics reported without a checkpoint
 
-Reporting metrics with `ray.train.report(metrics, checkpoint=None)` from every worker writes the metrics to the Ray Tune log files `progress.csv` and `result.json`. Access them through `Result.metrics_dataframe` on the {class}`~ray.train.Result` that `trainer.fit()` returns.
+Ray Train doesn't persist metrics that you report with `ray.train.report(metrics, checkpoint=None)`. They don't appear in the {class}`~ray.train.Result` that `trainer.fit()` returns. `Result.latest_checkpoint_metrics` holds the metrics of the latest checkpoint, and `Result.metrics_dataframe` has one row for each checkpoint. If your training function reports metrics after its last checkpoint, the `Result` doesn't include them. See {ref}`train-inspect-results`.
 
-As of Ray 2.43, this behavior is deprecated. Ray Train V2, an overhaul of Ray Train's implementation and select APIs, doesn't support it.
+Ray Train keeps only the slim set of experiment tracking features that fault tolerance needs. To track metrics over the course of training, report them directly from the workers to experiment tracking tools such as MLflow and W&B. See {ref}`train-experiment-tracking-native` for examples.
 
-Ray Train V2 keeps only the slim set of experiment tracking features that fault tolerance needs, so it doesn't support reporting free-floating metrics that aren't attached to checkpoints. To track metrics, report them directly from the workers to experiment tracking tools such as MLflow and W&B. See {ref}`train-experiment-tracking-native` for examples.
-
-In Ray Train V2, reporting only metrics from all workers is a no-op. However, you can still access the results that all workers report and use them to implement custom metric-handling logic, as the following example shows:
+Ray Train still passes the metrics from every `ray.train.report` call, with or without a checkpoint, to {meth}`UserCallback.after_report <ray.train.UserCallback.after_report>`. Use a callback to implement custom metric-handling logic, as the following example shows:
 
 ```{literalinclude} ../doc_code/metric_logging.py
 :language: python

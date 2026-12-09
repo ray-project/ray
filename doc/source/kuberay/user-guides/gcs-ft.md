@@ -57,7 +57,7 @@ Follow [this document](kuberay-operator-deploy) to install the latest stable Kub
 ### Step 3: Install a RayCluster with GCS FT enabled
 
 ```sh
-curl -LO https://raw.githubusercontent.com/ray-project/kuberay/v1.7.0/ray-operator/config/samples/ray-cluster.external-redis.yaml
+curl -LO https://raw.githubusercontent.com/kuberay-project/kuberay/v1.7.0/ray-operator/config/samples/ray-cluster.external-redis.yaml
 kubectl apply -f ray-cluster.external-redis.yaml
 ```
 
@@ -85,7 +85,7 @@ kubectl get configmaps
 # redis-config          1      5m45s
 ```
 
-The [ray-cluster.external-redis.yaml](https://github.com/ray-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml) file defines Kubernetes resources for RayCluster, Redis, and ConfigMaps. There are two ConfigMaps in this example: `ray-example` and `redis-config`. The `ray-example` ConfigMap houses two Python scripts: `detached_actor.py` and `increment_counter.py`.
+The [ray-cluster.external-redis.yaml](https://github.com/kuberay-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml) file defines Kubernetes resources for RayCluster, Redis, and ConfigMaps. There are two ConfigMaps in this example: `ray-example` and `redis-config`. The `ray-example` ConfigMap houses two Python scripts: `detached_actor.py` and `increment_counter.py`.
 
 * `detached_actor.py` is a Python script that creates a detached actor with the name, `counter_actor`.
     ```python
@@ -174,7 +174,7 @@ kubectl exec -it $REDIS_POD -- env REDISCLI_AUTH="5241590000000000" redis-cli HG
 # HGETALL 864b004c-6305-42e3-ac46-adfa8eb6f752
 ```
 
-In [ray-cluster.external-redis.yaml](https://github.com/ray-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml), the `gcsFaultToleranceOptions.externalStorageNamespace` option isn't set for the RayCluster. Therefore, KubeRay automatically injects the environment variable `RAY_external_storage_namespace` into the head Pod with the RayCluster's UID as the external storage namespace by default. See [this section](kuberay-external-storage-namespace) to learn more about the option.
+In [ray-cluster.external-redis.yaml](https://github.com/kuberay-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml), the `gcsFaultToleranceOptions.externalStorageNamespace` option isn't set for the RayCluster. Therefore, KubeRay automatically injects the environment variable `RAY_external_storage_namespace` into the head Pod with the RayCluster's UID as the external storage namespace by default. See [this section](kuberay-external-storage-namespace) to learn more about the option.
 
 ### Step 7: Kill the GCS process in the head Pod
 
@@ -209,7 +209,7 @@ kubectl get pods -l=ray.io/is-ray-node=yes
 # raycluster-external-redis-worker-small-group-yyyyy   1/1     Running   0             xxm
 ```
 
-In [ray-cluster.external-redis.yaml](https://github.com/ray-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml), the `RAY_gcs_rpc_server_reconnect_timeout_s` environment variable isn't set in the specifications for either the head Pod or the worker Pod within the RayCluster. Therefore, KubeRay automatically injects the `RAY_gcs_rpc_server_reconnect_timeout_s` environment variable with the value **600** to the worker Pod and uses the default value **60** for the head Pod. The timeout value for worker Pods must be longer than the timeout value for the head Pod so that the worker Pods don't terminate before the head Pod restarts from a failure.
+In [ray-cluster.external-redis.yaml](https://github.com/kuberay-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml), the `RAY_gcs_rpc_server_reconnect_timeout_s` environment variable isn't set in the specifications for either the head Pod or the worker Pod within the RayCluster. Therefore, KubeRay automatically injects the `RAY_gcs_rpc_server_reconnect_timeout_s` environment variable with the value **600** to the worker Pod and uses the default value **60** for the head Pod. The timeout value for worker Pods must be longer than the timeout value for the head Pod so that the worker Pods don't terminate before the head Pod restarts from a failure.
 
 ### Step 8: Access the detached actor again
 
@@ -282,7 +282,7 @@ kind delete cluster
 
 ## KubeRay GCS fault tolerance configurations
 
-The [ray-cluster.external-redis.yaml](https://github.com/ray-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml) used in the quickstart example contains detailed comments about the configuration options. ***Read this section in conjunction with the YAML file.***
+The [ray-cluster.external-redis.yaml](https://github.com/kuberay-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml) used in the quickstart example contains detailed comments about the configuration options. ***Read this section in conjunction with the YAML file.***
 
 ```{admonition} These configurations require KubeRay 1.3.0+
 The following section uses the new `gcsFaultToleranceOptions` field introduced in KubeRay 1.3.0.
@@ -301,7 +301,7 @@ For the old GCS fault tolerance configurations, including the `ray.io/ft-enabled
 
 ### 2. Connect to an external Redis
 
-* **`redisAddress`**: Add `redisAddress` to the `gcsFaultToleranceOptions` field. Use this option to specify the address for the Redis service, thus allowing the Ray head to connect to it. In the [ray-cluster.external-redis.yaml](https://github.com/ray-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml), the RayCluster custom resource uses the `redis` Kubernetes ClusterIP service name as the connection point to the Redis server. The ClusterIP service is also created by the YAML file.
+* **`redisAddress`**: Add `redisAddress` to the `gcsFaultToleranceOptions` field. Use this option to specify the address for the Redis service, thus allowing the Ray head to connect to it. In the [ray-cluster.external-redis.yaml](https://github.com/kuberay-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml), the RayCluster custom resource uses the `redis` Kubernetes ClusterIP service name as the connection point to the Redis server. The ClusterIP service is also created by the YAML file.
     ```yaml
     kind: RayCluster
     metadata:
@@ -310,7 +310,7 @@ For the old GCS fault tolerance configurations, including the `ray.io/ft-enabled
         redisAddress: "redis:6379" # <- Add redis address here.
     ```
 
-* **`redisPassword`**: Add `redisPassword` to the `gcsFaultToleranceOptions` field. Use this option to specify the password for the Redis service, thus allowing the Ray head to connect to it. In the [ray-cluster.external-redis.yaml](https://github.com/ray-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml), the RayCluster custom resource loads the password from a Kubernetes secret.
+* **`redisPassword`**: Add `redisPassword` to the `gcsFaultToleranceOptions` field. Use this option to specify the password for the Redis service, thus allowing the Ray head to connect to it. In the [ray-cluster.external-redis.yaml](https://github.com/kuberay-project/kuberay/blob/master/ray-operator/config/samples/ray-cluster.external-redis.yaml), the RayCluster custom resource loads the password from a Kubernetes secret.
     ```yaml
     kind: RayCluster
     metadata:
@@ -340,7 +340,7 @@ For the old GCS fault tolerance configurations, including the `ray.io/ft-enabled
 (kuberay-redis-cleanup-gate)=
 ### 4. Turn off Redis cleanup
 
-* `ENABLE_GCS_FT_REDIS_CLEANUP`: True by default. You can turn this feature off by setting the environment variable in the [KubeRay operator's Helm chart](https://github.com/ray-project/kuberay/blob/master/helm-chart/kuberay-operator/values.yaml).
+* `ENABLE_GCS_FT_REDIS_CLEANUP`: True by default. You can turn this feature off by setting the environment variable in the [KubeRay operator's Helm chart](https://github.com/kuberay-project/kuberay/blob/master/helm-chart/kuberay-operator/values.yaml).
 
 ```{admonition} Key eviction setup on Redis
 If you disable `ENABLE_GCS_FT_REDIS_CLEANUP` but want Redis to remove GCS metadata automatically,
@@ -401,6 +401,112 @@ window before that happens, so a transient network stall that the connection
 would otherwise have survived can terminate the GCS instead. Keep the detection
 window comfortably longer than any stall you expect to recover from.
 ```
+
+## What happens when the Redis connection drops
+
+GCS reconnects in place. It does not exit and wait to be restarted, and the
+detached actors and job metadata it stored survive as long as Redis keeps the
+data. This includes a connection that TCP keepalive (step 5) declares dead. If
+Redis lost data during the outage, GCS exits instead; see
+[below](#when-redis-comes-back-without-data).
+
+Where the primary moves during a failover, GCS follows it:
+
+* **Behind a proxy or Kubernetes Service.** The address GCS holds never
+  changes, so it reconnects to the same one once the proxy points at the
+  promoted node.
+* **Redis Sentinel.** GCS asks Sentinel for the primary again on each attempt,
+  so a promotion moves it to the new node.
+* **Redis Cluster.** There is no Sentinel to ask. At startup GCS follows the
+  `MOVED` reply to the primary's node address, and a reconnect dials that node
+  again, so a Service in front doesn't help once GCS has been redirected. If the
+  primary moves, GCS exits after the grace period.
+
+GCS still exits if Redis stays unreachable past the grace period below. That is
+deliberate: a head node that cannot reach its metadata store is not serving.
+
+### When Redis comes back without data
+
+Before it resumes, GCS checks that Redis still holds every write it got a reply
+for. Redis can come back without recent writes:
+
+* A restart without persistence comes back empty.
+* A restart from an RDB snapshot comes back without the writes made since that
+  snapshot.
+* A failover to a replica that was behind drops the writes the replica hadn't
+  received yet.
+
+GCS keeps its running state in memory, so continuing on such a Redis would
+leave the two out of step. The damage shows up later, for example as a detached
+actor that is listed but can't be fetched. GCS exits instead, and the restarted
+GCS reloads what Redis actually holds, as it did before in-place reconnects.
+
+When Redis lost nothing, the check passes and GCS continues without a restart.
+That's the case for a dropped connection, for a failover to a replica that had
+caught up, and for a Redis restart with `appendonly yes`. With the
+`appendfsync everysec` setting that KubeRay recommends, a restart of the Redis
+process loses nothing, while a failure of the node it runs on can lose the
+last second of writes.
+
+Run Redis with `maxmemory-policy noeviction`. An eviction policy can drop GCS
+data while Redis keeps running, which a GCS restart doesn't notice. It can also
+evict the marker below, and the next reconnect then exits. If you use the
+`allkeys-lru` setup from [Turn off Redis cleanup](kuberay-redis-cleanup-gate),
+set `RAY_redis_reconnect_verify_writes=0`.
+
+To run the check, GCS writes a small marker to the
+`RAY<namespace>@WriteWatermark` hash behind the writes it sends, one marker per
+batch of writes sent together. Under load a marker covers many writes; with one
+write at a time, that's one marker per write. If the connection drops after a
+write's reply but before its marker reaches Redis, the check fails although
+nothing was lost, and GCS restarts as it did before in-place reconnects. Set `RAY_redis_reconnect_verify_writes=0` to turn off both
+the check and the marker writes; GCS then continues after any reconnect.
+
+The check only covers writes made by the running GCS process. A GCS doesn't
+read the marker when it starts; it writes its own. So upgrading from a Ray
+version without the check needs no migration, and a GCS that exited because of
+the check starts normally on the Redis it finds.
+
+### Tuning the reconnect
+
+Set these as environment variables on every node before `ray start`. The first
+four are specific to reconnecting; the rest predate them and also govern the
+retry behavior of individual Redis commands.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RAY_redis_reconnect_grace_period_ms` | `60000` | How long commands wait out a reconnect before they start spending their retry budget, counted from when the connection dropped. With `0`, a command gives up after its own retry budget, roughly 3.5 seconds, as before in-place reconnects; GCS still reconnects in place. |
+| `RAY_redis_reconnect_connect_timeout_ms` | `5000` | How long each reconnect attempt waits for its TCP connect before trying again. Without it, a connect to an address that no longer answers, such as a deleted Redis Pod's IP, waits out the kernel's SYN retries for about two minutes. `0` turns the timeout off. |
+| `RAY_redis_reconnect_sentinel_timeout_ms` | `2000` | Timeout for each step of the query a reconnect sends to Sentinel to find the current primary. `0` or less uses the startup probe timeout. |
+| `RAY_redis_reconnect_verify_writes` | `1` | Whether GCS checks, before resuming, that Redis kept every write it acknowledged, and exits if not. Only `1` and `true` turn it on. See [When Redis comes back without data](#when-redis-comes-back-without-data). |
+| `RAY_redis_db_connect_retries` | `120` | Reconnect attempts before GCS exits. Also bounds the connect attempts at startup. |
+| `RAY_redis_retry_base_ms` | `100` | First backoff between attempts. Reconnects use at least 1 ms. |
+| `RAY_redis_retry_multiplier` | `2` | Backoff growth. |
+| `RAY_redis_retry_max_ms` | `1000` | Backoff ceiling. |
+| `RAY_num_redis_request_retries` | `5` | Retries for a single command once the grace period has passed. |
+
+Whichever bound runs out first ends it. Under the defaults that is the grace
+period: the GCS health check keeps a Redis command in flight at all times, so
+GCS exits roughly when the grace period ends plus a few seconds of retry drain
+(`RAY_num_redis_request_retries` attempts at up to `RAY_redis_retry_max_ms`
+each), about 65 seconds. The reconnect budget, 120 attempts at a backoff capped
+at one second, lasts about two minutes and so does not decide the outcome
+unless you lower it: with `RAY_redis_db_connect_retries=3`, GCS exits after
+three failed attempts rather than waiting out the minute. To survive a longer
+failover, raise both: the grace period, and the reconnect budget so that it
+outlasts the grace period. At the one-second backoff ceiling that is about one
+attempt per second of grace. Raising either one alone does not help.
+
+Raise both when a failover takes longer than a minute, which happens with a
+large Sentinel `down-after-milliseconds`. For three minutes:
+
+```sh
+export RAY_redis_reconnect_grace_period_ms=180000
+export RAY_redis_db_connect_retries=200
+```
+
+The backoff variables are shared with the command retry path, so changing them
+affects both.
 
 ## Next steps
 

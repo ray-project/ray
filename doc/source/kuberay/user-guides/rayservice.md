@@ -41,7 +41,7 @@ Follow [this document](kuberay-operator-deploy) to install the latest stable Kub
 ## Step 3: Install a RayService
 
 ```sh
-curl -O https://raw.githubusercontent.com/ray-project/kuberay/v1.7.0/ray-operator/config/samples/ray-service.sample.yaml
+curl -O https://raw.githubusercontent.com/kuberay-project/kuberay/v1.7.0/ray-operator/config/samples/ray-service.sample.yaml
 kubectl apply -f ray-service.sample.yaml
 ```
 
@@ -202,7 +202,7 @@ curl -X POST -H 'Content-Type: application/json' rayservice-sample-serve-svc:800
 
 You can update the configurations for the applications by modifying `serveConfigV2` in the RayService configuration file. Reapplying the modified configuration with `kubectl apply` reapplies the new configurations to the existing RayCluster instead of creating a new RayCluster.
 
-Update the price of Mango from `3` to `4` for the fruit stand app in [ray-service.sample.yaml](https://github.com/ray-project/kuberay/blob/v1.7.0/ray-operator/config/samples/ray-service.sample.yaml). This change reconfigures the existing MangoStand deployment, and future requests are going to use the updated mango price.
+Update the price of Mango from `3` to `4` for the fruit stand app in [ray-service.sample.yaml](https://github.com/kuberay-project/kuberay/blob/v1.7.0/ray-operator/config/samples/ray-service.sample.yaml). This change reconfigures the existing MangoStand deployment, and future requests are going to use the updated mango price.
 
 ```sh
 # Step 7.1: Update the price of mangos from 3 to 4.
@@ -258,8 +258,8 @@ kubectl describe rayclusters $YOUR_RAY_CLUSTER
 #   ...
 #   Replicas:  1
 
-# Step 8.4: Update `spec.rayClusterConfig.rayVersion` to `2.100.0`.
-# This field determines the Autoscaler sidecar image, and triggers a zero downtime upgrade.
+# Step 8.4: Update `spec.rayClusterConfig.headGroupSpec.template.spec.containers[0].resources.limits.memory` from `5Gi` to `8Gi`.
+# This field isn't one of the exceptions above, so it triggers a zero downtime upgrade.
 kubectl apply -f ray-service.sample.yaml
 
 # Step 8.5: List all RayCluster custom resources in the `default` namespace.

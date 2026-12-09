@@ -1,3 +1,4 @@
+import asyncio
 import time
 
 import pytest
@@ -315,6 +316,90 @@ def test_straggler_does_not_satisfy_a_non_relaxable_collective():
 
     done, _ = ray.wait([straggler], num_returns=1, timeout=1)
     assert not done, "straggler should still be parked"
+
+
+# The class behind @ray.remote, driven in-process so a test can reach its
+# condition variable and wake its waiters directly.
+_SyncActorCls = SynchronizationActor.__ray_metadata__.modified_class
+
+
+async def _enter_barrier(actor, rank: int, world_size: int, **kwargs) -> str:
+    return await actor.broadcast_from_rank_zero(
+        world_rank=rank,
+        world_size=world_size,
+        data=f"data-{rank}",
+        caller_method_name="broadcast_from_rank_zero",
+        **kwargs,
+    )
+
+
+async def _wait_until_parked_async(actor, count: int, timeout_s: float = 5):
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while actor.get_counter() != count:
+        assert asyncio.get_running_loop().time() < deadline, "workers never parked"
+        await asyncio.sleep(0.01)
+
+
+async def _release_and_check(actor, waiters, world_size: int, **kwargs):
+    """Send rank 0 in and check every waiter leaves with rank 0's data."""
+    assert await _enter_barrier(actor, 0, world_size, **kwargs) == "data-0"
+    results = await asyncio.wait_for(asyncio.gather(*waiters), timeout=5)
+    assert results == ["data-0"] * (world_size - 1)
+    assert actor.get_counter() == 0
+
+
+@pytest.mark.parametrize("required_ranks", [None, [0, 1, 2, 3]])
+@pytest.mark.parametrize("collective_seq", [None, 1])
+async def test_spurious_wakeup_does_not_release_barrier(required_ranks, collective_seq):
+    """A wake-up that is not a release must not let a worker leave the barrier.
+
+    Condition variables may wake a waiter without a release ("spurious
+    wake-up"). From Python 3.13, asyncio.Condition does so whenever a waiting
+    task is cancelled, which is what the warning-interval timeout does.
+    """
+    world_size = 4
+    actor = _SyncActorCls(timeout_s=None, warn_interval_s=60)
+    if required_ranks is not None:
+        assert await actor.set_required_ranks(required_ranks)
+
+    waiters = [
+        asyncio.create_task(
+            _enter_barrier(actor, rank, world_size, collective_seq=collective_seq)
+        )
+        for rank in range(1, world_size)
+    ]
+    await _wait_until_parked_async(actor, world_size - 1)
+
+    for _ in range(3):
+        async with actor._condition:
+            actor._condition.notify_all()
+        await asyncio.sleep(0.05)
+    assert not any(t.done() for t in waiters), "left before rank 0 arrived"
+
+    await _release_and_check(actor, waiters, world_size, collective_seq=collective_seq)
+
+
+@pytest.mark.parametrize("world_size", [2, 8])
+async def test_warning_timeouts_do_not_release_barrier(world_size):
+    """Workers that wait through several warning intervals stay in the barrier.
+
+    This is the `ray.train.report` hang where rank 0 arrives late after a long
+    rank-0-only validation. It fails before the fix only on Python 3.13+,
+    where a timed-out wait wakes another waiter;
+    test_spurious_wakeup_does_not_release_barrier covers every version.
+    """
+    actor = _SyncActorCls(timeout_s=None, warn_interval_s=0.05)
+    waiters = [
+        asyncio.create_task(_enter_barrier(actor, rank, world_size, collective_seq=1))
+        for rank in range(1, world_size)
+    ]
+    await _wait_until_parked_async(actor, world_size - 1)
+
+    # Rank 0 arrives 3.5 warning intervals after the others.
+    await asyncio.sleep(0.175)
+    assert not any(t.done() for t in waiters), "left before rank 0 arrived"
+
+    await _release_and_check(actor, waiters, world_size, collective_seq=1)
 
 
 if __name__ == "__main__":
