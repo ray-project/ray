@@ -94,7 +94,9 @@ py_test_module_list(
 # everything unless TEST_SANDBOX=1 and downloads runsc -- does not apply, and
 # they therefore run with plain pytest as well as in CI.
 py_test_module_list(
-    size = "small",
+    # Not "small": its 60 s timeout is thin for the parity file under CI load,
+    # which forks 30 times and runs subprocess SIGINT tests.
+    size = "medium",
     files = glob(
         ["modal/tests/**/*.py"],
         exclude = ["modal/tests/__init__.py"],

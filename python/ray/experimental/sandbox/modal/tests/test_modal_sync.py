@@ -1011,6 +1011,39 @@ def test_cancelling_an_aio_call_whose_loop_has_gone_still_cancels():
     asyncio.run(main())
 
 
+def test_an_interrupt_racing_the_loop_closing_reaches_the_caller(monkeypatch):
+    """A blocking call interrupted just as close() shut its loop: asking that
+    loop to cancel the work raised "Event loop is closed", which replaced the
+    caller's KeyboardInterrupt."""
+    loop_thread = _sync._EventLoopThread()
+    loop = loop_thread.get_loop()
+    hand_over = loop.call_soon_threadsafe
+    handed = []
+
+    def then_closed(callback, *args):
+        # The work reaches the loop; the request to cancel it finds it closed.
+        handed.append(callback)
+        if len(handed) == 1:
+            return hand_over(callback, *args)
+        raise RuntimeError("Event loop is closed")
+
+    def interrupted(done, thread):
+        raise KeyboardInterrupt
+
+    async def slow():
+        await asyncio.sleep(30)
+
+    loop.call_soon_threadsafe = then_closed
+    monkeypatch.setattr(loop_thread, "_wait", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            loop_thread.run(slow())
+    finally:
+        del loop.call_soon_threadsafe
+        loop_thread.close(timeout=1)
+    assert len(handed) == 2, "the cancel was attempted"
+
+
 class _Exiter:
     async def raise_it(self, exc):
         raise exc
@@ -1206,6 +1239,138 @@ def test_closing_an_iterator_that_has_no_aclose(how):
     assert list(obj) == [0, 1, 2]
 
 
+class _SlowHash:
+    """Hashed slowly, so threads looking it up at once interleave mid-lookup."""
+
+    def __hash__(self):
+        time.sleep(0.02)
+        return id(self) >> 4
+
+    def __eq__(self, other):
+        return self is other
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
+def test_threads_starting_loops_at_once_share_one_look_ahead():
+    """Two threads starting loops over one object -- one whose __aiter__
+    returns itself -- each made a look-ahead of their own, with separate turn
+    locks, and could then advance the object at the same time."""
+    target = _SlowHash()
+    start = threading.Barrier(4)
+    iterators = []
+
+    def begin():
+        start.wait()
+        iterators.append(_sync._BlockingIterator(target, new_loop=True))
+
+    threads = [threading.Thread(target=begin) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert len({id(it._state) for it in iterators}) == 1
+    assert sorted(it._loop for it in iterators) == [1, 2, 3, 4]
+
+
+class _ReadyQueue:
+    """Keeps its own queue of ready items, as a StreamReader's loop does."""
+
+    NOTHING_READY = object()
+
+    def __init__(self, items):
+        self._source = list(items)
+        self._ready = collections.deque()
+        self.events = []
+        # Set to hold a fill part-way, until released.
+        self.hold: "asyncio.Event | None" = None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise AssertionError("items come from pop_ready, never __anext__")
+
+    def pop_ready(self):
+        try:
+            return self._ready.popleft()
+        except IndexError:
+            return self.NOTHING_READY
+
+    async def fill_ready(self):
+        self.events.append("fill start")
+        if self.hold is not None:
+            await self.hold.wait()
+        self.events.append("fill end")
+        if not self._source:
+            return False
+        self._ready.append(self._source.pop(0))
+        return True
+
+    async def aclose(self):
+        self.events.append("close")
+
+
+class _HasReadyQueue:
+    def __init__(self, items):
+        self.queue = _ReadyQueue(items)
+
+    def __aiter__(self):
+        return self.queue
+
+
+HasReadyQueue = synchronize_api(_HasReadyQueue, name="HasReadyQueue")
+
+
+def test_a_ready_queue_iterator_hands_over_its_own_items():
+    obj = HasReadyQueue._from_impl(_HasReadyQueue(["a", "b", "c"]))
+    assert list(obj) == ["a", "b", "c"]
+
+    async def again():
+        return [item async for item in obj]
+
+    assert asyncio.run(again()) == [], "its source is spent"
+
+
+def test_a_close_waits_for_a_ready_queue_fill_in_flight():
+    """The fill_ready() path skipped the turn every other fill takes, so a
+    close ran alongside a fill that had not finished."""
+    queue = _ReadyQueue(["a"])
+    state = _sync._Lookahead()
+
+    async def main():
+        queue.hold = asyncio.Event()
+        fill = asyncio.ensure_future(_sync._fill(queue, state))
+        await asyncio.sleep(0.01)
+        close = asyncio.ensure_future(_sync._close(queue, state))
+        await asyncio.sleep(0.05)
+        assert queue.events == ["fill start"], "the close waits its turn"
+        queue.hold.set()
+        await asyncio.gather(fill, close)
+
+    asyncio.run(main())
+    assert queue.events == ["fill start", "fill end", "close"]
+
+
+def test_a_ready_queue_fill_queued_behind_a_close_does_nothing():
+    """It used to run anyway, reopening what the close had just shut."""
+    queue = _ReadyQueue(["a"])
+    state = _sync._Lookahead()
+
+    async def main():
+        close = asyncio.ensure_future(_sync._close(queue, state))
+        fill = asyncio.ensure_future(_sync._fill(queue, state))
+        await asyncio.gather(close, fill)
+
+    asyncio.run(main())
+    assert queue.events == ["close"]
+    assert state.exhausted
+
+
 def test_an_item_fetched_as_its_fill_is_cancelled_is_not_lost():
     """The fetch completed in the very turn its fill was cancelled, and the
     fill dropped it: the next loop got the item after it."""
@@ -1399,16 +1564,29 @@ def test_concurrent_calls_needing_ray_connect_it_once(how, monkeypatch):
     assert fake.inits == 1
 
 
-def test_a_forked_child_gets_its_own_connect_lock(fresh_loop_afterwards):
+@pytest.mark.parametrize("lock", ["_RAY_INIT_LOCK", "_LOOKAHEAD_LOCK"])
+def test_a_forked_child_gets_its_own_locks(lock, fresh_loop_afterwards):
     """A lock some other thread held at the fork stays held in the child."""
-    _sync._RAY_INIT_LOCK.acquire()
-    held = _sync._RAY_INIT_LOCK
+    held = getattr(_sync, lock)
+    held.acquire()
     try:
         _sync._reinitialize_after_fork()
-        assert _sync._RAY_INIT_LOCK is not held
-        assert not _sync._RAY_INIT_LOCK.locked()
+        assert getattr(_sync, lock) is not held
+        assert not getattr(_sync, lock).locked()
     finally:
         held.release()
+
+
+def test_a_forked_child_drops_the_parents_close_tasks(fresh_loop_afterwards):
+    """They belong to the parent's loop, which never runs in the child, so
+    they never finished and never let go of what they were closing."""
+    parents_task = object()
+    _sync._CLOSING.add(parents_task)
+    try:
+        _sync._reinitialize_after_fork()
+        assert parents_task not in _sync._CLOSING
+    finally:
+        _sync._CLOSING.discard(parents_task)
 
 
 class _Named:
@@ -1429,6 +1607,16 @@ class _Named:
     async def gen(self, n: int):
         """Count."""
         yield n
+
+    @classmethod
+    def describe(cls, verbose: bool = False):
+        """Say what it is."""
+        return cls.__name__
+
+    @staticmethod
+    def version(major: int) -> str:
+        """The version."""
+        return str(major)
 
 
 Named = synchronize_api(_Named, name="Named")
@@ -1454,6 +1642,9 @@ def test_wrapped_methods_carry_their_names_and_callers_signatures():
         (obj.method.aio, "method", "(a, b=2)"),
         (obj.gen, "gen", "(n: int)"),
         (obj.gen.aio, "gen", "(n: int)"),
+        # Sync ones, forwarded rather than run on the loop.
+        (Named.describe, "describe", "(verbose: bool = False)"),
+        (Named.version, "version", "(major: int) -> str"),
     ]:
         assert (fn.__name__, _shape(fn)) == (name, shape)
     assert Named.of(3) == 3

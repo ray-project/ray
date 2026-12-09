@@ -376,10 +376,19 @@ class _EventLoopThread:
         except BaseException:
             # The work's own outcome -- it raised -- or a loop already gone:
             # there is nothing left to stop.
-            if not scheduled or done.done() or not thread.is_alive():
+            if (
+                not scheduled
+                or done.done()
+                or not thread.is_alive()
+                or loop.is_closed()
+            ):
                 raise
-            loop.call_soon_threadsafe(_cancel)
             try:
+                # Inside the try: the loop can close between the check above
+                # and this -- its thread closes it on the way out -- and the
+                # "Event loop is closed" that raised then replaced the
+                # caller's interrupt.
+                loop.call_soon_threadsafe(_cancel)
                 self._wait(done, thread)
             except BaseException:
                 # Normally the cancellation itself, or a second interrupt.
@@ -779,15 +788,37 @@ def _turn(state: _Lookahead) -> asyncio.Lock:
 _LOOKAHEAD: "weakref.WeakKeyDictionary[Any, _Lookahead]" = weakref.WeakKeyDictionary()
 
 
-def _lookahead_for(agen) -> _Lookahead:
-    try:
-        state = _LOOKAHEAD.get(agen)
-        if state is None:
-            state = _LOOKAHEAD[agen] = _Lookahead()
-        return state
-    except TypeError:
-        # Not weak-referenceable; such a generator gets a private look-ahead.
-        return _Lookahead()
+# Taken around finding or making a look-ahead. Replaced in a forked child.
+_LOOKAHEAD_LOCK = threading.Lock()
+
+
+def _lookahead_for(agen: Any, new_loop: bool = False) -> Tuple[_Lookahead, int]:
+    """The look-ahead for ``agen``, and the number of the loop starting over it.
+
+    Found or made in one step, under a lock: two threads starting loops over
+    one object at once -- one whose __aiter__ returns itself -- could each make
+    a look-ahead of their own, with separate turn locks, and then advance the
+    object at the same time.
+
+    Args:
+        agen: The iterator.
+        new_loop: Whether a loop begins here, through the object's __aiter__;
+            see _start_loop.
+
+    Returns:
+        The look-ahead, and this loop's number for _close.
+    """
+    with _LOOKAHEAD_LOCK:
+        try:
+            state = _LOOKAHEAD.get(agen)
+            if state is None:
+                state = _LOOKAHEAD[agen] = _Lookahead()
+        except TypeError:
+            # Not weak-referenceable; such a generator gets a private
+            # look-ahead.
+            state = _Lookahead()
+        loop = _start_loop(state) if new_loop else state.loops
+    return state, loop
 
 
 def _start_loop(state: _Lookahead) -> int:
@@ -852,13 +883,17 @@ async def _fill(agen, state: _Lookahead) -> None:
     Ctrl-C or a cancellation that lands after the fetch, before the caller has
     it, leaves it for the next loop instead of dropping it.
     """
-    if _keeps_ready(agen):
-        if not await agen.fill_ready():
-            state.exhausted = True
-        return
     async with _turn(state):
         if state.exhausted:
-            # Another consumer reached the end while this one waited its turn.
+            # Another consumer reached the end while this one waited its turn,
+            # or a close ran first.
+            return
+        if _keeps_ready(agen):
+            # Under the turn too, as any iterator is: a close used to run
+            # alongside an unfinished fill_ready(), and a fill queued behind a
+            # close still ran, reopening what the close had just shut.
+            if not await agen.fill_ready():
+                state.exhausted = True
             return
         task = state.pending or asyncio.ensure_future(_guarded(agen.__anext__()))
         state.pending = None
@@ -1013,9 +1048,8 @@ class _BlockingIterator:
 
     def __init__(self, agen, new_loop: bool = False):
         self._agen = agen
-        self._state = _lookahead_for(agen)
         # A loop begun through the object's __aiter__; see _start_loop.
-        self._loop = _start_loop(self._state) if new_loop else self._state.loops
+        self._state, self._loop = _lookahead_for(agen, new_loop)
 
     def __iter__(self):
         return self
@@ -1055,9 +1089,8 @@ class _AsyncIterator:
 
     def __init__(self, agen, new_loop: bool = False):
         self._agen = agen
-        self._state = _lookahead_for(agen)
         # A loop begun through the object's __aiter__; see _start_loop.
-        self._loop = _start_loop(self._state) if new_loop else self._state.loops
+        self._state, self._loop = _lookahead_for(agen, new_loop)
 
     def __aiter__(self):
         return self
@@ -1393,11 +1426,15 @@ def _reinitialize_after_fork() -> None:
     Look-ahead state goes too: its fetches in flight are tasks on the
     parent's loop, which the child can never drive.
     """
-    global _WRAPPERS_LOCK, _RAY_INIT_LOCK
+    global _WRAPPERS_LOCK, _RAY_INIT_LOCK, _LOOKAHEAD_LOCK
     _loop_thread._reset()
     _LOOKAHEAD.clear()
+    # Close tasks of the parent's loop, which never runs here: they would
+    # never finish, and so never let go of what they close.
+    _CLOSING.clear()
     _WRAPPERS_LOCK = threading.Lock()
     _RAY_INIT_LOCK = threading.Lock()
+    _LOOKAHEAD_LOCK = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -1644,6 +1681,9 @@ def _make_sync_static(fn: Callable) -> Callable:
             args, kwargs = _translate_args(args, kwargs)
             return _translate_out(fn(*args, **kwargs))
 
+    # Set rather than left to __wrapped__: a class method's partial carries its
+    # function's, so inspect.signature() followed it back to (cls, ...).
+    forwarder.__signature__ = _signature(fn, bound=False)
     return forwarder
 
 
