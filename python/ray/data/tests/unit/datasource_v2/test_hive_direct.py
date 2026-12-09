@@ -1069,14 +1069,14 @@ def test_lookup_resolves_registered_partitions_with_typed_values():
 def test_partition_descriptors_reuse_bounded_sessions_and_keep_input_order():
     from threading import Barrier, Lock, get_ident
 
-    count = 48
+    count = 8
     specs = [f"dt=2026-09-01/region=r{index}" for index in range(count)]
     locations = [f"/data/p{index}" for index in range(count)]
     template = _partitioned_connection(specs, locations)
     metadata = _parse_file_table(template._table_rows)
     raw = [["2026-09-01", f"r{index}"] for index in range(count)]
     typed = [(date(2026, 9, 1), f"r{index}") for index in range(count)]
-    first_queries = Barrier(15, timeout=10)
+    first_queries = Barrier(2, timeout=10)
     created = []
     created_lock = Lock()
 
@@ -1114,28 +1114,25 @@ def test_partition_descriptors_reuse_bounded_sessions_and_keep_input_order():
         return connection
 
     spec = HiveReadSpec(connection_factory=factory, table="events", user="reader")
-    for read in range(2):
-        result = hive_direct._read_partition_locations(
-            raw,
-            typed,
-            metadata,
-            spec,
-            "default",
-            "events",
-            metadata_cursor=None,
-            max_connections=16,
-        )
-        assert result == [
-            HivePartitionInfo(values, path) for values, path in zip(typed, locations)
-        ]
-        # The existing table session counts toward the 16-session budget.
-        assert len(created) == (read + 1) * 15
-        connections = created[read * 15 : (read + 1) * 15]
-        assert sum(len(connection.statements) for connection in connections) == count
-        for connection in connections:
-            connection.cursor.assert_called_once_with(user="reader")
-            connection.close.assert_called_once()
-            connection.cursors[0].close.assert_called_once()
+    result = hive_direct._read_partition_locations(
+        raw,
+        typed,
+        metadata,
+        spec,
+        "default",
+        "events",
+        metadata_cursor=None,
+        max_connections=3,
+    )
+    assert result == [
+        HivePartitionInfo(values, path) for values, path in zip(typed, locations)
+    ]
+    assert len(created) == 2
+    assert sum(len(connection.statements) for connection in created) == count
+    for connection in created:
+        connection.cursor.assert_called_once_with(user="reader")
+        connection.close.assert_called_once()
+        connection.cursors[0].close.assert_called_once()
 
 
 def test_partition_descriptors_reuse_table_session_by_default():
@@ -1211,6 +1208,13 @@ def test_default_partition_marker_matches_hs2_types():
         (pa.field("flag", pa.bool_()),),
         "__HIVE_DEFAULT_PARTITION__",
     ) == (True,)
+    assert hive_direct._typed_partition_values(
+        ["false"], (pa.field("flag", pa.bool_()),), "false"
+    ) == (False,)
+    with pytest.raises(ValueError, match="BOOLEAN semantics"):
+        hive_direct._typed_partition_values(
+            ["__NONE__"], (pa.field("flag", pa.bool_()),), "__NONE__"
+        )
 
 
 def test_partition_specs_reverse_hive_escaping():

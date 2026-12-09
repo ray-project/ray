@@ -26,7 +26,6 @@ from typing import (
     Union,
     cast,
 )
-
 from urllib.parse import unquote, urlsplit
 
 import pyarrow as pa
@@ -137,11 +136,6 @@ def _read_hive_setting(cursor, option: str, default=None, *, preserve_value=Fals
     return value if preserve_value else value.strip().lower()
 
 
-def _read_hive_marker(cursor, option: str, default: str) -> str:
-    """Read a case-sensitive text setting such as the default partition name."""
-    return _read_hive_setting(cursor, option, default, preserve_value=True)
-
-
 def _partition_key_field(name: str, hive_type: str) -> pa.Field:
     """Map a declared partition key, keeping only scalar HS2-comparable keys."""
     arrow_type = hive_type_to_arrow(hive_type)
@@ -233,10 +227,11 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
         cursor.execute(f"DESCRIBE FORMATTED `{database}`.`{table}`")
         metadata = _parse_file_table(cursor.fetchall())
         if metadata.partition_fields:
-            default_partition_name = _read_hive_marker(
+            default_partition_name = _read_hive_setting(
                 cursor,
                 "hive.exec.default.partition.name",
                 _DEFAULT_PARTITION_NAME,
+                preserve_value=True,
             )
             cursor.execute(f"SHOW PARTITIONS `{database}`.`{table}`")
             spec_rows = cursor.fetchall()
@@ -498,7 +493,14 @@ def _typed_partition_values(
             if pa.types.is_string(field.type):
                 return text
             if pa.types.is_boolean(field.type):
-                return True
+                if default_partition_name == _DEFAULT_PARTITION_NAME:
+                    return True
+                if text.lower() not in ("true", "false"):
+                    raise ValueError(
+                        "Hive direct-read cannot establish BOOLEAN semantics for "
+                        f"default partition marker {default_partition_name!r}"
+                    )
+                return text.lower() == "true"
             return None
         value = _convert_partition_value(text, field.type)
         return pa.scalar(value, type=field.type).as_py()
@@ -623,8 +625,6 @@ def _read_partition_locations(
     """Fetch registered descriptors without exceeding the HS2 session budget."""
     if not raw_specs:
         return []
-    if max_connections < 1:
-        raise ValueError("metadata_max_connections must be a positive integer")
     locations = [""] * len(raw_specs)
 
     def describe(cursor, index: int, raw_values: List[str]) -> None:

@@ -792,6 +792,8 @@ def test_name_mapping_matches_real_hs2_beyond_sampling(
 
 from datetime import date  # noqa: E402
 
+_DEFAULT_PARTITION_NAME = "__HIVE_DEFAULT_PARTITION__"
+
 
 def _hive_literal(value):
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -799,7 +801,12 @@ def _hive_literal(value):
 
 @contextmanager
 def _partitioned_file_table(
-    columns, partition_columns, file_format, partitions, backend=None
+    columns,
+    partition_columns,
+    file_format,
+    partitions,
+    backend=None,
+    default_partition_name=_DEFAULT_PARTITION_NAME,
 ):
     """Create a partitioned table; each entry has a value spec, optional rows,
     and an optional custom location on the same storage."""
@@ -807,6 +814,12 @@ def _partitioned_file_table(
         backend = "local" if os.environ.get("RAY_HIVE_DIRECT_LOCAL_URI") else "hdfs"
     fs, path, location = _storage(backend)
     factory = _native_connection_factory()
+    if default_partition_name != _DEFAULT_PARTITION_NAME:
+        factory = _orc_session_factory(
+            factory,
+            None,
+            {"hive.exec.default.partition.name": default_partition_name},
+        )
     connection = factory()
     cursor = connection.cursor()
     table = "ray_partitions_" + uuid.uuid4().hex[:12]
@@ -823,7 +836,7 @@ def _partitioned_file_table(
             assignments = ", ".join(
                 f"`{key}`={_hive_literal(value)}" for key, value in spec.items()
             )
-            is_default = _DEFAULT_PARTITION_NAME in spec.values()
+            is_default = default_partition_name in spec.values()
             if is_default:
                 # Hive reserves the marker in ADD PARTITION. Real dynamic
                 # inserts create the NULL/default partitions instead.
@@ -892,7 +905,6 @@ def _partitioned_file_table(
 
 
 _PARTITION_COLUMNS_SQL = "dt DATE, region STRING"
-_DEFAULT_PARTITION_NAME = "__HIVE_DEFAULT_PARTITION__"
 
 
 def _partitioned_rows(base_id, count=4):
@@ -957,8 +969,31 @@ def test_partitioned_native_read_matches_hs2(direct_runtime, backend, file_forma
         expected = _reference_rows(cursor, table)
         assert sorted(rows, key=lambda row: row["id"]) == expected
 
-        from ray.data.expressions import col
 
+def test_partitioned_mixed_filter_matches_hs2(direct_runtime):
+    from ray.data.expressions import col
+
+    with _partitioned_file_table(
+        "id BIGINT, name STRING, ts TIMESTAMP, amount DECIMAL(12,2)",
+        _PARTITION_COLUMNS_SQL,
+        "parquet",
+        [
+            {
+                "spec": {"dt": "2026-09-01", "region": "us"},
+                "rows": _partitioned_rows(0),
+            },
+            {
+                "spec": {"dt": "2026-09-02", "region": "eu"},
+                "rows": _partitioned_rows(10),
+            },
+            {
+                "spec": {"dt": "2026-09-03", "region": "eu"},
+                "rows": _partitioned_rows(20),
+            },
+        ],
+        backend="local",
+    ) as (fs, path, table, cursor, factory):
+        dataset = _read_direct(table, factory, fs)
         filtered = dataset.filter(
             expr=(col("dt") >= date(2026, 9, 2)) & (col("id") > 12)
         ).take_all()
@@ -966,9 +1001,9 @@ def test_partitioned_native_read_matches_hs2(direct_runtime, backend, file_forma
             f"SELECT * FROM {table} WHERE dt >= DATE '2026-09-02' AND id > 12"
         )
         names = [column[0].split(".")[-1] for column in cursor.description]
-        expected_filtered = [dict(zip(names, row)) for row in cursor.fetchall()]
+        expected = [dict(zip(names, row)) for row in cursor.fetchall()]
         assert sorted(filtered, key=lambda row: row["id"]) == sorted(
-            expected_filtered, key=lambda row: row["id"]
+            expected, key=lambda row: row["id"]
         )
 
 
@@ -1063,6 +1098,24 @@ def test_partitioned_boolean_default_matches_hs2(direct_runtime):
     ) as (fs, path, table, cursor, factory):
         rows = _read_direct(table, factory, fs).take_all()
         assert sorted(rows, key=lambda row: row["id"]) == _reference_rows(cursor, table)
+
+
+def test_partitioned_boolean_custom_marker_matches_hs2(direct_runtime):
+    with _partitioned_file_table(
+        "id BIGINT",
+        "flag BOOLEAN",
+        "parquet",
+        [
+            {
+                "spec": {"flag": "false"},
+                "rows": pa.table({"id": pa.array([11], type=pa.int64())}),
+            }
+        ],
+        default_partition_name="false",
+    ) as (fs, path, table, cursor, factory):
+        rows = _read_direct(table, factory, fs).take_all()
+        assert rows == [{"id": 11, "flag": False}]
+        assert _reference_rows(cursor, table) == [{"id": 11, "flag": False}]
 
 
 if __name__ == "__main__":
