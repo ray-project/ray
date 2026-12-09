@@ -4374,7 +4374,7 @@ class TestIcebergDatasourceV2:
 
     def test_count_is_answered_from_the_snapshot_summary(self, restore_data_context):
         """``count()`` reads the snapshot's ``total-records`` and runs no task."""
-        restore_data_context.use_datasource_v2 = True
+        restore_data_context._use_iceberg_datasource_v2 = True
         table = self._load_table()
         expected = len(table.scan().to_arrow())
         assert table.current_snapshot().summary[TOTAL_RECORDS] == str(expected)
@@ -4399,7 +4399,7 @@ class TestIcebergDatasourceV2:
         self, restore_data_context, make_dataset
     ):
         """The summary counts the whole snapshot, so a filter declines it."""
-        restore_data_context.use_datasource_v2 = True
+        restore_data_context._use_iceberg_datasource_v2 = True
 
         def read(**kwargs):
             return read_iceberg(
@@ -4422,7 +4422,7 @@ class TestIcebergDatasourceV2:
         """A scanner holding a limit doesn't report the snapshot's count."""
         from ray.data._internal.logical.operators.read_operator import ReadFiles
 
-        restore_data_context.use_datasource_v2 = True
+        restore_data_context._use_iceberg_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
