@@ -11,7 +11,7 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks impo
     PartitionFn,
     ReduceFn,
 )
-from ray.data._internal.planner.exchange.sort_task_spec import SortKey, SortTaskSpec
+from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 from ray.data._internal.table_block import TableBlockAccessor
 from ray.data.block import BlockAccessor, BlockType
 from ray.data.context import DataContext
@@ -138,12 +138,6 @@ def plan_range_partitions(
     return boundaries, estimated_rows, estimated_bytes
 
 
-# Sample rows per output block when choosing the keys that cut the sorted inputs,
-# and the cap per input run that keeps the pooled sample small for tiny targets.
-_MERGE_SAMPLES_PER_BLOCK = 20
-_MERGE_MAX_SAMPLES_PER_RUN = 256
-
-
 def make_range_partition_fn(
     boundaries: List,
     sort_key: SortKey,
@@ -159,6 +153,12 @@ def make_range_partition_fn(
         return dict(enumerate(partitions))
 
     return _partition
+
+
+# Sample rows per output block when choosing the keys that cut the sorted inputs,
+# and the cap per input run that keeps the pooled sample small for tiny targets.
+_MERGE_SAMPLES_PER_BLOCK = 20
+_MERGE_MAX_SAMPLES_PER_RUN = 256
 
 
 def merge_sorted_runs(
@@ -188,8 +188,8 @@ def merge_sorted_runs(
         yield concat_and_sort(runs, sort_key, promote_types=True)
         return
 
-    # The rows at a sorted run's interior quantiles sample its distribution, so
-    # pooling them, weighted by run length, approximates the partition's cuts.
+    # The rows at a sorted run's interior quantiles sample its distribution. The
+    # per-run minimum and cap skew the sample counts, so weight each by its rows.
     columns = sort_key.get_columns()
     samples = []
     for run in runs:
@@ -200,7 +200,13 @@ def merge_sorted_runs(
         n = min(n, _MERGE_MAX_SAMPLES_PER_RUN, run.num_rows)
         positions = (np.arange(1, n + 1) * run.num_rows // (n + 1)).astype(np.int64)
         samples.append(transform_pyarrow.take_table(run.select(columns), positions))
-    cuts = SortTaskSpec.get_boundaries_from_samples(samples, sort_key, num_blocks)
+    cuts, _, _ = plan_range_partitions(
+        samples,
+        [run.num_rows / sample.num_rows for run, sample in zip(runs, samples)],
+        [run.nbytes / sample.num_rows for run, sample in zip(runs, samples)],
+        sort_key,
+        num_blocks,
+    )
 
     slices_by_run = [
         BlockAccessor.for_block(run)._find_partitions_sorted(cuts, sort_key)

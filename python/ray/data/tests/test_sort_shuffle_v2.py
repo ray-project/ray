@@ -827,6 +827,26 @@ def test_sort_shuffle_v2_end_to_end(
 
 
 @pytest.mark.parametrize("use_disk", _USE_DISK)
+def test_sort_batched_inputs_with_multi_block_partitions(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    use_disk,
+):
+    """Input blocks batched into one map task must still merge in key order."""
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = use_disk
+    # Each partition spans several output blocks, so the reducer cuts its runs.
+    ctx.target_max_block_size = 1024
+
+    ids = list(range(4000))
+    random.Random(0).shuffle(ids)
+    ds = ray.data.from_items([{"id": i} for i in ids], override_num_blocks=4)
+
+    assert [row["id"] for row in ds.sort("id").take_all()] == sorted(ids)
+
+
+@pytest.mark.parametrize("use_disk", _USE_DISK)
 @pytest.mark.parametrize("descending", [False, True])
 def test_sort_shuffle_v2_duplicate_and_null_keys(
     ray_start_regular_shared_2_cpus,
@@ -896,6 +916,18 @@ def test_merge_sorted_runs_emits_sorted_blocks_near_target(rows, sort_key):
     expected = pa.concat_tables(runs).sort_by(sort_key.to_arrow_sort_args())
     assert pa.concat_tables(blocks).to_pylist() == expected.to_pylist()
     assert 7 <= len(blocks) <= 10
+    assert max(block.nbytes for block in blocks) <= 2 * target_bytes
+
+
+def test_merge_sorted_runs_balances_blocks_across_uneven_runs():
+    sort_key = SortKey("a")
+    # Many tiny runs below one large run: the tiny runs hold most samples.
+    runs = [pa.table({"a": [i] * 10}) for i in range(200)]
+    runs.append(pa.table({"a": list(range(1000, 101_000))}))
+    target_bytes = sum(run.nbytes for run in runs) // 8
+
+    blocks = list(merge_sorted_runs(runs, sort_key, target_bytes))
+
     assert max(block.nbytes for block in blocks) <= 2 * target_bytes
 
 
