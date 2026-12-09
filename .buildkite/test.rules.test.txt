@@ -51,7 +51,7 @@ python/_raylet.pyx: ml tune train data serve core_python dashboard linux_wheels 
 python/deplocks/ci/macos_depset_py3.10.lock: macos_wheels python_dependencies
 # Other deplock updates should NOT trigger the mac smoke test (no macos_wheels).
 python/deplocks/base_deps/ray_base_deps_py3.10.lock: ml tune train serve workflow data core_python dashboard linux_wheels java python_dependencies min_build
-python/deplocks/ci/data-base-ci_depset_py3.10.lock: ml tune train serve workflow data core_python dashboard linux_wheels java python_dependencies min_build
+python/deplocks/ci/data-base-ci_depset_py3.11.lock: ml tune train serve workflow data core_python dashboard linux_wheels java python_dependencies min_build
 # LLM deplocks hit the dedicated llm-lock rule block and also emit
 # python_dependencies so lock updates run the raydepsets --check verification.
 python/deplocks/llm/ray_py311_cpu.lock: llm python_dependencies
@@ -270,8 +270,8 @@ python/deplocks/docs/docbuild_depset_py3.11.lock: doc doc_api deplock_check
 ci/raydepsets/configs/docs.depsets.yaml: doc doc_api deplock_check
 # The docstring examples lock and its input feed only the label-gated
 # docstringbuild image, so they run just the lock check.
-python/deplocks/docs/docstring_examples_base_depset_py3.10.lock: deplock_check
-python/deplocks/docs/docstring_examples_depset_py3.10.lock: deplock_check
+python/deplocks/docs/docstring_examples_base_depset_py3.11.lock: deplock_check
+python/deplocks/docs/docstring_examples_depset_py3.11.lock: deplock_check
 python/requirements/doc/docstring-examples-requirements.txt: deplock_check
 # Its image definition runs nothing: only the label-gated step consumes it.
 ci/docker/docstring.build.Dockerfile:

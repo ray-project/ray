@@ -1,4 +1,5 @@
-from typing import TYPE_CHECKING, Iterable, Iterator, List, Optional
+import copy
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, List, Optional
 
 import pyarrow as pa
 
@@ -45,6 +46,24 @@ def partition_files(
     partitioner.finalize()
     while partitioner.has_partition():
         yield partitioner.next_partition().as_block()
+
+
+def partition_files_per_task(
+    partitioner: FilePartitioner,
+) -> Callable[[Iterable[Block], TaskContext], Iterable[Block]]:
+    """Returns a transform that partitions each task's listing with its own
+    copy of ``partitioner``.
+
+    A partitioner keeps state between listings, and an actor runs every task
+    with the one instance it deserialized. Starting each task from a copy of
+    the planned partitioner makes a re-listing for lineage reconstruction group
+    files the same way as the first listing, as a task-pool task does.
+    """
+
+    def partition_task_files(blocks: Iterable[Block], ctx: TaskContext):
+        return partition_files(blocks, ctx, copy.deepcopy(partitioner))
+
+    return partition_task_files
 
 
 def batch_file_infos(
