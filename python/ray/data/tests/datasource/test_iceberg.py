@@ -4128,7 +4128,7 @@ class TestIcebergDatasourceV2:
         _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
         _append_files(table, [{"col_a": 5, "col_c": 2}, {"col_a": 6, "col_c": 2}])
         _append_files(table, [{"col_a": None, "col_c": 3}, {"col_a": 7, "col_c": 3}])
-        restore_data_context.use_datasource_v2 = True
+        restore_data_context._use_iceberg_datasource_v2 = True
         predicate = col("col_a") >= 2
 
         matched_partitions = []
