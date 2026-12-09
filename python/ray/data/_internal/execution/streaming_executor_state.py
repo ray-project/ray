@@ -390,6 +390,9 @@ class OpState:
         self.inputs_done_called = False
         # Tracks whether `input_done` is called for each input op.
         self.input_done_called = [False] * len(op.input_dependencies)
+        # Whether lineage reconstruction reopened this op after it finished. It stays
+        # set once the op finishes again.
+        self.reopened = False
         # Used for StreamingExecutor to signal exception or end of execution
         self._finished: bool = False
         self._exception: Optional[Exception] = None
@@ -677,9 +680,13 @@ def _clear_downstream_completion_state(
         if op in seen:
             continue
         seen.add(op)
+        op_state = topology[op]
+        # An op downstream that hadn't finished yet just keeps running, so only a
+        # finished op counts as reopened.
+        if op.has_execution_finished():
+            op_state.reopened = True
         op._is_execution_marked_finished = False
         op._inputs_complete = False
-        op_state = topology[op]
         op_state.inputs_done_called = False
         op_state.input_done_called = [False] * len(op.input_dependencies)
         stack.extend(op.output_dependencies)

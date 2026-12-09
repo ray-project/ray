@@ -10,7 +10,6 @@ from typing import (
     Iterable,
     List,
     Optional,
-    Set,
 )
 
 from ray._common.utils import env_bool, env_float
@@ -580,13 +579,6 @@ class OpResourceAllocator(ABC):
     def __init__(self, resource_manager: "ResourceManager"):
         self._resource_manager = resource_manager
         self._topology = resource_manager._topology
-        # Ops that have finished execution at least once.
-        self._finished_ops: Set[PhysicalOperator] = set()
-        # Finished ops that lineage reconstruction reopened. Rebuilt by
-        # `_get_eligible_ops`, so the per-op checks are a set lookup. Lineage reconstruction
-        # can reopen a finished op to re-run the tasks behind a lost block. That
-        # work doesn't need a share of the reservation.
-        self._reopened_ops: Set[PhysicalOperator] = set()
 
     @abstractmethod
     def update_budgets(
@@ -641,7 +633,6 @@ class OpResourceAllocator(ABC):
         first_pending_materializing_op_idx = _get_first_pending_materializing_op(
             self._topology
         )
-        self._reopened_ops.clear()
         return [
             op
             for idx, op in enumerate(self._topology)
@@ -662,15 +653,23 @@ class OpResourceAllocator(ABC):
         """
         # As long as the op has finished execution, even if there are still
         # non-taken outputs, we don't need to allocate resources for it.
-        if op.has_execution_finished():
-            self._finished_ops.add(op)
-            return False
-        if op.throttling_disabled():
-            return False
-        if op in self._finished_ops:
-            self._reopened_ops.add(op)
-            return False
-        return True
+        return (
+            not op.has_execution_finished()
+            and not op.throttling_disabled()
+            and not self._topology[op].reopened
+        )
+
+    def _is_reopened(self, op: PhysicalOperator) -> bool:
+        """Whether lineage reconstruction reopened the op and it's running again.
+
+        Lineage reconstruction can reopen a finished op to re-run the tasks behind a
+        lost block. That work doesn't need a share of the reservation.
+        """
+        return (
+            self._topology[op].reopened
+            and not op.has_execution_finished()
+            and not op.throttling_disabled()
+        )
 
 
 class ReservationOpResourceAllocator(OpResourceAllocator):
@@ -890,7 +889,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         allowed one task, so it drains what it holds instead of upstream being
         relaxed to push more into an already-full store.
         """
-        if op in self._reopened_ops:
+        if self._is_reopened(op):
             return self._can_submit_reconstruction_task(op)
 
         budget = self.get_budget(op)
@@ -931,7 +930,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
     def get_budget(self, op: PhysicalOperator) -> Optional[ExecutionResources]:
         # A reopened op has no budget of its own. It gets the shared resources no op
         # is using, so the actor autoscaler can't scale its pool up past them.
-        if op in self._reopened_ops:
+        if self._is_reopened(op):
             return self._reconstruction_budget
         return self._op_budgets.get(op)
 
@@ -1053,12 +1052,12 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
         self._op_budgets.clear()
         eligible_ops = self._get_eligible_ops()
-        # `_get_eligible_ops` above rebuilt `_reopened_ops`. Throttling-disabled ops
-        # right downstream of a reopened op, e.g. a limit, are counted with it, as
-        # they are for eligible ops.
+        # Throttling-disabled ops right downstream of a reopened op, e.g. a limit, are
+        # counted with it, as they are for eligible ops.
         reopened_usage = ExecutionResources.combine_sum(
             self._resource_manager.get_op_usage(op, include_ineligible_downstream=True)
-            for op in self._reopened_ops
+            for op in self._topology
+            if self._is_reopened(op)
         )
         if len(eligible_ops) == 0:
             # Nothing is reserved, so every resource the reopened ops aren't using

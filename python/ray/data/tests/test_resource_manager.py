@@ -699,7 +699,6 @@ class TestResourceManager:
         allocator = resource_manager.op_resource_allocator
         for op in (first, second, third) if all_reopened else (first,):
             op.mark_execution_finished()
-        allocator._get_eligible_ops()
         _clear_downstream_completion_state(topo, first)
 
         first.num_active_tasks = MagicMock(return_value=active_tasks)
@@ -742,7 +741,6 @@ class TestResourceManager:
         )
         allocator = resource_manager.op_resource_allocator
         first.mark_execution_finished()
-        allocator._get_eligible_ops()
         _clear_downstream_completion_state(topo, first)
 
         usage = {first: ExecutionResources(cpu=1), third: third_usage}
