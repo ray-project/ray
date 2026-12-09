@@ -242,7 +242,6 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Footer read tuning. The 84-group key is read-bound and wants large bins.
         RAY_DATA_PARQUET_BIN_PACKING_BYTES: "536870912"
         # Shuffles are all-to-all, so high object store utilization is expected
@@ -259,6 +258,11 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
     - __suffix__: disk
       cluster:
@@ -272,7 +276,6 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Footer read tuning. The 7M-group key is shuffle-bound and measured
         # best at 64 MiB.
         RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
@@ -290,6 +293,11 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
     - __suffix__: disk
       cluster:
@@ -307,7 +315,6 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Footer read tuning, as in aggregate_groups_low_cardinality.
         RAY_DATA_PARQUET_BIN_PACKING_BYTES: "536870912"
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -324,6 +331,11 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
     - __suffix__: disk
       cluster:
@@ -341,7 +353,6 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Footer read tuning, as in aggregate_groups_high_cardinality.
         RAY_DATA_PARQUET_BIN_PACKING_BYTES: "67108864"
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -357,6 +368,11 @@
 
   variations:
     - __suffix__: regular
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
 
     - __suffix__: disk
       cluster:
@@ -371,7 +387,6 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -389,6 +404,8 @@
       cluster:
         byod:
           runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
             # Footer read tuning. The disk variant leaves this at the
             # 128 MiB default.
             RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
@@ -406,7 +423,6 @@
     anyscale_sdk_2026: true
     byod:
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -424,6 +440,8 @@
       cluster:
         byod:
           runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
+            RAY_max_direct_call_object_size: "8192"
             # Footer read tuning. The disk variant leaves this at the
             # 128 MiB default.
             RAY_DATA_PARQUET_BIN_PACKING_BYTES: "1342177280"
@@ -465,6 +483,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
@@ -501,7 +520,6 @@
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
         RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
-        RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
         RAYTEST_MAX_OBJ_STORE_UTIL_PERCENT: "-1"
@@ -878,6 +896,30 @@
           --num-workers=4 --prefetch-batches=4
           --limit-batches-per-worker=300 --num-runs=3
           --compare-pull-push --min-throughput-ratio=0.9
+
+    # The job runs with Ray Data lineage reconstruction, so push splits unequally.
+    # An equal split slices blocks in tasks lineage reconstruction doesn't track.
+    - __suffix__: peak_object_store_memory.pull_vs_push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 3600
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=50 --step-sleep-s=2.0
+          --num-runs=3 --compare-pull-push --max-peak-object-store-ratio=1.1
+          --ray-data-lineage-reconstruction
+
+    - __suffix__: throughput.pull_vs_push.data_reconstruction
+      frequency: manual
+      run:
+        timeout: 7200
+        script: >
+          python training_ingest_regression_test/main.py
+          --num-workers=4 --prefetch-batches=4
+          --limit-batches-per-worker=300 --num-runs=3
+          --compare-pull-push --min-throughput-ratio=0.9
+          --ray-data-lineage-reconstruction
 
 #################
 # Iteration tests
@@ -1441,7 +1483,7 @@
     script: python image_embedding_from_jsonl/main.py {{args}}
 
 - name: text_embedding_{{case}}
-  python: "3.10"
+  python: "3.11"
   frequency: weekly
   group: data-batch-inference
 
@@ -1515,6 +1557,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
@@ -1538,6 +1581,7 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
+        RAY_DATA_ENABLE_DISK_SHUFFLE: "0"
         RAY_max_direct_call_object_size: "8192"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.
@@ -1561,7 +1605,6 @@
     byod:
       python_depset: torch_cu128_data_joins_py3.11.lock
       runtime_env:
-        RAY_max_direct_call_object_size: "8192"
         RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
         # Shuffles are all-to-all, so high object store utilization is expected
         # here and the DEFAULTS cap doesn't apply. A negative value disables it.

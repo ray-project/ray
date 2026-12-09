@@ -36,13 +36,17 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
 def _read_chunks(data: bytes, chunk_size: int):
     file = pa.BufferReader(data)
     chunks = []
+    bytes_returned = 0
     for chunk in split_into_line_chunks(len(data), chunk_size=chunk_size):
         start, end = line_chunk_byte_range(
             index=chunk.unit_ids[0], chunk_size=chunk_size, file_size=len(data)
         )
-        chunks.append(
-            bytes(read_line_aligned(file, start=start, end=end, file_size=len(data)))
+        lines, reaches_eof = read_line_aligned(
+            file, start=start, end=end, file_size=len(data)
         )
+        bytes_returned += len(lines)
+        assert reaches_eof == (bool(lines) and bytes_returned == len(data))
+        chunks.append(bytes(lines))
     return chunks
 
 
