@@ -196,7 +196,7 @@ ds.show(3)
 
 ### Read registered external Delta tables
 
-Use {class}`~ray.data.GravitinoCatalog` with {func}`~ray.data.read_delta` to read an existing external Delta table registered in a generic lakehouse catalog. Install `apache-gravitino==2.0.0` on the driver for metadata lookup and `deltalake` for the Delta reader. The Gravitino client checks the server version when connecting.
+Use {class}`~ray.data.GravitinoCatalog` with {func}`~ray.data.read_delta` to read an existing external Delta table registered in a generic lakehouse catalog. This example uses Gravitino server 2.0.0. Install `apache-gravitino==2.0.0` on the driver for metadata lookup and `deltalake` for the Delta reader.
 
 ```python
 import os

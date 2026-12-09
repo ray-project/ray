@@ -774,11 +774,13 @@ class GravitinoCatalog(Catalog):
         sdk = import_module("gravitino")
         errors = import_module("gravitino.exceptions.base")
         # Let the SDK set the Gravitino protocol's Accept header.
-        headers = {
-            key: value
-            for key, value in (self.main_api_headers or {}).items()
-            if key.lower() != "accept"
-        }
+        headers = {}
+        for key, value in (self.main_api_headers or {}).items():
+            if key.lower() == "accept":
+                continue
+            if any(char in key or char in value for char in "\r\n"):
+                raise ValueError("main_api_headers must not contain CR or LF.")
+            headers[key] = value
         try:
             client = sdk.GravitinoClient(
                 self.uri, self.metalake, request_headers=headers

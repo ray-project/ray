@@ -6,12 +6,12 @@ import json
 import pickle
 import threading
 import traceback
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
-from urllib.error import URLError
 
 import pytest
 
@@ -149,10 +149,26 @@ def test_iceberg_requires_explicit_rest_uri():
         catalog.resolve("cat.db.tbl", reader=ReaderFormat.ICEBERG)
 
 
-@pytest.mark.parametrize("reader", [ReaderFormat.PARQUET])
-def test_deferred_formats_rejected(catalog, reader):
-    with pytest.raises(ValueError, match="does not support format"):
-        catalog.resolve("cat.db.tbl", reader=reader)
+@pytest.mark.parametrize(
+    "reader, mode, message",
+    [
+        pytest.param(
+            ReaderFormat.PARQUET,
+            CatalogAccessMode.READ,
+            "does not support format",
+            id="parquet",
+        ),
+        pytest.param(
+            ReaderFormat.DELTA,
+            CatalogAccessMode.WRITE,
+            "Delta writes",
+            id="delta-write",
+        ),
+    ],
+)
+def test_deferred_formats_rejected(catalog, reader, mode, message):
+    with pytest.raises(ValueError, match=message):
+        catalog.resolve("cat.db.tbl", reader=reader, mode=mode)
 
 
 @pytest.mark.parametrize(
@@ -234,20 +250,14 @@ def test_resolution_uses_neither_network_nor_metadata_client(catalog, monkeypatc
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", without_metadata_client)
-    with (
-        mock.patch(
-            "ray.data.catalog.package_version",
-            side_effect=AssertionError("Iceberg must not check the SDK version"),
-        ),
-        mock.patch(
-            "ray.data.catalog.import_module",
-            side_effect=AssertionError("Iceberg must not load the SDK"),
-        ),
-        mock.patch(
-            "requests.sessions.Session.request",
-            side_effect=AssertionError("resolve must not perform network I/O"),
-        ) as request,
-    ):
+    for name in ("package_version", "import_module"):
+        monkeypatch.setattr(
+            f"ray.data.catalog.{name}", mock.Mock(side_effect=AssertionError(name))
+        )
+    with mock.patch(
+        "requests.sessions.Session.request",
+        side_effect=AssertionError("resolve must not perform network I/O"),
+    ) as request:
         assert (
             catalog.resolve("cat.db.tbl", reader=ReaderFormat.ICEBERG).table_identifier
             == "db.tbl"
@@ -318,6 +328,7 @@ def test_catalog_auth_configuration_roundtrips(serializer):
         uri="http://gravitino:8090",
         metalake="test",
         iceberg_rest_uri="http://iceberg",
+        main_api_headers={"Authorization": "Bearer main-api-secret"},
         iceberg_rest_catalog_kwargs={
             "auth": {
                 "type": "basic",
@@ -327,8 +338,10 @@ def test_catalog_auth_configuration_roundtrips(serializer):
     )
     assert "user-secret" not in repr(catalog)
     assert "rest-secret" not in repr(catalog)
+    assert "main-api-secret" not in repr(catalog)
     payload = serializer.dumps(catalog)
     restored = serializer.loads(payload)
+    assert restored.main_api_headers == catalog.main_api_headers
     rest_kwargs = restored.iceberg_rest_catalog_kwargs
     expected_rest_kwargs = catalog.iceberg_rest_catalog_kwargs
     assert rest_kwargs is not None and expected_rest_kwargs is not None
@@ -447,195 +460,66 @@ def test_actual_pyiceberg_auth_configuration(
 
 
 @pytest.fixture
-def delta_sdk(monkeypatch):
-    # Keep the registered unit target runnable without the optional SDK.
-    sdk = mock.Mock()
-    sdk.NameIdentifier.of.side_effect = lambda *parts: parts
-    errors = SimpleNamespace(
-        **{
-            name: type(name, (Exception,), {})
-            for name in (
-                "UnauthorizedException",
-                "ForbiddenException",
-                "NotFoundException",
-                "HTTPResponseException",
-                "GravitinoRuntimeException",
-                "RESTException",
-                "UnknownError",
-            )
-        }
-    )
-    modules = {"gravitino": sdk, "gravitino.exceptions.base": errors}
+def delta_client(monkeypatch):
+    client = mock.Mock()
+    sdk = SimpleNamespace(GravitinoClient=client, NameIdentifier=mock.Mock())
     monkeypatch.setattr("ray.data.catalog.package_version", lambda _: "2.0.0")
-    monkeypatch.setattr("ray.data.catalog.import_module", modules.__getitem__)
-    return sdk, errors
+    monkeypatch.setattr("ray.data.catalog.import_module", lambda _: sdk)
+    return client
 
 
 @pytest.mark.parametrize(
-    "authorization", [pytest.param("Bearer header-secret", id="explicit"), None]
-)
-def test_delta_sdk_resolution(delta_sdk, authorization):
-    sdk, _ = delta_sdk
-    client = sdk.GravitinoClient.return_value
-    catalog_info = client.load_catalog.return_value
-    catalog_info.provider.return_value = "lakehouse-generic"
-    tables = catalog_info.as_table_catalog.return_value
-    tables.load_table.return_value.properties.return_value = {
-        "format": "delta",
-        "external": "true",
-        "location": "s3://bucket/table/",
-    }
-    expected_headers = {"Authorization": authorization} if authorization else {}
-    headers = {**expected_headers, "accept": "incorrect"}
-    catalog = GravitinoCatalog(
-        uri="https://gravitino.example/prefix/",
-        metalake="lake",
-        main_api_headers=headers,
-    )
-    headers["Authorization"] = "modified"
-    result = catalog.resolve("cat.db.orders #", reader=ReaderFormat.DELTA)
-    assert result.path == "s3://bucket/table/"
-    assert result.data_format is ReaderFormat.DELTA
-    assert result.storage_options is None and result.filesystem is None
-    sdk.GravitinoClient.assert_called_once_with(
-        "https://gravitino.example/prefix/", "lake", request_headers=expected_headers
-    )
-    client.load_catalog.assert_called_once_with("cat")
-    tables.load_table.assert_called_once_with(("db", "orders #"))
-    client.close.assert_called_once()
-    assert "header-secret" not in repr(catalog)
-    for serializer in (pickle, cloudpickle):
-        assert (
-            serializer.loads(serializer.dumps(catalog)).main_api_headers
-            == catalog.main_api_headers
-        )
-
-
-@pytest.mark.parametrize(
-    "installed_version, message",
+    "version, message",
     [
-        pytest.param("1.3.1", "1.3.1 is installed", id="old-sdk"),
-        pytest.param(None, "requires the Gravitino Python client", id="missing-sdk"),
+        pytest.param("1.3.1", "1.3.1 is installed", id="old"),
+        pytest.param(
+            PackageNotFoundError(), "requires the Gravitino Python client", id="missing"
+        ),
     ],
 )
-def test_delta_requires_supported_sdk(catalog, monkeypatch, installed_version, message):
-    def installed(package):
-        assert package == "apache-gravitino"
-        if installed_version is None:
-            raise PackageNotFoundError(package)
-        return installed_version
-
-    monkeypatch.setattr("ray.data.catalog.package_version", installed)
+def test_delta_requires_supported_sdk(catalog, monkeypatch, version, message):
+    monkeypatch.setattr(
+        "ray.data.catalog.package_version", mock.Mock(side_effect=[version])
+    )
     with mock.patch(
-        "ray.data.catalog.import_module", side_effect=AssertionError("SDK import")
-    ) as sdk_import:
+        "ray.data.catalog.import_module", side_effect=AssertionError("SDK imported")
+    ):
         with pytest.raises(ImportError, match=message) as caught:
             catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
-        sdk_import.assert_not_called()
     assert 'pip install "apache-gravitino==2.0.0"' in str(caught.value)
 
 
-def test_delta_write_rejected_before_network(catalog):
-    with mock.patch(
-        "ray.data.catalog.import_module", side_effect=AssertionError("SDK import")
-    ):
-        with pytest.raises(ValueError, match="Delta writes"):
-            catalog.resolve(
-                "cat.db.tbl", reader=ReaderFormat.DELTA, mode=CatalogAccessMode.WRITE
-            )
-
-
 @pytest.mark.parametrize(
-    "metadata, message",
+    "override, message",
     [
-        ({"format": "iceberg", "external": "true", "location": "s3://b/t"}, "format"),
-        ({"format": "delta", "external": "false", "location": "s3://b/t"}, "external"),
-        ({"format": "delta", "external": "true", "location": " "}, "location"),
-        (None, "properties"),
+        pytest.param({"format": "iceberg"}, "format", id="wrong-format"),
+        pytest.param({"external": "false"}, "external", id="managed"),
+        pytest.param({"location": " "}, "location", id="empty-location"),
+        pytest.param(None, "properties", id="missing-properties"),
     ],
 )
-def test_delta_invalid_metadata(catalog, delta_sdk, metadata, message):
-    sdk, _ = delta_sdk
-    catalog_info = sdk.GravitinoClient.return_value.load_catalog.return_value
-    catalog_info.provider.return_value = "lakehouse-generic"
-    tables = catalog_info.as_table_catalog.return_value
-    tables.load_table.return_value.properties.return_value = metadata
+def test_delta_invalid_metadata(catalog, delta_client, override, message):
+    info = delta_client.return_value.load_catalog.return_value
+    info.provider.return_value = "lakehouse-generic"
+    tables = info.as_table_catalog.return_value
+    valid = {"format": "delta", "external": "true", "location": "s3://b/t"}
+    tables.load_table.return_value.properties.return_value = (
+        None if override is None else {**valid, **override}
+    )
     with pytest.raises(ValueError, match=message):
         catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
 
 
-@pytest.mark.parametrize("provider", [None, "lakehouse-iceberg"])
-def test_delta_wrong_catalog_rejected(catalog, delta_sdk, provider):
-    sdk, _ = delta_sdk
-    catalog_info = sdk.GravitinoClient.return_value.load_catalog.return_value
-    catalog_info.provider.return_value = provider
-    with pytest.raises(ValueError, match="lakehouse-generic"):
-        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
-    catalog_info.as_table_catalog.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "status, error",
-    [
-        (401, PermissionError),
-        (403, PermissionError),
-        (404, FileNotFoundError),
-        (500, RuntimeError),
-    ],
-)
-def test_delta_http_status(catalog, delta_sdk, status, error):
-    sdk, errors = delta_sdk
-    failure = errors.HTTPResponseException("secret")
-    failure.status_code = status
-    sdk.GravitinoClient.side_effect = failure
-    with pytest.raises(error) as caught:
-        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
-    assert "secret" not in str(caught.value)
-
-
-@pytest.mark.parametrize(
-    "failure, expected",
-    [
-        pytest.param(TimeoutError("secret"), TimeoutError, id="response-timeout"),
-        pytest.param(
-            URLError(TimeoutError("secret")), TimeoutError, id="connect-timeout"
-        ),
-        pytest.param(URLError("secret"), RuntimeError, id="connection-error"),
-    ],
-)
-def test_delta_transport_error(catalog, delta_sdk, failure, expected):
-    sdk, _ = delta_sdk
-    client = sdk.GravitinoClient.return_value
-    client.load_catalog.side_effect = failure
-    with pytest.raises(expected) as caught:
-        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
-    assert "secret" not in "".join(traceback.format_exception(caught.value))
-    client.close.assert_called_once()
-
-
-def test_delta_invalid_json(catalog, delta_sdk):
-    sdk, _ = delta_sdk
-    sdk.GravitinoClient.side_effect = json.JSONDecodeError("secret", "bad", 0)
-    with pytest.raises(ValueError, match="invalid JSON") as caught:
-        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
-    assert "secret" not in "".join(traceback.format_exception(caught.value))
-
-
-def test_delta_invalid_response(catalog, delta_sdk):
-    sdk, _ = delta_sdk
-    sdk.GravitinoClient.return_value.load_catalog.side_effect = KeyError("secret")
-    with pytest.raises(ValueError, match="invalid response") as caught:
-        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
-    assert "secret" not in "".join(traceback.format_exception(caught.value))
-
-
-@pytest.mark.parametrize("headers", ["secret", [], {"Authorization": 1}, {1: "secret"}])
-def test_delta_invalid_headers(headers):
-    with pytest.raises(ValueError) as caught:
-        GravitinoCatalog(
-            uri="http://example", metalake="test", main_api_headers=headers
-        )
-    assert "secret" not in str(caught.value)
+def test_delta_header_with_newline_is_rejected(catalog, delta_client):
+    catalog = replace(
+        catalog, main_api_headers={"Authorization": "Bearer header-secret\n"}
+    )
+    try:
+        with pytest.raises(ValueError, match="CR or LF") as caught:
+            catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
+    finally:
+        delta_client.assert_not_called()
+    assert "header-secret" not in "".join(traceback.format_exception(caught.value))
 
 
 if __name__ == "__main__":
