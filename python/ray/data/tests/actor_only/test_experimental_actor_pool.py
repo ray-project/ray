@@ -94,9 +94,8 @@ class _RecordingResourceBank(ResourceBankBase):
 
     @override
     def held_output_bytes(self, *, actor_id: str) -> int:
-        return self.live_object_store(
-            actor_id=actor_id
-        ).num_pulled_output_bytes + self.data_released_bytes_by_actor.get(actor_id, 0)
+        pulled = self.live_object_store(actor_id=actor_id).num_pulled_output_bytes
+        return pulled + self.data_released_bytes_by_actor.get(actor_id, 0)
 
     @override
     def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
@@ -934,9 +933,8 @@ class TestExperimentalActorPool(unittest.TestCase):
         borrower = self._add_ready_actor(pool, node_id="node1")
         lender = self._add_ready_actor(pool, node_id="node1")
         default = self._cap(pool, borrower)
-        bank.data_released_bytes_by_actor[pool.get_actor_logical_id(lender)] = int(
-            default
-        )
+        lender_id = pool.get_actor_logical_id(lender)
+        bank.data_released_bytes_by_actor[lender_id] = int(default)
 
         pool.grant_output_headroom(
             pool.get_actor_logical_id(borrower),
