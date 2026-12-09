@@ -731,6 +731,10 @@ class SlicePlacementGroup:
         topology: The TPU topology string (e.g. "2x2x2").
         accelerator_version: The TPU accelerator generation (e.g. "v6e", "v5p", "v4").
         resources_per_bundle: Optionally specify the resources to include in every worker bundle.
+            If omitted, "CPU" defaults to 1 and "TPU" defaults to <devices_per_host>.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
             The TPU count per bundle must evenly divide the TPU devices on one host.
         strategy: PlacementGroup parameter. The strategy to create the placement group. Currently default to "SPREAD"
 
@@ -1352,10 +1356,12 @@ def slice_placement_group(
         topology: The desired TPU pod topology (e.g. "4x4", "2x4").
         accelerator_version: The TPU accelerator generation, (e.g. "v4", "v5p", "v6e").
         resources_per_bundle: Specify the number of resources to reserve per bundle.
-            When unspecified, SlicePlacementGroup defaults to reserving 1 bundle per TPU host in
-            a topology, with the bundle resources set to the number of TPU in a host.
+            If omitted, "CPU" defaults to 1 and "TPU" defaults to <devices_per_host>.
             Ex: Specifying {"TPU": 1} for a 4x4 topology would result in 16 bundles, each with 1 TPU.
             If resources_per_bundle=None for the same topology, there would be 4 bundles with 4 TPU each.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
             The TPU count per bundle must evenly divide the TPU devices on one host.
         num_slices: The number of tpu slices within the placement group.
         chips_per_vm: An optional override for the number of chips per TPU VM.
@@ -2779,8 +2785,11 @@ def subslice_placement_group(
         chips_per_vm: Optional override for chips per VM. Useful for
             ambiguous topologies like v6e 2x4 which can be 1 VM (8 chips)
             or 2 VMs (4 chips each).
-        resources_per_bundle: Per-bundle resources. Defaults to one bundle per
-            host with ``CPU: 1`` and the subslice's logical TPU devices on that host.
+        resources_per_bundle: Per-bundle resources. If omitted, "CPU" defaults to 1 and
+            "TPU" defaults to the subslice's logical TPU devices on each host.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
         strategy: Placement group strategy (default ``"SPREAD"``).
         name: Optional placement group name.
         lifetime: Placement group lifetime (``None`` or ``"detached"``).
