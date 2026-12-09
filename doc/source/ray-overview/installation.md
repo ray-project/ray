@@ -307,7 +307,7 @@ The optional `Platform` tag specifies the platform where the image is intended f
 * - -cpu
   - These are based off of an Ubuntu image.
 * - -tpu
-  - These are based off of an Ubuntu image with Google Cloud TPU dependencies, including JAX, `libtpu`, Flax, Optax, and Orbax. Python 3.12 and later images also include PyTorch and TorchTPU. Ray publishes `-tpu` images for `nightly` builds. When pairing a CPU head node with `-tpu` worker nodes, use a matching Python version such as `-py312-cpu`. For TorchTPU workloads, set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4` on TPU worker nodes to avoid degraded host performance warnings.
+  - These are based off of an Ubuntu image with Google Cloud TPU dependencies, including JAX, `libtpu`, Flax, Optax, and Orbax. Python 3.12 and later images also include PyTorch and TorchTPU. Ray publishes `-tpu` images for `nightly` builds. When pairing a CPU head node with `-tpu` worker nodes, use a matching Python version such as `-py312-cpu`. For TorchTPU workloads, set `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4` on TPU worker nodes to avoid degraded host performance warnings.
 * - -cuXX
   - These are based off of an NVIDIA CUDA image with the specified CUDA version. They require the NVIDIA Docker Runtime.
 * - -gpu

@@ -4,9 +4,8 @@ numpy>=2.0
 # Non-3.12 Miniforge base images install conda-lockfiles 0.2.2, which requires pydantic >= 2.12.5
 pydantic>=2.12.5
 
-# Core JAX and libtpu runtime (0.10.2+ on Python 3.11; 0.11.2 / 0.0.50 on 3.12+ for tpu7x)
-jax==0.11.2; python_version >= "3.12"
-libtpu==0.0.50; python_version >= "3.12"
+# Core JAX and libtpu runtime (0.10.2+ on Python 3.11; 0.12.0.1 / libtpu 0.0.50.* on 3.12+ for tpu7x)
+jax[tpu]==0.12.0.1; python_version >= "3.12"
 jax[tpu]>=0.10.2; python_version == "3.11"
 
 # Standard JAX ecosystem dependencies

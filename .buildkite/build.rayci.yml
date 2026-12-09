@@ -144,7 +144,7 @@ steps:
       - aws ecr get-login-password --region us-west-2 | docker login --username AWS --password-stdin 029272617770.dkr.ecr.us-west-2.amazonaws.com
       - docker run --rm
         "$${RAYCI_WORK_REPO}":"$${RAYCI_BUILD_ID}"-ray-py{{array.python}}-tpu
-        /bin/bash -c "test -e /usr/lib/x86_64-linux-gnu/libtcmalloc.so.4 && ! pip show cupy-cuda12x fastrlock cuda-pathfinder >/dev/null 2>&1 && pip check && LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc.so.4 python -c \"import importlib.metadata, sys, ray, jax, libtpu, flax, optax, orbax.checkpoint, tpu_info; extra = () if sys.version_info < (3, 12) else (__import__('torch'), __import__('torchvision'), __import__('torch_tpu')); print('ray', ray.__version__, 'jax', jax.__version__, 'tpu-info', importlib.metadata.version('tpu-info'), *(['torch-tpu', importlib.metadata.version('torch-tpu')] if extra else []))\""
+        /bin/bash -c "test -e /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 && ! pip show cupy-cuda12x fastrlock cuda-pathfinder >/dev/null 2>&1 && pip check && LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 python -c \"import importlib.metadata as md, sys, ray, jax, libtpu, flax, optax, orbax.checkpoint, tpu_info; from packaging.requirements import Requirement; from packaging.version import Version; bad = [f'{r} (installed {md.version(r.name)})' for s in (md.requires('jax') or []) for r in [Requirement(s)] if r.marker and r.marker.evaluate(dict(extra='tpu')) and not r.specifier.contains(Version(md.version(r.name)), prereleases=True)]; assert not bad, f'jax[tpu] extra mismatch {bad}'; extra = () if sys.version_info < (3, 12) else (__import__('torch'), __import__('torchvision'), __import__('torch_tpu')); print('ray', ray.__version__, 'jax', jax.__version__, 'libtpu', md.version('libtpu'), 'tpu-info', md.version('tpu-info'), *(['torch-tpu', md.version('torch-tpu')] if extra else []))\""
     array:
       python:
         - "3.11"
@@ -219,6 +219,7 @@ steps:
     depends_on:
       - ray-image-cpu-build($)
       - ray-image-tpu-build($)
+      - ray_tpu_image_smoke_test($)
       - ray-image-cuda-build($)
     tags:
       - python_dependencies
