@@ -51,7 +51,7 @@ class WindowsContainer(Container):
         # RAYCI_WIN_LOCALHOST_FIX picks the variant, to compare their side
         # effects (the default one breaks the bundled Redis on Server 2022).
         netsh = "MSYS2_ARG_CONV_EXCL='*' netsh interface ipv6 "
-        variant = os.environ.get("RAYCI_WIN_LOCALHOST_FIX", "prefixpolicy")
+        variant = os.environ.get("RAYCI_WIN_LOCALHOST_FIX", "none")
         fixes = {
             "none": [],
             "prefixpolicy": [netsh + "set prefixpolicy ::ffff:0:0/96 60 4 >&2 || true"],

@@ -288,12 +288,6 @@ def _find_available_ports(start: int, end: int, *, num: int = 1) -> List[int]:
                 continue
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    if os.name == "nt":
-                        # On Windows a plain wildcard bind succeeds even when
-                        # another process listens on 127.0.0.1:port, but the
-                        # Redis server's bind then fails. An exclusive bind
-                        # fails in that case, so the port is skipped.
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                     s.bind(("", port))
                 ports.append(port)
                 break
