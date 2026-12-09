@@ -48,6 +48,7 @@ from ray.serve._private.domain_probe import DomainProbe
 from ray.serve._private.scheduling_rules import (
     RAY_NODE_ID_LABEL,
     ExcludeNodesConstraint,
+    LabelSelector,
     MinTopologyDomainsConstraint,
     SchedulingConstraint,
     SchedulingContext,
@@ -902,7 +903,7 @@ class DeploymentScheduler:
         default_scheduling_strategy: str,
         target_node_id: Optional[str] = None,
         target_labels: Optional[LabelMatchExpressionsT] = None,
-        label_selector_chain: Optional[List[Dict[str, str]]] = None,
+        label_selector_chain: Optional[List[LabelSelector]] = None,
     ) -> bool:
         """Schedule a replica from a scheduling request.
 
@@ -2003,7 +2004,7 @@ class DeploymentScheduler:
         scheduling_request: ReplicaSchedulingRequest,
         rules: Sequence[SchedulingConstraint],
         ctx: SchedulingContext,
-    ) -> Optional[List[Dict[str, str]]]:
+    ) -> Optional[List[LabelSelector]]:
         """The rules as Ray Core label selectors, strictest tier first.
 
         None when the deployment has no rules or the replica can't be steered.
@@ -2020,7 +2021,7 @@ class DeploymentScheduler:
             fallback.get("label_selector") or {}
             for fallback in options.get("fallback_strategy") or []
         ]
-        chain: List[Dict[str, str]] = []
+        chain: List[LabelSelector] = []
         for tier in rule_tiers(rules):
             tier_selector = merge_selectors(rule.selector(ctx) for rule in tier)
             for own_selector in own_selectors:

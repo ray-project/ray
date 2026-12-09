@@ -12,11 +12,14 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 
 from ray.serve._private.common import DeploymentID, ReplicaID
 
 RAY_NODE_ID_LABEL = "ray.io/node-id"
+
+LabelSelector = Dict[str, Union[str, List[str]]]
 
 
 def label_value(
@@ -79,7 +82,7 @@ class SchedulingConstraint:
         """The nodes among `node_ids` the replica may be placed on."""
         return set(node_ids)
 
-    def selector(self, ctx: SchedulingContext) -> Dict[str, str]:
+    def selector(self, ctx: SchedulingContext) -> LabelSelector:
         """The rule as a Ray Core label selector, empty if it allows every node."""
         return {}
 
@@ -104,7 +107,7 @@ class ExcludeNodesConstraint(SchedulingConstraint):
     ) -> Set[str]:
         return set(node_ids) - self._nodes()
 
-    def selector(self, ctx: SchedulingContext) -> Dict[str, str]:
+    def selector(self, ctx: SchedulingContext) -> LabelSelector:
         nodes = self._nodes()
         if not nodes:
             return {}
@@ -180,7 +183,7 @@ class MinTopologyDomainsConstraint(SchedulingConstraint):
             return True
         return len(replicas_per_domain) - 1 >= self.effective_floor(ctx)
 
-    def selector(self, ctx: SchedulingContext) -> Dict[str, str]:
+    def selector(self, ctx: SchedulingContext) -> LabelSelector:
         """Avoids covered domains, and unlabeled nodes, while unmet."""
         if self.is_met(ctx):
             return {}
@@ -192,7 +195,9 @@ class MinTopologyDomainsConstraint(SchedulingConstraint):
             expressions.append(f"!in({','.join(sorted(covered))})")
         if not expressions:
             return {}
-        return {self._label_key: ",".join(expressions)}
+        if len(expressions) == 1:
+            return {self._label_key: expressions[0]}
+        return {self._label_key: expressions}
 
     def allowed_nodes(
         self, node_ids: Iterable[str], ctx: SchedulingContext
@@ -209,15 +214,21 @@ class MinTopologyDomainsConstraint(SchedulingConstraint):
         }
 
 
-def merge_selectors(selectors: Iterable[Mapping[str, str]]) -> Dict[str, str]:
+def merge_selectors(
+    selectors: Iterable[Mapping[str, Union[str, List[str]]]]
+) -> LabelSelector:
     """Joins label selectors into one that requires all of them."""
     merged: Dict[str, List[str]] = {}
     for selector in selectors:
         for key, value in selector.items():
             expressions = merged.setdefault(key, [])
-            if value not in expressions:
-                expressions.append(value)
-    return {key: ",".join(expressions) for key, expressions in merged.items()}
+            for expression in value if isinstance(value, list) else [value]:
+                if expression not in expressions:
+                    expressions.append(expression)
+    return {
+        key: expressions[0] if len(expressions) == 1 else expressions
+        for key, expressions in merged.items()
+    }
 
 
 def rule_tiers(

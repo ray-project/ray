@@ -186,7 +186,7 @@ def test_floor_selector_avoids_covered_domains_while_unmet():
     assert rule.selector(ctx) == {ZONE: "exists()"}
 
     ctx = make_ctx(NODE_LABELS, replicas_per_node={"a1": 1}, num_replicas=2)
-    assert rule.selector(ctx) == {ZONE: "exists(),!in(a)"}
+    assert rule.selector(ctx) == {ZONE: ["exists()", "!in(a)"]}
 
     ctx = make_ctx(NODE_LABELS, replicas_per_node={"a1": 1, "b1": 1}, num_replicas=2)
     assert rule.selector(ctx) == {}
@@ -209,7 +209,10 @@ def test_exclude_nodes_selector():
 def test_merge_selectors_joins_expressions_on_a_key():
     assert merge_selectors(
         [{ZONE: "in(a,b,c)"}, {ZONE: "!in(a)", "gpu": "a100"}, {ZONE: "!in(a)"}]
-    ) == {ZONE: "in(a,b,c),!in(a)", "gpu": "a100"}
+    ) == {ZONE: ["in(a,b,c)", "!in(a)"], "gpu": "a100"}
+    assert merge_selectors([{ZONE: ["in(a,b)", "!c"]}, {ZONE: "!in(a)"}]) == {
+        ZONE: ["in(a,b)", "!c", "!in(a)"]
+    }
     assert merge_selectors([]) == {}
 
 

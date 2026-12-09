@@ -4683,7 +4683,7 @@ class TestRuleSelectors:
         request = _request(ReplicaID("r1", d_id))
         scheduler.schedule(upscales={d_id: [request]}, downscales={})
         options = _actor_options(request)
-        assert options["label_selector"] == {ZONE: "exists(),!in(a)"}
+        assert options["label_selector"] == {ZONE: ["exists()", "!in(a)"]}
         assert options["fallback_strategy"] == [{"label_selector": {}}]
 
     def test_rules_merge_into_the_replicas_own_selectors(self):
@@ -4701,9 +4701,9 @@ class TestRuleSelectors:
         }
         scheduler.schedule(upscales={d_id: [request]}, downscales={})
         options = _actor_options(request)
-        assert options["label_selector"] == {ZONE: "in(a,b),exists(),!in(a)"}
+        assert options["label_selector"] == {ZONE: ["in(a,b)", "exists()", "!in(a)"]}
         assert options["fallback_strategy"] == [
-            {"label_selector": {ZONE: "c,exists(),!in(a)"}},
+            {"label_selector": {ZONE: ["c", "exists()", "!in(a)"]}},
             {"label_selector": {ZONE: "in(a,b)"}},
             {"label_selector": {ZONE: "c"}},
         ]
@@ -4928,7 +4928,7 @@ class TestDomainProbes:
         )
 
         probe = scheduler._probes[d_id]
-        assert probe.label_selector == {ZONE: "exists(),!in(a)"}
+        assert probe.label_selector == {ZONE: ["exists()", "!in(a)"]}
         assert probe.resources["CPU"] == 2
 
         scheduler.schedule(upscales={}, downscales={})
@@ -4945,13 +4945,13 @@ class TestDomainProbes:
             upscales={d_id: [_request(ReplicaID("r1", d_id))]}, downscales={}
         )
         first = scheduler._probes[d_id]
-        assert first.label_selector == {ZONE: "exists(),!in(a)"}
+        assert first.label_selector == {ZONE: ["exists()", "!in(a)"]}
 
         scheduler.on_replica_running(ReplicaID("r2", d_id), b1)
         scheduler.schedule(upscales={}, downscales={})
         second = scheduler._probes[d_id]
         assert first.killed
-        assert second.label_selector == {ZONE: "exists(),!in(a,b)"}
+        assert second.label_selector == {ZONE: ["exists()", "!in(a,b)"]}
 
         scheduler.on_deployment_deployed(
             d_id, rconfig(ray_actor_options={"num_cpus": 2})
@@ -5041,8 +5041,8 @@ class TestDomainProbes:
 
         assert not request.on_scheduled.called
         assert scheduler._probes[d_id].label_selector == {
-            ZONE: "exists(),!in(a)",
-            MARKET: "exists(),!in(spot)",
+            ZONE: ["exists()", "!in(a)"],
+            MARKET: ["exists()", "!in(spot)"],
         }
 
     def test_dead_probe_is_replaced(self):
@@ -5100,7 +5100,7 @@ class TestDomainProbes:
             upscales={d_id: [_request(ReplicaID("r1", d_id))]}, downscales={}
         )
         assert scheduler._probes[d_id].label_selector == {
-            ZONE: "exists(),!in(a)",
+            ZONE: ["exists()", "!in(a)"],
             RAY_NODE_ID_LABEL: f"!in({a2})",
         }
 

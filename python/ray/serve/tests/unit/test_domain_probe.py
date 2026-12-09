@@ -22,7 +22,7 @@ def test_probe_asks_for_the_replicas_resources_and_selector():
             "accelerator": 1,
             f"{IMPLICIT_RESOURCE_PREFIX}search:Ranker": 0.5,
         },
-        {"ray.io/availability-zone": "exists(),!in(a)"},
+        {"ray.io/availability-zone": ["exists()", "!in(a)"]},
     )
 
     assert options["name"].startswith(f"{DOMAIN_PROBE_NAME_PREFIX}search#Ranker#")
@@ -31,7 +31,9 @@ def test_probe_asks_for_the_replicas_resources_and_selector():
     assert options["num_gpus"] == 1
     assert options["memory"] == 1024
     assert options["resources"] == {"accelerator": 1}
-    assert options["label_selector"] == {"ray.io/availability-zone": "exists(),!in(a)"}
+    assert options["label_selector"] == {
+        "ray.io/availability-zone": ["exists()", "!in(a)"]
+    }
 
 
 def test_probe_without_custom_resources():

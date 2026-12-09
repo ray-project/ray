@@ -1,7 +1,7 @@
 """Probes that ask the autoscaler for a node in a domain a floor lacks."""
 
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import ray
 from ray._raylet import IMPLICIT_RESOURCE_PREFIX  # type: ignore[attr-defined]
@@ -21,7 +21,7 @@ class _DomainProbeActor:
 def probe_actor_options(
     deployment_id: DeploymentID,
     resources: Dict[str, float],
-    label_selector: Dict[str, str],
+    label_selector: Dict[str, Union[str, List[str]]],
 ) -> Dict[str, Any]:
     """Actor options for a probe with one replica's resources."""
     options: Dict[str, Any] = {
@@ -55,7 +55,7 @@ class DomainProbe:
         self,
         deployment_id: DeploymentID,
         resources: Dict[str, float],
-        label_selector: Dict[str, str],
+        label_selector: Dict[str, Union[str, List[str]]],
     ):
         self.resources = resources
         self.label_selector = label_selector
