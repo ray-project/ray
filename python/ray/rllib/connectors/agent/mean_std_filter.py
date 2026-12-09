@@ -1,7 +1,6 @@
 from typing import Any, List
 
 import numpy as np
-import tree
 from gymnasium.spaces import Discrete, MultiDiscrete
 
 from ray.rllib.connectors.agent.synced_filter import SyncedFilterAgentConnector
@@ -11,6 +10,7 @@ from ray.rllib.connectors.connector import (
 )
 from ray.rllib.connectors.registry import register_connector
 from ray.rllib.policy.sample_batch import SampleBatch
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack
 from ray.rllib.utils.filter import (
     ConcurrentMeanStdFilter,

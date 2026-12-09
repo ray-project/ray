@@ -23,6 +23,7 @@ from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
+    Collection,
     Dict,
     Iterable,
     Iterator,
@@ -46,6 +47,9 @@ from ray.data._internal.datasource_v2.formats.delta.delta_file_pruning import (
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_filesystem import (
     add_known_file_sizes,
+)
+from ray.data._internal.datasource_v2.formats.delta.delta_partition_filters import (
+    select_files,
 )
 from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import (
     FooterFileIndexer,
@@ -100,6 +104,8 @@ class DeltaTableSnapshot:
         version: The table version to read.
         storage_options: ``deltalake`` storage options, for credentials. Left
             out of the ``repr``.
+        partition_filters: ``read_delta``'s ``partition_filters``, already
+            checked: only the data files they select are read.
     """
 
     table_uri: str
@@ -107,6 +113,7 @@ class DeltaTableSnapshot:
     storage_options: Optional[Dict[str, Any]] = dataclasses.field(
         default=None, repr=False
     )
+    partition_filters: Optional[List[Any]] = None
 
     def open(self) -> "DeltaTable":
         """Open the table at the pinned version."""
@@ -124,11 +131,14 @@ class DeltaTableSnapshot:
         Sorted by path. ``deltalake`` lists them in the order it replays the
         log, which follows the layout of the latest checkpoint, so one version
         could otherwise list its files in another order once a checkpoint is
-        written with its rows in another order.
+        written with its rows in another order. With ``partition_filters``,
+        only the files they select.
         """
         # ``deltalake`` returns an arro3-core table, not a PyArrow one;
         # ``pa.table`` converts it through the Arrow C stream interface.
         add_actions = pa.table(self.open().get_add_actions(flatten=True))
+        if self.partition_filters is not None:
+            add_actions = select_files(add_actions, self.partition_filters)
         return add_actions.sort_by(ADD_ACTION_PATH_COLUMN)
 
 
@@ -537,12 +547,14 @@ class DeltaFileIndexer(_DeltaLogListing, FooterFileIndexer):
         shuffle_config: Optional["FileShuffleConfig"] = None,
         coalesce_bytes: int = 0,
         small_shuffle_chunk_size: int = 0,
+        synthesized_columns: Collection[str] = (),
     ):
         FooterFileIndexer.__init__(
             self,
             ignore_missing_paths=False,
             coalesce_bytes=coalesce_bytes,
             small_shuffle_chunk_size=small_shuffle_chunk_size,
+            synthesized_columns=synthesized_columns,
         )
         self._init_delta_listing(
             snapshot=snapshot,
@@ -550,6 +562,15 @@ class DeltaFileIndexer(_DeltaLogListing, FooterFileIndexer):
             partition_schema=partition_schema,
             shuffle_config=shuffle_config,
         )
+
+    @override
+    def _listed_partition_values(
+        self, files: List[FileInfo]
+    ) -> Optional[Dict[str, Mapping[str, Any]]]:
+        """Each file's partition values from the log: its path needn't hold them."""
+        if len(self._partition_schema) == 0:
+            return None
+        return {file.path: self._partition_values_by_path[file.path] for file in files}
 
     @override
     def as_whole_file_indexer(self) -> "DeltaWholeFileIndexer":
