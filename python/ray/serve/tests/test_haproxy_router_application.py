@@ -844,9 +844,6 @@ async def test_scaled_to_zero_router(with_fallback):
             assert router.calls == []
 
 
-# ---- Session affinity --------------------------------------------------------
-
-
 def _port_closed(port: int) -> bool:
     with socket.socket() as sock:
         return sock.connect_ex(("127.0.0.1", port)) != 0
