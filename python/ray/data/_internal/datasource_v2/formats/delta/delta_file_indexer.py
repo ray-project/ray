@@ -60,6 +60,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_file_chunking_util
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 
 if TYPE_CHECKING:
@@ -144,7 +145,9 @@ class DeltaTableSnapshot:
             from ray.exceptions import ObjectLostError
 
             try:
-                add_actions = ray.get(self.loaded_add_actions)
+                # The open task's output: Ray wrote these bytes, not the files.
+                with allow_unsafe_unpickling():
+                    add_actions = ray.get(self.loaded_add_actions)
             except ObjectLostError:
                 add_actions = None
             if (
