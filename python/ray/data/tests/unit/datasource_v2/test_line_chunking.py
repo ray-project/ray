@@ -34,6 +34,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileManifest,
 )
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
 from ray.data._internal.util import infer_compression
 
 
@@ -331,7 +332,9 @@ def test_reader_rejects_a_pickled_object_column_without_unpickling(
             return next(iter(pds.dataset(table).get_fragments()))
 
     path = _write_jsonl(tmp_path / "a.jsonl", [{"id": 1}])
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
+    with forbid_untrusted_unpickling(), pytest.raises(
+        ValueError, match="arrow_pickled_object"
+    ):
         _read([path], chunk_size=1, schema=None, reader_cls=PickleReader)
     assert not marker.exists()
 
