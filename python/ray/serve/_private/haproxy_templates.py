@@ -338,8 +338,9 @@ backend {{ backend.name }}-router-application
     http-request set-path {{ '' if (backend.path_prefix or '/') == '/' else backend.path_prefix }}/internal/route
     http-reuse always
     timeout server {{ ingress_request_router_timeout_s }}s
-    # A router may act on a routing request, e.g. run prefill. So only retry on
-    # another replica when the connection fails, like requests without a session.
+    # Prefill runs inside the routing request, so a repeat would run it again.
+    # Retry only when the connection fails, even if RAY_SERVE_HAPROXY_RETRY_ON
+    # adds more.
     retry-on conn-failure
     # Mark the errors HAProxy generates here, so Lua can tell them from a
     # router's own error response, which goes back to the client.
