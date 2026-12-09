@@ -387,9 +387,11 @@ class FooterReader:
         # Lower the Ray Data predicate to a native PyArrow compute expression once
         # (per actor) so it can be pushed into split_by_row_group for row-group
         # pruning. ``None`` without a predicate, or when it has arithmetic,
-        # which ``_filter_for_file`` types per file.
+        # which ``_filter_for_file`` types per file. The dataset schema gives a
+        # date column compared with a midnight ``datetime`` a date literal,
+        # which row-group statistics can prune by.
         self.filter: "pc.Expression" | None = (
-            filter_expr.to_pyarrow()
+            filter_expr.to_pyarrow(schema=read_schema)
             if filter_expr is not None and not has_arithmetic(expr=filter_expr)
             else None
         )
