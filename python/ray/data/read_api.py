@@ -2857,16 +2857,6 @@ def read_csv(
     )
 
 
-def _text_read_uses_v2(arrow_open_stream_args: Optional[Dict[str, Any]]) -> bool:
-    """Whether ``read_text`` routes through DataSource V2.
-
-    V2 has no ``open_stream_args``, so those reads keep the V1 reader.
-    """
-    return (
-        DataContext.get_current().use_datasource_v2 and arrow_open_stream_args is None
-    )
-
-
 @PublicAPI
 def read_text(
     paths: Union[str, List[str]],
@@ -2902,8 +2892,7 @@ def read_text(
 
     Note:
         The DataSourceV2 reader is selected through the ``use_datasource_v2``
-        setting of :class:`~ray.data.context.DataContext`. A read that sets
-        ``arrow_open_stream_args`` uses the V1 reader. If you encounter a
+        setting of :class:`~ray.data.context.DataContext`. If you encounter a
         DataSourceV2 limitation, use the V1 reader by setting
         ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
         ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
@@ -2987,7 +2976,7 @@ def read_text(
         :class:`~ray.data.Dataset` producing lines of text read from the specified
         paths.
     """
-    if _text_read_uses_v2(arrow_open_stream_args):
+    if DataContext.get_current().use_datasource_v2:
         from ray.data._internal.datasource_v2.formats.text.text_datasource_v2 import (
             TextDatasourceV2,
         )
@@ -3002,6 +2991,7 @@ def read_text(
             ignore_missing_paths=ignore_missing_paths,
             include_paths=include_paths,
             shuffle=shuffle,
+            open_stream_args=arrow_open_stream_args,
         )
         return _read_datasource_v2(
             datasource_v2,
@@ -6343,19 +6333,9 @@ def read_iceberg(
     Using PyIceberg, any intended row filters, selection of specific fields and
     picking of a particular snapshot ID are applied, and the files that satisfy
     the query are distributed across Ray read tasks.
-
-    By default, ``read_iceberg`` reads through the V2 datasource
-    (``DataContext.use_datasource_v2``), which differs from the legacy reader
-    in two ways:
-
-    - ``parallelism`` and ``override_num_blocks`` have no effect. The number of
-      read tasks follows the estimated in-memory size of the columns read.
-    - A filter Iceberg can't evaluate, like ``col("x") * 2 > 10``, runs in Ray
-      after the read instead of raising an error.
-
-    To use the legacy reader, set ``DataContext.get_current().use_datasource_v2``
-    to ``False`` or set ``RAY_DATA_USE_DATASOURCE_V2=0``. This also moves
-    ``read_parquet`` back to its legacy reader.
+    The number of output blocks is determined by ``override_num_blocks``
+    which can be requested from this interface or automatically chosen if
+    unspecified.
 
     If the table's REST catalog plans scans on its server, the task that lists
     the files calls the catalog too. Every node then needs the driver's access
@@ -6411,7 +6391,7 @@ def read_iceberg(
             By default, the number of output blocks is dynamically decided based on
             input data size and available resources, and capped at the number of
             physical files to be read. You shouldn't manually set this value in most
-            cases. Only the legacy reader uses it.
+            cases.
 
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -6463,7 +6443,7 @@ def read_iceberg(
             if resolved.table_identifier is not None:
                 table_identifier = resolved.table_identifier
 
-    if DataContext.get_current().use_datasource_v2:
+    if DataContext.get_current()._use_iceberg_datasource_v2:
         from ray.data._internal.datasource_v2.formats.iceberg.iceberg_datasource_v2 import (  # noqa: E501
             IcebergDatasourceV2,
         )
@@ -6997,6 +6977,9 @@ def read_delta(
             of the inner ANDs (this form needs ``deltalake`` 1.6.6 or later).
             Every column must be a partition column, so the result is exact. To
             filter on other columns, use :meth:`~ray.data.Dataset.filter`.
+            Write values in the column type's standard form, for example
+            ``'2024-01-02'`` for a date and ``'2024-01-02 03:04:05'`` for a
+            timestamp in UTC; ``''`` stands for null. NaN isn't supported.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
         num_gpus: The number of GPUs to reserve for each parallel read worker. For
@@ -7082,14 +7065,7 @@ def read_delta(
 
     ctx = DataContext.get_current()
     dt = None
-    # The V2 reader doesn't turn ``partition_filters`` into partition pruning
-    # yet, so it would read every partition. Such a read goes to the V1
-    # reader without opening the table for the V2 checks.
-    if (
-        ctx.use_datasource_v2
-        and ctx._use_delta_datasource_v2
-        and partition_filters is None
-    ):
+    if ctx.use_datasource_v2 and ctx._use_delta_datasource_v2:
         import deltalake
         from packaging.version import parse as parse_version
 
@@ -7116,6 +7092,10 @@ def read_delta(
             arrow_parquet_args=arrow_parquet_args,
         )
         if unsupported_reason is None:
+            if partition_filters is not None:
+                # Rejects what the V1 reader rejects; the V2 listing then
+                # selects the files the V1 reader would read.
+                _delta_partition_filter_kwargs(checked_table, partition_filters)
             datasource_v2 = DeltaDatasourceV2(
                 checked_table,
                 storage_options=storage_options,
@@ -7124,6 +7104,7 @@ def read_delta(
                 include_paths=include_paths,
                 shuffle=shuffle,
                 version_pinned_by_caller=version is not None,
+                partition_filters=partition_filters,
             )
             return _read_datasource_v2(
                 datasource_v2,
@@ -7153,17 +7134,6 @@ def read_delta(
                 version=checked_table.version(),
                 storage_options=storage_options,
             )
-        )
-
-    elif (
-        ctx.use_datasource_v2
-        and ctx._use_delta_datasource_v2
-        and partition_filters is not None
-    ):
-        logger.info(
-            "Reading Delta table %r with the V1 reader: the DataSourceV2 reader "
-            "doesn't apply `partition_filters` yet.",
-            path,
         )
 
     if dt is None:

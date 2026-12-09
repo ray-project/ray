@@ -38,12 +38,15 @@ _RAY_FILTER = (col("part") == "a") & (col("id") > 12)
 
 
 @pytest.fixture
-def glue_s3_table(aws_credentials, s3_server, s3_fs, s3_path):
+def glue_s3_table(aws_credentials, s3_server, s3_fs, s3_path, restore_data_context):
     """A table in a Glue catalog on S3, written as three appends.
 
     Yields ``(catalog_kwargs, table)``. The table is partitioned by ``part``,
     so each append writes two files.
     """
+    # Reads through the V2 reader. Deleted in Iceberg DSv2 [15/15], which makes
+    # V2 the default.
+    restore_data_context._use_iceberg_datasource_v2 = True
     catalog_kwargs = {
         "name": "glue_e2e",
         "type": "glue",
