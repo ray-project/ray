@@ -69,9 +69,10 @@ class TickCapacitySnapshot:
     # the coordinator shrank our slice, or a node is draining. scale_where
     # sheds exactly enough actors to erase it.
     nodes_to_reclaim: Dict[NodeIdStr, ExecutionResources] = field(default_factory=dict)
-    # How many constrained ops can use each node (lower = less contended).
+    # How contended each node is (lower = less contended): the sum, over the
+    # constrained ops that can use it, of 1 / (number of nodes the op can use).
     # Drives grant order and the placement tie-break.
-    constrained_op_count_by_node: Dict[NodeIdStr, int] = field(default_factory=dict)
+    constrained_op_count_by_node: Dict[NodeIdStr, float] = field(default_factory=dict)
     # Static-PG ops size against their PG's bundles, not the free map: each
     # bundle is a slot an actor must fit inside, like a node. Free = bundle
     # shape minus the PG ops' held actors (see
@@ -84,6 +85,12 @@ class TickCapacitySnapshot:
     # bundles in the view yet): no bundles to inspect, so just how many more
     # actors their pool's max size allows.
     unknown_pg_headroom_by_op: Dict["ExperimentalActorPoolMapOperator", int] = field(
+        default_factory=dict
+    )
+    # Actors held out of ``free_by_node`` this tick for each op still waiting
+    # on its first input (see ``SizingTicker``): what it grows to once
+    # released.
+    held_actors_by_op: Dict["ExperimentalActorPoolMapOperator", int] = field(
         default_factory=dict
     )
 
