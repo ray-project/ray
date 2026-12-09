@@ -1625,19 +1625,17 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         ``count_withheld=False`` they are left out: the budget the actor would
         have once its plans release them."""
         actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
-        withheld_bytes, withheld_blocks = (
-            (0, 0)
-            if count_withheld
-            else (
-                actor_object_store.num_withheld_output_bytes,
-                actor_object_store.num_withheld_output_blocks,
-            )
-        )
+        pulled_bytes = actor_object_store.num_pulled_output_bytes
+        pulled_blocks = actor_object_store.num_pulled_output_blocks
+        if not count_withheld:
+            # Withheld outputs are part of the pulled counts; take them out.
+            pulled_bytes -= actor_object_store.num_withheld_output_bytes
+            pulled_blocks -= actor_object_store.num_withheld_output_blocks
         max_output_bytes_per_actor = self.max_output_bytes_for_actor(actor_id=actor_id)
         max_bytes_to_read = max(
             0.0,
             max_output_bytes_per_actor
-            - (actor_object_store.num_pulled_output_bytes - withheld_bytes)
+            - pulled_bytes
             - actor_object_store.num_prebuffered_output_bytes,
         )
 
@@ -1647,7 +1645,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         max_blocks_to_read = max(
             0.0,
             max_outputs_per_actor
-            - (actor_object_store.num_pulled_output_blocks - withheld_blocks)
+            - pulled_blocks
             - actor_object_store.num_prebuffered_output_blocks,
         )
         return TaskPullRequest(
