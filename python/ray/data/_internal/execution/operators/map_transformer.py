@@ -19,12 +19,16 @@ from typing import (
 
 from ray._common.utils import env_integer
 from ray.data._internal.block_batching.block_batching import batch_blocks
-from ray.data._internal.execution.interfaces.task_context import TaskContext
+from ray.data._internal.execution.interfaces.task_context import (
+    RerunPolicy,
+    TaskContext,
+)
 from ray.data._internal.output_buffer import BlockOutputBuffer, OutputBlockSizeOption
 from ray.data.block import (
     BatchFormat,
     Block,
     BlockAccessor,
+    BlockStatsOverride,
     CustomOpStats,
     DataBatch,
 )
@@ -47,26 +51,52 @@ class CustomOpStatsReporter:
     reporter. Fused transforms each contribute one entry, so the reporter holds a
     list. ``_map_task`` reads :meth:`get_stats` after each output block and stamps
     the list onto the block metadata as part of ``TaskExecWorkerStats``
+
+    A :class:`BlockStatsOverride` is per block instead: it describes the next
+    block the task yields, so the reporter holds it in a one-shot slot that
+    ``_map_task`` empties (:meth:`pop_block_stats_override`) as each block
+    leaves the transform chain, and stamps it on that block's metadata only. ``MapTransformer``
+    lets only the last transform of the task, with block shaping disabled,
+    report one (see ``_reject_block_stats_override``).
     """
 
     def __init__(self) -> None:
         self._stats: List[CustomOpStats] = []
+        self._pending_block_stats_override: Optional[BlockStatsOverride] = None
 
     def report(self, stats: CustomOpStats) -> None:
-        """Append a producing transform's per-task CustomOpStats."""
-        self._stats.append(stats)
+        """Record a producing transform's stats: a ``BlockStatsOverride``
+        applies to the next block the task yields, anything else to the task."""
+        if not isinstance(stats, BlockStatsOverride):
+            self._stats.append(stats)
+            return
+        if self._pending_block_stats_override is not None:
+            raise RuntimeError(
+                "A BlockStatsOverride was reported twice before a block was "
+                "yielded. Report it immediately before yielding the block it "
+                "describes, from the last transform of the task."
+            )
+        self._pending_block_stats_override = stats
 
     def get_stats(self) -> List[CustomOpStats]:
-        """Return all reported CustomOpStats (empty if none were reported)."""
+        """Return all reported per-task CustomOpStats (empty if none were
+        reported)."""
         return self._stats
+
+    def pop_block_stats_override(self) -> Optional[BlockStatsOverride]:
+        """Take the override reported for the block just yielded, if any."""
+        override = self._pending_block_stats_override
+        self._pending_block_stats_override = None
+        return override
 
     def clear(self) -> None:
         """Drop any reported stats (called before each task attempt)."""
         self._stats = []
+        self._pending_block_stats_override = None
 
 
 # Narrow callback handed to producing transforms to report per-task
-# :class:`CustomOpStats`.
+# :class:`CustomOpStats`, or a per-block :class:`BlockStatsOverride`.
 CustomOpStatsReportFn = Callable[[CustomOpStats], None]
 
 
@@ -74,10 +104,30 @@ def _noop_report_custom_op_stats(stats: CustomOpStats) -> None:
     """Stateless default report callback for callers that don't collect stats."""
 
 
+def _reject_block_stats_override(
+    report_custom_op_stats: CustomOpStatsReportFn, transform_fn: "MapTransformFn"
+) -> CustomOpStatsReportFn:
+    """Wrap ``report_custom_op_stats`` for a transform that may not report a
+    ``BlockStatsOverride``: it isn't the last transform of the task, or it
+    reshapes its output. Per-task stats pass through unchanged."""
+
+    def report(stats: CustomOpStats) -> None:
+        if isinstance(stats, BlockStatsOverride):
+            raise RuntimeError(
+                f"{transform_fn!r} reported a BlockStatsOverride, but only the "
+                "last transform of a task with block shaping disabled may: any "
+                "other transform's blocks can be split or merged before they "
+                "leave the task, which would put the override on another block."
+            )
+        report_custom_op_stats(stats)
+
+    return report
+
+
 IN = TypeVar("IN")
 OUT = TypeVar("OUT")
 # A transform callable accepts either ``(data, ctx)`` or, when it reports
-# per-task CustomOpStats, ``(data, ctx, report_custom_op_stats)``.
+# CustomOpStats, ``(data, ctx, report_custom_op_stats)``.
 MapTransformCallable = Union[
     Callable[[Iterable[IN], TaskContext], Iterable[OUT]],
     Callable[[Iterable[IN], TaskContext, CustomOpStatsReportFn], Iterable[OUT]],
@@ -113,7 +163,8 @@ class MapTransformFn(ABC):
             output_block_size_option: (Optional) Output block size configuration.
             should_report_custom_op_stats: If ``True``, the wrapped callable accepts a
                 third ``report_custom_op_stats`` callback argument and may report
-                per-task :class:`CustomOpStats` to the driver. Defaults to
+                per-task :class:`CustomOpStats`, or a per-block
+                :class:`BlockStatsOverride`, to the driver. Defaults to
                 ``False``, in which case the callable is invoked with
                 ``(data, ctx)`` only.
         """
@@ -209,6 +260,13 @@ class MapTransformFn(ABC):
     @property
     def output_block_size_option(self):
         return self._output_block_size_option
+
+    @property
+    def passes_blocks_through(self) -> bool:
+        """Whether every block this transform's function yields leaves the
+        transform as is, neither split nor merged. Only such a transform, and
+        only as the last of its task, may report a ``BlockStatsOverride``."""
+        return False
 
     def override_target_max_block_size(self, target_max_block_size: Optional[int]):
         if self._output_block_size_option is not None and (
@@ -573,8 +631,15 @@ class MapTransformer:
         rewrite of the list rather than a second code path.
         """
         steps: List[Step] = []
+        last_stage_idx = len(self._transform_fns) - 1
         for stage_idx, transform_fn in enumerate(self._transform_fns):
-            stage_steps = transform_fn.steps(ctx, report_custom_op_stats, stage_idx)
+            # A BlockStatsOverride is matched to the next block leaving the
+            # chain, which is the block it describes only if no step after the
+            # reporting function splits or merges blocks.
+            report = report_custom_op_stats
+            if not (stage_idx == last_stage_idx and transform_fn.passes_blocks_through):
+                report = _reject_block_stats_override(report, transform_fn)
+            stage_steps = transform_fn.steps(ctx, report, stage_idx)
             if not decomposed:
                 stage_steps = [_coalesce_stage(stage_steps, transform_fn)]
             steps.extend(stage_steps)
@@ -763,6 +828,13 @@ class BatchMapTransformFn(MapTransformFn):
         self._target_batch_size_bytes = target_batch_size_bytes
 
     def _pre_process(self, blocks: Iterable[Block]) -> Iterable[MapTransformFnData]:
+        # An upstream stage of a fused task may raise an error the task skips.
+        # The batcher then sees the end of its input, so the rows it holds come
+        # out as a short batch before the error is raised.
+        input_blocks = _InputEndingAtSkippedError(blocks)
+        return _ErrorRaisedAtEnd(self._batches(input_blocks), input_blocks)
+
+    def _batches(self, blocks: Iterable[Block]) -> Iterable[MapTransformFnData]:
         # TODO make batch-udf zero-copy by default
         if self._batch_size == "auto":
             batch_size, blocks = _compute_auto_batch_size(
@@ -770,7 +842,7 @@ class BatchMapTransformFn(MapTransformFn):
             )
         else:
             batch_size = self._batch_size
-        ensure_copy = not self._zero_copy_batch and batch_size is not None
+        ensure_copy = not self._zero_copy_batch
         return batch_blocks(
             blocks=iter(blocks),
             stats=None,
@@ -807,7 +879,8 @@ class BlockMapTransformFn(MapTransformFn):
             output_block_size_option: (Optional) Configure output block sizing.
             should_report_custom_op_stats: If ``True``, ``block_fn`` accepts a third
                 ``report_custom_op_stats`` callback argument and may report
-                per-task :class:`CustomOpStats` to the driver.
+                per-task :class:`CustomOpStats`, or a per-block
+                :class:`BlockStatsOverride`, to the driver.
         """
 
         super().__init__(
@@ -827,6 +900,10 @@ class BlockMapTransformFn(MapTransformFn):
 
         return self._shape_blocks(results)
 
+    @property
+    def passes_blocks_through(self) -> bool:
+        return self._disable_block_shaping
+
     def __repr__(self) -> str:
         return f"BlockMapTransformFn({self._fn=}, {self._output_block_size_option=})"
 
@@ -836,6 +913,10 @@ class _BlockShapingIterator(Iterator[Block]):
 
     Unlike a generator, local variables in __next__ go out of scope when the method
     returns, avoiding holding references to yielded values.
+
+    When the results raise an error the job skips, the rows already buffered
+    come out as a last block before the error, so the skipped task keeps the
+    output it produced (see ``_should_emit_buffered_rows``).
     """
 
     def __init__(
@@ -847,6 +928,8 @@ class _BlockShapingIterator(Iterator[Block]):
         self._results_iter = iter(results)
         self._buffer = BlockOutputBuffer(output_block_size_option)
         self._finalized = False
+        # The error the results raised, held until the buffered rows are out.
+        self._error: Optional[Exception] = None
 
         if input_type == MapTransformFnDataType.Block:
             self._append_buffer = self._buffer.add_block
@@ -867,6 +950,9 @@ class _BlockShapingIterator(Iterator[Block]):
 
             # If finalized, no more data
             elif self._finalized:
+                if self._error is not None:
+                    error, self._error = self._error, None
+                    raise error
                 raise StopIteration
 
             try:
@@ -876,6 +962,79 @@ class _BlockShapingIterator(Iterator[Block]):
             except StopIteration:
                 self._buffer.finalize()
                 self._finalized = True
+            except Exception as e:
+                if not self._buffer.has_buffered_rows():
+                    raise
+                if not _should_emit_buffered_rows(e):
+                    raise
+                self._error = e
+                self._buffer.finalize()
+                self._finalized = True
+
+
+def _should_emit_buffered_rows(error: Exception) -> bool:
+    """Whether a map task that raised ``error`` first emits its buffered rows.
+
+    Only when the job skips the error (``DataContext.max_errored_blocks`` is not
+    0) and the task does not run again. A rerun produces its blocks from the
+    start and skips as many as were already emitted, so a last block cut short
+    at the error would hide rows of the rerun's block in its place. The task's
+    ``RerunPolicy`` says when it runs again.
+    """
+    from ray.data.context import DataContext
+
+    if DataContext.get_current().max_errored_blocks == 0:
+        return False
+    task_context = TaskContext.get_current()
+    policy = task_context.rerun_policy if task_context else RerunPolicy()
+    return not policy.may_rerun(error)
+
+
+class _InputEndingAtSkippedError(Iterator[Any]):
+    """Input that ends where an upstream stage raises an error the task skips.
+
+    The error is held, so a stage that buffers this input, such as a batcher,
+    hands on the rows it holds as at the end of its input.
+    ``_ErrorRaisedAtEnd`` then raises the held error.
+    """
+
+    def __init__(self, items: Iterable[Any]):
+        self._items = iter(items)
+        self.error: Optional[Exception] = None
+
+    def __iter__(self) -> "_InputEndingAtSkippedError":
+        return self
+
+    def __next__(self) -> Any:
+        try:
+            return next(self._items)
+        except StopIteration:
+            raise
+        except Exception as e:
+            if not _should_emit_buffered_rows(e):
+                raise
+            self.error = e
+        raise StopIteration
+
+
+class _ErrorRaisedAtEnd(Iterator[Any]):
+    """Passes ``items`` through, then raises the error ``source`` held, if any."""
+
+    def __init__(self, items: Iterable[Any], source: _InputEndingAtSkippedError):
+        self._items = iter(items)
+        self._source = source
+
+    def __iter__(self) -> "_ErrorRaisedAtEnd":
+        return self
+
+    def __next__(self) -> Any:
+        try:
+            return next(self._items)
+        except StopIteration:
+            if self._source.error is None:
+                raise
+        error, self._source.error = self._source.error, None
+        raise error
 
 
 class _RowBasedIterator(Iterator[Row]):
