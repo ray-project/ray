@@ -1287,11 +1287,40 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)
         kept = self._kept_input_refs.pop(task_index, ())
+        still_needed = self._input_refs_still_needed()
         for entry in inputs.blocks:
-            if _ref_hex(entry.ref) in kept:
+            ref_key = _ref_hex(entry.ref)
+            if ref_key in kept:
                 # Reused by the task's reconstruction, which releases it.
                 continue
+            if ref_key in still_needed:
+                # Another reader still needs it, and releases it when done.
+                continue
             self.resource_bank.on_block_consumed(input_ref=entry.ref)
+
+    def _input_refs_still_needed(self) -> Set[str]:
+        """Ref hexes of input blocks that something besides a finished task
+        still needs: a plan that still withholds them in a producer, or the
+        input of a queued reconstruction task of this operator.
+
+        Plans that become ready at different times can release the same
+        blocks, so a re-run can share inputs with a re-run of the same task
+        that is still queued or still owed. Its finished task must not stop
+        their charge while those wait. This covers blocks the producer is
+        charged for until the task finishes (cross-node inputs); a same-node
+        input's charge ends when the task starts.
+        """
+        needed: Set[str] = set()
+        for queued in self._queued_input_block_ids.values():
+            needed.update(queued)
+        for producer in self.input_dependencies:
+            if isinstance(producer, LineageReconstructionMixin):
+                needed.update(
+                    _ref_hex(ref)
+                    for held in producer._iter_reconstruction_outputs()
+                    for ref in held.block_refs
+                )
+        return needed
 
     @override
     def running_task_input(self, task_index: int) -> Optional[RefBundle]:

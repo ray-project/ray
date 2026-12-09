@@ -34,6 +34,9 @@ def _op(bank: Any) -> Any:
     op._task_ray_id = {}
     op._kept_input_refs = {}
     op._withheld_producer = {}
+    op._queued_input_block_ids = {}
+    op._reconstruction_outputs = {}
+    op._input_dependencies = []
     return op
 
 
@@ -141,6 +144,32 @@ def test_aborted_task_leaves_kept_inputs_charged():
         released.bundle.blocks[0].ref
     ]
     assert consumer._kept_input_refs == {}
+
+
+def test_finished_task_leaves_inputs_another_reader_needs_charged():
+    """Plans that became ready at different times can release the same blocks
+    to two re-runs of one task. When the first finishes, the blocks a queued
+    re-run's input holds, or a plan still withholds, stay charged."""
+    bank = MagicMock()
+    producer, consumer = _op(bank), _op(bank)
+    consumer._input_dependencies = [producer]
+    queued, withheld, released = _survivor(0), _survivor(1), _survivor(2)
+    consumer._queued_input_block_ids["child:0"] = frozenset(
+        {cast(Any, queued.bundle.blocks[0].ref).hex()}
+    )
+    producer._reconstruction_outputs["plan_b"] = {withheld.dependency: withheld.bundle}
+    inputs = RefBundle(
+        blocks=queued.bundle.blocks + withheld.bundle.blocks + released.bundle.blocks,
+        schema=None,
+        owns_blocks=True,
+    )
+    consumer._task_ray_id[7] = "task-7"
+
+    consumer._on_task_done(inputs, 7, None, actor_to_return=MagicMock())
+
+    assert [c.kwargs["input_ref"] for c in bank.on_block_consumed.call_args_list] == [
+        released.bundle.blocks[0].ref
+    ]
 
 
 def test_withheld_reused_inputs_are_marked_in_the_bank():
