@@ -2779,29 +2779,36 @@ class Dataset:
         self,
         n: int,
         *,
+        consumers_per_split: int = 1,
         equal: bool = False,
         locality_hints: Optional[List["NodeIdStr"]] = None,
     ) -> List[DataIterator]:
-        """Returns ``n`` :class:`DataIterators <ray.data.DataIterator>` that can
-        be used to read disjoint subsets of the dataset in parallel.
+        """Stream ``n`` disjoint splits to one or more consumers per split.
 
         This method is the recommended way to consume :class:`Datasets <Dataset>` for
         distributed training.
 
         Streaming split works by delegating the execution of this :class:`Dataset` to a
         coordinator actor. The coordinator pulls block references from the executed
-        stream, and divides those blocks among ``n`` output iterators. Iterators pull
+        stream, and divides those blocks among ``n`` logical splits. Iterators pull
         blocks from the coordinator actor to return to their caller on ``next``.
 
-        The returned iterators are also repeatable; each iteration will trigger a
-        new execution of the Dataset. There is an implicit barrier at the start of
-        each iteration, which means that `next` must be called on all iterators before
-        the iteration starts.
+        Each epoch starts a new shared execution when all iterators begin
+        reading. After all consumers finish an epoch, you can pass the same
+        iterators to another group of the same size to read from the beginning.
 
         .. warning::
 
             Because iterators are pulling blocks from the same :class:`Dataset`
             execution, if one iterator falls behind, other iterators may be stalled.
+            A worker that permanently stops reading can stall the remaining readers.
+            With replicated splits, filling a batch on one logical split can require
+            buffering blocks for another beyond the object-store budget. Sustained
+            differences in rows consumed per step can stall a training barrier.
+            With ``equal=True``, the splitter can also buffer input while waiting
+            for enough rows to balance the splits. If an iterator materializes
+            its split, this can include a long run of empty blocks whose
+            destination depends on later rows.
 
         Examples:
 
@@ -2835,19 +2842,28 @@ class Dataset:
             >>> ray.get(train.remote(it1))  # doctest: +SKIP
 
         Args:
-            n: Number of output iterators to return.
+            n: Number of disjoint data splits.
+            consumers_per_split: Number of independent iterators receiving the same
+                blocks from each split. Must be a positive integer, including
+                NumPy integer scalars. Assign each iterator to one consumer per epoch.
+                Replicas preserve batch order after parallel formatting. Use matching
+                batch and local shuffle settings, including the shuffle seed, for
+                matching batches. Restart the group with a fresh split if a reader
+                is lost. Values greater than one are experimental and require the
+                default Ray Data execution backend.
             equal: If ``True``, each output iterator sees an exactly equal number
                 of rows, dropping data if necessary. If ``False``, some iterators may
                 see slightly more or less rows than others, but no data is dropped.
-            locality_hints: Specify the node ids corresponding to each iterator
-                location. Dataset will try to minimize data movement based on the
-                iterator output locations. This list must have length ``n``. You can
+            locality_hints: Specify one preferred node id per logical split. Dataset
+                will try to minimize data movement based on those locations.
+                This list must have length ``n``. You can
                 get the current node id of a task or actor by calling
                 ``ray.get_runtime_context().get_node_id()``.
 
         Returns:
-            The output iterator splits. These iterators are Ray-serializable and can
-            be freely passed to any Ray task or actor.
+            A flat list of ``n * consumers_per_split`` Ray-serializable iterators.
+            Iterator ``split_id * consumers_per_split + consumer_id`` reads
+            logical split ``split_id`` and can be passed to a Ray task or actor.
 
         .. seealso::
 
@@ -2856,9 +2872,15 @@ class Dataset:
                 materializes the dataset in memory.
         """
         split_dataset = create_streaming_split_dataset(
-            self, n, equal=equal, locality_hints=locality_hints
+            self,
+            n,
+            equal=equal,
+            locality_hints=locality_hints,
+            consumers_per_split=consumers_per_split,
         )
-        return StreamSplitDataIterator.create(split_dataset, n, locality_hints)
+        return StreamSplitDataIterator.create(
+            split_dataset, n, locality_hints, consumers_per_split=consumers_per_split
+        )
 
     @ConsumptionAPI
     @PublicAPI(api_group=SMJ_API_GROUP)

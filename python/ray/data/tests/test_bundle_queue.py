@@ -1,3 +1,4 @@
+import weakref
 from typing import Any
 
 import pyarrow as pa
@@ -132,9 +133,16 @@ def test_add_and_remove_duplicates():
 
 def test_clear():
     queue = create_bundle_queue()
-    queue.add(_create_bundle("test1"))
-    queue.add(_create_bundle("test11"))
+    queue.add(_create_bundle("test0"))
+    bundle = _create_bundle("test1")
+    ref = weakref.ref(bundle)
+    queue.add(bundle)
+    del bundle
+    iterator = iter(queue)
+    next(iterator)
     queue.clear()
+    assert ref() is None
+    assert list(iterator) == []
     assert len(queue) == 0
     assert queue.estimate_size_bytes() == 0
     assert queue.num_blocks() == 0
