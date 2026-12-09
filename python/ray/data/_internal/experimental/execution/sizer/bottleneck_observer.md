@@ -139,20 +139,20 @@ and `shares()` gives:
 
 | `EdgeShareBreakdown` field | Math |
 |---|---|
-| `producer_blocked` | `Σ blocked_s / Σ slot_s` |
-| `producer_self_limited` | `Σ self_limited_s / Σ slot_s` |
+| `producer_obp_consumer_full` | `Σ blocked_s / Σ slot_s` |
+| `producer_obp_consumer_idle` | `Σ self_limited_s / Σ slot_s` |
 
 Both are fractions of the producer's slot time. Their sum is the producer's
 output-backpressured fraction over the edge's own samples, close to but not
 always equal to `OpShareBreakdown.obp`: the edge window starts once the
 consumer is active, and its `slot_s` has no unstaffed credit. Without a full window of edge
 samples, `get_edge_share_breakdown_or_default` falls back to
-`producer_blocked = obp` (the producer's) and `producer_self_limited = 0`.
+`producer_obp_consumer_full = obp` (the producer's) and `producer_obp_consumer_idle = 0`.
 
 `classify_edge_direction` then points the edge's arrow:
 
 ```
-diff = producer_blocked - (consumer_starved + producer_self_limited)
+diff = producer_obp_consumer_full - (consumer_starved + producer_obp_consumer_idle)
 diff >  margin  ->  downstream (the consumer limits the edge)
 diff < -margin  ->  upstream   (the producer limits the edge)
 otherwise       ->  tie

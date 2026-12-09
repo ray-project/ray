@@ -13,7 +13,7 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
     Arrow,
     BottleneckObserver,
     Edge,
-    EdgeShareBreakdown,
+    EdgeOBPShareBreakdown,
     OpShareBreakdown,
     OpShareWindow,
     Snapshot,
@@ -54,8 +54,8 @@ def _chain(*ops: str) -> Tuple[Adjacency[str], Adjacency[str]]:
 def test_classify_edge_direction(blocked, self_limited, consumer_starved, expected):
     assert (
         classify_edge_direction(
-            producer_blocked=blocked,
-            producer_self_limited=self_limited,
+            producer_obp_consumer_full=blocked,
+            producer_obp_consumer_idle=self_limited,
             consumer_starved=consumer_starved,
             margin=ARROW_MARGIN,
         )
@@ -359,8 +359,8 @@ def test_format_snapshot():
             Edge(
                 producer="P",
                 consumer="C",
-                shares=EdgeShareBreakdown(
-                    producer_blocked=1.0, producer_self_limited=0.0
+                shares=EdgeOBPShareBreakdown(
+                    producer_obp_consumer_full=1.0, producer_obp_consumer_idle=0.0
                 ),
                 consumer_starved=0.0,
                 arrow=Arrow.DOWNSTREAM,
@@ -384,13 +384,17 @@ def test_format_snapshot():
     [
         pytest.param(
             2,
-            EdgeShareBreakdown(producer_blocked=1.0, producer_self_limited=0.0),
+            EdgeOBPShareBreakdown(
+                producer_obp_consumer_full=1.0, producer_obp_consumer_idle=0.0
+            ),
             "C",
             id="consumer-saturated",
         ),
         pytest.param(
             1,
-            EdgeShareBreakdown(producer_blocked=0.0, producer_self_limited=1.0),
+            EdgeOBPShareBreakdown(
+                producer_obp_consumer_full=0.0, producer_obp_consumer_idle=1.0
+            ),
             "P",
             id="consumer-has-an-idle-slot",
         ),
@@ -478,8 +482,9 @@ def test_why_should_not_upscale_blocker(named, self_limited, op, expected):
     edge = Edge(
         producer="R",
         consumer="C",
-        shares=EdgeShareBreakdown(
-            producer_blocked=1.0 - self_limited, producer_self_limited=self_limited
+        shares=EdgeOBPShareBreakdown(
+            producer_obp_consumer_full=1.0 - self_limited,
+            producer_obp_consumer_idle=self_limited,
         ),
         consumer_starved=0.0,
         arrow=Arrow.DOWNSTREAM,

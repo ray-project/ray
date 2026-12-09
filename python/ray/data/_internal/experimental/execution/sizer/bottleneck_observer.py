@@ -98,16 +98,16 @@ class Arrow(enum.Enum):
 
 
 @dataclass(frozen=True)
-class EdgeShareBreakdown:
+class EdgeOBPShareBreakdown:
     """One edge's joint shares over the window, as fractions of the
     producer's slot time: its output-backpressured time, split by what the
     consumer was doing at that moment."""
 
     # The consumer had no idle slot: it is what holds the producer back.
-    producer_blocked: float
+    producer_obp_consumer_full: float
     # The consumer had an idle slot: the producer's own output budget (blocks
     # still in flight, counted against it until consumed) held it back.
-    producer_self_limited: float
+    producer_obp_consumer_idle: float
 
 
 # Each op's nearest actor-pool neighbours on one side (``prev_ops`` or
@@ -116,7 +116,7 @@ Adjacency = Dict[K, Tuple[K, ...]]
 OpShares = Dict[K, OpShareBreakdown]
 # (producer, consumer)
 EdgeKey = Tuple[K, K]
-EdgeSharesByEdge = Dict[EdgeKey[K], EdgeShareBreakdown]
+EdgeSharesByEdge = Dict[EdgeKey[K], EdgeOBPShareBreakdown]
 
 
 @dataclass(frozen=True)
@@ -124,7 +124,7 @@ class Edge(Generic[K]):
     producer: K
     consumer: K
     # The edge's joint shares, as fractions of the producer's slot time.
-    shares: EdgeShareBreakdown
+    shares: EdgeOBPShareBreakdown
     consumer_starved: float
     arrow: Arrow
 
@@ -136,7 +136,7 @@ class Snapshot(Generic[K]):
     # Bottlenecks, most severe first, with their severity.
     bottlenecks: Tuple[Tuple[K, float], ...]
     # Joint shares per (producer, consumer); an edge missing here falls back
-    # to the producer's whole output backpressure as ``producer_blocked``.
+    # to the producer's whole output backpressure as ``producer_obp_consumer_full``.
     edge_shares: EdgeSharesByEdge[K] = field(default_factory=dict)
 
 
@@ -145,8 +145,8 @@ class Snapshot(Generic[K]):
 
 def classify_edge_direction(
     *,
-    producer_blocked: float,
-    producer_self_limited: float,
+    producer_obp_consumer_full: float,
+    producer_obp_consumer_idle: float,
     consumer_starved: float,
     margin: float,
 ) -> Arrow:
@@ -157,7 +157,7 @@ def classify_edge_direction(
     or the producer is held back by its own budget while the consumer has
     room, more than the producer is blocked.
     """
-    diff = producer_blocked - (consumer_starved + producer_self_limited)
+    diff = producer_obp_consumer_full - (consumer_starved + producer_obp_consumer_idle)
     if diff > margin:
         return Arrow.DOWNSTREAM
     if diff < -margin:
@@ -171,15 +171,15 @@ def get_edge_share_breakdown_or_default(
     consumer: K,
     shares: OpShares[K],
     edge_shares: Optional[EdgeSharesByEdge[K]],
-) -> EdgeShareBreakdown:
+) -> EdgeOBPShareBreakdown:
     """The edge's joint shares, or, without them, all of the producer's
     output backpressure counted as blocked by the consumer."""
     joint = (edge_shares or {}).get((producer, consumer))
     if joint is not None:
         return joint
-    return EdgeShareBreakdown(
-        producer_blocked=shares[producer].obp,
-        producer_self_limited=0.0,
+    return EdgeOBPShareBreakdown(
+        producer_obp_consumer_full=shares[producer].obp,
+        producer_obp_consumer_idle=0.0,
     )
 
 
@@ -195,15 +195,15 @@ def blocked_share(
     # 1. If no consumers, then just measure the raw OBP
     if not consumers:
         return shares[op].obp
-    # 2. Otherwise, get the more accurate producer_blocked. Note
-    # that OBP = producer_blocked + self-limited.
+    # 2. Otherwise, get the more accurate producer_obp_consumer_full. Note
+    # that OBP = producer_obp_consumer_full + self-limited.
     return max(
         get_edge_share_breakdown_or_default(
             producer=op,
             consumer=c,
             shares=shares,
             edge_shares=edge_shares,
-        ).producer_blocked
+        ).producer_obp_consumer_full
         for c in consumers
     )
 
@@ -237,8 +237,8 @@ def build_edges(
                     shares=joint,
                     consumer_starved=c_starved,
                     arrow=classify_edge_direction(
-                        producer_blocked=joint.producer_blocked,
-                        producer_self_limited=joint.producer_self_limited,
+                        producer_obp_consumer_full=joint.producer_obp_consumer_full,
+                        producer_obp_consumer_idle=joint.producer_obp_consumer_idle,
                         consumer_starved=c_starved,
                         margin=margin,
                     ),
@@ -296,7 +296,7 @@ def severity(
     waiting_on = sum(
         get_edge_share_breakdown_or_default(
             producer=p, consumer=op, shares=shares, edge_shares=edge_shares
-        ).producer_blocked
+        ).producer_obp_consumer_full
         for p in prev_ops[op]
         if p in shares
     )
@@ -392,7 +392,7 @@ def why_should_not_upscale_blocker(
         ):
             return "a more severe bottleneck is upstream"
     for edge in snapshot.edges:
-        self_limited = edge.shares.producer_self_limited
+        self_limited = edge.shares.producer_obp_consumer_idle
         if edge.consumer is op and self_limited >= margin:
             return f"input self-limited ({self_limited:.2f})"
     return None
@@ -507,7 +507,7 @@ class OpShareWindow:
 class EdgeShareWindow:
     """One edge's producer slot time over the last ``window_s`` seconds,
     with the parts output-backpressured while the consumer was saturated
-    (``producer_blocked``) or had an idle slot (``producer_self_limited``)."""
+    (``producer_obp_consumer_full``) or had an idle slot (``producer_obp_consumer_idle``)."""
 
     def __init__(self, window_s: float):
         assert window_s > 0
@@ -549,7 +549,7 @@ class EdgeShareWindow:
         while self._samples and self._span_s - self._samples[0].dt >= self.window_s:
             self._span_s -= self._samples.popleft().dt
 
-    def shares(self) -> Optional[EdgeShareBreakdown]:
+    def shares(self) -> Optional[EdgeOBPShareBreakdown]:
         """None until a full window has been seen, or if the producer had no
         slot time in it."""
         if self._span_s < self.window_s:
@@ -557,9 +557,12 @@ class EdgeShareWindow:
         slot_s = sum(sample.slot_s for sample in self._samples)
         if slot_s <= 0:
             return None
-        return EdgeShareBreakdown(
-            producer_blocked=sum(sample.blocked_s for sample in self._samples) / slot_s,
-            producer_self_limited=sum(sample.self_limited_s for sample in self._samples)
+        return EdgeOBPShareBreakdown(
+            producer_obp_consumer_full=sum(sample.blocked_s for sample in self._samples)
+            / slot_s,
+            producer_obp_consumer_idle=sum(
+                sample.self_limited_s for sample in self._samples
+            )
             / slot_s,
         )
 
@@ -760,8 +763,8 @@ def format_snapshot(
     )
     edges = ", ".join(
         f"{name(e.producer)}->{name(e.consumer)} "
-        f"blocked={e.shares.producer_blocked:.2f}"
-        f"/self={e.shares.producer_self_limited:.2f}"
+        f"blocked={e.shares.producer_obp_consumer_full:.2f}"
+        f"/self={e.shares.producer_obp_consumer_idle:.2f}"
         f"/starved={e.consumer_starved:.2f} [{e.arrow.value}]"
         for e in snapshot.edges
     )
