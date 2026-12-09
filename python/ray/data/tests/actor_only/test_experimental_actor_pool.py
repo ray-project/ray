@@ -577,23 +577,29 @@ class TestExperimentalActorPool(unittest.TestCase):
         # Both actors at the cap.
         assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
-    def test_output_backpressured_actor_capped_at_concurrency(self):
-        """An actor whose output budget is used up takes at most
-        ``max_actor_concurrency`` tasks. Once its budget frees, it takes
-        tasks up to ``max_tasks_in_flight`` again."""
+    def test_output_backpressured_actor_takes_no_tasks(self):
+        """An actor whose output budget is used up takes no tasks, free slots
+        or not. A change to its budget re-syncs it at once, without waiting
+        for the next ``refresh_actor_state``."""
         pool = self._create_pool(max_tasks_in_flight=2)
         actor = self._add_ready_actor(pool)
+        actor_id = pool.get_actor_logical_id(actor)
         backpressured = {"value": True}
-        pool.set_output_backpressured_probe(lambda _actor_id: backpressured["value"])
-        pool.refresh_actor_state()
+        with mock.patch.object(
+            pool, "is_output_backpressured", lambda _id: backpressured["value"]
+        ):
+            pool.refresh_actor_state()
+            assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
-        assert self._select_and_submit(pool, _make_bundle(1000)) == actor
-        pool.refresh_actor_state()
-        assert pool.select_actors(bundle=_make_bundle(1000)) is None
+            # Its output is consumed: budget freed.
+            backpressured["value"] = False
+            pool.on_output_budget_changed(actor_id)
+            assert self._select_and_submit(pool, _make_bundle(1000)) == actor
 
-        backpressured["value"] = False
-        pool.refresh_actor_state()
-        assert pool.select_actors(bundle=_make_bundle(1000)) == actor
+            # Its output is pulled: budget used up again.
+            backpressured["value"] = True
+            pool.on_output_budget_changed(actor_id)
+            assert pool.select_actors(bundle=_make_bundle(1000)) is None
 
     # ---- scheduling priority tests ----
 

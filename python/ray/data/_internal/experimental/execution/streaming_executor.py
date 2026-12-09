@@ -291,10 +291,18 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
 
     def _launch_tasks(self) -> int:
         """Launch on every actor-pool operator until each declines. Returns
-        the number of tasks launched."""
+        the number of tasks launched.
+
+        Operators go in reverse topological order, consumers before their
+        producers. A consumer's tasks consume its producers' outputs, and
+        draining those reports after each operator frees the producers' output
+        budget before they launch, so a producer actor that was
+        output-backpressured can take a task in the same step.
+        """
         assert self._topology is not None
+        assert self._resource_bank is not None
         num_launched = 0
-        for op in self._topology:
+        for op in reversed(self._topology):
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue
             while op.can_submit_task():
@@ -315,6 +323,7 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
                 op.has_queued_bundle() and op.actor_pool.num_serving_actors() > 0,
                 "ActorAdmission",
             )
+            self._resource_bank.drain_consumed_blocks()
 
         return num_launched
 

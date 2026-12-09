@@ -78,6 +78,9 @@ from ray.data._internal.execution.interfaces import (
 )
 from ray.data._internal.execution.interfaces.common import ActorId, ActorStatus
 from ray.data._internal.execution.interfaces.execution_options import safe_or
+from ray.data._internal.execution.interfaces.physical_operator import (
+    TaskPullRequest,
+)
 from ray.data._internal.execution.resource_bank import (
     ResourceBankBase,
     is_cross_node_transfer,
@@ -223,10 +226,6 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # ``num_*_actors()`` views cannot drift from ``_running_actors``.
         self._status_counts: Counter[ActorStatus] = Counter()
         self._total_num_tasks_in_flight: int = 0
-        # Whether an actor's output pull budget is used up. Set by the
-        # operator; read by
-        # ``_task_slot_limit``.
-        self._output_backpressured: Optional[Callable[[ActorId], bool]] = None
 
         # Global fallback heap of all alive actors that may accept another
         # task (see ``_is_available_for_scheduling``: under the per-actor
@@ -254,6 +253,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
     def set_resource_bank(self, resource_bank: ResourceBankBase) -> None:
         self._resource_bank = resource_bank
+        # Consuming an actor's output frees its budget, which can make it
+        # schedulable again.
+        resource_bank.add_output_consumed_listener(self.on_output_budget_changed)
 
     def set_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         """Inject the actor-only metrics the pool records drain outcomes on."""
@@ -339,35 +341,63 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         """Whether this actor may accept another task. Used by both scheduling
         heaps (per-node locality and global fallback).
 
-        A DRAINING actor never may (the draining gate).
-        Otherwise the actor is admitted while it has fewer than
-        ``max_tasks_in_flight`` tasks in flight.
+        A DRAINING actor never may (the draining gate), nor may an
+        output-backpressured one: its outputs cannot move, so a new task could
+        not emit, and it only lengthens the actor's drain. Otherwise the actor
+        is admitted while it has fewer than ``max_tasks_in_flight`` tasks in
+        flight.
+
+        The heaps cache this answer. It changes when the actor's task count or
+        status changes, when its outputs are pulled, and when they are
+        consumed; each of those re-syncs the actor (``on_task_submitted``,
+        ``on_task_completed``, ``on_output_budget_changed``), and
+        ``refresh_actor_state`` rebuilds both heaps every step.
         """
         if state.status == ActorStatus.DRAINING:
             return False
-        return state.num_tasks_in_flight < self._task_slot_limit(state)
+        if self.is_output_backpressured(state.actor_id):
+            return False
+        return state.num_tasks_in_flight < state.max_tasks_in_flight
 
-    def set_output_backpressured_probe(
-        self, probe: Optional[Callable[[ActorId], bool]]
-    ) -> None:
-        """Set the check for whether an actor's output pull budget is used
-        up; while it is, the actor is admitted at most
-        ``max_actor_concurrency`` tasks."""
-        self._output_backpressured = probe
+    def output_pull_budget(self, actor_id: ActorId) -> TaskPullRequest:
+        """Remaining per-actor pull budget: limit minus pulled and prebuffered
+        outputs, clamped at zero. All tasks on an actor share it."""
+        live = self.resource_bank.live_object_store(actor_id=actor_id)
+        max_bytes_to_read = max(
+            0.0,
+            self.output_bytes_limit(actor_id=actor_id)
+            - live.num_pulled_output_bytes
+            - live.num_prebuffered_output_bytes,
+        )
+        # NOTE: This can go below 0 when the user specified a max_output_per_actor
+        # less than _generator_backpressure_num_objects
+        max_blocks_to_read = max(
+            0.0,
+            self.output_count_limit(actor_id=actor_id)
+            - live.num_pulled_output_blocks
+            - live.num_prebuffered_output_blocks,
+        )
+        return TaskPullRequest(
+            bytes_to_read=max_bytes_to_read,
+            blocks_to_read=max_blocks_to_read,
+        )
 
-    def _task_slot_limit(self, state: _ExperimentalActorState) -> int:
-        """Adjust the max # of tasks that can be submitted per actor based
-        on output backpressure.
+    def is_output_backpressured(self, actor_id: ActorId) -> bool:
+        """Whether ``actor_id``'s output pull budget is used up."""
+        return not self.output_pull_budget(actor_id).all_fields_gt(
+            TaskPullRequest.zero()
+        )
 
-        An output-backpressured actor cannot start queued tasks until its
-        outputs are consumed, so queueing more only lengthens its drain if
-        it is chosen as a transfer victim.
-        """
-        if self._output_backpressured is not None and self._output_backpressured(
-            state.actor_id
-        ):
-            return min(state.max_tasks_in_flight, self.max_actor_concurrency())
-        return state.max_tasks_in_flight
+    def on_output_budget_changed(self, actor_id: ActorId) -> None:
+        """Re-sync ``actor_id``'s place in the scheduling heaps after its
+        output budget changed: an output was pulled (budget down) or consumed
+        (budget up). Ignores actors this pool does not run."""
+        actor = self._id_to_actor.get(actor_id)
+        if actor is None:
+            return
+        state = self._running_actors.get(actor)
+        if state is not None:
+            self._sync_actor_to_heaps(actor, state)
 
     def _remove_from_heaps(self, actor: ActorHandle, node_id: NodeIdStr) -> None:
         """Drop the actor from both scheduling heaps if present."""

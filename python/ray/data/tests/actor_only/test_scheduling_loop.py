@@ -290,6 +290,32 @@ def test_bottleneck_observer_samples_after_tasks_launch():
     assert calls.index("launch") < calls.index("observe_after_launch")
 
 
+def test_launch_tasks_goes_consumers_first_and_drains_between_ops():
+    """Consumers launch before their producers, and consumption is drained
+    after each operator, so a producer launches against the output budget its
+    consumers just freed."""
+    calls: List[str] = []
+
+    def op(name):
+        mock = MagicMock(spec=ExperimentalActorPoolMapOperator)
+        mock.can_submit_task.side_effect = [True, False]
+        mock.launch_task.side_effect = lambda: calls.append(f"launch {name}")
+        mock.has_queued_bundle.return_value = False
+        return mock
+
+    producer, consumer = op("producer"), op("consumer")
+    executor = ExperimentalStreamingExecutor.__new__(ExperimentalStreamingExecutor)
+    executor._topology = {producer: MagicMock(), consumer: MagicMock()}
+    executor._resource_bank = MagicMock()
+    executor._resource_bank.drain_consumed_blocks.side_effect = lambda: calls.append(
+        "drain"
+    )
+    executor._last_progress_refresh_timestamp = float("inf")
+
+    assert executor._launch_tasks() == 2
+    assert calls == ["launch consumer", "drain", "launch producer", "drain"]
+
+
 class _DrainingOp:
     """An actor-pool op whose draining actors finish one per
     ``process_draining_actors`` call."""

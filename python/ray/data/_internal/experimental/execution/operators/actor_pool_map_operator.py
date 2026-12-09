@@ -359,9 +359,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._withheld_wait_started: Dict[ActorId, float] = {}
         # Parsed once on first use: constraints are fixed for the op's lifetime.
         self._placement_constraint: Optional[PlacementConstraint] = None
-        # Cap an output-backpressured actor at its concurrency: queued tasks
-        # it cannot start only lengthen its drain as a victim.
-        self.actor_pool.set_output_backpressured_probe(self._is_output_backpressured)
 
     def set_actor_only_metrics(self, metrics: _ActorOnlyOpMetrics, op_tag: str) -> None:
         self._actor_only_metrics = metrics
@@ -873,6 +870,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             )
             self.resource_bank.on_output_withheld(ref=entry.ref)
             self._withheld_producer[_ref_hex(entry.ref)] = actor_id
+        self.actor_pool.on_output_budget_changed(actor_id)
         if displaced is not None and displaced is not output:
             self._drop_withheld_outputs([[displaced]])
 
@@ -1315,6 +1313,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 self._warn_output_limit_overshoot(
                     actor, total_output_bytes, output_bytes_limit
                 )
+        # The pulled output used up some of the actor's budget, which may make
+        # it output-backpressured.
+        self.actor_pool.on_output_budget_changed(actor_logical_id)
 
     def _warn_block_size_overshoot(
         self, actor: ActorHandle, size_bytes: int, target: int
@@ -1723,35 +1724,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
     def _is_output_backpressured(self, actor_id: ActorId) -> bool:
         """Whether ``actor_id``'s output pull budget is used up."""
-        return not self._actor_pull_budget(actor_id).all_fields_gt(
-            TaskPullRequest.zero()
-        )
+        return self.actor_pool.is_output_backpressured(actor_id)
 
     def _actor_pull_budget(self, actor_id: ActorId) -> TaskPullRequest:
-        """Remaining per-actor pull budget: limit minus pulled and prebuffered
-        outputs, clamped at zero. All tasks on an actor share it."""
-        actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
-        max_output_bytes_per_actor = self.max_output_bytes_for_actor(actor_id=actor_id)
-        max_bytes_to_read = max(
-            0.0,
-            max_output_bytes_per_actor
-            - actor_object_store.num_pulled_output_bytes
-            - actor_object_store.num_prebuffered_output_bytes,
-        )
-
-        max_outputs_per_actor = self.max_outputs_for_actor(actor_id=actor_id)
-        # NOTE: This can go below 0 when the user specified a max_output_per_actor
-        # less than _generator_backpressure_num_objects
-        max_blocks_to_read = max(
-            0.0,
-            max_outputs_per_actor
-            - actor_object_store.num_pulled_output_blocks
-            - actor_object_store.num_prebuffered_output_blocks,
-        )
-        return TaskPullRequest(
-            bytes_to_read=max_bytes_to_read,
-            blocks_to_read=max_blocks_to_read,
-        )
+        """Remaining per-actor pull budget (see
+        ``_ExperimentalActorPool.output_pull_budget``)."""
+        return self.actor_pool.output_pull_budget(actor_id)
 
     @override
     def backpressure_progress_str(self) -> str:
