@@ -186,6 +186,7 @@ def worker(
     launch_id: str = "",
     node_kind: int = NodeKind.WORKER,
     history: Sequence[Tuple[int, int]] = (),
+    cloud_instance_id: Optional[str] = None,
 ) -> AutoscalerInstance:
     used_res, node_id = used or {}, instance_id.encode()
     im = Instance(
@@ -219,7 +220,7 @@ def worker(
     inst = make_autoscaler_instance(
         im_instance=im,
         ray_node=ray_node,
-        cloud_instance_id=f"cloud-{instance_id}",
+        cloud_instance_id=cloud_instance_id or f"cloud-{instance_id}",
     )
     inst.cloud_instance_replica_id = replica_id
     return inst
@@ -2067,6 +2068,344 @@ def test_draining_requested_only_sibling_not_reemitted_under_missing_slots():
     term_ids = {t.instance_id for t in reply_live.to_terminate}
     assert "a-1" in term_ids
     assert "b-0" not in term_ids
+
+
+def test_raylet_restart_duplicate_row_preserves_busy_slices_and_headroom():
+    """Dual-ALIVE raylet-restart rows on one pod must not trigger cap eviction
+    on 1-replica or 2-replica busy slices or block scale-up headroom."""
+    # (a) Busy 4-pod slice at max_workers=4 + duplicate RAY_RUNNING row on pod-0.
+    busy_s0 = slice_workers(
+        "tpu", "s0", "slice-0", used=TPU_8CPU, replica_id="rep-0", launch_id="L0"
+    )
+    dup_pod0 = worker(
+        "tpu",
+        "s0-0-restart",
+        TPU_8CPU,
+        slice_name="slice-0",
+        worker_id=0,
+        replica_id="rep-0",
+        launch_id="L0",
+        cloud_instance_id="cloud-s0-0",
+    )
+    assert_schedule(
+        tpu_cfg("tpu", max_workers=4),
+        [*busy_s0, dup_pod0],
+        launch={},
+        terminate=[],
+    )
+
+    # (b) 2-replica cluster at max_workers=8 + duplicate RAY_RUNNING row on pod-0.
+    busy_s1 = slice_workers(
+        "tpu", "s1", "slice-1", used=TPU_8CPU, replica_id="rep-1", launch_id="L1"
+    )
+    assert_schedule(
+        tpu_cfg("tpu", max_workers=8),
+        [*busy_s0, dup_pod0, *busy_s1],
+        launch={},
+        terminate=[],
+    )
+
+    # 1 busy slice at max_workers=8 + duplicate row still leaves 4 slots to scale up.
+    assert_schedule(
+        tpu_cfg("tpu", max_workers=8),
+        [*busy_s0, dup_pod0],
+        gangs=[worker_gang(TPU_8CPU)],
+        launch={"tpu": 4},
+        terminate=[],
+        infeasible_gangs=0,
+    )
+
+
+def test_raylet_restart_duplicate_row_partial_replica_requested_join_and_slots():
+    """A 3-pod partial replica with a duplicate RAY_RUNNING row still accepts its
+    4th REQUESTED sibling, computes exact missing slots, and withholds head
+    resources while fewer than 4 physical pods exist."""
+    configs = tpu_cfg("tpu", max_workers=4, head_resource=V6E_16_HEAD)
+    partial_3 = slice_workers(
+        "tpu",
+        "s0",
+        "slice-0",
+        worker_ids=(1, 2, 3),
+        replica_id="rep-0",
+        launch_id="L0",
+    )
+    dup_pod1 = worker(
+        "tpu",
+        "s0-1-restart",
+        TPU_8CPU,
+        slice_name="slice-0",
+        worker_id=1,
+        replica_id="rep-0",
+        launch_id="L0",
+        cloud_instance_id="cloud-s0-1",
+    )
+    req_pod0 = im_worker("tpu", "req-0", Instance.REQUESTED, launch_id="L0")
+    insts_with_req = [*partial_3, dup_pod1, req_pod0]
+
+    # With REQUESTED: 3 physical pods + 1 REQUESTED = 4 slots -> 0 evictions,
+    # REQUESTED joins rep-0, gets worker_id 0 + head resource, and missing_slots=0.
+    assert_schedule(configs, insts_with_req, launch={}, terminate=[])
+    ctx_with_req = ResourceDemandScheduler.ScheduleContext.from_schedule_request(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=configs,
+            current_instances=insts_with_req,
+            replica_view=_build_replica_view(configs, insts_with_req),
+        )
+    )
+    nodes_by_id = {n.im_instance_id: n for n in ctx_with_req.get_nodes()}
+    assert nodes_by_id["req-0"].replica_id == nodes_by_id["s0-1"].replica_id
+    assert nodes_by_id["req-0"].labels.get(WORKER_ID_LABEL) == "0"
+    assert nodes_by_id["req-0"].total_resources.get(V6E_16_HEAD) == 1
+    assert ctx_with_req.get_missing_replica_slots_for_max() == {}
+    assert ctx_with_req.get_missing_replica_slots_for_min_by_rep() == {}
+
+    # Without REQUESTED: 3 physical pods (4 rows) still reports 1 missing slot.
+    insts_no_req = [*partial_3, dup_pod1]
+    ctx_no_req = ResourceDemandScheduler.ScheduleContext.from_schedule_request(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=configs,
+            current_instances=insts_no_req,
+            replica_view=_build_replica_view(configs, insts_no_req),
+        )
+    )
+    assert ctx_no_req.get_missing_replica_slots_for_max() == {"tpu": 1}
+    assert ctx_no_req.get_missing_replica_slots_for_min_by_rep() == {
+        "tpu": {"rep-0": 1}
+    }
+
+    # 2 physical pods (pod-1 duplicated -> 3 rows) + 1 REQUESTED = 3 physical pods < 4:
+    # must NOT prematurely advertise head resource on the 3rd slot.
+    partial_2 = [partial_3[0], partial_3[1], dup_pod1, req_pod0]
+    ctx_partial_2 = ResourceDemandScheduler.ScheduleContext.from_schedule_request(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=configs,
+            current_instances=partial_2,
+            replica_view=_build_replica_view(configs, partial_2),
+        )
+    )
+    req_node_p2 = next(
+        n for n in ctx_partial_2.get_nodes() if n.im_instance_id == "req-0"
+    )
+    assert req_node_p2.replica_id is not None
+    assert V6E_16_HEAD not in req_node_p2.total_resources
+
+
+def test_raylet_restart_duplicate_row_cap_shrink_terminates_both_rows():
+    """Shrinking max_workers evicts both duplicate rows on the evicted pod,
+    spares a surviving replica that carries a duplicate row, and decrements by
+    physical pods rather than raw rows."""
+    # Evicted replica has duplicate row on pod-0 -> all 5 rows of rep-0 terminate.
+    idle_s0 = slice_workers(
+        "tpu", "s0", "slice-0", idle_ms=60_000, replica_id="rep-0", launch_id="L0"
+    )
+    dup_s0_0 = worker(
+        "tpu",
+        "s0-0-restart",
+        TPU_8CPU,
+        slice_name="slice-0",
+        worker_id=0,
+        idle_ms=50_000,
+        replica_id="rep-0",
+        launch_id="L0",
+        cloud_instance_id="cloud-s0-0",
+    )
+    busy_s1 = slice_workers(
+        "tpu", "s1", "slice-1", used=TPU_8CPU, replica_id="rep-1", launch_id="L1"
+    )
+    assert_schedule(
+        tpu_cfg("tpu", max_workers=4),
+        [*idle_s0, dup_s0_0, *busy_s1],
+        terminate=["s0-0", "s0-0-restart", "s0-1", "s0-2", "s0-3"],
+        cause=Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+    # Mirror case: surviving replica has duplicate row -> only rep-0 (4 rows) evicts.
+    dup_s1_0 = worker(
+        "tpu",
+        "s1-0-restart",
+        TPU_8CPU,
+        slice_name="slice-1",
+        worker_id=0,
+        used=TPU_8CPU,
+        replica_id="rep-1",
+        launch_id="L1",
+        cloud_instance_id="cloud-s1-0",
+    )
+    assert_schedule(
+        tpu_cfg("tpu", max_workers=4),
+        [*idle_s0, *busy_s1, dup_s1_0],
+        terminate=["s0-0", "s0-1", "s0-2", "s0-3"],
+        cause=Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+    # Multi-replica shrink (3 replicas of size 2 -> limit=2) where evicted rep-0 has
+    # both pods duplicated (4 rows for 2 pods): loop must decrement by 2 pods, not 4,
+    # so rep-1 is also evicted to satisfy max_workers=2.
+    cfg2 = tpu_cfg("tpu2", workers_per_replica=2, max_workers=2)
+    r0 = slice_workers(
+        "tpu2", "r0", "s0", worker_ids=(0, 1), idle_ms=90_000, replica_id="rep-0"
+    )
+    r0_dups = [
+        worker(
+            "tpu2",
+            f"r0-{i}-dup",
+            TPU_8CPU,
+            slice_name="s0",
+            worker_id=i,
+            idle_ms=80_000,
+            replica_id="rep-0",
+            cloud_instance_id=f"cloud-r0-{i}",
+        )
+        for i in (0, 1)
+    ]
+    r1 = slice_workers(
+        "tpu2", "r1", "s1", worker_ids=(0, 1), idle_ms=60_000, replica_id="rep-1"
+    )
+    r2 = slice_workers(
+        "tpu2", "r2", "s2", worker_ids=(0, 1), used=TPU_8CPU, replica_id="rep-2"
+    )
+    assert_schedule(
+        cfg2,
+        [*r0, *r0_dups, *r1, *r2],
+        terminate=["r0-0", "r0-1", "r0-0-dup", "r0-1-dup", "r1-0", "r1-1"],
+        cause=Cause.MAX_NUM_NODE_PER_TYPE,
+    )
+
+
+def test_raylet_restart_duplicate_row_min_workers_global_cap_and_unlabeled():
+    """Duplicate raylet rows must not distort min_workers launches, min_workers
+    idle floors, global max_num_nodes caps, or unlabeled multi-worker atomicity."""
+    # min_workers launch: 1 replica (2 pods, both duplicated -> 4 rows) with min=4
+    # must still launch 2 workers.
+    r0 = slice_workers("tpu2", "r0", "s0", worker_ids=(0, 1), replica_id="rep-0")
+    r0_dups = [
+        worker(
+            "tpu2",
+            f"r0-{i}-dup",
+            TPU_8CPU,
+            slice_name="s0",
+            worker_id=i,
+            replica_id="rep-0",
+            cloud_instance_id=f"cloud-r0-{i}",
+        )
+        for i in (0, 1)
+    ]
+    assert_schedule(
+        tpu_cfg("tpu2", workers_per_replica=2, min_workers=4, max_workers=8),
+        [*r0, *r0_dups],
+        launch={"tpu2": 2},
+        terminate=[],
+    )
+
+    # min_workers idle floor: 2 idle replicas (4 physical pods, 6 rows) with min=4
+    # must evict 0 replicas.
+    r0_idle = slice_workers(
+        "tpu2", "r0", "s0", worker_ids=(0, 1), idle_ms=30_000, replica_id="rep-0"
+    )
+    r0_idle_dups = [
+        worker(
+            "tpu2",
+            f"r0-{i}-dup",
+            TPU_8CPU,
+            slice_name="s0",
+            worker_id=i,
+            idle_ms=30_000,
+            replica_id="rep-0",
+            cloud_instance_id=f"cloud-r0-{i}",
+        )
+        for i in (0, 1)
+    ]
+    r1_idle = slice_workers(
+        "tpu2", "r1", "s1", worker_ids=(0, 1), idle_ms=60_000, replica_id="rep-1"
+    )
+    assert_schedule(
+        tpu_cfg("tpu2", workers_per_replica=2, min_workers=4, max_workers=8),
+        [*r0_idle, *r0_idle_dups, *r1_idle],
+        idle_timeout_s=10.0,
+        launch={},
+        terminate=[],
+    )
+
+    # min_workers idle eviction when evicted replica carries a duplicate row (8 pods -> 4):
+    # unit_weight must be 4 (not 5), so rep-0 (5 rows) evicts cleanly while rep-1 stays.
+    s0_idle = slice_workers("tpu", "s0", "slice-0", idle_ms=60_000, replica_id="rep-0")
+    s0_dup = worker(
+        "tpu",
+        "s0-0-dup",
+        TPU_8CPU,
+        slice_name="slice-0",
+        worker_id=0,
+        idle_ms=60_000,
+        replica_id="rep-0",
+        cloud_instance_id="cloud-s0-0",
+    )
+    s1_idle = slice_workers("tpu", "s1", "slice-1", idle_ms=30_000, replica_id="rep-1")
+    assert_schedule(
+        tpu_cfg("tpu", min_workers=4, max_workers=8),
+        [*s0_idle, s0_dup, *s1_idle],
+        idle_timeout_s=10.0,
+        terminate=["s0-0", "s0-0-dup", "s0-1", "s0-2", "s0-3"],
+        cause=Cause.IDLE,
+    )
+
+    # Global max_num_nodes cap: 1 head + 4 busy pods (5 worker rows) at max_num_nodes=5
+    # must evict 0 nodes; shrinking max_num_nodes=5 with 2 replicas evicts rep-0 (5 rows).
+    configs_global = {
+        **node_cfg("head", {"CPU": 4}, max_workers=1),
+        **tpu_cfg("tpu", max_workers=8),
+    }
+    head = worker("head", "head-0", {"CPU": 4}, node_kind=NodeKind.HEAD)
+    busy_s0 = slice_workers("tpu", "s0", "slice-0", used=TPU_8CPU, replica_id="rep-0")
+    busy_s0_dup = worker(
+        "tpu",
+        "s0-0-dup",
+        TPU_8CPU,
+        slice_name="slice-0",
+        worker_id=0,
+        used=TPU_8CPU,
+        replica_id="rep-0",
+        cloud_instance_id="cloud-s0-0",
+    )
+    assert_schedule(
+        configs_global,
+        [head, *busy_s0, busy_s0_dup],
+        max_nodes=5,
+        launch={},
+        terminate=[],
+    )
+    busy_s1 = slice_workers("tpu", "s1", "slice-1", used=TPU_8CPU, replica_id="rep-1")
+    assert_schedule(
+        configs_global,
+        [head, *s0_idle, s0_dup, *busy_s1],
+        max_nodes=5,
+        terminate=["s0-0", "s0-0-dup", "s0-1", "s0-2", "s0-3"],
+        cause=Cause.MAX_NUM_NODES,
+    )
+
+    # Unlabeled multi-worker pod with duplicate rows: no spurious eviction at cap,
+    # atomic eviction of both rows on shrink, and no idle eviction while one row is fresh.
+    u_pod0_old = worker("tpu2", "u-0", TPU_8CPU, idle_ms=60_000)
+    u_pod0_new = worker(
+        "tpu2", "u-0-dup", TPU_8CPU, idle_ms=0, cloud_instance_id="cloud-u-0"
+    )
+    u_pod1 = worker("tpu2", "u-1", TPU_8CPU, used=TPU_8CPU)
+    u_pod2 = worker("tpu2", "u-2", TPU_8CPU, used=TPU_8CPU)
+    assert_schedule(
+        tpu_cfg("tpu2", workers_per_replica=2, max_workers=2),
+        [u_pod0_old, u_pod0_new, u_pod1],
+        idle_timeout_s=10.0,
+        launch={},
+        terminate=[],
+    )
+    assert_schedule(
+        tpu_cfg("tpu2", workers_per_replica=2, max_workers=2),
+        [u_pod0_old, u_pod0_new, u_pod1, u_pod2],
+        terminate=["u-0", "u-0-dup"],
+        cause=Cause.MAX_NUM_NODE_PER_TYPE,
+    )
 
 
 if __name__ == "__main__":

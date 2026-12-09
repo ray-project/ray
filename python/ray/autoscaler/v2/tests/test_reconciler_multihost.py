@@ -4756,6 +4756,78 @@ class TestReconcilerMultiHost:
         ]
         assert len(replacement) == 4
 
+    def test_reconcile_raylet_restart_dual_alive_preserves_busy_slice_at_cap(self):
+        """End-to-end Reconciler.reconcile() seam: an in-place worker raylet
+        restart on pod-0 while the old raylet is still ALIVE in GCS must not
+        evict a busy 4-pod slice at max_workers=4, and must clean up the stale
+        row without terminating pod-0 once the old raylet turns DEAD."""
+        provider = _noop_provider()
+        res = {"CPU": 8, "TPU": 4}
+        busy = {"CPU": 0, "TPU": 0}
+        head_node = _node("head", "c-head", nt="")
+        workers_im = [
+            _run(f"w-{i}", f"c-{i}", _nid_hex(f"r-{i}"), lid="lid-0") for i in range(4)
+        ]
+        env = self._env(
+            "reconcile_raylet_restart_dual_alive",
+            [_head("head", "head", "c-head", _nid_hex("head")), *workers_im],
+            extra_nts={
+                "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                "tpu": _nt_cfg("tpu", 4, 4, res=res),
+            },
+        )
+        cloud = _clouds(
+            [(f"c-{i}", "rep-0") for i in range(4)], head=("c-head", "head")
+        )
+        # Tick 1: dual-ALIVE window on c-0 (old busy raylet r-0 + restarted r-0-new).
+        tick1_nodes = [
+            head_node,
+            *(_node(f"r-{i}", f"c-{i}", res=res, avail=busy) for i in range(4)),
+            _node("r-0-new", "c-0", res=res, avail=res),
+        ]
+        self.run_tick(
+            env.im,
+            env.cfg,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=provider,
+            ray_state=_crs(*tick1_nodes),
+            cloud_instances=cloud,
+        )
+        insts_t1 = env.insts()
+        tpu_t1 = [i for i in insts_t1.values() if i.instance_type == "tpu"]
+        assert len(tpu_t1) == 5
+        assert all(i.status == S_RUN for i in tpu_t1)
+
+        # Tick 2: old raylet r-0 turns DEAD in GCS -> stale row terminates without
+        # touching c-0 or any sibling; all 4 physical pods stay RAY_RUNNING.
+        tick2_nodes = [
+            head_node,
+            _node("r-0", "c-0", status=NodeStatus.DEAD, res=res, avail=busy),
+            *(_node(f"r-{i}", f"c-{i}", res=res, avail=busy) for i in range(1, 4)),
+            _node("r-0-new", "c-0", res=res, avail=busy),
+        ]
+        self.run_tick(
+            env.im,
+            env.cfg,
+            scheduler=ResourceDemandScheduler(),
+            cloud_provider=provider,
+            ray_state=_crs(*tick2_nodes),
+            cloud_instances=cloud,
+        )
+        insts_t2 = env.insts()
+        assert insts_t2["w-0"].status == S_TERM
+        running_cids = {
+            i.cloud_instance_id
+            for i in insts_t2.values()
+            if i.instance_type == "tpu" and i.status == S_RUN
+        }
+        assert running_cids == {f"c-{i}" for i in range(4)}
+        assert not any(
+            i.status in (S_STOP_REQ, S_STOPPING, S_TERMING)
+            for i in insts_t2.values()
+            if i.instance_type == "tpu"
+        )
+
 
 if __name__ == "__main__":
     if os.environ.get("PARALLEL_CI"):

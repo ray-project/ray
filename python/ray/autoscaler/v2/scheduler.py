@@ -31,7 +31,9 @@ from ray.autoscaler.v2._replica_grouper import (
     assign_planned_slots,
     build_idle_units,
     build_termination_units,
+    count_replica_slots,
     group_replicas,
+    iter_unique_replica_slots,
     pending_termination_rank,
 )
 from ray.autoscaler.v2.event_logger import AutoscalerEventLogger
@@ -407,6 +409,9 @@ class SchedulingNode:
     replica_id: Optional[str] = None
     # Provider-assigned multi-worker replica ID.
     provider_replica_id: Optional[str] = None
+    # Cloud provider instance ID (e.g. pod name), used to deduplicate
+    # multi-worker IM rows sharing one pod during in-place raylet restarts.
+    cloud_instance_id: Optional[str] = None
     # IM launch_request_id used to pair pending siblings from one launch.
     launch_request_id: Optional[str] = None
     # True when the node belongs to a draining or tearing-down replica.
@@ -429,6 +434,7 @@ class SchedulingNode:
         priority: int = 0,
         provider_replica_id: Optional[str] = None,
         launch_request_id: Optional[str] = None,
+        cloud_instance_id: Optional[str] = None,
     ):
         self.node_type = node_type
         self.total_resources = total_resources
@@ -452,6 +458,7 @@ class SchedulingNode:
         self.priority = priority
         self.replica_id = None
         self.provider_replica_id = provider_replica_id or None
+        self.cloud_instance_id = cloud_instance_id or None
         self.launch_request_id = launch_request_id or None
         self.is_draining_replica = False
 
@@ -530,6 +537,9 @@ class SchedulingNode:
         assert instance.im_instance is not None
 
         node_config = node_type_configs.get(instance.im_instance.instance_type, None)
+        cloud_instance_id = (
+            instance.cloud_instance_id or instance.im_instance.cloud_instance_id or None
+        )
 
         if instance.im_instance.status == Instance.RAY_RUNNING:
             if instance.ray_node is None:
@@ -573,6 +583,7 @@ class SchedulingNode:
                 priority=node_config.priority if node_config else 0,
                 provider_replica_id=instance.cloud_instance_replica_id,
                 launch_request_id=instance.im_instance.launch_request_id,
+                cloud_instance_id=cloud_instance_id,
             )
 
         # This is an instance pending to run ray. Initialize a schedulable node
@@ -606,6 +617,7 @@ class SchedulingNode:
                     instance_type=instance.im_instance.instance_type,
                 ),
                 node_kind=NodeKind.WORKER,
+                cloud_instance_id=cloud_instance_id,
             )
 
         return SchedulingNode.from_node_config(
@@ -616,6 +628,7 @@ class SchedulingNode:
             im_instance_status=instance.im_instance.status,
             provider_replica_id=instance.cloud_instance_replica_id,
             launch_request_id=instance.im_instance.launch_request_id,
+            cloud_instance_id=cloud_instance_id,
         )
 
     @staticmethod
@@ -657,6 +670,7 @@ class SchedulingNode:
         im_instance_status: Optional[str] = None,
         provider_replica_id: Optional[str] = None,
         launch_request_id: Optional[str] = None,
+        cloud_instance_id: Optional[str] = None,
     ) -> "SchedulingNode":
         """Create a scheduling node from a node config.
 
@@ -668,6 +682,7 @@ class SchedulingNode:
             im_instance_status: The instance status of the im instance.
             provider_replica_id: Optional provider replica group identifier.
             launch_request_id: Optional IM launch request identifier.
+            cloud_instance_id: Optional cloud provider instance identifier.
 
         Returns:
             A scheduling node for the given node config.
@@ -684,6 +699,7 @@ class SchedulingNode:
             priority=node_config.priority,
             provider_replica_id=provider_replica_id,
             launch_request_id=launch_request_id,
+            cloud_instance_id=cloud_instance_id,
         )
 
     def __post_init__(self):
@@ -1393,6 +1409,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         ) -> Tuple[Dict[NodeType, Counter], Dict[NodeType, Set[str]]]:
             prov_counts: Dict[NodeType, Counter] = defaultdict(Counter)
             leaving_prov_rids: Dict[NodeType, Set[str]] = defaultdict(set)
+            seen_cids: Set[Tuple[NodeType, str, str]] = set()
             for n in self._nodes:
                 nt = n.node_type
                 if nt not in self._replica_sizes:
@@ -1400,9 +1417,14 @@ class ResourceDemandScheduler(IResourceScheduler):
                 prov_rid = self._provider_rids_by_type.get(nt, {}).get(n.replica_id)
                 if not prov_rid:
                     continue
-                prov_counts[nt][prov_rid] += 1
                 if n.status == SchedulingNodeStatus.TO_TERMINATE or n.is_leaving:
                     leaving_prov_rids[nt].add(prov_rid)
+                if n.cloud_instance_id:
+                    cid_key = (nt, prov_rid, n.cloud_instance_id)
+                    if cid_key in seen_cids:
+                        continue
+                    seen_cids.add(cid_key)
+                prov_counts[nt][prov_rid] += 1
             return prov_counts, leaving_prov_rids
 
         def _compute_missing_slots_for_max(self) -> Dict[NodeType, int]:
@@ -1601,11 +1623,14 @@ class ResourceDemandScheduler(IResourceScheduler):
 
         def get_cluster_shape(self) -> Dict[NodeType, int]:
             cluster_shape = defaultdict(int)
-            for node in self._nodes:
-                if node.status == SchedulingNodeStatus.TO_TERMINATE:
-                    # Skip the nodes that are to be terminated.
-                    continue
-
+            for node in iter_unique_replica_slots(
+                (
+                    n
+                    for n in self._nodes
+                    if n.status != SchedulingNodeStatus.TO_TERMINATE
+                ),
+                self._replica_sizes,
+            ):
                 cluster_shape[node.node_type] += 1
             return cluster_shape
 
@@ -1641,10 +1666,16 @@ class ResourceDemandScheduler(IResourceScheduler):
             # Locally canceled launches hold no cloud capacity.
             node_type_existing = Counter(
                 n.node_type
-                for n in self._nodes
-                if not (
-                    n.status == SchedulingNodeStatus.TO_TERMINATE
-                    and n.is_locally_cancelable
+                for n in iter_unique_replica_slots(
+                    (
+                        n
+                        for n in self._nodes
+                        if not (
+                            n.status == SchedulingNodeStatus.TO_TERMINATE
+                            and n.is_locally_cancelable
+                        )
+                    ),
+                    self._replica_sizes,
                 )
             )
             node_type_existing.update(self._missing_slots_for_max)
@@ -1939,7 +1970,7 @@ class ResourceDemandScheduler(IResourceScheduler):
             )
 
         replica_sizes = ctx.get_multihost_replica_sizes()
-        base_real = len(nodes)
+        base_real = count_replica_slots(nodes, replica_sizes)
         if base_real + missing_slots <= limit:
             return [], nodes
 
@@ -1975,7 +2006,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         for unit in units:
             if _over_cap():
                 terminated_nodes.extend(unit)
-                base_real -= len(unit)
+                base_real -= count_replica_slots(unit, replica_sizes)
                 for n in unit:
                     if n.is_locally_cancelable:
                         cancelable_rem -= 1
@@ -3109,17 +3140,30 @@ class ResourceDemandScheduler(IResourceScheduler):
         # Exclude leaving nodes so they do not satisfy min_worker_nodes.
         count_by_node_type: Counter = Counter(
             n.node_type
-            for n in nodes
-            if n.status != SchedulingNodeStatus.TO_TERMINATE and not n.is_leaving
+            for n in iter_unique_replica_slots(
+                (
+                    n
+                    for n in nodes
+                    if n.status != SchedulingNodeStatus.TO_TERMINATE
+                    and not n.is_leaving
+                ),
+                replica_sizes,
+            )
         )
         # Count non-queued workers separately so QUEUED rows alone cannot satisfy
         # `min_worker_nodes` and trigger idle eviction of allocated or running workers.
         non_queued_count_by_type: Counter = Counter(
             n.node_type
-            for n in nodes
-            if n.status == SchedulingNodeStatus.SCHEDULABLE
-            and not n.is_locally_cancelable
-            and not n.is_leaving
+            for n in iter_unique_replica_slots(
+                (
+                    n
+                    for n in nodes
+                    if n.status == SchedulingNodeStatus.SCHEDULABLE
+                    and not n.is_locally_cancelable
+                    and not n.is_leaving
+                ),
+                replica_sizes,
+            )
         )
         for nt, rep_gaps in missing_for_min_by_rep.items():
             gap = sum(rep_gaps.values())
@@ -3134,12 +3178,25 @@ class ResourceDemandScheduler(IResourceScheduler):
         replica_nodes_by_type = ctx.group_multihost_nodes_by_replica(nodes)
         provider_rids_by_type = ctx.get_provider_rids_by_type()
         expired_ids = set(idle_timeouts)
-        units: List[List[SchedulingNode]] = [
-            [n]
-            for n in nodes
-            if (n.node_type not in replica_sizes or n.replica_id is None)
-            and id(n) in expired_ids
-        ]
+        units: List[List[SchedulingNode]] = []
+        unlabeled_by_cid: Dict[
+            Tuple[NodeType, str], List[SchedulingNode]
+        ] = defaultdict(list)
+        for n in nodes:
+            if n.status == SchedulingNodeStatus.TO_TERMINATE:
+                continue
+            if n.node_type in replica_sizes and n.replica_id is not None:
+                continue
+            if n.node_type in replica_sizes and n.cloud_instance_id:
+                unlabeled_by_cid[(n.node_type, n.cloud_instance_id)].append(n)
+            elif id(n) in expired_ids:
+                units.append([n])
+        for grp in unlabeled_by_cid.values():
+            non_stopping = [
+                m for m in grp if m.im_instance_status != Instance.RAY_STOP_REQUESTED
+            ]
+            if non_stopping and all(id(m) in expired_ids for m in non_stopping):
+                units.append(non_stopping)
         for node_type in replica_sizes:
             units.extend(
                 build_idle_units(
@@ -3154,7 +3211,7 @@ class ResourceDemandScheduler(IResourceScheduler):
             size = replica_sizes.get(u[0].node_type, 1)
             return (
                 any(n.ray_node_id for n in u),
-                len(u) % size == 0,
+                count_replica_slots(u, replica_sizes) % size == 0,
                 -min(n.idle_duration_ms for n in u),
                 max(
                     ResourceDemandScheduler._sort_nodes_for_termination(n)[2] for n in u
@@ -3170,7 +3227,10 @@ class ResourceDemandScheduler(IResourceScheduler):
             # Leaving nodes are excluded from both min counters, so draining units
             # get weight 0 and finish draining immediately.
             active_unit = [n for n in unit if not n.is_leaving]
-            non_queued = sum(not n.is_locally_cancelable for n in active_unit)
+            non_queued = count_replica_slots(
+                (n for n in active_unit if not n.is_locally_cancelable),
+                replica_sizes,
+            )
             # Evicting a degraded provider replica also drops its missing-slot credit.
             unit_missing = 0
             if active_unit and nt in missing_for_min_by_rep:
@@ -3179,7 +3239,7 @@ class ResourceDemandScheduler(IResourceScheduler):
                 )
                 if prov_rid:
                     unit_missing = missing_for_min_by_rep[nt].get(prov_rid, 0)
-            unit_weight = len(active_unit) + unit_missing
+            unit_weight = count_replica_slots(active_unit, replica_sizes) + unit_missing
             non_queued_weight = non_queued + unit_missing
             if unit_weight > 0 and (
                 count_by_node_type.get(nt, 0) - unit_weight < min_count

@@ -30,7 +30,7 @@ from typing import (
 from ray.autoscaler.v2.instance_manager.config import NodeTypeConfig
 from ray.autoscaler.v2.instance_manager.replica_view import MultiHostReplicaView
 from ray.autoscaler.v2.schema import NodeType
-from ray.core.generated.instance_manager_pb2 import Instance
+from ray.core.generated.instance_manager_pb2 import Instance, NodeKind
 from ray.util.debug import log_once
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,33 @@ def _has_head_resource(node: SchedulingNode, head_keys: Iterable[str]) -> bool:
 
 def _chunks(nodes: List[SchedulingNode], size: int) -> List[List[SchedulingNode]]:
     return [nodes[i : i + size] for i in range(0, len(nodes), size)]
+
+
+def iter_unique_replica_slots(
+    nodes: Iterable[SchedulingNode],
+    replica_sizes: Optional[Dict[NodeType, int]] = None,
+) -> Iterable[SchedulingNode]:
+    """Yield one node per physical slot, deduplicating multi-worker pods."""
+    seen: Set[Tuple[NodeType, str]] = set()
+    for node in nodes:
+        if (
+            node.cloud_instance_id
+            and node.node_kind != NodeKind.HEAD
+            and (replica_sizes is None or node.node_type in replica_sizes)
+        ):
+            key = (node.node_type, node.cloud_instance_id)
+            if key in seen:
+                continue
+            seen.add(key)
+        yield node
+
+
+def count_replica_slots(
+    nodes: Iterable[SchedulingNode],
+    replica_sizes: Optional[Dict[NodeType, int]] = None,
+) -> int:
+    """Count physical slots, deduplicating multi-worker rows on one cloud pod."""
+    return sum(1 for _ in iter_unique_replica_slots(nodes, replica_sizes))
 
 
 @dataclass
@@ -102,7 +129,11 @@ def assign_planned_slots(
     wid_key = rc.worker_index_label_key
     head_keys = set(rc.head_resources)
     add_count = len(nodes)
-    total_target = len(members) + add_count
+    total_target = (
+        count_replica_slots((*members, *nodes))
+        if size > 1
+        else len(members) + add_count
+    )
     target_reps = (total_target + size - 1) // size
     wid_counts: Counter = Counter(
         m.labels.get(wid_key) for m in members if wid_key and m.labels.get(wid_key)
@@ -222,6 +253,12 @@ def group_replicas(
             running_unlabeled.append(node)
         else:
             pending.append(node)
+    if running_unlabeled:
+        unlabeled_cids = {
+            n.cloud_instance_id for n in running_unlabeled if n.cloud_instance_id
+        }
+        if unlabeled_cids:
+            pending = [n for n in pending if n.cloud_instance_id not in unlabeled_cids]
 
     # Stage 1: Provider replicas. Give each its own synthetic replica ID while
     # keeping the runtime domain label so pinned or recycled labels do not merge
@@ -264,17 +301,18 @@ def group_replicas(
             "Node type %s has %d running multi-worker pod(s) without a provider "
             "replica ID; skipping whole-replica grouping.",
             node_type,
-            len(running_unlabeled),
+            count_replica_slots(running_unlabeled),
         )
 
     full_running = [
         m
         for bucket in buckets.values()
-        if len(running := [m for m in bucket.members if m.is_running]) >= size
+        if count_replica_slots(running := [m for m in bucket.members if m.is_running])
+        >= size
         for m in running
     ]
     unlabeled_running = [m for m in running_unlabeled if m.is_running]
-    if len(unlabeled_running) >= size:
+    if count_replica_slots(unlabeled_running) >= size:
         full_running.extend(unlabeled_running)
     suppressed = _suppressed_keys(full_running, dom_key, wid_key)
 
@@ -308,6 +346,10 @@ def group_replicas(
         else:
             booting_no_lid.append(node)
 
+    # Reconciler._handle_instances_launch caps each fresh multi-worker UUID at
+    # `size` rows (and multi-host REQUESTED rows never requeue), so once one
+    # pod binds, `avail_req < size` blocks pop_matching_candidate from claiming
+    # a second replica and one lid maps to at most one bucket.
     bucket_by_lid: Dict[str, _ReplicaBucket] = {
         lid: bucket for bucket in buckets.values() for lid in bucket.lids
     }
@@ -325,7 +367,9 @@ def group_replicas(
     for lid, remaining in sorted(booting_with_lid.items()):
         bucket = bucket_by_lid.get(lid)
         if bucket is not None:
-            take = min(max(0, size - len(bucket.members)), len(remaining))
+            take = min(
+                max(0, size - count_replica_slots(bucket.members)), len(remaining)
+            )
             _assign_to_bucket(bucket, remaining[:take])
             remaining = remaining[take:]
         _chunk_pending(remaining)
@@ -351,19 +395,29 @@ def build_termination_units(
     base = {id(n): sort_key(n) for n in nodes}
     units_with_rid: List[Tuple[str, List[SchedulingNode]]] = []
     grouped: Dict[Tuple[NodeType, str], List[SchedulingNode]] = defaultdict(list)
+    unlabeled_by_cid: Dict[Tuple[NodeType, str], List[SchedulingNode]] = defaultdict(
+        list
+    )
     for node in nodes:
         if node.node_type in replica_sizes and node.replica_id is not None:
             grouped[(node.node_type, node.replica_id)].append(node)
+        elif node.node_type in replica_sizes and node.cloud_instance_id:
+            unlabeled_by_cid[(node.node_type, node.cloud_instance_id)].append(node)
         else:
             units_with_rid.append(("", [node]))
 
     for (_, rid), members in grouped.items():
         members.sort(key=lambda m: (base[id(m)], pending_termination_rank(m)))
         units_with_rid.append((rid, members))
+    for members in unlabeled_by_cid.values():
+        members.sort(key=lambda m: (base[id(m)], pending_termination_rank(m)))
+        units_with_rid.append(("", members))
 
     def _unit_sort_key(item: Tuple[str, List[SchedulingNode]]) -> Tuple:
         rid, unit = item
-        size = replica_sizes.get(unit[0].node_type, 1)
+        nt = unit[0].node_type
+        size = replica_sizes.get(nt, 1)
+        unit_slots = count_replica_slots(unit, replica_sizes)
         worst = max(base[id(m)] for m in unit)
         # Tiers: 0 = locally cancelable, 1 = leaving (units with live siblings first),
         # 2 = booting or REQUESTED, 3 = running Ray. In tiers 2 and 3, incomplete
@@ -379,12 +433,21 @@ def build_termination_units(
             tier_key = (1, not has_live_drain, worst)
         else:
             tier = 3 if any(m.ray_node_id for m in unit) else 2
-            is_incomplete = len(unit) < size and not all(
+            is_incomplete = unit_slots < size and not all(
                 m.im_instance_status == Instance.REQUESTED for m in unit
             )
             tier_key = (tier, not is_incomplete, worst)
-        ranks = [pending_termination_rank(m) for m in unit]
-        prog_key = (max(ranks), len(unit) >= size, sum(ranks) / len(ranks))
+        if nt in replica_sizes:
+            rank_by_slot: Dict[object, int] = {}
+            for m in unit:
+                skey: object = m.cloud_instance_id or id(m)
+                r = pending_termination_rank(m)
+                if skey not in rank_by_slot or r > rank_by_slot[skey]:
+                    rank_by_slot[skey] = r
+            ranks = list(rank_by_slot.values())
+        else:
+            ranks = [pending_termination_rank(m) for m in unit]
+        prog_key = (max(ranks), unit_slots >= size, sum(ranks) / len(ranks))
         return (tier_key, prog_key, rid)
 
     units_with_rid.sort(key=_unit_sort_key)
