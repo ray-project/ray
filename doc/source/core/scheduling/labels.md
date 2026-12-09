@@ -100,16 +100,16 @@ You can specify one or more label selectors as a dict. When specifying multiple 
 label_selector={"instance_type": "m5.16xlarge", "ray.io/node-id": "123"}  
 ```
 
-One value can also hold several expressions for the same key, separated by commas. The candidate node must match all of them. Commas inside `in(...)` still separate the values of that expression. The following example requires a node in `us-west-2a` or `us-west-2b`, but not `us-west-2b`, so only `us-west-2a` matches:
+To use several expressions on the same key, pass a list. The candidate node must match all of them. The following example requires a node in `us-west-2a` or `us-west-2b`, but not `us-west-2b`, so only `us-west-2a` matches:
 
 ```python
-label_selector={"ray.io/availability-zone": "in(us-west-2a,us-west-2b),!us-west-2b"}
+label_selector={"ray.io/availability-zone": ["in(us-west-2a,us-west-2b)", "!us-west-2b"]}
 ```
 
 Not equal and not in also match a node that doesn't have the label. Add `exists()` to require the label. The following example requires a node with a zone label other than `us-west-2a`:
 
 ```python
-label_selector={"ray.io/availability-zone": "exists(),!us-west-2a"}
+label_selector={"ray.io/availability-zone": ["exists()", "!us-west-2a"]}
 ```
 
 ## Specify label requirements for tasks and actors

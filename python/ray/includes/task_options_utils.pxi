@@ -48,20 +48,19 @@ cdef int prepare_label_selector(
     for key, value in label_selector_dict.items():
         if not isinstance(key, str):
             raise ValueError(f"Label selector key type must be string, but got {type(key)}")
-        if not isinstance(value, str):
-            raise ValueError(f"Label selector value must be string, but got {type(value)}")
+        expressions = value if isinstance(value, list) else [value]
+        if not all(isinstance(expression, str) for expression in expressions):
+            raise ValueError(f"Label selector value must be a string or a list of strings, but got {type(value)}")
         if key == "":
             raise ValueError("Label selector key must be a non-empty string.")
-        # A value can hold several expressions, such as "in(a,b),!c". Check each one.
-        for c_expression in CLabelSelector.SplitLabelSelectorValue(value.encode("utf-8")):
-            expression = c_expression.decode("utf-8")
+        for expression in expressions:
             if (expression.startswith("in(") and expression.endswith(")")) or \
                (expression.startswith("!in(") and expression.endswith(")")):
                 inner = expression[expression.index("(")+1:-1].strip()
                 if not inner:
                     raise ValueError(f"No values provided for Label Selector '{expression[:expression.index('(')]}' operator on key '{key}'.")
-        # Add one constraint for each expression to the LabelSelector object.
-        c_label_selector[0].AddConstraint(key.encode("utf-8"), value.encode("utf-8"))
+            # Add a constraint for each expression to the LabelSelector object.
+            c_label_selector[0].AddConstraint(key.encode("utf-8"), expression.encode("utf-8"))
 
     return 0
 

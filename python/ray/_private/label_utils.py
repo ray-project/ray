@@ -5,6 +5,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Union,
 )
 
 import yaml
@@ -31,16 +32,13 @@ LABEL_OPERATORS = {"in"}
 # Create a pattern string dynamically based on the LABEL_OPERATORS
 OPERATOR_PATTERN = "|".join([re.escape(operator) for operator in LABEL_OPERATORS])
 
-# Pattern for one label selector expression: an optional "!", then `exists()`, a label
-# value, or an operator with a list of label values.
-LABEL_SELECTOR_EXPRESSION = rf"!?(?:exists\(\)|(?:{OPERATOR_PATTERN})\({LABEL_REGEX.pattern}(?:, ?{LABEL_REGEX.pattern})*\)|{LABEL_REGEX.pattern})"
-
-# Regex to match a label selector value: one or more expressions separated by commas
+# Regex to match one label selector expression: an optional "!", then `exists()`, a
+# label value, or an operator with a list of label values.
 # Examples:
-#   Valid matches: "spot", "!GPU", "213521", "in(A123, B456, C789)", "!in(spot, on-demand)", "valid-value", "in(a,b),!c", "exists(),!in(a,b)"
-#   Invalid matches: "-spot", "spot_", "in()", "in(spot,", "in(H100, TPU!GPU)", "!!!in(H100, TPU)", "in(a,b),", "exists(a)", "(a,b)"
+#   Valid matches: "spot", "!GPU", "213521", "in(A123, B456, C789)", "!in(spot, on-demand)", "valid-value", "exists()", "!exists()"
+#   Invalid matches: "-spot", "spot_", "in()", "in(spot,", "in(H100, TPU!GPU)", "!!!in(H100, TPU)", "exists(a)", "(a,b)", "in(a,b),!c"
 LABEL_SELECTOR_REGEX = re.compile(
-    rf"^{LABEL_SELECTOR_EXPRESSION}(?:,{LABEL_SELECTOR_EXPRESSION})*$"
+    rf"^!?(?:exists\(\)|(?:{OPERATOR_PATTERN})\({LABEL_REGEX.pattern}(?:, ?{LABEL_REGEX.pattern})*\)|{LABEL_REGEX.pattern})$"
 )
 
 
@@ -154,7 +152,9 @@ def validate_label_value(value: str):
         )
 
 
-def validate_label_selector(label_selector: Optional[Dict[str, str]]) -> Optional[str]:
+def validate_label_selector(
+    label_selector: Optional[Dict[str, Union[str, List[str]]]]
+) -> Optional[str]:
     if label_selector is None:
         return None
 
@@ -162,12 +162,35 @@ def validate_label_selector(label_selector: Optional[Dict[str, str]]) -> Optiona
         possible_error_message = validate_label_key(key)
         if possible_error_message:
             return possible_error_message
-        if value is not None:
-            possible_error_message = validate_label_selector_value(value)
+        if value is None:
+            continue
+        if isinstance(value, list):
+            if not value or not all(
+                isinstance(expression, str) for expression in value
+            ):
+                return (
+                    f"Invalid label selector value `{value}` for key `{key}`. "
+                    "A list of expressions must hold one or more strings."
+                )
+            expressions = value
+        else:
+            expressions = [value]
+        for expression in expressions:
+            possible_error_message = validate_label_selector_value(expression)
             if possible_error_message:
                 return possible_error_message
 
     return None
+
+
+def join_label_selector_expressions(
+    label_selector: Dict[str, Union[str, List[str]]]
+) -> Dict[str, str]:
+    """Joins each list of expressions with commas, the form string maps carry."""
+    return {
+        key: ",".join(value) if isinstance(value, list) else value
+        for key, value in label_selector.items()
+    }
 
 
 def validate_label_selector_value(selector: str) -> Optional[str]:
@@ -175,7 +198,7 @@ def validate_label_selector_value(selector: str) -> Optional[str]:
         return None
     if not re.fullmatch(LABEL_SELECTOR_REGEX, selector):
         return str(
-            f"Invalid label selector value `{selector}`. The label selector value should contain one or more expressions separated by commas, each with optional operators and a label value. Supported operators are: ! and {LABEL_OPERATORS}, plus `exists()`, which takes no value. "
+            f"Invalid label selector value `{selector}`. The label selector value should contain optional operators and a label value. Supported operators are: ! and {LABEL_OPERATORS}, plus `exists()`, which takes no value. Use a list for several expressions on one key. "
             f"Value must be 63 chars or less beginning and ending "
             f"with an alphanumeric character ([a-z0-9A-Z]) with dashes (-), underscores (_),"
             f"dots (.), and alphanumerics between."
