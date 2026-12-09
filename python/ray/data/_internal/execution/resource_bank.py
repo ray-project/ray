@@ -148,8 +148,8 @@ class UniqueBlockMetadata:
     # The producing actor, kept because the bank drops a task's entry once its
     # outputs are consumed.
     actor_id: ActorId | None = None
-    # A ``DATA_RELEASED`` block's bytes are in its node's count. Not while a task
-    # on that node reads it: the node already counts it as the task's input.
+    # Whether this ``DATA_RELEASED`` block is in its node's count. It isn't while
+    # a task on its node reads it, since that task's input already counts it.
     counted_on_node: bool = False
 
 
@@ -1232,8 +1232,8 @@ class ResourceBank(ResourceBankBase):
         # Bytes of each actor's ``DATA_RELEASED`` outputs. See
         # ``held_output_bytes``.
         self._data_released_bytes_by_actor: Dict[ActorId, int] = {}
-        # The same bytes by the node holding them, for ``free_object_store_bytes``.
-        # Only ``counted_on_node`` blocks.
+        # Bytes of each node's ``counted_on_node`` outputs. See
+        # ``free_object_store_bytes``.
         self._data_released_bytes_by_node: Dict[NodeIdStr, int] = {}
         # To have 1 source of truth of the shape of the cluster, we set this value
         # at the start of each scheduling loop.
@@ -1337,9 +1337,9 @@ class ResourceBank(ResourceBankBase):
 
         Safe to call twice for the same ref, which happens normally: once when
         an actor takes over a local input at submit time (``local_input``), and
-        again when the task finishes. The second report releases nothing again;
-        it only moves the block's bytes onto its node's count, which counted
-        them as the task's input until then.
+        again when the task finishes. The second report releases nothing; it only
+        moves a local input's bytes onto its node's count, which counted them as
+        the task's input until then.
         """
         if not actor_only_backend_enabled():
             raise NotImplementedError
