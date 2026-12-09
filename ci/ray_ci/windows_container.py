@@ -48,9 +48,36 @@ class WindowsContainer(Container):
         # the image build, so set it when the container starts, then time one
         # localhost connect to show whether it took effect. Both write to stderr:
         # some callers parse the script's stdout.
-        prefer_ipv4 = [
-            "MSYS2_ARG_CONV_EXCL='*' netsh interface ipv6 set prefixpolicy "
-            "::ffff:0:0/96 60 4 >&2 || true",
+        # RAYCI_WIN_LOCALHOST_FIX picks the variant, to compare their side
+        # effects (the default one breaks the bundled Redis on Server 2022).
+        netsh = "MSYS2_ARG_CONV_EXCL='*' netsh interface ipv6 "
+        variant = os.environ.get("RAYCI_WIN_LOCALHOST_FIX", "prefixpolicy")
+        fixes = {
+            "none": [],
+            "prefixpolicy": [netsh + "set prefixpolicy ::ffff:0:0/96 60 4 >&2 || true"],
+            "hosts": [
+                "echo '127.0.0.1 localhost' >> /c/Windows/System32/drivers/etc/hosts"
+                " || true"
+            ],
+            "demote_v6": [netsh + "set prefixpolicy ::1/128 30 0 >&2 || true"],
+            "full_table": [
+                netsh + f"set prefixpolicy {prefix} {precedence} {label} >&2 || true"
+                for prefix, precedence, label in [
+                    ("::1/128", 50, 0),
+                    ("::/0", 40, 1),
+                    ("::ffff:0:0/96", 60, 4),
+                    ("2002::/16", 30, 2),
+                    ("2001::/32", 5, 5),
+                    ("fc00::/7", 3, 13),
+                    ("fec0::/10", 1, 11),
+                    ("3ffe::/16", 1, 12),
+                    ("::/96", 1, 3),
+                ]
+            ],
+        }[variant]
+        prefer_ipv4 = fixes + [
+            f"echo 'localhost fix variant: {variant}' >&2",
+            netsh + "show prefixpolicies >&2 || true",
             'python -c "import socket,time;s=socket.socket();'
             "s.bind(('127.0.0.1',0));s.listen();t=time.time();"
             "socket.create_connection(('localhost',s.getsockname()[1]));"

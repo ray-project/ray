@@ -22,25 +22,31 @@ steps:
         --test-env=USERPROFILE
     depends_on: windowsbuild
 
-  # TEMPORARY (experimental-queue test): the same micro-benchmarks on a
-  # Server 2019 host and a Server 2022 host.
-  - label: ":stopwatch: windows host bench (2019)"
-    tags:
-      - windows
-    job_env: WINDOWS
-    instance_type: windows
-    commands:
-      - python ci/pipeline/win_bench.py
-    depends_on: []
-
-  - label: ":stopwatch: windows host bench (2022)"
+  # TEMPORARY (experimental-queue test): compare ways of making "localhost"
+  # prefer IPv4 on the two tests the current way breaks on Server 2022.
+  - label: ":mag: windows localhost fix: {{matrix}}"
     tags:
       - windows
     job_env: WINDOWS
     instance_type: windows-experimental
     commands:
-      - python ci/pipeline/win_bench.py
-    depends_on: []
+      - bash ci/ray_ci/windows/install_tools.sh
+      - export RAYCI_WIN_LOCALHOST_FIX={{matrix}} &&
+        bazel run //ci/ray_ci:test_in_docker --
+        //python/ray/tests:test_placement_group_2
+        //python/ray/tests:test_autoscaler_fake_multinode core
+        --build-name windowsbuild
+        --operating-system windows
+        --except-tags no_windows
+        --test-env=CI="1"
+        --test-env=USERPROFILE
+    matrix:
+      - "none"
+      - "prefixpolicy"
+      - "hosts"
+      - "demote_v6"
+      - "full_table"
+    depends_on: windowsbuild
 
   # block full test suite on premerge and microcheck
   - block: "run windows tests"
