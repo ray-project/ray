@@ -427,7 +427,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             if not is_cross_node_transfer(
                 bm=entry.metadata, target_node_id=target_node_id
             ):
-                self.resource_bank.on_block_consumed(input_ref=entry.ref)
+                self.resource_bank.on_block_consumed(
+                    input_ref=entry.ref, local_input=True
+                )
 
         if state.num_tasks_in_flight == 1:
             self._mark_node_actor_active(state)

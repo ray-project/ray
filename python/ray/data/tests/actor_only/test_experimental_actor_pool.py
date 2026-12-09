@@ -122,7 +122,9 @@ class _RecordingResourceBank(ResourceBankBase):
         return LiveObjStore()
 
     @override
-    def on_block_consumed(self, input_ref: ObjectRef[Any]) -> None:
+    def on_block_consumed(
+        self, input_ref: ObjectRef[Any], local_input: bool = False
+    ) -> None:
         pass
 
     @override
