@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_join.h"
 #include "ray/util/logging.h"
@@ -157,7 +158,7 @@ LabelSelector::ParseLabelSelectorValue(const std::string &key, const std::string
       // Parse each token in the LabelSelector value.
       size_t pos = val.find(',');
       std::string_view token = (pos == std::string_view::npos) ? val : val.substr(0, pos);
-      values.insert(std::string(token));
+      values.insert(std::string(absl::StripAsciiWhitespace(token)));
       if (pos == std::string_view::npos) break;
       val.remove_prefix(pos + 1);
     }

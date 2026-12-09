@@ -65,6 +65,20 @@ TEST(LabelSelectorTest, InOperatorParsing) {
   EXPECT_TRUE(values.contains("me-central"));
 }
 
+TEST(LabelSelectorTest, InOperatorParsingTrimsSpaces) {
+  LabelSelector selector;
+  selector.AddConstraint("region", "in(us-west, us-east)");
+  selector.AddConstraint("zone", "!in(a, b)");
+
+  const auto &constraints = selector.GetConstraints();
+  ASSERT_EQ(constraints.size(), 2);
+  EXPECT_EQ(
+      constraints[0],
+      LabelConstraint("region", LabelSelectorOperator::LABEL_IN, {"us-west", "us-east"}));
+  EXPECT_EQ(constraints[1],
+            LabelConstraint("zone", LabelSelectorOperator::LABEL_NOT_IN, {"a", "b"}));
+}
+
 TEST(LabelSelectorTest, NotInOperatorParsing) {
   LabelSelector selector;
   selector.AddConstraint("tier", "!in(premium,free)");
