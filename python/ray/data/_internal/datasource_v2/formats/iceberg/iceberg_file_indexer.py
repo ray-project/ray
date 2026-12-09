@@ -20,8 +20,9 @@ its own bytes, and no footer is sampled.
 Planning reads Iceberg metadata only. It prunes on ``read_iceberg``'s
 ``row_filter`` ANDed with the predicate the scanner accepted, in the planning
 form ``iceberg_filter_pushdown`` gives it. Each row is marked ``fully_matched``
-when ``iceberg_row_match`` proves every row of the file passes that filter. The
-sampled footers are read once planning is done.
+when ``iceberg_row_match`` proves every row of the file passes that filter, and
+listing stops once those files hold the pushed limit's rows, as Parquet's
+footer indexer does. The sampled footers are read once planning is done.
 
 When the table's REST catalog plans scans on its server, the task rebuilds the
 catalog from the properties the driver resolved (``ServerSidePlanning``) and
@@ -214,9 +215,10 @@ class IcebergFileIndexer(FileIndexer):
         ``read_iceberg``'s ``row_filter``. ``projected_columns`` and the
         filters' columns size every Parquet file as its rows times the most
         bytes per row in a few sampled footers, and any other file, or every
-        file without a sample, from ``column_sizes``. ``limit`` is applied by
-        the reader; stopping listing early from Iceberg's per-file row counts
-        is a follow-up. The other arguments don't apply and are ignored.
+        file without a sample, from ``column_sizes``. ``limit`` stops listing
+        once the ``fully_matched`` rows listed so far hold that many rows;
+        ``plan_files()`` still plans the whole table first. The other arguments
+        don't apply and are ignored.
         """
         from pyiceberg.schema import index_by_id
 
@@ -241,6 +243,7 @@ class IcebergFileIndexer(FileIndexer):
         reads_no_columns = projected_columns == []
         tasks: List["FileScanTask"] = []
         matched: List[bool] = []
+        matched_rows = 0
         for task in scan.plan_files():
             if planned_on_server:
                 task.residual = _residual_from_partition(scan, task)
@@ -248,6 +251,12 @@ class IcebergFileIndexer(FileIndexer):
                 continue
             tasks.append(task)
             matched.append(row_match.every_row_matches(task))
+            if matched[-1]:
+                matched_rows += task.file.record_count
+            if limit is not None and matched_rows >= limit:
+                # Only exact counts are summed, so the files listed so far
+                # hold at least ``limit`` rows.
+                break
         bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
             end = start + _FILES_PER_MANIFEST_BLOCK
