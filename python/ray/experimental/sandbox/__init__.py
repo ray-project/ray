@@ -7,6 +7,11 @@ from ray.experimental.sandbox.backend.base import (
     ExecutionResult,
     SandboxStatus,
 )
+from ray.experimental.sandbox.backend.checkpoint_utils import (
+    CheckpointPath,
+    get_current_node_id,
+    load_checkpoint_manifest,
+)
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
 from ray.experimental.sandbox.config import (
     ALLOW_ALL_CIDRS,
@@ -14,6 +19,7 @@ from ray.experimental.sandbox.config import (
     DEFAULT_PUBLIC_DNS,
     DOCKER_DEFAULT_CAPABILITIES,
     parse_memory_bytes,
+    pop_removed_readonly,
 )
 from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
@@ -30,6 +36,7 @@ from ray.experimental.sandbox.image_manager import (
 from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.experimental.sandbox.sandbox import Sandbox
 from ray.util.annotations import PublicAPI
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
 @PublicAPI(stability="alpha")
@@ -47,8 +54,8 @@ def create(
     cidr_allowlist: Optional[List[str]] = None,
     capabilities: Optional[List[str]] = None,
     resources: Optional[Dict[str, float]] = None,
-    readonly: bool = True,
     disk: Union[str, int, float] = 0,
+    num_gpus: Optional[float] = None,
     **kwargs,
 ) -> ActorHandle:
     """Create a remote sandbox environment managed by a Ray actor.
@@ -58,15 +65,17 @@ def create(
     sandbox management on the current node (e.g., inside custom worker actors), use
     :class:`~ray.experimental.sandbox.runtime.SandboxRuntime` instead.
 
+    The sandbox writes to a private copy-on-write overlay over its image.
+    Sandboxes that share an image don't see each other's writes, the cached
+    image is never modified, and the overlay is discarded with the sandbox.
+
     Args:
         image: Container image for the sandbox environment.
         cpu: Number of CPU cores allocated to the sandbox.
         memory: Amount of memory allocated to the sandbox (e.g. "1Gi", "512Mi").
         env: Environment variables to inject into the sandbox.
         workdir: Working directory for commands; None uses the image's
-            WORKDIR. On a readonly rootfs an explicit workdir is also the
-            sandbox's only writable path; see
-            :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            WORKDIR.
         ttl_seconds: Optional time-to-live in seconds, wall-clock from
             creation (not idle time). None (default) or <= 0 disables it.
         timeout_seconds: Timeout in seconds for sandbox creation.
@@ -87,21 +96,31 @@ def create(
             runtime default; ``[]`` means none). Use
             ``DOCKER_DEFAULT_CAPABILITIES`` for Docker parity.
         resources: Custom logical resource requirements.
-        readonly: If True (default), mount container image rootfs in read-only mode
-            such that only ``workdir`` is writable. If False, the entire root filesystem
-            is writable. Writes are isolated within a per-sandbox copy-on-write overlay
-            filesystem, ensuring multiple sandboxes running the same container image do
-            not interfere with each other or modify the base image.
-        disk: Size cap of the writable rootfs (e.g. "10Gi"); writes past it
-            fail with ENOSPC. Zero (default) means no cap. Requires
-            ``readonly=False`` or a ``workdir``; see
+        disk: Size cap of the root filesystem overlay (e.g. "10Gi"); writes
+            past it fail with ENOSPC. Zero (default) means no cap; see
             :class:`~ray.experimental.sandbox.config.SandboxConfig`.
-        **kwargs: Additional options.
+        num_gpus: Number of GPUs to schedule the sandbox actor with. The
+            sandbox gets every GPU Ray assigns the actor, exposed through CDI.
+            This is the only way to give a sandbox created here GPUs.
+        **kwargs: Additional options. The removed ``readonly`` option is
+            still recognized: ``readonly=False`` is ignored with a
+            deprecation warning, and ``readonly=True`` raises a
+            ``ValueError``.
 
     Returns:
         A Sandbox actor handle.
     """
+    # Checked here so that readonly=True fails in the caller, not in the
+    # actor's constructor.
+    pop_removed_readonly(kwargs)
     actor_opts = {}
+    # Separate Ray actor options from Sandbox container configuration
+    from ray._common.ray_option_utils import actor_options as _RAY_ACTOR_OPTIONS_SCHEMA
+
+    for key in list(kwargs.keys()):
+        if key in _RAY_ACTOR_OPTIONS_SCHEMA:
+            actor_opts[key] = kwargs.pop(key)
+
     # Ray actors default to num_cpu=1 if not set
     if cpu is not None and cpu >= 0:
         actor_opts["num_cpus"] = cpu
@@ -109,6 +128,8 @@ def create(
         parsed_mem = parse_memory_bytes(memory)
         if parsed_mem is not None and parsed_mem > 0:
             actor_opts["memory"] = parsed_mem
+    if num_gpus is not None and num_gpus >= 0:
+        actor_opts["num_gpus"] = num_gpus
     if resources:
         actor_opts["resources"] = resources
 
@@ -125,8 +146,176 @@ def create(
         dns=dns,
         cidr_allowlist=cidr_allowlist,
         capabilities=capabilities,
-        readonly=readonly,
         disk=disk,
+        **kwargs,
+    )
+
+
+def _is_other_nodes_local_checkpoint(
+    checkpoint_path: Union[str, CheckpointPath], manifest: Dict
+) -> bool:
+    """Whether ``manifest`` is this node's local checkpoint at a path that a
+    ``CheckpointPath`` names on another node.
+
+    Node-local checkpoints of two nodes can share a path. A manifest that
+    either side marks remote is on shared storage, and stays authoritative.
+    """
+    if not isinstance(checkpoint_path, CheckpointPath):
+        return False
+    if checkpoint_path.remote or manifest.get("remote", False):
+        return False
+    manifest_node_id = manifest.get("node_id")
+    return (
+        checkpoint_path.node_id is not None
+        and manifest_node_id == get_current_node_id()
+        and checkpoint_path.node_id != manifest_node_id
+    )
+
+
+@PublicAPI(stability="alpha")
+def restore(
+    checkpoint_path: Union[str, CheckpointPath],
+    cpu: Optional[float] = None,
+    memory: Optional[Union[str, int, float]] = None,
+    ttl_seconds: Optional[int] = None,
+    timeout_seconds: float = 30.0,
+    remote: Optional[bool] = None,
+    resources: Optional[Dict[str, float]] = None,
+    **kwargs,
+) -> ActorHandle:
+    """Restore a remote sandbox environment from a checkpoint managed by a Ray actor.
+
+    The restored sandbox preserves the full execution state, network mode,
+    mounts, Linux capabilities, and process environment of the checkpointed
+    sandbox. Cgroup resource allocations (cpu, memory) and lifecycle limits
+    (ttl_seconds, timeout_seconds) can optionally be overridden.
+
+    Args:
+        checkpoint_path: Path to the checkpoint bundle directory, or a
+            :class:`~ray.experimental.sandbox.backend.checkpoint_utils.CheckpointPath`
+            instance returned by ``Sandbox.checkpoint()`` or
+            ``SandboxRuntime.checkpoint()``. When this process can't read
+            the manifest, the actor reserves the CheckpointPath's cpu and
+            memory, while the restored sandbox takes the limits of the
+            manifest that the worker reads. If a later checkpoint with other
+            limits replaced the one at that path, pass ``cpu`` and ``memory``,
+            or the newer checkpoint's CheckpointPath.
+        cpu: Optional CPU override, for both the actor's Ray reservation and
+            the restored sandbox's limit. Defaults to the checkpoint's.
+        memory: Optional memory override, for both the actor's Ray reservation
+            and the restored sandbox's limit. Defaults to the checkpoint's.
+        ttl_seconds: Optional time-to-live in seconds.
+        timeout_seconds: Timeout in seconds for restore.
+        remote: If True, allow restore to be scheduled on any VM node in the cluster
+            (for shared/remote mounts). If False, pin restore to the VM node where
+            the checkpoint was created. If None (default), inherits from the
+            checkpoint manifest or CheckpointPath metadata. A plain path that
+            this process can't read needs ``remote=True`` with ``cpu`` and
+            ``memory``, or the CheckpointPath that ``checkpoint()`` returned.
+        resources: Custom logical resource requirements for the Ray actor.
+        **kwargs: Additional options. The removed ``readonly`` option is
+            handled as in ``create``.
+
+    Returns:
+        A Sandbox actor handle.
+    """
+    pop_removed_readonly(kwargs)
+    recorded_cpu = None
+    recorded_memory = None
+    manifest_remote = False
+    target_node_id = None
+
+    if isinstance(checkpoint_path, CheckpointPath):
+        recorded_cpu = checkpoint_path.cpu
+        recorded_memory = checkpoint_path.memory
+        manifest_remote = checkpoint_path.remote
+        target_node_id = checkpoint_path.node_id
+
+    # When this process can read the manifest, it's authoritative: a later
+    # checkpoint at the same path may have replaced the one that a
+    # CheckpointPath describes. A manifest this process can't read (missing,
+    # or owned by another user on shared storage) leaves the CheckpointPath's
+    # metadata in force.
+    try:
+        manifest, _ = load_checkpoint_manifest(str(checkpoint_path))
+        unreadable = None
+    except (SandboxError, OSError) as err:
+        manifest, unreadable = None, err
+    if manifest is not None and _is_other_nodes_local_checkpoint(
+        checkpoint_path, manifest
+    ):
+        # Two nodes can each keep a node-local checkpoint at the same path.
+        # The one here is not the one the CheckpointPath names.
+        manifest = None
+    if manifest is not None:
+        recorded_config = manifest.get("config", {})
+        recorded_cpu = recorded_config.get("cpu", recorded_cpu)
+        recorded_memory = recorded_config.get("memory", recorded_memory)
+        # As GVisorSandboxBackend.restore_sandbox() reads it: a manifest
+        # written before "remote" existed is node-local.
+        manifest_remote = bool(manifest.get("remote", False))
+        target_node_id = manifest.get("node_id", target_node_id)
+    elif not isinstance(checkpoint_path, CheckpointPath):
+        if remote is not True:
+            raise SandboxError(
+                f"Can't read the checkpoint at '{checkpoint_path}' from this "
+                f"process ({unreadable}). If it's on storage that this process "
+                "doesn't mount, pass the CheckpointPath that checkpoint() "
+                "returned, or remote=True with cpu and memory."
+            ) from unreadable
+        elif cpu is None or memory is None:
+            # Without the manifest, the actor would get Ray's default
+            # reservation while the restored sandbox keeps its recorded
+            # cgroup limits, oversubscribing the node.
+            raise SandboxError(
+                f"Can't read the checkpoint at '{checkpoint_path}' from this "
+                "process to find the CPU and memory to reserve for the restored "
+                "sandbox. Pass the CheckpointPath that checkpoint() returned, or "
+                "cpu and memory explicitly; they also become the restored "
+                "sandbox's limits."
+            )
+
+    is_remote = remote if remote is not None else manifest_remote
+
+    effective_cpu = cpu if cpu is not None else recorded_cpu
+    effective_memory = memory if memory is not None else recorded_memory
+
+    actor_opts = {}
+    from ray._common.ray_option_utils import actor_options as _RAY_ACTOR_OPTIONS_SCHEMA
+
+    for key in list(kwargs.keys()):
+        if key in _RAY_ACTOR_OPTIONS_SCHEMA:
+            actor_opts[key] = kwargs.pop(key)
+
+    if effective_cpu is not None and effective_cpu >= 0:
+        actor_opts["num_cpus"] = effective_cpu
+    if effective_memory is not None:
+        parsed_mem = parse_memory_bytes(effective_memory)
+        if parsed_mem is not None and parsed_mem > 0:
+            actor_opts["memory"] = parsed_mem
+    if resources:
+        actor_opts["resources"] = resources
+
+    if not is_remote and target_node_id and "scheduling_strategy" not in actor_opts:
+        try:
+            actor_opts["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
+                node_id=target_node_id,
+                soft=False,
+            )
+        except (ValueError, TypeError):
+            pass
+
+    # Pass on only what the caller asked for: the worker reads the manifest,
+    # whose "remote" wins over a CheckpointPath that a later checkpoint at
+    # the same path may have made stale. The inferred value above only
+    # decides scheduling, when this process can't read the manifest.
+    return Sandbox.options(**actor_opts).remote(
+        restore_from=checkpoint_path,
+        cpu=cpu,
+        memory=memory,
+        ttl_seconds=ttl_seconds,
+        remote=remote,
+        timeout_seconds=timeout_seconds,
         **kwargs,
     )
 
@@ -135,6 +324,8 @@ __all__ = [
     "create",
     "ALLOW_ALL_CIDRS",
     "DEFAULT_PUBLIC_ALLOWLIST",
+    "restore",
+    "CheckpointPath",
     "DEFAULT_PUBLIC_DNS",
     "DOCKER_DEFAULT_CAPABILITIES",
     "Sandbox",

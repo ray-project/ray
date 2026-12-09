@@ -18,7 +18,6 @@ from typing import (
 )
 
 import gymnasium as gym
-import tree
 from packaging import version
 from typing_extensions import Self
 
@@ -49,7 +48,7 @@ from ray.rllib.offline.input_reader import InputReader
 from ray.rllib.offline.io_context import IOContext
 from ray.rllib.policy.policy import Policy, PolicySpec
 from ray.rllib.policy.sample_batch import DEFAULT_POLICY_ID
-from ray.rllib.utils import deep_update, force_list, merge_dicts
+from ray.rllib.utils import deep_update, force_list, merge_dicts, tree
 from ray.rllib.utils.annotations import (
     OldAPIStack,
     OverrideToImplementCustomLogic_CallToSuperRecommended,
@@ -5343,7 +5342,7 @@ class AlgorithmConfig(_Config):
                 "want to use the new API stack, set `config.api_stack("
                 "enable_rl_module_and_learner=False,"
                 "enable_env_runner_and_connector_v2=False)`. For a detailed migration "
-                "guide, see here: https://docs.ray.io/en/master/rllib/new-api-stack-migration-guide.html"  # noqa
+                "guide, see here: https://docs.ray.io/en/latest/rllib/new-api-stack-migration-guide.html"  # noqa
             )
 
         # Disabled hybrid API stack. Now, both `enable_rl_module_and_learner` and

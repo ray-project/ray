@@ -2,6 +2,8 @@ import json
 import os
 from dataclasses import fields
 from decimal import Decimal
+from pathlib import Path
+from typing import Iterator
 
 import pandas as pd
 import pyarrow as pa
@@ -13,22 +15,68 @@ from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.orc_datasink import ORCDatasink
 from ray.data._internal.datasource.orc_datasource import ORCDatasource
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
+from ray.data.context import DataContext
 from ray.data.expressions import col
-
-
-@pytest.fixture(params=[False, True], ids=["v1", "v2"])
-def orc_reader_version(request, monkeypatch):
-    from ray.data.context import DataContext
-
-    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", request.param)
-    return request.param
 
 
 def _write_orc(path, table):
     with pa.OSFile(path, "wb") as sink:
         orc.write_table(table, sink)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_zip_preserves_orc_file_order(
+    ray_start_regular_shared: object,
+    tmp_path: Path,
+    restore_data_context: DataContext,
+    datasource_v2: bool,
+) -> None:
+    restore_data_context.execution_options.preserve_order = False
+    restore_data_context.read_op_min_num_blocks = 4
+    restore_data_context.target_min_block_size = 1
+    ids = []
+    for index in range(16):
+        # The first file is larger so the files don't weigh the same.
+        num_rows = 100 if index == 0 else 1
+        path = tmp_path / f"{index:02d}" / "data.orc"
+        path.parent.mkdir(exist_ok=True)
+        _write_orc(str(path), pa.table({"id": [index] * num_rows}))
+        ids += [index] * num_rows
+
+    # ``zip()`` turns on ordering at execution time. Listing a nested directory
+    # depends on it during planning, so this also covers when it's enabled.
+    ds = ray.data.read_orc(str(tmp_path)).zip(
+        ray.data.range(len(ids)).rename_columns({"id": "expected_id"})
+    )
+
+    assert ds.take_all() == [
+        {"id": id_, "expected_id": index} for index, id_ in enumerate(ids)
+    ]
+
+
+@pytest.mark.parametrize("explicit_type", [False, True])
+def test_read_orc_partition_conversion_error_includes_file_path(
+    ray_start_regular_shared, tmp_path, monkeypatch, explicit_type
+):
+    from ray.data.context import DataContext
+    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+
+    path = tmp_path / "year=invalid" / "data.orc"
+    path.parent.mkdir()
+    _write_orc(str(path), pa.table({"id": [1], "year": [2024]}))
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    partitioning = Partitioning(
+        PartitionStyle.HIVE, field_types={"year": int} if explicit_type else {}
+    )
+    error_type = ValueError if explicit_type else pa.ArrowInvalid
+    with pytest.raises(error_type, match="year=invalid") as error:
+        ray.data.read_orc(str(path), partitioning=partitioning).filter(
+            expr=col("year") == 2024
+        ).take_all()
+    assert str(path) in str(error.value)
 
 
 def _list_visible_files(directory):
@@ -41,6 +89,246 @@ def _read_orc_dir(directory):
     return pa.concat_tables(
         orc.read_table(os.path.join(directory, filename))
         for filename in _list_visible_files(directory)
+    )
+
+
+def _write_typed_partition_orc_files(root, style, arrow_type=pa.int64()):
+    from ray.data.datasource.partitioning import PartitionStyle
+
+    paths = []
+    for year, ids in [(2023, [0, 1, 2, 3]), (2024, [4, 5, 6, 7])]:
+        directory = root / (
+            f"year={year}" if style == PartitionStyle.HIVE else str(year)
+        )
+        directory.mkdir(parents=True)
+        path = directory / "data.orc"
+        _write_orc(
+            str(path),
+            pa.table({"id": ids, "year": pa.array([year] * 4, type=arrow_type)}),
+        )
+        paths.append(str(path))
+    return paths
+
+
+@pytest.mark.parametrize("style", ["hive", "dir"])
+@pytest.mark.parametrize("arrow_type", [pa.int32(), pa.int64()])
+@pytest.mark.parametrize("expr", [col("year") == 2024, col("year") > 2023])
+def test_read_orc_v2_partition_predicate_matches_memory_logical_schema(
+    ray_start_regular_shared, tmp_path, monkeypatch, style, arrow_type, expr
+):
+    from ray.data.context import DataContext
+    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    partition_style = PartitionStyle(style)
+    paths = _write_typed_partition_orc_files(tmp_path, partition_style, arrow_type)
+    partitioning = Partitioning(
+        partition_style, base_dir=str(tmp_path), field_names=["year"]
+    )
+
+    def read():
+        return ray.data.read_orc(
+            paths, partitioning=partitioning, override_num_blocks=2
+        )
+
+    source = read()
+    schema = source.schema().base_schema
+    assert isinstance(schema, pa.Schema)
+    assert schema.field("year").type == arrow_type
+    memory = ray.data.from_arrow(pa.Table.from_pylist(source.take_all(), schema=schema))
+    assert memory.schema().base_schema.equals(schema, check_metadata=True)
+    expected = [{"id": i, "year": 2024} for i in [4, 5, 6, 7]]
+    assert (
+        sorted(memory.filter(expr=expr).take_all(), key=lambda row: row["id"])
+        == expected
+    )
+    assert (
+        sorted(read().filter(expr=expr).take_all(), key=lambda row: row["id"])
+        == expected
+    )
+    assert partitioning.field_types == {}
+
+
+def test_read_orc_v2_partition_predicate_uses_float32_logical_type(
+    ray_start_regular_shared, tmp_path, monkeypatch
+):
+    from ray.data.context import DataContext
+    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    directory = tmp_path / "year=16777217"
+    directory.mkdir()
+    path = directory / "data.orc"
+    _write_orc(
+        str(path),
+        pa.table(
+            {
+                "id": [1],
+                "year": pa.array([16777217.0], type=pa.float32()),
+            }
+        ),
+    )
+
+    source = ray.data.read_orc(
+        str(tmp_path),
+        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+        override_num_blocks=1,
+    )
+    schema = source.schema().base_schema
+    assert isinstance(schema, pa.Schema)
+    assert schema.field("year").type == pa.float32()
+
+    rows = source.filter(expr=col("year") == 16777216.0).take_all()
+    assert rows == [{"id": 1, "year": 16777216.0}]
+
+
+def test_read_orc_v2_partition_predicate_does_not_cast_unused_invalid_field(
+    ray_start_regular_shared, tmp_path, monkeypatch
+):
+    from ray.data.context import DataContext
+    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    directory = tmp_path / "year=invalid" / "country=US"
+    directory.mkdir(parents=True)
+    path = directory / "data.orc"
+    _write_orc(
+        str(path),
+        pa.table(
+            {
+                "id": [1],
+                "year": pa.array([2024], type=pa.int32()),
+            }
+        ),
+    )
+
+    source = ray.data.read_orc(
+        str(tmp_path),
+        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year", "country"]),
+        override_num_blocks=1,
+    )
+    schema = source.schema().base_schema
+    assert isinstance(schema, pa.Schema)
+    assert schema.field("year").type == pa.int32()
+
+    rows = source.filter(expr=col("country") == "US").select_columns(["id"]).take_all()
+    assert rows == [{"id": 1}]
+
+
+@pytest.mark.parametrize("reverse_paths", [False, True])
+@pytest.mark.parametrize(
+    "operation", ["and", "or", "limit", "empty", "count", "empty_count"]
+)
+def test_read_orc_v2_typed_partition_filter_combinations(
+    ray_start_regular_shared, tmp_path, monkeypatch, reverse_paths, operation
+):
+    from ray.data.context import DataContext
+    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    paths = _write_typed_partition_orc_files(tmp_path, PartitionStyle.HIVE)
+    if reverse_paths:
+        paths.reverse()
+    ds = ray.data.read_orc(
+        paths,
+        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+        override_num_blocks=2,
+    )
+    predicate = col("year") == 2024
+    if operation == "and":
+        predicate = predicate & (col("id") > 5)
+    elif operation == "or":
+        predicate = predicate | (col("id") == 0)
+    elif operation == "empty":
+        predicate = col("year") == 2025
+    filtered = ds.filter(expr=predicate)
+    if operation in {"count", "empty_count"}:
+        if operation == "empty_count":
+            filtered = filtered.select_columns([])
+        assert filtered.count() == 4
+        return
+    filtered = filtered.select_columns(["id"])
+    if operation == "limit":
+        rows = filtered.limit(2).take_all()
+        assert len(rows) == 2
+        assert all(row["id"] in [4, 5, 6, 7] for row in rows)
+    else:
+        expected = {"and": [6, 7], "or": [0, 4, 5, 6, 7], "empty": []}[operation]
+        assert sorted(row["id"] for row in filtered.take_all()) == expected
+
+
+def test_read_orc_v2_typed_partition_prunes_before_worker_read(
+    ray_start_regular_shared, tmp_path, monkeypatch
+):
+    from ray.data._internal.datasource_v2.formats.orc.orc_datasource_v2 import (
+        OrcDatasourceV2,
+    )
+    from ray.data._internal.datasource_v2.formats.orc.orc_file_reader import (
+        OrcFileReader,
+    )
+    from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
+    from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+    from ray.data.context import DataContext
+    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    paths = _write_typed_partition_orc_files(tmp_path / "input", PartitionStyle.HIVE)
+    trace_path = str(tmp_path / "reader-requests.jsonl")
+    original_create_scanner = OrcDatasourceV2.create_scanner
+
+    class RecordingScanner(OrcScanner):
+        def create_reader(self):
+            reader = super().create_reader()
+            original_read = reader.read
+
+            def traced_read(input_split: FileManifest) -> Iterator[pa.Table]:
+                import inspect
+
+                with open(trace_path, "a") as trace:
+                    trace.write(
+                        json.dumps(
+                            {
+                                "paths": input_split.paths.tolist(),
+                                "pid": os.getpid(),
+                                "source": str(
+                                    Path(inspect.getfile(OrcFileReader)).resolve()
+                                ),
+                            }
+                        )
+                        + "\n"
+                    )
+                yield from original_read(input_split)
+
+            reader.read = traced_read
+            return reader
+
+    def create_scanner(datasource, schema, filesystem=None, **options):
+        scanner = original_create_scanner(datasource, schema, filesystem, **options)
+        return RecordingScanner(
+            **{field.name: getattr(scanner, field.name) for field in fields(scanner)}
+        )
+
+    monkeypatch.setattr(OrcDatasourceV2, "create_scanner", create_scanner)
+    rows = (
+        ray.data.read_orc(
+            paths,
+            partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+            override_num_blocks=2,
+        )
+        .filter(expr=col("year") == 2024)
+        .select_columns(["id"])
+        .take_all()
+    )
+    assert sorted(row["id"] for row in rows) == [4, 5, 6, 7]
+    records = [json.loads(line) for line in Path(trace_path).read_text().splitlines()]
+    assert records
+    assert {path for record in records for path in record["paths"]} == {paths[1]}
+    assert all(record["pid"] != os.getpid() for record in records)
+    assert all(
+        record["source"].endswith(
+            "python/ray/data/_internal/datasource_v2/formats/orc/orc_file_reader.py"
+        )
+        for record in records
     )
 
 
@@ -65,25 +353,33 @@ def test_read_orc_skips_empty_stripes(monkeypatch):
 
 
 def test_read_orc_rejects_pickle_object_columns(monkeypatch):
+    # The stripe bytes come from the file: build them as Arrow IPC and let
+    # ``read_stripe`` parse them, the way pyarrow's ORC reader would, so the
+    # pickled-object type is rebuilt during the read and refused there.
     storage = pa.array([b"payload"], type=pa.large_binary())
     extension_array = pa.ExtensionArray.from_storage(ArrowPythonObjectType(), storage)
     record_batch = pa.record_batch([extension_array], names=["col"])
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, record_batch.schema) as writer:
+        writer.write_batch(record_batch)
+    stripe_bytes = sink.getvalue()
 
     class FakeORCFile:
         nstripes = 1
 
         def read_stripe(self, stripe_index):
             assert stripe_index == 0
-            return record_batch
+            return pa.ipc.open_stream(stripe_bytes).read_next_batch()
 
     monkeypatch.setattr(orc, "ORCFile", lambda _: FakeORCFile())
 
     datasource = ORCDatasource.__new__(ORCDatasource)
+    # Run the read function the way the read operator does: under the guard.
     with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(datasource._read_stream(None, "unused"))
+        list(guard_iterator(lambda: datasource._read_stream(None, "unused")))
 
 
-def test_read_orc_basic(ray_start_regular_shared, tmp_path, orc_reader_version):
+def test_read_orc_basic(ray_start_regular_shared, tmp_path, datasource_v2):
     path = os.path.join(tmp_path, "data.orc")
     table = pa.table({"id": [0, 1, 2], "name": ["a", "b", "c"]})
     _write_orc(path, table)
@@ -95,9 +391,7 @@ def test_read_orc_basic(ray_start_regular_shared, tmp_path, orc_reader_version):
     assert sorted(row["id"] for row in ds.take_all()) == [0, 1, 2]
 
 
-def test_read_orc_multiple_files(
-    ray_start_regular_shared, tmp_path, orc_reader_version
-):
+def test_read_orc_multiple_files(ray_start_regular_shared, tmp_path, datasource_v2):
     for i in range(3):
         _write_orc(os.path.join(tmp_path, f"part_{i}.orc"), pa.table({"id": [i]}))
 
@@ -107,7 +401,7 @@ def test_read_orc_multiple_files(
     assert sorted(row["id"] for row in ds.take_all()) == [0, 1, 2]
 
 
-def test_read_orc_include_paths(ray_start_regular_shared, tmp_path, orc_reader_version):
+def test_read_orc_include_paths(ray_start_regular_shared, tmp_path, datasource_v2):
     path = os.path.join(tmp_path, "data.orc")
     _write_orc(path, pa.table({"id": [0]}))
 
@@ -118,8 +412,21 @@ def test_read_orc_include_paths(ray_start_regular_shared, tmp_path, orc_reader_v
     assert all(row["path"].endswith("data.orc") for row in rows)
 
 
+def test_read_orc_v2_filter_path_from_directory(
+    ray_start_regular_shared, tmp_path, monkeypatch
+):
+    from ray.data.context import DataContext
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    _write_orc(str(tmp_path / "first.orc"), pa.table({"id": [1]}))
+    path = str(tmp_path / "matching.orc")
+    _write_orc(path, pa.table({"id": [2]}))
+    ds = ray.data.read_orc(str(tmp_path), include_paths=True)
+    assert ds.filter(expr=col("path") == path).take_all() == [{"id": 2, "path": path}]
+
+
 def test_read_orc_ignore_missing_paths(
-    ray_start_regular_shared, tmp_path, orc_reader_version
+    ray_start_regular_shared, tmp_path, datasource_v2
 ):
     existing = os.path.join(tmp_path, "data.orc")
     _write_orc(existing, pa.table({"id": [0, 1]}))
@@ -133,7 +440,7 @@ def test_read_orc_ignore_missing_paths(
 
 
 def test_read_orc_file_extensions_filtering(
-    ray_start_regular_shared, tmp_path, orc_reader_version
+    ray_start_regular_shared, tmp_path, datasource_v2
 ):
     _write_orc(os.path.join(tmp_path, "data.orc"), pa.table({"id": [0, 1]}))
     # A non-ORC file in the same directory should be filtered out by default.
@@ -153,7 +460,7 @@ def test_read_orc_file_extensions_filtering(
 
 
 def test_read_orc_override_num_blocks(
-    ray_start_regular_shared, tmp_path, orc_reader_version
+    ray_start_regular_shared, tmp_path, datasource_v2
 ):
     path = os.path.join(tmp_path, "data.orc")
     _write_orc(path, pa.table({"id": list(range(100))}))
@@ -164,7 +471,7 @@ def test_read_orc_override_num_blocks(
     assert ds.materialize().num_blocks() == 1
 
 
-def test_read_orc_partitioned(ray_start_regular_shared, tmp_path, orc_reader_version):
+def test_read_orc_partitioned(ray_start_regular_shared, tmp_path, datasource_v2):
     from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 
     os.makedirs(os.path.join(tmp_path, "year=2024"))
@@ -220,6 +527,26 @@ def test_read_orc_v2_unifies_schema_and_hive_partitions(
     assert materialized.num_blocks() == 1
 
 
+def test_read_orc_v2_list_files_keeps_caller_source_paths(
+    ray_start_regular_shared, tmp_path, monkeypatch
+):
+    from ray.data._internal.logical.operators import ListFiles
+    from ray.data.context import DataContext
+
+    # Lineage tracking reads ``ListFiles.source_paths``. ``paths`` holds the
+    # resolved paths, which lose the URI scheme.
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    _write_orc(str(tmp_path / "data.orc"), pa.table({"id": [1, 2]}))
+    uri = f"file://{tmp_path}"
+
+    ds = ray.data.read_orc(uri)
+
+    list_files_op = ds._logical_plan.dag.input_dependencies[0]
+    assert isinstance(list_files_op, ListFiles)
+    assert list_files_op.paths == [str(tmp_path)]
+    assert list_files_op.source_paths == [uri]
+
+
 def test_read_orc_v1_fallback(ray_start_regular_shared, tmp_path, monkeypatch):
     from ray.data.context import DataContext
 
@@ -233,7 +560,7 @@ def test_read_orc_v1_fallback(ray_start_regular_shared, tmp_path, monkeypatch):
 
 
 def test_read_orc_partitioned_with_partition_filter(
-    ray_start_regular_shared, tmp_path, orc_reader_version
+    ray_start_regular_shared, tmp_path, datasource_v2
 ):
     from ray.data.datasource.partitioning import (
         Partitioning,
@@ -263,9 +590,7 @@ def test_read_orc_partitioned_with_partition_filter(
     assert all(row["year"] == "2024" for row in rows)
 
 
-def test_read_orc_multiple_stripes(
-    ray_start_regular_shared, tmp_path, orc_reader_version
-):
+def test_read_orc_multiple_stripes(ray_start_regular_shared, tmp_path, datasource_v2):
 
     path = os.path.join(tmp_path, "multi.orc")
     table = pa.table({"id": list(range(10000))})
@@ -278,7 +603,7 @@ def test_read_orc_multiple_stripes(
     assert sorted(row["id"] for row in ds.take_all()) == list(range(10000))
 
 
-def test_read_orc_empty_file(ray_start_regular_shared, tmp_path, orc_reader_version):
+def test_read_orc_empty_file(ray_start_regular_shared, tmp_path, datasource_v2):
     path = os.path.join(tmp_path, "empty.orc")
     table = pa.table(
         {
@@ -307,7 +632,7 @@ def test_orc_write(ray_start_regular_shared, tmp_path):
 
 @pytest.mark.parametrize("override_num_blocks", [None, 2])
 def test_orc_roundtrip(
-    ray_start_regular_shared, tmp_path, override_num_blocks, orc_reader_version
+    ray_start_regular_shared, tmp_path, override_num_blocks, datasource_v2
 ):
     df = pd.DataFrame({"one": [1, 2, 3], "two": ["a", "b", "c"]})
 
@@ -435,7 +760,7 @@ def test_orc_write_rejects_non_positive_min_rows_per_file(
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("project", [False, True])
 def test_read_orc_mixed_partition_projection(
-    ray_start_regular_shared, tmp_path, orc_reader_version, reverse, project
+    ray_start_regular_shared, tmp_path, datasource_v2, reverse, project
 ):
     from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 
@@ -459,7 +784,7 @@ def test_read_orc_mixed_partition_projection(
 
 @pytest.mark.parametrize("field_names", [None, ["year"]])
 def test_read_orc_partition_conflict_follows_reader_version(
-    ray_start_regular_shared, tmp_path, orc_reader_version, field_names
+    ray_start_regular_shared, tmp_path, datasource_v2, field_names
 ):
     from ray.data.datasource.partitioning import Partitioning, PartitionStyle
     from ray.data.expressions import col
@@ -481,7 +806,7 @@ def test_read_orc_partition_conflict_follows_reader_version(
         RayTaskError,
     )
     filtered = ds.filter(expr=col("year") == "from-file").select_columns(["id"])
-    if not orc_reader_version:
+    if not datasource_v2:
         with pytest.raises(expected_exceptions, match="Partition column year"):
             filtered.take_all()
     else:
@@ -790,7 +1115,55 @@ def test_read_orc_v2_partition_values_match_parquet(
     )
 
 
-@pytest.mark.parametrize("operation", ["full", "project", "filter", "filter_only"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("numeric", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_read_orc_v2_mixed_root_partition_filter_order(
+    ray_start_regular_shared, tmp_path, monkeypatch, reverse, numeric, mixed
+):
+    from ray.data.context import DataContext
+    from ray.data.datasource.partitioning import Partitioning, PartitionStyle
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    matching_value = 2024 if numeric else "2024"
+    other_value = 2023 if numeric else "2023"
+    root = tmp_path / "root.orc"
+    matching_dir = tmp_path / "year=2024"
+    other_dir = tmp_path / "year=2023"
+    matching_dir.mkdir()
+    other_dir.mkdir()
+    matching = matching_dir / "data.orc"
+    other = other_dir / "data.orc"
+    _write_orc(
+        str(root), pa.table({"id": [0, -1], "year": [matching_value, other_value]})
+    )
+    _write_orc(str(matching), pa.table({"id": [1, 2]}))
+    _write_orc(str(other), pa.table({"id": [3]}))
+    paths = [str(root), str(matching), str(other)]
+    if reverse:
+        paths.reverse()
+    ds = ray.data.read_orc(
+        paths, partitioning=Partitioning(PartitionStyle.HIVE), override_num_blocks=1
+    )
+    predicate = col("year") == matching_value
+    if mixed:
+        predicate = predicate | (col("id") < 0)
+    filtered = ds.filter(expr=predicate)
+    rows = sorted(filtered.take_all(), key=lambda row: row["id"])
+    expected = [{"id": value, "year": matching_value} for value in [0, 1, 2]]
+    if mixed:
+        expected.insert(0, {"id": -1, "year": other_value})
+    assert rows == expected
+    projected = filtered.select_columns(["id"]).limit(2).take_all()
+    assert len(projected) == 2
+    assert all(set(row) == {"id"} for row in projected)
+    assert {row["id"] for row in projected}.issubset({row["id"] for row in expected})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "operation", ["full", "project", "filter", "filter_only", "partition_filter"]
+)
 @pytest.mark.parametrize(
     "physical_type,logical_type,path_value,stored_value,root_value,expected",
     [
@@ -837,6 +1210,7 @@ def test_read_orc_v2_stored_partition_logical_types(
     tmp_path,
     monkeypatch,
     operation,
+    reverse,
     physical_type,
     logical_type,
     path_value,
@@ -865,16 +1239,18 @@ def test_read_orc_v2_stored_partition_logical_types(
             }
         ),
     )
-    # Sampling the root first leaves field_names unresolved. Projection must
-    # still return the same logical path values as an unprojected read.
+    # Discovery and typed path pruning must agree in either sample order.
+    paths = [str(partition), str(root)] if reverse else [str(root), str(partition)]
     ds = ray.data.read_orc(
-        [str(root), str(partition)],
+        paths,
         partitioning=Partitioning(PartitionStyle.HIVE),
         override_num_blocks=1,
     )
     assert ds.schema().base_schema.field("key").type == logical_type
     if operation in {"filter", "filter_only"}:
         ds = ds.filter(expr=(col("key") == expected) | (col("id") < 0)).limit(2)
+    if operation == "partition_filter":
+        ds = ds.filter(expr=col("key") == expected).limit(2)
     if operation == "project":
         ds = ds.select_columns(["key", "id"])
     elif operation == "filter_only":
@@ -882,12 +1258,145 @@ def test_read_orc_v2_stored_partition_logical_types(
     rows = sorted(ds.take_all(), key=lambda row: row["id"])
     if operation == "filter_only":
         assert rows == [{"id": 1}, {"id": 2}]
-    elif operation == "filter":
+    elif operation in {"filter", "partition_filter"}:
         assert rows == [{"id": 1, "key": expected}, {"id": 2, "key": expected}]
     else:
         assert rows == [{"id": 0, "key": root_value}] + [
             {"id": value, "key": expected} for value in [1, 2, 3]
         ]
+
+
+def _trace_orc_batch_sizing(monkeypatch, trace_path):
+    from ray.data._internal.datasource_v2.formats.orc.orc_datasource_v2 import (
+        OrcDatasourceV2,
+    )
+    from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
+
+    original_create_scanner = OrcDatasourceV2.create_scanner
+
+    class TracingScanner(OrcScanner):
+        def create_reader(self):
+            import uuid
+
+            reader = super().create_reader()
+            reader_id = uuid.uuid4().hex
+            read_count = 0
+            original_read = reader.read
+            original_iter = reader._iter_fragment_tables
+
+            def traced_read(input_split):
+                nonlocal read_count
+                read_count += 1
+                yield from original_read(input_split)
+
+            def traced_iter(fragment, scanner_kwargs):
+                with open(trace_path, "a") as trace:
+                    trace.write(
+                        json.dumps(
+                            {
+                                "event": "scan",
+                                "reader": reader_id,
+                                "read_count": read_count,
+                                "path": fragment.path,
+                                "target": reader._target_block_size,
+                                "batch_size": scanner_kwargs["batch_size"],
+                            }
+                        )
+                        + "\n"
+                    )
+                for table in original_iter(fragment, scanner_kwargs):
+                    with open(trace_path, "a") as trace:
+                        trace.write(
+                            json.dumps(
+                                {
+                                    "event": "batch",
+                                    "rows": table.num_rows,
+                                    "nbytes": table.nbytes,
+                                }
+                            )
+                            + "\n"
+                        )
+                    yield table
+
+            reader.read = traced_read
+            reader._iter_fragment_tables = traced_iter
+            return reader
+
+    def create_scanner(datasource, schema, filesystem=None, **options):
+        scanner = original_create_scanner(datasource, schema, filesystem, **options)
+        return TracingScanner(
+            **{field.name: getattr(scanner, field.name) for field in fields(scanner)}
+        )
+
+    monkeypatch.setattr(OrcDatasourceV2, "create_scanner", create_scanner)
+
+
+@pytest.mark.parametrize("file_count", [1, 2])
+def test_read_orc_v2_batch_sizing_fallback(
+    ray_start_regular_shared, tmp_path, monkeypatch, file_count
+):
+    from ray.data._internal.datasource_v2.common.file_reader import (
+        _ARROW_DEFAULT_BATCH_SIZE,
+    )
+    from ray.data.context import DataContext
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    monkeypatch.setattr(DataContext.get_current(), "target_max_block_size", 128)
+    trace_path = str(tmp_path / "batch-sizing.jsonl")
+    _trace_orc_batch_sizing(monkeypatch, trace_path)
+    for index in range(file_count):
+        _write_orc(
+            str(tmp_path / f"part-{index}.orc"),
+            pa.table({"id": [index], "payload": [[None, "x" * 512]]}),
+        )
+    rows = ray.data.read_orc(str(tmp_path), override_num_blocks=file_count).take_all()
+    assert sorted(rows, key=lambda row: row["id"]) == [
+        {"id": index, "payload": [None, "x" * 512]} for index in range(file_count)
+    ]
+    with open(trace_path) as trace:
+        records = [json.loads(line) for line in trace]
+    requests = [record for record in records if record["event"] == "scan"]
+    assert len(requests) == file_count
+    assert all(request["read_count"] == 1 for request in requests)
+    assert all(request["target"] == 128 for request in requests)
+    assert all(
+        request["batch_size"] == _ARROW_DEFAULT_BATCH_SIZE for request in requests
+    )
+
+
+@pytest.mark.parametrize("target", [65536, 131072])
+@pytest.mark.parametrize("project_narrow", [False, True])
+def test_read_orc_v2_initial_batch_sizing(
+    ray_start_regular_shared, tmp_path, monkeypatch, target, project_narrow
+):
+    from ray.data.context import DataContext
+
+    monkeypatch.setattr(DataContext.get_current(), "use_datasource_v2", True)
+    monkeypatch.setattr(DataContext.get_current(), "target_max_block_size", target)
+    trace_path = str(tmp_path / "initial-batch-sizing.jsonl")
+    _trace_orc_batch_sizing(monkeypatch, trace_path)
+    table = pa.table({"id": range(256), "payload": ["x" * 4096] * 256})
+    path = str(tmp_path / "data.orc")
+    _write_orc(path, table)
+    dataset = ray.data.read_orc(path, override_num_blocks=1)
+    if project_narrow:
+        dataset = dataset.select_columns(["id"])
+    rows = sorted(dataset.take_all(), key=lambda row: row["id"])
+    assert rows == (table.select(["id"]) if project_narrow else table).to_pylist()
+    with open(trace_path) as trace:
+        records = [json.loads(line) for line in trace]
+    scans = [record for record in records if record["event"] == "scan"]
+    batches = [record for record in records if record["event"] == "batch"]
+    expected_size = 256 if project_narrow else target // 4096
+    assert len(scans) == 1
+    assert scans[0]["read_count"] == 1
+    assert scans[0]["target"] == target
+    assert scans[0]["batch_size"] == expected_size
+    assert batches[0]["rows"] == expected_size
+    assert sum(batch["rows"] for batch in batches) == 256
+    assert all(batch["rows"] <= expected_size for batch in batches)
+    if not project_narrow:
+        assert batches[0]["nbytes"] < table.nbytes
 
 
 def test_read_orc_v1_fallback_preserves_columns_outside_v2_sample(
