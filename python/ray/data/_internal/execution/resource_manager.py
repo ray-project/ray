@@ -656,17 +656,18 @@ class OpResourceAllocator(ABC):
         return (
             not op.has_execution_finished()
             and not op.throttling_disabled()
-            and not self._topology[op].reopened
+            and not self._topology[op].reopened_for_reconstruction
         )
 
-    def _is_reopened(self, op: PhysicalOperator) -> bool:
-        """Whether lineage reconstruction reopened the op and it's running again.
+    def _is_reconstructing(self, op: PhysicalOperator) -> bool:
+        """Whether lineage reconstruction reopened the op and it hasn't finished again.
 
         Lineage reconstruction can reopen a finished op to re-run the tasks behind a
-        lost block. That work doesn't need a share of the reservation.
+        lost block. That work doesn't need a share of the reservation. A reopened op
+        downstream of the re-run counts too, even while it's idle waiting for input.
         """
         return (
-            self._topology[op].reopened
+            self._topology[op].reopened_for_reconstruction
             and not op.has_execution_finished()
             and not op.throttling_disabled()
         )
@@ -858,9 +859,8 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         normal path. With no task running, one task is always admitted, so a busy
         cluster can't stall reconstruction.
 
-        An actor pool op's tasks need no new CPU or GPU, so only the object store
-        check limits them. Its actors are bounded by `get_budget`, which the actor
-        autoscaler uses to cap scaling up.
+        An actor pool op's tasks run on actors that already hold their CPU and GPU,
+        so for them new reconstruction tasks are only limited by the object store check.
         """
         if op.num_active_tasks() == 0:
             return True
@@ -889,7 +889,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         allowed one task, so it drains what it holds instead of upstream being
         relaxed to push more into an already-full store.
         """
-        if self._is_reopened(op):
+        if self._is_reconstructing(op):
             return self._can_submit_reconstruction_task(op)
 
         budget = self.get_budget(op)
@@ -930,7 +930,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
     def get_budget(self, op: PhysicalOperator) -> Optional[ExecutionResources]:
         # A reopened op has no budget of its own. It gets the shared resources no op
         # is using, so the actor autoscaler can't scale its pool up past them.
-        if self._is_reopened(op):
+        if self._is_reconstructing(op):
             return self._reconstruction_budget
         return self._op_budgets.get(op)
 
@@ -1057,7 +1057,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         reopened_usage = ExecutionResources.combine_sum(
             self._resource_manager.get_op_usage(op, include_ineligible_downstream=True)
             for op in self._topology
-            if self._is_reopened(op)
+            if self._is_reconstructing(op)
         )
         if len(eligible_ops) == 0:
             # Nothing is reserved, so every resource the reopened ops aren't using
@@ -1070,8 +1070,8 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
         # Remaining of shared resources.
         remaining_shared = self._total_shared
-        # A reopened op takes no reservation, but its reconstruction tasks still use
-        # resources, so their usage comes out of the shared resources too.
+        # A reopened op does not reserve resources, but its reconstruction tasks still use
+        # resources, so their usage comes out of the shared resources pool.
         remaining_shared = remaining_shared.subtract(reopened_usage).max(
             ExecutionResources.zero()
         )
