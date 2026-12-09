@@ -23,8 +23,9 @@ steps:
     depends_on: windowsbuild
 
   # TEMPORARY (experimental-queue test): compare ways of making "localhost"
-  # prefer IPv4 on the two tests the current way breaks on Server 2022.
-  - label: ":mag: windows localhost fix: {{matrix}}"
+  # prefer IPv4, on the two core shards (1 and 3 of 5) that failed with the
+  # prefix-policy change on Server 2022, run exactly as the real job runs them.
+  - label: ":mag: windows localhost fix: {{matrix}} (core shard 1/5)"
     tags:
       - windows
     job_env: WINDOWS
@@ -32,18 +33,40 @@ steps:
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
       - export RAYCI_WIN_LOCALHOST_FIX={{matrix}} &&
-        bazel run //ci/ray_ci:test_in_docker --
-        //python/ray/tests:test_placement_group_2
-        //python/ray/tests:test_autoscaler_fake_multinode core
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
         --build-name windowsbuild
         --operating-system windows
-        --except-tags no_windows
+        --except-tags no_windows,use_all_core_windows
         --test-env=CI="1"
+        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
         --test-env=USERPROFILE
+        --workers 5 --worker-id 1 --parallelism-per-worker 2
     matrix:
       - "none"
       - "prefixpolicy"
-      - "hosts"
+      - "demote_v6"
+      - "full_table"
+    depends_on: windowsbuild
+
+  - label: ":mag: windows localhost fix: {{matrix}} (core shard 3/5)"
+    tags:
+      - windows
+    job_env: WINDOWS
+    instance_type: windows-experimental
+    commands:
+      - bash ci/ray_ci/windows/install_tools.sh
+      - export RAYCI_WIN_LOCALHOST_FIX={{matrix}} &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
+        --build-name windowsbuild
+        --operating-system windows
+        --except-tags no_windows,use_all_core_windows
+        --test-env=CI="1"
+        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
+        --test-env=USERPROFILE
+        --workers 5 --worker-id 3 --parallelism-per-worker 2
+    matrix:
+      - "none"
+      - "prefixpolicy"
       - "demote_v6"
       - "full_table"
     depends_on: windowsbuild
