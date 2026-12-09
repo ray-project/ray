@@ -4245,7 +4245,7 @@ class TestIcebergDatasourceV2:
                     {"col_a": value + 1, "col_c": value},
                 ],
             )
-        restore_data_context.use_datasource_v2 = True
+        restore_data_context._use_iceberg_datasource_v2 = True
 
         listed = [
             task
