@@ -818,6 +818,7 @@ class TestPlacementGroupValidation:
             bundle_label_selector=[{"zone": "a"}, {"zone": "a"}],
             fallback_strategy=[
                 {"bundle_label_selector": [{"zone": "b"}, {"zone": "b"}]},
+                {"bundle_label_selector": [{"zone": ["exists()", "!a"]}, {}]},
                 {"bundle_label_selector": [{}, {}]},
             ],
         )

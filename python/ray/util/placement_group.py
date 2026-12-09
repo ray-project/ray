@@ -136,7 +136,9 @@ def placement_group(
     _soft_target_node_id: Optional[str] = None,
     bundle_label_selector: List[Dict[str, Union[str, List[str]]]] = None,
     topology_strategy: Optional[Dict[str, str]] = None,
-    fallback_strategy: Optional[List[Dict[str, List[Dict[str, str]]]]] = None,
+    fallback_strategy: Optional[
+        List[Dict[str, List[Dict[str, Union[str, List[str]]]]]]
+    ] = None,
 ) -> PlacementGroup:
     """Asynchronously creates a PlacementGroup.
 
@@ -200,7 +202,8 @@ def placement_group(
     if bundle_label_selector is None:
         bundle_label_selector = []
     fallback_bundle_label_selectors = [
-        option["bundle_label_selector"] for option in fallback_strategy or []
+        [join_label_selector_expressions(s) for s in option["bundle_label_selector"]]
+        for option in fallback_strategy or []
     ]
 
     node_level_strategy = _derive_node_level_strategy(strategy, topology_strategy)
@@ -376,7 +379,9 @@ def validate_placement_group(
     _soft_target_node_id: Optional[str] = None,
     bundle_label_selector: List[Dict[str, Union[str, List[str]]]] = None,
     topology_strategy: Optional[Dict[str, str]] = None,
-    fallback_strategy: Optional[List[Dict[str, List[Dict[str, str]]]]] = None,
+    fallback_strategy: Optional[
+        List[Dict[str, List[Dict[str, Union[str, List[str]]]]]]
+    ] = None,
 ) -> bool:
     """Validates inputs for placement_group.
 
@@ -533,7 +538,8 @@ def _validate_bundles(bundles: List[Dict[str, float]]):
 
 
 def _validate_fallback_strategy(
-    fallback_strategy: List[Dict[str, List[Dict[str, str]]]], num_bundles: int
+    fallback_strategy: List[Dict[str, List[Dict[str, Union[str, List[str]]]]]],
+    num_bundles: int,
 ):
     """Validates a placement group fallback strategy and raises a ValueError if it's invalid."""
     if not isinstance(fallback_strategy, list):

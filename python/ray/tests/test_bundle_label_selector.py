@@ -333,7 +333,7 @@ def test_placement_group_fallback_strategy(ray_start_cluster):
         bundle_label_selector=[{"region": "us-east"}] * 2,
         fallback_strategy=[
             {"bundle_label_selector": [{"region": "us-central"}] * 2},
-            {"bundle_label_selector": [{"region": "us-west"}] * 2},
+            {"bundle_label_selector": [{"region": ["exists()", "!us-east"]}] * 2},
         ],
     )
     ray.get(pg.ready(), timeout=10)
