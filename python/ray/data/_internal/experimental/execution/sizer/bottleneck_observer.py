@@ -81,14 +81,11 @@ K = TypeVar("K", bound=Hashable)
 
 @dataclass(frozen=True)
 class OpShareBreakdown:
-    """One operator's slot-time shares over the window, plus its current
-    size (in actors)."""
+    """One operator's slot-time shares over the window."""
 
     busy: float
     obp: float
     starved: float
-    # Serving actors at the latest sample.
-    actors: int
     # Share of the window spent with queued input and no serving actor (each
     # such second counts as one fully busy slot, so it is part of ``busy``).
     unstaffed: float = 0.0
@@ -439,13 +436,11 @@ class OpShareWindow:
         self.window_s = window_s
         self._samples: Deque[_OpSample] = deque()
         self._span_s = 0.0
-        self._latest_actors = 0
 
     def record(
         self,
         *,
         dt: float,
-        actors: int,
         slot_s: float,
         non_obp_busy_s: float,
         obp_s: float,
@@ -461,7 +456,6 @@ class OpShareWindow:
 
         Args:
             dt: The interval's length, in seconds.
-            actors: Serving actors at the sample.
             slot_s: Slot-seconds of capacity over the interval.
             non_obp_busy_s: Slot-seconds holding a task on an actor not
                 output-backpressured.
@@ -475,7 +469,6 @@ class OpShareWindow:
                 (``dt`` is added to both ``slot_s`` and ``non_obp_busy_s``);
                 one in which any actor served (``slot_s > 0``) gets no credit.
         """
-        self._latest_actors = actors
         if dt <= 0:
             return
         unstaffed_s = dt if unstaffed and slot_s <= 0 else 0.0
@@ -507,7 +500,6 @@ class OpShareWindow:
             busy=sum(sample.non_obp_busy_s for sample in self._samples) / slot_s,
             obp=sum(sample.obp_s for sample in self._samples) / slot_s,
             starved=sum(sample.starved_s for sample in self._samples) / slot_s,
-            actors=self._latest_actors,
             unstaffed=sum(sample.unstaffed_s for sample in self._samples) / slot_s,
         )
 
@@ -695,7 +687,6 @@ class BottleneckObserver:
             window = self._windows[op]
         window.record(
             dt=dt,
-            actors=usage.serving_actors,
             slot_s=slot_s,
             non_obp_busy_s=non_obp_busy_s,
             obp_s=obp_s,
@@ -729,7 +720,13 @@ class BottleneckObserver:
         snapshot = self.snapshot()
         logger.debug(
             "BottleneckObserver: %s",
-            format_snapshot(snapshot=snapshot, names=self._names),
+            format_snapshot(
+                snapshot=snapshot,
+                names=self._names,
+                sizes={
+                    op: op.actor_pool.num_serving_actors() for op in snapshot.shares
+                },
+            ),
         )
         return snapshot
 
@@ -746,14 +743,19 @@ def _display_names(
     }
 
 
-def format_snapshot(*, snapshot: Snapshot[Any], names: Dict[Any, str]) -> str:
+def format_snapshot(
+    *, snapshot: Snapshot[Any], names: Dict[Any, str], sizes: Dict[Any, int]
+) -> str:
+    """One log line for ``snapshot``. ``sizes``: each op's serving actors now,
+    printed as ``n=``; the shares are window averages, the size is current."""
+
     def name(op: Any) -> str:
         return names.get(op, str(op))
 
     if not snapshot.shares:
         return "warming up (no op has a full window yet)"
     bottlenecks = ", ".join(
-        f"{name(op)}(sev={sev:.2f}, n={snapshot.shares[op].actors})"
+        f"{name(op)}(sev={sev:.2f}, n={sizes.get(op, 0)})"
         for op, sev in snapshot.bottlenecks
     )
     edges = ", ".join(
@@ -765,7 +767,8 @@ def format_snapshot(*, snapshot: Snapshot[Any], names: Dict[Any, str]) -> str:
     )
     ops = ", ".join(
         f"{name(op)} busy={s.busy:.2f} obp={s.obp:.2f} starved={s.starved:.2f} "
-        f"n={s.actors}" + (f" unstaffed={s.unstaffed:.2f}" if s.unstaffed > 0 else "")
+        f"n={sizes.get(op, 0)}"
+        + (f" unstaffed={s.unstaffed:.2f}" if s.unstaffed > 0 else "")
         for op, s in snapshot.shares.items()
     )
     return f"bottlenecks=[{bottlenecks}] | edges=[{edges}] | ops=[{ops}]"

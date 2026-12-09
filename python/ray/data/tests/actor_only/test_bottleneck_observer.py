@@ -63,8 +63,8 @@ def test_classify_edge_direction(blocked, self_limited, consumer_starved, expect
     )
 
 
-def _shares(busy, obp, starved, actors) -> OpShareBreakdown:
-    return OpShareBreakdown(busy=busy, obp=obp, starved=starved, actors=actors)
+def _shares(busy, obp, starved) -> OpShareBreakdown:
+    return OpShareBreakdown(busy=busy, obp=obp, starved=starved)
 
 
 @pytest.mark.parametrize(
@@ -74,10 +74,10 @@ def _shares(busy, obp, starved, actors) -> OpShareBreakdown:
             # Two producers are output-backpressured and the sink is starved,
             # so every arrow points at the op between them.
             {
-                "Read": _shares(0.1, 0.9, 0.0, 8),
-                "Preprocess": _shares(0.1, 0.9, 0.0, 31),
-                "Predict": _shares(0.95, 0.05, 0.0, 8),
-                "Write": _shares(0.2, 0.0, 0.8, 4),
+                "Read": _shares(0.1, 0.9, 0.0),
+                "Preprocess": _shares(0.1, 0.9, 0.0),
+                "Predict": _shares(0.95, 0.05, 0.0),
+                "Write": _shares(0.2, 0.0, 0.8),
             },
             ("Read", "Preprocess", "Predict", "Write"),
             (Arrow.DOWNSTREAM, Arrow.DOWNSTREAM, Arrow.UPSTREAM),
@@ -88,10 +88,10 @@ def _shares(busy, obp, starved, actors) -> OpShareBreakdown:
             # B -> C is a near-tie (0.2 vs 0.15), so neither has an outgoing
             # arrow. A waits on B and D on C, so both are named, B first.
             {
-                "A": _shares(0.1, 0.9, 0.0, 10),
-                "B": _shares(0.8, 0.2, 0.0, 8),
-                "C": _shares(0.85, 0.0, 0.15, 6),
-                "D": _shares(0.7, 0.0, 0.3, 4),
+                "A": _shares(0.1, 0.9, 0.0),
+                "B": _shares(0.8, 0.2, 0.0),
+                "C": _shares(0.85, 0.0, 0.15),
+                "D": _shares(0.7, 0.0, 0.3),
             },
             ("A", "B", "C", "D"),
             (Arrow.DOWNSTREAM, Arrow.TIE, Arrow.UPSTREAM),
@@ -102,9 +102,9 @@ def _shares(busy, obp, starved, actors) -> OpShareBreakdown:
             # During ramp-up the first edge is a tie (0.00 vs 0.03), so A has no
             # outgoing arrow, but its severity is under the floor.
             {
-                "A": _shares(0.99, 0.0, 0.0, 33),
-                "B": _shares(0.58, 0.38, 0.03, 31),
-                "C": _shares(0.73, 0.0, 0.16, 7),
+                "A": _shares(0.99, 0.0, 0.0),
+                "B": _shares(0.58, 0.38, 0.03),
+                "C": _shares(0.73, 0.0, 0.16),
             },
             ("A", "B", "C"),
             (Arrow.TIE, Arrow.DOWNSTREAM),
@@ -115,9 +115,9 @@ def _shares(busy, obp, starved, actors) -> OpShareBreakdown:
             # Within the margin, but Write is starved (0.25) more than B is
             # blocked on it (0.2): Write's severity is negative.
             {
-                "A": _shares(0.1, 0.9, 0.0, 10),
-                "B": _shares(0.8, 0.2, 0.0, 8),
-                "Write": _shares(0.75, 0.0, 0.25, 27),
+                "A": _shares(0.1, 0.9, 0.0),
+                "B": _shares(0.8, 0.2, 0.0),
+                "Write": _shares(0.75, 0.0, 0.25),
             },
             ("A", "B", "Write"),
             (Arrow.DOWNSTREAM, Arrow.TIE),
@@ -127,7 +127,7 @@ def _shares(busy, obp, starved, actors) -> OpShareBreakdown:
         pytest.param(
             # A sink that limits the pipeline is found from its producer's
             # output backpressure alone.
-            {"B": _shares(0.1, 0.9, 0.0, 6), "Write": _shares(1.0, 0.0, 0.0, 3)},
+            {"B": _shares(0.1, 0.9, 0.0), "Write": _shares(1.0, 0.0, 0.0)},
             ("B", "Write"),
             (Arrow.DOWNSTREAM,),
             (("Write", 0.9),),
@@ -136,7 +136,7 @@ def _shares(busy, obp, starved, actors) -> OpShareBreakdown:
         pytest.param(
             # Only the middle op has a full window: there are no edges, and no
             # measured neighbour waits on it.
-            {"B": _shares(1.0, 0.0, 0.0, 2)},
+            {"B": _shares(1.0, 0.0, 0.0)},
             ("A", "B", "C"),
             (),
             (),
@@ -145,7 +145,7 @@ def _shares(busy, obp, starved, actors) -> OpShareBreakdown:
         pytest.param(
             # B is output-backpressured nearly all the time, so it waits on
             # something downstream, even with no shares for that consumer.
-            {"A": _shares(0.1, 0.9, 0.0, 4), "B": _shares(0.05, 0.95, 0.0, 5)},
+            {"A": _shares(0.1, 0.9, 0.0), "B": _shares(0.05, 0.95, 0.0)},
             ("A", "B", "Write"),
             (Arrow.DOWNSTREAM,),
             (),
@@ -173,39 +173,38 @@ def test_analyze_names_bottlenecks(
 
 def test_share_window_is_slot_time_weighted_and_slides():
     window = OpShareWindow(window_s=10.0)
-    window.record(dt=0.0, actors=4, slot_s=0, non_obp_busy_s=0, obp_s=0, starved_s=0)
-    window.record(dt=5.0, actors=4, slot_s=20, non_obp_busy_s=20, obp_s=0, starved_s=0)
+    window.record(dt=0.0, slot_s=0, non_obp_busy_s=0, obp_s=0, starved_s=0)
+    window.record(dt=5.0, slot_s=20, non_obp_busy_s=20, obp_s=0, starved_s=0)
     assert window.shares() is None  # half a window
 
-    window.record(dt=5.0, actors=4, slot_s=20, non_obp_busy_s=0, obp_s=20, starved_s=0)
-    assert window.shares() == _shares(0.5, 0.5, 0.0, 4)
+    window.record(dt=5.0, slot_s=20, non_obp_busy_s=0, obp_s=20, starved_s=0)
+    assert window.shares() == _shares(0.5, 0.5, 0.0)
 
     # Another 10s of starvation pushes the earlier samples out.
-    window.record(dt=10.0, actors=2, slot_s=20, non_obp_busy_s=0, obp_s=0, starved_s=20)
-    assert window.shares() == _shares(0.0, 0.0, 1.0, 2)
+    window.record(dt=10.0, slot_s=20, non_obp_busy_s=0, obp_s=0, starved_s=20)
+    assert window.shares() == _shares(0.0, 0.0, 1.0)
 
 
 def test_share_window_counts_unstaffed_time_as_one_busy_slot():
     window = OpShareWindow(window_s=10.0)
     window.record(
         dt=5.0,
-        actors=0,
         slot_s=0,
         non_obp_busy_s=0,
         obp_s=0,
         starved_s=0,
         unstaffed=True,
     )
-    window.record(dt=5.0, actors=1, slot_s=5, non_obp_busy_s=0, obp_s=5, starved_s=0)
+    window.record(dt=5.0, slot_s=5, non_obp_busy_s=0, obp_s=5, starved_s=0)
 
     assert window.shares() == OpShareBreakdown(
-        busy=0.5, obp=0.5, starved=0.0, actors=1, unstaffed=0.5
+        busy=0.5, obp=0.5, starved=0.0, unstaffed=0.5
     )
 
 
 def test_share_window_without_actors_or_input_has_no_shares():
     window = OpShareWindow(window_s=10.0)
-    window.record(dt=10.0, actors=0, slot_s=0, non_obp_busy_s=0, obp_s=0, starved_s=0)
+    window.record(dt=10.0, slot_s=0, non_obp_busy_s=0, obp_s=0, starved_s=0)
 
     assert window.shares() is None
 
@@ -321,7 +320,7 @@ def test_observer_counts_idle_as_starved_only_without_a_ready_bundle(
 
     step(5)
 
-    assert _shares_of(observer)[consumer] == _shares(0.5, 0.0, expected_starved, 2)
+    assert _shares_of(observer)[consumer] == _shares(0.5, 0.0, expected_starved)
 
 
 def test_consumer_without_actors_but_with_queued_input_is_named():
@@ -353,10 +352,8 @@ def test_completed_op_leaves_the_model():
 def test_format_snapshot():
     snapshot = Snapshot(
         shares={
-            "P": _shares(0.0, 1.0, 0.0, 4),
-            "C": OpShareBreakdown(
-                busy=1.0, obp=0.0, starved=0.0, actors=0, unstaffed=1.0
-            ),
+            "P": _shares(0.0, 1.0, 0.0),
+            "C": OpShareBreakdown(busy=1.0, obp=0.0, starved=0.0, unstaffed=1.0),
         },
         edges=(
             Edge(
@@ -372,7 +369,9 @@ def test_format_snapshot():
         bottlenecks=(("C", 1.0),),
     )
 
-    assert format_snapshot(snapshot=snapshot, names={"P": "Read", "C": "Write"}) == (
+    assert format_snapshot(
+        snapshot=snapshot, names={"P": "Read", "C": "Write"}, sizes={"P": 4, "C": 0}
+    ) == (
         "bottlenecks=[Write(sev=1.00, n=0)] | "
         "edges=[Read->Write blocked=1.00/self=0.00/starved=0.00 [->]] | "
         "ops=[Read busy=0.00 obp=1.00 starved=0.00 n=4, "

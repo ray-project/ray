@@ -179,7 +179,6 @@ def _bottleneck_snapshot(
                 busy=busy,
                 obp=obp,
                 starved=starved,
-                actors=op.actor_pool.committed_size(),
             )
             for op, (busy, obp, starved) in shares.items()
         },
