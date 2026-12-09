@@ -45,7 +45,7 @@ echo "Installing wheel: $WHEEL_FILE"
 
 if [[ "${IMAGE_TYPE}" == "ray-llm" ]]; then
   RAY_EXTRAS="default,data,serve"
-elif [[ "${PLATFORM}" == "tpu" ]]; then
+elif [[ "${PLATFORM}" == tpu* ]]; then
   # Exclude cgraph/adag (cupy-cuda12x) and non-all extras (cpp/llm) on TPU.
   RAY_EXTRAS="$($HOME/anaconda3/bin/python - "${WHEEL_FILE}" <<'PYEOF'
 import email
@@ -70,7 +70,7 @@ fi
 
 # Overlay Stage 1 installed packages onto requirements_compiled.txt by normalized
 # package name so Stage 2 preserves security/base constraints while keeping TPU pins.
-if [[ "${PLATFORM}" == "tpu" ]]; then
+if [[ "${PLATFORM}" == tpu* ]]; then
     STAGE1_FREEZE="$(mktemp)"
     $HOME/anaconda3/bin/pip list --format=freeze > "${STAGE1_FREEZE}"
     $HOME/anaconda3/bin/python - "${STAGE1_FREEZE}" /home/ray/requirements_compiled.txt <<'PYEOF'

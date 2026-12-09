@@ -310,34 +310,68 @@ class TestRayDockerContainer(RayCITestBase):
         rayci_build_id = "a1b2c3d4"
         formatted_date = datetime.now().strftime("%y%m%d")
 
-        tpu_default = RayDockerContainer(DEFAULT_TPU_PYTHON_TAG_VERSION, "tpu", "ray")
+        tpu_jax_default = RayDockerContainer(
+            DEFAULT_TPU_PYTHON_TAG_VERSION, "tpu-jax", "ray"
+        )
         tpu_default_pv = self.get_python_version(DEFAULT_TPU_PYTHON_TAG_VERSION)
         with mock.patch.dict(os.environ, {"RAYCI_SCHEDULE": "daytime"}):
-            assert tpu_default._get_image_tags(external=True) == [
+            assert tpu_jax_default._get_image_tags(external=True) == [
+                f"{sha}-{tpu_default_pv}-tpu-jax",
+                f"{sha}-tpu-jax",
                 f"{sha}-{tpu_default_pv}-tpu",
                 f"{sha}-tpu",
+                f"{rayci_build_id}-{tpu_default_pv}-tpu-jax",
+                f"{rayci_build_id}-tpu-jax",
                 f"{rayci_build_id}-{tpu_default_pv}-tpu",
                 f"{rayci_build_id}-tpu",
             ]
         with mock.patch.dict(os.environ, {"RAYCI_SCHEDULE": "nightly"}):
-            assert tpu_default._get_image_tags(external=True) == [
+            assert tpu_jax_default._get_image_tags(external=True) == [
+                f"nightly.{formatted_date}.{sha}-{tpu_default_pv}-tpu-jax",
+                f"nightly.{formatted_date}.{sha}-tpu-jax",
                 f"nightly.{formatted_date}.{sha}-{tpu_default_pv}-tpu",
                 f"nightly.{formatted_date}.{sha}-tpu",
+                f"nightly-{tpu_default_pv}-tpu-jax",
+                "nightly-tpu-jax",
                 f"nightly-{tpu_default_pv}-tpu",
                 "nightly-tpu",
             ]
 
-        tpu_py311 = RayDockerContainer(DEFAULT_PYTHON_TAG_VERSION, "tpu", "ray")
+        tpu_jax_py311 = RayDockerContainer(DEFAULT_PYTHON_TAG_VERSION, "tpu-jax", "ray")
         tpu_py311_pv = self.get_python_version(DEFAULT_PYTHON_TAG_VERSION)
         with mock.patch.dict(os.environ, {"RAYCI_SCHEDULE": "daytime"}):
-            assert tpu_py311._get_image_tags(external=True) == [
+            assert tpu_jax_py311._get_image_tags(external=True) == [
+                f"{sha}-{tpu_py311_pv}-tpu-jax",
                 f"{sha}-{tpu_py311_pv}-tpu",
+                f"{rayci_build_id}-{tpu_py311_pv}-tpu-jax",
                 f"{rayci_build_id}-{tpu_py311_pv}-tpu",
             ]
         with mock.patch.dict(os.environ, {"RAYCI_SCHEDULE": "nightly"}):
-            assert tpu_py311._get_image_tags(external=True) == [
+            assert tpu_jax_py311._get_image_tags(external=True) == [
+                f"nightly.{formatted_date}.{sha}-{tpu_py311_pv}-tpu-jax",
                 f"nightly.{formatted_date}.{sha}-{tpu_py311_pv}-tpu",
+                f"nightly-{tpu_py311_pv}-tpu-jax",
                 f"nightly-{tpu_py311_pv}-tpu",
+            ]
+
+        tpu_torch_default = RayDockerContainer(
+            DEFAULT_TPU_PYTHON_TAG_VERSION, "tpu-torch", "ray"
+        )
+        with mock.patch.dict(os.environ, {"RAYCI_SCHEDULE": "nightly"}):
+            assert tpu_torch_default._get_image_tags(external=True) == [
+                f"nightly.{formatted_date}.{sha}-{tpu_default_pv}-tpu-torch",
+                f"nightly.{formatted_date}.{sha}-tpu-torch",
+                f"nightly-{tpu_default_pv}-tpu-torch",
+                "nightly-tpu-torch",
+            ]
+
+        tpu_torch_py311 = RayDockerContainer(
+            DEFAULT_PYTHON_TAG_VERSION, "tpu-torch", "ray"
+        )
+        with mock.patch.dict(os.environ, {"RAYCI_SCHEDULE": "nightly"}):
+            assert tpu_torch_py311._get_image_tags(external=True) == [
+                f"nightly.{formatted_date}.{sha}-{tpu_py311_pv}-tpu-torch",
+                f"nightly-{tpu_py311_pv}-tpu-torch",
             ]
 
     def test_get_image_name(self) -> None:
@@ -483,8 +517,11 @@ class TestRayDockerContainer(RayCITestBase):
         container = RayDockerContainer(v, "cpu", "ray")
         assert container._get_platform_tag() == "-cpu"
 
-        container = RayDockerContainer(v, "tpu", "ray")
-        assert container._get_platform_tag() == "-tpu"
+        container = RayDockerContainer(v, "tpu-jax", "ray")
+        assert container._get_platform_tag() == "-tpu-jax"
+
+        container = RayDockerContainer(v, "tpu-torch", "ray")
+        assert container._get_platform_tag() == "-tpu-torch"
 
         container = RayDockerContainer(v, "cu11.8.0-cudnn8", "ray")
         assert container._get_platform_tag() == "-cu118"

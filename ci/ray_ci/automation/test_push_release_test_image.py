@@ -226,22 +226,46 @@ class TestDestinationTags:
     def test_tpu_default_python_version_includes_empty_suffix(self):
         """TPU uses DEFAULT_TPU_PYTHON_TAG_VERSION (3.12) for empty python suffix."""
         assert DEFAULT_TPU_PYTHON_TAG_VERSION == "3.12"
-        tpu_default_tags = make_ctx(
-            python_version="3.12", platform="tpu", image_type="ray"
+        tpu_jax_default_tags = make_ctx(
+            python_version="3.12", platform="tpu-jax", image_type="ray"
         ).destination_tags()
-        assert tpu_default_tags == [
+        assert tpu_jax_default_tags == [
+            "abc123-py312-tpu-jax",
+            "abc123-tpu-jax",
             "abc123-py312-tpu",
             "abc123-tpu",
+            "build-123-py312-tpu-jax",
+            "build-123-tpu-jax",
             "build-123-py312-tpu",
             "build-123-tpu",
         ]
 
-        tpu_py311_tags = make_ctx(
-            python_version="3.11", platform="tpu", image_type="ray"
+        tpu_jax_py311_tags = make_ctx(
+            python_version="3.11", platform="tpu-jax", image_type="ray"
         ).destination_tags()
-        assert tpu_py311_tags == [
+        assert tpu_jax_py311_tags == [
+            "abc123-py311-tpu-jax",
             "abc123-py311-tpu",
+            "build-123-py311-tpu-jax",
             "build-123-py311-tpu",
+        ]
+
+        tpu_torch_default_tags = make_ctx(
+            python_version="3.12", platform="tpu-torch", image_type="ray"
+        ).destination_tags()
+        assert tpu_torch_default_tags == [
+            "abc123-py312-tpu-torch",
+            "abc123-tpu-torch",
+            "build-123-py312-tpu-torch",
+            "build-123-tpu-torch",
+        ]
+
+        tpu_torch_py311_tags = make_ctx(
+            python_version="3.11", platform="tpu-torch", image_type="ray"
+        ).destination_tags()
+        assert tpu_torch_py311_tags == [
+            "abc123-py311-tpu-torch",
+            "build-123-py311-tpu-torch",
         ]
 
     def test_cpu_ray_includes_empty_platform_suffix(self):

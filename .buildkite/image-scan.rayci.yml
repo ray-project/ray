@@ -79,7 +79,7 @@ steps:
       - ray_extra_images_push(*)
       - forge
 
-  - label: ":shield: trivy: scan ray tpu (x86_64)"
+  - label: ":shield: trivy: scan ray {{array.platform}} (x86_64)"
     key: images_scan_tpu
     if: build.env("RAYCI_IMAGE_SCAN") == "1"
     instance_type: medium
@@ -93,11 +93,15 @@ steps:
     commands:
       - bazel run //ci/ray_ci/automation/trivy:scan_images --
         --architecture x86_64
-        --platform tpu
+        --platform {{array.platform}}
         --image ray:3.11 --image ray:3.12 --image ray:3.13 --image ray:3.14
+    array:
+      platform:
+        - tpu-jax
+        - tpu-torch
     depends_on:
       - trivy_db
-      - ray_images_push(*)
+      - ray_tpu_images_push(*)
       - forge
 
   - label: ":shield: trivy: scan ray, ray-extra {{array.platform}} (aarch64)"
@@ -205,7 +209,7 @@ steps:
     depends_on:
       - trivy_db
       - images_scan(*)
-      - images_scan_tpu
+      - images_scan_tpu(*)
       - images_scan_aarch64(*)
       - images_scan_llm
       - images_scan_llm_aarch64

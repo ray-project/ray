@@ -150,9 +150,9 @@ uv pip install --system --no-cache-dir --no-deps --index-strategy unsafe-best-ma
 # We install cmake temporarily to get psutil
 sudo apt-get autoremove -y cmake zlib1g-dev
 
-if [[ "${PYTHON_DEPSET}" == *tpu* ]]; then
+if [[ "${PYTHON_DEPSET}" == *tpu-torch* ]]; then
     sudo apt-get update -y
-    sudo apt-get install -y --no-install-recommends libgoogle-perftools4
+    sudo apt-get install -y --no-install-recommends libtcmalloc-minimal4
 fi
 
 # We keep g++ on GPU and TPU images

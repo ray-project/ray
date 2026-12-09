@@ -69,6 +69,10 @@ def _build_image_type_config() -> dict[str, dict]:
 IMAGE_TYPE_CONFIG: dict[str, dict] = _build_image_type_config()
 
 
+def _is_tpu_platform(platform: str) -> bool:
+    return platform.startswith("tpu-") and len(platform) > 4
+
+
 class RayImageError(Exception):
     """Raised when a RayImage field combination is invalid."""
 
@@ -110,7 +114,7 @@ class RayImage:
         """Returns 'cpu', 'cuda', 'tpu', etc."""
         if self.platform == "cpu":
             return "cpu"
-        if self.platform == "tpu":
+        if _is_tpu_platform(self.platform):
             return "tpu"
         if self.platform.startswith("cu"):
             return "cuda"
@@ -250,6 +254,8 @@ class ImageBuildConfig:
         }
         if ray_image.platform.startswith("cu"):
             build_env["CUDA_VERSION"] = ray_image.platform.removeprefix("cu")
+        elif _is_tpu_platform(ray_image.platform):
+            build_env["TPU_PLATFORM"] = ray_image.platform
 
         return cls(
             ray_image=ray_image,
@@ -339,7 +345,7 @@ class ImageBuilder:
 
 def _default_python_for_platform(cfg: dict, platform: str) -> str:
     """Return the default Python version for *platform* in *cfg*."""
-    if platform == "tpu" and cfg.get("tpu_python"):
+    if _is_tpu_platform(platform) and cfg.get("tpu_python"):
         return cfg["tpu_python"]
     return cfg["default_python"]
 

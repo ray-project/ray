@@ -274,18 +274,42 @@ depsets:
     build_arg_sets:
       - py314
 
-  # TPU base deps: extends relaxed Ray image deps with TPU JAX/PyTorch dependencies
-  - name: ray_base_deps_tpu_${PYTHON_SHORT}
+  # TPU JAX base deps: extends relaxed Ray image deps with JAX + libtpu ecosystem
+  - name: ray_base_deps_tpu_jax_${PYTHON_SHORT}
     operation: expand
     requirements:
       - docker/base-deps/requirements.in
-      - docker/base-deps/requirements_tpu.in
+      - docker/base-deps/requirements_tpu_jax.in
     depsets:
       - ray_img_tpu_${PYTHON_SHORT}
     # Apply the security floors explicitly since ray_img_tpu relaxes shared pins.
     constraints:
       - python/requirements/security-requirements.txt
-    output: python/deplocks/base_deps/ray_base_deps_tpu_py${PYTHON_VERSION}.lock
+    output: python/deplocks/base_deps/ray_base_deps_py${PYTHON_VERSION}-tpu-jax.lock
+    append_flags:
+      - --unsafe-package ray
+      - --python-version=${PYTHON_VERSION}
+      - --python-platform=x86_64-manylinux_2_31
+      - --index https://storage.googleapis.com/libtpu-releases/index.html
+    build_arg_sets:
+      - py311
+      - py312
+      - py313
+      - py314
+    include_setuptools: true
+
+  # TPU PyTorch base deps: extends relaxed Ray image deps with PyTorch + TorchTPU
+  - name: ray_base_deps_tpu_torch_${PYTHON_SHORT}
+    operation: expand
+    requirements:
+      - docker/base-deps/requirements.in
+      - docker/base-deps/requirements_tpu_torch.in
+    depsets:
+      - ray_img_tpu_${PYTHON_SHORT}
+    # Apply the security floors explicitly since ray_img_tpu relaxes shared pins.
+    constraints:
+      - python/requirements/security-requirements.txt
+    output: python/deplocks/base_deps/ray_base_deps_py${PYTHON_VERSION}-tpu-torch.lock
     append_flags:
       - --unsafe-package ray
       - --python-version=${PYTHON_VERSION}

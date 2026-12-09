@@ -1,0 +1,16 @@
+# torch-tpu requires numpy >= 2.0
+numpy>=2.0
+
+# Non-3.12 Miniforge base images install conda-lockfiles 0.2.2, which requires pydantic >= 2.12.5
+pydantic>=2.12.5
+
+# PyTorch and TorchTPU runtime
+torch==2.13.0
+torchvision==0.28.0
+torch-tpu==0.3.0
+
+# TPU profiling & telemetry
+cloud-tpu-diagnostics
+tensorboard-plugin-profile>=2.24.2
+ml-goodput-measurement>=0.2.3
+tpu-info>=0.14.2

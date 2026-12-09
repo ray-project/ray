@@ -31,7 +31,9 @@ from ci.ray_ci.docker_container import (
     PYTHON_VERSIONS_RAY,
     PYTHON_VERSIONS_RAY_LLM,
     PYTHON_VERSIONS_RAY_ML,
+    TPU_PLATFORM,
     RayType,
+    is_tpu_platform,
 )
 from ci.ray_ci.supported_images import get_exceptions
 from ci.ray_ci.utils import logger
@@ -82,8 +84,8 @@ def _get_python_version_tag(python_version: str) -> str:
 def _get_platform_tag(platform: str) -> str:
     if platform == "cpu":
         return "-cpu"
-    if platform == "tpu":
-        return "-tpu"
+    if is_tpu_platform(platform):
+        return f"-{platform}"
     versions = platform.split(".")
     return f"-{versions[0]}{versions[1]}"  # cu11.8.0-cudnn8 -> cu118
 
@@ -108,7 +110,7 @@ def list_image_tag_suffixes(
 
     default_python_version = (
         DEFAULT_TPU_PYTHON_TAG_VERSION
-        if platform == "tpu"
+        if is_tpu_platform(platform)
         else DEFAULT_PYTHON_TAG_VERSION
     )
     if python_version == default_python_version:
@@ -119,6 +121,8 @@ def list_image_tag_suffixes(
         platform_tags.append("-gpu")  # gpu is alias for cu11.8.0
         if ray_type == RayType.RAY_ML:
             platform_tags.append("")  # no tag is alias to gpu for ray-ml image
+    if platform == TPU_PLATFORM:
+        platform_tags.append("-tpu")  # tpu is alias for default TPU platform
 
     tag_suffixes = []
     for platform in platform_tags:

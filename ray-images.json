@@ -4,6 +4,7 @@
       "python": "3.11",
       "tpu_python": "3.12",
       "gpu_platform": "cu12.1.1-cudnn8",
+      "tpu_platform": "tpu-jax",
       "architecture": "x86_64"
     },
     "python": ["3.11", "3.12", "3.13", "3.14"],
@@ -11,12 +12,13 @@
     "exceptions": [
       {
         "architectures": ["aarch64"],
-        "platforms": ["tpu"]
+        "platforms": ["tpu-jax", "tpu-torch"]
       }
     ],
     "platforms": [
       "cpu",
-      "tpu",
+      "tpu-jax",
+      "tpu-torch",
       "cu11.8.0-cudnn8",
       "cu12.1.1-cudnn8",
       "cu12.3.2-cudnn9",

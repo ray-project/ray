@@ -14,7 +14,11 @@ from ci.ray_ci.configs import (
     DEFAULT_PYTHON_TAG_VERSION,
     DEFAULT_TPU_PYTHON_TAG_VERSION,
 )
-from ci.ray_ci.docker_container import GPU_PLATFORM
+from ci.ray_ci.docker_container import (
+    GPU_PLATFORM,
+    TPU_PLATFORM,
+    is_tpu_platform,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,18 +29,19 @@ class ImageTagsError(Exception):
 
 def format_platform_tag(platform: str) -> str:
     """
-    Format platform as -cpu, -tpu, or shortened CUDA version.
+    Format platform as -cpu, -tpu-*, or shortened CUDA version.
 
     Examples:
         cpu -> -cpu
-        tpu -> -tpu
+        tpu-jax -> -tpu-jax
+        tpu-torch -> -tpu-torch
         cu12.1.1-cudnn8 -> -cu121
         cu12.3.2-cudnn9 -> -cu123
     """
     if platform == "cpu":
         return "-cpu"
-    if platform == "tpu":
-        return "-tpu"
+    if is_tpu_platform(platform):
+        return f"-{platform}"
     # cu12.3.2-cudnn9 -> -cu123
     platform_base = platform.split("-", 1)[0]
     parts = platform_base.split(".")
@@ -66,11 +71,12 @@ def get_python_suffixes(python_version: str, platform: str = "cpu") -> List[str]
     Examples:
         ("3.11", "cpu") -> ["-py311", ""]
         ("3.12", "cpu") -> ["-py312"]
-        ("3.12", "tpu") -> ["-py312", ""]
+        ("3.12", "tpu-jax") -> ["-py312", ""]
+        ("3.12", "tpu-torch") -> ["-py312", ""]
     """
     default_version = (
         DEFAULT_TPU_PYTHON_TAG_VERSION
-        if platform == "tpu"
+        if is_tpu_platform(platform)
         else DEFAULT_PYTHON_TAG_VERSION
     )
     suffixes = [format_python_tag(python_version)]
@@ -87,9 +93,10 @@ def get_platform_suffixes(platform: str, image_type: str) -> List[str]:
     - CPU with ray/ray-extra: adds empty suffix alias
     - GPU_PLATFORM: adds -gpu alias
     - GPU_PLATFORM with ray-ml/ray-ml-extra: adds empty suffix alias
+    - TPU_PLATFORM: adds -tpu alias
 
     Args:
-        platform: The platform string (e.g., "cpu", "cu12.1.1-cudnn8")
+        platform: The platform string (e.g., "cpu", "tpu-jax", "cu12.1.1-cudnn8")
         image_type: The image type (e.g., "ray", "ray-ml", "ray-extra")
 
     Returns:
@@ -108,6 +115,9 @@ def get_platform_suffixes(platform: str, image_type: str) -> List[str]:
         # no tag is alias to gpu for ray-ml image
         if image_type in ("ray-ml", "ray-ml-extra"):
             suffixes.append("")
+    elif platform == TPU_PLATFORM:
+        # tpu is alias to TPU_PLATFORM
+        suffixes.append("-tpu")
 
     return suffixes
 

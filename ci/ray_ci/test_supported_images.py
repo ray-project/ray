@@ -51,6 +51,11 @@ class TestRayImagesSchema:
             f"{image_type}: default gpu_platform '{defaults['gpu_platform']}' "
             f"not in supported {cfg['platforms']}"
         )
+        if "tpu_platform" in defaults:
+            assert defaults["tpu_platform"] in cfg["platforms"], (
+                f"{image_type}: default tpu_platform '{defaults['tpu_platform']}' "
+                f"not in supported {cfg['platforms']}"
+            )
         assert defaults["architecture"] in cfg["architectures"], (
             f"{image_type}: default architecture '{defaults['architecture']}' "
             f"not in supported {cfg['architectures']}"
@@ -58,7 +63,9 @@ class TestRayImagesSchema:
 
     def test_tpu_default_python_matches_config(self):
         ray_cfg = get_image_config("ray")
-        assert "tpu" in ray_cfg["platforms"]
+        assert "tpu-jax" in ray_cfg["platforms"]
+        assert "tpu-torch" in ray_cfg["platforms"]
+        assert ray_cfg["defaults"]["tpu_platform"] == "tpu-jax"
         assert ray_cfg["defaults"]["tpu_python"] == DEFAULT_TPU_PYTHON_TAG_VERSION
 
     @pytest.mark.parametrize("image_type", IMAGE_TYPES)

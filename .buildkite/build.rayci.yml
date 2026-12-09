@@ -113,7 +113,7 @@ steps:
       - raycpubase($)
 
   - name: ray-image-tpu-build
-    label: "wanda: ray py{{array.python}} tpu (x86_64)"
+    label: "wanda: ray py{{array.python}} {{array.tpu}} (x86_64)"
     wanda: ci/docker/ray-image-tpu.wanda.yaml
     array:
       python:
@@ -121,9 +121,13 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+      tpu:
+        - "tpu-jax"
+        - "tpu-torch"
     env_file: rayci.env
     env:
       PYTHON_VERSION: "{{array.python}}"
+      TPU_PLATFORM: "{{array.tpu}}"
       ARCH_SUFFIX: ""
     tags:
       - python_dependencies
@@ -133,7 +137,7 @@ steps:
       - ray-wheel-build($)
       - raytpubase($)
 
-  - label: ":tapioca: smoke test: ray-py{{array.python}}-tpu"
+  - label: ":tapioca: smoke test: ray-py{{array.python}}-{{array.tpu}}"
     key: ray_tpu_image_smoke_test
     instance_type: small
     tags:
@@ -142,15 +146,104 @@ steps:
       - oss
     commands:
       - aws ecr get-login-password --region us-west-2 | docker login --username AWS --password-stdin 029272617770.dkr.ecr.us-west-2.amazonaws.com
-      - docker run --rm
-        "$${RAYCI_WORK_REPO}":"$${RAYCI_BUILD_ID}"-ray-py{{array.python}}-tpu
-        /bin/bash -c "test -e /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 && ! pip show cupy-cuda12x fastrlock cuda-pathfinder >/dev/null 2>&1 && pip check && LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 python -c \"import importlib.metadata as md, sys, ray, jax, libtpu, flax, optax, orbax.checkpoint, tpu_info; from packaging.requirements import Requirement; from packaging.version import Version; bad = [f'{r} (installed {md.version(r.name)})' for s in (md.requires('jax') or []) for r in [Requirement(s)] if r.marker and r.marker.evaluate(dict(extra='tpu')) and not r.specifier.contains(Version(md.version(r.name)), prereleases=True)]; assert not bad, f'jax[tpu] extra mismatch {bad}'; extra = () if sys.version_info < (3, 12) else (__import__('torch'), __import__('torchvision'), __import__('torch_tpu')); print('ray', ray.__version__, 'jax', jax.__version__, 'libtpu', md.version('libtpu'), 'tpu-info', md.version('tpu-info'), *(['torch-tpu', md.version('torch-tpu')] if extra else []))\""
+      - |
+        docker run --rm -i "$${RAYCI_WORK_REPO}":"$${RAYCI_BUILD_ID}"-ray-py{{array.python}}-{{array.tpu}} /bin/bash -euo pipefail <<'SMOKE_EOF'
+        if pip show cupy-cuda12x fastrlock cuda-pathfinder >/dev/null 2>&1; then
+          echo "Unexpected CUDA packages installed" >&2
+          exit 1
+        fi
+        pip check
+        case "{{array.tpu}}" in
+          tpu-jax)
+            if pip show torch torchvision torch-tpu >/dev/null 2>&1; then
+              echo "Unexpected PyTorch/TorchTPU packages installed in tpu-jax image" >&2
+              exit 1
+            fi
+            python - <<'PYEOF'
+        import importlib.metadata as md
+        import flax, jax, libtpu, optax, orbax.checkpoint, ray, tpu_info
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        reqs = [
+            r
+            for s in (md.requires("jax") or [])
+            for r in [Requirement(s)]
+            if r.marker and r.marker.evaluate({"extra": "tpu"})
+        ]
+        assert reqs, "jax[tpu] extra metadata missing"
+        bad = [
+            f"{r} (installed {md.version(r.name)})"
+            for r in reqs
+            if not r.specifier.contains(Version(md.version(r.name)), prereleases=True)
+        ]
+        assert not bad, f"jax[tpu] extra mismatch: {bad}"
+        print(
+            "ray",
+            ray.__version__,
+            "jax",
+            jax.__version__,
+            "libtpu",
+            md.version("libtpu"),
+            "tpu-info",
+            md.version("tpu-info"),
+        )
+        PYEOF
+            ;;
+          tpu-torch)
+            test -e /usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
+            if pip show jax jaxlib flax optax orbax-checkpoint >/dev/null 2>&1; then
+              echo "Unexpected JAX packages installed in tpu-torch image" >&2
+              exit 1
+            fi
+            LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4 python -W "error::UserWarning:torch_tpu" - <<'PYEOF'
+        import importlib.metadata as md
+        import libtpu, ray, torch, torch_tpu, torchvision, tpu_info
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        reqs = [
+            r
+            for s in (md.requires("torch-tpu") or [])
+            for r in [Requirement(s)]
+            if not r.marker or r.marker.evaluate()
+        ]
+        assert reqs, "torch-tpu requirement metadata missing"
+        bad = [
+            f"{r} (installed {md.version(r.name)})"
+            for r in reqs
+            if not r.specifier.contains(Version(md.version(r.name)), prereleases=True)
+        ]
+        assert not bad, f"torch-tpu requirement mismatch: {bad}"
+        print(
+            "ray",
+            ray.__version__,
+            "torch",
+            torch.__version__,
+            "torch-tpu",
+            md.version("torch-tpu"),
+            "libtpu",
+            md.version("libtpu"),
+            "tpu-info",
+            md.version("tpu-info"),
+        )
+        PYEOF
+            ;;
+          *)
+            echo "Unexpected TPU platform: {{array.tpu}}" >&2
+            exit 1
+            ;;
+        esac
+        SMOKE_EOF
     array:
       python:
         - "3.11"
         - "3.12"
         - "3.13"
         - "3.14"
+      tpu:
+        - "tpu-jax"
+        - "tpu-torch"
     depends_on:
       - ray-image-tpu-build($)
       - forge
@@ -197,7 +290,6 @@ steps:
       - bazel run //ci/ray_ci/automation:push_ray_image --
         --python-version {{array.python}}
         --platform cpu
-        --platform tpu
         --platform cu11.8.0-cudnn8
         --platform cu12.1.1-cudnn8
         --platform cu12.3.2-cudnn9
@@ -218,9 +310,33 @@ steps:
         - "3.14"
     depends_on:
       - ray-image-cpu-build($)
+      - ray-image-cuda-build($)
+    tags:
+      - python_dependencies
+      - docker
+      - oss
+      - skip-on-premerge
+
+  - label: ":crane: publish: ray py{{array.python}} tpu (x86_64)"
+    key: ray_tpu_images_push
+    instance_type: small
+    commands:
+      - bazel run //.buildkite:copy_files -- --destination docker_login
+      - bazel run //ci/ray_ci/automation:push_ray_image --
+        --python-version {{array.python}}
+        --platform tpu-jax
+        --platform tpu-torch
+        --image-type ray
+        --architecture x86_64
+    array:
+      python:
+        - "3.11"
+        - "3.12"
+        - "3.13"
+        - "3.14"
+    depends_on:
       - ray-image-tpu-build($)
       - ray_tpu_image_smoke_test($)
-      - ray-image-cuda-build($)
     tags:
       - python_dependencies
       - docker
