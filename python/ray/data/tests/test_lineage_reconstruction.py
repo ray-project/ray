@@ -675,6 +675,62 @@ def test_reused_input_is_released_with_the_rebuilt_one_in_input_order(
     assert tracker.get_pending_children(seeds[0], plan) == {}
 
 
+def test_retrace_through_a_task_reusing_an_input_owes_it_nothing_again(
+    ray_start_regular_shared,  # noqa: F405
+):
+    """A child keeps input A and waits for rebuilt input B. Another failure in
+    the same plan traces through the child (here its own child, which ran on an
+    output the child yielded before it failed). The retrace stops at the child,
+    so the plan doesn't owe A again: when B arrives, the child is released and
+    accepted on A and B, and nothing is left owed or withheld."""
+    producer, consumer, seed_input, tracker = _seed_and_consumer_ops()
+    seed_task_ids = [producer._lineage_task_id_for(index) for index in range(2)]
+    child_task_id = consumer._lineage_task_id_for(0)
+    leaf_task_id = "leaf:0"
+    first_run = _produced_bundles([[1], [2]])
+    for seed_task_id, bundle in zip(seed_task_ids, first_run):
+        block_id = bundle.block_refs[0].hex()  # pyrefly: ignore[missing-attribute]
+        tracker.register_task_submission(seed_task_id, [])
+        tracker.register_seed_input(seed_task_id, seed_input)
+        tracker.register_block_output(seed_task_id, block_id, 0)
+        tracker.register_block_queued(seed_task_id, 0)
+        tracker.register_task_complete(seed_task_id, num_outputs=1)
+    deps = tracker.resolve_dependencies(
+        [b.block_refs[0].hex() for b in first_run]  # pyrefly: ignore
+    )
+    tracker.register_task_submission(child_task_id, deps)
+    tracker.register_block_output(child_task_id, "child/0", 0)
+    tracker.register_block_queued(child_task_id, 0)
+    tracker.register_task_submission(
+        leaf_task_id, tracker.resolve_dependencies(["child/0"])
+    )
+
+    # The child loses B and keeps A.
+    seeds, plan = tracker.register_task_failed(child_task_id, reused_inputs={deps[0]})
+    assert seeds == [seed_task_ids[1]]
+    producer.seed_reused_inputs(
+        reconstruction_plan_id=plan,
+        failed_lineage_task_id=child_task_id,
+        reused={deps[0]: first_run[0]},
+    )
+
+    # A failure in the same plan traces through the child: it stops there.
+    retrace_seeds, retrace_plan = tracker.register_task_failed(leaf_task_id, plan)
+    assert (retrace_seeds, retrace_plan) == ([], plan)
+    assert tracker.get_pending_children(seed_task_ids[0], plan) == {}
+
+    # B arrives: the child is released on A and B and accepted under the plan.
+    stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
+    (rebuilt,) = _produced_bundles([[2]])
+    _run_to_completion(producer, stamped, [rebuilt])
+    (released,) = _drain(producer)
+    assert released.block_refs == [first_run[0].block_refs[0], rebuilt.block_refs[0]]
+    assert producer._reconstruction_outputs == {}
+    tracker.register_task_submission(child_task_id, deps, plan)
+    for seed_task_id in seed_task_ids:
+        assert tracker.get_pending_children(seed_task_id, plan) == {}
+
+
 def test_lost_reconstruction_task_is_re_traced_under_its_plan(
     ray_start_regular_shared,  # noqa: F405
 ):

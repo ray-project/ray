@@ -171,7 +171,9 @@ class TaskNode:
 
     # Reconstruction plans whose input for this task is queued, while the
     # reconstruction task that consumes it is not submitted yet. That reconstruction
-    # task re-produces every output the plan needs from this task.
+    # task re-produces every output the plan needs from this task. A failed task
+    # that reuses some of its inputs is added when it fails: its input is then
+    # partly held for the plan and partly owed.
     plans_with_queued_reconstruction_task: Set[ReconstructionPlanId] = field(
         default_factory=set
     )
@@ -607,7 +609,10 @@ class LineageTracker:
                 and a parent whose inputs to the failed task are all reused is
                 not traced. If every input is reused, nothing is traced: the
                 plan re-runs only the failed task, and the caller must resubmit
-                it on its own input.
+                it on its own input. If any input is reused, the failed task's
+                re-run counts as queued for the plan, since its input is held
+                or owed. A later trace through it in the same plan then stops
+                there instead of owing the reused inputs again.
 
         Returns:
             A tuple of the lineage task IDs of the seed tasks to resubmit for
@@ -729,10 +734,12 @@ class LineageTracker:
                     _trace_parent_for_reconstruction(parent_task_node, node)
 
         _trace_parent_for_reconstruction(task_node)
-        if reused_inputs and reused_inputs >= set(
-            task_node.ordered_parent_block_dependencies
-        ):
-            # The caller resubmits the failed task itself on its own input.
+        if reused_inputs:
+            # The failed task's re-run is pending for the plan: its reused inputs
+            # are held for it and the rest are owed. A later failure in the plan
+            # that traces through it must stop there, or the plan would owe the
+            # reused inputs again, and the re-run released with them would be
+            # submitted while the plan still owes them.
             task_node.plans_with_queued_reconstruction_task.add(
                 reconstruction_plan_id_to_attach
             )
