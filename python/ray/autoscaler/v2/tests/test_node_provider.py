@@ -1664,7 +1664,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
 
     def test_multihost_launch_partial_and_unaligned_counts(self):
         """Scale-up preserves partial existing replicas, keeps legacy standalone
-        unaligned launches quiet (R1), and reports unaligned remainders only for
+        unaligned launches quiet, and reports unaligned remainders only for
         replica-managed groups in a reconcile step."""
         _pod = self._make_multihost_pod
         prov_up, client_up = self._make_tpu_group_provider(
@@ -1676,7 +1676,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             self._rep_op(2),
         ]
 
-        # Standalone / legacy multi-host without replica_config stays quiet (R1).
+        # Standalone / legacy multi-host without replica_config stays quiet.
         prov_leg, client_leg = self._make_tpu_group_provider(0, 0, [])
         prov_leg.launch({"tpu-group": 6}, "up-legacy")
         assert client_leg.get_patches("rayclusters/test") == [
@@ -2446,7 +2446,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
             == 8
         )
 
-        # 2. RG-4: standalone 1-request launch_many preserves untargeted groups.
+        # 2. Standalone 1-request launch_many preserves untargeted groups.
         wgs4 = [
             self._wg("ga", 2, max_r=4, hosts=2),
             self._wg("gb", 0, max_r=4, hosts=4),
@@ -2500,8 +2500,8 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
 
     def test_reconcile_step_untargeted_group_upward_sync_only(self):
         """Untargeted worker groups in reconcile_step sync spec.replicas upward to
-        max(minReplicas, observed) (Buildkite #77950 e2e sequence) without ever
-        scaling downward or mutating groups with pending deletes or capped excess."""
+        max(minReplicas, observed) without ever scaling downward or mutating
+        groups with pending deletes or capped excess."""
         _pod = self._make_multihost_pod
         # 1. Exact e2e failure sequence: small-group minReplicas bumped to 2 while
         # spec.replicas=1 and KubeRay materialized pod 2; fake-gpu-group launches.
@@ -2687,7 +2687,7 @@ class KubeRayProviderIntegrationTest(unittest.TestCase):
     def test_multihost_degraded_replica_suppresses_duplicate_launch_without_overshoot(
         self,
     ):
-        """Passive S7a: a multi-host replica with a deleting or Failed sibling suppresses
+        """A multi-host replica with a deleting or Failed sibling suppresses
         duplicate replacement launches without decrementing CR.replicas or editing
         workersToDelete, while still scaling genuine excess demand and healthy slices."""
         _pod = self._make_multihost_pod

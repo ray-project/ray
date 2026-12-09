@@ -34,6 +34,7 @@ from ray.core.generated.autoscaler_pb2 import (
     AntiAffinityConstraint,
     AutoscalingState,
     ClusterResourceState,
+    GangResourceRequest,
     GetClusterStatusReply,
     NodeState,
     NodeStatus,
@@ -149,6 +150,16 @@ class ResourceRequestUtil(ProtobufUtil):
             reqs += [r.request] * r.count
 
         return reqs
+
+    @staticmethod
+    def get_gang_requests(gang_request: GangResourceRequest) -> List[ResourceRequest]:
+        """Extract bundle resource requests from a GangResourceRequest."""
+        if gang_request.bundle_selectors:
+            # TODO: @ryanaoleary multiple `bundle_selectors` will be supported
+            # for `fallback_strategy`.
+            return list(gang_request.bundle_selectors[0].resource_requests)
+        # Use legacy field if `bundle_selectors` not provided.
+        return list(gang_request.requests)
 
     @staticmethod
     def to_resource_map(

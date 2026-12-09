@@ -525,6 +525,10 @@ class AutoscalerInstance:
     #
     im_instance: Optional[Instance] = None
 
+    # Optional provider-assigned multi-worker replica group identifier for
+    # `cloud_instance_id`, allowing exact replica grouping before Ray registration.
+    cloud_instance_replica_id: Optional[str] = None
+
     # | cloud_instance_id | ray_node | im_instance |
     # |-------------------|----------|-------------|
     # | None              | None     | None        | Not possible.
@@ -618,3 +622,26 @@ class AutoscalerInstance:
         return self.ray_node is None or self.ray_node.status in [
             NodeStatus.DEAD,
         ]
+
+
+class SchedulingNodeStatus(Enum):
+    """The status of a scheduling node (`SchedulingNode`)."""
+
+    # The node is added by the ResourceDemandScheduler.
+    TO_LAUNCH = "TO_LAUNCH"
+    # The node is schedulable. It could be running ray or pending to run ray. Either
+    # way, it should be able to accept new resource requests/resource constraints.
+    SCHEDULABLE = "SCHEDULABLE"
+    # The node is to be terminated by the ResourceDemandScheduler.
+    TO_TERMINATE = "TO_TERMINATE"
+
+
+class ResourceRequestSource(Enum):
+    """The source of the resource request."""
+
+    # The resource request is from demand, e.g. ray tasks/actors,
+    # placement groups, etc.
+    PENDING_DEMAND = "PENDING_DEMAND"
+    # The resource request is from the cluster resource constraints, i.e.
+    # from ray.autoscaler.sdk.request_resources().
+    CLUSTER_RESOURCE_CONSTRAINT = "CLUSTER_RESOURCE_CONSTRAINT"

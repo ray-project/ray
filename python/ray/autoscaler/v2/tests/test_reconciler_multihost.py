@@ -17,14 +17,7 @@ from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider i
     KUBERAY_LABEL_KEY_REPLICA_NAME,
     KubeRayProvider,
 )
-from ray.autoscaler.v2.instance_manager.common import (
-    _BOOTING_INSTANCE_STATUSES,
-    _DRAINING_INSTANCE_STATUSES,
-    InstanceUtil,
-    _get_replica_key,
-    _get_worker_replica_id,
-    _MultiHostReplicaView,
-)
+from ray.autoscaler.v2.instance_manager.common import InstanceUtil
 from ray.autoscaler.v2.instance_manager.config import (
     AutoscalingConfig,
     InstanceReconcileConfig,
@@ -42,11 +35,16 @@ from ray.autoscaler.v2.instance_manager.node_provider import (
     LaunchNodeError,
     ReconcileStepContext,
 )
-from ray.autoscaler.v2.instance_manager.reconciler import (
-    _TEARDOWN_INSTANCE_STATUSES,
-    _TERMINAL_INSTANCE_STATUSES,
-    _UNALLOCATED_INSTANCE_STATUSES,
-    Reconciler,
+from ray.autoscaler.v2.instance_manager.reconciler import Reconciler
+from ray.autoscaler.v2.instance_manager.replica_view import (
+    BOOTING_INSTANCE_STATUSES,
+    DRAINING_INSTANCE_STATUSES,
+    TEARDOWN_INSTANCE_STATUSES,
+    TERMINAL_INSTANCE_STATUSES,
+    UNALLOCATED_INSTANCE_STATUSES,
+    MultiHostReplicaView,
+    get_replica_key,
+    get_worker_replica_id,
 )
 from ray.autoscaler.v2.instance_manager.storage import InMemoryStorage
 from ray.autoscaler.v2.instance_manager.subscribers.cloud_instance_updater import (
@@ -56,7 +54,11 @@ from ray.autoscaler.v2.instance_manager.subscribers.cloud_resource_monitor impor
     CloudResourceMonitor,
 )
 from ray.autoscaler.v2.instance_manager.subscribers.ray_stopper import RayStopError
-from ray.autoscaler.v2.scheduler import ResourceDemandScheduler, SchedulingReply
+from ray.autoscaler.v2.scheduler import (
+    IResourceScheduler,
+    ResourceDemandScheduler,
+    SchedulingReply,
+)
 from ray.autoscaler.v2.tests.test_node_provider import MockKubernetesHttpApiClient
 from ray.autoscaler.v2.tests.test_reconciler import (
     MockAutoscalingConfig,
@@ -71,6 +73,7 @@ from ray.core.generated.autoscaler_pb2 import (
     NodeStatus,
     ResourceRequestByCount,
 )
+from ray.core.generated.common_pb2 import PlacementStrategy
 from ray.core.generated.instance_manager_pb2 import (
     Instance,
     InstanceUpdateEvent,
@@ -1697,12 +1700,12 @@ class TestReconcilerMultiHost:
 
         # 6. Exhaustive disjoint partition of all non-UNKNOWN InstanceStatus values.
         buckets = [
-            _TERMINAL_INSTANCE_STATUSES,
-            _UNALLOCATED_INSTANCE_STATUSES,
-            _BOOTING_INSTANCE_STATUSES,
+            TERMINAL_INSTANCE_STATUSES,
+            UNALLOCATED_INSTANCE_STATUSES,
+            BOOTING_INSTANCE_STATUSES,
             {S_RUN},
-            _DRAINING_INSTANCE_STATUSES,
-            _TEARDOWN_INSTANCE_STATUSES,
+            DRAINING_INSTANCE_STATUSES,
+            TEARDOWN_INSTANCE_STATUSES,
         ]
         all_non_unknown = {
             v for v in Instance.InstanceStatus.values() if v != Instance.UNKNOWN
@@ -2407,7 +2410,7 @@ class TestReconcilerMultiHost:
             )
             == 3
         )
-        view = _MultiHostReplicaView.build(
+        view = MultiHostReplicaView.build(
             list(insts.values()), env.provider.get_non_terminated(), {"tpu": 4}
         )
         assert (
@@ -2433,7 +2436,7 @@ class TestReconcilerMultiHost:
         adopted = next(i for i in e.insts().values() if i.instance_id != "w0")
         assert adopted.node_kind == NodeKind.HEAD and adopted.launch_request_id == ""
 
-        view_live = _MultiHostReplicaView.build(
+        view_live = MultiHostReplicaView.build(
             [
                 _inst("r-stop-req", S_STOP_REQ, cid="p0", lid="lid-1"),
                 _stop_i("r-shadowed", "p0", "lid-1"),
@@ -2445,7 +2448,7 @@ class TestReconcilerMultiHost:
         assert ("tpu", "lid-1") not in view_live.torn_down_lids
 
         ext_t = [(S_ALLOC, 100), (S_RUN, 110), (S_TERM, 120)]
-        view_ext = _MultiHostReplicaView.build(
+        view_ext = MultiHostReplicaView.build(
             [_term_i("r-ext", "p0", "lid-1", times=ext_t), _req("r-req", "lid-1")],
             {},
             {"tpu": 4},
@@ -2480,7 +2483,7 @@ class TestReconcilerMultiHost:
         insts, ver = e.store.get_instances()
         assert "b-term-td" in insts and "a-term" not in insts and "done-0" not in insts
 
-        view = _MultiHostReplicaView.build(list(insts.values()), {}, {"tpu-b": 4})
+        view = MultiHostReplicaView.build(list(insts.values()), {}, {"tpu-b": 4})
         assert (
             "tpu-b",
             "shared-lid",
@@ -2508,7 +2511,7 @@ class TestReconcilerMultiHost:
             _run("r2-0", "p0", lid="lid-2", nt="tpu-b"),
         ]
         cloud = _clouds([("p0", "tpu-b", "rep-2"), ("p1", "tpu-a", "rep-1")])
-        view = _MultiHostReplicaView.build(rows, cloud, {"tpu-a": 4, "tpu-b": 4})
+        view = MultiHostReplicaView.build(rows, cloud, {"tpu-a": 4, "tpu-b": 4})
         assert view.rep_bound_cids_by_lid[(("tpu-a", "rep-1"), "lid-1")] == {"p0", "p1"}
         assert view.owed_batch_slots("tpu-a", "rep-1", "lid-1", 4) == 2
         assert view.claimed_reps_by_lid[("tpu-a", "lid-1")] == {"rep-1"}
@@ -2538,7 +2541,7 @@ class TestReconcilerMultiHost:
             nt="tpu-a",
             times=[(S_ALLOC, 100), (S_RUN, 110)],
         )
-        v1 = _MultiHostReplicaView.build([ra_stale, rb_live], cloud_b, rsizes)
+        v1 = MultiHostReplicaView.build([ra_stale, rb_live], cloud_b, rsizes)
         assert ("tpu-a", "rep-0") not in v1.rep_lids and (
             "tpu-a",
             "lid-a",
@@ -2555,7 +2558,7 @@ class TestReconcilerMultiHost:
             lid="lid-a",
             times=[(S_ALLOC, 100), (S_TERMING, 120)],
         )
-        v2 = _MultiHostReplicaView.build([ra_td, rb_live], cloud_b, rsizes)
+        v2 = MultiHostReplicaView.build([ra_td, rb_live], cloud_b, rsizes)
         assert ("tpu-a", "rep-0") not in v2.rep_lids and (
             "tpu-a",
             "lid-a",
@@ -2574,7 +2577,7 @@ class TestReconcilerMultiHost:
             times=[(S_ALLOC, 100), (S_STOPPED, 120)],
         )
         ra_req = _req("ra-req", "lid-a", "tpu-a", ts=90)
-        v3 = _MultiHostReplicaView.build([ra_stop, ra_req, rb_live], cloud_b, rsizes)
+        v3 = MultiHostReplicaView.build([ra_stop, ra_req, rb_live], cloud_b, rsizes)
         assert ("tpu-a", "lid-a") in v3.torn_down_lids and (
             "tpu-b",
             "lid-b",
@@ -2601,22 +2604,22 @@ class TestReconcilerMultiHost:
         mock_prov.terminate.assert_not_called()
 
     def test_multihost_reused_cid_replica_key_and_partial_term_cross_nt_isolation(self):
-        """Verify _get_replica_key rejects cross-node-type and HEAD cloud
+        """Verify get_replica_key rejects cross-node-type and HEAD cloud
         instances and _filter_partial_replica_terminations scopes cid sets by
         node type."""
         rsizes = {"tpu-a": 2, "tpu-b": 2}
         a_inst = _run("a-inst", "p0", nt="tpu-a")
-        assert _get_replica_key(
-            a_inst, _clouds([("p0", "tpu-a", "rep-0")]), rsizes
-        ) == ("tpu-a", "rep-0")
+        assert get_replica_key(a_inst, _clouds([("p0", "tpu-a", "rep-0")]), rsizes) == (
+            "tpu-a",
+            "rep-0",
+        )
         assert (
-            _get_replica_key(a_inst, _clouds([("p0", "tpu-b", "rep-0")]), rsizes)
-            is None
+            get_replica_key(a_inst, _clouds([("p0", "tpu-b", "rep-0")]), rsizes) is None
         )
 
         head_cloud = {"p0": _cloud("p0", "tpu-a", "rep-0", kind=NodeKind.HEAD)}
-        assert _get_replica_key(a_inst, head_cloud, rsizes) is None
-        hv = _MultiHostReplicaView.build(
+        assert get_replica_key(a_inst, head_cloud, rsizes) is None
+        hv = MultiHostReplicaView.build(
             [
                 _term_i(
                     "a-term",
@@ -2714,14 +2717,14 @@ class TestReconcilerMultiHost:
             _node(b"n1", "p1", nt=""),
         )
         mon, calls = CloudResourceMonitor(), [0]
-        orig_build = _MultiHostReplicaView.build
+        orig_build = MultiHostReplicaView.build
 
         def _counting_build(*args, **kwargs):
             calls[0] += 1
             return orig_build(*args, **kwargs)
 
         with mock.patch.object(
-            _MultiHostReplicaView, "build", side_effect=_counting_build
+            MultiHostReplicaView, "build", side_effect=_counting_build
         ):
             self.run_tick(
                 e.im,
@@ -2787,12 +2790,12 @@ class TestReconcilerMultiHost:
         assert _count(e.store, S_QUEUED, "tpu") == expected_queued
 
     def test_worker_replica_id_and_replica_view_domain_methods(self):
-        """Verify _get_worker_replica_id guards and _MultiHostReplicaView
+        """Verify get_worker_replica_id guards and MultiHostReplicaView
         domain mutation/query helpers."""
         w_inst = _run("w0", "p0", nt="tpu-a")
         h_inst = _head("h0", "tpu-a", "p0")
         m_cloud = _cloud("p0", "tpu-a", "rep-0")
-        assert _get_worker_replica_id(w_inst, m_cloud) == "rep-0"
+        assert get_worker_replica_id(w_inst, m_cloud) == "rep-0"
         for inst, ci in (
             (h_inst, m_cloud),
             (w_inst, _cloud("p0", "tpu-b", "rep-0")),
@@ -2801,9 +2804,9 @@ class TestReconcilerMultiHost:
             (None, m_cloud),
             (w_inst, None),
         ):
-            assert _get_worker_replica_id(inst, ci) is None
+            assert get_worker_replica_id(inst, ci) is None
 
-        view = _MultiHostReplicaView()
+        view = MultiHostReplicaView()
         for attr in (
             "rep_assigned_cids",
             "rep_lids",
@@ -2852,7 +2855,7 @@ class TestReconcilerMultiHost:
     def test_replica_view_pop_candidate_uncovered_slots_and_unlabeled_gap(self):
         """Direct unit tests for pop_matching_candidate, uncovered_replica_slots_by_type,
         and unlabeled_backfill_gap."""
-        view = _MultiHostReplicaView(
+        view = MultiHostReplicaView(
             requested_by_lid={("tpu", "lid-a"): 4, ("tpu", "lid-b"): 2},
             rep_occupying={("tpu", "rep-deg"): 3},
             rep_assigned_cids={("tpu", "rep-deg"): {"p0", "p1", "p2"}},
@@ -3057,7 +3060,7 @@ class TestReconcilerMultiHost:
         """Losing one unlabeled pod at maxReplicas (11/12) or below maxReplicas (7/8)
         refills back to the exact target without flooring to 0 or overshooting."""
         env = self._kr_single(
-            f"tg6_r6_{request_count}", "tpu", 3, max_r=3, hosts=4, rep=True
+            f"unlabeled_refill_{request_count}", "tpu", 3, max_r=3, hosts=4, rep=True
         )
         env.add_pods(*(env.pod(f"u-{i}", "tpu") for i in range(12)))
         env.tick()
@@ -3313,7 +3316,7 @@ class TestReconcilerMultiHost:
                             if labeled:
                                 by_r = defaultdict(list)
                                 for i in active:
-                                    rk = _get_replica_key(i, _cloud, {"tpu": 4})
+                                    rk = get_replica_key(i, _cloud, {"tpu": 4})
                                     if rk and i.status == S_RUN:
                                         by_r[rk[1]].append(i)
                                 for _, r_insts in sorted(by_r.items()):
@@ -3478,7 +3481,7 @@ class TestReconcilerMultiHost:
         )
         cloud = env.provider.get_non_terminated()
         assert (
-            _get_replica_key(
+            get_replica_key(
                 _run("im-leg-0", "leg-0", nt="tpu-legacy"), cloud, {"tpu-mh": 2}
             )
             is None
@@ -3770,9 +3773,9 @@ class TestReconcilerMultiHost:
         tpu_cfg = self._replica_nt_cfg("tpu", max_w=8, workers_per_replica=4)
         now_ns = time.time_ns()
 
-        # 1. R3: i-1..i-3 RAY_STOP_REQUESTED sweep atomically when i-0 crashes.
+        # 1. i-1..i-3 RAY_STOP_REQUESTED sweep atomically when i-0 crashes.
         es = self._env(
-            "r3_sweep",
+            "stop_req_sweep",
             [
                 _run(
                     "i-0",
@@ -3818,12 +3821,12 @@ class TestReconcilerMultiHost:
             f"i-{k}": S_TERMING for k in range(4)
         }
 
-        # 2a. R4 (mid-boot teardown): torn_down_lids REQUESTED rows excluded from active_by_type.
+        # 2a. Mid-boot teardown: torn_down_lids REQUESTED rows excluded from active_by_type.
         head_im, head_rn = _head("h-0", nid=_nid_hex("r-head")), _node(
             "r-head", "c-head", "head"
         )
         em = self._env(
-            "r4_midboot",
+            "midboot_teardown",
             [
                 head_im,
                 _alloc_i(
@@ -3856,7 +3859,7 @@ class TestReconcilerMultiHost:
             S_ALLOC_FAIL,
         )
 
-        # 2b. R4 (raylet restart on draining pod): deduplicates rep_occupying & active_by_type.
+        # 2b. Raylet restart on draining pod: deduplicates rep_occupying & active_by_type.
         rows_d = [
             head_im,
             _inst(
@@ -3868,10 +3871,10 @@ class TestReconcilerMultiHost:
                 for k in (1, 2, 3)
             ),
         ]
-        ed = self._env("r4_dedup", rows_d)
+        ed = self._env("draining_restart_dedup", rows_d)
         cloud_d = {"c-head": _cloud("c-head", "head", kind=NodeKind.HEAD), **cloud_s}
         assert (
-            _MultiHostReplicaView.build(rows_d, cloud_d, {"tpu": 4}).rep_occupying[
+            MultiHostReplicaView.build(rows_d, cloud_d, {"tpu": 4}).rep_occupying[
                 ("tpu", "rep-0")
             ]
             == 4
@@ -3890,16 +3893,16 @@ class TestReconcilerMultiHost:
         )
         assert _count(ed.store, S_REQ) == 4
 
-    def test_multihost_real_scheduler_r1_r2_end_to_end_seams(self):
+    def test_multihost_real_scheduler_retry_and_min_replicas_seams(self):
         """Drive unmocked Reconciler.reconcile + ResourceDemandScheduler +
         KubeRayProvider across multiple ticks for shared single-host timeout retry
-        (R1) and live CR minReplicas + replicas update (R2)."""
+        and live CR minReplicas + replicas update."""
         sched = ResourceDemandScheduler()
         res_a, res_b = {"CPU": 2, "A": 1}, {"CPU": 2, "B": 1}
 
-        # 1. R1: 3-tick single-host shared launch_request_id timeout retry.
+        # 1. 3-tick single-host shared launch_request_id timeout retry.
         env1 = self._kuberay_env(
-            "r1_e2e",
+            "retry_e2e",
             [_wg("sh-a", 0, max_r=10), _wg("sh-b", 0, max_r=10)],
             {
                 "sh-a": _nt_cfg("sh-a", 10, res=res_a),
@@ -3938,9 +3941,9 @@ class TestReconcilerMultiHost:
         )
         assert env1.wg(0)["replicas"] == 3 and env1.wg(1)["replicas"] == 4
 
-        # 2. R2: Live CR update raising minReplicas=2 and replicas=2 together.
+        # 2. Live CR update raising minReplicas=2 and replicas=2 together.
         env2 = self._kr_single(
-            "r2_e2e",
+            "min_replicas_e2e",
             "tpu",
             max_r=10,
             hosts=4,
@@ -3954,6 +3957,394 @@ class TestReconcilerMultiHost:
         env2.tick(sched=sched)
         assert env2.wg()["replicas"] == 2
 
+    def test_scale_cluster_forwards_cloud_instance_replica_id(self):
+        """Reconciler._scale_cluster forwards CloudInstance.replica_id in memory
+        onto AutoscalerInstance.cloud_instance_replica_id and normalizes empty
+        strings and missing entries to None."""
+        captured = []
+
+        class _SpySched(IResourceScheduler):
+            def schedule(self, req):
+                captured.append(req)
+                return SchedulingReply()
+
+        run_nid = b"r" * 28
+        rows = [
+            _alloc_i("i-rep", "c-rep"),
+            _run("i-rep-run", "c-rep-run", binary_to_hex(run_nid)),
+            _alloc_i("i-norep", "c-norep"),
+            _alloc_i("i-emptyrep", "c-emptyrep"),
+            _alloc_i("i-missing", "c-missing"),
+            _req("i-requested"),
+            _alloc_i("i-foreign-nt", "c-foreign-nt"),
+            _alloc_i("i-head-cloud", "c-head-cloud"),
+        ]
+        e = self._env("fwd_rep_id", rows, extra_cfg={"disable_launch_config_check": 1})
+        cloud = {
+            **_clouds(
+                [
+                    ("c-rep", "rep-0"),
+                    ("c-rep-run", "rep-1"),
+                    ("c-norep", None),
+                    ("c-emptyrep", ""),
+                    ("c-foreign-nt", "other-type", "rep-x"),
+                    ("", "bogus"),
+                ]
+            ),
+            "c-head-cloud": _cloud(
+                "c-head-cloud", "tpu", "rep-head", kind=NodeKind.HEAD
+            ),
+        }
+        rs = _crs(_node(run_nid, nt=""))
+        for ci in (cloud, None):
+            Reconciler._scale_cluster(
+                MagicMock(),
+                e.im,
+                CloudResourceMonitor(),
+                rs,
+                _SpySched(),
+                e.cfg,
+                MagicMock(),
+                non_terminated_cloud_instances=ci,
+            )
+        by_id = {a.im_instance.instance_id: a for a in captured[0].current_instances}
+        expected = {
+            "i-rep": ("c-rep", "rep-0"),
+            "i-rep-run": ("c-rep-run", "rep-1"),
+            "i-norep": ("c-norep", None),
+            "i-emptyrep": ("c-emptyrep", None),
+            "i-missing": ("c-missing", None),
+            "i-requested": (None, None),
+            "i-foreign-nt": ("c-foreign-nt", None),
+            "i-head-cloud": ("c-head-cloud", None),
+        }
+        for iid, (exp_cid, exp_rep) in expected.items():
+            assert (
+                by_id[iid].cloud_instance_id,
+                by_id[iid].cloud_instance_replica_id,
+            ) == (
+                exp_cid,
+                exp_rep,
+            )
+        assert by_id["i-rep-run"].ray_node is not None
+        assert len(captured[1].current_instances) == 8 and all(
+            a.cloud_instance_replica_id is None for a in captured[1].current_instances
+        )
+
+    def test_multitick_unlabeled_multihost_reconcile_seam_active_to_idle(self):
+        """Multi-tick Reconciler.reconcile + real ResourceDemandScheduler seam:
+        unlabeled multi-host workers stay alive while a launch_request_id peer is
+        busy, wait during staggered boot, and scale down cleanly once idle."""
+        head_id = b"h" * 28
+        ids = {k: k.encode().ljust(28, b"\x00") for k in ("b0", "b1", "i0", "i1")}
+        slice_k, wid_k = "ray.io/tpu-slice-name", "ray.io/tpu-worker-id"
+
+        def _cfg(min_w: int = 0):
+            return _mk_cfg(
+                {
+                    "head": _nt_cfg("head", 1, res={"CPU": 0}),
+                    "tpu": NodeTypeConfig(
+                        name="tpu",
+                        min_worker_nodes=min_w,
+                        max_worker_nodes=4,
+                        idle_timeout_s=10.0,
+                        resources={"CPU": 4, "TPU": 4},
+                        replica_config=WorkerReplicaConfig(2, slice_k, wid_k),
+                        runtime_label_keys=(slice_k, wid_k),
+                    ),
+                },
+                max_num_nodes=5,
+                idle_timeout_s=10.0,
+            )
+
+        cloud = _clouds([(f"pod-{k}", None) for k in ids], head=("head-pod", "head"))
+        h_node = _node(head_id, "head-pod", nt="")
+
+        def _tpu_ns(specs):
+            return [
+                h_node,
+                *(
+                    _node(
+                        ids[k],
+                        f"pod-{k}",
+                        "tpu",
+                        NodeStatus.RUNNING if busy else NodeStatus.IDLE,
+                        res={"CPU": 4.0, "TPU": 4.0},
+                        avail={"CPU": 4.0, "TPU": 0.0 if busy else 4.0},
+                        idle_ms=idle_ms,
+                    )
+                    for k, busy, idle_ms in specs
+                ),
+            ]
+
+        def _mk_prov():
+            p = MagicMock()
+            p.poll_errors.return_value = []
+            p.get_node_types_with_pending_deletes.return_value = set()
+            return p
+
+        def _step(im, cfg, prov, rs, ci=cloud, sched=None):
+            self.run_tick(
+                im,
+                cfg,
+                scheduler=sched or ResourceDemandScheduler(),
+                cloud_provider=prov,
+                ray_state=rs,
+                cloud_instances=ci,
+            )
+
+        # 1. Distinct launch_request_ids: active peer keeps lid-busy alive while
+        # complete expired lid-idle scales down without duplicate launches.
+        prov, sched, cfg0 = _mk_prov(), ResourceDemandScheduler(), _cfg(0)
+        e1 = self._env(
+            "multitick_unlabeled_seam",
+            [
+                _head("head", "head", "head-pod", binary_to_hex(head_id)),
+                _alloc_i("b0", "pod-b0", "lid-busy"),
+                _alloc_i("b1", "pod-b1", "lid-busy"),
+                _alloc_i("i0", "pod-i0", "lid-idle"),
+                _alloc_i("i1", "pod-i1", "lid-idle"),
+            ],
+            subs=[CloudInstanceUpdater(prov)],
+        )
+        _step(
+            e1.im,
+            cfg0,
+            prov,
+            _crs(
+                *_tpu_ns(
+                    [
+                        ("b0", True, 0),
+                        ("b1", False, 2_000),
+                        ("i0", True, 0),
+                        ("i1", True, 0),
+                    ]
+                )
+            ),
+            sched=sched,
+        )
+        assert all(e1.insts()[k].status == S_RUN for k in ids)
+        assert _count(e1.store, S_QUEUED, "tpu") == 0
+        assert _count(e1.store, S_REQ, "tpu") == 0
+        prov.launch_many.assert_not_called()
+
+        _step(
+            e1.im,
+            cfg0,
+            prov,
+            _crs(
+                *_tpu_ns(
+                    [
+                        ("b0", True, 0),
+                        ("b1", False, 20_000),
+                        ("i0", False, 20_000),
+                        ("i1", False, 20_000),
+                    ]
+                )
+            ),
+            sched=sched,
+        )
+        assert {k: e1.insts()[k].status for k in ids} == {
+            "b0": S_RUN,
+            "b1": S_RUN,
+            "i0": S_STOP_REQ,
+            "i1": S_STOP_REQ,
+        }
+        assert _count(e1.store, S_QUEUED, "tpu") == 0
+        assert _count(e1.store, S_REQ, "tpu") == 0
+        prov.launch_many.assert_not_called()
+
+        # 2. Staggered-boot shared lrid: 2 RAY_RUNNING (idle) + 2 RAY_INSTALLING -> 0 stops.
+        cfg2 = _cfg(2)
+        e_stag = self._env(
+            "multitick_stag_lrid_seam",
+            [
+                _head("head", "head", "head-pod", binary_to_hex(head_id)),
+                _run("b0", "pod-b0", binary_to_hex(ids["b0"]), "lid-shared"),
+                _inst(
+                    "b1", Instance.RAY_INSTALLING, "tpu", cid="pod-b1", lid="lid-shared"
+                ),
+                _run("i0", "pod-i0", binary_to_hex(ids["i0"]), "lid-shared"),
+                _inst(
+                    "i1", Instance.RAY_INSTALLING, "tpu", cid="pod-i1", lid="lid-shared"
+                ),
+            ],
+        )
+        _step(
+            e_stag.im,
+            cfg2,
+            prov,
+            _crs(*_tpu_ns([("b0", False, 20_000), ("i0", False, 20_000)])),
+        )
+        assert all(e_stag.insts()[k].status != S_STOP_REQ for k in ids)
+
+        # 3. Ambiguous 4-host shared lrid: mixed busy/idle stays intact; all idle
+        # with min_w=2 evicts 2; after pod deletion the 2 surviving hosts serve
+        # demand with 0 launches and reclaim cleanly once min_w drops to 0.
+        e_amb = self._env(
+            "multitick_ambig_lrid_seam",
+            [
+                _head("head", "head", "head-pod", binary_to_hex(head_id)),
+                *(_alloc_i(k, f"pod-{k}", "lid-shared") for k in ids),
+            ],
+            subs=[CloudInstanceUpdater(prov)],
+        )
+        _step(
+            e_amb.im,
+            cfg2,
+            prov,
+            _crs(
+                *_tpu_ns(
+                    [
+                        ("b0", True, 0),
+                        ("b1", False, 20_000),
+                        ("i0", True, 0),
+                        ("i1", False, 20_000),
+                    ]
+                )
+            ),
+        )
+        assert all(e_amb.insts()[k].status == S_RUN for k in ids)
+
+        _step(
+            e_amb.im,
+            cfg2,
+            prov,
+            _crs(*_tpu_ns([(k, False, 20_000) for k in ids])),
+        )
+        stopped = [k for k in ids if e_amb.insts()[k].status == S_STOP_REQ]
+        kept = [k for k in ids if k not in stopped]
+        assert len(stopped) == 2
+
+        surv_ns = _tpu_ns([(k, False, 0) for k in kept])
+        _step(e_amb.im, cfg2, prov, _crs(*surv_ns))
+        rem_cloud = {
+            c: ci for c, ci in cloud.items() if c not in {f"pod-{k}" for k in stopped}
+        }
+        prov.launch_many.reset_mock()
+        _step(
+            e_amb.im,
+            cfg2,
+            prov,
+            _crs(*surv_ns, pending=[_pending({"TPU": 4}, 1)]),
+            ci=rem_cloud,
+        )
+        assert all(e_amb.insts()[k].status == S_TERM for k in stopped)
+        assert all(e_amb.insts()[k].status == S_RUN for k in kept)
+        assert _count(e_amb.store, S_QUEUED, "tpu") == 0
+        assert _count(e_amb.store, S_REQ, "tpu") == 0
+        prov.launch_many.assert_not_called()
+
+        # Positive launch counter-case: demand exceeding the 2 surviving unlabeled
+        # hosts launches one whole additional 2-host replica through the provider.
+        prov_launch = _mk_prov()
+        e_launch = self._env(
+            "multitick_unlabeled_launch_seam",
+            [
+                _head("head", "head", "head-pod", binary_to_hex(head_id)),
+                *(
+                    _run(k, f"pod-{k}", binary_to_hex(ids[k]), "lid-shared")
+                    for k in kept
+                ),
+            ],
+            subs=[CloudInstanceUpdater(prov_launch)],
+        )
+        _step(
+            e_launch.im,
+            cfg2,
+            prov_launch,
+            _crs(*surv_ns, pending=[_pending({"TPU": 4}, 3)]),
+            ci=rem_cloud,
+        )
+        assert _count(e_launch.store, S_REQ, "tpu") == 2
+        prov_launch.launch_many.assert_called_once()
+        launched_shapes = prov_launch.launch_many.call_args[0][0]
+        assert sum(shape["tpu"] for shape in launched_shapes.values()) == 2
+
+        _step(
+            e_amb.im,
+            cfg0,
+            prov,
+            _crs(*_tpu_ns([(k, False, 20_000) for k in kept])),
+            ci=rem_cloud,
+        )
+        assert all(e_amb.insts()[k].status == S_STOP_REQ for k in kept)
+
+    def test_multihost_healed_labeled_replica_reconciler_seam(self):
+        """End-to-end Reconciler + KubeRayProvider + Scheduler seam: a healed labeled
+        replica retaining a 24h TERMINATED sibling stays schedulable for a 4-host
+        STRICT_PACK gang at max=4 and scales down cleanly once idle."""
+        sk, wk = "ray.io/tpu-slice-name", "ray.io/tpu-worker-id"
+        tpu_cfg = NodeTypeConfig(
+            name="tpu",
+            resources={"CPU": 8, "TPU": 4},
+            min_worker_nodes=0,
+            max_worker_nodes=4,
+            idle_timeout_s=1.0,
+            runtime_label_keys=(sk, wk),
+            replica_config=WorkerReplicaConfig(4, sk, wk),
+        )
+        live = ["h-0", "h-1", "h-2", "h-healed"]
+        env = self._kuberay_env(
+            "healed-terminal-sibling",
+            [_wg("tpu", 1, min_r=0, max_r=1, hosts=4)],
+            {"tpu": tpu_cfg},
+            max_w=4,
+            initial_pods=[_pod(nm, "tpu", "rep-h") for nm in live],
+        )
+        env.cfg._configs["idle_timeout_s"] = 1.0
+        dead = _term_i(
+            "h-dead",
+            cid="h-dead-pod",
+            lid="L0",
+            times=[(S_RUN, 100), (S_TERMING, 150), (S_TERM, 200)],
+        )
+        self._add_instances(
+            env.store,
+            [
+                dead,
+                *(
+                    _run(
+                        nm, nm, nm.encode().ljust(28, b"0").hex(), "L0" if i < 3 else ""
+                    )
+                    for i, nm in enumerate(live)
+                ),
+            ],
+        )
+        sched = ResourceDemandScheduler()
+
+        def _rs(idle_ms: int = 0):
+            return ClusterResourceState(
+                node_states=list(env.head_state.node_states)
+                + [
+                    NodeState(
+                        node_id=nm.encode().ljust(28, b"0"),
+                        instance_id=nm,
+                        ray_node_type_name="tpu",
+                        status=NodeStatus.IDLE if idle_ms else NodeStatus.RUNNING,
+                        idle_duration_ms=idle_ms,
+                        total_resources={"CPU": 8.0, "TPU": 4.0},
+                        available_resources={"CPU": 8.0, "TPU": 4.0},
+                        labels={sk: "sh-0", wk: str(i)},
+                    )
+                    for i, nm in enumerate(live)
+                ]
+            )
+
+        busy_rs = _rs()
+        bs = busy_rs.pending_gang_resource_requests.add().bundle_selectors.add()
+        for _ in range(4):
+            bs.resource_requests.add().CopyFrom(ResourceRequestUtil.make({"TPU": 4.0}))
+        bs.locality_requirement.locality_constraint.label_name = sk
+        bs.locality_requirement.locality_constraint.placement_strategy = (
+            PlacementStrategy.STRICT_PACK
+        )
+        res = env.tick(sched=sched, rs=busy_rs)
+        assert res.infeasible_gang_resource_requests == [] and env.wg()["replicas"] == 1
+
+        env.tick(sched=sched, rs=_rs(idle_ms=5_000))
+        assert all(env.insts()[nm].status == S_STOP_REQ for nm in live)
+
     def test_extra_cloud_instance_adoption_counts_labeled_multihost_replicas(self):
         """Labeled multi-host adoption cancels min-worker QUEUED rows in replica units."""
         cfg = _mk_cfg(
@@ -3964,7 +4355,9 @@ class TestReconcilerMultiHost:
             provider=Provider.KUBERAY,
             head_node_type="head",
         )
-        e = self._env("l3_02_adoption", [_inst(f"qm-{h}", S_QUEUED) for h in range(4)])
+        e = self._env(
+            "labeled_adoption", [_inst(f"qm-{h}", S_QUEUED) for h in range(4)]
+        )
         Reconciler._handle_extra_cloud_instances(
             e.im, self._replica_cloud({"rep-0": range(3)}), [], autoscaling_config=cfg
         )
@@ -3980,13 +4373,13 @@ class TestReconcilerMultiHost:
     def test_multihost_degraded_replica_end_to_end_preserves_inplace_replacement(
         self, degrade_mode
     ):
-        """E2E S7a: when one pod of a 4-host replica is deleting or Failed while
+        """When one pod of a 4-host replica is deleting or Failed while
         siblings remain Running, Reconciler + ResourceDemandScheduler + KubeRayProvider
         neither overshoots CR.replicas to 2 nor sweeps surviving siblings into
         workersToDelete / CR.replicas=0, and resumes normal scaling once replaced."""
         res_tpu = {"CPU": 4, "TPU": 4}
         env = self._kr_single(
-            f"s7a_e2e_{degrade_mode}",
+            f"degraded_e2e_{degrade_mode}",
             "tpu",
             replicas=1,
             max_r=4,
@@ -4006,8 +4399,9 @@ class TestReconcilerMultiHost:
         assert _count(env.store, S_RUN, "tpu") == 4
 
         # Degrade pod r0-3 via deletionTimestamp or Failed phase while its raylet dies.
-        # Pending demand for a 4-host job triggers a replacement launch request; S7a
-        # must absorb it without bumping CR.replicas to 2 or touching workersToDelete.
+        # Pending demand for a 4-host job triggers a replacement launch request; the
+        # provider must absorb it without bumping CR.replicas to 2 or touching
+        # workersToDelete.
         degraded_pod = env.pod(
             "r0-3",
             "tpu",
@@ -4215,14 +4609,14 @@ class TestReconcilerMultiHost:
             dead_row,
             _run("w-new", "p-3-new", lid="lid-1"),
         ]
-        view = _MultiHostReplicaView.build(rows, cloud, {"tpu": 4})
+        view = MultiHostReplicaView.build(rows, cloud, {"tpu": 4})
         assert ("tpu", "lid-0") in view.torn_down_lids
         assert ("tpu", "rep-0") not in view.non_fillable_reps
         assert view.owed_batch_slots("tpu", "rep-0", "lid-0", 4) == 0
 
         # With only 2 live + 1 dead = 3 bound (< size=4), owed_batch_slots must
         # still return 0 strictly because ("tpu", "lid-0") is in torn_down_lids.
-        partial_view = _MultiHostReplicaView.build(
+        partial_view = MultiHostReplicaView.build(
             [rows[0], rows[1], dead_row],
             {"p-0": cloud["p-0"], "p-1": cloud["p-1"]},
             {"tpu": 4},
@@ -4234,8 +4628,82 @@ class TestReconcilerMultiHost:
 
         # Negative counter-case: active live teardown still marks replica non-fillable.
         draining_rows = rows[:3] + [_inst("w-term", S_TERMING, "tpu", cid="p-3-new")]
-        draining_view = _MultiHostReplicaView.build(draining_rows, cloud, {"tpu": 4})
+        draining_view = MultiHostReplicaView.build(draining_rows, cloud, {"tpu": 4})
         assert ("tpu", "rep-0") in draining_view.non_fillable_reps
+
+    def test_provider_reconcile_over_max_dispatch(self):
+        """Verify `_step_next` invokes `reconcile_over_max_replicas()` via the
+        `ICloudInstanceProvider` interface (not concrete `KubeRayProvider`),
+        and skips it when the head node is not running or provider is READ_ONLY."""
+        from ray.autoscaler.v2.instance_manager.node_provider import (
+            ICloudInstanceProvider,
+        )
+
+        sh_cfg = _mk_cfg(
+            {"head": _nt_cfg("head", 0, res={"CPU": 2}), "cpu": _nt_cfg("cpu", 4)},
+            head_node_type="head",
+        )
+
+        # Generic ICloudInstanceProvider receives reconcile_over_max_replicas.
+        class _CustomProvider(ICloudInstanceProvider):
+            def __init__(self):
+                self.reconcile_over_max_calls = 0
+
+            def get_non_terminated(self):
+                return {}
+
+            def terminate(self, ids, request_id):
+                return None
+
+            def launch(self, shape, request_id):
+                return None
+
+            def poll_errors(self):
+                return []
+
+            def reconcile_over_max_replicas(self):
+                self.reconcile_over_max_calls += 1
+
+        prov = _CustomProvider()
+        e_head = self._env(
+            "custom_prov_head_running",
+            [_head("h-0", nid=_nid_hex("r-head"))],
+        )
+        head_cloud = {"c-head": _cloud("c-head", "head", kind=NodeKind.HEAD)}
+        head_rs = _crs(_node("r-head", "c-head", "head"))
+        self.run_tick(
+            e_head.im,
+            sh_cfg,
+            cloud_provider=prov,
+            cloud_instances=head_cloud,
+            ray_state=head_rs,
+        )
+        assert prov.reconcile_over_max_calls == 1
+
+        # Negative counter-cases: READ_ONLY provider and non-running head skip it.
+        ro_cfg = _mk_cfg(
+            {"head": _nt_cfg("head", 0, res={"CPU": 2}), "cpu": _nt_cfg("cpu", 4)},
+            provider=Provider.READ_ONLY,
+            head_node_type="head",
+        )
+        self.run_tick(
+            e_head.im,
+            ro_cfg,
+            cloud_provider=prov,
+            cloud_instances=head_cloud,
+            ray_state=head_rs,
+        )
+        assert prov.reconcile_over_max_calls == 1
+
+        e_no_head = self._env("custom_prov_no_head", [])
+        self.run_tick(
+            e_no_head.im,
+            sh_cfg,
+            cloud_provider=prov,
+            cloud_instances={},
+            ray_state=_crs(),
+        )
+        assert prov.reconcile_over_max_calls == 1
 
 
 if __name__ == "__main__":

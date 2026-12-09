@@ -1,6 +1,5 @@
 import errno
 import glob
-import hashlib
 import itertools
 import logging
 import math
@@ -8,7 +7,7 @@ import os
 import re
 import time
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, TypeGuard, Union
 
 import requests
 
@@ -16,12 +15,6 @@ import ray
 from ray._private.accelerators.accelerator import AcceleratorManager
 from ray._private.ray_constants import env_bool
 from ray.util.debug import log_once
-from ray.util.placement_group import (
-    PlacementGroup,
-    placement_group,
-    remove_placement_group,
-)
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -80,12 +73,6 @@ TPU_CHIPS_PER_HOST_BOUNDS_MAP: Dict[int, str] = {
 TPU_HOST_BOUNDS_ENV_VAR = "TPU_HOST_BOUNDS"
 TPU_SINGLE_HOST_BOUNDS = "1,1,1"
 
-# Environment variables libtpu reads to form a multi-host process mesh.
-TPU_CHIPS_PER_PROCESS_BOUNDS_ENV_VAR = "TPU_CHIPS_PER_PROCESS_BOUNDS"
-TPU_PROCESS_BOUNDS_ENV_VAR = "TPU_PROCESS_BOUNDS"
-TPU_PROCESS_ADDRESSES_ENV_VAR = "TPU_PROCESS_ADDRESSES"
-TPU_PROCESS_PORT_ENV_VAR = "TPU_PROCESS_PORT"
-DEFAULT_TPU_PROCESS_PORT = "8471"
 TPU_WORKER_HOSTNAMES_ENV_VAR = "TPU_WORKER_HOSTNAMES"
 TPU_WORKER_ID_ENV_VAR = "TPU_WORKER_ID"
 
@@ -105,12 +92,6 @@ _TPU_VFIO_POLL_INTERVAL_S = 0.05
 
 # Default port for MegaScale coordinator in multi-slice TPU training.
 DEFAULT_MEGASCALE_PORT = "8081"
-
-# TorchTPU (torch_tpu) environment variables and defaults.
-# Port 8471 matches DEFAULT_TPU_PROCESS_PORT and kuberay-tpu-webhook's base port.
-TORCH_TPU_TOPOLOGY_ENV_VAR = "TORCH_TPU_TOPOLOGY"
-TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR = "TORCH_TPU_SLICEBUILDER_ADDRESSES"
-DEFAULT_TORCH_TPU_SLICEBUILDER_PORT = 8471
 
 # Accelerators that support up to 8 chips per host for single-host topologies: v5e, v6e
 TPU_8_CHIPS_PER_HOST_TYPES = ("v5litepod", "v6e")
@@ -150,7 +131,7 @@ def _get_larger_3d_topologies(max_x: int, max_y: int, max_z: int) -> Set[str]:
 VALID_TPU_TOPOLOGY = {
     "v2": {"4x4", "4x8", "8x8", "8x16", "16x16"},
     "v3": {"2x2", "4x4", "4x8", "8x8", "8x16", "16x16", "16x32", "32x32"},
-    "v4": {"2x2x1", "2x2x2", "2x2x4", "2x4x4"}.union(
+    "v4": {"2x2x1", "2x2x2", "2x2x4", "2x4x4", "12x16x16"}.union(
         _get_larger_3d_topologies(12, 12, 16)
     ),
     "v5p": {
@@ -162,6 +143,8 @@ VALID_TPU_TOPOLOGY = {
     "v5litepod": {"1x1", "2x2", "2x4", "4x4", "4x8", "8x8", "8x16", "16x16"},
     "v6e": {"1x1", "2x2", "2x4", "4x4", "4x8", "8x8", "8x16", "16x16"},
     "v7x": {
+        "1x1x1",
+        "1x2x1",
         "2x2x1",
         "2x2x2",
         "2x2x4",
@@ -204,21 +187,6 @@ def _get_worker_dims_for_topology(topology: str) -> Tuple[int, ...]:
     ):
         raise ValueError(f"Unknown {len(dims)}D topology: '{topology}'.")
     return (dims[0] // 2, dims[1] // 2, *dims[2:])
-
-
-def _get_default_chips_per_vm(topology: str, accelerator_version: str) -> int:
-    """Return the default chips-per-VM for *topology* on *accelerator_version*
-    (single-host v5e/v6e topologies pack up to 8 chips on one VM).
-    """
-    accel_lower = accelerator_version.strip().lower()
-
-    # Single-host: return total chips in topology
-    if accel_lower in TPU_8_CHIPS_PER_HOST_TYPES:
-        total_chips = get_num_chips_from_topology(topology)
-        if total_chips <= 8:
-            return total_chips
-
-    return DEFAULT_TPU_NUM_CHIPS_PER_HOST
 
 
 def _get_tpu_metadata(key: str) -> Optional[str]:
@@ -353,20 +321,6 @@ def infer_tpu_pod_type_from_topology(
         ) from e
 
 
-def fetch_tpu_slice_name_from_pg(pg):
-    @ray.remote(num_cpus=0)
-    def _get_tpu_slice_name():
-        return TPUAcceleratorManager.get_current_node_tpu_name()
-
-    tpu_name_ref = _get_tpu_slice_name.options(
-        scheduling_strategy=PlacementGroupSchedulingStrategy(
-            placement_group=pg, placement_group_bundle_index=0
-        )
-    ).remote()
-
-    return ray.get(tpu_name_ref)
-
-
 def get_chips_per_host(topology: str, accelerator_version: str) -> int:
     """Get the number of chips per host based on topology and accelerator version.
 
@@ -393,7 +347,7 @@ def get_chips_per_host(topology: str, accelerator_version: str) -> int:
     ):
         return total_chips
 
-    return DEFAULT_TPU_NUM_CHIPS_PER_HOST
+    return min(total_chips, DEFAULT_TPU_NUM_CHIPS_PER_HOST)
 
 
 def _linear_index(position: Sequence[int], dims: Sequence[int]) -> int:
@@ -490,92 +444,6 @@ def _get_subslice_index(
         [pos // sub for pos, sub in zip(worker_pos, sub_dims)],
         [dim // sub for dim, sub in zip(parent_dims, sub_dims)],
     )
-
-
-DEFAULT_TPU_HEAD_RESERVATION_TIMEOUT_S: float = 100.0
-
-
-def reserve_tpu_slice(
-    topology: str,
-    accelerator_type: str,
-    timeout_s: Optional[float] = DEFAULT_TPU_HEAD_RESERVATION_TIMEOUT_S,
-    slice_name: Optional[str] = None,
-) -> Optional[Tuple[str, PlacementGroup]]:
-    """Reserves a TPU slice using its head resource and returns the slice name.
-    This enables gang scheduling of training workers with multi-host TPUs.
-    This is used by JaxTrainer with TPUs in Ray Train.
-
-    Args:
-        topology: The TPU topology string (e.g. "2x2x2").
-        accelerator_type: The accelerator type of the node (e.g. "TPU-V4").
-        timeout_s: The maximum time in seconds to wait for the TPU head
-            placement group to become ready. The head reservation must succeed
-            before the slice name can be retrieved, so this call is necessarily
-            blocking. Defaults to ``DEFAULT_TPU_HEAD_RESERVATION_TIMEOUT_S``.
-            Pass ``None`` to wait indefinitely.
-        slice_name: If provided, target this specific slice by constraining the
-            head reservation to that slice's worker 0. Without it, the head can
-            land on any matching slice's worker 0 — including one whose other
-            workers are busy, which would then fail to gang-schedule.
-
-    Returns:
-        A tuple of a string representing a unique TPU slice name and the placement
-        group handle reserving the TPU head.
-
-    Raises:
-        TimeoutError: If the TPU head placement group does not become ready
-            within ``timeout_s`` seconds.
-    """
-    pod_type = infer_tpu_pod_type_from_topology(topology, accelerator_type)
-    if pod_type is None:
-        return None
-
-    # Reserve a slice by creating a placement group on the TPU head.
-    head_label_selector = {
-        "ray.io/tpu-worker-id": "0",
-        "ray.io/tpu-pod-type": pod_type,
-    }
-    if slice_name is not None:
-        head_label_selector[ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY] = slice_name
-    head_placement_group = placement_group(
-        bundles=[{f"TPU-{pod_type}-head": 1}],
-        bundle_label_selector=[head_label_selector],
-    )
-
-    logger.debug(
-        "Waiting up to %s seconds to reserve multi-host slice head.", timeout_s
-    )
-    ready, _ = ray.wait([head_placement_group.ready()], timeout=timeout_s)
-
-    if not ready:
-        # Clean up the pending head reservation so that resources are not
-        # held while the caller decides whether to retry.
-        try:
-            remove_placement_group(head_placement_group)
-        except Exception:
-            logger.exception(
-                "Failed to clean up pending TPU head placement group after timeout."
-            )
-        raise TimeoutError(
-            "Failed to reserve TPU head for slice with shape: {} after {} "
-            "seconds. Ensure your cluster has sufficient resources. Requesting "
-            "TPU head node with labels: {}. Current resources: {}".format(
-                pod_type,
-                timeout_s,
-                head_label_selector,
-                ray.available_resources(),
-            )
-        )
-
-    # Retrieve the unique slice ID.
-    slice_name = fetch_tpu_slice_name_from_pg(head_placement_group)
-    if slice_name is None:
-        raise RuntimeError(
-            "Failed to retrieve TPU slice name after reserving head placement group. "
-            "Ensure that TPU slice metadata is available and correctly configured on multi-host nodes."
-        )
-
-    return (slice_name, head_placement_group)
 
 
 def _is_vfio_group_a_tpu(group: int) -> bool:
@@ -776,47 +644,33 @@ def get_tpu_resource_per_chip() -> int:
     return int(value)
 
 
-_MAX_GKE_TPU_TOPOLOGY_LEN = 63
-_MAX_GKE_TPU_TOPOLOGY_PART_LEN = 6
-_MAX_LOGGED_VALUE_PREVIEW_LEN = 64
+# Positive dimensions of at most 6 digits each. This also bounds the derived pod
+# type to 23 characters, inside the 63-character label value limit.
+_GKE_TPU_TOPOLOGY_RE = re.compile(r"[1-9][0-9]{0,5}(?:x[1-9][0-9]{0,5})+")
+_MAX_LOGGED_VALUE_LEN = 64
 
 
 def _is_valid_gke_tpu_topology(generation: str, topology: str) -> bool:
     """Validate positive ASCII integer dimensions for a GKE TPU generation.
 
     Checks dimensionality and length bounds rather than VALID_TPU_TOPOLOGY
-    membership because GKE supports shapes outside that static table
-    (e.g., tpu7x 1x1x1, v4 12x16x16).
+    membership because GKE can add new valid slice shapes before that static
+    table is updated.
     """
     expected_dims = _GKE_TPU_GENERATION_TOPOLOGY_DIMS.get(generation)
-    if not expected_dims or not topology or len(topology) > _MAX_GKE_TPU_TOPOLOGY_LEN:
-        return False
-    parts = topology.split("x")
-    return len(parts) == expected_dims and all(
-        1 <= len(part) <= _MAX_GKE_TPU_TOPOLOGY_PART_LEN
-        and part.isascii()
-        and part.isdigit()
-        and not part.startswith("0")
-        for part in parts
+    return (
+        _GKE_TPU_TOPOLOGY_RE.fullmatch(topology) is not None
+        and topology.count("x") + 1 == expected_dims
     )
 
 
-def _gke_tpu_log_once_key(
-    reason: str,
-    group_name: Optional[str],
-    accelerator: str = "",
-    topology: str = "",
-) -> str:
-    """Return a fixed-length, per-group log_once key for GKE TPU diagnostics."""
-    payload = f"{group_name or ''}\0{accelerator}\0{topology}".encode("utf-8")
-    digest = hashlib.sha256(payload).hexdigest()[:16]
-    return f"gke_tpu_{reason}_{digest}"
-
-
-def _truncate_for_log(value: str) -> str:
-    if len(value) <= _MAX_LOGGED_VALUE_PREVIEW_LEN:
-        return value
-    return f"{value[:_MAX_LOGGED_VALUE_PREVIEW_LEN]}... (len={len(value)})"
+def _is_positive_finite_number(val: Any) -> TypeGuard[Union[int, float]]:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and val > 0
+    )
 
 
 def _get_str_from_mapping(mapping: Any, key: str, strip: bool = False) -> str:
@@ -838,12 +692,8 @@ def _resolve_gke_tpu_node_group(
     `cloud.google.com/gke-tpu-topology`) and GKE TPU Dynamic Slicing
     (`cloud.google.com/gke-tpu-slice-topology` on pod annotations).
     """
-    tpu_val = resources.get("TPU", 0) if isinstance(resources, dict) else 0
-    if not (
-        isinstance(tpu_val, (int, float))
-        and not isinstance(tpu_val, bool)
-        and math.isfinite(tpu_val)
-        and tpu_val > 0
+    if not isinstance(resources, dict) or not _is_positive_finite_number(
+        resources.get("TPU", 0)
     ):
         return None
 
@@ -862,9 +712,7 @@ def _resolve_gke_tpu_node_group(
     group_ctx = f" for group '{group_name}'" if group_name else ""
 
     if not accelerator or not topology:
-        if log_once(
-            _gke_tpu_log_once_key("missing_selector", group_name, accelerator, topology)
-        ):
+        if log_once(f"gke_tpu_missing_selector_{group_name}"):
             logger.error(
                 f"Pods using TPUs{group_ctx} require `{GKE_TPU_ACCELERATOR_LABEL}` "
                 f"and either `{GKE_TPU_TOPOLOGY_LABEL}` node selector/affinity or "
@@ -875,42 +723,20 @@ def _resolve_gke_tpu_node_group(
         return None
 
     generation = GKE_TPU_ACCELERATOR_TO_GENERATION.get(accelerator)
-    if not generation:
-        if log_once(
-            _gke_tpu_log_once_key("unknown_accelerator", group_name, accelerator)
-        ):
+    if not generation or not _is_valid_gke_tpu_topology(generation, topology):
+        # Truncated so an oversized annotation is neither logged nor retained in full.
+        shown = (
+            f"accelerator '{accelerator[:_MAX_LOGGED_VALUE_LEN]}', "
+            f"topology '{topology[:_MAX_LOGGED_VALUE_LEN]}'"
+        )
+        if log_once(f"gke_tpu_unsupported_{group_name}_{shown}"):
             logger.warning(
-                f"Unrecognized GKE TPU accelerator '{_truncate_for_log(accelerator)}'"
-                f"{group_ctx}; skipping default TPU labels and head resource."
-            )
-        return None
-
-    if not _is_valid_gke_tpu_topology(generation, topology):
-        if log_once(
-            _gke_tpu_log_once_key("invalid_topology", group_name, accelerator, topology)
-        ):
-            logger.warning(
-                f"Invalid GKE TPU topology '{_truncate_for_log(topology)}' for "
-                f"accelerator '{accelerator}'{group_ctx}; skipping default TPU "
+                f"Unsupported GKE TPU {shown}{group_ctx}; skipping default TPU "
                 "labels and head resource."
             )
         return None
-
-    try:
-        pod_type = infer_tpu_pod_type_from_topology(topology, generation)
-    except ValueError:
-        if log_once(
-            _gke_tpu_log_once_key("invalid_topology", group_name, accelerator, topology)
-        ):
-            logger.warning(
-                f"Invalid GKE TPU topology '{_truncate_for_log(topology)}' for "
-                f"accelerator '{accelerator}'{group_ctx}; skipping default TPU "
-                "labels and head resource."
-            )
-        return None
-    if not pod_type or len(pod_type) > _MAX_GKE_TPU_TOPOLOGY_LEN:
-        return None
-    return generation, topology, pod_type
+    pod_type = infer_tpu_pod_type_from_topology(topology, generation)
+    return (generation, topology, pod_type) if pod_type else None
 
 
 class TPUAcceleratorManager(AcceleratorManager):
@@ -1414,3 +1240,41 @@ class TPUAcceleratorManager(AcceleratorManager):
             return None
         _, _, pod_type = resolved
         return {f"TPU-{pod_type}-head": 1}
+
+    @staticmethod
+    def get_node_group_replica_metadata(
+        resources: Dict[str, Any],
+        node_selector: Dict[str, str],
+        annotations: Optional[Dict[str, str]] = None,
+        group_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Derive TPU slice domain, worker index, and worker-0 head resource
+        metadata for a GKE TPU node group.
+
+        Args:
+            resources: Base Ray resources already parsed for the node group.
+            node_selector: Required pod node labels.
+            annotations: Optional pod metadata annotations dictionary.
+            group_name: Optional node group name for diagnostics.
+
+        Returns:
+            A dictionary of TPU replica metadata keys, or None if not a GKE
+            TPU node group.
+        """
+        resolved = _resolve_gke_tpu_node_group(
+            resources, node_selector, annotations, group_name=group_name
+        )
+        if not resolved:
+            return None
+        _, _, pod_type = resolved
+        derived_head = f"TPU-{pod_type}-head"
+        head_resources = (
+            [derived_head]
+            if _is_positive_finite_number(resources.get(derived_head, 1))
+            else []
+        )
+        return {
+            "domain_label_key": ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY,
+            "worker_index_label_key": ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY,
+            "head_resources": head_resources,
+        }
