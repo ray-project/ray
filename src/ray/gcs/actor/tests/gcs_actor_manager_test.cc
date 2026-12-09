@@ -3152,6 +3152,74 @@ TEST_F(GcsActorManagerTest, TestInitializeLoadsRestartableDeadActor) {
   ASSERT_EQ(actor->GetActorTableData().num_restarts_due_to_lineage_reconstruction(), 1);
 }
 
+TEST_F(GcsActorManagerTest, TestInitializeRestartableDeadActorWithRemovedPlacementGroup) {
+  // A DEAD actor that would otherwise be restartable (out of scope, restarts left) but
+  // whose placement group was removed is not loaded. It is marked DEAD with the
+  // placement group removed cause, and its task spec is deleted.
+  auto job_id = JobID::FromInt(1);
+  rpc::JobTableData job_data;
+  job_data.set_job_id(job_id.Binary());
+  job_data.set_is_dead(false);
+
+  auto actor_id = ActorID::Of(job_id, RandomTaskId(), 0);
+  auto removed_placement_group_id = PlacementGroupID::Of(job_id);
+  rpc::ActorTableData actor_table_data;
+  actor_table_data.set_actor_id(actor_id.Binary());
+  actor_table_data.set_job_id(job_id.Binary());
+  actor_table_data.set_state(rpc::ActorTableData::DEAD);
+  actor_table_data.set_max_restarts(-1);
+  actor_table_data.set_is_detached(false);
+  actor_table_data.set_placement_group_id(removed_placement_group_id.Binary());
+  actor_table_data.mutable_death_cause()->mutable_actor_died_error_context()->set_reason(
+      rpc::ActorDiedErrorContext::OUT_OF_SCOPE);
+  auto *owner_address = actor_table_data.mutable_owner_address();
+  owner_address->set_node_id(NodeID::FromRandom().Binary());
+  owner_address->set_worker_id(WorkerID::FromRandom().Binary());
+
+  rpc::TaskSpec task_spec;
+  task_spec.mutable_actor_creation_task_spec()->set_actor_id(actor_id.Binary());
+  task_spec.set_root_detached_actor_id("");
+
+  gcs_table_storage_->ActorTaskSpecTable().Put(
+      actor_id, task_spec, {[](auto) {}, io_service_});
+  drain_io_context();
+
+  TestGcsInitData gcs_init_data(*gcs_table_storage_);
+  gcs_init_data.SetJobTableData({{job_id, job_data}});
+  gcs_init_data.SetActorTableData({{actor_id, actor_table_data}});
+  gcs_init_data.SetActorTaskSpecTableData({{actor_id, task_spec}});
+
+  auto manager = CreateActorManagerForInitializeTest();
+  manager->Initialize(gcs_init_data);
+  drain_io_context();
+
+  ASSERT_EQ(GetRegisteredActor(*manager, actor_id), nullptr);
+  ASSERT_EQ(RegisteredActorCount(*manager), 0u);
+
+  std::optional<rpc::ActorTableData> persisted_actor;
+  gcs_table_storage_->ActorTable().Get(
+      actor_id,
+      {[&persisted_actor](Status, std::optional<rpc::ActorTableData> result) {
+         persisted_actor = std::move(result);
+       },
+       io_service_});
+  drain_io_context();
+  ASSERT_TRUE(persisted_actor.has_value());
+  ASSERT_EQ(persisted_actor->state(), rpc::ActorTableData::DEAD);
+  ASSERT_EQ(persisted_actor->death_cause().actor_died_error_context().reason(),
+            rpc::ActorDiedErrorContext::PLACEMENT_GROUP_REMOVED);
+
+  bool spec_present = true;
+  gcs_table_storage_->ActorTaskSpecTable().Get(
+      actor_id,
+      {[&spec_present](Status, std::optional<rpc::TaskSpec> result) {
+         spec_present = result.has_value();
+       },
+       io_service_});
+  drain_io_context();
+  ASSERT_FALSE(spec_present);
+}
+
 TEST_F(GcsActorManagerTest, TestDestroyReloadedRestartableDeadActor) {
   // Once all references are deleted, DestroyActor runs with REF_DELETED and calls
   // RemoveActorFromOwner, which needs the owner entry rebuilt by Initialize.
