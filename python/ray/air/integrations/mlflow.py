@@ -374,10 +374,12 @@ class MLflowLoggerCallback(LoggerCallback):
             checkpoint = checkpoint_result.checkpoint
             if checkpoint is None:
                 continue
-            parent, name = posixpath.split(checkpoint.path)
+            norm_checkpoint_path = checkpoint.path.replace("\\", "/").rstrip("/")
+            norm_trial_path = trial.path.replace("\\", "/").rstrip("/")
+            parent, name = posixpath.split(norm_checkpoint_path)
             # PBT can make a trial continue from a better trial's checkpoint,
             # and then points the trial's latest checkpoint at that one.
-            if parent == trial.path:
+            if parent == norm_trial_path:
                 checkpoints[name] = checkpoint
         return checkpoints
 
