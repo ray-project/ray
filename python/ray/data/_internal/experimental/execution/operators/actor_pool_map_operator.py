@@ -1781,7 +1781,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 if self._actor_pull_budget(actor_id).all_fields_gt(zeros):
                     continue
                 blocked += 1
-                if not self._actor_pull_budget(
+                if not count_withheld and not self._actor_pull_budget(
                     actor_id, count_withheld=False
                 ).all_fields_gt(zeros):
                     blocked_not_by_withheld += 1
