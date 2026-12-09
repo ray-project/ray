@@ -41,6 +41,20 @@
 ! core_doc data_doc ml_doc rllib_doc serve_doc
 ! doc_example
 
+# TEMPORARY (do not merge): run only the Windows suite for the
+# experimental-queue test.
+.rayciversion
+.buildkite/windows.rayci.yml
+ci/ray_ci/windows/build_base.sh
+ci/ray_ci/windows_container.py
+ci/pipeline/win_bench.py
+ci/docker/windows.build.Dockerfile
+ci/docker/windows.build.wanda.yaml
+ci/raydepsets/configs/ci_windows.depsets.yaml
+python/deplocks/ci/*windows-tests-*py3.11.lock
+@ windows
+;
+
 # Per-team API reference pages. Editing these can change the documented public
 # API surface, so they must be able to trigger the API-consistency checks
 # ("doc: check API annotations" and "doc: check API doc consistency" in
