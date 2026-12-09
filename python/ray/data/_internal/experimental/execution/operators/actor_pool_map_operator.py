@@ -76,7 +76,10 @@ from ray.data._internal.execution.interfaces import (
     TaskContext,
 )
 from ray.data._internal.execution.interfaces.common import ActorId, ActorStatus
-from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
+from ray.data._internal.execution.interfaces.physical_operator import (
+    TaskPullRequest,
+    is_actor_death,
+)
 from ray.data._internal.execution.operators.actor_pool_map_operator import (
     ActorPoolMapOperator,
 )
@@ -113,7 +116,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ActorUnavailableError, GetTimeoutError, RayActorError
+from ray.exceptions import GetTimeoutError, RayActorError
 from ray.util.debug import log_once
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -1117,8 +1120,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         self._dequeue_bundle_for_dispatch(bundle)
         self.actor_pool.on_task_submitted(actor, input_bundle=bundle)
-        # _submit_data_task below assigns this task index, then increments.
-        task_index = self._next_data_task_idx
+        # _submit_data_task below assigns this task index: a rerun's own, else the
+        # next one.
+        task_index = (
+            bundle.rerun_stamp.task_index
+            if bundle.rerun_stamp is not None
+            else self._next_data_task_idx
+        )
 
         ctx = self._create_task_context(actor, bundle)
         gen = self._submit_to_actor(actor, bundle, ctx)
@@ -1287,8 +1295,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             # Reconstruction couldn't start and aborted the task with this
             # wrapper; the actor's death is the wrapped error.
             exception = exception.lost_error
-        if isinstance(exception, RayActorError) and not isinstance(
-            exception, ActorUnavailableError
+        # Release the actor only if it is the one that died. A
+        # ``RayTaskError(ActorDiedError)`` from an input whose producer died
+        # leaves this actor healthy.
+        if exception is not None and is_actor_death(
+            error=exception,
+            actor_id=actor_to_return._actor_id.hex(),
         ):
             self.actor_pool.release_dead_actor(actor_to_return)
         self.actor_pool.on_task_completed(actor_to_return, input_bundle=inputs)

@@ -7,8 +7,16 @@ from unittest.mock import MagicMock
 import pytest
 
 import ray
-from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
-from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
+from ray.data._internal.execution.interfaces.physical_operator import (
+    DataOpTask,
+    is_actor_death,
+    is_data_lineage_recoverable_error,
+    is_task_resubmittable_error,
+)
+from ray.data._internal.execution.interfaces.ref_bundle import (
+    ReconstructionStamp,
+    RerunStamp,
+)
 from ray.data._internal.execution.lineage_tracker import (
     LineageTracker,
     make_lineage_task_id,
@@ -18,7 +26,13 @@ from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
 )
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import ObjectLostError
+from ray.exceptions import (
+    ActorDiedError,
+    ActorUnavailableError,
+    ObjectLostError,
+    OutOfMemoryError,
+    RayTaskError,
+)
 
 
 def _lost_error() -> ObjectLostError:
@@ -44,11 +58,12 @@ def _recording_done_callback(done_calls):
     return task_done_callback
 
 
-def _abortable_task(task_done_callback):
+def _abortable_task(task_done_callback, cancel_callback=lambda: None):
     """A ``DataOpTask`` in its freshly-submitted (ACTIVE) state.
 
     ``mark_aborted`` reads neither the generator nor the ref counter, so both are
-    stubs; this keeps the test on the state machine and off a live cluster.
+    stubs, and cancelling goes through ``cancel_callback``; this keeps the test
+    on the state machine and off a live cluster.
     """
     return DataOpTask(
         0,
@@ -57,32 +72,40 @@ def _abortable_task(task_done_callback):
         "test_op",
         task_done_callback=task_done_callback,
         lineage_task_id="seed:0",
+        cancel_callback=cancel_callback,
     )
 
 
 def test_mark_aborted_fires_the_done_callback_exactly_once():
-    """Abort from ACTIVE runs the done-callback with the error and finishes the task.
+    """Abort from ACTIVE cancels the Ray task, runs the done-callback with the
+    error and finishes the task.
 
-    A repeat abort, or an abort after normal completion, must not run it again: that
-    would double-release the task's resource reservations.
+    A repeat abort, or an abort after normal completion, must not run either again:
+    that would double-release the task's resource reservations.
     """
     done_calls = []
-    task = _abortable_task(_recording_done_callback(done_calls))
+    task = _abortable_task(
+        _recording_done_callback(done_calls),
+        cancel_callback=lambda: done_calls.append("cancel"),
+    )
     error = _lost_error()
 
     task.mark_aborted(error)
-    assert done_calls == [_done_call(error)]
+    assert done_calls == ["cancel", _done_call(error)]
     assert task.has_finished
 
-    # A repeat abort doesn't run the done-callback again.
+    # A repeat abort doesn't cancel or run the done-callback again.
     task.mark_aborted(error)
-    assert done_calls == [_done_call(error)]
+    assert done_calls == ["cancel", _done_call(error)]
 
     done_calls.clear()
-    task = _abortable_task(_recording_done_callback(done_calls))
+    task = _abortable_task(
+        _recording_done_callback(done_calls),
+        cancel_callback=lambda: done_calls.append("cancel"),
+    )
     task.mark_done()
     task.mark_aborted(error)
-    # Only the normal completion fired, with no error.
+    # Only the normal completion fired, with no error and no cancel.
     assert done_calls == [_done_call(None)]
 
 
@@ -195,13 +218,139 @@ def test_started_reconstruction_aborts_for_reconstruction():
     tracker = MagicMock()
     # A plan with no seeds to resubmit. The test only checks how the lost task is
     # aborted.
-    tracker.register_task_failed.return_value = (set(), "plan_a")
+    tracker.register_task_failed.return_value = ([], "plan_a")
     lost_error = _lost_error()
 
     _reconstruct_lost_object({}, tracker, MagicMock(), task, lost_error)
 
     assert task.has_finished
     assert done_calls == [_done_call(lost_error, aborted_for_reconstruction=True)]
+
+
+# ---------------------------------------------------------------------------
+# Whose actor died
+# ---------------------------------------------------------------------------
+
+_OWN_ACTOR = "aa" * 16
+_OTHER_ACTOR = "bb" * 16
+
+
+def _actor_died(actor_id=None) -> ActorDiedError:
+    """An ``ActorDiedError`` naming ``actor_id``; None, as Ray core raises it
+    without a death context, names no actor."""
+    error = ActorDiedError()
+    # The attribute is typed ``str``, but Ray core sets it to None when the
+    # error has no death context.
+    error.actor_id = actor_id  # pyrefly: ignore[bad-assignment]
+    return error
+
+
+def _actor_unavailable(actor_id: str) -> ActorUnavailableError:
+    """An ``ActorUnavailableError`` naming ``actor_id``, a hex ID."""
+    return ActorUnavailableError("unreachable", bytes.fromhex(actor_id))
+
+
+def _wrapped(cause: Exception) -> Exception:
+    """``cause`` as a task raises it when it came from inside the task, e.g. an
+    input argument holding the error: a ``RayTaskError`` subclassing both."""
+    return RayTaskError("submit", "traceback", cause).as_instanceof_cause()
+
+
+@pytest.mark.parametrize(
+    "error, recoverable, actor_death",
+    [
+        pytest.param(_actor_died(), True, True, id="actor_died"),
+        pytest.param(_wrapped(_actor_died()), True, True, id="wrapped_actor_died"),
+        # An OOM kill is an actor death, but resubmitted or counted, not
+        # reconstructed.
+        pytest.param(OutOfMemoryError("oom"), False, True, id="oom_killed"),
+        pytest.param(
+            _wrapped(OutOfMemoryError("oom")), False, True, id="wrapped_oom_killed"
+        ),
+        pytest.param(_lost_error(), True, False, id="object_lost"),
+        pytest.param(_wrapped(_lost_error()), True, False, id="wrapped_object_lost"),
+        pytest.param(
+            _actor_unavailable(_OWN_ACTOR), False, False, id="actor_unavailable"
+        ),
+        # A producer with ``max_task_retries`` other than -1 that loses its node
+        # mid-stream stores ``ActorUnavailableError`` in its lost outputs for
+        # good, so a consumer's input is lost as if the producer had died.
+        pytest.param(
+            _wrapped(_actor_unavailable(_OTHER_ACTOR)),
+            True,
+            True,
+            id="input_producer_unavailable",
+        ),
+        pytest.param(_wrapped(ValueError("udf")), False, False, id="user_error"),
+    ],
+)
+def test_error_classification(error, recoverable, actor_death):
+    """Any actor death counts as an actor death, wrapped in ``RayTaskError`` or
+    not, and all but an OOM kill are recoverable."""
+    assert (is_data_lineage_recoverable_error(error), is_actor_death(error)) == (
+        recoverable,
+        actor_death,
+    )
+
+
+@pytest.mark.parametrize(
+    "error, task_actor_id, own_death",
+    [
+        # The error names its actor: compare the IDs.
+        pytest.param(_actor_died(_OWN_ACTOR), _OWN_ACTOR, True, id="own_actor_died"),
+        pytest.param(
+            _wrapped(_actor_died(_OTHER_ACTOR)),
+            _OWN_ACTOR,
+            False,
+            id="input_producer_died",
+        ),
+        # The error names no actor: wrapped in RayTaskError means it came from
+        # inside the task.
+        pytest.param(_actor_died(), _OWN_ACTOR, True, id="unnamed_actor_died"),
+        pytest.param(
+            _wrapped(_actor_died()),
+            _OWN_ACTOR,
+            False,
+            id="unnamed_input_producer_died",
+        ),
+        pytest.param(OutOfMemoryError("oom"), _OWN_ACTOR, True, id="own_oom_killed"),
+        # The task's own actor is only unreachable; core retries or fails it.
+        pytest.param(
+            _actor_unavailable(_OWN_ACTOR), _OWN_ACTOR, False, id="own_unavailable"
+        ),
+        pytest.param(
+            _wrapped(_actor_unavailable(_OTHER_ACTOR)),
+            _OWN_ACTOR,
+            False,
+            id="input_producer_unavailable",
+        ),
+        pytest.param(
+            _wrapped(OutOfMemoryError("oom")),
+            _OWN_ACTOR,
+            False,
+            id="input_producer_oom_killed",
+        ),
+        # Not an actor death.
+        pytest.param(_lost_error(), _OWN_ACTOR, False, id="object_lost"),
+    ],
+)
+def test_is_actor_death_of_task_actor(error, task_actor_id, own_death):
+    assert is_actor_death(error, task_actor_id) is own_death
+
+
+@pytest.mark.parametrize(
+    "error, resubmittable",
+    [
+        pytest.param(OutOfMemoryError("oom"), True, id="own_worker_oom_killed"),
+        pytest.param(
+            _wrapped(OutOfMemoryError("oom")), False, id="input_producer_oom_killed"
+        ),
+        pytest.param(_actor_died(_OWN_ACTOR), False, id="own_actor_died"),
+        pytest.param(_lost_error(), False, id="object_lost"),
+    ],
+)
+def test_is_task_resubmittable_error(error, resubmittable):
+    assert is_task_resubmittable_error(error) is resubmittable
 
 
 # ---------------------------------------------------------------------------
@@ -231,10 +380,9 @@ def test_reconstruction_error_wraps_object_lost_error():
         )
     reconstruction_error = raised.value
 
-    assert isinstance(reconstruction_error, ObjectLostError)
-    assert isinstance(reconstruction_error, LineageReconstructionError)
     assert reconstruction_error.lost_error is object_lost_error
     assert reconstruction_error.__cause__ is object_lost_error
+    assert isinstance(reconstruction_error, ObjectLostError)
     for field in ("object_ref_hex", "owner_address", "call_site"):
         assert getattr(reconstruction_error, field) == getattr(object_lost_error, field)
     assert str(object_lost_error) in str(reconstruction_error)
@@ -250,9 +398,9 @@ def test_reconstruction_error_wraps_object_lost_error():
 # ---------------------------------------------------------------------------
 
 
-def test_reconstruction_stamp_survives_schema_divergence():
+def test_stamps_survive_schema_divergence():
     """``OpState.add_output`` rebuilds a bundle whose schema diverges from the
-    operator's, field by field. The stamp must survive the rebuild, or the
+    operator's, field by field. The stamps must survive the rebuild, or the
     re-execution is bundled and submitted as a fresh task.
     """
     import pyarrow as pa
@@ -268,6 +416,7 @@ def test_reconstruction_stamp_survives_schema_divergence():
         lineage_task_id="child:0",
         reconstruction_plan_ids=frozenset({"plan_a"}),
     )
+    rerun_stamp = RerunStamp(task_index=0, num_outputs_to_skip=1)
     meta = BlockMetadata(num_rows=2, size_bytes=16, exec_stats=None, input_files=None)
     # The same column comes back all nulls on the re-run, so it is inferred as null.
     bundle = RefBundle(
@@ -280,6 +429,7 @@ def test_reconstruction_stamp_survives_schema_divergence():
         schema=pa.schema([("x", pa.null())]),
         owns_blocks=True,
         reconstruction_stamp=stamp,
+        rerun_stamp=rerun_stamp,
     )
 
     rebuilt, diverged = dedupe_schemas_with_validation(
@@ -287,7 +437,7 @@ def test_reconstruction_stamp_survives_schema_divergence():
     )
 
     assert diverged and rebuilt is not bundle
-    assert rebuilt.reconstruction_stamp == stamp
+    assert (rebuilt.reconstruction_stamp, rebuilt.rerun_stamp) == (stamp, rerun_stamp)
 
 
 def _map_operator():
@@ -337,9 +487,9 @@ def test_operator_only_reads_task_indices_from_its_own_lineage_task_ids():
 
 def test_reconstruction_task_context_reuses_the_original_task_index():
     """Output file names, seeds and ``monotonically_increasing_id`` derive from
-    ``TaskContext.task_idx``. A reconstruction task must see the index of the task
-    it re-runs, or it writes a second file or draws different values. The operator
-    keeps its own counter for bookkeeping."""
+    ``TaskContext.task_idx``. A reconstruction task or rerun must see the index of
+    the task it re-runs, or it writes a second file or draws different values. The
+    operator keeps its own counter for bookkeeping."""
     from dataclasses import replace
 
     from ray.data._internal.execution.interfaces import RefBundle
@@ -366,10 +516,14 @@ def test_reconstruction_task_context_reuses_the_original_task_index():
             reconstruction_plan_ids=frozenset({"plan_a"}),
         ),
     )
+    resubmission_of_task_3 = replace(
+        fresh, rerun_stamp=RerunStamp(task_index=3, num_outputs_to_skip=1)
+    )
 
     assert op._context_task_idx(fresh) == 7
     assert op._context_task_idx(None) == 7
     assert op._context_task_idx(rerun_of_task_2) == 2
+    assert op._context_task_idx(resubmission_of_task_3) == 3
     assert op._next_data_task_idx == 7
 
 

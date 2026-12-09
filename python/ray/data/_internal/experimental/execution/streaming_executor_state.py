@@ -28,6 +28,8 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     OpTask,
     TaskPullResponse,
     Waitable,
+    is_data_lineage_recoverable_error,
+    is_task_resubmittable_error,
 )
 from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
 from ray.data._internal.execution.streaming_executor_state import (
@@ -35,6 +37,8 @@ from ray.data._internal.execution.streaming_executor_state import (
     CompletedTasks,
     OpState,
     Topology,
+    _clear_downstream_completion_state,
+    _handle_data_op_task_exception,
     recover_or_count_lost_output,
     route_metadata_fetch_failures,
 )
@@ -49,6 +53,68 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = ["process_completed_tasks"]
+
+
+def _can_resubmit(task: DataOpTask, state: OpState, error: Exception) -> bool:
+    """Whether ``task`` can be resubmitted on its own input after failing with
+    ``error``, rather than counting against ``max_errored_blocks``.
+
+    Only a running task of a single-input actor-only map operator whose own
+    worker was OOM-killed. A reconstruction attempt serves plans, which a rerun
+    can't. The rerun reuses the task's index, which only this operator's output
+    queue allows: it ignores ``preserve_order``, so an aborted index finalizes no
+    ordering slot.
+    """
+    return (
+        is_task_resubmittable_error(error)
+        and isinstance(state.op, ExperimentalActorPoolMapOperator)
+        and len(state.op.input_dependencies) == 1
+        and not task.has_finished
+        and not task.reconstruction_plan_ids
+    )
+
+
+def resubmit_task(
+    *,
+    topology: Topology,
+    state: OpState,
+    task: DataOpTask,
+    error: Exception,
+) -> None:
+    """Resubmit a task on its own input after its worker was OOM-killed.
+
+    This isn't lineage reconstruction: it opens no plan, and it works with lineage
+    tracking off, so it doesn't touch the lineage tracker: the rerun continues the
+    aborted attempt there. The rerun reuses the first attempt's task index and
+    drops the outputs earlier attempts already queued (see ``RerunStamp``).
+
+    Args:
+        topology: The executor's operator topology.
+        state: The state of the operator that ran the task.
+        task: The task whose worker was OOM-killed. ``_can_resubmit`` must hold.
+        error: The error the task failed with.
+    """
+    op = state.op
+    assert isinstance(op, ExperimentalActorPoolMapOperator), op
+    # Read before aborting: aborting drops the task's input.
+    rerun_input = op.stamp_task_for_rerun(task)
+    rerun_stamp = rerun_input.rerun_stamp
+    assert rerun_stamp is not None, rerun_input
+    # Abort the task so the operator releases every resource it reserved. It's
+    # not counted as failed since it is being resubmitted.
+    task.mark_aborted(error, aborted_for_resubmission=True)
+    # Clear the completion state of the operator and everything downstream so the
+    # resubmitted input can flow through again.
+    _clear_downstream_completion_state(topology, op)
+    # `OpState.output_queue` of the upstream operator is this operator's input queue.
+    topology[op.input_dependencies[0]].add_output(rerun_input)
+    logger.warning(
+        "Resubmitting task %s of operator %r on its own input after its worker "
+        "was OOM-killed; skipping its first %d output(s).",
+        rerun_stamp.task_index,
+        op.name,
+        rerun_stamp.num_outputs_to_skip,
+    )
 
 
 def process_completed_tasks(
@@ -156,15 +222,30 @@ def process_completed_tasks(
                         op_data_tasks.append(task)
                         num_blocks_read += response.blocks_read
                     except Exception as e:
-                        num_errored_blocks, _ = recover_or_count_lost_output(
-                            topology=topology,
-                            lineage_tracker=lineage_tracker,
-                            state=state,
-                            task=task,
-                            error=e,
-                            max_errored_blocks=max_errored_blocks,
-                            num_errored_blocks=num_errored_blocks,
-                        )
+                        if _can_resubmit(task, state, e):
+                            resubmit_task(
+                                topology=topology,
+                                state=state,
+                                task=task,
+                                error=e,
+                            )
+                        elif is_data_lineage_recoverable_error(e):
+                            num_errored_blocks, _ = recover_or_count_lost_output(
+                                topology=topology,
+                                lineage_tracker=lineage_tracker,
+                                state=state,
+                                task=task,
+                                error=e,
+                                max_errored_blocks=max_errored_blocks,
+                                num_errored_blocks=num_errored_blocks,
+                            )
+                        else:
+                            num_errored_blocks = _handle_data_op_task_exception(
+                                e,
+                                state.op.name,
+                                max_errored_blocks,
+                                num_errored_blocks,
+                            )
             finally:
                 # Hand this op's deferred pairs to the fetcher and register
                 # end-of-stream tasks for a postponed done-callback (a no-op in
