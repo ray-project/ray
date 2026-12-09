@@ -398,6 +398,14 @@ def test_adopted_block_is_charged_to_the_adopting_actor_until_consumed():
     usage = bank.live_object_store(actor_id=ACTOR)
     assert (usage.num_pulled_output_blocks, usage.num_pulled_output_bytes) == (1, 100)
     assert _total_blocks_bytes(bank.live_object_store(node_id=NODE)) == (1, 100)
+    # It was counted when it was made: no new production sample.
+    for cumulative in (
+        bank.cumulative_object_store(op=producer_op),
+        bank.cumulative_object_store(node_id=NODE),
+        bank.cumulative_object_store(),
+    ):
+        assert cumulative.output_bytes.num_samples == 0
+        assert cumulative.output_rows.num_samples == 0
 
     # The re-run takes it: released, then consumed like any output.
     bank.on_output_released(ref=ref)

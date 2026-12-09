@@ -668,12 +668,21 @@ class PerScopeStats(TracksObjStore):
             self.live.on_input_submitted(bm=bm)
 
     @override
-    def on_new_output(self, *, bm: BlockMetadata, task_id: ray.TaskID | None):
+    def on_new_output(
+        self,
+        *,
+        bm: BlockMetadata,
+        task_id: ray.TaskID | None,
+        produced: bool = True,
+    ):
+        """``produced=False`` for a block that was already counted when it was
+        made, so it adds no sample to the cumulative output statistics."""
         # NOTE: task_id is None on input data sources (like input_data_buffer)
         # Their object refs are ray.put(paths), rather than task generated.
         if self.actors.has_task_info(task_id=task_id):
             self.actors.on_new_output(bm=bm, task_id=task_id)
-        self.cumulative.on_new_output(bm=bm)
+        if produced:
+            self.cumulative.on_new_output(bm=bm)
         self.live.on_new_output(bm=bm)
 
     @override
@@ -893,13 +902,14 @@ class ClusterStats:
         op: PhysicalOperator,
         bm: BlockMetadata,
         task_id: ray.TaskID | None,
+        produced: bool = True,
     ):
         node_id = bm.node_id
         node_stats = self.on_register_node(node_id=node_id)
         op_stats = self.on_register_op(op=op)
         op_node_stats = self.on_register_op_node(op=op, node_id=node_id)
         for scope in (op_stats, node_stats, op_node_stats):
-            scope.on_new_output(bm=bm, task_id=task_id)
+            scope.on_new_output(bm=bm, task_id=task_id, produced=produced)
 
     def maybe_release_actor(
         self,
@@ -1464,7 +1474,9 @@ class ResourceBank(ResourceBankBase):
         block waits for the task's re-run. The adopting actor then holds its
         node capacity for the block, like any producer, until the block is
         consumed. A placeholder completed task stands in for the one that made
-        the block, so the usual consume path releases it.
+        the block, so the usual consume path releases it. The block was counted
+        when it was made, so it adds no sample to the cumulative output
+        statistics the budget estimates read.
         """
         if not actor_only_backend_enabled():
             raise NotImplementedError
@@ -1474,6 +1486,7 @@ class ResourceBank(ResourceBankBase):
         actor_info = op_stats.actors.actor_info_map[actor_id]
         assert actor_info.node_id == bm.node_id, (actor_info.node_id, bm.node_id)
         ref_key = ref.hex()  # pyrefly: ignore[missing-attribute]
+        assert ref_key not in self.live_block_refs, ref_key
         placeholder_task_id: Any = f"adopted:{ref_key}"
         for scope in (
             op_stats,
@@ -1486,7 +1499,12 @@ class ResourceBank(ResourceBankBase):
                 node_id=bm.node_id,
                 completed=True,
             )
-        self.on_new_output(op=op, ref=ref, bm=bm, task_id=placeholder_task_id)
+        self.stats.on_new_output(
+            op=op, bm=bm, task_id=placeholder_task_id, produced=False
+        )
+        self.live_block_refs[ref_key] = UniqueBlockMetadata(
+            op=op, bm=bm, task_id=placeholder_task_id
+        )
 
     @override
     def set_node_view(self, *, node_view: Dict[NodeIdStr, ExecutionResources]) -> None:

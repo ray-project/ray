@@ -32,8 +32,6 @@ def _op(bank: Any) -> Any:
     op._name = "op"
     op._additional_split_factor = None
     op._task_ray_id = {}
-    op._task_inputs = {}
-    op._input_claims = {}
     op._kept_input_refs = {}
     op._withheld_producer = {}
     return op
@@ -87,12 +85,15 @@ def test_claim_rules(case, kept, adopted):
         _survivor(0, node=None) if case == "same_node_no_node_id" else _survivor(0)
     )
 
-    claimed = consumer.claim_surviving_inputs(
+    claims = consumer.claim_surviving_inputs(
         task_index=7, survivors=[survivor], producer_op=producer
     )
 
-    assert claimed == ({survivor.dependency} if kept else set())
-    consumer.commit_claimed_inputs(7)
+    expected_adopter = PRODUCER if adopted else None
+    assert [(c.survivor, c.adopter) for c in claims] == (
+        [(survivor, expected_adopter)] if kept else []
+    )
+    consumer.commit_claimed_inputs(7, claims, producer)
     (entry,) = survivor.bundle.blocks
     ref: Any = entry.ref
     if adopted:
@@ -102,10 +103,10 @@ def test_claim_rules(case, kept, adopted):
     else:
         bank.adopt_block.assert_not_called()
     assert consumer._kept_input_refs[7] == ({ref.hex()} if kept else set())
-    assert consumer._input_claims == {}
 
 
-def test_dropped_claim_keeps_nothing():
+def test_claim_alone_keeps_nothing():
+    """A claim changes nothing until it is committed."""
     bank = MagicMock()
     bank.producer_actor_id.return_value = None
     bank.can_charge_actor.return_value = True
@@ -115,9 +116,7 @@ def test_dropped_claim_keeps_nothing():
     consumer.claim_surviving_inputs(
         task_index=7, survivors=[_survivor(0)], producer_op=producer
     )
-    consumer.drop_claimed_inputs(7)
 
-    assert consumer._input_claims == {}
     assert 7 not in consumer._kept_input_refs
     bank.adopt_block.assert_not_called()
 
@@ -134,17 +133,14 @@ def test_aborted_task_leaves_kept_inputs_charged():
         owns_blocks=True,
     )
     consumer._task_ray_id[7] = "task-7"
-    consumer._task_inputs[7] = inputs
     consumer._kept_input_refs[7] = {cast(Any, kept.bundle.blocks[0].ref).hex()}
 
-    assert consumer.running_task_input(7) is inputs
     consumer._on_task_done(inputs, 7, None, actor_to_return=MagicMock())
 
     assert [c.kwargs["input_ref"] for c in bank.on_block_consumed.call_args_list] == [
         released.bundle.blocks[0].ref
     ]
     assert consumer._kept_input_refs == {}
-    assert consumer.running_task_input(7) is None
 
 
 def test_withheld_reused_inputs_are_marked_in_the_bank():

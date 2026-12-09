@@ -32,7 +32,6 @@ import math
 import time
 import types
 from collections import Counter, defaultdict
-from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -82,6 +81,7 @@ from ray.data._internal.execution.operators.actor_pool_map_operator import (
     ActorPoolMapOperator,
 )
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    ClaimedInput,
     LineageReconstructionMixin,
     SurvivingInput,
 )
@@ -133,7 +133,6 @@ if TYPE_CHECKING:
         ParentBlockOutput,
         ReconstructionPlanId,
     )
-    from ray.data.block import BlockMetadata
     from ray.types import ObjectRef as BlockRef
 
 logger = logging.getLogger(__name__)
@@ -172,18 +171,6 @@ _IGNORED_SCHEDULING_STRATEGIES = frozenset({"DEFAULT", "SPREAD"})
 # node pin.
 # pyrefly: ignore[missing-attribute]  # Cython module attribute.
 _NODE_ID_LABEL_KEY: str = ray._raylet.RAY_NODE_ID_KEY
-
-
-@dataclass(frozen=True)
-class _InputClaim:
-    """A surviving input of a failed task, claimed for its re-run."""
-
-    ref: "BlockRef"
-    metadata: "BlockMetadata"
-    producer_op: PhysicalOperator
-    # The actor of ``producer_op`` the block is newly charged to, or None to
-    # leave it charged to the actor that produced it.
-    adopter: Optional[ActorId]
 
 
 def _ref_hex(ref: BlockRef) -> str:
@@ -291,14 +278,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         self._last_synced_draining_generation: int = -1
         # Ray task ids by task index, for ResourceBank attribution.
         self._task_ray_id: Dict[int, ray.TaskID] = {}
-        # Input bundles of running tasks by task index, so lineage
-        # reconstruction can reuse a failed task's surviving inputs.
-        self._task_inputs: Dict[int, RefBundle] = {}
-        # Surviving inputs of failed tasks claimed for reuse, by task index and
-        # ref hex, until the claim is committed (see ``claim_surviving_inputs``).
-        self._input_claims: Dict[int, Dict[str, _InputClaim]] = {}
-        # Committed claims: inputs a task aborted for reconstruction leaves
-        # charged in the bank instead of releasing.
+        # Ref hexes of the inputs a task aborted for reconstruction leaves
+        # charged in the bank for its re-run, by task index (see
+        # ``commit_claimed_inputs``). Set right before the abort, read by it.
         self._kept_input_refs: Dict[int, Set[str]] = {}
         # Actor-only metrics, injected by the streaming executor (see
         # ``set_actor_only_metrics``); the operator runs without them.
@@ -1152,7 +1134,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         data_task = self._data_tasks[task_index]
         ray_task_id = data_task.get_task_id()
         self._task_ray_id[task_index] = ray_task_id
-        self._task_inputs[task_index] = bundle
         self.resource_bank.on_task_submitted(
             actor_id=actor_logical_id,
             task_id=ray_task_id,
@@ -1294,7 +1275,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         draining actor that dies on its last task records the drain as
         interrupted, not completed."""
         ray_task_id = self._task_ray_id.pop(task_index)
-        self._task_inputs.pop(task_index, None)
 
         self.resource_bank.on_task_completed(op=self, task_id=ray_task_id)
         if isinstance(exception, LineageReconstructionError):
@@ -1315,7 +1295,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
     @override
     def running_task_input(self, task_index: int) -> Optional[RefBundle]:
-        return self._task_inputs.get(task_index)
+        return self._metrics.running_task_inputs(task_index)
 
     @override
     def claim_surviving_inputs(
@@ -1323,7 +1303,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         task_index: int,
         survivors: List[SurvivingInput],
         producer_op: LineageReconstructionMixin,
-    ) -> Set["ParentBlockOutput"]:
+    ) -> List[ClaimedInput]:
         """Claim the survivors that something keeps charged until the re-run
         takes them; the rest are rebuilt.
 
@@ -1339,8 +1319,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             if isinstance(producer_op, ExperimentalActorPoolMapOperator)
             else None
         )
-        claims: Dict[str, _InputClaim] = {}
-        claimed: Set["ParentBlockOutput"] = set()
+        claims: List[ClaimedInput] = []
         rejected: Counter = Counter()
         for survivor in survivors:
             (entry,) = survivor.bundle.blocks
@@ -1371,42 +1350,38 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 if adopter is None:
                     rejected["same-node, no actor to charge"] += 1
                     continue
-            claims[_ref_hex(entry.ref)] = _InputClaim(
-                ref=entry.ref,
-                metadata=entry.metadata,
-                producer_op=producer_op,
-                adopter=adopter,
-            )
-            claimed.add(survivor.dependency)
+            claims.append(ClaimedInput(survivor=survivor, adopter=adopter))
         if rejected:
-            logger.info(
+            logger.debug(
                 "[lineage-reconstruction] Task %d of %s keeps %d of %d surviving "
                 "input(s); rebuilds the rest (%s).",
                 task_index,
                 self.name,
-                len(claimed),
+                len(claims),
                 len(survivors),
                 ", ".join(f"{n} {reason}" for reason, n in sorted(rejected.items())),
             )
-        self._input_claims[task_index] = claims
-        return claimed
+        return claims
 
     @override
-    def commit_claimed_inputs(self, task_index: int) -> None:
-        claims = self._input_claims.pop(task_index, {})
-        for claim in claims.values():
+    def commit_claimed_inputs(
+        self,
+        task_index: int,
+        claims: List[ClaimedInput],
+        producer_op: LineageReconstructionMixin,
+    ) -> None:
+        kept: Set[str] = set()
+        for claim in claims:
+            (entry,) = claim.survivor.bundle.blocks
             if claim.adopter is not None:
                 self.resource_bank.adopt_block(
-                    op=claim.producer_op,
-                    ref=claim.ref,
-                    bm=claim.metadata,
+                    op=producer_op,
+                    ref=entry.ref,
+                    bm=entry.metadata,
                     actor_id=claim.adopter,
                 )
-        self._kept_input_refs[task_index] = set(claims)
-
-    @override
-    def drop_claimed_inputs(self, task_index: int) -> None:
-        self._input_claims.pop(task_index, None)
+            kept.add(_ref_hex(entry.ref))
+        self._kept_input_refs[task_index] = kept
 
     @override
     def _on_reused_inputs_withheld(self, bundles: List[RefBundle]) -> None:

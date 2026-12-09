@@ -50,6 +50,7 @@ from ray.data._internal.execution.operators.base_physical_operator import (
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    ClaimedInput,
     LineageReconstructionMixin,
     SurvivingInput,
 )
@@ -825,7 +826,6 @@ def _reconstruct_lost_object(
                 seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
             reconstruction_plan_ids.add(reconstruction_plan_id)
     except ValueError as err:
-        _drop_input_reuse(reuse, task)
         raise LineageReconstructionError(
             lost_error,
             f"task {task.lineage_task_id} on operator {state.op.name!r} is not "
@@ -842,7 +842,6 @@ def _reconstruct_lost_object(
         try:
             seed_input = lineage_tracker.get_seed_input(seed_id)
         except ValueError as err:
-            _drop_input_reuse(reuse, task)
             raise LineageReconstructionError(
                 lost_error, f"no retained input for seed task {seed_id} ({err})."
             ) from lost_error
@@ -856,53 +855,60 @@ def _reconstruct_lost_object(
             None,
         )
         if seed_op is None:
-            _drop_input_reuse(reuse, task)
             raise LineageReconstructionError(
                 lost_error, f"no operator owns seed task {seed_id}."
             ) from lost_error
         resubmissions.append((seed_id, seed_op, seed_input))
 
-    restart_input = reuse.restart_input if reuse is not None else None
-    if (
-        reuse is not None
-        and restart_input is not None
-        and reuse.consumer_op.join_queued_reconstruction_task(
-            task.lineage_task_id, reconstruction_plan_ids
-        )
-    ):
-        # A queued re-run of this task already holds its input.
-        _drop_input_reuse(reuse, task)
-        reuse = restart_input = None
-        logger.info(
-            "[lineage-reconstruction] Plan(s) %s joined the queued reconstruction "
-            "task of task %s on operator %r.",
-            plans_str,
-            task.lineage_task_id,
-            state.op.name,
-        )
     if reuse is not None:
-        # The abort must keep the claimed inputs charged instead of releasing
-        # them.
-        reuse.consumer_op.commit_claimed_inputs(task.task_index())
-        logger.info(
-            "[lineage-reconstruction] Task %s keeps %d surviving input block(s) "
-            "for its re-run.",
-            task.lineage_task_id,
-            len(reuse.reused),
-        )
+        if reuse.restart_input is not None and (
+            reuse.consumer_op.join_queued_reconstruction_task(
+                reuse.lineage_task_id, reconstruction_plan_ids
+            )
+        ):
+            # A queued re-run of this task already holds its input. Plans that
+            # became ready at different times can release the same blocks, so
+            # that input can share blocks with this attempt's: keep those
+            # charged for it, and let the abort release the rest.
+            queued = reuse.consumer_op.queued_input_block_ids(reuse.lineage_task_id)
+            reuse.consumer_op.commit_claimed_inputs(
+                task.task_index(),
+                [claim for claim in reuse.claims if claim.block_id in queued],
+                reuse.producer_op,
+            )
+            logger.debug(
+                "[lineage-reconstruction] Plan(s) %s joined the queued "
+                "reconstruction task of task %s on operator %r.",
+                plans_str,
+                task.lineage_task_id,
+                state.op.name,
+            )
+            reuse = None
+        else:
+            # The abort must keep the claimed inputs charged instead of
+            # releasing them.
+            reuse.consumer_op.commit_claimed_inputs(
+                task.task_index(), reuse.claims, reuse.producer_op
+            )
+            logger.debug(
+                "[lineage-reconstruction] Task %s keeps %d surviving input "
+                "block(s) for its re-run.",
+                task.lineage_task_id,
+                len(reuse.claims),
+            )
     # Abort the task so the operator releases every resource it reserved. It's
     # not counted as failed since its lost output is being reconstructed.
     task.mark_aborted(lost_error, aborted_for_reconstruction=True)
-    if reuse is not None and restart_input is not None:
-        _requeue_failed_task(
-            topology=topology,
-            op=reuse.consumer_op,
-            lineage_task_id=task.lineage_task_id,
-            reconstruction_plan_ids=reconstruction_plan_ids,
-            restart_input=restart_input,
-        )
-        return
     if reuse is not None:
+        if reuse.restart_input is not None:
+            _requeue_failed_task(
+                topology=topology,
+                op=reuse.consumer_op,
+                lineage_task_id=reuse.lineage_task_id,
+                reconstruction_plan_ids=reconstruction_plan_ids,
+                restart_input=reuse.restart_input,
+            )
+            return
         # The plan's re-run of the failed task waits for its lost inputs and
         # takes the surviving ones from here.
         (reconstruction_plan_id,) = reconstruction_plan_ids
@@ -970,10 +976,10 @@ class _InputReuse:
 
     # The failed task.
     lineage_task_id: "LineageTaskId"
-    # The claimed surviving inputs, each a one-block bundle. The plan withholds
+    # The surviving inputs the consumer operator claimed. The plan withholds
     # them until the lost inputs are rebuilt.
-    reused: Dict["ParentBlockOutput", RefBundle]
-    # The failed task's operator, which holds the claim.
+    claims: List[ClaimedInput]
+    # The failed task's operator, which claimed them.
     consumer_op: LineageReconstructionMixin
     # The operator that produced every input of the task.
     producer_op: LineageReconstructionMixin
@@ -981,11 +987,10 @@ class _InputReuse:
     # the task re-runs on it directly instead of waiting for a rebuild.
     restart_input: Optional[RefBundle] = None
 
-
-def _drop_input_reuse(reuse: Optional[_InputReuse], task: DataOpTask) -> None:
-    """Give up the claim of a reconstruction that can't start."""
-    if reuse is not None:
-        reuse.consumer_op.drop_claimed_inputs(task.task_index())
+    @property
+    def reused(self) -> Dict["ParentBlockOutput", RefBundle]:
+        """The claimed inputs, each a one-block bundle, by the output it is."""
+        return {c.survivor.dependency: c.survivor.bundle for c in self.claims}
 
 
 def _requeue_failed_task(
@@ -1013,9 +1018,19 @@ def _requeue_failed_task(
 
 
 def _is_own_actor_death(error: Exception) -> bool:
-    """Whether ``error`` is the death of the failed task's own actor. An input
-    whose producer died raises the death wrapped in a ``RayTaskError``, and the
-    input holds that error, so re-running on it would fail again."""
+    """Whether ``error`` says the actor running the failed task died, rather
+    than the producer of one of its inputs.
+
+    Ray raises the two differently:
+
+    - The task's own actor died: a bare ``RayActorError`` (or a subclass such
+      as ``ActorDiedError``). Its inputs are untouched, so the task can re-run
+      on them.
+    - An input's producer actor died: the input object stores that error, and
+      reading it raises it wrapped in a ``RayTaskError`` (an instance of both
+      classes). That input is lost, so a re-run on the same input would fail
+      again.
+    """
     return isinstance(error, RayActorError) and not isinstance(error, RayTaskError)
 
 
@@ -1057,7 +1072,7 @@ def _plan_input_reuse(
         return None
 
     def declined(reason: str, *args: Any) -> None:
-        logger.info(
+        logger.debug(
             "[lineage-reconstruction] Task %s reuses none of its inputs: " + reason,
             lineage_task_id,
             *args,
@@ -1146,11 +1161,10 @@ def _plan_input_reuse(
             len(refs),
         )
 
-    claimed = op.claim_surviving_inputs(
+    claims = op.claim_surviving_inputs(
         task_index=task_index, survivors=survivors, producer_op=producer_op
     )
-    if not claimed:
-        op.drop_claimed_inputs(task_index)
+    if not claims:
         return declined(
             "%d of %d block(s) are lost and none of the %d survivor(s) can be kept.",
             num_lost,
@@ -1159,11 +1173,11 @@ def _plan_input_reuse(
         )
     return _InputReuse(
         lineage_task_id=lineage_task_id,
-        reused={s.dependency: s.bundle for s in survivors if s.dependency in claimed},
+        claims=claims,
         consumer_op=op,
         producer_op=producer_op,
         restart_input=(
-            inputs if num_lost == 0 and len(claimed) == len(survivors) else None
+            inputs if num_lost == 0 and len(claims) == len(survivors) else None
         ),
     )
 

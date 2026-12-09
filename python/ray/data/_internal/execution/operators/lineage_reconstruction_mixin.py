@@ -7,7 +7,7 @@ from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Set
 from typing_extensions import override
 
 from ray.data._internal.execution.interfaces import RefBundle
-from ray.data._internal.execution.interfaces.common import TaskIndex
+from ray.data._internal.execution.interfaces.common import ActorId, TaskIndex
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.lineage_tracker import (
     BlockId,
@@ -37,6 +37,21 @@ class SurvivingInput:
     bundle: RefBundle
     # Nodes with a live copy.
     node_ids: FrozenSet[str]
+
+
+@dataclass(frozen=True)
+class ClaimedInput:
+    """A surviving input an operator keeps for its failed task's re-run."""
+
+    survivor: SurvivingInput
+    # The actor of the producer operator the block is newly charged to, or
+    # None to leave it charged to the actor that produced it.
+    adopter: Optional[ActorId] = None
+
+    @property
+    def block_id(self) -> BlockId:
+        (ref,) = self.survivor.bundle.block_refs
+        return ref.hex()  # pyrefly: ignore[missing-attribute]
 
 
 class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
@@ -98,9 +113,11 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         task_index: TaskIndex,
         survivors: List[SurvivingInput],
         producer_op: "LineageReconstructionMixin",
-    ) -> Set[ParentBlockOutput]:
+    ) -> List[ClaimedInput]:
         """Choose which surviving inputs of this operator's failed task
-        ``task_index`` to reuse instead of reconstructing them.
+        ``task_index`` to reuse instead of reconstructing them. Changes no
+        state: if the reconstruction goes ahead, the caller passes the claims
+        to ``commit_claimed_inputs``.
 
         Args:
             task_index: The failed task.
@@ -108,19 +125,19 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             producer_op: The operator that produced them.
 
         Returns:
-            The claimed inputs. The caller then commits the claim with
-            ``commit_claimed_inputs`` or drops it with ``drop_claimed_inputs``.
-            By default nothing is claimed, so every input is reconstructed.
+            The claimed inputs. By default nothing is claimed, so every input
+            is reconstructed.
         """
-        return set()
+        return []
 
-    def commit_claimed_inputs(self, task_index: TaskIndex) -> None:
-        """Keep the inputs claimed for ``task_index`` when the task is aborted.
+    def commit_claimed_inputs(
+        self,
+        task_index: TaskIndex,
+        claims: List[ClaimedInput],
+        producer_op: "LineageReconstructionMixin",
+    ) -> None:
+        """Keep ``claims`` charged when the task ``task_index`` is aborted.
         Called right before the abort."""
-
-    def drop_claimed_inputs(self, task_index: TaskIndex) -> None:
-        """Give up the inputs claimed for ``task_index`` before they are
-        committed."""
 
     def seed_reused_inputs(
         self,
@@ -362,6 +379,14 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         if input_block_ids:
             self._queued_input_block_ids[lineage_task_id] = input_block_ids
 
+    def queued_input_block_ids(
+        self, lineage_task_id: LineageTaskId
+    ) -> FrozenSet[BlockId]:
+        """The blocks in the input of the queued reconstruction task of
+        ``lineage_task_id``, or none if no such task is queued with a
+        released input."""
+        return self._queued_input_block_ids.get(lineage_task_id, frozenset())
+
     def join_queued_reconstruction_task(
         self,
         lineage_task_id: LineageTaskId,
@@ -567,9 +592,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             if consumer.join_queued_reconstruction_task(child_task_id, ready_plan_ids):
                 self._drop_withheld_outputs(
                     blocks_per_plan,
-                    queued=consumer._queued_input_block_ids.get(
-                        child_task_id, frozenset()
-                    ),
+                    queued=consumer.queued_input_block_ids(child_task_id),
                 )
                 continue
             self._drop_withheld_outputs(blocks_per_plan[1:], kept=blocks_per_plan[0])

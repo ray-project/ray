@@ -153,7 +153,7 @@ def test_lost_input_reuses_the_surviving_ones(
             num_cpus=0.5,
         )
     )
-    with caplog.at_level(logging.INFO, logger="ray.data"):
+    with caplog.at_level(logging.DEBUG, logger="ray.data"):
         _assert_every_row_once(ds)
 
     assert lost == [0]

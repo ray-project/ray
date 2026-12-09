@@ -16,6 +16,7 @@ from ray.data._internal.execution.lineage_tracker import (
     parse_lineage_task_id,
 )
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    ClaimedInput,
     LineageReconstructionMixin,
 )
 from ray.data._internal.execution.streaming_executor_state import (
@@ -429,11 +430,13 @@ def _reuse_setup(
     consumer.owns_data_task.side_effect = lambda tid: tid.startswith("child:")
     consumer.running_task_input.return_value = inputs
     consumer.claim_surviving_inputs.side_effect = (
-        lambda task_index, survivors, producer_op: {
-            s.dependency for s in survivors if deps.index(s.dependency) in claim
-        }
+        lambda task_index, survivors, producer_op: [
+            ClaimedInput(survivor=s)
+            for s in survivors
+            if deps.index(s.dependency) in claim
+        ]
     )
-    consumer.commit_claimed_inputs.side_effect = lambda i: calls.append("commit")
+    consumer.commit_claimed_inputs.side_effect = lambda *args: calls.append("commit")
     consumer.join_queued_reconstruction_task.return_value = False
     producer = MagicMock(spec=LineageReconstructionMixin)
     producer.owns_data_task.side_effect = lambda tid: tid.startswith("seed:")
@@ -535,9 +538,7 @@ def test_reconstructs_every_input_without_reuse(monkeypatch, case):
     assert tracker.register_task_failed.call_args.kwargs["reused_inputs"] == (
         frozenset()
     )
-    if case == "no_claim":
-        consumer.drop_claimed_inputs.assert_called_once_with(5)
-    else:
+    if case != "no_claim":
         consumer.claim_surviving_inputs.assert_not_called()
     consumer.commit_claimed_inputs.assert_not_called()
     producer.seed_reused_inputs.assert_not_called()
@@ -606,24 +607,31 @@ def test_input_producer_death_reuses_nothing(monkeypatch):
 
 
 def test_own_actor_death_joins_a_queued_rerun(monkeypatch):
-    """A re-run of the task is already queued: the plan joins it, and the
-    failed attempt keeps nothing."""
-    _, _, consumer, _, task, tracker, state, topology, calls = _reuse_setup(
+    """A re-run of the task is already queued: the plan joins it. The failed
+    attempt keeps only the blocks it shares with the queued input, so the
+    abort doesn't release blocks the queued re-run still needs."""
+    _, inputs, consumer, producer, task, tracker, state, topology, calls = _reuse_setup(
         monkeypatch, lost=set(), claim={0, 1, 2}
     )
     consumer.join_queued_reconstruction_task.return_value = True
+    shared = cast(Any, inputs.blocks[1].ref).hex()
+    consumer.queued_input_block_ids.return_value = frozenset({shared})
 
     _reconstruct_lost_object(topology, tracker, state, task, ActorDiedError())
 
     consumer.join_queued_reconstruction_task.assert_called_once_with(
         "child:0", {"plan_a"}
     )
-    consumer.drop_claimed_inputs.assert_called_once_with(5)
+    consumer.queued_input_block_ids.assert_called_once_with("child:0")
+    task_index, kept, producer_op = consumer.commit_claimed_inputs.call_args.args
+    assert (task_index, producer_op) == (5, producer)
+    assert [claim.block_id for claim in kept] == [shared]
     consumer.stamp_restart_task.assert_not_called()
-    assert calls == ["abort"]
+    producer.seed_reused_inputs.assert_not_called()
+    assert calls == ["commit", "abort"]
 
 
-def test_reuse_claim_dropped_when_reconstruction_cannot_start(monkeypatch):
+def test_reuse_claim_not_committed_when_reconstruction_cannot_start(monkeypatch):
     _, _, consumer, _, task, tracker, state, topology, _ = _reuse_setup(
         monkeypatch, lost={1}, claim={0}
     )
@@ -632,7 +640,6 @@ def test_reuse_claim_dropped_when_reconstruction_cannot_start(monkeypatch):
     with pytest.raises(LineageReconstructionError):
         _reconstruct_lost_object(topology, tracker, state, task, _lost_error())
 
-    consumer.drop_claimed_inputs.assert_called_once_with(5)
     consumer.commit_claimed_inputs.assert_not_called()
 
 
