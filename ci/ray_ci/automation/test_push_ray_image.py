@@ -261,6 +261,36 @@ class TestDestinationTags:
         assert "nightly.260107.abc123-cu121" not in tags
         assert "nightly-gpu" not in tags
 
+    @mock.patch("ci.ray_ci.automation.push_ray_image.datetime")
+    def test_nightly_tpu_default_and_non_default_python(self, mock_datetime):
+        """Test TPU nightly tags default to Python 3.12."""
+        mock_datetime.now.return_value.strftime.return_value = "260107"
+        ctx_default = make_ctx(
+            python_version="3.12",
+            platform="tpu",
+            branch="master",
+            commit="abc123def456",
+            rayci_schedule="nightly",
+        )
+        assert set(ctx_default.destination_tags()) == {
+            "nightly.260107.abc123-py312-tpu",
+            "nightly.260107.abc123-tpu",
+            "nightly-py312-tpu",
+            "nightly-tpu",
+        }
+
+        ctx_py311 = make_ctx(
+            python_version="3.11",
+            platform="tpu",
+            branch="master",
+            commit="abc123def456",
+            rayci_schedule="nightly",
+        )
+        assert set(ctx_py311.destination_tags()) == {
+            "nightly.260107.abc123-py311-tpu",
+            "nightly-py311-tpu",
+        }
+
     def test_release_gpu(self):
         """Test: 2.53.0.abc123-py311-cu121"""
         ctx = make_ctx(
