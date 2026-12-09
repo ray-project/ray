@@ -11,6 +11,7 @@ from typing import (
     Optional,
     Sequence,
     Set,
+    Tuple,
 )
 
 import pyarrow as pa
@@ -23,7 +24,10 @@ if TYPE_CHECKING:
     from ray.data.datasource.partitioning import Partitioning
 
 from ray._common.utils import env_integer
-from ray.data._internal.arrow_block import ArrowBlockAccessor
+from ray.data._internal.arrow_block import (
+    _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
+    ArrowBlockAccessor,
+)
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
@@ -56,7 +60,10 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     _row_group_uncompressed_size,
     read_format_kwargs,
 )
-from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+    FileChunk,
+    FileManifest,
+)
 from ray.data._internal.datasource_v2.interfaces.read_units import (
     ReadUnit,
     ReadUnitFragment,
@@ -172,6 +179,28 @@ def _estimate_batch_size_from_metadata(
     return target_batch_size
 
 
+def _split_stubbed(manifest: FileManifest) -> Tuple[int, FileManifest]:
+    """Split a manifest into the row count of its stubbed runs and the rows
+    still to read."""
+    stub_rows = 0
+    to_read: List[int] = []
+    for idx, chunk_metadata in enumerate(manifest.file_chunk_metadatas):
+        if chunk_metadata is None:
+            to_read.append(idx)
+            continue
+        chunk = FileChunk.from_metadata(chunk_metadata)
+        if chunk.matched_rows is not None:
+            stub_rows += chunk.matched_rows
+        else:
+            to_read.append(idx)
+
+    if len(to_read) == len(manifest):
+        return stub_rows, manifest
+
+    read_mask = pa.array(to_read, type=pa.int64())
+    return stub_rows, FileManifest(manifest.as_block().take(read_mask))
+
+
 def _estimate_batch_size_from_chunk_stats(
     size_bytes: int,
     num_rows: int,
@@ -191,6 +220,22 @@ def _estimate_batch_size_from_chunk_stats(
     estimated_in_mem_row_size = size_bytes / num_rows
     # Never request more rows than the chunk actually contains.
     return min(math.ceil(target_block_size / estimated_in_mem_row_size), num_rows)
+
+
+def _is_exact_count_read(
+    *,
+    predicate: Optional[Expr],
+    limit: Optional[int],
+    columns: Optional[Sequence[str]],
+) -> bool:
+    """Whether a scan needs only surviving row counts: a pushed predicate, no
+    limit, and an empty projection."""
+    return (
+        predicate is not None
+        and limit is None
+        and columns is not None
+        and len(columns) == 0
+    )
 
 
 @DeveloperAPI
@@ -746,6 +791,22 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             "fragment_readahead": 1,
         }
         return kwargs
+
+    @override
+    def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
+        """On an exact-count read, answer stubbed runs from their
+        ``FileChunk.matched_rows``; read everything else."""
+        if _is_exact_count_read(
+            predicate=self._predicate,
+            limit=self._limit,
+            columns=self._columns,
+        ):
+            stub_rows, input_split = _split_stubbed(input_split)
+            if stub_rows:
+                yield pa.table(
+                    {_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(stub_rows)}
+                )
+        yield from super().read(input_split)
 
     @override
     def read_metadata(self, file_manifest: FileManifest) -> Iterator[BlockMetadata]:

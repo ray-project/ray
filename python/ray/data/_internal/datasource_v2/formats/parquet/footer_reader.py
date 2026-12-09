@@ -338,6 +338,7 @@ class FooterReader:
         column_field_ids: Mapping[str, int] | None = None,
         *,
         io_retry_max_attempts: int | None = None,
+        stub_fully_matched: bool = False,
     ):
         from ray.data.context import (
             DEFAULT_IO_RETRY_MAX_ATTEMPTS,
@@ -374,6 +375,7 @@ class FooterReader:
             filter_expr,
             partition_pruner.predicate if partition_pruner is not None else None,
         )
+        self._stub_fully_matched = stub_fully_matched
         self._partition_value_parser = (
             _PartitionValueParser(self.partitioning)
             if self.partitioning is not None
@@ -964,13 +966,21 @@ class FooterReader:
             # No physical predicate does not prove a missing path condition.
             fully_by_idx = dict.fromkeys(rg_indices, complete_filter)
 
-        per_rg: list[FileChunk] = []
-        if rg_indices:
+        # A count read answers fully matched row groups from their row counts
+        # (see ``FileChunk.matched_rows``), so it sizes only the others.
+        stubbed_ids = {
+            i
+            for i in rg_indices
+            if self._stub_fully_matched and fully_by_idx.get(i, True)
+        }
+        rg_ids = [i for i in rg_indices if i not in stubbed_ids]
+        rates = _SizedRates(self.sizing_config.scaled_size_factor)
+        sizes: dict[int, tuple[int, int]] = {}
+        if rg_ids:
             # One Thrift walk per file over the footer bytes ``metadata`` already
             # holds, reading only the row groups sized -- no extra IO, though
-            # ``__reduce__`` re-serializes the footer, so skip it when every row
-            # group was pruned.
-            rg_ids = list(rg_indices)
+            # ``__reduce__`` re-serializes the footer, so skip it when no row
+            # group needs a size.
             sized = _row_groups_to_size(
                 rg_ids,
                 num_leaves=metadata.num_columns,
@@ -987,8 +997,6 @@ class FooterReader:
                 metadata=metadata,
                 partition_values=partition_values,
             )
-            rates = _SizedRates(self.sizing_config.scaled_size_factor)
-            sizes: dict[int, tuple[int, int]] = {}
             for rg_idx in sized:
                 row_group = metadata.row_group(rg_idx)
                 row_group_sizes = self._row_group_sizes(
@@ -1005,18 +1013,24 @@ class FooterReader:
                         ),
                         sizes=row_group_sizes,
                     )
-            for rg_idx in rg_ids:
-                row_group = metadata.row_group(rg_idx)
+        per_rg: list[FileChunk] = []
+        for rg_idx in rg_indices:
+            row_group = metadata.row_group(rg_idx)
+            stubbed = rg_idx in stubbed_ids
+            if stubbed:
+                decoded, peak = 0, 0
+            else:
                 decoded, peak = sizes.get(rg_idx) or rates.sizes(row_group)
-                per_rg.append(
-                    FileChunk(
-                        unit_ids=(rg_idx,),
-                        num_rows=row_group.num_rows,
-                        size_bytes=decoded,
-                        peak_decoded_memory_bytes=peak,
-                        fully_matched=fully_by_idx.get(rg_idx, True),
-                    )
+            per_rg.append(
+                FileChunk(
+                    unit_ids=(rg_idx,),
+                    num_rows=row_group.num_rows,
+                    size_bytes=decoded,
+                    peak_decoded_memory_bytes=peak,
+                    fully_matched=fully_by_idx.get(rg_idx, True),
+                    matched_rows=row_group.num_rows if stubbed else None,
                 )
+            )
         # Coalesce contiguous row groups into ~coalesce_bytes chunks (no-op when
         # coalesce_bytes == 0) so only a handful of descriptors per file reach the
         # driver's bin-packer instead of one per physical row group.
