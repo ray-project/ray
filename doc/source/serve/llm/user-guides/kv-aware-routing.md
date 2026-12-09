@@ -322,7 +322,9 @@ For each chat, completions or messages request, a router replica:
 1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. Retry these requests.
 1. **Runtime environment**: The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
 
-{doc}`Multi-LoRA <multi-lora>` and {ref}`data parallel attention <data-parallel-attention-guide>` work with the router application, as they do without disaggregation. The router tracks KV cache overlap per adapter, and selects each data-parallel rank as its own replica.
+### Multi-LoRA and data parallel attention
+
+Prefill/decode disaggregation with `KVAwareRouter` supports {doc}`multi-LoRA <multi-lora>` and {ref}`data parallel attention <data-parallel-attention-guide>` deployments. The router tracks KV cache overlap per adapter, and selects each data-parallel rank as its own replica.
 
 ## Router availability
 
