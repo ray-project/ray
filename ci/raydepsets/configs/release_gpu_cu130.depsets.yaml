@@ -1,7 +1,4 @@
 build_arg_sets:
-  py310:
-    PYTHON_VERSION: "3.10"
-    PYTHON_SHORT: "310"
   py311:
     PYTHON_VERSION: "3.11"
     PYTHON_SHORT: "311"
@@ -39,7 +36,6 @@ depsets:
       - --unsafe-package ray
       - --python-platform=linux
     build_arg_sets:
-      - py310
       - py311
       - py312
       - py313
