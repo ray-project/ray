@@ -252,9 +252,16 @@ depsets:
       - docker/base-deps/requirements_tpu.in
     depsets:
       - ray_img_depset_${PYTHON_SHORT}
-    # Not constrained by requirements_compiled, so apply the security floors here.
+    # Constrained by requirements_compiled, like the CPU base deps: the ray image
+    # installs the ray wheel on top of this layer with those same constraints, so
+    # any package this lock pins differently gets moved there and breaks the
+    # TPU-only packages that depend on it. The jax and jaxlib pins are stripped,
+    # since tpu7x needs a newer jax than requirements_compiled has on py < 3.14.
     constraints:
+      - /tmp/ray-deps/requirements_compiled_py${PYTHON_VERSION}_no_jax.txt
       - python/requirements/security-requirements.txt
+    pre_hooks:
+      - ci/raydepsets/pre_hooks/strip-jax-constraint.sh ${PYTHON_VERSION}
     output: python/deplocks/base_deps/ray_base_deps_tpu_py${PYTHON_VERSION}.lock
     append_flags:
       - --unsafe-package ray
