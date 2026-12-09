@@ -42,9 +42,6 @@ from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     FooterReaderActor,
     RowGroupSizingConfig,
 )
-from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import (
-    _is_exact_count_read,
-)
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FILE_CHUNK_METADATA_COLUMN_NAME,
     FILE_SIZE_COLUMN_NAME,
@@ -368,12 +365,13 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             predicate,
             partition_pruner.predicate if partition_pruner is not None else None,
         )
-        # A row-group shuffle clears the listing's limit but not the scanner's,
-        # so the reader may still open matched runs; keep their real sizes.
-        stub_fully_matched = not shuffle_row_groups and _is_exact_count_read(
-            predicate=read_predicate,
-            limit=limit,
-            columns=projected_columns,
+        # A filtered count (no limit, no columns) needs only how many rows
+        # survive, so fully matched row groups are answered from the footer.
+        stub_fully_matched = (
+            read_predicate is not None
+            and limit is None
+            and projected_columns is not None
+            and len(projected_columns) == 0
         )
         with reader_actor_pool(
             FooterReaderActor,

@@ -222,22 +222,6 @@ def _estimate_batch_size_from_chunk_stats(
     return min(math.ceil(target_block_size / estimated_in_mem_row_size), num_rows)
 
 
-def _is_exact_count_read(
-    *,
-    predicate: Optional[Expr],
-    limit: Optional[int],
-    columns: Optional[Sequence[str]],
-) -> bool:
-    """Whether a scan needs only surviving row counts: a pushed predicate, no
-    limit, and an empty projection."""
-    return (
-        predicate is not None
-        and limit is None
-        and columns is not None
-        and len(columns) == 0
-    )
-
-
 @DeveloperAPI
 class ParquetFileReader(FileReader, SupportsMetadata):
     """Parquet-specific file reader with adaptive batch sizing.
@@ -794,18 +778,11 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
     @override
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
-        """On an exact-count read, answer stubbed runs from their
-        ``FileChunk.matched_rows``; read everything else."""
-        if _is_exact_count_read(
-            predicate=self._predicate,
-            limit=self._limit,
-            columns=self._columns,
-        ):
-            stub_rows, input_split = _split_stubbed(input_split)
-            if stub_rows:
-                yield pa.table(
-                    {_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(stub_rows)}
-                )
+        """Answer stubbed runs from their ``FileChunk.matched_rows`` (the listing
+        sets it only on filtered counts); read everything else."""
+        stub_rows, input_split = _split_stubbed(input_split)
+        if stub_rows:
+            yield pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(stub_rows)})
         yield from super().read(input_split)
 
     @override

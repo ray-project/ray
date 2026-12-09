@@ -968,11 +968,11 @@ class FooterReader:
 
         # A count read answers fully matched row groups from their row counts
         # (see ``FileChunk.matched_rows``), so it sizes only the others.
-        stubbed_ids = {
-            i
-            for i in rg_indices
-            if self._stub_fully_matched and fully_by_idx.get(i, True)
-        }
+        stubbed_ids = (
+            {i for i in rg_indices if fully_by_idx.get(i, True)}
+            if self._stub_fully_matched
+            else set()
+        )
         rg_ids = [i for i in rg_indices if i not in stubbed_ids]
         rates = _SizedRates(self.sizing_config.scaled_size_factor)
         sizes: dict[int, tuple[int, int]] = {}
@@ -1017,10 +1017,9 @@ class FooterReader:
         for rg_idx in rg_indices:
             row_group = metadata.row_group(rg_idx)
             stubbed = rg_idx in stubbed_ids
-            if stubbed:
-                decoded, peak = 0, 0
-            else:
-                decoded, peak = sizes.get(rg_idx) or rates.sizes(row_group)
+            decoded, peak = (
+                (0, 0) if stubbed else (sizes.get(rg_idx) or rates.sizes(row_group))
+            )
             per_rg.append(
                 FileChunk(
                     unit_ids=(rg_idx,),
