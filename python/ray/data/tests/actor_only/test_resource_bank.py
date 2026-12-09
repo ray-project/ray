@@ -1106,6 +1106,44 @@ def test_held_bytes_count_until_consumed_and_freed(registration, steps):
     assert (held, bank.live_block_refs) == ([expected for _, expected in steps], {})
 
 
+@pytest.mark.parametrize(
+    "consumer_node, reports_at_submit",
+    [
+        # The actor pool hands a local input over at submit; a remote one is
+        # only reported when the task finishes.
+        pytest.param(NODE, [True], id="local"),
+        pytest.param(NODE_B, [], id="remote"),
+    ],
+)
+def test_consumed_output_fills_its_node_until_freed(consumer_node, reports_at_submit):
+    """A consumed block stays in its node's object store until Core frees it,
+    and is counted there once: as a local task's input while that task runs,
+    then as consumed but not yet freed."""
+    add_callback = _FakeAddCallback()
+    bank, actor_op = _watched_bank(add_callback)
+    bank.set_node_view(node_view={NODE: ExecutionResources(object_store_memory=1000)})
+    ref = _new_output(bank, actor_op, "aa01", task_id=TASK, size_bytes=100)
+    consumer_op, consumer_task = _make_op(), _tid(1)
+    bank.maybe_register_actor(op=consumer_op, actor_id="actor-2", node_id=consumer_node)
+    free = [bank.free_object_store_bytes(node_id=NODE)]
+
+    bank.on_task_submitted(
+        actor_id="actor-2", task_id=consumer_task, input_bms=[_bm(size_bytes=100)]
+    )
+    for local_input in reports_at_submit:
+        bank.on_block_consumed(
+            input_ref=cast(ObjectRef[Block], ref), local_input=local_input
+        )
+    bank.drain_consumed_blocks()
+    free.append(bank.free_object_store_bytes(node_id=NODE))
+    bank.on_task_completed(op=consumer_op, task_id=consumer_task)
+    _consume(bank, ref)
+    free.append(bank.free_object_store_bytes(node_id=NODE))
+    add_callback.free(bank, ref)
+    free.append(bank.free_object_store_bytes(node_id=NODE))
+    assert free == [900, 900, 900, 1000]
+
+
 def test_consumed_output_no_longer_counts_as_the_producers():
     """Until Core frees it, a consumed block keeps its entry, but every reader
     of the budget side must treat it as gone."""

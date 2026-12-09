@@ -148,6 +148,9 @@ class UniqueBlockMetadata:
     # The producing actor, kept because the bank drops a task's entry once its
     # outputs are consumed.
     actor_id: ActorId | None = None
+    # Whether this ``DATA_RELEASED`` block is in its node's count. It isn't while
+    # a task on its node reads it, since that task's input already counts it.
+    counted_on_node: bool = False
 
 
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
@@ -1112,7 +1115,9 @@ class ResourceBankBase(ABC):
     def on_task_completed(self, *, op: PhysicalOperator, task_id: ray.TaskID) -> None:
         raise NotImplementedError
 
-    def on_block_consumed(self, *, input_ref: ObjectRef[Block]) -> None:
+    def on_block_consumed(
+        self, *, input_ref: ObjectRef[Block], local_input: bool = False
+    ) -> None:
         raise NotImplementedError
 
     def drain_consumed_blocks(self) -> None:
@@ -1178,6 +1183,15 @@ class ResourceBankBase(ABC):
         raise NotImplementedError
 
 
+def _add_count(counts: Dict[str, int], key: str, delta: int) -> None:
+    """Add ``delta`` to ``counts[key]``, dropping the key at zero."""
+    remaining = counts.get(key, 0) + delta
+    if remaining:
+        counts[key] = remaining
+    else:
+        counts.pop(key, None)
+
+
 class ResourceBank(ResourceBankBase):
     """Object-store accounting across three scopes: operators, nodes, and
     operators-on-a-node (the join of the two).
@@ -1208,7 +1222,7 @@ class ResourceBank(ResourceBankBase):
         # threads (get_output_blocking) and Ray Core's object-freed callback
         # thread. Only the executor thread writes `stats` and `live_block_refs`;
         # the other two only append to these queues, which the executor drains.
-        self._consumed_refs: List[str] = []
+        self._consumed_refs: List[Tuple[str, bool]] = []
         self._freed_refs: List[Tuple[str, UniqueBlockMetadata]] = []
         self._consumed_refs_lock: threading.Lock = threading.Lock()
         # Set by ``finalize_dataset``. Core keeps reporting frees for outputs a
@@ -1218,6 +1232,9 @@ class ResourceBank(ResourceBankBase):
         # Bytes of each actor's ``DATA_RELEASED`` outputs. See
         # ``held_output_bytes``.
         self._data_released_bytes_by_actor: Dict[ActorId, int] = {}
+        # Bytes of each node's ``counted_on_node`` outputs. See
+        # ``free_object_store_bytes``.
+        self._data_released_bytes_by_node: Dict[NodeIdStr, int] = {}
         # To have 1 source of truth of the shape of the cluster, we set this value
         # at the start of each scheduling loop.
         self._node_view: Optional[Dict[NodeIdStr, ExecutionResources]] = None
@@ -1308,7 +1325,9 @@ class ResourceBank(ResourceBankBase):
         self.stats.on_task_completed(op=op, task_id=task_id)
 
     @override
-    def on_block_consumed(self, *, input_ref: ObjectRef[Block]):
+    def on_block_consumed(
+        self, *, input_ref: ObjectRef[Block], local_input: bool = False
+    ):
         """Report that ``input_ref`` is no longer needed downstream.
 
         This is the only method called from outside the executor thread
@@ -1317,15 +1336,17 @@ class ResourceBank(ResourceBankBase):
         the executor thread.
 
         Safe to call twice for the same ref, which happens normally: once when
-        an actor takes over a local input at submit time, and again when the
-        task finishes. The second report is ignored.
+        an actor takes over a local input at submit time (``local_input``), and
+        again when the task finishes. The second report releases nothing; it only
+        moves a local input's bytes onto its node's count, which counted them as
+        the task's input until then.
         """
         if not actor_only_backend_enabled():
             raise NotImplementedError
 
         with self._consumed_refs_lock:
             self._consumed_refs.append(
-                input_ref.hex()  # pyrefly: ignore[missing-attribute]
+                (input_ref.hex(), local_input)  # pyrefly: ignore[missing-attribute]
             )
 
     @override
@@ -1347,8 +1368,8 @@ class ResourceBank(ResourceBankBase):
             self._consumed_refs = []
             self._freed_refs = []
 
-        for ref_key in refs:
-            self._apply_consumed_ref(ref_key=ref_key)
+        for ref_key, local_input in refs:
+            self._apply_consumed_ref(ref_key=ref_key, local_input=local_input)
         for ref_key, unique_bm in freed:
             self._apply_freed_ref(ref_key=ref_key, unique_bm=unique_bm)
 
@@ -1409,13 +1430,15 @@ class ResourceBank(ResourceBankBase):
     @override
     def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
         """Object store on ``node_id`` that neither holds Data blocks (pulled,
-        prebuffered, or task inputs) nor is reserved by an escape hatch."""
+        consumed but not yet freed, prebuffered, or task inputs) nor is reserved
+        by an escape hatch."""
         if not actor_only_backend_enabled():
             raise NotImplementedError
         usage = self.live_object_store(node_id=node_id)
         return (
             self.node_capacity(node_id=node_id).object_store_memory
             - usage.num_pulled_output_bytes
+            - self._data_released_bytes_by_node.get(node_id, 0)
             - usage.num_prebuffered_output_bytes
             - usage.num_input_bytes
             - self._reserved_headroom_bytes.get(node_id, 0)
@@ -1445,11 +1468,16 @@ class ResourceBank(ResourceBankBase):
             delta=1 if withheld else -1,
         )
 
-    def _apply_consumed_ref(self, *, ref_key: str) -> None:
+    def _apply_consumed_ref(self, *, ref_key: str, local_input: bool = False) -> None:
         """Release one tracked ref's budget. Unknown or already-released refs
-        do nothing."""
+        do nothing, except that a later report for a local input puts its bytes
+        on its node's count."""
         unique_bm = self.live_block_refs.get(ref_key)
-        if unique_bm is None or unique_bm.state is BlockState.DATA_RELEASED:
+        if unique_bm is None:
+            return
+        if unique_bm.state is BlockState.DATA_RELEASED:
+            if not local_input:
+                self._set_counted_on_node(unique_bm=unique_bm, counted=True)
             return
         self._set_withheld(ref_key=ref_key, withheld=False)
         self.stats.on_block_consumed(
@@ -1460,6 +1488,8 @@ class ResourceBank(ResourceBankBase):
         if unique_bm.state is BlockState.HELD:
             unique_bm.state = BlockState.DATA_RELEASED
             self._add_data_released_bytes(unique_bm=unique_bm, sign=1)
+            if not local_input:
+                self._set_counted_on_node(unique_bm=unique_bm, counted=True)
         else:
             del self.live_block_refs[ref_key]
 
@@ -1470,6 +1500,7 @@ class ResourceBank(ResourceBankBase):
             return
         if unique_bm.state is BlockState.DATA_RELEASED:
             self._add_data_released_bytes(unique_bm=unique_bm, sign=-1)
+            self._set_counted_on_node(unique_bm=unique_bm, counted=False)
             del self.live_block_refs[ref_key]
         else:
             unique_bm.state = BlockState.HELD_UNWATCHED
@@ -1511,12 +1542,17 @@ class ResourceBank(ResourceBankBase):
     ) -> None:
         actor_id = unique_bm.actor_id
         assert actor_id is not None, "only an actor's outputs are watched"
-        counts = self._data_released_bytes_by_actor
-        remaining = counts.get(actor_id, 0) + sign * (unique_bm.bm.size_bytes or 0)
-        if remaining:
-            counts[actor_id] = remaining
-        else:
-            counts.pop(actor_id, None)
+        delta = sign * (unique_bm.bm.size_bytes or 0)
+        _add_count(self._data_released_bytes_by_actor, actor_id, delta)
+
+    def _set_counted_on_node(
+        self, *, unique_bm: UniqueBlockMetadata, counted: bool
+    ) -> None:
+        if unique_bm.counted_on_node == counted:
+            return
+        unique_bm.counted_on_node = counted
+        delta = (unique_bm.bm.size_bytes or 0) * (1 if counted else -1)
+        _add_count(self._data_released_bytes_by_node, unique_bm.bm.node_id, delta)
 
     @override
     def deregister_actor(self, *, actor_id: ActorId) -> None:
@@ -1666,6 +1702,7 @@ class ResourceBank(ResourceBankBase):
         self.live_block_refs = {}
         self._reserved_headroom_bytes = {}
         self._data_released_bytes_by_actor = {}
+        self._data_released_bytes_by_node = {}
         # Drop any reports that arrived after the drain above (e.g. a straggler
         # consumer); they reference now-released refs and would otherwise
         # accumulate unbounded across executions.

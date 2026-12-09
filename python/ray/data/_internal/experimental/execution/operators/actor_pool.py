@@ -427,7 +427,9 @@ class _ExperimentalActorPool(AutoscalingActorPool):
             if not is_cross_node_transfer(
                 bm=entry.metadata, target_node_id=target_node_id
             ):
-                self.resource_bank.on_block_consumed(input_ref=entry.ref)
+                self.resource_bank.on_block_consumed(
+                    input_ref=entry.ref, local_input=True
+                )
 
         if state.num_tasks_in_flight == 1:
             self._mark_node_actor_active(state)
@@ -1580,9 +1582,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         unused_by_lender: Dict[ActorId, int] = {}
         for lender in lenders:
             lender_live = self.resource_bank.live_object_store(actor_id=lender.actor_id)
+            # Held, not pulled, as in the pull budget: consumed outputs Core
+            # hasn't freed still fill the store, so they can't be lent.
             unused_by_lender[lender.actor_id] = int(
                 lender.max_num_output_bytes
-                - lender_live.num_pulled_output_bytes
+                - self.resource_bank.held_output_bytes(actor_id=lender.actor_id)
                 - lender_live.num_prebuffered_output_bytes
             )
         # Draining peers lend first: their budget is leaving the node anyway,

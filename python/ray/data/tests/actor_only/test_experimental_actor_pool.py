@@ -89,6 +89,13 @@ class _RecordingResourceBank(ResourceBankBase):
         # Free object store per node, for escape-hatch grants; reservations
         # come out of it.
         self.free_bytes_by_node: Dict[str, float] = {}
+        # Consumed outputs Core hasn't freed yet, per actor.
+        self.data_released_bytes_by_actor: Dict[str, int] = {}
+
+    @override
+    def held_output_bytes(self, *, actor_id: str) -> int:
+        pulled = self.live_object_store(actor_id=actor_id).num_pulled_output_bytes
+        return pulled + self.data_released_bytes_by_actor.get(actor_id, 0)
 
     @override
     def free_object_store_bytes(self, *, node_id: NodeIdStr) -> float:
@@ -114,7 +121,9 @@ class _RecordingResourceBank(ResourceBankBase):
         return LiveObjStore()
 
     @override
-    def on_block_consumed(self, input_ref: ObjectRef[Any]) -> None:
+    def on_block_consumed(
+        self, input_ref: ObjectRef[Any], local_input: bool = False
+    ) -> None:
         pass
 
     @override
@@ -912,6 +921,32 @@ class TestExperimentalActorPool(unittest.TestCase):
         pool._release_running_actor(lender)
         pool.release_output_headroom(borrower_id)
         assert self._cap(pool, borrower) == default
+
+    def test_peer_whose_budget_is_held_lends_nothing(self):
+        """A peer whose cap is filled by consumed outputs Core hasn't freed has
+        no budget to lend, even with nothing pulled. Lending it would raise the
+        borrower's cap without any memory behind it, so two such peers could
+        trade it back and forth with neither able to pull; the grant goes
+        unbacked instead."""
+        pool = self._create_pool()
+        bank = cast(_RecordingResourceBank, pool.resource_bank)
+        borrower = self._add_ready_actor(pool, node_id="node1")
+        lender = self._add_ready_actor(pool, node_id="node1")
+        default = self._cap(pool, borrower)
+        lender_id = pool.get_actor_logical_id(lender)
+        bank.data_released_bytes_by_actor[lender_id] = int(default)
+
+        pool.grant_output_headroom(
+            pool.get_actor_logical_id(borrower),
+            reason=HeadroomReason.BACKPRESSURE_DEADLOCK,
+            num_bytes=300,
+            num_outputs=1,
+        )
+
+        assert [self._cap(pool, borrower), self._cap(pool, lender)] == [
+            default + 300,
+            default,
+        ]
 
     def test_withheld_grant_waits_for_peers_before_oversubscribing(self):
         """A withheld-output grant waits while a neighbour's budget is busy
@@ -2152,6 +2187,28 @@ def test_refresh_state_keeps_hatch_grants_while_an_actor_starts(monkeypatch):
     op.refresh_state()
 
     op._actor_pool.release_backpressure_deadlock_headroom.assert_not_called()
+
+
+def test_pull_budget_subtracts_held_bytes_not_just_pulled():
+    # Consumed outputs Core hasn't freed still fill the object store, so the
+    # byte budget charges the bank's held bytes, not only the pulled ones.
+    from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (  # noqa: E501
+        ExperimentalActorPoolMapOperator,
+    )
+
+    class _HeldBank(_RecordingResourceBank):
+        def held_output_bytes(self, *, actor_id: str) -> int:
+            return 300
+
+    bank = _HeldBank()
+    bank.live_by_actor["a"] = LiveObjStore(
+        num_pulled_output_bytes=100, num_prebuffered_output_bytes=200
+    )
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    op._resource_bank = bank
+    op.max_output_bytes_for_actor = lambda actor_id: 1000
+    op.max_outputs_for_actor = lambda actor_id: 10
+    assert op._actor_pull_budget("a").bytes_to_read == 1000 - 300 - 200
 
 
 @pytest.mark.parametrize(
