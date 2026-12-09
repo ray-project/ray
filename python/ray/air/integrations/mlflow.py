@@ -341,9 +341,7 @@ class MLflowLoggerCallback(LoggerCallback):
 
         # Log the trial's files as artifacts if save_artifact is set to True.
         if self.should_save_artifact:
-            checkpoints = self._get_trial_checkpoints(trial)
-            for name, checkpoint in sorted(checkpoints.items()):
-                self._save_checkpoint_artifact(trial, run_id, name, checkpoint)
+            self._save_checkpoint_artifacts(trial, run_id)
             # The files Tune writes for the trial on the driver.
             self.mlflow_util.save_artifacts(run_id=run_id, dir=trial.local_path)
 
@@ -357,52 +355,43 @@ class MLflowLoggerCallback(LoggerCallback):
 
         self.mlflow_util.end_run(run_id=run_id, status=status)
 
-    @staticmethod
-    def _get_trial_checkpoints(trial: "Trial") -> Dict[str, "ray.tune.Checkpoint"]:
-        """Returns the trial's own best and latest checkpoints, keyed by name.
-
-        These are the checkpoints in the trial's ``Result``, except a latest
-        checkpoint that PBT took from another trial.
-        """
+    def _save_checkpoint_artifacts(self, trial: "Trial", run_id: str) -> None:
+        """Saves the trial's best and latest checkpoints, each to its own directory."""
         checkpoint_manager = trial.run_metadata.checkpoint_manager
-        checkpoint_results = list(checkpoint_manager.best_checkpoint_results)
-        if checkpoint_manager.latest_checkpoint_result:
-            checkpoint_results.append(checkpoint_manager.latest_checkpoint_result)
+        checkpoint_results = [
+            *checkpoint_manager.best_checkpoint_results,
+            checkpoint_manager.latest_checkpoint_result,
+        ]
 
+        def normalize(path: str) -> str:
+            return path.replace("\\", "/").rstrip("/")
+
+        # Only the checkpoints in the trial's own directory. A trial can continue
+        # from another trial's checkpoint (as with PBT), which belongs to that
+        # trial's run.
+        trial_path = normalize(trial.path)
         checkpoints = {}
-        for checkpoint_result in checkpoint_results:
-            checkpoint = checkpoint_result.checkpoint
-            if checkpoint is None:
+        for result in checkpoint_results:
+            if not result or not result.checkpoint:
                 continue
-            norm_checkpoint_path = checkpoint.path.replace("\\", "/").rstrip("/")
-            norm_trial_path = trial.path.replace("\\", "/").rstrip("/")
-            parent, name = posixpath.split(norm_checkpoint_path)
-            # PBT can make a trial continue from a better trial's checkpoint,
-            # and then points the trial's latest checkpoint at that one.
-            if parent == norm_trial_path:
-                checkpoints[name] = checkpoint
-        return checkpoints
+            parent, name = posixpath.split(normalize(result.checkpoint.path))
+            if parent == trial_path:
+                checkpoints[name] = result.checkpoint
 
-    def _save_checkpoint_artifact(
-        self,
-        trial: "Trial",
-        run_id: str,
-        name: str,
-        checkpoint: "ray.tune.Checkpoint",
-    ) -> None:
-        try:
-            # Tune can still list a checkpoint that's no longer in storage, for
-            # example after restoring an experiment whose driver crashed.
-            file_info = checkpoint.filesystem.get_file_info(checkpoint.path)
-            if file_info.type == pyarrow.fs.FileType.NotFound:
-                return
-            with checkpoint.as_directory() as checkpoint_dir:
-                self.mlflow_util.save_artifacts(
-                    run_id=run_id, dir=checkpoint_dir, artifact_path=name
+        for name, checkpoint in sorted(checkpoints.items()):
+            try:
+                # Tune can still list a checkpoint that's no longer in storage,
+                # for example after restoring an experiment whose driver crashed.
+                file_info = checkpoint.filesystem.get_file_info(checkpoint.path)
+                if file_info.type == pyarrow.fs.FileType.NotFound:
+                    continue
+                with checkpoint.as_directory() as checkpoint_dir:
+                    self.mlflow_util.save_artifacts(
+                        run_id=run_id, dir=checkpoint_dir, artifact_path=name
+                    )
+            except Exception as e:
+                logger.warning(
+                    f"Failed to save checkpoint {checkpoint.path} of trial {trial} "
+                    f"to MLflow: {e!r}",
+                    exc_info=log_once("mlflow_save_checkpoint_artifact"),
                 )
-        except Exception as e:
-            logger.warning(
-                f"Failed to save checkpoint {checkpoint.path} of trial {trial} "
-                f"to MLflow: {e!r}",
-                exc_info=log_once("mlflow_save_checkpoint_artifact"),
-            )
