@@ -24,7 +24,6 @@ Threat model: the attacker controls bytes, not code. The flag is a context
 variable: it covers the thread that set it, not helper threads a library starts.
 
 ``RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR=1`` turns the guard off for the job.
-``RAY_DATA_AUTOLOAD_PYEXTENSIONTYPE=1`` lets through only legacy tensor types.
 """
 
 import contextvars
@@ -39,7 +38,6 @@ from ray._common.utils import env_bool
 T = TypeVar("T")
 
 AUTOLOAD_PICKLE_OBJECT_SCALAR_ENV_VAR = "RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR"
-AUTOLOAD_PYEXTENSIONTYPE_ENV_VAR = "RAY_DATA_AUTOLOAD_PYEXTENSIONTYPE"
 
 OPT_IN_HINT = (
     "If you trust the source of this data, use the reader's opt-in (for example "
@@ -65,19 +63,6 @@ def is_unpickling_forbidden() -> bool:
     return bool(_forbid_flag.get())
 
 
-# What a legacy pickled tensor type (``arrow.py_extension_type``, Ray 2.0-2.8)
-# resolves. pyarrow swallows a refusal and falls back to an unknown type, while
-# Arrow's own threads are unguarded and decode the real one; the two can't be
-# cast or combined. So once the user opts in, every thread must build it.
-_LEGACY_TENSOR_TYPE_GLOBALS = frozenset(
-    {
-        ("ray.air.util.tensor_extensions.arrow", "ArrowTensorType"),
-        ("ray.air.util.tensor_extensions.arrow", "ArrowVariableShapedTensorType"),
-        ("pyarrow.lib", "type_for_alias"),
-    }
-)
-
-
 def _audit_hook(event: str, args: tuple) -> None:
     if event != "pickle.find_class":
         return
@@ -85,10 +70,6 @@ def _audit_hook(event: str, args: tuple) -> None:
     if not hint:
         return
     module, name = args
-    if (module, name) in _LEGACY_TENSOR_TYPE_GLOBALS and env_bool(
-        AUTOLOAD_PYEXTENSIONTYPE_ENV_VAR, False
-    ):
-        return
     msg = (
         f"Refusing to unpickle `{module}.{name}`: this data comes from an untrusted "
         f"source, and unpickling it can execute arbitrary code."
