@@ -414,6 +414,8 @@ class API:
         filter (the ``DuplicateObjectFilter`` in conf.py) seeded for the one
         intentional case, ``ray.actor.ActorMethod.bind``. Enforcing the
         invariant here lets the masking move to an explicit, reviewed allowlist.
+        An allowlist entry may name the API by any import path, such as
+        ``ray.data.dataset.Dataset.write_csv`` for a method that a mixin defines.
         """
         counts = {}
         for api in api_in_docs:
@@ -426,8 +428,11 @@ class API:
             )
             counts[canonical_name] = counts.get(canonical_name, 0) + 1
 
+        allowed = set()
+        for name in intentional_duplicate_apis:
+            obj = API(name, AnnotationType.PUBLIC_API, CodeType.FUNCTION).resolve()
+            allowed.add(name if obj is None else API.canonical_name_of(obj, name))
+
         return sorted(
-            name
-            for name, count in counts.items()
-            if count > 1 and name not in intentional_duplicate_apis
+            name for name, count in counts.items() if count > 1 and name not in allowed
         )

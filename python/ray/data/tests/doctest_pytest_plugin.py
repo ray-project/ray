@@ -60,6 +60,14 @@ doctest.DocTestFinder._from_module = _from_module
 
 
 def pytest_collection_modifyitems(config, items):
+    # The doctest() macro passes the __init__.py of nested packages such as
+    # dataset/ and datasource/, and pytest 7 collects the whole package from it
+    # on top of the module files the macro also passes. Run each doctest once.
+    unique = {}
+    for item in items:
+        unique.setdefault(item.nodeid, item)
+    items[:] = unique.values()
+
     for item in items:
         dtest = getattr(item, "dtest", None)
         if dtest is not None and any(

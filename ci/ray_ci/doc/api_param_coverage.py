@@ -212,6 +212,10 @@ class ClassIndex:
         default_factory=lambda: defaultdict(dict)
     )
     class_doc: Dict[str, Set[str]] = field(default_factory=lambda: defaultdict(set))
+    # Private classes that an @PublicAPI class inherits, directly or through other
+    # private classes, like the mixins that make up ``ray.data.Dataset``. Users
+    # reach their methods only through the public class, so they're public too.
+    public_mixins: Set[str] = field(default_factory=set)
 
     def inherited_method_params(
         self, class_name: str, method_name: str, _seen=None
@@ -255,6 +259,7 @@ def build_class_index(files: Iterable[Tuple[str, str]]) -> ClassIndex:
     are skipped.
     """
     index = ClassIndex()
+    public_classes = set()
     for _path, source in files:
         try:
             tree = ast.parse(source)
@@ -264,6 +269,8 @@ def build_class_index(files: Iterable[Tuple[str, str]]) -> ClassIndex:
             if not isinstance(node, ast.ClassDef):
                 continue
             cn = node.name
+            if has_publicapi_decorator(node):
+                public_classes.add(cn)
             for b in _base_names(node):
                 if b not in index.bases[cn]:
                     index.bases[cn].append(b)
@@ -276,6 +283,12 @@ def build_class_index(files: Iterable[Tuple[str, str]]) -> ClassIndex:
                     if mdoc is not None:  # own docstring -> stops MRO walk
                         index.method_own[cn].setdefault(sub.name, set())
                         index.method_own[cn][sub.name] |= documented_params(mdoc)
+    to_visit = list(public_classes)
+    while to_visit:
+        for base in index.bases.get(to_visit.pop(), []):
+            if base.startswith("_") and base not in index.public_mixins:
+                index.public_mixins.add(base)
+                to_visit.append(base)
     return index
 
 
@@ -335,7 +348,8 @@ def public_callables(source: str, index: ClassIndex) -> Dict[str, Callable_]:
     """Map ``qualname -> Callable_`` for the public callables defined in ``source``.
 
     Public callables are module-level functions decorated ``@PublicAPI`` and the
-    methods of ``@PublicAPI`` classes, excluding methods that carry their own
+    methods of ``@PublicAPI`` classes and of the private classes they inherit
+    (``ClassIndex.public_mixins``), excluding methods that carry their own
     ``@DeveloperAPI`` or ``@Deprecated`` annotation. ``qualname`` is ``func`` for
     a module-level function and ``Class.method`` for a method, which is a stable
     key across revisions of the same file.
@@ -352,7 +366,9 @@ def public_callables(source: str, index: ClassIndex) -> Dict[str, Callable_]:
                 c = _undocumented_for_func(node, node.name, index, None)
                 if c is not None:
                     out[c.qualname] = c
-        elif isinstance(node, ast.ClassDef) and has_publicapi_decorator(node):
+        elif isinstance(node, ast.ClassDef) and (
+            has_publicapi_decorator(node) or node.name in index.public_mixins
+        ):
             for sub in node.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     # A method inherits public scope from its class, but its own
