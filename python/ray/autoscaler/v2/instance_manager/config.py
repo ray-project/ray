@@ -131,6 +131,17 @@ class InstanceReconcileConfig:
     )
 
 
+def _normalize_non_empty_str_tuple(raw: Any, field_name: str) -> Tuple[str, ...]:
+    """Validate a list/tuple of non-empty strings and deduplicate preserving order."""
+    if not isinstance(raw, (tuple, list)) or not all(
+        isinstance(item, str) and item.strip() for item in raw
+    ):
+        raise ValueError(
+            f"{field_name} must be a list or tuple of non-empty strings, got {raw!r}"
+        )
+    return tuple(dict.fromkeys(raw))
+
+
 @dataclass(frozen=True)
 class WorkerReplicaConfig:
     """Metadata for worker node types with replica sizing or locality domains."""
@@ -167,15 +178,12 @@ class WorkerReplicaConfig:
                 "domain_label_key and worker_index_label_key must be distinct, "
                 f"got {self.domain_label_key!r}"
             )
-        heads = self.head_resources
-        if not isinstance(heads, (tuple, list)) or not all(
-            isinstance(item, str) and item.strip() for item in heads
-        ):
-            raise ValueError(
-                f"head_resources must be a list or tuple of non-empty strings, got {heads!r}"
-            )
         # Deduplicate preserving order; a tuple keeps the frozen config hashable.
-        object.__setattr__(self, "head_resources", tuple(dict.fromkeys(heads)))
+        object.__setattr__(
+            self,
+            "head_resources",
+            _normalize_non_empty_str_tuple(self.head_resources, "head_resources"),
+        )
 
 
 @dataclass
@@ -199,16 +207,24 @@ class NodeTypeConfig:
     resources: Dict[str, float] = field(default_factory=dict)
     # The labels on the node.
     labels: Dict[str, str] = field(default_factory=dict)
+    # Label keys whose values are injected at runtime by the host or accelerator
+    # environment rather than configured statically in `labels`.
+    runtime_label_keys: Tuple[str, ...] = ()
     # The node config's launch config hash. It's calculated from the auth
     # config, and the node's config in the `AutoscalingConfig` for the node
     # type when launching the node. It's used to detect config changes.
     launch_config_hash: str = ""
     # Optional multi-worker replica metadata for atomic replica scaling.
     replica_config: Optional[WorkerReplicaConfig] = None
+    # Whether this node type represents the cluster's head node group.
+    is_head_node_type: bool = False
 
     def __post_init__(self):
         assert self.min_worker_nodes <= self.max_worker_nodes
         assert self.min_worker_nodes >= 0
+        self.runtime_label_keys = _normalize_non_empty_str_tuple(
+            self.runtime_label_keys, "runtime_label_keys"
+        )
         if self.workers_per_replica > 1:
             size = self.workers_per_replica
             if self.min_worker_nodes % size != 0 or self.max_worker_nodes % size != 0:
@@ -224,6 +240,14 @@ class NodeTypeConfig:
             self.replica_config.workers_per_replica
             if self.replica_config is not None
             else 1
+        )
+
+    @property
+    def domain_label_key(self) -> Optional[str]:
+        return (
+            self.replica_config.domain_label_key
+            if self.replica_config is not None
+            else None
         )
 
 
@@ -464,8 +488,10 @@ class AutoscalingConfig:
                 priority=node_config.get("priority", 0),
                 resources=node_config.get("resources", {}),
                 labels=node_config.get("labels", {}),
+                runtime_label_keys=node_config.get("runtime_label_keys", ()),
                 launch_config_hash=launch_config_hash,
                 replica_config=replica_config,
+                is_head_node_type=(node_type == head_node_type),
             )
         return node_type_configs
 

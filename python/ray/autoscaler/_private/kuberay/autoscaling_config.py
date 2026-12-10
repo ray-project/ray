@@ -1,9 +1,10 @@
 import decimal
 import json
 import logging
+import re
 import time
 from itertools import chain
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
@@ -41,6 +42,8 @@ RAYCLUSTER_FETCH_RETRY_S = 5
 # Logical group name for the KubeRay head group.
 # Used as the name of the "head node type" by the autoscaler.
 _HEAD_GROUP_NAME = "headgroup"
+
+_NODE_LABEL_FIELD_PATH_RE = re.compile(r"\Ametadata\.labels\['([^']+)'\]\Z")
 
 
 class AutoscalingConfigProducer:
@@ -185,6 +188,47 @@ def _generate_legacy_autoscaling_config_fields() -> Dict[str, Any]:
     }
 
 
+def _parse_worker_group_label_refs(
+    group_spec: Dict[str, Any],
+    group_name: Optional[str] = None,
+) -> List[str]:
+    """Parse workerGroupSpecs[].labelRefs into deduplicated delivered Ray label keys."""
+    raw_refs = group_spec.get("labelRefs")
+    if not isinstance(raw_refs, list):
+        return []
+
+    wg_label = group_name or group_spec.get("groupName") or "<unknown>"
+    delivered_keys: List[str] = []
+    seen: Set[str] = set()
+    for idx, ref in enumerate(raw_refs):
+        value_from = ref.get("valueFrom") if isinstance(ref, dict) else None
+        node_ref = value_from.get("nodeRef") if isinstance(value_from, dict) else None
+        field_path = node_ref.get("fieldPath") if isinstance(node_ref, dict) else None
+        match = (
+            _NODE_LABEL_FIELD_PATH_RE.match(field_path)
+            if isinstance(field_path, str)
+            else None
+        )
+        node_key = match.group(1) if match else ""
+        raw_name = ref.get("name") if isinstance(ref, dict) else None
+        delivered = node_key if (raw_name is None or raw_name == "") else raw_name
+        if (
+            not node_key
+            or any(c.isspace() for c in node_key)
+            or not isinstance(delivered, str)
+            or any(c.isspace() for c in delivered)
+        ):
+            if log_once(f"kuberay_invalid_label_ref:{wg_label}:{idx}"):
+                logger.warning(
+                    f"Skipping invalid workerGroupSpecs[{wg_label!r}].labelRefs[{idx}]: {ref!r}"
+                )
+            continue
+        if delivered not in seen:
+            seen.add(delivered)
+            delivered_keys.append(delivered)
+    return delivered_keys
+
+
 def _generate_available_node_types_from_ray_cr_spec(
     ray_cr_spec: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -233,27 +277,37 @@ def _node_type_from_group_spec(
         "labels": labels,
     }
 
-    if num_of_hosts > 0:
-        node_selector, pod_annotations = _get_pod_scheduling_metadata(group_spec)
+    if not is_head:
+        delivered_label_ref_keys = _parse_worker_group_label_refs(
+            group_spec, group_name=group_name
+        )
         replica_meta: Dict[str, Any] = {}
-        for accelerator_manager in sorted(
-            get_all_accelerator_managers(), key=lambda m: m.__name__
-        ):
-            meta = accelerator_manager.get_node_group_replica_metadata(
-                dict(resources),
-                node_selector,
-                pod_annotations,
-                group_name=group_name,
-            )
-            if meta:
-                replica_meta = meta
-                break
+        if num_of_hosts > 0:
+            node_selector, pod_annotations = _get_pod_scheduling_metadata(group_spec)
+            for accelerator_manager in sorted(
+                get_all_accelerator_managers(), key=lambda m: m.__name__
+            ):
+                meta = accelerator_manager.get_node_group_replica_metadata(
+                    dict(resources),
+                    node_selector,
+                    pod_annotations,
+                    group_name=group_name,
+                )
+                if meta:
+                    replica_meta = meta
+                    break
 
-        if replica_meta or num_of_hosts > 1:
-            node_type["replica_config"] = {
-                **replica_meta,
-                "workers_per_replica": num_of_hosts,
-            }
+            if replica_meta or num_of_hosts > 1:
+                node_type["replica_config"] = {
+                    **replica_meta,
+                    "workers_per_replica": num_of_hosts,
+                }
+
+        runtime_label_keys = [
+            key for key in delivered_label_ref_keys if key and not labels.get(key)
+        ]
+        if runtime_label_keys:
+            node_type["runtime_label_keys"] = runtime_label_keys
 
     idle_timeout_s = group_spec.get(IDLE_SECONDS_KEY)
     if idle_timeout_s is not None:

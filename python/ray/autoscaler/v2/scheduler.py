@@ -6,7 +6,6 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import (
     Callable,
     Collection,
@@ -21,16 +20,27 @@ from typing import (
 )
 
 from ray._private.protobuf_compat import message_to_dict
-from ray._raylet import IMPLICIT_RESOURCE_PREFIX
 from ray.autoscaler._private.constants import AUTOSCALER_CONSERVE_GPU_NODES
 from ray.autoscaler._private.resource_demand_scheduler import (
     _fits,
     _inplace_subtract,
 )
+from ray.autoscaler.v2._gang_search import (
+    _LABEL_OPERATOR_IN,
+    _LABEL_OPERATOR_NOT_IN,
+    _PENDING_DOMAIN_PREFIX,
+    _RESOURCE_EPSILON,
+    _can_fit_any_request,
+    _collect_unique_resource_shapes,
+    _pinned_gang_specs,
+    _protected_pinned_node_ids,
+    _sched_gang_resource_requests,
+)
 from ray.autoscaler.v2._replica_grouper import (
     assign_planned_slots,
     build_idle_units,
     build_termination_units,
+    compute_suppressed_runtime_keys,
     count_replica_slots,
     group_replicas,
     iter_unique_replica_slots,
@@ -46,6 +56,8 @@ from ray.autoscaler.v2.schema import (
     IPPRSpecs,
     IPPRStatus,
     NodeType,
+    ResourceRequestSource,
+    SchedulingNodeStatus,
 )
 from ray.autoscaler.v2.utils import ProtobufUtil, ResourceRequestUtil
 from ray.core.generated.autoscaler_pb2 import (
@@ -54,7 +66,6 @@ from ray.core.generated.autoscaler_pb2 import (
     ResourceRequest,
     ResourceRequestByCount,
 )
-from ray.core.generated.common_pb2 import LabelSelectorOperator
 from ray.core.generated.instance_manager_pb2 import (
     Instance,
     LaunchRequest,
@@ -71,16 +82,8 @@ from ray.core.generated.instance_manager_pb2 import (
 #
 logger = logging.getLogger(__name__)
 
-# Protobuf enum attribute lookups are slow, so hoist the ones used per label check.
-_LABEL_OPERATOR_IN = LabelSelectorOperator.LABEL_OPERATOR_IN
-_LABEL_OPERATOR_NOT_IN = LabelSelectorOperator.LABEL_OPERATOR_NOT_IN
-
-# Prefix for synthetic pending replica IDs.
-_PENDING_DOMAIN_PREFIX = "\x00pending_domain_"
+# Sentinel used by NodeStateCache to collapse unpinned synthetic pending domains.
 _COLLAPSED_PENDING_DOMAIN = object()
-
-# Tolerance for floating-point resource usage checks.
-_RESOURCE_EPSILON = 1e-9
 
 # Role of a request on a node relative to its active selector.
 _CONSTRAINED, _UNCONSTRAINED, _DEFERRED = 1, 0, -1
@@ -198,59 +201,6 @@ class IResourceScheduler(ABC):
         pass
 
 
-def _collect_unique_resource_shapes(
-    requests: List["ResourceRequest"],
-) -> List[Dict[str, float]]:
-    """Collect unique resource shapes from all requests for feasibility checks.
-
-    Returns a deduplicated list of resource bundles (shapes). Each shape is a
-    dict mapping resource names to their required amounts. Used by
-    _can_fit_any_request to perform per-shape AND checks.
-    """
-    seen = set()
-    shapes = []
-    for r in requests:
-        bundle = {k: v for k, v in r.resources_bundle.items() if v > 0}
-        # An empty shape ({}) fits on any node, so keep it as a shape:
-        # dropping it would let the pre-filter reject nodes that could
-        # actually schedule zero-resource requests.
-        key = frozenset(bundle.items())
-        if key not in seen:
-            seen.add(key)
-            shapes.append(bundle)
-    return shapes
-
-
-def _can_fit_any_request(
-    available: Dict[str, float],
-    resource_shapes: List[Dict[str, float]],
-) -> bool:
-    """Quick pre-check: can this node possibly fit any pending request?
-
-    Returns False only when the node definitely cannot schedule any request.
-    For each unique request shape, checks that ALL resource dimensions are
-    satisfied simultaneously (AND within a shape, OR across shapes).
-
-    This is a conservative check (no false negatives): it ignores placement
-    constraints and labels, so if it returns True the node may or may not
-    actually fit a request (try_schedule decides precisely).
-
-    Runs in O(S * D) where S is the number of unique shapes (typically small)
-    and D is the number of resource dimensions per shape (typically 2-4).
-    """
-    if not resource_shapes:
-        return True
-
-    for shape in resource_shapes:
-        if all(
-            available.get(k, 1.0 if k.startswith(IMPLICIT_RESOURCE_PREFIX) else 0.0)
-            >= v
-            for k, v in shape.items()
-        ):
-            return True
-    return False
-
-
 class NodeStateCache:
     """Caches the scheduling states of nodes to avoid redundant try_schedule calls
     for identical nodes.
@@ -318,30 +268,6 @@ class NodeStateCache:
 
         self.seen_states.add(state_key)
         return False
-
-
-class SchedulingNodeStatus(Enum):
-    """The status of a scheduling node (`SchedulingNode`)"""
-
-    # The node is added by the ResourceDemandScheduler.
-    TO_LAUNCH = "TO_LAUNCH"
-    # The node is pending, i.e. there's already an autoscaler instance being launched
-    # The node is schedulable. It could be running ray or pending to run ray. Either
-    # Way, it should be able to accept new resource requests/resource constraints.
-    SCHEDULABLE = "SCHEDULABLE"
-    # The node is to be terminated by the ResourceDemandScheduler
-    TO_TERMINATE = "TO_TERMINATE"
-
-
-class ResourceRequestSource(Enum):
-    """The source of the resource request."""
-
-    # The resource request is from demand, e.g. ray tasks/actors,
-    # placement groups, etc.
-    PENDING_DEMAND = "PENDING_DEMAND"
-    # The resource request is from the cluster resource constraints, i.e.
-    # from ray.autoscaler.sdk.request_resources().
-    CLUSTER_RESOURCE_CONSTRAINT = "CLUSTER_RESOURCE_CONSTRAINT"
 
 
 @dataclass
@@ -465,6 +391,39 @@ class SchedulingNode:
     def get_available_resources(self, resource_request_source: ResourceRequestSource):
         """Get the available resources for the given resource request source."""
         return self.available_resources_for_sched[resource_request_source]
+
+    def get_ippr_effective_available(
+        self, resource_request_source: ResourceRequestSource
+    ) -> Dict[str, float]:
+        """Return available resources adjusted for in-progress or resize-up IPPR."""
+        avail = self.get_available_resources(resource_request_source)
+        ippr = self.ippr_status
+        if ippr is None:
+            return avail
+        in_progress = ippr.is_in_progress()
+        can_up = ippr.can_resize_up()
+        if not (in_progress or can_up):
+            return avail
+        cpu_bound = float(self.total_resources.get("CPU", 0.0))
+        mem_bound = float(self.total_resources.get("memory", 0.0))
+        if in_progress:
+            cpu_bound = float(ippr.desired_cpu)
+            mem_bound = float(ippr.desired_memory)
+        if can_up:
+            cpu_bound = max(cpu_bound, float(ippr.max_cpu()))
+            mem_bound = max(mem_bound, float(ippr.max_memory()))
+        adjusted = dict(avail)
+        adjusted["CPU"] = max(
+            0.0,
+            adjusted.get("CPU", 0.0)
+            + (cpu_bound - self.total_resources.get("CPU", 0.0)),
+        )
+        adjusted["memory"] = max(
+            0.0,
+            adjusted.get("memory", 0.0)
+            + (mem_bound - self.total_resources.get("memory", 0.0)),
+        )
+        return adjusted
 
     def get_sched_requests(self, resource_request_source: ResourceRequestSource):
         """Get the resource requests for the given resource request source."""
@@ -1274,6 +1233,17 @@ class ResourceDemandScheduler(IResourceScheduler):
         # pending nodes of the same type are interchangeable for scheduling.
         self._pending_unneeded_since_s: Dict[NodeType, List[float]] = {}
 
+    @staticmethod
+    def _sched_gang_resource_requests(
+        ctx: "ResourceDemandScheduler.ScheduleContext",
+        gang_requests: List[GangResourceRequest],
+    ) -> List[GangResourceRequest]:
+        return _sched_gang_resource_requests(
+            ctx,
+            gang_requests,
+            try_schedule_fn=ResourceDemandScheduler._try_schedule,
+        )
+
     @dataclass
     class ScheduleContext:
         """Encapsulates the context for processing one scheduling request.
@@ -1325,6 +1295,9 @@ class ResourceDemandScheduler(IResourceScheduler):
             idle_timeout_s: Optional[float] = None,
             ippr_specs: Optional[IPPRSpecs] = None,
             pending_idle_timeout_s: Optional[float] = None,
+            pinned_gang_specs: Optional[
+                List[Tuple[str, Set[str], List[ResourceRequest]]]
+            ] = None,
             replica_view: Optional[MultiHostReplicaView] = None,
         ):
             self._nodes = nodes
@@ -1339,6 +1312,9 @@ class ResourceDemandScheduler(IResourceScheduler):
                 recoverable_resource_availabilities
             )
             self._pending_domain_ids = itertools.count()
+            self._pinned_gang_specs: List[
+                Tuple[str, Set[str], List[ResourceRequest]]
+            ] = list(pinned_gang_specs or ())
             self._replica_sizes: Dict[NodeType, int] = self._multihost_replica_sizes(
                 node_type_configs
             )
@@ -1369,6 +1345,9 @@ class ResourceDemandScheduler(IResourceScheduler):
                     grouped[node.node_type][node.replica_id].append(node)
             return grouped
 
+        def get_suppressed_runtime_keys(self, node_type: NodeType) -> Set[str]:
+            return set(self._suppressed_runtime_keys.get(node_type, ()))
+
         def effective_idle_timeout_s(
             self, cfg: Optional[NodeTypeConfig]
         ) -> Optional[float]:
@@ -1378,22 +1357,55 @@ class ResourceDemandScheduler(IResourceScheduler):
                 else self._idle_timeout_s
             )
 
+        def get_pinned_domains(self) -> Dict[str, Set[str]]:
+            pinned: Dict[str, Set[str]] = defaultdict(set)
+            for loc_key, allowed, _ in self._pinned_gang_specs:
+                pinned[loc_key].update(allowed)
+            return dict(pinned)
+
+        def get_pinned_gang_specs(
+            self,
+        ) -> List[Tuple[str, Set[str], List[ResourceRequest]]]:
+            return self._pinned_gang_specs
+
+        def set_infeasible_gang_requests(
+            self, gang_requests: List[GangResourceRequest]
+        ) -> None:
+            self._pinned_gang_specs = _pinned_gang_specs(gang_requests)
+
         def get_provider_rids_by_type(self) -> Dict[NodeType, Dict[str, str]]:
             return self._provider_rids_by_type
 
         def new_pending_domain(self, tag: str) -> str:
             return f"{_PENDING_DOMAIN_PREFIX}{tag}:{next(self._pending_domain_ids):06d}"
 
+        def get_launch_resources(self, node_type: NodeType) -> Dict[str, float]:
+            cfg = self._node_type_configs[node_type]
+            resources = dict(cfg.resources)
+            if self._ippr_specs and node_type in self._ippr_specs.groups:
+                grp = self._ippr_specs.groups[node_type]
+                resources["CPU"] = float(max(grp.max_cpu, resources.get("CPU", 0)))
+                resources["memory"] = float(
+                    max(grp.max_memory, resources.get("memory", 0))
+                )
+            return resources
+
         def _init_replicas(self) -> None:
             """Group worker nodes of replica-configured types into fixed replicas."""
             for node_type, cfg in self._node_type_configs.items():
-                if cfg.replica_config is None:
-                    continue
                 type_nodes = [
                     n
                     for n in self._nodes
                     if n.node_type == node_type and n.node_kind != NodeKind.HEAD
                 ]
+                if cfg.replica_config is None:
+                    if cfg.runtime_label_keys:
+                        suppressed = compute_suppressed_runtime_keys(
+                            cfg, [n for n in type_nodes if n.is_running]
+                        )
+                        if suppressed:
+                            self._suppressed_runtime_keys[node_type] = suppressed
+                    continue
                 provider_rids, suppressed = group_replicas(
                     node_type,
                     cfg,
@@ -1606,6 +1618,7 @@ class ResourceDemandScheduler(IResourceScheduler):
                 idle_timeout_s=req.idle_timeout_s,
                 pending_idle_timeout_s=req.pending_idle_timeout_s,
                 ippr_specs=req.ippr_specs,
+                pinned_gang_specs=_pinned_gang_specs(req.gang_resource_requests),
                 replica_view=req.replica_view,
             )
 
@@ -1617,6 +1630,10 @@ class ResourceDemandScheduler(IResourceScheduler):
             """
             nodes = copy.deepcopy(self._nodes)
             return nodes
+
+        def peek_nodes(self) -> List[SchedulingNode]:
+            """Return a shallow list snapshot of the context's nodes without deepcopy."""
+            return list(self._nodes)
 
         def get_node_type_available(self) -> Dict[NodeType, int]:
             return copy.deepcopy(self._node_type_available)
@@ -1695,7 +1712,30 @@ class ResourceDemandScheduler(IResourceScheduler):
         def update(self, new_nodes: List[SchedulingNode]) -> None:
             """Update the context with the new nodes."""
             self._nodes = new_nodes
+            # `_missing_slots_for_max` depends only on provider-backed replica
+            # slots established at init (unchanged by TO_LAUNCH/TO_TERMINATE).
             self._refresh_capacity_stats()
+
+        def with_ordered_nodes(
+            self, nodes: List[SchedulingNode]
+        ) -> "ResourceDemandScheduler.ScheduleContext":
+            """Return a shallow copy of this context with reordered `nodes`."""
+            ctx = copy.copy(self)
+            ctx._nodes = nodes
+            return ctx
+
+        def restricted_to(
+            self,
+            nodes: List[SchedulingNode],
+            node_type_available: Optional[Dict[NodeType, int]] = None,
+        ) -> "ResourceDemandScheduler.ScheduleContext":
+            """Return a shallow copy of this context restricted to `nodes`."""
+            ctx = copy.copy(self)
+            ctx._nodes = nodes
+            ctx._node_type_available = (
+                dict(node_type_available) if node_type_available is not None else {}
+            )
+            return ctx
 
         def get_max_num_nodes(self) -> Optional[int]:
             """Get the max number of nodes for the entire cluster."""
@@ -1792,6 +1832,9 @@ class ResourceDemandScheduler(IResourceScheduler):
                 ctx, request.gang_resource_requests
             )
         )
+        # Recompute pinned gang specs from only the unscheduled gang requests so
+        # pending/idle termination protects domains still needed by them.
+        ctx.set_infeasible_gang_requests(infeasible_gang_requests)
 
         # Schedule the tasks/actor resource requests
         infeasible_requests = ResourceDemandScheduler._sched_resource_requests(
@@ -1981,37 +2024,27 @@ class ResourceDemandScheduler(IResourceScheduler):
                 head_node = worker_nodes.pop(i)
                 break
 
-        cancelable_rem = sum(1 for n in worker_nodes if n.is_locally_cancelable)
-        draining_rem = sum(1 for n in worker_nodes if _is_draining_reemit(n))
-
-        # Use `missing_slots` only to cancel local launches (TO_LAUNCH or QUEUED)
-        # and finish draining leaving replicas, not to evict healthy allocated or
-        # running pods because another replica is degraded.
-        def _over_cap() -> bool:
-            return base_real > limit or (
-                (cancelable_rem > 0 or draining_rem > 0)
-                and base_real + missing_slots > limit
-            )
-
-        if not _over_cap():
-            return [], nodes
-
+        pinned_domains = ctx.get_pinned_domains()
         units = build_termination_units(
             worker_nodes,
             replica_sizes,
             sort_key=ResourceDemandScheduler._sort_nodes_for_termination,
+            pinned_domains=pinned_domains,
         )
+        # Use `missing_slots` only to cancel local launches (TO_LAUNCH or QUEUED)
+        # and finish draining leaving replicas, never to evict healthy
+        # allocated/running pods when `base_real <= limit`.
         terminated_nodes: List[SchedulingNode] = []
         remained_nodes: List[SchedulingNode] = []
         for unit in units:
-            if _over_cap():
+            is_soft_evictable = all(n.is_locally_cancelable for n in unit) or any(
+                _is_draining_reemit(n) for n in unit
+            )
+            if base_real > limit or (
+                is_soft_evictable and base_real + missing_slots > limit
+            ):
                 terminated_nodes.extend(unit)
                 base_real -= count_replica_slots(unit, replica_sizes)
-                for n in unit:
-                    if n.is_locally_cancelable:
-                        cancelable_rem -= 1
-                    elif _is_draining_reemit(n):
-                        draining_rem -= 1
             else:
                 remained_nodes.extend(unit)
         # The head could be None if there's no head node being reported yet
@@ -2192,81 +2225,6 @@ class ResourceDemandScheduler(IResourceScheduler):
         ctx.update(nodes)
 
         return infeasible
-
-    @staticmethod
-    def _sched_gang_resource_requests(
-        ctx: "ResourceDemandScheduler.ScheduleContext",
-        gang_requests: List[GangResourceRequest],
-    ) -> List[GangResourceRequest]:
-        """Schedule the gang resource requests.
-
-        These requests should be scheduled atomically, i.e. either all of the resources
-        requests in a gang request are scheduled or none of them are scheduled.
-
-        For now, the gang resource requests represent Ray's placement groups, while it
-        could be more general in the future:
-        - For STRICT_PACK placement group requests, we combine them into a single
-            request and try to schedule them together.
-        - For STRICT_SPREAD placement groups requests, they should be scheduled on
-            different nodes by leveraging on the node labels that are associated with
-            the placement group.
-            If there are requests from rescheduling placement groups due to node
-            failures, these requests should not be scheduled on nodes with requests
-            from the same placement group.
-
-
-        Args:
-            ctx: The schedule context.
-            gang_requests: The gang resource requests.
-
-        Returns:
-            A list of infeasible gang resource requests.
-        """
-
-        def _sort_gang_resource_requests(req: GangResourceRequest) -> Tuple:
-            """Return the sort key for a gang resource request.
-
-            The key sorts the gang resource request by:
-                1. the number of placement constraints in the gang request.
-                2. the number of resource requests in the gang request.
-            """
-            total_placement_constraints = 0
-            for resource_request in req.requests:
-                total_placement_constraints += len(
-                    resource_request.placement_constraints
-                )
-
-            return (total_placement_constraints, len(req.requests))
-
-        infeasible_gang_requests = []
-        # Try fulfilling the gang requests one by one.
-        for gang_req in sorted(
-            gang_requests, key=_sort_gang_resource_requests, reverse=True
-        ):
-            if gang_req.bundle_selectors:
-                # TODO: @ryanaoleary multiple `bundle_selectors` will be supported
-                # for `fallback_strategy`.
-                requests = gang_req.bundle_selectors[0].resource_requests
-            else:
-                # Use legacy field if `bundle_selectors` not provided.
-                requests = gang_req.requests
-            # Try to combine requests with affinity constraints into the same request.
-            requests = ResourceRequestUtil.combine_requests_with_affinity(requests)
-
-            nodes, infeasible = ResourceDemandScheduler._try_schedule(
-                ctx, requests, ResourceRequestSource.PENDING_DEMAND
-            )
-
-            if infeasible:
-                # Unable to satisfy the constraint. We will skip the gang request.
-                # Don't update the context.
-                infeasible_gang_requests.append(gang_req)
-                continue
-
-            # We are able to satisfy the constraint and thus update the context.
-            ctx.update(nodes)
-
-        return infeasible_gang_requests
 
     @staticmethod
     def _try_schedule(
@@ -2980,6 +2938,7 @@ class ResourceDemandScheduler(IResourceScheduler):
         """
         now_s = time.monotonic()
         nodes = ctx.get_nodes()
+        node_type_configs = ctx.get_node_type_configs()
         replica_sizes = ctx.get_multihost_replica_sizes()
         replica_nodes_by_type = ctx.group_multihost_nodes_by_replica(nodes)
         active_replicas = {
@@ -2992,6 +2951,34 @@ class ResourceDemandScheduler(IResourceScheduler):
             )
         }
 
+        def _is_pending_active(node: SchedulingNode) -> bool:
+            if node.status == SchedulingNodeStatus.TO_LAUNCH or any(
+                node.sched_requests.values()
+            ):
+                return True
+            if node.is_running:
+                eff_idle_s = ctx.effective_idle_timeout_s(
+                    node_type_configs.get(node.node_type)
+                )
+                return (
+                    node.is_running_with_used_resources()
+                    or eff_idle_s is None
+                    or node.idle_duration_ms <= eff_idle_s * 1000.0
+                )
+            return (
+                node.im_instance_status
+                not in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
+            )
+
+        protected_ids = _protected_pinned_node_ids(
+            nodes, ctx.get_pinned_gang_specs(), _is_pending_active
+        )
+        if protected_ids:
+            for nt, by_rep in replica_nodes_by_type.items():
+                for rid, r_nodes in by_rep.items():
+                    if any(id(m) in protected_ids for m in r_nodes):
+                        active_replicas.add((nt, rid))
+
         unneeded_nodes_by_type: Dict[NodeType, List[SchedulingNode]] = defaultdict(list)
         for node in nodes:
             if (
@@ -3002,6 +2989,7 @@ class ResourceDemandScheduler(IResourceScheduler):
                 not in ResourceDemandScheduler.PENDING_TERMINABLE_STATUSES
                 or any(node.sched_requests.values())
                 or (node.node_type, node.replica_id) in active_replicas
+                or id(node) in protected_ids
             ):
                 continue
             unneeded_nodes_by_type[node.node_type].append(node)
@@ -3178,30 +3166,41 @@ class ResourceDemandScheduler(IResourceScheduler):
         replica_nodes_by_type = ctx.group_multihost_nodes_by_replica(nodes)
         provider_rids_by_type = ctx.get_provider_rids_by_type()
         expired_ids = set(idle_timeouts)
+        protected_ids = _protected_pinned_node_ids(
+            nodes,
+            ctx.get_pinned_gang_specs(),
+            lambda n: id(n) not in expired_ids,
+        )
+
         units: List[List[SchedulingNode]] = []
-        unlabeled_by_cid: Dict[
-            Tuple[NodeType, str], List[SchedulingNode]
+        unlabeled_groups: Dict[
+            Tuple[NodeType, object], List[SchedulingNode]
         ] = defaultdict(list)
         for n in nodes:
             if n.status == SchedulingNodeStatus.TO_TERMINATE:
                 continue
             if n.node_type in replica_sizes and n.replica_id is not None:
                 continue
-            if n.node_type in replica_sizes and n.cloud_instance_id:
-                unlabeled_by_cid[(n.node_type, n.cloud_instance_id)].append(n)
-            elif id(n) in expired_ids:
+            if n.node_type in replica_sizes:
+                unlabeled_groups[(n.node_type, n.cloud_instance_id or id(n))].append(n)
+            elif id(n) in expired_ids and id(n) not in protected_ids:
                 units.append([n])
-        for grp in unlabeled_by_cid.values():
+        for grp in unlabeled_groups.values():
             non_stopping = [
                 m for m in grp if m.im_instance_status != Instance.RAY_STOP_REQUESTED
             ]
-            if non_stopping and all(id(m) in expired_ids for m in non_stopping):
+            if (
+                non_stopping
+                and all(id(m) in expired_ids for m in non_stopping)
+                and not any(id(m) in protected_ids for m in non_stopping)
+            ):
                 units.append(non_stopping)
         for node_type in replica_sizes:
             units.extend(
                 build_idle_units(
                     replica_nodes_by_type.get(node_type, {}),
                     expired_ids,
+                    protected_node_ids=protected_ids,
                 )
             )
 

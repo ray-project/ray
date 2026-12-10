@@ -74,7 +74,7 @@ from ray.core.generated.autoscaler_pb2 import (
     NodeStatus,
     ResourceRequestByCount,
 )
-from ray.core.generated.common_pb2 import LabelSelectorOperator
+from ray.core.generated.common_pb2 import LabelSelectorOperator, PlacementStrategy
 from ray.core.generated.instance_manager_pb2 import (
     Instance,
     InstanceUpdateEvent,
@@ -4247,6 +4247,81 @@ class TestReconcilerMultiHost:
             sum(shape["tpu"] for shape in provider.launch_many.call_args[0][0].values())
             == 1
         )
+
+    def test_multihost_healed_labeled_replica_reconciler_seam(self):
+        """End-to-end Reconciler + KubeRayProvider + Scheduler seam: a healed labeled
+        replica retaining a 24h TERMINATED sibling stays schedulable for a 4-host
+        STRICT_PACK gang at max=4 and scales down cleanly once idle."""
+        sk, wk = "ray.io/tpu-slice-name", "ray.io/tpu-worker-id"
+        tpu_cfg = NodeTypeConfig(
+            name="tpu",
+            resources={"CPU": 8, "TPU": 4},
+            min_worker_nodes=0,
+            max_worker_nodes=4,
+            idle_timeout_s=1.0,
+            runtime_label_keys=(sk, wk),
+            replica_config=WorkerReplicaConfig(4, sk, wk),
+        )
+        live = ["h-0", "h-1", "h-2", "h-healed"]
+        env = self._kuberay_env(
+            "healed-terminal-sibling",
+            [_wg("tpu", 1, min_r=0, max_r=1, hosts=4)],
+            {"tpu": tpu_cfg},
+            max_w=4,
+            initial_pods=[_pod(nm, "tpu", "rep-h") for nm in live],
+        )
+        env.cfg._configs["idle_timeout_s"] = 1.0
+        dead = _term_i(
+            "h-dead",
+            cid="h-dead-pod",
+            lid="L0",
+            times=[(S_RUN, 100), (S_TERMING, 150), (S_TERM, 200)],
+        )
+        self._add_instances(
+            env.store,
+            [
+                dead,
+                *(
+                    _run(
+                        nm, nm, nm.encode().ljust(28, b"0").hex(), "L0" if i < 3 else ""
+                    )
+                    for i, nm in enumerate(live)
+                ),
+            ],
+        )
+        sched = ResourceDemandScheduler()
+
+        def _rs(idle_ms: int = 0):
+            return ClusterResourceState(
+                node_states=list(env.head_state.node_states)
+                + [
+                    NodeState(
+                        node_id=nm.encode().ljust(28, b"0"),
+                        instance_id=nm,
+                        ray_node_type_name="tpu",
+                        status=NodeStatus.IDLE if idle_ms else NodeStatus.RUNNING,
+                        idle_duration_ms=idle_ms,
+                        total_resources={"CPU": 8.0, "TPU": 4.0},
+                        available_resources={"CPU": 8.0, "TPU": 4.0},
+                        labels={sk: "sh-0", wk: str(i)},
+                    )
+                    for i, nm in enumerate(live)
+                ]
+            )
+
+        busy_rs = _rs()
+        bs = busy_rs.pending_gang_resource_requests.add().bundle_selectors.add()
+        for _ in range(4):
+            bs.resource_requests.add().CopyFrom(ResourceRequestUtil.make({"TPU": 4.0}))
+        bs.locality_requirement.locality_constraint.label_name = sk
+        bs.locality_requirement.locality_constraint.placement_strategy = (
+            PlacementStrategy.STRICT_PACK
+        )
+        res = env.tick(sched=sched, rs=busy_rs)
+        assert res.infeasible_gang_resource_requests == [] and env.wg()["replicas"] == 1
+
+        env.tick(sched=sched, rs=_rs(idle_ms=5_000))
+        assert all(env.insts()[nm].status == S_STOP_REQ for nm in live)
 
     def test_extra_cloud_instance_adoption_counts_labeled_multihost_replicas(self):
         """Labeled multi-host adoption cancels min-worker QUEUED rows in replica units."""

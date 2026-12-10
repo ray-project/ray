@@ -58,6 +58,42 @@ def _is_running_or_stopping(node: SchedulingNode) -> bool:
     return node.is_running or node.im_instance_status == Instance.RAY_STOP_REQUESTED
 
 
+def _is_replica_pinned(
+    r_nodes: Iterable[SchedulingNode],
+    pinned_domains: Optional[Dict[str, Set[str]]],
+) -> bool:
+    """Return True if any node in `r_nodes` belongs to a pinned locality domain."""
+    if not pinned_domains:
+        return False
+    return any(
+        m.labels.get(label_key) in pinned_vals
+        for m in r_nodes
+        for label_key, pinned_vals in pinned_domains.items()
+    )
+
+
+def _compute_shared_runtime_labels(
+    cfg: NodeTypeConfig,
+    running_nodes: List[SchedulingNode],
+) -> Dict[str, str]:
+    """Extract orthogonal runtime labels shared uniformly across `running_nodes`."""
+    if not (cfg.runtime_label_keys and running_nodes):
+        return {}
+    rc = cfg.replica_config
+    dom_key = rc.domain_label_key if rc is not None else None
+    wid_key = rc.worker_index_label_key if rc is not None else None
+    shared_rt: Dict[str, str] = {}
+    for key in cfg.runtime_label_keys:
+        if key in (dom_key, wid_key) or key in cfg.labels:
+            continue
+        vals = {m.labels.get(key) for m in running_nodes}
+        if len(vals) == 1:
+            only_val = next(iter(vals))
+            if only_val:
+                shared_rt[key] = only_val
+    return shared_rt
+
+
 def _has_head_resource(node: SchedulingNode, head_keys: Iterable[str]) -> bool:
     return any(node.total_resources.get(hk, 0) > 0 for hk in head_keys)
 
@@ -102,6 +138,7 @@ class _ReplicaBucket:
     members: List[SchedulingNode] = field(default_factory=list)
     lids: Set[str] = field(default_factory=set)
     provider_rid: Optional[str] = None
+    shared_runtime_labels: Dict[str, str] = field(default_factory=dict)
     is_draining: bool = False
 
     def mark_draining(self) -> None:
@@ -178,19 +215,23 @@ def assign_planned_slots(
             node.strip_resources(rc.head_resources)
 
 
-def _suppressed_keys(
+def compute_suppressed_runtime_keys(
+    cfg: NodeTypeConfig,
     full_running: List[SchedulingNode],
-    dom_key: Optional[str],
-    wid_key: Optional[str],
 ) -> Set[str]:
-    """Return keys from `(dom_key, wid_key)` that no node in `full_running` sets."""
+    """Return expected runtime label keys that no node in `full_running` sets."""
     if not full_running:
         return set()
-    return {
+    rc = cfg.replica_config
+    expected = {
         k
-        for k in (dom_key, wid_key)
-        if k and not any(m.labels.get(k) for m in full_running)
+        for k in (
+            *cfg.runtime_label_keys,
+            *((rc.domain_label_key, rc.worker_index_label_key) if rc else ()),
+        )
+        if k and not cfg.labels.get(k)
     }
+    return {k for k in expected if not any(m.labels.get(k) for m in full_running)}
 
 
 def group_replicas(
@@ -206,11 +247,10 @@ def group_replicas(
     assert rc is not None
     size = rc.workers_per_replica
     dom_key = rc.domain_label_key
-    wid_key = rc.worker_index_label_key
 
     if size == 1:
-        suppressed = _suppressed_keys(
-            [n for n in type_nodes if n.is_running], dom_key, wid_key
+        suppressed = compute_suppressed_runtime_keys(
+            cfg, [n for n in type_nodes if n.is_running]
         )
         for node in type_nodes:
             if not _is_running_or_stopping(node):
@@ -286,6 +326,9 @@ def group_replicas(
         for node in prov_running:
             node.replica_id = bucket.rid
             bucket.members.append(node)
+        bucket.shared_runtime_labels = _compute_shared_runtime_labels(
+            cfg, [m for m in bucket.members if m.is_running]
+        )
         if prov_id in draining_prov_reps:
             bucket.mark_draining()
         if prov_pending:
@@ -314,7 +357,7 @@ def group_replicas(
     unlabeled_running = [m for m in running_unlabeled if m.is_running]
     if count_replica_slots(unlabeled_running) >= size:
         full_running.extend(unlabeled_running)
-    suppressed = _suppressed_keys(full_running, dom_key, wid_key)
+    suppressed = compute_suppressed_runtime_keys(cfg, full_running)
 
     def _assign_to_bucket(bucket: _ReplicaBucket, nodes: List[SchedulingNode]) -> None:
         assign_planned_slots(
@@ -325,6 +368,11 @@ def group_replicas(
             domain_val=bucket.domain,
             suppressed_runtime_keys=suppressed,
         )
+        if bucket.shared_runtime_labels:
+            for node in nodes:
+                for key, val in bucket.shared_runtime_labels.items():
+                    if not node.labels.get(key):
+                        node.labels[key] = val
         if bucket.is_draining:
             for node in nodes:
                 node.is_draining_replica = True
@@ -389,6 +437,7 @@ def build_termination_units(
     replica_sizes: Dict[NodeType, int],
     *,
     sort_key: Callable[[SchedulingNode], Tuple],
+    pinned_domains: Optional[Dict[str, Set[str]]] = None,
 ) -> List[List[SchedulingNode]]:
     """Order worker nodes into termination units, keeping multi-worker replicas
     whole so replica-atomic providers do not drop active sibling hosts."""
@@ -419,24 +468,29 @@ def build_termination_units(
         size = replica_sizes.get(nt, 1)
         unit_slots = count_replica_slots(unit, replica_sizes)
         worst = max(base[id(m)] for m in unit)
-        # Tiers: 0 = locally cancelable, 1 = leaving (units with live siblings first),
-        # 2 = booting or REQUESTED, 3 = running Ray. In tiers 2 and 3, incomplete
-        # units that are not all REQUESTED evict before complete ones.
+        is_pinned = _is_replica_pinned(unit, pinned_domains)
+        # Tiers: 0 = locally cancelable, 1 = leaving (units with live siblings
+        # first, unpinned before pinned), 2 = unpinned booting or REQUESTED,
+        # 3 = running Ray or pinned booting (incomplete before complete,
+        # non-busy before busy, unpinned before pinned).
         if all(m.is_locally_cancelable for m in unit):
-            tier_key = (0, False, worst)
+            tier_key = (0, is_pinned, worst)
         elif any(m.is_leaving for m in unit):
             has_live_drain = any(
                 m.im_instance_status
                 not in (Instance.RAY_STOP_REQUESTED, Instance.REQUESTED)
+                and not m.is_locally_cancelable
                 for m in unit
             )
-            tier_key = (1, not has_live_drain, worst)
+            tier_key = (1, not has_live_drain, is_pinned, worst)
+        elif not worst[0] and not is_pinned:
+            tier_key = (2, worst)
         else:
-            tier = 3 if any(m.ray_node_id for m in unit) else 2
+            is_busy = worst[0] and worst[2] > 0
             is_incomplete = unit_slots < size and not all(
                 m.im_instance_status == Instance.REQUESTED for m in unit
             )
-            tier_key = (tier, not is_incomplete, worst)
+            tier_key = (3, not is_incomplete, is_busy, is_pinned, worst)
         if nt in replica_sizes:
             rank_by_slot: Dict[object, int] = {}
             for m in unit:
@@ -457,6 +511,8 @@ def build_termination_units(
 def build_idle_units(
     by_rid: Dict[str, List[SchedulingNode]],
     expired_ids: Set[int],
+    *,
+    protected_node_ids: Optional[Set[int]] = None,
 ) -> List[List[SchedulingNode]]:
     """Return idle termination units for one multi-worker node type."""
     units: List[List[SchedulingNode]] = []
@@ -476,5 +532,8 @@ def build_idle_units(
             ):
                 units.append(draining_live)
         elif all(id(m) in expired_ids for m in r_nodes):
-            units.append(r_nodes)
+            if not protected_node_ids or not any(
+                id(m) in protected_node_ids for m in r_nodes
+            ):
+                units.append(r_nodes)
     return units

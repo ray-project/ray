@@ -393,6 +393,14 @@
 							   }
 						   }
                        },
+                       "runtime_label_keys": {
+                           "type": "array",
+                           "description": "Node label keys whose values are injected at runtime by the host or accelerator environment rather than configured statically in `labels`.",
+                           "items": {
+                               "type": "string",
+                               "pattern": "\\S"
+                           }
+                       },
                        "replica_config": {
                            "type": "object",
                            "description": "Worker replica sizing, locality domain, and runtime label/resource metadata.",
