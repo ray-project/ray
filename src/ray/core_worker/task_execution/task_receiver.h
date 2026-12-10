@@ -49,6 +49,7 @@ class TaskReceiver {
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>>
           *dynamic_return_objects,
       std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+      std::shared_ptr<RayObject> *streaming_generator_completion_error,
       RepeatedObjectRefCount *borrower_refs,
       bool *is_retryable_error,
       std::string *actor_repr_name,
