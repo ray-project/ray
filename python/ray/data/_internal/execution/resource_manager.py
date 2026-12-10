@@ -96,6 +96,7 @@ class ResourceManager:
         get_total_resources: Callable[[], ExecutionResources],
         data_context: DataContext,
         block_ref_counter: BlockRefCounter,
+        has_external_consumer: bool = True,
     ):
         self._topology = topology
         self._options = options
@@ -121,7 +122,13 @@ class ResourceManager:
         # - ds.iter_batches -> one iterator
         # - streaming_split -> multiple iterators
         self._external_consumer_bytes: int = 0
-        self._has_external_consumer: bool = False
+        # Whether an external consumer (an iterator or `streaming_split`) pulls
+        # the output. False only when the executor's caller drains every output
+        # bundle itself (`Dataset._execute`: materialize, write_datasink).
+        # Fixed at construction: the caller of the API already knows whether
+        # anything outside the executor reads the output, so this holds from the
+        # first scheduling step rather than from the first reported prefetch.
+        self._has_external_consumer: bool = has_external_consumer
 
         # Executor sink (DAG root: unique op with no output_dependencies).
         # Iterator/streaming_split prefetch bytes are charged on this
@@ -146,16 +153,29 @@ class ResourceManager:
 
     @property
     def has_external_consumer(self) -> bool:
-        """Return whether there is any external consumer."""
+        """Return whether there is any external consumer.
+
+        Decided at construction time and never changed afterwards; see
+        ``set_external_consumer_bytes()``.
+        """
         return self._has_external_consumer
 
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
-        """Set the bytes buffered by external consumers."""
+        """Report the bytes currently buffered by external consumers.
+
+        Only the byte count is dynamic here: whether an external consumer
+        exists at all is fixed by the constructor argument, so an execution
+        declared as consumer-less can never register one halfway through.
+        """
         assert (
             num_bytes >= 0
         ), f"external consumer bytes must be non-negative, got {num_bytes}"
+        assert self._has_external_consumer, (
+            "external consumer bytes reported for an execution declared to have "
+            "no external consumer; fix the `has_external_consumer` argument at "
+            "the executor's construction site"
+        )
         self._external_consumer_bytes = num_bytes
-        self._has_external_consumer = True
 
     def get_external_consumer_bytes(self) -> int:
         """Get the bytes buffered by external consumers."""

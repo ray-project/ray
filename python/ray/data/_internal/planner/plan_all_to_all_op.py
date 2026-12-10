@@ -205,8 +205,8 @@ def plan_disk_sort_shuffle_map(
         input_op: Upstream physical operator.
         data_context: Runtime configuration.
         num_partitions: Total number of output partitions.
-        sort_key: Sort columns and directions; validated against the first
-            input's schema before any task runs.
+        sort_key: Sort columns and directions; each task validates it against
+            the schema of the rows it sorts.
         estimated_num_input_blocks: Sizes each task's key sample so the
             dataset contributes about ``SORT_SAMPLE_POINTS_PER_PARTITION``
             samples per partition, as the object-store sort samples.
@@ -238,7 +238,11 @@ def plan_disk_sort_shuffle_map(
         ),
         map_cpus=map_cpus,
         name=name,
-        on_start=sort_key.validate_schema,
+        # No up-front ``on_start`` schema check: upstream maps and reads fuse
+        # into this writer, so the op's first input (e.g. a DataSource V2 file
+        # manifest, or rows before a rename) isn't the schema being sorted.
+        # ``DiskSortRunWriteFn`` validates the key against the rows instead.
+        on_start=None,
     )
 
 
