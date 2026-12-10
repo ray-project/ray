@@ -491,6 +491,7 @@ certifi==2026.10.19 \
     # via
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
     #   clickhouse-connect
+    #   databricks-sdk
     #   httpcore
     #   httpx
     #   requests
@@ -1238,9 +1239,9 @@ dask==2026.3.0 \
     # via
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
     #   distributed
-databricks-sdk==0.143.0 \
-    --hash=sha256:7742d3e80fdabbc17ec1c718e1bbf600ac4f660e0063b5d43d32ca3387e74f15 \
-    --hash=sha256:77e092c6e0e3c2aec5de2df8ac16ee69c6a9f5fa7e32594f6ef66808396a5ee8
+databricks-sdk==0.173.0 \
+    --hash=sha256:22f44a7c1e8f7e4a36836140540a38732be8372c3e227302ddd16941428b9e13 \
+    --hash=sha256:4a0c29ea050c429e0f013868df7ed87da5e2433d58c81d84639c4b7f160a06a6
     # via -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
 datasets==4.8.5 ; python_full_version < '3.14' \
     --hash=sha256:0f0c1c3d56ffff2c93b2f4c63c95bac94f3d7e8621aea2a2a576275233bba772 \
@@ -1975,13 +1976,13 @@ grpcio==1.85.0 \
     #   grpcio-status
     #   tensorboard
     #   tensorflow
-grpcio-reflection==1.75.0 \
-    --hash=sha256:60bb9865f5411ad589420eadcdd7e0c338c0aabedf5d4cd07363d5bf7da9c972 \
-    --hash=sha256:cef02b79eea9a1a5e379e13e503a5eaa32a4bc1ad2f1c24d3a6e28a95db5569f
+grpcio-reflection==1.85.0 \
+    --hash=sha256:1e8cee7917c62bc2f0ee2c41774869598ba9e1bdb947530ac4275f414feff568 \
+    --hash=sha256:b50383d750c2bbddb9c2b163b41de2219550e4393e1f1e0fb0080b8e1284fdd2
     # via -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
-grpcio-status==1.75.0 \
-    --hash=sha256:69d5b91be1b8b926f086c1c483519a968c14640773a0ccdd6c04282515dbedf7 \
-    --hash=sha256:de62557ef97b7e19c3ce6da19793a12c5f6c1fbbb918d233d9671aba9d9e1d78
+grpcio-status==1.85.0 \
+    --hash=sha256:b7b99c00a7a908e685094f67c241ea4e9126e22a8cb8505b15702726239df2af \
+    --hash=sha256:f77368f05d20a0c2d5ac26aff71e688b5888256953add52b2d334a67ecd931ce
     # via
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
     #   google-api-core
@@ -2468,7 +2469,7 @@ lz4==4.4.5 ; python_full_version < '3.15' \
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
     #   clickhouse-connect
     #   mcap
-markdown==3.10.2 \
+markdown==3.10.2 ; python_full_version < '3.14' \
     --hash=sha256:994d51325d25ad8aa7ce4ebaec003febcce822c3f8c911e3b17c52f7f589f950 \
     --hash=sha256:e91464b71ae3ee7afd3017d9f358ef0baf158fd9a298db92f1d4761133824c36
     # via
@@ -3817,17 +3818,15 @@ proto-plus==1.27.2 \
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
     #   google-api-core
     #   google-cloud-bigquery-storage
-protobuf==6.33.6 \
-    --hash=sha256:0cd27b587afca21b7cfa59a74dcbd48a50f0a6400cfb59391340ad729d91d326 \
-    --hash=sha256:77179e006c476e69bf8e8ce866640091ec42e1beb80b213c3900006ecfba6901 \
-    --hash=sha256:7d29d9b65f8afef196f8334e80d6bc1d5d4adedb449971fefd3723824e6e77d3 \
-    --hash=sha256:9720e6961b251bde64edfdab7d500725a2af5280f3f4c87e57c0208376aa8c3a \
-    --hash=sha256:a6768d25248312c297558af96a9f9c929e8c4cee0659cb07e780731095f38135 \
-    --hash=sha256:bd56799fb262994b2c2faa1799693c95cc2e22c62f56fb43af311cae45d26f0e \
-    --hash=sha256:c96c37eec15086b79762ed265d59ab204dabc53056e3443e702d2681f4b39ce3 \
-    --hash=sha256:e2afbae9b8e1825e3529f88d514754e094278bb95eadc0e199751cdd9a2e82a2 \
-    --hash=sha256:e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593 \
-    --hash=sha256:f443a394af5ed23672bc6c486be138628fbe5c651ccbc536873d7da23d1868cf
+protobuf==7.36.2 \
+    --hash=sha256:497d0463ff3316681da6c0b9e8d06cb465d61abce00b613ab42226175644d1bb \
+    --hash=sha256:89f23aa53c24553a2416fd4fd1ec06f74fa42b14b546d8883128813f775bbfd2 \
+    --hash=sha256:912c1221170e16c08d1f086762f563dd61ff83c18b5fa6652952dfaded66f728 \
+    --hash=sha256:a300819d441e078a5608c0d3c709796bb548136058fda017ae51d425b44fd353 \
+    --hash=sha256:bdb3a345d48db958e6ce1f18e508beb0cc981d64f24088427549c866cd039f1e \
+    --hash=sha256:cbc70b17ee27e28894c7fee8bb04be1abead49e936bc70eb60052531eee2079e \
+    --hash=sha256:e11e1f0180583a2af89db6a2ecd9e8dc40aa6d2988ca175bfd0e6d12ea72d74e \
+    --hash=sha256:f4fee11ec330d238b34a05c9b675f693c20415d1c5bd7d5320cc2f8a798eb9cf
     # via
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
     #   databricks-sdk
@@ -5264,12 +5263,12 @@ tenacity==9.1.4 ; python_full_version < '3.14' \
     # via
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
     #   pyiceberg
-tensorboard==2.20.0 \
+tensorboard==2.20.0 ; python_full_version < '3.14' \
     --hash=sha256:9dc9f978cb84c0723acf9a345d96c184f0293d18f166bb8d59ee098e6cfaaba6
     # via
     #   -r python/deplocks/ci/relaxed_data-ci_depset_py3.12.lock
     #   tensorflow
-tensorboard-data-server==0.7.2 \
+tensorboard-data-server==0.7.2 ; python_full_version < '3.14' \
     --hash=sha256:7e0610d205889588983836ec05dc098e80f97b7e7bbff7e994ebb78f578d0ddb \
     --hash=sha256:9fe5d24221b29625dbc7328b0436ca7fc1c23de4acf4d272f1180856e32f9f60 \
     --hash=sha256:ef687163c24185ae9754ed5650eb5bc4d84ff257aabdc33f0cc6f74d8ba54530

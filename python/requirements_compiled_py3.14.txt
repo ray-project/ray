@@ -112,6 +112,8 @@ asgiref==3.9.2
     # via
     #   -r python/requirements/test-requirements.txt
     #   opentelemetry-instrumentation-asgi
+asn1crypto==1.5.1
+    # via snowflake-connector-python
 asttokens==3.0.1
     # via stack-data
 async-exit-stack==1.0.1
@@ -233,6 +235,7 @@ boto3==1.29.7
     #   aws-sam-translator
     #   moto
     #   smart-open
+    #   snowflake-connector-python
 botocore==1.32.7
     # via
     #   -r python/requirements/cloud-requirements.txt
@@ -241,6 +244,7 @@ botocore==1.32.7
     #   boto3
     #   moto
     #   s3transfer
+    #   snowflake-connector-python
 botorch==0.16.1
     # via ax-platform
 braceexpand==0.1.7
@@ -264,12 +268,14 @@ certifi==2026.10.19
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/security-requirements.txt
     #   clickhouse-connect
+    #   databricks-sdk
     #   httpcore
     #   httpx
     #   kubernetes
     #   msrest
     #   requests
     #   sentry-sdk
+    #   snowflake-connector-python
 cffi==2.0.0
     # via
     #   -r python/requirements/test-requirements.txt
@@ -284,7 +290,9 @@ cfgv==3.5.0
 cfn-lint==1.47.1
     # via moto
 charset-normalizer==3.4.7
-    # via requests
+    # via
+    #   requests
+    #   snowflake-connector-python
 clang-format==12.0.1
     # via -r python/requirements/lint-requirements.txt
 click==8.5.0
@@ -401,7 +409,7 @@ dask==2026.3.0
     # via
     #   -r python/requirements/ml/data-requirements.txt
     #   distributed
-databricks-sdk==0.103.0
+databricks-sdk==0.173.0
     # via
     #   -r python/requirements/ml/data-test-requirements.txt
     #   mlflow-skinny
@@ -515,6 +523,7 @@ filelock==4.2.12
     #   huggingface-hub
     #   python-discovery
     #   ray
+    #   snowflake-connector-python
     #   torch
     #   virtualenv
 flask==2.1.3
@@ -681,15 +690,15 @@ grpcio==1.85.0
     #   grpcio-tools
     #   opentelemetry-exporter-otlp-proto-grpc
     #   tensorboard
-grpcio-reflection==1.76.0
+grpcio-reflection==1.85.0
     # via
     #   -r python/requirements/test-requirements.txt
     #   -r python/requirements.txt
-grpcio-status==1.76.0
+grpcio-status==1.85.0
     # via
     #   -r python/requirements/test-requirements.txt
     #   google-api-core
-grpcio-tools==1.76.0
+grpcio-tools==1.85.0
     # via
     #   -r python/requirements/cloud-requirements.txt
     #   -r python/requirements/test-requirements.txt
@@ -777,6 +786,7 @@ idna==3.15
     #   httpx
     #   jsonschema
     #   requests
+    #   snowflake-connector-python
     #   trustme
     #   yarl
 imageio==2.34.2
@@ -1405,6 +1415,7 @@ packaging==26.3
     #   ray
     #   semgrep
     #   skops
+    #   snowflake-connector-python
     #   statsmodels
     #   taskiq
     #   tensorboard
@@ -1478,6 +1489,7 @@ platformdirs==4.9.6
     #   black
     #   jupyter-core
     #   moocore
+    #   snowflake-connector-python
     #   textual
     #   virtualenv
     #   wandb
@@ -1520,7 +1532,7 @@ proto-plus==1.27.2
     # via
     #   google-api-core
     #   google-cloud-bigquery-storage
-protobuf==6.33.6
+protobuf==7.36.2
     # via
     #   -r python/requirements/test-requirements.txt
     #   -r python/requirements.txt
@@ -1538,7 +1550,6 @@ protobuf==6.33.6
     #   opentelemetry-proto
     #   proto-plus
     #   ray
-    #   snowflake-connector-python
     #   tensorboard
     #   tensorboardx
     #   tensorflow-datasets
@@ -1644,6 +1655,7 @@ pyjwt==2.12.1
     #   adal
     #   azure-cli-core
     #   msal
+    #   snowflake-connector-python
 pylance==4.0.0
     # via -r python/requirements/ml/data-test-requirements.txt
 pymongo==4.18.2
@@ -1664,6 +1676,7 @@ pyopenssl==26.2.0
     #   azure-cli-core
     #   gcs-oauth2-boto-plugin
     #   gsutil
+    #   snowflake-connector-python
 pyparsing==3.3.2
     # via
     #   httplib2
@@ -1883,6 +1896,7 @@ requests==2.33.1
     #   segment-analytics-python
     #   semgrep
     #   smart-open
+    #   snowflake-connector-python
     #   tensorflow-datasets
     #   torch-geometric
     #   wandb
@@ -2032,12 +2046,13 @@ smart-open==6.2.0
     #   -r python/requirements.txt
 smmap==5.0.3
     # via gitdb
-snowflake-connector-python==5.2.0
+snowflake-connector-python==4.8.1
     # via -r python/requirements/ml/data-test-requirements.txt
 sortedcontainers==2.4.0
     # via
     #   distributed
     #   hypothesis
+    #   snowflake-connector-python
 soundfile==0.13.1
     # via -r python/requirements/ml/data-test-requirements.txt
 soupsieve==2.8.3
@@ -2099,9 +2114,7 @@ tenacity==9.1.4
     #   -r python/requirements/ml/train-test-requirements.txt
     #   pyiceberg
 tensorboard==2.20.0
-    # via
-    #   -r python/requirements/ml/dl-cpu-requirements.txt
-    #   -r python/requirements/test-requirements.txt
+    # via -r python/requirements/test-requirements.txt
 tensorboard-data-server==0.7.2
     # via
     #   -r python/requirements/test-requirements.txt
@@ -2320,6 +2333,7 @@ typing-extensions==4.16.0
     #   pyright
     #   pytorch-lightning
     #   semgrep
+    #   snowflake-connector-python
     #   sqlalchemy
     #   testcontainers
     #   textual
@@ -2356,6 +2370,7 @@ urllib3==1.26.20
     #   botocore
     #   clickhouse-connect
     #   comet-ml
+    #   databricks-sdk
     #   distributed
     #   docker
     #   dulwich

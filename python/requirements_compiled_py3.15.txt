@@ -605,7 +605,7 @@ grpcio-reflection==1.81.1
     # via
     #   -r python/requirements/test-requirements.txt
     #   -r python/requirements.txt
-grpcio-status==1.84.0
+grpcio-status==1.85.0
     # via
     #   -r python/requirements/test-requirements.txt
     #   google-api-core
@@ -1842,9 +1842,7 @@ tblib==3.2.2
 tenacity==9.1.4
     # via -r python/requirements/ml/train-test-requirements.txt
 tensorboard==2.20.0
-    # via
-    #   -r python/requirements/ml/dl-cpu-requirements.txt
-    #   -r python/requirements/test-requirements.txt
+    # via -r python/requirements/test-requirements.txt
 tensorboard-data-server==0.7.2
     # via
     #   -r python/requirements/test-requirements.txt
