@@ -1,5 +1,6 @@
 import itertools
 import re
+import sys
 import types
 from typing import Iterable
 
@@ -288,6 +289,59 @@ def test_hash_partition_dictionary_encoding_consistent():
             num_partitions,
         ),
     )
+
+
+@pytest.mark.parametrize("use_polars", [True, False], ids=["polars", "pandas"])
+@pytest.mark.parametrize(
+    "int_type,float_type",
+    [
+        (pa.int64(), pa.float64()),
+        (pa.int32(), pa.float32()),
+        (pa.uint8(), pa.float16()),
+    ],
+)
+def test_hash_partition_int_and_float_keys_consistent(
+    monkeypatch, use_polars, int_type, float_type
+):
+    # Equal keys must partition identically whether a block holds them as
+    # integers or as floats (e.g. two CSV files of one dataset, one inferred as
+    # int64 and one as double), on both hash implementations.
+    if use_polars:
+        pytest.importorskip("polars")
+    else:
+        monkeypatch.setitem(sys.modules, "polars", None)
+    num_partitions = 16
+    values = list(range(100))
+
+    ints = pa.array(values, type=int_type)
+    floats = pa.array([float(v) for v in values], type=float_type)
+    assert np.array_equal(
+        _hash_partition_vectorized(pa.table({"k": ints}), num_partitions),
+        _hash_partition_vectorized(pa.table({"k": floats}), num_partitions),
+    )
+
+    # Inside a struct key.
+    assert np.array_equal(
+        _hash_partition_vectorized(
+            pa.table({"k": pa.StructArray.from_arrays([ints], names=["s"])}),
+            num_partitions,
+        ),
+        _hash_partition_vectorized(
+            pa.table({"k": pa.StructArray.from_arrays([floats], names=["s"])}),
+            num_partitions,
+        ),
+    )
+
+
+def test_hash_partition_int_keys_not_representable_as_float64():
+    # Integers above 2**53 round when cast to float64 for hashing; that must
+    # not raise, and equal keys must still co-locate.
+    big = 2**53 + 1
+    t = pa.table({"k": pa.array([big, 1, big], type=pa.int64())})
+    parts = hash_partition(t, hash_cols=["k"], num_partitions=8)
+    assert [
+        p["k"].to_pylist() for p in parts.values() if big in p["k"].to_pylist()
+    ] == [[big, big]]
 
 
 def test_hash_partitioning_union_key():

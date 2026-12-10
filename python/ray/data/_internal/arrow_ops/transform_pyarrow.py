@@ -109,32 +109,44 @@ def _has_unhashable_polars_types(schema: "pyarrow.Schema") -> bool:
     return False
 
 
-def _dictionary_decoded_type(dtype: "pyarrow.DataType") -> "pyarrow.DataType":
-    """Return ``dtype`` with every dictionary type replaced by its value type.
+def _hash_key_type(dtype: "pyarrow.DataType") -> "pyarrow.DataType":
+    """Return the type a key of type ``dtype`` is cast to before hashing.
 
-    Recurses into structs, lists, and maps: a dictionary nested inside a
-    composite key must be decoded too, or it hashes as Categorical while a
-    plain-encoded block of the same values hashes as String.
+    Blocks of one dataset can disagree on a key column's type while holding
+    equal values, and both hash implementations hash by type, so equal keys
+    would land in different partitions. Normalize the types that differ this
+    way:
+
+    * Dictionary types are replaced by their value type: Polars hashes
+      Categorical differently from String.
+    * Integer and floating-point types become float64: ``1`` and ``1.0``
+      hash differently (e.g. a CSV file whose column was inferred as double
+      next to one inferred as int64). Equal values stay equal in float64, and
+      distinct integers that round to the same float64 only share a
+      partition.
+
+    Recurses into structs, lists, and maps, so the same holds inside a
+    composite key.
     """
     if pyarrow.types.is_dictionary(dtype):
-        return _dictionary_decoded_type(dtype.value_type)
+        return _hash_key_type(dtype.value_type)
+    if pyarrow.types.is_integer(dtype) or pyarrow.types.is_floating(dtype):
+        return pyarrow.float64()
     if pyarrow.types.is_struct(dtype):
         return pyarrow.struct(
-            [field.with_type(_dictionary_decoded_type(field.type)) for field in dtype]
+            [field.with_type(_hash_key_type(field.type)) for field in dtype]
         )
     if pyarrow.types.is_map(dtype):
         return pyarrow.map_(
-            _dictionary_decoded_type(dtype.key_type),
-            _dictionary_decoded_type(dtype.item_type),
+            _hash_key_type(dtype.key_type),
+            _hash_key_type(dtype.item_type),
         )
     if pyarrow.types.is_list(dtype):
-        return pyarrow.list_(_dictionary_decoded_type(dtype.value_type))
+        return pyarrow.list_(_hash_key_type(dtype.value_type))
     if pyarrow.types.is_large_list(dtype):
-        return pyarrow.large_list(_dictionary_decoded_type(dtype.value_type))
+        return pyarrow.large_list(_hash_key_type(dtype.value_type))
     if pyarrow.types.is_fixed_size_list(dtype):
-        return pyarrow.list_(
-            _dictionary_decoded_type(dtype.value_type), dtype.list_size
-        )
+        return pyarrow.list_(_hash_key_type(dtype.value_type), dtype.list_size)
     return dtype
 
 
@@ -153,6 +165,17 @@ def _hash_partition_vectorized(
     Returns:
         np.ndarray: Array of hashed values for each row.
     """
+    # Cast keys to the type they hash as (see `_hash_key_type`), so that equal
+    # keys partition the same in every block whatever its column types. Done
+    # before picking the implementation so that the fallback gets it too.
+    hash_schema = pyarrow.schema(
+        [f.with_type(_hash_key_type(f.type)) for f in projected_table.schema]
+    )
+    if hash_schema != projected_table.schema:
+        # Unsafe so that integers float64 can't represent exactly are rounded
+        # instead of raising.
+        projected_table = projected_table.cast(hash_schema, safe=False)
+
     try:
         import polars as pl
         from polars.exceptions import PolarsError
@@ -161,16 +184,6 @@ def _hash_partition_vectorized(
 
     if _has_unhashable_polars_types(projected_table.schema):
         return _hash_partition(projected_table, num_partitions=num_partitions)
-
-    # Polars hashes dictionary (Categorical) values differently from the same
-    # values plainly encoded, so a dict-encoded block would partition a key
-    # differently from a plain-encoded block of the same dataset. Decode to
-    # the value type (at any nesting depth) before hashing.
-    decoded_schema = pyarrow.schema(
-        [f.with_type(_dictionary_decoded_type(f.type)) for f in projected_table.schema]
-    )
-    if decoded_schema != projected_table.schema:
-        projected_table = projected_table.cast(decoded_schema)
 
     try:
         df: "pl.DataFrame" = pl.from_arrow(projected_table, rechunk=False)
