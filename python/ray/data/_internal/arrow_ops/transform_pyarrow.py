@@ -109,45 +109,62 @@ def _has_unhashable_polars_types(schema: "pyarrow.Schema") -> bool:
     return False
 
 
-def _hash_key_type(dtype: "pyarrow.DataType") -> "pyarrow.DataType":
-    """Return the type a key of type ``dtype`` is cast to before hashing.
+def _dictionary_decoded_type(dtype: "pyarrow.DataType") -> "pyarrow.DataType":
+    """Return ``dtype`` with every dictionary type replaced by its value type.
 
-    Blocks of one dataset can disagree on a key column's type while holding
-    equal values, and both hash implementations hash by type, so equal keys
-    would land in different partitions. Normalize the types that differ this
-    way:
-
-    * Dictionary types are replaced by their value type: Polars hashes
-      Categorical differently from String.
-    * Integer and floating-point types become float64: ``1`` and ``1.0``
-      hash differently (e.g. a CSV file whose column was inferred as double
-      next to one inferred as int64). Equal values stay equal in float64, and
-      distinct integers that round to the same float64 only share a
-      partition.
-
-    Recurses into structs, lists, and maps, so the same holds inside a
-    composite key.
+    Recurses into structs, lists, and maps: a dictionary nested inside a
+    composite key must be decoded too, or it hashes as Categorical while a
+    plain-encoded block of the same values hashes as String.
     """
     if pyarrow.types.is_dictionary(dtype):
-        return _hash_key_type(dtype.value_type)
-    if pyarrow.types.is_integer(dtype) or pyarrow.types.is_floating(dtype):
-        return pyarrow.float64()
+        return _dictionary_decoded_type(dtype.value_type)
     if pyarrow.types.is_struct(dtype):
         return pyarrow.struct(
-            [field.with_type(_hash_key_type(field.type)) for field in dtype]
+            [field.with_type(_dictionary_decoded_type(field.type)) for field in dtype]
         )
     if pyarrow.types.is_map(dtype):
         return pyarrow.map_(
-            _hash_key_type(dtype.key_type),
-            _hash_key_type(dtype.item_type),
+            _dictionary_decoded_type(dtype.key_type),
+            _dictionary_decoded_type(dtype.item_type),
         )
     if pyarrow.types.is_list(dtype):
-        return pyarrow.list_(_hash_key_type(dtype.value_type))
+        return pyarrow.list_(_dictionary_decoded_type(dtype.value_type))
     if pyarrow.types.is_large_list(dtype):
-        return pyarrow.large_list(_hash_key_type(dtype.value_type))
+        return pyarrow.large_list(_dictionary_decoded_type(dtype.value_type))
     if pyarrow.types.is_fixed_size_list(dtype):
-        return pyarrow.list_(_hash_key_type(dtype.value_type), dtype.list_size)
+        return pyarrow.list_(
+            _dictionary_decoded_type(dtype.value_type), dtype.list_size
+        )
     return dtype
+
+
+def _numeric_hash_key(column: "pyarrow.ChunkedArray") -> "pyarrow.ChunkedArray":
+    """Return an int64 column to hash in place of a numeric key ``column``.
+
+    Blocks of one dataset can hold the same key as integers in one block and
+    floats in another (e.g. two CSV files, one inferred as double), and both
+    hash implementations hash by type, so ``1`` and ``1.0`` would land in
+    different partitions. Integers keep their value (uint64 above the int64
+    range wraps, which keeps them distinct), so integer keys partition as
+    before. Floats holding an integer in the int64 range become that integer;
+    other floats (``1.5``, NaN, inf) keep their bit pattern, which at worst
+    shares a partition with some integer.
+    """
+    import pyarrow.compute as pac
+
+    if pyarrow.types.is_integer(column.type):
+        return column.cast(pyarrow.int64(), safe=False)
+
+    values = column.cast(pyarrow.float64())
+    is_integral = pac.and_(
+        pac.equal(values, pac.floor(values)), pac.less(pac.abs(values), 2.0**63)
+    )
+    as_int = pac.cast(pac.if_else(is_integral, values, 0.0), pyarrow.int64())
+    bits = pyarrow.chunked_array(
+        [chunk.view(pyarrow.int64()) for chunk in values.chunks],
+        type=pyarrow.int64(),
+    )
+    return pac.if_else(is_integral, as_int, bits)
 
 
 def _hash_partition_vectorized(
@@ -165,16 +182,24 @@ def _hash_partition_vectorized(
     Returns:
         np.ndarray: Array of hashed values for each row.
     """
-    # Cast keys to the type they hash as (see `_hash_key_type`), so that equal
-    # keys partition the same in every block whatever its column types. Done
-    # before picking the implementation so that the fallback gets it too.
-    hash_schema = pyarrow.schema(
-        [f.with_type(_hash_key_type(f.type)) for f in projected_table.schema]
+    # Polars hashes dictionary (Categorical) values differently from the same
+    # values plainly encoded, so a dict-encoded block would partition a key
+    # differently from a plain-encoded block of the same dataset. Decode to
+    # the value type (at any nesting depth) before hashing. Likewise hash
+    # numeric keys as int64 (see `_numeric_hash_key`). Both run before picking
+    # the implementation so that the fallback gets them too.
+    decoded_schema = pyarrow.schema(
+        [f.with_type(_dictionary_decoded_type(f.type)) for f in projected_table.schema]
     )
-    if hash_schema != projected_table.schema:
-        # Unsafe so that integers float64 can't represent exactly are rounded
-        # instead of raising.
-        projected_table = projected_table.cast(hash_schema, safe=False)
+    if decoded_schema != projected_table.schema:
+        projected_table = projected_table.cast(decoded_schema)
+    for i, field in enumerate(projected_table.schema):
+        if pyarrow.types.is_integer(field.type) or pyarrow.types.is_floating(
+            field.type
+        ):
+            projected_table = projected_table.set_column(
+                i, field.name, _numeric_hash_key(projected_table.column(i))
+            )
 
     try:
         import polars as pl

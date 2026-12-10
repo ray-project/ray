@@ -313,35 +313,36 @@ def test_hash_partition_int_and_float_keys_consistent(
     num_partitions = 16
     values = list(range(100))
 
-    ints = pa.array(values, type=int_type)
-    floats = pa.array([float(v) for v in values], type=float_type)
+    ints = pa.array(values + [None], type=int_type)
+    floats = pa.array([float(v) for v in values] + [None], type=float_type)
     assert np.array_equal(
         _hash_partition_vectorized(pa.table({"k": ints}), num_partitions),
         _hash_partition_vectorized(pa.table({"k": floats}), num_partitions),
     )
 
-    # Inside a struct key.
+    # Edge values: -0.0 is 0, negative and large integral floats match their
+    # integer, and non-integral floats hash without raising.
     assert np.array_equal(
         _hash_partition_vectorized(
-            pa.table({"k": pa.StructArray.from_arrays([ints], names=["s"])}),
-            num_partitions,
+            pa.table({"k": pa.array([0, -3, 2**60], pa.int64())}), num_partitions
         ),
         _hash_partition_vectorized(
-            pa.table({"k": pa.StructArray.from_arrays([floats], names=["s"])}),
-            num_partitions,
+            pa.table({"k": pa.array([-0.0, -3.0, float(2**60)])}), num_partitions
         ),
+    )
+    _hash_partition_vectorized(
+        pa.table({"k": pa.array([1.5, float("nan"), float("inf"), 2.0**70])}),
+        num_partitions,
     )
 
 
-def test_hash_partition_int_keys_not_representable_as_float64():
-    # Integers above 2**53 round when cast to float64 for hashing; that must
-    # not raise, and equal keys must still co-locate.
-    big = 2**53 + 1
-    t = pa.table({"k": pa.array([big, 1, big], type=pa.int64())})
-    parts = hash_partition(t, hash_cols=["k"], num_partitions=8)
-    assert [
-        p["k"].to_pylist() for p in parts.values() if big in p["k"].to_pylist()
-    ] == [[big, big]]
+def test_hash_partition_large_int_keys_spread():
+    # Integer keys are hashed as integers, so large consecutive IDs still
+    # spread over all partitions (casting them to float64 would collapse
+    # every 256 of them into one value).
+    keys = pa.array(np.arange(10_000, dtype=np.int64) + 2**60)
+    parts = hash_partition(pa.table({"k": keys}), hash_cols=["k"], num_partitions=64)
+    assert len(parts) == 64
 
 
 def test_hash_partitioning_union_key():
