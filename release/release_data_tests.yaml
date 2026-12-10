@@ -1312,9 +1312,10 @@
 
 # Dataset-size-dependent knobs for the two image classification tests below
 # (update together when resizing the dataset):
-# - `--data-directory` in both entries and in
-#   `air_benchmark_gpu_batch_inference_parquet_smoke_test` (release/BUILD.bazel).
-# - The generator's `--num-files` / `--rows-per-file` defaults
+# - `--data-directory` in both entries. The
+#   `air_benchmark_gpu_batch_inference_parquet_smoke_test` (release/BUILD.bazel)
+#   reads a separate 2-file copy, 1G-image-data-synthetic-raw-parquet-v2.
+# - The generator's `--num-files` / `--labels-from`
 #   (nightly_tests/dataset/generate_image_classification_parquet.py).
 # - The smoke-test file name (`part-00000.parquet`) in gpu_batch_inference.py
 #   and image_classification_from_parquet/main.py.
@@ -1325,8 +1326,8 @@
 #   how many GPUs get work.
 # - Performance baselines reset whenever the dataset size changes.
 
-# ~335 MB (1,700 images) of image classification parquet data on up to
-# 10 GPUs: 10 g4dn.2xlarge.
+# 488,207 synthetic 256x256x3 images (~90 GiB of parquet, ~300 GB as float32
+# after preprocessing) on up to 10 GPUs: 10 g4dn.2xlarge.
 - name: "image_classification_fixed_size"
   python: "3.11"
   group: data-batch-inference
@@ -1341,10 +1342,9 @@
     timeout: 1800
     script: >
       python gpu_batch_inference.py
-      --data-directory 1G-image-data-synthetic-raw-parquet-v2 --data-format parquet
+      --data-directory 300G-image-data-synthetic-raw-parquet-v2 --data-format parquet
 
-# ~335 MB (1,700 images) of image classification parquet data on up to
-# 10 GPUs: 10 g4dn.2xlarge.
+# Same dataset and cluster as `image_classification_fixed_size`.
 # NOTE: This is almost identical to the `image_classification` test except it removes
 # non-default configurations and writes to cloud storage. After some period of time,
 # we should remove the legacy `image_classification` test and only keep this one.
@@ -1362,7 +1362,7 @@
     timeout: 1800
     script: >
       python image_classification_from_parquet/main.py
-      --data-directory 1G-image-data-synthetic-raw-parquet-v2 --data-format parquet
+      --data-directory 300G-image-data-synthetic-raw-parquet-v2 --data-format parquet
 
 - name: image_embedding_from_uris_{{case}}
   python: "3.11"
