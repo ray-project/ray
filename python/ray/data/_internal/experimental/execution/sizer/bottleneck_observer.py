@@ -169,7 +169,110 @@ def classify_edge_direction(
     return Arrow.TIE
 
 
-def get_edge_share_breakdown_or_default(
+def blocked_by_consumer_share(
+    *,
+    op: K,
+    shares: OpShares[K],
+    next_ops: Adjacency[K],
+    edge_shares: Optional[EdgeSharesByEdge[K]],
+) -> float:
+    """Share of ``op``'s slot time a consumer held it back."""
+    consumers = next_ops[op]
+    # 1. If no consumers, then just measure the raw OBP
+    if not consumers:
+        return shares[op].obp
+    # 2. Otherwise, get the more accurate producer_obp_consumer_full. Note
+    # that OBP = producer_obp_consumer_full + self-limited.
+    return max(
+        _get_edge_share_breakdown_or_default(
+            producer=op,
+            consumer=c,
+            shares=shares,
+            edge_shares=edge_shares,
+        ).producer_obp_consumer_full
+        for c in consumers
+    )
+
+
+def analyze(
+    *,
+    shares: OpShares[K],
+    prev_ops: Adjacency[K],
+    next_ops: Adjacency[K],
+    arrow_margin: float,
+    min_severity: float = 0.0,
+    edge_shares: Optional[EdgeSharesByEdge[K]] = None,
+) -> Snapshot[K]:
+    edges = _build_edges(
+        shares=shares, next_ops=next_ops, margin=arrow_margin, edge_shares=edge_shares
+    )
+    # Severity <= 0: no neighbour waits on the op more than it idles itself,
+    # so upscaling it would not speed anything up. Below ``min_severity``, too
+    # little waits on it to tell from noise.
+    bottlenecks = _find_bottlenecks(
+        shares=shares,
+        edges=edges,
+        # Held back by a consumer all the time, up to noise: waiting downstream.
+        max_blocked_share=1 - arrow_margin,
+        next_ops=next_ops,
+        edge_shares=edge_shares,
+    )
+    scored = (
+        (
+            op,
+            _severity(
+                op=op,
+                shares=shares,
+                prev_ops=prev_ops,
+                next_ops=next_ops,
+                edge_shares=edge_shares,
+            ),
+        )
+        for op in bottlenecks
+    )
+    ranked = sorted(
+        ((op, sev) for op, sev in scored if sev > 0 and sev >= min_severity),
+        key=lambda entry: entry[1],
+        reverse=True,
+    )
+    return Snapshot(
+        shares=dict(shares.items()),
+        edges=edges,
+        bottlenecks=tuple(ranked),
+        edge_shares=dict((edge_shares or {}).items()),
+    )
+
+
+def why_should_not_upscale_bottleneck(
+    *,
+    op: K,
+    snapshot: Snapshot[K],
+    next_ops: Adjacency[K],
+    margin: float,
+) -> Optional[str]:
+    """Why upscaling the named bottleneck ``op`` would not help this tick,
+    or None if it would: a more severe bottleneck upstream limits its input,
+    or a producer feeding it is held back by its own output budget while
+    ``op`` has idle slots. Either way new actors would wait for input."""
+    named = dict(snapshot.bottlenecks)
+    for other, sev in named.items():
+        if (
+            other is not op
+            and sev > named[op]
+            and _path_between(src=other, dst=op, next_ops=next_ops) is not None
+        ):
+            return "a more severe bottleneck is upstream"
+    for edge in snapshot.edges:
+        self_limited = edge.shares.producer_obp_consumer_idle
+        if edge.consumer is op and self_limited >= margin:
+            return f"input self-limited ({self_limited:.2f})"
+    return None
+
+
+# --- pure analysis: helpers ------------------------------------------------
+
+
+def _get_edge_share_breakdown_or_default(
     *,
     producer: K,
     consumer: K,
@@ -193,32 +296,7 @@ def get_edge_share_breakdown_or_default(
     )
 
 
-def blocked_by_consumer_share(
-    *,
-    op: K,
-    shares: OpShares[K],
-    next_ops: Adjacency[K],
-    edge_shares: Optional[EdgeSharesByEdge[K]],
-) -> float:
-    """Share of ``op``'s slot time a consumer held it back."""
-    consumers = next_ops[op]
-    # 1. If no consumers, then just measure the raw OBP
-    if not consumers:
-        return shares[op].obp
-    # 2. Otherwise, get the more accurate producer_obp_consumer_full. Note
-    # that OBP = producer_obp_consumer_full + self-limited.
-    return max(
-        get_edge_share_breakdown_or_default(
-            producer=op,
-            consumer=c,
-            shares=shares,
-            edge_shares=edge_shares,
-        ).producer_obp_consumer_full
-        for c in consumers
-    )
-
-
-def build_edges(
+def _build_edges(
     *,
     shares: OpShares[K],
     next_ops: Adjacency[K],
@@ -233,7 +311,7 @@ def build_edges(
         for consumer in consumers:
             if consumer not in shares:
                 continue
-            joint = get_edge_share_breakdown_or_default(
+            joint = _get_edge_share_breakdown_or_default(
                 producer=producer,
                 consumer=consumer,
                 shares=shares,
@@ -255,7 +333,7 @@ def build_edges(
     return tuple(edges)
 
 
-def find_bottlenecks(
+def _find_bottlenecks(
     *,
     shares: OpShares[K],
     edges: Sequence[Edge[K]],
@@ -302,7 +380,7 @@ def find_bottlenecks(
     ]
 
 
-def severity(
+def _severity(
     *,
     op: K,
     shares: OpShares[K],
@@ -314,7 +392,7 @@ def severity(
     held it back: blocked(producers -> op) + starved(consumers) -
     (blocked(op) + starved(op))."""
     waiting_on = sum(
-        get_edge_share_breakdown_or_default(
+        _get_edge_share_breakdown_or_default(
             producer=p, consumer=op, shares=shares, edge_shares=edge_shares
         ).producer_obp_consumer_full
         for p in prev_ops[op]
@@ -330,7 +408,7 @@ def severity(
     return waiting_on - own
 
 
-def path_between(*, src: K, dst: K, next_ops: Adjacency[K]) -> Optional[List[K]]:
+def _path_between(*, src: K, dst: K, next_ops: Adjacency[K]) -> Optional[List[K]]:
     """Ops strictly between ``src`` and a downstream ``dst``, or None if
     ``dst`` is not downstream of ``src``."""
     stack: List[Tuple[K, List[K]]] = [(src, [])]
@@ -343,81 +421,6 @@ def path_between(*, src: K, dst: K, next_ops: Adjacency[K]) -> Optional[List[K]]
             if nxt not in seen:
                 seen.add(nxt)
                 stack.append((nxt, between + [nxt]))
-    return None
-
-
-def analyze(
-    *,
-    shares: OpShares[K],
-    prev_ops: Adjacency[K],
-    next_ops: Adjacency[K],
-    arrow_margin: float,
-    min_severity: float = 0.0,
-    edge_shares: Optional[EdgeSharesByEdge[K]] = None,
-) -> Snapshot[K]:
-    edges = build_edges(
-        shares=shares, next_ops=next_ops, margin=arrow_margin, edge_shares=edge_shares
-    )
-    # Severity <= 0: no neighbour waits on the op more than it idles itself,
-    # so upscaling it would not speed anything up. Below ``min_severity``, too
-    # little waits on it to tell from noise.
-    bottlenecks = find_bottlenecks(
-        shares=shares,
-        edges=edges,
-        # Held back by a consumer all the time, up to noise: waiting downstream.
-        max_blocked_share=1 - arrow_margin,
-        next_ops=next_ops,
-        edge_shares=edge_shares,
-    )
-    scored = (
-        (
-            op,
-            severity(
-                op=op,
-                shares=shares,
-                prev_ops=prev_ops,
-                next_ops=next_ops,
-                edge_shares=edge_shares,
-            ),
-        )
-        for op in bottlenecks
-    )
-    ranked = sorted(
-        ((op, sev) for op, sev in scored if sev > 0 and sev >= min_severity),
-        key=lambda entry: entry[1],
-        reverse=True,
-    )
-    return Snapshot(
-        shares=dict(shares.items()),
-        edges=edges,
-        bottlenecks=tuple(ranked),
-        edge_shares=dict((edge_shares or {}).items()),
-    )
-
-
-def why_should_not_upscale_bottleneck(
-    *,
-    op: K,
-    snapshot: Snapshot[K],
-    next_ops: Adjacency[K],
-    margin: float,
-) -> Optional[str]:
-    """Why upscaling the named bottleneck ``op`` would not help this tick,
-    or None if it would: a more severe bottleneck upstream limits its input,
-    or a producer feeding it is held back by its own output budget while
-    ``op`` has idle slots. Either way new actors would wait for input."""
-    named = dict(snapshot.bottlenecks)
-    for other, sev in named.items():
-        if (
-            other is not op
-            and sev > named[op]
-            and path_between(src=other, dst=op, next_ops=next_ops) is not None
-        ):
-            return "a more severe bottleneck is upstream"
-    for edge in snapshot.edges:
-        self_limited = edge.shares.producer_obp_consumer_idle
-        if edge.consumer is op and self_limited >= margin:
-            return f"input self-limited ({self_limited:.2f})"
     return None
 
 

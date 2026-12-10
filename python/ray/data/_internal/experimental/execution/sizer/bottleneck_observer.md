@@ -146,7 +146,7 @@ Both are fractions of the producer's slot time. Their sum is the producer's
 output-backpressured fraction over the edge's own samples, close to but not
 always equal to `OpShareBreakdown.obp`: the edge window starts once the
 consumer is active, and its `slot_s` has no unstaffed credit. Without a full window of edge
-samples, `get_edge_share_breakdown_or_default` falls back to
+samples, `_get_edge_share_breakdown_or_default` falls back to
 `producer_obp_consumer_full = obp` (the producer's) and `producer_obp_consumer_idle = 0`.
 
 `classify_edge_direction` then points the edge's arrow:
