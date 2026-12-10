@@ -3,7 +3,7 @@
 set -ex
 
 export CI="true"
-export PYTHON="3.10"
+export PYTHON="3.11"
 export RAY_BUILD_ENV="macos-py${PYTHON}"
 export RAY_USE_RANDOM_PORTS="1"
 export RAY_DEFAULT_BUILD="1"
@@ -140,7 +140,7 @@ _prelude() {
 
   # Install locked dependencies to ensure consistent package versions
   # Strip hashes from lock file since pip can't verify hashes for VCS dependencies
-  sed 's/ \\$//; s/ --hash[^ ]*//g' python/deplocks/ci/macos_depset_py3.10.lock > /tmp/macos_depset_no_hashes.txt
+  sed 's/ \\$//; s/ --hash[^ ]*//g' python/deplocks/ci/macos_depset_py3.11.lock > /tmp/macos_depset_no_hashes.txt
   pip install -r /tmp/macos_depset_no_hashes.txt --no-deps
 
   ./ci/ci.sh build
