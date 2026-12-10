@@ -9,6 +9,7 @@ integration tests rather than under ``tests/unit/``.
 
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -1084,7 +1085,7 @@ def test_count_matches_rows(
 
 
 def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypatch):
-    """Fully matched runs come from footers; only unsettled runs are read."""
+    """Runs the footers settle, nulls included, are not read; only the rest are."""
     # f000..f003 hold ids 0..399, 100 per file in row groups of 50. The same
     # files sit in folders too: half=0 holds f000 and f001, half=1 the rest.
     flat = tmp_path / "flat"
@@ -1180,6 +1181,65 @@ def test_filtered_count_reads_only_partial_runs(tmp_path, restore_ctx, monkeypat
     assert [row for record in records for row in record] == [
         {"path": str(hive / "half=0" / "f000.parquet"), "unit_ids": [0]}
     ]
+
+    # Ids 0..99 in row groups of 50, with ids 0 and 50 null. PyArrow prunes no
+    # row group with a null unless its min equals its max.
+    nulls = tmp_path / "nulls"
+    nulls.mkdir()
+    ids = pa.array([None if i % 50 == 0 else i for i in range(100)], pa.int64())
+    pq.write_table(pa.table({"id": ids}), str(nulls / "f.parquet"), row_group_size=50)
+    trace_path.unlink()
+    with_nulls = ray.data.read_parquet(str(nulls))
+    assert with_nulls.filter(expr=col("id") >= 50).count() == 49
+    assert with_nulls.filter(expr=col("id").is_null()).count() == 2
+    assert not trace_path.exists()
+
+    # A normal read skips row group 0: none of its rows match.
+    assert len(with_nulls.filter(expr=col("id") >= 50).take_all()) == 49
+    records = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    assert [row for record in records for row in record] == [
+        {"path": str(nulls / "f.parquet"), "unit_ids": [1]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        col("x").is_in([5, None]),
+        col("x").not_in([5]),
+        ~(col("x") >= 60),
+        (col("x") >= 0) & col("s").is_not_null(),
+        col("f") >= 0,
+    ],
+    ids=["is_in_keeps_null", "not_in_keeps_null", "not", "two_null_columns", "nan"],
+)
+def test_footer_decisions_on_nulls_and_nan_match_the_filter(
+    tmp_path, restore_ctx, predicate
+):
+    """Row groups with nulls are pruned and counted from footers. Which rows a
+    null or NaN keeps depends on the predicate, so compare with the filter run
+    in memory."""
+    rows = range(100)
+    table = pa.table(
+        {
+            "x": pa.array(
+                [None if i % 10 == 3 or 40 <= i < 60 else i for i in rows], pa.int64()
+            ),
+            "s": [None if i % 7 == 0 else f"s{i:03d}" for i in rows],
+            "f": [
+                None if i % 9 == 0 else math.nan if i % 11 == 0 else float(i)
+                for i in rows
+            ],
+        }
+    )
+    pq.write_table(table, str(tmp_path / "data.parquet"), row_group_size=20)
+    restore_ctx.use_datasource_v2 = True
+
+    expected = ray.data.from_arrow(table).filter(expr=predicate)
+    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=predicate)
+
+    assert ds.count() == expected.count()
+    assert sorted(map(repr, ds.take_all())) == sorted(map(repr, expected.take_all()))
 
 
 def test_count_pushdown_honors_skip_paths(tmp_path, restore_ctx):
