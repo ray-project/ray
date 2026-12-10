@@ -8,6 +8,9 @@ myst:
 
 # Get started with distributed training using PyTorch
 
+```{include} /_includes/train/v1_deprecation.md
+```
+
 This tutorial shows you how to convert an existing PyTorch script to use Ray Train.
 
 Learn how to do the following:
@@ -22,9 +25,7 @@ Learn how to do the following:
 
 For reference, the final code looks similar to the following:
 
-```{testcode}
-:skipif: True
-
+```python
 from ray.train.torch import TorchTrainer
 from ray.train import ScalingConfig
 
@@ -124,7 +125,7 @@ trainer = ray.train.torch.TorchTrainer(
 result = trainer.fit()
 
 # [6] Load the trained model.
-with result.checkpoint.as_directory() as checkpoint_dir:
+with result.latest_checkpoint.as_directory() as checkpoint_dir:
     model_state_dict = torch.load(os.path.join(checkpoint_dir, "model.pt"))
     model = resnet18(num_classes=10)
     model.conv1 = torch.nn.Conv2d(
@@ -137,9 +138,7 @@ with result.checkpoint.as_directory() as checkpoint_dir:
 :::{tab-item} PyTorch
 <!-- This snippet isn't tested because it doesn't use any Ray code. -->
 
-```{testcode}
-:skipif: True
-
+```python
 import os
 import tempfile
 
@@ -255,9 +254,7 @@ You don't need this step if you pass a Ray Data dataset to your trainer. See {re
 :::{tip}
 The `batch_size` that `DataLoader` takes is the batch size for each worker. To convert between the worker batch size and the global batch size, use the following equation:
 
-```{testcode}
-:skipif: True
-
+```python
 global_batch_size = worker_batch_size * ray.train.get_context().get_world_size()
 ```
 :::

@@ -167,6 +167,7 @@ from ray.includes.libcoreworker cimport (
     CActorWideGeneratorBackpressureWaiter,
     CActorTaskBackpressureMetadata,
     CReaderRefInfo,
+    CMoveState,
 )
 from ray.includes.stream_redirection cimport (
     CStreamRedirectionOptions,
@@ -712,6 +713,42 @@ def raise_sys_exit_with_custom_error_message(
     raise e
 
 
+cdef find_consume_once_arg(args):
+    """Return the hex ID of the first ObjectRef arg created with _consume_once=True.
+
+    Returns None if there is no such arg.
+    """
+    cdef:
+        c_vector[CObjectID] arg_ids
+        c_vector[optional[CMoveState]] move_states
+        size_t i
+    if not CCoreWorkerProcess.GetCoreWorker().HasConsumeOnceObjects():
+        return None
+    for arg in args:
+        # Only ObjectRef args are checked here. A consume-once ref nested inside
+        # another arg (for eg: [ref], {"k": ref} etc.) is rejected by the serializer.
+        if isinstance(arg, ObjectRef) and not (<ObjectRef>arg).native().IsNil():
+            arg_ids.push_back((<ObjectRef>arg).native())
+    if arg_ids.empty():
+        return None
+    move_states = CCoreWorkerProcess.GetCoreWorker().GetMoveStates(arg_ids)
+    # The states are checked after the lock is released. That's safe because whether
+    # an object is consume-once never changes: NOT_MOVABLE stays NOT_MOVABLE, and
+    # MOVABLE only becomes MOVED.
+    for i in range(arg_ids.size()):
+        if not move_states[i].has_value():
+            # At this point, objectId is not Nil, therefore move state should not
+            # have null value. This might be a bug somewhere in ReferenceCounter.
+            # The object isn't MOVED/MOVABLE anyway, so letting it pass.
+            logger.warning(
+                f"No reference found for task argument {arg_ids[i].Hex().decode()} "
+                "while checking for consume-once arguments.")
+            continue
+        if move_states[i].value() != CMoveState.NOT_MOVABLE:
+            return arg_ids[i].Hex().decode()
+    return None
+
+
 cdef prepare_args_and_increment_put_refs(
         Language language, args,
         c_vector[unique_ptr[CTaskArg]] *args_vector, function_descriptor,
@@ -1063,6 +1100,7 @@ cdef class StreamingGeneratorExecutionContext:
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns
         c_bool *is_retryable_error
         c_string *application_error
+        shared_ptr[CRayObject] completion_error
         shared_ptr[CTaskGeneratorBackpressureWaiter] waiter
         # Per-task accounting for the actor-wide cap. NULL when the actor
         # option `_actor_generator_backpressure_num_objects` is disabled
@@ -1214,6 +1252,28 @@ class StreamingGeneratorStats:
     object_creation_dur_s: float
 
 
+cdef shared_ptr[CRayObject] make_serialized_generator_error(
+        shared_ptr[CRayObject] return_obj):
+    """Return an owned, inlined copy of a serialized generator error.
+
+    A streamed exception may live in plasma, and the owner needs its serialized
+    cause to terminate the stream returns that a failed replay never produced,
+    without depending on another object fetch. `RayObject(copy_data=True)` alone
+    does not turn an owning plasma buffer into a local buffer, so the payload is
+    copied into a `LocalMemoryBuffer` explicitly.
+    """
+    assert return_obj.get() != NULL and return_obj.get().GetData().get() != NULL, (
+        "Serialized generator errors must contain data."
+    )
+    return make_shared[CRayObject](
+        dynamic_pointer_cast[CBuffer, LocalMemoryBuffer](
+            make_shared[LocalMemoryBuffer](
+                return_obj.get().GetData().get().Data(),
+                return_obj.get().GetData().get().Size(), True)),
+        return_obj.get().GetMetadata(),
+        return_obj.get().GetNestedRefs(), True)
+
+
 cdef report_streaming_generator_output(
     StreamingGeneratorExecutionContext context,
     output: object,
@@ -1273,6 +1333,8 @@ cdef report_streaming_generator_output(
             &return_objs,
             context.application_error)
         output_error_reported = True
+        context.completion_error = make_serialized_generator_error(
+            return_objs.back().second)
 
     # Del output here so that we can GC the memory
     # usage asap.
@@ -1349,6 +1411,10 @@ cdef report_streaming_generator_exception(
         context.is_retryable_error,
         context.application_error
     )
+
+    # Carry an owned, inlined copy for the dedicated reply field. The owner only acts
+    # on it for a lineage replay; a plain retry keeps the generator's None return.
+    context.completion_error = make_serialized_generator_error(return_objs[0].second)
 
     # Del exception here so that we can GC the memory
     # usage asap.
@@ -2040,6 +2106,7 @@ cdef void execute_task(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
         c_string *application_error,
@@ -2255,7 +2322,17 @@ cdef void execute_task(
                         else:
                             execute_streaming_generator_sync(context)
 
-                        # Streaming generator output is not used, so set it to None.
+                        # Keep the static None completion value: the owner cannot
+                        # distinguish a plain retry from a lineage replay, and only
+                        # the latter should observe this error. Report it out of
+                        # band instead, so the owner can terminate the stream
+                        # returns that a failed replay never produced.
+                        if (is_reattempt and
+                                (<StreamingGeneratorExecutionContext>context)
+                                .completion_error.get() != NULL):
+                            streaming_generator_completion_error[0] = (
+                                <StreamingGeneratorExecutionContext>context
+                            ).completion_error
                         outputs = None
 
                     next_breakpoint = (
@@ -2416,6 +2493,19 @@ cdef void execute_task(
                         f"{returns[0].size()} return values already created. "
                         "This should only occur when using generator tasks.\n"
                         "See https://github.com/ray-project/ray/issues/28689.")
+            # A failure that reports no stream item (one before the generator
+            # executor starts, a BaseException, or a retryable error whose retries
+            # run out) still needs this error so the owner can terminate a replay's
+            # missing stream returns. A retryable error with retries left is
+            # resubmitted and never read as a completion, so carrying it here is
+            # harmless: the reply is discarded.
+            if (is_reattempt and is_streaming_generator
+                    and num_errors_stored > 0
+                    and returns[0].size() > 0
+                    and returns[0][0].second.get() != NULL):
+                streaming_generator_completion_error[0] = (
+                    make_serialized_generator_error(returns[0][0].second)
+                )
         finally:
             # exit_actor() sets a worker-wide flag that every task must check, so
             # that the worker exits even when exit_actor() is called from a
@@ -2444,6 +2534,7 @@ cdef execute_task_with_cancellation_handler(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
         c_string *application_error,
@@ -2472,15 +2563,16 @@ cdef execute_task_with_cancellation_handler(
     title = f"ray::{task_name}"
 
     # Automatically restrict the GPUs (CUDA), neuron_core, TPU accelerator
-    # runtime_ids, OMP_NUM_THREADS to restrict availability to this task.
+    # runtime_ids, and the num threads env vars such as OMP_NUM_THREADS, to restrict
+    # availability to this task.
     # Once actor is created, users can change the visible accelerator ids within
     # an actor task and we don't want to reset it.
     if (<int>task_type != <int>TASK_TYPE_ACTOR_TASK):
+        num_threads_env_vars_set = ray._private.utils.set_num_threads_env_vars_if_unset()
         original_visible_accelerator_env_vars = ray._private.utils.set_visible_accelerator_ids()
-        omp_num_threads_overriden = ray._private.utils.set_omp_num_threads_if_unset()
     else:
         original_visible_accelerator_env_vars = None
-        omp_num_threads_overriden = False
+        num_threads_env_vars_set = []
 
     # Initialize the actor if this is an actor creation task. We do this here
     # before setting the current task ID so that we can get the execution info,
@@ -2540,6 +2632,7 @@ cdef execute_task_with_cancellation_handler(
                      returns,
                      dynamic_returns,
                      streaming_generator_returns,
+                     streaming_generator_completion_error,
                      is_retryable_error,
                      actor_repr_name,
                      application_error,
@@ -2587,9 +2680,13 @@ cdef execute_task_with_cancellation_handler(
             if original_visible_accelerator_env_vars:
                 # Reset the visible accelerator env vars for normal tasks, since they may be reused.
                 ray._private.utils.reset_visible_accelerator_env_vars(original_visible_accelerator_env_vars)
-            if omp_num_threads_overriden:
-                # Reset the OMP_NUM_THREADS environ if it was set.
-                os.environ.pop("OMP_NUM_THREADS", None)
+            # Reset the num threads env vars if they were set.
+            for env_var in num_threads_env_vars_set:
+                os.environ.pop(env_var, None)
+            if "OMP_NUM_THREADS" in num_threads_env_vars_set:
+                # Restore default single-thread fallback (set_num_threads_env_vars_if_unset()
+                # sets OMP_NUM_THREADS when unset) if modules were imported pre-fork.
+                ray._private.utils.set_thread_pool_module_threads(1)
 
 
     if execution_info.max_calls != 0:
@@ -2658,6 +2755,7 @@ cdef CRayStatus task_execution_handler(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         shared_ptr[LocalMemoryBuffer] &creation_task_exception_pb_bytes,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
@@ -2670,126 +2768,132 @@ cdef CRayStatus task_execution_handler(
         int64_t generator_backpressure_num_objects,
         int64_t num_objects_per_yield,
         optional[c_string] c_tensor_transport) nogil:
-    with gil, disable_client_hook():
+    with gil:
         # Async actor tasks run on a boost fiber stack; re-anchor CPython's
         # stack protection to it. The handler entry is close to the top of the
         # fiber stack, so a small used-stack upper bound suffices. Actor
         # creation tasks are excluded: they run on the regular task-execution
         # pthread, not a fiber, even for async actors.
+        #
+        # The reanchor must occur before any python call is made on this fiber.
+        # Otherwise, the new fiber stack address may trigger a py_Check due to
+        # stack depth since 3.14.
         if (<int>task_type == <int>TASK_TYPE_ACTOR_TASK
                 and CCoreWorkerProcess.GetCoreWorker().GetWorkerContext()
                 .CurrentActorIsAsync()):
             RayReanchorStackProtectionToCurrentFiberStack(32 * 1024)
 
-        # Initialize job_config if it hasn't already.
-        # Setup system paths configured in job_config.
-        maybe_initialize_job_config()
+        with disable_client_hook():
+            # Initialize job_config if it hasn't already.
+            # Setup system paths configured in job_config.
+            maybe_initialize_job_config()
 
-        try:
             try:
-                # Exceptions, including task cancellation, should be handled
-                # internal to this call. If it does raise an exception, that
-                # indicates that there was an internal error.
-                execute_task_with_cancellation_handler(
-                        caller_address,
-                        task_type, task_name,
-                        ray_function, c_resources,
-                        c_args, c_arg_refs,
-                        debugger_breakpoint,
-                        serialized_retry_exception_allowlist,
-                        returns,
-                        dynamic_returns,
-                        streaming_generator_returns,
-                        is_retryable_error,
-                        actor_repr_name,
-                        application_error,
-                        defined_concurrency_groups,
-                        name_of_concurrency_group_to_execute,
-                        is_reattempt,
-                        is_streaming_generator,
-                        should_retry_exceptions,
-                        generator_backpressure_num_objects,
-                        num_objects_per_yield,
-                        c_tensor_transport)
-            except Exception as e:
-                sys_exit = SystemExit()
-                if isinstance(e, RayActorError) and \
-                   e.actor_init_failed:
-                    traceback_str = str(e)
-                    logger.error("Exception raised "
-                                 f"in creation task: {traceback_str}")
-                    creation_task_exception_pb_bytes = ray_error_to_memory_buf(e)
-                    sys_exit.is_creation_task_error = True
-                    sys_exit.init_error_message = (
-                        "Exception raised from an actor init method. "
-                        f"Traceback: {str(e)}")
+                try:
+                    # Exceptions, including task cancellation, should be handled
+                    # internal to this call. If it does raise an exception, that
+                    # indicates that there was an internal error.
+                    execute_task_with_cancellation_handler(
+                            caller_address,
+                            task_type, task_name,
+                            ray_function, c_resources,
+                            c_args, c_arg_refs,
+                            debugger_breakpoint,
+                            serialized_retry_exception_allowlist,
+                            returns,
+                            dynamic_returns,
+                            streaming_generator_returns,
+                            streaming_generator_completion_error,
+                            is_retryable_error,
+                            actor_repr_name,
+                            application_error,
+                            defined_concurrency_groups,
+                            name_of_concurrency_group_to_execute,
+                            is_reattempt,
+                            is_streaming_generator,
+                            should_retry_exceptions,
+                            generator_backpressure_num_objects,
+                            num_objects_per_yield,
+                            c_tensor_transport)
+                except Exception as e:
+                    sys_exit = SystemExit()
+                    if isinstance(e, RayActorError) and \
+                       e.actor_init_failed:
+                        traceback_str = str(e)
+                        logger.error("Exception raised "
+                                     f"in creation task: {traceback_str}")
+                        creation_task_exception_pb_bytes = ray_error_to_memory_buf(e)
+                        sys_exit.is_creation_task_error = True
+                        sys_exit.init_error_message = (
+                            "Exception raised from an actor init method. "
+                            f"Traceback: {str(e)}")
+                    else:
+                        traceback_str = traceback.format_exc() + (
+                            "An unexpected internal error "
+                            "occurred while the worker "
+                            "was executing a task.")
+                        ray._private.utils.push_error_to_driver(
+                            ray._private.worker.global_worker,
+                            "worker_crash",
+                            traceback_str,
+                            job_id=None)
+                        sys_exit.unexpected_error_traceback = traceback_str
+                    raise sys_exit
+            except SystemExit as e:
+                # Tell the core worker to exit as soon as the result objects
+                # are processed.
+                if hasattr(e, "is_creation_task_error"):
+                    return CRayStatus.CreationTaskError(e.init_error_message)
+                elif e.code is not None and e.code == 0:
+                    # This means the system exit was
+                    # normal based on the python convention.
+                    # https://docs.python.org/3/library/sys.html#sys.exit
+                    msg = f"Worker exits with an exit code {e.code}."
+                    if hasattr(e, "ray_terminate_msg"):
+                        msg += (f" {e.ray_terminate_msg}")
+                    return CRayStatus.IntentionalSystemExit(msg)
                 else:
-                    traceback_str = traceback.format_exc() + (
-                        "An unexpected internal error "
-                        "occurred while the worker "
-                        "was executing a task.")
-                    ray._private.utils.push_error_to_driver(
-                        ray._private.worker.global_worker,
-                        "worker_crash",
-                        traceback_str,
-                        job_id=None)
-                    sys_exit.unexpected_error_traceback = traceback_str
-                raise sys_exit
-        except SystemExit as e:
-            # Tell the core worker to exit as soon as the result objects
-            # are processed.
-            if hasattr(e, "is_creation_task_error"):
-                return CRayStatus.CreationTaskError(e.init_error_message)
-            elif e.code is not None and e.code == 0:
-                # This means the system exit was
-                # normal based on the python convention.
-                # https://docs.python.org/3/library/sys.html#sys.exit
-                msg = f"Worker exits with an exit code {e.code}."
-                if hasattr(e, "ray_terminate_msg"):
-                    msg += (f" {e.ray_terminate_msg}")
-                return CRayStatus.IntentionalSystemExit(msg)
-            else:
-                msg = f"Worker exits with an exit code {e.code}."
-                # In K8s, SIGTERM likely means we hit memory limits, so print
-                # a more informative message there.
-                if "KUBERNETES_SERVICE_HOST" in os.environ:
-                    msg += (
-                        " The worker may have exceeded K8s pod memory limits.")
-                if hasattr(e, "ray_terminate_msg"):
-                    msg += (f" {e.ray_terminate_msg}")
-                if hasattr(e, "unexpected_error_traceback"):
-                    msg += (f" {e.unexpected_error_traceback}")
+                    msg = f"Worker exits with an exit code {e.code}."
+                    # In K8s, SIGTERM likely means we hit memory limits, so print
+                    # a more informative message there.
+                    if "KUBERNETES_SERVICE_HOST" in os.environ:
+                        msg += (
+                            " The worker may have exceeded K8s pod memory limits.")
+                    if hasattr(e, "ray_terminate_msg"):
+                        msg += (f" {e.ray_terminate_msg}")
+                    if hasattr(e, "unexpected_error_traceback"):
+                        msg += (f" {e.unexpected_error_traceback}")
+                    return CRayStatus.UnexpectedSystemExit(msg)
+            except Exception as e:
+                msg = "Unexpected exception raised in task execution handler: {}".format(e)
+                logger.error(msg)
                 return CRayStatus.UnexpectedSystemExit(msg)
-        except Exception as e:
-            msg = "Unexpected exception raised in task execution handler: {}".format(e)
-            logger.error(msg)
-            return CRayStatus.UnexpectedSystemExit(msg)
-        except BaseException as e:
-            # Safety net: any BaseException that is not Exception or SystemExit
-            # (e.g. KeyboardInterrupt, GeneratorExit) would otherwise escape this
-            # cdef function. Without this, Cython silently returns
-            # CRayStatus.OK() for unhandled non-Exception/non-SystemExit
-            # exceptions, causing a CHECK failure in HandleTaskExecutionResult
-            # when return objects are not populated.
-            # Convert to UnexpectedSystemExit so the C++ side
-            # treats this as a clean worker-exiting task failure.
-            #
-            # The motivating case is a rapid double `ray.cancel()`. The first
-            # cancel raises a KeyboardInterrupt that is caught by
-            # `execute_task_with_cancellation_handler`'s
-            # `except KeyboardInterrupt` clause, which calls
-            # `store_task_errors`. If a second cancel arrives while
-            # `store_task_errors` is running, it queues another SIGINT that
-            # fires inside the error-storage path. That KeyboardInterrupt
-            # cannot be re-caught (we are already inside `except
-            # KeyboardInterrupt`), so it escapes all the way out to this
-            # handler.
-            msg = (
-                "BaseException escaped task execution handlers: "
-                f"{type(e).__name__}: {e}"
-            )
-            logger.error(msg)
-            return CRayStatus.UnexpectedSystemExit(msg)
+            except BaseException as e:
+                # Safety net: any BaseException that is not Exception or SystemExit
+                # (e.g. KeyboardInterrupt, GeneratorExit) would otherwise escape this
+                # cdef function. Without this, Cython silently returns
+                # CRayStatus.OK() for unhandled non-Exception/non-SystemExit
+                # exceptions, causing a CHECK failure in HandleTaskExecutionResult
+                # when return objects are not populated.
+                # Convert to UnexpectedSystemExit so the C++ side
+                # treats this as a clean worker-exiting task failure.
+                #
+                # The motivating case is a rapid double `ray.cancel()`. The first
+                # cancel raises a KeyboardInterrupt that is caught by
+                # `execute_task_with_cancellation_handler`'s
+                # `except KeyboardInterrupt` clause, which calls
+                # `store_task_errors`. If a second cancel arrives while
+                # `store_task_errors` is running, it queues another SIGINT that
+                # fires inside the error-storage path. That KeyboardInterrupt
+                # cannot be re-caught (we are already inside `except
+                # KeyboardInterrupt`), so it escapes all the way out to this
+                # handler.
+                msg = (
+                    "BaseException escaped task execution handlers: "
+                    f"{type(e).__name__}: {e}"
+                )
+                logger.error(msg)
+                return CRayStatus.UnexpectedSystemExit(msg)
 
     return CRayStatus.OK()
 
@@ -2853,21 +2957,35 @@ cdef CRayStatus check_signals() nogil:
 
 
 cdef void gc_collect() nogil:
-     with gil:
-        if RayConfig.instance().start_python_gc_manager_thread():
-            start = time.perf_counter()
-            worker = ray._private.worker.global_worker
-            worker.core_worker.trigger_gc()
-            end = time.perf_counter()
-            logger.debug("GC event triggered in {} seconds".format(end - start))
-        else:
-            start = time.perf_counter()
-            num_freed = gc.collect()
-            end = time.perf_counter()
-            if num_freed > 0:
-                logger.debug(
-                    "gc.collect() freed {} refs in {} seconds".format(
-                        num_freed, end - start))
+    with gil:
+        try:
+            if RayConfig.instance().start_python_gc_manager_thread():
+                worker = ray._private.worker.global_worker
+                core_worker = getattr(worker, "core_worker", None)
+                # LocalGC can arrive after the worker announces its port to the
+                # raylet but before worker.core_worker is assigned. Skipping is
+                # safe: no task has run yet, so there are no ObjectRefs or actor
+                # handles for a Ray-triggered GC to free.
+                if core_worker is None:
+                    return
+                start = time.perf_counter()
+                core_worker.trigger_gc()
+                end = time.perf_counter()
+                logger.debug("GC event triggered in {} seconds".format(end - start))
+            else:
+                start = time.perf_counter()
+                num_freed = gc.collect()
+                end = time.perf_counter()
+                if num_freed > 0:
+                    logger.debug(
+                        "gc.collect() freed {} refs in {} seconds".format(
+                            num_freed, end - start))
+        except BaseException:
+            # This is here for defensive measure. No known path raises here.
+            # This callback runs on a C++ thread with no Python caller, so any
+            # escaping exception (including SystemExit and KeyboardInterrupt)
+            # crashes the process.
+            logger.exception("Error during garbage collection")
 
 
 cdef c_vector[c_string] spill_objects_handler(
@@ -3323,6 +3441,10 @@ cdef class CoreWorker:
         if self._gc_thread is not None:
             self._gc_thread.stop()
             self._gc_thread = None
+        # Set while holding the GIL so that no reference release that checks this
+        # flag can reach the C++ core worker once Shutdown() starts tearing it down.
+        # Calling into it after that exits the process (see GetCoreWorker()).
+        self._is_shut_down = True
         with nogil:
             CCoreWorkerProcess.Shutdown()
 
@@ -3968,6 +4090,12 @@ cdef class CoreWorker:
             TaskID current_task = self.get_current_task_id()
             c_string call_site
 
+        consume_once_arg = find_consume_once_arg(args)
+        if consume_once_arg is not None:
+            raise ValueError(
+                f"Object {consume_once_arg} was created with _consume_once=True. "
+                "It can't be passed as an argument to a task.")
+
         self.python_scheduling_strategy_to_c(
             scheduling_strategy, &c_scheduling_strategy)
 
@@ -4070,6 +4198,12 @@ cdef class CoreWorker:
             CLabelSelector c_label_selector
             c_vector[CFallbackOption] c_fallback_strategy
             c_string call_site
+
+        consume_once_arg = find_consume_once_arg(args)
+        if consume_once_arg is not None:
+            raise ValueError(
+                f"Object {consume_once_arg} was created with _consume_once=True. "
+                "It can't be passed as an argument to an actor constructor.")
 
         self.python_scheduling_strategy_to_c(
             scheduling_strategy, &c_scheduling_strategy)
@@ -4230,7 +4364,8 @@ cdef class CoreWorker:
                           int64_t num_objects_per_yield,
                           c_bool enable_task_events,
                           tensor_transport: Optional[str],
-                          dict labels=None):
+                          dict labels=None,
+                          c_bool consume_once=False):
 
         cdef:
             CActorID c_actor_id = actor_id.native()
@@ -4249,6 +4384,7 @@ cdef class CoreWorker:
             c_vector[CFallbackOption] c_fallback_strategy
             optional[c_string] c_tensor_transport = NULL_TENSOR_TRANSPORT
             c_string c_tensor_transport_str
+            CTaskOptions task_options
 
         if tensor_transport is not None:
             c_tensor_transport_str = tensor_transport.encode("utf-8")
@@ -4273,24 +4409,27 @@ cdef class CoreWorker:
 
             current_c_task_id = current_task.native()
 
+            task_options = CTaskOptions(
+                name,
+                num_returns,
+                c_resources,
+                concurrency_group_name,
+                generator_backpressure_num_objects,
+                num_objects_per_yield,
+                serialized_runtime_env,
+                enable_task_events,
+                c_labels,
+                c_label_selector,
+                c_tensor_transport,
+                c_fallback_strategy,
+                consume_once)
+
             with nogil:
                 status = CCoreWorkerProcess.GetCoreWorker().SubmitActorTask(
                     c_actor_id,
                     ray_function,
                     args_vector,
-                    CTaskOptions(
-                        name,
-                        num_returns,
-                        c_resources,
-                        concurrency_group_name,
-                        generator_backpressure_num_objects,
-                        num_objects_per_yield,
-                        serialized_runtime_env,
-                        enable_task_events,
-                        c_labels,
-                        c_label_selector,
-                        c_tensor_transport,
-                        c_fallback_strategy),
+                    task_options,
                     max_retries,
                     retry_exceptions,
                     serialized_retry_exception_allowlist,
@@ -4324,6 +4463,8 @@ cdef class CoreWorker:
                         f" {(dereference(actor_handle).MaxPendingCalls())}"
                         " tasks are queued on the actor. This limit can be adjusted"
                         " with the `max_pending_calls` actor option.")
+                elif status.IsInvalidArgument():
+                    raise ValueError(status.message().decode())
                 else:
                     raise Exception(f"Failed to submit task to actor {actor_id} "
                                     f"due to {status.message()}")
@@ -4411,6 +4552,8 @@ cdef class CoreWorker:
     def remove_actor_handle_reference(self, ActorID actor_id):
         cdef:
             CActorID c_actor_id = actor_id.native()
+        if self._is_shut_down:
+            return
         CCoreWorkerProcess.GetCoreWorker().RemoveActorHandleReference(
             c_actor_id)
 
@@ -4574,6 +4717,8 @@ cdef class CoreWorker:
     def remove_object_ref_reference(self, ObjectRef object_ref):
         cdef:
             CObjectID c_object_id = object_ref.native()
+        if self._is_shut_down:
+            return
         # We need to release the gil since object destruction may call the
         # unhandled exception handler.
         with nogil:
@@ -4638,6 +4783,30 @@ cdef class CoreWorker:
                 c_object_id, &c_owner_address)
         check_status(op_status)
         return c_owner_address.SerializeAsString()
+
+    def has_consume_once_objects(self):
+        """Return True if this worker owns any object created with _consume_once=True.
+
+        Doesn't take the reference counter lock.
+        """
+        return CCoreWorkerProcess.GetCoreWorker().HasConsumeOnceObjects()
+
+    def get_move_state(self, ObjectRef object_ref):
+        """Return the move state of an ObjectRef in this worker's reference table.
+
+        Returns "NOT_MOVABLE", "MOVABLE" or "MOVED", or None if this worker has no
+        reference to the object.
+        """
+        cdef:
+            optional[CMoveState] move_state = (
+                CCoreWorkerProcess.GetCoreWorker().GetMoveState(object_ref.native()))
+        if not move_state.has_value():
+            return None
+        if move_state.value() == CMoveState.MOVABLE:
+            return "MOVABLE"
+        if move_state.value() == CMoveState.MOVED:
+            return "MOVED"
+        return "NOT_MOVABLE"
 
     def serialize_object_ref(self, ObjectRef object_ref):
         cdef:
@@ -5322,6 +5491,8 @@ cdef class CoreWorker:
         cdef:
             CObjectID c_generator_id = generator_id.native()
 
+        if self._is_shut_down:
+            return
         with nogil:
             CCoreWorkerProcess.GetCoreWorker().AsyncDelObjectRefStream(c_generator_id)
 

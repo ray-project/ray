@@ -1,6 +1,7 @@
 """Unit tests for GPU providers."""
 
 import os
+import time
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -548,6 +549,189 @@ class TestNvidiaGpuProvider(unittest.TestCase):
         self.assertEqual(gpu_info["processes_pids"][1234]["gpu_memory_usage"], 256)
         self.assertEqual(gpu_info["processes_pids"][1234]["gpu_utilization"], 35)
 
+    def _not_found(self, mock_pynvml):
+        class MockNVMLErrorNotFound(mock_pynvml.NVMLError):
+            pass
+
+        mock_pynvml.NVMLError_NotFound = MockNVMLErrorNotFound
+        return MockNVMLErrorNotFound
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_cursor_is_microseconds(self, mock_pynvml):
+        """The first poll reads the whole buffer; the next one passes the newest
+        sample's timeStamp (microseconds) back as the cursor."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        sample_us = int(time.time() * 1_000_000)
+        cursors = []
+
+        def record_cursor(handle, last_seen_us):
+            cursors.append(last_seen_us)
+            return [Mock(pid=1000, smUtil=40, timeStamp=sample_us)]
+
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = record_cursor
+
+        with patch.object(self.provider, "_shutdown"):
+            self.provider.get_gpu_utilization()
+            self.provider.get_gpu_utilization()
+
+        self.assertEqual(cursors, [0, sample_us])
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_cursor_follows_newest_sample(self, mock_pynvml):
+        """The cursor continues from the newest sample NVML returned."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        newest_us = int(time.time() * 1_000_000) + 500_000
+        cursors = []
+
+        def record_cursor(handle, last_seen_us):
+            cursors.append(last_seen_us)
+            return [
+                Mock(pid=1000, smUtil=40, timeStamp=newest_us - 200_000),
+                Mock(pid=1001, smUtil=10, timeStamp=newest_us),
+            ]
+
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = record_cursor
+
+        with patch.object(self.provider, "_shutdown"):
+            self.provider.get_gpu_utilization()
+            self.provider.get_gpu_utilization()
+
+        self.assertEqual(cursors[1], newest_us)
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_cursor_follows_driver_clock_ahead(self, mock_pynvml):
+        """Driver timestamps ahead of the host clock are followed, not filtered."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        ahead_us = int(time.time() * 1_000_000) + 60_000_000
+        cursors = []
+
+        def record_cursor(handle, last_seen_us):
+            cursors.append(last_seen_us)
+            return [Mock(pid=1000, smUtil=40, timeStamp=ahead_us)]
+
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = record_cursor
+
+        with patch.object(self.provider, "_shutdown"):
+            self.provider.get_gpu_utilization()
+            self.provider.get_gpu_utilization()
+
+        self.assertEqual(cursors[1], ahead_us)
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_sample_without_timestamp_keeps_cursor(
+        self, mock_pynvml
+    ):
+        """Samples without a usable timeStamp leave the cursor where it was."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = (
+            lambda handle, last_seen_us: [Mock(pid=1000, smUtil=40)]
+        )
+        self.provider._gpu_process_last_sample_ts[0] = 1234
+
+        result = self.provider.get_gpu_utilization()
+
+        self.assertEqual(result[0]["processes_pids"][1000]["gpu_utilization"], 40)
+        self.assertEqual(self.provider._gpu_process_last_sample_ts[0], 1234)
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_idle_window_keeps_cursor(self, mock_pynvml):
+        """NVML_ERROR_NOT_FOUND means no sample since the cursor: the GPU was idle,
+        and the cursor stays put."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = self._not_found(
+            mock_pynvml
+        )()
+        self.provider._gpu_process_last_sample_ts[0] = 1234
+
+        result = self.provider.get_gpu_utilization()
+
+        # The process found by the running-process API is kept, without a
+        # utilization value.
+        self.assertIsNone(result[0]["processes_pids"][1000]["gpu_utilization"])
+        self.assertEqual(self.provider._gpu_process_last_sample_ts[0], 1234)
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_driver_clock_behind_host(self, mock_pynvml):
+        """A driver clock 10 s behind the host doesn't stall the cursor: an idle
+        poll keeps the driver-time cursor, so the next busy poll sees new samples."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        not_found = self._not_found(mock_pynvml)
+        driver = {"now_us": int(time.time() * 1_000_000) - 10_000_000, "busy": True}
+        cursors = []
+
+        def driver_samples(handle, last_seen_us):
+            cursors.append(last_seen_us)
+            driver["now_us"] += 5_000_000
+            if not driver["busy"] or driver["now_us"] <= last_seen_us:
+                raise not_found()
+            return [Mock(pid=1000, smUtil=40, timeStamp=driver["now_us"])]
+
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = driver_samples
+
+        with patch.object(self.provider, "_shutdown"):
+            self.provider.get_gpu_utilization()  # busy
+            driver["busy"] = False
+            self.provider.get_gpu_utilization()  # idle: NotFound
+            driver["busy"] = True
+            result = self.provider.get_gpu_utilization()  # busy again
+
+        self.assertEqual(result[0]["processes_pids"][1000]["gpu_utilization"], 40)
+        # The idle poll didn't move the cursor to host time.
+        self.assertEqual(cursors[2], cursors[1])
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_rebaselines_after_empty_reads_while_busy(
+        self, mock_pynvml
+    ):
+        """A cursor ahead of the driver (every read empty while the device reports
+        utilization) is reset to 0 after three polls, so the buffer is read again."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        not_found = self._not_found(mock_pynvml)
+        cursors = []
+
+        def record_cursor(handle, last_seen_us):
+            cursors.append(last_seen_us)
+            raise not_found()
+
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = record_cursor
+        self.provider._gpu_process_last_sample_ts[0] = 10**18
+
+        with patch.object(self.provider, "_shutdown"):
+            for _ in range(4):
+                self.provider.get_gpu_utilization()
+
+        self.assertEqual(cursors, [10**18, 10**18, 10**18, 0])
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_no_rebaseline_while_idle(self, mock_pynvml):
+        """Empty reads on an idle device (utilization 0) never reset the cursor."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        mock_pynvml.nvmlDeviceGetUtilizationRates.return_value = Mock(gpu=0)
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = self._not_found(
+            mock_pynvml
+        )()
+        self.provider._gpu_process_last_sample_ts[0] = 1234
+
+        with patch.object(self.provider, "_shutdown"):
+            for _ in range(5):
+                self.provider.get_gpu_utilization()
+
+        self.assertEqual(self.provider._gpu_process_last_sample_ts[0], 1234)
+
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_process_utilization_error_keeps_cursor(self, mock_pynvml):
+        """Any other NVML error leaves the cursor so the next poll covers the gap."""
+        self._configure_nvidia_collection(mock_pynvml, ["NVIDIA T4"])
+        mock_pynvml.nvmlDeviceGetProcessesUtilizationInfo.side_effect = (
+            mock_pynvml.NVMLError("boom")
+        )
+        self.provider._gpu_process_last_sample_ts[0] = 1234
+
+        result = self.provider.get_gpu_utilization()
+
+        self.assertIsNone(result[0]["processes_pids"][1000]["gpu_utilization"])
+        self.assertEqual(self.provider._gpu_process_last_sample_ts[0], 1234)
+
     @patch("ray._private.thirdparty.pynvml", create=True)
     def test_get_gpu_utilization_with_errors(self, mock_pynvml):
         """Test GPU utilization retrieval with partial errors."""
@@ -593,7 +777,8 @@ class TestNvidiaGpuProvider(unittest.TestCase):
 
         self.assertEqual(gpu_info["index"], 0)
         self.assertEqual(gpu_info["name"], "NVIDIA Tesla V100")
-        self.assertEqual(gpu_info["utilization_gpu"], -1)  # Should be -1 due to error
+        # No utilization sample when the query fails; never a -1 sentinel.
+        self.assertIsNone(gpu_info["utilization_gpu"])
         self.assertEqual(
             gpu_info["processes_pids"], {}
         )  # Should be empty dict due to error
@@ -662,6 +847,46 @@ class TestNvidiaGpuProvider(unittest.TestCase):
         self.assertEqual(gpu_info["memory_total"], 4 * 1024)  # 4GB in MB
         self.assertEqual(gpu_info["processes_pids"], {})
 
+    @patch("ray._private.thirdparty.pynvml", create=True)
+    def test_get_gpu_utilization_with_mig_unsupported_utilization(self, mock_pynvml):
+        """A MIG slice whose utilization query is unsupported reports None."""
+        mock_gpu_handle = Mock()
+        mock_mig_handle = Mock()
+        mock_mig_memory_info = Mock()
+        mock_mig_memory_info.used = 2 * MB * 1024
+        mock_mig_memory_info.total = 4 * MB * 1024
+
+        class MockNVMLError(Exception):
+            pass
+
+        mock_pynvml.NVMLError = MockNVMLError
+        mock_pynvml.nvmlInit.return_value = None
+        mock_pynvml.nvmlDeviceGetCount.return_value = 1
+        mock_pynvml.nvmlDeviceGetHandleByIndex.return_value = mock_gpu_handle
+        mock_pynvml.nvmlDeviceGetMigMode.return_value = (True, True)
+        mock_pynvml.nvmlDeviceGetMaxMigDeviceCount.return_value = 1
+        mock_pynvml.nvmlDeviceGetMigDeviceHandleByIndex.return_value = mock_mig_handle
+        mock_pynvml.nvmlDeviceGetMemoryInfo.return_value = mock_mig_memory_info
+        # NVML does not support nvmlDeviceGetUtilizationRates on MIG devices.
+        mock_pynvml.nvmlDeviceGetUtilizationRates.side_effect = MockNVMLError(
+            "Not Supported"
+        )
+        mock_pynvml.nvmlDeviceGetComputeRunningProcesses.return_value = []
+        mock_pynvml.nvmlDeviceGetGraphicsRunningProcesses.return_value = []
+        mock_pynvml.nvmlDeviceGetName.return_value = b"NVIDIA A100-SXM4-40GB MIG 1g.5gb"
+        mock_pynvml.nvmlDeviceGetUUID.return_value = (
+            b"MIG-12345678-1234-1234-1234-123456789abc"
+        )
+        mock_pynvml.nvmlShutdown.return_value = None
+        self.provider._pynvml = mock_pynvml
+        self.provider._initialized = True
+
+        result = self.provider.get_gpu_utilization()
+
+        self.assertEqual(len(result), 1)
+        self.assertIsNone(result[0]["utilization_gpu"])
+        self.assertEqual(result[0]["memory_used"], 2 * 1024)
+
 
 class TestAmdGpuProvider(unittest.TestCase):
     """Test AmdGpuProvider class."""
@@ -680,25 +905,34 @@ class TestAmdGpuProvider(unittest.TestCase):
         mock_pyamdsmi.smi_initialize.return_value = None
         mock_pyamdsmi.smi_shutdown.return_value = None
 
-        self.assertTrue(self.provider.is_available())
-        mock_pyamdsmi.smi_initialize.assert_called_once()
-        mock_pyamdsmi.smi_shutdown.assert_called_once()
+        with patch.dict(
+            "sys.modules", {"ray._private.thirdparty.pyamdsmi": mock_pyamdsmi}
+        ):
+            self.assertTrue(self.provider.is_available())
+            mock_pyamdsmi.smi_initialize.assert_called_once()
+            mock_pyamdsmi.smi_shutdown.assert_called_once()
 
     @patch("ray._private.thirdparty.pyamdsmi", create=True)
     def test_is_available_failure(self, mock_pyamdsmi):
         """Test is_available when AMD GPU is not available."""
         mock_pyamdsmi.smi_initialize.side_effect = Exception("AMD driver not found")
 
-        self.assertFalse(self.provider.is_available())
+        with patch.dict(
+            "sys.modules", {"ray._private.thirdparty.pyamdsmi": mock_pyamdsmi}
+        ):
+            self.assertFalse(self.provider.is_available())
 
     @patch("ray._private.thirdparty.pyamdsmi", create=True)
     def test_initialize_success(self, mock_pyamdsmi):
         """Test successful initialization."""
         mock_pyamdsmi.smi_initialize.return_value = None
 
-        self.assertTrue(self.provider._initialize())
-        self.assertTrue(self.provider._initialized)
-        mock_pyamdsmi.smi_initialize.assert_called_once()
+        with patch.dict(
+            "sys.modules", {"ray._private.thirdparty.pyamdsmi": mock_pyamdsmi}
+        ):
+            self.assertTrue(self.provider._initialize())
+            self.assertTrue(self.provider._initialized)
+            mock_pyamdsmi.smi_initialize.assert_called_once()
 
     @patch("ray._private.thirdparty.pyamdsmi", create=True)
     def test_get_gpu_utilization_success(self, mock_pyamdsmi):
@@ -743,6 +977,31 @@ class TestAmdGpuProvider(unittest.TestCase):
         self.assertEqual(gpu_info["processes_pids"][5678]["pid"], 5678)
         self.assertEqual(gpu_info["processes_pids"][5678]["gpu_memory_usage"], 512)
 
+    @patch("ray._private.thirdparty.pyamdsmi", create=True)
+    def test_get_gpu_utilization_failure_reports_none(self, mock_pyamdsmi):
+        """The shim's -1 (query failed) becomes None, not a utilization value."""
+        mock_pyamdsmi.smi_initialize.return_value = None
+        mock_pyamdsmi.smi_get_device_count.return_value = 1
+        mock_pyamdsmi.smi_get_device_id.return_value = "device_0"
+        mock_pyamdsmi.smi_get_device_utilization.return_value = -1
+        mock_pyamdsmi.smi_get_device_compute_process.return_value = []
+        mock_pyamdsmi.smi_get_compute_process_info_by_device.return_value = []
+        mock_pyamdsmi.smi_get_device_name.return_value = b"AMD Instinct MI300X"
+        mock_pyamdsmi.smi_get_device_unique_id.return_value = (
+            "GPU-13579bdf-9abc-def0-0000-000000000001"
+        )
+        mock_pyamdsmi.smi_get_device_memory_used.return_value = 6 * MB * 1024
+        mock_pyamdsmi.smi_get_device_memory_total.return_value = 16 * MB * 1024
+        mock_pyamdsmi.smi_shutdown.return_value = None
+        self.provider._pyamdsmi = mock_pyamdsmi
+        self.provider._initialized = True
+
+        result = self.provider.get_gpu_utilization()
+
+        self.assertEqual(len(result), 1)
+        self.assertIsNone(result[0]["utilization_gpu"])
+        self.assertEqual(result[0]["memory_used"], 6 * 1024)
+
 
 class TestGpuMetricProvider(unittest.TestCase):
     """Test GpuMetricProvider class."""
@@ -757,6 +1016,26 @@ class TestGpuMetricProvider(unittest.TestCase):
         self.assertTrue(self.provider._enable_metric_report)
         self.assertEqual(len(self.provider._providers), 2)
         self.assertFalse(self.provider._initialized)
+
+    @patch.object(GpuMetricProvider, "_detect_gpu_provider")
+    def test_initialize_disabled(self, mock_detect):
+        """Test disabled GPU metrics do not probe GPU providers."""
+        with patch(
+            "ray.dashboard.modules.reporter.gpu_providers.NvidiaGpuProvider"
+        ) as mock_nvidia_provider, patch(
+            "ray.dashboard.modules.reporter.gpu_providers.AmdGpuProvider"
+        ) as mock_amd_provider:
+            provider = GpuMetricProvider(enable_metric_report=False)
+
+        self.assertFalse(provider.initialize())
+        self.assertFalse(provider.initialize())
+        self.assertEqual(provider.get_gpu_usage(), [])
+        self.assertEqual(provider._providers, [])
+        self.assertTrue(provider._initialized)
+        self.assertFalse(provider.is_metric_report_enabled())
+        mock_nvidia_provider.assert_not_called()
+        mock_amd_provider.assert_not_called()
+        mock_detect.assert_not_called()
 
     @patch.object(NvidiaGpuProvider, "is_available", return_value=True)
     @patch.object(AmdGpuProvider, "is_available", return_value=False)

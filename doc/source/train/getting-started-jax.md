@@ -8,7 +8,10 @@ myst:
 
 # Get started with distributed training using JAX
 
-This guide introduces the {class}`~ray.train.v2.jax.JaxTrainer` in Ray Train.
+```{include} /_includes/train/v1_deprecation.md
+```
+
+This guide introduces the {class}`~ray.train.jax.JaxTrainer` in Ray Train.
 
 (what-is-jax)=
 
@@ -18,7 +21,7 @@ This guide introduces the {class}`~ray.train.v2.jax.JaxTrainer` in Ray Train.
 
 JAX provides an extensible system of transformations for numerical functions, such as `jax.grad`, `jax.jit`, and `jax.vmap`. It uses the Accelerated Linear Algebra (XLA) compiler to create optimized code that scales efficiently on accelerators such as GPUs and TPUs. You can combine these transformations to build complex, high-performance numerical programs for distributed execution.
 
-JAX and the {class}`~ray.train.v2.jax.JaxTrainer` support accelerators such as GPUs and TPUs. For details, see [Supported platforms](https://docs.jax.dev/en/latest/installation.html#supported-platforms) in the JAX documentation.
+JAX and the {class}`~ray.train.jax.JaxTrainer` support accelerators such as GPUs and TPUs. For details, see [Supported platforms](https://docs.jax.dev/en/latest/installation.html#supported-platforms) in the JAX documentation.
 
 
 ## What are TPUs?
@@ -33,7 +36,7 @@ To learn more about configuring TPUs with KubeRay, see {ref}`kuberay-tpu`.
 
 ## How does `JaxTrainer` work?
 
-The {class}`~ray.train.v2.jax.JaxTrainer` is the core component for orchestrating distributed JAX training in Ray Train. It follows the single-program, multiple-data (SPMD) paradigm, where multiple workers run your training code simultaneously.
+The {class}`~ray.train.jax.JaxTrainer` is the core component for orchestrating distributed JAX training in Ray Train. It follows the single-program, multiple-data (SPMD) paradigm, where multiple workers run your training code simultaneously.
 
 For TPUs, each worker runs on a separate TPU virtual machine within a TPU slice. Ray Train automatically reserves TPU slices atomically.
 
@@ -53,9 +56,7 @@ For TPU training, use {class}`~ray.train.ScalingConfig` to define your TPU slice
 * {class}`resources_per_worker <ray.train.ScalingConfig>`: A dictionary specifying the resources each worker needs. For TPUs, you typically request the number of chips per VM, such as `{"TPU": 4}`.
 * {class}`accelerator_type <ray.train.ScalingConfig>`: For TPUs, `accelerator_type` specifies the TPU generation you're using, such as `"TPU-V6E"`, so that Ray schedules your workload on the desired TPU slice.
 
-```{testcode}
-:skipif: True
-
+```python
 from ray.train import ScalingConfig
 tpu_scaling_config = ScalingConfig(num_workers=4, use_tpu=True, topology="4x4", accelerator_type="TPU-V6E")
 ```
@@ -81,10 +82,8 @@ For details, see {ref}`train_scaling_config`.
 
 The following example shows the final code:
 
-```{testcode}
-:skipif: True
-
-from ray.train.v2.jax import JaxTrainer
+```python
+from ray.train.jax import JaxTrainer
 from ray.train import ScalingConfig
 
 def train_func():
@@ -102,15 +101,13 @@ result = trainer.fit()
 
 - `train_func` is the training function, the Python code that runs on each distributed training worker.
 - {class}`~ray.train.ScalingConfig` defines the number of distributed training workers and whether to use TPUs or GPUs.
-- {class}`~ray.train.v2.jax.JaxTrainer` launches the distributed training job.
+- {class}`~ray.train.jax.JaxTrainer` launches the distributed training job.
 
 Compare a JAX training script with and without Ray Train.
 
 ::::{tab-set}
 :::{tab-item} JAX with Ray Train
-```{testcode}
-:skipif: True
-
+```python
 import os
 import pickle
 import tempfile
@@ -120,7 +117,7 @@ import jax.numpy as jnp
 import optax
 import ray.train
 
-from ray.train.v2.jax import JaxTrainer
+from ray.train.jax import JaxTrainer
 from ray.train import ScalingConfig
 
 def train_func():
@@ -190,16 +187,14 @@ trainer = JaxTrainer(
     scaling_config=scaling_config,
 )
 result = trainer.fit()
-print(f"Training finished. Final loss: {result.metrics['loss']:.4f}")
+print(f"Training finished. Final loss: {result.latest_checkpoint_metrics['loss']:.4f}")
 ```
 :::
 
 :::{tab-item} JAX
 <!-- This snippet isn't tested because it doesn't use any Ray code. -->
 
-```{testcode}
-:skipif: True
-
+```python
 import jax
 import jax.numpy as jnp
 import optax
@@ -257,7 +252,7 @@ Ray Train automatically initializes the JAX distributed environment based on the
 This function is the entry point that Ray runs on each remote worker.
 
 ```diff
-+from ray.train.v2.jax import JaxTrainer
++from ray.train.jax import JaxTrainer
 +from ray.train import ScalingConfig, report
 
 -def main_logic()
@@ -325,11 +320,9 @@ For details, see {ref}`persistent-storage-guide`.
 
 ## Launch a training job
 
-To launch a distributed training job, pass the training function, scaling configuration, and run configuration to a {class}`~ray.train.v2.jax.JaxTrainer`, then call `fit()`.
+To launch a distributed training job, pass the training function, scaling configuration, and run configuration to a {class}`~ray.train.jax.JaxTrainer`, then call `fit()`.
 
-```{testcode}
-:skipif: True
-
+```python
 from ray.train import ScalingConfig
 
 train_func = lambda: None
@@ -340,10 +333,8 @@ scaling_config = ScalingConfig(num_workers=4, use_tpu=True, topology="4x4", acce
 run_config = None
 ```
 
-```{testcode}
-:skipif: True
-
-from ray.train.v2.jax import JaxTrainer
+```python
+from ray.train.jax import JaxTrainer
 
 trainer = JaxTrainer(
     train_func, scaling_config=scaling_config, run_config=run_config
@@ -355,13 +346,11 @@ result = trainer.fit()
 
 When training completes, `fit()` returns a {class}`~ray.train.Result` object that contains information about the training run, including the metrics and checkpoints reported during training.
 
-```{testcode}
-:skipif: True
-
-result.metrics     # The metrics reported during training.
-result.checkpoint  # The latest checkpoint reported during training.
-result.path        # The path where logs are stored.
-result.error       # The exception that was raised, if training failed.
+```python
+result.latest_checkpoint_metrics  # The metrics reported with the latest checkpoint (None if no checkpoint was reported).
+result.latest_checkpoint          # The most recently reported checkpoint (None if no checkpoint was reported).
+result.path                       # The path where logs are stored.
+result.error                      # The exception that was raised, if training failed.
 ```
 
 For more usage examples, see {ref}`train-inspect-results`.

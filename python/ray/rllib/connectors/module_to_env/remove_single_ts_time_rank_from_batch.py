@@ -1,11 +1,11 @@
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray.rllib.connectors.connector_v2 import ConnectorV2
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.rl_module import RLModule
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.typing import EpisodeType
 from ray.util.annotations import PublicAPI
@@ -13,8 +13,7 @@ from ray.util.annotations import PublicAPI
 
 @PublicAPI(stability="alpha")
 class RemoveSingleTsTimeRankFromBatch(ConnectorV2):
-    """
-    Note: This is one of the default module-to-env ConnectorV2 pieces that
+    """Note: This is one of the default module-to-env ConnectorV2 pieces that
     are added automatically by RLlib into every module-to-env connector pipeline,
     unless `config.add_default_connectors_to_module_to_env_pipeline` is set to
     False.

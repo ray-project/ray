@@ -14,7 +14,7 @@ Ray offers two types of concurrency within an actor:
 - {ref}`threading <threaded-actors>`
 
 
-Keep in mind that Python's [Global Interpreter Lock (GIL)](https://wiki.python.org/moin/GlobalInterpreterLock) runs only one thread of Python code at a time.
+Keep in mind that Python's [Global Interpreter Lock (GIL)](https://docs.python.org/3/glossary.html#term-global-interpreter-lock) runs only one thread of Python code at a time.
 
 As a result, parallelizing pure Python code doesn't give you true parallelism. If you call NumPy, Cython, TensorFlow, or PyTorch code, these libraries release the GIL when they call into C or C++ functions.
 
@@ -107,7 +107,7 @@ ray.get(some_task.remote())
 ray.wait([some_task.remote()])
 ```
 
-you can await the object ref in Python 3.9 and 3.10:
+you can await the object ref:
 
 ```{testcode}
 import ray
@@ -119,12 +119,11 @@ def some_task():
 
 async def await_obj_ref():
     await some_task.remote()
-    await asyncio.wait([some_task.remote()])
 
 asyncio.run(await_obj_ref())
 ```
 
-or await the `Future` object directly in Python 3.11 and later:
+or convert the object ref to an `asyncio.Future`, which `asyncio` APIs such as `asyncio.wait` require:
 
 ```{testcode}
 import asyncio
@@ -311,9 +310,7 @@ Each invocation of a threaded actor runs in a thread pool. The `max_concurrency`
 
 Ray doesn't support `asyncio` for remote tasks. The following snippet fails:
 
-```{testcode}
-:skipif: True
-
+```python
 @ray.remote
 async def f():
     pass

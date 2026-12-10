@@ -1,3 +1,5 @@
+import os
+import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -13,8 +15,37 @@ class SandboxStatus(Enum):
 
     PENDING = "PENDING"
     RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
     TERMINATED = "TERMINATED"
     ERROR = "ERROR"
+
+
+def refuse_unsafe_checkpoint_dir(path: str) -> str:
+    """Return the real path of a directory to delete as a checkpoint, or raise.
+
+    ``/``, the home directory and the working directory are refused, whatever
+    they hold. Nothing else is checked.
+
+    Args:
+        path: The directory.
+
+    Returns:
+        The directory's real path.
+
+    Raises:
+        SandboxError: ``path`` is one of the refused directories.
+    """
+    from ray.experimental.sandbox.exceptions import SandboxError
+
+    real = os.path.realpath(path)
+    refused = {
+        os.path.realpath(os.sep),
+        os.path.realpath(os.path.expanduser("~")),
+        os.path.realpath(os.getcwd()),
+    }
+    if real in refused:
+        raise SandboxError(f"Refusing to delete '{path}' as a checkpoint")
+    return real
 
 
 @PublicAPI(stability="alpha")
@@ -27,12 +58,15 @@ class ExecResult:
         stdout: Standard output text string.
         stderr: Standard error text string.
         duration_seconds: Command execution time in seconds.
+        output: With ``combine_output``, raw stdout and stderr bytes in write
+            order; ``stdout`` and ``stderr`` are then empty. Otherwise None.
     """
 
     exit_code: int
     stdout: str
     stderr: str
     duration_seconds: float
+    output: Optional[bytes] = None
 
     @property
     def duration_ms(self) -> float:
@@ -46,6 +80,11 @@ ExecutionResult = ExecResult
 
 class BaseSandboxBackend(ABC):
     """Abstract Base Class defining the contract for Sandbox Backends."""
+
+    #: The ``backend`` that this backend's checkpoint manifests carry (a
+    #: manifest without the field is gVisor's), or None to skip the check.
+    #: ``SandboxRuntime.restore`` refuses a checkpoint of another backend.
+    checkpoint_format: Optional[str] = None
 
     def __init__(self, image_manager: Optional[Any] = None):
         if image_manager is None:
@@ -89,6 +128,7 @@ class BaseSandboxBackend(ABC):
         env: Optional[Dict[str, str]] = None,
         shell: Optional[str] = None,
         user: Optional[str] = None,
+        combine_output: bool = False,
     ) -> ExecResult:
         """Execute a command synchronously inside the sandbox.
 
@@ -104,6 +144,8 @@ class BaseSandboxBackend(ABC):
                 user (optionally ":group") name, resolved against the
                 /etc/passwd and /etc/group inside the running sandbox
                 (default: the image user).
+            combine_output: Return stdout and stderr together, as raw bytes in
+                the order written, in ``ExecResult.output``.
 
         Returns:
             An ExecResult instance containing stdout, stderr, and exit code.
@@ -150,5 +192,162 @@ class BaseSandboxBackend(ABC):
 
         Returns:
             Current SandboxStatus value.
+        """
+        pass
+
+    def get_termination_reason(self, sandbox_id: str) -> Optional[str]:
+        """Report why a sandbox stopped unexpectedly.
+
+        The default reports nothing; a backend that can tell overrides it.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            Why the sandbox stopped unexpectedly, or None.
+        """
+        return None
+
+    def set_egress_allowlist(self, sandbox_id: str, cidrs: List[str]) -> None:
+        """Replace the egress allowlist of a running sandbox.
+
+        Optional: a backend without a per-sandbox destination filter leaves
+        this unimplemented.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+            cidrs: The new allowlist; see ``SandboxConfig.cidr_allowlist``.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support changing a sandbox's "
+            "egress allowlist"
+        )
+
+    @abstractmethod
+    def checkpoint_sandbox(
+        self,
+        sandbox_id: str,
+        checkpoint_path: Optional[str] = None,
+        leave_running: bool = True,
+        compression: str = "none",
+        exclude_committed_zero_pages: bool = True,
+        direct: bool = False,
+        timeout_seconds: float = 30.0,
+        remote: bool = False,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Save the sandbox state to a checkpoint bundle directory.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+            checkpoint_path: Directory path where the checkpoint bundle will be saved.
+                If None, a default path inside the sandbox directory will be used.
+            leave_running: If True, keep the sandbox running after checkpointing.
+            compression: Compression level ('none' or 'flate-best-speed').
+            exclude_committed_zero_pages: If True, exclude committed zero-filled pages.
+            direct: If True, use O_DIRECT for writing checkpoint pages.
+            timeout_seconds: Timeout in seconds for the checkpoint operation.
+            remote: If True, checkpoint path is on a remote or shared mount accessible
+                across different VM nodes, allowing restoration on any node in the cluster.
+            **kwargs: Backend-specific arguments.
+
+        Returns:
+            Dictionary containing checkpoint metadata.
+        """
+        pass
+
+    @abstractmethod
+    def restore_sandbox(
+        self,
+        checkpoint_path: str,
+        cpu: Optional[float] = None,
+        memory: Optional[Union[str, int, float]] = None,
+        background: Optional[bool] = None,
+        direct: bool = False,
+        timeout_seconds: float = 30.0,
+        remote: Optional[bool] = None,
+        **kwargs,
+    ) -> str:
+        """Restore a new sandbox instance from a checkpoint bundle.
+
+        Args:
+            checkpoint_path: Directory path of the saved checkpoint bundle.
+            cpu: Optional CPU allocation override.
+            memory: Optional memory allocation override.
+            background: If True, restore guest memory asynchronously for sub-10ms
+                start; supported only for uncompressed checkpoints. None (default)
+                uses it whenever the checkpoint is uncompressed.
+            direct: If True, use O_DIRECT for reading checkpoint pages.
+            timeout_seconds: Timeout in seconds for restore to reach 'running' state.
+            remote: If True, treat the checkpoint as remote/shared, allowing restoration
+                on a different VM node than where the checkpoint was captured. If None,
+                defaults to the value recorded in the checkpoint manifest.
+            **kwargs: Backend-specific arguments.
+
+        Returns:
+            A unique string identifier for the restored sandbox instance.
+        """
+        pass
+
+    def check_resources(
+        self, cpu: float = 0.0, memory: Union[str, int, float] = 0
+    ) -> None:
+        """Reject resource limits this node can't enforce, before any pull.
+
+        The default checks that the node's cgroups can enforce them. A backend
+        that doesn't run sandboxes on this node overrides it.
+
+        Args:
+            cpu: CPU limit to enforce. Zero means no limit.
+            memory: Memory limit to enforce, such as "512Mi". Zero means none.
+        """
+        from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
+        from ray.experimental.sandbox.config import parse_memory_bytes
+
+        config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
+        memory_bytes = parse_memory_bytes(config.memory) or 0
+        if config.cpu > 0 or memory_bytes > 0:
+            SandboxCgroupManager().check(config.cpu, memory_bytes)
+
+    def delete_checkpoint(self, checkpoint_path: str) -> None:
+        """Delete a checkpoint directory; later restores of it fail.
+
+        Args:
+            checkpoint_path: Path of the checkpoint, as ``checkpoint`` returned.
+        """
+        from ray.experimental.sandbox.backend.checkpoint_utils import (
+            load_checkpoint_manifest,
+        )
+        from ray.experimental.sandbox.exceptions import SandboxError
+
+        path = refuse_unsafe_checkpoint_dir(str(checkpoint_path))
+        manifest, _ = load_checkpoint_manifest(path)
+        if not isinstance(manifest, dict) or not {"version", "sandbox_id"} <= set(
+            manifest
+        ):
+            raise SandboxError(f"'{checkpoint_path}' is not a checkpoint directory")
+        shutil.rmtree(path)
+
+    @abstractmethod
+    def pause_sandbox(
+        self, sandbox_id: str, timeout_seconds: Optional[float] = None
+    ) -> None:
+        """Pause all processes inside the sandbox without disk serialization.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+            timeout_seconds: Optional timeout for the pause operation.
+        """
+        pass
+
+    @abstractmethod
+    def resume_sandbox(
+        self, sandbox_id: str, timeout_seconds: Optional[float] = None
+    ) -> None:
+        """Resume execution of a paused sandbox.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+            timeout_seconds: Optional timeout for the resume operation.
         """
         pass

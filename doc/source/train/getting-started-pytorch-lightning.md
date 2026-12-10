@@ -8,6 +8,9 @@ myst:
 
 # Get started with distributed training using PyTorch Lightning
 
+```{include} /_includes/train/v1_deprecation.md
+```
+
 This tutorial shows how to convert an existing PyTorch Lightning script to use Ray Train.
 
 You learn how to do the following:
@@ -21,9 +24,7 @@ You learn how to do the following:
 
 Here's the final code for reference:
 
-```{testcode}
-:skipif: True
-
+```python
 from ray.train.torch import TorchTrainer
 from ray.train import ScalingConfig
 
@@ -124,7 +125,7 @@ trainer = TorchTrainer(
 result: ray.train.Result = trainer.fit()
 
 # [4] Load the trained model.
-with result.checkpoint.as_directory() as checkpoint_dir:
+with result.latest_checkpoint.as_directory() as checkpoint_dir:
     model = ImageClassifier.load_from_checkpoint(
         os.path.join(
             checkpoint_dir,
@@ -137,9 +138,7 @@ with result.checkpoint.as_directory() as checkpoint_dir:
 :::{tab-item} PyTorch Lightning
 <!-- This snippet isn't tested because it doesn't use any Ray code. -->
 
-```{testcode}
-:skipif: True
-
+```python
 import torch
 from torchvision.models import resnet18
 from torchvision.datasets import FashionMNIST
@@ -217,6 +216,8 @@ Ray Train sets up your distributed process group on each worker. You only need t
 ```
 
 The following sections discuss each change.
+
+The `datamodule` in this example is a standard Lightning `LightningDataModule`, which works with Ray Train unchanged. To compare it with Ray Data for loading and preprocessing, see {ref}`train-datasets-pytorch`.
 
 ### Configure the distributed strategy
 
@@ -393,9 +394,7 @@ Ray 2.7 introduced the unified {class}`~ray.train.torch.TorchTrainer` API, which
 :::{tab-item} Deprecated `LightningTrainer`
 <!-- This snippet isn't tested because it raises a hard deprecation warning. -->
 
-```{testcode}
-:skipif: True
-
+```python
 from ray.train.lightning import LightningConfigBuilder, LightningTrainer
 
 config_builder = LightningConfigBuilder()
@@ -431,7 +430,7 @@ ray_trainer = LightningTrainer(
 result = ray_trainer.fit()
 
 # [6] Load the trained model from an opaque Lightning-specific checkpoint.
-lightning_checkpoint = result.checkpoint
+lightning_checkpoint = result.latest_checkpoint
 model = lightning_checkpoint.get_model(MyLightningModule)
 ```
 :::
@@ -441,9 +440,7 @@ model = lightning_checkpoint.get_model(MyLightningModule)
 :::{tab-item} `TorchTrainer`
 <!-- This snippet isn't tested because it runs with 4 GPUs, and CI is only run with 1. -->
 
-```{testcode}
-:skipif: True
-
+```python
 import os
 
 import lightning.pytorch as pl
@@ -498,7 +495,7 @@ ray_trainer = TorchTrainer(
 result = ray_trainer.fit()
 
 # [6] Load the trained model from a simplified checkpoint interface.
-checkpoint: ray.train.Checkpoint = result.checkpoint
+checkpoint: ray.train.Checkpoint = result.latest_checkpoint
 with checkpoint.as_directory() as checkpoint_dir:
     print("Checkpoint contents:", os.listdir(checkpoint_dir))
     checkpoint_path = os.path.join(checkpoint_dir, "checkpoint.ckpt")

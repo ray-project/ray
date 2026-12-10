@@ -43,6 +43,8 @@
 namespace ray {
 namespace core {
 
+constexpr char kTestActorIdHex[] = "e4ce02420592ca68c1738a0d01000000";
+
 TaskSpecification CreateTaskHelper(uint64_t num_returns,
                                    std::vector<ObjectID> dependencies,
                                    bool dynamic_returns = false,
@@ -81,7 +83,7 @@ TaskSpecification CreateActorStreamingGeneratorTaskHelper(
   RAY_CHECK_GT(actor_generator_backpressure_num_objects, 0);
   TaskSpecification task;
   const JobID job_id = JobID::FromInt(1);
-  const ActorID actor_id = ActorID::FromHex("e4ce02420592ca68c1738a0d01000000");
+  const ActorID actor_id = ActorID::FromHex(kTestActorIdHex);
   const TaskID actor_creation_task_id = TaskID::ForActorCreationTask(actor_id);
   const ObjectID actor_creation_dummy_object_id =
       ObjectID::FromIndex(actor_creation_task_id, /*index=*/1);
@@ -100,6 +102,24 @@ TaskSpecification CreateActorStreamingGeneratorTaskHelper(
   actor_spec->set_actor_creation_dummy_object_id(actor_creation_dummy_object_id.Binary());
   actor_spec->set_actor_generator_backpressure_num_objects(
       actor_generator_backpressure_num_objects);
+  return task;
+}
+
+TaskSpecification CreateActorTaskHelper(uint64_t num_returns) {
+  TaskSpecification task;
+  const JobID job_id = JobID::FromInt(1);
+  const ActorID actor_id = ActorID::FromHex(kTestActorIdHex);
+  const TaskID actor_creation_task_id = TaskID::ForActorCreationTask(actor_id);
+  task.GetMutableMessage().set_task_id(
+      TaskID::ForActorTask(job_id, TaskID::Nil(), /*parent_counter=*/0, actor_id)
+          .Binary());
+  task.GetMutableMessage().set_job_id(job_id.Binary());
+  task.GetMutableMessage().set_num_returns(num_returns);
+  task.GetMutableMessage().set_type(TaskType::ACTOR_TASK);
+  auto *actor_spec = task.GetMutableMessage().mutable_actor_task_spec();
+  actor_spec->set_actor_id(actor_id.Binary());
+  actor_spec->set_actor_creation_dummy_object_id(
+      ObjectID::FromIndex(actor_creation_task_id, /*index=*/1).Binary());
   return task;
 }
 
@@ -213,8 +233,14 @@ class TaskManagerTest : public ::testing::Test {
               rpc::ErrorType error_type;
               if (object.IsException(&error_type)) {
                 plasma_put_error_types_[object_id] = error_type;
+                const auto data = object.GetData();
+                plasma_put_error_data_[object_id] =
+                    data ? std::string(reinterpret_cast<const char *>(data->Data()),
+                                       data->Size())
+                         : "";
               } else {
                 plasma_put_error_types_.erase(object_id);
+                plasma_put_error_data_.erase(object_id);
               }
               return Status::OK();
             },
@@ -239,6 +265,7 @@ class TaskManagerTest : public ::testing::Test {
             fake_gcs_client_,
             fake_task_by_state_counter_,
             fake_total_lineage_bytes_gauge_,
+            fake_task_retry_submissions_counter_,
             /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
             /*set_direct_transport_metadata=*/
             [](const ObjectID &, const std::string &) {},
@@ -288,6 +315,13 @@ class TaskManagerTest : public ::testing::Test {
         };
   }
 
+  double RecordedRetrySubmissions(const TaskSpecification &spec,
+                                  const std::string &reason) const {
+    const auto tag_to_value = fake_task_retry_submissions_counter_.GetTagToValue();
+    auto it = tag_to_value.find({{"Reason", reason}, {"Name", spec.GetName()}});
+    return it == tag_to_value.end() ? 0 : it->second;
+  }
+
   bool lineage_pinning_enabled_;
   bool did_queue_generator_resubmit_ = false;
   rpc::Address addr_;
@@ -309,8 +343,10 @@ class TaskManagerTest : public ::testing::Test {
   // Error type recorded when put_in_local_plasma_callback_ receives an
   // exception RayObject. Cleared for non-exception puts of the same id.
   std::unordered_map<ObjectID, rpc::ErrorType> plasma_put_error_types_;
+  std::unordered_map<ObjectID, std::string> plasma_put_error_data_;
   ray::observability::FakeGauge fake_task_by_state_counter_;
   ray::observability::FakeGauge fake_total_lineage_bytes_gauge_;
+  ray::observability::FakeCounter fake_task_retry_submissions_counter_;
 };
 
 class TaskManagerLineageTest : public TaskManagerTest {
@@ -372,6 +408,22 @@ TEST_F(TaskManagerTest, TestRecordMetricsReEmitsAcrossTicksWithoutTransitions) {
     }
   }
   ASSERT_EQ(pending_args_avail, 0) << "gauge must be retracted to 0 after the task fails";
+}
+
+TEST_F(TaskManagerTest, TestConsumeOnceReturnsAreMovable) {
+  auto spec = CreateActorTaskHelper(/*num_returns=*/2);
+  manager_.AddPendingTask(
+      rpc::Address(), spec, "", /*max_retries=*/0, /*consume_once=*/true);
+  ASSERT_EQ(reference_counter_->GetMoveState(spec.ReturnId(0)), MoveState::MOVABLE);
+  ASSERT_EQ(reference_counter_->GetMoveState(spec.ReturnId(1)), MoveState::MOVABLE);
+  manager_.FailPendingTask(spec.TaskId(), rpc::ErrorType::WORKER_DIED);
+}
+
+TEST_F(TaskManagerTest, TestReturnsAreNotMovableByDefault) {
+  auto spec = CreateActorTaskHelper(/*num_returns=*/1);
+  manager_.AddPendingTask(rpc::Address(), spec, "");
+  ASSERT_EQ(reference_counter_->GetMoveState(spec.ReturnId(0)), MoveState::NOT_MOVABLE);
+  manager_.FailPendingTask(spec.TaskId(), rpc::ErrorType::WORKER_DIED);
 }
 
 TEST_F(TaskManagerTest, TestTaskSuccess) {
@@ -712,6 +764,9 @@ TEST_F(TaskManagerTest, TestTaskOomAndNonOomKillReturnsLastError) {
   error = rpc::ErrorType::WORKER_DIED;
   manager_.FailOrRetryPendingTask(spec.TaskId(), error);
   ASSERT_EQ(num_retries_, 2);
+  // Only the two attempts that were retried are counted, by failure reason.
+  ASSERT_EQ(RecordedRetrySubmissions(spec, "OUT_OF_MEMORY"), 1);
+  ASSERT_EQ(RecordedRetrySubmissions(spec, "WORKER_DIED"), 1);
 
   std::vector<std::shared_ptr<RayObject>> results;
   WorkerContext ctx(WorkerType::WORKER, WorkerID::FromRandom(), JobID::FromInt(0));
@@ -1097,6 +1152,67 @@ TEST_F(TaskManagerLineageTest, TestLineagePinned) {
   ASSERT_FALSE(reference_counter_->HasReference(return_id));
 }
 
+// Lineage pinning enabled; budget large enough to avoid implicit eviction.
+class TaskManagerLineageEvictionTest : public TaskManagerTest {
+ public:
+  TaskManagerLineageEvictionTest()
+      : TaskManagerTest(/*lineage_pinning_enabled=*/true,
+                        /*max_lineage_bytes=*/1024 * 1024) {}
+};
+
+// EvictLineage() must report released bytes as non-negative and stop at the
+// target. RemoveLineageReference() used to return `new - prev`, so the
+// accumulator never advanced and the loop drained the whole queue.
+TEST_F(TaskManagerLineageEvictionTest, TestEvictLineageStopsAtTarget) {
+  rpc::Address caller_address;
+  auto add_and_complete_task = [this, &caller_address]() {
+    auto spec = CreateTaskHelper(/*num_returns=*/1, /*dependencies=*/{});
+    // Infinite retries, so that completed tasks stay reconstructable (ELIGIBLE).
+    manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/-1);
+    manager_.MarkDependenciesResolved(spec.TaskId());
+    manager_.MarkTaskWaitingForExecution(
+        spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+    rpc::PushTaskReply reply;
+    auto return_object = reply.add_return_objects();
+    return_object->set_object_id(spec.ReturnId(0).Binary());
+    return_object->set_in_plasma(true);
+    manager_.CompletePendingTask(spec.TaskId(), reply, rpc::Address(), false);
+    return spec;
+  };
+
+  auto older_spec = add_and_complete_task();
+  auto newer_spec = add_and_complete_task();
+
+  const int64_t total_footprint = manager_.TotalLineageFootprintBytes();
+  ASSERT_GT(total_footprint, 0);
+
+  const auto older_return_id = older_spec.ReturnId(0);
+  const auto newer_return_id = newer_spec.ReturnId(0);
+  ASSERT_EQ(reference_counter_->GetLineageReconstructionEligibility(older_return_id),
+            LineageReconstructionEligibility::ELIGIBLE);
+  ASSERT_EQ(reference_counter_->GetLineageReconstructionEligibility(newer_return_id),
+            LineageReconstructionEligibility::ELIGIBLE);
+
+  // Evicting a single byte must release exactly one task's lineage and stop.
+  const int64_t released_bytes =
+      reference_counter_->EvictLineage(/*min_bytes_to_evict=*/1);
+
+  // Pre-fix this was negative (the raw footprint delta).
+  ASSERT_GT(released_bytes, 0);
+  ASSERT_EQ(manager_.TotalLineageFootprintBytes(), total_footprint - released_bytes);
+
+  // Only the oldest object was evicted; the queue was not drained.
+  ASSERT_EQ(reference_counter_->GetLineageReconstructionEligibility(older_return_id),
+            LineageReconstructionEligibility::INELIGIBLE_LINEAGE_EVICTED);
+  ASSERT_EQ(reference_counter_->GetLineageReconstructionEligibility(newer_return_id),
+            LineageReconstructionEligibility::ELIGIBLE);
+
+  // Release the remaining references so that AssertNoLeaks() passes.
+  reference_counter_->RemoveLocalReference(newer_return_id, nullptr);
+  reference_counter_->RemoveLocalReference(older_return_id, nullptr);
+  ASSERT_EQ(manager_.TotalLineageFootprintBytes(), 0);
+}
+
 // Test to make sure that the task spec and dependencies for an object are
 // evicted if the object is returned by value, instead of stored in plasma.
 TEST_F(TaskManagerLineageTest, TestDirectObjectNoLineage) {
@@ -1318,6 +1434,7 @@ TEST_F(TaskManagerLineageTest, TestResubmitTask) {
   ASSERT_EQ(resubmitted_task_deps, spec.GetDependencyIds());
   ASSERT_EQ(num_retries_, 1);
   ASSERT_EQ(last_delay_ms_, 0);
+  ASSERT_EQ(RecordedRetrySubmissions(spec, "LINEAGE_RECONSTRUCTION"), 1);
   resubmitted_task_deps.clear();
 
   // The return ID goes out of scope.
@@ -1339,7 +1456,84 @@ TEST_F(TaskManagerLineageTest, TestResubmitTask) {
             rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_MAX_ATTEMPTS_EXCEEDED);
   ASSERT_TRUE(resubmitted_task_deps.empty());
   ASSERT_EQ(num_retries_, 1);
+  ASSERT_EQ(RecordedRetrySubmissions(spec, "LINEAGE_RECONSTRUCTION"), 1);
   ASSERT_EQ(reference_counter_->NumObjectIDsInScope(), 0);
+}
+
+TEST_F(TaskManagerLineageTest, TestResubmitTaskWithTensorTransportFails) {
+  rpc::Address caller_address;
+  ObjectID dep = ObjectID::FromRandom();
+
+  auto assert_resubmit_fails = [&](TaskSpecification spec) {
+    ASSERT_TRUE(spec.UsesTensorTransport());
+    auto return_id = spec.ReturnId(0);
+    manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/3);
+    manager_.MarkDependenciesResolved(spec.TaskId());
+    manager_.MarkTaskWaitingForExecution(
+        spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+
+    rpc::PushTaskReply reply;
+    auto return_object = reply.add_return_objects();
+    return_object->set_object_id(return_id.Binary());
+    auto data = GenerateRandomBuffer();
+    return_object->set_data(data->Data(), data->Size());
+    return_object->set_in_plasma(true);
+    manager_.CompletePendingTask(spec.TaskId(), reply, rpc::Address(), false);
+
+    std::vector<ObjectID> resubmitted_task_deps;
+    ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &resubmitted_task_deps),
+              rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY);
+    ASSERT_TRUE(resubmitted_task_deps.empty());
+    ASSERT_EQ(num_retries_, 0);
+    reference_counter_->RemoveLocalReference(return_id, nullptr);
+  };
+
+  auto spec_with_rdt_ref_arg = CreateTaskHelper(/*num_returns=*/1, {dep});
+  spec_with_rdt_ref_arg.GetMutableMessage()
+      .mutable_args(0)
+      ->mutable_object_ref()
+      ->set_tensor_transport("random transport");
+  assert_resubmit_fails(spec_with_rdt_ref_arg);
+
+  auto spec_with_inlined_rdt_arg = CreateTaskHelper(/*num_returns=*/1, {dep});
+  spec_with_inlined_rdt_arg.GetMutableMessage().mutable_args(0)->set_tensor_transport(
+      "random transport");
+  assert_resubmit_fails(spec_with_inlined_rdt_arg);
+
+  auto spec_with_rdt_return = CreateTaskHelper(/*num_returns=*/1, {});
+  spec_with_rdt_return.GetMutableMessage().set_tensor_transport("random transport");
+  assert_resubmit_fails(spec_with_rdt_return);
+}
+
+// A running streaming generator's resubmit is queued, and the submitter later re-runs it
+// through MarkGeneratorFailedAndResubmit without calling ResubmitTask again. So a
+// generator that takes an RDT arg has to be rejected before its resubmit is queued.
+TEST_F(TaskManagerLineageTest, TestResubmitRunningGeneratorWithTensorTransportFails) {
+  rpc::Address caller_address;
+  // If the RDT check were skipped, queueing would succeed and ResubmitTask would
+  // return std::nullopt.
+  did_queue_generator_resubmit_ = true;
+  auto spec = CreateTaskHelper(/*num_returns=*/1,
+                               {ObjectID::FromRandom()},
+                               /*dynamic_returns=*/true,
+                               /*streaming_generator=*/true,
+                               /*generator_backpressure_num_objects=*/2);
+  spec.GetMutableMessage().mutable_args(0)->mutable_object_ref()->set_tensor_transport(
+      "random transport");
+  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/2);
+  manager_.MarkDependenciesResolved(spec.TaskId());
+  manager_.MarkTaskWaitingForExecution(
+      spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+
+  std::vector<ObjectID> task_deps;
+  ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &task_deps),
+            rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_RDT_DEPENDENCY);
+  ASSERT_TRUE(task_deps.empty());
+  ASSERT_TRUE(manager_.IsTaskWaitingForExecution(spec.TaskId()));
+  ASSERT_EQ(num_retries_, 0);
+
+  CompletePendingStreamingTask(
+      spec, caller_address, /*num_streaming_generator_returns=*/0);
 }
 
 // Test resubmission for a task that was successfully executed once and stored
@@ -1644,6 +1838,7 @@ TEST_F(TaskManagerTest, PlasmaPut_ObjectStoreFull_FailsTaskAndWritesError) {
       fake_gcs_client_,
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
+      fake_task_retry_submissions_counter_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/
@@ -1718,6 +1913,7 @@ TEST_F(TaskManagerTest, PlasmaPut_TransientFull_RetriesThenSucceeds) {
       fake_gcs_client_,
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
+      fake_task_retry_submissions_counter_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/
@@ -1790,6 +1986,7 @@ TEST_F(TaskManagerTest, DynamicReturn_PlasmaPutFailure_FailsTaskImmediately) {
       fake_gcs_client_,
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
+      fake_task_retry_submissions_counter_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/
@@ -2857,10 +3054,8 @@ TEST_F(TaskManagerTest, TestStreamingGeneratorAppErrorReplayDoesNotFillNone) {
   plasma_put_error_types_.clear();
 
   // Production replay re-reports the same yields. in_plasma=true matches the
-  // first attempt: HandleTaskReturn writes an OBJECT_IN_PLASMA sentinel and
-  // does not call put_in_local_plasma_callback. The app exception is a new
-  // stream index in production; including it here would trip the count-mismatch
-  // path (covered by TestStreamingGeneratorAppErrorReplayCountMismatchFails).
+  // first attempt and does not call put_in_local_plasma_callback. A legacy
+  // completion with None must not be copied onto the streamed refs.
   for (int64_t i = 0; i < 2; i++) {
     ObjectID obj_id = ObjectID::FromIndex(spec.TaskId(), /*index=*/2 + i);
     std::shared_ptr<Buffer> data = GenerateRandomBuffer();
@@ -2902,11 +3097,12 @@ TEST_F(TaskManagerTest, TestStreamingGeneratorAppErrorReplayDoesNotFillNone) {
   }
 }
 
-// App-error replays with a different object count must fail-fast with
-// STREAMING_GENERATOR_REPLAY_INCONSISTENT (same as successful mismatched
-// replays). Previously this check was skipped because an app-error gap-fill
-// path was assumed to handle failure.
-TEST_F(TaskManagerTest, TestStreamingGeneratorAppErrorReplayCountMismatchFails) {
+// A failed replay's truncated output must retain its serialized application
+// error, rather than being classified as a non-deterministic replay.
+class StreamingGeneratorFailedReplayTest : public TaskManagerTest,
+                                           public ::testing::WithParamInterface<bool> {};
+
+TEST_P(StreamingGeneratorFailedReplayTest, PreservesCause) {
   std::vector<rpc::TaskStatus> recorded_statuses;
   RecordTaskStatuses(&recorded_statuses);
 
@@ -2914,7 +3110,7 @@ TEST_F(TaskManagerTest, TestStreamingGeneratorAppErrorReplayCountMismatchFails) 
   TaskSpecification spec =
       CreateTaskHelper(1, {}, /*dynamic_returns=*/true, /*streaming_generator=*/true);
   ObjectID generator_id = spec.ReturnId(0);
-  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/1);
+  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/-1);
 
   for (int64_t i = 0; i < 3; i++) {
     ObjectID obj_id = ObjectID::FromIndex(spec.TaskId(), /*index=*/2 + i);
@@ -2938,9 +3134,20 @@ TEST_F(TaskManagerTest, TestStreamingGeneratorAppErrorReplayCountMismatchFails) 
   ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &resubmitted_task_deps), std::nullopt);
 
   rpc::PushTaskReply app_error_reply;
+  // The generator's static return stays the None completion value; the replay
+  // error is reported out of band in its own reply field.
   rpc::ReturnObject *return_object = app_error_reply.add_return_objects();
   return_object->set_object_id(spec.ReturnId(0).Binary());
-  return_object->set_data("\xc0");
+  return_object->set_data("serialized None");
+  rpc::ReturnObject *completion_error =
+      app_error_reply.mutable_streaming_generator_completion_error();
+  completion_error->set_object_id(spec.ReturnId(0).Binary());
+  completion_error->set_data("serialized OutOfDiskError");
+  completion_error->set_metadata(
+      std::to_string(rpc::ErrorType::TASK_EXECUTION_EXCEPTION));
+  stored_in_plasma.clear();
+  plasma_put_error_types_.clear();
+  plasma_put_error_data_.clear();
   // Fewer stream IDs than the first successful attempt.
   for (int64_t i = 0; i < 2; i++) {
     rpc::StreamingGeneratorReturnIdInfo *return_id_proto =
@@ -2948,19 +3155,182 @@ TEST_F(TaskManagerTest, TestStreamingGeneratorAppErrorReplayCountMismatchFails) 
     return_id_proto->set_object_id(spec.StreamingGeneratorReturnId(i).Binary());
     return_id_proto->set_is_plasma_object(true);
   }
-  app_error_reply.set_task_execution_error("simulated application error");
+  if (GetParam()) {
+    app_error_reply.set_task_execution_error("simulated application error");
+  }
 
   manager_.CompletePendingTask(spec.TaskId(),
                                app_error_reply,
                                caller_address,
-                               /*is_application_error=*/true);
+                               /*is_application_error=*/GetParam());
 
   ASSERT_NE(
       std::find(
           recorded_statuses.begin(), recorded_statuses.end(), rpc::TaskStatus::FAILED),
       recorded_statuses.end());
   ASSERT_EQ(manager_.NumPendingTasks(), 0);
+  ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()));
   ASSERT_EQ(num_retries_, 1);
+  for (size_t i = 0; i < 2; i++) {
+    ASSERT_FALSE(stored_in_plasma.count(spec.StreamingGeneratorReturnId(i)));
+  }
+  ASSERT_EQ(plasma_put_error_types_.at(spec.StreamingGeneratorReturnId(2)),
+            rpc::ErrorType::TASK_EXECUTION_EXCEPTION);
+  ASSERT_EQ(plasma_put_error_data_.at(spec.StreamingGeneratorReturnId(2)),
+            completion_error->data());
+}
+
+INSTANTIATE_TEST_SUITE_P(FailedReplay,
+                         StreamingGeneratorFailedReplayTest,
+                         ::testing::Bool());
+
+// A failed replay that re-reported every pinned return has nothing to fill, so it
+// must keep the task reconstructable. One that reported more returns still ends it.
+class StreamingGeneratorFailedReplayCountTest
+    : public TaskManagerTest,
+      public ::testing::WithParamInterface<int64_t> {};
+
+TEST_P(StreamingGeneratorFailedReplayCountTest, KeepsLineageOnlyWhenCountMatches) {
+  const int64_t num_replay_returns = GetParam();
+  rpc::Address caller_address;
+  TaskSpecification spec =
+      CreateTaskHelper(1, {}, /*dynamic_returns=*/true, /*streaming_generator=*/true);
+  ObjectID generator_id = spec.ReturnId(0);
+  // Two retries: one for the failed replay and one to prove it can replay again.
+  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/2);
+
+  for (int64_t i = 0; i < 3; i++) {
+    ObjectID obj_id = ObjectID::FromIndex(spec.TaskId(), /*index=*/2 + i);
+    std::shared_ptr<Buffer> data = GenerateRandomBuffer();
+    rpc::ReportGeneratorItemReturnsRequest req =
+        GetIntermediateTaskReturn(/*idx=*/i,
+                                  /*finished=*/false,
+                                  generator_id,
+                                  /*dynamic_return_id=*/obj_id,
+                                  data,
+                                  /*set_in_plasma=*/true);
+    ASSERT_TRUE(manager_.HandleReportGeneratorItemReturns(
+        req, /*execution_signal_callback=*/[](Status) {}));
+  }
+  CompletePendingStreamingTask(spec,
+                               caller_address,
+                               /*num_streaming_generator_returns=*/3,
+                               /*set_in_plasma=*/true);
+
+  std::vector<ObjectID> resubmitted_task_deps;
+  ASSERT_EQ(manager_.ResubmitTask(spec.TaskId(), &resubmitted_task_deps), std::nullopt);
+
+  rpc::PushTaskReply reply;
+  rpc::ReturnObject *return_object = reply.add_return_objects();
+  return_object->set_object_id(generator_id.Binary());
+  return_object->set_data("serialized None");
+  rpc::ReturnObject *completion_error =
+      reply.mutable_streaming_generator_completion_error();
+  completion_error->set_object_id(generator_id.Binary());
+  completion_error->set_data("serialized ValueError");
+  completion_error->set_metadata(
+      std::to_string(rpc::ErrorType::TASK_EXECUTION_EXCEPTION));
+  for (int64_t i = 0; i < num_replay_returns; i++) {
+    rpc::StreamingGeneratorReturnIdInfo *return_id_proto =
+        reply.add_streaming_generator_return_ids();
+    return_id_proto->set_object_id(spec.StreamingGeneratorReturnId(i).Binary());
+    return_id_proto->set_is_plasma_object(true);
+  }
+  reply.set_task_execution_error("simulated application error");
+  stored_in_plasma.clear();
+  plasma_put_error_types_.clear();
+
+  manager_.CompletePendingTask(
+      spec.TaskId(), reply, caller_address, /*is_application_error=*/true);
+
+  // Every pinned return was reported again, so none is overwritten.
+  ASSERT_TRUE(plasma_put_error_types_.empty());
+  ASSERT_TRUE(stored_in_plasma.empty());
+  ASSERT_EQ(manager_.NumPendingTasks(), 0);
+  const bool count_matches = num_replay_returns == 3;
+  ASSERT_EQ(manager_.IsTaskSubmissible(spec.TaskId()), count_matches);
+  resubmitted_task_deps.clear();
+  std::optional<rpc::ErrorType> resubmit_error =
+      manager_.ResubmitTask(spec.TaskId(), &resubmitted_task_deps);
+  if (count_matches) {
+    ASSERT_EQ(resubmit_error, std::nullopt);
+    // Finish the second replay; with no retries left the task is then released.
+    CompletePendingStreamingTask(spec,
+                                 caller_address,
+                                 /*num_streaming_generator_returns=*/3,
+                                 /*set_in_plasma=*/true);
+    ASSERT_FALSE(manager_.IsTaskSubmissible(spec.TaskId()));
+  } else {
+    ASSERT_EQ(resubmit_error,
+              rpc::ErrorType::OBJECT_UNRECONSTRUCTABLE_MAX_ATTEMPTS_EXCEEDED);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(FailedReplayCount,
+                         StreamingGeneratorFailedReplayCountTest,
+                         ::testing::Values(3, 4));
+
+// A re-attempt that the owner has never seen succeed is a plain retry, not a
+// lineage replay: its error was already reported as a stream return. The completion
+// error must therefore leave the stream alone, otherwise the error shows up a second
+// time as an extra stream item and the generator's completion ref raises instead of
+// holding None.
+TEST_F(TaskManagerTest, TestStreamingGeneratorFirstCompletionIgnoresCompletionError) {
+  std::vector<rpc::TaskStatus> recorded_statuses;
+  RecordTaskStatuses(&recorded_statuses);
+
+  rpc::Address caller_address;
+  TaskSpecification spec =
+      CreateTaskHelper(1, {}, /*dynamic_returns=*/true, /*streaming_generator=*/true);
+  ObjectID generator_id = spec.ReturnId(0);
+  // No successful execution was recorded, so this completion is a first completion
+  // even though the worker ran the task on attempt number > 0. The retry budget is
+  // irrelevant here: only the first-completion path is under test, and max_retries=0
+  // keeps the task from being pinned as reconstructable when it completes.
+  manager_.AddPendingTask(caller_address, spec, "", /*max_retries=*/0);
+
+  ObjectID reported_id = ObjectID::FromIndex(spec.TaskId(), /*index=*/2);
+  ASSERT_TRUE(manager_.HandleReportGeneratorItemReturns(
+      GetIntermediateTaskReturn(/*idx=*/0,
+                                /*finished=*/false,
+                                generator_id,
+                                /*dynamic_return_id=*/reported_id,
+                                GenerateRandomBuffer(),
+                                /*set_in_plasma=*/true),
+      /*execution_signal_callback=*/[](Status) {}));
+  stored_in_plasma.clear();
+  plasma_put_error_types_.clear();
+  plasma_put_error_data_.clear();
+
+  rpc::PushTaskReply reply;
+  rpc::ReturnObject *return_object = reply.add_return_objects();
+  return_object->set_object_id(generator_id.Binary());
+  return_object->set_data("serialized None");
+  rpc::ReturnObject *completion_error =
+      reply.mutable_streaming_generator_completion_error();
+  completion_error->set_object_id(generator_id.Binary());
+  completion_error->set_data("serialized KeyError");
+  completion_error->set_metadata(
+      std::to_string(rpc::ErrorType::TASK_EXECUTION_EXCEPTION));
+  rpc::StreamingGeneratorReturnIdInfo *return_id_proto =
+      reply.add_streaming_generator_return_ids();
+  return_id_proto->set_object_id(reported_id.Binary());
+  return_id_proto->set_is_plasma_object(true);
+
+  manager_.CompletePendingTask(spec.TaskId(),
+                               reply,
+                               caller_address,
+                               /*is_application_error=*/false);
+
+  // Nothing is failed on the completion error's behalf, and the reported stream
+  // return is left as it was.
+  ASSERT_TRUE(plasma_put_error_types_.empty());
+  ASSERT_TRUE(stored_in_plasma.empty());
+  ASSERT_EQ(manager_.NumPendingTasks(), 0);
+  ASSERT_NE(
+      std::find(
+          recorded_statuses.begin(), recorded_statuses.end(), rpc::TaskStatus::FINISHED),
+      recorded_statuses.end());
 }
 
 // Sanity: a replay that produces the same number of objects as the first
@@ -5364,6 +5734,7 @@ TEST_F(TaskManagerTest, TestRetryErrorMessageSentToCallback) {
       fake_gcs_client_,
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
+      fake_task_retry_submissions_counter_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/
@@ -5455,6 +5826,7 @@ TEST_F(TaskManagerTest, TestErrorLogWhenPushErrorCallbackFails) {
       fake_gcs_client_,
       fake_task_by_state_counter_,
       fake_total_lineage_bytes_gauge_,
+      fake_task_retry_submissions_counter_,
       /*free_actor_object_callback=*/[](const ObjectID &object_id) {},
       /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
       /*free_stale_unconsumed_generator_objects_async=*/

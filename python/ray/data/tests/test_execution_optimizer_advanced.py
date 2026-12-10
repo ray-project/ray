@@ -48,8 +48,11 @@ from ray.data.tests.util import column_udf, extract_values, named_values
 from ray.tests.conftest import *  # noqa
 
 
-def test_random_shuffle_operator(ray_start_regular_shared_2_cpus):
+def test_random_shuffle_operator(ray_start_regular_shared_2_cpus, restore_data_context):
     ctx = DataContext.get_current()
+    # The legacy all-to-all random shuffle only runs with the disk-based
+    # shuffle (the default) turned off.
+    ctx.use_disk_based_hash_shuffle = False
 
     planner = create_planner()
     read_op = get_parquet_read_logical_op()
@@ -122,10 +125,17 @@ def test_repartition_e2e(
                 prefix = "Disk" if context.use_disk_based_hash_shuffle else ""
                 num_partitions = ds._logical_plan.initial_num_blocks()
                 map_name = f"{prefix}SliceShuffleMap(partitions={num_partitions})"
+                if context.use_disk_based_hash_shuffle:
+                    # The disk writer is a map operator; the read fuses into it.
+                    map_name = f"ReadRange->{map_name}"
                 reduce_name = f"{prefix}SliceShuffleReduce(partitions={num_partitions})"
                 assert ds_stats.base_name == reduce_name
                 assert reduce_name in ds_stats.metadata
                 map_stats = ds_stats.parents[0]
+                if context.use_disk_based_hash_shuffle:
+                    # The disk reduce reads the writer through the regroup.
+                    assert map_stats.base_name == "DiskHashShuffleRegroup"
+                    map_stats = map_stats.parents[0]
                 assert map_stats.base_name == map_name
                 assert map_name in map_stats.metadata
                 return
@@ -137,12 +147,23 @@ def test_repartition_e2e(
             assert "RepartitionSplit" in ds_stats.metadata
         assert "RepartitionReduce" in ds_stats.metadata
 
+    def _check_block_num_rows(ds, expected):
+        block_num_rows = ds._block_num_rows()
+        if (
+            shuffle
+            and DataContext.get_current().shuffle_strategy == ShuffleStrategy.SHUFFLE_V2
+        ):
+            # SHUFFLE_V2 reducers emit partitions in completion order, and empty
+            # partitions are emitted without a reduce task.
+            block_num_rows, expected = sorted(block_num_rows), sorted(expected)
+        assert block_num_rows == expected, block_num_rows
+
     ds = ray.data.range(10000, override_num_blocks=10).repartition(20, shuffle=shuffle)
     assert (
         ds._logical_plan.initial_num_blocks() == 20
     ), ds._logical_plan.initial_num_blocks()
     assert ds.sum() == sum(range(10000))
-    assert ds._block_num_rows() == [500] * 20, ds._block_num_rows()
+    _check_block_num_rows(ds, [500] * 20)
     _check_repartition_usage_and_stats(ds)
 
     # Test num_output_blocks > num_rows to trigger empty block handling.
@@ -152,9 +173,9 @@ def test_repartition_e2e(
     ), ds._logical_plan.initial_num_blocks()
     assert ds.sum() == sum(range(20))
     if shuffle:
-        assert ds._block_num_rows() == [10] * 2 + [0] * (40 - 2), ds._block_num_rows()
+        _check_block_num_rows(ds, [10] * 2 + [0] * (40 - 2))
     else:
-        assert ds._block_num_rows() == [1] * 20 + [0] * 20, ds._block_num_rows()
+        _check_block_num_rows(ds, [1] * 20 + [0] * 20)
     _check_repartition_usage_and_stats(ds)
 
     # Test case where number of rows does not divide equally into num_output_blocks.
@@ -169,9 +190,9 @@ def test_repartition_e2e(
             if DataContext.get_current().shuffle_strategy == ShuffleStrategy.SHUFFLE_V2
             else [9, 9, 4, 0]
         )
-        assert ds._block_num_rows() == expected_block_num_rows, ds._block_num_rows()
+        _check_block_num_rows(ds, expected_block_num_rows)
     else:
-        assert ds._block_num_rows() == [5, 6, 5, 6], ds._block_num_rows()
+        _check_block_num_rows(ds, [5, 6, 5, 6])
     _check_repartition_usage_and_stats(ds)
 
     # Test case where we do not split on repartitioning.
@@ -180,7 +201,7 @@ def test_repartition_e2e(
         ds._logical_plan.initial_num_blocks() == 1
     ), ds._logical_plan.initial_num_blocks()
     assert ds.sum() == sum(range(10))
-    assert ds._block_num_rows() == [10], ds._block_num_rows()
+    _check_block_num_rows(ds, [10])
     _check_repartition_usage_and_stats(ds)
 
 
@@ -228,9 +249,10 @@ def test_sort_operator(
         assert op.name == "Sort"
         return physical_plan.dag
 
-    # Default (shuffle v2): reduce <- map <- read. The single-file read yields
+    # Object-store shuffle v2: reduce <- map <- read. The single-file read yields
     # one partition, so no sampling op is planned.
     ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    ctx.use_disk_based_hash_shuffle = False
     physical_op = plan_sort()
     assert isinstance(physical_op, ShuffleReduceOp)
     assert len(physical_op.input_dependencies) == 1
