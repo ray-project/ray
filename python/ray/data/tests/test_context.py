@@ -1,3 +1,6 @@
+import sys
+import warnings
+
 import pytest
 
 import ray
@@ -164,11 +167,32 @@ def test_data_context_current_context_manager():
     assert DataContext.get_current() is original
 
 
+def test_use_disk_based_hash_shuffle_deprecation(monkeypatch):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RayDeprecationWarning)
+        ctx = ray.data.DataContext()
+    assert ctx.use_disk_based_hash_shuffle is True
+
+    with pytest.warns(RayDeprecationWarning, match="object store"):
+        ctx.use_disk_based_hash_shuffle = False
+    assert ctx.use_disk_based_hash_shuffle is False
+
+    with pytest.warns(RayDeprecationWarning, match="use_disk_based_hash_shuffle"):
+        ctx.use_disk_based_hash_shuffle = True
+
+    with pytest.warns(RayDeprecationWarning, match="object store"):
+        ctx = ray.data.DataContext(use_disk_based_hash_shuffle=False)
+    assert ctx.use_disk_based_hash_shuffle is False
+
+    monkeypatch.setenv("RAY_DATA_ENABLE_DISK_SHUFFLE", "0")
+    assert _deduce_default_enable_disk_shuffle() is False
+
+
 def test_hash_shuffle_v2_strategy_alias():
     """`hash_shuffle_v2` remains a deprecated alias of `shuffle_v2`."""
 
     assert ShuffleStrategy.SHUFFLE_V2.value == "shuffle_v2"
-    assert ShuffleStrategy.HASH_SHUFFLE_V2 is ShuffleStrategy.SHUFFLE_V2
+    assert ShuffleStrategy.__members__["HASH_SHUFFLE_V2"] is ShuffleStrategy.SHUFFLE_V2
     assert "hash_shuffle_v2" not in [s.value for s in ShuffleStrategy]
 
     # Deprecated value resolves to the current strategy

@@ -5,7 +5,7 @@ import logging
 import math
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 
@@ -15,6 +15,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     ChunkMetadata,
     FileChunk,
     FileManifest,
+    sum_matched_rows,
     sum_peak_decoded_memory_bytes,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import FilePartitioner
@@ -101,6 +102,8 @@ def _slice_bin_item(item: BinItem, prefix_sums: List[int], a: int, b: int) -> Bi
     # limit push-down. ``prefix_sums`` is of the run's ``unit_sizes``.
     run = item.run
     assert run is not None
+    # A run answered from metadata costs nothing, so it always fits a bin whole.
+    assert run.needs_read
     size_bytes = prefix_sums[b] - prefix_sums[a]
     rows = run.unit_rows[a:b]
     memory = run.peak_decoded_memory_bytes
@@ -340,6 +343,26 @@ def _group_disjoint_runs(runs: List[FileChunk]) -> List[List[FileChunk]]:
     return groups
 
 
+def _merge_runs_by_stub(disjoint_runs: List[FileChunk]) -> Iterator[FileChunk]:
+    """Merge a copy's runs into at most one stubbed run and one run to read.
+
+    The reader answers the stubbed run without reading it, so row order does
+    not matter.
+    """
+    stubbed = [run for run in disjoint_runs if not run.needs_read]
+    to_read = [run for run in disjoint_runs if run.needs_read]
+    for span in (stubbed, to_read):
+        if span:
+            yield FileChunk(
+                unit_ids=tuple(sorted(i for run in span for i in run.unit_ids)),
+                num_rows=sum(run.num_rows for run in span),
+                size_bytes=sum(run.size_bytes for run in span),
+                peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes(span),
+                fully_matched=all(run.fully_matched for run in span),
+                matched_rows=sum_matched_rows(span),
+            )
+
+
 class OnlineBinPacker(FilePartitioner):
     """Streaming coloured bin packer over listing rows.
 
@@ -490,7 +513,8 @@ class OnlineBinPacker(FilePartitioner):
         # overlap, so they collapse to a single row, while a file the user
         # listed N times carries each unit id N times across its runs and
         # gets one row per copy — unioning those would silently drop the
-        # repeats (the reader scans each row's unit set once). Every row
+        # repeats (the reader scans each row's unit set once). Within a copy,
+        # stubbed runs (see ``FileChunk.matched_rows``) get a row of their own. Every row
         # keeps the on-disk file size the listing gave it; a run's bytes
         # live in its chunk metadata.
         files: List[FileInfo] = []
@@ -514,20 +538,10 @@ class OnlineBinPacker(FilePartitioner):
 
         for file, runs in runs_by_file.items():
             for disjoint_runs in _group_disjoint_runs(runs):
-                merged = FileChunk(
-                    unit_ids=tuple(
-                        sorted(i for run in disjoint_runs for i in run.unit_ids)
-                    ),
-                    num_rows=sum(run.num_rows for run in disjoint_runs),
-                    size_bytes=sum(run.size_bytes for run in disjoint_runs),
-                    peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes(
-                        disjoint_runs
-                    ),
-                    fully_matched=all(run.fully_matched for run in disjoint_runs),
-                )
-                files.append(file)
-                chunk_metadatas.append(merged.to_metadata())
-                extra_columns.append(extra_columns_by_file[file])
+                for merged in _merge_runs_by_stub(disjoint_runs):
+                    files.append(file)
+                    chunk_metadatas.append(merged.to_metadata())
+                    extra_columns.append(extra_columns_by_file[file])
         # The bin's read task requests its runs' summed memory estimates; nothing
         # when the bin holds a whole file or a run without an estimate.
         runs = [item.run for item in bin_.items if item.run is not None]
