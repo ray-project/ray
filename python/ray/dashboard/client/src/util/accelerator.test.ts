@@ -80,6 +80,28 @@ describe("normalizeAccelerators", () => {
     });
   });
 
+  it("normalizes null gpu memory to NaN", () => {
+    // Devices with no separate GPU memory pool (e.g. unified-memory parts such
+    // as GB10) report null. Normalization maps it to NaN, matching the NPU
+    // branch, so the memory column treats it as unknown rather than zero.
+    const gpus: GPUStats[] = [
+      {
+        uuid: "gpu-1",
+        name: "GB10",
+        index: 0,
+        utilizationGpu: 30,
+        memoryUsed: null,
+        memoryTotal: null,
+      },
+    ];
+
+    const result = normalizeAccelerators(gpus, undefined);
+    expect(result).toHaveLength(1);
+    expect(result[0].utilization).toEqual(30);
+    expect(result[0].memoryUsed).toBeNaN();
+    expect(result[0].memoryTotal).toBeNaN();
+  });
+
   it("normalizes Ascend NPUs and converts bytes to MiB", () => {
     const npus: NPUStats[] = [
       {
