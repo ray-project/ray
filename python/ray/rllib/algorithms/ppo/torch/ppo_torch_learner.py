@@ -52,7 +52,9 @@ class PPOTorchLearner(PPOLearner, TorchLearner):
             num_valid = torch.sum(mask)
 
             def possibly_masked_mean(data_):
-                return torch.sum(data_[mask]) / num_valid
+                # `torch.where`, not `data_[mask]`: boolean indexing has a
+                # data-dependent output size, so on GPU it syncs with the host.
+                return torch.sum(torch.where(mask, data_, 0.0)) / num_valid
 
         else:
             possibly_masked_mean = torch.mean
