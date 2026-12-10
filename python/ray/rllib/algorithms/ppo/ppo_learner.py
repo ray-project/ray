@@ -1,9 +1,10 @@
 import abc
-from typing import Any, Dict
+from typing import Any, Collection, Dict, Optional, Union
 
 from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_CURR_ENTROPY_COEFF_KEY,
     LEARNER_RESULTS_KL_KEY,
+    LEARNER_STATE_CURR_KL_COEFFS_KEY,
     PPOConfig,
 )
 from ray.rllib.connectors.learner import (
@@ -22,7 +23,7 @@ from ray.rllib.utils.metrics import (
 )
 from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.schedules.scheduler import Scheduler
-from ray.rllib.utils.typing import ModuleID, TensorType
+from ray.rllib.utils.typing import ModuleID, StateDict, TensorType
 
 
 class PPOLearner(Learner):
@@ -82,6 +83,32 @@ class PPOLearner(Learner):
         self.curr_kl_coeffs_per_module.pop(module_id, None)
 
         return marl_spec
+
+    @override(Learner)
+    def get_state(
+        self,
+        components: Optional[Union[str, Collection[str]]] = None,
+        *,
+        not_components: Optional[Union[str, Collection[str]]] = None,
+        **kwargs,
+    ) -> StateDict:
+        state = super().get_state(components, not_components=not_components, **kwargs)
+        # The KL coefficients adapt during training, so a restore must not reset
+        # them to `kl_coeff`.
+        if self._check_component(
+            LEARNER_STATE_CURR_KL_COEFFS_KEY, components, not_components
+        ):
+            state[LEARNER_STATE_CURR_KL_COEFFS_KEY] = {
+                module_id: float(convert_to_numpy(coeff))
+                for module_id, coeff in self.curr_kl_coeffs_per_module.items()
+            }
+        return state
+
+    @override(Learner)
+    def set_state(self, state: StateDict) -> None:
+        super().set_state(state)
+        for module_id, coeff in state.get(LEARNER_STATE_CURR_KL_COEFFS_KEY, {}).items():
+            self.curr_kl_coeffs_per_module[module_id] = self._get_tensor_variable(coeff)
 
     @OverrideToImplementCustomLogic_CallToSuperRecommended
     @override(Learner)

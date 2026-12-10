@@ -1,9 +1,12 @@
 import abc
 from collections import defaultdict
 from queue import Queue
-from typing import Any, Dict, Optional
+from typing import Any, Collection, Dict, Optional, Union
 
-from ray.rllib.algorithms.appo.appo import APPOConfig
+from ray.rllib.algorithms.appo.appo import (
+    LEARNER_STATE_CURR_KL_COEFFS_KEY,
+    APPOConfig,
+)
 from ray.rllib.algorithms.appo.utils import CircularBuffer
 from ray.rllib.algorithms.impala.impala_learner import IMPALALearner
 from ray.rllib.core.learner.learner import Learner
@@ -19,8 +22,9 @@ from ray.rllib.utils.metrics import (
     NUM_MODULE_STEPS_TRAINED,
     NUM_TARGET_UPDATES,
 )
+from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.schedules.scheduler import Scheduler
-from ray.rllib.utils.typing import ModuleID, ShouldModuleBeUpdatedFn
+from ray.rllib.utils.typing import ModuleID, ShouldModuleBeUpdatedFn, StateDict
 
 
 class APPOLearner(IMPALALearner):
@@ -91,6 +95,32 @@ class APPOLearner(IMPALALearner):
         marl_spec = super().remove_module(module_id)
         self.curr_kl_coeffs_per_module.pop(module_id)
         return marl_spec
+
+    @override(Learner)
+    def get_state(
+        self,
+        components: Optional[Union[str, Collection[str]]] = None,
+        *,
+        not_components: Optional[Union[str, Collection[str]]] = None,
+        **kwargs,
+    ) -> StateDict:
+        state = super().get_state(components, not_components=not_components, **kwargs)
+        # The KL coefficients adapt during training, so a restore must not reset
+        # them to `kl_coeff`.
+        if self._check_component(
+            LEARNER_STATE_CURR_KL_COEFFS_KEY, components, not_components
+        ):
+            state[LEARNER_STATE_CURR_KL_COEFFS_KEY] = {
+                module_id: float(convert_to_numpy(coeff))
+                for module_id, coeff in self.curr_kl_coeffs_per_module.items()
+            }
+        return state
+
+    @override(Learner)
+    def set_state(self, state: StateDict) -> None:
+        super().set_state(state)
+        for module_id, coeff in state.get(LEARNER_STATE_CURR_KL_COEFFS_KEY, {}).items():
+            self.curr_kl_coeffs_per_module[module_id] = self._get_tensor_variable(coeff)
 
     @override(Learner)
     def after_gradient_based_update(self, *, timesteps: Dict[str, Any]) -> None:
