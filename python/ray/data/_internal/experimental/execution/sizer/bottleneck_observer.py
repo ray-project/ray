@@ -158,7 +158,7 @@ def classify_edge_direction(
     """
     # NOTE: `producer_obp_consumer_idle`` already includes the value of `consumer_starved in
     # the evaluation of the arrow. The additional `producer_obp_consumer_idle` actually
-    # serves to be a tiebreak mechanism during a silent bottleneck (when the producer is blocked
+    # serves to be a tiebreak mechanism during large self-limited shares. (when the producer is blocked
     # and the consumer is starved), because otherwise the |diff| <= margin, and no bottleneck
     # would be determined.
     diff = producer_obp_consumer_full - (consumer_starved + producer_obp_consumer_idle)
