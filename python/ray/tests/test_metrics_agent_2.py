@@ -4,7 +4,6 @@ import time
 from typing import List
 
 import pytest
-import requests
 from opencensus.metrics.export.metric_descriptor import MetricDescriptorType
 from opencensus.metrics.export.value import ValueDouble
 from opencensus.stats import execution_context
@@ -97,7 +96,7 @@ def generate_protobuf_metric(
 
 
 @pytest.fixture
-def get_agent(request, monkeypatch):
+def get_agent(request, monkeypatch, create_auth_token):
     with monkeypatch.context() as m:
         if hasattr(request, "param"):
             delay = request.param
@@ -140,7 +139,7 @@ def test_metrics_agent_record_and_export_counter(get_agent):
     assert samples[0].value == 7
     assert samples[0].labels == {"tag": "a"}
 
-    text = requests.get(f"http://localhost:{agent_port}").text
+    _, text = next(fetch_raw_prometheus([f"localhost:{agent_port}"]))
     assert f"# TYPE {prom_name} counter" in text
     assert "events_total_total" not in text
 

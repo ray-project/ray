@@ -1,13 +1,13 @@
 {
-    "avg_iteration_time": 1.0815906953811645,
-    "max_iteration_time": 3.5237433910369873,
-    "min_iteration_time": 0.046437978744506836,
+    "avg_iteration_time": 0.9213657927513123,
+    "max_iteration_time": 3.1926498413085938,
+    "min_iteration_time": 0.10233640670776367,
     "perf_metrics": [
         {
             "perf_metric_name": "avg_iteration_time",
             "perf_metric_type": "LATENCY",
-            "perf_metric_value": 1.0815906953811645
+            "perf_metric_value": 0.9213657927513123
         }
     ],
-    "total_time": 108.15919184684753
+    "total_time": 92.13671827316284
 }

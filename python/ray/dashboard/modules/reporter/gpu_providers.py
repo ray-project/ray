@@ -33,8 +33,9 @@ RAY_SKIP_PROCESS_UTIL_API_DEVICE_NAMES = "RAY_SKIP_PROCESS_UTIL_API_DEVICE_NAMES
 # unrelated names such as XPPU are not classified as unsafe.
 _UNSAFE_PROCESS_UTIL_NAME_PATTERNS = (re.compile(r"(?<!\w)PPU", re.IGNORECASE),)
 _PROCESS_UTIL_DETECTION_LOG_INTERVAL_S = 60.0
-# A cursor further ahead than this means the wall clock stepped back.
-_PROCESS_UTIL_CURSOR_FUTURE_TOLERANCE_US = 1_000_000
+# Empty per-process reads in a row, while the device reports utilization, before
+# the cursor is reset to read NVML's whole sample buffer again.
+_PROCESS_UTIL_NOT_FOUND_REBASELINE_STREAK = 3
 
 # Types
 Percentage = int
@@ -154,6 +155,7 @@ class NvidiaGpuProvider(GpuProvider):
         self._pynvml = None
         # Maintain per-GPU sampling timestamps when using process utilization API
         self._gpu_process_last_sample_ts: Dict[int, int] = {}
+        self._gpu_process_not_found_streak: Dict[int, int] = {}
         self._force_skip_process_util_api = env_bool(RAY_SKIP_PROCESS_UTIL_API, False)
         self._skip_process_util_device_names = {
             name.strip().casefold()
@@ -500,28 +502,21 @@ class NvidiaGpuProvider(GpuProvider):
                 # Use a newer API (driver 550+) to get per-process SM utilization,
                 # but the user may not always have access to the newest API.
                 try:
-                    # NVML expects lastSeenTimeStamp in microseconds.
-                    now_us = int(time.time() * 1_000_000)
+                    # The cursor is the newest sample timeStamp NVML returned (driver
+                    # clock, microseconds); host time is never written into it.
                     last_seen_us = self._gpu_process_last_sample_ts.get(gpu_index, 0)
-                    if last_seen_us > now_us + _PROCESS_UTIL_CURSOR_FUTURE_TOLERANCE_US:
-                        # The clock stepped back; restart the window.
-                        last_seen_us = now_us
-                        self._gpu_process_last_sample_ts[gpu_index] = now_us
                     nv_processes = self._pynvml.nvmlDeviceGetProcessesUtilizationInfo(
                         gpu_handle, last_seen_us
                     )
-                    # Continue from the newest sample; ignore timestamps in the future.
+                    self._gpu_process_not_found_streak[gpu_index] = 0
                     sample_ts = [
                         int(nv_process.timeStamp)
                         for nv_process in nv_processes
                         if isinstance(getattr(nv_process, "timeStamp", None), int)
-                        and 0
-                        < nv_process.timeStamp
-                        <= now_us + _PROCESS_UTIL_CURSOR_FUTURE_TOLERANCE_US
+                        and nv_process.timeStamp > 0
                     ]
-                    self._gpu_process_last_sample_ts[gpu_index] = (
-                        max(sample_ts) if sample_ts else now_us
-                    )
+                    if sample_ts:
+                        self._gpu_process_last_sample_ts[gpu_index] = max(sample_ts)
 
                     for nv_process in nv_processes:
                         pid = int(nv_process.pid)
@@ -539,8 +534,15 @@ class NvidiaGpuProvider(GpuProvider):
                             )
                 except self._pynvml.NVMLError as e:
                     if self._is_nvml_error(e, "NVMLError_NotFound"):
-                        # No samples since the cursor: the GPU was idle.
-                        self._gpu_process_last_sample_ts[gpu_index] = now_us
+                        # No samples since the cursor: the GPU was idle, so keep
+                        # the cursor. Empty reads while the device is busy mean
+                        # the cursor is ahead of the driver; read the whole buffer.
+                        streak = self._gpu_process_not_found_streak.get(gpu_index, 0)
+                        streak = streak + 1 if utilization else 0
+                        if streak >= _PROCESS_UTIL_NOT_FOUND_REBASELINE_STREAK:
+                            streak = 0
+                            self._gpu_process_last_sample_ts[gpu_index] = 0
+                        self._gpu_process_not_found_streak[gpu_index] = streak
                     else:
                         self._count_collection_error("process_utilization", e)
                         if log_once("gpu_process_sm_utilization"):
@@ -702,14 +704,20 @@ class AmdGpuProvider(GpuProvider):
 class GpuMetricProvider:
     """Provider class for GPU metrics collection."""
 
-    def __init__(self):
+    def __init__(self, enable_metric_report: bool = True):
         self._provider: Optional[GpuProvider] = None
-        self._enable_metric_report = True
-        self._providers = [NvidiaGpuProvider(), AmdGpuProvider()]
+        self._enable_metric_report = enable_metric_report
+        self._providers = (
+            [NvidiaGpuProvider(), AmdGpuProvider()] if enable_metric_report else []
+        )
         self._initialized = False
 
     def initialize(self) -> bool:
         """Initialize the GPU metric provider by detecting available GPU providers."""
+        if not self._enable_metric_report:
+            self._initialized = True
+            return False
+
         if self._initialized:
             return True
 
@@ -738,8 +746,7 @@ class GpuMetricProvider:
         return None
 
     def _should_disable_gpu_check(self, nvidia_error: Exception) -> bool:
-        """
-        Check if we should disable GPU usage check based on the error.
+        """Check if we should disable GPU usage check based on the error.
 
         On machines without GPUs, pynvml.nvmlInit() can run subprocesses that
         spew to stderr. Then with log_to_driver=True, we get log spew from every
