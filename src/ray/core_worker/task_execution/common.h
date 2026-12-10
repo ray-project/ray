@@ -115,6 +115,10 @@ struct TaskExecutionResult {
   // Map of metadata associated with streaming generator outputs.
   // The value is set to `true` if the object was written to plasma (not inlined).
   std::vector<std::pair<ObjectID, bool>> streaming_generator_returns;
+  // Serialized exception of a failed streaming generator attempt with
+  // attempt_number > 0; the owner acts on it only for a lineage replay. Null when
+  // not applicable.
+  std::shared_ptr<RayObject> streaming_generator_completion_error;
 };
 
 class ActorTaskExecutionArgWaiterInterface {
