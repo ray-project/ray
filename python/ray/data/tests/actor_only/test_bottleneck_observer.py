@@ -362,7 +362,6 @@ def test_format_snapshot():
                 shares=EdgeOBPShareBreakdown(
                     producer_obp_consumer_full=1.0, producer_obp_consumer_idle=0.0
                 ),
-                consumer_starved=0.0,
                 arrow=Arrow.DOWNSTREAM,
             ),
         ),
@@ -486,7 +485,6 @@ def test_why_should_not_upscale_blocker(named, self_limited, op, expected):
             producer_obp_consumer_full=1.0 - self_limited,
             producer_obp_consumer_idle=self_limited,
         ),
-        consumer_starved=0.0,
         arrow=Arrow.DOWNSTREAM,
     )
     snapshot = Snapshot(shares={}, edges=(edge,), bottlenecks=tuple(named))

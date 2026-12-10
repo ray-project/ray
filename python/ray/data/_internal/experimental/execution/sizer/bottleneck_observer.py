@@ -125,7 +125,6 @@ class Edge(Generic[K]):
     consumer: K
     # The edge's joint shares, as fractions of the producer's slot time.
     shares: EdgeOBPShareBreakdown
-    consumer_starved: float
     arrow: Arrow
 
 
@@ -229,17 +228,15 @@ def build_edges(
                 shares=shares,
                 edge_shares=edge_shares,
             )
-            c_starved = shares[consumer].starved
             edges.append(
                 Edge(
                     producer=producer,
                     consumer=consumer,
                     shares=joint,
-                    consumer_starved=c_starved,
                     arrow=classify_edge_direction(
                         producer_obp_consumer_full=joint.producer_obp_consumer_full,
                         producer_obp_consumer_idle=joint.producer_obp_consumer_idle,
-                        consumer_starved=c_starved,
+                        consumer_starved=shares[consumer].starved,
                         margin=margin,
                     ),
                 )
@@ -765,7 +762,7 @@ def format_snapshot(
         f"{name(e.producer)}->{name(e.consumer)} "
         f"blocked={e.shares.producer_obp_consumer_full:.2f}"
         f"/self={e.shares.producer_obp_consumer_idle:.2f}"
-        f"/starved={e.consumer_starved:.2f} [{e.arrow.value}]"
+        f"/starved={snapshot.shares[e.consumer].starved:.2f} [{e.arrow.value}]"
         for e in snapshot.edges
     )
     ops = ", ".join(
