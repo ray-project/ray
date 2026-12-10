@@ -3628,6 +3628,18 @@ def test_placement_group_torchtpu_env_vars(_clean_ray, ray_tpu_cluster, monkeypa
         assert [addr.split(".")[-1] for addr in s0_addrs] == ["1", "2"]
         assert [addr.split(".")[-1] for addr in s1_addrs] == ["1", "2"]
 
+        all_hosts = spg.get_hosts()
+        assert len(all_hosts) == 4
+        assert [h.slice_index for h in all_hosts] == [0, 0, 1, 1]
+        assert [h.rank for h in all_hosts] == [0, 1, 0, 1]
+        assert [h.ip for h in all_hosts] == s0_addrs + s1_addrs
+        assert [h.bundle_index for h in all_hosts] == (
+            [0, 4, 0, 4] if pg_per_slice else [0, 4, 8, 12]
+        )
+        assert all(h.node_id is not None for h in all_hosts)
+        assert spg.get_hosts(0) == all_hosts[:2]
+        assert spg.get_hosts(1) == all_hosts[2:]
+
         expected_sb_s0 = ",".join(
             f"{host}:{8471 + i}" for host in s0_addrs for i in range(4)
         )
@@ -3715,6 +3727,12 @@ def test_placement_group_torchtpu_env_vars(_clean_ray, ray_tpu_cluster, monkeypa
     )
     ray.get(spg_single.placement_group.ready(), timeout=10)
     single_addrs = spg_single.get_worker_addrs(0)
+    single_hosts = spg_single.get_hosts()
+    assert [h.slice_index for h in single_hosts] == [0, 0]
+    assert [h.rank for h in single_hosts] == [0, 1]
+    assert [h.ip for h in single_hosts] == single_addrs
+    assert [h.bundle_index for h in single_hosts] == [0, 4]
+    assert spg_single.get_hosts(0) == single_hosts
     single_rank_env = spg_single.get_torchtpu_env_vars(
         worker_id=1,
         local_rank=1,
@@ -3766,6 +3784,10 @@ def test_placement_group_torchtpu_env_vars(_clean_ray, ray_tpu_cluster, monkeypa
     )
     assert partial_s1["TPU_WORKER_HOSTNAMES"] == "10.0.1.1,10.0.1.2"
     assert partial_s1["MASTER_ADDR"] == "dns-0"
+    partial_hosts = spg_partial.get_hosts()
+    assert [h.slice_index for h in partial_hosts] == [0, 0, 1, 1]
+    assert [h.rank for h in partial_hosts] == [0, 1, 0, 1]
+    assert [h.ip for h in partial_hosts] == [None, None, "10.0.1.1", "10.0.1.2"]
     spg_partial.shutdown()
 
     # SubslicePlacementGroup via _build_subslice_pg (unplaced on ray_tpu_cluster).
@@ -4167,7 +4189,7 @@ def test_get_torchtpu_env_vars_rank_and_port_validation(kwargs, exc_type, match)
 
 
 def test_slice_and_subslice_hosts_accessor(monkeypatch):
-    """TPUHostInfo and .hosts return hosts in deterministic physical NODE_RANK order."""
+    """TPUHostInfo and get_hosts() preserve bundle host order without KV calls."""
     slice_name = "slice-hosts-4x4"
     nodes = [
         {
@@ -4184,6 +4206,12 @@ def test_slice_and_subslice_hosts_accessor(monkeypatch):
         for i in range(4)
     ]
     monkeypatch.setattr("ray.nodes", lambda: nodes)
+    monkeypatch.setattr(
+        "ray.experimental.internal_kv._internal_kv_get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("get_hosts() must not call internal_kv")
+        ),
+    )
 
     # Mock a 4x4 SlicePlacementGroup with 4 bundles per host (16 bundles total).
     spg = object.__new__(ray.util.tpu.SlicePlacementGroup)
@@ -4205,13 +4233,17 @@ def test_slice_and_subslice_hosts_accessor(monkeypatch):
         },
     )
 
-    # 1. Without physical cache, hosts fall back to deterministic tpu-worker-id order.
-    with ray.util.tpu._tpu_subslice_cache_lock:
-        ray.util.tpu._tpu_subslice_cache.pop(slice_name, None)
-    hosts_default = spg.hosts
+    hosts_default = spg.get_hosts()
     assert len(hosts_default) == 4
     assert [h.rank for h in hosts_default] == [0, 1, 2, 3]
+    assert [h.slice_index for h in hosts_default] == [0, 0, 0, 0]
     assert [h.tpu_worker_id for h in hosts_default] == [0, 1, 2, 3]
+    assert [h.node_id for h in hosts_default] == [
+        "node-0",
+        "node-1",
+        "node-2",
+        "node-3",
+    ]
     assert [h.ip for h in hosts_default] == [
         "10.0.1.10",
         "10.0.1.11",
@@ -4219,76 +4251,55 @@ def test_slice_and_subslice_hosts_accessor(monkeypatch):
         "10.0.1.13",
     ]
     assert [h.bundle_index for h in hosts_default] == [0, 4, 8, 12]
-    assert [h.coords for h in hosts_default] == [None, None, None, None]
     assert all(h.slice_name == slice_name for h in hosts_default)
+    assert spg.get_hosts(0) == hosts_default
+    assert [h.ip for h in hosts_default] == spg.get_worker_addrs(0)
 
-    # 2. With physical discovery cache where worker IDs are permuted relative to
-    #    physical grid (worker 0->pos 3, 1->pos 1, 2->pos 0, 3->pos 2),
-    #    SlicePlacementGroup.hosts keeps tpu-worker-id / bundle order matching
-    #    get_worker_addrs() and populates each host's physical coords.
-    with ray.util.tpu._tpu_subslice_cache_lock:
-        ray.util.tpu._tpu_subslice_cache[slice_name] = {
-            "0": 3,
-            "1": 1,
-            "2": 0,
-            "3": 2,
-        }
-    try:
-        hosts_phys = spg.hosts
-        assert [h.rank for h in hosts_phys] == [0, 1, 2, 3]
-        assert [h.tpu_worker_id for h in hosts_phys] == [0, 1, 2, 3]
-        assert [h.node_id for h in hosts_phys] == [
-            "node-0",
-            "node-1",
-            "node-2",
-            "node-3",
-        ]
-        assert [h.bundle_index for h in hosts_phys] == [0, 4, 8, 12]
-        assert [h.ip for h in hosts_phys] == spg.get_worker_addrs(0)
-        assert [h.coords for h in hosts_phys] == [(1, 1), (1, 0), (0, 0), (0, 1)]
+    # SubslicePlacementGroup.get_hosts() matches get_worker_addrs() in bundle
+    # host order (node-2, node-3) with 4 bundles per host (8 bundles total).
+    sub_pg = MagicMock(bundle_count=8)
+    monkeypatch.setattr(
+        "ray.util.tpu.placement_group_table",
+        lambda pg: {
+            "bundles_to_node_id": {
+                **{b: "node-2" for b in range(4)},
+                **{4 + b: "node-3" for b in range(4)},
+            }
+        },
+    )
+    sg = ray.util.tpu.SubslicePlacementGroup(
+        placement_group=sub_pg,
+        parent_topology="4x4",
+        subslice_topology="2x4",
+        subslice_index=0,
+        slice_name=slice_name,
+        num_hosts=2,
+        chips_per_host=4,
+        bundle_resources={"CPU": 1, "TPU": 1},
+        accelerator_version="v6e",
+    )
+    sg_hosts = sg.get_hosts()
+    assert [h.rank for h in sg_hosts] == [0, 1]
+    assert [h.slice_index for h in sg_hosts] == [0, 0]
+    assert [h.tpu_worker_id for h in sg_hosts] == [2, 3]
+    assert [h.ip for h in sg_hosts] == sg.get_worker_addrs()
+    assert [h.bundle_index for h in sg_hosts] == [0, 4]
+    assert all(h.slice_name == slice_name for h in sg_hosts)
 
-        # 3. SubslicePlacementGroup.hosts matches get_worker_addrs() in physical
-        #    bundle order constructed by _build_subslice_pg (node-2, node-3).
-        sub_pg = MagicMock(bundle_count=2)
-        monkeypatch.setattr(
-            "ray.util.tpu.placement_group_table",
-            lambda pg: {"bundles_to_node_id": {0: "node-2", 1: "node-3"}},
-        )
-        sg = ray.util.tpu.SubslicePlacementGroup(
-            placement_group=sub_pg,
-            parent_topology="4x4",
-            subslice_topology="2x4",
-            subslice_index=0,
-            slice_name=slice_name,
-            num_hosts=2,
-            chips_per_host=4,
-            bundle_resources={"CPU": 4, "TPU": 4},
-            accelerator_version="v6e",
-        )
-        sg_hosts = sg.hosts
-        assert [h.rank for h in sg_hosts] == [0, 1]
-        assert [h.tpu_worker_id for h in sg_hosts] == [2, 3]
-        assert [h.ip for h in sg_hosts] == sg.get_worker_addrs()
-        assert [h.coords for h in sg_hosts] == [(0, 0), (0, 1)]
-        assert [h.bundle_index for h in sg_hosts] == [0, 1]
-
-        with patch("ray.util.tpu.remove_placement_group"):
-            sg.shutdown()
-            spg.shutdown()
-        with pytest.raises(RuntimeError, match="shut down"):
-            _ = sg.hosts
-        with pytest.raises(RuntimeError, match="shut down"):
-            _ = spg.hosts
-        with pytest.raises(RuntimeError, match="shut down"):
-            _ = spg.get_hosts(0)
-    finally:
-        with ray.util.tpu._tpu_subslice_cache_lock:
-            ray.util.tpu._tpu_subslice_cache.pop(slice_name, None)
+    with patch("ray.util.tpu.remove_placement_group"):
+        sg.shutdown()
+        spg.shutdown()
+    with pytest.raises(RuntimeError, match="shut down"):
+        sg.get_hosts()
+    with pytest.raises(RuntimeError, match="shut down"):
+        spg.get_hosts()
+    with pytest.raises(RuntimeError, match="shut down"):
+        spg.get_hosts(0)
 
 
 @pytest.mark.parametrize("pg_per_slice", [False, True])
 def test_slice_hosts_multislice_and_bounds(monkeypatch, pg_per_slice):
-    """Multi-slice .hosts uses slice-major ranks and validates slice_index bounds."""
+    """Multi-slice get_hosts() uses slice-local ranks, multi-bundle stride, and bounds checks."""
     nodes = [
         {
             "NodeID": f"s{s}-n{i}",
@@ -4312,21 +4323,36 @@ def test_slice_hosts_multislice_and_bounds(monkeypatch, pg_per_slice):
         return nodes
 
     monkeypatch.setattr("ray.nodes", _fake_nodes)
+    monkeypatch.setattr(
+        "ray.experimental.internal_kv._internal_kv_get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("get_hosts() must not call internal_kv")
+        ),
+    )
 
+    # 2 slices x 2 hosts/slice x 4 bundles/host = 16 bundles total.
+    # Deliberately omit _pg_per_slice to verify compatibility when only _managed_pgs is set.
     spg = object.__new__(ray.util.tpu.SlicePlacementGroup)
     spg._head_pgs = []
-    spg._pg_per_slice = pg_per_slice
     spg._num_slices = 2
     spg._num_hosts = 4
-    spg._num_bundles = 4
+    spg._num_bundles = 16
     spg._topology = "2x4"
 
     if pg_per_slice:
         pg0, pg1 = MagicMock(name="pg0"), MagicMock(name="pg1")
         spg._managed_pgs = [pg0, pg1]
         tables = {
-            pg0: {"bundles_to_node_id": {0: "s0-n0", 1: "s0-n1"}},
-            pg1: {"bundles_to_node_id": {0: "s1-n0", 1: "s1-n1"}},
+            pg0: {
+                "bundles_to_node_id": {
+                    h * 4 + b: f"s0-n{h}" for h in range(2) for b in range(4)
+                }
+            },
+            pg1: {
+                "bundles_to_node_id": {
+                    h * 4 + b: f"s1-n{h}" for h in range(2) for b in range(4)
+                }
+            },
         }
     else:
         pg0 = MagicMock(name="pg0")
@@ -4334,10 +4360,10 @@ def test_slice_hosts_multislice_and_bounds(monkeypatch, pg_per_slice):
         tables = {
             pg0: {
                 "bundles_to_node_id": {
-                    0: "s0-n0",
-                    1: "s0-n1",
-                    2: "s1-n0",
-                    3: "s1-n1",
+                    (s * 2 + h) * 4 + b: f"s{s}-n{h}"
+                    for s in range(2)
+                    for h in range(2)
+                    for b in range(4)
                 }
             }
         }
@@ -4351,11 +4377,15 @@ def test_slice_hosts_multislice_and_bounds(monkeypatch, pg_per_slice):
 
     monkeypatch.setattr("ray.util.tpu.placement_group_table", _fake_pg_table)
 
-    all_hosts = spg.hosts
+    all_hosts = spg.get_hosts()
     assert nodes_calls == 1
     assert pg_table_calls == (2 if pg_per_slice else 1)
-    assert [h.rank for h in all_hosts] == [0, 1, 2, 3]
+    assert [h.rank for h in all_hosts] == [0, 1, 0, 1]
+    assert [h.slice_index for h in all_hosts] == [0, 0, 1, 1]
     assert [h.node_id for h in all_hosts] == ["s0-n0", "s0-n1", "s1-n0", "s1-n1"]
+    assert [h.bundle_index for h in all_hosts] == (
+        [0, 4, 0, 4] if pg_per_slice else [0, 4, 8, 12]
+    )
     assert [h.slice_name for h in all_hosts] == [
         "slice-0",
         "slice-0",
@@ -4365,17 +4395,23 @@ def test_slice_hosts_multislice_and_bounds(monkeypatch, pg_per_slice):
 
     s1_hosts = spg.get_hosts(1)
     assert [h.rank for h in s1_hosts] == [0, 1]
+    assert [h.slice_index for h in s1_hosts] == [1, 1]
     assert [h.node_id for h in s1_hosts] == ["s1-n0", "s1-n1"]
+    assert [h.bundle_index for h in s1_hosts] == ([0, 4] if pg_per_slice else [8, 12])
 
+    for bad_index in (True, False, "0", 0.0):
+        with pytest.raises(TypeError, match="slice_index must be an int"):
+            spg.get_hosts(bad_index)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="out of range"):
         spg.get_hosts(-1)
     with pytest.raises(ValueError, match="out of range"):
         spg.get_hosts(2)
 
 
-def test_hosts_unplaced_dead_and_missing_labels(monkeypatch):
-    """Unplaced bundles, dead nodes, and non-numeric worker IDs preserve bundle
-    rank slots and return None coords until discovery."""
+def test_hosts_unplaced_dead_missing_labels_and_frozen(monkeypatch):
+    """Unplaced bundles, dead nodes, missing labels, fallback_slice_name, and immutability."""
+    from dataclasses import FrozenInstanceError
+
     nodes = [
         {
             "NodeID": "node-alive",
@@ -4396,16 +4432,21 @@ def test_hosts_unplaced_dead_and_missing_labels(monkeypatch):
             },
         },
         {
-            "NodeID": "node-bad-wid",
+            "NodeID": "node-bad-wid-no-slice",
             "Alive": True,
             "NodeManagerAddress": "10.0.2.3",
             "Labels": {
-                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-edge",
                 ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: "not-an-int",
             },
         },
     ]
     monkeypatch.setattr("ray.nodes", lambda: nodes)
+    monkeypatch.setattr(
+        "ray.experimental.internal_kv._internal_kv_get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("_resolve_hosts_from_pg must not call internal_kv")
+        ),
+    )
     monkeypatch.setattr(
         "ray.util.tpu.placement_group_table",
         lambda pg: {
@@ -4413,79 +4454,41 @@ def test_hosts_unplaced_dead_and_missing_labels(monkeypatch):
                 0: "",  # unplaced bundle reported as empty string
                 # 1 missing entirely (unplaced)
                 2: "node-dead",
-                3: "node-bad-wid",
+                3: "node-bad-wid-no-slice",
                 4: "node-alive",
             }
         },
     )
-    with ray.util.tpu._tpu_subslice_cache_lock:
-        ray.util.tpu._tpu_subslice_cache.pop("slice-edge", None)
 
     hosts = ray.util.tpu._resolve_hosts_from_pg(
         pg=MagicMock(),
         bundle_indices=[0, 1, 2, 3, 4],
-        topology="4x4",
+        slice_index=2,
+        fallback_slice_name="fallback-slice",
     )
     assert [h.rank for h in hosts] == [0, 1, 2, 3, 4]
+    assert [h.slice_index for h in hosts] == [2, 2, 2, 2, 2]
     assert [h.bundle_index for h in hosts] == [0, 1, 2, 3, 4]
     for h in hosts[:3]:
         assert h.node_id is None
         assert h.ip is None
         assert h.tpu_worker_id is None
-        assert h.coords is None
-    assert hosts[3].node_id == "node-bad-wid"
+        assert h.slice_name == "fallback-slice"
+    assert hosts[3].node_id == "node-bad-wid-no-slice"
     assert hosts[3].ip == "10.0.2.3"
     assert hosts[3].tpu_worker_id is None
-    assert hosts[3].coords is None
+    assert hosts[3].slice_name == "fallback-slice"
     assert hosts[4].node_id == "node-alive"
     assert hosts[4].tpu_worker_id == 2
-    assert hosts[4].coords is None
+    assert hosts[4].slice_name == "slice-edge"
 
-    # Hydrating physical IDs from GCS internal_kv populates coords on alive hosts
-    # while keeping unplaced and dead bundles at their pinned rank slots.
-    monkeypatch.setattr(
-        "ray.experimental.internal_kv._internal_kv_get",
-        lambda key, namespace=None: b'{"0": 1, "2": 3}',
+    # Without fallback_slice_name, missing slice label resolves to None.
+    no_fallback = ray.util.tpu._resolve_hosts_from_pg(
+        pg=MagicMock(),
+        bundle_indices=[1, 3],
     )
-    try:
-        hydrated = ray.util.tpu._resolve_hosts_from_pg(
-            pg=MagicMock(),
-            bundle_indices=[2, 4],
-            topology="4x4",
-        )
-        assert [h.rank for h in hydrated] == [0, 1]
-        assert [h.bundle_index for h in hydrated] == [2, 4]
-        assert hydrated[0].node_id is None and hydrated[0].coords is None
-        assert hydrated[1].node_id == "node-alive"
-        assert hydrated[1].coords == (1, 1)
-
-        sh_hosts = ray.util.tpu._resolve_hosts_from_pg(
-            pg=MagicMock(),
-            bundle_indices=[3, 4],
-            topology="2x4",
-            single_host=True,
-        )
-        assert [h.coords for h in sh_hosts] == [(0, 0), (0, 0)]
-    finally:
-        with ray.util.tpu._tpu_subslice_cache_lock:
-            ray.util.tpu._tpu_subslice_cache.pop("slice-edge", None)
-
-
-def test_coords_from_linear_worker_id_and_frozen_host_info():
-    """Verify 2D/3D/single-host coordinate mapping, bounds checks, and immutability."""
-    from dataclasses import FrozenInstanceError
-
-    assert ray.util.tpu._coords_from_linear_worker_id(0, "1x1") == (0, 0)
-    assert ray.util.tpu._coords_from_linear_worker_id(1, "1x1") is None
-    assert ray.util.tpu._coords_from_linear_worker_id(0, "2x4") == (0, 0)
-    assert ray.util.tpu._coords_from_linear_worker_id(0, "2x2x4") == (0, 0, 0)
-    assert ray.util.tpu._coords_from_linear_worker_id(3, "2x2x4") == (0, 0, 3)
-    assert ray.util.tpu._coords_from_linear_worker_id(4, "2x2x4") is None
-    assert ray.util.tpu._coords_from_linear_worker_id(-1, "4x4") is None
-    assert ray.util.tpu._coords_from_linear_worker_id(4, "4x4") is None
-    assert ray.util.tpu._coords_from_linear_worker_id(True, "4x4") is None
-    assert ray.util.tpu._coords_from_linear_worker_id(0, "99x99") is None
-    assert ray.util.tpu._coords_from_linear_worker_id(0, "2") is None
+    assert [h.slice_name for h in no_fallback] == [None, None]
+    assert [h.slice_index for h in no_fallback] == [0, 0]
 
     info = ray.util.tpu.TPUHostInfo(
         rank=0,
@@ -4494,8 +4497,8 @@ def test_coords_from_linear_worker_id_and_frozen_host_info():
         tpu_worker_id=0,
         slice_name="s0",
         bundle_index=0,
-        coords=(0, 0),
     )
+    assert info.slice_index == 0
     with pytest.raises(FrozenInstanceError):
         info.rank = 1  # type: ignore[misc]
 
