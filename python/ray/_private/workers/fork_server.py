@@ -10,6 +10,7 @@ import os
 import random
 import select
 import signal
+import site
 import socket
 import subprocess
 import sys
@@ -40,7 +41,7 @@ _PRE_FORK_ENV_OVERRIDES = {
     "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
 }
 
-# Must match kMaxForkRequestBytes in src/ray/raylet/worker_pool.cc.
+# Must match kMaxForkRequestBytes in src/ray/raylet/fork_server_client.cc.
 _MAX_FORK_REQUEST_BYTES = 4 * 1024 * 1024
 _CHILD_SETUP_TIMEOUT_S = 5
 # Omit POLLRDHUP so half-closed (SHUT_WR) clients are served; full close sets POLLHUP.
@@ -252,6 +253,67 @@ def _env_int(name: str, default: int = 0) -> int:
     return default
 
 
+def _collect_site_pth_dirs() -> Tuple[str, ...]:
+    """Return existing directories added via .pth files in site-packages."""
+    site_dirs: List[str] = []
+    if hasattr(site, "getsitepackages"):
+        with suppress(Exception):
+            site_dirs.extend(site.getsitepackages())
+    if getattr(site, "ENABLE_USER_SITE", False) and hasattr(
+        site, "getusersitepackages"
+    ):
+        with suppress(Exception):
+            user_site = site.getusersitepackages()
+            if isinstance(user_site, str):
+                site_dirs.append(user_site)
+
+    pth_dirs: List[str] = []
+    for sitedir in dict.fromkeys(site_dirs):
+        if not sitedir or not os.path.isdir(sitedir):
+            continue
+        try:
+            entries = sorted(os.listdir(sitedir))
+        except OSError:
+            continue
+        for name in entries:
+            if not name.endswith(".pth"):
+                continue
+            pth_path = os.path.join(sitedir, name)
+            with suppress(OSError):
+                with open(pth_path, encoding="utf-8", errors="surrogateescape") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if (
+                            not line
+                            or line.startswith("#")
+                            or line.startswith(("import ", "import\t"))
+                        ):
+                            continue
+                        candidate = os.path.abspath(os.path.join(sitedir, line))
+                        if os.path.exists(candidate):
+                            pth_dirs.append(candidate)
+    return tuple(dict.fromkeys(pth_dirs))
+
+
+def _split_server_pythonpath(
+    server_pythonpath: str, cluster_py_dirs: Sequence[str]
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Split non-cluster server PYTHONPATH dirs into leading and trailing tuples."""
+    server_dirs = [os.path.abspath(p) for p in server_pythonpath.split(os.pathsep) if p]
+    cluster_py_set = set(cluster_py_dirs)
+    first_cluster_idx = next(
+        (i for i, p in enumerate(server_dirs) if p in cluster_py_set),
+        len(server_dirs),
+    )
+    plugin_py_dirs = tuple(dict.fromkeys(server_dirs[:first_cluster_idx]))
+    suffix_py_dirs = tuple(
+        dict.fromkeys(
+            p for p in server_dirs[first_cluster_idx:] if p not in cluster_py_set
+        )
+    )
+    return plugin_py_dirs, suffix_py_dirs
+
+
 def _prepare_child_environment(
     saved_pre_fork_env: Mapping[str, Optional[str]],
     child_env: Dict[str, str],
@@ -259,6 +321,8 @@ def _prepare_child_environment(
     runtime_env_vars: Optional[Dict[str, str]] = None,
     plugin_py_dirs: Sequence[str] = (),
     cluster_py_dirs: Sequence[str] = (),
+    suffix_py_dirs: Sequence[str] = (),
+    protected_py_dirs: Optional[Sequence[str]] = None,
 ) -> None:
     ray._private.worker.t0 = time.time()
     runtime_env_vars = runtime_env_vars or {}
@@ -270,9 +334,15 @@ def _prepare_child_environment(
             os.environ[key] = val
 
     parent_pythonpath = os.environ.get("PYTHONPATH", "")
-    old_py_dirs = [os.path.abspath(p) for p in parent_pythonpath.split(os.pathsep) if p]
+    # Empty segments in a non-empty PYTHONPATH add the startup cwd to sys.path.
+    old_py_dirs = (
+        [os.path.abspath(p) for p in parent_pythonpath.split(os.pathsep)]
+        if parent_pythonpath
+        else []
+    )
     plugin_py_dirs = tuple(os.path.abspath(p) for p in plugin_py_dirs if p)
     cluster_py_dirs = tuple(os.path.abspath(p) for p in cluster_py_dirs if p)
+    suffix_py_dirs = tuple(os.path.abspath(p) for p in suffix_py_dirs if p)
     os.environ.pop("RAY_JOB_ID", None)
     os.environ.update(child_env)
     ray._private.utils.update_envs(runtime_env_vars)
@@ -290,6 +360,7 @@ def _prepare_child_environment(
                     *plugin_py_dirs,
                     *env_py_dirs,
                     *(cluster_py_dirs if plugin_py_dirs else ()),
+                    *suffix_py_dirs,
                 ]
             )
         )
@@ -302,16 +373,28 @@ def _prepare_child_environment(
             ray._private.worker.global_worker.serialization_context_map.clear()
             prefixes = (os.path.abspath(sys.prefix), os.path.abspath(sys.base_prefix))
             prefix_seps = tuple(p.rstrip(os.sep) + os.sep for p in prefixes)
+            protected_dirs = {
+                os.path.abspath(p)
+                for p in (
+                    _collect_site_pth_dirs()
+                    if protected_py_dirs is None
+                    else protected_py_dirs
+                )
+                if p
+            }
+            old_py_set = set(old_py_dirs)
+            merged_py_set = set(merged_py_dirs)
             idx = 1 if sys.path else 0
             sys.path[idx:] = [
                 p
                 for p in sys.path[idx:]
                 if (
-                    os.path.abspath(p) not in old_py_dirs
-                    or os.path.abspath(p) in prefixes
-                    or os.path.abspath(p).startswith(prefix_seps)
+                    (abs_p := os.path.abspath(p)) not in old_py_set
+                    or abs_p in protected_dirs
+                    or abs_p in prefixes
+                    or abs_p.startswith(prefix_seps)
                 )
-                and os.path.abspath(p) not in merged_py_dirs
+                and abs_p not in merged_py_set
             ]
             sys.path[idx:idx] = merged_py_dirs
             importlib.invalidate_caches()
@@ -412,6 +495,8 @@ def _handle_forked_child(
     saved_pre_fork_env: Mapping[str, Optional[str]],
     plugin_py_dirs: Sequence[str],
     cluster_py_dirs: Sequence[str],
+    suffix_py_dirs: Sequence[str] = (),
+    protected_py_dirs: Sequence[str] = (),
 ) -> None:
     """Reads the fork request in the child, prepares its env, and replies with its PID.
 
@@ -473,6 +558,8 @@ def _handle_forked_child(
             runtime_env_vars,
             plugin_py_dirs=plugin_py_dirs,
             cluster_py_dirs=cluster_py_dirs,
+            suffix_py_dirs=suffix_py_dirs,
+            protected_py_dirs=protected_py_dirs,
         )
 
         life_r, _worker_lifetime_pipe_w = os.pipe()
@@ -510,14 +597,10 @@ def _run_fork_server(argv: Optional[List[str]] = None) -> Optional[ModuleType]:
             os.path.abspath(p) for p in raw_cluster_pythonpath.split(os.pathsep) if p
         )
     )
-    cluster_py_set = set(cluster_py_dirs)
-    plugin_py_dirs = tuple(
-        dict.fromkeys(
-            os.path.abspath(p)
-            for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-            if p and os.path.abspath(p) not in cluster_py_set
-        )
+    plugin_py_dirs, suffix_py_dirs = _split_server_pythonpath(
+        os.environ.get("PYTHONPATH", ""), cluster_py_dirs
     )
+    protected_py_dirs = _collect_site_pth_dirs()
 
     lifeline_fd: Optional[int] = None
     if args.monitor_stdin:
@@ -681,6 +764,8 @@ def _run_fork_server(argv: Optional[List[str]] = None) -> Optional[ModuleType]:
                 saved_pre_fork_env=saved_pre_fork_env,
                 plugin_py_dirs=plugin_py_dirs,
                 cluster_py_dirs=cluster_py_dirs,
+                suffix_py_dirs=suffix_py_dirs,
+                protected_py_dirs=protected_py_dirs,
             )
             return default_worker
     finally:

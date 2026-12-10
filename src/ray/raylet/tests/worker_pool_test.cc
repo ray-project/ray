@@ -2813,26 +2813,45 @@ TEST_F(WorkerPoolPortRangeTest, AssignsUniquePortsFromTheConfiguredRange) {
 #ifdef __linux__
 namespace {
 
-int SendForkReplyWithLifetimePipe(int conn_fd, pid_t pid) {
-  int life_pipe[2] = {-1, -1};
-  EXPECT_EQ(pipe2(life_pipe, O_CLOEXEC), 0);
+int SendForkReplyWithFds(int conn_fd, pid_t pid, int num_fds) {
   std::string reply = "{\"pid\": " + std::to_string(pid) + "}\n";
+  if (num_fds <= 0) {
+    EXPECT_EQ(write(conn_fd, reply.data(), reply.size()),
+              static_cast<ssize_t>(reply.size()));
+    return -1;
+  }
+  std::vector<int> read_fds;
+  std::vector<int> write_fds;
+  read_fds.reserve(num_fds);
+  write_fds.reserve(num_fds);
+  for (int i = 0; i < num_fds; ++i) {
+    int p[2] = {-1, -1};
+    EXPECT_EQ(pipe2(p, O_CLOEXEC), 0);
+    read_fds.push_back(p[0]);
+    write_fds.push_back(p[1]);
+  }
   struct iovec iov = {reply.data(), reply.size()};
-  alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int))] = {};
+  const size_t fds_bytes = sizeof(int) * static_cast<size_t>(num_fds);
+  std::vector<char> cmsg_buf(CMSG_SPACE(fds_bytes), 0);
   struct msghdr msg = {};
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
-  msg.msg_control = cmsg_buf;
-  msg.msg_controllen = sizeof(cmsg_buf);
+  msg.msg_control = cmsg_buf.data();
+  msg.msg_controllen = cmsg_buf.size();
   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
   cmsg->cmsg_level = SOL_SOCKET;
   cmsg->cmsg_type = SCM_RIGHTS;
-  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-  std::memcpy(CMSG_DATA(cmsg), &life_pipe[0], sizeof(int));
+  cmsg->cmsg_len = CMSG_LEN(fds_bytes);
+  std::memcpy(CMSG_DATA(cmsg), read_fds.data(), fds_bytes);
   ssize_t sent = sendmsg(conn_fd, &msg, 0);
   EXPECT_EQ(sent, static_cast<ssize_t>(reply.size()));
-  close(life_pipe[0]);
-  return life_pipe[1];
+  for (int rfd : read_fds) {
+    close(rfd);
+  }
+  for (size_t i = 1; i < write_fds.size(); ++i) {
+    close(write_fds[i]);
+  }
+  return write_fds[0];
 }
 
 std::string ReadForkRequestLine(int conn_fd) {
@@ -2875,31 +2894,26 @@ struct MockForkServer {
   std::thread ServeOnce(pid_t reply_pid,
                         int *out_life_w = nullptr,
                         std::string *received_req = nullptr,
-                        bool omit_scm_rights = false) const {
-    return std::thread(
-        [fd = listen_fd, reply_pid, out_life_w, received_req, omit_scm_rights]() {
-          int conn_fd = accept(fd, nullptr, nullptr);
-          if (conn_fd < 0) {
-            return;
-          }
-          std::string request = ReadForkRequestLine(conn_fd);
-          if (received_req != nullptr) {
-            *received_req = std::move(request);
-          }
-          if (omit_scm_rights) {
-            std::string reply = "{\"pid\": " + std::to_string(reply_pid) + "}\n";
-            EXPECT_EQ(write(conn_fd, reply.data(), reply.size()),
-                      static_cast<ssize_t>(reply.size()));
-          } else {
-            int life_w = SendForkReplyWithLifetimePipe(conn_fd, reply_pid);
-            if (out_life_w != nullptr) {
-              *out_life_w = life_w;
-            } else {
-              close(life_w);
-            }
-          }
-          close(conn_fd);
-        });
+                        int num_fds = 1) const {
+    return std::thread([fd = listen_fd, reply_pid, out_life_w, received_req, num_fds]() {
+      int conn_fd = accept(fd, nullptr, nullptr);
+      if (conn_fd < 0) {
+        return;
+      }
+      std::string request = ReadForkRequestLine(conn_fd);
+      if (received_req != nullptr) {
+        *received_req = std::move(request);
+      }
+      int life_w = SendForkReplyWithFds(conn_fd, reply_pid, num_fds);
+      if (life_w >= 0) {
+        if (out_life_w != nullptr) {
+          *out_life_w = life_w;
+        } else {
+          close(life_w);
+        }
+      }
+      close(conn_fd);
+    });
   }
 
   std::string path;
@@ -3240,7 +3254,7 @@ TEST_F(WorkerPoolForkServerTest, TimeoutCooldownRespawnAndMissingFd) {
   // 5. Missing SCM_RIGHTS lifetime fd triggers immediate cooldown; unlinking
   // clears stale cooldown state and falls back cleanly.
   std::thread no_scm_thread =
-      respawn_server.ServeOnce(12345, nullptr, nullptr, /*omit_scm_rights=*/true);
+      respawn_server.ServeOnce(12345, nullptr, nullptr, /*num_fds=*/0);
   auto [no_scm_proc, no_scm_wid] = StartPyWorker(ctx, {}, {}, 123);
   no_scm_thread.join();
   EXPECT_NE(no_scm_proc.GetId(), 12345);
@@ -3283,6 +3297,40 @@ TEST_F(WorkerPoolForkServerTest, SlowTrickleStaysWithinSingleDeadline) {
   EXPECT_FALSE(trickle_wid.IsNil());
   EXPECT_EQ(worker_pool_->GetProcessSize(), 1);
   EXPECT_LT(elapsed_ms, 400);
+}
+
+TEST_F(WorkerPoolForkServerTest, UnexpectedOrTruncatedFdsFallBackWithoutLeaking) {
+  RegisterDriver();
+  auto count_open_fds = []() {
+    return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
+                         std::filesystem::directory_iterator{});
+  };
+
+  for (int num_fds : {2, 5}) {
+    MockForkServer bad_fd_server(sockets_dir_ + "/bad_fds_" + std::to_string(num_fds) +
+                                 ".sock");
+    const std::string ctx = json{{"fork_server_socket_path", bad_fd_server.path}}.dump();
+    const auto baseline_fds = count_open_fds();
+    const int before_fallback_count = worker_pool_->GetProcessSize();
+
+    std::string received_req;
+    std::thread server_thread =
+        bad_fd_server.ServeOnce(12345, nullptr, &received_req, num_fds);
+    auto [proc, wid] = StartPyWorker(ctx, {}, {}, 125 + num_fds);
+    server_thread.join();
+
+    EXPECT_NE(proc.GetId(), 12345);
+    EXPECT_FALSE(wid.IsNil());
+    EXPECT_EQ(received_req.find(wid.Hex()), std::string::npos);
+    EXPECT_EQ(worker_pool_->GetProcessSize(), before_fallback_count + 1);
+    EXPECT_LE(count_open_fds(), baseline_fds);
+
+    // The server entered cooldown, so the next launch bypasses the socket immediately.
+    StartPyWorker(ctx, {}, {}, 125 + num_fds);
+    EXPECT_EQ(worker_pool_->GetProcessSize(), before_fallback_count + 2);
+    struct pollfd pfd = {bad_fd_server.listen_fd, POLLIN, 0};
+    EXPECT_EQ(poll(&pfd, 1, 0), 0);
+  }
 }
 #endif
 

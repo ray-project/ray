@@ -124,6 +124,24 @@ ray_cc_library(
 )
 
 ray_cc_library(
+    name = "fork_server_client",
+    srcs = ["fork_server_client.cc"],
+    hdrs = ["fork_server_client.h"],
+    visibility = [":__subpackages__"],
+    deps = [
+        "//src/ray/common:id",
+        "//src/ray/common:status",
+        "//src/ray/util:clock",
+        "//src/ray/util:logging",
+        "//src/ray/util:process",
+        "//src/ray/util:process_interface",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings",
+        "@nlohmann_json",
+    ],
+)
+
+ray_cc_library(
     name = "worker_pool",
     srcs = ["worker_pool.cc"],
     hdrs = ["worker_pool.h"],
@@ -132,6 +150,7 @@ ray_cc_library(
         "//src/ray/raylet/scheduling:__pkg__",
     ],
     deps = [
+        ":fork_server_client",
         ":metrics",
         ":runtime_env_agent_client",
         ":worker_interface",
