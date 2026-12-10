@@ -1,5 +1,4 @@
 import atexit
-import itertools
 import json
 import logging
 import math
@@ -2064,6 +2063,14 @@ def _discover_and_persist_subslices(
                 "chip coordinates."
             )
 
+        # Release the discovery worker PG and wait for its TPUs to report free
+        # before publishing to KV and releasing the head PG, so concurrent
+        # callers taking the KV pre-check fast path never wait for full slice
+        # idleness or observe stale busy TPUs.
+        full_slice.shutdown()
+        full_slice = None
+        _wait_for_slice_resources_freed(slice_name, head_reservation_timeout_s)
+
         # Persist to internal KV.
         ray.experimental.internal_kv._internal_kv_put(
             _get_subslice_kv_key(slice_name),
@@ -2185,6 +2192,21 @@ def _refresh_cache_from_kv(
         with _tpu_subslice_cache_lock:
             if slice_name in _tpu_subslice_cache:
                 continue
+
+        wid = node_labels.get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY)
+        expected_tpus = (
+            get_num_chips_from_topology(node_topology) * get_tpu_resource_per_chip()
+        )
+        node_tpus = node.get("Resources", {}).get("TPU", 0)
+        if (
+            len(slice_alive_nodes.get(slice_name, ())) == 1
+            and wid is not None
+            and node_tpus == expected_tpus > 0
+        ):
+            with _tpu_subslice_cache_lock:
+                _tpu_subslice_cache[slice_name] = {wid: 0}
+            continue
+
         try:
             existing = ray.experimental.internal_kv._internal_kv_get(
                 _get_subslice_kv_key(slice_name),
@@ -2207,19 +2229,6 @@ def _refresh_cache_from_kv(
             with _tpu_subslice_cache_lock:
                 _tpu_subslice_cache[slice_name] = worker_physical_ids
             logger.info("Loaded subslice data for '%s' from KV store.", slice_name)
-        else:
-            wid = node_labels.get(ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY)
-            expected_tpus = (
-                get_num_chips_from_topology(node_topology) * get_tpu_resource_per_chip()
-            )
-            node_tpus = node.get("Resources", {}).get("TPU", 0)
-            if (
-                len(slice_alive_nodes.get(slice_name, ())) == 1
-                and wid is not None
-                and node_tpus == expected_tpus > 0
-            ):
-                with _tpu_subslice_cache_lock:
-                    _tpu_subslice_cache[slice_name] = {wid: 0}
 
 
 def _collect_known_slices(
@@ -2275,7 +2284,8 @@ def _get_pg_reserved_tpus_per_node(
         if msg.state == gcs_pb2.PlacementGroupTableData.REMOVED:
             continue
         in_flight_prepare = (
-            msg.stats.scheduling_attempt > 0
+            msg.state == gcs_pb2.PlacementGroupTableData.PENDING
+            and msg.stats.scheduling_attempt == 1
             and msg.stats.scheduling_state == gcs_pb2.PlacementGroupStats.QUEUED
         )
         for bundle in msg.bundles:
@@ -2387,9 +2397,6 @@ def _find_available_subslice(
     return None, None
 
 
-_subhost_sb_port_counter = itertools.count()
-
-
 @PublicAPI(stability="alpha")
 class SubslicePlacementGroup:
     """A handle to a placement group reservation for a TPU subslice.
@@ -2424,6 +2431,8 @@ class SubslicePlacementGroup:
             creating the PG.
         accelerator_version: The TPU accelerator version (e.g. "v6e" or "v7x").
         tpu_resource_per_chip: Logical TPU resources per physical chip.
+        is_subhost: Whether this subslice uses fewer chips than its host VM.
+            When ``True``, JAX env vars set ``ALLOW_MULTIPLE_LIBTPU_LOAD="1"``.
     """
 
     def __init__(
@@ -2462,13 +2471,6 @@ class SubslicePlacementGroup:
             else get_tpu_resource_per_chip()
         )
         self._is_subhost = is_subhost
-        devices_per_subslice = self._chips_per_host * self._tpu_resource_per_chip
-        self._default_slicebuilder_port = (
-            DEFAULT_TORCH_TPU_SLICEBUILDER_PORT
-            + (next(_subhost_sb_port_counter) % 1024) * devices_per_subslice
-            if self._is_subhost and devices_per_subslice > 1
-            else DEFAULT_TORCH_TPU_SLICEBUILDER_PORT
-        )
 
     @property
     def placement_group(self) -> PlacementGroup:
@@ -2602,7 +2604,7 @@ class SubslicePlacementGroup:
         worker_id: Optional[int] = None,
         worker_hostnames: Optional[Union[str, List[str]]] = None,
         slicebuilder_addresses: Optional[Union[str, List[str]]] = None,
-        slicebuilder_port: Optional[int] = None,
+        slicebuilder_port: int = DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
         master_addr: Optional[str] = None,
         local_rank: Optional[int] = None,
         master_port: Optional[int] = None,
@@ -2626,6 +2628,9 @@ class SubslicePlacementGroup:
             slicebuilder_addresses: Optional explicit comma-separated string or list
                 of address:port strings for this subslice.
             slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
+                Callers sharing a host across multi-device TorchTPU subslices
+                should pass distinct ``slicebuilder_port`` values or
+                worker-probed ``slicebuilder_addresses``.
             master_addr: Optional IP address or hostname of the rank-0 master node.
             local_rank: Optional 0-indexed device rank on the local host. When set,
                 requires ``master_port`` and populates ``LOCAL_RANK``, ``RANK``,
@@ -2647,17 +2652,12 @@ class SubslicePlacementGroup:
         if worker_hostnames is None and slicebuilder_addresses is None:
             worker_hostnames = self._resolve_placed_worker_addrs()
 
-        resolved_port = (
-            self._default_slicebuilder_port
-            if slicebuilder_port is None
-            else slicebuilder_port
-        )
         env_vars = get_torchtpu_env_vars(
             topology=self._subslice_topology,
             worker_hostnames=worker_hostnames,
             worker_id=worker_id,
             slicebuilder_addresses=slicebuilder_addresses,
-            slicebuilder_port=resolved_port,
+            slicebuilder_port=slicebuilder_port,
             master_addr=master_addr,
             tpu_resource_per_chip=self._tpu_resource_per_chip,
             accelerator_type=self._accelerator_version,
@@ -3126,14 +3126,26 @@ def subslice_placement_group(
         if cached_subslice is not None:
             worker_ids, subslice_index, slice_name, parent_topology = cached_subslice
             # chips_per_vm depends on the parent's node type, so resolve it
-            # against the parent this subslice actually belongs to.
+            # against the selected worker's advertised TPU count when omitted.
+            resolved_chips_per_vm = _resolve_chips_per_vm(
+                user_chips_per_vm, parent_topology, version
+            )
+            if user_chips_per_vm is None and worker_ids:
+                host_tpus = (
+                    slice_worker_to_node.get((slice_name, worker_ids[0]), {})
+                    .get("Resources", {})
+                    .get("TPU", 0)
+                )
+                tpu_per_chip = get_tpu_resource_per_chip()
+                if host_tpus > 0 and host_tpus % tpu_per_chip == 0:
+                    resolved_chips_per_vm = int(host_tpus // tpu_per_chip)
             return _build_subslice_pg(
                 worker_ids,
                 subslice_index,
                 slice_name,
                 subslice_topology,
                 parent_topology,
-                _resolve_chips_per_vm(user_chips_per_vm, parent_topology, version),
+                resolved_chips_per_vm,
                 resources_per_bundle,
                 strategy,
                 name,
@@ -3147,16 +3159,10 @@ def subslice_placement_group(
         # newly populated cache. chips_per_vm must match the parent discovered.
         assert discoverable is not None  # guaranteed by the check above
         discoverable_parent, discoverable_slice_name = discoverable
-        discovered_slice_name, _ = _discover_and_persist_subslices(
+        _discover_and_persist_subslices(
             discoverable_parent,
             version,
             _resolve_chips_per_vm(user_chips_per_vm, discoverable_parent, version),
             head_reservation_timeout_s,
             target_slice_name=discoverable_slice_name,
-        )
-        # remove_placement_group() is async; block until the discovery
-        # reservation's TPU is released so the next iteration sees the slice as
-        # idle and can claim a subslice instead of wrongly raising.
-        _wait_for_slice_resources_freed(
-            discovered_slice_name, head_reservation_timeout_s
         )

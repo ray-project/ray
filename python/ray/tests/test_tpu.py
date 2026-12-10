@@ -2441,6 +2441,10 @@ def test_discover_single_host_topology_completeness_check(mock_4x4_pgs):
         patch("ray.util.tpu.placement_group", return_value=mock_worker_pg),
         patch("ray.util.tpu.remove_placement_group"),
         patch("ray.nodes", return_value=dummy_nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value={"node_0": {"TPU": 8}},
+        ),
         patch("ray.get") as mock_ray_get,
         patch.object(
             ray.remote_function.RemoteFunction,
@@ -2954,48 +2958,130 @@ def test_wait_for_slice_resources_freed_ignores_dead_nodes():
     mock_sleep.assert_not_called()
 
 
-def test_subslice_waits_for_discovery_reservation_to_free():
-    """Regression: after discovery tears down its temporary full-slice PG, the
-    async remove_placement_group can leave TPU still marked as consumed. The
-    loop must wait for the release before re-reading availability, otherwise it
-    wrongly raises RuntimeError even though discovery + caching succeeded.
+def test_subslice_waits_for_discovery_reservation_to_free(mock_4x4_pgs):
+    """Regression: _discover_and_persist_subslices must shut down its full-slice
+    worker PG and wait for TPU resources to report free BEFORE persisting to KV
+    and releasing the head PG.
+    """
+    mock_head_pg, mock_worker_pg = mock_4x4_pgs
+    nodes = _slice_nodes("slice-race", "4x4")
+
+    busy = {f"slice-race-w{i}": {"TPU": 4} for i in range(4)}
+    busy["slice-race-w0"] = {"TPU": 0}  # reservation not yet released
+    idle = {f"slice-race-w{i}": {"TPU": 4} for i in range(4)}
+    avail_polls = iter([busy, idle])
+
+    events = []
+
+    def _record_remove(pg):
+        if pg is mock_worker_pg:
+            events.append("worker_shutdown")
+        elif pg is mock_head_pg:
+            events.append("head_remove")
+
+    def _record_avail():
+        events.append("avail_poll")
+        return next(avail_polls)
+
+    def _record_kv_put(*args, **kwargs):
+        events.append("kv_put")
+
+    discovery_results = [
+        {"node_id": f"slice-race-w{i}", "coords": _4X4_MOCK_COORDS[i]} for i in range(4)
+    ]
+
+    with (
+        patch(
+            "ray.util.tpu.reserve_tpu_slice",
+            return_value=("slice-race", mock_head_pg),
+        ),
+        patch("ray.util.tpu.placement_group", return_value=mock_worker_pg),
+        patch("ray.util.tpu.remove_placement_group", side_effect=_record_remove),
+        patch("ray.nodes", return_value=nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            side_effect=_record_avail,
+        ),
+        patch("ray.experimental.internal_kv._internal_kv_get", return_value=None),
+        patch(
+            "ray.experimental.internal_kv._internal_kv_put",
+            side_effect=_record_kv_put,
+        ),
+        patch("ray.get", side_effect=[None, discovery_results]),
+        patch("ray.util.tpu.time.sleep", return_value=None),
+    ):
+        slice_name, worker_ids = ray.util.tpu._discover_and_persist_subslices(
+            parent_topology="4x4",
+            accelerator_version="v6e",
+            chips_per_vm=4,
+            head_reservation_timeout_s=10.0,
+            target_slice_name="slice-race",
+        )
+
+    assert slice_name == "slice-race"
+    assert worker_ids == _SUBSLICE_4X4_PHYSICAL_IDS
+    assert events == [
+        "worker_shutdown",
+        "avail_poll",
+        "avail_poll",
+        "kv_put",
+        "head_remove",
+    ]
+
+
+def test_subslice_concurrent_discovery_loser_skips_full_slice_wait():
+    """Regression: when a concurrent caller loses the cold-start discovery race
+    and hits the KV pre-check fast path while subslice 0 is already occupied by
+    the winner, it must not wait for full-slice idleness and must immediately
+    claim a remaining subslice (even with head_reservation_timeout_s=None).
     """
     ray.util.tpu._tpu_subslice_cache.clear()
     nodes = _slice_nodes("slice-race", "4x4")
+    mock_head_pg = MagicMock(id="mock_head_pg")
 
+    # Iter 1: slice looks idle and undiscovered -> enters discovery.
+    # Discovery KV pre-check finds the winner's persisted mapping.
+    # Iter 2: subslice 0 (worker 0) is already occupied by the winner; worker 1 is free.
     idle = {f"slice-race-w{i}": {"TPU": 4} for i in range(4)}
-    busy = {f"slice-race-w{i}": {"TPU": 4} for i in range(4)}
-    busy["slice-race-w0"] = {"TPU": 0}  # reservation not yet released
-    # iter1 (slice idle -> discover); wait poll1 busy; wait poll2 idle; iter2 idle.
-    avail_seq = [idle, busy, idle, idle]
-
-    def _fake_discover(
-        parent_topology, version, chips_per_vm, timeout, target_slice_name=None
-    ):
-        # Simulate real discovery: populate the cache and report the slice.
-        ray.util.tpu._tpu_subslice_cache["slice-race"] = _SUBSLICE_4X4_PHYSICAL_IDS
-        return "slice-race", _SUBSLICE_4X4_PHYSICAL_IDS
+    after_winner_claimed = {
+        "slice-race-w0": {"TPU": 3},
+        "slice-race-w1": {"TPU": 4},
+        "slice-race-w2": {"TPU": 4},
+        "slice-race-w3": {"TPU": 4},
+    }
+    kv_values = iter([None, json.dumps(_SUBSLICE_4X4_PHYSICAL_IDS).encode()])
 
     with (
         patch("ray.nodes", return_value=nodes),
         patch(
             "ray._private.state.available_resources_per_node",
-            side_effect=avail_seq,
+            side_effect=[idle, after_winner_claimed],
         ),
         patch(
-            "ray.util.tpu._discover_and_persist_subslices", side_effect=_fake_discover
+            "ray.experimental.internal_kv._internal_kv_get",
+            side_effect=lambda *a, **kw: next(kv_values),
+        ),
+        patch(
+            "ray.util.tpu.reserve_tpu_slice",
+            return_value=("slice-race", mock_head_pg),
+        ),
+        patch("ray.util.tpu.remove_placement_group"),
+        patch(
+            "ray.util.tpu._wait_for_slice_resources_freed",
+            side_effect=AssertionError("KV-hit loser must not wait for full slice"),
         ),
         patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
-        patch("ray.util.tpu.time.sleep", return_value=None),
     ):
         result = ray.util.tpu.subslice_placement_group(
-            subslice_topology="2x4",
+            subslice_topology="1x1",
             accelerator_version="v6e",
             chips_per_vm=4,
+            head_reservation_timeout_s=None,
         )
 
     assert isinstance(result, ray.util.tpu.SubslicePlacementGroup)
     assert result.slice_name == "slice-race"
+    assert result.subslice_index == 0
 
 
 def test_find_undiscovered_idle_slice_skips_held_head():
@@ -3357,10 +3443,18 @@ def test_subslice_pg_reserved_tpus_prevents_pending_oversubscription(monkeypatch
         {str(i): i for i in range(4)},
     )
 
-    def _make_pg_proto(pg_byte: int, state: int, placed: bool) -> bytes:
+    def _make_pg_proto(
+        pg_byte: int,
+        state: int,
+        placed: bool,
+        scheduling_attempt: int = 0,
+        scheduling_state: int = gcs_pb2.PlacementGroupStats.QUEUED,
+    ) -> bytes:
         msg = gcs_pb2.PlacementGroupTableData()
         msg.placement_group_id = bytes([pg_byte]) * 18
         msg.state = state
+        msg.stats.scheduling_attempt = scheduling_attempt
+        msg.stats.scheduling_state = scheduling_state
         b = msg.bundles.add()
         b.bundle_id.bundle_index = 0
         b.unit_resources["TPU"] = 1.0
@@ -3430,6 +3524,50 @@ def test_subslice_pg_reserved_tpus_prevents_pending_oversubscription(monkeypatch
         sg_mixed = ray.util.tpu.subslice_placement_group("1x1", "v6e")
         assert sg_mixed.subslice_index == 1
 
+    # Queued RESCHEDULING PGs (scheduling_attempt=1, scheduling_state=QUEUED,
+    # empty node_id) must be counted as pending, not placed: with standalone
+    # tasks holding 2 of 4 TPUs (avail=2) and 2 RESCHEDULING 1x1 PGs queued on
+    # worker "0", min(2, 4 - 0) - 2 == 0 spills to worker "1".
+    rescheduling_pgs = [
+        _make_pg_proto(
+            6,
+            gcs_pb2.PlacementGroupTableData.RESCHEDULING,
+            False,
+            scheduling_attempt=1,
+            scheduling_state=gcs_pb2.PlacementGroupStats.QUEUED,
+        ),
+        _make_pg_proto(
+            7,
+            gcs_pb2.PlacementGroupTableData.RESCHEDULING,
+            False,
+            scheduling_attempt=1,
+            scheduling_state=gcs_pb2.PlacementGroupStats.QUEUED,
+        ),
+    ]
+    avail_half_standalone = {
+        node0_hex: {"TPU": 2},
+        "slice-4x4-w1": {"TPU": 4},
+        "slice-4x4-w2": {"TPU": 4},
+        "slice-4x4-w3": {"TPU": 4},
+    }
+    mock_accessor.get_placement_group_table.return_value = rescheduling_pgs
+    with (
+        patch("ray.nodes", return_value=nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value=avail_half_standalone,
+        ),
+        patch("ray.is_initialized", return_value=True),
+        patch.object(
+            ray._private.state.state,
+            "_connect_and_get_accessor",
+            return_value=mock_accessor,
+        ),
+        patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
+    ):
+        sg_resched = ray.util.tpu.subslice_placement_group("1x1", "v6e")
+        assert sg_resched.subslice_index == 1
+
 
 def test_refresh_cache_populates_partially_occupied_single_host_parent(monkeypatch):
     """An intact single-host parent slice ('2x2' or 8-chip '2x4') populates
@@ -3467,7 +3605,9 @@ def test_refresh_cache_populates_partially_occupied_single_host_parent(monkeypat
             "ray._private.state.available_resources_per_node",
             return_value={"sh-2x2": {"TPU": 3}},
         ),
-        patch("ray.experimental.internal_kv._internal_kv_get", return_value=None),
+        patch(
+            "ray.experimental.internal_kv._internal_kv_get", return_value=None
+        ) as mock_kv_get,
         patch(
             "ray.util.tpu._discover_and_persist_subslices",
             side_effect=AssertionError("single-host parent must not run discovery"),
@@ -3478,17 +3618,18 @@ def test_refresh_cache_populates_partially_occupied_single_host_parent(monkeypat
 
     assert sg.slice_name == "slice-sh-2x2"
     assert sg.parent_topology == "2x2"
+    mock_kv_get.assert_not_called()
 
     with patch("ray.experimental.internal_kv._internal_kv_get", return_value=None):
         ray.util.tpu._refresh_cache_from_kv(["2x4"], [degraded_mh_2x4_node])
     assert "slice-degraded-2x4" not in ray.util.tpu._tpu_subslice_cache
 
 
-def test_subhost_2x2_on_8chip_host_isolates_jax_lockfile_and_torchtpu_ports():
-    """Two '2x2' subslices sharing an 8-chip '2x4' host set
-    ALLOW_MULTIPLE_LIBTPU_LOAD='1' for JAX and receive non-overlapping
-    SliceBuilder TCP port ranges for TorchTPU, while whole-host subslices keep
-    port 8471.
+def test_subhost_2x2_on_8chip_host_sets_jax_lockfile_and_keeps_default_port():
+    """Sub-host '2x2' subslices sharing an 8-chip '2x4' host set
+    ALLOW_MULTIPLE_LIBTPU_LOAD='1' for JAX and keep the default SliceBuilder
+    port 8471 (callers pass explicit slicebuilder_port for isolation), while
+    whole-host subslices do not set ALLOW_MULTIPLE_LIBTPU_LOAD.
     """
     with patch("ray.util.tpu.placement_group", return_value=MagicMock()):
         sg_a = ray.util.tpu._build_subslice_pg(
@@ -3537,24 +3678,63 @@ def test_subhost_2x2_on_8chip_host_isolates_jax_lockfile_and_torchtpu_ports():
         worker_hostnames=["10.0.0.10"]
     )
 
-    tt_a = sg_a.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])
-    tt_b = sg_b.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])
-    assert tt_b == sg_b.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])
-    ports_a = {
-        int(ep.rsplit(":", 1)[1])
-        for ep in tt_a["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")
-    }
-    ports_b = {
-        int(ep.rsplit(":", 1)[1])
-        for ep in tt_b["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")
-    }
-    assert len(ports_a) == 4 and len(ports_b) == 4
-    assert ports_a.isdisjoint(ports_b)
+    expected_default = "10.0.0.10:8471,10.0.0.10:8472,10.0.0.10:8473,10.0.0.10:8474"
+    assert (
+        sg_a.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])[
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+        ]
+        == expected_default
+    )
+    assert (
+        sg_b.get_torchtpu_env_vars(
+            worker_hostnames=["10.0.0.10"], slicebuilder_port=8475
+        )["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+        == "10.0.0.10:8475,10.0.0.10:8476,10.0.0.10:8477,10.0.0.10:8478"
+    )
     assert (
         sg_whole.get_torchtpu_env_vars(worker_hostnames=["10.0.0.10"])[
             "TORCH_TPU_SLICEBUILDER_ADDRESSES"
         ]
-        == "10.0.0.10:8471,10.0.0.10:8472,10.0.0.10:8473,10.0.0.10:8474"
+        == expected_default
+    )
+
+
+def test_subslice_2x2_on_2host_2x4_omitted_chips_per_vm_is_not_subhost(monkeypatch):
+    """Scheduling a 2x2 subslice onto a cached 2-host (4 chips/VM) v6e 2x4
+    slice with chips_per_vm omitted must derive chips_per_vm=4 from the
+    selected worker's advertised TPU count and not tag it as sub-host.
+    """
+    monkeypatch.delenv("RAY_TPU_RESOURCE_PER_CHIP", raising=False)
+    nodes = [
+        {
+            "NodeID": f"mh-2x4-w{i}",
+            "Alive": True,
+            "Resources": {"TPU": 4},
+            "Labels": {
+                ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY: "slice-mh-2x4",
+                ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY: str(i),
+                ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: "2x4",
+            },
+        }
+        for i in range(2)
+    ]
+    monkeypatch.setitem(
+        ray.util.tpu._tpu_subslice_cache, "slice-mh-2x4", {"0": 0, "1": 1}
+    )
+
+    with (
+        patch("ray.nodes", return_value=nodes),
+        patch(
+            "ray._private.state.available_resources_per_node",
+            return_value={"mh-2x4-w0": {"TPU": 4}, "mh-2x4-w1": {"TPU": 4}},
+        ),
+        patch("ray.util.tpu.placement_group", return_value=_mock_worker_pg()),
+    ):
+        sg = ray.util.tpu.subslice_placement_group("2x2", "v6e")
+
+    assert sg.chips_per_host == 4
+    assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in sg.get_jax_env_vars(
+        worker_hostnames=["10.0.0.10"]
     )
 
 
