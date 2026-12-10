@@ -83,7 +83,7 @@ You can configure tracing in Python or in a Serve config file. Both set the same
 | `exporter_import_path` | The built-in file exporter | The exporter function, as `module:function`. It can't be empty. |
 | `sampling_ratio` | `0.01` | The fraction of requests to trace, from `0.0` to `1.0`. |
 
-Serve fills in the fields you leave unset when it starts, and the cluster's environment can change those defaults, so set the fields you rely on explicitly.
+Serve fills in the fields you leave unset when it starts, and the cluster's environment can change those defaults. Set the fields you rely on explicitly.
 
 Serve samples with a parent-based sampler. When a request arrives with a `traceparent` header from a sampled trace, Serve follows the caller's decision. Otherwise, it samples by `sampling_ratio`. See the {class}`~ray.serve.schema.TracingConfig` API reference for details.
 
@@ -109,7 +109,7 @@ The config deploys the application in `tracing_app.py`:
 :language: python
 ```
 
-From the directory that holds both files, run `serve run tracing_config.yaml`, or deploy the file to a running Ray cluster with `serve deploy tracing_config.yaml`. `serve run` also accepts an import path, such as `serve run tracing_app:app`, but that form doesn't let you configure tracing. To enable tracing, run `serve run tracing_config.yaml` instead.
+From the directory that holds both files, run `serve run tracing_config.yaml`, or deploy the file to a running Ray cluster with `serve deploy tracing_config.yaml`. `serve run` also accepts an import path, such as `serve run tracing_app:app`, but you can't configure tracing that way. To enable tracing, run `serve run tracing_config.yaml` instead.
 
 ### Change the tracing configuration
 
@@ -254,7 +254,7 @@ The following table lists common problems and how to fix them:
 
 | Symptom | Cause and fix |
 |---|---|
-| An `ImportError` that asks you to install `opentelemetry-api` and `opentelemetry-sdk` | OpenTelemetry isn't installed where Serve runs, for example because a node has `ray` without the `serve` extra. Install `ray[serve]` on every node. |
+| An `ImportError` that asks you to install `opentelemetry-api` and `opentelemetry-sdk` | OpenTelemetry isn't installed where Serve runs, for example, because a node has `ray` without the `serve` extra. Install `ray[serve]` on every node. |
 | `InvalidTracingConfigError: Invalid tracing config: exporter '...' is unusable (ModuleNotFoundError: ...)` | The controller can't import the exporter. Check `exporter_import_path`, and make the module and its packages available on the head node. |
 | `... is unusable (TypeError: Tracing exporter cannot take any arguments.)` or `(TypeError: Tracing exporter must be a function.)` | The exporter isn't a function that takes no arguments. |
 | `... is unusable (TypeError: Output of tracing exporter needs to be of type List[SpanProcessor] ...)` | The exporter returned something other than a list of `SpanProcessor` objects. Return a list, even for one processor. |
