@@ -388,7 +388,8 @@ class ExecutionOptions:
         exclude_resources: Deprecated. Use ``label_selector`` to constrain Ray
             Data work to labeled nodes.
         preserve_order: Set this to preserve the ordering between blocks processed by
-            operators. Off by default.
+            operators. File-based reads also keep the order the files are listed
+            in, and the order of rows within each file. Off by default.
         actor_locality_enabled: Deprecated. Ray Data manages actor locality
             internally.
         verbose_progress: Whether to report progress individually per operator. When

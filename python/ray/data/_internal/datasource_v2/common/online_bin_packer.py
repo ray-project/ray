@@ -5,7 +5,7 @@ import logging
 import math
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Set, Tuple
 
 import pyarrow as pa
 
@@ -18,6 +18,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     sum_peak_decoded_memory_bytes,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import FilePartitioner
+from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +61,13 @@ class Bin:
 class _OpenBin:
     items: List[BinItem] = field(default_factory=list)
     used_bytes: int = 0
+    # The files in ``items``, so checking for a repeated file is O(1).
+    files: Set[FileInfo] = field(default_factory=set)
 
     def add(self, item: BinItem) -> None:
         self.items.append(item)
         self.used_bytes += item.size_bytes
+        self.files.add(item.file)
 
     def seal(self) -> Bin:
         return Bin(tuple(self.items), self.used_bytes)
@@ -252,6 +256,20 @@ class _SingleFileBinPool(_BinPool):
             self.flush()
             self._path = path
 
+    def would_reorder(self, item: BinItem) -> bool:
+        # ``_bin_to_manifest`` merges a file's runs in one bin into rows read
+        # in unit id order, so a file may appear in a bin only as one
+        # ascending stretch of runs. A path listed again breaks that, as in
+        # ``[a, b, a]`` or a second copy of ``a`` restarting at unit 0.
+        if self._bin is None or not self._bin.items:
+            return False
+        last = self._bin.items[-1]
+        if last.file == item.file and last.run is not None and item.run is not None:
+            return min(item.run.unit_ids, default=0) <= max(
+                last.run.unit_ids, default=-1
+            )
+        return item.file in self._bin.files
+
     def acquire(self, prefix_sums: List[int], start: int) -> Tuple[_OpenBin, int]:
         if self._bin is None:
             self._bin = _OpenBin()
@@ -384,6 +402,10 @@ class OnlineBinPacker(FilePartitioner):
         # heavy pool seals its bin on every file switch, which would shred that
         # input into one-run bins and undo the shuffle's cross-file mixing.
         self._isolate_heavy_files = isolate_heavy_files
+        # Read from the listing task's DataContext on the first input, so it
+        # reflects the dataset's execution options, including ordering that
+        # ``zip()`` enables.
+        self._preserve_order: Optional[bool] = None
 
         self._seen_bytes_by_path: dict = {}  # running w(f) per file
         self._output: Deque[Bin] = deque()  # sealed bins awaiting drain
@@ -399,6 +421,10 @@ class OnlineBinPacker(FilePartitioner):
     # === Feeding ===
 
     def add_input(self, input_manifest: FileManifest) -> None:
+        if self._preserve_order is None:
+            self._preserve_order = (
+                DataContext.get_current().execution_options.preserve_order
+            )
         for item in _bin_items(input_manifest):
             self._place(item)
 
@@ -417,6 +443,13 @@ class OnlineBinPacker(FilePartitioner):
             # A whole file of unknown size can't be budgeted against the
             # others, so it gets its own bin, one read task per file.
             self._output.append(Bin((item,), 0))
+            return
+        if self._preserve_order:
+            # Next fit: fill one open bin in listing order and seal it when the
+            # next item doesn't fit, so bins and their rows keep listing order.
+            if self._heavy.would_reorder(item):
+                self._heavy.flush()
+            self._pack(item, self._heavy)
             return
         item_bytes = item.size_bytes
         seen_bytes = self._seen_bytes_by_path.get(item.file.path, 0)
@@ -501,8 +534,14 @@ class OnlineBinPacker(FilePartitioner):
         # rows below. Every run of a file carries the same extra columns, even
         # across copies of a path listed more than once; keep the first.
         extra_columns_by_file: Dict[FileInfo, Optional[pa.Table]] = {}
-        for item in bin_.items:
+        # Each output row's place in the bin: a whole-file row's own, a file's
+        # merged runs' that of its first run. Rows keep that order, so a bin
+        # packed in listing order reads in listing order.
+        positions: List[int] = []
+        first_position_by_file: Dict[FileInfo, int] = {}
+        for position, item in enumerate(bin_.items):
             if item.run is None or not item.run.unit_ids:
+                positions.append(position)
                 files.append(item.file)
                 chunk_metadatas.append(
                     None if item.run is None else item.run.to_metadata()
@@ -511,6 +550,7 @@ class OnlineBinPacker(FilePartitioner):
             else:
                 runs_by_file[item.file].append(item.run)
                 extra_columns_by_file.setdefault(item.file, item.extra_columns)
+                first_position_by_file.setdefault(item.file, position)
 
         for file, runs in runs_by_file.items():
             for disjoint_runs in _group_disjoint_runs(runs):
@@ -525,9 +565,14 @@ class OnlineBinPacker(FilePartitioner):
                     ),
                     fully_matched=all(run.fully_matched for run in disjoint_runs),
                 )
+                positions.append(first_position_by_file[file])
                 files.append(file)
                 chunk_metadatas.append(merged.to_metadata())
                 extra_columns.append(extra_columns_by_file[file])
+        order = sorted(range(len(files)), key=positions.__getitem__)
+        files = [files[i] for i in order]
+        chunk_metadatas = [chunk_metadatas[i] for i in order]
+        extra_columns = [extra_columns[i] for i in order]
         # The bin's read task requests its runs' summed memory estimates; nothing
         # when the bin holds a whole file or a run without an estimate.
         runs = [item.run for item in bin_.items if item.run is not None]

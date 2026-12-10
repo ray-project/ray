@@ -9,6 +9,7 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileManifest,
 )
 from ray.data.block import BlockAccessor
+from ray.data.context import DataContext
 
 
 def _run(
@@ -39,6 +40,13 @@ def _units(path: str, sizes: list[int]) -> FileManifest:
 def _file(path: str, size: int, runs: list[ChunkMetadata]) -> FileManifest:
     return FileManifest.construct_manifest(
         paths=[path] * len(runs), sizes=[size] * len(runs), chunk_metadatas=list(runs)
+    )
+
+
+def _whole(path: str, size: Optional[int]) -> FileManifest:
+    """A file listed whole: one row with no chunk metadata."""
+    return FileManifest.construct_manifest(
+        paths=[path], sizes=[size], chunk_metadatas=[None]
     )
 
 
@@ -159,6 +167,63 @@ def test_duplicated_file_keeps_one_row_per_copy() -> None:
     assert _rows(manifest) == [("a", [0, 1]), ("a", [0, 1])]
 
 
+@pytest.mark.parametrize(
+    "manifests, max_bin_bytes, expected_bins",
+    [
+        pytest.param(
+            # All three fit in one bin, but the second copy of ``a`` starts a
+            # new bin instead of merging with the first ahead of ``b``.
+            [_units("a", [10, 10]), _units("b", [10]), _units("a", [10, 10])],
+            1000,
+            [[("a", [0, 1]), ("b", [0])], [("a", [0, 1])]],
+            id="repeated-path",
+        ),
+        pytest.param(
+            # The second copy's unit 0 starts a new bin instead of joining the
+            # first copy's unit 2, which would read unit 0 first.
+            [_units("a", [10, 10, 10]), _units("a", [10, 10, 10])],
+            20,
+            [[("a", [0, 1])], [("a", [2])], [("a", [0, 1])], [("a", [2])]],
+            id="consecutive-repeated-path",
+        ),
+        pytest.param(
+            # The first bin seals full, so the second copy of ``a`` opens a
+            # fresh bin that ``c`` still joins: a file only seals the bin it
+            # repeats in.
+            [_units("a", [10]), _units("b", [10]), _units("a", [10]), _units("c", [5])],
+            20,
+            [[("a", [0]), ("b", [0])], [("a", [0]), ("c", [0])]],
+            id="path-repeated-after-seal",
+        ),
+        pytest.param(
+            # A whole-file row after a run keeps its place within the bin.
+            [_units("a", [10]), _whole("b", 10)],
+            1000,
+            [[("a", [0]), ("b", None)]],
+            id="run-then-whole-file",
+        ),
+    ],
+)
+def test_preserve_order_keeps_rows_in_listing_order(
+    manifests: list[FileManifest],
+    max_bin_bytes: int,
+    expected_bins: list[list[tuple[str, Optional[list[int]]]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        DataContext.get_current().execution_options, "preserve_order", True
+    )
+    packer = OnlineBinPacker(max_bin_bytes=max_bin_bytes)
+    for manifest in manifests:
+        packer.add_input(manifest)
+    packer.finalize()
+
+    bins = []
+    while packer.has_partition():
+        bins.append(_rows(packer.next_partition()))
+    assert bins == expected_bins
+
+
 @pytest.mark.parametrize("split_coalesced", [False, True])
 def test_packer_preserves_unit_multiplicity_of_duplicated_files(
     split_coalesced: bool,
@@ -244,18 +309,13 @@ def test_whole_file_rows_pack_by_file_size() -> None:
     # sized by the file, and come out of the packer as whole-file rows again.
     # A file of unknown size (e.g. HTTP without ``Content-Length``) gets a bin
     # of its own.
-    def whole(path: str, size: Optional[int]) -> FileManifest:
-        return FileManifest.construct_manifest(
-            paths=[path], sizes=[size], chunk_metadatas=[None]
-        )
-
     packer = OnlineBinPacker(max_bin_bytes=100)
     bins = []
     for manifest in [
-        whole("big", 150),
-        whole("a", 60),
-        whole("unknown", None),
-        whole("b", 30),
+        _whole("big", 150),
+        _whole("a", 60),
+        _whole("unknown", None),
+        _whole("b", 30),
     ]:
         packer.add_input(manifest)
         while packer.has_partition():
