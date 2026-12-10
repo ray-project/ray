@@ -381,7 +381,7 @@ We publish the dependencies that are installed in our `ray` Docker images for Py
 :::{tab-item} ray (Python 3.11)
 :sync: ray (Python 3.11)
 
-Ray version: nightly ([6fe11a7](https://github.com/ray-project/ray/commit/6fe11a7b4cc762dc3615ec1eaf216220e37c42b9))
+Ray version: nightly ([3d01499](https://github.com/ray-project/ray/commit/3d014998da515caffbe4b2656528cfbc0c06a909))
 
 ```{literalinclude} ./pip_freeze_ray-py311-cpu.txt
 ```
