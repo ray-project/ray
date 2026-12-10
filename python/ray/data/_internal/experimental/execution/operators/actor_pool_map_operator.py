@@ -1629,8 +1629,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         pulled_blocks = actor_object_store.num_pulled_output_blocks
         if not count_withheld:
             # Withheld outputs are part of the pulled counts; take them out.
-            pulled_bytes -= actor_object_store.num_withheld_output_bytes
-            pulled_blocks -= actor_object_store.num_withheld_output_blocks
+            # Clamp at zero so a negative difference can't inflate the budget.
+            pulled_bytes = max(
+                0, pulled_bytes - actor_object_store.num_withheld_output_bytes
+            )
+            pulled_blocks = max(
+                0, pulled_blocks - actor_object_store.num_withheld_output_blocks
+            )
         max_output_bytes_per_actor = self.max_output_bytes_for_actor(actor_id=actor_id)
         max_bytes_to_read = max(
             0.0,
