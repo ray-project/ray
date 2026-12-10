@@ -1004,10 +1004,14 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
     def _egress_policy(self, client: Any) -> Dict[str, Any]:
         """The create argument that denies all egress (``network="none"``).
 
-        Sent when the server takes ``egress_policy`` and the SDK can send
-        it. Otherwise nothing is sent, which an ate-env-api with a default
-        egress policy would turn into that policy: such a server, with an SDK
-        that can't send one, is refused.
+        Sent only when the server advertises ``default_egress_policy`` (meaning
+        an environment created without an explicit policy would inherit the
+        server's default egress policy). When ``default_egress_policy`` is
+        absent, nothing is sent because Substrate's ``ActorTemplate`` has no
+        egress policy and ``atenet-egress`` fails closed; skipping the redundant
+        empty policy avoids per-sandbox Postgres writes at scale. If the server
+        advertises ``default_egress_policy`` and the SDK can't send an
+        ``EgressPolicy``, creation is refused.
         """
         try:
             features = self._features(client)
@@ -1018,11 +1022,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     f"{type(err).__name__}: {err})"
                 ) from err
             features = ()  # a server that predates GetServerInfo
-        if SERVER_EGRESS_FEATURE in features:
-            policy = _egress_policy_type(client)
-            if policy is not None:
-                return {"egress_policy": policy()}
         if SERVER_DEFAULT_EGRESS_FEATURE in features:
+            if SERVER_EGRESS_FEATURE in features:
+                policy = _egress_policy_type(client)
+                if policy is not None:
+                    return {"egress_policy": policy()}
             raise SandboxCreationError(
                 f"ate-env-api at {self.settings.endpoint} gives an environment "
                 "created without an egress policy its default one, and "
