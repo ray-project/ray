@@ -138,6 +138,8 @@ def manifest_from_scan_tasks(
 def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]:
     """Unpickle each manifest row's scan task, in row order."""
     for data in manifest.as_block()[SCAN_TASK_COLUMN_NAME].to_pylist():
+        # Rows ``iceberg_parquet_route`` listed carry none.
+        assert data is not None, "a row-group run has no scan task"
         # Ray pickled these on the driver, so they may be unpickled inside the
         # read's guard. Yield outside the block so the consumer stays guarded.
         with allow_unsafe_unpickling():

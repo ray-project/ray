@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from contextlib import ExitStack
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -36,6 +37,7 @@ from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
 )
 from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     ChunkedFile,
+    FooterReader,
     FooterReaderActor,
     RowGroupSizingConfig,
 )
@@ -62,7 +64,8 @@ logger = logging.getLogger(__name__)
 # A pool of footer-reading actors spread across the cluster, made once per
 # ``list_files`` call when the first footer batch is dispatched. Footer reads
 # are network-bound, so several actors each driving many concurrent reads
-# keeps IO from bottlenecking on a single node.
+# keeps IO from bottlenecking on a single node. At 0, the listing task reads the
+# footers itself, which a few files are faster to do than starting actors.
 _DEFAULT_NUM_ACTORS = env_integer("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", 8)
 _DEFAULT_IO_CONCURRENCY = env_integer("RAY_DATA_PARQUET_FOOTER_IO_CONCURRENCY", 128)
 # Files per ``read_footers`` call. Small footers -> batch several per task to
@@ -175,6 +178,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         max_inflight_batches: Optional[int] = None,
         partitioning: Optional[Partitioning] = None,
         logical_schema: Optional[pa.Schema] = None,
+        num_actors: Optional[int] = None,
         retried_io_errors: Optional[List[str]] = None,
         io_retry_max_attempts: Optional[int] = None,
     ):
@@ -208,8 +212,10 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         # constant, so ``monkeypatch.setenv`` and release-test env overrides work
         # after this module has already been imported. An explicit ctor argument
         # still wins over the environment.
-        self._num_actors = env_integer(
-            "RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", _DEFAULT_NUM_ACTORS
+        self._num_actors = (
+            num_actors
+            if num_actors is not None
+            else env_integer("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", _DEFAULT_NUM_ACTORS)
         )
         self._io_concurrency = (
             io_concurrency
@@ -358,9 +364,7 @@ class FooterFileIndexer(NonSamplingFileIndexer):
         coalesce_bytes = self._coalesce_bytes
         if shuffle_row_groups:
             coalesce_bytes = max(coalesce_bytes, self._small_shuffle_chunk_size)
-        with reader_actor_pool(
-            FooterReaderActor,
-            num_actors=self._num_actors,
+        reader_kwargs = dict(
             filesystem=filesystem,
             io_concurrency=self._io_concurrency,
             filter_expr=predicate,
@@ -376,8 +380,17 @@ class FooterFileIndexer(NonSamplingFileIndexer):
             sizing_config=self._sizing_config,
             retried_io_errors=self._retried_io_errors,
             io_retry_max_attempts=self._io_retry_max_attempts,
-        ) as pool:
-            manifests = self._read_footers(pool, file_infos, limit)
+        )
+        with ExitStack() as stack:
+            if self._num_actors == 0:
+                manifests = self._read_footers_here(reader_kwargs, file_infos, limit)
+            else:
+                pool = stack.enter_context(
+                    reader_actor_pool(
+                        FooterReaderActor, num_actors=self._num_actors, **reader_kwargs
+                    )
+                )
+                manifests = self._read_footers(pool, file_infos, limit)
             if shuffle_row_groups:
                 assert shuffle_config is not None
                 manifests = _shuffle_row_group_runs(
@@ -404,32 +417,67 @@ class FooterFileIndexer(NonSamplingFileIndexer):
                 ),  # pyrefly: ignore[unexpected-keyword]
             )
 
+        def results() -> Iterator[List[ChunkedFile]]:
+            # A bounded window keeps listing roughly demand-driven (matters
+            # under a limit) and memory flat; the pool is killed even on an
+            # early return.
+            window = max(1, self._max_inflight_batches)
+            for _batch, gen in dispatch_batches(
+                pool, self._batches(file_infos), submit, window=window
+            ):
+                for ref in gen:  # blocks until this generator's next result lands
+                    # Actor results, so they may be unpickled inside the guard.
+                    # Fetch before yielding so the consumer doesn't run with the
+                    # flag lifted.
+                    with allow_unsafe_unpickling():
+                        chunked_files = ray.get(ref)
+                    yield chunked_files
+
+        return self._manifests(results(), limit)
+
+    def _read_footers_here(
+        self,
+        reader_kwargs: Dict[str, Any],
+        file_infos: "Iterable[FileInfo]",
+        limit: Optional[int],
+    ) -> Iterator[FileManifest]:
+        """Read the footers in this process, ``io_concurrency`` files at a time."""
+        reader = FooterReader(**reader_kwargs)
+
+        def results() -> Iterator[List[ChunkedFile]]:
+            for batch in batch_file_infos(file_infos, self._io_concurrency):
+                # ``@ray.method`` types the plain call as an actor method.
+                # pyrefly: ignore[not-callable]
+                yield from reader.read_footers(
+                    batch,
+                    result_batch_size=self._result_batch_size,
+                    partition_values=self._listed_partition_values(batch),
+                )
+
+        try:
+            yield from self._manifests(results(), limit)
+        finally:
+            reader.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _manifests(
+        self, results: Iterator[List[ChunkedFile]], limit: Optional[int]
+    ) -> Iterator[FileManifest]:
+        """One manifest per file, stopping once ``limit`` exact rows are listed."""
         delivered_fully_matched_rows = 0
-        # A bounded window keeps listing roughly demand-driven (matters under a
-        # limit) and memory flat; the pool is killed even on an early return.
-        window = max(1, self._max_inflight_batches)
-        for _batch, gen in dispatch_batches(
-            pool, self._batches(file_infos), submit, window=window
-        ):
-            for ref in gen:  # blocks until this generator's next result lands
-                # Actor results, so they may be unpickled inside the guard. Fetch
-                # before yielding so the consumer doesn't run with the flag lifted.
-                with allow_unsafe_unpickling():
-                    chunked_files = ray.get(ref)
-                for chunked_file in chunked_files:
-                    yield _chunked_file_to_manifest(chunked_file)
-                    if limit is not None:
-                        # Count only fully-matched (exact-survivor) rows so
-                        # stopping can never under-deliver under a filter.
-                        delivered_fully_matched_rows += sum(
-                            rg.num_rows
-                            for rg in chunked_file.row_groups
-                            if rg.fully_matched
-                        )
-                if limit is not None and delivered_fully_matched_rows >= limit:
-                    # Stop listing; abandoned in-flight generators are
-                    # cancelled when the pool is killed.
-                    return
+        for chunked_files in results:
+            for chunked_file in chunked_files:
+                yield _chunked_file_to_manifest(chunked_file)
+                if limit is not None:
+                    # Count only fully-matched (exact-survivor) rows so
+                    # stopping can never under-deliver under a filter.
+                    delivered_fully_matched_rows += sum(
+                        rg.num_rows
+                        for rg in chunked_file.row_groups
+                        if rg.fully_matched
+                    )
+            if limit is not None and delivered_fully_matched_rows >= limit:
+                # Stop listing; reads still in flight are cancelled.
+                return
 
     def _listed_partition_values(
         self, files: List[FileInfo]

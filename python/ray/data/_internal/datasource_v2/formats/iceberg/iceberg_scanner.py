@@ -151,6 +151,7 @@ class IcebergScanner(
         schema = self.table_metadata.schema()
         row_filter = self.row_filter
         after_read = None
+        scan_predicate = None
         if self.predicate is not None:
             parts = split_predicate(
                 self.predicate,
@@ -164,6 +165,7 @@ class IcebergScanner(
                 case_sensitive=self.case_sensitive,
             )
             after_read = _combine_predicate_chain(parts.after_read, Operation.AND)
+            scan_predicate = _combine_predicate_chain(parts.scan, Operation.AND)
         # PyIceberg fills a column a file lacks from the file's partition only
         # when it is projected, so read the row filter's columns too.
         read_schema = with_fields(
@@ -196,4 +198,5 @@ class IcebergScanner(
             drop_all_columns=row_count_only,
             after_read_filter=after_read,
             output_columns=output_columns if drop_filter_columns else None,
+            scan_predicate=scan_predicate,
         )
