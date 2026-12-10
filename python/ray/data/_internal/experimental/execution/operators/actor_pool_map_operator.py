@@ -991,7 +991,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         for input_ref in input_refs:
             self._metrics.on_input_dequeued(input_ref, input_index=0)
-        self._bundle_queue.add(bundled_input)
+        # A lineage reconstruction task goes ahead of normal input: a plan
+        # withholds the outputs it has rebuilt until its last task runs, and
+        # the operators holding them can't free that budget until then.
+        self._bundle_queue.add(
+            bundled_input, priority=bundled_input.reconstruction_stamp is not None
+        )
         for (
             node_id,
             num_bytes,
