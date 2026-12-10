@@ -2,8 +2,9 @@
 
 gVisor is the default. The ``backend`` argument of ``SandboxRuntime`` or the
 ``RAY_SANDBOX_BACKEND`` environment variable selects another: ``gvisor``,
-``substrate`` (Agent Substrate, see ``backend/substrate.py``), or an import
-path ``package.module:ClassName`` of a ``BaseSandboxBackend`` subclass. The
+``substrate`` (Agent Substrate, see ``backend/substrate.py``), ``boxd``
+(boxd machines, see ``backend/boxd.py``), or an import path
+``package.module:ClassName`` of a ``BaseSandboxBackend`` subclass. The
 backend is built with no arguments.
 """
 
@@ -13,10 +14,18 @@ from typing import Any, Callable, Dict, Optional
 
 RAY_SANDBOX_BACKEND_ENV = "RAY_SANDBOX_BACKEND"
 DEFAULT_BACKEND = "gvisor"
-# Imported only when selected: substrate needs the optional ate-env-rl SDK.
+# Imported only when selected: substrate needs the optional ate-env-rl SDK,
+# and boxd the optional boxd SDK.
 BUILTIN_BACKENDS = {
     "gvisor": "ray.experimental.sandbox.backend.gvisor:GVisorSandboxBackend",
     "substrate": "ray.experimental.sandbox.backend.substrate:SubstrateSandboxBackend",
+    "boxd": "ray.experimental.sandbox.backend.boxd:BoxdSandboxBackend",
+}
+# The handle_info of each backend whose checkpoints can be ``<name>://``
+# handles. The modules import without their SDKs.
+_HANDLE_INFO = {
+    "substrate": "ray.experimental.sandbox.backend.substrate:handle_info",
+    "boxd": "ray.experimental.sandbox.backend.boxd:handle_info",
 }
 
 
@@ -56,19 +65,18 @@ def resolve_backend_factory(name: Optional[str] = None) -> Callable[[], Any]:
 
 
 def checkpoint_handle_info(checkpoint: str) -> Optional[Dict[str, Any]]:
-    """Describe a ``substrate://`` checkpoint handle, for scheduling a restore.
+    """Describe a checkpoint handle, for scheduling a restore.
 
     Args:
-        checkpoint: A checkpoint path or handle.
+        checkpoint: A checkpoint path or a ``substrate://`` or ``boxd://``
+            handle.
 
     Returns:
         ``{"remote": True, "cpu": ..., "memory": ...}`` for a handle, or None
         if ``checkpoint`` isn't one.
     """
     scheme, sep, _ = str(checkpoint).partition("://")
-    if not sep or scheme.lower() != "substrate":
+    path = _HANDLE_INFO.get(scheme.lower()) if sep else None
+    if path is None:
         return None
-    # The module imports without the SDK.
-    from ray.experimental.sandbox.backend.substrate import handle_info
-
-    return handle_info(str(checkpoint))
+    return load_import_path(path)(str(checkpoint))
