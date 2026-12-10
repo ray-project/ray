@@ -161,7 +161,7 @@ The KV Cache Offload / Reload row expanded. Every panel breaks down by `LLMServe
 | Overall Prefix Hit Rate | GPU and external hits over `ray_vllm_prefix_cache_queries_total` | Combined prefix cache hit rate across GPU and external tiers. |
 | Lookup Delay P90 | `ray_vllm_kv_offload_lookup_sync_delay_seconds` | P90 latency added by cache lookup before prefill. |
 
-With a {ref}`local disk tier <native-kv-cache-disk-tier>`, the **KV Cache Disk Tier** row, also collapsed by default, shows the traffic between the CPU and disk tiers. vLLM labels each tier `<index>:<type>`, for example `0:primary` for the CPU tier and `1:fs` for a file system tier. The panels exclude `0:primary`.
+With a {ref}`local disk tier <native-kv-cache-disk-tier>`, the **KV Cache Disk Tier** row, also collapsed by default, shows the traffic between the CPU and disk tiers. vLLM labels each tier `<index>:<type>`, for example, `0:primary` for the CPU tier and `1:fs` for a file system tier. The panels exclude `0:primary`.
 
 | Panel | Metric | What to look for |
 | --- | --- | --- |
