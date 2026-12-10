@@ -52,6 +52,7 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.execution.interfaces.task_context import TaskContext
+from ray.data.context import DEFAULT_IO_RETRY_MAX_ATTEMPTS
 from ray.data.expressions import col
 
 ROW_GROUP_SIZE = 25
@@ -159,7 +160,8 @@ def test_footer_reader_ignores_unknown_ids_and_drops_a_finished_file(tmp_path):
 
 def test_footer_reader_excludes_before_predicate_and_limit_accounting(tmp_path):
     """A finished row group is gone before the predicate split, so it is neither
-    listed as a survivor nor counted as fully matched toward a pushed-down limit."""
+    listed as a survivor nor counted as fully matched toward a pushed-down limit
+    or a count."""
     path, size = _write_file(tmp_path / "data.parquet")
     # Row groups 0 and 1 (ids 0..49) match entirely, 2 (50..74) partially, 3 not.
     predicate = col("id") < 60
@@ -172,6 +174,14 @@ def test_footer_reader_excludes_before_predicate_and_limit_accounting(tmp_path):
         filter_expr=predicate, excluded_read_unit_ids=finished
     )._read_and_chunk(FileInfo(path, size))
     assert _chunked_row_groups(chunks) == [(1, True), (2, False)]
+
+    chunks = _footer_reader(
+        filter_expr=predicate, excluded_read_unit_ids=finished, stub_fully_matched=True
+    )._read_and_chunk(FileInfo(path, size))
+    assert [(rg.unit_ids, rg.needs_read) for rg in chunks.row_groups] == [
+        ((1,), False),
+        ((2,), True),
+    ]
 
 
 def test_plain_indexer_skips_whole_files_named_by_path(tmp_path):
@@ -255,6 +265,9 @@ def test_footer_indexer_skips_whole_files_before_footer_reads_and_forwards_ids(
             "read_schema": None,
             "synthesized_columns": frozenset(),
             "sizing_config": RowGroupSizingConfig(),
+            "retried_io_errors": None,
+            "io_retry_max_attempts": DEFAULT_IO_RETRY_MAX_ATTEMPTS,
+            "stub_fully_matched": False,
         }
     ]
     assert footer_batches == [[FileInfo(path_b, size_b)]]

@@ -23,6 +23,9 @@ from ray.data._internal.execution.bundle_queue import ExactMultipleSize
 from ray.data._internal.execution.dataset_state import DatasetState
 from ray.data._internal.execution.execution_callback import ExecutionCallback
 from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
+from ray.data._internal.execution.external_consumer_tasks import (
+    ExternalConsumerTasks,
+)
 from ray.data._internal.execution.interfaces import (
     ExecutionOptions,
     Executor,
@@ -37,6 +40,9 @@ from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
+from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
+    LineageReconstructionMixin,
+)
 from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.operators.output_splitter import OutputSplitter
 from ray.data._internal.execution.resource_bank import ResourceBank, ResourceBankBase
@@ -52,6 +58,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     build_streaming_topology,
     format_op_state_summary,
     process_completed_tasks,
+    process_external_consumer_tasks,
     select_operator_to_run,
     update_operator_states,
 )
@@ -122,20 +129,36 @@ def _log_ray_data_env_vars() -> None:
 
 
 def _reconstruction_unsupported_reason(
-    dag: PhysicalOperator, options: ExecutionOptions
+    dag: PhysicalOperator,
+    options: ExecutionOptions,
+    tracks_external_consumer_tasks: bool = False,
 ) -> Optional[str]:
     """Why Ray Data lineage reconstruction can't run this plan, or ``None``.
 
-    Only plans made entirely of map operators fed by a source are supported.
+    Only plans made entirely of map operators fed by a source are supported,
+    optionally ending in a split whose consumers report the tasks that consume
+    its outputs.
 
     A map operator whose bundler slices blocks (strict streaming repartition) is
     not supported either: it splits one block across several tasks, but the
     lineage graph records whole-block dependencies, so reconstructing any of
-    those tasks would drop or duplicate rows.
+    those tasks would drop or duplicate rows. An equal split also slices blocks,
+    but in a task that writes each slice to a new block. The lineage graph has
+    no record of those blocks, so losing one fails the dataset instead.
 
     ``preserve_order`` is not supported either. A reconstruction attempt is
     submitted under a fresh task index, so the ordered output queue would emit
     the re-produced rows after every task submitted before it.
+
+    Args:
+        dag: The physical plan's output operator.
+        options: The execution options of the dataset being executed.
+        tracks_external_consumer_tasks: Whether the executor's external
+            consumers report every task that consumes its outputs. See
+            ``StreamingExecutor.enable_external_consumer_tasks``.
+
+    Returns:
+        A reason for the warning log, or ``None`` if the plan is supported.
     """
     if options.preserve_order:
         return "it runs with preserve_order=True"
@@ -146,12 +169,19 @@ def _reconstruction_unsupported_reason(
             op._block_ref_bundler._strategy, ExactMultipleSize
         ):
             continue
+        # A split's outputs are only covered when its consumers report the
+        # tasks that consume them, so a pull-based split stays unsupported.
+        if isinstance(op, OutputSplitter) and tracks_external_consumer_tasks:
+            continue
         return f"it contains operator {op.name!r}"
     return None
 
 
 def _disable_data_reconstruction_if_unsupported(
-    dag: PhysicalOperator, options: ExecutionOptions, dataset_id: str
+    dag: PhysicalOperator,
+    options: ExecutionOptions,
+    dataset_id: str,
+    tracks_external_consumer_tasks: bool = False,
 ) -> bool:
     """Whether Ray Data lineage reconstruction must be disabled for this plan
     (see ``_reconstruction_unsupported_reason``).
@@ -163,12 +193,17 @@ def _disable_data_reconstruction_if_unsupported(
         dag: The physical plan's output operator.
         options: The execution options of the dataset being executed.
         dataset_id: The ID of the dataset being executed.
+        tracks_external_consumer_tasks: Whether the executor's external
+            consumers report every task that consumes its outputs. See
+            ``StreamingExecutor.enable_external_consumer_tasks``.
 
     Returns:
         True if the plan contains an operator reconstruction does not support,
         or requires ordered output.
     """
-    reason = _reconstruction_unsupported_reason(dag, options)
+    reason = _reconstruction_unsupported_reason(
+        dag, options, tracks_external_consumer_tasks
+    )
     if reason is None:
         return False
     if log_once(f"ray_data_reconstruction_unsupported_{dataset_id}"):
@@ -179,6 +214,22 @@ def _disable_data_reconstruction_if_unsupported(
             "object will fail the dataset."
         )
     return True
+
+
+def _mark_external_consumer_producer(dag: PhysicalOperator) -> None:
+    """Mark the operator whose outputs leave the executor to external consumer
+    tasks, so its reconstructed outputs aren't released to an operator.
+
+    Args:
+        dag: The physical plan's output operator.
+    """
+    if isinstance(dag, OutputSplitter):
+        producer = dag.input_dependencies[0]
+    else:
+        producer = dag
+    # A producer that isn't lineage-tracked runs no tasks to reconstruct.
+    if isinstance(producer, LineageReconstructionMixin):
+        producer.set_has_external_consumer()
 
 
 class StreamingExecutor(Executor, threading.Thread):
@@ -195,8 +246,21 @@ class StreamingExecutor(Executor, threading.Thread):
         self,
         data_context: DataContext,
         dataset_id: str = "unknown_dataset",
+        has_external_consumer: bool = True,
     ):
+        """Initialize the executor.
+
+        Args:
+            data_context: The DataContext for this execution.
+            dataset_id: The ID of the dataset being executed.
+            has_external_consumer: Whether an external consumer (an iterator
+                or ``streaming_split``) pulls the output. False when the caller
+                drains every output bundle itself (``Dataset.materialize`` and
+                ``write_datasink``); the terminal operator's output reads then
+                skip the resource-budget limit.
+        """
         self._data_context = data_context
+        self._has_external_consumer = has_external_consumer
         # Resolved once so the backend can't change mid-execution.
         self._actor_only_backend = actor_only_backend_enabled(data_context)
         self._ranker = create_ranker()
@@ -266,6 +330,11 @@ class StreamingExecutor(Executor, threading.Thread):
             on_results=self._scheduler_wakeup.set
         )
 
+        # Tasks outside the executor that consume its outputs, such
+        # as the push-based split's delivery of a block to a train worker. None
+        # unless `enable_external_consumer_tasks` was called.
+        self._external_consumer_tasks: Optional[ExternalConsumerTasks] = None
+
         Executor.__init__(self, self._data_context.execution_options)
         thread_name = f"StreamingExecutor-{self._dataset_id}"
         threading.Thread.__init__(self, daemon=True, name=thread_name)
@@ -332,10 +401,15 @@ class StreamingExecutor(Executor, threading.Thread):
         if (
             self._data_context.enable_ray_data_reconstruction
             and not _disable_data_reconstruction_if_unsupported(
-                dag, self._options, self._dataset_id
+                dag,
+                self._options,
+                self._dataset_id,
+                self._external_consumer_tasks is not None,
             )
         ):
             self._lineage_tracker = LineageTracker()
+            if self._external_consumer_tasks is not None:
+                _mark_external_consumer_producer(dag)
         self._block_ref_counter = BlockRefCounter()
         self._topology = build_streaming_topology(
             dag,
@@ -382,6 +456,7 @@ class StreamingExecutor(Executor, threading.Thread):
             lambda: self._cluster_autoscaler.get_total_resources(),
             self._data_context,
             self._block_ref_counter,
+            has_external_consumer=self._has_external_consumer,
         )
 
         # Constructed once per executor (not per scheduling iteration) so the
@@ -603,8 +678,15 @@ class StreamingExecutor(Executor, threading.Thread):
 
                 for callback in self._callbacks:
                     callback.on_execution_step(self)
-                if not continue_sched or self._shutdown:
+                if self._shutdown:
                     break
+                if not continue_sched:
+                    # An output taken by an external consumer is not done until
+                    # the task consuming it completes. If it is lost, the
+                    # executor must still be running to reconstruct it.
+                    if not self._has_unresolved_external_consumer_tasks():
+                        break
+                    time.sleep(0.05)
         except Exception as e:
             # Propagate it to the result iterator.
             exc = e
@@ -627,6 +709,44 @@ class StreamingExecutor(Executor, threading.Thread):
             return self._final_stats
         else:
             return self._generate_stats()
+
+    def enable_external_consumer_tasks(self) -> ExternalConsumerTasks:
+        """Track every task outside the executor that consumes its outputs,
+        and return what the external consumer reports those tasks to.
+
+        Call before ``execute``, since it decides whether the plan supports
+        lineage reconstruction. The executor keeps running while any external
+        task is unresolved, so a lost input can still be reconstructed.
+        """
+        assert self._topology is None, "Enable before execute()."
+        assert (
+            self._external_consumer_tasks is None
+        ), "External consumer tasks are already enabled."
+        self._external_consumer_tasks = ExternalConsumerTasks()
+        return self._external_consumer_tasks
+
+    def _output_splitter(self) -> Optional[OutputSplitter]:
+        output_op, _ = self._output_node
+        return output_op if isinstance(output_op, OutputSplitter) else None
+
+    def _has_unresolved_external_consumer_tasks(self) -> bool:
+        external_tasks = self._external_consumer_tasks
+        if external_tasks is None:
+            return False
+        if external_tasks.has_unresolved():
+            return True
+        # Outputs still waiting in the output queue count too. The operators can
+        # all complete long before a slow consumer drains the queue, and a block
+        # in the queue can be lost like a taken one.
+        output_op, output_state = self._output_node
+        if isinstance(output_op, OutputSplitter):
+            finished_splits = external_tasks.finished_splits()
+            return any(
+                output_state.output_queue.has_next(i)
+                for i in range(output_op.num_output_splits())
+                if i not in finished_splits
+            )
+        return output_state.output_queue.has_next()
 
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
         """Set the bytes buffered by external consumers."""
@@ -692,6 +812,17 @@ class StreamingExecutor(Executor, threading.Thread):
         if self._max_errored_blocks > 0:
             self._max_errored_blocks -= completed.num_errored_blocks
         self._num_errored_blocks += completed.num_errored_blocks
+        if self._external_consumer_tasks is not None:
+            num_errored_blocks = process_external_consumer_tasks(
+                topology,
+                self._lineage_tracker,
+                self._external_consumer_tasks,
+                self._output_splitter(),
+                self._max_errored_blocks,
+            )
+            if self._max_errored_blocks > 0:
+                self._max_errored_blocks -= num_errored_blocks
+            self._num_errored_blocks += num_errored_blocks
 
         self._resource_manager.update_usages()
         # Dispatch as many operators as we can for completed tasks.
@@ -1043,6 +1174,11 @@ class _ClosingIterator(OutputIterator):
             bundle = state.get_output_blocking(
                 output_split_idx, self._executor._scheduler_wakeup
             )
+            external_tasks = self._executor._external_consumer_tasks
+            if external_tasks is not None:
+                external_tasks.track_output_awaiting_submission(
+                    bundle, output_split_idx
+                )
 
             # Update progress-bars
             if self._executor._progress_manager:

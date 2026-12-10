@@ -2349,10 +2349,11 @@ class Dataset:
             Repartitioning with ``keys`` or ``shuffle=True`` shuffles the whole dataset.
             Under ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
             :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
-            bounded by the cluster's aggregate object-store memory. To shuffle
-            through the object store instead, set
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``.
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
             >>> import ray
@@ -3721,10 +3722,11 @@ class Dataset:
             Joins hash-shuffle both input datasets by key. Under
             ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
             :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
-            bounded by the cluster's aggregate object-store memory. To shuffle
-            through the object store instead, set
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``.
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Args:
             ds: Other dataset to join against
@@ -3911,10 +3913,11 @@ class Dataset:
             Grouping hash-shuffles the dataset by key. Under
             ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
             :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
-            bounded by the cluster's aggregate object-store memory. To shuffle
-            through the object store instead, set
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``.
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
 
@@ -4757,6 +4760,8 @@ class Dataset:
         For Datasets which only read Parquet files (created with
         :meth:`~ray.data.read_parquet`), this method reads the file metadata to
         efficiently count the number of rows without reading in the entire data.
+        A plain read with ``merge_schema=True`` may use row counts recorded
+        during planning; files changed or removed afterwards may not be reflected.
 
         Examples:
             >>> import ray
@@ -4775,6 +4780,31 @@ class Dataset:
         meta_count = self._meta_count()
         if meta_count is not None:
             return meta_count
+
+        from ray.data._internal.logical.operators.read_operator import (
+            ListFiles,
+            ReadFiles,
+        )
+
+        read = self._logical_plan.dag
+        if (
+            isinstance(read, ReadFiles)
+            and read.planned_num_rows is not None
+            and read.block_udf is None
+            and self.context.checkpoint_config is None
+            and read.scanner.metadata_row_count_is_exact()
+            and read.get_projection_map() is None
+            and isinstance(read.input_dependencies[0], ListFiles)
+        ):
+            listing = read.input_dependencies[0]
+            if (
+                listing.partition_filter is None
+                and listing.predicate is None
+                and listing.limit is None
+                and listing.partition_pruner is None
+                and listing.projected_columns is None
+            ):
+                return read.planned_num_rows
 
         # NOTE: Project the dataset to avoid the need to carry actual
         #       data when we're only interested in the total count
@@ -8605,10 +8635,19 @@ class Dataset:
             self._current_executor.shutdown(force=True)
             self._current_executor = None
 
-    def _create_executor(self) -> "StreamingExecutor":
+    def _create_executor(self, has_external_consumer: bool) -> "StreamingExecutor":
         """Create a StreamingExecutor for this dataset.
 
         Increments _run_index and tags the executor with get_dataset_id().
+
+        Args:
+            has_external_consumer: Whether an external consumer (an iterator or
+                ``streaming_split``) pulls the output, rather than this dataset's
+                caller collecting every output bundle itself. No default: each
+                caller states which kind of execution it starts.
+
+        Returns:
+            The ``StreamingExecutor`` for this dataset.
 
         NOTE: Executor will be shutdown upon either of the 2 following conditions:
 
@@ -8621,7 +8660,9 @@ class Dataset:
 
         self._run_index += 1
         return get_streaming_executor_cls(self._context)(
-            self._context, self.get_dataset_id()
+            self._context,
+            self.get_dataset_id(),
+            has_external_consumer=has_external_consumer,
         )
 
     def _initial_stats(self) -> DatasetStats:
@@ -8720,7 +8761,9 @@ class Dataset:
                     schema=schema,
                 )
             else:
-                with self._create_executor() as executor:
+                # Every output bundle is collected below, not pulled by a
+                # consumer outside the executor.
+                with self._create_executor(has_external_consumer=False) as executor:
                     bundles = self._execute_dag(executor, preserve_order=preserve_order)
                     bundle = RefBundle.merge_ref_bundles(list(bundles))
                     executor.get_stats().set_uuid_recursive(self._uuid)
@@ -8791,7 +8834,7 @@ class Dataset:
                 self._current_executor = None
             return iter([cached_bundle]), self._cache.get_stats(), None
 
-        executor = self._create_executor()
+        executor = self._create_executor(has_external_consumer=True)
         bundle_iter = self._build_bundle_iterator(executor)
 
         # Force execution of the first bundle so executor.get_stats() is populated
