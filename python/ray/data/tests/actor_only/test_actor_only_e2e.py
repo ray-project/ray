@@ -7,6 +7,7 @@ this backend until reads are planned as actor pools (a separate change), so a
 ``read_*`` / ``range`` source would stall here.
 """
 import logging
+import os
 import sys
 import threading
 import time
@@ -213,6 +214,32 @@ def test_output_backpressure_does_not_busy_spin(
 
     ids.extend(row["item"] for row in it)
     assert sorted(ids) == list(range(100))
+
+
+class StuckAfterFirst:
+    """The first actor starts normally. Every actor added after it never
+    finishes ``__init__``, so it stays pending."""
+
+    def __init__(self, marker: str):
+        if os.path.exists(marker):
+            time.sleep(3600)
+        open(marker, "w").close()
+
+    def __call__(self, batch: Batch) -> Batch:
+        time.sleep(0.5)
+        return batch
+
+
+def test_actor_stuck_in_pending_does_not_hang_the_pipeline(
+    ray_start_10_cpus_shared: "BaseContext", tmp_path
+) -> None:
+    ds = _items(20).map_batches(
+        StuckAfterFirst,
+        batch_size=1,
+        fn_constructor_kwargs={"marker": str(tmp_path / "first_actor_started")},
+        compute=ActorPoolStrategy(min_size=1, max_size=2),
+    )
+    assert len(ds.take_all()) == 20
 
 
 if __name__ == "__main__":
