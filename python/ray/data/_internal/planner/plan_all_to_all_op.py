@@ -95,8 +95,8 @@ logger = logging.getLogger(__name__)
 # The generic 2x shuffle estimate under-requests it, overpacking reducers
 # per node and risking OOM kills.
 _SORT_REDUCE_PEAK_MEMORY_MULTIPLIER = 3
-# The range sort reduce merges already-sorted shards block by block, so it holds
-# its inputs plus about one output block rather than two full copies.
+# The range sort reduce holds its inputs plus about one output block at a time.
+# Partitions of one or two blocks need up to 2.3x and are under-requested.
 _RANGE_SORT_REDUCE_PEAK_MEMORY_MULTIPLIER = 1.5
 
 
