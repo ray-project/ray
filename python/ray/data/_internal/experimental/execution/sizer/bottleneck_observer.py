@@ -181,6 +181,12 @@ def get_edge_share_breakdown_or_default(
     joint = (edge_shares or {}).get((producer, consumer))
     if joint is not None:
         return joint
+    # The observer creates, fills and drops each edge window together with its
+    # two ops' windows, so an edge lacks an entry only when:
+    # 1. The producer had no actors all window (considered "unstaffed"):
+    #    it still records op shares (queued input counts as unstaffed slot time)
+    #    but has an empty edge share. Therefore, its ``obp`` is 0.
+    # 2. The consumer has completed: its edge windows are dropped with it.
     return EdgeOBPShareBreakdown(
         producer_obp_consumer_full=shares[producer].obp,
         producer_obp_consumer_idle=0.0,
