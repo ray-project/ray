@@ -120,7 +120,11 @@ class APPOLearner(IMPALALearner):
     def set_state(self, state: StateDict) -> None:
         super().set_state(state)
         for module_id, coeff in state.get(LEARNER_STATE_CURR_KL_COEFFS_KEY, {}).items():
-            self.curr_kl_coeffs_per_module[module_id] = self._get_tensor_variable(coeff)
+            # Like the optimizer state, skip modules this Learner doesn't have.
+            if module_id in self.module:
+                self.curr_kl_coeffs_per_module[module_id] = self._get_tensor_variable(
+                    coeff
+                )
 
     @override(Learner)
     def after_gradient_based_update(self, *, timesteps: Dict[str, Any]) -> None:
