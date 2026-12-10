@@ -100,7 +100,7 @@ def _mock_actor_pool_op(*, counts_by_node, limits_by_actor, blocked):
     op = MagicMock(spec=ExperimentalActorPoolMapOperator)
     op.actor_pool = pool
     op.actor_counts_by_node.return_value = counts_by_node
-    op.cached_output_backpressured_actors.return_value = (blocked, 0)
+    pool.num_output_backpressured_actors.return_value = blocked
     op.withheld_deadlock.return_value = WithheldDeadlock()
     return op
 
@@ -324,7 +324,7 @@ def test_maybe_update_emits_every_family_and_honors_the_interval(recorders):
     assert _latest(recorders["op_withheld_deadlocked_actors"], **op_tags) == 2
 
     # Within the interval nothing is re-read; ``force`` bypasses it.
-    op.cached_output_backpressured_actors.return_value = (3, 0)
+    op.actor_pool.num_output_backpressured_actors.return_value = 3
     metrics.maybe_update(topology=topology, resource_bank=bank)
     assert _latest(recorders["op_output_backpressured_actors"], **op_tags) == 1
     metrics.maybe_update(topology=topology, resource_bank=bank, force=True)

@@ -152,11 +152,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# How stale the write-through (blocked, running) output-backpressure snapshot
-# may get before the progress-bar path recomputes it itself (i.e. when no
-# regular caller -- the executor or sizer -- is keeping it fresh).
-_OUTPUT_BACKPRESSURE_CACHE_TTL_S = 1.0
-
 # Floor on how much ``relieve_backpressure_deadlock`` raises an actor's output-bytes cap
 # per call, so a tiny mean block size still makes progress.
 _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES = MiB
@@ -347,10 +342,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # ``set_actor_only_metrics``); the operator runs without them.
         self._actor_only_metrics: Optional[_ActorOnlyOpMetrics] = None
         self._metrics_op_tag: Optional[str] = None
-        # Write-through snapshot of ``output_backpressured_actors()`` for the
-        # progress-bar path (see ``cached_output_backpressured_actors``).
-        self._output_backpressured_actors_cache: Tuple[int, int] = (0, 0)
-        self._output_backpressured_actors_cache_ts: float = float("-inf")
         # Withheld reconstruction output (ref hex) -> the actor it is charged
         # to, for the withheld-deadlock check.
         self._withheld_producer: Dict[str, ActorId] = {}
@@ -1468,7 +1459,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         """Whether ``actor_id``'s pull budget is exhausted and stays so after
         all its drainable outputs are consumed: what is left (withheld plus
         prebuffered) fills its whole cap."""
-        budget = self._actor_pull_budget(actor_id)
+        budget = self.actor_pool.output_pull_budget(actor_id)
         if budget.bytes_to_read > 0 and budget.blocks_to_read > 0:
             return False
         live = self.resource_bank.live_object_store(actor_id=actor_id)
@@ -1712,24 +1703,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         assert actor_id is not None
         # NOTE: the bytes_to_read are a soft upper bound, because we can't
         # read the exact bytes from a streaming generator.
-        return self._actor_pull_budget(actor_id)
+        return self.actor_pool.output_pull_budget(actor_id)
 
     def remaining_pull_bytes(self) -> float:
         """Bytes still pullable across this op's actors: the sum of their
         remaining per-actor pull budgets."""
         return sum(
-            self._actor_pull_budget(actor_id).bytes_to_read
+            self.actor_pool.output_pull_budget(actor_id).bytes_to_read
             for actor_id in self.actor_pool.running_actor_ids()
         )
-
-    def _is_output_backpressured(self, actor_id: ActorId) -> bool:
-        """Whether ``actor_id``'s output pull budget is used up."""
-        return self.actor_pool.is_output_backpressured(actor_id)
-
-    def _actor_pull_budget(self, actor_id: ActorId) -> TaskPullRequest:
-        """Remaining per-actor pull budget (see
-        ``_ExperimentalActorPool.output_pull_budget``)."""
-        return self.actor_pool.output_pull_budget(actor_id)
 
     @override
     def backpressure_progress_str(self) -> str:
@@ -1746,7 +1728,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         progress-bar refreshes.
         """
         parts = []
-        blocked, _ = self.cached_output_backpressured_actors()
+        blocked = self.actor_pool.num_output_backpressured_actors()
         if blocked > 0:
             parts.append(f"blocked={blocked}/{self.actor_pool.total_size()}")
         if not parts:
@@ -1766,39 +1748,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             return False
         if not self._data_tasks:
             return False
-        # TASK denomination, deliberately: this is the deadlock hatch's trigger,
-        # which asks "is every ACTIVE task blocked on output budget?". At the
-        # pipeline tail that is a couple of blocked tasks on a mostly-idle
-        # pool; the actor-denominated pair reads blocked < running there and
-        # would disable the hatch at exactly the state it exists for.
-        blocked, active = self.output_backpressured_fraction()
-        return active > 0 and blocked == active
-
-    def output_backpressured_fraction(self) -> Tuple[int, int]:
-        """(blocked, active) data-task counts for output backpressure.
-
-        A task is blocked when any field of its pull budget is exhausted
-        (bytes or block count). ``is_output_backpressured`` is the
-        blocked == active special case; the fraction serves as an
-        operator-level output-queue-full signal.
-        """
-        zeros = TaskPullRequest.zero()
-        blocked = 0
-        active = 0
-        for task in self._data_tasks.values():
-            actor_id = self.resource_bank.get_actor_id_from_task_id(
-                op=self, task_id=task.get_task_id()
-            )
-            if actor_id is None or not self.actor_pool.has_actor(actor_id):
-                # Skip tasks whose actor has been released (killed / died): the
-                # ref is a lingering orphan that task processing will reap and
-                # it carries no meaningful backpressure signal.
-                continue
-            active += 1
-            spec = self.task_pull_request(task_idx=task.task_index())
-            if not spec.all_fields_gt(zeros):
-                blocked += 1
-        return blocked, active
+        # Count ACTIVE actors (tasks in flight, DRAINING ones included), not
+        # all serving actors: this is the deadlock hatch's trigger, which asks
+        # whether every task in flight is blocked on output budget. All tasks on
+        # an actor share its budget, so that is every active actor being
+        # output-backpressured. At the pipeline tail a couple of blocked actors
+        # sit beside idle ones with no input; counting the idle ones would
+        # disable the hatch at exactly the state it exists for.
+        active = pool.num_active_actors()
+        return active > 0 and pool.num_output_backpressured_active_actors() == active
 
     def productive_task_slots(self) -> int:
         """Tasks that are running and able to emit, summed over serving actors.
@@ -1811,14 +1769,13 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         can't emit their outputs, and the tasks queued behind them can't start
         or move to another actor.
         """
-        zeros = TaskPullRequest.zero()
         conc = self.actor_pool.slots_per_actor()
         slots = 0
         for states in self.actor_pool.alive_actor_states_by_node().values():
             for actor_id, state in states.items():
                 if state.status != ActorStatus.ACTIVE:
                     continue
-                if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
+                if self.actor_pool.is_output_backpressured(actor_id):
                     continue
                 slots += min(state.num_tasks_in_flight, conc)
         return slots
@@ -1830,7 +1787,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         leave mid-tick still count; output backpressure is sampled here, since
         it changes on output pulls the pool does not see.
         """
-        zeros = TaskPullRequest.zero()
         conc = self.actor_pool.slots_per_actor()
         serving = busy = obp_actors = obp_busy = 0
         for states in self.actor_pool.alive_actor_states_by_node().values():
@@ -1840,7 +1796,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 serving += 1
                 held = min(conc, state.num_tasks_in_flight)
                 busy += held
-                if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
+                if self.actor_pool.is_output_backpressured(actor_id):
                     obp_actors += 1
                     obp_busy += held
         return SlotUsage(
@@ -1852,51 +1808,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             obp_slots=obp_actors * conc,
             obp_busy_slots=obp_busy,
         )
-
-    def output_backpressured_actors(self) -> Tuple[int, int]:
-        """(blocked, serving) ACTOR counts for output backpressure.
-
-        An actor is blocked when its remaining pull budget is exhausted in any
-        field. Unlike ``output_backpressured_fraction`` the denominator is the
-        whole serving pool, so idle actors count as unblocked capacity rather
-        than vanishing from the ratio. An idle actor with an exhausted budget
-        (consumed by prebuffered / still-unconsumed outputs) counts as blocked:
-        dispatching to it produces blocks it cannot emit.
-
-        Both counts cover the same population, the serving (IDLE / ACTIVE)
-        actors, so ``blocked == serving`` means every serving actor is stuck.
-        Draining and restarting actors are excluded from both: they take no
-        new work, and a stuck drain shows up in the drain metrics instead.
-
-        The scan is O(actors) with ResourceBank lookups, so every call also
-        write-throughs its result for the progress-bar path (see
-        ``cached_output_backpressured_actors``): callers that need exact
-        values (idle detection, the sizer) call this method and thereby keep
-        the cache fresh.
-        """
-        zeros = TaskPullRequest.zero()
-        blocked = 0
-        for states in self.actor_pool.alive_actor_states_by_node().values():
-            for actor_id, state in states.items():
-                if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
-                    continue
-                if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
-                    blocked += 1
-        result = (blocked, self.actor_pool.num_serving_actors())
-        self._output_backpressured_actors_cache = result
-        self._output_backpressured_actors_cache_ts = time.monotonic()
-        return result
-
-    def cached_output_backpressured_actors(self) -> Tuple[int, int]:
-        """The last write-through result of ``output_backpressured_actors``,
-        recomputed only when stale (no regular caller has refreshed it within
-        the TTL). The progress bar reads this several times per refresh and
-        must never pay for the full scan itself."""
-        # TODO(sampan): Replace the scan + TTL cache with incremental tracking.
-        age = time.monotonic() - self._output_backpressured_actors_cache_ts
-        if age > _OUTPUT_BACKPRESSURE_CACHE_TTL_S:
-            return self.output_backpressured_actors()
-        return self._output_backpressured_actors_cache
 
     def has_enough_budget_for_prebuffered_outputs(self) -> bool:
         """With low object store, the operator may not have enough budget

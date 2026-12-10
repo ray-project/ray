@@ -26,7 +26,6 @@ from ray.data._internal.execution.execution_flags import (
 )
 from ray.data._internal.execution.interfaces import ExecutionResources, NodeIdStr
 from ray.data._internal.execution.interfaces.common import ActorStatus
-from ray.data._internal.execution.interfaces.physical_operator import TaskPullRequest
 from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry, RefBundle
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_transformer import (
@@ -600,6 +599,37 @@ class TestExperimentalActorPool(unittest.TestCase):
             backpressured["value"] = True
             pool.on_output_budget_changed(actor_id)
             assert pool.select_actors(bundle=_make_bundle(1000)) is None
+
+    def test_output_backpressured_counts_follow_status_and_tasks(self):
+        """The serving count covers IDLE / ACTIVE actors; the active count
+        covers actors with tasks in flight, DRAINING ones included, since
+        their stuck tasks are the deadlock hatch's case at the pipeline tail."""
+        pool = self._create_pool(max_tasks_in_flight=2, max_size=3)
+        self._add_ready_actor(pool)  # idle, with budget
+        busy = self._add_ready_actor(pool)
+        busy_id = pool.get_actor_logical_id(busy)
+        with mock.patch.object(
+            pool, "is_output_backpressured", lambda actor_id: actor_id == busy_id
+        ):
+            pool.on_task_submitted(busy, _make_bundle(100))
+            pool.refresh_actor_state()
+            assert (
+                pool.num_output_backpressured_actors(),
+                pool.num_output_backpressured_active_actors(),
+                pool.num_active_actors(),
+            ) == (1, 1, 1)
+
+            # Drain both: the idle actor first (no tasks), then the busy one.
+            for _ in range(2):
+                pool.scale(
+                    ScaleDownRequest.on_nodes(("node1",), force=True, reason="test")
+                )
+            assert pool._running_actors[busy].status == ActorStatus.DRAINING
+            assert (
+                pool.num_output_backpressured_actors(),
+                pool.num_output_backpressured_active_actors(),
+                pool.num_active_actors(),
+            ) == (0, 1, 1)
 
     # ---- scheduling priority tests ----
 
@@ -2247,13 +2277,23 @@ def test_user_custom_scheduling_strategy_is_rejected():
         user_op.validate_ray_remote_args()
 
 
-def _fake_pool_counts(*, serving: int = 0, draining: int = 0, pending: int = 0):
-    """A pool stand-in reporting only actor counts."""
+def _fake_pool_counts(
+    *,
+    serving: int = 0,
+    draining: int = 0,
+    pending: int = 0,
+    active: int = 0,
+    blocked_active: int = 0,
+):
+    """A pool stand-in reporting only actor counts. ``active``: actors with
+    tasks in flight; ``blocked_active``: those of them output-backpressured."""
     return SimpleNamespace(
         num_serving_actors=lambda: serving,
         num_running_actors=lambda: serving + draining,
         num_draining_actors=lambda: draining,
         num_pending_actors=lambda: pending,
+        num_active_actors=lambda: active,
+        num_output_backpressured_active_actors=lambda: blocked_active,
     )
 
 
@@ -2264,19 +2304,25 @@ def _patch_actor_pool(pool):
     )
 
 
-def test_is_output_backpressured_counts_blocked_tasks_not_actors():
-    # is_output_backpressured() is the deadlock hatch's trigger and asks "is
-    # every task that is running blocked on its output budget?". It must count
-    # TASKS: at the pipeline tail 2 tasks are blocked on a 38-actor pool that
-    # is otherwise idle, so (blocked, active) = (2, 2) over tasks reads True,
-    # while the actor-denominated (2, 38) would read False and switch the
+@pytest.mark.parametrize(
+    "blocked_active, expected",
+    [
+        pytest.param(2, True, id="every-active-actor-blocked"),
+        pytest.param(1, False, id="one-active-actor-can-still-emit"),
+    ],
+)
+def test_is_output_backpressured_counts_active_actors(blocked_active, expected):
+    # is_output_backpressured() is the deadlock hatch's trigger: is every task
+    # in flight blocked on its output budget? Tasks on an actor share its
+    # budget, so that is every actor with tasks in flight being blocked. At the
+    # pipeline tail 2 actors hold blocked tasks on a 38-actor pool that is
+    # otherwise idle: counting the idle actors would read 2/38 and switch the
     # hatch off in exactly the state it exists for.
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     op._data_tasks = {0: object(), 1: object()}
-    op.output_backpressured_fraction = lambda: (2, 2)
-    op.output_backpressured_actors = lambda: (2, 38)
-    with _patch_actor_pool(_fake_pool_counts(serving=38)):
-        assert op.is_output_backpressured() is True
+    pool = _fake_pool_counts(serving=38, active=2, blocked_active=blocked_active)
+    with _patch_actor_pool(pool):
+        assert op.is_output_backpressured() is expected
 
 
 @pytest.mark.parametrize(
@@ -2294,19 +2340,24 @@ def test_is_output_backpressured_counts_blocked_tasks_not_actors():
 def test_is_output_backpressured_counts_draining_actors(
     serving, draining, pending, expected
 ):
+    # The two actors holding the blocked tasks may be draining.
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     op._data_tasks = {0: object(), 1: object()}
-    op.output_backpressured_fraction = lambda: (2, 2)
-    pool = _fake_pool_counts(serving=serving, draining=draining, pending=pending)
+    pool = _fake_pool_counts(
+        serving=serving,
+        draining=draining,
+        pending=pending,
+        active=2,
+        blocked_active=2,
+    )
     with _patch_actor_pool(pool):
         assert op.is_output_backpressured() is expected
 
 
 def test_is_output_backpressured_needs_a_live_task():
-    # Every task's actor was released: no live task, so nothing is blocked.
+    # Every task's actor was released: no actor has a task in flight.
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     op._data_tasks = {0: object()}
-    op.output_backpressured_fraction = lambda: (0, 0)
     with _patch_actor_pool(_fake_pool_counts(draining=1)):
         assert op.is_output_backpressured() is False
 
@@ -2333,12 +2384,8 @@ def test_slot_usage_counts_output_backpressured_actors_whole():
     pool.max_actor_concurrency = lambda: 2
     pool.busy_slot_seconds = lambda: 42.0
     pool.slot_seconds = lambda: 50.0
+    pool.is_output_backpressured = lambda actor_id: actor_id in blocked
     op._actor_pool = pool
-    op._actor_pull_budget = lambda actor_id: (
-        TaskPullRequest.zero()
-        if actor_id in blocked
-        else TaskPullRequest(bytes_to_read=1, blocks_to_read=1)
-    )
 
     usage = op.slot_usage()
     assert (usage.serving_actors, usage.slots) == (4, 8)
@@ -2440,57 +2487,22 @@ def test_awaiting_first_input_until_a_bundle_is_queued(has_on_start):
     assert len(calls) == int(has_on_start)
 
 
-def test_backpressure_progress_str_reports_blocked_share():
+@pytest.mark.parametrize(
+    "blocked, expected",
+    [
+        pytest.param(2, "[blocked=2/5]", id="some-blocked"),
+        pytest.param(0, "", id="none-blocked"),
+    ],
+)
+def test_backpressure_progress_str_reports_blocked_share(blocked, expected):
     """The progress tag reports the share of the pool blocked on output
     budget (actionable), not just the tripped policy name (boolean)."""
-
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
-    op._output_backpressured_actors_cache_ts = float("-inf")  # cache stale
-    op.output_backpressured_actors = lambda: (2, 5)
-
-    class _Pool:
-        def total_size(self):
-            return 5
-
-    with mock.patch.object(
-        ExperimentalActorPoolMapOperator, "actor_pool", property(lambda self: _Pool())
-    ):
-        assert op.backpressure_progress_str() == "[blocked=2/5]"
-
-        # Nothing blocked: no tag at all.
-        op._output_backpressured_actors_cache_ts = float("-inf")
-        op.output_backpressured_actors = lambda: (0, 5)
-        assert op.backpressure_progress_str() == ""
-
-
-def test_backpressure_progress_str_reads_write_through_cache():
-    """``backpressure_progress_str`` must never pay for the full scan itself
-    while a regular caller keeps the write-through cache fresh; a real call to
-    ``output_backpressured_actors`` refreshes it (write-through)."""
-    import time as _time
-
-    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
-
-    # A fresh cache is served as-is: the scan (stubbed to fail) must not run.
-    op._output_backpressured_actors_cache = (3, 5)
-    op._output_backpressured_actors_cache_ts = _time.monotonic()
-    op.output_backpressured_actors = lambda: pytest.fail(
-        "progress str must not recompute a fresh cache"
+    pool = SimpleNamespace(
+        num_output_backpressured_actors=lambda: blocked, total_size=lambda: 5
     )
-
-    class _Pool:
-        def total_size(self):
-            return 5
-
-    with mock.patch.object(
-        ExperimentalActorPoolMapOperator, "actor_pool", property(lambda self: _Pool())
-    ):
-        assert op.backpressure_progress_str() == "[blocked=3/5]"
-
-        # A stale cache falls back to recomputing.
-        op._output_backpressured_actors_cache_ts = float("-inf")
-        op.output_backpressured_actors = lambda: (1, 5)
-        assert op.backpressure_progress_str() == "[blocked=1/5]"
+    with _patch_actor_pool(pool):
+        assert op.backpressure_progress_str() == expected
 
 
 @pytest.mark.parametrize(
@@ -2549,35 +2561,6 @@ def test_exact_resource_requests_lifecycle(pool_cls, removal, monkeypatch):
         else:
             pool._release_running_actor(actor)
     assert pool.get_resource_requests() == []
-
-
-def test_output_backpressured_actors_counts_serving_actors_only():
-    """``blocked`` and ``serving`` cover the same actors: a draining or
-    restarting actor with an exhausted budget is not a stuck serving actor,
-    so it must not make ``blocked == serving`` while a serving actor still
-    has budget."""
-    from types import SimpleNamespace
-
-    exhausted = {"draining", "restarting", "stuck"}
-    states = {
-        "free": SimpleNamespace(status=ActorStatus.ACTIVE),
-        "stuck": SimpleNamespace(status=ActorStatus.IDLE),
-        "draining": SimpleNamespace(status=ActorStatus.DRAINING),
-        "restarting": SimpleNamespace(status=ActorStatus.RESTARTING),
-    }
-    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
-    op._actor_pull_budget = lambda actor_id: TaskPullRequest(
-        bytes_to_read=0 if actor_id in exhausted else 1,
-        blocks_to_read=0 if actor_id in exhausted else 1,
-    )
-    # ``num_serving_actors`` excludes draining and restarting actors.
-    pool = SimpleNamespace(
-        alive_actor_states_by_node=lambda: {"n1": states},
-        num_serving_actors=lambda: 2,
-    )
-
-    with _patch_actor_pool(pool):
-        assert op.output_backpressured_actors() == (1, 2)
 
 
 if __name__ == "__main__":

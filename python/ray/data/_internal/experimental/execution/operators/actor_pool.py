@@ -226,6 +226,11 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         # ``num_*_actors()`` views cannot drift from ``_running_actors``.
         self._status_counts: Counter[ActorStatus] = Counter()
         self._total_num_tasks_in_flight: int = 0
+        # Running actors (any status) whose output budget is used up. Kept in
+        # step with each actor's heap entry (``_sync_actor_to_heaps``), so
+        # counting them never scans budgets. It's cached here because we check
+        # this pretty frequently.
+        self._output_backpressured_ids: Set[ActorId] = set()
 
         # Global fallback heap of all alive actors that may accept another
         # task (see ``_is_available_for_scheduling``: under the per-actor
@@ -414,8 +419,14 @@ class _ExperimentalActorPool(AutoscalingActorPool):
 
         Both heaps share the ``_is_available_for_scheduling`` gate, so their
         membership is identical; they differ only in what they index (per-node
-        for locality vs. global for fallback).
+        for locality vs. global for fallback). Also records whether the actor is
+        output-backpressured, for the counts that read
+        ``_output_backpressured_ids``.
         """
+        if self.is_output_backpressured(state.actor_id):
+            self._output_backpressured_ids.add(state.actor_id)
+        else:
+            self._output_backpressured_ids.discard(state.actor_id)
         if self._is_available_for_scheduling(state):
             rank = _ExperimentalActorRank(
                 num_tasks_in_flight=state.num_tasks_in_flight,
@@ -497,6 +508,28 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         return sum(self._node_to_active_actor_count.values())
 
     @override
+    def num_output_backpressured_actors(self) -> int:
+        """Serving (IDLE / ACTIVE) actors whose output budget is used up: the
+        part of the serving pool that cannot take or finish work until its
+        outputs are consumed."""
+        return sum(
+            1
+            for actor_id in self._output_backpressured_ids
+            if self._running_actors[self._id_to_actor[actor_id]].status
+            in (ActorStatus.IDLE, ActorStatus.ACTIVE)
+        )
+
+    def num_output_backpressured_active_actors(self) -> int:
+        """Actors with tasks in flight, DRAINING ones included (the population
+        of ``num_active_actors``), whose output budget is used up. Their tasks
+        cannot hand off outputs until those are consumed."""
+        return sum(
+            1
+            for actor_id in self._output_backpressured_ids
+            if self._running_actors[self._id_to_actor[actor_id]].num_tasks_in_flight > 0
+        )
+
+    @override
     def num_idle_actors(self) -> int:
         # IDLE = schedulable with nothing in flight. DRAINING actors are not
         # schedulable, so they are not idle.
@@ -531,6 +564,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         step."""
         self._alive_node_to_available_actor_heap.clear()
         self._available_actors_to_tasks_fallback_heap.clear()
+        self._output_backpressured_ids.clear()
         # NOTE: Copy the keys -- releasing a dead actor removes it from
         # ``_running_actors`` mid-iteration.
         for actor in list(self._running_actors):
@@ -1166,6 +1200,7 @@ class _ExperimentalActorPool(AutoscalingActorPool):
         node_id = actor_state.actor_location
         actor_id = actor_state.actor_id
         self._id_to_actor.pop(actor_id, None)
+        self._output_backpressured_ids.discard(actor_id)
         node_states = self._node_to_actor_states.get(node_id)
         if node_states is not None:
             node_states.pop(actor_id, None)

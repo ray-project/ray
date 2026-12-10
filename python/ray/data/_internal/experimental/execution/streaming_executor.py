@@ -334,7 +334,9 @@ class ExperimentalStreamingExecutor(StreamingExecutor):
         for op in topology:
             if not isinstance(op, ExperimentalActorPoolMapOperator):
                 continue
-            blocked, serving = op.cached_output_backpressured_actors()
+            pool = op.actor_pool
+            blocked = pool.num_output_backpressured_actors()
+            serving = pool.num_serving_actors()
             op.notify_in_task_output_backpressure(
                 not op.has_completed() and serving > 0 and blocked == serving,
                 "Output",
