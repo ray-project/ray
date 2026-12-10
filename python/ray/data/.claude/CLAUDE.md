@@ -5,9 +5,3 @@
 @../REVIEW.md
 
 # Ray Data
-
-## Key Modules
-<!-- Entry points, important abstractions, non-obvious dependencies -->
-
-## Gotchas
-<!-- Non-obvious behaviors, common mistakes, things that break silently -->
