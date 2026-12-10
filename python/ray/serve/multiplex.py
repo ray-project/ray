@@ -1,10 +1,13 @@
 import asyncio
+import contextvars
 import inspect
 import logging
 import time
-from collections import OrderedDict
-from typing import Any, Callable, List, Set
+import weakref
+from collections import Counter, OrderedDict
+from typing import Any, Callable, List, Optional, Set
 
+from ray._raylet import Config
 from ray.serve import metrics
 from ray.serve._private.common import ReplicaID, RequestRoutingInfo
 from ray.serve._private.constants import (
@@ -12,11 +15,30 @@ from ray.serve._private.constants import (
     PUSH_MULTIPLEXED_MODEL_IDS_INTERVAL_S,
     SERVE_LOGGER_NAME,
 )
-from ray.serve._private.metrics_utils import MetricsPusher
 from ray.serve._private.usage import ServeUsageTag
-from ray.serve.context import _get_global_client, _get_internal_replica_context
+from ray.serve.context import (
+    _get_global_client,
+    _get_internal_replica_context,
+    _get_replica_user_code_event_loop,
+)
+from ray.util.debug import log_once
 
 logger = logging.getLogger(SERVE_LOGGER_NAME)
+
+_GAUGE_RETRY_DELAY_S = 1.0
+
+
+def _record_metric(record: Callable, *args, **kwargs) -> bool:
+    """Return whether the write succeeded, keeping failures out of model loading."""
+    try:
+        record(*args, **kwargs)
+        return True
+    except Exception:
+        if log_once("serve_multiplexed_metric_write_error"):
+            logger.warning(
+                "Failed to record a model multiplexing metric.", exc_info=True
+            )
+        return False
 
 
 class _ModelMultiplexWrapper:
@@ -33,8 +55,6 @@ class _ModelMultiplexWrapper:
     model's __del__ attribute if it exists to clean up the model resources eagerly.
 
     """
-
-    _PUSH_MULTIPLEXED_MODEL_IDS_TASK_NAME = "push_multiplexed_model_ids"
 
     def __init__(
         self,
@@ -104,58 +124,145 @@ class _ModelMultiplexWrapper:
         self._deployment_name: str = context.deployment
         self._replica_id: ReplicaID = context.replica_id
 
-        # Whether to push the multiplexed replica info to the controller.
-        self._push_multiplexed_replica_info: bool = False
-
-        # Model cache lock to ensure that only one model is loading/unloading at a time.
+        self._reporting_loop = _get_replica_user_code_event_loop()
+        self._pending_push: Optional[asyncio.TimerHandle] = None
+        self._next_push_time = 0.0
+        self._shutting_down = False
         self._model_cache_lock = asyncio.Lock()
-        # The set of model IDs that are being loaded. This is used to early push
-        # model ids info to the controller. The tasks will be added when there is cache
-        # miss, and will be removed when the model is loaded successfully or
-        # failed to load.
-        self._model_load_tasks: Set[str] = set()
-
-        self.metrics_pusher = MetricsPusher()
-        self.metrics_pusher.register_or_update_task(
-            self._PUSH_MULTIPLEXED_MODEL_IDS_TASK_NAME,
-            self._push_model_ids_info,
-            PUSH_MULTIPLEXED_MODEL_IDS_INTERVAL_S,
+        # Count waiters so a failed or cancelled request cannot remove another
+        # request for the same model from the controller's routing view.
+        self._model_load_tasks: Counter[str] = Counter()
+        # None identifies the replica's model count. Each ID has its own gauge.
+        self._failed_gauges: Set[Optional[str]] = set()
+        self._gauge_retry: Optional[asyncio.TimerHandle] = None
+        # The metrics agent expires idle gauges after two export intervals.
+        # Match the emitter's one-second floor, independently of routing updates.
+        self._gauge_refresh_interval_s = max(
+            1, Config.metrics_report_interval_ms() / 1000
         )
-        self.metrics_pusher.start()
+        self._gauge_refresh: Optional[asyncio.TimerHandle] = None
+        self._on_reporting_loop(self._update_gauge)
+        self._on_reporting_loop(self._schedule_gauge_refresh)
+
+    def _on_reporting_loop(self, callback: Callable, *args) -> None:
+        # Sync handlers may call the loader via asyncio.run() on a short-lived loop.
+        if asyncio.get_running_loop() is self._reporting_loop:
+            callback(*args)
+        else:
+            self._reporting_loop.call_soon_threadsafe(callback, *args)
+
+    def _schedule_gauge_refresh(self) -> None:
+        if not self._shutting_down:
+            # The recurring timer must not own the cache or the initiating request.
+            self._gauge_refresh = self._reporting_loop.call_later(
+                self._gauge_refresh_interval_s,
+                self._refresh_gauges,
+                weakref.ref(self),
+                context=contextvars.Context(),
+            )
+
+    @staticmethod
+    def _refresh_gauges(wrapper_ref: "weakref.ReferenceType[_ModelMultiplexWrapper]"):
+        wrapper = wrapper_ref()
+        if wrapper is None or wrapper._shutting_down:
+            return
+        wrapper._update_gauge(retry_on_failure=False)
+        for model_id in list(wrapper.models):
+            wrapper._update_gauge(model_id, retry_on_failure=False)
+        wrapper._schedule_gauge_refresh()
+
+    def _update_cache_gauges(self, model_id: str) -> None:
+        self._update_gauge()
+        self._update_gauge(model_id)
+
+    def _write_gauge(self, model_id: Optional[str]) -> bool:
+        if model_id is None:
+            return _record_metric(self.num_models_gauge.set, len(self.models))
+        return _record_metric(
+            self.registered_model_gauge.set,
+            int(model_id in self.models),
+            tags={"model_id": model_id},
+        )
+
+    def _update_gauge(
+        self, model_id: Optional[str] = None, *, retry_on_failure: bool = True
+    ) -> None:
+        if self._write_gauge(model_id):
+            self._failed_gauges.discard(model_id)
+            if not self._failed_gauges and self._gauge_retry is not None:
+                self._gauge_retry.cancel()
+                self._gauge_retry = None
+        elif retry_on_failure and not self._shutting_down:
+            self._failed_gauges.add(model_id)
+            if self._gauge_retry is None:
+                self._gauge_retry = self._reporting_loop.call_later(
+                    _GAUGE_RETRY_DELAY_S, self._retry_failed_gauges
+                )
+
+    def _retry_failed_gauges(self) -> None:
+        # Retry the current values once. A rejected label must not keep an idle
+        # replica awake, and replaying a counter or histogram could double count.
+        self._gauge_retry = None
+        for model_id in self._failed_gauges:
+            self._write_gauge(model_id)
+        self._failed_gauges.clear()
+
+    def _schedule_model_ids_push(self):
+        # Send on the next loop turn after idle. During a burst, keep one
+        # deadline relative to the last send so later changes cannot postpone it.
+        if self._pending_push is None and not self._shutting_down:
+            self._pending_push = self._reporting_loop.call_at(
+                max(self._reporting_loop.time(), self._next_push_time),
+                self._push_model_ids_info,
+            )
 
     def _get_loading_and_loaded_model_ids(self) -> List[str]:
         """Get the model IDs of the loaded models & loading models in the replica.
         This is to push the model id information early to the controller, so that
         requests can be routed to the replica.
         """
-        models_list = set(self.models.keys())
-        models_list.update(self._model_load_tasks)
-        return list(models_list)
+        # A load on another loop can move from pending to cached between reads.
+        # Read pending IDs first so the report includes the ID on either side.
+        model_ids = set(self._model_load_tasks)
+        model_ids.update(self.models)
+        return list(model_ids)
 
     def _push_model_ids_info(self):
         """Push the multiplexed replica info to the controller."""
+        self._pending_push = None
+        self._next_push_time = (
+            self._reporting_loop.time() + PUSH_MULTIPLEXED_MODEL_IDS_INTERVAL_S
+        )
         try:
-            self.num_models_gauge.set(len(self.models))
-
-            for model_id in self.models:
-                self.registered_model_gauge.set(1, tags={"model_id": model_id})
-
-            if self._push_multiplexed_replica_info:
-                _get_global_client().record_request_routing_info(
-                    RequestRoutingInfo(
-                        replica_id=self._replica_id,
-                        multiplexed_model_ids=self._get_loading_and_loaded_model_ids(),
-                    )
+            _get_global_client().record_request_routing_info(
+                RequestRoutingInfo(
+                    replica_id=self._replica_id,
+                    multiplexed_model_ids=self._get_loading_and_loaded_model_ids(),
                 )
-                self._push_multiplexed_replica_info = False
+            )
         except Exception as e:
             logger.warning(
                 "Failed to push the multiplexed replica info "
                 f"to the controller. Error: {e}"
             )
+            self._schedule_model_ids_push()
+
+    def _cancel_reporting(self) -> None:
+        if self._pending_push is not None:
+            self._pending_push.cancel()
+            self._pending_push = None
+        if self._gauge_retry is not None:
+            self._gauge_retry.cancel()
+            self._gauge_retry = None
+        if self._gauge_refresh is not None:
+            self._gauge_refresh.cancel()
+            self._gauge_refresh = None
+        self._failed_gauges.clear()
 
     async def shutdown(self):
         """Unload all the models when the model multiplexer is deleted."""
+        self._shutting_down = True
+        self._on_reporting_loop(self._cancel_reporting)
         while len(self.models) > 0:
             try:
                 await self.unload_model_lru()
@@ -181,7 +288,7 @@ class _ModelMultiplexWrapper:
         if not model_id:
             raise ValueError("The model ID cannot be empty.")
 
-        self.get_model_requests_counter.inc()
+        _record_metric(self.get_model_requests_counter.inc)
 
         if model_id in self.models:
             # Move the model to the end of the OrderedDict to mark it as
@@ -190,13 +297,12 @@ class _ModelMultiplexWrapper:
             # key as missing during the brief window between pop and reinsert.
             self.models.move_to_end(model_id)
             return self.models[model_id]
-        else:
-            # Set the flag to push the multiplexed replica info to the controller
-            # before loading the model. This is to make sure we can push the model
-            # id info to the controller/router early, so that requests can be routed to
-            # the replica.
-            self._push_multiplexed_replica_info = True
-            self._model_load_tasks.add(model_id)
+
+        # Advertise the first miss even if it has to wait for another load.
+        self._model_load_tasks[model_id] += 1
+        if self._model_load_tasks[model_id] == 1:
+            self._on_reporting_loop(self._schedule_model_ids_push)
+        try:
             async with self._model_cache_lock:
                 # Check if the model has been loaded by another request.
                 if model_id in self.models:
@@ -211,11 +317,10 @@ class _ModelMultiplexWrapper:
                     ):
                         # Unload the least recently used model.
                         await self.unload_model_lru()
-                        self._push_multiplexed_replica_info = True
 
                     # Load the model.
                     logger.debug(f"Loading model '{model_id}'.")
-                    self.models_load_counter.inc()
+                    _record_metric(self.models_load_counter.inc)
                     load_start_time = time.time()
                     if self.self_arg is None:
                         self.models[model_id] = await self._func(model_id)
@@ -228,22 +333,30 @@ class _ModelMultiplexWrapper:
                         f"Successfully loaded model '{model_id}' in "
                         f"{load_latency_ms:.1f}ms."
                     )
-                    self._model_load_tasks.discard(model_id)
-                    self.model_load_latency_ms.observe(load_latency_ms)
+                    self._on_reporting_loop(self._update_cache_gauges, model_id)
+                    _record_metric(self.model_load_latency_ms.observe, load_latency_ms)
                     return self.models[model_id]
                 except Exception as e:
                     logger.error(
                         f"Failed to load model '{model_id}'. Error: {e}",
                     )
-                    self._model_load_tasks.discard(model_id)
-                    raise e
+                    raise
+        finally:
+            self._model_load_tasks[model_id] -= 1
+            if self._model_load_tasks[model_id] == 0:
+                del self._model_load_tasks[model_id]
+                if model_id not in self.models:
+                    self._on_reporting_loop(self._schedule_model_ids_push)
 
     async def unload_model_lru(self) -> None:
         """Unload the least recently used model."""
 
-        self.models_unload_counter.inc()
+        _record_metric(self.models_unload_counter.inc)
         unload_start_time = time.time()
         model_id, model = self.models.popitem(last=False)
+        self._on_reporting_loop(self._update_cache_gauges, model_id)
+        if model_id not in self._model_load_tasks:
+            self._on_reporting_loop(self._schedule_model_ids_push)
         logger.debug(f"Unloading model '{model_id}'.")
 
         # If the model has __del__ attribute, call it.
@@ -255,8 +368,7 @@ class _ModelMultiplexWrapper:
                 await model.__del__()
             model.__del__ = lambda _: None
         unload_latency_ms = (time.time() - unload_start_time) * 1000.0
-        self.model_unload_latency_ms.observe(unload_latency_ms)
+        _record_metric(self.model_unload_latency_ms.observe, unload_latency_ms)
         logger.debug(
             f"Successfully unloaded model '{model_id}' in {unload_latency_ms:.1f}ms."
         )
-        self.registered_model_gauge.set(0, tags={"model_id": model_id})
