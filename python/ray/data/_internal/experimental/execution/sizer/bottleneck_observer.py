@@ -259,16 +259,26 @@ def find_bottlenecks(
     *,
     shares: OpShares[K],
     edges: Sequence[Edge[K]],
-    margin: float,
+    max_blocked_share: float,
     next_ops: Adjacency[K],
     edge_shares: Optional[EdgeSharesByEdge[K]] = None,
 ) -> List[K]:
-    """Ops with shares and no outgoing arrow. A tie points nowhere.
+    """The ops that limit the pipeline, found in two steps.
 
-    An op a consumer holds back more than ``1 - margin`` of the time is never
-    one: it is waiting on something downstream. Normally that shows as an
-    outgoing arrow; this covers a consumer the snapshot has no shares for.
-    Output backpressure from the op's own budget does not count here.
+    1. Keep each op that no edge arrow points away from. Each edge's arrow
+       points at the op that limits the edge. An arrow points away from an op
+       when the op's neighbour limits the op, so that op is not a bottleneck.
+       A tie points at neither op.
+    2. Drop each op whose consumers block its output more than
+       ``max_blocked_share`` of the time. Some blocked ops pass step 1
+       because no edge reaches the blocking consumer:
+
+       - The last actor-pool op on a path has no consumer in ``next_ops``.
+         Ops without an actor pool, or the reader of the dataset's output,
+         block that op. All of the op's output backpressure counts.
+       - A completed consumer has no shares, so its edge has no arrow.
+
+       Output backpressure from the op's own output budget does not count.
     """
     has_outgoing = set()
     for edge in edges:
@@ -279,14 +289,16 @@ def find_bottlenecks(
     return [
         op
         for op in shares
+        # 1) Find all sinks in the bottleneck dag
         if op not in has_outgoing
+        # 2) Filter out those which are blocked more than `max_blocked_share`
         and blocked_by_consumer_share(
             op=op,
             shares=shares,
             next_ops=next_ops,
             edge_shares=edge_shares,
         )
-        <= 1 - margin
+        <= max_blocked_share
     ]
 
 
@@ -352,7 +364,8 @@ def analyze(
     bottlenecks = find_bottlenecks(
         shares=shares,
         edges=edges,
-        margin=arrow_margin,
+        # Held back by a consumer all the time, up to noise: waiting downstream.
+        max_blocked_share=1 - arrow_margin,
         next_ops=next_ops,
         edge_shares=edge_shares,
     )
@@ -587,13 +600,11 @@ class BottleneckObserver:
         *,
         clock: Callable[[], float] = time.monotonic,
         window_s: float = SIZER_BOTTLENECK_WINDOW_S,
-        arrow_margin: float = SIZER_BOTTLENECK_ARROW_MARGIN,
         min_severity: float = SIZER_BOTTLENECK_MIN_SEVERITY,
     ):
         self.window_s = window_s
         self._profiles = profiles
         self._clock = clock
-        self._arrow_margin = arrow_margin
         self._min_severity = min_severity
         self._windows: Dict["EAPMO", OpShareWindow] = {}
         self._edge_windows: Dict[EdgeKey["EAPMO"], EdgeShareWindow] = {}
@@ -723,7 +734,8 @@ class BottleneckObserver:
             shares=shares,
             prev_ops=self._profiles.prev_ops,
             next_ops=self._profiles.next_ops,
-            arrow_margin=self._arrow_margin,
+            # The flag the policy reads too, so both agree on what is noise.
+            arrow_margin=SIZER_BOTTLENECK_ARROW_MARGIN,
             min_severity=self._min_severity,
             edge_shares=edge_shares,
         )
