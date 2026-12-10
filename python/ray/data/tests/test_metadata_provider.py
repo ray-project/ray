@@ -366,6 +366,35 @@ def test_default_file_metadata_provider_many_files_diff_dirs(
         assert len(file_paths) == len(paths) * num_dfs
 
 
+def test_get_file_infos_parallel_reuses_cached_remote_fn(
+    ray_start_regular_shared, tmp_path
+):
+    from ray.data._internal.remote_fn import CACHED_FUNCTIONS
+
+    paths = []
+    for i in range(4):
+        p = tmp_path / f"dir_{i}" / f"file_{i}.txt"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"payload-{i}")
+        paths.append(str(p))
+
+    fs = LocalFileSystem()
+    expected = [(p, os.path.getsize(p)) for p in paths]
+
+    # Warm the cache once, then verify repeated calls do not add entries.
+    first = list(_get_file_infos_parallel(paths, fs, ignore_missing_paths=False))
+    assert first == expected
+    cache_size_after_first = len(CACHED_FUNCTIONS)
+
+    for ignore_missing in (False, True, False):
+        query = paths + ([str(tmp_path / "missing.txt")] if ignore_missing else [])
+        result = list(
+            _get_file_infos_parallel(query, fs, ignore_missing_paths=ignore_missing)
+        )
+        assert result == expected
+        assert len(CACHED_FUNCTIONS) == cache_size_after_first
+
+
 if __name__ == "__main__":
     import sys
 
