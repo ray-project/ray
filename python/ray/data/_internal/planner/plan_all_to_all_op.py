@@ -95,9 +95,6 @@ logger = logging.getLogger(__name__)
 # The generic 2x shuffle estimate under-requests it, overpacking reducers
 # per node and risking OOM kills.
 _SORT_REDUCE_PEAK_MEMORY_MULTIPLIER = 3
-# The range sort reduce holds its inputs plus about one output block at a time.
-# Partitions of one or two blocks need up to 2.3x and are under-requested.
-_RANGE_SORT_REDUCE_PEAK_MEMORY_MULTIPLIER = 1.5
 
 
 def plan_disk_hash_shuffle_map(
@@ -498,7 +495,7 @@ def _plan_sort_v2(
         # Reduce output is split to ``target_max_block_size``; the splits of a
         # partition are emitted in order under the same partition key.
         preserve_partition_order=True,
-        peak_memory_multiplier=_RANGE_SORT_REDUCE_PEAK_MEMORY_MULTIPLIER,
+        peak_memory_multiplier=_SORT_REDUCE_PEAK_MEMORY_MULTIPLIER,
         reduce_ray_remote_args=logical_op.ray_remote_args,
     )
     if data_context.use_disk_based_hash_shuffle:
