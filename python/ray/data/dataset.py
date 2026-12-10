@@ -9051,9 +9051,6 @@ def _reconcile_schema_with_logical_plan(
     if runtime_schema == logical_schema:
         return runtime_schema
 
-    if sorted(runtime_schema.names) != sorted(logical_schema.names):
-        return runtime_schema
-
     try:
         return unify_schemas_with_validation([runtime_schema, logical_schema])
     except (pa.ArrowTypeError, pa.ArrowInvalid, ValueError):

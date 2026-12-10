@@ -467,9 +467,6 @@ class Filter(
             return f"{op_name}({expr_str})"
         return super()._get_operator_name(op_name, fn)
 
-    def supports_metadata_only_schema_inference(self) -> bool:
-        return True
-
 
 @dataclass(frozen=True, repr=False, eq=False)
 class Project(

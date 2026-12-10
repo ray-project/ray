@@ -21,6 +21,7 @@ from ray.data.dataset import Dataset, MaterializedDataset
 from ray.data.datasource.util import (
     _validate_head_node_resources_for_local_scheduling,
 )
+from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import (
     CoreExecutionMetrics,
@@ -136,6 +137,18 @@ def test_schema_cached(ray_start_regular):
 
 
 @pytest.mark.parametrize(
+    "plan",
+    [
+        "bare",
+        "filter",
+        "project",
+        "limit",
+        "sort",
+        "randomize",
+        "union",
+    ],
+)
+@pytest.mark.parametrize(
     "operation, prefetch_schema",
     [
         ("take_all", False),
@@ -147,6 +160,7 @@ def test_schema_cached(ray_start_regular):
 def test_schema_preserved_after_execution(
     ray_start_regular_shared,
     restore_data_context,
+    plan,
     operation,
     prefetch_schema,
 ):
@@ -154,12 +168,27 @@ def test_schema_preserved_after_execution(
     ctx.enforce_schemas = False
     ctx.execution_options.preserve_order = True
 
-    ds = ray.data.from_arrow(
-        [
-            pa.table({"id": pa.array([1], type=pa.int32())}),
-            pa.table({"id": pa.array([2**40], type=pa.int64())}),
-        ]
-    )
+    tables = [
+        pa.table({"id": pa.array([1], type=pa.int32())}),
+        pa.table({"id": pa.array([2**40], type=pa.int64())}),
+    ]
+
+    if plan == "union":
+        ds = ray.data.from_arrow(tables[0]).union(ray.data.from_arrow(tables[1]))
+    else:
+        ds = ray.data.from_arrow(tables)
+
+        if plan == "filter":
+            ds = ds.filter(expr=col("id") > 0)
+        elif plan == "project":
+            ds = ds.select_columns(["id"])
+        elif plan == "limit":
+            ds = ds.limit(2)
+        elif plan == "sort":
+            ds = ds.sort("id")
+        elif plan == "randomize":
+            ds = ds.randomize_block_order(seed=42)
+
     expected_schema = pa.schema([("id", pa.int64())])
 
     if prefetch_schema:
@@ -177,6 +206,41 @@ def test_schema_preserved_after_execution(
 
     assert ds.schema().base_schema == expected_schema
     assert sorted(row["id"] for row in rows) == [1, 2**40]
+
+
+@pytest.mark.parametrize("operation", ["take_all", "materialize"])
+@pytest.mark.parametrize("project", [False, True])
+def test_schema_reconciliation_with_different_columns(
+    ray_start_regular_shared,
+    restore_data_context,
+    operation,
+    project,
+):
+    ctx = ray.data.DataContext.get_current()
+    ctx.enforce_schemas = False
+    ctx.execution_options.preserve_order = True
+
+    ds = ray.data.from_arrow(
+        [
+            pa.table({"a": [1]}),
+            pa.table({"a": [2], "b": ["y"]}),
+        ]
+    )
+
+    if project:
+        ds = ds.select_columns(["a"])
+        expected_schema = pa.schema([("a", pa.int64())])
+        expected_rows = [{"a": 1}, {"a": 2}]
+    else:
+        expected_schema = pa.schema([("a", pa.int64()), ("b", pa.string())])
+        expected_rows = [{"a": 1}, {"a": 2, "b": "y"}]
+
+    if operation == "materialize":
+        ds = ds.materialize()
+        assert ds.schema().base_schema == expected_schema
+
+    assert ds.take_all() == expected_rows
+    assert ds.schema().base_schema == expected_schema
 
 
 @pytest.mark.parametrize("schema_kind", ["primitive", "tensor_object"])
@@ -213,6 +277,7 @@ def test_schema_reconciliation_incompatible_types(
         assert isinstance(rows[1]["x"], P)
 
 
+@pytest.mark.parametrize("randomize", [False, True])
 @pytest.mark.parametrize("materialize", [False, True])
 def test_schema_reconciliation_does_not_trigger_read_inference(
     ray_start_regular_shared,
@@ -220,6 +285,7 @@ def test_schema_reconciliation_does_not_trigger_read_inference(
     monkeypatch,
     tmp_path,
     materialize,
+    randomize,
 ):
     import pyarrow.parquet as pq
 
@@ -236,6 +302,9 @@ def test_schema_reconciliation_does_not_trigger_read_inference(
     ds = ray.data.read_parquet(str(path))
 
     assert isinstance(ds._logical_plan.dag, ReadFiles)
+
+    if randomize:
+        ds = ds.randomize_block_order(seed=42)
 
     original_infer_schema = ReadFiles.infer_schema
     inference_calls = []

@@ -208,6 +208,9 @@ class LogicalOperatorPreservesSchema(LogicalOperator):
     ``super()`` chains.
     """
 
+    def supports_metadata_only_schema_inference(self) -> bool:
+        return True
+
     def infer_schema(self) -> Optional["Schema"]:
         assert len(self.input_dependencies) == 1, len(self.input_dependencies)
         return self.input_dependencies[0].infer_schema()
@@ -223,6 +226,9 @@ class LogicalOperatorUnifiesInputSchemas(LogicalOperator):
     List this mixin last in the bases of subclasses so the concrete operator
     base (e.g., ``NAry``) drives ``__init__`` / ``super()`` chains.
     """
+
+    def supports_metadata_only_schema_inference(self) -> bool:
+        return True
 
     def infer_schema(self) -> Optional["Schema"]:
         import pyarrow as pa
