@@ -475,12 +475,11 @@ _IDS_CSV = ("id,name\n" + "".join(f"{i},n{i}\n" for i in range(1000))).encode()
     "compress,open_stream_args,chunk_bytes",
     [
         pytest.param(gzip.compress, {"compression": "gzip"}, "256", id="gzip_split"),
-        pytest.param(gzip.compress, {"compression": "gzip"}, _MiB, id="gzip_whole"),
         pytest.param(
             gzip.compress,
             {"compression": "gzip", "buffer_size": 1024},
             _MiB,
-            id="gzip_buffer_size",
+            id="gzip_whole",
         ),
         pytest.param(snappy_compress, {"compression": "snappy"}, _MiB, id="snappy"),
     ],

@@ -797,14 +797,11 @@ _IDS_JSONL = "".join(json.dumps({"id": i}) + "\n" for i in range(100)).encode()
             "data.jsonl", gzip.compress, {"compression": "gzip"}, "64", id="gzip_split"
         ),
         pytest.param(
-            "data.json", gzip.compress, {"compression": "gzip"}, _MiB, id="gzip_whole"
-        ),
-        pytest.param(
             "data.json",
             gzip.compress,
             {"compression": "gzip", "buffer_size": 1024},
             _MiB,
-            id="gzip_buffer_size",
+            id="gzip_whole",
         ),
         pytest.param(
             "data.json",

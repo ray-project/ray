@@ -30,9 +30,6 @@ from ray.data._internal.datasource_v2.common.line_chunkable_datasource_v2 import
     LineChunkableDatasourceV2,
     check_supported_args,
 )
-from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
-    read_snappy_buffer,
-)
 from ray.data._internal.datasource_v2.common.listing_utils import batch_file_infos
 from ray.data._internal.datasource_v2.common.open_stream import (
     open_file_stream,
@@ -330,11 +327,9 @@ class CsvDatasourceV2(LineChunkableDatasourceV2):
         )
         compression = resolve_compression(path, self._open_stream_args)
         try:
-            if compression == "snappy":
-                return file_format.inspect(read_snappy_buffer(path, self._filesystem))
             if compression is not None:
                 # The dataset format decodes by its own extension table, which
-                # lacks ".zst", ".br" and upper-case names.
+                # lacks Snappy, ".zst", ".br" and upper-case names.
                 with open_file_stream(
                     path, self._filesystem, self._open_stream_args
                 ) as file:

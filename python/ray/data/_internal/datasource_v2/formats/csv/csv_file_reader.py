@@ -13,12 +13,8 @@ from ray.data._internal.datasource_v2.common.file_reader import FileFormat
 from ray.data._internal.datasource_v2.common.line_chunkable_file_reader import (
     LineChunkableFileReader,
     one_block_size,
-    read_snappy_buffer,
 )
-from ray.data._internal.datasource_v2.common.open_stream import (
-    open_file_stream,
-    resolve_compression,
-)
+from ray.data._internal.datasource_v2.common.open_stream import open_file_stream
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnitFragment
 from ray.data._internal.util import KiB
@@ -226,16 +222,7 @@ class CsvFileReader(LineChunkableFileReader):
         if self._include_columns and scanner_kwargs.get("columns") is None:
             scanner_kwargs = {**scanner_kwargs, "columns": self._include_columns}
         try:
-            if (
-                unit.id == unit.source
-                and resolve_compression(unit.source, self._open_stream_args) == "snappy"
-            ):
-                buffer = read_snappy_buffer(unit.source, self._filesystem)
-                yield from self._iter_fragment_tables(
-                    self._make_format().make_fragment(buffer), scanner_kwargs
-                )
-            else:
-                yield from super()._iter_unit_tables(fragment_to_read, scanner_kwargs)
+            yield from super()._iter_unit_tables(fragment_to_read, scanner_kwargs)
         except pa.ArrowInvalid as e:
             if unit.id == unit.source:
                 raise invalid_csv_error(unit.source, e) from e
