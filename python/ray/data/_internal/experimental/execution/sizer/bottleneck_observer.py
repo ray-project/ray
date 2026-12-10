@@ -193,7 +193,7 @@ def get_edge_share_breakdown_or_default(
     )
 
 
-def blocked_share(
+def blocked_by_consumer_share(
     *,
     op: K,
     shares: OpShares[K],
@@ -280,7 +280,7 @@ def find_bottlenecks(
         op
         for op in shares
         if op not in has_outgoing
-        and blocked_share(
+        and blocked_by_consumer_share(
             op=op,
             shares=shares,
             next_ops=next_ops,
@@ -310,7 +310,9 @@ def severity(
     )
     waiting_on += sum(shares[c].starved for c in next_ops[op] if c in shares)
     own = (
-        blocked_share(op=op, shares=shares, next_ops=next_ops, edge_shares=edge_shares)
+        blocked_by_consumer_share(
+            op=op, shares=shares, next_ops=next_ops, edge_shares=edge_shares
+        )
         + shares[op].starved
     )
     return waiting_on - own

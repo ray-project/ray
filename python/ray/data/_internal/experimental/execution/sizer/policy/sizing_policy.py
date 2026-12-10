@@ -67,7 +67,7 @@ from ray.data._internal.experimental.execution.sizer.actor_placement_strategy im
 )
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     Snapshot,
-    blocked_share,
+    blocked_by_consumer_share,
     why_should_not_upscale_blocker,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
@@ -363,7 +363,7 @@ class SizingPolicy:
                 reason=f"busy {shares.busy:.2f} with no bottleneck named",
                 ctx=ctx,
             )
-        blocked = blocked_share(
+        blocked = blocked_by_consumer_share(
             op=op,
             shares=bottleneck_snapshot.shares,
             next_ops=next_ops,
