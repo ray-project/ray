@@ -5,13 +5,12 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
 import gymnasium as gym
 import numpy as np
-import tree
 
 from ray._common.deprecation import deprecation_warning
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.multi_rl_module import MultiRLModule
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
-from ray.rllib.utils import flatten_dict, try_import_torch
+from ray.rllib.utils import flatten_dict, tree, try_import_torch
 from ray.rllib.utils.annotations import (
     OverrideToImplementCustomLogic,
     OverrideToImplementCustomLogic_CallToSuperRecommended,

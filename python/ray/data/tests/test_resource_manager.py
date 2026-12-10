@@ -705,6 +705,25 @@ class TestResourceManager:
         with pytest.raises(AssertionError):
             resource_manager.set_external_consumer_bytes(-1)
 
+    def test_set_external_consumer_bytes_rejected_without_external_consumer(
+        self, restore_data_context
+    ):
+        """Whether an external consumer exists is fixed at construction, so an
+        execution declared consumer-less can never register one later."""
+        o1 = InputDataBuffer(DataContext.get_current(), [])
+        o2 = mock_map_op(o1)
+        resource_manager = ResourceManager(
+            build_streaming_topology(o2, ExecutionOptions(), noop_counter()),
+            ExecutionOptions(),
+            MagicMock(return_value=ExecutionResources.zero()),
+            DataContext.get_current(),
+            BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
+        )
+        with pytest.raises(AssertionError, match="no external consumer"):
+            resource_manager.set_external_consumer_bytes(0)
+        assert resource_manager.has_external_consumer is False
+
     def test_external_consumer_bytes_surfaced_in_op_usage_str(
         self, restore_data_context
     ):
@@ -714,34 +733,47 @@ class TestResourceManager:
         downstream iterator vs. the operator's own queues."""
         cluster_resources = ExecutionResources(cpu=10, gpu=0, object_store_memory=1000)
 
-        o1 = InputDataBuffer(DataContext.get_current(), [])
-        o2 = mock_map_op(o1)
-        o3 = mock_map_op(o2)
+        def make_resource_manager(has_external_consumer: bool):
+            o1 = InputDataBuffer(DataContext.get_current(), [])
+            o2 = mock_map_op(o1)
+            o3 = mock_map_op(o2)
+            topo = build_streaming_topology(o3, ExecutionOptions(), noop_counter())
+            manager = ResourceManager(
+                topo,
+                ExecutionOptions(),
+                lambda: cluster_resources,
+                DataContext.get_current(),
+                BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+                has_external_consumer=has_external_consumer,
+            )
+            for op in [o1, o2, o3]:
+                op.current_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+                op.running_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+                op.pending_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+            manager.update_usages()
+            return manager, o2, o3
 
-        topo = build_streaming_topology(o3, ExecutionOptions(), noop_counter())
-        resource_manager = ResourceManager(
-            topo,
-            ExecutionOptions(),
-            lambda: cluster_resources,
-            DataContext.get_current(),
-            BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
-        )
+        # No external consumer: nothing extra in the usage string.
+        no_consumer_rm, _, o3 = make_resource_manager(has_external_consumer=False)
+        terminal_str = no_consumer_rm.get_op_usage_str(o3, verbose=True)
+        assert "external_consumer=" not in terminal_str
 
-        for op in [o1, o2, o3]:
-            op.current_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-            op.running_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-            op.pending_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-
-        resource_manager.update_usages()
-
-        # No external consumer yet: nothing extra in the usage string.
+        # With an external consumer the field is there from the start (0 bytes
+        # until the iterator reports its prefetch buffer), on the terminal
+        # operator only.
+        resource_manager, o2, o3 = make_resource_manager(has_external_consumer=True)
         terminal_str = resource_manager.get_op_usage_str(o3, verbose=True)
         upstream_str = resource_manager.get_op_usage_str(o2, verbose=True)
-        assert "external_consumer=" not in terminal_str
+        assert "external_consumer=0.0B" in terminal_str
         assert "external_consumer=" not in upstream_str
 
-        # Register an external consumer. Only the terminal operator's string
-        # should pick up `external_consumer=...`.
+        # Reported bytes show up in place of the initial zero.
         resource_manager.set_external_consumer_bytes(200)
         resource_manager.update_usages()
         terminal_str = resource_manager.get_op_usage_str(o3, verbose=True)
@@ -950,6 +982,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(topo, resource_manager)
 
@@ -1237,6 +1270,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(
             topo, resource_manager, release_interval_s=release_interval_s
@@ -1287,6 +1321,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(topo, resource_manager, release_interval_s=100)
 

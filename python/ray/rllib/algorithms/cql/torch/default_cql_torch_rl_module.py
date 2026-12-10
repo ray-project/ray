@@ -1,7 +1,5 @@
 from typing import Any, Dict, Optional
 
-import tree
-
 from ray.rllib.algorithms.sac.sac_catalog import SACCatalog
 from ray.rllib.algorithms.sac.sac_learner import (
     QF_PREDS,
@@ -12,6 +10,7 @@ from ray.rllib.algorithms.sac.torch.default_sac_torch_rl_module import (
 )
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.models.base import ENCODER_OUT
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.typing import TensorType

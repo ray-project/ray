@@ -38,6 +38,7 @@
 #include "ray/asio/periodical_runner_interface.h"
 #include "ray/common/lease/lease.h"
 #include "ray/common/runtime_env_manager.h"
+#include "ray/common/status.h"
 #include "ray/gcs_rpc_client/gcs_client.h"
 #include "ray/raylet/metrics.h"
 #include "ray/raylet/runtime_env_agent_client.h"
@@ -497,6 +498,8 @@ class WorkerPool : public WorkerPoolInterface {
     std::vector<std::string> dynamic_options;
     /// The duration to keep the newly created worker alive before it's assigned a lease.
     std::optional<absl::Duration> worker_startup_keep_alive_duration;
+    /// True if this worker process was spawned via fork_server.py rather than execvpe.
+    bool started_via_fork_server = false;
   };
 
   /// An internal data structure that maintains the pool state per language.
@@ -527,6 +530,11 @@ class WorkerPool : public WorkerPoolInterface {
     /// FIFO queue of pending requests with workers NOT STARTED due to
     /// maximum_startup_concurrency_.
     std::deque<std::shared_ptr<PopWorkerRequest>> pending_start_requests;
+    /// Number of prestarted workers still waiting for the runtime env agent to
+    /// create their runtime env. They have no process yet, so `PrestartWorkers` counts
+    /// them separately; otherwise every lease request that arrives before the agent
+    /// replies would prestart the same workers again.
+    int64_t num_prestarts_pending_runtime_env = 0;
     /// We'll push a warning to the user every time a multiple of this many
     /// worker processes has been started.
     int multiple_for_warning;
@@ -551,6 +559,12 @@ class WorkerPool : public WorkerPoolInterface {
   std::list<IdleWorkerEntry> idle_of_all_languages_;
 
  private:
+  struct UnhealthyForkServerSocket {
+    int64_t until_ms = 0;
+    uint64_t st_dev = 0;
+    uint64_t st_ino = 0;
+  };
+
   /// A helper function that returns the reference of the pool state
   /// for a given language.
   State &GetStateForLanguage(const Language &language);
@@ -677,9 +691,30 @@ class WorkerPool : public WorkerPoolInterface {
       SteadyTimePoint start,
       const rpc::RuntimeEnvInfo &runtime_env_info,
       const std::vector<std::string> &dynamic_options,
-      std::optional<absl::Duration> worker_startup_keep_alive_duration);
+      std::optional<absl::Duration> worker_startup_keep_alive_duration,
+      bool started_via_fork_server);
 
   void RemoveWorkerProcess(State &state, const WorkerID &worker_id);
+
+  using ForkServerStartResult = StatusSetOr<std::unique_ptr<ProcessInterface>,
+                                            StatusT::NotFound,
+                                            StatusT::InvalidArgument,
+                                            StatusT::IOError,
+                                            StatusT::TimedOut>;
+
+  /// Requests a forked Python worker from a running ForkServer socket on Linux.
+  /// Returns NotFound/InvalidArgument when bypassed before touching the socket, or
+  /// IOError/TimedOut after a failed socket exchange (caller mints a fresh WorkerID
+  /// before falling back to StartProcess).
+  ForkServerStartResult TryStartProcessViaForkServer(
+      const Language &language,
+      rpc::WorkerType worker_type,
+      const std::vector<std::string> &worker_command_args,
+      const ProcessEnvironment &env,
+      const WorkerID &worker_id,
+      const std::vector<std::string> &dynamic_options,
+      const std::string &serialized_runtime_env_context,
+      const rpc::RuntimeEnvInfo &runtime_env_info);
 
   /// Increase worker OOM scores to avoid raylet crashes from heap memory
   /// pressure.
@@ -755,6 +790,11 @@ class WorkerPool : public WorkerPoolInterface {
 
   /// Set of jobs whose drivers have exited.
   absl::flat_hash_set<JobID> finished_jobs_;
+
+  /// Failed or timed-out fork server sockets keyed by path and inode;
+  /// replacing a socket changes its inode and clears cooldown immediately.
+  absl::flat_hash_map<std::string, UnhealthyForkServerSocket>
+      unhealthy_fork_server_sockets_;
 
   /// A map of idle workers that are pending exit.
   absl::flat_hash_map<WorkerID, std::shared_ptr<WorkerInterface>>
