@@ -107,7 +107,7 @@ serve run config.yaml
 (native-kv-cache-disk-tier)=
 ### Add a local disk tier
 
-The native backend can add a filesystem tier behind the CPU tier with vLLM's `TieringOffloadingSpec`. Blocks offloaded to CPU memory are also written under `root_dir`, so a replica can reload a prefix from local disk after it leaves CPU memory. Keep `kv_offloading_backend` and `kv_offloading_size` for the CPU tier, and add a `kv_transfer_config` that selects the tiering spec:
+The native backend can add a file system tier behind the CPU tier with vLLM's `TieringOffloadingSpec`. vLLM also writes blocks offloaded to CPU memory under `root_dir`, so a replica can reload a prefix from local disk after it leaves CPU memory. Keep `kv_offloading_backend` and `kv_offloading_size` for the CPU tier, and add a `kv_transfer_config` that selects the tiering spec:
 
 ```python
 llm_config = LLMConfig(
