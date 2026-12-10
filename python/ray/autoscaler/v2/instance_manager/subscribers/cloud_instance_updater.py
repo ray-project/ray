@@ -54,8 +54,7 @@ class CloudInstanceUpdater(InstanceUpdatedSubscriber):
         self._count_stopped_instances(terminated_instances)
 
     def _terminate_instances(self, new_terminations: List[InstanceUpdateEvent]) -> None:
-        """
-        Terminate cloud instances through cloud provider.
+        """Terminate cloud instances through cloud provider.
 
         Args:
             new_terminations: List of new instance terminations.
@@ -82,8 +81,7 @@ class CloudInstanceUpdater(InstanceUpdatedSubscriber):
         )
 
     def _count_stopped_instances(self, terminated_instances: List[InstanceUpdateEvent]):
-        """
-        Record successfully terminated cloud instances.
+        """Record successfully terminated cloud instances.
 
         Args:
             terminated_instances: List of terminated cloud instances.
@@ -97,8 +95,7 @@ class CloudInstanceUpdater(InstanceUpdatedSubscriber):
         self._metrics_reporter.inc_stopped_nodes(len(terminated_instances))
 
     def _launch_new_instances(self, new_requests: List[InstanceUpdateEvent]) -> None:
-        """
-        Launches new instances by requesting the cloud provider.
+        """Launches new instances by requesting the cloud provider.
 
         Args:
             new_requests: List of new instance requests.
@@ -117,11 +114,11 @@ class CloudInstanceUpdater(InstanceUpdatedSubscriber):
             ), "Launch request id should have been set by the reconciler"
             requests_by_launch_request_id[event.launch_request_id].append(event)
 
+        shapes_by_id = {}
         for launch_request_id, events in requests_by_launch_request_id.items():
             request_shape = defaultdict(int)
             for event in events:
                 request_shape[event.instance_type] += 1
-            # Make requests to the cloud provider.
-            self._cloud_provider.launch(
-                shape=request_shape, request_id=launch_request_id
-            )
+            shapes_by_id[launch_request_id] = request_shape
+
+        self._cloud_provider.launch_many(shapes_by_id)

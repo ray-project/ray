@@ -14,6 +14,7 @@
 
 #include "ray/common/task/task_spec.h"
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -199,6 +200,43 @@ TEST(TaskSpecTest, TestTaskSpecification) {
   ASSERT_TRUE(task_spec.GetSchedulingStrategy() == scheduling_strategy);
   ASSERT_TRUE(task_spec.GetNodeAffinitySchedulingStrategySoft());
   ASSERT_TRUE(task_spec.GetNodeAffinitySchedulingStrategyNodeId() == node_id);
+}
+
+TEST(TaskSpecTest, TestArgIsMove) {
+  TaskSpecBuilder builder;
+  builder.AddArg(TaskArgByReference(ObjectID::FromRandom(), rpc::Address(), ""));
+  builder.AddArg(TaskArgByReference(ObjectID::FromRandom(), rpc::Address(), ""));
+  builder.AddArg(
+      TaskArgByValue(std::make_shared<RayObject>(rpc::ErrorType::WORKER_DIED)));
+  builder.SetArgIsMove(1);
+  TaskSpecification task_spec = std::move(builder).ConsumeAndBuild();
+  ASSERT_FALSE(task_spec.ArgIsMove(0));
+  ASSERT_TRUE(task_spec.ArgIsMove(1));
+  ASSERT_FALSE(task_spec.ArgIsMove(2));
+  ASSERT_EQ(task_spec.GetDependencies().size(), 2);
+  ASSERT_EQ(task_spec.GetDependencyIsMove(), (std::vector<bool>{false, true}));
+}
+
+TEST(TaskSpecTest, TestUsesTensorTransport) {
+  TaskSpecification task_spec;
+  ASSERT_FALSE(task_spec.UsesTensorTransport());
+
+  auto &message = task_spec.GetMutableMessage();
+  auto *arg = message.add_args();
+
+  message.set_tensor_transport("");
+  arg->set_tensor_transport("");
+  arg->mutable_object_ref()->set_tensor_transport("");
+  ASSERT_FALSE(task_spec.UsesTensorTransport());
+
+  message.set_tensor_transport("transport");
+  ASSERT_TRUE(task_spec.UsesTensorTransport());
+  message.clear_tensor_transport();
+  arg->set_tensor_transport("transport");
+  ASSERT_TRUE(task_spec.UsesTensorTransport());
+  arg->clear_tensor_transport();
+  arg->mutable_object_ref()->set_tensor_transport("transport");
+  ASSERT_TRUE(task_spec.UsesTensorTransport());
 }
 
 TEST(TaskSpecTest, TestRootDetachedActorId) {
