@@ -68,7 +68,7 @@ from ray.data._internal.experimental.execution.sizer.actor_placement_strategy im
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     Snapshot,
     blocked_by_consumer_share,
-    why_should_not_upscale_blocker,
+    why_should_not_upscale_bottleneck,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
     CountByNode,
@@ -341,7 +341,7 @@ class SizingPolicy:
         next_ops = self._profiles.next_ops
         named = dict(bottleneck_snapshot.bottlenecks)
         if op in named:
-            reason = why_should_not_upscale_blocker(
+            reason = why_should_not_upscale_bottleneck(
                 op=op,
                 snapshot=bottleneck_snapshot,
                 next_ops=next_ops,

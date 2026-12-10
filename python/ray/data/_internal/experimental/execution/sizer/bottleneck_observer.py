@@ -395,7 +395,7 @@ def analyze(
     )
 
 
-def why_should_not_upscale_blocker(
+def why_should_not_upscale_bottleneck(
     *,
     op: K,
     snapshot: Snapshot[K],

@@ -20,7 +20,7 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
     analyze,
     classify_edge_direction,
     format_snapshot,
-    why_should_not_upscale_blocker,
+    why_should_not_upscale_bottleneck,
 )
 from ray.data.tests.actor_only.actor_only_test_utils import FakeClock
 
@@ -474,7 +474,7 @@ def test_short_tasks_between_samples_count_as_busy():
         pytest.param([("C", 0.97)], 0.05, "C", None, id="self-below-margin"),
     ],
 )
-def test_why_should_not_upscale_blocker(named, self_limited, op, expected):
+def test_why_should_not_upscale_bottleneck(named, self_limited, op, expected):
     """A named bottleneck can use more actors only with no more severe named
     op feeding it and no self-limited producer feeding it."""
     _, next_ops = _chain("R", "C", "B", "W")
@@ -489,7 +489,7 @@ def test_why_should_not_upscale_blocker(named, self_limited, op, expected):
     )
     snapshot = Snapshot(shares={}, edges=(edge,), bottlenecks=tuple(named))
     assert (
-        why_should_not_upscale_blocker(
+        why_should_not_upscale_bottleneck(
             op=op, snapshot=snapshot, next_ops=next_ops, margin=ARROW_MARGIN
         )
         == expected
