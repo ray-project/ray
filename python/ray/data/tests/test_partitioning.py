@@ -260,34 +260,29 @@ class TestReadHivePartitionedFiles:
         assert list(df["month"]) == [1, 1, 1]
 
 
-@pytest.mark.parametrize("block_type", [pd.DataFrame, pa.Table])
 class TestReadUnpartitionedFiles:
-    @pytest.mark.parametrize(
-        "relative_path", ["year=1970/country=fr/data.csv", "1970/fr/data.csv"]
-    )
-    def test_read_single_file(
-        self, relative_path, tmp_path, block_type, ray_start_regular_shared
-    ):
-        path = os.path.join(tmp_path, relative_path)
+    # With ``partitioning=None`` the reader never parses paths or adds partition
+    # columns, so neither the block type nor the path layout changes the code path.
+    def test_read_single_file(self, tmp_path, ray_start_regular_shared):
+        path = os.path.join(tmp_path, "year=1970", "country=fr", "data.csv")
         write_csv({"number": [1, 2, 3]}, path)
 
-        ds = read_csv(path, partitioning=None, block_type=block_type)
+        ds = read_csv(path, partitioning=None, block_type=pa.Table)
 
         # `read_csv` shouldn't include fields like `year` and `country`.`
         assert list(ds.to_pandas().columns) == ["number"]
 
-    @pytest.mark.parametrize(
-        "relative_paths",
-        [
-            ["year=1970/country=fr/data.csv", "year=1971/language=ir/data.csv"],
-            ["year=1970/country=fr/data.csv", "year=1971/ir/data.csv"],
-            ["year=1970/country=fr/data.csv", "year=1971/data.csv"],
-            ["1970/fr/data.csv", "1971/data.csv"],
-        ],
-    )
     def test_read_files_with_mismatched_fields(
-        self, relative_paths, tmp_path, block_type, ray_start_regular_shared
+        self, tmp_path, ray_start_regular_shared
     ):
+        relative_paths = [
+            "year=1970/country=fr/data.csv",
+            "year=1971/language=ir/data.csv",
+            "year=1972/ir/data.csv",
+            "year=1973/data.csv",
+            "1970/fr/data.csv",
+            "1971/data.csv",
+        ]
         paths = [
             os.path.join(tmp_path, relative_path) for relative_path in relative_paths
         ]
@@ -295,7 +290,8 @@ class TestReadUnpartitionedFiles:
             write_csv({"number": [0, 0, 0]}, path)
 
         # `read_csv` shouldn't raise an error if `partitioning` is set to `None`.
-        read_csv(paths, partitioning=None, block_type=block_type).take_all()
+        rows = read_csv(paths, partitioning=None, block_type=pa.Table).take_all()
+        assert rows == [{"number": 0}] * 3 * len(paths)
 
 
 @pytest.mark.parametrize("block_type", [pd.DataFrame, pa.Table])
@@ -428,6 +424,19 @@ class TestReadDirPartitionedFiles:
         assert list(df[df["year"] == "1971"]["country"]) == ["ir", "ir", "ir"]
 
 
+# Each S3 case starts its own moto server (``s3_server`` is function-scoped), so
+# keep one S3 case: the special-character path takes the same S3 resolution path
+# as a plain one, plus the escaping.
+_FS_AND_BASE_DIR_CASES = [
+    (None, None),
+    (lazy_fixture("local_fs"), lazy_fixture("local_path")),
+    (
+        lazy_fixture("s3_fs_with_special_chars"),
+        lazy_fixture("s3_path_with_special_chars"),
+    ),
+]
+
+
 def _verify_resolved_paths_and_filesystem(scheme: Partitioning):
     assert scheme.base_dir is not None
     assert scheme.normalized_base_dir is not None
@@ -491,18 +500,7 @@ def test_path_partition_encoder_errors():
             path_partition_encoder(["1", "2", "3"])
 
 
-@pytest.mark.parametrize(
-    "fs,base_dir",
-    [
-        (None, None),
-        (lazy_fixture("local_fs"), lazy_fixture("local_path")),
-        (lazy_fixture("s3_fs"), lazy_fixture("s3_path")),
-        (
-            lazy_fixture("s3_fs_with_special_chars"),
-            lazy_fixture("s3_path_with_special_chars"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("fs,base_dir", _FS_AND_BASE_DIR_CASES)
 def test_path_partition_encoder_hive(fs, base_dir):
     field_names = ["foo", "bar"]
     path_partition_encoder = PathPartitionEncoder.of(
@@ -526,18 +524,7 @@ def test_path_partition_encoder_hive(fs, base_dir):
         assert file_info.type == FileType.Directory
 
 
-@pytest.mark.parametrize(
-    "fs,base_dir",
-    [
-        (None, None),
-        (lazy_fixture("local_fs"), lazy_fixture("local_path")),
-        (lazy_fixture("s3_fs"), lazy_fixture("s3_path")),
-        (
-            lazy_fixture("s3_fs_with_special_chars"),
-            lazy_fixture("s3_path_with_special_chars"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("fs,base_dir", _FS_AND_BASE_DIR_CASES)
 def test_path_partition_encoder_directory(fs, base_dir):
     path_partition_encoder = PathPartitionEncoder.of(
         style=PartitionStyle.DIRECTORY,
@@ -620,18 +607,7 @@ def test_path_partition_parser_errors():
         path_partition_parser("1/2/")
 
 
-@pytest.mark.parametrize(
-    "fs,base_dir",
-    [
-        (None, None),
-        (lazy_fixture("local_fs"), lazy_fixture("local_path")),
-        (lazy_fixture("s3_fs"), lazy_fixture("s3_path")),
-        (
-            lazy_fixture("s3_fs_with_special_chars"),
-            lazy_fixture("s3_path_with_special_chars"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("fs,base_dir", _FS_AND_BASE_DIR_CASES)
 def test_path_partition_parser_hive(fs, base_dir):
     partition_parser = PathPartitionParser.of(base_dir=base_dir, filesystem=fs)
     _verify_resolved_paths_and_filesystem(partition_parser.scheme)
@@ -766,7 +742,7 @@ def test_read_hive_null_fallback(
 
     write = {"parquet": pyarrow.parquet.write_table, "orc": pyarrow.orc.write_table}
     read = {"parquet": ray.data.read_parquet, "orc": ray.data.read_orc}
-    for dir_value in ["1", HIVE_DEFAULT_PARTITION]:
+    for dir_value in ["1", "2", HIVE_DEFAULT_PARTITION]:
         (tmp_path / f"grp={dir_value}").mkdir()
         write[file_format](
             pa.table({"id": [1]}),
@@ -780,10 +756,13 @@ def test_read_hive_null_fallback(
 
     ds = read[file_format](str(tmp_path), partitioning=partitioning)
 
-    assert {row["grp"] for row in ds.take_all()} == {None, value}
-    # The filter is applied by pruning the partition paths.
-    filtered = ds.filter(expr=col("grp") == value).take_all()
-    assert [row["grp"] for row in filtered] == [value]
+    # One execution checks both that the null partition reads as ``None`` and
+    # that the predicate prunes ``grp=2``. ``col("grp") == value`` is null for
+    # the null partition, so only ``is_null()`` keeps it.
+    filtered = ds.filter(expr=(col("grp") == value) | col("grp").is_null())
+    assert sorted(
+        (row["grp"] for row in filtered.take_all()), key=lambda v: v is None
+    ) == [value, None]
 
 
 @pytest.mark.parametrize("file_format", ["csv", "parquet"])
@@ -929,18 +908,7 @@ def test_read_json_pandas_null_partition_column_in_data(
     assert ds.take_all() == [{"grp": None, "number": 0}]
 
 
-@pytest.mark.parametrize(
-    "fs,base_dir",
-    [
-        (None, None),
-        (lazy_fixture("local_fs"), lazy_fixture("local_path")),
-        (lazy_fixture("s3_fs"), lazy_fixture("s3_path")),
-        (
-            lazy_fixture("s3_fs_with_special_chars"),
-            lazy_fixture("s3_path_with_special_chars"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("fs,base_dir", _FS_AND_BASE_DIR_CASES)
 def test_path_partition_parser_dir(fs, base_dir):
     partition_parser = PathPartitionParser.of(
         PartitionStyle.DIRECTORY,
@@ -998,18 +966,7 @@ def test_path_partition_parser_dir(fs, base_dir):
     assert partition_parser(partitioned_path) == {"year": "1970", "country": "fr"}
 
 
-@pytest.mark.parametrize(
-    "fs,base_dir",
-    [
-        (None, None),
-        (lazy_fixture("local_fs"), lazy_fixture("local_path")),
-        (lazy_fixture("s3_fs"), lazy_fixture("s3_path")),
-        (
-            lazy_fixture("s3_fs_with_special_chars"),
-            lazy_fixture("s3_path_with_special_chars"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("fs,base_dir", _FS_AND_BASE_DIR_CASES)
 def test_path_partition_filter_hive(fs, base_dir):
     pass_through = PathPartitionFilter.of(None, base_dir=base_dir, filesystem=fs)
     _verify_resolved_paths_and_filesystem(pass_through.parser.scheme)
@@ -1072,18 +1029,7 @@ def test_path_partition_filter_hive(fs, base_dir):
     assert paths == test_paths
 
 
-@pytest.mark.parametrize(
-    "fs,base_dir",
-    [
-        (None, None),
-        (lazy_fixture("local_fs"), lazy_fixture("local_path")),
-        (lazy_fixture("s3_fs"), lazy_fixture("s3_path")),
-        (
-            lazy_fixture("s3_fs_with_special_chars"),
-            lazy_fixture("s3_path_with_special_chars"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("fs,base_dir", _FS_AND_BASE_DIR_CASES)
 def test_path_partition_filter_directory(fs, base_dir):
     pass_through = PathPartitionFilter.of(
         None,

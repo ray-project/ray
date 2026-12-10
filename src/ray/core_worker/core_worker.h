@@ -1852,9 +1852,20 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       const std::string &key_id,
       const NodeID &subscriber_id);
 
+  /**
+   * Record that a raylet spilled a copy of an object this worker owns.
+   *
+   * \param[in] object_id The spilled object.
+   * \param[in] spilled_url The URL of the spilled copy.
+   * \param[in] spilled_node_id The node that holds the spilled copy, or Nil when
+   * it was spilled to external storage.
+   * \param[in] reporter_node_id The node whose raylet reported the spill.
+   * \param[in] generator_id The generator that returned the object, if any.
+   */
   void AddSpilledObjectLocationOwner(const ObjectID &object_id,
                                      const std::string &spilled_url,
                                      const NodeID &spilled_node_id,
+                                     const NodeID &reporter_node_id,
                                      const std::optional<ObjectID> &generator_id);
 
   void AddObjectLocationOwner(const ObjectID &object_id, const NodeID &node_id);
