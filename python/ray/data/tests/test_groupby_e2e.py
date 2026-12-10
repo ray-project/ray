@@ -318,12 +318,14 @@ def test_groupby_int_and_float_keys_across_blocks(
     )
 
     result = ds.groupby("k").sum("v").take_all()
+    group_sizes = ds.groupby("k").map_groups(lambda g: {"n": [len(g["k"])]})
 
     assert sorted((row["k"], row["sum(v)"]) for row in result) == [
         (1, 11),
         (2, 22),
         (3, 33),
     ]
+    assert sorted(group_sizes.to_pandas()["n"]) == [2, 2, 2]
 
 
 @pytest.mark.parametrize("ds_format", ["pyarrow", "numpy", "pandas"])
