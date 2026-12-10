@@ -184,5 +184,19 @@ def test_iter_torch_batches_device_with_non_tensor_collate_output(
     assert sorted(t for batch in batches for t in batch) == list(range(8))
 
 
+def test_iter_torch_batches_auto_device_fallback_without_ray_train(
+    ray_start_regular_shared, monkeypatch
+):
+    """Test that device='auto' falls back to CPU when ray.train is unavailable."""
+    for mod in ("ray.train", "ray.train.torch", "ray.train.utils"):
+        monkeypatch.setitem(sys.modules, mod, None)
+
+    ds = ray.data.range(4)
+    batches = list(ds.iterator().iter_torch_batches(device="auto", batch_size=4))
+    assert len(batches) == 1
+    assert batches[0]["id"].device.type == "cpu"
+    assert batches[0]["id"].tolist() == list(range(4))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

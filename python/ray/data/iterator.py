@@ -603,9 +603,6 @@ class DataIterator(abc.ABC):
         """
         import torch
 
-        from ray.train.torch import get_device
-        from ray.train.utils import _in_ray_train_worker
-
         if collate_fn is not None and dtypes is not None:
             raise ValueError(
                 "collate_fn cannot be used with dtypes. You should manually "
@@ -615,8 +612,14 @@ class DataIterator(abc.ABC):
 
         if device == "auto":
             # Use the appropriate device for Ray Train, or falls back to CPU if
-            # Ray Train is not being used.
-            device = get_device() if _in_ray_train_worker() else "cpu"
+            # Ray Train is not being used (or is unavailable without pydantic).
+            try:
+                from ray.train.torch import get_device
+                from ray.train.utils import _in_ray_train_worker
+
+                device = get_device() if _in_ray_train_worker() else "cpu"
+            except ImportError:
+                device = "cpu"
         device = torch.device(device)
         if torch.cuda.is_available() and device.type == "cuda" and device.index is None:
             # "cuda" without an index is thread-relative: it resolves to the
