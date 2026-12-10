@@ -1,5 +1,7 @@
 import copy
 import logging
+import os
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
@@ -16,6 +18,9 @@ from ray.autoscaler._private.constants import (
     DEFAULT_UPSCALING_SPEED,
     DISABLE_LAUNCH_CONFIG_CHECK_KEY,
     DISABLE_NODE_UPDATERS_KEY,
+    FOREGROUND_NODE_LAUNCH_KEY,
+    PENDING_NODE_IDLE_TERMINATION_GATED_KEY,
+    RAY_AUTOSCALER_PENDING_NODE_IDLE_TIMEOUT_S,
 )
 from ray.autoscaler._private.kuberay.autoscaling_config import AutoscalingConfigProducer
 from ray.autoscaler._private.monitor import BASE_READONLY_CONFIG
@@ -93,7 +98,9 @@ class InstanceReconcileConfig:
     ray_install_status_timeout_s: int = env_integer(
         "RAY_AUTOSCALER_RECONCILE_RAY_INSTALL_STATUS_TIMEOUT_S", 30 * 60
     )
-    # The timeout for waiting for a TERMINATING instance to be TERMINATED.
+    # The timeout for waiting for a TERMINATING instance to be TERMINATED, and
+    # for holding a solicited RAY_STOPPED worker in a multi-worker replica while
+    # siblings still run or drain Ray.
     terminating_status_timeout_s: int = env_integer(
         "RAY_AUTOSCALER_RECONCILE_TERMINATING_STATUS_TIMEOUT_S", 300
     )
@@ -111,12 +118,40 @@ class InstanceReconcileConfig:
     max_num_retry_request_to_allocate: int = env_integer(
         "RAY_AUTOSCALER_RECONCILE_MAX_NUM_RETRY_REQUEST_TO_ALLOCATE", 3
     )
+    # How long to retain a TERMINATED instance record before garbage collecting
+    # it from the instance storage. TERMINATED is a terminal state and nothing
+    # else removes these records, so without GC the storage—and the per-cycle
+    # reconcile cost and serialized AutoscalingState that scan it—grow without
+    # bound on instance-churning clusters. The default retains a full day of
+    # terminations so the status_history of recently reclaimed nodes stays
+    # inspectable for post-incident triage (e.g. overnight scaling issues),
+    # while bounding steady-state memory to roughly one day of churn.
+    terminated_instance_gc_retention_s: int = env_integer(
+        "RAY_AUTOSCALER_RECONCILE_TERMINATED_INSTANCE_GC_RETENTION_S", 24 * 60 * 60
+    )
+
+
+@dataclass(frozen=True)
+class WorkerReplicaConfig:
+    """Metadata for node types provisioned and terminated as multi-worker replicas."""
+
+    # Number of Ray worker nodes launched and terminated atomically per replica.
+    workers_per_replica: int = 1
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.workers_per_replica, int)
+            or isinstance(self.workers_per_replica, bool)
+            or self.workers_per_replica < 1
+        ):
+            raise ValueError(
+                f"workers_per_replica must be an int >= 1, got {self.workers_per_replica!r}"
+            )
 
 
 @dataclass
 class NodeTypeConfig:
-    """
-    NodeTypeConfig is the helper class to provide node type specific configs.
+    """NodeTypeConfig is the helper class to provide node type specific configs.
     This maps to subset of the `available_node_types` field in the
     autoscaling config.
     """
@@ -139,15 +174,32 @@ class NodeTypeConfig:
     # config, and the node's config in the `AutoscalingConfig` for the node
     # type when launching the node. It's used to detect config changes.
     launch_config_hash: str = ""
+    # Optional multi-worker replica metadata for atomic replica scaling.
+    replica_config: Optional[WorkerReplicaConfig] = None
 
     def __post_init__(self):
         assert self.min_worker_nodes <= self.max_worker_nodes
         assert self.min_worker_nodes >= 0
+        if self.workers_per_replica > 1:
+            size = self.workers_per_replica
+            if self.min_worker_nodes % size != 0 or self.max_worker_nodes % size != 0:
+                raise ValueError(
+                    f"min_worker_nodes ({self.min_worker_nodes}) and max_worker_nodes "
+                    f"({self.max_worker_nodes}) for node type {self.name!r} must be "
+                    f"multiples of workers_per_replica ({size})."
+                )
+
+    @property
+    def workers_per_replica(self) -> int:
+        return (
+            self.replica_config.workers_per_replica
+            if self.replica_config is not None
+            else 1
+        )
 
 
 class AutoscalingConfig:
-    """
-    AutoscalingConfig is the helper class to provide autoscaling
+    """AutoscalingConfig is the helper class to provide autoscaling
     related configs.
 
     # TODO(rickyx):
@@ -202,16 +254,16 @@ class AutoscalingConfig:
         )
 
     def get_docker_config(self, ray_node_type: NodeType) -> Dict[str, Any]:
-        """
-        Return the docker config for the specified node type.
-            If it's a head node, the image will be chosen in the following order:
-                1. Node specific docker image.
-                2. The 'docker' config's 'head_image' field.
-                3. The 'docker' config's 'image' field.
-            If it's a worker node, the image will be chosen in the following order:
-                1. Node specific docker image.
-                2. The 'docker' config's 'worker_image' field.
-                3. The 'docker' config's 'image' field.
+        """Return the docker config for the specified node type.
+
+        If it's a head node, the image will be chosen in the following order:
+            1. The 'docker' config's 'head_image' field.
+            2. The 'docker' config's 'image' field.
+
+        If it's a worker node, the image will be chosen in the following order:
+            1. The node type's 'docker.worker_image' field.
+            2. The 'docker' config's 'worker_image' field.
+            3. The 'docker' config's 'image' field.
         """
         # TODO(rickyx): It's unfortunate we have multiple fields in ray-schema.json
         #  that can specify docker images. We should consolidate them.
@@ -254,8 +306,7 @@ class AutoscalingConfig:
         return self._configs.get("head_start_ray_commands", [])
 
     def get_worker_setup_commands(self, ray_node_type: NodeType) -> List[str]:
-        """
-        Return the worker setup commands for the specified node type.
+        """Return the worker setup commands for the specified node type.
 
         If the node type specific worker setup commands are not specified,
         return the global worker setup commands.
@@ -273,8 +324,7 @@ class AutoscalingConfig:
         return worker_setup_command
 
     def get_initialization_commands(self, ray_node_type: NodeType) -> List[str]:
-        """
-        Return the initialization commands for the specified node type.
+        """Return the initialization commands for the specified node type.
 
         If the node type specific initialization commands are not specified,
         return the global initialization commands.
@@ -327,8 +377,7 @@ class AutoscalingConfig:
             raise ValueError(f"Unknown provider {provider}")
 
     def get_node_type_configs(self) -> Dict[NodeType, NodeTypeConfig]:
-        """
-        Returns the node type configs from the `available_node_types` field.
+        """Returns the node type configs from the `available_node_types` field.
 
         Returns:
             Dict[NodeType, NodeTypeConfig]: The node type configs.
@@ -338,6 +387,7 @@ class AutoscalingConfig:
             return None
         node_type_configs = {}
         auth_config = self._configs.get("auth", {})
+        disable_launch_config_check = self.disable_launch_config_check()
         head_node_type = self.get_head_node_type()
         assert head_node_type
         for node_type, node_config in available_node_types.items():
@@ -348,6 +398,35 @@ class AutoscalingConfig:
             if head_node_type == node_type:
                 max_workers_nodes += 1
 
+            raw_replica = node_config.get("replica_config")
+            replica_config = None
+            if raw_replica is not None:
+                if not isinstance(raw_replica, dict):
+                    raise ValueError(
+                        f"replica_config for node type {node_type!r} must be a dict, "
+                        f"got {raw_replica!r}"
+                    )
+                unknown_keys = set(raw_replica) - {"workers_per_replica"}
+                if unknown_keys:
+                    raise ValueError(
+                        f"Unknown replica_config fields for node type {node_type!r}: "
+                        f"{sorted(unknown_keys)}"
+                    )
+                replica_config = WorkerReplicaConfig(
+                    workers_per_replica=raw_replica.get("workers_per_replica", 1),
+                )
+            if replica_config is not None and replica_config.workers_per_replica > 1:
+                if head_node_type == node_type:
+                    raise ValueError(
+                        f"Head node type {node_type} cannot set "
+                        f"workers_per_replica={replica_config.workers_per_replica} > 1."
+                    )
+                if not disable_launch_config_check:
+                    raise ValueError(
+                        f"Node type {node_type} has workers_per_replica="
+                        f"{replica_config.workers_per_replica} > 1, which requires "
+                        f"provider.{DISABLE_LAUNCH_CONFIG_CHECK_KEY} to be True."
+                    )
             node_type_configs[node_type] = NodeTypeConfig(
                 name=node_type,
                 min_worker_nodes=node_config.get("min_workers", 0),
@@ -357,12 +436,12 @@ class AutoscalingConfig:
                 resources=node_config.get("resources", {}),
                 labels=node_config.get("labels", {}),
                 launch_config_hash=launch_config_hash,
+                replica_config=replica_config,
             )
         return node_type_configs
 
     def get_head_node_type(self) -> NodeType:
-        """
-        Returns the head node type.
+        """Returns the head node type.
 
         If there is only one node type, return the only node type as the head
         node type.
@@ -390,6 +469,13 @@ class AutoscalingConfig:
         return self.get_config("upscaling_speed", DEFAULT_UPSCALING_SPEED)
 
     def get_max_concurrent_launches(self) -> int:
+        if "AUTOSCALER_MAX_CONCURRENT_LAUNCHES" in os.environ:
+            return env_integer(
+                "AUTOSCALER_MAX_CONCURRENT_LAUNCHES",
+                AUTOSCALER_MAX_CONCURRENT_LAUNCHES,
+            )
+        if self.get_provider_config().get(FOREGROUND_NODE_LAUNCH_KEY, False):
+            return sys.maxsize
         return AUTOSCALER_MAX_CONCURRENT_LAUNCHES
 
     def disable_node_updaters(self) -> bool:
@@ -397,11 +483,18 @@ class AutoscalingConfig:
         return provider_config.get(DISABLE_NODE_UPDATERS_KEY, False)
 
     def get_idle_timeout_s(self) -> Optional[float]:
-        """
-        Returns the idle timeout in seconds if present in config, otherwise None.
-        """
+        """Returns the idle timeout in seconds if present in config, otherwise None."""
         idle_timeout_s = self.get_config("idle_timeout_minutes", None)
         return idle_timeout_s * 60 if idle_timeout_s is not None else None
+
+    def get_pending_idle_timeout_s(self) -> Optional[float]:
+        """Returns the idle timeout in seconds for the pending nodes not needed by any
+        resource demands, or None if they should never be terminated for it.
+        """
+        if self.get_provider_config().get(PENDING_NODE_IDLE_TERMINATION_GATED_KEY):
+            return None
+        timeout_s = RAY_AUTOSCALER_PENDING_NODE_IDLE_TIMEOUT_S
+        return float(timeout_s) if timeout_s >= 0 else None
 
     def disable_launch_config_check(self) -> bool:
         provider_config = self.get_provider_config()
@@ -473,11 +566,6 @@ class FileConfigReader(IConfigReader):
             return AutoscalingConfig(config, skip_content_hash=self._skip_content_hash)
 
     def get_cached_autoscaling_config(self) -> AutoscalingConfig:
-        """
-        Returns:
-            AutoscalingConfig: The autoscaling config.
-        """
-
         return self._cached_config
 
     def refresh_cached_autoscaling_config(self):
@@ -495,15 +583,10 @@ class KubeRayConfigReader(IConfigReader):
         return AutoscalingConfig(self._config_producer())
 
     def get_cached_autoscaling_config(self) -> AutoscalingConfig:
-        """
-        Returns:
-            AutoscalingConfig: The autoscaling config.
-        """
         return self._cached_config
 
     def refresh_cached_autoscaling_config(self):
-        """
-        Reads the configs from the K8s RayCluster CR.
+        """Reads the configs from the K8s RayCluster CR.
 
         This reads from the K8s API server every time to pick up changes.
         """

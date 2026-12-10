@@ -3,7 +3,7 @@
 # (release/train_tests/benchmark, deepspeed adapter).
 #
 # Layered onto the gpu-cu130 BYOD image (anyscale/ray + CUDA 13), with torch
-# pinned by the gpu_cu130_py3.10.lock python_depset. Do NOT reinstall torch
+# pinned by the gpu_cu130_py3.11.lock python_depset. Do NOT reinstall torch
 # here: DeepSpeed JIT-compiles its ops at runtime against the image's CUDA
 # toolkit and the depset's torch build, and a mismatched torch wheel breaks
 # that.

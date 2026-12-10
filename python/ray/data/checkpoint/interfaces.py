@@ -90,8 +90,10 @@ class CheckpointConfig:
         generated_id_column: Name of a row ID column that Ray Data generates for
             each row from where the row lives in its Parquet file (file, row
             group, position). Use it instead of ``id_column`` when the input
-            has no unique ID column. Only Parquet reads on the V2 datasource
-            path are supported. Exactly one of ``id_column`` and
+            has no unique ID column. Only Parquet and Delta Lake reads on the
+            V2 datasource path are supported; for a Delta table, pass
+            ``version=`` to ``read_delta`` so a resumed job reads the same
+            table version. Exactly one of ``id_column`` and
             ``generated_id_column`` must be set.
         delete_checkpoint_on_success: If true, automatically delete checkpoint
             data when the dataset execution succeeds. Only supported for
@@ -284,7 +286,8 @@ class DatasetCheckpointConfig:
             during all operators.
         generate_id_column: Whether to generate the `id_column` for each row.
             Use this when you don't have a pre-existing `id_column` in the input
-            dataset. Not supported yet.
+            dataset. The generated column is removed from the yielded batches.
+            Only Parquet reads on the V2 datasource path are supported.
         checkpoint_path: Path to store the checkpoint data. It can be a path to a cloud
             object storage (e.g. `s3://bucket/path`) or a file system path.
             If the latter, the path must be a network-mounted file system (e.g.
@@ -315,14 +318,6 @@ class DatasetCheckpointConfig:
             raise InvalidCheckpointingConfig(
                 "Checkpoint ID column must be a non-empty string, "
                 f"but got {self.id_column}"
-            )
-
-        # TODO: Support auto-generated row IDs once `CheckpointConfig`
-        # supports `generated_id_column`.
-        if self.generate_id_column:
-            raise NotImplementedError(
-                "`generate_id_column=True` is not supported yet. "
-                "Use a pre-existing `id_column` with unique values per row instead."
             )
 
 
