@@ -156,6 +156,11 @@ def classify_edge_direction(
     or the producer is held back by its own budget while the consumer has
     room, more than the producer is blocked.
     """
+    # NOTE: `producer_obp_consumer_idle`` already includes the value of `consumer_starved in
+    # the evaluation of the arrow. The additional `producer_obp_consumer_idle` actually
+    # serves to be a tiebreak mechanism during a silent bottleneck (when the producer is blocked
+    # and the consumer is starved), because otherwise the |diff| <= margin, and no bottleneck
+    # would be determined.
     diff = producer_obp_consumer_full - (consumer_starved + producer_obp_consumer_idle)
     if diff > margin:
         return Arrow.DOWNSTREAM
