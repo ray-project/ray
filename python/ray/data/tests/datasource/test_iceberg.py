@@ -157,7 +157,7 @@ def both_iceberg_readers(request, restore_data_context):
     must hold for each, which is the parity bar.
     """
     reader_v2, one_file_per_call = request.param
-    restore_data_context._use_iceberg_datasource_v2 = reader_v2
+    restore_data_context.use_datasource_v2 = reader_v2
     restore_data_context.iceberg_config.read_file_tasks_sequentially = one_file_per_call
     return reader_v2
 
@@ -509,9 +509,13 @@ def test_default_size_estimate_uses_full_parquet_file_size():
     )
 
 
-def test_projection_pushdown_updates_planner_size_estimate(monkeypatch):
+def test_projection_pushdown_updates_planner_size_estimate(
+    monkeypatch, restore_data_context
+):
+    """The legacy reader's size estimate follows the projected columns."""
     from ray._private import auto_init_hook
 
+    restore_data_context.use_datasource_v2 = False
     monkeypatch.setattr(auto_init_hook, "enable_auto_connect", False)
     monkeypatch.setattr(ray.util, "get_current_placement_group", lambda: None)
     projected_ds = read_iceberg(
@@ -3825,7 +3829,7 @@ class TestIcebergDatasourceV2:
         The fake server sends no residual, which PyIceberg reads as
         ``AlwaysTrue``.
         """
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         path = fake_rest_catalog.planned_path.removeprefix("file://")
         values = sorted(
             pq.ParquetFile(path).read(columns=["col_a"])["col_a"].to_pylist()
@@ -4009,7 +4013,7 @@ class TestIcebergDatasourceV2:
 
         V1 reports this order in the schema but returns rows in table order.
         """
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -4034,7 +4038,7 @@ class TestIcebergDatasourceV2:
         """
         from ray.data._internal.datasource_v2.common import listing_utils
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def explode(*args, **kwargs):
             raise AssertionError("plan time sampled a file")
@@ -4086,7 +4090,7 @@ class TestIcebergDatasourceV2:
         _append_files(table, [{"col_a": 3, "col_c": 2}])
         for task in table.scan().plan_files():
             os.remove(task.file.file_path.removeprefix("file://"))
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -4116,7 +4120,7 @@ class TestIcebergDatasourceV2:
             scan_tasks_from_manifest,
         )
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
@@ -4141,7 +4145,7 @@ class TestIcebergDatasourceV2:
 
     def test_count_under_a_limit(self, restore_data_context):
         """A limit caps the rows taken from ``record_count`` too."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
@@ -4174,7 +4178,7 @@ class TestIcebergDatasourceV2:
                 {"col_a": 3, "col_b": "c", "col_c": 4},
             ],
         )
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read():
             return read_iceberg(
@@ -4205,7 +4209,7 @@ class TestIcebergDatasourceV2:
         _append_files(table, [{"col_a": 1, "col_c": 1}, {"col_a": 2, "col_c": 1}])
         _append_files(table, [{"col_a": 5, "col_c": 2}, {"col_a": 6, "col_c": 2}])
         _append_files(table, [{"col_a": None, "col_c": 3}, {"col_a": 7, "col_c": 3}])
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = col("col_a") >= 2
 
         matched_partitions = []
@@ -4322,7 +4326,7 @@ class TestIcebergDatasourceV2:
                     {"col_a": value + 1, "col_c": value},
                 ],
             )
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         listed = [
             task
@@ -4386,7 +4390,7 @@ class TestIcebergDatasourceV2:
         with table.transaction() as tx:
             with tx.update_snapshot().fast_append() as append:
                 append.append_data_file(data_file)
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read(row_filter):
             return read_iceberg(
@@ -4637,19 +4641,15 @@ class TestIcebergDatasourceV2:
         "change",
         [
             lambda update: update.rename_column("col_b", "col_s"),
-            lambda update: update.add_column("col_d", pyi_types.StringType()),
-            lambda update: update.update_column(
-                "col_a", field_type=pyi_types.LongType()
-            ),
             lambda update: update.delete_column("col_b").add_column(
                 "col_b", pyi_types.StringType()
             ),
         ],
-        ids=["rename", "add_column", "promote", "drop_and_add_same_name"],
+        ids=["rename", "drop_and_add_same_name"],
     )
     def test_parquet_route_is_off_after_a_schema_change(self, clean_table, change):
-        """A read of a column whose name, ID or type ever changed stays on
-        ``ArrowScan``.
+        """A read of a column that was renamed, or whose name another column
+        had, stays on ``ArrowScan``.
 
         Re-adding a dropped column under the same name gives it a new field ID,
         so only the ID check catches the old file: by name it would return the
@@ -4662,13 +4662,68 @@ class TestIcebergDatasourceV2:
         table = self._load_table()
         _append_files(table, [{"col_a": 2, "col_c": 2}])
 
-        # No filter: PyIceberg 0.11.1 fails to plan one on a promoted column.
         manifests, routed, _ = self._list_and_read(None)
         _, arrow_scan_only, _ = self._list_and_read(None, parquet_route=False)
 
         assert self._routed_rows(manifests) == []
         assert rows_same(routed.to_pandas(), arrow_scan_only.to_pandas())
         assert sorted(routed["col_a"].to_pylist()) == [1, 2]
+
+    @pytest.mark.parametrize(
+        "change,new_row,predicate,expected",
+        [
+            (
+                lambda update: update.add_column("col_d", pyi_types.StringType()),
+                {"col_a": 2, "col_c": 2, "col_d": "x"},
+                None,
+                [1, 2],
+            ),
+            (
+                lambda update: update.add_column("col_d", pyi_types.StringType()),
+                {"col_a": 2, "col_c": 2, "col_d": "x"},
+                col("col_d") == "x",
+                [2],
+            ),
+            (
+                lambda update: update.update_column(
+                    "col_a", field_type=pyi_types.LongType()
+                ),
+                {"col_a": 2, "col_c": 2},
+                None,
+                [1, 2],
+            ),
+            (
+                lambda update: update.update_column(
+                    "col_a", field_type=pyi_types.LongType()
+                ),
+                {"col_a": 2, "col_c": 2},
+                col("col_c") == 1,
+                [1],
+            ),
+        ],
+        ids=["add_column", "add_column_filtered", "promote", "promote_filtered"],
+    )
+    def test_parquet_route_reads_added_and_widened_columns(
+        self, clean_table, change, new_row, predicate, expected
+    ):
+        """Files written before a column was added or widened take the route
+        and read as ``ArrowScan`` reads them: nulls, and widened values."""
+        _, table = clean_table
+        _append_files(table, [{"col_a": 1, "col_b": "a", "col_c": 1}])
+        with table.update_schema() as update:
+            change(update)
+        _append_files(self._load_table(), [new_row])
+
+        manifests, routed, counted = self._list_and_read(predicate)
+        _, arrow_scan_only, _ = self._list_and_read(predicate, parquet_route=False)
+
+        assert len(self._routed_rows(manifests)) == sum(
+            len(manifest) for manifest in manifests
+        )
+        assert routed.schema == arrow_scan_only.schema
+        assert rows_same(routed.to_pandas(), arrow_scan_only.to_pandas())
+        assert sorted(routed["col_a"].to_pylist()) == expected
+        assert counted == len(expected)
 
     @pytest.mark.parametrize(
         "predicate,expected",
@@ -4775,6 +4830,54 @@ class TestIcebergDatasourceV2:
         ]
         assert not any(chunk.fully_matched for chunk in chunks)
 
+    def test_parquet_route_reads_nested_columns_until_their_type_changes(
+        self, clean_table
+    ):
+        """A struct or list column takes the route and reads as ``ArrowScan``
+        reads it. Once the struct gains a field, old files need ``ArrowScan``."""
+        _, table = clean_table
+        with table.update_schema() as update:
+            update.add_column(
+                "col_s",
+                pyi_types.StructType(
+                    pyi_types.NestedField(
+                        100, "x", pyi_types.LongType(), required=False
+                    )
+                ),
+            )
+            update.add_column(
+                "col_l",
+                pyi_types.ListType(101, pyi_types.LongType(), element_required=False),
+            )
+        rows = [
+            {
+                "col_a": 1,
+                "col_b": "a",
+                "col_c": 1,
+                "col_s": {"x": 1},
+                "col_l": [1, None],
+            },
+            {"col_a": 2, "col_b": "b", "col_c": 1, "col_s": None, "col_l": []},
+            {"col_a": 3, "col_b": "c", "col_c": 1, "col_s": {"x": None}, "col_l": None},
+        ]
+        _append_files(self._load_table(), rows)
+
+        def routed_rows():
+            manifests, routed, _ = self._list_and_read(None)
+            _, arrow_scan_only, _ = self._list_and_read(None, parquet_route=False)
+            assert routed.schema == arrow_scan_only.schema
+            assert (
+                routed.sort_by("col_a").to_pylist()
+                == arrow_scan_only.sort_by("col_a").to_pylist()
+            )
+            assert routed.num_rows == len(rows)
+            return self._routed_rows(manifests)
+
+        assert len(routed_rows()) == 1
+        with self._load_table().update_schema() as update:
+            update.add_column(("col_s", "y"), pyi_types.LongType())
+        assert routed_rows() == []
+
     def test_parquet_route_is_off_under_a_row_filter(self):
         """``read_iceberg``'s ``row_filter`` has no Ray form, so it keeps every
         file on ``ArrowScan``."""
@@ -4814,7 +4917,7 @@ class TestIcebergDatasourceV2:
         statistics and PyIceberg's one-value ``NotIn`` would each drop it.
         """
         identifier, full_table = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         restore_data_context.iceberg_config.read_file_tasks_sequentially = (
             one_file_per_call
         )
@@ -4858,7 +4961,7 @@ class TestIcebergDatasourceV2:
         or on its column changes none of this.
         """
         identifier, full_table = widened_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
         ).filter(expr=predicate)
@@ -4873,7 +4976,7 @@ class TestIcebergDatasourceV2:
     ):
         """A column read only for the after-read filter isn't returned."""
         identifier, full_table = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = ~(col("f") < 1.0)
         ds = (
             read_iceberg(
@@ -4892,7 +4995,7 @@ class TestIcebergDatasourceV2:
     ):
         """The limit counts rows after the after-read filter, not before."""
         identifier, _ = nan_null_iceberg_table
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = (
             read_iceberg(
                 table_identifier=identifier, catalog_kwargs=_CATALOG_KWARGS.copy()
@@ -4907,7 +5010,7 @@ class TestIcebergDatasourceV2:
 
     def test_filter_that_does_not_bind_stays_above_the_read(self, restore_data_context):
         """``col_a >= 1.5`` on an ``int`` column fails Iceberg's bind, so Ray keeps it."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         predicate = (col("col_c") >= 3) & (col("col_a") >= 1.5)
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
@@ -4926,7 +5029,7 @@ class TestIcebergDatasourceV2:
 
     def test_count_is_answered_from_the_snapshot_summary(self, restore_data_context):
         """``count()`` reads the snapshot's ``total-records`` and runs no task."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         table = self._load_table()
         expected = len(table.scan().to_arrow())
         assert table.current_snapshot().summary[TOTAL_RECORDS] == str(expected)
@@ -4951,7 +5054,7 @@ class TestIcebergDatasourceV2:
         self, restore_data_context, make_dataset
     ):
         """The summary counts the whole snapshot, so a filter declines it."""
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
 
         def read(**kwargs):
             return read_iceberg(
@@ -4974,7 +5077,7 @@ class TestIcebergDatasourceV2:
         """A scanner holding a limit doesn't report the snapshot's count."""
         from ray.data._internal.logical.operators.read_operator import ReadFiles
 
-        restore_data_context._use_iceberg_datasource_v2 = True
+        restore_data_context.use_datasource_v2 = True
         ds = read_iceberg(
             table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
             catalog_kwargs=_CATALOG_KWARGS.copy(),
