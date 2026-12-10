@@ -1310,8 +1310,23 @@
       num_nodes: 7
     script: python constraint_pg_scheduling.py
 
-# 300 GB image classification parquet data up to 10 GPUs
-# 10 g4dn.12xlarge.
+# Dataset-size-dependent knobs for the two image classification tests below
+# (update together when resizing the dataset):
+# - `--data-directory` in both entries and in
+#   `air_benchmark_gpu_batch_inference_parquet_smoke_test` (release/BUILD.bazel).
+# - The generator's `--num-files` / `--rows-per-file` defaults
+#   (nightly_tests/dataset/generate_image_classification_parquet.py).
+# - The smoke-test file name (`part-00000.parquet`) in gpu_batch_inference.py
+#   and image_classification_from_parquet/main.py.
+# - `run.timeout` in both entries.
+# - Node count in fixed_size_gpu_compute.yaml (1 GPU per node), and
+#   `ActorPoolStrategy(max_size=10)` in gpu_batch_inference.py, which matches it.
+# - `INFERENCE_BATCH_SIZE` (900) in both scripts: total rows / batch size caps
+#   how many GPUs get work.
+# - Performance baselines reset whenever the dataset size changes.
+
+# ~335 MB (1,700 images) of image classification parquet data on up to
+# 10 GPUs: 10 g4dn.2xlarge.
 - name: "image_classification_fixed_size"
   python: "3.11"
   group: data-batch-inference
@@ -1320,27 +1335,16 @@
     anyscale_sdk_2026: true
     byod:
       type: torch-cu128
-      # NOTE: Image classification have to pin Pyarrow to 19.0 due to dataset using
-      #       previous tensor extension type inheriting from ``pyarrow.PyExtensionType``
-      #       that is removed in Pyarrow 21.0
-      python_depset: torch_cu128_image_classification_pyarrow19_py3.11.lock
-      runtime_env:
-        # The dataset uses the legacy pickled tensor type. byod.Dockerfile sets
-        # this for the old base images, but ray-torch images don't go through it.
-        RAY_DATA_AUTOLOAD_PYEXTENSIONTYPE: "1"
-        # The pinned pyarrow 19.0 is below Ray Data's supported minimum; skip
-        # the import-time floor check for this intentionally-old environment.
-        RAY_DISABLE_PYARROW_VERSION_CHECK: "1"
     cluster_compute: fixed_size_gpu_compute.yaml
 
   run:
     timeout: 1800
     script: >
       python gpu_batch_inference.py
-      --data-directory 300G-image-data-synthetic-raw-parquet --data-format parquet
+      --data-directory 1G-image-data-synthetic-raw-parquet-v2 --data-format parquet
 
-# 300 GB image classification parquet data up to 10 GPUs
-# 10 g4dn.12xlarge.
+# ~335 MB (1,700 images) of image classification parquet data on up to
+# 10 GPUs: 10 g4dn.2xlarge.
 # NOTE: This is almost identical to the `image_classification` test except it removes
 # non-default configurations and writes to cloud storage. After some period of time,
 # we should remove the legacy `image_classification` test and only keep this one.
@@ -1352,24 +1356,13 @@
     anyscale_sdk_2026: true
     byod:
       type: torch-cu128
-      # NOTE: Image classification have to pin Pyarrow to 19.0 due to dataset using
-      #       previous tensor extension type inheriting from ``pyarrow.PyExtensionType``
-      #       that is removed in Pyarrow 21.0
-      python_depset: torch_cu128_image_classification_pyarrow19_py3.11.lock
-      runtime_env:
-        # The dataset uses the legacy pickled tensor type. byod.Dockerfile sets
-        # this for the old base images, but ray-torch images don't go through it.
-        RAY_DATA_AUTOLOAD_PYEXTENSIONTYPE: "1"
-        # The pinned pyarrow 19.0 is below Ray Data's supported minimum; skip
-        # the import-time floor check for this intentionally-old environment.
-        RAY_DISABLE_PYARROW_VERSION_CHECK: "1"
     cluster_compute: fixed_size_gpu_compute.yaml
 
   run:
     timeout: 1800
     script: >
       python image_classification_from_parquet/main.py
-      --data-directory 300G-image-data-synthetic-raw-parquet --data-format parquet
+      --data-directory 1G-image-data-synthetic-raw-parquet-v2 --data-format parquet
 
 - name: image_embedding_from_uris_{{case}}
   python: "3.11"
