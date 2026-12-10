@@ -1582,5 +1582,186 @@ def test_settings_validation():
             sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": bad})
 
 
+def test_restore_many_uses_single_batched_fork(fake, tmp_path):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE, env={"BASE": "1"})
+    rt.write_file(sid, "/tmp/state", b"base")
+    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+
+    before_forks = len(fake.ops("fork"))
+    copies = rt.restore_many(ck, count=4, ttl_seconds=3600, env={"EXTRA": "2"})
+    assert len(copies) == 4
+    assert len(set(copies)) == 4
+    new_forks = fake.ops("fork")[before_forks:]
+    assert len(new_forks) == 1
+    assert new_forks[0]["count"] == 4
+    assert len(new_forks[0]["ids"]) == 4
+
+    # Per-copy metadata must not alias the env dict across entries.
+    env_0 = sb._meta.get(copies[0])["env"]
+    env_1 = sb._meta.get(copies[1])["env"]
+    assert env_0 == {"BASE": "1", "EXTRA": "2"}
+    assert env_0 is not env_1
+    env_0["MUTATED"] = "yes"
+    assert "MUTATED" not in sb._meta.get(copies[1])["env"]
+
+    for idx, cid in enumerate(copies):
+        assert cid in rt._ttl_timers
+        assert rt.read_file(cid, "/tmp/state") == b"base"
+        rt.write_file(cid, "/tmp/branch", str(idx).encode())
+    for idx, cid in enumerate(copies):
+        assert rt.read_file(cid, "/tmp/branch") == str(idx).encode()
+        rt.delete(cid)
+
+    with pytest.raises(SandboxError, match="resume_in_place"):
+        rt.restore_many(ck, count=2, resume_in_place=True)
+    rt.delete_checkpoint(ck)
+
+
+def test_restore_many_chunks_above_max_fork_count_and_rolls_back(
+    fake, tmp_path, monkeypatch
+):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    rt.write_file(sid, "/tmp/state", b"chunked")
+    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+
+    # count=70 exceeds MaxForkCount=64 and is chunked into [64, 6].
+    before_forks = len(fake.ops("fork"))
+    copies = rt.restore_many(ck, count=70)
+    assert len(copies) == 70
+    assert len(set(copies)) == 70
+    chunk_counts = [o["count"] for o in fake.ops("fork")[before_forks:]]
+    assert chunk_counts == [64, 6]
+    assert rt.read_file(copies[0], "/tmp/state") == b"chunked"
+    assert rt.read_file(copies[-1], "/tmp/state") == b"chunked"
+    for cid in copies:
+        rt.delete(cid)
+
+    # Mid-chunk failure on chunk 2 rolls back all 64 copies from chunk 1.
+    orig_fork_many = rt.backend._fork_many
+    calls = {"n": 0}
+
+    def fail_second_chunk(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise SandboxError("simulated chunk-2 failure")
+        return orig_fork_many(*args, **kwargs)
+
+    monkeypatch.setattr(rt.backend, "_fork_many", fail_second_chunk)
+    with pytest.raises(SandboxError, match="simulated chunk-2 failure"):
+        rt.restore_many(ck, count=70)
+    _wait_for(lambda: fake.live() == {sid}, 15)
+
+    # Checkpoint replacement between chunk 1 and chunk 2 rolls back chunk 1
+    # and retries cleanly from the updated checkpoint.
+    monkeypatch.setattr(rt.backend, "_fork_many", orig_fork_many)
+    sid2 = rt.create(image=IMAGE)
+    rt.write_file(sid2, "/tmp/state", b"updated")
+    recheckpointed = {"done": False}
+
+    def replace_after_first_chunk(*args, **kwargs):
+        res = orig_fork_many(*args, **kwargs)
+        if not recheckpointed["done"]:
+            recheckpointed["done"] = True
+            rt.checkpoint(sid2, checkpoint_path=str(ck), leave_running=False)
+        return res
+
+    monkeypatch.setattr(rt.backend, "_fork_many", replace_after_first_chunk)
+    copies2 = rt.restore_many(ck, count=70)
+    assert len(copies2) == 70
+    assert rt.read_file(copies2[0], "/tmp/state") == b"updated"
+    assert rt.read_file(copies2[-1], "/tmp/state") == b"updated"
+    _wait_for(lambda: fake.live() == {sid2, *copies2}, 15)
+    for cid in copies2:
+        rt.delete(cid)
+    rt.delete_checkpoint(ck)
+
+
+def test_restore_and_restore_many_worker_selector_and_validation(fake, tmp_path):
+    rt = SandboxRuntime(
+        backend=sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(
+                worker_selector={"pool": "default"},
+                client_factory=sb.SubstrateSettings.from_env().client_factory,
+            )
+        )
+    )
+    sid = rt.create(image=IMAGE)
+    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+
+    # Validation happens before any RPC.
+    before_forks = len(fake.ops("fork"))
+    for bad_type in ("pool=a", ["a"], {1: "v"}, {"k": 2}):
+        with pytest.raises(TypeError, match="worker_selector"):
+            rt.restore_many(ck, count=2, worker_selector=bad_type)
+        with pytest.raises(TypeError, match="worker_selector"):
+            rt.restore(ck, worker_selector=bad_type)
+    for bad_val in ({"": "v"}, {"  ": "v"}):
+        with pytest.raises(ValueError, match="worker_selector"):
+            rt.restore_many(ck, count=2, worker_selector=bad_val)
+        with pytest.raises(ValueError, match="worker_selector"):
+            rt.restore(ck, worker_selector=bad_val)
+    assert len(fake.ops("fork")) == before_forks
+
+    # Default, explicit override, and {} (explicitly clears backend default).
+    rt.restore(ck)
+    rt.restore(ck, worker_selector={"domain": "dom-1"})
+    rt.restore(ck, worker_selector={})
+    rt.restore_many(ck, count=2)
+    rt.restore_many(ck, count=2, worker_selector={"domain": "dom-2"})
+    rt.restore_many(ck, count=2, worker_selector={})
+    selectors = [o["selector"] for o in fake.ops("fork")[before_forks:]]
+    assert selectors == [
+        {"pool": "default"},
+        {"domain": "dom-1"},
+        {},
+        {"pool": "default"},
+        {"domain": "dom-2"},
+        {},
+    ]
+
+
+def test_fork_client_refused_errors_skip_delete_eventually(
+    fake, tmp_path, monkeypatch
+):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+
+    deleted_batches = []
+    monkeypatch.setattr(
+        rt.backend,
+        "_delete_eventually",
+        lambda ids, atespace: deleted_batches.append((list(ids), atespace)),
+    )
+
+    client = rt.backend.client
+    refused_errors = [
+        fake_mod.RpcError("bad count", "INVALID_ARGUMENT"),
+        fake_mod.FailedPreconditionError("source stopped"),
+        fake_mod.RpcError("denied", "PERMISSION_DENIED"),
+        fake_mod.RpcError("unauth", "UNAUTHENTICATED"),
+    ]
+    for err in refused_errors:
+        async def _fail(*args, _err=err, **kwargs):
+            raise _err
+
+        monkeypatch.setattr(client, "fork", _fail)
+        with pytest.raises(SandboxError):
+            rt.restore_many(ck, count=3)
+    assert deleted_batches == []
+
+    # Ambiguous server error (INTERNAL) still schedules eventual cleanup.
+    async def _internal(*args, **kwargs):
+        raise fake_mod.RpcError("server hiccup", "INTERNAL")
+
+    monkeypatch.setattr(client, "fork", _internal)
+    with pytest.raises(SandboxError):
+        rt.restore_many(ck, count=3)
+    assert len(deleted_batches) == 1
+    assert len(deleted_batches[0][0]) == 3
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
