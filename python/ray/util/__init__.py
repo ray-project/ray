@@ -1,7 +1,7 @@
 import importlib
 import inspect
 import types
-from typing import Dict, List, Union
+from typing import Dict, List, Union, cast
 
 import ray
 from ray._private.auto_init_hook import wrap_auto_init
@@ -57,7 +57,9 @@ if not isinstance(_placement_group_module, _CallablePlacementGroupModule):
 if _placement_group_module.__doc__ is None:
     _placement_group_module.__doc__ = _placement_group_module.placement_group.__doc__
 
-placement_group = _placement_group_module
+placement_group: _CallablePlacementGroupModule = cast(
+    _CallablePlacementGroupModule, _placement_group_module
+)
 
 
 @PublicAPI(stability="beta")
