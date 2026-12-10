@@ -28,6 +28,7 @@ from ray.data._internal.object_extensions.arrow import (
     ArrowPythonObjectType,
 )
 from ray.data._internal.untrusted_unpickling import (
+    AUTOLOAD_PYEXTENSIONTYPE_ENV_VAR,
     UntrustedUnpicklingError,
     allow_unsafe_unpickling,
     forbid_untrusted_unpickling,
@@ -360,6 +361,64 @@ def test_autoload_env_var_disables_guard(tmp_path, monkeypatch):
         assert pq.read_table(path)["col"][0].as_py() == {"key": "value"}
         assert isinstance(pickle.loads(pickle.dumps(_Payload())), _Payload)
     assert list(guard_iterator(lambda: [1, 2])) == [1, 2]
+
+
+class _Reduce:
+    def __init__(self, cls, args):
+        self.cls, self.args = cls, args
+
+    def __reduce__(self):
+        return self.cls, self.args
+
+
+def _legacy_tensor_type_pickles(monkeypatch) -> Dict[bytes, pa.DataType]:
+    # Ray 2.0-2.8 tensor types were ``pa.PyExtensionType``s: pyarrow stores the
+    # pickled type, which names the class by its ``ray.air`` path.
+    import ray.air.util.tensor_extensions.arrow as legacy
+
+    blobs = {}
+    for cls, args in [
+        (legacy.ArrowTensorType, ((2, 3), pa.uint8())),
+        (legacy.ArrowVariableShapedTensorType, (pa.float32(), 2)),
+    ]:
+        monkeypatch.setattr(cls, "__module__", legacy.__name__)
+        blob = pickle.dumps(_Reduce(cls, args))
+        assert legacy.__name__.encode() in blob
+        blobs[blob] = cls(*args)
+    return blobs
+
+
+def test_legacy_tensor_types_load_inside_read_when_opted_in(monkeypatch):
+    # Refusing them would only make pyarrow fall back to an unknown type on
+    # guarded threads, unlike the threads Arrow starts itself.
+    monkeypatch.setenv(AUTOLOAD_PYEXTENSIONTYPE_ENV_VAR, "1")
+    blobs = _legacy_tensor_type_pickles(monkeypatch)
+    with forbid_untrusted_unpickling():
+        for blob, expected in blobs.items():
+            assert pickle.loads(blob) == expected
+
+
+def test_legacy_tensor_type_opt_in_still_refuses_other_globals(monkeypatch, tmp_path):
+    monkeypatch.setenv(AUTOLOAD_PYEXTENSIONTYPE_ENV_VAR, "1")
+    marker = tmp_path / "marker"
+
+    payload = pickle.dumps(_Reduce(os.system, (f"touch {marker}",)))
+    with forbid_untrusted_unpickling(), pytest.raises(
+        UntrustedUnpicklingError, match="system"
+    ):
+        pickle.loads(payload)
+    assert not marker.exists()
+    with forbid_untrusted_unpickling(), pytest.raises(UntrustedUnpicklingError):
+        pickle.loads(CLASS_PICKLE)
+
+
+def test_legacy_tensor_types_refused_inside_read_without_opt_in(monkeypatch):
+    monkeypatch.delenv(AUTOLOAD_PYEXTENSIONTYPE_ENV_VAR, raising=False)
+    for blob in _legacy_tensor_type_pickles(monkeypatch):
+        with forbid_untrusted_unpickling(), pytest.raises(
+            UntrustedUnpicklingError, match="ray.air.util.tensor_extensions.arrow"
+        ):
+            pickle.loads(blob)
 
 
 def test_guard_iterator_covers_producer_not_consumer():
