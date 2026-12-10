@@ -2359,7 +2359,7 @@ def test_output_backpressured_actors_counts_serving_actors_only():
     op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
     # ``running`` excludes draining and restarting actors.
     op.get_actor_info = lambda: SimpleNamespace(running=2, pending=0)
-    op._actor_pull_budget = lambda actor_id: TaskPullRequest(
+    op._actor_pull_budget = lambda actor_id, count_withheld=True: TaskPullRequest(
         bytes_to_read=0 if actor_id in exhausted else 1,
         blocks_to_read=0 if actor_id in exhausted else 1,
     )
@@ -2369,6 +2369,62 @@ def test_output_backpressured_actors_counts_serving_actors_only():
         ExperimentalActorPoolMapOperator, "actor_pool", property(lambda self: pool)
     ):
         assert op.output_backpressured_actors() == (1, 2)
+
+
+def test_output_backpressured_actors_can_leave_out_withheld_outputs():
+    """With ``count_withheld=False`` an actor blocked only by withheld outputs
+    counts as unblocked. The cache keeps the default view."""
+    from types import SimpleNamespace
+
+    states = {
+        name: SimpleNamespace(status=ActorStatus.ACTIVE)
+        for name in ("free", "withheld", "stuck")
+    }
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    op.get_actor_info = lambda: SimpleNamespace(running=3, pending=0)
+
+    def budget(actor_id, count_withheld=True):
+        left = actor_id == "free" or (actor_id == "withheld" and not count_withheld)
+        return TaskPullRequest(bytes_to_read=int(left), blocks_to_read=int(left))
+
+    op._actor_pull_budget = budget
+    pool = SimpleNamespace(alive_actor_states_by_node=lambda: {"n1": states})
+
+    with mock.patch.object(
+        ExperimentalActorPoolMapOperator, "actor_pool", property(lambda self: pool)
+    ):
+        assert op.output_backpressured_actors(count_withheld=False) == (1, 3)
+        assert op._output_backpressured_actors_cache == (2, 3)
+        assert op.output_backpressured_actors() == (2, 3)
+
+
+@pytest.mark.parametrize("count_withheld, expected", [(True, (0, 0)), (False, (60, 3))])
+def test_actor_pull_budget_with_and_without_withheld_outputs(count_withheld, expected):
+    """Withheld outputs are counted as pulled; leaving them out gives back
+    their bytes and blocks."""
+    from types import SimpleNamespace
+
+    op = cast(Any, object.__new__(ExperimentalActorPoolMapOperator))
+    live = SimpleNamespace(
+        num_pulled_output_bytes=100,
+        num_pulled_output_blocks=4,
+        num_prebuffered_output_bytes=0,
+        num_prebuffered_output_blocks=0,
+        num_withheld_output_bytes=60,
+        num_withheld_output_blocks=3,
+    )
+    bank = SimpleNamespace(live_object_store=lambda actor_id: live)
+    op.max_output_bytes_for_actor = lambda actor_id: 100
+    op.max_outputs_for_actor = lambda actor_id: 4
+
+    with mock.patch.object(
+        ExperimentalActorPoolMapOperator,
+        "resource_bank",
+        property(lambda self: bank),
+        create=True,
+    ):
+        budget = op._actor_pull_budget("a", count_withheld=count_withheld)
+    assert (budget.bytes_to_read, budget.blocks_to_read) == expected
 
 
 @pytest.mark.parametrize(
