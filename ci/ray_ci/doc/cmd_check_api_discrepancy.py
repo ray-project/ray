@@ -70,27 +70,29 @@ TEAM_API_CONFIGS = {
         # Canonical names intentionally documented in more than one place. Each
         # is listed both in the generated ray.data.Dataset.rst method table
         # (included by dataset.rst) and in saving_data.rst's save-topic grouping.
+        # A Dataset method's canonical name is that of the mixin that defines it,
+        # in the ray/data/dataset/ module for its API group.
         # to_arrow_refs / to_numpy_refs / to_pandas_refs are the original three;
         # the to_* / write_* conversion and write methods are the same pattern.
         "intentional_duplicate_apis": {
-            "ray.data.dataset.Dataset.to_arrow_refs",
-            "ray.data.dataset.Dataset.to_numpy_refs",
-            "ray.data.dataset.Dataset.to_pandas_refs",
-            "ray.data.dataset.Dataset.to_daft",
-            "ray.data.dataset.Dataset.to_dask",
-            "ray.data.dataset.Dataset.to_mars",
-            "ray.data.dataset.Dataset.to_modin",
-            "ray.data.dataset.Dataset.to_pandas",
-            "ray.data.dataset.Dataset.to_spark",
-            "ray.data.dataset.Dataset.write_csv",
-            "ray.data.dataset.Dataset.write_iceberg",
-            "ray.data.dataset.Dataset.write_images",
-            "ray.data.dataset.Dataset.write_json",
-            "ray.data.dataset.Dataset.write_mongo",
-            "ray.data.dataset.Dataset.write_numpy",
-            "ray.data.dataset.Dataset.write_orc",
-            "ray.data.dataset.Dataset.write_parquet",
-            "ray.data.dataset.Dataset.write_tfrecords",
+            "ray.data.dataset.convert._ConvertMixin.to_arrow_refs",
+            "ray.data.dataset.convert._ConvertMixin.to_numpy_refs",
+            "ray.data.dataset.convert._ConvertMixin.to_pandas_refs",
+            "ray.data.dataset.convert._ConvertMixin.to_daft",
+            "ray.data.dataset.convert._ConvertMixin.to_dask",
+            "ray.data.dataset.convert._ConvertMixin.to_mars",
+            "ray.data.dataset.convert._ConvertMixin.to_modin",
+            "ray.data.dataset.convert._ConvertMixin.to_pandas",
+            "ray.data.dataset.convert._ConvertMixin.to_spark",
+            "ray.data.dataset.write_files._FileWriteMixin.write_csv",
+            "ray.data.dataset.write_tables._TableWriteMixin.write_iceberg",
+            "ray.data.dataset.write_ml_files._MLFileWriteMixin.write_images",
+            "ray.data.dataset.write_files._FileWriteMixin.write_json",
+            "ray.data.dataset.write_databases._DatabaseWriteMixin.write_mongo",
+            "ray.data.dataset.write_ml_files._MLFileWriteMixin.write_numpy",
+            "ray.data.dataset.write_files._FileWriteMixin.write_orc",
+            "ray.data.dataset.write_files._FileWriteMixin.write_parquet",
+            "ray.data.dataset.write_ml_files._MLFileWriteMixin.write_tfrecords",
         },
     },
     "serve": {
