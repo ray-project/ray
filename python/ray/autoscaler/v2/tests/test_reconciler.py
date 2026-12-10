@@ -29,10 +29,14 @@ from ray.autoscaler.v2.instance_manager.subscribers.threaded_ray_installer impor
     RayInstallError,
 )
 from ray.autoscaler.v2.scheduler import IResourceScheduler, SchedulingReply
+from ray.autoscaler.v2.schema import Stats
 from ray.autoscaler.v2.tests.util import MockSubscriber, create_instance
+from ray.autoscaler.v2.utils import ClusterStatusFormatter, ClusterStatusParser
 from ray.core.generated.autoscaler_pb2 import (
+    AutoscalingState,
     ClusterResourceState,
     GangResourceRequest,
+    GetClusterStatusReply,
     NodeState,
     NodeStatus,
     ResourceRequest,
@@ -158,6 +162,98 @@ class TestReconciler:
         for instance in instances:
             ok, _ = instance_storage.upsert_instance(instance)
             assert ok
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "status",
+        [Instance.ALLOCATION_FAILED, Instance.ALLOCATED, Instance.RAY_INSTALLING],
+        ids=["failed-allocation", "pending-allocation", "pending-installation"],
+    )
+    def test_transition_details_reach_autoscaling_state(setup, status):
+        instance_manager, instance_storage, subscriber, _ = setup
+        config = MockAutoscalingConfig()
+
+        # Use legal manager transitions and distinct times so the pending-state
+        # reporter selects the latest transition deterministically.
+        with mock.patch("time.time_ns", return_value=s_to_ns) as mock_time:
+            reply = instance_manager.update_instance_manager_state(
+                UpdateInstanceManagerStateRequest(
+                    expected_version=0,
+                    updates=[
+                        InstanceUpdateEvent(
+                            instance_id="i-1",
+                            instance_type="type-1",
+                            new_instance_status=Instance.QUEUED,
+                            upsert=True,
+                        )
+                    ],
+                )
+            )
+            assert reply.status.code == StatusCode.OK
+            mock_time.return_value = 2 * s_to_ns
+            Reconciler._handle_instances_launch(instance_manager, config)
+            instances, _ = instance_storage.get_instances()
+            assert instances["i-1"].status == Instance.REQUESTED
+
+            mock_time.return_value = 3 * s_to_ns
+            if status == Instance.ALLOCATION_FAILED:
+                error = LaunchNodeError(
+                    node_type="type-1",
+                    count=1,
+                    request_id=instances["i-1"].launch_request_id,
+                    timestamp_ns=3 * s_to_ns,
+                    details="capacity unavailable",
+                )
+                expected = f"launch failed with {error}"
+                Reconciler._handle_cloud_instance_allocation(
+                    instance_manager, {}, [error]
+                )
+            else:
+                cloud_instances = {
+                    "c-1": CloudInstance("c-1", "type-1", NodeKind.WORKER, True)
+                }
+                Reconciler._handle_cloud_instance_allocation(
+                    instance_manager, cloud_instances, []
+                )
+                expected = "allocated unassigned cloud instance c-1"
+                if status == Instance.RAY_INSTALLING:
+                    mock_time.return_value = 4 * s_to_ns
+                    Reconciler._install_ray(instance_manager, cloud_instances)
+                    expected = "installing ray"
+
+        # Reading InstanceStorage deserializes the persisted protobuf bytes.
+        instances, _ = instance_storage.get_instances()
+        instance = instances["i-1"]
+        assert instance.status == status
+        assert len(instance.status_history) == (
+            4 if status == Instance.RAY_INSTALLING else 3
+        )
+        event = subscriber.events[-1]
+        assert event.new_instance_status == status
+        assert event.details == expected
+
+        state = AutoscalingState()
+        Reconciler._fill_autoscaling_state(instance_manager, state, config)
+        state = AutoscalingState.FromString(state.SerializeToString())
+        cluster_status = ClusterStatusParser.from_get_cluster_status_reply(
+            GetClusterStatusReply(autoscaling_state=state), Stats()
+        )
+        if status == Instance.ALLOCATION_FAILED:
+            reported = state.failed_instance_requests[0].reason
+            parsed = cluster_status.failed_launches[0].details
+        else:
+            reported = state.pending_instances[0].details
+            parsed = cluster_status.pending_nodes[0].details
+        assert {
+            "history": instance.status_history[-1].details,
+            "autoscaling_state": reported,
+            "parsed_status": parsed,
+        } == dict.fromkeys(["history", "autoscaling_state", "parsed_status"], expected)
+
+        # Exercise the formatter used by ray status, without a GCS connection.
+        assert expected in ClusterStatusFormatter.format(cluster_status, verbose=True)
+        if status != Instance.ALLOCATION_FAILED:
+            assert expected in ClusterStatusFormatter.format(cluster_status)
 
     @staticmethod
     def test_requested_instance_no_op(setup):
@@ -2645,6 +2741,74 @@ class TestReconciler:
 
         assert instances["i-0"].status == Instance.TERMINATING
         assert instances["i-1"].status == Instance.TERMINATING
+
+    @staticmethod
+    def test_terminate_ray_stopping_and_stale_stop_error(setup):
+        """TG8: TerminationRequest for a RAY_STOPPING row is skipped cleanly, and
+        a RayStopError whose ray node already vanished from GCS does not assert."""
+        instance_manager, instance_storage, _, cloud_resource_monitor = setup
+        TestReconciler._add_instances(
+            instance_storage,
+            [
+                create_instance(
+                    "head",
+                    Instance.RAY_RUNNING,
+                    instance_type="head",
+                    node_kind=NodeKind.HEAD,
+                    cloud_instance_id="c-head",
+                    ray_node_id=binary_to_hex(b"h0"),
+                ),
+                create_instance(
+                    "i-stopping",
+                    Instance.RAY_STOPPING,
+                    instance_type="type-1",
+                    cloud_instance_id="c-1",
+                    ray_node_id=binary_to_hex(b"r-1"),
+                ),
+                create_instance(
+                    "i-vanished-stop",
+                    Instance.RAY_STOP_REQUESTED,
+                    instance_type="type-1",
+                    cloud_instance_id="c-2",
+                    ray_node_id=binary_to_hex(b"r-vanished"),
+                ),
+            ],
+        )
+        ray_nodes = [
+            NodeState(node_id=b"h0", status=NodeStatus.RUNNING, instance_id="c-head"),
+            NodeState(node_id=b"r-1", status=NodeStatus.DRAINING, instance_id="c-1"),
+        ]
+        cloud_instances = {
+            "c-head": CloudInstance("c-head", "head", NodeKind.HEAD, True),
+            "c-1": CloudInstance("c-1", "type-1", NodeKind.WORKER, True),
+            "c-2": CloudInstance("c-2", "type-1", NodeKind.WORKER, True),
+        }
+        scheduler = MockScheduler(
+            to_terminate=[
+                TerminationRequest(
+                    id="t-stop",
+                    instance_id="i-stopping",
+                    instance_type="type-1",
+                    instance_status=Instance.RAY_STOPPING,
+                    cause=TerminationRequest.Cause.MAX_NUM_NODE_PER_TYPE,
+                )
+            ]
+        )
+        Reconciler.reconcile(
+            instance_manager=instance_manager,
+            scheduler=scheduler,
+            cloud_provider=MagicMock(),
+            cloud_resource_monitor=cloud_resource_monitor,
+            ray_cluster_resource_state=ClusterResourceState(node_states=ray_nodes),
+            non_terminated_cloud_instances=cloud_instances,
+            cloud_provider_errors=[],
+            ray_install_errors=[],
+            ray_stop_errors=[RayStopError(im_instance_id="i-vanished-stop")],
+            autoscaling_config=MockAutoscalingConfig(),
+        )
+        instances, _ = instance_storage.get_instances()
+        assert instances["i-stopping"].status == Instance.RAY_STOPPING
+        assert instances["i-vanished-stop"].status == Instance.TERMINATING
 
 
 if __name__ == "__main__":

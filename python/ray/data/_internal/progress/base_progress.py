@@ -7,6 +7,7 @@ from typing import Any, List, Optional
 import ray
 from ray.data._internal.execution.operators.sub_progress import SubProgressBarMixin
 from ray.data._internal.progress.utils import truncate_operator_name
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 
 if typing.TYPE_CHECKING:
     from ray.data._internal.execution.resource_manager import ResourceManager
@@ -76,7 +77,11 @@ class BaseProgressBar(ABC):
             if fetch_local:
                 fetch_local = False
             total_rows_processed = 0
-            for ref, result in zip(done, ray.get(done)):
+            # Ray task results, fetched by datasource code that runs under the
+            # unpickling guard (e.g. Parquet sampling, metadata fetches).
+            with allow_unsafe_unpickling():
+                results = ray.get(done)
+            for ref, result in zip(done, results):
                 ref_to_result[ref] = result
                 num_rows = _extract_num_rows(result)
                 total_rows_processed += num_rows
@@ -181,13 +186,17 @@ class BaseExecutionProgressManager(ABC):
 
     @abstractmethod
     def update_operator_progress(
-        self, opstate: "OpState", resource_manager: "ResourceManager"
+        self,
+        opstate: "OpState",
+        resource_manager: "ResourceManager",
+        extra_summary: str = "",
     ) -> None:
         """Update individual operator progress.
 
         Args:
             opstate: opstate of the operator.
             resource_manager: the ResourceManager.
+            extra_summary: optional extra status to append to the operator summary.
         """
         ...
 
@@ -253,6 +262,9 @@ class NoopExecutionProgressManager(BaseExecutionProgressManager):
         pass
 
     def update_operator_progress(
-        self, opstate: "OpState", resource_manager: "ResourceManager"
+        self,
+        opstate: "OpState",
+        resource_manager: "ResourceManager",
+        extra_summary: str = "",
     ) -> None:
         pass

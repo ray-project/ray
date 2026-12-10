@@ -17,7 +17,7 @@ The KubeRay dashboard is a web-based UI that allows you to view and manage KubeR
 The KubeRay dashboard depends on the optional `kuberay-apiserver` that you need to install. For simplicity, this guide disables the security proxy and allows all origins for Cross-Origin Resource Sharing.
 
 ```bash
-helm install kuberay-apiserver kuberay/kuberay-apiserver --version v1.8.0 --set security= --set cors.allowOrigin='*'
+helm install kuberay-apiserver kuberay/kuberay-apiserver --version 1.8.0 --set security= --set cors.allowOrigin='*'
 ```
 
 And you need to port-forward the `kuberay-apiserver` service because the dashboard currently sends requests to `http://localhost:31888`:

@@ -16,6 +16,7 @@ from ray.data._internal.execution.lineage_tracker import (
 )
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
+    recover_or_count_lost_output,
 )
 from ray.data.exceptions import LineageReconstructionError
 from ray.exceptions import ObjectLostError
@@ -87,7 +88,7 @@ def test_mark_aborted_fires_the_done_callback_exactly_once():
 
 
 def test_aborted_drained_task_runs_done_callback_once():
-    """``_fire_done_callbacks`` must skip a drained task that was since aborted."""
+    """``fire_done_callbacks`` must skip a drained task that was since aborted."""
     from ray.data._internal.execution.metadata_fetcher import ThreadedMetadataFetcher
 
     done_calls = []
@@ -97,10 +98,101 @@ def test_aborted_drained_task_runs_done_callback_once():
     error = _lost_error()
     task.mark_aborted(error)
 
-    fetcher._fire_done_callbacks()
+    fetcher.fire_done_callbacks()
 
     assert done_calls == [_done_call(error)]
     assert task not in fetcher._drained_tasks
+
+
+def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
+    """Defer ``num_lost`` pairs of one tracked task whose metadata fetches all
+    fail with ``ObjectLostError``, route them through
+    ``route_metadata_fetch_failures`` with ``max_errored_blocks=0``, and return
+    the done-callback calls and the tasks reconstruction was started for.
+
+    The reconstruction itself is stubbed to abort the task, as the real one
+    does, so the test stays off a live cluster."""
+    from ray.data._internal.execution.interfaces.physical_operator import (
+        DeferredEmit,
+        TaskGeneratorState,
+    )
+    from ray.data._internal.execution.metadata_fetcher import ThreadedMetadataFetcher
+    from ray.data._internal.execution.streaming_executor_state import (
+        route_metadata_fetch_failures,
+    )
+
+    calls = []
+    task = _abortable_task(
+        lambda exc, worker_stats, driver_stats, aborted: calls.append(exc)
+    )
+    if drained:
+        task._state = TaskGeneratorState.DRAINED
+    error = _lost_error()
+
+    fetcher = ThreadedMetadataFetcher()
+    meta_refs = [MagicMock() for _ in range(num_lost)]
+    fetcher._pending_deferred = [
+        DeferredEmit(task=task, block_ref=MagicMock(), meta_ref=ref)
+        for ref in meta_refs
+    ]
+    fetcher.submit("op", [task])
+    with fetcher._results_lock:
+        for ref in meta_refs:
+            fetcher._results[ref] = error
+
+    reconstructed = []
+
+    def reconstruct(
+        topology,
+        lineage_tracker,
+        lineage_task_id,
+        failed_plan_ids,
+        lost_error,
+        abort_failed_task,
+    ):
+        reconstructed.append(lineage_task_id)
+        abort_failed_task()
+
+    monkeypatch.setattr(
+        "ray.data._internal.execution.streaming_executor_state."
+        "_reconstruct_lost_object",
+        reconstruct,
+    )
+    op = MagicMock()
+    op.id = task.producer_id
+    op_state = MagicMock()
+    op_state.op = op
+
+    num_errored_blocks = route_metadata_fetch_failures(
+        topology={op: op_state},
+        lineage_tracker=MagicMock(),
+        metadata_fetcher=fetcher,
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+    )
+    assert num_errored_blocks == 0
+    return calls, reconstructed, error, task
+
+
+def test_failed_fetch_of_a_drained_task_is_reconstructed(monkeypatch):
+    """A drained task whose last metadata fetch was lost is reconstructed, not
+    marked done first and its loss counted as an errored block."""
+    calls, reconstructed, error, task = _route_lost_fetches(
+        monkeypatch, drained=True, num_lost=1
+    )
+    assert reconstructed == [task.lineage_task_id]
+    # Fired once, by the abort; never by a `mark_done` with no error.
+    assert calls == [error]
+
+
+def test_several_failed_fetches_of_one_task_reconstruct_it_once(monkeypatch):
+    """Two lost fetches of one task in a single pass start one reconstruction,
+    which re-produces all of its outputs; the second loss is not counted."""
+    calls, reconstructed, error, task = _route_lost_fetches(
+        monkeypatch, drained=False, num_lost=2
+    )
+    assert reconstructed == [task.lineage_task_id]
+    assert calls == [error]
 
 
 def test_started_reconstruction_aborts_for_reconstruction():
@@ -109,13 +201,23 @@ def test_started_reconstruction_aborts_for_reconstruction():
     done_calls = []
     task = _abortable_task(_recording_done_callback(done_calls))
     tracker = MagicMock()
+    tracker.num_object_reconstruction_attempts = 0
     # A plan with no seeds to resubmit. The test only checks how the lost task is
     # aborted.
     tracker.register_task_failed.return_value = (set(), "plan_a")
     lost_error = _lost_error()
 
-    _reconstruct_lost_object({}, tracker, MagicMock(), task, lost_error)
+    _, started = recover_or_count_lost_output(
+        topology={},
+        lineage_tracker=tracker,
+        state=MagicMock(),
+        task=task,
+        error=lost_error,
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+    )
 
+    assert started
     assert task.has_finished
     assert done_calls == [_done_call(lost_error, aborted_for_reconstruction=True)]
 
@@ -134,20 +236,19 @@ def test_reconstruction_error_wraps_object_lost_error():
     object_lost_error = ObjectLostError(
         ray.ObjectRef.nil().hex(), b"owner", "injected by test"
     )
-    lost_output_task = _abortable_task(
-        lambda exc, worker_stats, driver_stats, aborted: None
-    )
-    op_state = MagicMock()
-    op_state.op.name = "test_op"
-
     # A fresh tracker has never seen the task, so reconstruction cannot start.
     with pytest.raises(LineageReconstructionError) as raised:
         _reconstruct_lost_object(
-            {}, LineageTracker(), op_state, lost_output_task, object_lost_error
+            {},
+            LineageTracker(),
+            "seed:0",
+            frozenset(),
+            object_lost_error,
         )
     reconstruction_error = raised.value
 
-    assert isinstance(raised.value, ObjectLostError)
+    assert isinstance(reconstruction_error, ObjectLostError)
+    assert isinstance(reconstruction_error, LineageReconstructionError)
     assert reconstruction_error.lost_error is object_lost_error
     assert reconstruction_error.__cause__ is object_lost_error
     for field in ("object_ref_hex", "owner_address", "call_site"):
