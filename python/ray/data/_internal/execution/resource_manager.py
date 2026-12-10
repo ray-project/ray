@@ -15,6 +15,7 @@ from typing import (
 from ray._common.utils import env_bool, env_float
 from ray.data._internal.execution import create_resource_allocator
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
+from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
 from ray.data._internal.execution.interfaces.execution_options import (
     ExecutionOptions,
     ExecutionResources,
@@ -23,20 +24,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     PhysicalOperator,
     ReportsExtraResourceUsage,
 )
-from ray.data._internal.execution.operators.base_physical_operator import (
-    AllToAllOperator,
-)
-from ray.data._internal.execution.operators.hash_shuffle import (
-    HashShufflingOperatorBase,
-)
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
-from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_map_operator import (  # noqa: E501
-    DiskHashShuffleMapOp,
-)
-from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operator import (  # noqa: E501
-    ShuffleMapOp,
-)
-from ray.data._internal.execution.operators.zip_operator import ZipOperator
 from ray.data._internal.execution.util import memory_string
 from ray.data.context import DataContext
 from ray.util.debug import log_once
@@ -58,19 +46,6 @@ LOG_DEBUG_TELEMETRY_FOR_RESOURCE_MANAGER_OVERRIDE: Optional[bool] = env_bool(
 #
 # I arbitrarily chose the default delay.
 STARVATION_WARNING_DELAY_S = env_float("RAY_DATA_STARVATION_WARNING_DELAY_S", 60)
-
-
-# Following list is a list of *blocking* materializing operators, that prevent
-# operators downstream from them from starting execution until these operators
-# finish executing.
-_BLOCKING_MATERIALIZING_OPERATORS = (
-    HashShufflingOperatorBase,
-    AllToAllOperator,
-    ShuffleMapOp,
-    DiskHashShuffleMapOp,
-    # TODO remove after zip made fully streaming
-    ZipOperator,
-)
 
 
 def terminal_operator_from_topology(topology: "Topology") -> PhysicalOperator:
@@ -121,6 +96,7 @@ class ResourceManager:
         get_total_resources: Callable[[], ExecutionResources],
         data_context: DataContext,
         block_ref_counter: BlockRefCounter,
+        has_external_consumer: bool = True,
     ):
         self._topology = topology
         self._options = options
@@ -146,7 +122,13 @@ class ResourceManager:
         # - ds.iter_batches -> one iterator
         # - streaming_split -> multiple iterators
         self._external_consumer_bytes: int = 0
-        self._has_external_consumer: bool = False
+        # Whether an external consumer (an iterator or `streaming_split`) pulls
+        # the output. False only when the executor's caller drains every output
+        # bundle itself (`Dataset._execute`: materialize, write_datasink).
+        # Fixed at construction: the caller of the API already knows whether
+        # anything outside the executor reads the output, so this holds from the
+        # first scheduling step rather than from the first reported prefetch.
+        self._has_external_consumer: bool = has_external_consumer
 
         # Executor sink (DAG root: unique op with no output_dependencies).
         # Iterator/streaming_split prefetch bytes are charged on this
@@ -171,16 +153,29 @@ class ResourceManager:
 
     @property
     def has_external_consumer(self) -> bool:
-        """Return whether there is any external consumer."""
+        """Return whether there is any external consumer.
+
+        Decided at construction time and never changed afterwards; see
+        ``set_external_consumer_bytes()``.
+        """
         return self._has_external_consumer
 
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
-        """Set the bytes buffered by external consumers."""
+        """Report the bytes currently buffered by external consumers.
+
+        Only the byte count is dynamic here: whether an external consumer
+        exists at all is fixed by the constructor argument, so an execution
+        declared as consumer-less can never register one halfway through.
+        """
         assert (
             num_bytes >= 0
         ), f"external consumer bytes must be non-negative, got {num_bytes}"
+        assert self._has_external_consumer, (
+            "external consumer bytes reported for an execution declared to have "
+            "no external consumer; fix the `has_external_consumer` argument at "
+            "the executor's construction site"
+        )
         self._external_consumer_bytes = num_bytes
-        self._has_external_consumer = True
 
     def get_external_consumer_bytes(self) -> int:
         """Get the bytes buffered by external consumers."""
@@ -381,6 +376,18 @@ class ResourceManager:
     def get_op_usage_str(self, op: PhysicalOperator, *, verbose: bool) -> str:
         """Return a human-readable string representation of the resource usage of
         the given operator."""
+        if actor_only_backend_enabled(op.data_context):
+            # The actor-only backend never calls ``update_usages``, so the
+            # tracked usages below would be stale. Report the operator's own
+            # logical usage instead; its object store usage is reported
+            # separately ("Obj store: ...").
+            usage = op.running_logical_usage()
+            usage_str = f"{usage.cpu:.1f} CPU"
+            if usage.memory:
+                usage_str += f", {usage.memory_str()} memory"
+            if usage.gpu:
+                usage_str += f", {usage.gpu:.1f} GPU"
+            return usage_str
         # Handle case where operator is not in _op_running_usages dict
         if op not in self._op_running_usages:
             usage_str = "n/a"
@@ -553,7 +560,7 @@ class ResourceManager:
         """
 
         # Check if Op itself is a blocking, materializing operator
-        if isinstance(op, _BLOCKING_MATERIALIZING_OPERATORS):
+        if op.is_synchronization_barrier:
             return True
 
         # Check if any of its direct *ineligible* downstream dependencies are
@@ -562,7 +569,7 @@ class ResourceManager:
         # NOTE: We only check ineligible downstream deps, since eligible downstream
         #       deps will have their own allocation that is adjusted appropriately
         return any(
-            isinstance(op, _BLOCKING_MATERIALIZING_OPERATORS)
+            op.is_synchronization_barrier
             for op in self._get_downstream_ineligible_ops(op)
         )
 
@@ -576,14 +583,14 @@ class ResourceManager:
         the line, and exempting it keeps Map1 from backing up.
         """
         return any(
-            isinstance(downstream_op, _BLOCKING_MATERIALIZING_OPERATORS)
+            downstream_op.is_synchronization_barrier
             for downstream_op in self.get_downstream_eligible_ops(op)
         )
 
 
 def _get_first_pending_materializing_op(topology: "Topology") -> int:
     for idx, op in enumerate(topology):
-        if isinstance(op, _BLOCKING_MATERIALIZING_OPERATORS) and not op.has_completed():
+        if op.is_synchronization_barrier and not op.has_completed():
             return idx
 
     return -1

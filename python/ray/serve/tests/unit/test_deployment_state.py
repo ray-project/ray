@@ -2,7 +2,7 @@ import sys
 from collections import defaultdict
 from copy import deepcopy
 from types import SimpleNamespace
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -11,6 +11,7 @@ import ray.serve._private.deployment_state as ds_mod
 from ray import cloudpickle
 from ray._common.ray_constants import DEFAULT_MAX_CONCURRENCY_ASYNC
 from ray._raylet import NodeID
+from ray.exceptions import ActorDiedError, ActorUnavailableError, RayError
 from ray.serve._private.application_state import ApplicationState
 from ray.serve._private.autoscaling_state import AutoscalingStateManager
 from ray.serve._private.common import (
@@ -28,6 +29,7 @@ from ray.serve._private.common import (
     ReplicaState,
     TargetCapacityDirection,
     TimeStampedValue,
+    gang_id_from_pg_name,
 )
 from ray.serve._private.config import DeploymentConfig, ReplicaConfig
 from ray.serve._private.constants import (
@@ -68,6 +70,7 @@ from ray.serve._private.deployment_state import (
     ReplicaStartupStatus,
     ReplicaStateContainer,
     _push_freshness_window_s,
+    format_scheduling_constraints,
 )
 from ray.serve._private.endpoint_state import EndpointState
 from ray.serve._private.exceptions import DeploymentIsBeingDeletedError
@@ -85,9 +88,11 @@ from ray.serve._private.test_utils import (
 )
 from ray.serve._private.utils import (
     get_capacity_adjusted_num_replicas,
+    get_live_placement_group_names_by_id,
     get_random_string,
 )
 from ray.serve.config import DeploymentActorConfig, GangSchedulingConfig
+from ray.serve.gang import GangContext
 from ray.serve.schema import LoggingConfig, ReplicaRank
 from ray.util.placement_group import validate_placement_group
 
@@ -572,6 +577,20 @@ class TestDeploymentActorContainer:
         assert c.get_code_versions() == {"v2"}
 
 
+@pytest.fixture
+def deployment_actor_wrapper() -> DeploymentActorWrapper:
+    config = DeploymentActorConfig(name="counter", actor_class="builtins:object")
+    # MagicMock does not automatically create __ray_ready__.
+    mock_handle = MagicMock()
+    mock_handle.__ray_ready__ = MagicMock(remote=MagicMock(return_value=MagicMock()))
+    return DeploymentActorWrapper(
+        deployment_id=TEST_DEPLOYMENT_ID,
+        config=config,
+        code_version="v1",
+        recovered_handle=mock_handle,
+    )
+
+
 class TestDeploymentActorWrapper:
     @pytest.mark.parametrize(
         "deployment_runtime_env,actor_runtime_env,conflicting_keys",
@@ -936,6 +955,107 @@ class TestDeploymentActorWrapper:
                 code_version="v1",
             )
             wrapper.kill()  # should not raise
+
+    def test_check_health_actor_unavailable_default_threshold(
+        self, deployment_actor_wrapper
+    ):
+        """The default tolerates two unavailable failures and rejects the third."""
+        wrapper = deployment_actor_wrapper
+        with (
+            patch(
+                "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                return_value=True,
+            ),
+            patch(
+                "ray.serve._private.deployment_state.ray.get",
+                side_effect=ActorUnavailableError("net", None),
+            ),
+        ):
+            for failures in range(1, 4):
+                wrapper._health_check_ref = object()
+                assert wrapper.check_health() is (failures < 3)
+                assert wrapper._consecutive_health_check_failures == failures
+
+    def test_check_health_actor_unavailable_tolerates_threshold(
+        self, deployment_actor_wrapper
+    ):
+        """A successful check resets the counter before the threshold is reached."""
+        wrapper = deployment_actor_wrapper
+        with patch(
+            "ray.serve._private.deployment_state.DEPLOYMENT_ACTOR_HEALTH_CHECK_UNHEALTHY_THRESHOLD",
+            3,
+        ):
+            with (
+                patch(
+                    "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                    return_value=True,
+                ),
+                patch(
+                    "ray.serve._private.deployment_state.ray.get",
+                    side_effect=ActorUnavailableError("net", None),
+                ),
+            ):
+                wrapper._health_check_ref = object()
+                assert wrapper.check_health() is True
+                assert wrapper._consecutive_health_check_failures == 1
+
+                wrapper._health_check_ref = object()
+                assert wrapper.check_health() is True
+                assert wrapper._consecutive_health_check_failures == 2
+
+            # A successful health check in between resets the counter.
+            with (
+                patch(
+                    "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                    return_value=True,
+                ),
+                patch("ray.serve._private.deployment_state.ray.get"),
+            ):
+                wrapper._health_check_ref = object()
+                assert wrapper.check_health() is True
+                assert wrapper._consecutive_health_check_failures == 0
+
+            with (
+                patch(
+                    "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                    return_value=True,
+                ),
+                patch(
+                    "ray.serve._private.deployment_state.ray.get",
+                    side_effect=ActorUnavailableError("net", None),
+                ),
+            ):
+                wrapper._health_check_ref = object()
+                assert wrapper.check_health() is True
+                wrapper._health_check_ref = object()
+                assert wrapper.check_health() is True
+                wrapper._health_check_ref = object()
+                assert wrapper.check_health() is False
+                assert wrapper._consecutive_health_check_failures == 3
+
+    def test_check_health_actor_died_marks_unhealthy_immediately(
+        self, deployment_actor_wrapper
+    ):
+        """ActorDiedError (a plain actor crash) should mark the deployment actor
+        unhealthy immediately, regardless of the ActorUnavailableError
+        threshold."""
+        wrapper = deployment_actor_wrapper
+        with (
+            patch(
+                "ray.serve._private.deployment_state.DEPLOYMENT_ACTOR_HEALTH_CHECK_UNHEALTHY_THRESHOLD",
+                3,
+            ),
+            patch(
+                "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                return_value=True,
+            ),
+            patch(
+                "ray.serve._private.deployment_state.ray.get",
+                side_effect=ActorDiedError(),
+            ),
+        ):
+            wrapper._health_check_ref = object()
+            assert wrapper.check_health() is False
 
 
 def check_counts(
@@ -1317,6 +1437,9 @@ def test_redeploy_new_version(mock_deployment_state_manager):
         total=2,
         by_state=[(ReplicaState.STOPPING, 1, v1), (ReplicaState.STARTING, 1, v2)],
     )
+    deployment_details = dsm.get_deployment_details(TEST_DEPLOYMENT_ID)
+    assert deployment_details.target_num_replicas == 1
+    assert deployment_details.num_running_replicas_at_target_version == 0
 
     # Mark old replica as stopped.
     ds._replicas.get(states=[ReplicaState.STOPPING])[0]._actor.set_done_stopping()
@@ -1327,6 +1450,8 @@ def test_redeploy_new_version(mock_deployment_state_manager):
     ds._replicas.get(states=[ReplicaState.STARTING])[0]._actor.set_ready()
     dsm.update()
     check_counts(ds, total=1, by_state=[(ReplicaState.RUNNING, 1, v2)])
+    deployment_details = dsm.get_deployment_details(TEST_DEPLOYMENT_ID)
+    assert deployment_details.num_running_replicas_at_target_version == 1
     assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
     assert (
         ds.curr_status_info.status_trigger
@@ -1341,6 +1466,10 @@ def test_redeploy_new_version(mock_deployment_state_manager):
         ds.curr_status_info.status_trigger
         == DeploymentStatusTrigger.CONFIG_UPDATE_STARTED
     )
+    # The old-version replica remains RUNNING until the next update.
+    check_counts(ds, total=1, by_state=[(ReplicaState.RUNNING, 1, v2)])
+    deployment_details = dsm.get_deployment_details(TEST_DEPLOYMENT_ID)
+    assert deployment_details.num_running_replicas_at_target_version == 0
 
     dsm.update()
     # New replica should start without waiting for old one to stop
@@ -4630,26 +4759,138 @@ def test_resource_requirements_none():
     replica.resource_requirements()
 
 
+@pytest.mark.parametrize(
+    "replica_config_kwargs,expected",
+    [
+        # No selector: nothing to add to the warning.
+        ({}, ""),
+        # Actor selector with several fallbacks: only their selectors are named.
+        (
+            {
+                "ray_actor_options": {
+                    "label_selector": {"test": "in(test-1, test-2)"},
+                    "fallback_strategy": [
+                        {"label_selector": {"zone": "us-east-1a"}},
+                        {"label_selector": {"zone": "us-east-1b"}},
+                    ],
+                }
+            },
+            'Required node label selector: {"test": "in(test-1, test-2)"}. '
+            "No node matched the fallback label selectors either: "
+            '[{"zone": "us-east-1a"}, {"zone": "us-east-1b"}].',
+        ),
+        # Placement-group deployment: the selectors live on the bundles. A
+        # fallback that only changes the bundles has no selector to name.
+        (
+            {
+                "placement_group_bundles": [{"CPU": 1}],
+                "placement_group_bundle_label_selector": [{"gpu": "a100"}],
+                "placement_group_fallback_strategy": [
+                    {"bundles": [{"CPU": 2}]},
+                    {"label_selector": {"gpu": "h100"}},
+                ],
+            },
+            'Required bundle label selectors: [{"gpu": "a100"}]. '
+            "No node matched the fallback label selectors either: "
+            '[{"gpu": "h100"}].',
+        ),
+    ],
+)
+def test_format_scheduling_constraints(replica_config_kwargs, expected):
+    replica_config = ReplicaConfig.create(lambda x: x, **replica_config_kwargs)
+    assert format_scheduling_constraints(replica_config) == expected
+
+
+def test_slow_scheduling_warning_names_label_selectors(mock_deployment_state_manager):
+    """A replica pending on an unmatched label selector names it in the warning."""
+    create_dsm, timer, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+
+    replica_config = ReplicaConfig.create(
+        lambda x: x,
+        ray_actor_options={
+            "num_cpus": 0.1,
+            "label_selector": {"test": "in(test-1, test-2)"},
+            "fallback_strategy": [{"label_selector": {"zone": "us-east-1a"}}],
+        },
+    )
+    info, _ = deployment_info(num_replicas=1, replica_config=replica_config)
+    dsm.deploy(TEST_DEPLOYMENT_ID, info)
+    ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+    dsm.update()
+    check_counts(ds, total=1, by_state=[(ReplicaState.STARTING, 1, None)])
+    for replica in ds._replicas.get():
+        replica._actor.set_status(ReplicaStartupStatus.PENDING_ALLOCATION)
+
+    timer.advance(SLOW_STARTUP_WARNING_S + 1)
+    dsm.update()
+
+    assert ds.curr_status_info.message == (
+        "Deployment 'test_deployment' in application 'test_app' has 1 replicas "
+        f"that have taken more than {SLOW_STARTUP_WARNING_S}s to be scheduled. "
+        "This may be due to waiting for the cluster to auto-scale, for a runtime "
+        "environment to be installed, or for a node matching the replica's label "
+        "selector to become available. "
+        'Resources required for each replica: {"CPU": 0.1}, '
+        "total resources available: {}. "
+        'Required node label selector: {"test": "in(test-1, test-2)"}. '
+        "No node matched the fallback label selectors either: "
+        '[{"zone": "us-east-1a"}]. '
+        "Use `ray status` for more details."
+    )
+
+
+def test_slow_scheduling_warning_names_label_selectors_after_recovery(
+    mock_deployment_state_manager,
+):
+    """A replica recovered after a controller restart still names its selector."""
+    create_dsm, timer, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+
+    replica_config = ReplicaConfig.create(
+        lambda x: x,
+        ray_actor_options={"num_cpus": 0.1, "label_selector": {"test": "a"}},
+    )
+    info, _ = deployment_info(num_replicas=1, replica_config=replica_config)
+    dsm.deploy(TEST_DEPLOYMENT_ID, info)
+    dsm.save_checkpoint()
+    dsm.update()
+    ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+    replica = ds._replicas.get()[0]
+
+    new_dsm: DeploymentStateManager = create_dsm([replica.replica_id.to_full_id_str()])
+    new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+    for recovered in new_ds._replicas.get():
+        recovered._actor.set_status(ReplicaStartupStatus.PENDING_ALLOCATION)
+
+    timer.advance(SLOW_STARTUP_WARNING_S + 1)
+    new_dsm.update()
+
+    assert (
+        'Required node label selector: {"test": "a"}.'
+        in new_ds.curr_status_info.message
+    )
+
+
 def test_gang_pg_leak_detection_survives_state_api_failure(
     mock_deployment_state_manager,
 ):
     """The controller must still start when the state API is unreachable.
 
-    get_active_placement_group_ids() calls the dashboard, which Serve does not
+    get_serve_actor_placement_groups() calls the dashboard, which Serve does not
     otherwise need, so a failure there must not drop a live gang reservation.
     """
     create_deployment_state_manager, _, _, _ = mock_deployment_state_manager
     gang_pg_name = f"{GANG_PG_NAME_PREFIX}app_D_abc123"
-    pg_table = {"pg-id-1": {"name": gang_pg_name}}
-
-    with patch("ray.util.placement_group_table", return_value=pg_table), patch(
-        "ray.util.get_placement_group"
-    ), patch("ray.util.remove_placement_group") as mock_remove, patch.object(
+    with patch("ray.util.get_placement_group"), patch(
+        "ray.util.remove_placement_group"
+    ) as mock_remove, patch.object(
         ds_mod,
-        "get_active_placement_group_ids",
+        "get_serve_actor_placement_groups",
         side_effect=ConnectionError("state API unavailable"),
     ):
-        create_deployment_state_manager(placement_group_names=[gang_pg_name])
+        create_deployment_state_manager(live_pg_names_by_id={"pg-id-1": gang_pg_name})
 
     mock_remove.assert_not_called()
 
@@ -4658,16 +4899,237 @@ def test_gang_pg_leak_detection_removes_unoccupied_pg(mock_deployment_state_mana
     """Control for the test above: a gang PG with no live actors is still removed."""
     create_deployment_state_manager, _, _, _ = mock_deployment_state_manager
     gang_pg_name = f"{GANG_PG_NAME_PREFIX}app_D_abc123"
-    pg_table = {"pg-id-1": {"name": gang_pg_name}}
-
-    with patch("ray.util.placement_group_table", return_value=pg_table), patch(
-        "ray.util.get_placement_group"
-    ), patch("ray.util.remove_placement_group") as mock_remove, patch.object(
-        ds_mod, "get_active_placement_group_ids", return_value=set()
+    with patch("ray.util.get_placement_group"), patch(
+        "ray.util.remove_placement_group"
+    ) as mock_remove, patch.object(
+        ds_mod, "get_serve_actor_placement_groups", return_value=(set(), {})
     ):
-        create_deployment_state_manager(placement_group_names=[gang_pg_name])
+        create_deployment_state_manager(live_pg_names_by_id={"pg-id-1": gang_pg_name})
 
     mock_remove.assert_called_once()
+
+
+class TestRestoreGangReservations:
+    """A restarted controller reserves the gang PGs its recovering replicas run in.
+
+    The controller learns a recovering member's gang only once the member recovers.
+    Without restoring the reservation, a gang whose every member fails recovery is
+    covered by none, so its detached PG is never freed: the startup leak scan ran
+    while the members were still alive, and the replacement gang can't be placed on
+    the PG's resources.
+    """
+
+    @pytest.fixture
+    def restart_with_recovering_gang(
+        self, mock_deployment_state_manager
+    ) -> Tuple[Callable, List[str]]:
+        """Run a 2-member gang, then return restart(actor_pg_ids=...) that restarts
+        the controller with the PG APIs patched and returns (new_dsm, new_ds,
+        old_pg_name)."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm = create_dsm(create_placement_group_fn_override=MockPlacementGroup)
+        info, v1 = deployment_info(
+            version="1",
+            num_replicas=2,
+            gang_scheduling_config=GangSchedulingConfig(gang_size=2),
+        )
+        dsm.deploy(TEST_DEPLOYMENT_ID, info)
+        dsm.save_checkpoint()
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        dsm.update()
+        for replica in ds._replicas.get():
+            replica._actor.set_ready()
+        dsm.update()
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, v1)])
+        (old_pg_name,) = [r.pg_name for r in ds._gang_reservations.values()]
+        actor_names = [r.replica_id.to_full_id_str() for r in ds._replicas.get()]
+        REMOVED_GANG_PG_NAMES.clear()
+
+        def restart(
+            actor_pg_ids: Callable[[], Dict[str, str]],
+        ) -> Tuple[DeploymentStateManager, DeploymentState, str]:
+            def list_placements():
+                # At least one live actor occupies the PG unless the lookup fails.
+                return {"pg-old"}, actor_pg_ids()
+
+            with patch(
+                "ray.util.placement_group_table",
+                return_value={"pg-old": {"name": old_pg_name}},
+            ) as mock_pg_table, patch("ray.util.get_placement_group"), patch(
+                "ray.util.remove_placement_group"
+            ) as mock_remove, patch.object(
+                ds_mod, "get_serve_actor_placement_groups", side_effect=list_placements
+            ) as mock_list_placements:
+                new_dsm = create_dsm(
+                    actor_names,
+                    live_pg_names_by_id=get_live_placement_group_names_by_id(),
+                    create_placement_group_fn_override=MockPlacementGroup,
+                )
+            mock_pg_table.assert_called_once_with()
+            mock_list_placements.assert_called_once_with()
+            mock_remove.assert_not_called()
+            new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+            check_counts(new_ds, total=2, by_state=[(ReplicaState.RECOVERING, 2, v1)])
+            return new_dsm, new_ds, old_pg_name
+
+        return restart, actor_names
+
+    @staticmethod
+    def _stop_all_recovering(
+        new_dsm: DeploymentStateManager, new_ds: DeploymentState
+    ) -> None:
+        for replica in new_ds._replicas.get():
+            replica._actor.set_failed_to_start()
+        new_dsm.update()
+        for replica in new_ds._replicas.get(states=[ReplicaState.STOPPING]):
+            replica._actor.set_done_stopping()
+        new_dsm.update()
+
+    def test_pg_freed_when_whole_gang_fails_recovery(
+        self, restart_with_recovering_gang
+    ):
+        restart, actor_names = restart_with_recovering_gang
+        new_dsm, new_ds, old_pg_name = restart(
+            lambda: {name: "pg-old" for name in actor_names}
+        )
+
+        self._stop_all_recovering(new_dsm, new_ds)
+
+        assert REMOVED_GANG_PG_NAMES == [old_pg_name]
+
+    @pytest.mark.parametrize("first_to_fail", [0, 1])
+    def test_pg_kept_until_last_recovering_member_stops(
+        self, restart_with_recovering_gang, first_to_fail
+    ):
+        restart, actor_names = restart_with_recovering_gang
+        new_dsm, new_ds, old_pg_name = restart(
+            lambda: {name: "pg-old" for name in actor_names}
+        )
+        replicas = new_ds._replicas.get()
+        failed, survivor = replicas[first_to_fail], replicas[1 - first_to_fail]
+
+        failed._actor.set_failed_to_start()
+        new_dsm.update()
+        failed._actor.set_done_stopping()
+        new_dsm.update()
+
+        assert failed not in new_ds._replicas.get()
+        assert survivor in new_ds._replicas.get(states=[ReplicaState.RECOVERING])
+        assert REMOVED_GANG_PG_NAMES == []
+
+        self._stop_all_recovering(new_dsm, new_ds)
+        assert REMOVED_GANG_PG_NAMES == [old_pg_name]
+
+    def test_registration_widens_restored_reservation(
+        self, restart_with_recovering_gang
+    ):
+        """A recovering member's registration widens the restored reservation to
+        the full gang, and leaves a colliding gang's reservation untouched."""
+        restart, actor_names = restart_with_recovering_gang
+        _, new_ds, old_pg_name = restart(lambda: {n: "pg-old" for n in actor_names})
+        gang_id = gang_id_from_pg_name(old_pg_name)
+        reservation = new_ds._gang_reservations[gang_id]
+        a, b = (replica.replica_id for replica in new_ds._replicas.get())
+        assert reservation.member_ids == {a, b}
+
+        # A gang member that wasn't recovering at restart (e.g., already gone).
+        missed = ReplicaID("missed", deployment_id=TEST_DEPLOYMENT_ID)
+        new_ds._register_gang_replica(
+            a,
+            GangContext(
+                gang_id=gang_id,
+                rank=0,
+                world_size=3,
+                member_replica_ids=[a.unique_id, b.unique_id, missed.unique_id],
+                pg_name=old_pg_name,
+            ),
+        )
+        assert reservation.member_ids == {a, b, missed}
+        assert new_ds._gang_id_by_member_id[missed] == gang_id
+
+        # Another gang whose ID collides doesn't touch this reservation.
+        other = ReplicaID("other", deployment_id=TEST_DEPLOYMENT_ID)
+        new_ds._register_gang_replica(
+            other,
+            GangContext(
+                gang_id=gang_id,
+                rank=0,
+                world_size=1,
+                member_replica_ids=[other.unique_id],
+                pg_name=f"{old_pg_name}_other",
+            ),
+        )
+        assert reservation.pg_name == old_pg_name
+        assert reservation.member_ids == {a, b, missed}
+        assert other not in new_ds._gang_id_by_member_id
+
+    def test_partial_lookup_keeps_pg_of_recovering_member(
+        self, restart_with_recovering_gang
+    ):
+        """A partial actor listing must not free the PG under a missed member.
+
+        The listing may omit a member (an actor not yet ALIVE, or a truncated
+        result). Reserving only the members found would free the PG as soon as
+        those stop, killing a missed member that is still recovering in it, so a
+        partial lookup restores nothing and the PG is kept.
+        """
+        restart, actor_names = restart_with_recovering_gang
+        new_dsm, new_ds, old_pg_name = restart(lambda: {actor_names[0]: "pg-old"})
+        replicas = new_ds._replicas.get()
+        listed = next(
+            r for r in replicas if r.replica_id.to_full_id_str() == actor_names[0]
+        )
+        missed = next(r for r in replicas if r is not listed)
+
+        # The listed member fails and stops while the missed one is still
+        # RECOVERING in the same PG.
+        listed._actor.set_failed_to_start()
+        new_dsm.update()
+        for replica in new_ds._replicas.get(states=[ReplicaState.STOPPING]):
+            replica._actor.set_done_stopping()
+        new_dsm.update()
+        assert missed in new_ds._replicas.get(states=[ReplicaState.RECOVERING])
+        assert REMOVED_GANG_PG_NAMES == []
+
+        # The missed member then recovers; its PG is still there.
+        missed._actor._gang_context = GangContext(
+            gang_id=gang_id_from_pg_name(old_pg_name),
+            rank=1,
+            world_size=2,
+            member_replica_ids=[r.replica_id.unique_id for r in (listed, missed)],
+            pg_name=old_pg_name,
+        )
+        missed._actor.set_ready()
+        new_dsm.update()
+        assert missed in new_ds._replicas.get(states=[ReplicaState.RUNNING])
+        assert REMOVED_GANG_PG_NAMES == []
+
+    def test_lookup_failure_does_not_block_recovery(self, restart_with_recovering_gang):
+        """If the PGs can't be looked up, recovery proceeds as before."""
+        restart, _ = restart_with_recovering_gang
+
+        def unavailable() -> Dict[str, str]:
+            raise ConnectionError("state API unavailable")
+
+        new_dsm, new_ds, _ = restart(unavailable)
+
+        assert new_ds._gang_reservations == {}
+        self._stop_all_recovering(new_dsm, new_ds)
+        assert REMOVED_GANG_PG_NAMES == []
+
+
+@pytest.fixture
+def actor_replica_wrapper() -> ActorReplicaWrapper:
+    actor_replica = ActorReplicaWrapper(
+        version=deployment_version("1"),
+        replica_id=ReplicaID(
+            "abc123",
+            deployment_id=DeploymentID(name="test_deployment", app_name="test_app"),
+        ),
+    )
+    # Mock remote health-check calls.
+    actor_replica._actor_handle = MagicMock()
+    return actor_replica
 
 
 class TestActorReplicaWrapper:
@@ -4728,6 +5190,163 @@ class TestActorReplicaWrapper:
             and replica_scheduling_request.actor_options["max_concurrency"]
             == max_ongoing_requests
         )
+
+    def test_check_health_actor_unavailable_default_threshold(
+        self, actor_replica_wrapper
+    ):
+        """The default tolerates two unavailable failures and rejects the third."""
+        actor_replica = actor_replica_wrapper
+        with (
+            patch(
+                "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                return_value=True,
+            ),
+            patch(
+                "ray.serve._private.deployment_state.ray.get",
+                side_effect=ActorUnavailableError("net", None),
+            ),
+        ):
+            for failures in range(1, 4):
+                actor_replica._probe_ref = object()
+                assert actor_replica.check_health() is (failures < 3)
+                assert actor_replica._consecutive_health_check_failures == failures
+
+    def test_check_health_actor_unavailable_tolerates_threshold(
+        self, actor_replica_wrapper
+    ):
+        """A successful check resets the counter before the threshold is reached."""
+        actor_replica = actor_replica_wrapper
+        with patch(
+            "ray.serve._private.deployment_state.REPLICA_HEALTH_CHECK_UNHEALTHY_THRESHOLD",
+            3,
+        ):
+            with (
+                patch(
+                    "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                    return_value=True,
+                ),
+                patch(
+                    "ray.serve._private.deployment_state.ray.get",
+                    side_effect=ActorUnavailableError("net", None),
+                ),
+            ):
+                actor_replica._probe_ref = object()
+                assert actor_replica.check_health() is True
+                assert actor_replica._consecutive_health_check_failures == 1
+
+                actor_replica._probe_ref = object()
+                assert actor_replica.check_health() is True
+                assert actor_replica._consecutive_health_check_failures == 2
+
+            # A successful health check in between resets the counter.
+            with (
+                patch(
+                    "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                    return_value=True,
+                ),
+                patch("ray.serve._private.deployment_state.ray.get"),
+            ):
+                actor_replica._probe_ref = object()
+                assert actor_replica.check_health() is True
+                assert actor_replica._consecutive_health_check_failures == 0
+
+            with (
+                patch(
+                    "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                    return_value=True,
+                ),
+                patch(
+                    "ray.serve._private.deployment_state.ray.get",
+                    side_effect=ActorUnavailableError("net", None),
+                ),
+            ):
+                actor_replica._probe_ref = object()
+                assert actor_replica.check_health() is True
+                actor_replica._probe_ref = object()
+                assert actor_replica.check_health() is True
+                actor_replica._probe_ref = object()
+                assert actor_replica.check_health() is False
+                assert actor_replica._consecutive_health_check_failures == 3
+
+    def test_check_health_actor_died_marks_unhealthy_immediately(
+        self, actor_replica_wrapper
+    ):
+        """ActorDiedError (a plain actor crash) should mark the replica unhealthy
+        immediately, regardless of the ActorUnavailableError threshold."""
+        actor_replica = actor_replica_wrapper
+        with (
+            patch(
+                "ray.serve._private.deployment_state.REPLICA_HEALTH_CHECK_UNHEALTHY_THRESHOLD",
+                3,
+            ),
+            patch(
+                "ray.serve._private.deployment_state.check_obj_ref_ready_nowait",
+                return_value=True,
+            ),
+            patch(
+                "ray.serve._private.deployment_state.ray.get",
+                side_effect=ActorDiedError(),
+            ),
+        ):
+            actor_replica._probe_ref = object()
+            assert actor_replica.check_health() is False
+
+
+@pytest.mark.parametrize("deployment_actor", [False, True])
+@pytest.mark.parametrize(
+    "threshold, failures, expected_health",
+    [
+        (1, ["unavailable"], [False]),
+        (
+            4,
+            ["app", "unavailable", "unavailable", "unavailable"],
+            [True, True, True, False],
+        ),
+        (4, ["unavailable", "unavailable", "app", "app"], [True, True, True, False]),
+        (4, ["app", "unavailable", "success", "unavailable"], [True, True, True, True]),
+        (4, ["unavailable", "died"], [True, False]),
+    ],
+)
+def test_health_check_failure_thresholds(
+    deployment_actor,
+    threshold,
+    failures,
+    expected_health,
+    monkeypatch,
+    deployment_actor_wrapper,
+    actor_replica_wrapper,
+):
+    """Application and unavailable failures use each wrapper's existing threshold."""
+    if deployment_actor:
+        wrapper = deployment_actor_wrapper
+    else:
+        wrapper = actor_replica_wrapper
+    monkeypatch.setattr(
+        ds_mod,
+        "REPLICA_HEALTH_CHECK_UNHEALTHY_THRESHOLD",
+        1 if deployment_actor else threshold,
+    )
+    monkeypatch.setattr(
+        ds_mod,
+        "DEPLOYMENT_ACTOR_HEALTH_CHECK_UNHEALTHY_THRESHOLD",
+        threshold if deployment_actor else 1,
+    )
+    monkeypatch.setattr(ds_mod, "check_obj_ref_ready_nowait", lambda ref: True)
+    errors = {
+        "app": RayError("application health check failed"),
+        "unavailable": ActorUnavailableError("network disruption", None),
+        "died": ActorDiedError(),
+        "success": None,
+    }
+    for failure, healthy in zip(failures, expected_health):
+        if deployment_actor:
+            wrapper._health_check_ref = object()
+        else:
+            wrapper._probe_ref = object()
+        with patch.object(ds_mod.ray, "get", side_effect=errors[failure]):
+            assert wrapper.check_health() is healthy
+        if failure == "success":
+            assert wrapper._consecutive_health_check_failures == 0
 
 
 def test_get_active_node_ids(mock_deployment_state_manager):
@@ -5491,6 +6110,8 @@ class TestAutoscaling:
                 "This may be caused by a slow __init__ or reconfigure method."
             )
         elif target_startup_status == ReplicaStartupStatus.PENDING_ALLOCATION:
+            # No label selector is configured here, so the message keeps its
+            # original wording and names no selector.
             expected_message = (
                 "Deployment 'test_deployment' in application 'test_app' "
                 "has 3 replicas that have taken more than 30s to be scheduled. "
@@ -8030,6 +8651,144 @@ class TestDeploymentRankManagerIntegrationE2E:
             2,
             3,
         ], f"Expected reassigned ranks [0, 1, 2, 3], got {ranks}"
+
+    def _recover_with_rank_gap(self, create_dsm):
+        """Recover two replicas with ranks {0, 5} so the next update reassigns 5 -> 1.
+
+        Returns the recovered deployment state manager, its deployment state, and
+        the ID of the replica whose rank is reassigned.
+        """
+        dsm: DeploymentStateManager = create_dsm()
+        info_1, _ = deployment_info(num_replicas=2, version="1")
+        dsm.deploy(TEST_DEPLOYMENT_ID, info_1)
+        dsm.save_checkpoint()
+        ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        dsm.update()
+        self._set_replicas_ready(ds, [ReplicaState.STARTING])
+        dsm.update()
+        replica_ids = [r.replica_id for r in ds._replicas.get([ReplicaState.RUNNING])]
+
+        replica_rank_context.clear()
+        replica_rank_context[replica_ids[0].unique_id] = ReplicaRank(
+            rank=0, node_rank=0, local_rank=0
+        )
+        replica_rank_context[replica_ids[1].unique_id] = ReplicaRank(
+            rank=5, node_rank=0, local_rank=1
+        )
+        new_dsm: DeploymentStateManager = create_dsm(
+            [replica_id.to_full_id_str() for replica_id in replica_ids]
+        )
+        new_ds = new_dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+        self._set_replicas_ready(new_ds, [ReplicaState.RECOVERING])
+        new_dsm.update()
+        assert new_ds.curr_status_info.status == DeploymentStatus.HEALTHY
+
+        # Reassigns rank 5 -> 1 and starts the reconfigure on that replica.
+        new_dsm.update()
+        assert list(new_ds._pending_rank_reconfigures) == [replica_ids[1]]
+        return new_dsm, new_ds, replica_ids[1]
+
+    def test_rank_reassignment_reconfigure_keeps_serving(
+        self, mock_deployment_state_manager, monkeypatch
+    ):
+        """The replica stays RUNNING while its rank reconfigure is in flight."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+        latencies = []
+        monkeypatch.setattr(
+            ds.replica_reconfigure_latency_histogram, "observe", latencies.append
+        )
+
+        for _ in range(3):
+            dsm.update()
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, None)])
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert reassigned_id in ds._pending_rank_reconfigures
+
+        # Once the reconfigure succeeds, its latency is recorded once and it's no
+        # longer tracked.
+        ds._replicas.get_by_id(reassigned_id)._actor.set_ready()
+        dsm.update()
+        dsm.update()
+        assert len(latencies) == 1
+        assert not ds._pending_rank_reconfigures
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, None)])
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert ds._replica_failure_count == 0
+
+    def test_rank_reassignment_reconfigure_failure_is_logged(
+        self, mock_deployment_state_manager, monkeypatch
+    ):
+        """A failed rank reconfigure is logged; the replica keeps serving."""
+        errors = []
+        monkeypatch.setattr(ds_mod.logger, "error", errors.append)
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+
+        ds._replicas.get_by_id(reassigned_id)._actor.set_failed_to_start()
+        dsm.update()
+
+        assert not ds._pending_rank_reconfigures
+        assert len(errors) == 1
+        assert str(reassigned_id) in errors[0]
+        assert "reconfigure failed" in errors[0]
+        # Not replaced: replacing it can churn replicas forever.
+        check_counts(ds, total=2, by_state=[(ReplicaState.RUNNING, 2, None)])
+        assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
+        assert ds._replica_failure_count == 0
+
+    def test_rank_reassignment_reconfigure_slow_is_warned_once(
+        self, mock_deployment_state_manager, monkeypatch
+    ):
+        """A hanging rank reconfigure logs a single slow warning."""
+        warnings = []
+        monkeypatch.setattr(ds_mod.logger, "warning", warnings.append)
+        create_dsm, timer, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+
+        timer.advance(SLOW_STARTUP_WARNING_S + 1)
+        dsm.update()
+        dsm.update()
+
+        slow_warnings = [w for w in warnings if "has not finished reconfiguring" in w]
+        assert len(slow_warnings) == 1
+        assert str(reassigned_id) in slow_warnings[0]
+        assert reassigned_id in ds._pending_rank_reconfigures
+
+    def test_rank_reassignment_reconfigure_stopped_replica_is_dropped(
+        self, mock_deployment_state_manager
+    ):
+        """A replica stopped mid-reconfigure is no longer tracked."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+
+        ds._replicas.get_by_id(reassigned_id)._actor.set_unhealthy()
+        dsm.update()
+
+        assert ds._replicas.get_by_id(reassigned_id).actor_details.state == (
+            ReplicaState.STOPPING
+        )
+        assert reassigned_id not in ds._pending_rank_reconfigures
+
+    def test_rank_reconfigure_superseded_by_config_update(
+        self, mock_deployment_state_manager
+    ):
+        """A config update takes over observing the replica's reconfigure."""
+        create_dsm, _, _, _ = mock_deployment_state_manager
+        dsm, ds, reassigned_id = self._recover_with_rank_gap(create_dsm)
+
+        info_2, _ = deployment_info(num_replicas=2, version="1", user_config={"a": 1})
+        dsm.deploy(TEST_DEPLOYMENT_ID, info_2)
+        for _ in range(6):
+            dsm.update()
+            for r in ds._replicas.get([ReplicaState.UPDATING]):
+                if r.replica_id != reassigned_id:
+                    r._actor.set_ready()
+            replica = ds._replicas.get_by_id(reassigned_id)
+            if replica.actor_details.state == ReplicaState.UPDATING:
+                break
+        assert replica.actor_details.state == ReplicaState.UPDATING
+        assert reassigned_id not in ds._pending_rank_reconfigures
 
     def test_rank_consistency_during_version_rollout(
         self, mock_deployment_state_manager
@@ -13732,23 +14491,48 @@ class TestPushedHealthTracker:
         # ...and the push it beat is still in hand for the next tick.
         assert self._resolve(t).source is HealthSource.PUSH
 
-    def test_a_probe_started_before_an_applied_push_is_superseded(self):
+    @pytest.mark.parametrize(
+        "probe_response",
+        [
+            ReplicaHealthCheckResponse.SUCCEEDED,
+            ReplicaHealthCheckResponse.APP_FAILURE,
+            ReplicaHealthCheckResponse.ACTOR_UNAVAILABLE,
+        ],
+    )
+    @pytest.mark.parametrize("pushed_healthy", [True, False])
+    def test_a_probe_started_before_an_applied_push_is_superseded(
+        self, probe_response, pushed_healthy
+    ):
         t, timer = self._tracker()
         probe_started = timer.time()
         timer.advance(1)
-        t.record(timer.time(), True, 0)
+        t.record(timer.time(), pushed_healthy, 0 if pushed_healthy else 2)
         self._resolve(t)  # the push is applied
-        r = self._resolve(t, ReplicaHealthCheckResponse.APP_FAILURE, probe_started)
+        r = self._resolve(t, probe_response, probe_started)
         assert r.source is HealthSource.SUPERSEDED_PROBE
         assert r.response is ReplicaHealthCheckResponse.NONE
 
-    def test_an_actor_crash_is_never_superseded(self):
+    @pytest.mark.parametrize("probe_delay", [0, 1])
+    def test_an_unavailable_probe_started_at_or_after_a_push_is_not_superseded(
+        self, probe_delay
+    ):
+        t, timer = self._tracker()
+        t.record(timer.time(), True, 0)
+        self._resolve(t)
+        timer.advance(probe_delay)
+        r = self._resolve(t, ReplicaHealthCheckResponse.ACTOR_UNAVAILABLE, timer.time())
+        assert r.source is HealthSource.PROBE
+        assert r.response is ReplicaHealthCheckResponse.ACTOR_UNAVAILABLE
+
+    @pytest.mark.parametrize("pushed_healthy", [True, False])
+    def test_an_actor_crash_is_never_superseded(self, pushed_healthy):
         t, timer = self._tracker()
         probe_started = timer.time()
         timer.advance(1)
-        t.record(timer.time(), True, 0)
+        t.record(timer.time(), pushed_healthy, 0 if pushed_healthy else 2)
         self._resolve(t)
         r = self._resolve(t, ReplicaHealthCheckResponse.ACTOR_CRASHED, probe_started)
+        assert r.source is HealthSource.PROBE
         assert r.response is ReplicaHealthCheckResponse.ACTOR_CRASHED
 
     def test_a_push_older_than_an_applied_probe_is_dropped(self):
@@ -13829,6 +14613,43 @@ class TestPushedHealthWrapper:
         assert wrapper.check_health() is True
         wrapper._actor_handle.check_health.remote.assert_not_called()
         assert wrapper._probe_ref is None
+
+    @pytest.mark.parametrize("pushed_healthy", [True, False])
+    @pytest.mark.parametrize(
+        "probe_error, expected_healthy",
+        [
+            (ActorUnavailableError("net", None), True),
+            (ActorDiedError(), False),
+        ],
+        ids=["unavailable", "dead"],
+    )
+    def test_a_push_supersedes_an_unavailable_probe_but_not_actor_death(
+        self, pushed_healthy, probe_error, expected_healthy
+    ):
+        wrapper, timer = self._wrapper()
+        failures = REPLICA_HEALTH_CHECK_UNHEALTHY_THRESHOLD - 1
+        wrapper._consecutive_health_check_failures = failures
+        pushed_failures = 0 if pushed_healthy else failures
+
+        with patch.object(ds_mod.time, "time", timer.time):
+            assert wrapper.check_health() is True
+            timer.advance(1)
+            wrapper.record_pushed_health(timer.time(), pushed_healthy, pushed_failures)
+            with patch.object(ds_mod, "check_obj_ref_ready_nowait", return_value=False):
+                assert wrapper.check_health() is True
+            assert wrapper._consecutive_health_check_failures == pushed_failures
+
+            timer.advance(1)
+            with (
+                patch.object(ds_mod, "check_obj_ref_ready_nowait", return_value=True),
+                patch.object(ds_mod.ray, "get", side_effect=probe_error),
+            ):
+                assert wrapper.check_health() is expected_healthy
+
+        assert wrapper._consecutive_health_check_failures == pushed_failures
+        assert wrapper._probe_ref is None
+        assert wrapper.last_health_check_failed is (None if expected_healthy else True)
+        wrapper._actor_handle.check_health.remote.assert_called_once()
 
     def test_a_pushed_count_reaching_the_threshold_marks_the_replica_unhealthy(self):
         wrapper, timer = self._wrapper()

@@ -25,6 +25,7 @@ from ray.data._internal.execution.operators.input_data_buffer import InputDataBu
 from ray.data._internal.execution.operators.join import JoinOperator
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
 from ray.data._internal.execution.operators.map_operator import MapOperator
+from ray.data._internal.execution.operators.top_n_operator import TopNMergeOperator
 from ray.data._internal.execution.operators.union_operator import UnionOperator
 from ray.data._internal.execution.resource_manager import (
     ReservationOpResourceAllocator,
@@ -37,6 +38,7 @@ from ray.data._internal.execution.streaming_executor_state import (
     Topology,
     build_streaming_topology,
 )
+from ray.data._internal.planner.exchange.sort_task_spec import SortKey
 from ray.data.context import DataContext
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import noop_counter
@@ -76,11 +78,10 @@ def mock_map_op(
 
 
 def mock_union_op(input_ops):
-    op = UnionOperator(
+    return UnionOperator(
         DataContext.get_current(),
         *input_ops,
     )
-    return op
 
 
 def mock_join_op(left_input_op, right_input_op):
@@ -103,7 +104,7 @@ def mock_join_op(left_input_op, right_input_op):
             partition_size_hint=1,
         )
 
-    op.start = MagicMock(side_effect=lambda *_: None)
+    op.start = MagicMock(side_effect=lambda *_, **__: None)
     return op
 
 
@@ -704,6 +705,25 @@ class TestResourceManager:
         with pytest.raises(AssertionError):
             resource_manager.set_external_consumer_bytes(-1)
 
+    def test_set_external_consumer_bytes_rejected_without_external_consumer(
+        self, restore_data_context
+    ):
+        """Whether an external consumer exists is fixed at construction, so an
+        execution declared consumer-less can never register one later."""
+        o1 = InputDataBuffer(DataContext.get_current(), [])
+        o2 = mock_map_op(o1)
+        resource_manager = ResourceManager(
+            build_streaming_topology(o2, ExecutionOptions(), noop_counter()),
+            ExecutionOptions(),
+            MagicMock(return_value=ExecutionResources.zero()),
+            DataContext.get_current(),
+            BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
+        )
+        with pytest.raises(AssertionError, match="no external consumer"):
+            resource_manager.set_external_consumer_bytes(0)
+        assert resource_manager.has_external_consumer is False
+
     def test_external_consumer_bytes_surfaced_in_op_usage_str(
         self, restore_data_context
     ):
@@ -713,34 +733,47 @@ class TestResourceManager:
         downstream iterator vs. the operator's own queues."""
         cluster_resources = ExecutionResources(cpu=10, gpu=0, object_store_memory=1000)
 
-        o1 = InputDataBuffer(DataContext.get_current(), [])
-        o2 = mock_map_op(o1)
-        o3 = mock_map_op(o2)
+        def make_resource_manager(has_external_consumer: bool):
+            o1 = InputDataBuffer(DataContext.get_current(), [])
+            o2 = mock_map_op(o1)
+            o3 = mock_map_op(o2)
+            topo = build_streaming_topology(o3, ExecutionOptions(), noop_counter())
+            manager = ResourceManager(
+                topo,
+                ExecutionOptions(),
+                lambda: cluster_resources,
+                DataContext.get_current(),
+                BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+                has_external_consumer=has_external_consumer,
+            )
+            for op in [o1, o2, o3]:
+                op.current_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+                op.running_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+                op.pending_logical_usage = MagicMock(
+                    return_value=ExecutionResources.zero()
+                )
+            manager.update_usages()
+            return manager, o2, o3
 
-        topo = build_streaming_topology(o3, ExecutionOptions(), noop_counter())
-        resource_manager = ResourceManager(
-            topo,
-            ExecutionOptions(),
-            lambda: cluster_resources,
-            DataContext.get_current(),
-            BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
-        )
+        # No external consumer: nothing extra in the usage string.
+        no_consumer_rm, _, o3 = make_resource_manager(has_external_consumer=False)
+        terminal_str = no_consumer_rm.get_op_usage_str(o3, verbose=True)
+        assert "external_consumer=" not in terminal_str
 
-        for op in [o1, o2, o3]:
-            op.current_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-            op.running_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-            op.pending_logical_usage = MagicMock(return_value=ExecutionResources.zero())
-
-        resource_manager.update_usages()
-
-        # No external consumer yet: nothing extra in the usage string.
+        # With an external consumer the field is there from the start (0 bytes
+        # until the iterator reports its prefetch buffer), on the terminal
+        # operator only.
+        resource_manager, o2, o3 = make_resource_manager(has_external_consumer=True)
         terminal_str = resource_manager.get_op_usage_str(o3, verbose=True)
         upstream_str = resource_manager.get_op_usage_str(o2, verbose=True)
-        assert "external_consumer=" not in terminal_str
+        assert "external_consumer=0.0B" in terminal_str
         assert "external_consumer=" not in upstream_str
 
-        # Register an external consumer. Only the terminal operator's string
-        # should pick up `external_consumer=...`.
+        # Reported bytes show up in place of the initial zero.
         resource_manager.set_external_consumer_bytes(200)
         resource_manager.update_usages()
         terminal_str = resource_manager.get_op_usage_str(o3, verbose=True)
@@ -861,6 +894,37 @@ class TestResourceManager:
         assert resource_manager2._is_blocking_materializing_op(o5) is False
         assert resource_manager2._is_blocking_materializing_op(o7) is False
 
+    def test_top_n_merge_preserves_upstream_memory_budget(self, restore_data_context):
+        """TopNMerge consumes inputs incrementally and needs no barrier exemption."""
+        ctx = DataContext.get_current()
+        upstream = mock_map_op(InputDataBuffer(ctx, []))
+        merge = TopNMergeOperator(
+            upstream,
+            ctx,
+            sort_key=SortKey("id"),
+            limit=1,
+            ray_remote_args={},
+            output_schema=None,
+            name="TopNMerge",
+        )
+
+        options = ExecutionOptions()
+        counter = noop_counter()
+        topology = build_streaming_topology(merge, options, counter)
+        resource_manager = ResourceManager(
+            topology,
+            options,
+            lambda: ExecutionResources(cpu=2, object_store_memory=1000),
+            ctx,
+            counter,
+        )
+        resource_manager.update_usages()
+        assert resource_manager.is_op_eligible(merge)
+
+        upstream_budget = resource_manager.get_budget(upstream)
+        assert upstream_budget is not None
+        assert upstream_budget.object_store_memory < math.inf
+
     def test_memory_limit_blocks_task_submission(self, restore_data_context):
         """Test that tasks are blocked when memory limit is exceeded."""
         # Cluster has 1000 bytes of memory
@@ -918,6 +982,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(topo, resource_manager)
 
@@ -1205,6 +1270,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(
             topo, resource_manager, release_interval_s=release_interval_s
@@ -1255,6 +1321,7 @@ class TestOutputBackpressureGuard:
             MagicMock(),
             DataContext.get_current(),
             BlockRefCounter(add_object_out_of_scope_callback=lambda *_: True),
+            has_external_consumer=False,
         )
         guard = OutputBackpressureGuard(topo, resource_manager, release_interval_s=100)
 

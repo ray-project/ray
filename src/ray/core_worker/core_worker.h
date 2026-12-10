@@ -1075,6 +1075,24 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       const std::string &call_site = "",
       const TaskID current_task_id = TaskID::Nil());
 
+  /**
+   * Get the move state of an object, see ReferenceCounterInterface::GetMoveState.
+   **/
+  std::optional<MoveState> GetMoveState(const ObjectID &object_id) const;
+
+  /**
+   * Get the move states of objects under a single lock, see
+   * ReferenceCounterInterface::GetMoveStates.
+   **/
+  std::vector<std::optional<MoveState>> GetMoveStates(
+      const std::vector<ObjectID> &object_ids) const;
+
+  /**
+   * Whether this worker owns any consume-once object, see
+   * ReferenceCounterInterface::HasConsumeOnceObjects.
+   **/
+  bool HasConsumeOnceObjects() const;
+
   /// Create an actor.
   ///
   /// NOTE: RAY CHECK fails if an actor handle with the same actor id has already been
@@ -1834,9 +1852,20 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
       const std::string &key_id,
       const NodeID &subscriber_id);
 
+  /**
+   * Record that a raylet spilled a copy of an object this worker owns.
+   *
+   * \param[in] object_id The spilled object.
+   * \param[in] spilled_url The URL of the spilled copy.
+   * \param[in] spilled_node_id The node that holds the spilled copy, or Nil when
+   * it was spilled to external storage.
+   * \param[in] reporter_node_id The node whose raylet reported the spill.
+   * \param[in] generator_id The generator that returned the object, if any.
+   */
   void AddSpilledObjectLocationOwner(const ObjectID &object_id,
                                      const std::string &spilled_url,
                                      const NodeID &spilled_node_id,
+                                     const NodeID &reporter_node_id,
                                      const std::optional<ObjectID> &generator_id);
 
   void AddObjectLocationOwner(const ObjectID &object_id, const NodeID &node_id);

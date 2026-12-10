@@ -13,14 +13,18 @@ from ray._common.utils import env_float
 from ray._private.accelerators import TPUAcceleratorManager
 from ray._private.accelerators.tpu import (
     DEFAULT_MEGASCALE_PORT,
+    DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
     DEFAULT_TPU_HEAD_RESERVATION_TIMEOUT_S,
     DEFAULT_TPU_PROCESS_PORT,
     GKE_TPU_TOPOLOGY_ENV_VAR,
+    TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR,
+    TORCH_TPU_TOPOLOGY_ENV_VAR,
     TPU_CHIPS_PER_HOST_BOUNDS_MAP,
     TPU_CHIPS_PER_PROCESS_BOUNDS_ENV_VAR,
     TPU_PROCESS_ADDRESSES_ENV_VAR,
     TPU_PROCESS_BOUNDS_ENV_VAR,
     TPU_PROCESS_PORT_ENV_VAR,
+    TPU_SKIP_MDS_QUERY_ENV_VAR,
     TPU_WORKER_HOSTNAMES_ENV_VAR,
     TPU_WORKER_ID_ENV_VAR,
     VALID_TPU_TYPES,
@@ -34,6 +38,7 @@ from ray._private.accelerators.tpu import (
     get_num_chips_from_topology,
     get_tpu_resource_per_chip,
     infer_tpu_pod_type_from_topology,
+    normalize_torchtpu_topology,
     normalize_tpu_accelerator_type,
     reserve_tpu_slice,
 )
@@ -279,6 +284,12 @@ def _validate_worker_id(
     """Returns worker_id, defaulting to 0 on a single host, validated against num_hosts."""
     if worker_id is None:
         return 0 if num_hosts == 1 else None
+    if type(worker_id) is not int:
+        raise TypeError(f"worker_id must be an integer, got {type(worker_id)}.")
+    if num_hosts == 0:
+        if worker_id < 0:
+            raise ValueError(f"worker_id {worker_id} must be >= 0.")
+        return worker_id
     if not (0 <= worker_id < num_hosts):
         raise ValueError(
             f"worker_id {worker_id} is out of bounds for {num_hosts} host(s). "
@@ -400,6 +411,244 @@ def get_tpu_nodes_for_slice(
         for node in nodes
         if node.get("Alive") and get_tpu_slice_name_from_node(node) == slice_name
     ]
+
+
+@PublicAPI(stability="alpha")
+def get_torchtpu_env_vars(
+    topology: str,
+    worker_hostnames: Optional[Union[str, List[str]]] = None,
+    worker_id: Optional[int] = None,
+    slicebuilder_addresses: Optional[Union[str, List[str]]] = None,
+    slicebuilder_port: int = DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
+    master_addr: Optional[str] = None,
+    tpu_resource_per_chip: int = 1,
+    accelerator_type: Optional[str] = None,
+    local_rank: Optional[int] = None,
+    master_port: Optional[int] = None,
+    skip_mds_query: bool = False,
+    slice_index: int = 0,
+    num_slices: int = 1,
+) -> Dict[str, str]:
+    """Returns environment variables required for PyTorch/TPU (torch_tpu) execution.
+
+    Derived ``TORCH_TPU_SLICEBUILDER_ADDRESSES`` entries are ordered host-major
+    across ``worker_hostnames`` with ``devices_per_host`` sequential ports per
+    host starting at ``slicebuilder_port`` (``torch_tpu`` indexes
+    ``addresses[RANK % len(addresses)]``). When ``local_rank``, ``master_port``,
+    or ``skip_mds_query`` are provided, the corresponding per-process variables
+    (``RANK``, ``LOCAL_RANK``, ``WORLD_SIZE``, ``MASTER_PORT``,
+    ``TPU_SKIP_MDS_QUERY``) are included as well; when omitted, those variables
+    are left to the caller or launcher (such as ``torchrun``). Multi-slice
+    workloads pair this with :func:`get_tpu_coordinator_env_vars`.
+
+    Args:
+        topology: The target TPU topology string (e.g. "4x4", "2x4", or "4,4,1").
+        worker_hostnames: Optional comma-separated string or list of host IP addresses
+            or DNS hostnames. When both ``worker_hostnames`` and
+            ``slicebuilder_addresses`` are omitted, only ``TORCH_TPU_TOPOLOGY``
+            (plus any explicitly requested port/MDS options) is returned for
+            pairing with ambient container environment variables; computing rank
+            variables via ``local_rank`` requires ``worker_hostnames`` or
+            ``slicebuilder_addresses``.
+        worker_id: Optional integer ID of the worker host (0-indexed, for passing
+            to ``torchrun``-style launchers as ``--node_rank`` / ``NODE_RANK``).
+            Defaults to 0 for a single host; when omitted on multiple hosts,
+            ``TPU_WORKER_ID`` is not set.
+        slicebuilder_addresses: Optional comma-separated string or list of address:port
+            strings. If omitted, derived from ``worker_hostnames`` and
+            ``slicebuilder_port``.
+        slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
+        master_addr: Optional IP address or hostname of the rank-0 master node. If omitted,
+            defaults to the first worker hostname.
+        tpu_resource_per_chip: Logical TPU resources per physical chip (defaults to 1).
+        accelerator_type: Optional TPU accelerator version or type (e.g. "v6e", "v7x").
+        local_rank: Optional 0-indexed device rank on the local host. When set,
+            requires ``worker_hostnames`` or ``slicebuilder_addresses`` (with one
+            slicebuilder address per TPU device in the slice), ``master_port``,
+            and ``master_addr`` when ``slice_index > 0``; populates
+            ``LOCAL_RANK``, ``RANK``, and ``WORLD_SIZE``.
+        master_port: Optional TCP port for ``MASTER_PORT`` (1..65535).
+        skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"`` (useful for
+            soft-slice and explicit-topology TorchTPU runs).
+        slice_index: 0-based slice index used when computing global ``RANK``
+            across multiple slices (defaults to 0).
+        num_slices: Total number of slices used when computing ``WORLD_SIZE``
+            (defaults to 1).
+
+    Returns:
+        A dictionary mapping PyTorch/TPU environment variables to their values.
+
+    Raises:
+        TypeError: If ``worker_id``, ``slicebuilder_port``,
+            ``tpu_resource_per_chip``, ``local_rank``, ``master_port``,
+            ``slice_index``, or ``num_slices`` is not an integer, or if
+            ``skip_mds_query`` is not a bool.
+        ValueError: If ``topology``, ``worker_hostnames``, ``slicebuilder_addresses``,
+            ``slicebuilder_port``, ``master_addr``, ``worker_id``,
+            ``tpu_resource_per_chip``, ``local_rank``, ``master_port``,
+            ``slice_index``, or ``num_slices`` is invalid.
+    """
+    if type(slicebuilder_port) is not int:
+        raise TypeError(
+            f"slicebuilder_port must be an integer, got {type(slicebuilder_port)}."
+        )
+    if not (1 <= slicebuilder_port <= 65535):
+        raise ValueError(
+            f"slicebuilder_port must be in [1, 65535], got {slicebuilder_port}."
+        )
+    if master_port is not None:
+        if type(master_port) is not int:
+            raise TypeError(f"master_port must be an integer, got {type(master_port)}.")
+        if not (1 <= master_port <= 65535):
+            raise ValueError(f"master_port must be in [1, 65535], got {master_port}.")
+    if type(num_slices) is not int:
+        raise TypeError(f"num_slices must be an integer, got {type(num_slices)}.")
+    if num_slices < 1:
+        raise ValueError(f"num_slices must be >= 1, got {num_slices}.")
+    if type(slice_index) is not int:
+        raise TypeError(f"slice_index must be an integer, got {type(slice_index)}.")
+    if not (0 <= slice_index < num_slices):
+        raise ValueError(
+            f"slice_index {slice_index} is out of range for {num_slices} slice(s)."
+        )
+    if local_rank is not None and type(local_rank) is not int:
+        raise TypeError(f"local_rank must be an integer, got {type(local_rank)}.")
+
+    env_vars: Dict[str, str] = {
+        TORCH_TPU_TOPOLOGY_ENV_VAR: normalize_torchtpu_topology(
+            topology,
+            tpu_resource_per_chip=tpu_resource_per_chip,
+            accelerator_type=accelerator_type,
+        )
+    }
+    if master_addr is not None:
+        clean_master = _strip_endpoint_port(master_addr)
+        if not clean_master:
+            raise ValueError(f"Invalid master_addr: {master_addr!r}.")
+        env_vars["MASTER_ADDR"] = clean_master
+    if master_port is not None:
+        env_vars["MASTER_PORT"] = str(master_port)
+    if not isinstance(skip_mds_query, bool):
+        raise TypeError(f"skip_mds_query must be a bool, got {type(skip_mds_query)}.")
+    if skip_mds_query:
+        env_vars[TPU_SKIP_MDS_QUERY_ENV_VAR] = "1"
+
+    if slicebuilder_addresses is not None:
+        if isinstance(slicebuilder_addresses, str):
+            slicebuilder_addresses = slicebuilder_addresses.split(",")
+        norm_sb_list = []
+        unique_hosts = {}
+        for a in slicebuilder_addresses:
+            if a_str := a.strip():
+                parsed = parse_address(a_str)
+                if (
+                    not parsed
+                    or not parsed[0]
+                    or not parsed[1].isdecimal()
+                    or not (1 <= int(parsed[1]) <= 65535)
+                ):
+                    raise ValueError(
+                        f"Invalid slicebuilder address {a!r}; expected 'host:port' "
+                        "with port in [1, 65535]."
+                    )
+                norm_sb_list.append(build_address(parsed[0], int(parsed[1])))
+                unique_hosts[parsed[0]] = None
+        if not norm_sb_list:
+            raise ValueError(
+                "slicebuilder_addresses must contain at least one address."
+            )
+        env_vars[TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR] = ",".join(norm_sb_list)
+        if worker_hostnames is None:
+            worker_hostnames = list(unique_hosts)
+
+    total_devices_per_slice = math.prod(
+        int(d) for d in env_vars[TORCH_TPU_TOPOLOGY_ENV_VAR].split(",")
+    )
+    clean_hosts: List[str] = []
+    if worker_hostnames is not None:
+        if isinstance(worker_hostnames, str):
+            worker_hostnames = worker_hostnames.split(",")
+        for item in worker_hostnames:
+            if item_str := item.strip():
+                host = _strip_endpoint_port(item_str)
+                if not host:
+                    raise ValueError(f"Invalid host in worker_hostnames: {item!r}.")
+                clean_hosts.append(host)
+        if not clean_hosts:
+            raise ValueError("worker_hostnames must contain at least one host.")
+        env_vars[TPU_WORKER_HOSTNAMES_ENV_VAR] = ",".join(clean_hosts)
+        if TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR not in env_vars:
+            if total_devices_per_slice % len(clean_hosts) != 0:
+                raise ValueError(
+                    f"Total TPU devices ({total_devices_per_slice}) for topology "
+                    f"'{topology}' must be divisible by the number of hosts "
+                    f"({len(clean_hosts)})."
+                )
+            devices_per_host = total_devices_per_slice // len(clean_hosts)
+            if slicebuilder_port + devices_per_host - 1 > 65535:
+                raise ValueError(
+                    f"slicebuilder_port {slicebuilder_port} with {devices_per_host} "
+                    "ports per host exceeds the maximum TCP port 65535."
+                )
+            env_vars[TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR] = ",".join(
+                build_address(h, slicebuilder_port + i)
+                for h in clean_hosts
+                for i in range(devices_per_host)
+            )
+        env_vars.setdefault("MASTER_ADDR", clean_hosts[0])
+
+    worker_id = _validate_worker_id(worker_id, len(clean_hosts))
+    if worker_id is not None:
+        env_vars[TPU_WORKER_ID_ENV_VAR] = str(worker_id)
+
+    if local_rank is not None:
+        if not clean_hosts:
+            raise ValueError(
+                "worker_hostnames or slicebuilder_addresses is required when "
+                "local_rank is specified."
+            )
+        if total_devices_per_slice % len(clean_hosts) != 0:
+            raise ValueError(
+                f"Total TPU devices ({total_devices_per_slice}) for topology "
+                f"'{topology}' must be divisible by the number of hosts "
+                f"({len(clean_hosts)})."
+            )
+        devices_per_host = total_devices_per_slice // len(clean_hosts)
+        if not (0 <= local_rank < devices_per_host):
+            raise ValueError(
+                f"local_rank {local_rank} is out of bounds for {devices_per_host} "
+                f"device(s) per host. Must be in range [0, {devices_per_host - 1}]."
+            )
+        if worker_id is None:
+            raise ValueError(
+                "worker_id is required when local_rank is specified on a "
+                f"multi-host slice ({len(clean_hosts)} hosts)."
+            )
+        if master_port is None:
+            raise ValueError("master_port is required when local_rank is specified.")
+        if slice_index > 0 and master_addr is None:
+            raise ValueError(
+                "master_addr is required when local_rank is specified with "
+                "slice_index > 0."
+            )
+        sb_addrs = env_vars[TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR].split(",")
+        if len(sb_addrs) != total_devices_per_slice:
+            raise ValueError(
+                f"{TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR} must contain "
+                f"{total_devices_per_slice} addresses (one per TPU device), "
+                f"got {len(sb_addrs)}."
+            )
+        world_size = total_devices_per_slice * num_slices
+        rank = (
+            slice_index * total_devices_per_slice
+            + worker_id * devices_per_host
+            + local_rank
+        )
+        env_vars["LOCAL_RANK"] = str(local_rank)
+        env_vars["RANK"] = str(rank)
+        env_vars["WORLD_SIZE"] = str(world_size)
+
+    return env_vars
 
 
 def _get_intact_tpu_slices(
@@ -579,6 +828,10 @@ class SlicePlacementGroup:
         topology: The TPU topology string (e.g. "2x2x2").
         accelerator_version: The TPU accelerator generation (e.g. "v6e", "v5p", "v4").
         resources_per_bundle: Optionally specify the resources to include in every worker bundle.
+            If omitted, "CPU" defaults to 1 and "TPU" defaults to <devices_per_host>.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
             The TPU count per bundle must evenly divide the TPU devices on one host.
         strategy: PlacementGroup parameter. The strategy to create the placement group. Currently default to "SPREAD"
 
@@ -935,6 +1188,18 @@ class SlicePlacementGroup:
             [start + h * bundles_per_host for h in range(self.hosts_per_slice)],
         )
 
+    def _resolve_placed_worker_addrs(self, slice_index: int) -> List[str]:
+        """Returns get_worker_addrs(slice_index), raising if any bundle is unplaced."""
+        worker_addrs = self.get_worker_addrs(slice_index)
+        if None in worker_addrs:
+            raise RuntimeError(
+                f"Could not resolve {TPU_WORKER_HOSTNAMES_ENV_VAR} for slice "
+                f"{slice_index} because its placement group bundles are not yet "
+                "placed. Wait for the placement group to be ready, or pass "
+                "`worker_hostnames` explicitly."
+            )
+        return worker_addrs
+
     @property
     def chips_per_host(self) -> int:
         """The number of physical chips per host for this TPU slice.
@@ -986,16 +1251,99 @@ class SlicePlacementGroup:
             )
 
         if worker_hostnames is None:
-            worker_hostnames = self.get_worker_addrs(slice_index)
-            if None in worker_hostnames:
-                raise RuntimeError(
-                    f"Could not resolve {TPU_WORKER_HOSTNAMES_ENV_VAR} for slice "
-                    f"{slice_index} because its placement group bundles are not yet "
-                    "placed. Wait for the placement group to be ready, or pass "
-                    "`worker_hostnames` explicitly."
-                )
+            worker_hostnames = self._resolve_placed_worker_addrs(slice_index)
 
         return get_jax_env_vars(worker_hostnames=worker_hostnames, worker_id=worker_id)
+
+    def get_torchtpu_env_vars(
+        self,
+        worker_id: Optional[int] = None,
+        slice_index: int = 0,
+        worker_hostnames: Optional[Union[str, List[str]]] = None,
+        slicebuilder_addresses: Optional[Union[str, List[str]]] = None,
+        slicebuilder_port: int = DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
+        master_addr: Optional[str] = None,
+        local_rank: Optional[int] = None,
+        master_port: Optional[int] = None,
+        skip_mds_query: bool = False,
+    ) -> Dict[str, str]:
+        """Returns the PyTorch/TPU (torch_tpu) environment variables for this slice.
+
+        See :func:`get_torchtpu_env_vars` for details on address ordering and
+        optional per-rank ``torch.distributed`` variables.
+
+        Args:
+            worker_id: Optional integer ID of the worker within the slice
+                (0-indexed), between 0 and hosts_per_slice - 1. Defaults to 0 on
+                a single-host slice; when omitted on a multi-host slice,
+                ``TPU_WORKER_ID`` is not set.
+            slice_index: The 0-based index of the TPU slice.
+            worker_hostnames: Optional comma-separated string or list of host IP
+                addresses or DNS hostnames. If omitted, resolved from placement
+                group bundles in this slice.
+            slicebuilder_addresses: Optional explicit comma-separated string or list
+                of address:port strings for this slice.
+            slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
+            master_addr: Optional IP address or hostname of the rank-0 master node.
+                If omitted, slice 0 uses its first worker hostname and other slices
+                resolve the placed IP of slice 0's host 0. When ``local_rank`` is
+                omitted, callers running independent single-slice worlds can pass
+                ``spg.get_worker_addrs(slice_index)[0]`` once that slice is ready;
+                when ``local_rank`` is set, global rank and world size span all
+                slices in the group, so use separate placement groups or
+                :func:`get_torchtpu_env_vars` for independent single-slice worlds.
+            local_rank: Optional 0-indexed device rank on the local host. When set,
+                requires ``master_port`` and populates ``LOCAL_RANK``, ``RANK``,
+                and ``WORLD_SIZE`` across ``num_slices``.
+            master_port: Optional TCP port for ``MASTER_PORT``.
+            skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"``.
+
+        Returns:
+            A dictionary mapping PyTorch/TPU environment variables to their values.
+
+        Raises:
+            TypeError: If worker_id, slice_index, slicebuilder_port,
+                local_rank, or master_port is not an integer, or if
+                skip_mds_query is not a bool.
+            ValueError: If slice_index, worker_id, local_rank, or any address
+                or port argument is invalid.
+            RuntimeError: If worker hostnames or slice 0's master address cannot
+                be resolved.
+        """
+        if type(slice_index) is not int:
+            raise TypeError(f"slice_index must be an integer, got {type(slice_index)}.")
+        if not (0 <= slice_index < self.num_slices):
+            raise ValueError(
+                f"slice_index {slice_index} is out of range for {self.num_slices} slice(s)."
+            )
+
+        if worker_hostnames is None and slicebuilder_addresses is None:
+            worker_hostnames = self._resolve_placed_worker_addrs(slice_index)
+
+        if master_addr is None and slice_index > 0:
+            master_addr = self.get_worker_addrs(0)[0]
+            if master_addr is None:
+                raise RuntimeError(
+                    "Could not resolve MASTER_ADDR from slice 0 because its "
+                    "placement group bundles are not yet placed. Wait for "
+                    "slice 0 to be ready, or pass `master_addr` explicitly."
+                )
+
+        return get_torchtpu_env_vars(
+            topology=self._topology,
+            worker_hostnames=worker_hostnames,
+            worker_id=worker_id,
+            slicebuilder_addresses=slicebuilder_addresses,
+            slicebuilder_port=slicebuilder_port,
+            master_addr=master_addr,
+            tpu_resource_per_chip=self._tpu_resource_per_chip,
+            accelerator_type=self._accelerator_version,
+            local_rank=local_rank,
+            master_port=master_port,
+            skip_mds_query=skip_mds_query,
+            slice_index=slice_index,
+            num_slices=self.num_slices,
+        )
 
     @property
     def num_hosts(self) -> int:
@@ -1125,10 +1473,12 @@ def slice_placement_group(
         topology: The desired TPU pod topology (e.g. "4x4", "2x4").
         accelerator_version: The TPU accelerator generation, (e.g. "v4", "v5p", "v6e").
         resources_per_bundle: Specify the number of resources to reserve per bundle.
-            When unspecified, SlicePlacementGroup defaults to reserving 1 bundle per TPU host in
-            a topology, with the bundle resources set to the number of TPU in a host.
+            If omitted, "CPU" defaults to 1 and "TPU" defaults to <devices_per_host>.
             Ex: Specifying {"TPU": 1} for a 4x4 topology would result in 16 bundles, each with 1 TPU.
             If resources_per_bundle=None for the same topology, there would be 4 bundles with 4 TPU each.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
             The TPU count per bundle must evenly divide the TPU devices on one host.
         num_slices: The number of tpu slices within the placement group.
         chips_per_vm: An optional override for the number of chips per TPU VM.
@@ -1974,6 +2324,8 @@ class SubslicePlacementGroup:
         head_placement_groups: Internal head PGs for cleanup.
         bundle_label_selectors: Label selectors used per bundle when
             creating the PG.
+        accelerator_version: The TPU accelerator version (e.g. "v6e" or "v7x").
+        tpu_resource_per_chip: Logical TPU resources per physical chip.
     """
 
     def __init__(
@@ -1988,6 +2340,8 @@ class SubslicePlacementGroup:
         bundle_resources: Dict[str, float],
         head_placement_groups: Optional[List[PlacementGroup]] = None,
         bundle_label_selectors: Optional[List[Dict[str, str]]] = None,
+        accelerator_version: Optional[str] = None,
+        tpu_resource_per_chip: Optional[int] = None,
     ):
         self._placement_group = placement_group
         self._parent_topology = parent_topology
@@ -2000,6 +2354,12 @@ class SubslicePlacementGroup:
         self._head_placement_groups: List[PlacementGroup] = head_placement_groups or []
         self._bundle_label_selectors: List[Dict[str, str]] = (
             bundle_label_selectors or []
+        )
+        self._accelerator_version = accelerator_version
+        self._tpu_resource_per_chip = (
+            tpu_resource_per_chip
+            if tpu_resource_per_chip is not None
+            else get_tpu_resource_per_chip()
         )
 
     @property
@@ -2049,6 +2409,18 @@ class SubslicePlacementGroup:
         return _get_pg_bundle_node_ips(
             pg, [h * bundles_per_host for h in range(self._num_hosts)]
         )
+
+    def _resolve_placed_worker_addrs(self) -> List[str]:
+        """Returns get_worker_addrs(), raising if any bundle is unplaced."""
+        worker_addrs = self.get_worker_addrs()
+        if None in worker_addrs:
+            raise RuntimeError(
+                f"Could not resolve {TPU_WORKER_HOSTNAMES_ENV_VAR} for subslice "
+                f"{self._subslice_index} of '{self._slice_name}' because its "
+                "placement group bundles are not yet placed. Wait for the "
+                "placement group to be ready, or pass `worker_hostnames` explicitly."
+            )
+        return worker_addrs
 
     @property
     def chips_per_host(self) -> int:
@@ -2100,14 +2472,7 @@ class SubslicePlacementGroup:
         """
         if worker_hostnames is None:
             # Use the placed subslice bundles, not the parent slice's env vars.
-            worker_hostnames = self.get_worker_addrs()
-            if None in worker_hostnames:
-                raise RuntimeError(
-                    f"Could not resolve {TPU_WORKER_HOSTNAMES_ENV_VAR} for subslice "
-                    f"{self._subslice_index} of '{self._slice_name}' because its "
-                    "placement group bundles are not yet placed. Wait for the "
-                    "placement group to be ready, or pass `worker_hostnames` explicitly."
-                )
+            worker_hostnames = self._resolve_placed_worker_addrs()
 
         w_dims = _get_worker_dims_for_topology(self._subslice_topology)
         bounds_3d = w_dims if len(w_dims) == 3 else (*w_dims, 1)
@@ -2118,6 +2483,72 @@ class SubslicePlacementGroup:
             chips_per_process_bounds=TPU_CHIPS_PER_HOST_BOUNDS_MAP[
                 self._chips_per_host
             ],
+        )
+        env_vars[GKE_TPU_TOPOLOGY_ENV_VAR] = self._subslice_topology
+        return env_vars
+
+    def get_torchtpu_env_vars(
+        self,
+        worker_id: Optional[int] = None,
+        worker_hostnames: Optional[Union[str, List[str]]] = None,
+        slicebuilder_addresses: Optional[Union[str, List[str]]] = None,
+        slicebuilder_port: int = DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
+        master_addr: Optional[str] = None,
+        local_rank: Optional[int] = None,
+        master_port: Optional[int] = None,
+        skip_mds_query: bool = False,
+    ) -> Dict[str, str]:
+        """Returns the PyTorch/TPU (torch_tpu) environment variables for this subslice.
+
+        See :func:`get_torchtpu_env_vars` for details on address ordering and
+        optional per-rank ``torch.distributed`` variables.
+
+        Args:
+            worker_id: Optional integer ID of the worker within the subslice
+                (0-indexed), between 0 and num_hosts - 1. Defaults to 0 on a
+                single-host subslice; when omitted on a multi-host subslice,
+                ``TPU_WORKER_ID`` is not set (pass ``worker_id`` per bundle on
+                multi-host subslices so ``TPU_WORKER_ID`` overrides the parent
+                slice's worker rank).
+            worker_hostnames: Optional comma-separated string or list of host IP
+                addresses or DNS hostnames. If omitted, resolved from placement
+                group bundles in this subslice.
+            slicebuilder_addresses: Optional explicit comma-separated string or list
+                of address:port strings for this subslice.
+            slicebuilder_port: Base port number for slicebuilder addresses (defaults to 8471).
+            master_addr: Optional IP address or hostname of the rank-0 master node.
+            local_rank: Optional 0-indexed device rank on the local host. When set,
+                requires ``master_port`` and populates ``LOCAL_RANK``, ``RANK``,
+                and ``WORLD_SIZE``.
+            master_port: Optional TCP port for ``MASTER_PORT``.
+            skip_mds_query: If True, sets ``TPU_SKIP_MDS_QUERY="1"``.
+
+        Returns:
+            A dictionary mapping PyTorch/TPU environment variables to their values.
+
+        Raises:
+            TypeError: If worker_id, slicebuilder_port, local_rank, or
+                master_port is not an integer, or if skip_mds_query is not a
+                bool.
+            ValueError: If worker_id, local_rank, or any address or port
+                argument is invalid.
+            RuntimeError: If worker hostnames cannot be resolved.
+        """
+        if worker_hostnames is None and slicebuilder_addresses is None:
+            worker_hostnames = self._resolve_placed_worker_addrs()
+
+        env_vars = get_torchtpu_env_vars(
+            topology=self._subslice_topology,
+            worker_hostnames=worker_hostnames,
+            worker_id=worker_id,
+            slicebuilder_addresses=slicebuilder_addresses,
+            slicebuilder_port=slicebuilder_port,
+            master_addr=master_addr,
+            tpu_resource_per_chip=self._tpu_resource_per_chip,
+            accelerator_type=self._accelerator_version,
+            local_rank=local_rank,
+            master_port=master_port,
+            skip_mds_query=skip_mds_query,
         )
         env_vars[GKE_TPU_TOPOLOGY_ENV_VAR] = self._subslice_topology
         return env_vars
@@ -2303,6 +2734,7 @@ def _build_subslice_pg(
     strategy: str,
     name: str,
     lifetime: Optional[str],
+    accelerator_version: Optional[str] = None,
 ) -> SubslicePlacementGroup:
     """Create a Ray placement group for the selected subslice workers and
     return a :class:`SubslicePlacementGroup` handle.
@@ -2313,7 +2745,8 @@ def _build_subslice_pg(
     # A subslice smaller than one host (e.g. 2x2 on an 8-chip v6e host) only
     # uses its own chips on that host.
     chips_per_host = min(chips_per_vm, get_num_chips_from_topology(subslice_topology))
-    logical_devices_per_host = chips_per_host * get_tpu_resource_per_chip()
+    tpu_resource_per_chip = get_tpu_resource_per_chip()
+    logical_devices_per_host = chips_per_host * tpu_resource_per_chip
     resources_per_bundle = {
         "CPU": 1,
         "TPU": logical_devices_per_host,
@@ -2355,6 +2788,8 @@ def _build_subslice_pg(
         chips_per_host=chips_per_host,
         bundle_resources=resources_per_bundle,
         bundle_label_selectors=bundle_label_selectors,
+        accelerator_version=accelerator_version,
+        tpu_resource_per_chip=tpu_resource_per_chip,
     )
 
 
@@ -2481,8 +2916,11 @@ def subslice_placement_group(
         chips_per_vm: Optional override for chips per VM. Useful for
             ambiguous topologies like v6e 2x4 which can be 1 VM (8 chips)
             or 2 VMs (4 chips each).
-        resources_per_bundle: Per-bundle resources. Defaults to one bundle per
-            host with ``CPU: 1`` and the subslice's logical TPU devices on that host.
+        resources_per_bundle: Per-bundle resources. If omitted, "CPU" defaults to 1 and
+            "TPU" defaults to the subslice's logical TPU devices on each host.
+            For multiple actors per bundle, set "CPU" to at least the sum of the actors'
+            CPUs in the bundle, use {"TPU": 1} for one actor per bundle, or set
+            num_cpus=0 on the actors.
         strategy: Placement group strategy (default ``"SPREAD"``).
         name: Optional placement group name.
         lifetime: Placement group lifetime (``None`` or ``"detached"``).
@@ -2576,6 +3014,7 @@ def subslice_placement_group(
                 strategy,
                 name,
                 lifetime,
+                accelerator_version=version,
             )
 
         # No idle cached subslice found — discover the layout of the specific

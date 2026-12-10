@@ -4,7 +4,6 @@ from collections import OrderedDict, namedtuple
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 import gymnasium as gym
-import tree  # pip install dm_tree
 
 from ray._common.deprecation import (
     DEPRECATED_VALUE,
@@ -17,7 +16,7 @@ from ray.rllib.policy.policy import Policy
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.tf_policy import TFPolicy
 from ray.rllib.policy.view_requirement import ViewRequirement
-from ray.rllib.utils import force_list
+from ray.rllib.utils import force_list, tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.debug import summarize
 from ray.rllib.utils.framework import try_import_tf

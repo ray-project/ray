@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from ray.experimental.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.util.annotations import RayDeprecationWarning
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 
@@ -64,7 +66,7 @@ class TestCheckpointRestore(unittest.TestCase):
         spec that boots straight from the image."""
         path = os.path.join(root_dir, "config.json")
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"root": {"path": "rootfs", "readonly": True}}, f)
+            json.dump({"root": {"path": "rootfs", "readonly": False}}, f)
         return path
 
     @staticmethod
@@ -73,6 +75,32 @@ class TestCheckpointRestore(unittest.TestCase):
         proc.poll.return_value = None
         proc.pid = 12345
         return proc
+
+    def _launches(self, proc=None):
+        """Return a subprocess.Popen side effect that returns ``proc``, or a
+        new running process for each launch.
+
+        It first writes the pid file named by the launch command, as
+        ``runsc run`` and ``runsc restore`` do once the container exists, so
+        the start loop goes on to ask ``runsc state``.
+        """
+
+        def launch(argv, *_, **__):
+            launched = proc if proc is not None else self._running_proc()
+            cmd = argv if isinstance(argv, str) else " ".join(argv)
+            match = re.search(r"--pid-file\s+'?([^\s']+)", cmd)
+            if match:
+                with open(match.group(1), "w") as f:
+                    f.write(str(launched.pid))
+            return launched
+
+        return launch
+
+    @staticmethod
+    def _run_command(config, root_dir, sandbox_id, **_):
+        """Stand in for _build_run_command with a command that names the
+        sandbox's pid file."""
+        return ["true", "--pid-file", os.path.join(root_dir, "sandbox.pid")]
 
     def _fake_runsc(self, state: str = "running", checkpoint_returncode: int = 0):
         """Patch runsc and its launch processes for one test.
@@ -106,7 +134,7 @@ class TestCheckpointRestore(unittest.TestCase):
         stack = contextlib.ExitStack()
         mock_run = stack.enter_context(patch("subprocess.run", side_effect=fake_run))
         mock_popen = stack.enter_context(
-            patch("subprocess.Popen", side_effect=lambda *a, **k: self._running_proc())
+            patch("subprocess.Popen", side_effect=self._launches())
         )
         stack.enter_context(patch("time.sleep"))
         stack.enter_context(patch("shutil.which", return_value="/usr/bin/runsc"))
@@ -129,21 +157,18 @@ class TestCheckpointRestore(unittest.TestCase):
             image="busybox:latest",
             rootless=rootless,
             network=network,
-            readonly=True,
             workdir="/workspace",
         )
         sandbox_id = "ray-sandbox-test-123"
         root_dir = os.path.join(self.temp_dir, "instances", sandbox_id)
         os.makedirs(os.path.join(root_dir, "bundle"), exist_ok=True)
         os.makedirs(os.path.join(root_dir, "rootfs"), exist_ok=True)
-        os.makedirs(os.path.join(root_dir, "workdir"), exist_ok=True)
         with open(os.path.join(root_dir, "config.json"), "w") as f:
             f.write("{}")
 
         self.backend._sandbox_metadata[sandbox_id] = {
             "config": config,
             "root_dir": root_dir,
-            "workdir": os.path.join(root_dir, "workdir"),
             "cwd": "/workspace",
             "proc": self._running_proc(),
             "status": SandboxStatus.RUNNING,
@@ -162,11 +187,9 @@ class TestCheckpointRestore(unittest.TestCase):
         sandbox_id, root_dir = self._create_mock_sandbox(rootless=False)
         old_proc = self.backend._sandbox_metadata[sandbox_id]["proc"]
 
-        # Write dummy files to upper rootfs and workdir
+        # Write a dummy file to the upper rootfs
         with open(os.path.join(root_dir, "rootfs", "file_in_overlay.txt"), "w") as f:
             f.write("test overlay content")
-        with open(os.path.join(root_dir, "workdir", "file_in_workdir.txt"), "w") as f:
-            f.write("test workdir content")
 
         dest_checkpoint_dir = os.path.join(self.temp_dir, "my_checkpoint")
 
@@ -193,14 +216,16 @@ class TestCheckpointRestore(unittest.TestCase):
         assert manifest["image"] == "busybox:latest"
         assert manifest["sandbox_id"] == sandbox_id
         assert manifest["compression"] == "none"
+        # Neither the removed option nor a host workdir is recorded.
+        assert "readonly" not in manifest["config"]
+        assert "workdir" not in manifest
+        assert manifest["config"]["workdir"] == "/workspace"
 
-        # Check that upper layer and workdir were copied
+        # Check that the upper layer was copied. The workdir is part of it.
         assert os.path.isfile(
             os.path.join(checkpoint_path, "fs", "rootfs", "file_in_overlay.txt")
         )
-        assert os.path.isfile(
-            os.path.join(checkpoint_path, "fs", "workdir", "file_in_workdir.txt")
-        )
+        assert os.listdir(os.path.join(checkpoint_path, "fs")) == ["rootfs"]
 
         # runsc checkpoint stops the sandbox: --leave-running would restore it
         # under a container that the exiting launch process deletes.
@@ -219,7 +244,10 @@ class TestCheckpointRestore(unittest.TestCase):
         old_proc.wait.assert_called()
         launches = self._launch_commands(mock_popen)
         assert len(launches) == 1
-        assert " restore --bundle " + root_dir in launches[0]
+        assert (
+            f" restore --pid-file {root_dir}/sandbox.pid --bundle {root_dir}"
+            in launches[0]
+        )
         assert os.path.join(checkpoint_path, "state") in launches[0]
         assert "--background" in launches[0]
         assert launches[0].endswith(sandbox_id)
@@ -264,6 +292,8 @@ class TestCheckpointRestore(unittest.TestCase):
         assert "/path/to/bundle" in cmd
         assert "--image-path" in cmd
         assert "/path/to/state" in cmd
+        # The start loop waits for this file before asking `runsc state`.
+        assert cmd[cmd.index("--pid-file") + 1] == "/path/to/bundle/sandbox.pid"
         assert cmd[-1] == "sb-test"
 
         # Public network: the same namespace, egress and interrupt wrapping as
@@ -290,11 +320,38 @@ class TestCheckpointRestore(unittest.TestCase):
         assert script.startswith("trap '' INT QUIT; ")
         assert (
             script.replace(
-                "restore --bundle /path/to/bundle --image-path /path/to/state --direct",
-                "run --bundle /path/to/bundle",
+                "restore --pid-file /path/to/bundle/sandbox.pid --bundle "
+                "/path/to/bundle --image-path /path/to/state --direct",
+                "run --pid-file /path/to/bundle/sandbox.pid --bundle /path/to/bundle",
             )
             == run_public[2]
         )
+
+    def test_lifecycle_commands_run_runsc_with_gomaxprocs(self):
+        """runsc pause, resume and checkpoint, and the restore that follows a
+        checkpoint, run with runsc_env()'s GOMAXPROCS like every runsc call."""
+        sandbox_id, _ = self._create_mock_sandbox(rootless=False)
+        stack, mock_run, mock_popen = self._fake_runsc()
+        with stack, patch.dict(os.environ):
+            os.environ.pop("GOMAXPROCS", None)
+            self.backend.pause_sandbox(sandbox_id)
+            self.backend.resume_sandbox(sandbox_id)
+            self.backend.checkpoint_sandbox(
+                sandbox_id, checkpoint_path=os.path.join(self.temp_dir, "ckpt")
+            )
+
+        calls = {
+            subcommand: [
+                call
+                for call in mock_run.call_args_list
+                if call[0] and subcommand in call[0][0]
+            ]
+            for subcommand in ("pause", "resume", "checkpoint")
+        }
+        (restore,) = mock_popen.call_args_list
+        for call in [*calls["pause"], *calls["resume"], *calls["checkpoint"], restore]:
+            assert call.kwargs["env"]["GOMAXPROCS"] == "2"
+        assert all(calls.values())
 
     def test_checkpoint_already_paused_sandbox_remains_paused(self):
         sandbox_id, root_dir = self._create_mock_sandbox(rootless=False)
@@ -318,6 +375,31 @@ class TestCheckpointRestore(unittest.TestCase):
             self.backend._sandbox_metadata[sandbox_id]["status"] == SandboxStatus.PAUSED
         )
 
+    def test_restore_in_place_waits_for_a_new_pid_file(self):
+        """A sandbox restored in place loses its old launch's pid file first,
+        so the start loop waits for the restore to write a new one before it
+        asks `runsc state`."""
+        sandbox_id, root_dir = self._create_mock_sandbox()
+        pid_file = os.path.join(root_dir, "sandbox.pid")
+        with open(pid_file, "w") as f:
+            f.write("12345")  # Written by the launch that the checkpoint stops.
+        stale_at_launch = []
+        launch = self._launches()
+
+        def popen(argv, *args, **kwargs):
+            stale_at_launch.append(os.path.exists(pid_file))
+            return launch(argv, *args, **kwargs)
+
+        stack, _, _ = self._fake_runsc()
+        with stack, patch("subprocess.Popen", side_effect=popen):
+            self.backend.checkpoint_sandbox(
+                sandbox_id,
+                checkpoint_path=os.path.join(self.temp_dir, "pid_checkpoint"),
+                leave_running=True,
+            )
+        assert stale_at_launch == [False]
+        assert os.path.exists(pid_file)
+
     def test_checkpoint_restores_an_overlayfs_sandbox_in_its_overlay(self):
         """leave_running=True restores an overlayfs sandbox inside its kernel
         overlay."""
@@ -329,7 +411,7 @@ class TestCheckpointRestore(unittest.TestCase):
         with (
             stack,
             patch.object(
-                self.backend, "_build_run_command", return_value=["true"]
+                self.backend, "_build_run_command", side_effect=self._run_command
             ) as build,
         ):
             self.backend.checkpoint_sandbox(
@@ -351,7 +433,6 @@ class TestCheckpointRestore(unittest.TestCase):
                 "image": "busybox:latest",
                 "rootless": False,
                 "network": "none",
-                "readonly": True,
             },
         }
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
@@ -369,7 +450,7 @@ class TestCheckpointRestore(unittest.TestCase):
                 self.backend, "_prepare_rootfs_overlay", return_value=rootfs_overlay
             ),
             patch.object(
-                self.backend, "_build_run_command", return_value=["true"]
+                self.backend, "_build_run_command", side_effect=self._run_command
             ) as build,
         ):
             restored_id = self.backend.restore_sandbox(ckpt_dir)
@@ -390,10 +471,8 @@ class TestCheckpointRestore(unittest.TestCase):
         ckpt_dir = os.path.join(self.temp_dir, "valid_checkpoint")
         state_dir = os.path.join(ckpt_dir, "state")
         fs_upper = os.path.join(ckpt_dir, "fs", "rootfs")
-        fs_workdir = os.path.join(ckpt_dir, "fs", "workdir")
         os.makedirs(state_dir, exist_ok=True)
         os.makedirs(fs_upper, exist_ok=True)
-        os.makedirs(fs_workdir, exist_ok=True)
 
         with open(os.path.join(fs_upper, "saved.txt"), "w") as f:
             f.write("restored upper data")
@@ -410,7 +489,9 @@ class TestCheckpointRestore(unittest.TestCase):
                 "workdir": "/workspace",
                 "rootless": False,
                 "network": "none",
-                "readonly": True,
+                # Checkpoints from before the readonly option was removed
+                # record it. A writable sandbox's still restores.
+                "readonly": False,
             },
         }
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
@@ -427,7 +508,7 @@ class TestCheckpointRestore(unittest.TestCase):
         mock_proc.returncode = 0
 
         with (
-            patch("subprocess.Popen", return_value=mock_proc),
+            patch("subprocess.Popen", side_effect=self._launches(mock_proc)),
             patch("subprocess.run") as mock_run,
             patch("time.sleep"),
         ):
@@ -468,7 +549,6 @@ class TestCheckpointRestore(unittest.TestCase):
                 "workdir": "/orig",
                 "rootless": False,
                 "network": "none",
-                "readonly": True,
             },
         }
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
@@ -480,7 +560,7 @@ class TestCheckpointRestore(unittest.TestCase):
 
         with (
             patch("shutil.which", return_value="/usr/bin/mock"),
-            patch("subprocess.Popen", return_value=mock_proc),
+            patch("subprocess.Popen", side_effect=self._launches(mock_proc)),
             patch("subprocess.run") as mock_run,
             patch("time.sleep"),
         ):
@@ -498,7 +578,6 @@ class TestCheckpointRestore(unittest.TestCase):
             assert meta["config"].env == {"ORIG": "VAL"}
             assert meta["config"].workdir == "/orig"
             assert meta["config"].network == "none"
-            assert meta["config"].readonly is True
 
     def test_default_checkpoint_path_format(self):
         sandbox_id, _ = self._create_mock_sandbox(rootless=False)
@@ -524,6 +603,7 @@ class TestCheckpointRestore(unittest.TestCase):
             sandbox_id="id-123",
             checkpoint_path="/custom",
             leave_running=True,
+            remote=False,
             timeout_seconds=30.0,
         )
 
@@ -549,7 +629,10 @@ class TestCheckpointRestore(unittest.TestCase):
         # image, synchronously since the staging directory is then deleted.
         launches = self._launch_commands(mock_popen)
         assert len(launches) == 1
-        assert " restore --bundle " + root_dir in launches[0]
+        assert (
+            f" restore --pid-file {root_dir}/sandbox.pid --bundle {root_dir}"
+            in launches[0]
+        )
         assert "--background" not in launches[0]
         meta = self.backend._sandbox_metadata[sandbox_id]
         assert meta["status"] == SandboxStatus.RUNNING
@@ -571,11 +654,8 @@ class TestCheckpointRestore(unittest.TestCase):
     def test_checkpoint_clears_existing_destination(self):
         sandbox_id, root_dir = self._create_mock_sandbox(rootless=False)
         rootfs_dir = os.path.join(root_dir, "rootfs")
-        workdir_dir = self.backend._sandbox_metadata[sandbox_id]["workdir"]
         with open(os.path.join(rootfs_dir, "active.txt"), "w") as f:
             f.write("active rootfs")
-        with open(os.path.join(workdir_dir, "active.py"), "w") as f:
-            f.write("active workdir")
 
         ckpt_dir = os.path.join(self.temp_dir, "fixed_path_checkpoint")
         state_dir = os.path.join(ckpt_dir, "state")
@@ -608,7 +688,6 @@ class TestCheckpointRestore(unittest.TestCase):
         assert not os.path.exists(stale_rootfs)
         assert not os.path.exists(stale_workdir)
         assert os.path.isfile(os.path.join(ckpt_dir, "fs", "rootfs", "active.txt"))
-        assert os.path.isfile(os.path.join(ckpt_dir, "fs", "workdir", "active.py"))
         assert os.path.isfile(os.path.join(ckpt_dir, "manifest.json"))
 
     def test_checkpoint_to_existing_file_raises(self):
@@ -749,7 +828,6 @@ class TestCheckpointRestore(unittest.TestCase):
                 "rootless": False,
                 "network": "public",
                 "dns": ["8.8.8.8", "8.8.4.4"],
-                "readonly": True,
             },
         }
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
@@ -757,8 +835,6 @@ class TestCheckpointRestore(unittest.TestCase):
 
         for override in (
             {"network": "none"},
-            {"readonly": False},
-            {"workdir": "/elsewhere"},
             {"image": "alpine:latest"},
         ):
             (field,) = override
@@ -766,20 +842,19 @@ class TestCheckpointRestore(unittest.TestCase):
                 self.backend.restore_sandbox(ckpt_dir, **override)
         self.image_manager.pull_image.assert_not_called()
 
-    def test_restore_copies_workdir_to_host_workdir(self):
-        ckpt_dir = os.path.join(self.temp_dir, "workdir_checkpoint")
-        state_dir = os.path.join(ckpt_dir, "state")
-        fs_workdir = os.path.join(ckpt_dir, "fs", "workdir")
-        os.makedirs(state_dir, exist_ok=True)
-        os.makedirs(fs_workdir, exist_ok=True)
-
-        with open(os.path.join(fs_workdir, "app.py"), "w") as f:
-            f.write("print('hello from workdir')")
-
+    def test_restore_refuses_a_readonly_sandboxs_checkpoint(self):
+        """A checkpoint of a sandbox created with the removed readonly=True
+        option was saved with a read-only root, a host-backed workdir and a
+        tmpfs on /tmp. A sandbox gets none of them now, and runsc restores
+        only into the spec the checkpoint was taken with."""
+        ckpt_dir = os.path.join(self.temp_dir, "readonly_checkpoint")
+        os.makedirs(os.path.join(ckpt_dir, "state"))
+        os.makedirs(os.path.join(ckpt_dir, "fs", "workdir"))
         manifest = {
             "version": "1.0",
             "image": "busybox:latest",
             "sandbox_id": "ray-sandbox-src",
+            "workdir": "/tmp/ray/sandbox/ray-sandbox-src/workspace",
             "config": {
                 "image": "busybox:latest",
                 "workdir": "/workspace",
@@ -791,45 +866,56 @@ class TestCheckpointRestore(unittest.TestCase):
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
             json.dump(manifest, f)
 
-        stack, _, _ = self._fake_runsc()
+        stack, _, mock_popen = self._fake_runsc()
         with stack:
-            restored_id = self.backend.restore_sandbox(ckpt_dir, workdir="/workspace")
-        meta = self.backend._sandbox_metadata[restored_id]
-        assert meta["config"].readonly is True
-        assert meta["workdir"] == os.path.join(meta["root_dir"], "workspace")
-        restored_file = os.path.join(meta["workdir"], "app.py")
-        assert os.path.isfile(restored_file)
-        with open(restored_file) as f:
-            assert f.read() == "print('hello from workdir')"
-        prep = self.image_manager.prepare_oci_bundle.call_args.kwargs
-        assert prep["workdir_path"] == meta["workdir"]
-        assert prep["container_cwd"] == "/workspace"
+            with pytest.raises(SandboxError, match="created with readonly=True"):
+                self.backend.restore_sandbox(ckpt_dir)
+        assert not mock_popen.called
+        self.image_manager.pull_image.assert_not_called()
 
-    def test_restore_workdir_path_traversal_rejected(self):
-        ckpt_dir = os.path.join(self.temp_dir, "traversal_checkpoint")
-        state_dir = os.path.join(ckpt_dir, "state")
-        os.makedirs(state_dir, exist_ok=True)
+    def test_backend_restore_handles_the_removed_readonly_option(self):
+        """The backend's restore skips overrides that aren't SandboxConfig
+        fields, so it checks the removed option itself: readonly=True must
+        not restore a writable sandbox."""
+        missing = os.path.join(self.temp_dir, "no_such_checkpoint")
+        with pytest.raises(ValueError, match="readonly=True is no longer"):
+            self.backend.restore_sandbox(missing, readonly=True)
+        # readonly=False warns, and the restore goes on to its own checks.
+        with pytest.warns(RayDeprecationWarning, match="'readonly' option"):
+            with pytest.raises(SandboxError, match="does not exist"):
+                self.backend.restore_sandbox(missing, readonly=False)
 
+    def test_restore_keeps_the_workdir_as_the_cwd(self):
+        """The workdir is only the working directory. Its files come back
+        with the rest of the root filesystem, and no host directory backs
+        it, so a path that climbs out of the root never reaches the host."""
+        ckpt_dir = os.path.join(self.temp_dir, "workdir_checkpoint")
+        os.makedirs(os.path.join(ckpt_dir, "state"))
         manifest = {
             "version": "1.0",
             "image": "busybox:latest",
-            "sandbox_id": "ray-sandbox-trav",
+            "sandbox_id": "ray-sandbox-src",
             "config": {
                 "image": "busybox:latest",
                 "workdir": "/../../../../etc/cron.d",
                 "rootless": False,
                 "network": "none",
-                "readonly": True,
             },
         }
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
             json.dump(manifest, f)
 
-        stack, _, mock_popen = self._fake_runsc()
+        stack, _, _ = self._fake_runsc()
         with stack:
-            with pytest.raises(SandboxCreationError, match="Path traversal detected"):
-                self.backend.restore_sandbox(ckpt_dir)
-        assert not mock_popen.called
+            restored_id = self.backend.restore_sandbox(ckpt_dir)
+        meta = self.backend._sandbox_metadata[restored_id]
+        assert "workdir" not in meta
+        assert meta["cwd"] == "/../../../../etc/cron.d"
+        prep = self.image_manager.prepare_oci_bundle.call_args.kwargs
+        assert "workdir_path" not in prep
+        assert prep["container_cwd"] == "/../../../../etc/cron.d"
+        # Only the bundle's own files exist on the host.
+        assert not os.path.exists(os.path.join(meta["root_dir"], "etc"))
 
     def test_restore_preserves_and_applies_oci_spec_transform_fn(self):
         ckpt_dir = os.path.join(self.temp_dir, "transform_checkpoint")
@@ -845,7 +931,6 @@ class TestCheckpointRestore(unittest.TestCase):
                 "workdir": "/workspace",
                 "rootless": False,
                 "network": "none",
-                "readonly": True,
             },
         }
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
@@ -861,7 +946,7 @@ class TestCheckpointRestore(unittest.TestCase):
             return spec
 
         with (
-            patch("subprocess.Popen", return_value=mock_proc),
+            patch("subprocess.Popen", side_effect=self._launches(mock_proc)),
             patch("subprocess.run") as mock_run,
             patch("time.sleep"),
             patch.object(
@@ -899,7 +984,6 @@ class TestCheckpointRestore(unittest.TestCase):
                 "rootless": False,
                 "network": "public",
                 "dns": ["8.8.8.8"],
-                "readonly": True,
                 "env": {"FOO": "BAR"},
                 "disk": "1Gi",
                 "cidr_allowlist": ["203.0.113.0/24"],
@@ -945,7 +1029,7 @@ class TestCheckpointRestore(unittest.TestCase):
         assert prep["dns"] == ["1.1.1.1"]
         assert prep["disk"] == "1Gi"
         assert prep["network"] == "public"
-        assert prep["readonly"] is True
+        assert "readonly" not in prep
         assert prep["_oci_spec_transform_fn"] is sample_transform
         assert meta["egress_allowlist"] == ["198.51.100.0/24"]
         assert meta["owner_file"] is not None
@@ -954,7 +1038,10 @@ class TestCheckpointRestore(unittest.TestCase):
         # Launched with the same wrapping as a created network="public" sandbox.
         (launch,) = self._launch_commands(mock_popen)
         assert "nft -f" in launch
-        assert " restore --bundle " + meta["root_dir"] in launch
+        assert (
+            f" restore --pid-file {meta['root_dir']}/sandbox.pid --bundle {meta['root_dir']}"
+            in launch
+        )
 
     def test_copy_fs_tree_preserves_symlinks_without_following(self):
         src_dir = os.path.join(self.temp_dir, "symlink_src")
@@ -1102,32 +1189,31 @@ class TestCheckpointRestore(unittest.TestCase):
                 cpu=None,
                 memory=None,
                 ttl_seconds=None,
+                remote=None,
                 timeout_seconds=30.0,
             )
 
-    def test_checkpoint_returns_a_node_pinned_handle(self):
+    def test_checkpoint_remote_flag(self):
         sandbox_id, _ = self._create_mock_sandbox(rootless=False)
-        ckpt_dir = os.path.join(self.temp_dir, "handle_ckpt")
+        ckpt_dir = os.path.join(self.temp_dir, "remote_ckpt")
         stack, _, _ = self._fake_runsc()
-        with (
-            stack,
-            patch(
-                "ray.experimental.sandbox.backend.gvisor.get_current_node_id",
-                return_value="node_A",
-            ),
-        ):
+        with stack:
             res = self.backend.checkpoint_sandbox(
-                sandbox_id, checkpoint_path=ckpt_dir, leave_running=True
+                sandbox_id,
+                checkpoint_path=ckpt_dir,
+                leave_running=True,
+                remote=True,
             )
-        assert isinstance(res["checkpoint_path"], sandbox_api.CheckpointPath)
-        assert res["checkpoint_path"].node_id == "node_A"
-        assert res["node_id"] == "node_A"
-        with open(os.path.join(ckpt_dir, "manifest.json")) as f:
-            manifest = json.load(f)
-        assert manifest["node_id"] == "node_A"
-        assert "remote" not in manifest
+            assert res["remote"] is True
+            assert isinstance(res["checkpoint_path"], sandbox_api.CheckpointPath)
+            assert res["checkpoint_path"].remote is True
 
-    def test_restore_on_another_node_is_rejected(self):
+            with open(os.path.join(ckpt_dir, "manifest.json")) as f:
+                manifest = json.load(f)
+            assert manifest["remote"] is True
+            assert "node_id" in manifest
+
+    def test_restore_remote_flag_allows_cross_node(self):
         ckpt_dir = os.path.join(self.temp_dir, "cross_node_ckpt")
         state_dir = os.path.join(ckpt_dir, "state")
         os.makedirs(state_dir, exist_ok=True)
@@ -1135,6 +1221,7 @@ class TestCheckpointRestore(unittest.TestCase):
             "version": "1.0",
             "image": "busybox:latest",
             "node_id": "node_A",
+            "remote": False,
             "config": {
                 "image": "busybox:latest",
                 "rootless": False,
@@ -1143,23 +1230,36 @@ class TestCheckpointRestore(unittest.TestCase):
         with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
             json.dump(manifest, f)
 
-        stack, _, mock_popen = self._fake_runsc()
-        with (
-            stack,
-            patch(
-                "ray.experimental.sandbox.backend.gvisor.get_current_node_id",
-                return_value="node_B",
-            ),
+        # Node mismatch with remote=False should raise SandboxError
+        with patch(
+            "ray.experimental.sandbox.backend.gvisor.get_current_node_id",
+            return_value="node_B",
         ):
-            with pytest.raises(SandboxError, match="Checkpoints are node-local"):
+            with pytest.raises(
+                SandboxError, match="node-local checkpoint on node 'node_A'"
+            ):
                 self.backend.restore_sandbox(ckpt_dir)
-        assert not mock_popen.called
 
-    def test_top_level_restore_pins_to_the_checkpoint_node(self):
+            # Node mismatch with remote=True should be allowed
+            stack, _, mock_popen = self._fake_runsc()
+            with stack:
+                restored_id = self.backend.restore_sandbox(ckpt_dir, remote=True)
+            assert restored_id.startswith("ray-sandbox-")
+            assert mock_popen.call_count == 1
+
+    def test_top_level_restore_scheduling_strategy_local_vs_remote(self):
         valid_node_id = "a" * 56
-        ckpt = sandbox_api.CheckpointPath(
+        ckpt_local = sandbox_api.CheckpointPath(
             os.path.join(self.temp_dir, "ckpt_local"),
             node_id=valid_node_id,
+            remote=False,
+            cpu=2.0,
+            memory="1Gi",
+        )
+        ckpt_remote = sandbox_api.CheckpointPath(
+            os.path.join(self.temp_dir, "ckpt_remote"),
+            node_id=valid_node_id,
+            remote=True,
             cpu=2.0,
             memory="1Gi",
         )
@@ -1168,15 +1268,20 @@ class TestCheckpointRestore(unittest.TestCase):
             mock_remote = MagicMock()
             mock_options.return_value = mock_remote
 
-            sandbox_api.restore(ckpt)
+            # Restoring node-local CheckpointPath should attach NodeAffinitySchedulingStrategy
+            sandbox_api.restore(ckpt_local)
             call_kwargs = mock_options.call_args[1]
+            assert "scheduling_strategy" in call_kwargs
             strategy = call_kwargs["scheduling_strategy"]
             assert isinstance(strategy, NodeAffinitySchedulingStrategy)
             assert strategy.node_id == valid_node_id
             assert strategy.soft is False
-            # The checkpointed resources are reserved for the restored actor.
-            assert call_kwargs["num_cpus"] == 2.0
-            assert call_kwargs["memory"] == 1024**3
+
+            # Restoring remote CheckpointPath should NOT set scheduling_strategy
+            mock_options.reset_mock()
+            sandbox_api.restore(ckpt_remote)
+            call_kwargs = mock_options.call_args[1]
+            assert "scheduling_strategy" not in call_kwargs
 
     def test_sandbox_actor_forwards_config_on_restore(self):
         with patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls:
@@ -1186,25 +1291,32 @@ class TestCheckpointRestore(unittest.TestCase):
             underlying_class = getattr(
                 sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
             )
-            _ = underlying_class(
-                restore_from="/test/ckpt",
-                env={"MY_VAR": "VAL"},
-                workdir="/custom/workdir",
-                network="none",
-                readonly=False,
-                capabilities=["CAP_NET_ADMIN"],
-                disk="500M",
-            )
+            # The removed option: readonly=True is refused before anything is
+            # restored, and readonly=False warns and isn't passed on.
+            with pytest.raises(ValueError, match="readonly=True is no longer"):
+                underlying_class(restore_from="/test/ckpt", readonly=True)
+            mock_rt.restore.assert_not_called()
+
+            with pytest.warns(RayDeprecationWarning, match="'readonly' option"):
+                _ = underlying_class(
+                    restore_from="/test/ckpt",
+                    env={"MY_VAR": "VAL"},
+                    workdir="/custom/workdir",
+                    network="none",
+                    readonly=False,
+                    capabilities=["CAP_NET_ADMIN"],
+                    disk="500M",
+                )
             mock_rt.restore.assert_called_once_with(
                 checkpoint_path="/test/ckpt",
                 cpu=None,
                 memory=None,
                 ttl_seconds=None,
+                remote=None,
                 timeout_seconds=30.0,
                 env={"MY_VAR": "VAL"},
                 workdir="/custom/workdir",
                 network="none",
-                readonly=False,
                 capabilities=["CAP_NET_ADMIN"],
                 disk="500M",
             )
@@ -1386,7 +1498,9 @@ class TestCheckpointRestore(unittest.TestCase):
             )
         assert os.path.isfile(os.path.join(ckpt_dir, "manifest.json"))
         (launch,) = self._launch_commands(mock_popen)
-        assert " restore --bundle " + root_dir in launch
+        assert (
+            f" restore --pid-file {root_dir}/sandbox.pid --bundle {root_dir}" in launch
+        )
 
     def _write_image(self, name, superblock_byte):
         image_dir = os.path.join(self.temp_dir, "images", name)
@@ -1420,6 +1534,212 @@ class TestCheckpointRestore(unittest.TestCase):
             with pytest.raises(SandboxCreationError, match="differs from the one"):
                 self.backend.restore_sandbox(ckpt_dir)
             assert mock_popen.call_count == 1
+
+    def test_top_level_remote_restore_of_an_unreadable_path_needs_resources(self):
+        # A plain path this process can't read: neither the manifest's nor a
+        # CheckpointPath's resources are available.
+        unreadable = os.path.join(self.temp_dir, "elsewhere", "ckpt")
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            with pytest.raises(SandboxError, match="cpu and memory explicitly"):
+                sandbox_api.restore(unreadable, remote=True)
+            assert not mock_options.called
+
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(unreadable, remote=True, cpu=2.0, memory="1Gi")
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["num_cpus"] == 2.0
+            assert call_kwargs["memory"] == 1024**3
+            assert "scheduling_strategy" not in call_kwargs
+
+    def test_remote_checkpoint_needs_an_explicit_path(self):
+        sandbox_id, _ = self._create_mock_sandbox(rootless=False)
+        stack, mock_run, _ = self._fake_runsc()
+        with stack:
+            # The default location is node-local: another node couldn't
+            # restore from it.
+            with pytest.raises(
+                SandboxError, match="remote=True needs a checkpoint_path"
+            ):
+                self.backend.checkpoint_sandbox(sandbox_id, remote=True)
+            # A blank or relative path resolves against this worker's cwd.
+            for path in ("   ", "rel_remote_ckpt"):
+                with pytest.raises(SandboxError, match="absolute checkpoint_path"):
+                    self.backend.checkpoint_sandbox(
+                        sandbox_id, checkpoint_path=path, remote=True
+                    )
+        assert not self._runsc_calls(mock_run, "checkpoint")
+
+    def test_remote_comes_after_timeout_seconds(self):
+        # A positional (path, leave_running, timeout_seconds) call must not
+        # bind the timeout to remote.
+        import inspect
+
+        actor_class = getattr(
+            sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
+        )
+        for fn in (
+            actor_class.checkpoint,
+            SandboxRuntime.checkpoint,
+            SandboxRuntime.restore,
+            GVisorSandboxBackend.checkpoint_sandbox,
+            GVisorSandboxBackend.restore_sandbox,
+        ):
+            names = list(inspect.signature(fn).parameters)
+            assert names.index("timeout_seconds") < names.index("remote"), fn
+
+    def test_top_level_restore_prefers_a_readable_manifest(self):
+        # A CheckpointPath from node A, whose path a later checkpoint on node
+        # B replaced: the manifest on disk wins.
+        ckpt_dir = os.path.join(self.temp_dir, "replaced_slot")
+        os.makedirs(os.path.join(ckpt_dir, "state"))
+        with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
+            json.dump(
+                {
+                    "node_id": "b" * 56,
+                    "remote": False,
+                    "config": {"image": "busybox:latest", "cpu": 2.0, "memory": "2Gi"},
+                },
+                f,
+            )
+        stale = sandbox_api.CheckpointPath(
+            ckpt_dir, node_id="a" * 56, remote=True, cpu=1.0, memory="1Gi"
+        )
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(stale)
+        call_kwargs = mock_options.call_args[1]
+        assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
+        assert call_kwargs["num_cpus"] == 2.0
+        assert call_kwargs["memory"] == 2 * 1024**3
+
+    def _write_manifest(self, name, manifest):
+        ckpt_dir = os.path.join(self.temp_dir, name)
+        os.makedirs(os.path.join(ckpt_dir, "state"))
+        with open(os.path.join(ckpt_dir, "manifest.json"), "w") as f:
+            json.dump(manifest, f)
+        return ckpt_dir
+
+    def test_top_level_restore_ignores_this_nodes_unrelated_local_checkpoint(self):
+        # Nodes A and B each keep a node-local checkpoint at the same path.
+        # Restoring B's from a task on A must not read A's manifest.
+        ckpt_dir = self._write_manifest(
+            "local_collision_slot",
+            {
+                "node_id": "a" * 56,
+                "remote": False,
+                "config": {"image": "alpine:3.20", "cpu": 0.5, "memory": "256Mi"},
+            },
+        )
+        cp_b = sandbox_api.CheckpointPath(
+            ckpt_dir, node_id="b" * 56, remote=False, cpu=1.5, memory="512Mi"
+        )
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            mock_options.return_value = MagicMock()
+            with patch.object(
+                sandbox_api, "get_current_node_id", return_value="a" * 56
+            ):
+                sandbox_api.restore(cp_b)
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
+            assert call_kwargs["num_cpus"] == 1.5
+            assert call_kwargs["memory"] == 512 * 1024**2
+
+            # From a third node, the manifest can only be on shared storage,
+            # where a later checkpoint replaced the one cp_b names.
+            with patch.object(
+                sandbox_api, "get_current_node_id", return_value="c" * 56
+            ):
+                sandbox_api.restore(cp_b)
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["scheduling_strategy"].node_id == "a" * 56
+            assert call_kwargs["num_cpus"] == 0.5
+
+    def test_top_level_restore_reads_a_manifest_without_remote_as_node_local(self):
+        # A manifest from before "remote" existed replaced a remote slot, as
+        # GVisorSandboxBackend.restore_sandbox() reads it.
+        ckpt_dir = self._write_manifest(
+            "pre_remote_slot",
+            {"node_id": "b" * 56, "config": {"cpu": 1.0, "memory": "1Gi"}},
+        )
+        stale = sandbox_api.CheckpointPath(
+            ckpt_dir, node_id="a" * 56, remote=True, cpu=1.0, memory="1Gi"
+        )
+        with patch.object(sandbox_api.Sandbox, "options") as mock_options:
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(stale)
+        call_kwargs = mock_options.call_args[1]
+        assert call_kwargs["scheduling_strategy"].node_id == "b" * 56
+
+    def test_top_level_restore_falls_back_when_the_manifest_is_unreadable(self):
+        # On shared storage, the manifest may belong to another user (0600).
+        handle = sandbox_api.CheckpointPath(
+            os.path.join(self.temp_dir, "foreign_ckpt"),
+            node_id="a" * 56,
+            remote=True,
+            cpu=3.0,
+            memory="1Gi",
+        )
+        with (
+            patch.object(sandbox_api.Sandbox, "options") as mock_options,
+            patch.object(
+                sandbox_api,
+                "load_checkpoint_manifest",
+                side_effect=PermissionError("Permission denied"),
+            ),
+        ):
+            mock_options.return_value = MagicMock()
+            sandbox_api.restore(handle)
+            call_kwargs = mock_options.call_args[1]
+            assert call_kwargs["num_cpus"] == 3.0
+            assert "scheduling_strategy" not in call_kwargs
+            # The handle's remote=True only decides scheduling here: the
+            # worker reads the manifest, which a later node-local checkpoint
+            # at the same path may have changed.
+            remote_kwargs = mock_options.return_value.remote.call_args.kwargs
+            assert remote_kwargs["remote"] is None
+
+            # A plain path gets an error that says what to pass instead.
+            with pytest.raises(SandboxError, match="pass the CheckpointPath"):
+                sandbox_api.restore(str(handle))
+
+    def test_sandbox_actor_forwards_image_and_disk_on_restore(self):
+        actor_class = getattr(
+            sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
+        )
+        with patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls:
+            mock_rt = mock_rt_cls.return_value
+            mock_rt.restore.return_value = "sb-restored-id"
+            actor_class(restore_from="/test/ckpt", image="other:tag", disk=0)
+            restore_kwargs = mock_rt.restore.call_args.kwargs
+            # Passed on, so that restore rejects them instead of ignoring them.
+            assert restore_kwargs["image"] == "other:tag"
+            assert restore_kwargs["disk"] == 0
+
+            mock_rt.restore.reset_mock()
+            actor_class(restore_from="/test/ckpt")
+            restore_kwargs = mock_rt.restore.call_args.kwargs
+            assert "image" not in restore_kwargs
+            assert "disk" not in restore_kwargs
+            assert "rootless" not in restore_kwargs
+
+    def test_sandbox_actor_forwards_rootless_on_restore(self):
+        actor_class = getattr(
+            sandbox_api.Sandbox, "__ray_actor_class__", sandbox_api.Sandbox
+        )
+        with (
+            patch("ray.experimental.sandbox.sandbox.SandboxRuntime") as mock_rt_cls,
+            patch("ray.get_gpu_ids", return_value=[]),
+        ):
+            mock_rt = mock_rt_cls.return_value
+            mock_rt.restore.return_value = "sb-restored-id"
+            # Passed on, so that restore rejects it instead of ignoring it.
+            actor_class(restore_from="/test/ckpt", rootless=True)
+            assert mock_rt.restore.call_args.kwargs["rootless"] is True
+
+            # Create still defaults to rootless.
+            mock_rt.create.return_value = "sb-created-id"
+            actor_class(image="busybox:latest")
+            assert mock_rt.create.call_args.kwargs["rootless"] is True
 
 
 if __name__ == "__main__":
