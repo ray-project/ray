@@ -69,6 +69,11 @@ class SynchronizationActor:
         # leaves only for a release carrying its own, so one left behind in an
         # earlier collective is not woken by a later one's release.
         self._last_released_seq: Optional[int] = None
+        # Counts releases and is never reset. A waiter leaves only once it has
+        # changed since the waiter arrived: condition variables may wake a
+        # waiter without a release, and from Python 3.13 asyncio.Condition does
+        # so whenever another waiter's wait is cancelled by a timeout.
+        self._release_generation: int = 0
         self._condition = asyncio.Condition()
         self._reduced_data = None
         self._reset = False
@@ -136,9 +141,14 @@ class SynchronizationActor:
                     self._relaxable_collective
                 )
                 if should_release:
-                    self._last_released_seq = release_seq
-                    self._condition.notify_all()
+                    self._release(release_seq)
             return True
+
+    def _release(self, release_seq: Optional[int]):
+        """Release the workers waiting in the barrier for collective `release_seq`."""
+        self._last_released_seq = release_seq
+        self._release_generation += 1
+        self._condition.notify_all()
 
     def _effective_required_ranks(self) -> Set[int]:
         """The ranks that must join before the barrier releases."""
@@ -338,8 +348,7 @@ class SynchronizationActor:
                     relaxable, collective_seq
                 )
                 if should_release:
-                    self._last_released_seq = release_seq
-                    self._condition.notify_all()
+                    self._release(release_seq)
                     return self._reduced_data
                 # A non-relaxable collective now releases with its own
                 # sequence number too, so its waiters can be filtered the same
@@ -347,17 +356,21 @@ class SynchronizationActor:
                 use_seq = (
                     self._required_ranks is not None and collective_seq is not None
                 )
+                arrival_generation = self._release_generation
+
+                def released() -> bool:
+                    if self._reset:
+                        return True
+                    if use_seq:
+                        return self._last_released_seq == collective_seq
+                    return self._release_generation != arrival_generation
+
                 try:
                     current_time = asyncio.get_event_loop().time()
                     self._sync_start_times[world_rank] = current_time
                     await wait_with_logging(
                         self._condition,
-                        predicate=(
-                            lambda: self._reset
-                            or self._last_released_seq == collective_seq
-                        )
-                        if use_seq
-                        else None,
+                        predicate=released,
                         generate_warning_message=(
                             lambda: self._generate_broadcast_periodic_warning(
                                 caller_method_name
