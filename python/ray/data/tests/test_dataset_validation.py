@@ -80,7 +80,7 @@ def test_nowarning_execute_with_cpu(ray_start_cluster):
     ray.shutdown()
     ray.init(ray_start_cluster.address)
 
-    logger = logging.getLogger("ray.data.dataset")
+    logger = logging.getLogger("ray.data.dataset.execution")
     with patch.object(
         logger,
         "warning",
