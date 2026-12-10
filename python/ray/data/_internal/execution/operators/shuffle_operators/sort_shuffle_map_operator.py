@@ -97,6 +97,9 @@ class SortRangePartitioner:
 class SortShuffleMapOp(ShuffleMapOp):
     """Locally sort and range-partition inputs for sort shuffle v2.
 
+    Deprecated with the object-store shuffle v2 transport, removed in Ray
+    2.64; ``plan_disk_sort_shuffle_map`` is the disk-based replacement.
+
     A map task sorts its batched input blocks as one table, so each shard it
     emits is a single sorted run, which the reducer's merge relies on.
 

@@ -50,6 +50,9 @@ class FileChunk:
     # The most memory decoding the run holds at once, or ``None`` when the indexer
     # makes no estimate. Parquet records PyArrow's peak, estimated from the footer.
     peak_decoded_memory_bytes: Optional[int] = None
+    # Rows the reader returns for this run instead of reading it, known from
+    # metadata. Only a filtered count sets it; ``None`` means the run is read.
+    matched_rows: Optional[int] = None
 
     def __post_init__(self):
         for name in ("unit_sizes", "unit_rows"):
@@ -58,6 +61,11 @@ class FileChunk:
                 f"{name} has {len(breakdown)} entries for {len(self.unit_ids)} "
                 "unit_ids; a breakdown is empty or has one entry per unit"
             )
+
+    @property
+    def needs_read(self) -> bool:
+        """Whether the reader must read this run (``matched_rows`` is unset)."""
+        return self.matched_rows is None
 
     def to_metadata(self) -> ChunkMetadata:
         return asdict(self)
@@ -78,6 +86,11 @@ class FileChunk:
                 if metadata["peak_decoded_memory_bytes"] is None
                 else int(metadata["peak_decoded_memory_bytes"])
             ),
+            matched_rows=(
+                None
+                if metadata["matched_rows"] is None
+                else int(metadata["matched_rows"])
+            ),
         )
 
 
@@ -89,6 +102,16 @@ def sum_peak_decoded_memory_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
         if chunk.peak_decoded_memory_bytes is None:
             return None
         total += chunk.peak_decoded_memory_bytes
+    return total
+
+
+def sum_matched_rows(chunks: Iterable[FileChunk]) -> Optional[int]:
+    """The chunks' ``matched_rows`` summed; ``None`` unless every one has it."""
+    total = 0
+    for chunk in chunks:
+        if chunk.matched_rows is None:
+            return None
+        total += chunk.matched_rows
     return total
 
 

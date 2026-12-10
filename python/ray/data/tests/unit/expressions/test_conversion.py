@@ -6,6 +6,8 @@ This module tests:
 - Unsupported expression handling
 """
 
+from datetime import date, datetime
+
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
@@ -168,6 +170,28 @@ class TestToPyArrow:
             assert result_converted.equals(result_expected)
         except (TypeError, pa.lib.ArrowInvalid, pa.lib.ArrowNotImplementedError):
             pass
+
+    @pytest.mark.parametrize(
+        "ray_expr,expected",
+        [
+            pytest.param(
+                col("d") >= datetime(1995, 9, 1),
+                lambda: pc.greater_equal(pc.field("d"), pc.scalar(date(1995, 9, 1))),
+                id="midnight_becomes_date",
+            ),
+            pytest.param(
+                col("d") >= datetime(1995, 9, 1, 12),
+                lambda: pc.greater_equal(
+                    pc.field("d"), pc.scalar(datetime(1995, 9, 1, 12))
+                ),
+                id="noon_unchanged",
+            ),
+        ],
+    )
+    def test_datetime_compared_with_date_column(self, ray_expr, expected):
+        """Parquet statistics skip row groups only for a date literal."""
+        schema = pa.schema([("d", pa.date32())])
+        assert ray_expr.to_pyarrow(schema=schema).equals(expected())
 
     # ── Boolean Expressions ──
 

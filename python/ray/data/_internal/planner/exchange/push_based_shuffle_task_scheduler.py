@@ -434,6 +434,7 @@ class _ReduceStageIterator:
         return reduce_results
 
 
+# TODO(youcheng): remove with ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED in Ray 2.64.
 class PushBasedShuffleTaskScheduler(ExchangeTaskScheduler):
     """Push-based shuffle merges intermediate map outputs on the reducer nodes
     while other map tasks are executing. The merged outputs are merged again

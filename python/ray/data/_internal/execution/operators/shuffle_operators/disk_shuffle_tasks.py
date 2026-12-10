@@ -347,14 +347,15 @@ def _write_disk_sort_run(
             else tables[0]
         )
         del tables
-        # The op's on_start check sees no schema when a read is fused into
-        # this writer, so check here too for the same error message.
+        # The only check of the sort key against the sorted rows: the op's
+        # first input isn't their schema once upstream ops fuse into it.
         sort_key.validate_schema(run.schema)
         run = cast(pa.Table, BlockAccessor.for_block(run).sort(sort_key))
         output_schema = run.schema
         keys = run.select(key_columns)
     else:
         run = None
+        sort_key.validate_schema(output_schema)
         # An empty input may have no columns at all (validate_schema allows it).
         keys = (
             _create_empty_table(output_schema).select(key_columns)
@@ -368,8 +369,6 @@ def _write_disk_sort_run(
     path = os.path.join(out_dir, f"run_{map_id}_{attempt_token:016x}.shf")
     chunk_index: List[Tuple[int, int]] = []
     chunk_starts: List[int] = []
-    chunk_num_rows: List[int] = []
-    chunk_decoded_bytes: List[int] = []
     if run is not None:
         rows_per_chunk = _sort_run_chunk_rows(
             run.num_rows, run.nbytes, num_partitions, max_chunk_bytes
@@ -381,8 +380,6 @@ def _write_disk_sort_run(
             buf = _encode_shard(chunk, compression, combine_native_ok)
             chunk_index.append(_append_record(path, map_id, attempt_token, buf))
             chunk_starts.append(start)
-            chunk_num_rows.append(chunk.num_rows)
-            chunk_decoded_bytes.append(chunk.nbytes)
 
     num_rows = run.num_rows if run is not None else 0
     if num_rows > 0:
@@ -407,8 +404,6 @@ def _write_disk_sort_run(
         # [C, 2] (offset, length) of the run's chunk records, in key order.
         "chunk_index": np.asarray(chunk_index, dtype=np.int64).reshape(-1, 2),
         "chunk_first_keys": chunk_first_keys,
-        "chunk_num_rows": np.asarray(chunk_num_rows, dtype=np.int64),
-        "chunk_decoded_bytes": np.asarray(chunk_decoded_bytes, dtype=np.int64),
         "key_sample": key_sample,
         "run_num_rows": num_rows,
         "run_decoded_bytes": run.nbytes if run is not None else 0,
