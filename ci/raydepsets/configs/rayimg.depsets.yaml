@@ -273,7 +273,6 @@ depsets:
       - py312
       - py313
       - py314
-      - py315
     include_setuptools: true
 
     # Second layer of the ray release images. Contains anyscale cli deps (and others)
