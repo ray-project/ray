@@ -347,14 +347,15 @@ def _write_disk_sort_run(
             else tables[0]
         )
         del tables
-        # The op's on_start check sees no schema when a read is fused into
-        # this writer, so check here too for the same error message.
+        # The only check of the sort key against the sorted rows: the op's
+        # first input isn't their schema once upstream ops fuse into it.
         sort_key.validate_schema(run.schema)
         run = cast(pa.Table, BlockAccessor.for_block(run).sort(sort_key))
         output_schema = run.schema
         keys = run.select(key_columns)
     else:
         run = None
+        sort_key.validate_schema(output_schema)
         # An empty input may have no columns at all (validate_schema allows it).
         keys = (
             _create_empty_table(output_schema).select(key_columns)
