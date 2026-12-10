@@ -9,7 +9,6 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.datastructures import State
 from vllm.entrypoints.common.cli_args import make_arg_parser
