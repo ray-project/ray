@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import pickle
 import sys
 import threading
@@ -849,6 +850,86 @@ async def test_user_loop_watchdog_started_when_sync_in_threadpool(monkeypatch):
     w.stop_user_loop_watchdog()
     await asyncio.sleep(0.01)
     assert w._user_loop_probe_task is None
+
+
+@pytest.mark.asyncio
+async def test_sync_method_threadpool_reuses_threads():
+    ctx_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "test_sync_ctx", default="unset"
+    )
+
+    class ThreadTrackingCallable:
+        def __call__(self):
+            return (threading.get_ident(), ctx_var.get())
+
+        def call_generator(self) -> Generator[Tuple[int, str], None, None]:
+            yield (threading.get_ident(), ctx_var.get())
+
+    w = _make_user_callable_wrapper(
+        ThreadTrackingCallable,
+        run_sync_methods_in_threadpool=True,
+        run_user_code_in_separate_thread=True,
+    )
+    await w.initialize_callable()
+    await w.set_sync_method_threadpool_limit(1)
+
+    token = ctx_var.set("propagated")
+    try:
+        method_results = [
+            await w.call_user_method(_make_request_metadata(), tuple(), dict())
+            for _ in range(5)
+        ]
+        gen_results = []
+        for _ in range(3):
+            async for item in w.call_user_generator(
+                _make_request_metadata(call_method="call_generator", is_streaming=True),
+                tuple(),
+                dict(),
+            ):
+                gen_results.append(item)
+    finally:
+        ctx_var.reset(token)
+
+    thread_ids = {tid for tid, _ in method_results + gen_results}
+    assert len(thread_ids) == 1
+    worker_tid = next(iter(thread_ids))
+    assert worker_tid != threading.get_ident()
+    assert all(val == "propagated" for _, val in method_results + gen_results)
+
+    pool = w._sync_method_threadpool
+    assert pool is not None
+    await w.call_destructor()
+    assert pool._shutdown
+
+
+@pytest.mark.asyncio
+async def test_sync_method_threadpool_limit_update():
+    w = _make_user_callable_wrapper(
+        run_sync_methods_in_threadpool=True,
+        run_user_code_in_separate_thread=True,
+    )
+    await w.initialize_callable()
+
+    await w.set_sync_method_threadpool_limit(2)
+    first_pool = w._sync_method_threadpool
+    assert first_pool is not None
+    assert first_pool._max_workers == 2
+    assert w._sync_method_limiter.total_tokens == 2
+
+    await w.set_sync_method_threadpool_limit(4)
+    second_pool = w._sync_method_threadpool
+    assert second_pool is not first_pool
+    assert first_pool._shutdown
+    assert second_pool._max_workers == 4
+    assert w._sync_method_limiter.total_tokens == 4
+
+    await w.set_sync_method_threadpool_limit(1)
+    assert w._sync_method_threadpool is second_pool
+    assert not second_pool._shutdown
+    assert w._sync_method_limiter.total_tokens == 1
+
+    await w.call_destructor()
+    assert second_pool._shutdown
 
 
 if __name__ == "__main__":
