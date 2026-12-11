@@ -748,6 +748,11 @@ class StreamingExecutor(Executor, threading.Thread):
             )
         return output_state.output_queue.has_next()
 
+    def close_output_split(self, split_idx: int) -> None:
+        _, state = self._output_node
+        state.close_output_split(split_idx)
+        self._scheduler_wakeup.set()
+
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
         """Set the bytes buffered by external consumers."""
         if self._resource_manager is not None:
@@ -1192,6 +1197,10 @@ class _ClosingIterator(OutputIterator):
         #
         # NOTE: This also handles ``StopIteration``
         except BaseException as e:
+            if isinstance(e, StopIteration) and state.is_output_split_closed(
+                output_split_idx
+            ):
+                raise
             # Asynchronously shutdown the executor (ie avoid unnecessary
             # synchronization on tasks termination)
             self._executor.shutdown(

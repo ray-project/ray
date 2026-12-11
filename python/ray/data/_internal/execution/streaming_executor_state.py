@@ -440,6 +440,7 @@ class OpState:
         # are not atomic.
         self._num_waiting_consumers: int = 0
         self._output_lock = threading.Lock()
+        self._closed_output_splits: Set[int] = set()
         self._index = index
 
     @property
@@ -537,17 +538,41 @@ class OpState:
             self._schema = ref.schema
             self._warned_on_schema_divergence |= diverged
 
-        self.output_queue.append(ref)
-        self.num_completed_tasks += 1
+        with self._output_lock:
+            self.num_completed_tasks += 1
+            if ref.output_split_idx in self._closed_output_splits:
+                self._notify_output_consumed(ref)
+                return
+            self.output_queue.append(ref)
 
+            # Near zero under the actor-only backend, which moves inputs into the
+            # operator as soon as they arrive.
+            for next_op in self.op.output_dependencies:
+                next_op.metrics.num_external_inqueue_blocks += len(ref.blocks)
+                next_op.metrics.num_external_inqueue_bytes += ref.size_bytes()
+            self.op.metrics.num_external_outqueue_blocks += len(ref.blocks)
+            self.op.metrics.num_external_outqueue_bytes += ref.size_bytes()
         self.refresh_actor_metrics()
-        # Near zero under the actor-only backend, which moves inputs into the
-        # operator as soon as they arrive.
-        for next_op in self.op.output_dependencies:
-            next_op.metrics.num_external_inqueue_blocks += len(ref.blocks)
-            next_op.metrics.num_external_inqueue_bytes += ref.size_bytes()
-        self.op.metrics.num_external_outqueue_blocks += len(ref.blocks)
-        self.op.metrics.num_external_outqueue_bytes += ref.size_bytes()
+
+    def _notify_output_consumed(self, ref: RefBundle) -> None:
+        if self.op._resource_bank is not None:
+            for block_ref in ref.block_refs:
+                self.op._resource_bank.on_block_consumed(input_ref=block_ref)
+
+    def _account_output_dequeued(self, ref: RefBundle) -> None:
+        self.op.metrics.num_external_outqueue_blocks -= len(ref.blocks)
+        self.op.metrics.num_external_outqueue_bytes -= ref.size_bytes()
+        self._notify_output_consumed(ref)
+
+    def is_output_split_closed(self, split_idx: Optional[int]) -> bool:
+        with self._output_lock:
+            return split_idx in self._closed_output_splits
+
+    def close_output_split(self, split_idx: int) -> None:
+        with self._output_lock:
+            self._closed_output_splits.add(split_idx)
+            while (ref := self.output_queue.pop(split_idx)) is not None:
+                self._account_output_dequeued(ref)
 
     def refresh_actor_metrics(self) -> None:
         """Copy the operator's actor-pool counts into its runtime metrics."""
@@ -614,19 +639,13 @@ class OpState:
                     output_split_idx
                 ):
                     raise StopIteration()
-                ref = self.output_queue.pop(output_split_idx)
+                with self._output_lock:
+                    if output_split_idx in self._closed_output_splits:
+                        raise StopIteration
+                    ref = self.output_queue.pop(output_split_idx)
+                    if ref is not None:
+                        self._account_output_dequeued(ref)
                 if ref is not None:
-                    # Update outqueue metrics and ResourceBank under the same
-                    # lock: multiple consumer threads call get_output_blocking()
-                    # concurrently so -= and ResourceBank dict mutations are
-                    # not atomic without it.
-                    # TODO: Abstract queue-releated metrics to queue.
-                    with self._output_lock:
-                        self.op.metrics.num_external_outqueue_blocks -= len(ref.blocks)
-                        self.op.metrics.num_external_outqueue_bytes -= ref.size_bytes()
-                        if self.op._resource_bank is not None:
-                            for br in ref.block_refs:
-                                self.op._resource_bank.on_block_consumed(input_ref=br)
                     scheduler_wakeup.set()
                     return ref
                 if not starving:
