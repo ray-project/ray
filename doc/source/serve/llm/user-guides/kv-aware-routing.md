@@ -127,6 +127,25 @@ request_router_config = RequestRouterConfig(
 
 Set it to `0` to disable model replica pinning. Requests without `x-session-id` use token-load scoring and KV cache overlap.
 
+### Limit prefill load per replica
+
+By default, the router sends every request to a model replica, and requests that the engine can't schedule yet wait in the engine's queue. Ray Serve doesn't see that queue, so `max_ongoing_requests` doesn't bound the wait when prompt lengths vary widely.
+
+Set `max_prefill_tokens_per_replica` to cap each model replica's booked prompt tokens that aren't in its KV cache. The router counts these tokens for every request it routes until the replica finishes prefill. A replica at the cap takes no new requests, including requests from sessions pinned to it. When every replica is at the cap, requests wait in the router's queue. Set `max_queued_requests` and `backpressure_config` on the model deployment to reject requests beyond that queue, for example with a 429 and a `Retry-After` header:
+
+```python
+deployment_config = {
+    "max_queued_requests": 32,
+    "backpressure_config": {"status_code": 429, "retry_after_s": 5},
+    "request_router_config": RequestRouterConfig(
+        request_router_class=KVAwareRouter,
+        request_router_kwargs={"max_prefill_tokens_per_replica": 65536},
+    ),
+}
+```
+
+The router returns the rejection to the client instead of routing the request. Choose a cap from the replica's prefill throughput and the queue time you accept. For example, a replica that prefills 32,000 uncached tokens per second with a 65,536-token cap holds about 2 seconds of queued prefill. A request whose uncached prompt is larger than the cap still runs when its replica has no other booked prefill.
+
 ### Tuning
 
 Set these in the cluster environment:
@@ -301,6 +320,7 @@ For each chat, completions or messages request, a router replica:
    export RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S=10
    ```
 
+1. **Backpressure**: With `max_prefill_tokens_per_replica` set on the prefill config, the cap applies to prefill replicas. When the prefill deployment's queue is full, the router returns its `backpressure_config` status to the client. See [Limit prefill load per replica](#limit-prefill-load-per-replica).
 1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. Retry these requests.
 1. **Runtime environment**: The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
 

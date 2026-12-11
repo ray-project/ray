@@ -96,9 +96,15 @@ local function route(txn, app, pool, replica_map)
         return
     end
 
-    local status, _, response_body = parse_response(response)
+    local status, head, response_body = parse_response(response)
     txn:set_var("txn.ingress_request_router_status", status and tostring(status) or "")
     if status ~= 200 then
+        -- A direct response, such as a backpressure rejection, goes to the
+        -- client instead of falling back to load-balanced routing.
+        if response_header(head, DIRECT_RESPONSE_HEADER) == "1"
+            and reply_with(txn, status, head, response_body) then
+            return
+        end
         txn:set_var("txn.ingress_request_router_failed", "router_non_200")
         return
     end
