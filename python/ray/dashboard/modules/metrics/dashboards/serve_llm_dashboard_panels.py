@@ -33,6 +33,16 @@ _VLLM_FILTER = 'model_name=~"$vllm_model_name", WorkerId=~"$workerid", {global_f
 # that also carry model_name / WorkerId labels).
 _VLLM_DEPLOYMENT_FILTER = 'model_name=~"$vllm_model_name", WorkerId=~"$workerid", deployment=~"$deployment", deployment!~"LLMRouter.*", {global_filters}'
 
+# A prefill/decode request runs on both a Prefill and a Decode replica, so
+# totals leave out prefill workers to count each request once. max_over_time
+# keeps prefill workers that stopped reporting within the window.
+def _without_prefill(expr: str, window: str) -> str:
+    return (
+        f"({expr}) unless on(WorkerId) max by(WorkerId) (max_over_time("
+        f'ray_serve_deployment_request_counter_total{{{{deployment=~"Prefill:.*", {{global_filters}}}}}}[{window}]))'
+    )
+
+
 # Legend used by most per-worker panels
 _DEP_REPLICA = "{{deployment}}: {{replica}}"
 
@@ -213,7 +223,7 @@ _throughput_panels = [
                 legend=_DEP_REPLICA,
             ),
             Target(
-                expr=f"sum(rate(ray_serve_deployment_request_counter_total{{{{{_VLLM_DEPLOYMENT_FILTER}}}}}[$interval]))",
+                expr=f'sum(rate(ray_serve_deployment_request_counter_total{{{{deployment!~"Prefill:.*", {_VLLM_DEPLOYMENT_FILTER}}}}}[$interval]))',
                 legend="Total QPS",
             ),
         ],
@@ -233,7 +243,12 @@ _throughput_panels = [
                 legend=_DEP_REPLICA,
             ),
             Target(
-                expr=f"sum(rate(ray_vllm_request_prompt_tokens_sum{{{{{_VLLM_FILTER}}}}}[$interval]))",
+                expr="sum("
+                + _without_prefill(
+                    f"rate(ray_vllm_request_prompt_tokens_sum{{{{{_VLLM_FILTER}}}}}[$interval])",
+                    "$interval",
+                )
+                + ")",
                 legend="Total",
             ),
         ],
@@ -253,7 +268,12 @@ _throughput_panels = [
                 legend=_DEP_REPLICA,
             ),
             Target(
-                expr=f"sum(rate(ray_vllm_generation_tokens_total{{{{{_VLLM_FILTER}}}}}[$interval]))",
+                expr="sum("
+                + _without_prefill(
+                    f"rate(ray_vllm_generation_tokens_total{{{{{_VLLM_FILTER}}}}}[$interval])",
+                    "$interval",
+                )
+                + ")",
                 legend="Total",
             ),
         ],
@@ -797,6 +817,13 @@ _kv_offload_panels = [
 # ===================================================================
 _WORKERID_FILTER = 'WorkerId=~"$workerid", {global_filters}'
 
+
+def _by_model(fn: str, metric: str, window: str) -> str:
+    """fn(metric[window]) summed by model_name, without prefill workers."""
+    inner = f"{fn}({metric}{{{{{_WORKERID_FILTER}}}}}[{window}])"
+    return f"sum by (model_name) ({_without_prefill(inner, window)})"
+
+
 _token_distribution_panels = [
     Panel(
         id=41,
@@ -805,11 +832,11 @@ _token_distribution_panels = [
         unit="short",
         targets=[
             Target(
-                expr=f"(sum by (model_name) (delta(ray_vllm_prompt_tokens_total{{{{{_WORKERID_FILTER}}}}}[1d])))",
+                expr=f"({_by_model('delta', 'ray_vllm_prompt_tokens_total', '1d')})",
                 legend="Input: {{model_name}}",
             ),
             Target(
-                expr=f"(sum by (model_name) (delta(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[1d])))",
+                expr=f"({_by_model('delta', 'ray_vllm_generation_tokens_total', '1d')})",
                 legend="Generated: {{model_name}}",
             ),
         ],
@@ -826,11 +853,11 @@ _token_distribution_panels = [
         unit="short",
         targets=[
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_prompt_tokens_total{{{{{_WORKERID_FILTER}}}}}[1h]))",
+                expr=_by_model("delta", "ray_vllm_prompt_tokens_total", "1h"),
                 legend="Input: {{model_name}}",
             ),
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[1h]))",
+                expr=_by_model("delta", "ray_vllm_generation_tokens_total", "1h"),
                 legend="Generated: {{model_name}}",
             ),
         ],
@@ -847,7 +874,7 @@ _token_distribution_panels = [
         unit="short",
         targets=[
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_prompt_tokens_total{{{{{_WORKERID_FILTER}}}}}[1d])) / sum by (model_name) (delta(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[1d]))",
+                expr=f"{_by_model('delta', 'ray_vllm_prompt_tokens_total', '1d')} / {_by_model('delta', 'ray_vllm_generation_tokens_total', '1d')}",
                 legend="{{model_name}}",
             ),
         ],
@@ -864,7 +891,7 @@ _token_distribution_panels = [
         unit="Requests",
         targets=[
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_request_success_total{{{{{_WORKERID_FILTER}}}}}[1d]))",
+                expr=_by_model("delta", "ray_vllm_request_success_total", "1d"),
                 legend="{{model_name}}",
             ),
         ],
@@ -881,7 +908,7 @@ _token_distribution_panels = [
         unit="short",
         targets=[
             Target(
-                expr=f"max_over_time(sum by (model_name) (rate(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[2m]))[24h:1m])",
+                expr=f"max_over_time({_by_model('rate', 'ray_vllm_generation_tokens_total', '2m')}[24h:1m])",
                 legend="{{model_name}}",
             ),
         ],
@@ -898,7 +925,7 @@ _token_distribution_panels = [
         unit="short",
         targets=[
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_prompt_tokens_total{{{{{_WORKERID_FILTER}}}}}[1d])) + sum by (model_name) (delta(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[1d]))",
+                expr=f"{_by_model('delta', 'ray_vllm_prompt_tokens_total', '1d')} + {_by_model('delta', 'ray_vllm_generation_tokens_total', '1d')}",
                 legend="{{model_name}}",
             ),
         ],
@@ -916,9 +943,9 @@ _token_distribution_panels = [
         targets=[
             Target(
                 expr=(
-                    f"(sum by (model_name) (delta(ray_vllm_prompt_tokens_total{{{{{_WORKERID_FILTER}}}}}[1w])) +\n"
-                    f"sum by (model_name) (delta(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[1w])))"
-                    f" / sum by (model_name) (delta(ray_vllm_request_success_total{{{{{_WORKERID_FILTER}}}}}[1w]))"
+                    f"({_by_model('delta', 'ray_vllm_prompt_tokens_total', '1w')} +\n"
+                    f"{_by_model('delta', 'ray_vllm_generation_tokens_total', '1w')})"
+                    f" / {_by_model('delta', 'ray_vllm_request_success_total', '1w')}"
                 ),
                 legend="{{ model_name}}",
             ),
@@ -936,7 +963,7 @@ _token_distribution_panels = [
         unit="short",
         targets=[
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_request_success_total{{{{{_WORKERID_FILTER}}}}}[1w]))",
+                expr=_by_model("delta", "ray_vllm_request_success_total", "1w"),
                 legend="{{ model_name}}",
             ),
         ],
@@ -953,11 +980,11 @@ _token_distribution_panels = [
         unit="short",
         targets=[
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_prompt_tokens_total{{{{{_WORKERID_FILTER}}}}}[1w]))",
+                expr=_by_model("delta", "ray_vllm_prompt_tokens_total", "1w"),
                 legend="In: {{ model_name}}",
             ),
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[1w]))",
+                expr=_by_model("delta", "ray_vllm_generation_tokens_total", "1w"),
                 legend="Out: {{ model_name }}",
             ),
         ],
@@ -975,9 +1002,9 @@ _token_distribution_panels = [
         targets=[
             Target(
                 expr=(
-                    f"(sum by (model_name) (delta(ray_vllm_prompt_tokens_total{{{{{_WORKERID_FILTER}}}}}[1w])) "
-                    f"+ sum by (model_name) (delta(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[1w])))"
-                    f"/ sum by (model_name) (delta(ray_vllm_request_success_total{{{{{_WORKERID_FILTER}}}}}[1w]))"
+                    f"({_by_model('delta', 'ray_vllm_prompt_tokens_total', '1w')} "
+                    f"+ {_by_model('delta', 'ray_vllm_generation_tokens_total', '1w')})"
+                    f"/ {_by_model('delta', 'ray_vllm_request_success_total', '1w')}"
                 ),
                 legend="{{ model_name}}",
             ),
@@ -995,11 +1022,11 @@ _token_distribution_panels = [
         unit="short",
         targets=[
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_prompt_tokens_total{{{{{_WORKERID_FILTER}}}}}[1w])) / sum by (model_name) (delta(ray_vllm_request_success_total{{{{{_WORKERID_FILTER}}}}}[1w]))",
+                expr=f"{_by_model('delta', 'ray_vllm_prompt_tokens_total', '1w')} / {_by_model('delta', 'ray_vllm_request_success_total', '1w')}",
                 legend="In: {{ model_name}}",
             ),
             Target(
-                expr=f"sum by (model_name) (delta(ray_vllm_generation_tokens_total{{{{{_WORKERID_FILTER}}}}}[1w])) / sum by (model_name) (delta(ray_vllm_request_success_total{{{{{_WORKERID_FILTER}}}}}[1w]))",
+                expr=f"{_by_model('delta', 'ray_vllm_generation_tokens_total', '1w')} / {_by_model('delta', 'ray_vllm_request_success_total', '1w')}",
                 legend="Out: {{ model_name}}",
             ),
         ],
