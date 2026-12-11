@@ -6,6 +6,7 @@ import ray
 from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
 from ray.data._internal.compute import ActorPoolStrategy, TaskPoolStrategy
 from ray.data._internal.execution.interfaces import ExecutionOptions, ExecutionResources
+from ray.data._internal.execution.interfaces.execution_options import sum_by_node
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.limit_operator import LimitOperator
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -743,6 +744,32 @@ def test_execution_resources_combine():
     )
     # Empty -> None (no identity to seed a general fn with).
     assert ExecutionResources.combine([], operator.add) is None
+
+
+@pytest.mark.parametrize(
+    "parts, expected",
+    [
+        # No parts, or only empty ones.
+        ([], {}),
+        ([{}, {}], {}),
+        # Disjoint nodes are kept as they are.
+        (
+            [{"n1": ExecutionResources(cpu=1)}, {"n2": ExecutionResources(gpu=2)}],
+            {"n1": ExecutionResources(cpu=1), "n2": ExecutionResources(gpu=2)},
+        ),
+        # A node in several parts is summed.
+        (
+            [
+                {"n1": ExecutionResources(cpu=1, memory=4)},
+                {"n1": ExecutionResources(cpu=2, gpu=1)},
+                {"n1": ExecutionResources(object_store_memory=3)},
+            ],
+            {"n1": ExecutionResources(cpu=3, gpu=1, object_store_memory=3, memory=4)},
+        ),
+    ],
+)
+def test_sum_by_node(parts, expected):
+    assert sum_by_node(*parts) == expected
 
 
 if __name__ == "__main__":

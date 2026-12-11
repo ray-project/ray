@@ -207,8 +207,8 @@ def test_cache_pg_bundle_shapes_reads_bundle_specs():
 
 
 def test_cluster_view_carries_placement_group_part():
-    """``reserved_by_node`` is the whole allocation; ``pg_reserved_by_node``
-    is the part the coordinator says the registered groups hold."""
+    """The view carries the coordinator's non-PG and PG parts as they are, and
+    ``reserved_by_node`` is their per-node sum."""
     coordinator = FakeAutoscalingCoordinator(
         initial_cluster_resources_by_node={"g1": {"CPU": 6}, "c1": {"CPU": 8}},
         placement_group_resources_by_node={"g1": {"CPU": 2, "GPU": 2}},
@@ -217,11 +217,17 @@ def test_cluster_view_carries_placement_group_part():
     reporter = ActorOnlyResourceReporter(_topology(), coordinator, _FakeResourceBank())
 
     view = reporter.get_cluster_view()
-    assert view.reserved_by_node == {
-        "g1": ExecutionResources(cpu=8, gpu=2),
+    assert view.non_pg_reserved_by_node == {
+        "g1": ExecutionResources(cpu=6),
         "c1": ExecutionResources(cpu=8),
     }
     assert view.pg_reserved_by_node == {"g1": ExecutionResources(cpu=2, gpu=2)}
+    total = {
+        "g1": ExecutionResources(cpu=8, gpu=2),
+        "c1": ExecutionResources(cpu=8),
+    }
+    assert view.reserved_by_node == total
+    assert reporter.get_reserved_resources_by_node() == total
     assert reporter.get_global_limits() == ExecutionResources(cpu=16, gpu=2)
 
 
