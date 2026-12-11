@@ -59,7 +59,6 @@ if TYPE_CHECKING:
     from ray.util.placement_group import PlacementGroup
 
 import ray
-from ray import ObjectRef
 from ray._private.runtime_env.redaction import redact_runtime_env
 from ray.actor import ActorHandle
 from ray.data._internal.actor_autoscaler import AutoscalingActorPool
@@ -133,7 +132,7 @@ from ray.data._internal.experimental.execution.withheld_deadlock import (
 from ray.data._internal.util import MiB
 from ray.data.context import DataContext
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import GetTimeoutError, RayActorError
+from ray.exceptions import RayActorError
 from ray.util.debug import log_once
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -156,19 +155,6 @@ logger = logging.getLogger(__name__)
 # per call, so a tiny mean block size still makes progress.
 _MIN_BACKPRESSURE_DEADLOCK_GRANT_BYTES = MiB
 
-# Wait budget for a pool's initial actors when ``wait_for_min_actors_s`` is unset:
-#   budget = min(BASE + PER_ACTOR * num_actors, MAX)
-# aborting early once no actor has started for STALL seconds. A single fixed
-# deadline fits pool sizes badly (5 min is generous for 2 actors, too tight for
-# 100 actors spread over several autoscaled nodes), so the budget scales with
-# the pool and progress -- not wall clock -- decides whether to keep waiting.
-# Deliberately not tunable: RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S is the one
-# override and replaces all of this with one explicit deadline.
-WAIT_FOR_MIN_ACTORS_BASE_S = 300
-WAIT_FOR_MIN_ACTORS_PER_ACTOR_S = 15
-WAIT_FOR_MIN_ACTORS_MAX_S = 1800
-WAIT_FOR_MIN_ACTORS_STALL_S = 300
-
 # Scheduling strategies Ray Data sets on its own behalf, not placement the user
 # asked for: ``DataContext.scheduling_strategy`` defaults to "SPREAD" (and is
 # deprecated in the new actor-only backend -- Data manages scheduling
@@ -186,20 +172,6 @@ _NODE_ID_LABEL_KEY: str = ray._raylet.RAY_NODE_ID_KEY
 def _ref_hex(ref: BlockRef) -> str:
     # pyrefly: ignore[missing-attribute]  # ``ray.types`` alias lacks ``hex``.
     return ref.hex()
-
-
-def wait_for_min_actors_budget_s(num_actors: int) -> float:
-    """Overall wait budget for ``num_actors`` initial actors to come up.
-
-    Grows linearly with the pool's minimum size (a bigger minimum may need
-    several nodes autoscaled in) and saturates at ``WAIT_FOR_MIN_ACTORS_MAX_S``:
-    1 actor -> ~5min, 20 -> 10min, 100 -> 30min (capped). This is only the
-    ceiling; the wait normally ends far sooner, and a stalled pool fails after
-    ``WAIT_FOR_MIN_ACTORS_STALL_S`` without waiting out the budget.
-    """
-    assert num_actors >= 0, f"num_actors must be non-negative, got {num_actors}"
-    budget = WAIT_FOR_MIN_ACTORS_BASE_S + WAIT_FOR_MIN_ACTORS_PER_ACTOR_S * num_actors
-    return float(min(budget, WAIT_FOR_MIN_ACTORS_MAX_S))
 
 
 def _configure_map_worker_for_core_backpressure(
@@ -308,8 +280,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
     # Cadence of the ``wait_for_min_actors`` poll loop, and how often it logs
     # progress while actors are still coming up.
-    MIN_ACTORS_POLL_INTERVAL_S: float = 1.0
-    MIN_ACTORS_LOG_INTERVAL_S: float = 30.0
 
     def __init__(self, *args, **kwargs):
         # Bind against the superclass signature so these copies match what it
@@ -585,119 +555,6 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         return super()._apply_default_actor_task_remote_args(
             ray_actor_task_remote_args, data_context
         )
-
-    @override
-    def wait_for_min_actors(self) -> None:
-        """Block until the pool's pending actors are up.
-
-        Under this backend only the base ``start()`` calls it, before the sizer
-        creates any actor, so it returns at once. An explicit
-        ``wait_for_min_actors_s`` (> 0) is a hard deadline; otherwise the
-        deadline scales with the number of actors waited on (see
-        ``wait_for_min_actors_budget_s``) and the wait aborts as soon as actor
-        startup stalls, so a wedged pool fails fast no matter how large its
-        budget is.
-        """
-        refs = self._actor_pool.get_pending_actor_refs()
-        if not refs:
-            return
-        configured = self.data_context.wait_for_min_actors_s
-        if configured > 0:
-            timeout, stall_timeout = float(configured), None
-            stall_note = ""
-        else:
-            timeout = wait_for_min_actors_budget_s(len(refs))
-            stall_timeout = float(WAIT_FOR_MIN_ACTORS_STALL_S)
-            stall_note = f", aborting early if no actor starts for {stall_timeout:.0f}s"
-        logger.info(
-            f"{self._name}: waiting for {len(refs)} minimum actors to start "
-            f"before execution begins (up to {timeout:.0f}s{stall_note})."
-        )
-        self._wait_for_pending_actors(refs, timeout, stall_timeout)
-
-    def _wait_for_pending_actors(
-        self,
-        refs: List[ObjectRef],
-        timeout_s: float,
-        stall_timeout_s: Optional[float],
-    ) -> None:
-        """Wait for ``refs`` to resolve, tracking startup progress.
-
-        Args:
-            refs: Pending actor readiness refs.
-            timeout_s: Overall budget for the whole set.
-            stall_timeout_s: If set, also fail when no ref resolves within this
-                many seconds of the last one that did.
-        """
-        total = len(refs)
-        pending = list(refs)
-        start_t = time.perf_counter()
-        last_progress_t = start_t
-        last_log_t = start_t
-
-        while pending:
-            now = time.perf_counter()
-            budget = start_t + timeout_s - now
-            stalled = stall_timeout_s is not None and (
-                now - last_progress_t >= stall_timeout_s
-            )
-            if budget <= 0 or stalled:
-                self._raise_min_actors_timeout(
-                    num_started=total - len(pending),
-                    total=total,
-                    elapsed_s=now - start_t,
-                    stalled_for_s=(now - last_progress_t) if stalled else None,
-                )
-
-            # Poll at most every MIN_ACTORS_POLL_INTERVAL_S; the stall check
-            # above runs on every iteration, so no tighter bound is needed.
-            ready, pending = ray.wait(
-                pending,
-                num_returns=len(pending),
-                timeout=min(budget, self.MIN_ACTORS_POLL_INTERVAL_S),
-            )
-            if ready:
-                # Surfaces actor construction failures (e.g. a raising
-                # __init__) immediately instead of at first task submission.
-                ray.get(ready)
-                last_progress_t = time.perf_counter()
-
-            now = time.perf_counter()
-            if pending and now - last_log_t >= self.MIN_ACTORS_LOG_INTERVAL_S:
-                last_log_t = now
-                logger.info(
-                    f"{self._name}: {total - len(pending)}/{total} minimum "
-                    f"actors started after {now - start_t:.0f}s."
-                )
-
-    def _raise_min_actors_timeout(
-        self,
-        *,
-        num_started: int,
-        total: int,
-        elapsed_s: float,
-        stalled_for_s: Optional[float],
-    ) -> NoReturn:
-        if stalled_for_s is not None:
-            cause = (
-                f"no additional actor started in the last {stalled_for_s:.0f}s "
-                f"({num_started}/{total} up after {elapsed_s:.0f}s)"
-            )
-        else:
-            cause = (
-                f"only {num_started}/{total} actors started within the "
-                f"{elapsed_s:.0f}s budget"
-            )
-        message = (
-            f"{self._name}: timed out waiting for the operator's minimum "
-            f"actors to start -- {cause}. This usually means the cluster "
-            "cannot fit every operator's minimum actors at once -- tune the "
-            "DAG's per-operator minimum concurrency so all minimums fit, or "
-            "increase RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S if your "
-            "infrastructure needs longer to provision nodes."
-        )
-        logger.error(message)
-        raise GetTimeoutError(message)
 
     @override
     def _merge_ray_remote_args(

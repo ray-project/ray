@@ -49,6 +49,7 @@ from ray.data._internal.experimental.execution.sizer.common import (
 from ray.data._internal.experimental.execution.sizer.locality_actor_placement import (
     LocalityBasedActorPlacement,
 )
+from ray.data._internal.experimental.execution.sizer.min_sizes import MinSizeWatch
 from ray.data._internal.experimental.execution.sizer.models import (
     ClusterStateSnapshot,
     PlacedRequests,
@@ -154,6 +155,7 @@ class OperatorSizer:
         self._placement: ActorPlacementStrategy = LocalityBasedActorPlacement()
 
         self._telemetry = SizerTelemetry(dataset_id)
+        self._min_size_watch = MinSizeWatch(clock=clock)
 
     # --- bootstrap ------------------------------------------------------------
 
@@ -162,7 +164,8 @@ class OperatorSizer:
 
         Creates no actors. Bootstrap runs before the scheduling loop queues any
         input, so every op starts ``Held``. Once an op's first input arrives,
-        a tick brings it to its min size (``SizingPolicy._upscale_to_min``).
+        a tick brings it to its min size (``SizingPolicy._upscale_to_min``),
+        and ``MinSizeWatch`` warns, or fails, while it stays below.
         """
         self._validate_topology(topology)
         self._topology = topology
@@ -259,6 +262,7 @@ class OperatorSizer:
         forward, and take the bottleneck snapshot.
         """
         landed = self._statuses.on_tick(now=self._clock())
+        self._min_size_watch.check(self._profiles.actor_pool_ops)
         self._policy.record_landed_upscales(landed=landed)
         self._reserve_for_held_ops(snapshot=snapshot)
         self._maybe_transition_to_new_phase()
