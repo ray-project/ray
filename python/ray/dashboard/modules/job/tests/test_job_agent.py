@@ -1,11 +1,16 @@
+import asyncio
 import logging
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -686,6 +691,274 @@ async def test_non_default_dashboard_agent_http_port(tmp_path):
         await async_wait_for_condition(verify, retry_interval_ms=2000)
     finally:
         subprocess.check_output("ray stop --force", shell=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "statuses, expected",
+    [
+        ([JobStatus.PENDING], True),
+        ([JobStatus.RUNNING, JobStatus.SUCCEEDED], True),
+        ([JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.STOPPED], False),
+        ([], False),
+    ],
+)
+async def test_job_agent_reads_job_store_without_ray(monkeypatch, statuses, expected):
+    """Recovery eligibility is read from the job store without connecting to Ray."""
+    from ray.dashboard.modules.job import job_agent as job_agent_module
+
+    created_clients = []
+
+    class FakeJobInfoStorageClient:
+        def __init__(self, gcs_client, log_dir, session_name=""):
+            created_clients.append(
+                {
+                    "gcs_client": gcs_client,
+                    "log_dir": log_dir,
+                    "session_name": session_name,
+                }
+            )
+
+        async def get_all_jobs(self):
+            return {
+                f"job-{index}": SimpleNamespace(status=status)
+                for index, status in enumerate(statuses)
+            }
+
+    monkeypatch.setattr(
+        job_agent_module, "JobInfoStorageClient", FakeJobInfoStorageClient
+    )
+
+    agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
+    agent._dashboard_agent = SimpleNamespace(
+        gcs_client=object(),
+        log_dir="logdir",
+        session_name="session",
+    )
+
+    assert await agent._has_jobs_to_recover() is expected
+    assert len(created_clients) == 1
+    assert created_clients[0]["gcs_client"] is agent._dashboard_agent.gcs_client
+    assert created_clients[0]["log_dir"] == "logdir"
+    assert created_clients[0]["session_name"] == "session"
+
+
+@pytest.mark.asyncio
+async def test_job_agent_creates_job_manager_at_head_startup(monkeypatch):
+    """The head agent connects to Ray before scheduling job recovery."""
+    from ray.dashboard.modules.job import job_agent as job_agent_module
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    events = []
+
+    class FakeJobManager:
+        def __init__(self, *args, **kwargs):
+            events.append("create_job_manager")
+
+    def fake_init_ray(module):
+        assert module is agent
+        events.append("init_ray")
+
+    monkeypatch.setattr(job_agent_module, "JobManager", FakeJobManager)
+    monkeypatch.setattr(optional_utils, "init_ray", fake_init_ray)
+    monkeypatch.setattr(job_agent_module, "JOB_MANAGER_STARTUP_RETRY_DELAYS_S", ())
+
+    agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
+    agent._job_manager = None
+    agent._dashboard_agent = SimpleNamespace(
+        is_head=True,
+        gcs_client=object(),
+        gcs_address="gcs://127.0.0.1:6379",
+        log_dir=tempfile.gettempdir(),
+        session_name="session",
+    )
+    agent._has_jobs_to_recover = AsyncMock(return_value=True)
+
+    await agent.run(server=None)
+
+    assert events == ["init_ray", "create_job_manager"]
+    assert agent._job_manager is not None
+
+
+@pytest.mark.asyncio
+async def test_job_agent_skips_startup_without_jobs_to_recover(monkeypatch):
+    """An idle cluster does not start an extra Ray driver during startup."""
+    from ray.dashboard.modules.job import job_agent as job_agent_module
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    monkeypatch.setattr(
+        optional_utils,
+        "init_ray",
+        lambda module: pytest.fail("ray.init called without jobs to recover"),
+    )
+    monkeypatch.setattr(job_agent_module, "JOB_MANAGER_STARTUP_RETRY_DELAYS_S", ())
+
+    agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
+    agent._job_manager = None
+    agent._dashboard_agent = SimpleNamespace(
+        is_head=True,
+        gcs_client=object(),
+        gcs_address="gcs://127.0.0.1:6379",
+        log_dir=tempfile.gettempdir(),
+        session_name="session",
+    )
+    agent._has_jobs_to_recover = AsyncMock(return_value=False)
+
+    await agent.run(server=None)
+
+    assert agent._job_manager is None
+
+
+@pytest.mark.asyncio
+async def test_job_agent_keeps_lazy_startup_on_worker(monkeypatch):
+    """Worker agents do not touch Ray or the job store during startup."""
+    from ray.dashboard.modules.job import job_agent as job_agent_module
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    created_managers = []
+
+    class FakeJobManager:
+        def __init__(self, *args, **kwargs):
+            created_managers.append(args)
+
+    monkeypatch.setattr(job_agent_module, "JobManager", FakeJobManager)
+    monkeypatch.setattr(
+        optional_utils,
+        "init_ray",
+        lambda module: pytest.fail("ray.init called on a worker agent"),
+    )
+
+    agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
+    agent._job_manager = None
+    agent._dashboard_agent = SimpleNamespace(
+        is_head=False,
+        gcs_client=object(),
+        gcs_address="gcs://127.0.0.1:6379",
+        log_dir=tempfile.gettempdir(),
+        session_name="session",
+    )
+    agent._has_jobs_to_recover = AsyncMock(return_value=True)
+
+    await agent.run(server=None)
+
+    assert created_managers == []
+    assert agent._job_manager is None
+    assert not agent._has_jobs_to_recover.called
+
+
+@pytest.mark.asyncio
+async def test_job_agent_retries_and_keeps_lazy_path_on_startup_failure(monkeypatch):
+    """Startup retries are bounded and leave the lazy recovery path intact."""
+    from ray.dashboard.modules.job import job_agent as job_agent_module
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    init_calls = []
+    shutdown_calls = []
+
+    def fail_init(**kwargs):
+        init_calls.append(1)
+        raise RuntimeError("cannot connect to ray")
+
+    class FakeJobManager:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(job_agent_module, "JobManager", FakeJobManager)
+    monkeypatch.setattr(optional_utils.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(optional_utils.ray, "init", fail_init)
+    monkeypatch.setattr(
+        optional_utils.ray, "shutdown", lambda: shutdown_calls.append(1)
+    )
+    monkeypatch.setattr(job_agent_module, "JOB_MANAGER_STARTUP_RETRY_DELAYS_S", (0, 0))
+
+    agent = job_agent_module.JobAgent.__new__(job_agent_module.JobAgent)
+    agent._job_manager = None
+    agent._dashboard_agent = SimpleNamespace(
+        is_head=True,
+        gcs_client=object(),
+        gcs_address="gcs://127.0.0.1:6379",
+        log_dir=tempfile.gettempdir(),
+        session_name="session",
+    )
+    agent._has_jobs_to_recover = AsyncMock(return_value=True)
+
+    await agent.run(server=None)
+
+    # Initial attempt plus two retries, each cleaning up the partial driver.
+    assert len(init_calls) == 3
+    assert len(shutdown_calls) == 3
+    assert agent._has_jobs_to_recover.await_count == 3
+    assert agent._job_manager is None
+
+    # The lazy request path still creates the manager after startup gives up.
+    agent.get_job_manager()
+    assert agent._job_manager is not None
+
+
+def test_init_ray_serializes_concurrent_connections(monkeypatch):
+    """Concurrent startup and request paths cannot call ray.init twice."""
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    state = {"initialized": False, "init_calls": 0}
+    state_lock = threading.Lock()
+
+    def is_initialized():
+        return state["initialized"]
+
+    def fake_init(**kwargs):
+        with state_lock:
+            state["init_calls"] += 1
+        time.sleep(0.1)
+        state["initialized"] = True
+
+    monkeypatch.setattr(optional_utils.ray, "is_initialized", is_initialized)
+    monkeypatch.setattr(optional_utils.ray, "init", fake_init)
+    monkeypatch.setattr(optional_utils.ray, "shutdown", lambda: None)
+
+    module = SimpleNamespace(gcs_address="gcs://127.0.0.1:6379")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: optional_utils.init_ray(module), range(2)))
+
+    assert state["init_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_request_decorator_does_not_block_event_loop_on_connect(monkeypatch):
+    """A request that connects to Ray must not freeze the event loop.
+
+    `init_ray()` blocks inside `ray.init()` and waits on a threading lock the
+    startup path holds, so the decorator has to run it in an executor; calling
+    it inline stalled every other route, `/healthz` and the event-loop monitor.
+    """
+    from ray.dashboard.modules.job.job_agent import optional_utils
+
+    monkeypatch.setattr(optional_utils.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(optional_utils.ray, "init", lambda **kwargs: time.sleep(0.2))
+    monkeypatch.setattr(optional_utils.ray, "shutdown", lambda: None)
+
+    ticks = []
+
+    async def heartbeat():
+        for _ in range(5):
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.02)
+
+    @optional_utils.init_ray_and_catch_exceptions()
+    async def handler(self):
+        return "ok"
+
+    module = SimpleNamespace(gcs_address="gcs://127.0.0.1:6379")
+    # Start the heartbeat first and let it tick, then run the request handler
+    # that connects. A synchronous init_ray() would freeze the loop and leave a
+    # ~0.2 s gap between consecutive ticks.
+    beat = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0.05)
+    result = await handler(module)
+    await beat
+
+    assert result == "ok"
+    gaps = [b - a for a, b in zip(ticks, ticks[1:])]
+    assert max(gaps) < 0.15, gaps
 
 
 if __name__ == "__main__":
