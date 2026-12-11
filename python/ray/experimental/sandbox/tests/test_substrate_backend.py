@@ -1580,6 +1580,100 @@ def test_settings_validation():
     for bad in ('{"a": null}', "=v"):
         with pytest.raises(ValueError):
             sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_WORKER_SELECTOR": bad})
+    for bad in ("0", "-5", "abc", "1.5"):
+        with pytest.raises(ValueError):
+            sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_MAP_CAP": bad})
+    for bad in (True, False, 1.9, "10", 0, -5):
+        with pytest.raises(ValueError, match="RAY_SUBSTRATE_MAP_CAP"):
+            sb.SubstrateSettings(map_cap=bad)
+    assert sb.SubstrateSettings.from_env({"RAY_SUBSTRATE_MAP_CAP": " 128\n"}).map_cap == 128
+
+
+def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
+    orig_meta_cap = sb._meta.cap
+    orig_handles_cap = sb._used_handles.cap
+    orig_retired_cap = sb._retired.cap
+    try:
+        # Expanding cap via RAY_SUBSTRATE_MAP_CAP.
+        big_cap = orig_meta_cap + 1024
+        settings = sb.SubstrateSettings.from_env(
+            {
+                "RAY_SUBSTRATE_MAP_CAP": str(big_cap),
+                sb._CLIENT_FACTORY_ENV: sb.SubstrateSettings.from_env().client_factory,
+            }
+        )
+        sb.SubstrateSandboxBackend(settings=settings)
+        assert sb._meta.cap == big_cap
+        assert sb._used_handles.cap == big_cap
+        assert sb._retired.cap == max(sb._RETIRED_CAP, big_cap)
+
+        # Lowering cap (< 65536) is respected and evicts excess entries.
+        small_settings = sb.SubstrateSettings(
+            map_cap=2,
+            client_factory=sb.SubstrateSettings.from_env().client_factory,
+        )
+        sb._meta["a"] = {"x": 1}
+        sb._meta["b"] = {"x": 2}
+        sb._meta["c"] = {"x": 3}
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 2
+        assert sb._used_handles.cap == 2
+        assert len(sb._meta) == 2
+        assert "a" not in sb._meta
+        # _retired never shrinks below _RETIRED_CAP.
+        assert sb._retired.cap == sb._RETIRED_CAP
+
+        # _init_process_state / _after_fork_in_child reads RAY_SUBSTRATE_MAP_CAP
+        # instead of resetting to 65536.
+        monkeypatch.setenv("RAY_SUBSTRATE_MAP_CAP", "256")
+        sb._init_process_state()
+        assert sb._meta.cap == 256
+        assert sb._used_handles.cap == 256
+        sb._after_fork_in_child()
+        assert sb._meta.cap == 256
+        assert sb._used_handles.cap == 256
+    finally:
+        sb._meta.set_cap(orig_meta_cap)
+        sb._used_handles.set_cap(orig_handles_cap)
+        sb._retired.set_cap(orig_retired_cap)
+
+
+def test_per_sandbox_worker_selector_overrides_backend_default(fake, tmp_path):
+    rt = SandboxRuntime(
+        backend=sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(
+                worker_selector={"pool": "default"},
+                client_factory=sb.SubstrateSettings.from_env().client_factory,
+            )
+        )
+    )
+    sid = rt.create(image=IMAGE)
+    rt.create(image=IMAGE, worker_selector={"domain": "dom-042"})
+    rt.create(image=IMAGE, worker_selector={})
+    selectors = [o["selector"] for o in fake.ops("create")]
+    assert selectors == [{"pool": "default"}, {"domain": "dom-042"}, {}]
+
+    # Checkpoint restore also honors per-call worker_selector (including {}).
+    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+    rt.restore(ck)
+    rt.restore(ck, worker_selector={"domain": "dom-099"})
+    rt.restore(ck, worker_selector={})
+    fork_selectors = [o["selector"] for o in fake.ops("fork")]
+    assert fork_selectors == [{"pool": "default"}, {"domain": "dom-099"}, {}]
+
+    with pytest.raises(TypeError, match="worker_selector"):
+        rt.restore(ck, worker_selector="bad")
+    with pytest.raises(ValueError, match="worker_selector"):
+        rt.restore(ck, worker_selector={"  ": "v"})
+    with pytest.raises(SandboxError, match="resume_in_place"):
+        rt.restore(ck, resume_in_place=True, worker_selector={"domain": "dom-099"})
+
+
+def test_positional_substrate_settings_rejected():
+    with pytest.raises(TypeError):
+        sb.SubstrateSandboxBackend(sb.SubstrateSettings())
+    with pytest.raises(TypeError):
+        sb.SubstrateSandboxBackend(object())
 
 
 if __name__ == "__main__":

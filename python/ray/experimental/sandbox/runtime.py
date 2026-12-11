@@ -182,10 +182,12 @@ class SandboxRuntime:
             disk: Size cap of the root filesystem overlay (e.g. "10Gi");
                 writes past it fail with ENOSPC. Zero means no cap; see
                 :class:`~ray.experimental.sandbox.config.SandboxConfig`.
-            **kwargs: Additional parameters. The removed ``readonly`` option
-                is still recognized: ``readonly=False`` is ignored with a
-                deprecation warning, and ``readonly=True`` raises a
-                ``ValueError``.
+            **kwargs: Additional :class:`~ray.experimental.sandbox.config.SandboxConfig`
+                parameters (such as ``mounts``, ``oom_score_adj``, or
+                ``worker_selector`` for remote-scheduling backends like Agent
+                Substrate). The removed ``readonly`` option is still
+                recognized: ``readonly=False`` is ignored with a deprecation
+                warning, and ``readonly=True`` raises a ``ValueError``.
 
         Returns:
             A unique string identifier for the created sandbox.
