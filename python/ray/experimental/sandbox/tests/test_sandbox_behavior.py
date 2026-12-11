@@ -33,6 +33,7 @@ from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.experimental.sandbox.tests._backends import (
     check_owner_death,
     check_owner_interrupt,
+    init_ray_for,
     make_backend,
 )
 
@@ -164,8 +165,7 @@ def test_not_found(sandbox_backend):
 
 
 def test_create_sandbox_helper(sandbox_backend):
-    if not ray.is_initialized():
-        ray.init(ignore_reinit_error=True)
+    init_ray_for(sandbox_backend)
     sb = create(
         "busybox:latest", workdir="/workspace", shell="/bin/sh", backend=sandbox_backend
     )
@@ -447,6 +447,23 @@ def test_exec_timeout_kills_a_setsid_child_of_the_command(sandbox_backend):
             runtime.exec(instance_id, "setsid sleep 1002 & sleep 1000", timeout=1)
         cmdlines = runtime.exec(instance_id, r"cat /proc/[0-9]*/cmdline | tr '\0' ' '")
         assert "sleep 100" not in cmdlines.stdout
+    finally:
+        runtime.delete(instance_id)
+
+
+def test_exec_timeout_kills_a_child_that_cleared_its_environment(sandbox_backend):
+    """A child that started with an environment of its own, as env -i or a
+    subprocess with env= starts one, is found only through its parent, so
+    the parent isn't killed before the listing."""
+    runtime = SandboxRuntime(backend=sandbox_backend)
+    instance_id = runtime.create(
+        backend=sandbox_backend, image="busybox:latest", shell="/bin/sh"
+    )
+    try:
+        with pytest.raises(SandboxTimeoutError):
+            runtime.exec(instance_id, "env -i sleep 1003 & sleep 1000", timeout=1)
+        # A killed process left as a zombie shows up as [sleep].
+        assert "sleep 1003" not in runtime.exec(instance_id, "ps").stdout
     finally:
         runtime.delete(instance_id)
 

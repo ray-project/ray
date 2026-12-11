@@ -5,24 +5,25 @@ guest from OCI specs (protobuf ``Spec`` messages, converted here from the
 dicts ``ImageManager`` writes) and runs their processes, with each stream
 read and written through its own call.
 
-As Kata's runtime does with a shared filesystem, the agent mounts the VM's
-virtio-fs share at ``SHARED_DIR``, and a container runs on a root filesystem
-already there, merged on the host.
+As Kata's runtime does, the agent mounts the filesystems the sandbox's root
+filesystem layout names (``GuestStorage``), such as the VM's virtio-fs share,
+and a container runs on a root filesystem already there.
 """
 
 import ipaddress
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
-from ray.experimental.sandbox.backend.vm import vsock
 from ray.experimental.sandbox.backend.vm._proto import kata_agent_pb2 as pb
 from ray.experimental.sandbox.backend.vm.agent import (
     STDERR,
     STDOUT,
     GuestAgent,
     GuestNetwork,
+    GuestStorage,
 )
 from ray.experimental.sandbox.backend.vm.launch import AGENT_VSOCK_PORT
+from ray.experimental.sandbox.backend.vm.transport import AgentTransport
 from ray.experimental.sandbox.backend.vm.ttrpc import (
     CODE_NOT_FOUND,
     TtrpcClient,
@@ -32,9 +33,6 @@ from ray.experimental.sandbox.backend.vm.ttrpc import (
 
 AGENT_SERVICE = "grpc.AgentService"
 HEALTH_SERVICE = "grpc.Health"
-
-# Where the agent mounts the VM's virtio-fs share, as Kata's runtime has it.
-SHARED_DIR = "/run/kata-containers/shared/containers"
 
 # The agent's ReadStdout returns at most this much per call; a ttRPC frame
 # holds 4 MiB.
@@ -48,6 +46,13 @@ _UNSUPPORTED_LINUX_FIELDS = ("seccomp", "devices", "uidMappings", "gidMappings")
 
 # RT_SCOPE_LINK: a route to hosts on the link itself.
 _SCOPE_LINK = 253
+
+# How kata-agent refuses to freeze a frozen container and to thaw a running
+# one, which leaves each as asked (code INTERNAL, in Kata 4.4).
+_ALREADY_PAUSED = "current status is: Paused"
+_NOT_PAUSED = "not paused"
+# How long a freeze or thaw waits for the agent by default.
+_PAUSE_TIMEOUT_SECONDS = 30.0
 
 
 def process_to_proto(process: Dict[str, Any]) -> pb.Process:
@@ -160,14 +165,15 @@ class KataAgentClient(GuestAgent):
     @classmethod
     def connect(
         cls,
-        vsock_socket: str,
+        transport: AgentTransport,
         deadline: float,
         alive: Optional[Callable[[], bool]] = None,
     ) -> "KataAgentClient":
         """Connect to the agent of a booting VM, once it serves calls.
 
         Args:
-            vsock_socket: The VM's vsock Unix socket.
+            transport: How the host reaches the VM's guest, from its
+                hypervisor's driver.
             deadline: ``time.monotonic()`` value to give up at.
             alive: Returns False once the VM is gone, which ends the wait.
 
@@ -180,9 +186,7 @@ class KataAgentClient(GuestAgent):
         """
         last: Optional[BaseException] = None
         while True:
-            sock = vsock.connect_retrying(
-                vsock_socket, AGENT_VSOCK_PORT, deadline, alive=alive
-            )
+            sock = transport.connect(AGENT_VSOCK_PORT, deadline, alive=alive)
             agent = cls(TtrpcClient(sock))
             try:
                 remaining = max(0.1, deadline - time.monotonic())
@@ -230,23 +234,27 @@ class KataAgentClient(GuestAgent):
         )
         return response.agent_details.version
 
-    def create_sandbox(self, hostname: str, sandbox_id: str, shared_fs_tag: str) -> str:
-        # As Kata's runtime mounts its kataShared share.
-        share = pb.Storage(
-            driver="virtio-fs",
-            source=shared_fs_tag,
-            fstype="virtiofs",
-            options=["nodev"],
-            mount_point=SHARED_DIR + "/",
-        )
+    def create_sandbox(
+        self, hostname: str, sandbox_id: str, storages: Sequence[GuestStorage]
+    ) -> None:
         self._call(
             "CreateSandbox",
             pb.CreateSandboxRequest(
-                hostname=hostname, sandbox_id=sandbox_id, storages=[share]
+                hostname=hostname,
+                sandbox_id=sandbox_id,
+                storages=[
+                    pb.Storage(
+                        driver=storage.driver,
+                        source=storage.source,
+                        fstype=storage.fstype,
+                        options=list(storage.options),
+                        mount_point=storage.mount_point,
+                    )
+                    for storage in storages
+                ],
             ),
             timeout=30,
         )
-        return SHARED_DIR
 
     def set_time(self, seconds: float) -> None:
         whole = int(seconds)
@@ -416,16 +424,28 @@ class KataAgentClient(GuestAgent):
             timeout=10,
         )
 
-    def pause_container(self, container_id: str) -> None:
-        self._call(
-            "PauseContainer",
-            pb.PauseContainerRequest(container_id=container_id),
-            timeout=30,
-        )
+    def pause_container(
+        self, container_id: str, timeout: Optional[float] = None
+    ) -> None:
+        try:
+            self._call(
+                "PauseContainer",
+                pb.PauseContainerRequest(container_id=container_id),
+                timeout=timeout or _PAUSE_TIMEOUT_SECONDS,
+            )
+        except TtrpcError as err:
+            if _ALREADY_PAUSED not in err.message:
+                raise
 
-    def resume_container(self, container_id: str) -> None:
-        self._call(
-            "ResumeContainer",
-            pb.ResumeContainerRequest(container_id=container_id),
-            timeout=30,
-        )
+    def resume_container(
+        self, container_id: str, timeout: Optional[float] = None
+    ) -> None:
+        try:
+            self._call(
+                "ResumeContainer",
+                pb.ResumeContainerRequest(container_id=container_id),
+                timeout=timeout or _PAUSE_TIMEOUT_SECONDS,
+            )
+        except TtrpcError as err:
+            if _NOT_PAUSED not in err.message:
+                raise

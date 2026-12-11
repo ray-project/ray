@@ -2,8 +2,9 @@
 
 The API is HTTP/1.1 with JSON bodies over a Unix socket
 (https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/api.md).
-Only the calls the backend makes are wrapped. The socket lives in the
-sandbox's bundle, which only its owner can open.
+Only the calls the backend makes are wrapped, and the client is Cloud
+Hypervisor's ``VmmControl``. The socket lives in the sandbox's bundle, which
+only its owner can open.
 """
 
 import http.client
@@ -11,10 +12,12 @@ import json
 import socket
 from typing import Any, Dict, Optional
 
+from ray.experimental.sandbox.backend.vm.vmm import VmmControl, VmmError
+
 _PREFIX = "/api/v1/"
 
 
-class CloudHypervisorAPIError(Exception):
+class CloudHypervisorAPIError(VmmError):
     """An API call that Cloud Hypervisor answered with an error status."""
 
     def __init__(self, endpoint: str, status: int, body: str):
@@ -40,7 +43,7 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-class CloudHypervisorAPI:
+class CloudHypervisorAPI(VmmControl):
     """Calls on one VM's API socket.
 
     Args:
@@ -82,6 +85,11 @@ class CloudHypervisorAPI:
         """The VM's configuration, state and device tree."""
         return self._request("GET", "vm.info", timeout=timeout) or {}
 
+    def wait_idle(self, timeout: float = 10.0) -> None:
+        """Return once Cloud Hypervisor answers again: it serves one request
+        at a time, and goes on with a snapshot whose request timed out."""
+        self.info(timeout=timeout)
+
     def pause(self, timeout: float = 10.0) -> None:
         """Stop the VM's vCPUs and devices."""
         self._request("PUT", "vm.pause", timeout=timeout)
@@ -99,6 +107,6 @@ class CloudHypervisorAPI:
             timeout=timeout,
         )
 
-    def shutdown_vmm(self, timeout: float = 5.0) -> None:
+    def shutdown(self, timeout: float = 5.0) -> None:
         """Shut the VM down and exit the Cloud Hypervisor process."""
         self._request("PUT", "vmm.shutdown", timeout=timeout)

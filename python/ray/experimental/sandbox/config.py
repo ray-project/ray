@@ -435,8 +435,8 @@ class SandboxConfig:
             gVisor, which intercepts its system calls in a user-space
             kernel. "cloud-hypervisor" boots it as a microVM with a Linux
             kernel of its own under KVM, isolated by hardware
-            virtualization; it needs /dev/kvm and a Kata Containers install
-            on the node (see ``backend.vm.assets``). It refuses
+            virtualization; it needs /dev/kvm and a Kata Containers 4.4
+            install on the node (see ``backend.vm.assets``). It refuses
             network="host", which a VM can't share, ``disk`` and GPUs,
             which it doesn't support yet, and a ``memory`` below 256 MiB,
             too little for the VM's kernel and agent, when the config is
@@ -522,9 +522,16 @@ class SandboxConfig:
         # Imported here: the registry imports the backends, which import
         # this module.
         from ray.experimental.sandbox.backend.registry import (
+            BUILTIN_BACKENDS,
             resolve_backend_factory,
         )
 
+        if isinstance(self.backend, str):
+            # One spelling per built-in backend: a checkpoint records it, and
+            # a restore matches it against the restoring backend's.
+            name = self.backend.strip()
+            if name.lower() in BUILTIN_BACKENDS:
+                self.backend = name.lower()
         validate = getattr(
             resolve_backend_factory(self.backend), "validate_config", None
         )

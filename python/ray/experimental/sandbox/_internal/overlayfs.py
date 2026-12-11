@@ -504,6 +504,15 @@ class RootfsOverlay:
         # xattrs, since it can't write trusted ones there.
         if self.userns is UserNamespaceType.PRIVATE:
             options += ",userxattr"
+        elif self.layers_on_disk:
+            # Layers on disk are read back as plain files, such as by a
+            # commit, which turns the upper layer into an image layer. So a
+            # renamed directory (redirect_dir) and a file whose data stays
+            # below (metacopy) mustn't depend on the lower layer. userxattr
+            # turns both off; here they follow the kernel's defaults, which
+            # can be on. index tracks hard links across the layers, against
+            # a work layer that starts afresh each mount.
+            options += ",redirect_dir=off,metacopy=off,index=off"
 
         # Mount the overlay with these options at the mountpoint.
         mount_overlay = f'mount -t overlay overlay -o "{options}" "$mnt"'

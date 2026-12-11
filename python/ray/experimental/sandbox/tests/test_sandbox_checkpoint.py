@@ -335,7 +335,9 @@ def test_restore_refuses_another_build_or_node(
     with pytest.raises(SandboxCreationError, match="differs from the one"):
         runtime.restore(path, timeout_seconds=120)
     _edit_manifest(path, image_fingerprint=saved["image_fingerprint"], node_id="node-A")
-    backend_module = sys.modules[type(runtime.backend).__module__]
+    # The module the backend's restore is defined in, which may be a base
+    # class's, as every VM backend's is.
+    backend_module = sys.modules[type(runtime.backend).restore_sandbox.__module__]
     monkeypatch.setattr(backend_module, "get_current_node_id", lambda: "node-B")
     with pytest.raises(SandboxError, match="Checkpoints are node-local"):
         runtime.restore(path, timeout_seconds=120)

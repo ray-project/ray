@@ -13,7 +13,9 @@ speaks.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from ray.experimental.sandbox.backend.vm.transport import AgentTransport
 
 STDOUT = "stdout"
 STDERR = "stderr"
@@ -40,8 +42,53 @@ class GuestNetwork:
     mtu: int
 
 
+@dataclass(frozen=True)
+class GuestStorage:
+    """A filesystem the guest mounts before any container runs, such as the
+    VM's virtio-fs share or a block device (``rootfs.RootfsLayout``).
+
+    Attributes:
+        driver: How the agent finds it, such as "virtio-fs" or "blk".
+        source: What it is to that driver: a virtio-fs tag, or a block
+            device's address.
+        fstype: Its filesystem's type.
+        options: Its mount options.
+        mount_point: Where the guest mounts it.
+    """
+
+    driver: str
+    source: str
+    fstype: str
+    options: Tuple[str, ...]
+    mount_point: str
+
+
 class GuestAgent(ABC):
     """A connection to the agent that runs a sandbox's workload in its VM."""
+
+    @classmethod
+    @abstractmethod
+    def connect(
+        cls,
+        transport: AgentTransport,
+        deadline: float,
+        alive: Optional[Callable[[], bool]] = None,
+    ) -> "GuestAgent":
+        """Connect to the agent of a booting VM, once it serves calls.
+
+        Args:
+            transport: How the host reaches the VM's guest, from its
+                hypervisor's driver (``Vmm.agent_transport``).
+            deadline: ``time.monotonic()`` value to give up at.
+            alive: Returns False once the VM is gone, which ends the wait.
+
+        Returns:
+            The connection.
+
+        Raises:
+            TimeoutError: The agent didn't answer before ``deadline``.
+            ConnectionError: The VM stopped first.
+        """
 
     @abstractmethod
     def close(self) -> None:
@@ -57,17 +104,17 @@ class GuestAgent(ABC):
         """The agent's version."""
 
     @abstractmethod
-    def create_sandbox(self, hostname: str, sandbox_id: str, shared_fs_tag: str) -> str:
+    def create_sandbox(
+        self, hostname: str, sandbox_id: str, storages: Sequence[GuestStorage]
+    ) -> None:
         """Set up the guest for containers: hostname, shared namespaces, and
-        the VM's shared filesystem, by its virtio-fs tag.
+        the filesystems the containers run on.
 
         Args:
             hostname: The guest's hostname.
             sandbox_id: The sandbox's ID.
-            shared_fs_tag: The virtio-fs tag of the VM's share.
-
-        Returns:
-            Where the shared filesystem is in the guest.
+            storages: What the guest mounts first, from the sandbox's root
+                filesystem layout.
         """
 
     @abstractmethod
@@ -135,12 +182,34 @@ class GuestAgent(ABC):
         """Send ``signal`` to a process."""
 
     @abstractmethod
-    def pause_container(self, container_id: str) -> None:
-        """Freeze every process in a container."""
+    def pause_container(
+        self, container_id: str, timeout: Optional[float] = None
+    ) -> None:
+        """Freeze every process in a container. One frozen already stays so.
+
+        Args:
+            container_id: The container.
+            timeout: Seconds to wait for the agent, or None for its default.
+
+        Raises:
+            TimeoutError: The agent didn't answer in time; the freeze may
+                still take effect.
+        """
 
     @abstractmethod
-    def resume_container(self, container_id: str) -> None:
-        """Thaw a frozen container."""
+    def resume_container(
+        self, container_id: str, timeout: Optional[float] = None
+    ) -> None:
+        """Thaw a frozen container. One running already stays so.
+
+        Args:
+            container_id: The container.
+            timeout: Seconds to wait for the agent, or None for its default.
+
+        Raises:
+            TimeoutError: The agent didn't answer in time; the thaw may
+                still take effect.
+        """
 
 
 def merged_env(base: List[str], overrides: Optional[Dict[str, str]]) -> List[str]:

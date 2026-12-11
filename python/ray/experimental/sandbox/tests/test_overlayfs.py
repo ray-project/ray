@@ -184,7 +184,9 @@ def test_mount_script_keeps_layers_on_disk(tmp_path):
 def test_mount_script_mounts_layers_on_disk_without_volatile_on_old_kernels(
     tmp_path,
 ):
-    """Linux before 5.10 has no volatile overlays: the mount goes on without."""
+    """Linux before 5.10 has no volatile overlays: the mount goes on without.
+    Outside a user namespace, the upper layer must hold every change in full,
+    for a commit to read, whatever the kernel's overlay defaults."""
     res, mounts, _, (_, layers, mountpoint) = _run_mount_script(
         tmp_path,
         UserNamespaceType.HOST,
@@ -193,7 +195,10 @@ def test_mount_script_mounts_layers_on_disk_without_volatile_on_old_kernels(
         mount='case "$*" in *volatile*) exit 32 ;; esac',
     )
     assert res.returncode == 0, res.stderr
-    options = f"lowerdir={layers}/lower,upperdir={layers}/upper,workdir={layers}/work"
+    options = (
+        f"lowerdir={layers}/lower,upperdir={layers}/upper,workdir={layers}/work,"
+        "redirect_dir=off,metacopy=off,index=off"
+    )
     assert mounts == [
         f"-t overlay overlay -o {options},volatile {mountpoint}",
         f"-t overlay overlay -o {options} {mountpoint}",

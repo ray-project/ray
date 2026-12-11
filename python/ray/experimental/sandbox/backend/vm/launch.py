@@ -1,15 +1,15 @@
-"""The Cloud Hypervisor command line for one sandbox VM.
+"""A sandbox VM's launch process, and its guest kernel's command line.
 
 Pure argv construction, with no filesystem side effects, so tests can pin the
-exact command without KVM or Cloud Hypervisor installed.
+exact command without KVM or a hypervisor installed. Each hypervisor's own
+command line is its driver's (``Vmm.boot_command``).
 
 The VM boots the node's guest kernel with Kata's guest image (or initrd),
-with kata-agent as its init. The agent listens on vsock, which Cloud
-Hypervisor exposes on the host as a Unix socket in the bundle. The sandbox's
-root filesystem, its host mounts and its bundle files come in over one
-virtio-fs share, which needs the guest's memory shared with virtiofsd.
-Nothing secret is on this command line or the kernel's: the sandbox's
-environment reaches the agent only over vsock.
+with kata-agent as its init. The agent listens on vsock. The sandbox's root
+filesystem, its host mounts and its bundle files come in over one virtio-fs
+share, which needs the guest's memory shared with virtiofsd. Nothing secret
+is on any of these command lines or the kernel's: the sandbox's environment
+reaches the agent only over vsock.
 """
 
 import os
@@ -17,20 +17,13 @@ import shlex
 from typing import List, Optional, Sequence
 
 from ray.experimental.sandbox.backend.vm import network
-from ray.experimental.sandbox.backend.vm.assets import VmAssets
 
-# The guest's vsock context ID. Host-side Unix sockets are per VM, so every
-# VM can use the same one.
+# The guest's vsock context ID, for a hypervisor whose host side of the
+# vsock is a Unix socket per VM, so that every VM can use the same one.
 GUEST_CID = 3
 # Where kata-agent listens (its default server_addr, vsock://-1:1024).
 AGENT_VSOCK_PORT = 1024
 
-# The ids of the VM's devices, which its snapshot's configuration names.
-GUEST_IMAGE_DISK_ID = "guestos"
-NET_ID = "net0"
-# The virtio-fs tag of the share that carries the sandbox's root filesystem,
-# its host mounts and its bundle files, as Kata's runtime names its share.
-SHARED_FS_TAG = "kataShared"
 
 # The guest kernel's command line. The console is the serial port, logged to
 # the bundle. Memory is overcommitted, as for a container on a large host,
@@ -83,95 +76,6 @@ def kernel_cmdline(extra: Sequence[str] = ()) -> str:
     then any from ``RAY_SANDBOX_VM_KERNEL_PARAMS``."""
     node = os.environ.get(KERNEL_PARAMS_ENV, "").split()
     return " ".join([*KERNEL_PARAMS, *extra, *node])
-
-
-def build_command(
-    assets: VmAssets,
-    *,
-    api_socket: str,
-    vsock_socket: str,
-    serial_log: str,
-    event_log: str,
-    vcpus: int,
-    memory_mib: int,
-    fs_socket: Optional[str] = None,
-    tap: Optional[str] = None,
-    mac: Optional[str] = None,
-) -> List[str]:
-    """Build the ``cloud-hypervisor`` argv for a sandbox VM.
-
-    Args:
-        assets: The node's Cloud Hypervisor, kernel and initrd.
-        api_socket: Path for the VM's REST API socket.
-        vsock_socket: Path for the host side of the VM's vsock.
-        serial_log: File the guest's serial console is written to.
-        event_log: File Cloud Hypervisor writes its VM events to, as JSON
-            objects: boot, pause, and the guest resetting or shutting down.
-        vcpus: The number of vCPUs.
-        memory_mib: The guest's RAM, in MiB.
-        fs_socket: virtiofsd's vhost-user socket for the shared filesystem,
-            or None for a VM without one.
-        tap: The TAP device for the guest's NIC, or None for no NIC.
-        mac: The NIC's MAC address, with ``tap``.
-
-    Returns:
-        The argv.
-    """
-    if vcpus < 1:
-        raise ValueError(f"vcpus must be at least 1, got {vcpus}")
-    if memory_mib < 128:
-        raise ValueError(f"memory_mib must be at least 128, got {memory_mib}")
-    if assets.image is not None:
-        boot = [
-            "--disk",
-            f"path={assets.image},readonly=on,image_type=raw,"
-            f"id={GUEST_IMAGE_DISK_ID}",
-            "--cmdline",
-            kernel_cmdline(GUEST_IMAGE_PARAMS),
-        ]
-    elif assets.initrd is not None:
-        boot = ["--initramfs", assets.initrd, "--cmdline", kernel_cmdline()]
-    else:
-        raise ValueError("assets has neither a guest image nor an initrd")
-    args = [
-        assets.cloud_hypervisor,
-        "--api-socket",
-        f"path={api_socket}",
-        "--kernel",
-        assets.kernel,
-        *boot,
-        "--cpus",
-        f"boot={vcpus}",
-        "--memory",
-        f"size={memory_mib}M" + (",shared=on" if fs_socket else ""),
-        "--vsock",
-        f"cid={GUEST_CID},socket={vsock_socket}",
-        "--serial",
-        f"file={serial_log}",
-        "--console",
-        "off",
-        "--event-monitor",
-        f"path={event_log}",
-        # The guest reports the memory it frees, which Cloud Hypervisor
-        # gives back to the node, so a VM holds what its guest uses rather
-        # than the most it ever used (measured: 1 GiB freed in the guest is
-        # back on the node within seconds). The balloon itself stays empty.
-        "--balloon",
-        "size=0,free_page_reporting=on",
-    ]
-    if fs_socket is not None:
-        args.extend(
-            [
-                "--fs",
-                f"tag={SHARED_FS_TAG},socket={fs_socket},num_queues=1,queue_size=1024",
-            ]
-        )
-    if tap is not None:
-        net = f"tap={tap},id={NET_ID}"
-        if mac is not None:
-            net += f",mac={mac}"
-        args.extend(["--net", net])
-    return args
 
 
 def launch_script(

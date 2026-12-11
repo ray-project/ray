@@ -26,6 +26,28 @@ BUILTIN_BACKENDS = {
 # The built-in backends' names, which the HTTP API's backend field takes.
 BACKEND_NAMES = tuple(BUILTIN_BACKENDS)
 
+# The node label that the cluster's operator sets, to NODE_LABEL_VALUE, on
+# the nodes that can run a backend's sandboxes, for each backend whose
+# sandboxes need more of a node than Ray does: a cloud-hypervisor sandbox
+# needs KVM and a Kata Containers install. sandbox.create() and
+# sandbox.restore() schedule such a sandbox's actor onto those nodes.
+BACKEND_NODE_LABELS = {"cloud-hypervisor": "sandbox.ray.io/cloud-hypervisor"}
+NODE_LABEL_VALUE = "true"
+
+
+def node_label_selector(backend: Optional[str]) -> Dict[str, str]:
+    """The label selector that places a sandbox of ``backend`` on a node
+    that can run it.
+
+    Args:
+        backend: A backend name, or None.
+
+    Returns:
+        The selector, empty for a backend whose sandboxes run on any node.
+    """
+    key = BACKEND_NODE_LABELS.get((backend or "").strip().lower())
+    return {key: NODE_LABEL_VALUE} if key else {}
+
 
 def load_import_path(path: str) -> Any:
     """Return the object that a ``package.module:attr.sub`` path names."""

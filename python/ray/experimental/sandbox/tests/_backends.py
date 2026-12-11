@@ -24,6 +24,22 @@ from ray.experimental.sandbox.backend.base import BaseSandboxBackend
 from ray.experimental.sandbox.backend.registry import resolve_backend_factory
 
 
+def init_ray_for(name: str) -> None:
+    """Start Ray on a node labeled, as an operator labels the nodes that can
+    run the named backend's sandboxes, for sandbox.create() to schedule its
+    actors onto (``registry.node_label_selector``)."""
+    import ray
+    from ray.experimental.sandbox.backend.registry import node_label_selector
+
+    labels = node_label_selector(name)
+    if ray.is_initialized():
+        node_labels = ray.get_runtime_context().get_node_labels()
+        if all(node_labels.get(key) == value for key, value in labels.items()):
+            return
+        ray.shutdown()
+    ray.init(**({"labels": labels} if labels else {}))
+
+
 def make_backend(name: str, **kwargs) -> BaseSandboxBackend:
     """A new backend instance of the named backend."""
     return resolve_backend_factory(name)(**kwargs)
@@ -47,6 +63,14 @@ def sandbox_host_pids(sandbox_id: str) -> Set[int]:
         for entry in Path("/proc").iterdir()
         if entry.name.isdigit() and sandbox_id.encode() in _cmdline(entry)
     }
+
+
+def _vm_backend(name: str) -> Optional[type]:
+    """The named backend's class if it runs sandboxes as VMs, else None."""
+    from ray.experimental.sandbox.backend.vm.backend import VmSandboxBackend
+
+    cls = resolve_backend_factory(name)
+    return cls if isinstance(cls, type) and issubclass(cls, VmSandboxBackend) else None
 
 
 def exec_from_outside(
@@ -78,12 +102,14 @@ def exec_from_outside(
             timeout=timeout,
         )
         return res.returncode, res.stdout
-    if name == "cloud-hypervisor":
+    vm_backend = _vm_backend(name)
+    if vm_backend is not None:
         from ray.experimental.sandbox.backend.vm.agent import STDOUT
-        from ray.experimental.sandbox.backend.vm.kata_agent import KataAgentClient
+        from ray.experimental.sandbox.backend.vm.vmm import VmPaths
 
-        agent = KataAgentClient.connect(
-            os.path.join(root_dir, "vsock.sock"), time.monotonic() + timeout
+        agent = vm_backend.agent_class.connect(
+            vm_backend.vmm.agent_transport(VmPaths(root_dir)),
+            time.monotonic() + timeout,
         )
         try:
             exec_id = uuid.uuid4().hex
@@ -117,8 +143,9 @@ def bundles(name: str) -> Set[str]:
     """The sandbox bundles of the named backend on this node."""
     if name == "gvisor":
         from ray.experimental.sandbox.backend.gvisor import _RAY_SANDBOX_DIR as root
-    elif name == "cloud-hypervisor":
-        from ray.experimental.sandbox.backend.cloud_hypervisor import _VM_DIR as root
+    elif _vm_backend(name) is not None:
+        # Every VM backend's bundles share one directory.
+        from ray.experimental.sandbox.backend.vm.backend import _VM_DIR as root
     else:
         raise ValueError(f"Unknown backend {name!r}")
     try:

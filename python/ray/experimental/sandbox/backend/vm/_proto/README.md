@@ -9,7 +9,9 @@ kata-agent over ttRPC, so the backend needs no Kata source or Go/Rust stubs.
   messages and fields the backend sends or reads. The agent frames fields by
   number, so the field numbers reproduce upstream's. **Do not renumber
   fields.** When the backend needs another field, copy its number from the
-  upstream proto of the Kata release range the backend supports.
+  upstream proto of Kata Containers 4.4, the release the backend requires.
+  Moving to another release means checking these messages against its
+  protos, and updating the required release in the docs.
 - `ttrpc.proto`: the ttRPC envelope (`Request`, `Response`) from
   `github.com/containerd/ttrpc`, and the part of `google.rpc.Status` a
   response carries.

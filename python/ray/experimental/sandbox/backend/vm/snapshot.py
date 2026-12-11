@@ -21,6 +21,7 @@ import shutil
 from typing import Any, Dict, List, Optional
 
 from ray.experimental.sandbox.backend.vm.assets import VmAssets
+from ray.experimental.sandbox.backend.vm.vmm import SnapshotFormatError
 
 CONFIG = "config.json"
 STATE = "state.json"
@@ -34,10 +35,6 @@ COMPRESSIONS = ("none", "flate-best-speed")
 # kvm_clock_data's flags, a u32 after the u64 clock.
 _CLOCK_FLAGS = slice(8, 12)
 _BLOCK = 1 << 20
-
-
-class SnapshotFormatError(ValueError):
-    """A snapshot this module can't read: not from a Cloud Hypervisor it knows."""
 
 
 def asset_fingerprint(assets: VmAssets) -> Dict[str, Any]:
@@ -54,8 +51,15 @@ def asset_fingerprint(assets: VmAssets) -> Dict[str, Any]:
         A JSON-able fingerprint, which two equal installs share.
     """
     fingerprint = {}
-    for name in ("cloud_hypervisor", "kernel", "image", "initrd", "virtiofsd"):
-        path = getattr(assets, name)
+    # The hypervisor is "cloud_hypervisor", as checkpoints have recorded it.
+    for name, field in (
+        ("cloud_hypervisor", "vmm"),
+        ("kernel", "kernel"),
+        ("image", "image"),
+        ("initrd", "initrd"),
+        ("virtiofsd", "virtiofsd"),
+    ):
+        path = getattr(assets, field)
         if path is None:
             continue
         st = os.stat(path)
@@ -120,7 +124,9 @@ def stage_restore(
     with open(os.path.join(state_dir, CONFIG), encoding="utf-8") as f:
         config = json.load(f)
     try:
-        for disk in config["disks"]:
+        # A VM booted from an initrd has no disks, which Cloud Hypervisor
+        # writes as no "disks" key, or null.
+        for disk in config.get("disks") or []:
             disk["path"] = disks[disk["id"]]
         config["serial"]["file"] = serial
         config["vsock"]["socket"] = vsock
@@ -203,7 +209,7 @@ def restore_command(
         The argv. The VM runs once restored.
     """
     return [
-        assets.cloud_hypervisor,
+        assets.vmm,
         "--api-socket",
         f"path={api_socket}",
         "--event-monitor",

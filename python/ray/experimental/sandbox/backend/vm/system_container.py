@@ -134,9 +134,16 @@ def kill_process(exec_id: str) -> Dict[str, Any]:
 
 
 def sync_process() -> Dict[str, Any]:
-    """The OCI process that writes every write the guest caches out, to the
-    share among them."""
-    return _process(["/usr/bin/sync"])
+    """The OCI process that writes the writes the guest caches for the
+    sandbox's root filesystem out to the share.
+
+    Only that filesystem, through the root of the sandbox container's init:
+    a plain sync reaches every filesystem of the share, and virtiofsd syncs
+    each one's on the node, its whole disk among them, which waits out every
+    write anyone on the node left unwritten. The root filesystem's overlay
+    is volatile, so its own sync costs the node nothing.
+    """
+    return _process(["/usr/bin/sync", "--file-system", "/proc/1/root"])
 
 
 def _process(args: List[str]) -> Dict[str, Any]:

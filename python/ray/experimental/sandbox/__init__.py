@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from ray.actor import ActorHandle
 from ray.experimental.sandbox.backend.base import (
@@ -13,7 +13,11 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     load_checkpoint_manifest,
 )
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.backend.registry import checkpoint_handle_info
+from ray.experimental.sandbox.backend.registry import (
+    DEFAULT_BACKEND,
+    checkpoint_handle_info,
+    node_label_selector,
+)
 from ray.experimental.sandbox.config import (
     ALLOW_ALL_CIDRS,
     DEFAULT_PUBLIC_ALLOWLIST,
@@ -38,6 +42,37 @@ from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.experimental.sandbox.sandbox import Sandbox
 from ray.util.annotations import PublicAPI
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+
+def _schedule_on_backend_nodes(
+    actor_opts: Dict[str, Any], backend: Optional[str]
+) -> None:
+    """Require, in ``actor_opts``, a node that can run ``backend``'s
+    sandboxes: one with the label the operator sets on such nodes
+    (``registry.node_label_selector``). A backend that runs on any node
+    adds nothing.
+
+    Args:
+        actor_opts: The sandbox actor's options; changed in place.
+        backend: The sandbox's backend, or None for the actor's default.
+
+    Raises:
+        ValueError: If the caller's own ``label_selector`` asks for another
+            value of that label.
+    """
+    required = node_label_selector(backend)
+    if not required:
+        return
+    selector = dict(actor_opts.get("label_selector") or {})
+    for key, value in required.items():
+        if selector.get(key, value) != value:
+            raise ValueError(
+                f"label_selector asks for {key}={selector[key]!r}, but a "
+                f"backend={backend!r} sandbox runs only on nodes labeled "
+                f"{key}={value}."
+            )
+        selector[key] = value
+    actor_opts["label_selector"] = selector
 
 
 @PublicAPI(stability="alpha")
@@ -106,10 +141,15 @@ def create(
             This is the only way to give a sandbox created here GPUs.
         backend: How the sandbox is isolated: "gvisor", "cloud-hypervisor"
             (a microVM with a Linux kernel of its own, which needs /dev/kvm
-            and a Kata Containers install on the node), "substrate", or a
+            and a Kata Containers 4.4 install on the node), "substrate", or a
             ``module:Class`` import path. None (default) uses the actor's
             ``RAY_SANDBOX_BACKEND``, or gVisor; see
             :class:`~ray.experimental.sandbox.runtime.SandboxRuntime`.
+            A "cloud-hypervisor" sandbox's actor is scheduled only onto
+            nodes labeled ``sandbox.ray.io/cloud-hypervisor=true``, which
+            the cluster's operator sets on the nodes that can run VMs, and
+            stays pending on a cluster without one. A ``label_selector``
+            passed in ``kwargs`` is combined with that label.
         **kwargs: Additional options. The removed ``readonly`` option is
             still recognized: ``readonly=False`` is ignored with a
             deprecation warning, and ``readonly=True`` raises a
@@ -117,6 +157,10 @@ def create(
 
     Returns:
         A Sandbox actor handle.
+
+    Raises:
+        ValueError: If a ``label_selector`` in ``kwargs`` asks for another
+            value of the label that ``backend`` requires.
     """
     # Checked here so that readonly=True fails in the caller, not in the
     # actor's constructor.
@@ -140,6 +184,7 @@ def create(
         actor_opts["num_gpus"] = num_gpus
     if resources:
         actor_opts["resources"] = resources
+    _schedule_on_backend_nodes(actor_opts, backend)
 
     return Sandbox.options(**actor_opts).remote(
         image=image,
@@ -199,6 +244,11 @@ def restore(
     sandbox. Cgroup resource allocations (cpu, memory) and lifecycle limits
     (ttl_seconds, timeout_seconds) can optionally be overridden.
 
+    The backend that took the checkpoint restores it. A checkpoint of a
+    "cloud-hypervisor" sandbox is restored by an actor scheduled only onto
+    nodes labeled ``sandbox.ray.io/cloud-hypervisor=true``, as ``create``
+    schedules one, when this process can read its manifest.
+
     Args:
         checkpoint_path: Path to the checkpoint bundle directory, or a
             :class:`~ray.experimental.sandbox.backend.checkpoint_utils.CheckpointPath`
@@ -227,6 +277,10 @@ def restore(
 
     Returns:
         A Sandbox actor handle.
+
+    Raises:
+        ValueError: If a ``label_selector`` in ``kwargs`` asks for another
+            value of the label that the checkpoint's backend requires.
     """
     pop_removed_readonly(kwargs)
     recorded_cpu = None
@@ -323,6 +377,13 @@ def restore(
             )
         except (ValueError, TypeError):
             pass
+    # The backend that took the checkpoint restores it (see Sandbox), so its
+    # nodes are the ones the restore needs. A manifest without a backend is
+    # gVisor's.
+    backend = kwargs.get("backend")
+    if backend is None and manifest is not None:
+        backend = manifest.get("backend", DEFAULT_BACKEND)
+    _schedule_on_backend_nodes(actor_opts, backend)
 
     # Pass on only what the caller asked for: the worker reads the manifest,
     # whose "remote" wins over a CheckpointPath that a later checkpoint at

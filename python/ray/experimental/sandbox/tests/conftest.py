@@ -111,12 +111,15 @@ def sandbox_backend_unavailable(name: str):
     if name == "gvisor":
         return None if shutil.which("runsc") else "needs runsc on PATH"
     if name == "cloud-hypervisor":
-        from ray.experimental.sandbox.backend.vm.assets import KVM_DEVICE, find_assets
+        from ray.experimental.sandbox.backend.cloud_hypervisor import (
+            CloudHypervisorSandboxBackend,
+        )
+        from ray.experimental.sandbox.backend.vm.assets import KVM_DEVICE
 
         if not os.access(KVM_DEVICE, os.R_OK | os.W_OK):
             return f"needs read and write access to {KVM_DEVICE}"
         try:
-            find_assets()
+            CloudHypervisorSandboxBackend.node_assets()
         except Exception as err:
             return f"needs a Kata Containers install: {err}"
         return None

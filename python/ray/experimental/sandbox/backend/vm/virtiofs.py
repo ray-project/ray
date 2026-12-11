@@ -31,6 +31,8 @@ from typing import Any, Dict, List
 # The share's directory in the bundle, virtiofsd's socket, and the overlay's
 # layers, which stay outside the share.
 SHARE_DIR = "share"
+# The share's virtio-fs tag, as Kata's runtime names its share.
+SHARED_FS_TAG = "kataShared"
 SOCKET = "virtiofs.sock"
 LAYERS_DIR = "rootfs-layers"
 # The share's parts.

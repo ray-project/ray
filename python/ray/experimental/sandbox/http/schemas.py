@@ -412,7 +412,7 @@ class SandboxAPISettings(BaseModel):
         default_factory=lambda: [DEFAULT_BACKEND],
         description=(
             "Backends REST clients may request. 'cloud-hypervisor' needs "
-            "/dev/kvm and a Kata Containers install on the worker nodes, so "
+            "/dev/kvm and a Kata Containers 4.4 install on the worker nodes, so "
             "it's opt-in."
         ),
     )

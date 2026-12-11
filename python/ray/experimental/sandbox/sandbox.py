@@ -56,6 +56,12 @@ class Sandbox:
             :class:`~ray.experimental.sandbox.runtime.SandboxRuntime`. None
             (default) reads ``RAY_SANDBOX_BACKEND``, then defaults to
             gVisor. A restore uses the backend that took the checkpoint.
+            A "cloud-hypervisor" sandbox needs a node that can run VMs.
+            ``sandbox.create()`` and ``sandbox.restore()`` schedule its
+            actor onto one, by the node label
+            ``sandbox.ray.io/cloud-hypervisor=true``; create the actor
+            yourself with ``Sandbox.options(label_selector=
+            {"sandbox.ray.io/cloud-hypervisor": "true"})``.
         **kwargs: Additional parameters passed to runtime. The removed
             ``readonly`` option is still recognized: ``readonly=False`` is
             ignored with a deprecation warning, and ``readonly=True`` raises
