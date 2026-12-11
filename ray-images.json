@@ -5,7 +5,7 @@
       "gpu_platform": "cu12.1.1-cudnn8",
       "architecture": "x86_64"
     },
-    "python": ["3.11", "3.12", "3.13", "3.14"],
+    "python": ["3.11", "3.12", "3.13", "3.14", "3.15"],
     "architectures": ["x86_64", "aarch64"],
     "exceptions": [
       {

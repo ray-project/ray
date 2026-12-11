@@ -222,6 +222,26 @@
   variations:
     - __suffix__: aws
 
+- name: hello_world_py315
+  python: "3.15"
+  team: reef
+  group: hello_world
+  frequency: nightly
+  working_dir: hello_world_tests
+
+  cluster:
+    anyscale_sdk_2026: true
+    byod: {}
+    cluster_compute: hello_world_compute_config.yaml
+
+  run:
+    timeout: 1800
+    num_retries: 3
+    script: python hello_world.py
+
+  variations:
+    - __suffix__: aws
+
 - name: "hello_world_cu130_py{{python}}"
   python: "{{python}}"
   team: reef
@@ -3715,6 +3735,72 @@
 
 - name: many_pgs_smoke_test
   python: "3.11"
+  group: core-scalability-test
+  working_dir: benchmarks
+
+  frequency: nightly
+  team: core
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        LD_PRELOAD: "/usr/lib/x86_64-linux-gnu/libjemalloc.so"
+    cluster_compute: distributed_smoke_test.yaml
+
+  run:
+    timeout: 3600
+    script: SMOKE_TEST=1 python distributed/test_many_pgs.py
+    wait_for_nodes:
+      num_nodes: 2
+
+
+# Python 3.15 runs of the core smoke tests above. They use the plain CPU image,
+# the only release test image built for Python 3.15.
+- name: single_node_py315
+  python: "3.15"
+  group: core-scalability-test
+  working_dir: benchmarks
+
+  frequency: nightly
+  team: core
+  env: aws_perf
+  cluster:
+    byod:
+      runtime_env:
+        LD_PRELOAD: "/usr/lib/x86_64-linux-gnu/libjemalloc.so"
+    cluster_compute: single_node.yaml
+    anyscale_sdk_2026: true
+
+  run:
+    timeout: 12000
+    prepare: sleep 0
+    script: python single_node/test_single_node.py
+
+  variations:
+    - __suffix__: aws
+
+- name: many_actors_smoke_test_py315
+  python: "3.15"
+  group: core-scalability-test
+  working_dir: benchmarks
+
+  frequency: nightly
+  team: core
+  cluster:
+    anyscale_sdk_2026: true
+    byod:
+      runtime_env:
+        LD_PRELOAD: "/usr/lib/x86_64-linux-gnu/libjemalloc.so"
+    cluster_compute: distributed_smoke_test.yaml
+
+  run:
+    timeout: 3600
+    script: SMOKE_TEST=1 python distributed/test_many_actors.py
+    wait_for_nodes:
+      num_nodes: 2
+
+- name: many_pgs_smoke_test_py315
+  python: "3.15"
   group: core-scalability-test
   working_dir: benchmarks
 
