@@ -241,7 +241,7 @@ class ActorPlacementStrategy(abc.ABC):
 
         Args:
             capacity_short_views: (view, unmet delta) per capacity-short
-                upscaling op, scarcest first.
+                upscaling op.
             all_nodes: Every node in the allocation.
             fast_free_nodes: Nodes where a downscaling op has pending/idle
                 victims -- eviction there is ~instant, so "capacity free now"

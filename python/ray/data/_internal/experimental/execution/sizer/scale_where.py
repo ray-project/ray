@@ -200,9 +200,9 @@ def compute_favored_nodes(
             fast_free_nodes.update(view.idle_actors_by_node)
     freeable = _freeable_by_node(request=request, views=views)
 
-    # (view, unmet delta) per capacity-short upscaling op, scarcest first. A
-    # pin is a normal size-1 schedulable set, so pinned ops DO participate --
-    # and every op's fit test / favored nomination is restricted to its
+    # (view, unmet delta) per capacity-short upscaling op. A pin is a normal
+    # size-1 schedulable set, so pinned ops DO participate -- and every op's
+    # fit test / favored nomination is restricted to its
     # schedulable subset of free, else an op with plenty of free capacity it
     # cannot use never looks short.
     capacity_short: List[Tuple[OpPlacementView, int]] = []
@@ -353,9 +353,9 @@ def place_upscales(
     evicted_ops: Set[ExperimentalActorPoolMapOperator],
     telemetry: SizerTelemetry,
 ) -> None:
-    """Resolve each upscale delta to target nodes, in the shared processing
-    order (scarcest first, so the throughput-gating op gets first pick of
-    remaining capacity). A pin is just a size-1 constraint-match set, so
+    """Resolve each upscale delta to target nodes, in ``ordered_ops`` order
+    (the policy's priority order, so the op it granted first gets first pick
+    of remaining capacity). A pin is just a size-1 constraint-match set, so
     pinned ops go through the normal targeted placement."""
     upscale_ops = [
         op

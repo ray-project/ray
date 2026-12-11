@@ -1957,7 +1957,6 @@ def _feat(
     gpu=False,
     fixed=False,
     large_memory=False,
-    below_min=False,
     eligible=0,
 ):
     return OpOrderingSignals(
@@ -1967,7 +1966,6 @@ def _feat(
         is_gpu=gpu,
         is_fixed_concurrency=fixed,
         is_large_memory=large_memory,
-        below_min_size=below_min,
         num_schedulable_nodes=eligible,
     )
 
@@ -1989,30 +1987,6 @@ def _feat(
             },
             ["pg", "embed", "gpu", "fixed", "decode", "write", "read"],
             id="tiers",
-        ),
-        # Below min_size goes ahead of placement groups; within it, ops keep
-        # their tier order.
-        pytest.param(
-            {
-                "pg": _feat(0, pg=True),
-                "gpu": _feat(1, gpu=True),
-                "starved_gpu": _feat(2, gpu=True, below_min=True),
-                "starved_cpu": _feat(3, below_min=True),
-            },
-            ["starved_gpu", "starved_cpu", "pg", "gpu"],
-            id="below-min-size-first",
-        ),
-        # Initial sizing: every op is below min. A labeled op still goes ahead
-        # of a sink-most unconstrained op, which would otherwise take its nodes.
-        pytest.param(
-            {
-                "read": _feat(0, below_min=True),
-                "labeled": _feat(1, selector=True, fixed=True, below_min=True),
-                "hog": _feat(2, below_min=True),
-                "write": _feat(3, below_min=True),
-            },
-            ["labeled", "write", "hog", "read"],
-            id="all-below-min-keeps-tiers",
         ),
         pytest.param(
             {"a": _feat(0, gpu=True), "b": _feat(1, gpu=True)},
@@ -2047,22 +2021,20 @@ def test_scarcity_first_ordering(feats, expected):
 
 
 @pytest.mark.parametrize(
-    "pool_kwargs,large_memory,below_min",
+    "pool_kwargs,large_memory",
     [
         # Default reservation is 4 GiB per CPU less the system's share: not large.
-        pytest.param(dict(cpu=1, memory=3 * GiB), False, False, id="default-memory"),
-        pytest.param(dict(cpu=1, memory=8 * GiB), True, False, id="large-memory"),
-        pytest.param(dict(cpu=2, memory=8 * GiB), False, False, id="4gib-per-cpu"),
-        pytest.param(dict(cpu=1, running=1), False, True, id="below-min"),
+        pytest.param(dict(cpu=1, memory=3 * GiB), False, id="default-memory"),
+        pytest.param(dict(cpu=1, memory=8 * GiB), True, id="large-memory"),
+        pytest.param(dict(cpu=2, memory=8 * GiB), False, id="4gib-per-cpu"),
     ],
 )
-def test_ordering_signals_from_operator(pool_kwargs, large_memory, below_min):
+def test_ordering_signals_from_operator(pool_kwargs, large_memory):
     kwargs = dict(min_size=2, max_size=10, running=2)
     kwargs.update(pool_kwargs)
     op = _FakeOp("op", _FakePool(**kwargs))
     signals = OpOrderingSignals.from_operator(op, topo_index=0)
     assert signals.is_large_memory == large_memory
-    assert signals.below_min_size == below_min
 
 
 def test_ordered_ops_use_snapshot_eligibility_for_specificity():

@@ -113,8 +113,8 @@ class ClusterStateSnapshot:
         "ExperimentalActorPoolMapOperator", Tuple[BundleKey, ...]
     ] = field(default_factory=dict)
 
-    # The order every step walks operators in (scarcest first), so grants in
-    # the how-many pass line up with placements in scale_where.
+    # Scarcest first (``ScarcityFirstOrdering``). Callers that group ops, by
+    # rule rank or by reservation step, use it within each group.
     ordered_ops: Tuple["ExperimentalActorPoolMapOperator", ...] = ()
     # How long the coordinator's per-node slice has been unchanged.
     seconds_since_allocation_change: float = float("inf")
