@@ -236,7 +236,7 @@ async def test_lifecycle_booking_end_to_end():
             },
         )
         selection = await tracker.select_worker(
-            "req-e2e", [1, 2, 3, 4], [worker_id], 20
+            "req-e2e", [1, 2, 3, 4], [worker_id], 20, cache_salt="tenant-a"
         )
         assert selection["worker_id"] == worker_id
         assert "req-e2e" in tracker._requests
@@ -287,7 +287,12 @@ async def test_peer_trackers_converge_through_request_lifecycle():
         routing.start_replica_broadcast(broadcast_handle)
         peer._svc = _RecordingSelectionService(peer._svc)
         selection = await routing.select_worker(
-            "req-bcast", token_ids, [worker_id], 32, lora_name="adapter-a"
+            "req-bcast",
+            token_ids,
+            [worker_id],
+            32,
+            lora_name="adapter-a",
+            cache_salt="tenant-a",
         )
         assert selection["worker_id"] == worker_id
         assert _active_requests(routing, worker_id) == 1
@@ -310,6 +315,7 @@ async def test_peer_trackers_converge_through_request_lifecycle():
         assert loads[0][1] > 0
         assert all("req-bcast" in tracker._requests for tracker in trackers)
         assert peer._svc.reservation_calls[0]["lora_name"] == "adapter-a"
+        assert peer._svc.reservation_calls[0]["cache_salt"] == "tenant-a"
 
         prefill = [("on_prefill_complete", ("req-bcast",))]
         for tracker in trackers:
