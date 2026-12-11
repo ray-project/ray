@@ -844,6 +844,27 @@ class TestAppBuilder:
         app = call_user_app_builder_with_args_if_necessary(build, args_dict)
         assert isinstance(app, Application)
 
+        def build(args: "TestAppBuilder.TypedArgs") -> "TestAppBuilder.Missing":
+            """Builder with string annotations, as `from __future__ import
+            annotations` produces, and a return annotation that cannot be
+            evaluated."""
+
+            assert isinstance(args, self.TypedArgs)
+            assert args.num_replicas == 3
+            return self.A.options(num_replicas=args.num_replicas).bind(args.message)
+
+        app = call_user_app_builder_with_args_if_necessary(build, args_dict)
+        assert isinstance(app, Application)
+
+        def build(args: "TestAppBuilder.Missing"):
+            """Builder with a string annotation that cannot be evaluated."""
+
+            assert args == args_dict
+            return self.A.bind()
+
+        app = call_user_app_builder_with_args_if_necessary(build, args_dict)
+        assert isinstance(app, Application)
+
         # Sanity check that pydantic validation works.
 
         # 1) Check that validation permits a missing optional field.

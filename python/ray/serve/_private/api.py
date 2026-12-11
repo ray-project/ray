@@ -437,8 +437,15 @@ def call_user_app_builder_with_args_if_necessary(
     # that model. This will perform standard pydantic validation (e.g., raise an
     # exception if required fields are missing).
     param = signature.parameters[list(signature.parameters.keys())[0]]
-    if inspect.isclass(param.annotation) and issubclass(param.annotation, BaseModel):
-        args = param.annotation.model_validate(args)
+    annotation = param.annotation
+    if isinstance(annotation, str):
+        # Resolve a string annotation, e.g. from `from __future__ import annotations`.
+        try:
+            annotation = eval(annotation, inspect.unwrap(builder).__globals__)
+        except Exception:
+            pass
+    if inspect.isclass(annotation) and issubclass(annotation, BaseModel):
+        args = annotation.model_validate(args)
 
     app = builder(args)
     if not isinstance(app, Application):
