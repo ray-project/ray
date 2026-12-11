@@ -303,5 +303,24 @@ def test_default_public_dns_reads_the_node_override(monkeypatch):
             default_public_dns()
 
 
+def test_worker_selector_validation():
+    src = {"domain": "dom-001", "pool": "c3"}
+    cfg = SandboxConfig(image="python:3.10-slim", worker_selector=src)
+    assert cfg.worker_selector == {"domain": "dom-001", "pool": "c3"}
+    # Post-init mutation of the caller's dict must not affect cfg.
+    src["domain"] = "mutated"
+    assert cfg.worker_selector == {"domain": "dom-001", "pool": "c3"}
+    assert SandboxConfig(image="python:3.10-slim").worker_selector is None
+    assert SandboxConfig(image="python:3.10-slim", worker_selector={}).worker_selector == {}
+
+    for bad_type in ("domain=dom-001", ["a"], {"k": 123}, {1: "v"}):
+        with pytest.raises(TypeError, match="worker_selector"):
+            SandboxConfig(image="python:3.10-slim", worker_selector=bad_type)
+
+    for bad_val in ({"": "v"}, {"   ": "v"}):
+        with pytest.raises(ValueError, match="worker_selector"):
+            SandboxConfig(image="python:3.10-slim", worker_selector=bad_val)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
