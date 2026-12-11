@@ -179,13 +179,13 @@ python -m compileall -q -j 0 "${VLLM_SITE_PACKAGES}"
 # Export installed packages
 $HOME/anaconda3/bin/pip freeze > /home/ray/pip-freeze.txt
 
+# Remove the unused Nsight Compute profiler after building the CUDA kernels.
+sudo apt-get purge -y cuda-nsight-compute-13-0 nsight-compute-2025.3.0
 sudo rm -rf /var/lib/apt/lists/*
 sudo apt-get clean
 
 EOF
 
-# Remove the unused Nsight Compute profiler after building the CUDA kernels.
-RUN sudo apt-get purge -y cuda-nsight-compute-13-0 nsight-compute-2025.3.0
 
 # vLLM 0.21.0 selects the FlashInfer top-k/top-p sampler during engine initialization
 # instead of the previous PyTorch-native/Triton sampling path. The FlashInfer sampler
