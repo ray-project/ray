@@ -1147,14 +1147,13 @@ def test_reused_parents_are_not_traced():
     )
 
     assert seeds == [_REUSE_SEEDS[1]]
-    # The plan owes only the lost input: queueing a reused one is refused.
-    with pytest.raises(ValueError, match="does not owe it"):
-        tracker.register_block_queued(_REUSE_SEEDS[0], 0, plan)
-
     tracker.register_task_submission(_REUSE_SEEDS[1], [], plan)
-    # The child still waits on its whole input, in its original order.
-    assert tracker.get_pending_children(_REUSE_SEEDS[1], plan) == {_REUSE_CHILD: deps}
-    tracker.register_block_queued(_REUSE_SEEDS[1], 0, plan)
+    # The child waits on its whole input, in its original order. The plan owes
+    # it the reused inputs too: they are released with the rebuilt one.
+    for seed in _REUSE_SEEDS:
+        assert tracker.get_pending_children(seed, plan) == {_REUSE_CHILD: deps}
+    for seed in _REUSE_SEEDS:
+        tracker.register_block_queued(seed, 0, plan)
     tracker.register_task_complete(
         _REUSE_SEEDS[1], num_outputs=1, reconstruction_plan_id=plan
     )
@@ -1176,9 +1175,8 @@ def test_parent_with_one_lost_output_is_traced():
 
     assert seeds == [_REUSE_SEEDS[0]]
     tracker.register_task_submission(_REUSE_SEEDS[0], [], plan)
-    # Only output 1 is owed; output 0 is reused.
-    with pytest.raises(ValueError, match="does not owe it"):
-        tracker.register_block_queued(_REUSE_SEEDS[0], 0, plan)
+    # Its re-run re-produces both outputs, and the plan owes both.
+    tracker.register_block_queued(_REUSE_SEEDS[0], 0, plan)
     tracker.register_block_queued(_REUSE_SEEDS[0], 1, plan)
 
 
@@ -1198,8 +1196,8 @@ def test_reusing_every_input_reruns_only_the_failed_task():
 
 
 def test_plans_involving():
-    """A plan involves the tasks it still re-runs: here the failed child and
-    the seed of its lost input, not the seeds whose outputs the child keeps."""
+    """A plan involves the tasks that still owe it a block or a re-run: the
+    failed child and the seeds of all its inputs, until they are released."""
     tracker = LineageTracker()
     deps = _fan_in_three_seeds(tracker)
     assert tracker.plans_involving(_REUSE_CHILD) == frozenset()
@@ -1211,10 +1209,12 @@ def test_plans_involving():
 
     assert tracker.plans_involving(_REUSE_CHILD) == {plan}
     assert tracker.plans_involving(_REUSE_SEEDS[1]) == {plan}
-    assert tracker.plans_involving(_REUSE_SEEDS[0]) == frozenset()
+    # A reused input's seed is not re-run, but owes its block until released.
+    assert tracker.plans_involving(_REUSE_SEEDS[0]) == {plan}
 
     tracker.register_task_submission(_REUSE_SEEDS[1], [], plan)
-    tracker.register_block_queued(_REUSE_SEEDS[1], 0, plan)
+    for seed in _REUSE_SEEDS:
+        tracker.register_block_queued(seed, 0, plan)
     tracker.register_task_complete(
         _REUSE_SEEDS[1], num_outputs=1, reconstruction_plan_id=plan
     )

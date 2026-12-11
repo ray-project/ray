@@ -1,13 +1,13 @@
 import abc
 import itertools
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Set, Tuple
 
 from typing_extensions import override
 
 from ray.data._internal.execution.interfaces import RefBundle
-from ray.data._internal.execution.interfaces.common import ActorId, TaskIndex
+from ray.data._internal.execution.interfaces.common import TaskIndex
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.lineage_tracker import (
     BlockId,
@@ -25,44 +25,6 @@ from ray.data.block import Block
 from ray.types import ObjectRef
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class SurvivingInput:
-    """An input block of a failed task that Ray Core still holds a copy of."""
-
-    # Which parent output the block is.
-    dependency: ParentBlockOutput
-    # The block, as a one-block bundle.
-    bundle: RefBundle
-
-
-@dataclass(frozen=True)
-class WithheldOutput:
-    """A block withheld for a plan until its child's whole input is ready."""
-
-    bundle: RefBundle
-    # The failed task whose surviving input this is, or None for a re-produced
-    # output. No plan owes a surviving input, so it is released without being
-    # registered as queued.
-    reused_by: Optional[LineageTaskId] = None
-
-
-@dataclass(frozen=True)
-class ClaimedInput:
-    """A surviving input an operator keeps for its failed task's re-run."""
-
-    survivor: SurvivingInput
-    # The actor the block is newly charged to, or None to leave it charged to
-    # the actor that produced it.
-    adopter: Optional[ActorId] = None
-    # The adopter's operator: the producer operator, or the failed task's own.
-    adopter_op: Optional["LineageReconstructionMixin"] = None
-
-    @property
-    def block_id(self) -> BlockId:
-        (ref,) = self.survivor.bundle.block_refs
-        return ref.hex()  # pyrefly: ignore[missing-attribute]
 
 
 class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
@@ -86,7 +48,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         # withheld output last hands over the input set for that plan as one bundle carrying the child reconstruction task's `ReconstructionStamp`.
         # See `_release_reconstruction_blocks_to_child` for more details.
         self._reconstruction_outputs: Dict[
-            ReconstructionPlanId, Dict[ParentBlockOutput, WithheldOutput]
+            ReconstructionPlanId, Dict[ParentBlockOutput, RefBundle]
         ] = {}
         # Mapping of lineage task ID -> the plans batched into its reconstruction task
         # while it is queued but not yet submitted. An entry in this dict exists exactly for the duration the task
@@ -109,78 +71,6 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         # in that queued input: they are still needed, not dropped.
         self._queued_input_block_ids: Dict[LineageTaskId, FrozenSet[BlockId]] = {}
         super().__init__(*args, **kwargs)
-
-    def running_task_input(self, task_index: TaskIndex) -> Optional[RefBundle]:
-        """The input of this operator's running task ``task_index``, or ``None``
-        if the operator doesn't keep it. By default it doesn't, so a failed
-        task's inputs are never reused."""
-        return None
-
-    def claim_surviving_inputs(
-        self,
-        task_index: TaskIndex,
-        survivors: List[SurvivingInput],
-        producer_op: "LineageReconstructionMixin",
-    ) -> List[ClaimedInput]:
-        """Choose which surviving inputs of this operator's failed task
-        ``task_index`` to reuse instead of reconstructing them. Changes no
-        state: if the reconstruction goes ahead, the caller passes the claims
-        to ``commit_claimed_inputs``.
-
-        Args:
-            task_index: The failed task.
-            survivors: Its input blocks that still have a live copy.
-            producer_op: The operator that produced them.
-
-        Returns:
-            The claimed inputs. By default nothing is claimed, so every input
-            is reconstructed.
-        """
-        return []
-
-    def commit_claimed_inputs(
-        self,
-        task_index: TaskIndex,
-        claims: List[ClaimedInput],
-    ) -> None:
-        """Keep ``claims`` charged when the task ``task_index`` is aborted.
-        Called right before the abort."""
-
-    def seed_reused_inputs(
-        self,
-        reconstruction_plan_id: ReconstructionPlanId,
-        failed_lineage_task_id: LineageTaskId,
-        reused: Dict[ParentBlockOutput, RefBundle],
-    ) -> None:
-        """Withhold a failed task's surviving inputs for ``reconstruction_plan_id``
-        as if this operator had re-produced them, so the task is released with
-        them once its lost inputs are rebuilt.
-
-        Args:
-            reconstruction_plan_id: The plan that re-runs the failed task.
-            failed_lineage_task_id: The failed task.
-            reused: The surviving inputs, each a one-block bundle, keyed by the
-                output of this operator's task it is.
-        """
-        held = self._reconstruction_outputs.setdefault(reconstruction_plan_id, {})
-        for slot, bundle in reused.items():
-            assert self.owns_data_task(slot.parent_lineage_task_id), slot
-            assert slot not in held, slot
-            held[slot] = WithheldOutput(bundle, reused_by=failed_lineage_task_id)
-        self._on_reused_inputs_withheld(list(reused.values()))
-
-    def withholds_any(
-        self,
-        reconstruction_plan_id: ReconstructionPlanId,
-        slots: Iterable[ParentBlockOutput],
-    ) -> bool:
-        """Whether this operator withholds a block for any of ``slots`` under
-        ``reconstruction_plan_id``."""
-        held = self._reconstruction_outputs.get(reconstruction_plan_id, {})
-        return any(slot in held for slot in slots)
-
-    def _on_reused_inputs_withheld(self, bundles: List[RefBundle]) -> None:
-        """Hook: surviving inputs ``bundles`` are now withheld for a plan."""
 
     @abc.abstractmethod
     def _enqueue_reconstruction_output(self, bundle: RefBundle, task_index: int):
@@ -334,44 +224,6 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             ),
         )
 
-    def stamp_restart_task(
-        self,
-        lineage_task_id: LineageTaskId,
-        reconstruction_plan_ids: Iterable[ReconstructionPlanId],
-        task_input: RefBundle,
-    ) -> RefBundle:
-        """Prepare a failed task's own input, kept whole, to re-run the task
-        for ``reconstruction_plan_ids``.
-
-        Like a released child input, the queued input's blocks are recorded,
-        so a plan that later releases the same blocks to this task keeps them
-        live.
-
-        Args:
-            lineage_task_id: The ID of the failed task.
-            reconstruction_plan_ids: The reconstruction plans the re-run serves.
-            task_input: The failed task's input, in its original order.
-
-        Returns:
-            The input, stamped for re-injection.
-        """
-        plan_ids = frozenset(reconstruction_plan_ids)
-        assert plan_ids, lineage_task_id
-        self._queue_reconstruction_task(
-            lineage_task_id,
-            frozenset(
-                ref.hex()  # pyrefly: ignore[missing-attribute]
-                for ref in task_input.block_refs
-            ),
-        )
-        return replace(
-            task_input,
-            reconstruction_stamp=ReconstructionStamp(
-                lineage_task_id=lineage_task_id,
-                reconstruction_plan_ids=plan_ids,
-            ),
-        )
-
     def set_has_external_consumer(self) -> None:
         """Mark that every child task of this operator is an external consumer
         task. Called by the executor before the operator starts."""
@@ -396,14 +248,6 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         self._batched_plans[lineage_task_id] = set()
         if input_block_ids:
             self._queued_input_block_ids[lineage_task_id] = input_block_ids
-
-    def queued_input_block_ids(
-        self, lineage_task_id: LineageTaskId
-    ) -> FrozenSet[BlockId]:
-        """The blocks in the input of the queued reconstruction task of
-        ``lineage_task_id``, or none if no such task is queued with a
-        released input."""
-        return self._queued_input_block_ids.get(lineage_task_id, frozenset())
 
     def join_queued_reconstruction_task(
         self,
@@ -575,28 +419,17 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             # Pop the child reconstruction task's blocks from every ready plan. Plans that shared a parent's
             # reconstruction task hold the same blocks. Otherwise each plan holds its own copy of
             # the same rows, so the first plan's blocks serve all of them.
-            withheld_per_plan = [
+            blocks_per_plan = [
                 [
                     self._reconstruction_outputs[plan_id].pop(parent_block_dependency)
                     for parent_block_dependency in parent_block_dependencies
                 ]
                 for plan_id in ready_plan_ids
             ]
-            blocks_per_plan = [
-                [withheld.bundle for withheld in withheld_outputs]
-                for withheld_outputs in withheld_per_plan
-            ]
             # Register with the lineage tracker that all the blocks for this task are now
             # queued for each of the plans
-            for reconstruction_plan_id, withheld_outputs in zip(
-                ready_plan_ids, withheld_per_plan
-            ):
-                for parent_block_dependency, withheld in zip(
-                    parent_block_dependencies, withheld_outputs
-                ):
-                    if withheld.reused_by is not None:
-                        # A surviving input: no plan owed it.
-                        continue
+            for reconstruction_plan_id in ready_plan_ids:
+                for parent_block_dependency in parent_block_dependencies:
                     lineage_tracker.register_block_queued(
                         parent_block_dependency.parent_lineage_task_id,
                         parent_block_dependency.output_index,
@@ -620,7 +453,9 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             ):
                 self._drop_withheld_outputs(
                     blocks_per_plan,
-                    queued=consumer.queued_input_block_ids(child_task_id),
+                    queued=consumer._queued_input_block_ids.get(
+                        child_task_id, frozenset()
+                    ),
                 )
                 continue
             self._drop_withheld_outputs(blocks_per_plan[1:], kept=blocks_per_plan[0])
@@ -689,8 +524,7 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
     def _iter_reconstruction_outputs(self) -> Iterator[RefBundle]:
         """The re-produced outputs withheld for child reconstruction tasks not yet ready."""
         for held in self._reconstruction_outputs.values():
-            for withheld in held.values():
-                yield withheld.bundle
+            yield from held.values()
 
     @override
     def internal_output_queue_num_blocks(self) -> int:

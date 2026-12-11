@@ -181,8 +181,7 @@ class TaskNode:
     # Reconstruction plans whose input for this task is queued, while the
     # reconstruction task that consumes it is not submitted yet. That reconstruction
     # task re-produces every output the plan needs from this task. A failed task
-    # that reuses some of its inputs is added when it fails: its input is then
-    # partly held for the plan and partly owed.
+    # that reuses some of its inputs is added when it fails.
     plans_with_queued_reconstruction_task: Set[ReconstructionPlanId] = field(
         default_factory=set
     )
@@ -640,14 +639,14 @@ class LineageTracker:
                 re-execution attempt. If not provided, the task is assumed to be
                 the target of reconstruction from a fresh attempt.
             reused_inputs: Input blocks of the failed task that are still alive
-                and are reused as they are. The plan owes only the other inputs,
-                and a parent whose inputs to the failed task are all reused is
-                not traced. If every input is reused, nothing is traced: the
-                plan re-runs only the failed task, and the caller must resubmit
-                it on its own input. If any input is reused, the failed task's
-                re-run counts as queued for the plan, since its input is held
-                or owed. A later trace through it in the same plan then stops
-                there instead of owing the reused inputs again.
+                and are reused as they are. The plan owes them to the task like
+                the others, so the caller must hand them to the parent operator
+                to withhold, but a parent whose inputs to the failed task are
+                all reused is not re-run. If every input is reused, nothing is
+                traced or owed: the caller must resubmit the task on its own
+                input. If any input is reused, the failed task's re-run counts
+                as queued for the plan, so a later trace through it in the same
+                plan stops there.
 
         Returns:
             A tuple of the lineage task IDs of the seed tasks to resubmit for
@@ -719,12 +718,6 @@ class LineageTracker:
                 for output_index in node.child_task_block_dependencies[
                     child_node.lineage_task_id
                 ]:
-                    if child_node is task_node and (
-                        ParentBlockOutput(node.lineage_task_id, output_index)
-                        in reused_inputs
-                    ):
-                        # The failed task keeps this input; nothing to re-produce.
-                        continue
                     child_block_lineages.add(
                         ChildBlockDependency(
                             child_lineage_task_id=child_node.lineage_task_id,
@@ -746,6 +739,16 @@ class LineageTracker:
                         reconstruction_plan_id_to_attach,
                     )
                     return
+                if child_node is task_node and all(
+                    ParentBlockOutput(node.lineage_task_id, output_index)
+                    in reused_inputs
+                    for output_index in node.child_task_block_dependencies[
+                        child_node.lineage_task_id
+                    ]
+                ):
+                    # The failed task keeps every input from this task, which
+                    # the caller withholds for it: nothing to re-run.
+                    return
             if logger.isEnabledFor(TRACE):
                 logger.log(
                     TRACE,
@@ -758,25 +761,19 @@ class LineageTracker:
                 # only once.
                 seed_task_ids.add(node.lineage_task_id)
             else:
+                if node is task_node and reused_inputs >= set(
+                    node.ordered_parent_block_dependencies
+                ):
+                    # The failed task keeps its whole input and re-runs on it.
+                    return
                 for parent_task_node in node.parent_tasks:
-                    if node is task_node and all(
-                        ParentBlockOutput(parent_task_node.lineage_task_id, index)
-                        in reused_inputs
-                        for index in parent_task_node.child_task_block_dependencies[
-                            node.lineage_task_id
-                        ]
-                    ):
-                        # The failed task keeps every input from this parent.
-                        continue
                     _trace_parent_for_reconstruction(parent_task_node, node)
 
         _trace_parent_for_reconstruction(task_node)
         if reused_inputs:
-            # The failed task's re-run is pending for the plan: its reused inputs
-            # are held for it and the rest are owed. A later failure in the plan
-            # that traces through it must stop there, or the plan would owe the
-            # reused inputs again, and the re-run released with them would be
-            # submitted while the plan still owes them.
+            # The failed task's re-run is pending for the plan, on inputs that
+            # are held for it. A later failure in the plan that traces through
+            # it must stop there, or their parents would be re-run after all.
             task_node.plans_with_queued_reconstruction_task.add(
                 reconstruction_plan_id_to_attach
             )

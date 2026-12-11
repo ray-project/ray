@@ -807,7 +807,7 @@ def _reconstruct_lost_object(
     seed_to_plan_ids: Dict[LineageTaskId, Set[ReconstructionPlanId]] = defaultdict(set)
     reconstruction_plan_ids: Set[ReconstructionPlanId] = set()
     reused_inputs = (
-        frozenset(reusable_inputs.kept) if reusable_inputs is not None else frozenset()
+        reusable_inputs.dependencies if reusable_inputs is not None else frozenset()
     )
     try:
         if failed_plan_ids:
@@ -859,18 +859,19 @@ def _reconstruct_lost_object(
             ) from lost_error
         resubmissions.append((seed_id, seed_op, seed_input))
 
-    # The abort releases the failed attempt's inputs, so the kept ones are
-    # committed first.
-    if reusable_inputs is not None and not reusable_inputs.keep_charged(
-        reconstruction_plan_ids
-    ):
-        logger.debug(
-            "[lineage-reconstruction] Plan(s) %s joined the queued reconstruction "
-            "task of task %s.",
-            plans_str,
-            lineage_task_id,
-        )
-        reusable_inputs = None
+    if reusable_inputs is not None:
+        if reusable_inputs.join_queued_rerun(reconstruction_plan_ids):
+            logger.debug(
+                "[lineage-reconstruction] Plan(s) %s joined the queued "
+                "reconstruction task of task %s.",
+                plans_str,
+                lineage_task_id,
+            )
+            reusable_inputs = None
+        else:
+            # The abort releases the failed attempt's inputs, so the kept ones
+            # are committed first.
+            reusable_inputs.commit()
     if abort_failed_task is not None:
         abort_failed_task()
 
@@ -880,7 +881,7 @@ def _reconstruct_lost_object(
             # Nothing to rebuild: queue the task again on its own input.
             _clear_downstream_completion_state(topology, consumer_op)
             topology[consumer_op.input_dependencies[0]].add_output(
-                reusable_inputs.stamp_whole_input(reconstruction_plan_ids)
+                reusable_inputs.stamp_task_input(reconstruction_plan_ids)
             )
             logger.info(
                 "[lineage-reconstruction] Re-queued task %s on operator %r on its "
@@ -898,7 +899,7 @@ def _reconstruct_lost_object(
             "[lineage-reconstruction] Task %s keeps %d input block(s) for its "
             "re-run.",
             lineage_task_id,
-            len(reusable_inputs.claims),
+            len(reusable_inputs.kept),
         )
 
     for seed_id, seed_op, seed_input in resubmissions:
