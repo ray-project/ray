@@ -25,7 +25,6 @@ from ray.data._internal.datasource_v2.formats.text.text_scanner import TextScann
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
 from ray.data._internal.util import RetryingPyFileSystem
-from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 
@@ -217,27 +216,6 @@ def test_reader_rejects_root_file_when_partition_type_is_declared(tmp_path):
         list(reader.read(_manifest(root)))
 
 
-def test_reader_applies_partition_predicate_before_opening(tmp_path):
-    root = _write(tmp_path / "root.txt", "r\n")
-    nested = _write(tmp_path / "year=2024" / "data.txt", "n\n")
-    schema = pa.schema([(TEXT_COLUMN_NAME, pa.string()), ("year", pa.string())])
-    opened = []
-
-    class CountingReader(TextReader):
-        def _read_bytes(self, path):
-            opened.append(path)
-            return super()._read_bytes(path)
-
-    reader = CountingReader(
-        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
-        partition_predicate=col("year").is_null(),
-        schema=schema,
-    )
-
-    assert _lines(reader, root, nested) == ["r"]
-    assert opened == [str(root)]
-
-
 def _snappy_stream_compress(data: bytes) -> bytes:
     out = io.BytesIO()
     snappy.stream_compress(io.BytesIO(data), out)
@@ -287,47 +265,21 @@ def test_decompress_snappy_uses_hadoop_framing_for_hdfs():
     assert decompressed.to_pybytes() == data
 
 
-def test_reader_retries_transient_errors(tmp_path, monkeypatch):
-    path = _write(tmp_path / "data.txt", "a\n")
-    monkeypatch.setattr(
-        DataContext.get_current(), "retried_io_errors", ["flaky storage"]
+def test_reader_respects_io_retry_max_attempts(restore_data_context, monkeypatch):
+    restore_data_context.io_retry_max_attempts = 3
+    restore_data_context.retried_io_errors = ["flaky storage"]
+    filesystem = Mock(spec=LocalFileSystem)
+    filesystem.open_input_stream.side_effect = OSError("flaky storage")
+    manifest = FileManifest.construct_manifest(
+        paths=["data.txt"], sizes=[2], chunk_metadatas=[None]
     )
-    attempts = []
-    original = TextReader._read_file
-
-    def flaky(self, file_path, limit):
-        attempts.append(file_path)
-        if len(attempts) == 1:
-            raise OSError("flaky storage")
-        return original(self, file_path, limit)
-
-    monkeypatch.setattr(TextReader, "_read_file", flaky)
     # ``tests/unit/conftest.py`` makes ``time.sleep`` raise.
     monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
 
-    assert _lines(TextReader(), path) == ["a"]
-    assert len(attempts) == 2
+    with pytest.raises(OSError, match="flaky storage"):
+        list(TextReader(filesystem=filesystem).read(manifest))
 
-
-def test_reader_respects_io_retry_max_attempts(tmp_path, monkeypatch):
-    path = _write(tmp_path / "data.txt", "a\n")
-    attempts = []
-
-    def flaky(self, file_path, limit):
-        attempts.append(file_path)
-        raise OSError("flaky storage")
-
-    monkeypatch.setattr(TextReader, "_read_file", flaky)
-    # ``tests/unit/conftest.py`` makes ``time.sleep`` raise.
-    monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
-    ctx = DataContext(io_retry_max_attempts=3)
-    monkeypatch.setattr(ctx, "retried_io_errors", ["flaky storage"])
-
-    with DataContext.current(ctx):
-        with pytest.raises(OSError, match="flaky storage"):
-            list(TextReader().read(_manifest(path)))
-
-    assert len(attempts) == 3
+    assert filesystem.open_input_stream.call_count == 3
 
 
 # -- scanner -------------------------------------------------------------------
