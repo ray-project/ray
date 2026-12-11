@@ -1313,6 +1313,10 @@ class ActorReplicaWrapper:
         """
         return self._last_health_check_failed
 
+    @property
+    def consecutive_health_check_failures(self) -> int:
+        return self._consecutive_health_check_failures
+
     def start(
         self,
         deployment_info: DeploymentInfo,
@@ -2373,6 +2377,10 @@ class DeploymentReplica:
     def last_health_check_failed(self) -> Optional[bool]:
         """Returns whether the last completed health check failed."""
         return self._actor.last_health_check_failed
+
+    @property
+    def consecutive_health_check_failures(self) -> int:
+        return self._actor.consecutive_health_check_failures
 
     @property
     def shutdown_start_time(self) -> Optional[float]:
@@ -3565,6 +3573,9 @@ class DeploymentState:
         # broadcast_running_replicas_if_changed() method can skip all work.
         self._broadcasted_replicas_set_changed = True
 
+        # Gangs left out of routing because a member failed its last health check.
+        self._unroutable_gang_ids: Set[str] = set()
+
         # Reconciliation flag: when False the deployment is in steady state
         # (all replicas RUNNING at target version, status HEALTHY) and
         # expensive per-tick work in check_curr_status(),
@@ -3868,6 +3879,8 @@ class DeploymentState:
             for replica in self._replicas.get(
                 [ReplicaState.RUNNING, ReplicaState.PENDING_MIGRATION]
             )
+            if replica.gang_context is None
+            or replica.gang_context.gang_id not in self._unroutable_gang_ids
         ]
 
     def get_num_running_replicas(
@@ -5677,6 +5690,25 @@ class DeploymentState:
                 "recovers or a new deploy happens.",
             )
 
+    def _update_unroutable_gangs(self, healthy_replicas: List[DeploymentReplica]):
+        """Leave a gang out of routing while any member has a failed health check.
+
+        Under RESTART_GANG the gang fails as a unit: when one member breaks, the
+        others often hang in collective ops but still pass their own health
+        checks. So route to none of them until that member passes again, or until
+        the gang restarts after REPLICA_HEALTH_CHECK_UNHEALTHY_THRESHOLD failures
+        in a row.
+        """
+        unroutable_gang_ids = {
+            replica.gang_context.gang_id
+            for replica in healthy_replicas
+            if replica.gang_context is not None
+            and replica.consecutive_health_check_failures > 0
+        }
+        if unroutable_gang_ids != self._unroutable_gang_ids:
+            self._unroutable_gang_ids = unroutable_gang_ids
+            self._broadcasted_replicas_set_changed = True
+
     def _forcefully_stop_gang_replicas(
         self,
         healthy_replicas: List[DeploymentReplica],
@@ -5978,6 +6010,7 @@ class DeploymentState:
                 ) = self._forcefully_stop_gang_replicas(
                     healthy_replicas, unhealthy_replicas
                 )
+                self._update_unroutable_gangs(healthy_replicas)
 
             for replica in healthy_replicas:
                 self._replicas.add(replica.actor_details.state, replica)

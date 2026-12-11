@@ -542,6 +542,66 @@ def test_gang_health_check_restarts_gang(serve_instance):
     assert old_gang_ids.isdisjoint(final_replicas.keys())
 
 
+def test_gang_unroutable_while_member_fails_health_check(serve_instance):
+    """One failed health check takes the whole gang out of routing. It's routed
+    again, without a restart, once the member passes."""
+
+    @ray.remote
+    class Toggle:
+        def __init__(self):
+            self.fail = False
+
+        def set(self, fail: bool):
+            self.fail = fail
+
+        def get(self) -> bool:
+            return self.fail
+
+    toggle = Toggle.remote()
+
+    # The gang restarts only after 3 failed checks, 5 s apart.
+    @serve.deployment(
+        num_replicas=4,
+        gang_scheduling_config=GangSchedulingConfig(gang_size=2),
+        health_check_period_s=5,
+    )
+    class Gang:
+        def __init__(self):
+            self._can_fail = False
+
+        def check_health(self):
+            if self._can_fail and ray.get(toggle.get.remote()):
+                raise Exception("intended to fail")
+
+        def _ids(self):
+            ctx = serve.context._get_internal_replica_context()
+            return ctx.replica_id.unique_id, ctx.gang_context.gang_id
+
+        def set_can_fail(self):
+            self._can_fail = True
+            return self._ids()
+
+        def __call__(self):
+            return self._ids()
+
+    h = serve.run(Gang.bind())
+
+    def routed(num_requests: int = 40):
+        return {h.remote().result() for _ in range(num_requests)}
+
+    initial = routed(100)
+    assert len(initial) == 4
+
+    _, failing_gang_id = h.set_can_fail.remote().result()
+    surviving = {ids for ids in initial if ids[1] != failing_gang_id}
+
+    ray.get(toggle.set.remote(True))
+    wait_for_condition(lambda: routed() == surviving)
+
+    ray.get(toggle.set.remote(False))
+    wait_for_condition(lambda: routed() == initial)
+
+
 if __name__ == "__main__":
     import sys
 

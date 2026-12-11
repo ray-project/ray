@@ -10325,6 +10325,38 @@ class TestGangHealthCheck:
         )
         assert ds.curr_status_info.status == DeploymentStatus.HEALTHY
 
+    def test_gang_unroutable_after_one_failed_health_check(
+        self, mock_deployment_state_manager
+    ):
+        """A gang leaves routing when one member fails a health check, before
+        RESTART_GANG stops it, and comes back when that member passes."""
+        dsm, ds, v1, gangs = self._deploy_gang(
+            mock_deployment_state_manager, gang_size=2, num_replicas=4
+        )
+        failing_gang, healthy_gang = gangs.values()
+        all_ids = {r.replica_id for r in failing_gang + healthy_gang}
+
+        def routed_ids():
+            broadcast = _last_broadcast_target_info(ds).running_replicas
+            target_groups = dsm.get_running_replica_infos()[TEST_DEPLOYMENT_ID]
+            assert {i.replica_id for i in broadcast} == {
+                i.replica_id for i in target_groups
+            }
+            return {i.replica_id for i in broadcast}
+
+        assert routed_ids() == all_ids
+
+        # One failure is below the threshold, so nothing is stopped yet.
+        failing_gang[0]._actor.consecutive_health_check_failures = 1
+        dsm.update()
+        check_counts(ds, total=4, by_state=[(ReplicaState.RUNNING, 4, v1)])
+        assert routed_ids() == {r.replica_id for r in healthy_gang}
+
+        failing_gang[0]._actor.consecutive_health_check_failures = 0
+        dsm.update()
+        check_counts(ds, total=4, by_state=[(ReplicaState.RUNNING, 4, v1)])
+        assert routed_ids() == all_ids
+
     def test_restart_gang_multiple_unhealthy_gang_replicas(
         self, mock_deployment_state_manager
     ):

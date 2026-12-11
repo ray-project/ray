@@ -545,6 +545,7 @@ class MockReplicaActorWrapper:
         self._push_stands_in_for_probe = False
         # Returned by the health check.
         self.healthy = True
+        self.consecutive_health_check_failures = 0
         self._is_cross_language = False
         self._actor_handle = MockActorHandle()
         self._node_id: Optional[str] = None
