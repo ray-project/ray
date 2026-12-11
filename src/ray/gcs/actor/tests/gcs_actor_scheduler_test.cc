@@ -503,21 +503,23 @@ TEST_F(GcsActorSchedulerTest, TestLeasingCancelledWhenLeasing) {
   ASSERT_EQ(1, raylet_client_->callbacks.size());
 
   // Grant a worker.
+  const auto worker_id = WorkerID::FromRandom();
   ASSERT_TRUE(raylet_client_->GrantWorkerLease(node->node_manager_address(),
                                                node->node_manager_port(),
-                                               WorkerID::FromRandom(),
+                                               worker_id,
                                                node_id,
                                                NodeID::Nil()));
   ASSERT_EQ(1, raylet_client_->num_workers_requested);
   ASSERT_EQ(0, raylet_client_->callbacks.size());
   ASSERT_EQ(0, gcs_actor_scheduler_->num_retry_leasing_count_);
   // The granted worker must be killed because the lease was canceled.
-  ASSERT_EQ(1, raylet_client_->killed_actors.size());
+  ASSERT_EQ(1, raylet_client_->killed_workers.size());
+  ASSERT_EQ(worker_id, raylet_client_->killed_workers[0]);
   ASSERT_EQ(0, success_actors_.size());
   ASSERT_EQ(0, failure_actors_.size());
 }
 
-TEST_F(GcsActorSchedulerTest, TestCanceledLeaseKillsWorkerOnRestart) {
+TEST_F(GcsActorSchedulerTest, TestRestartOnSameNodeKillsOnlyUnusedWorker) {
   auto node = GenNodeInfo();
   auto node_id = NodeID::FromBinary(node->node_id());
   gcs_node_manager_->AddNode(node);
@@ -528,29 +530,41 @@ TEST_F(GcsActorSchedulerTest, TestCanceledLeaseKillsWorkerOnRestart) {
   auto actor = std::make_shared<gcs::GcsActor>(
       create_actor_request.task_spec(), "", counter, fake_ray_event_recorder_, "");
 
-  // Schedule the actor
   gcs_actor_scheduler_->Schedule(actor);
   ASSERT_EQ(1, raylet_client_->num_workers_requested);
   ASSERT_EQ(1, raylet_client_->callbacks.size());
 
-  // Cancel the Lease request.
+  // Restart: cancel the in-flight lease, clear the address, and schedule again on the
+  // same node while the canceled lease's reply is still outstanding.
   gcs_actor_scheduler_->CancelOnLeasing(
       node_id, actor->GetActorID(), actor->GetLeaseSpecification().LeaseId());
+  actor->UpdateAddress(rpc::Address());
+  gcs_actor_scheduler_->Schedule(actor);
+  ASSERT_EQ(2, raylet_client_->num_workers_requested);
+  ASSERT_EQ(2, raylet_client_->callbacks.size());
 
-  // Simulate RestartActor
-  actor->UpdateState(rpc::ActorTableData::RESTARTING);
-  ASSERT_EQ(0, raylet_client_->killed_actors.size());
-
-  // Grant a worker for the old (canceled) lease request.
+  // The canceled lease's reply arrives first; its worker is used for the actor.
+  const auto first_worker_id = WorkerID::FromRandom();
   ASSERT_TRUE(raylet_client_->GrantWorkerLease(node->node_manager_address(),
                                                node->node_manager_port(),
-                                               WorkerID::FromRandom(),
+                                               first_worker_id,
                                                node_id,
                                                NodeID::Nil()));
+  WaitForCondition([&]() { return worker_client_->GetNumCallbacks() == 1; }, 1000);
+  ASSERT_EQ(1, worker_client_->GetNumCallbacks());
+  ASSERT_EQ(0, raylet_client_->killed_workers.size());
 
-  // The worker must be killed.
-  ASSERT_EQ(1, raylet_client_->killed_actors.size());
-  ASSERT_EQ(0, success_actors_.size());
+  // The second lease's worker is no longer needed and must be killed.
+  const auto second_worker_id = WorkerID::FromRandom();
+  ASSERT_TRUE(raylet_client_->GrantWorkerLease(node->node_manager_address(),
+                                               node->node_manager_port(),
+                                               second_worker_id,
+                                               node_id,
+                                               NodeID::Nil()));
+  ASSERT_EQ(0, raylet_client_->callbacks.size());
+  ASSERT_EQ(1, raylet_client_->killed_workers.size());
+  ASSERT_EQ(second_worker_id, raylet_client_->killed_workers[0]);
+  ASSERT_EQ(1, worker_client_->GetNumCallbacks());
   ASSERT_EQ(0, failure_actors_.size());
 }
 
