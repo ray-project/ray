@@ -18,6 +18,7 @@ class OpenAiIngress(_OpenAiIngress):
       - /v1/embeddings: Text embeddings
       - /v1/audio/transcriptions: Audio transcription
       - /v1/score: Text scoring
+      - /v1/rerank, /v2/rerank: Document reranking
 
 
     Examples:

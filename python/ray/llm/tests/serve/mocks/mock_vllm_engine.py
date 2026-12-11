@@ -22,6 +22,8 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     EmbeddingRequest,
     EmbeddingResponse,
     ErrorResponse,
+    RerankRequest,
+    RerankResponse,
     ScoreRequest,
     ScoreResponse,
     TokenizeRequest,
@@ -376,6 +378,35 @@ class MockVLLMEngine(LLMEngine):
             },
         )
         yield response
+
+    async def rerank(
+        self,
+        request: RerankRequest,
+        raw_request_info: Optional[RawRequestInfo] = None,
+    ) -> AsyncGenerator[Union[RerankResponse, ErrorResponse], None]:
+        """Mock rerank: a document scores the number of query words it contains."""
+        if not self.started:
+            raise RuntimeError("Engine not started")
+
+        query_words = set(request.query.lower().split())
+        results = [
+            {
+                "index": i,
+                "document": {"text": doc},
+                "relevance_score": float(len(query_words & set(doc.lower().split()))),
+            }
+            for i, doc in enumerate(request.documents)
+        ]
+        results.sort(key=lambda r: r["relevance_score"], reverse=True)
+        n_tokens = len(request.query.split()) + sum(
+            len(doc.split()) for doc in request.documents
+        )
+        yield RerankResponse(
+            id="rerank-mock",
+            model=request.model or self.llm_config.model_id,
+            usage={"prompt_tokens": n_tokens, "total_tokens": n_tokens},
+            results=results[: request.top_n or None],
+        )
 
     async def tokenize(
         self,
