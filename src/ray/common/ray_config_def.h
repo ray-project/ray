@@ -1351,3 +1351,8 @@ RAY_CONFIG(bool, enable_worker_fork_server, false)
 /// Timeout in milliseconds for a fork server socket request before falling back to
 /// starting a fresh worker process.
 RAY_CONFIG(int64_t, worker_fork_server_timeout_ms, 100)
+
+/// Maximum number of active fork server processes (including the default server) that
+/// RuntimeEnvAgent keeps running on a single node before new environments fall back to
+/// spawning workers via execvpe.
+RAY_CONFIG(int64_t, max_active_fork_servers, 32)
