@@ -14,6 +14,7 @@ from ray.data._internal.actor_autoscaler import (
     ActorPoolScalingRequest,
     AutoscalingActorPool,
 )
+from ray.data._internal.execution.execution_flags import SIZER_ALLOCATION_SETTLE_S
 from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.interfaces.common import ActorStatus
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
@@ -243,7 +244,13 @@ def _ctx(
 
 
 def _gpu_node_ctx(
-    ops, *, free_by_node, shares, bottlenecks, free_after_drains_by_node=None
+    ops,
+    *,
+    free_by_node,
+    shares,
+    bottlenecks,
+    free_after_drains_by_node=None,
+    allocation_age_s=float("inf"),
 ) -> DecisionContext:
     """A STEADY context over nodes with 8 CPUs and 1 GPU each, every op
     allowed on every node."""
@@ -254,6 +261,7 @@ def _gpu_node_ctx(
         free_by_node=free_by_node,
         free_after_drains_by_node=free_after_drains_by_node or {},
         ordered_ops=tuple(ops),
+        seconds_since_allocation_change=allocation_age_s,
     )
     return _decision_ctx(
         ops,
@@ -934,6 +942,35 @@ def test_decide_makes_only_the_room_a_short_bottleneck_needs(
         expected_rule,
         expected_delta,
     )
+
+
+@pytest.mark.parametrize(
+    "allocation_age_s, expected_rule",
+    [
+        # The allocation just changed: the cluster may still add a node the
+        # GPU op fits on, so the producer keeps its actors.
+        pytest.param(1.0, OpRule.NONE, id="allocation-changing"),
+        pytest.param(
+            SIZER_ALLOCATION_SETTLE_S, OpRule.DOWNSCALE_BLOCKED, id="allocation-settled"
+        ),
+    ],
+)
+def test_decide_makes_room_only_once_the_allocation_settles(
+    allocation_age_s, expected_rule
+):
+    producer = _op("producer", current=8)
+    producer.actors_by_node = {"g1": 8}
+    gpu_op = _op("Predictor", current=1, max_size=2, cpu=1, gpu=1)
+    ops = [producer, gpu_op]
+    policy, _ = _policy(ops, next_ops={producer: [gpu_op]})
+    ctx = _gpu_node_ctx(
+        ops,
+        free_by_node={"g1": ExecutionResources(cpu=0, gpu=1)},
+        shares={producer: (0.1, 0.9, 0.0), gpu_op: (1.0, 0.0, 0.0)},
+        bottlenecks=[(gpu_op, 0.9)],
+        allocation_age_s=allocation_age_s,
+    )
+    assert policy.decide(ctx=ctx)[producer].rule is expected_rule
 
 
 def test_decide_blocked_ops_share_the_room_to_make():

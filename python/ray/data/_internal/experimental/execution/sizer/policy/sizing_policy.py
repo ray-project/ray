@@ -17,7 +17,8 @@ rule (``OpRule``):
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
     Active      blocked by its consumer some of the time,
-                and a short upscaler fits where it frees  DOWNSCALE_BLOCKED
+                the allocation has settled, and a short
+                upscaler fits where it frees              DOWNSCALE_BLOCKED
     Active      idle some of the time                     DOWNSCALE_IDLE
     otherwise                                             NONE
 
@@ -58,6 +59,7 @@ from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
 from ray.data._internal.execution.execution_flags import (
+    SIZER_ALLOCATION_SETTLE_S,
     SIZER_BOTTLENECK_ARROW_MARGIN,
 )
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
@@ -169,8 +171,10 @@ class SizingPolicy:
            costs drains, and they are needed again once the consumer speeds
            up. Downscales sort last, so every upscale's ``unmet`` part is
            known by then. Blocked ops share the room still needed, so two of
-           them do not both make the same room. A blocked op that is kept
-           may still downscale as idle.
+           them do not both make the same room. It waits until the allocation
+           has not changed for ``SIZER_ALLOCATION_SETTLE_S``: while the cluster
+           adds nodes, the short upscalers may fit on them. A blocked op that
+           is kept may still downscale as idle.
         4. Each op the policy stepped starts cooling. A downscale records
            its step now; an upscale records it once its actors land
            (``record_landed_upscales``).
@@ -354,9 +358,18 @@ class SizingPolicy:
             next_ops=next_ops,
             edge_shares=bottleneck_snapshot.edge_shares,
         )
-        if blocked >= _WASTED_SHARE_MIN and not self._feeds_starving_op(
+        is_blocked = blocked >= _WASTED_SHARE_MIN
+        # While the allocation still changes, the cluster may be adding
+        # nodes the short ops fit on. Wait for it to settle before removing
+        # a blocked op's actors to make room.
+        allocation_settled = (
+            ctx.snapshot.seconds_since_allocation_change >= SIZER_ALLOCATION_SETTLE_S
+        )
+        # Its actors' output budgets are a starving consumer's supply.
+        feeds_starving_op = self._feeds_starving_op(
             op=op, bottleneck_snapshot=bottleneck_snapshot
-        ):
+        )
+        if is_blocked and allocation_settled and not feeds_starving_op:
             decision = self._step(
                 op=op,
                 rule=OpRule.DOWNSCALE_BLOCKED,
