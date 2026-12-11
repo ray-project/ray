@@ -4,6 +4,8 @@ local ROUTER_REQUEST_TIMEOUT_S = ${TIMEOUT_S}
 local REQUEST_ID_HEADER = "x-request-id"
 local REQUEST_PATH_HEADER = "${REQUEST_PATH_HEADER}"
 local SESSION_HEADER = "${SESSION_HEADER}"
+-- A router response with this header set to "1" goes to the client as is.
+local DIRECT_RESPONSE_HEADER = "${DIRECT_RESPONSE_HEADER}"
 
 local function first_header(hdrs, name)
     local entry = hdrs and hdrs[name]
@@ -229,4 +231,99 @@ local function truncated_full_length(txn, body)
         return cl
     end
     return nil
+end
+
+local RESPONSE_HEADER_BLOCKLIST = {
+    [DIRECT_RESPONSE_HEADER] = true,
+    ["connection"] = true,
+    ["content-length"] = true,
+    ["keep-alive"] = true,
+    ["proxy-authenticate"] = true,
+    ["proxy-authorization"] = true,
+    ["proxy-connection"] = true,
+    ["te"] = true,
+    ["trailer"] = true,
+    ["transfer-encoding"] = true,
+    ["upgrade"] = true,
+}
+
+local function decode_chunked_body(body)
+    local chunks = {}
+    local pos = 1
+    while true do
+        local line_end = body:find("\r\n", pos, true)
+        if not line_end then
+            return nil
+        end
+        local size_line = body:sub(pos, line_end - 1)
+        local extension = size_line:find(";", 1, true)
+        local size_text = extension and size_line:sub(1, extension - 1) or size_line
+        if size_text == "" or size_text:find("[^%x]") then
+            return nil
+        end
+        local size = tonumber(size_text, 16)
+        if not size or size > #body then
+            return nil
+        end
+        pos = line_end + 2
+        if size == 0 then
+            if body:sub(pos, pos + 1) == "\r\n" then
+                return pos + 1 == #body and table.concat(chunks) or nil
+            end
+            local _, trailers_end = body:find("\r\n\r\n", pos, true)
+            return trailers_end == #body and table.concat(chunks) or nil
+        end
+        local chunk_end = pos + size - 1
+        if body:sub(chunk_end + 1, chunk_end + 2) ~= "\r\n" then
+            return nil
+        end
+        chunks[#chunks + 1] = body:sub(pos, chunk_end)
+        pos = chunk_end + 3
+    end
+end
+
+local function copy_response_headers(reply, head)
+    local connection_headers = {}
+    local transfer_encoding = nil
+    for name, value in head:gmatch("\r\n([^:\r\n]+):%s*([^\r\n]*)") do
+        local lower_name = name:lower()
+        if lower_name == "connection" then
+            for token in value:gmatch("[^,]+") do
+                connection_headers[token:match("^%s*(.-)%s*$$"):lower()] = true
+            end
+        elseif lower_name == "transfer-encoding" then
+            transfer_encoding = value:lower():match("^%s*(.-)%s*$$")
+        end
+    end
+
+    local has_content_type = false
+    for name, value in head:gmatch("\r\n([^:\r\n]+):%s*([^\r\n]*)") do
+        local lower_name = name:lower()
+        if not RESPONSE_HEADER_BLOCKLIST[lower_name] and not connection_headers[lower_name] then
+            reply:add_header(name, value)
+            has_content_type = has_content_type or lower_name == "content-type"
+        end
+    end
+    return has_content_type, transfer_encoding
+end
+
+local function reply_with(txn, status, head, body)
+    local reply = txn:reply()
+    reply:set_status(status)
+    local has_content_type, transfer_encoding = copy_response_headers(reply, head)
+    if transfer_encoding then
+        if transfer_encoding ~= "chunked" then
+            return false
+        end
+        body = decode_chunked_body(body)
+        if body == nil then
+            return false
+        end
+    end
+    if not has_content_type then
+        reply:add_header("content-type", "text/plain")
+    end
+    reply:set_body(body)
+    txn:done(reply)
+    return true
 end

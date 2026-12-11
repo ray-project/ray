@@ -30,7 +30,8 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
 )
 from ray.llm.tests.serve.mocks.mock_vllm_engine import MockVLLMEngine
 from ray.serve._private.common import DeploymentID
-from ray.serve.exceptions import DeploymentUnavailableError
+from ray.serve._private.constants import SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER
+from ray.serve.exceptions import BackPressureError, DeploymentUnavailableError
 
 
 class _DirectRouterReplicaId:
@@ -220,6 +221,31 @@ class TestDirectStreamingLLMRouter:
             await router.route(_FakeRequest(b"{}"))
         assert exc_info.value.status_code == 503
         assert "LLMServer:test" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_code, retry_after_s, retry_after", [(429, 4.5, "5"), (503, None, None)]
+    )
+    async def test_route_returns_backpressure_as_direct_response(
+        self, status_code, retry_after_s, retry_after
+    ):
+        """A full queue returns the deployment's backpressure status, marked so
+        HAProxy sends it to the client instead of picking another replica."""
+        router = _new_direct_router()
+        router._pick_replica = AsyncMock(
+            side_effect=BackPressureError(
+                num_queued_requests=8,
+                max_queued_requests=8,
+                status_code=status_code,
+                retry_after_s=retry_after_s,
+            )
+        )
+
+        response = await router.route(_FakeRequest(b"{}"))
+
+        assert response.status_code == status_code
+        assert response.headers[SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER] == "1"
+        assert response.headers.get("retry-after") == retry_after
 
     @pytest.mark.asyncio
     async def test_pick_replica_returns_backend_endpoint_from_handle(self):
