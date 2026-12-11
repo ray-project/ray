@@ -1001,7 +1001,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         for input_ref in input_refs:
             self._metrics.on_input_dequeued(input_ref, input_index=0)
-        self._bundle_queue.add(bundled_input)
+        # A lineage reconstruction task goes ahead of normal input: a plan
+        # withholds the outputs it has rebuilt until its last task runs, and
+        # the operators holding them can't free that budget until then.
+        self._bundle_queue.add(
+            bundled_input, priority=bundled_input.reconstruction_stamp is not None
+        )
         for (
             node_id,
             num_bytes,
@@ -1334,16 +1339,19 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         survivors: List[SurvivingInput],
         producer_op: LineageReconstructionMixin,
     ) -> List[ClaimedInput]:
-        """Claim the survivors that something keeps charged until the re-run
+        """Claim the survivors that some actor is charged for until the re-run
         takes them; the rest are rebuilt.
 
-        - Cross-node input: the bank still charges it to its producer, and does
-          until the consumer task is done. It is kept while the producer is
-          alive (draining or not), so the producer stays until it is consumed.
+        - Cross-node input: the bank still charges it to an actor, and does
+          until the consumer task is done. It is kept while that actor is in
+          its pool (draining or not), so the actor stays until it is consumed.
         - Same-node input: the bank stopped charging it when the task took it.
-          It is kept if an actor of the producer op on its node can be charged
-          for it (``ResourceBank.adopt_block``).
+          It is kept if an actor on its node adopts it
+          (``ResourceBank.adopt_block``): an actor of the producer operator,
+          else one of this operator's with output budget to spare. The failed
+          task's own actor never adopts: it may be the one that died.
         """
+        failed_actor = self._actor_id_for_task(task_index)
         producer_pool = (
             producer_op.actor_pool
             if isinstance(producer_op, ExperimentalActorPoolMapOperator)
@@ -1351,36 +1359,55 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         )
         claims: List[ClaimedInput] = []
         rejected: Counter = Counter()
+        # What this call already charged to each actor of this operator: the
+        # bank doesn't see it until the claims are committed.
+        claimed_bytes: Counter = Counter()
+        claimed_blocks: Counter = Counter()
         for survivor in survivors:
             (entry,) = survivor.bundle.blocks
-            adopter: Optional[ActorId] = None
             producer = self.resource_bank.producer_actor_id(ref=entry.ref)
             if producer is not None:
-                if producer_pool is None or not producer_pool.has_actor(producer):
-                    rejected["cross-node, producer gone"] += 1
+                # The producer, or the actor that adopted it for an earlier
+                # re-run of this task.
+                if not (
+                    producer_pool is not None and producer_pool.has_actor(producer)
+                ) and not self.actor_pool.has_actor(producer):
+                    rejected["cross-node, charged actor gone"] += 1
                     continue
-            else:
-                node_id = entry.metadata.node_id
-                if node_id is None:
-                    rejected["no node to charge it on"] += 1
-                    continue
-                running_on_node = (
-                    producer_pool.running_actor_ids_on_node(node_id)
-                    if producer_pool is not None
-                    else []
+                claims.append(ClaimedInput(survivor=survivor))
+                continue
+            node_id = entry.metadata.node_id
+            if node_id is None:
+                rejected["no node to charge it on"] += 1
+                continue
+            adopter = next(
+                (
+                    actor_id
+                    for actor_id in (
+                        producer_pool.running_actor_ids_on_node(node_id)
+                        if producer_pool is not None
+                        else []
+                    )
+                    if self.resource_bank.can_charge_actor(actor_id=actor_id)
+                ),
+                None,
+            )
+            adopter_op: LineageReconstructionMixin = producer_op
+            if adopter is None:
+                size_bytes = entry.metadata.size_bytes or 0
+                adopter = self._own_actor_with_room_for(
+                    node_id, size_bytes, failed_actor, claimed_bytes, claimed_blocks
                 )
-                adopter = next(
-                    (
-                        actor_id
-                        for actor_id in running_on_node
-                        if self.resource_bank.can_charge_actor(actor_id=actor_id)
-                    ),
-                    None,
-                )
-                if adopter is None:
-                    rejected["same-node, no actor to charge"] += 1
-                    continue
-            claims.append(ClaimedInput(survivor=survivor, adopter=adopter))
+                adopter_op = self
+                if adopter is not None:
+                    claimed_bytes[adopter] += size_bytes
+                    claimed_blocks[adopter] += 1
+            if adopter is None:
+                rejected["same-node, no actor to charge"] += 1
+                continue
+            claims.append(
+                ClaimedInput(survivor=survivor, adopter=adopter, adopter_op=adopter_op)
+            )
         if rejected:
             logger.debug(
                 "[lineage-reconstruction] Task %d of %s keeps %d of %d surviving "
@@ -1393,19 +1420,49 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             )
         return claims
 
+    def _own_actor_with_room_for(
+        self,
+        node_id: NodeIdStr,
+        size_bytes: int,
+        excluded: ActorId,
+        claimed_bytes: Counter,
+        claimed_blocks: Counter,
+    ) -> Optional[ActorId]:
+        """An actor of this operator on ``node_id``, other than ``excluded``,
+        that can be charged for one more block of ``size_bytes``, on top of
+        what it was already handed (``claimed_bytes``, ``claimed_blocks``), and
+        still pull output.
+
+        An adopted block counts against the actor's output budget until the
+        re-run takes it, and nothing downstream drains it. So the actor must
+        keep budget to spare, or its own tasks couldn't emit.
+        """
+        for actor_id in self.actor_pool.running_actor_ids_on_node(node_id):
+            if actor_id == excluded or not self.resource_bank.can_charge_actor(
+                actor_id=actor_id
+            ):
+                continue
+            budget = self._actor_pull_budget(actor_id)
+            if (
+                budget.bytes_to_read - claimed_bytes[actor_id] > size_bytes
+                and budget.blocks_to_read - claimed_blocks[actor_id] > 1
+            ):
+                return actor_id
+        return None
+
     @override
     def commit_claimed_inputs(
         self,
         task_index: int,
         claims: List[ClaimedInput],
-        producer_op: LineageReconstructionMixin,
     ) -> None:
         kept: Set[str] = set()
         for claim in claims:
             (entry,) = claim.survivor.bundle.blocks
             if claim.adopter is not None:
+                assert claim.adopter_op is not None, claim
                 self.resource_bank.adopt_block(
-                    op=producer_op,
+                    op=claim.adopter_op,
                     ref=entry.ref,
                     bm=entry.metadata,
                     actor_id=claim.adopter,
@@ -1416,10 +1473,15 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
     @override
     def _on_reused_inputs_withheld(self, bundles: List[RefBundle]) -> None:
         # Kept charged by the claim; now also withheld, like a re-made output.
+        # A block charged to an actor of the consumer operator is left as an
+        # ordinary output of that actor: this operator's deadlock check only
+        # reasons about its own actors.
         for bundle in bundles:
             for entry in bundle.blocks:
                 actor_id = self.resource_bank.producer_actor_id(ref=entry.ref)
                 assert actor_id is not None, _ref_hex(entry.ref)
+                if not self.actor_pool.has_actor(actor_id):
+                    continue
                 self.resource_bank.on_output_withheld(ref=entry.ref)
                 self._withheld_producer[_ref_hex(entry.ref)] = actor_id
 
@@ -1532,11 +1594,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         for plan_id, held in self._reconstruction_outputs.items():
             for withheld in held.values():
                 for entry in withheld.bundle.blocks:
-                    # Every withheld block has a producer: recorded in
-                    # ``_on_output_withheld`` when the block is withheld, and
-                    # dropped when the block is released.
-                    producer = self._withheld_producer[_ref_hex(entry.ref)]
-                    withheld_plans[producer].add(plan_id)
+                    # A withheld block's producer is recorded when the block
+                    # is withheld and dropped when it is released. A reused
+                    # input charged to the consumer operator has none here.
+                    producer = self._withheld_producer.get(_ref_hex(entry.ref))
+                    if producer is not None:
+                        withheld_plans[producer].add(plan_id)
 
         tasks_in_flight: Counter = Counter()
         running_by_plan: DefaultDict[ReconstructionPlanId, Set[ActorId]] = defaultdict(
@@ -1769,15 +1832,32 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             for actor_id in self.actor_pool.running_actor_ids()
         )
 
-    def _actor_pull_budget(self, actor_id: ActorId) -> TaskPullRequest:
+    def _actor_pull_budget(
+        self, actor_id: ActorId, *, count_withheld: bool = True
+    ) -> TaskPullRequest:
         """Remaining per-actor pull budget: limit minus pulled and prebuffered
-        outputs, clamped at zero. All tasks on an actor share it."""
+        outputs, clamped at zero. All tasks on an actor share it.
+
+        Outputs withheld by lineage reconstruction count as pulled. With
+        ``count_withheld=False`` they are left out: the budget the actor would
+        have once its plans release them."""
         actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
+        pulled_bytes = actor_object_store.num_pulled_output_bytes
+        pulled_blocks = actor_object_store.num_pulled_output_blocks
+        if not count_withheld:
+            # Withheld outputs are part of the pulled counts; take them out.
+            # Clamp at zero so a negative difference can't inflate the budget.
+            pulled_bytes = max(
+                0, pulled_bytes - actor_object_store.num_withheld_output_bytes
+            )
+            pulled_blocks = max(
+                0, pulled_blocks - actor_object_store.num_withheld_output_blocks
+            )
         max_output_bytes_per_actor = self.max_output_bytes_for_actor(actor_id=actor_id)
         max_bytes_to_read = max(
             0.0,
             max_output_bytes_per_actor
-            - actor_object_store.num_pulled_output_bytes
+            - pulled_bytes
             - actor_object_store.num_prebuffered_output_bytes,
         )
 
@@ -1787,7 +1867,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         max_blocks_to_read = max(
             0.0,
             max_outputs_per_actor
-            - actor_object_store.num_pulled_output_blocks
+            - pulled_blocks
             - actor_object_store.num_prebuffered_output_blocks,
         )
         return TaskPullRequest(
@@ -1884,7 +1964,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 slots += min(state.num_tasks_in_flight, conc)
         return slots
 
-    def output_backpressured_actors(self) -> Tuple[int, int]:
+    def output_backpressured_actors(
+        self, *, count_withheld: bool = True
+    ) -> Tuple[int, int]:
         """(blocked, running) ACTOR counts for output backpressure.
 
         An actor is blocked when its remaining pull budget is exhausted in any
@@ -1899,6 +1981,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         Draining and restarting actors are excluded from both: they take no
         new work, and a stuck drain shows up in the drain metrics instead.
 
+        With ``count_withheld=False`` an actor blocked only by outputs that
+        lineage reconstruction withholds counts as unblocked (see
+        ``_actor_pull_budget``). Its consumers aren't what holds it back:
+        the outputs wait for the plan's other tasks.
+
         The scan is O(actors) with ResourceBank lookups, so every call also
         write-throughs its result for the progress-bar path (see
         ``cached_output_backpressured_actors``): callers that need exact
@@ -1908,16 +1995,25 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         info = self.get_actor_info()
         zeros = TaskPullRequest.zero()
         blocked = 0
+        blocked_not_by_withheld = 0
         for states in self.actor_pool.alive_actor_states_by_node().values():
             for actor_id, state in states.items():
                 if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
                     continue
-                if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
-                    blocked += 1
-        result = (blocked, info.running)
-        self._output_backpressured_actors_cache = result
+                if self._actor_pull_budget(actor_id).all_fields_gt(zeros):
+                    continue
+                blocked += 1
+                if not count_withheld and not self._actor_pull_budget(
+                    actor_id, count_withheld=False
+                ).all_fields_gt(zeros):
+                    blocked_not_by_withheld += 1
+        # The cache keeps the default view, which the progress bar and metrics
+        # read.
+        self._output_backpressured_actors_cache = (blocked, info.running)
         self._output_backpressured_actors_cache_ts = time.monotonic()
-        return result
+        if count_withheld:
+            return blocked, info.running
+        return blocked_not_by_withheld, info.running
 
     def cached_output_backpressured_actors(self) -> Tuple[int, int]:
         """The last write-through result of ``output_backpressured_actors``,

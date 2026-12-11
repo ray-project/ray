@@ -24,6 +24,8 @@ from ray.data.block import BlockMetadata
 
 NODE = "node-A"
 PRODUCER = "producer-actor"
+CONSUMER = "consumer-actor"
+FAILED_ACTOR = "failed-task-actor"
 
 
 def _op(bank: Any) -> Any:
@@ -32,7 +34,9 @@ def _op(bank: Any) -> Any:
     op._resource_bank = bank
     op._name = "op"
     op._additional_split_factor = None
-    op._task_ray_id = {}
+    # Task 7, the failed task in these tests, ran on FAILED_ACTOR.
+    op._task_ray_id = {7: "task-7"}
+    op._actor_id_for_task = lambda task_index: FAILED_ACTOR
     op._kept_input_refs = {}
     op._withheld_producer = {}
     op._queued_input_block_ids = {}
@@ -65,6 +69,8 @@ def _survivor(index: int, *, node: Optional[str] = NODE) -> SurvivingInput:
         # Cross-node: still charged to its producer, which is alive.
         ("cross_node", True, False),
         ("cross_node_producer_gone", False, False),
+        # Charged to a consumer actor that adopted it for an earlier re-run.
+        ("cross_node_adopted_by_consumer", True, False),
         # Same-node: charged to a producer actor on the node until the re-run.
         ("same_node_producer_on_node", True, True),
         # Same-node with nobody to charge: rebuilt.
@@ -84,6 +90,10 @@ def test_claim_rules(case, kept, adopted):
     producer.actor_pool.running_actor_ids_on_node.return_value = (
         [] if case == "same_node_nobody" else [PRODUCER]
     )
+    consumer.actor_pool.running_actor_ids_on_node.return_value = []
+    consumer.actor_pool.has_actor.return_value = (
+        case == "cross_node_adopted_by_consumer"
+    )
     survivor = (
         _survivor(0, node=None) if case == "same_node_no_node_id" else _survivor(0)
     )
@@ -92,11 +102,11 @@ def test_claim_rules(case, kept, adopted):
         task_index=7, survivors=[survivor], producer_op=producer
     )
 
-    expected_adopter = PRODUCER if adopted else None
-    assert [(c.survivor, c.adopter) for c in claims] == (
-        [(survivor, expected_adopter)] if kept else []
+    expected_adopter = (PRODUCER, producer) if adopted else (None, None)
+    assert [(c.survivor, c.adopter, c.adopter_op) for c in claims] == (
+        [(survivor, *expected_adopter)] if kept else []
     )
-    consumer.commit_claimed_inputs(7, claims, producer)
+    consumer.commit_claimed_inputs(7, claims)
     (entry,) = survivor.bundle.blocks
     ref: Any = entry.ref
     if adopted:
@@ -106,6 +116,107 @@ def test_claim_rules(case, kept, adopted):
     else:
         bank.adopt_block.assert_not_called()
     assert consumer._kept_input_refs[7] == ({ref.hex()} if kept else set())
+
+
+def _consumer_with_budget(bank: Any, *, bytes_to_read: float, blocks_to_read: float):
+    """A consumer with one actor, CONSUMER, on the node, and that much output
+    budget left. No producer actor is on the node."""
+    from ray.data._internal.execution.interfaces.physical_operator import (
+        TaskPullRequest,
+    )
+
+    bank.producer_actor_id.return_value = None
+    bank.can_charge_actor.return_value = True
+    consumer, producer = _op(bank), _op(bank)
+    producer.actor_pool.running_actor_ids_on_node.return_value = []
+    consumer.actor_pool.running_actor_ids_on_node.return_value = [CONSUMER]
+    consumer._actor_pull_budget = MagicMock(
+        return_value=TaskPullRequest(
+            bytes_to_read=bytes_to_read, blocks_to_read=blocks_to_read
+        )
+    )
+    return consumer, producer
+
+
+def test_consumer_actor_adopts_when_no_producer_actor_is_on_the_node():
+    """With no producer actor on the block's node, an actor of the failed
+    task's own operator is charged for it, against its output budget."""
+    bank = MagicMock()
+    consumer, producer = _consumer_with_budget(
+        bank, bytes_to_read=100, blocks_to_read=4
+    )
+    survivor = _survivor(0)
+
+    claims = consumer.claim_surviving_inputs(
+        task_index=7, survivors=[survivor], producer_op=producer
+    )
+
+    assert [(c.adopter, c.adopter_op) for c in claims] == [(CONSUMER, consumer)]
+    consumer.commit_claimed_inputs(7, claims)
+    (entry,) = survivor.bundle.blocks
+    bank.adopt_block.assert_called_once_with(
+        op=consumer, ref=entry.ref, bm=entry.metadata, actor_id=CONSUMER
+    )
+
+
+def test_failed_tasks_own_actor_never_adopts():
+    """The failed task's actor may be the one that died, and the pool drops it
+    only when the task is aborted: it must not be charged for a kept block."""
+    bank = MagicMock()
+    consumer, producer = _consumer_with_budget(
+        bank, bytes_to_read=100, blocks_to_read=4
+    )
+    consumer.actor_pool.running_actor_ids_on_node.return_value = [FAILED_ACTOR]
+
+    assert not consumer.claim_surviving_inputs(
+        task_index=7, survivors=[_survivor(0)], producer_op=producer
+    )
+
+
+def test_producer_actor_is_preferred_over_a_consumer_actor():
+    bank = MagicMock()
+    consumer, producer = _consumer_with_budget(
+        bank, bytes_to_read=100, blocks_to_read=4
+    )
+    producer.actor_pool.running_actor_ids_on_node.return_value = [PRODUCER]
+
+    (claim,) = consumer.claim_surviving_inputs(
+        task_index=7, survivors=[_survivor(0)], producer_op=producer
+    )
+
+    assert (claim.adopter, claim.adopter_op) == (PRODUCER, producer)
+
+
+@pytest.mark.parametrize(
+    "bytes_to_read, blocks_to_read, num_kept",
+    [
+        # Each block is 8 bytes. The actor must still be able to pull after
+        # adopting: strictly more budget than what it adopts.
+        (100, 10, 3),
+        (17, 10, 2),
+        (16, 10, 1),
+        (8, 10, 0),
+        (100, 3, 2),
+        (100, 1, 0),
+    ],
+)
+def test_consumer_actor_adopts_only_within_its_output_budget(
+    bytes_to_read, blocks_to_read, num_kept
+):
+    """Blocks claimed earlier in the same call count against the budget too:
+    the bank doesn't see them until the claims are committed."""
+    bank = MagicMock()
+    consumer, producer = _consumer_with_budget(
+        bank, bytes_to_read=bytes_to_read, blocks_to_read=blocks_to_read
+    )
+
+    claims = consumer.claim_surviving_inputs(
+        task_index=7,
+        survivors=[_survivor(index) for index in range(3)],
+        producer_op=producer,
+    )
+
+    assert len(claims) == num_kept
 
 
 def test_claim_alone_keeps_nothing():
@@ -174,10 +285,25 @@ def test_finished_task_leaves_inputs_another_reader_needs_charged():
     ]
 
 
+def test_reused_input_charged_to_a_consumer_actor_is_not_marked_withheld():
+    """The producer's deadlock check reasons about its own actors only, so a
+    block charged to an actor of the consumer stays an ordinary output of it."""
+    bank = MagicMock()
+    bank.producer_actor_id.return_value = CONSUMER
+    producer = _op(bank)
+    producer.actor_pool.has_actor.return_value = False
+
+    producer._on_reused_inputs_withheld([_survivor(0).bundle])
+
+    bank.on_output_withheld.assert_not_called()
+    assert producer._withheld_producer == {}
+
+
 def test_withheld_reused_inputs_are_marked_in_the_bank():
     bank = MagicMock()
     bank.producer_actor_id.return_value = PRODUCER
     producer = _op(bank)
+    producer.actor_pool.has_actor.return_value = True
     survivors = [_survivor(0), _survivor(1)]
 
     producer._on_reused_inputs_withheld([s.bundle for s in survivors])

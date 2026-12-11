@@ -53,9 +53,11 @@ class ClaimedInput:
     """A surviving input an operator keeps for its failed task's re-run."""
 
     survivor: SurvivingInput
-    # The actor of the producer operator the block is newly charged to, or
-    # None to leave it charged to the actor that produced it.
+    # The actor the block is newly charged to, or None to leave it charged to
+    # the actor that produced it.
     adopter: Optional[ActorId] = None
+    # The adopter's operator: the producer operator, or the failed task's own.
+    adopter_op: Optional["LineageReconstructionMixin"] = None
 
     @property
     def block_id(self) -> BlockId:
@@ -93,6 +95,10 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         # A plan that traces back to a queued seed is batched here instead of
         # re-injecting the seed.
         self._batched_plans: Dict[LineageTaskId, Set[ReconstructionPlanId]] = {}
+        # Whether this operator's outputs leave the executor to external consumer
+        # tasks, such as the push-based split's deliveries. No operator owns those
+        # child tasks, so there is no queued reconstruction task to join.
+        self._has_external_consumer = False
         # Reconstruction tasks that finished successfully.
         self._num_reconstruction_tasks_finished = 0
         # Mapping of lineage task ID -> block IDs of the input bundle the parent
@@ -136,7 +142,6 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
         self,
         task_index: TaskIndex,
         claims: List[ClaimedInput],
-        producer_op: "LineageReconstructionMixin",
     ) -> None:
         """Keep ``claims`` charged when the task ``task_index`` is aborted.
         Called right before the abort."""
@@ -163,6 +168,16 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             assert slot not in held, slot
             held[slot] = WithheldOutput(bundle, reused_by=failed_lineage_task_id)
         self._on_reused_inputs_withheld(list(reused.values()))
+
+    def withholds_any(
+        self,
+        reconstruction_plan_id: ReconstructionPlanId,
+        slots: Iterable[ParentBlockOutput],
+    ) -> bool:
+        """Whether this operator withholds a block for any of ``slots`` under
+        ``reconstruction_plan_id``."""
+        held = self._reconstruction_outputs.get(reconstruction_plan_id, {})
+        return any(slot in held for slot in slots)
 
     def _on_reused_inputs_withheld(self, bundles: List[RefBundle]) -> None:
         """Hook: surviving inputs ``bundles`` are now withheld for a plan."""
@@ -356,6 +371,11 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                 reconstruction_plan_ids=plan_ids,
             ),
         )
+
+    def set_has_external_consumer(self) -> None:
+        """Mark that every child task of this operator is an external consumer
+        task. Called by the executor before the operator starts."""
+        self._has_external_consumer = True
 
     def _queue_reconstruction_task(
         self,
@@ -587,9 +607,17 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
             # If the child reconstruction task is already queued, batch these plans into
             # it instead of queueing it again. The queued input holds the same
             # rows, so these blocks are dropped -- except the ones that are the
-            # very refs in that queued input, which stay live.
-            consumer = self._consumer_of(child_task_id)
-            if consumer.join_queued_reconstruction_task(child_task_id, ready_plan_ids):
+            # very refs in that queued input, which stay live. An external
+            # consumer task is never queued in an operator, so there is nothing
+            # to join or queue.
+            consumer = (
+                None
+                if self._has_external_consumer
+                else self._consumer_of(child_task_id)
+            )
+            if consumer is not None and consumer.join_queued_reconstruction_task(
+                child_task_id, ready_plan_ids
+            ):
                 self._drop_withheld_outputs(
                     blocks_per_plan,
                     queued=consumer.queued_input_block_ids(child_task_id),
@@ -605,13 +633,14 @@ class LineageReconstructionMixin(InternalQueueOperatorMixin, abc.ABC):
                     reconstruction_plan_ids=frozenset(ready_plan_ids),
                 ),
             )
-            consumer._queue_reconstruction_task(
-                child_task_id,
-                frozenset(
-                    ref.hex()  # pyrefly: ignore[missing-attribute]
-                    for ref in inputs.block_refs
-                ),
-            )
+            if consumer is not None:
+                consumer._queue_reconstruction_task(
+                    child_task_id,
+                    frozenset(
+                        ref.hex()  # pyrefly: ignore[missing-attribute]
+                        for ref in inputs.block_refs
+                    ),
+                )
             # Add to the output queue of the current task
             self._enqueue_reconstruction_output(inputs, task_index)
 

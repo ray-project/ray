@@ -1,10 +1,14 @@
 import sys
 import threading
+from typing import Dict, Optional
 from unittest import mock
 
 import pytest
 import requests
 
+from ray._private.authentication.http_token_authentication import (
+    get_auth_headers_if_auth_enabled,
+)
 from ray.autoscaler._private.spark.node_provider import SparkNodeProvider
 from ray.autoscaler._private.spark.spark_job_server import _start_spark_job_server
 from ray.autoscaler.tags import (
@@ -13,7 +17,8 @@ from ray.autoscaler.tags import (
     TAG_RAY_NODE_KIND,
     TAG_RAY_USER_NODE_TYPE,
 )
-from ray.util.spark.cluster_init import AutoscalingCluster
+from ray.tests.conftest import hold_test_auth_mode
+from ray.util.spark.cluster_init import AutoscalingCluster, _start_ray_worker_nodes
 
 
 def _provider_config(server):
@@ -38,7 +43,7 @@ def _worker_resources():
     }
 
 
-def test_spark_node_provider_recovers_nodes_from_job_server():
+def test_spark_node_provider_recovers_nodes_from_job_server(create_auth_token):
     worker_exit = threading.Event()
     worker_started = threading.Event()
     worker_start_kwargs = []
@@ -97,19 +102,87 @@ def test_spark_node_provider_recovers_nodes_from_job_server():
             server.server_close()
 
 
-def test_spark_job_server_rejects_duplicate_spark_task_node_id():
+def test_spark_job_server_rejects_duplicate_spark_task_node_id(create_auth_token):
     spark = mock.Mock()
     server = _start_spark_job_server("127.0.0.1", 0, spark, {})
     address = f"http://127.0.0.1:{server.server_address[1]}"
     try:
         first = requests.post(
-            address + "/check_node_id_availability", json={"node_id": "1"}
+            address + "/check_node_id_availability",
+            json={"node_id": "1"},
+            headers=get_auth_headers_if_auth_enabled({}),
         )
         second = requests.post(
-            address + "/check_node_id_availability", json={"node_id": "1"}
+            address + "/check_node_id_availability",
+            json={"node_id": "1"},
+            headers=get_auth_headers_if_auth_enabled({}),
         )
         assert first.json() == {"available": True}
         assert second.json() == {"available": False}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    "enable_token_auth,headers,expected_status",
+    [
+        (True, {}, 401),
+        (True, {"Authorization": "Bearer wrong-token"}, 403),
+        (True, None, 200),
+        (False, {}, 200),
+    ],
+)
+def test_spark_job_server_requires_token_when_auth_enabled(
+    enable_token_auth: bool, headers: Optional[Dict[str, str]], expected_status: int
+) -> None:
+    with hold_test_auth_mode(enable_token_auth):
+        if headers is None:
+            headers = get_auth_headers_if_auth_enabled({})
+        server = _start_spark_job_server("127.0.0.1", 0, mock.Mock(), {})
+        try:
+            response = requests.post(
+                f"http://127.0.0.1:{server.server_address[1]}/query_nodes",
+                json={},
+                headers=headers,
+            )
+            assert response.status_code == expected_status
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_executor_reports_rejected_token_as_auth_error(create_auth_token) -> None:
+    spark = mock.Mock()
+    spark.sparkContext.parallelize.return_value.mapPartitions.side_effect = (
+        lambda mapper: mock.Mock(collect=lambda: list(mapper(iter([0]))))
+    )
+    server = _start_spark_job_server("127.0.0.1", 0, spark, {})
+    try:
+        with mock.patch(
+            "ray.util.spark.cluster_init.get_auth_headers_if_auth_enabled",
+            return_value={"authorization": "Bearer wrong-token"},
+        ), mock.patch("ray.util.spark.cluster_init.exec_cmd") as exec_cmd:
+            err_msg = _start_ray_worker_nodes(
+                spark_job_server=server,
+                spark_job_group_id="group-1",
+                spark_job_group_desc="",
+                num_worker_nodes=1,
+                using_stage_scheduling=False,
+                ray_head_ip="127.0.0.1",
+                ray_head_port=9339,
+                ray_temp_dir=None,
+                num_cpus_per_node=1,
+                num_gpus_per_node=0,
+                heap_memory_per_node=100_000_000,
+                object_store_memory_per_node=100_000_000,
+                worker_node_options={},
+                collect_log_to_path=None,
+                node_id="1",
+                node_type="ray.worker",
+            )
+        assert "Authentication failed" in err_msg
+        exec_cmd.assert_not_called()
     finally:
         server.shutdown()
         server.server_close()

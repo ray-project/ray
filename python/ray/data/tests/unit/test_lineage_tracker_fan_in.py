@@ -1197,6 +1197,33 @@ def test_reusing_every_input_reruns_only_the_failed_task():
     tracker.register_task_submission(_REUSE_CHILD, deps, plan)
 
 
+def test_plans_involving():
+    """A plan involves the tasks it still re-runs: here the failed child and
+    the seed of its lost input, not the seeds whose outputs the child keeps."""
+    tracker = LineageTracker()
+    deps = _fan_in_three_seeds(tracker)
+    assert tracker.plans_involving(_REUSE_CHILD) == frozenset()
+    assert tracker.plans_involving("missing") == frozenset()
+
+    seeds, plan = tracker.register_task_failed(
+        _REUSE_CHILD, reused_inputs={deps[0], deps[2]}
+    )
+
+    assert tracker.plans_involving(_REUSE_CHILD) == {plan}
+    assert tracker.plans_involving(_REUSE_SEEDS[1]) == {plan}
+    assert tracker.plans_involving(_REUSE_SEEDS[0]) == frozenset()
+
+    tracker.register_task_submission(_REUSE_SEEDS[1], [], plan)
+    tracker.register_block_queued(_REUSE_SEEDS[1], 0, plan)
+    tracker.register_task_complete(
+        _REUSE_SEEDS[1], num_outputs=1, reconstruction_plan_id=plan
+    )
+    tracker.register_task_submission(_REUSE_CHILD, deps, plan)
+    # The child's re-run is submitted: the plan re-runs nothing more.
+    assert tracker.plans_involving(_REUSE_SEEDS[1]) == frozenset()
+    assert tracker.plans_involving(_REUSE_CHILD) == frozenset()
+
+
 def test_task_input_dependencies():
     tracker = LineageTracker()
     deps = _fan_in_three_seeds(tracker)

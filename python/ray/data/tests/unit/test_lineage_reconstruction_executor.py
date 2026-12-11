@@ -21,6 +21,7 @@ from ray.data._internal.execution.operators.lineage_reconstruction_mixin import 
 )
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
+    recover_or_count_lost_output,
 )
 from ray.data.exceptions import LineageReconstructionError
 from ray.exceptions import ActorDiedError, ObjectLostError, RayTaskError
@@ -146,9 +147,17 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
 
     reconstructed = []
 
-    def reconstruct(topology, lineage_tracker, state, lost_task, lost_error):
-        reconstructed.append(lost_task)
-        lost_task.mark_aborted(lost_error)
+    def reconstruct(
+        topology,
+        lineage_tracker,
+        lineage_task_id,
+        failed_plan_ids,
+        lost_error,
+        abort_failed_task,
+        reusable_inputs=None,
+    ):
+        reconstructed.append(lineage_task_id)
+        abort_failed_task()
 
     monkeypatch.setattr(
         "ray.data._internal.execution.streaming_executor_state."
@@ -177,7 +186,7 @@ def test_failed_fetch_of_a_drained_task_is_reconstructed(monkeypatch):
     calls, reconstructed, error, task = _route_lost_fetches(
         monkeypatch, drained=True, num_lost=1
     )
-    assert reconstructed == [task]
+    assert reconstructed == [task.lineage_task_id]
     # Fired once, by the abort; never by a `mark_done` with no error.
     assert calls == [error]
 
@@ -188,7 +197,7 @@ def test_several_failed_fetches_of_one_task_reconstruct_it_once(monkeypatch):
     calls, reconstructed, error, task = _route_lost_fetches(
         monkeypatch, drained=False, num_lost=2
     )
-    assert reconstructed == [task]
+    assert reconstructed == [task.lineage_task_id]
     assert calls == [error]
 
 
@@ -198,13 +207,23 @@ def test_started_reconstruction_aborts_for_reconstruction():
     done_calls = []
     task = _abortable_task(_recording_done_callback(done_calls))
     tracker = MagicMock()
+    tracker.num_object_reconstruction_attempts = 0
     # A plan with no seeds to resubmit. The test only checks how the lost task is
     # aborted.
     tracker.register_task_failed.return_value = (set(), "plan_a")
     lost_error = _lost_error()
 
-    _reconstruct_lost_object({}, tracker, MagicMock(), task, lost_error)
+    _, started = recover_or_count_lost_output(
+        topology={},
+        lineage_tracker=tracker,
+        state=MagicMock(),
+        task=task,
+        error=lost_error,
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+    )
 
+    assert started
     assert task.has_finished
     assert done_calls == [_done_call(lost_error, aborted_for_reconstruction=True)]
 
@@ -223,16 +242,14 @@ def test_reconstruction_error_wraps_object_lost_error():
     object_lost_error = ObjectLostError(
         ray.ObjectRef.nil().hex(), b"owner", "injected by test"
     )
-    lost_output_task = _abortable_task(
-        lambda exc, worker_stats, driver_stats, aborted: None
-    )
-    op_state = MagicMock()
-    op_state.op.name = "test_op"
-
     # A fresh tracker has never seen the task, so reconstruction cannot start.
     with pytest.raises(LineageReconstructionError) as raised:
         _reconstruct_lost_object(
-            {}, LineageTracker(), op_state, lost_output_task, object_lost_error
+            {},
+            LineageTracker(),
+            "seed:0",
+            frozenset(),
+            object_lost_error,
         )
     reconstruction_error = raised.value
 
@@ -393,13 +410,15 @@ def _reuse_setup(
     ``secondary`` only a copy on ``node_b``. The consumer claims the surviving
     inputs at the indices in ``claim``.
     """
-    from ray.data._internal.execution import execution_flags, streaming_executor_state
+    from ray.data._internal.execution import execution_flags
     from ray.data._internal.execution.interfaces import RefBundle
     from ray.data._internal.execution.interfaces.ref_bundle import BlockEntry
     from ray.data._internal.execution.lineage_tracker import ParentBlockOutput
+    from ray.data._internal.experimental.execution import task_input_reuse
     from ray.data.block import BlockMetadata
 
     monkeypatch.setattr(execution_flags, "FT_TRACK_SURVIVING_INPUTS", True)
+    monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "1")
     deps = [ParentBlockOutput(f"seed:{i}", 0) for i in range(3)]
     meta = BlockMetadata(
         num_rows=1, size_bytes=8, exec_stats=None, input_files=None, node_id="node_a"
@@ -421,9 +440,7 @@ def _reuse_setup(
 
         return {ref: {"node_ids": node_ids(i)} for i, ref in enumerate(refs_)}
 
-    monkeypatch.setattr(
-        streaming_executor_state, "get_local_object_locations", locations
-    )
+    monkeypatch.setattr(task_input_reuse, "get_local_object_locations", locations)
 
     calls = []
     consumer = MagicMock(spec=LineageReconstructionMixin)
@@ -440,6 +457,7 @@ def _reuse_setup(
     consumer.join_queued_reconstruction_task.return_value = False
     producer = MagicMock(spec=LineageReconstructionMixin)
     producer.owns_data_task.side_effect = lambda tid: tid.startswith("seed:")
+    producer.withholds_any.return_value = False
     consumer.input_dependencies = [producer]
 
     def task_done_callback(exc, worker_stats, driver_stats, aborted):
@@ -455,11 +473,27 @@ def _reuse_setup(
     )
     tracker = MagicMock()
     tracker.task_input_dependencies.return_value = deps
+    tracker.plans_involving.return_value = frozenset()
     tracker.register_task_failed.return_value = ([], "plan_a")
     state = MagicMock()
     state.op = consumer
     topology = {consumer: state, producer: MagicMock()}
     return deps, inputs, consumer, producer, task, tracker, state, topology, calls
+
+
+def _recover(topology, tracker, state, task, error) -> bool:
+    """Run the executor's recovery of a failed task. Returns whether a
+    reconstruction started."""
+    _, started = recover_or_count_lost_output(
+        topology=topology,
+        lineage_tracker=tracker,
+        state=state,
+        task=task,
+        error=error,
+        max_errored_blocks=-1,
+        num_errored_blocks=0,
+    )
+    return started
 
 
 def test_lost_input_reuses_claimed_survivors(monkeypatch):
@@ -477,7 +511,7 @@ def test_lost_input_reuses_claimed_survivors(monkeypatch):
         calls,
     ) = _reuse_setup(monkeypatch, lost={1}, claim={0})
 
-    _reconstruct_lost_object(topology, tracker, state, task, _lost_error())
+    assert _recover(topology, tracker, state, task, _lost_error())
 
     kwargs = tracker.register_task_failed.call_args.kwargs
     assert kwargs["reused_inputs"] == frozenset({deps[0]})
@@ -510,7 +544,7 @@ def test_input_lost_despite_a_live_copy(monkeypatch, how):
         else _lost_error()
     )
 
-    _reconstruct_lost_object(topology, tracker, state, task, error)
+    assert _recover(topology, tracker, state, task, error)
 
     survivors = consumer.claim_surviving_inputs.call_args.kwargs["survivors"]
     assert [s.dependency for s in survivors] == [deps[0], deps[2]]
@@ -519,10 +553,24 @@ def test_input_lost_despite_a_live_copy(monkeypatch, how):
     )
 
 
-@pytest.mark.parametrize("case", ["no_claim", "nothing_lost", "flag_off"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_claim",
+        "nothing_lost",
+        "flag_off",
+        "task_backend",
+        "in_another_plan",
+        "serves_two_plans",
+        "rebuild_already_withheld",
+    ],
+)
 def test_reconstructs_every_input_without_reuse(monkeypatch, case):
     """Nothing is reused when the consumer claims no survivor, when no input is
-    lost but the task's own actor didn't die, or when the flag is off."""
+    lost but the task's own actor didn't die, when the flag is off, on the task
+    backend, or when another plan already re-runs the task (reuse would run it
+    a second time), when the task's attempt serves two plans, or when the
+    producer already withholds a rebuilt copy of one of its inputs."""
     from ray.data._internal.execution import execution_flags
 
     _, _, consumer, producer, task, tracker, state, topology, calls = _reuse_setup(
@@ -532,8 +580,18 @@ def test_reconstructs_every_input_without_reuse(monkeypatch, case):
     )
     if case == "flag_off":
         monkeypatch.setattr(execution_flags, "FT_TRACK_SURVIVING_INPUTS", False)
+    if case == "task_backend":
+        monkeypatch.setenv("RAY_DATA_ACTOR_ONLY_BACKEND", "0")
+    if case == "in_another_plan":
+        tracker.plans_involving.return_value = frozenset({"plan_of_a_child"})
+    if case == "serves_two_plans":
+        task._reconstruction_plan_ids = frozenset({"plan_a", "plan_b"})
+    if case == "rebuild_already_withheld":
+        task._reconstruction_plan_ids = frozenset({"plan_a"})
+        tracker.plans_involving.return_value = frozenset({"plan_a"})
+        producer.withholds_any.return_value = True
 
-    _reconstruct_lost_object(topology, tracker, state, task, _lost_error())
+    assert _recover(topology, tracker, state, task, _lost_error())
 
     assert tracker.register_task_failed.call_args.kwargs["reused_inputs"] == (
         frozenset()
@@ -560,12 +618,13 @@ def test_own_actor_death_reruns_the_task_on_its_own_input(monkeypatch):
         calls,
     ) = _reuse_setup(monkeypatch, lost=set(), claim={0, 1, 2})
 
-    _reconstruct_lost_object(topology, tracker, state, task, ActorDiedError())
+    assert _recover(topology, tracker, state, task, ActorDiedError())
 
     kwargs = tracker.register_task_failed.call_args.kwargs
     assert kwargs["reused_inputs"] == frozenset(deps)
     assert calls == ["commit", "abort"]
     consumer.stamp_restart_task.assert_called_once_with("child:0", {"plan_a"}, inputs)
+    tracker.plans_involving.assert_called_once_with("child:0")
     topology[producer].add_output.assert_called_once_with(
         consumer.stamp_restart_task.return_value
     )
@@ -579,7 +638,7 @@ def test_own_actor_death_rebuilds_inputs_it_cannot_keep(monkeypatch):
         monkeypatch, lost=set(), claim={0, 1}
     )
 
-    _reconstruct_lost_object(topology, tracker, state, task, ActorDiedError())
+    assert _recover(topology, tracker, state, task, ActorDiedError())
 
     kwargs = tracker.register_task_failed.call_args.kwargs
     assert kwargs["reused_inputs"] == frozenset(deps[:2])
@@ -596,7 +655,7 @@ def test_input_producer_death_reuses_nothing(monkeypatch):
     )
     error = RayTaskError("consume", "traceback", ActorDiedError()).as_instanceof_cause()
 
-    _reconstruct_lost_object(topology, tracker, state, task, error)
+    assert _recover(topology, tracker, state, task, error)
 
     assert tracker.register_task_failed.call_args.kwargs["reused_inputs"] == (
         frozenset()
@@ -617,14 +676,14 @@ def test_own_actor_death_joins_a_queued_rerun(monkeypatch):
     shared = cast(Any, inputs.blocks[1].ref).hex()
     consumer.queued_input_block_ids.return_value = frozenset({shared})
 
-    _reconstruct_lost_object(topology, tracker, state, task, ActorDiedError())
+    assert _recover(topology, tracker, state, task, ActorDiedError())
 
     consumer.join_queued_reconstruction_task.assert_called_once_with(
         "child:0", {"plan_a"}
     )
     consumer.queued_input_block_ids.assert_called_once_with("child:0")
-    task_index, kept, producer_op = consumer.commit_claimed_inputs.call_args.args
-    assert (task_index, producer_op) == (5, producer)
+    task_index, kept = consumer.commit_claimed_inputs.call_args.args
+    assert task_index == 5
     assert [claim.block_id for claim in kept] == [shared]
     consumer.stamp_restart_task.assert_not_called()
     producer.seed_reused_inputs.assert_not_called()
@@ -637,8 +696,7 @@ def test_reuse_claim_not_committed_when_reconstruction_cannot_start(monkeypatch)
     )
     tracker.register_task_failed.side_effect = ValueError("broken lineage")
 
-    with pytest.raises(LineageReconstructionError):
-        _reconstruct_lost_object(topology, tracker, state, task, _lost_error())
+    assert not _recover(topology, tracker, state, task, _lost_error())
 
     consumer.commit_claimed_inputs.assert_not_called()
 

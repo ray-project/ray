@@ -11,15 +11,15 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
-    Any,
+    Callable,
     DefaultDict,
     Dict,
+    FrozenSet,
     List,
     NamedTuple,
     Optional,
     Set,
     Tuple,
-    cast,
 )
 
 import ray
@@ -44,15 +44,16 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     Waitable,
     is_data_lineage_recoverable_error,
 )
-from ray.data._internal.execution.interfaces.ref_bundle import BlockSlice
+from ray.data._internal.execution.lineage_tracker import (
+    LineageTaskId,
+    ReconstructionPlanId,
+)
 from ray.data._internal.execution.operators.base_physical_operator import (
     InternalQueueOperatorMixin,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
-    ClaimedInput,
     LineageReconstructionMixin,
-    SurvivingInput,
 )
 from ray.data._internal.execution.ranker import Ranker
 from ray.data._internal.execution.resource_manager import (
@@ -64,25 +65,25 @@ from ray.data._internal.util import (
     unify_schemas_with_validation,
 )
 from ray.data.exceptions import LineageReconstructionError
-from ray.exceptions import (
-    ObjectLostError,
-    RayActorError,
-    RayTaskError,
-    UserCodeException,
-)
-from ray.experimental.locations import get_local_object_locations
+from ray.exceptions import ObjectLostError, RayActorError, UserCodeException
 
 if TYPE_CHECKING:
-    from ray.data._internal.execution.lineage_tracker import (
-        LineageTaskId,
-        LineageTracker,
-        ParentBlockOutput,
+    from ray.data._internal.execution.external_consumer_tasks import (
+        ExternalConsumerTasks,
     )
+    from ray.data._internal.execution.lineage_tracker import LineageTracker
     from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
+    from ray.data._internal.execution.operators.output_splitter import OutputSplitter
     from ray.data._internal.execution.resource_bank import ResourceBankBase
+    from ray.data._internal.experimental.execution.task_input_reuse import (
+        ReusableInputs,
+    )
     from ray.data.block import Schema
 
 logger = logging.getLogger(__name__)
+
+# Names the source of an errored block that an external consumer reported.
+_EXTERNAL_CONSUMER_NAME = "external consumer"
 
 
 # Holds the full execution state of the streaming topology. It's a dict mapping each
@@ -426,6 +427,10 @@ class OpState:
         self.inputs_done_called = False
         # Tracks whether `input_done` is called for each input op.
         self.input_done_called = [False] * len(op.input_dependencies)
+        # Whether lineage reconstruction ever reopened this op after it finished. It
+        # records the reopen and stays set once the op finishes again, so whether the
+        # op is re-running now also depends on `op.has_execution_finished()`.
+        self.reopened_for_reconstruction = False
         # Used for StreamingExecutor to signal exception or end of execution
         self._finished: bool = False
         self._exception: Optional[Exception] = None
@@ -736,9 +741,13 @@ def _clear_downstream_completion_state(
         if op in seen:
             continue
         seen.add(op)
+        op_state = topology[op]
+        # An op downstream that hadn't finished yet just keeps running, so only a
+        # finished op counts as reopened.
+        if op.has_execution_finished():
+            op_state.reopened_for_reconstruction = True
         op._is_execution_marked_finished = False
         op._inputs_complete = False
-        op_state = topology[op]
         op_state.inputs_done_called = False
         op_state.input_done_called = [False] * len(op.input_dependencies)
         stack.extend(op.output_dependencies)
@@ -752,28 +761,36 @@ def _clear_downstream_completion_state(
 def _reconstruct_lost_object(
     topology: Topology,
     lineage_tracker: "LineageTracker",
-    state: "OpState",
-    task: OpTask,
+    lineage_task_id: LineageTaskId,
+    failed_plan_ids: FrozenSet[ReconstructionPlanId],
     lost_error: Exception,
+    abort_failed_task: Optional[Callable[[], None]] = None,
+    reusable_inputs: Optional["ReusableInputs"] = None,
 ) -> None:
-    """Plan and trigger a reconstruction for a lost task output.
+    """Plan and trigger a reconstruction for a task that hit a lost object.
 
     Walks the failed task's dependencies to its seed tasks, gets their retained seed inputs,
     and resubmits them to the source operator. Only the branches on the
     path to the lost object are re-executed -- outputs the plan does not need are
-    dropped as ``OBJECT_PRUNED`` rather than re-emitted. With
-    ``FT_TRACK_SURVIVING_INPUTS``, the failed task's inputs that are still alive
-    are kept for its re-run, and only the lost ones are traced (see
-    ``_plan_input_reuse``). If none is lost, the task re-runs on its own input
-    and nothing else re-runs.
+    dropped as ``OBJECT_PRUNED`` rather than re-emitted.
+
+    Inputs of the failed task passed as ``reusable_inputs`` are not rebuilt:
+    the task's re-run takes them as they are. If that is every input, the task
+    is queued again on its own input and nothing else re-runs.
 
     Args:
         topology: The executor's operator topology, searched for the operator
             that retained each seed task's input.
         lineage_tracker: The tracker recording the dataset's task lineage.
-        state: The state of the operator whose task output was lost.
-        task: The task whose output was lost.
-        lost_error: The error raised when reading the lost output.
+        lineage_task_id: The task that hit the lost object.
+        failed_plan_ids: The plans the task served, or empty for a fresh attempt.
+        lost_error: The error raised when reading the lost object.
+        abort_failed_task: Called once reconstruction can start, before any seed
+            input is re-injected. Not called if reconstruction can't start.
+            External consumer tasks run outside the executor and have no task to
+            abort, so they leave it unset.
+        reusable_inputs: The failed task's inputs that its re-run reuses (see
+            ``task_input_reuse``), or ``None`` to rebuild every input.
 
     Raises:
         LineageReconstructionError: If reconstruction cannot start. It is the
@@ -781,46 +798,29 @@ def _reconstruct_lost_object(
             executor thread, so the caller catches it and falls back to the error
             path rather than tearing down the whole dataset.
     """
-    if not isinstance(task, DataOpTask) or not task.is_lineage_tracked:
-        raise LineageReconstructionError(
-            lost_error,
-            f"task {task.task_index()} on operator {state.op.name!r} is not tracked "
-            "by the lineage graph.",
-        ) from lost_error
-
-    reuse = (
-        _plan_input_reuse(
-            topology=topology,
-            op=state.op,
-            task=task,
-            lineage_tracker=lineage_tracker,
-            lost_error=lost_error,
-        )
-        if execution_flags.FT_TRACK_SURVIVING_INPUTS
-        else None
-    )
-    reused_inputs = frozenset(reuse.reused) if reuse is not None else frozenset()
-
     # A retry of a failed reconstruction attempt reuses the reconstruction plans it served; a fresh failure
     # opens a new one. Plans keep separate buckets on shared ancestors, so concurrent
     # plans do not interfere.
     # A plan's trace can stop at a task with a queued reconstruction task and return
     # no seeds, while another plan of the same task reaches a seed. So each seed is
     # re-executed only for the plans whose trace returned it.
-    seed_to_plan_ids: Dict[str, Set[str]] = defaultdict(set)
-    reconstruction_plan_ids: Set[str] = set()
+    seed_to_plan_ids: Dict[LineageTaskId, Set[ReconstructionPlanId]] = defaultdict(set)
+    reconstruction_plan_ids: Set[ReconstructionPlanId] = set()
+    reused_inputs = (
+        frozenset(reusable_inputs.kept) if reusable_inputs is not None else frozenset()
+    )
     try:
-        if task.reconstruction_plan_ids:
-            for failed_plan_id in sorted(task.reconstruction_plan_ids):
+        if failed_plan_ids:
+            for failed_plan_id in sorted(failed_plan_ids):
                 seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
-                    task.lineage_task_id, failed_plan_id, reused_inputs=reused_inputs
+                    lineage_task_id, failed_plan_id, reused_inputs=reused_inputs
                 )
                 for seed_id in seed_ids:
                     seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
                 reconstruction_plan_ids.add(reconstruction_plan_id)
         else:
             seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
-                task.lineage_task_id, reused_inputs=reused_inputs
+                lineage_task_id, reused_inputs=reused_inputs
             )
             for seed_id in seed_ids:
                 seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
@@ -828,8 +828,7 @@ def _reconstruct_lost_object(
     except ValueError as err:
         raise LineageReconstructionError(
             lost_error,
-            f"task {task.lineage_task_id} on operator {state.op.name!r} is not "
-            f"registered with the lineage graph ({err}).",
+            f"task {lineage_task_id} is not registered with the lineage graph ({err}).",
         ) from lost_error
 
     seed_task_ids = sorted(seed_to_plan_ids)
@@ -860,62 +859,46 @@ def _reconstruct_lost_object(
             ) from lost_error
         resubmissions.append((seed_id, seed_op, seed_input))
 
-    if reuse is not None:
-        if reuse.restart_input is not None and (
-            reuse.consumer_op.join_queued_reconstruction_task(
-                reuse.lineage_task_id, reconstruction_plan_ids
+    # The abort releases the failed attempt's inputs, so the kept ones are
+    # committed first.
+    if reusable_inputs is not None and not reusable_inputs.keep_charged(
+        reconstruction_plan_ids
+    ):
+        logger.debug(
+            "[lineage-reconstruction] Plan(s) %s joined the queued reconstruction "
+            "task of task %s.",
+            plans_str,
+            lineage_task_id,
+        )
+        reusable_inputs = None
+    if abort_failed_task is not None:
+        abort_failed_task()
+
+    if reusable_inputs is not None:
+        consumer_op = reusable_inputs.consumer_op
+        if reusable_inputs.all_reusable:
+            # Nothing to rebuild: queue the task again on its own input.
+            _clear_downstream_completion_state(topology, consumer_op)
+            topology[consumer_op.input_dependencies[0]].add_output(
+                reusable_inputs.stamp_whole_input(reconstruction_plan_ids)
             )
-        ):
-            # A queued re-run of this task already holds its input. Plans that
-            # became ready at different times can release the same blocks, so
-            # that input can share blocks with this attempt's: keep those
-            # charged for it, and let the abort release the rest.
-            queued = reuse.consumer_op.queued_input_block_ids(reuse.lineage_task_id)
-            reuse.consumer_op.commit_claimed_inputs(
-                task.task_index(),
-                [claim for claim in reuse.claims if claim.block_id in queued],
-                reuse.producer_op,
-            )
-            logger.debug(
-                "[lineage-reconstruction] Plan(s) %s joined the queued "
-                "reconstruction task of task %s on operator %r.",
+            logger.info(
+                "[lineage-reconstruction] Re-queued task %s on operator %r on its "
+                "own input, all still alive, for plan(s) %s.",
+                lineage_task_id,
+                consumer_op.name,
                 plans_str,
-                task.lineage_task_id,
-                state.op.name,
-            )
-            reuse = None
-        else:
-            # The abort must keep the claimed inputs charged instead of
-            # releasing them.
-            reuse.consumer_op.commit_claimed_inputs(
-                task.task_index(), reuse.claims, reuse.producer_op
-            )
-            logger.debug(
-                "[lineage-reconstruction] Task %s keeps %d surviving input "
-                "block(s) for its re-run.",
-                task.lineage_task_id,
-                len(reuse.claims),
-            )
-    # Abort the task so the operator releases every resource it reserved. It's
-    # not counted as failed since its lost output is being reconstructed.
-    task.mark_aborted(lost_error, aborted_for_reconstruction=True)
-    if reuse is not None:
-        if reuse.restart_input is not None:
-            _requeue_failed_task(
-                topology=topology,
-                op=reuse.consumer_op,
-                lineage_task_id=reuse.lineage_task_id,
-                reconstruction_plan_ids=reconstruction_plan_ids,
-                restart_input=reuse.restart_input,
             )
             return
-        # The plan's re-run of the failed task waits for its lost inputs and
-        # takes the surviving ones from here.
+        # The kept inputs wait in the producer for the rebuilt ones. A task that
+        # serves several plans reuses nothing, so there is one plan here.
         (reconstruction_plan_id,) = reconstruction_plan_ids
-        reuse.producer_op.seed_reused_inputs(
-            reconstruction_plan_id=reconstruction_plan_id,
-            failed_lineage_task_id=reuse.lineage_task_id,
-            reused=reuse.reused,
+        reusable_inputs.withhold_until_rebuilt(reconstruction_plan_id)
+        logger.debug(
+            "[lineage-reconstruction] Task %s keeps %d input block(s) for its "
+            "re-run.",
+            lineage_task_id,
+            len(reusable_inputs.claims),
         )
 
     for seed_id, seed_op, seed_input in resubmissions:
@@ -958,226 +941,15 @@ def _reconstruct_lost_object(
         logger.warning(
             "Reconstructing lost object for task %s via plan(s) %s from pending "
             "reconstruction tasks. No seed task is resubmitted.",
-            task.lineage_task_id,
+            lineage_task_id,
             plans_str,
         )
         return
     logger.warning(
         "Reconstructing lost object for task %s via plan(s) %s from seed task(s) %s.",
-        task.lineage_task_id,
+        lineage_task_id,
         plans_str,
         ", ".join(seed_task_ids),
-    )
-
-
-@dataclass
-class _InputReuse:
-    """The surviving inputs a failed task reuses (see ``_plan_input_reuse``)."""
-
-    # The failed task.
-    lineage_task_id: "LineageTaskId"
-    # The surviving inputs the consumer operator claimed. The plan withholds
-    # them until the lost inputs are rebuilt.
-    claims: List[ClaimedInput]
-    # The failed task's operator, which claimed them.
-    consumer_op: LineageReconstructionMixin
-    # The operator that produced every input of the task.
-    producer_op: LineageReconstructionMixin
-    # The task's whole input, in its original order, when every input is kept:
-    # the task re-runs on it directly instead of waiting for a rebuild.
-    restart_input: Optional[RefBundle] = None
-
-    @property
-    def reused(self) -> Dict["ParentBlockOutput", RefBundle]:
-        """The claimed inputs, each a one-block bundle, by the output it is."""
-        return {c.survivor.dependency: c.survivor.bundle for c in self.claims}
-
-
-def _requeue_failed_task(
-    *,
-    topology: Topology,
-    op: LineageReconstructionMixin,
-    lineage_task_id: "LineageTaskId",
-    reconstruction_plan_ids: Set[str],
-    restart_input: RefBundle,
-) -> None:
-    """Queue a failed task's re-run on its own input, which it kept whole."""
-    _clear_downstream_completion_state(topology, op)
-    stamped = op.stamp_restart_task(
-        lineage_task_id, reconstruction_plan_ids, restart_input
-    )
-    topology[op.input_dependencies[0]].add_output(stamped)
-    logger.info(
-        "[lineage-reconstruction] Re-queued task %s on operator %r on its own "
-        "%d input block(s), all still alive, for plan(s) %s.",
-        lineage_task_id,
-        op.name,
-        len(restart_input.blocks),
-        ", ".join(sorted(reconstruction_plan_ids)),
-    )
-
-
-def _is_own_actor_death(error: Exception) -> bool:
-    """Whether ``error`` says the actor running the failed task died, rather
-    than the producer of one of its inputs.
-
-    Ray raises the two differently:
-
-    - The task's own actor died: a bare ``RayActorError`` (or a subclass such
-      as ``ActorDiedError``). Its inputs are untouched, so the task can re-run
-      on them.
-    - An input's producer actor died: the input object stores that error, and
-      reading it raises it wrapped in a ``RayTaskError`` (an instance of both
-      classes). That input is lost, so a re-run on the same input would fail
-      again.
-    """
-    return isinstance(error, RayActorError) and not isinstance(error, RayTaskError)
-
-
-def _failed_object_hex(error: Exception) -> Optional[str]:
-    """The object a task failed to read its input from, if ``error`` names one."""
-    for candidate in (error, getattr(error, "cause", None)):
-        if isinstance(candidate, ObjectLostError):
-            return candidate.object_ref_hex
-    return None
-
-
-def _plan_input_reuse(
-    *,
-    topology: Topology,
-    op: PhysicalOperator,
-    task: DataOpTask,
-    lineage_tracker: "LineageTracker",
-    lost_error: Exception,
-) -> Optional[_InputReuse]:
-    """Let the failed task's operator claim the task's inputs that are still
-    alive, so they stay charged until its re-run takes them, and only the lost
-    inputs are rebuilt.
-
-    If no input is lost because the task's own actor died, and every input
-    can be claimed, the task re-runs on its whole input (``restart_input``).
-
-    Returns ``None`` to reconstruct every input as before, which happens when:
-      - the operator doesn't keep the task's input, or the task serves more
-        than one plan;
-      - the input doesn't match the task's recorded dependencies, or comes from
-        more than one operator;
-      - no input is lost and the task's own actor didn't die;
-      - no input survives that the operator can claim.
-    """
-    if not isinstance(op, LineageReconstructionMixin):
-        return None
-    lineage_task_id = task.lineage_task_id
-    if lineage_task_id is None:
-        return None
-
-    def declined(reason: str, *args: Any) -> None:
-        logger.debug(
-            "[lineage-reconstruction] Task %s reuses none of its inputs: " + reason,
-            lineage_task_id,
-            *args,
-        )
-        return None
-
-    if len(task.reconstruction_plan_ids) > 1:
-        return declined("it serves %d plans.", len(task.reconstruction_plan_ids))
-    if len(op.input_dependencies) != 1:
-        return declined("it reads from %d operators.", len(op.input_dependencies))
-    task_index = task.task_index()
-    inputs = op.running_task_input(task_index)
-    if inputs is None or not inputs.blocks:
-        return declined("its input is not kept.")
-    try:
-        dependencies = lineage_tracker.task_input_dependencies(lineage_task_id)
-    except ValueError:
-        return declined("its dependencies are not tracked.")
-    if len(dependencies) != len(inputs.blocks):
-        return declined(
-            "%d input blocks but %d dependencies.",
-            len(inputs.blocks),
-            len(dependencies),
-        )
-    producer_ops = {
-        next(
-            (
-                other
-                for other in topology
-                if isinstance(other, LineageReconstructionMixin)
-                and other.owns_data_task(dependency.parent_lineage_task_id)
-            ),
-            None,
-        )
-        for dependency in dependencies
-    }
-    if len(producer_ops) != 1:
-        return declined("its inputs come from %d operators.", len(producer_ops))
-    (producer_op,) = producer_ops
-    if producer_op is None:
-        return declined("no operator owns its producer tasks.")
-
-    # The driver owns every block, so this is a local lookup. Core drops a dead
-    # node's copies when it learns of the death. A block whose primary copy (on
-    # the node that made it) is gone is lost even if other copies survive:
-    # without Core lineage reconstruction its owner marks it failed, and every
-    # later read raises. A block small enough to live in the driver's memory
-    # store reports no node either, so it is rebuilt, as without reuse.
-    # ``Any``: block refs are typed ``ray.types.ObjectRef``, which neither
-    # matches the ``ray.ObjectRef`` the lookup takes nor declares ``hex``.
-    refs: List[Any] = [entry.ref for entry in inputs.blocks]
-    locations: Dict[Any, Dict[str, Any]] = get_local_object_locations(refs)
-    failed_hex = _failed_object_hex(lost_error)
-    survivors: List[SurvivingInput] = []
-    num_lost = 0
-    # ``RefBundle.__post_init__`` always fills in ``slices``.
-    slices = cast(Tuple[Optional[BlockSlice], ...], inputs.slices)
-    for dependency, entry, block_slice, ref in zip(
-        dependencies, inputs.blocks, slices, refs
-    ):
-        node_ids = (locations.get(ref) or {}).get("node_ids") or []
-        primary = entry.metadata.node_id
-        if (
-            not node_ids
-            or (primary is not None and primary not in node_ids)
-            or ref.hex() == failed_hex
-        ):
-            num_lost += 1
-            continue
-        survivors.append(
-            SurvivingInput(
-                dependency=dependency,
-                bundle=RefBundle(
-                    blocks=(entry,),
-                    owns_blocks=inputs.owns_blocks,
-                    schema=inputs.schema,
-                    slices=(block_slice,),
-                ),
-            )
-        )
-    if num_lost == 0 and not _is_own_actor_death(lost_error):
-        return declined(
-            "all %d input block(s) still have their primary copy, but its own "
-            "actor didn't die.",
-            len(refs),
-        )
-
-    claims = op.claim_surviving_inputs(
-        task_index=task_index, survivors=survivors, producer_op=producer_op
-    )
-    if not claims:
-        return declined(
-            "%d of %d block(s) are lost and none of the %d survivor(s) can be kept.",
-            num_lost,
-            len(refs),
-            len(survivors),
-        )
-    return _InputReuse(
-        lineage_task_id=lineage_task_id,
-        claims=claims,
-        consumer_op=op,
-        producer_op=producer_op,
-        restart_input=(
-            inputs if num_lost == 0 and len(claims) == len(survivors) else None
-        ),
     )
 
 
@@ -1263,8 +1035,32 @@ def recover_or_count_lost_output(
         state.op.name,
     )
     lineage_tracker.num_object_reconstruction_attempts += 1
+    reusable_inputs = None
+    if (
+        execution_flags.FT_TRACK_SURVIVING_INPUTS
+        and execution_flags.actor_only_backend_enabled()
+    ):
+        from ray.data._internal.experimental.execution.task_input_reuse import (
+            get_reusable_task_inputs,
+        )
+
+        reusable_inputs = get_reusable_task_inputs(
+            op=state.op, task=task, lineage_tracker=lineage_tracker, error=error
+        )
     try:
-        _reconstruct_lost_object(topology, lineage_tracker, state, task, error)
+        _reconstruct_lost_object(
+            topology,
+            lineage_tracker,
+            task.lineage_task_id,
+            task.reconstruction_plan_ids,
+            error,
+            reusable_inputs=reusable_inputs,
+            # Abort the task so the operator releases every resource it reserved. It's
+            # not counted as failed since its lost output is being reconstructed.
+            abort_failed_task=lambda: task.mark_aborted(
+                error, aborted_for_reconstruction=True
+            ),
+        )
     except LineageReconstructionError as recon_error:
         # Reconstruction could not start: abort the task once and count it.
         task.mark_aborted(recon_error)
@@ -1558,6 +1354,70 @@ def process_completed_tasks(
     return CompletedTasks(
         num_errored_blocks, idle=not waitables and num_bytes_read == 0
     )
+
+
+def process_external_consumer_tasks(
+    topology: Topology,
+    lineage_tracker: Optional["LineageTracker"],
+    external_consumer_tasks: "ExternalConsumerTasks",
+    output_splitter: Optional["OutputSplitter"],
+    max_errored_blocks: int,
+) -> int:
+    """Process the tasks external consumers reported since the last step. A task
+    whose input was lost is reconstructed like a task inside the executor, or
+    counted as an errored block if it can't be reconstructed.
+
+    Call after ``process_completed_tasks()``, with the errored-block budget it
+    left.
+
+    Args:
+        topology: The executor's operator topology.
+        lineage_tracker: Optional tracker for experimental lineage reconstruction.
+            ``None`` counts every lost input as an errored block.
+        external_consumer_tasks: The tasks outside the executor that consume
+            its outputs.
+        output_splitter: The executor's output operator, if it splits the
+            output. A block reconstructed for an external task goes back to the
+            split that received the original block.
+        max_errored_blocks: Max number of errored blocks to allow, unlimited if
+            negative.
+
+    Returns:
+        The number of errored blocks.
+    """
+    num_errored_blocks = 0
+    for lost_input in external_consumer_tasks.update_lineage(lineage_tracker):
+        if lineage_tracker is None:
+            num_errored_blocks = _handle_data_op_task_exception(
+                lost_input.error,
+                _EXTERNAL_CONSUMER_NAME,
+                max_errored_blocks,
+                num_errored_blocks,
+            )
+            continue
+        lineage_tracker.num_object_reconstruction_attempts += 1
+        try:
+            _reconstruct_lost_object(
+                topology,
+                lineage_tracker,
+                lost_input.lineage_task_id,
+                lost_input.reconstruction_plan_ids,
+                lost_input.error,
+            )
+        except LineageReconstructionError as recon_error:
+            num_errored_blocks = _handle_data_op_task_exception(
+                recon_error,
+                _EXTERNAL_CONSUMER_NAME,
+                max_errored_blocks,
+                num_errored_blocks,
+            )
+            continue
+        if lost_input.output_split_idx is not None:
+            assert output_splitter is not None, lost_input
+            output_splitter.route_reconstructed_block_to_split(
+                lost_input.lineage_task_id, lost_input.output_split_idx
+            )
+    return num_errored_blocks
 
 
 def update_operator_states(topology: Topology) -> None:

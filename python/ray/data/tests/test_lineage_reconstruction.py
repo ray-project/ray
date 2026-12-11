@@ -12,7 +12,10 @@ from ray.data import ActorPoolStrategy, Dataset
 from ray.data._internal.datasource.parquet_datasink import ParquetDatasink
 from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
 from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
-from ray.data._internal.execution.lineage_tracker import LineageTracker
+from ray.data._internal.execution.lineage_tracker import (
+    LineageTracker,
+    parse_lineage_task_id,
+)
 from ray.data._internal.execution.operators.lineage_reconstruction_mixin import (
     WithheldOutput,
 )
@@ -142,15 +145,8 @@ def _lose(topology: Dict, tracker: LineageTracker, lost_task_id: str) -> None:
         tracker: The lineage tracker the operators share.
         lost_task_id: The lineage task ID of the task whose output was lost.
     """
-    task = DataOpTask(
-        0, MagicMock(), MagicMock(), "lost_op", lineage_task_id=lost_task_id
-    )
     _reconstruct_lost_object(
-        topology,
-        tracker,
-        MagicMock(),
-        task,
-        _lost_error(),
+        topology, tracker, lost_task_id, frozenset(), _lost_error()
     )
 
 
@@ -348,21 +344,13 @@ def test_seed_re_execution_is_stamped_only_with_plans_that_traced_to_it(
     }
 
     def lose(lost_task_id, plan_ids):
-        task = DataOpTask(
-            0,
-            MagicMock(),
-            MagicMock(),
-            "lost_op",
-            lineage_task_id=lost_task_id,
-            reconstruction_plan_ids=frozenset(plan_ids),
-        )
         calls = topology[source_op].add_output.call_args_list
         num_calls = len(calls)
         _reconstruct_lost_object(
             topology,
             tracker,
-            MagicMock(),
-            task,
+            lost_task_id,
+            frozenset(plan_ids),
             ObjectLostError(ray.ObjectRef.nil().hex(), None, "injected by test"),
         )
         # The seed's re-injected input, or None if the loss joined a queued one.
@@ -731,6 +719,113 @@ def test_retrace_through_a_task_reusing_an_input_owes_it_nothing_again(
         assert tracker.get_pending_children(seed_task_id, plan) == {}
 
 
+def test_kept_input_lost_while_withheld_is_rebuilt_in_a_second_round(
+    ray_start_regular_shared,  # noqa: F405
+):
+    """A child loses input B and keeps A. While A waits for the rebuilt B', A
+    is lost too, which the child's re-run finds when it reads A. The second
+    round keeps B' and rebuilds only A: the child is released again on A' and
+    B', and nothing is left owed or withheld."""
+    producer, consumer, seed_input, tracker = _seed_and_consumer_ops()
+    seed_task_ids = [producer._lineage_task_id_for(index) for index in range(2)]
+    child_task_id = consumer._lineage_task_id_for(0)
+    first_run = _produced_bundles([[1], [2]])
+    for seed_task_id, bundle in zip(seed_task_ids, first_run):
+        block_id = bundle.block_refs[0].hex()  # pyrefly: ignore[missing-attribute]
+        tracker.register_task_submission(seed_task_id, [])
+        tracker.register_seed_input(seed_task_id, seed_input)
+        tracker.register_block_output(seed_task_id, block_id, 0)
+        tracker.register_block_queued(seed_task_id, 0)
+        tracker.register_task_complete(seed_task_id, num_outputs=1)
+    deps = tracker.resolve_dependencies(
+        [b.block_refs[0].hex() for b in first_run]  # pyrefly: ignore
+    )
+    tracker.register_task_submission(child_task_id, deps)
+
+    # Round 1: B is lost, A is kept. B' is rebuilt and the child is released.
+    seeds, plan = tracker.register_task_failed(child_task_id, reused_inputs={deps[0]})
+    assert seeds == [seed_task_ids[1]]
+    producer.seed_reused_inputs(
+        reconstruction_plan_id=plan,
+        failed_lineage_task_id=child_task_id,
+        reused={deps[0]: first_run[0]},
+    )
+    stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
+    (rebuilt_b,) = _produced_bundles([[2]])
+    _run_to_completion(producer, stamped, [rebuilt_b])
+    (released,) = _drain(producer)
+    assert released.block_refs == [first_run[0].block_refs[0], rebuilt_b.block_refs[0]]
+    consumer._submit_data_task(MagicMock(), released)
+
+    # Round 2: the re-run fails on A. It keeps B' and only A is rebuilt.
+    seeds, second_plan = tracker.register_task_failed(
+        child_task_id, plan, reused_inputs={deps[1]}
+    )
+    assert (seeds, second_plan) == ([seed_task_ids[0]], plan)
+    producer.seed_reused_inputs(
+        reconstruction_plan_id=plan,
+        failed_lineage_task_id=child_task_id,
+        reused={deps[1]: rebuilt_b},
+    )
+    assert not producer.has_next()
+    stamped = producer.stamp_seed_reconstruction_task(seeds[0], {plan}, seed_input)
+    (rebuilt_a,) = _produced_bundles([[1]])
+    _run_to_completion(producer, stamped, [rebuilt_a])
+
+    (released,) = _drain(producer)
+    assert released.block_refs == [rebuilt_a.block_refs[0], rebuilt_b.block_refs[0]]
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        child_task_id, frozenset({plan})
+    )
+    assert producer._reconstruction_outputs == {}
+    tracker.register_task_submission(child_task_id, deps, plan)
+    for seed_task_id in seed_task_ids:
+        assert tracker.get_pending_children(seed_task_id, plan) == {}
+
+
+@pytest.mark.parametrize("has_external_consumer", [True, False])
+def test_external_consumer_task_is_released_without_an_owning_operator(
+    ray_start_regular_shared, has_external_consumer  # noqa: F405
+):
+    """The seed's output went to an external consumer task, which lost it.
+
+    No operator owns an external consumer task, so the re-produced block is
+    released stamped for it without joining or queueing a reconstruction task in
+    a downstream operator. Without the flag the release looks for that operator
+    and fails.
+    """
+    producer, _, seed_input, tracker = _seed_and_consumer_ops()
+    if has_external_consumer:
+        producer.set_has_external_consumer()
+
+    seed_task_id = producer._lineage_task_id_for(0)
+    external_task_id = "consumer:0"
+    seed_block_id = "seed/0"
+    tracker.register_task_submission(seed_task_id, [])
+    tracker.register_block_output(seed_task_id, seed_block_id, 0)
+    tracker.register_block_queued(seed_task_id, 0)
+    tracker.register_task_submission(
+        external_task_id, tracker.resolve_dependencies([seed_block_id])
+    )
+    seed_task_ids, plan = tracker.register_task_failed(external_task_id)
+    assert seed_task_ids == [seed_task_id]
+
+    stamped = producer.stamp_seed_reconstruction_task(seed_task_id, {plan}, seed_input)
+    (output,) = _produced_bundles([[1]])
+    if not has_external_consumer:
+        with pytest.raises(ValueError, match="owns child reconstruction task"):
+            _run_to_completion(producer, stamped, [output])
+        return
+    _run_to_completion(producer, stamped, [output])
+
+    (released,) = _drain(producer)
+    assert released.block_refs == output.block_refs
+    assert released.reconstruction_stamp == ReconstructionStamp(
+        external_task_id, frozenset({plan})
+    )
+    assert producer._reconstruction_outputs == {}
+
+
 def test_lost_reconstruction_task_is_re_traced_under_its_plan(
     ray_start_regular_shared,  # noqa: F405
 ):
@@ -771,12 +866,16 @@ def test_lost_reconstruction_task_is_re_traced_under_its_plan(
     assert consumer_task.reconstruction_plan_ids == frozenset({leaf_task_id})
 
     # The consumer's reconstruction task loses its input as well.
+    lost_error = _lost_error()
     _reconstruct_lost_object(
         topology,
         tracker,
-        MagicMock(),
-        consumer_task,
-        _lost_error(),
+        consumer_task_id,
+        consumer_task.reconstruction_plan_ids,
+        lost_error,
+        abort_failed_task=lambda: consumer_task.mark_aborted(
+            lost_error, aborted_for_reconstruction=True
+        ),
     )
 
     # The seed is re-injected again, under the leaf's plan.
@@ -801,8 +900,17 @@ def test_failed_reconstruction_aborts_the_lost_task_once(
     DataContext.get_current().max_errored_blocks = 1
     reconstruction_attempts = []
 
-    def fail_reconstruction(topology, lineage_tracker, state, task, lost_error):
-        reconstruction_attempts.append(task.task_index())
+    def fail_reconstruction(
+        topology,
+        lineage_tracker,
+        lineage_task_id,
+        failed_plan_ids,
+        lost_error,
+        abort_failed_task=None,
+        reusable_inputs=None,
+    ):
+        _, task_index = parse_lineage_task_id(lineage_task_id)
+        reconstruction_attempts.append(task_index)
         raise LineageReconstructionError(lost_error, "failed by test")
 
     def lost_output(self, max_to_read, metadata_fetcher):

@@ -97,6 +97,9 @@ class SortRangePartitioner:
 class SortShuffleMapOp(ShuffleMapOp):
     """Locally sort and range-partition inputs for sort shuffle v2.
 
+    Deprecated with the object-store shuffle v2 transport, removed in Ray
+    2.64; ``plan_disk_sort_shuffle_map`` is the disk-based replacement.
+
     When the user does not provide boundaries, the upstream ``SortSamplingOp``
     computes them before forwarding any inputs. Sampling lifecycle and buffering
     therefore remain separate from the regular shuffle-map implementation.

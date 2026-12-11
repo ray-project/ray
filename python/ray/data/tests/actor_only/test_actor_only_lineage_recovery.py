@@ -127,7 +127,7 @@ def _release_producer_after_failure(monkeypatch, release: str) -> None:
 def _report_inputs_on_this_node(monkeypatch, lost_indices=()) -> None:
     """Report every looked-up block on this (the only) node, except the ones at
     ``lost_indices``, which no node has."""
-    from ray.data._internal.execution import streaming_executor_state
+    from ray.data._internal.experimental.execution import task_input_reuse
 
     node_id = ray.get_runtime_context().get_node_id()
 
@@ -137,9 +137,7 @@ def _report_inputs_on_this_node(monkeypatch, lost_indices=()) -> None:
             for i, ref in enumerate(refs)
         }
 
-    monkeypatch.setattr(
-        streaming_executor_state, "get_local_object_locations", locations
-    )
+    monkeypatch.setattr(task_input_reuse, "get_local_object_locations", locations)
 
 
 @pytest.mark.parametrize("reuse, expected_seed_reruns", [(False, 3), (True, 1)])
@@ -199,7 +197,7 @@ def test_lost_input_reuses_the_surviving_ones(
 
     assert lost == [0]
     assert caplog.text.count("Re-injected seed task") == expected_seed_reruns
-    assert ("keeps 2 surviving input block(s)" in caplog.text) == reuse
+    assert ("keeps 2 input block(s) for its re-run" in caplog.text) == reuse
 
 
 class _DieOnce:

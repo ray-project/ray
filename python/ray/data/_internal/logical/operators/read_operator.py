@@ -270,6 +270,8 @@ class ReadFiles(
     scanner: "Scanner"
     schema: "pa.Schema"
     parallelism: int
+    # Complete input count from schema planning, or None when unavailable.
+    planned_num_rows: Optional[int] = field(default=None, kw_only=True)
     ray_remote_args: Dict[str, Any] = field(default_factory=dict)
     compute: Optional[ComputeStrategy] = None
     # Optional post-read block transform. Used by ``read_parquet``'s
@@ -327,15 +329,20 @@ class ReadFiles(
         return schema
 
     def infer_metadata(self) -> BlockMetadata:
-        """Return empty metadata; downstream callers fall back to materialization.
+        """Return the row count if the scanner knows it; nothing else.
 
         Prior ``ReadFiles`` versions reached into a driver-side file cache to
         compute size hints. With listing owned by an upstream
         ``ListFiles`` op, metadata-for-sizing is computed from the
         materialized manifest at execution time — the logical op doesn't
-        try to pre-estimate.
+        try to pre-estimate. The row count comes from
+        ``Scanner.exact_row_count``; a ``block_udf`` could change it, so it is
+        dropped then.
         """
-        return BlockMetadata(None, None, None, None)
+        num_rows = None if self.block_udf else self.scanner.exact_row_count()
+        return BlockMetadata(
+            num_rows=num_rows, size_bytes=None, input_files=None, exec_stats=None
+        )
 
     def supports_projection_pushdown(self) -> bool:
         from ray.data._internal.datasource_v2.interfaces.pushdown import (
@@ -548,7 +555,7 @@ class ListFiles(LogicalOperator, SourceOperator):
     def output_data(self) -> Optional[list]:
         return None
 
-    def infer_schema(self) -> "pa.Schema":
+    def infer_schema(self) -> Optional["pa.Schema"]:
         # ``FileManifest`` columns are fixed: __path, __file_size.
         import pyarrow as pa
 
@@ -557,6 +564,9 @@ class ListFiles(LogicalOperator, SourceOperator):
             PATH_COLUMN_NAME,
         )
 
+        if self.prelisted_file_infos is not None:
+            # Listing output depends on the indexer, not the prelisted input.
+            return None
         return pa.schema(
             [
                 pa.field(PATH_COLUMN_NAME, pa.string()),
