@@ -1745,6 +1745,23 @@ async def test_router_session_headers(ingress_router_pool):
 
 
 @pytest.mark.asyncio
+async def test_router_session_header_list(ingress_router_pool, monkeypatch):
+    """Any configured session header routes; the earliest configured one wins."""
+    monkeypatch.setattr(haproxy, "SERVE_SESSION_ID_HEADERS", ("x-first", "x-second"))
+    pool = ingress_router_pool
+    _, _, port = await pool.start_proxy("proxy")
+    sid = "session-0"
+    owner = pool.post(port, {"x-first": sid})
+    assert pool.post(port, {"X_Second": sid}) == owner
+    other = next(
+        f"session-{i}"
+        for i in range(1, 32)
+        if pool.post(port, {"x-first": f"session-{i}"}) != owner
+    )
+    assert pool.post(port, {"x-second": other, "x-first": sid}) == owner
+
+
+@pytest.mark.asyncio
 async def test_ingress_request_router_forwards_trusted_headers(
     haproxy_api_cleanup, monkeypatch
 ):

@@ -26,7 +26,7 @@ from ray.serve._private.constants import (
     SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
     SERVE_MULTIPLEXED_MODEL_ID,
 )
-from ray.serve._private.http_util import _matches_session_id_header
+from ray.serve._private.http_util import session_id_from_headers
 from ray.serve.exceptions import DeploymentUnavailableError
 from ray.serve.handle import DeploymentHandle
 
@@ -240,10 +240,7 @@ class LLMRouter:
         # but use the same case-insensitive, separator-tolerant matcher as
         # proxy.py / ingress.py so a `-`/`_` rewrite anywhere in the path
         # doesn't silently drop session affinity.
-        session_id = next(
-            (v for k, v in request.headers.items() if _matches_session_id_header(k)),
-            None,
-        )
+        session_id = session_id_from_headers(request.headers)
         multiplexed_model_id = self._get_multiplexed_model_id(request_body)
         handle = self._get_handle(multiplexed_model_id)
         if session_id:
