@@ -4734,5 +4734,346 @@ def test_get_torchtpu_env_vars_rank_and_port_validation(kwargs, exc_type, match)
         ray.util.tpu.get_torchtpu_env_vars(**kwargs)
 
 
+def _make_fake_slice_pg(
+    *,
+    num_slices: int = 1,
+    num_hosts: int = 4,
+    bundles_per_slice: int = 4,
+    pg_per_slice: bool = False,
+    tpu_per_bundle: int = 1,
+):
+    spg = object.__new__(ray.util.tpu.SlicePlacementGroup)
+    if pg_per_slice:
+        pgs = []
+        for _ in range(num_slices):
+            pg = MagicMock()
+            pg.bundle_specs = [{"TPU": tpu_per_bundle}] * bundles_per_slice
+            pg.bundle_count = bundles_per_slice
+            pgs.append(pg)
+        spg._managed_pgs = pgs
+    else:
+        pg = MagicMock()
+        pg.bundle_specs = [{"TPU": tpu_per_bundle}] * (num_slices * bundles_per_slice)
+        pg.bundle_count = num_slices * bundles_per_slice
+        spg._managed_pgs = [pg]
+    spg._head_pgs = []
+    spg._pg_per_slice = pg_per_slice
+    spg._num_slices = num_slices
+    spg._num_hosts = num_hosts
+    spg._num_bundles = num_slices * bundles_per_slice
+    return spg
+
+
+def _make_fake_subslice_pg(*, num_hosts: int = 2, bundle_count: int = 4, tpu: int = 1):
+    sub_pg = object.__new__(ray.util.tpu.SubslicePlacementGroup)
+    pg = MagicMock()
+    pg.bundle_count = bundle_count
+    pg.bundle_specs = [{"TPU": tpu}] * bundle_count
+    sub_pg._placement_group = pg
+    sub_pg._num_hosts = num_hosts
+    sub_pg._shutdown = False
+    return sub_pg
+
+
+def test_slice_actor_group_fate_shared_teardown_vfio_wait_and_restart():
+    """SliceActorGroup kills all siblings with no_restart=True, delegates VFIO
+    wait per bundle with TPU resource scoping, and supports explicit retry loops.
+    """
+    spg = _make_fake_slice_pg(num_slices=1, num_hosts=2, bundles_per_slice=4)
+
+    gen = {"n": 0}
+
+    class FakeActor:
+        def __init__(self, generation, idx):
+            self.generation = generation
+            self.idx = idx
+
+    def factory(slice_pg):
+        gen["n"] += 1
+        return [FakeActor(gen["n"], i) for i in range(4)]
+
+    group = ray.util.tpu.SliceActorGroup(spg, factory)
+    assert len(group.actors) == 4
+    assert group.restart_count == 0
+    assert group.slice_pg is spg
+    gen1_actors = group.actors
+
+    killed = []
+    vfio_wait_calls = []
+
+    class FakeRemoteWaitFn:
+        def options(self, **opts):
+            class _Bound:
+                def remote(self, timeout_s):
+                    vfio_wait_calls.append(
+                        (
+                            opts["scheduling_strategy"].placement_group,
+                            opts["scheduling_strategy"].placement_group_bundle_index,
+                            opts.get("resources"),
+                            timeout_s,
+                        )
+                    )
+                    return f"vfio_ref_{len(vfio_wait_calls)}"
+
+            return _Bound()
+
+    with (
+        patch(
+            "ray.kill",
+            side_effect=lambda actor, no_restart=False: killed.append(
+                (actor, no_restart)
+            ),
+        ),
+        patch.object(
+            ray.util.tpu,
+            "_get_wait_tpu_vfio_remote_fn",
+            return_value=FakeRemoteWaitFn(),
+        ),
+        patch("ray.get", return_value=[None] * 4),
+    ):
+        new_actors = group.restart(vfio_ready_timeout_s=7.5)
+
+    # All 4 gen-1 siblings were torn down with no_restart=True.
+    assert [a for a, _ in killed] == gen1_actors
+    assert all(no_restart is True for _, no_restart in killed)
+    # VFIO wait ran per bundle [0, 1, 2, 3] requesting TPU=1.0 with timeout 7.5s.
+    pg0 = spg.slice_placement_group
+    assert vfio_wait_calls == [
+        (pg0, 0, {"TPU": 1.0}, 7.5),
+        (pg0, 1, {"TPU": 1.0}, 7.5),
+        (pg0, 2, {"TPU": 1.0}, 7.5),
+        (pg0, 3, {"TPU": 1.0}, 7.5),
+    ]
+    # Fresh generation-2 actors created.
+    assert group.restart_count == 1
+    assert all(a.generation == 2 for a in new_actors)
+
+    # Explicit retry loop inside context manager recovers on RayError and
+    # cleans up siblings on exit.
+    calls = {"n": 0}
+    with (
+        patch("ray.kill") as mock_kill,
+        patch.object(
+            ray.util.tpu,
+            "_get_wait_tpu_vfio_remote_fn",
+            return_value=FakeRemoteWaitFn(),
+        ),
+        patch("ray.get", return_value=[None] * 4),
+    ):
+        with ray.util.tpu.SliceActorGroup(spg, factory) as gang:
+            max_attempts = 2
+            out = None
+            for attempt in range(max_attempts):
+                try:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise ray.exceptions.RayActorError()
+                    out = [a.generation for a in gang.actors]
+                    break
+                except ray.exceptions.RayError:
+                    if attempt == max_attempts - 1:
+                        raise
+                    gang.restart()
+            assert gang.restart_count == 1
+            assert out == [4, 4, 4, 4]
+        # 4 killed on restart + 4 killed on context manager exit.
+        assert mock_kill.call_count == 8
+
+    with patch("ray.kill"):
+        group.shutdown()
+        group.shutdown()  # idempotent
+    with pytest.raises(RuntimeError, match="shut-down"):
+        group.restart()
+
+
+def test_slice_actor_group_validation_and_modes():
+    """Verify SliceActorGroup validation and PG wait_for_vfio_ready modes."""
+    spg = _make_fake_slice_pg(num_slices=1, num_hosts=1, bundles_per_slice=2)
+
+    # Invalid slice_pg type fails eagerly before calling actor_factory.
+    factory_called = False
+
+    def spy_factory(_):
+        nonlocal factory_called
+        factory_called = True
+        return []
+
+    with pytest.raises(TypeError, match="SlicePlacementGroup"):
+        ray.util.tpu.SliceActorGroup("not-a-pg", spy_factory)
+    assert not factory_called
+
+    # actor_factory is required (TypeError when omitted).
+    with pytest.raises(TypeError):
+        ray.util.tpu.SliceActorGroup(spg)
+
+    # SubslicePlacementGroup bundle targets, direct wait_for_vfio_ready,
+    # slice_index rejection, and shut-down error.
+    sub_pg = _make_fake_subslice_pg(num_hosts=1, bundle_count=2, tpu=2)
+    with pytest.raises(ValueError, match="slice_index is not supported"):
+        ray.util.tpu.SliceActorGroup(sub_pg, spy_factory, slice_index=0)
+    assert not factory_called
+    assert sub_pg._bundle_targets() == [
+        (sub_pg.placement_group, 0, 2.0),
+        (sub_pg.placement_group, 1, 2.0),
+    ]
+    sub_group = ray.util.tpu.SliceActorGroup(sub_pg, lambda _: ["s0", "s1"])
+    with patch.object(sub_pg, "wait_for_vfio_ready") as mock_sub_wait:
+        sub_group.wait_for_vfio_ready(timeout_s=3.5)
+        mock_sub_wait.assert_called_once_with(timeout_s=3.5)
+    sub_pg._placement_group = None
+    with pytest.raises(RuntimeError, match="SubslicePlacementGroup has been shut down"):
+        sub_pg._bundle_targets()
+
+    # Multi-slice with pg_per_slice=False (single combined PG) + slice_index scoping.
+    ms_combined = _make_fake_slice_pg(
+        num_slices=2, num_hosts=2, bundles_per_slice=2, pg_per_slice=False
+    )
+    cpg = ms_combined.slice_placement_group
+    assert ms_combined._bundle_targets() == [
+        (cpg, 0, 1.0),
+        (cpg, 1, 1.0),
+        (cpg, 2, 1.0),
+        (cpg, 3, 1.0),
+    ]
+    assert ms_combined._bundle_targets(slice_index=1) == [
+        (cpg, 2, 1.0),
+        (cpg, 3, 1.0),
+    ]
+    ms_combined_s1 = ray.util.tpu.SliceActorGroup(
+        ms_combined, lambda _: [], slice_index=1
+    )
+    with patch.object(ms_combined, "wait_for_vfio_ready") as mock_spg_wait:
+        ms_combined_s1.wait_for_vfio_ready(timeout_s=4.0)
+        mock_spg_wait.assert_called_once_with(timeout_s=4.0, slice_index=1)
+    for bad_idx in (-1, 2):
+        with pytest.raises(ValueError, match="out of range"):
+            ms_combined._bundle_targets(slice_index=bad_idx)
+        with pytest.raises(ValueError, match="out of range"):
+            ray.util.tpu.SliceActorGroup(ms_combined, spy_factory, slice_index=bad_idx)
+    assert not factory_called
+
+    # Multi-slice with pg_per_slice=True (one PG per slice) + slice_index + shut-down error.
+    ms_split = _make_fake_slice_pg(
+        num_slices=2, num_hosts=2, bundles_per_slice=2, pg_per_slice=True
+    )
+    pg_a, pg_b = ms_split.slice_placement_groups
+    assert ms_split._bundle_targets() == [
+        (pg_a, 0, 1.0),
+        (pg_a, 1, 1.0),
+        (pg_b, 0, 1.0),
+        (pg_b, 1, 1.0),
+    ]
+    assert ms_split._bundle_targets(slice_index=0) == [
+        (pg_a, 0, 1.0),
+        (pg_a, 1, 1.0),
+    ]
+    ms_split._managed_pgs = []
+    with pytest.raises(RuntimeError, match="SlicePlacementGroup has been shut down"):
+        ms_split._bundle_targets()
+
+    # Context manager, _killed_actors retention across empty kill_all(), and
+    # shutdown() tearing down only actors (never slice_pg).
+    spg_ctx = _make_fake_slice_pg(num_slices=1, num_hosts=1, bundles_per_slice=1)
+    spg_ctx.shutdown = MagicMock()
+    with patch("ray.kill") as mock_kill:
+        with ray.util.tpu.SliceActorGroup(spg_ctx, lambda _: ["x0"]) as ctx_group:
+            assert ctx_group.actors == ["x0"]
+        mock_kill.assert_called_once_with("x0", no_restart=True)
+        assert ctx_group._closed is True
+        assert ctx_group._killed_actors == ["x0"]
+        # Second kill_all() when _actors is empty must not clear _killed_actors.
+        ctx_group.kill_all()
+        assert ctx_group._killed_actors == ["x0"]
+        spg_ctx.shutdown.assert_not_called()
+
+
+def test_slice_actor_group_error_paths():
+    """Verify VFIO timeout/cancellation and context-manager cleanup on failure."""
+    spg = _make_fake_slice_pg(num_slices=1, num_hosts=1, bundles_per_slice=2)
+
+    # _wait_tpu_vfio_on_host returns cleanly when ready and raises TimeoutError when busy.
+    with patch.object(ray.util.tpu, "wait_for_tpu_vfio_ready", return_value=[]):
+        ray.util.tpu._wait_tpu_vfio_on_host(timeout_s=1.0)
+    with patch.object(
+        ray.util.tpu, "wait_for_tpu_vfio_ready", return_value=["/dev/vfio/2"]
+    ):
+        with pytest.raises(TimeoutError, match="/dev/vfio/2"):
+            ray.util.tpu._wait_tpu_vfio_on_host(timeout_s=1.0)
+
+    # wait_for_vfio_ready cancels all refs on error and clamps negative timeout at 0.
+    class FakeRemoteWaitFn:
+        def __init__(self):
+            self.n = 0
+
+        def options(self, **opts):
+            outer = self
+
+            class _Bound:
+                def remote(self, timeout_s):
+                    outer.n += 1
+                    return f"probe_ref_{outer.n}"
+
+            return _Bound()
+
+    get_timeouts = []
+
+    def failing_get(refs, timeout=None):
+        get_timeouts.append(timeout)
+        raise ray.exceptions.GetTimeoutError("probe hung")
+
+    with (
+        patch.object(
+            ray.util.tpu,
+            "_get_wait_tpu_vfio_remote_fn",
+            return_value=FakeRemoteWaitFn(),
+        ),
+        patch("ray.get", side_effect=failing_get),
+        patch("ray.cancel") as mock_cancel,
+    ):
+        with pytest.raises(ray.exceptions.GetTimeoutError):
+            spg.wait_for_vfio_ready(timeout_s=-5.0)
+    assert get_timeouts == [15.0]
+    assert mock_cancel.call_args_list == [
+        (("probe_ref_1",), {"force": True}),
+        (("probe_ref_2",), {"force": True}),
+    ]
+
+    # Direct SubslicePlacementGroup.wait_for_vfio_ready also uses the shared helper.
+    sub_pg = _make_fake_subslice_pg(num_hosts=1, bundle_count=2, tpu=1)
+    with (
+        patch.object(
+            ray.util.tpu,
+            "_get_wait_tpu_vfio_remote_fn",
+            return_value=FakeRemoteWaitFn(),
+        ),
+        patch("ray.get", side_effect=failing_get),
+        patch("ray.cancel") as mock_sub_cancel,
+    ):
+        with pytest.raises(ray.exceptions.GetTimeoutError):
+            sub_pg.wait_for_vfio_ready(timeout_s=2.0)
+    assert mock_sub_cancel.call_args_list == [
+        (("probe_ref_1",), {"force": True}),
+        (("probe_ref_2",), {"force": True}),
+    ]
+
+    # Exiting the context manager after exhausted retries kills surviving siblings.
+    with patch("ray.kill") as mock_kill:
+        with pytest.raises(ray.exceptions.RayActorError):
+            with ray.util.tpu.SliceActorGroup(spg, lambda _: ["a0", "a1"]) as gang:
+                with patch.object(gang, "restart") as mock_restart:
+                    for attempt in range(2):
+                        try:
+                            raise ray.exceptions.RayActorError()
+                        except ray.exceptions.RayError:
+                            if attempt == 1:
+                                raise
+                            gang.restart()
+        assert mock_restart.call_count == 1
+        assert mock_kill.call_args_list == [
+            (("a0",), {"no_restart": True}),
+            (("a1",), {"no_restart": True}),
+        ]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
