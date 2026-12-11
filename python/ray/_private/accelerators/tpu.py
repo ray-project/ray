@@ -184,7 +184,7 @@ def _parse_topology_dims(topology: str) -> Tuple[int, ...]:
 # Worker grid dimensions for each valid TPU topology.
 # Maps topology -> (worker_x, worker_y) for 2D, (worker_x, worker_y, worker_z) for 3D.
 # Assumes DEFAULT_TPU_NUM_CHIPS_PER_HOST (4) chips per worker for most types
-# (2x2 in 2D, 2x2x1 in 3D); single-chip "1x1" has no multi-chip worker grid.
+# (2x2 in 2D, 2x2x1 in 3D); single-chip "1x1" fits on a single worker (1, 1).
 # For v5e/v6e single-host topologies with 8 chips, the worker count is 1.
 @lru_cache(maxsize=None)
 def _get_worker_dims_for_topology(topology: str) -> Tuple[int, ...]:
@@ -196,13 +196,13 @@ def _get_worker_dims_for_topology(topology: str) -> Tuple[int, ...]:
     dims = _parse_topology_dims(topology_norm)
     if len(dims) not in (2, 3):
         raise ValueError(f"Unsupported topology dimensionality for '{topology}'.")
-    if (
-        dims[0] < 2
-        or dims[1] < 2
-        or not any(
-            topology_norm in topologies for topologies in VALID_TPU_TOPOLOGY.values()
-        )
+    if not any(
+        topology_norm in topologies for topologies in VALID_TPU_TOPOLOGY.values()
     ):
+        raise ValueError(f"Unknown {len(dims)}D topology: '{topology}'.")
+    if topology_norm == "1x1":
+        return (1, 1)
+    if dims[0] < 2 or dims[1] < 2:
         raise ValueError(f"Unknown {len(dims)}D topology: '{topology}'.")
     return (dims[0] // 2, dims[1] // 2, *dims[2:])
 
@@ -439,12 +439,65 @@ def _get_physical_worker_id_from_coords(
     return _linear_index(worker_pos, worker_dims)
 
 
-def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
-    """Return one [x, y, z] coordinate list per local TPU chip, queried via JAX.
+def _configure_libtpu_slicebuilder_init_args(raw_args: str) -> str:
+    """Default SliceBuilder to insecure gRPC on GKE/GCE unless overridden."""
+    flags = raw_args.split()
+    if any(
+        flag.startswith("-")
+        and flag.lstrip("-").split("=", 1)[0]
+        in (
+            "slicebuilder_use_insecure_grpc",
+            "noslicebuilder_use_insecure_grpc",
+            "tpu_tls_cert_file",
+        )
+        for flag in flags
+    ):
+        return " ".join(flags)
+    flags.append("--slicebuilder_use_insecure_grpc=true")
+    for idx in range(len(flags) - 1, -1, -1):
+        flag = flags[idx]
+        if flag.startswith(("--undefok=", "-undefok=")):
+            items = [x for x in flag.split("=", 1)[1].split(",") if x]
+            if "slicebuilder_use_insecure_grpc" not in items:
+                items.append("slicebuilder_use_insecure_grpc")
+            flags[idx] = f"--undefok={','.join(items)}"
+            return " ".join(flags)
+    flags.append("--undefok=slicebuilder_use_insecure_grpc")
+    return " ".join(flags)
 
-    On a multi-host slice TPU_WORKER_HOSTNAMES must list all num_hosts hosts
-    so that PJRT reports slice-wide rather than host-local coordinates.
+
+def _query_tpu_chip_coordinates_from_libtpu() -> Optional[List[List[int]]]:
+    """Query local TPU chip coordinates via ``libtpu.sdk`` if available."""
+    try:
+        import libtpu  # type: ignore[import-not-found]
+        from libtpu import sdk  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    slice_mod = getattr(sdk, "slice", None)
+    getter = getattr(slice_mod, "get_chip_coordinates", None)
+    if getter is None:
+        return None
+
+    if hasattr(libtpu, "configure_library_path"):
+        libtpu.configure_library_path()
+    wait_for_tpu_vfio_ready()
+    raw_coords = getter()
+    return [[int(v) for v in c.coordinates()] for c in raw_coords] or None
+
+
+def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
+    """Return one coordinate list per local TPU chip on a multi-host slice.
+
+    On a multi-host slice ``TPU_WORKER_HOSTNAMES`` must list all ``num_hosts``
+    hosts so that PJRT and ``libtpu.sdk`` report slice-wide rather than
+    host-local coordinates.
     """
+    if num_hosts < 1:
+        raise ValueError(f"num_hosts must be >= 1, got {num_hosts}.")
+    if num_hosts == 1:
+        return [[0, 0, 0]]
+
     resolved_hosts = [
         h.strip()
         for h in os.environ.get(TPU_WORKER_HOSTNAMES_ENV_VAR, "").split(",")
@@ -452,22 +505,49 @@ def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
     ]
     # Without every peer's hostname, PJRT initializes as a single host and
     # reports host-local coordinates instead of global slice coordinates.
-    if num_hosts > 1 and len(resolved_hosts) < num_hosts:
+    if len(resolved_hosts) < num_hosts:
         raise RuntimeError(
             f"TPU chip coordinate discovery on a {num_hosts}-host slice requires "
             f"all worker hostnames in {TPU_WORKER_HOSTNAMES_ENV_VAR}, got "
             f"{len(resolved_hosts)}."
         )
 
+    prev_init_args = os.environ.get("LIBTPU_INIT_ARGS")
+    if not os.environ.get("TLS_CERT_FILE"):
+        os.environ["LIBTPU_INIT_ARGS"] = _configure_libtpu_slicebuilder_init_args(
+            prev_init_args or ""
+        )
     try:
-        import jax  # type: ignore[import-untyped]
-    except ImportError as e:
-        raise RuntimeError(
-            "JAX is required for TPU subslice discovery. "
-            "Install jax[tpu] on all TPU worker nodes."
-        ) from e
+        try:
+            import jax  # type: ignore[import-untyped]
+        except ImportError:
+            jax = None
 
-    return [list(d.coords) for d in jax.local_devices(backend="tpu")]
+        if jax is not None:
+            wait_for_tpu_vfio_ready()
+            return [
+                [int(v) for v in d.coords] for d in jax.local_devices(backend="tpu")
+            ]
+
+        try:
+            libtpu_coords = _query_tpu_chip_coordinates_from_libtpu()
+        except RuntimeError as e:
+            raise RuntimeError(
+                f"Unable to discover TPU chip coordinates via libtpu.sdk ({e}). "
+                "Install jax[tpu] or upgrade libtpu on all TPU worker nodes."
+            ) from e
+    finally:
+        if prev_init_args is None:
+            os.environ.pop("LIBTPU_INIT_ARGS", None)
+        else:
+            os.environ["LIBTPU_INIT_ARGS"] = prev_init_args
+    if libtpu_coords:
+        return libtpu_coords
+
+    raise RuntimeError(
+        "Unable to discover TPU chip coordinates: neither JAX nor libtpu.sdk "
+        "is installed on all TPU worker nodes."
+    )
 
 
 def _get_subslice_index(
