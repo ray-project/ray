@@ -149,9 +149,15 @@ class TrainContext:
     collective_seq: int = 0
     # The polls of the latest on-demand probes.
     on_demand_polls: Optional["OnDemandPolls"] = None
-    report_order_condition: threading.Condition = threading.Condition()
-    checkpoint_upload_threadpool: ThreadPoolExecutor = ThreadPoolExecutor(
-        max_workers=MAX_CHECKPOINT_UPLOAD_THREADS
+    # Per instance: worker shutdown shuts the pool down, and a class-level
+    # default would hand that dead pool to every later TrainContext.
+    report_order_condition: threading.Condition = field(
+        default_factory=threading.Condition
+    )
+    checkpoint_upload_threadpool: ThreadPoolExecutor = field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=MAX_CHECKPOINT_UPLOAD_THREADS
+        )
     )
     # The worker health sent on each status poll: the latest reading of each
     # sampled WorkerProbe, and the latest health.report().
