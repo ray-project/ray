@@ -244,6 +244,71 @@ class PDOrchestratorMixin:
 
     # ---- Orchestrated Request Flow ----
 
+    def _routed_prefill_handle(
+        self, raw_request_info: Optional[RawRequestInfo]
+    ) -> DeploymentHandle:
+        """Prefill handle carrying the request's LoRA adapter and session id."""
+        prefill_handle = self._prefill_handle
+        multiplexed_model_id = serve.get_multiplexed_model_id()
+        if multiplexed_model_id:
+            # P/D runs the adapter on both engines. The decode request already
+            # has this metadata in its Serve context; explicitly propagate it
+            # to the prefill handle so its LLMServer resolves the same adapter.
+            prefill_handle = prefill_handle.options(
+                multiplexed_model_id=multiplexed_model_id
+            )
+        if raw_request_info is not None:
+            session_id = session_id_from_headers(raw_request_info.headers)
+            if session_id:
+                prefill_handle = prefill_handle.options(session_id=session_id)
+        return prefill_handle
+
+    def _with_remote_prefill(self, create_chat_completion):
+        """Wrap an engine-native ``create_chat_completion`` to run remote prefill first.
+
+        vLLM's Anthropic ``/v1/messages`` handler converts each request to a chat
+        completion and generates through ``create_chat_completion``, so wrapping it
+        sends that traffic through prefill while vLLM keeps the Anthropic request and
+        response conversion. Supports sequential handoff without peer binding;
+        other connectors keep prefill on the decode engine.
+        """
+
+        async def _create_chat_completion(request, raw_request=None):
+            backend = self._get_connector_backend()
+            if backend.requires_peer_binding or backend.concurrent_handoff:
+                if not getattr(self, "_warned_local_chat_prefill", False):
+                    self._warned_local_chat_prefill = True
+                    logger.warning(
+                        "%s does not support remote prefill for engine-native "
+                        "chat routes; they prefill on the decode engine.",
+                        type(backend).__name__,
+                    )
+                return await create_chat_completion(request, raw_request)
+
+            raw_request_info = (
+                RawRequestInfo.from_starlette_request(raw_request)
+                if raw_request is not None
+                else None
+            )
+            prefill_request = backend.prepare_prefill_request(
+                request=request, peer=None
+            )
+            prefill_gen = self._routed_prefill_handle(raw_request_info).chat.remote(
+                prefill_request, raw_request_info
+            )
+            prefill_chunk = await prefill_gen.__anext__()
+            if isinstance(prefill_chunk, list):
+                prefill_chunk = prefill_chunk[0]
+            if isinstance(prefill_chunk, ErrorResponse):
+                logger.error(f"Prefill returned error: {prefill_chunk}")
+                return prefill_chunk
+            decode_request = backend.prepare_decode_request(
+                request=request, peer=None, prefill_response=prefill_chunk
+            )
+            return await create_chat_completion(decode_request, raw_request)
+
+        return _create_chat_completion
+
     async def _pd_handle_request(
         self,
         request: RequestType,
@@ -274,21 +339,9 @@ class PDOrchestratorMixin:
             raise ValueError(f"Unsupported request type: {type(request)}")
 
         backend = self._get_connector_backend()
-
-        prefill_handle = self._prefill_handle
-        multiplexed_model_id = serve.get_multiplexed_model_id()
-        if multiplexed_model_id:
-            # P/D runs the adapter on both engines. The decode request already
-            # has this metadata in its Serve context; explicitly propagate it
-            # to the prefill handle so its LLMServer resolves the same adapter.
-            prefill_handle = prefill_handle.options(
-                multiplexed_model_id=multiplexed_model_id
-            )
-        if raw_request_info is not None:
-            session_id = session_id_from_headers(raw_request_info.headers)
-            if session_id:
-                prefill_handle = prefill_handle.options(session_id=session_id)
-        prefill_handle_method = getattr(prefill_handle, method)
+        prefill_handle_method = getattr(
+            self._routed_prefill_handle(raw_request_info), method
+        )
 
         if backend.requires_peer_binding:
             # Connector needs to bind to the selected prefill replica *before*
@@ -490,7 +543,9 @@ class PDOrchestratorMixin:
         Start from the engine-native app (same as non-P/D direct streaming)
         and re-point only ``/v1/chat/completions`` and ``/v1/completions`` at
         this server's ``chat`` / ``completions``, which run remote prefill
-        then local decode. All other routes stay engine-native.
+        then local decode. ``/v1/messages`` stays engine-native, with remote
+        prefill added to the chat completion it runs. All other routes stay
+        engine-native.
         """
         app = await super().__serve_build_asgi_app__()
         _strip_routes(app, "/v1/chat/completions")
@@ -506,6 +561,12 @@ class PDOrchestratorMixin:
         async def _pd_completions(body: CompletionRequest, request: Request):
             raw_info = RawRequestInfo.from_starlette_request(request)
             return await _pd_http_response(await self.completions(body, raw_info))
+
+        messages = getattr(app.state, "anthropic_serving_messages", None)
+        if messages is not None:
+            messages.create_chat_completion = self._with_remote_prefill(
+                messages.create_chat_completion
+            )
 
         return app
 
