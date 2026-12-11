@@ -120,10 +120,9 @@ def _setup_jax_distributed_environment(
         jax_platforms = "cuda"
 
     if "cuda" in jax_platforms.split(","):
+        # Keep CUDA_VISIBLE_DEVICES: Ray sets it to this worker's own GPUs, since
+        # the JAX backend does not share visible devices across workers.
         num_gpus_per_worker = resources_per_worker.get("GPU", 0)
-        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(
-            str(i) for i in range(num_gpus_per_worker)
-        )
 
     import jax
 
