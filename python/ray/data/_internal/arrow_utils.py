@@ -64,7 +64,7 @@ def release_arrow_pool_on_exit(fn: Callable) -> Callable:
         @functools.wraps(fn)
         def gen_wrapper(*args, **kwargs):
             try:
-                yield from fn(*args, **kwargs)
+                return (yield from fn(*args, **kwargs))
             finally:
                 release_arrow_pool()
 
