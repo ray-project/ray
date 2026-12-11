@@ -65,6 +65,10 @@ class RayDataConfig(DataLoaderConfig):
     # limit_training_rows, a resumed epoch can read up to that many rows past
     # the restore point, since the limit applies after the restore filter.
     ray_data_mid_epoch_resume: bool = False
+    # Whether the push-based split gives every worker the same number of rows.
+    # An equal split drops the remainder rows, and Ray Data lineage
+    # reconstruction only covers an unequal split.
+    ray_data_push_split_equal: bool = True
 
 
 class TorchConfig(DataLoaderConfig):
@@ -121,6 +125,22 @@ class BenchmarkConfig(BaseModel):
 
     # Logging
     log_metrics_every_n_steps: int = 512
+
+    # Ray Data lineage reconstruction. Starts the job with Ray Core lineage
+    # reconstruction off, so Ray Data rebuilds lost blocks itself. Needs the
+    # push-based split with ray_data_push_split_equal=False, and no row limit.
+    ray_data_lineage_reconstruction: bool = False
+
+    # Start the node killer that `setup_chaos.py --no-start` deployed in the
+    # prepare step when training starts, and stop it when training ends. The
+    # run fails if the killer killed no node.
+    chaos: bool = False
+
+    # Fail unless every epoch delivered every training row once, checked by row
+    # count. With an unequal push split the label sum is checked too. An equal
+    # split drops the rows that don't divide evenly across workers, so they're
+    # left out of the expected count. Needs no row limit and no batch cap.
+    verify_training_rows: bool = False
 
 
 def _is_pydantic_model(field_type) -> bool:

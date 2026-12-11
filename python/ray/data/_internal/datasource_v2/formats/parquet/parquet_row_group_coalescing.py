@@ -2,7 +2,11 @@
 from dataclasses import replace
 from typing import List, Optional, Tuple
 
-from ray.data._internal.datasource_v2.interfaces.file_manifest import FileChunk
+from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+    FileChunk,
+    sum_matched_rows,
+    sum_peak_decoded_memory_bytes,
+)
 
 __all__ = [
     "coalesce_row_groups",
@@ -13,7 +17,8 @@ def coalesce_row_groups(per_rg: List[FileChunk], target: int) -> Tuple[FileChunk
     """Merge runs of consecutive row groups into ~``target``-byte runs.
 
     A run breaks on: a change in ``fully_matched`` (never merge across the
-    match-class boundary, or limit push-down would miscount), a gap in the
+    match-class boundary, or limit push-down would miscount) or in
+    ``needs_read`` (so a run is either read or answered whole), a gap in the
     row-group index sequence (e.g. filter-pruned groups), or once the
     accumulator reaches ``target``. A single row group larger than ``target``
     forms its own run. ``target == 0`` disables coalescing entirely (one run
@@ -49,6 +54,7 @@ def coalesce_row_groups(per_rg: List[FileChunk], target: int) -> Tuple[FileChunk
         if (
             cur is not None
             and cur.fully_matched == rg.fully_matched
+            and cur.needs_read == rg.needs_read
             and cur.unit_ids[-1] + 1 == rg.unit_ids[0]  # contiguous
             and cur.size_bytes < target  # not full yet
         ):
@@ -57,6 +63,8 @@ def coalesce_row_groups(per_rg: List[FileChunk], target: int) -> Tuple[FileChunk
                 unit_ids=cur.unit_ids + rg.unit_ids,
                 num_rows=cur.num_rows + rg.num_rows,
                 size_bytes=cur.size_bytes + rg.size_bytes,
+                peak_decoded_memory_bytes=sum_peak_decoded_memory_bytes((cur, rg)),
+                matched_rows=sum_matched_rows((cur, rg)),
             )
             cur_sizes.append(rg.size_bytes)
             cur_rows.append(rg.num_rows)

@@ -191,6 +191,10 @@ def test_pads_request_with_cpu_bundles_when_object_store_is_full(
     an incomplete all-to-all operator and object store utilization above the gate, so
     the other tests here never reach it.
     """
+    # The padding branch only counts object-store all-to-all ops, and the
+    # disk-based shuffle (the default) keeps shuffle bytes out of the object
+    # store, so run the sort through the object store.
+    restore_data_context.use_disk_based_hash_shuffle = False
     # Utilization is usage over this limit, so a small budget saturates quickly and
     # avoids having to fill a real cluster's object store.
     restore_data_context.execution_options.resource_limits = (

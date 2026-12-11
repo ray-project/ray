@@ -17,7 +17,10 @@ Release-test configurations:
   object store usage signal (consumer-side queues stay empty when consumer is fast).
 
 Each configuration uses the push-based streaming split, which is the Ray Train
-default. ``--pull-based-split`` selects the pull-based one.
+default. ``--pull-based-split`` selects the pull-based one. With
+``--compare-pull-push``, each configuration runs first with the pull-based
+streaming split, then with the push-based one, and the two are
+compared against ``--min-throughput-ratio`` / ``--max-peak-object-store-ratio``.
 """
 
 import argparse
@@ -357,6 +360,13 @@ def run_once(args: argparse.Namespace) -> Dict[str, float]:
         "1" if args.push_based_split else "0"
     )
     dataset_config = None
+    if args.push_based_split and args.ray_data_lineage_reconstruction:
+        from ray.train._internal.push_based_data_config import PushBasedDataConfig
+
+        # Run Ray Data lineage reconstruction with an unequal split. Every
+        # worker stops after `num_batches`, so uneven shards don't change what
+        # the train loop runs.
+        dataset_config = PushBasedDataConfig(equal=False)
 
     trainer = TorchTrainer(
         train_loop_per_worker=train_loop,
@@ -500,7 +510,53 @@ def main() -> None:
             "the default push-based one."
         ),
     )
+    p.add_argument(
+        "--ray-data-lineage-reconstruction",
+        action="store_true",
+        help=(
+            "Start the job with Ray Data lineage reconstruction, which tracks "
+            "every push of the push-based split. The push split then splits "
+            "unequally. The pull-based split isn't tracked, and Ray Core "
+            "lineage reconstruction is off for the whole job, so pull runs "
+            "have no lineage reconstruction."
+        ),
+    )
+    p.add_argument(
+        "--compare-pull-push",
+        action="store_true",
+        help=(
+            "Run with the pull-based split, then the push-based one, and "
+            "record both. Gated by --min-throughput-ratio and "
+            "--max-peak-object-store-ratio."
+        ),
+    )
+    p.add_argument(
+        "--min-throughput-ratio",
+        type=float,
+        default=None,
+        help="Fail if push steady throughput < this fraction of pull's.",
+    )
+    p.add_argument(
+        "--max-peak-object-store-ratio",
+        type=float,
+        default=None,
+        help="Fail if push peak object store usage > this multiple of pull's.",
+    )
     args = p.parse_args()
+    if args.compare_pull_push and not args.push_based_split:
+        p.error("--compare-pull-push already runs the pull-based split.")
+    if args.ray_data_lineage_reconstruction and not args.push_based_split:
+        p.error("--ray-data-lineage-reconstruction only tracks the push-based split.")
+    if args.ray_data_lineage_reconstruction and args.mock:
+        p.error("--ray-data-lineage-reconstruction needs a dataset, not --mock.")
+
+    if args.ray_data_lineage_reconstruction:
+        from ray.job_config import JobConfig
+
+        # Ray Data lineage reconstruction is gated on this job config. It also
+        # turns Ray Core lineage reconstruction off for the job.
+        ray.init(job_config=JobConfig(_disable_job_level_lineage_reconstruction=True))
+        assert ray.data.DataContext.get_current().enable_ray_data_reconstruction
 
     print(
         f"config: batch_size={BATCH_SIZE}  "
@@ -527,8 +583,57 @@ def main() -> None:
         return _aggregate(runs)
 
     benchmark = Benchmark()
-    benchmark.run_fn("training_ingest_regression_test", _run_all, args)
-    benchmark.write_result()
+    if not args.compare_pull_push:
+        benchmark.run_fn("training_ingest_regression_test", _run_all, args)
+        benchmark.write_result()
+        return
+
+    name = "training_ingest_regression_test"
+    pull_args = argparse.Namespace(**{**vars(args), "push_based_split": False})
+    push_args = argparse.Namespace(**{**vars(args), "push_based_split": True})
+    try:
+        benchmark.run_fn(f"{name}.pull", _run_all, pull_args)
+        benchmark.run_fn(f"{name}.push", _run_all, push_args)
+        _compare_pull_push(benchmark.result, name)
+    finally:
+        benchmark.write_result()
+    _check_pull_push(benchmark.result[f"{name}.comparison"], args)
+
+
+def _compare_pull_push(result: Dict[str, Dict[str, float]], name: str) -> None:
+    """Add a ``<name>.comparison`` case with push/pull ratios."""
+    pull, push = result[f"{name}.pull"], result[f"{name}.push"]
+    throughput_key = "steady_throughput_rows_s_mean"
+    memory_key = "peak_object_store_gib_mean"
+    comparison = {
+        "throughput_ratio": push[throughput_key] / pull[throughput_key],
+        "peak_object_store_ratio": push[memory_key] / max(pull[memory_key], 1e-9),
+    }
+    result[f"{name}.comparison"] = comparison
+    print(f"\n=== pull vs push ===\n  {comparison}")
+
+
+def _check_pull_push(comparison: Dict[str, float], args: argparse.Namespace) -> None:
+    failures = []
+    if (
+        args.min_throughput_ratio is not None
+        and comparison["throughput_ratio"] < args.min_throughput_ratio
+    ):
+        failures.append(
+            f"push steady throughput is {comparison['throughput_ratio']:.3f}x "
+            f"pull's (required >= {args.min_throughput_ratio})"
+        )
+    if (
+        args.max_peak_object_store_ratio is not None
+        and comparison["peak_object_store_ratio"] > args.max_peak_object_store_ratio
+    ):
+        failures.append(
+            f"push peak object store usage is "
+            f"{comparison['peak_object_store_ratio']:.3f}x pull's "
+            f"(required <= {args.max_peak_object_store_ratio})"
+        )
+    if failures:
+        raise SystemExit("Pull-vs-push check failed: " + "; ".join(failures))
 
 
 if __name__ == "__main__":

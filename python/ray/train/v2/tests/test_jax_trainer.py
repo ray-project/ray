@@ -929,6 +929,14 @@ def test_scaling_config_validation():
         )
 
 
+def test_default_scaling_config():
+    """JaxTrainer falls back to the default ScalingConfig when none is passed."""
+    trainer = JaxTrainer(lambda: None)
+    assert trainer.scaling_config == ScalingConfig()
+    assert not trainer.backend_config.use_tpu
+    assert not trainer.backend_config.use_gpu
+
+
 def train_func_with_collate_fn(config):
     import numpy as np
 
