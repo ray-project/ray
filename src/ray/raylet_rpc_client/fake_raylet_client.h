@@ -308,6 +308,7 @@ class FakeRayletClient : public RayletClientInterface {
   void KillLocalActor(const KillLocalActorRequest &request,
                       const ClientCallback<KillLocalActorReply> &callback) override {
     killed_actors.push_back(ActorID::FromBinary(request.intended_actor_id()));
+    killed_workers.push_back(WorkerID::FromBinary(request.worker_id()));
   }
 
   void GlobalGC(const ClientCallback<GlobalGCReply> &callback) override {}
@@ -361,6 +362,7 @@ class FakeRayletClient : public RayletClientInterface {
       is_local_worker_dead_hook;
   NodeID node_id_ = NodeID::FromRandom();
   std::vector<ActorID> killed_actors;
+  std::vector<WorkerID> killed_workers;
   absl::flat_hash_map<std::string, double> last_resize_local_resource_instances_request;
   std::list<ClientCallback<DrainRayletReply>> drain_raylet_callbacks = {};
   std::list<ClientCallback<ResizeLocalResourceInstancesReply>>
