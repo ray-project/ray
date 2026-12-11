@@ -53,6 +53,7 @@ from ray.data._internal.datasource.mongo_datasink import MongoDatasink
 from ray.data._internal.datasource.numpy_datasink import NumpyDatasink
 from ray.data._internal.datasource.orc_datasink import ORCDatasink
 from ray.data._internal.datasource.parquet_datasink import ParquetDatasink
+from ray.data._internal.datasource.snowflake_datasink import SnowflakeDatasink
 from ray.data._internal.datasource.sql_datasink import SQLDatasink
 from ray.data._internal.datasource.tfrecords_datasink import TFRecordDatasink
 from ray.data._internal.datasource.turbopuffer_datasink import TurbopufferDatasink
@@ -86,6 +87,7 @@ from ray.data._internal.logical.operators import (
     RandomizeBlocks,
     RandomShuffle,
     Repartition,
+    ShuffleBatches,
     Sort,
     StreamingRepartition,
     StreamingSplit,
@@ -95,7 +97,7 @@ from ray.data._internal.logical.operators import (
 )
 from ray.data._internal.pandas_block import PandasBlockBuilder, PandasBlockSchema
 from ray.data._internal.planner.exchange.sort_task_spec import SortKey
-from ray.data._internal.random_config import RandomSeedConfig
+from ray.data._internal.random_config import RandomSeedConfig, get_timestamp_seed
 from ray.data._internal.remote_fn import cached_remote_fn
 from ray.data._internal.split import _get_num_rows, _split_at_indices
 from ray.data._internal.stats import DatasetStats, DatasetStatsSummary, _StatsManager
@@ -114,6 +116,7 @@ from ray.data._internal.util import (
     get_compute_strategy,
     merge_resources_to_ray_remote_args,
 )
+from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.aggregate import (
     AggregateFn,
     AggregateFnV2,
@@ -362,6 +365,17 @@ class Dataset:
 
         The constructor is not part of the Dataset API. Use the ``ray.data.*``
         read methods to construct a dataset.
+
+        Args:
+            logical_plan: The logical plan that produces this dataset.
+            context: The :class:`~ray.data.DataContext` for this dataset.
+            in_stats: The initial execution statistics. They seed the stats for input
+                that the executor can't observe, such as data from the ``from_*``
+                APIs.
+            cache: The execution cache. If ``None``, the dataset starts with an empty
+                cache.
+            dataset_name: The name of the dataset, used as a prefix for metrics
+                tags.
         """
         usage_lib.record_library_usage("dataset")  # Legacy telemetry name.
 
@@ -402,6 +416,19 @@ class Dataset:
     def copy(
         ds: "Dataset", _deep_copy: bool = False, _as: Optional[type] = None
     ) -> "Dataset":
+        """Create a new Dataset from the state of an existing one.
+
+        Args:
+            ds: The dataset to copy.
+            _deep_copy: If ``True``, the new dataset gets copies of the logical plan,
+                context, and stats, and a deep copy of the execution cache. If
+                ``False``, it shares the plan, context, and stats, and gets a copy of
+                the execution cache.
+            _as: The class of the new dataset. Defaults to the class of ``ds``.
+
+        Returns:
+            A new dataset of class ``_as``.
+        """
         if not _as:
             _as = type(ds)
         if _deep_copy:
@@ -424,7 +451,7 @@ class Dataset:
     @PublicAPI(api_group=BT_API_GROUP)
     def map(
         self,
-        fn: Callable[[Dict[str, Any]], Dict[str, Any]],
+        fn: UserDefinedFunction[Dict[str, Any], Dict[str, Any]],
         *,
         compute: Optional[ComputeStrategy] = None,
         fn_args: Optional[Iterable[Any]] = None,
@@ -598,10 +625,13 @@ class Dataset:
     def _set_name(self, name: Optional[str]):
         self.set_name(name)
 
-    def set_name(self, name: Optional[str]):
+    def set_name(self, name: Optional[str]) -> None:
         """Set the name of the dataset.
 
         Used as a prefix for metrics tags.
+
+        Args:
+            name: The name of the dataset, or ``None`` to clear it.
         """
         self._dataset_name = name
 
@@ -618,6 +648,9 @@ class Dataset:
     def get_dataset_id(self) -> str:
         """Unique ID of the dataset, including the dataset name,
         UUID, and current execution index.
+
+        Returns:
+            The dataset ID.
         """
         return self._get_dataset_id_for_run(self._run_index)
 
@@ -1022,8 +1055,7 @@ class Dataset:
         runtime_env: Optional[Dict[str, Any]] = None,
         **ray_remote_args,
     ) -> "Dataset":
-        """
-        Add or overwrite multiple columns via expressions in a single projection.
+        """Add or overwrite multiple columns via expressions in a single projection.
 
         This is the multi-column counterpart of :meth:`with_column`. All
         expressions are evaluated within one projection over the existing
@@ -1153,8 +1185,7 @@ class Dataset:
         runtime_env: Optional[Dict[str, Any]] = None,
         **ray_remote_args,
     ) -> "Dataset":
-        """
-        Add a new column to the dataset via an expression.
+        """Add a new column to the dataset via an expression.
 
         This method allows you to add a new column to a dataset by applying an
         expression. The expression can be composed of existing columns, literals,
@@ -1201,7 +1232,9 @@ class Dataset:
 
         Args:
             column_name: The name of the new column.
-            expr: An expression that defines the new column values.
+            expr: An expression that defines the new column values. For
+                :func:`~ray.data.expressions.download`, see that function for
+                how missing objects and transient download failures are handled.
             compute: The compute strategy to use for the projection operation.
                 If not specified and the expression contains callable class UDFs,
                 Ray Data automatically uses ``ActorPoolStrategy`` for actor semantics.
@@ -1290,7 +1323,7 @@ class Dataset:
         ],
         *,
         batch_format: Optional[str] = "pandas",
-        compute: Optional[str] = None,
+        compute: Optional[ComputeStrategy] = None,
         concurrency: Optional[int] = None,
         num_cpus: Optional[float] = None,
         num_gpus: Optional[float] = None,
@@ -1447,7 +1480,7 @@ class Dataset:
         self,
         cols: List[str],
         *,
-        compute: Optional[str] = None,
+        compute: Optional[ComputeStrategy] = None,
         concurrency: Optional[int] = None,
         num_cpus: Optional[float] = None,
         num_gpus: Optional[float] = None,
@@ -1589,7 +1622,7 @@ class Dataset:
         self,
         cols: Union[str, List[str]],
         *,
-        compute: Union[str, ComputeStrategy] = None,
+        compute: Optional[ComputeStrategy] = None,
         concurrency: Optional[int] = None,
         num_cpus: Optional[float] = None,
         num_gpus: Optional[float] = None,
@@ -1722,7 +1755,7 @@ class Dataset:
         accelerator_type: Optional[str] = None,
         runtime_env: Optional[Dict[str, Any]] = None,
         **ray_remote_args,
-    ):
+    ) -> "Dataset":
         """Rename columns in the dataset.
 
         Examples:
@@ -2046,7 +2079,7 @@ class Dataset:
         fn: Optional[UserDefinedFunction[Dict[str, Any], bool]] = None,
         expr: Optional[Union[str, Expr]] = None,
         *,
-        compute: Union[str, ComputeStrategy] = None,
+        compute: Optional[ComputeStrategy] = None,
         fn_args: Optional[Iterable[Any]] = None,
         fn_kwargs: Optional[Dict[str, Any]] = None,
         fn_constructor_args: Optional[Iterable[Any]] = None,
@@ -2314,11 +2347,13 @@ class Dataset:
         .. tip::
 
             Repartitioning with ``keys`` or ``shuffle=True`` shuffles the whole dataset.
-            Under ``ShuffleStrategy.SHUFFLE_V2``, if the dataset is much larger than
-            the cluster's aggregate object-store memory, enable
-            :ref:`disk-based shuffle <disk-based-shuffle>` by
-            setting ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Under ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
             >>> import ray
@@ -2383,10 +2418,6 @@ class Dataset:
                 warnings.warn(
                     "`sort` is ignored when `target_num_rows_per_block` is set."
                 )
-            if shuffle:
-                warnings.warn(
-                    "`shuffle` is ignored when `target_num_rows_per_block` is set."
-                )
         else:
             if strict:
                 # strict is used in row-based repartition only
@@ -2428,12 +2459,107 @@ class Dataset:
         logical_plan = LogicalPlan(op, self.context)
         return Dataset._from_parent(self, logical_plan)
 
+    @PublicAPI(api_group=SSR_API_GROUP, stability="alpha")
+    def shuffle_batches(
+        self,
+        batch_size: int | None = None,
+        *,
+        seed: int | RandomSeedConfig | None = None,
+        compute: TaskPoolStrategy | None = None,
+        num_cpus: float | None = None,
+        memory: float | None = None,
+    ) -> "Dataset":
+        """Shuffle rows within batches using parallel Ray Data tasks.
+
+        Each batch receives a uniform random permutation. With ``batch_size=None``,
+        shuffle each input block independently. A positive ``batch_size`` uses
+        target-sized batching, as in :meth:`map_batches`. Batches can span input
+        blocks, but each task's final batch can be smaller, including in the middle
+        of the dataset. Shuffle batches are independent of consumer batch sizes
+        and output block sizes.
+
+        A downstream :meth:`limit` can reduce the input before shuffling, so its
+        result can differ from a prefix of the unlimited shuffle.
+
+        To construct exact windows, call :meth:`repartition` with
+        ``target_num_rows_per_block`` and ``strict=True``, then shuffle each block
+        with ``batch_size=None``. Only the final window can be smaller. Window
+        boundaries follow the upstream execution order.
+
+        This operation streams results without materializing the whole dataset.
+        Rows don't move between shuffle batches, and batches aren't randomly
+        reordered. Use :meth:`random_shuffle` for global row shuffling. See
+        :ref:`shuffling_data` for usage and performance considerations.
+
+        Examples:
+            >>> import ray
+            >>> ds = ray.data.range(20, override_num_blocks=4)
+            >>> shuffled = ds.shuffle_batches(batch_size=8, seed=42)
+            >>> sum(len(b) for b in shuffled.iter_batches(batch_format="pyarrow"))
+            20
+            >>> # Shuffle exact eight-row windows, except the final remainder.
+            >>> exact = ds.repartition(
+            ...     target_num_rows_per_block=8, strict=True
+            ... ).shuffle_batches(seed=42)
+            >>> sum(len(b) for b in exact.iter_batches(batch_format="pyarrow"))
+            20
+
+        Args:
+            batch_size: Target rows per shuffle batch. If None, shuffle each
+                input block independently. Defaults to None.
+                A value of one returns the input unchanged.
+            seed: Optional integer seed or :class:`RandomSeedConfig`. An integer
+                repeats permutations for the same input layout and task grouping.
+                Enable ``preserve_order`` on the dataset's execution options for
+                reproducible output order. None reseeds between executions.
+            compute: Optional task-pool strategy controlling shuffle parallelism.
+            num_cpus: CPU reservation for each shuffle map task.
+            memory: Heap-memory scheduling reservation per shuffle task, in bytes.
+                This is not a hard memory limit.
+
+        Returns:
+            A Dataset with rows shuffled within each batch.
+        """
+        if batch_size is not None:
+            if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+                raise TypeError("batch_size must be an integer or None")
+            if batch_size <= 0:
+                raise ValueError("batch_size must be positive")
+        if compute is not None and not isinstance(compute, TaskPoolStrategy):
+            raise TypeError("shuffle_batches currently supports TaskPoolStrategy only")
+
+        seed_config = RandomSeedConfig.create_seed_config(seed)
+        if seed_config.seed is not None:
+            # Validate on the driver rather than failing a remote shuffle task.
+            np.random.SeedSequence(seed_config.seed)
+        if batch_size == 1:
+            return self
+        if seed_config.seed is None:
+            # Pin the base seed so task retries replay the same permutation.
+            seed_config = RandomSeedConfig(
+                seed=get_timestamp_seed(), reseed_after_execution=True
+            )
+
+        remote_args = {}
+        if num_cpus is not None:
+            remote_args["num_cpus"] = num_cpus
+        if memory is not None:
+            remote_args["memory"] = memory
+        op = ShuffleBatches(
+            input_dependencies=[self._logical_plan.dag],
+            batch_size=batch_size,
+            seed_config=seed_config,
+            compute=compute,
+            ray_remote_args=remote_args,
+        )
+        return Dataset._from_parent(self, LogicalPlan(op, self.context))
+
     @AllToAllAPI
     @PublicAPI(api_group=SSR_API_GROUP)
     def random_shuffle(
         self,
         *,
-        seed: Optional[int | RandomSeedConfig] = None,
+        seed: Optional[Union[int, RandomSeedConfig]] = None,
         num_blocks: Optional[int] = None,
         **ray_remote_args,
     ) -> "Dataset":
@@ -2514,7 +2640,7 @@ class Dataset:
     def randomize_block_order(
         self,
         *,
-        seed: Optional[int | RandomSeedConfig] = None,
+        seed: Optional[Union[int, RandomSeedConfig]] = None,
     ) -> "Dataset":
         """Randomly shuffle the :ref:`blocks <dataset_concept>` of this :class:`Dataset`.
 
@@ -2563,7 +2689,7 @@ class Dataset:
 
     @PublicAPI(api_group=BT_API_GROUP)
     def random_sample(
-        self, fraction: float, *, seed: Optional[int | RandomSeedConfig] = None
+        self, fraction: float, *, seed: Optional[Union[int, RandomSeedConfig]] = None
     ) -> "Dataset":
         """Returns a new :class:`Dataset` containing a random fraction of the rows.
         In other words, this method "randomly filters" the rows of the dataset without
@@ -3370,8 +3496,7 @@ class Dataset:
             raise ValueError("hash_column is not supported for random split")
 
         def random_split(batch: pa.Table):
-            """
-            Perform a random split on a batch: each row goes to train with probability (1 - test_proportion),
+            """Perform a random split on a batch: each row goes to train with probability (1 - test_proportion),
             or to test otherwise.
 
             This version ensures that the random choices are **stable per Ray task execution** by seeding
@@ -3440,8 +3565,13 @@ class Dataset:
     def union(self, *other: "Dataset") -> "Dataset":
         """Concatenate :class:`Datasets <ray.data.Dataset>` across rows.
 
-        The order of the blocks in the datasets is preserved, as is the
-        relative ordering between the datasets passed in the argument list.
+        The union doesn't append one dataset after another. By default, it
+        emits blocks in the order the input datasets produce them, so the
+        output order isn't deterministic. If you set
+        ``DataContext.execution_options.preserve_order`` to ``True``, it
+        interleaves blocks round-robin: one block from each dataset in
+        argument order, then the next block from each, until every dataset
+        runs out. Within each dataset, blocks keep their order.
 
         .. caution::
             Unioned datasets aren't lineage-serializable. As a result, they can't be
@@ -3450,10 +3580,13 @@ class Dataset:
         Examples:
 
             >>> import ray
-            >>> ds1 = ray.data.range(2)
-            >>> ds2 = ray.data.range(3)
-            >>> ds1.union(ds2).take_all()  # doctest: +SKIP
-            [{'id': 0}, {'id': 1}, {'id': 0}, {'id': 1}, {'id': 2}]
+            >>> ctx = ray.data.DataContext.get_current()
+            >>> ctx.execution_options.preserve_order = True
+            >>> ds1 = ray.data.range(4, override_num_blocks=2)
+            >>> ds2 = ray.data.range(4, override_num_blocks=2)
+            >>> [row["id"] for row in ds1.union(ds2).take_all()]
+            [0, 1, 0, 1, 2, 3, 2, 3]
+            >>> ctx.execution_options.preserve_order = False
 
         Args:
             *other: The datasets to combine with this one. The datasets
@@ -3570,11 +3703,12 @@ class Dataset:
         ds: "Dataset",
         join_type: str,
         num_partitions: int,
-        on: Tuple[str] = ("id",),
-        right_on: Optional[Tuple[str]] = None,
+        on: Tuple[str, ...] = ("id",),
+        right_on: Optional[Tuple[str, ...]] = None,
         left_suffix: Optional[str] = None,
         right_suffix: Optional[str] = None,
         *,
+        condition: Optional[Expr] = None,
         partition_size_hint: Optional[int] = None,
         aggregator_ray_remote_args: Optional[Dict[str, Any]] = None,
         validate_schemas: bool = False,
@@ -3585,11 +3719,14 @@ class Dataset:
 
         .. tip::
 
-            Joins hash-shuffle both input datasets by key. If the inputs are
-            much larger than the cluster's aggregate object-store memory,
-            enable :ref:`disk-based shuffle <disk-based-shuffle>` by setting
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Joins hash-shuffle both input datasets by key. Under
+            ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Args:
             ds: Other dataset to join against
@@ -3612,6 +3749,18 @@ class Dataset:
                 operand.
             right_suffix: (Optional) Suffix to be appended for columns of the right
                 operand.
+            condition: (Optional) Additional join condition, as an expression over
+                the *input* column names of both operands (before any suffix is
+                applied). Every conjunct of the form ``col("a") == col("b")``
+                with ``a`` from one operand and ``b`` from the other is hashed
+                on like the ``on`` keys, so the join only produces the rows
+                that satisfy it. Unlike the ``on`` keys, the two columns
+                aren't merged into one: both stay in the output, as with
+                ``join(...).filter(col("a") == col("b"))`` on an inner join. A
+                column name that exists in both operands is ambiguous and
+                raises. ``condition`` complements ``on``; it can't replace it,
+                and any other kind of conjunct (``<``, a comparison against a
+                literal, ``|``, ...) is not supported yet.
             partition_size_hint: (Optional) **Deprecated** and ignored. The join is
                 now executed on the v2 hash-shuffle path, which sizes reduce-task
                 memory from observed partition sizes rather than a hint. This
@@ -3628,7 +3777,7 @@ class Dataset:
 
         Examples:
 
-            >>> import ray  # doctest: +SKIP_EXAMPLE
+            >>> import ray
             >>> doubles_ds = ray.data.range(4).map(
             ...     lambda row: {"id": row["id"], "double": int(row["id"]) * 2}
             ... )
@@ -3690,6 +3839,11 @@ class Dataset:
                 f"Expected tuple or list as `right_on` (got {type(right_on).__name__})"
             )
 
+        if condition is not None and not isinstance(condition, Expr):
+            raise ValueError(
+                f"Expected an `Expr` as `condition` (got {type(condition).__name__})"
+            )
+
         # NOTE: If no separate keys provided for the right side, assume just the left
         #       side ones
         right_on = right_on or on
@@ -3703,15 +3857,6 @@ class Dataset:
                 stacklevel=2,
             )
 
-        # NOTE: By default validating schemas are disabled as it could be arbitrarily
-        #       expensive (potentially executing whole pipeline to completion) to fetch
-        #       one currently
-        if validate_schemas:
-            left_op_schema: Optional["Schema"] = self.schema()
-            right_op_schema: Optional["Schema"] = ds.schema()
-
-            Join._validate_schemas(left_op_schema, right_op_schema, on, right_on)
-
         op = Join(
             left_input_op=self._logical_plan.dag,
             right_input_op=ds._logical_plan.dag,
@@ -3723,7 +3868,31 @@ class Dataset:
             right_columns_suffix=right_suffix,
             partition_size_hint=partition_size_hint,
             aggregator_ray_remote_args=aggregator_ray_remote_args,
+            condition=condition,
         )
+
+        # Fails now on an unknown or ambiguous column when the input schemas are
+        # inferable; otherwise the planner reports it.
+        resolved = op.resolve_condition() if condition is not None else None
+
+        # NOTE: By default validating schemas are disabled as it could be arbitrarily
+        #       expensive (potentially executing whole pipeline to completion) to fetch
+        #       one currently
+        if validate_schemas:
+            left_op_schema: Optional["Schema"] = self.schema()
+            right_op_schema: Optional["Schema"] = ds.schema()
+
+            if condition is not None and resolved is None:
+                # The schemas couldn't be inferred; resolve against the
+                # executed ones.
+                resolved = op.resolve_condition(left_op_schema, right_op_schema)
+            left_keys, right_keys = tuple(on), tuple(right_on)
+            if resolved is not None:
+                left_keys += resolved.left_condition_key_columns
+                right_keys += resolved.right_condition_key_columns
+            Join._validate_schemas(
+                left_op_schema, right_op_schema, left_keys, right_keys
+            )
 
         return Dataset._from_parent(self, LogicalPlan(op, self.context))
 
@@ -3741,11 +3910,14 @@ class Dataset:
 
         .. tip::
 
-            Grouping hash-shuffles the dataset by key. If the dataset is much
-            larger than the cluster's aggregate object-store memory, enable
-            :ref:`disk-based shuffle <disk-based-shuffle>` by setting
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Grouping hash-shuffles the dataset by key. Under
+            ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
 
@@ -4251,9 +4423,9 @@ class Dataset:
         self,
         key: Union[str, List[str]],
         descending: Union[bool, List[bool]] = False,
-        boundaries: List[Union[int, float]] = None,
+        boundaries: Optional[List[Union[int, float]]] = None,
     ) -> "Dataset":
-        """Sort the dataset by the specified key column or key function.
+        """Sort the dataset by the specified one or more key columns.
         The `key` parameter must be specified (i.e., it cannot be `None`).
 
         .. note::
@@ -4632,9 +4804,39 @@ class Dataset:
         self, fetch_if_missing: bool = True
     ) -> Optional[Union[type, "pyarrow.lib.Schema"]]:
         """Gets the underlying raw schema value not wrapped in Schema class."""
-        base_schema = self._cache.get_schema(self._logical_plan.dag)
+        config = self._logical_plan.context.checkpoint_config
+        generated_id = config.generated_id_column if config is not None else None
+        base_schema = self._cache.get_schema(
+            self._logical_plan.dag, generated_id=generated_id
+        )
         if base_schema is None:
             base_schema = self._logical_plan.dag.infer_schema()
+
+        # ``BindGeneratedIdColumn`` adds the configured generated ID column
+        # when the plan is optimized for execution, possibly after this
+        # dataset was built (Ray Train sets ``checkpoint_config`` on built
+        # datasets). Re-infer over the bound plan when the column is missing
+        # from the current answer, so the schema matches the rows execution
+        # produces — also when the schema was cached before the config was
+        # set.
+        schema_names = getattr(base_schema, "names", None)
+        if generated_id is not None and (
+            schema_names is None or generated_id not in schema_names
+        ):
+            # Lazy import: the rules package imports back into ``ray.data``.
+            from ray.data._internal.logical.rules.bind_generated_id_column import (
+                BindGeneratedIdColumn,
+            )
+
+            bound_plan = BindGeneratedIdColumn().apply(self._logical_plan)
+            if bound_plan is not self._logical_plan:
+                bound_schema = bound_plan.dag.infer_schema()
+                # ``None`` when an op erases the schema (e.g. a UDF). The
+                # current answer may come from executed blocks and is the
+                # best one available; never trade a known schema for None.
+                if bound_schema is not None:
+                    base_schema = bound_schema
+
         if base_schema is None and fetch_if_missing:
             # Lazily execute only the first block to minimize computation.
             # We achieve this by appending a Limit[1] operation to a copy of
@@ -4659,7 +4861,9 @@ class Dataset:
                         bundle.schema for bundle in iter_ref_bundles
                     )
         if base_schema is not None:
-            self._cache.set_schema(self._logical_plan.dag, base_schema)
+            self._cache.set_schema(
+                self._logical_plan.dag, base_schema, generated_id=generated_id
+            )
         return base_schema
 
     @ConsumptionAPI(
@@ -4761,8 +4965,7 @@ class Dataset:
             80
 
         Returns:
-            The in-memory size of the dataset in bytes, or None if the
-            in-memory size is not known.
+            The in-memory size of the dataset in bytes.
         """
         # If the size is known from metadata, return it.
         if self._logical_plan.dag.infer_metadata().size_bytes is not None:
@@ -4780,9 +4983,11 @@ class Dataset:
 
         Examples:
             >>> import ray
-            >>> ds = ray.data.read_csv("s3://anonymous@ray-example-data/iris.csv")
+            >>> ds = ray.data.read_binary_files(
+            ...     "s3://anonymous@ray-example-data/pdf-sample_0.pdf"
+            ... )
             >>> ds.input_files()
-            ['ray-example-data/iris.csv']
+            ['ray-example-data/pdf-sample_0.pdf']
 
         Returns:
             The list of input files used to create the dataset, or an empty
@@ -4806,7 +5011,7 @@ class Dataset:
         min_rows_per_file: Optional[int] = None,
         max_rows_per_file: Optional[int] = None,
         min_bytes_per_file: Optional[int] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
         num_rows_per_file: Optional[int] = None,
         mode: SaveMode = SaveMode.APPEND,
@@ -4865,7 +5070,7 @@ class Dataset:
                 look like. The filename is expected to be templatized with `{i}`
                 to ensure unique filenames when writing multiple files. If it's not
                 templatized, Ray Data will add `{i}` to the filename to ensure
-                compatibility with the pyarrow `write_to_dataset <https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_to_dataset.html>`_.
+                compatibility with the pyarrow `write_dataset <https://arrow.apache.org/docs/python/generated/pyarrow.dataset.write_dataset.html>`_.
             arrow_parquet_args_fn: Callable that returns a dictionary of write
                 arguments that are provided to `pyarrow.parquet.ParquetWriter() <https:/\
                     /arrow.apache.org/docs/python/generated/\
@@ -5015,7 +5220,7 @@ class Dataset:
         filename_provider: Optional[FilenameProvider] = None,
         pandas_json_args_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         min_rows_per_file: Optional[int] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
         num_rows_per_file: Optional[int] = None,
         mode: SaveMode = SaveMode.APPEND,
@@ -5141,7 +5346,7 @@ class Dataset:
         overwrite_filter: Optional["Expr"] = None,
         upsert_kwargs: Optional[Dict[str, Any]] = None,
         overwrite_kwargs: Optional[Dict[str, Any]] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
     ) -> None:
         """Writes the :class:`~ray.data.Dataset` to an Iceberg table.
@@ -5426,7 +5631,7 @@ class Dataset:
         try_create_dir: bool = True,
         arrow_open_stream_args: Optional[Dict[str, Any]] = None,
         filename_provider: Optional[FilenameProvider] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
         mode: SaveMode = SaveMode.APPEND,
     ) -> None:
@@ -5504,7 +5709,7 @@ class Dataset:
         filename_provider: Optional[FilenameProvider] = None,
         arrow_csv_args_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         min_rows_per_file: Optional[int] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
         num_rows_per_file: Optional[int] = None,
         mode: SaveMode = SaveMode.APPEND,
@@ -5752,7 +5957,7 @@ class Dataset:
         arrow_open_stream_args: Optional[Dict[str, Any]] = None,
         filename_provider: Optional[FilenameProvider] = None,
         min_rows_per_file: Optional[int] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
         num_rows_per_file: Optional[int] = None,
         mode: SaveMode = SaveMode.APPEND,
@@ -5862,7 +6067,7 @@ class Dataset:
         arrow_open_stream_args: Optional[Dict[str, Any]] = None,
         filename_provider: Optional[FilenameProvider] = None,
         min_rows_per_file: Optional[int] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         encoder: WebDatasetEncoderConfig = True,
         concurrency: Optional[int] = None,
         num_rows_per_file: Optional[int] = None,
@@ -5961,7 +6166,7 @@ class Dataset:
         arrow_open_stream_args: Optional[Dict[str, Any]] = None,
         filename_provider: Optional[FilenameProvider] = None,
         min_rows_per_file: Optional[int] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
         num_rows_per_file: Optional[int] = None,
         mode: SaveMode = SaveMode.APPEND,
@@ -6069,38 +6274,34 @@ class Dataset:
 
         Examples:
 
-            .. testcode::
-
-                import sqlite3
-                import ray
-
-                connection = sqlite3.connect("example.db")
-                connection.cursor().execute("CREATE TABLE movie(title, year, score)")
-                dataset = ray.data.from_items([
-                    {"title": "Monty Python and the Holy Grail", "year": 1975, "score": 8.2},
-                    {"title": "And Now for Something Completely Different", "year": 1971, "score": 7.5}
-                ])
-
-                dataset.write_sql(
-                    "INSERT INTO movie VALUES(?, ?, ?)", lambda: sqlite3.connect("example.db")
-                )
-
-                result = connection.cursor().execute("SELECT * FROM movie ORDER BY year")
-                print(result.fetchall())
-
-            .. testoutput::
-
-                [('And Now for Something Completely Different', 1971, 7.5), ('Monty Python and the Holy Grail', 1975, 8.2)]
-
-            .. testcode::
-                :hide:
-
-                import os
-                os.remove("example.db")
+            >>> import os
+            >>> import sqlite3
+            >>> import tempfile
+            >>> import ray
+            >>> db_dir = tempfile.TemporaryDirectory()
+            >>> db_path = os.path.join(db_dir.name, "example.db")
+            >>> connection = sqlite3.connect(db_path)
+            >>> _ = connection.execute("CREATE TABLE movie(title, year, score)")
+            >>> dataset = ray.data.from_items([
+            ...     {"title": "Monty Python and the Holy Grail", "year": 1975, "score": 8.2},
+            ...     {"title": "And Now for Something Completely Different", "year": 1971, "score": 7.5}
+            ... ])
+            >>> dataset.write_sql(
+            ...     "INSERT INTO movie VALUES(?, ?, ?)", lambda: sqlite3.connect(db_path)
+            ... )
+            >>> result = connection.execute("SELECT * FROM movie ORDER BY year")
+            >>> print(result.fetchall())
+            [('And Now for Something Completely Different', 1971, 7.5), ('Monty Python and the Holy Grail', 1975, 8.2)]
+            >>> connection.close()
+            >>> db_dir.cleanup()
 
         Arguments:
-            sql: An ``INSERT INTO`` statement that specifies the table to write to. The
-                number of parameters must match the number of columns in the table.
+            sql: An ``INSERT INTO`` statement with one parameter per column, in the
+                dataset's known column order. Ray binds each block by column name
+                in that order. If the column order is unknown before execution,
+                all nonempty blocks must have the same column order. Use
+                :meth:`Dataset.select_columns` to set it explicitly. A mismatch
+                across write tasks is reported after those tasks may have committed.
             connection_factory: A function that takes no arguments and returns a
                 Python DB API2
                 `Connection object <https://peps.python.org/pep-0249/#connection-objects>`_.
@@ -6111,7 +6312,12 @@ class Dataset:
                 total number of tasks run. By default, concurrency is dynamically
                 decided based on the available resources.
         """  # noqa: E501
-        datasink = SQLDatasink(sql=sql, connection_factory=connection_factory)
+        datasink = SQLDatasink(
+            sql=sql,
+            connection_factory=connection_factory,
+            # Fetching a missing schema would run part of the dataset an extra time.
+            column_names=self.columns(fetch_if_missing=False),
+        )
         self.write_datasink(
             datasink,
             ray_remote_args=ray_remote_args,
@@ -6122,12 +6328,17 @@ class Dataset:
     def write_snowflake(
         self,
         table: str,
-        connection_parameters: str,
+        connection_parameters: Dict[str, Any],
         *,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
-    ):
+    ) -> None:
         """Write this ``Dataset`` to a Snowflake table.
+
+        Each write task loads its rows with ``write_pandas``, which stages them as
+        Parquet files and runs ``COPY INTO``. If the table doesn't exist, Snowflake
+        creates it with column types inferred from the data. Otherwise, the rows are
+        appended to it.
 
         Examples:
 
@@ -6143,7 +6354,10 @@ class Dataset:
             >>> ds.write_snowflake("MY_DATABASE.MY_SCHEMA.IRIS", connection_parameters)
 
         Args:
-            table: The name of the table to write to.
+            table: The name of the table to write to, optionally qualified as
+                ``schema.table`` or ``database.schema.table``. Unquoted names aren't
+                case-sensitive, and double-quoted names are, as in Snowflake SQL.
+                Column names are case-sensitive.
             connection_parameters: Keyword arguments to pass to
                 ``snowflake.connector.connect``. To view supported parameters, read
                 https://docs.snowflake.com/developer-guide/python-connector/python-connector-api#functions.
@@ -6154,21 +6368,8 @@ class Dataset:
                 total number of tasks run. By default, concurrency is dynamically
                 decided based on the available resources.
         """  # noqa: E501
-        import snowflake.connector
-
-        def snowflake_connection_factory():
-            return snowflake.connector.connect(**connection_parameters)
-
-        # Get column names from the dataset schema
-        column_names = self.schema().names
-
-        # Generate the SQL insert statement
-        columns_str = ", ".join(f'"{col}"' for col in column_names)
-        placeholders = ", ".join(["%s"] * len(column_names))
-        sql = f"INSERT INTO {table} ({columns_str}) VALUES ({placeholders})"
-        self.write_sql(
-            sql,
-            connection_factory=snowflake_connection_factory,
+        self.write_datasink(
+            SnowflakeDatasink(table=table, connection_parameters=connection_parameters),
             ray_remote_args=ray_remote_args,
             concurrency=concurrency,
         )
@@ -6180,7 +6381,7 @@ class Dataset:
         uri: str,
         database: str,
         collection: str,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
     ) -> None:
         """Writes the :class:`~ray.data.Dataset` to a MongoDB database.
@@ -6251,7 +6452,7 @@ class Dataset:
         dataset: str,
         max_retry_cnt: int = 10,
         overwrite_table: Optional[bool] = True,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
     ) -> None:
         """Write the dataset to a BigQuery dataset table.
@@ -6326,7 +6527,7 @@ class Dataset:
         client_kwargs: Optional[Dict[str, Any]] = None,
         table_settings: Optional[ClickHouseTableSettings] = None,
         max_insert_block_rows: Optional[int] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
     ) -> None:
         """Write the dataset to a ClickHouse dataset table.
@@ -6457,7 +6658,7 @@ class Dataset:
         vector_column: str = "vector",
         batch_size: int = 10000,
         distance_metric: str = "cosine_distance",
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
     ) -> None:
         """Write the dataset to a Turbopuffer vector database namespace.
@@ -6574,20 +6775,24 @@ class Dataset:
         table_id: Optional[List[str]] = None,
         namespace_impl: Optional[str] = None,
         namespace_properties: Optional[Dict[str, str]] = None,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
     ) -> None:
         """Write the dataset to a Lance dataset.
 
         Examples:
-             .. testcode::
-                import ray
-                import pandas as pd
-                from ray.data import SaveMode
-
-                docs = [{"title": "Lance data sink test"} for key in range(4)]
-                ds = ray.data.from_pandas(pd.DataFrame(docs))
-                ds.write_lance("/tmp/lance_data/", mode=SaveMode.OVERWRITE)
+            >>> import os
+            >>> import tempfile
+            >>> import pandas as pd
+            >>> import ray
+            >>> from ray.data import SaveMode
+            >>> lance_dir = tempfile.TemporaryDirectory()
+            >>> docs = [{"title": "Lance data sink test"} for key in range(4)]
+            >>> ds = ray.data.from_pandas(pd.DataFrame(docs))
+            >>> ds.write_lance(
+            ...     os.path.join(lance_dir.name, "lance_data"), mode=SaveMode.OVERWRITE
+            ... )
+            >>> lance_dir.cleanup()
 
         Args:
             path: The path to the destination Lance dataset. Ignored when namespace
@@ -6647,8 +6852,7 @@ class Dataset:
         ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
     ) -> None:
-        """
-        Convenience method to write Ray Dataset to Kafka.
+        """Convenience method to write Ray Dataset to Kafka.
 
         Examples:
             >>> import ray  # doctest: +SKIP_EXAMPLE
@@ -6687,7 +6891,7 @@ class Dataset:
         self,
         datasink: Datasink,
         *,
-        ray_remote_args: Dict[str, Any] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
     ) -> None:
         """Writes the dataset to a custom :class:`~ray.data.Datasink`.
@@ -6849,10 +7053,13 @@ class Dataset:
         Time complexity: O(1)
 
         Args:
-            prefetch_batches: The number of batches to fetch ahead of the current batch
-                to fetch. If set to greater than 0, a separate threadpool is used
-                to fetch the objects to the local node and format the batches. Defaults
-                to 1.
+            prefetch_batches: The number of batches to fetch ahead of the current batch.
+                Ray Data prepares batches in background threads while your code consumes
+                the current one. If greater than 0, a thread pool formats the batches.
+                The pool has ``prefetch_batches`` threads, up to a limit of 4. To change
+                the limit, set the ``RAY_DATA_MAX_FORMAT_THREADPOOL_NUM_WORKERS``
+                environment variable. If 0, Ray Data doesn't prefetch blocks and formats
+                each batch without the thread pool. Defaults to 1.
             batch_size: The number of rows in each batch, or ``None`` to use entire
                 blocks as batches (blocks may contain different numbers of rows).
                 The final batch may include fewer than ``batch_size`` rows if
@@ -6863,11 +7070,14 @@ class Dataset:
                 ``pyarrow.Table``. If ``"cudf"`` [Experimental], batches are
                 ``cudf.DataFrame``.
             drop_last: Whether to drop the last batch if it's incomplete.
-            local_shuffle_buffer_size: If not ``None``, the data is randomly shuffled
-                using a local in-memory shuffle buffer, and this value serves as the
-                minimum number of rows that must be in the local in-memory shuffle
-                buffer in order to yield a batch. When there are no more rows to add to
-                the buffer, the remaining rows in the buffer are drained.
+            local_shuffle_buffer_size: If not ``None``, Ray Data randomly shuffles the
+                data using a local in-memory shuffle buffer, and this value serves as
+                the minimum number of rows that must be in the buffer to yield a batch.
+                When there are no more rows to add to the buffer, Ray Data drains the
+                remaining rows. A larger buffer makes the shuffle more random but might
+                increase the latency to the first batch. If this value is smaller than
+                ``batch_size``, Ray Data rounds it up to ``batch_size``. Local shuffling
+                raises a ``ValueError`` if ``batch_size`` is ``None``.
             local_shuffle_seed: The seed to use for the local random shuffle.
             _collate_fn: A custom function to collate each batch of data.
 
@@ -6941,10 +7151,14 @@ class Dataset:
         Time complexity: O(1)
 
         Args:
-            prefetch_batches: The number of batches to fetch ahead of the current batch
-                to fetch. If set to greater than 0, a separate threadpool is used
-                to fetch the objects to the local node, format the batches, and apply
-                the ``collate_fn``. Defaults to 1.
+            prefetch_batches: The number of batches to fetch ahead of the current batch.
+                Ray Data prepares batches in background threads while your code consumes
+                the current one. If greater than 0, a thread pool formats the batches
+                and applies ``collate_fn``. The pool has ``prefetch_batches`` threads,
+                up to a limit of 4. To change the limit, set the
+                ``RAY_DATA_MAX_FORMAT_THREADPOOL_NUM_WORKERS`` environment variable. If
+                0, Ray Data doesn't prefetch blocks and formats and collates each batch
+                without the thread pool. Defaults to 1.
             batch_size: The number of rows in each batch, or ``None`` to use entire
                 blocks as batches (blocks may contain different number of rows).
                 The final batch may include fewer than ``batch_size`` rows if
@@ -6971,12 +7185,14 @@ class Dataset:
                 experimental and is subject to change. You can't use this parameter in
                 conjunction with ``dtypes``.
             drop_last: Whether to drop the last batch if it's incomplete.
-            local_shuffle_buffer_size: If not ``None``, the data is randomly shuffled
-                using a local in-memory shuffle buffer, and this value serves as the
-                minimum number of rows that must be in the local in-memory shuffle
-                buffer in order to yield a batch. When there are no more rows to add to
-                the buffer, the remaining rows in the buffer are drained.
-                ``batch_size`` must also be specified when using local shuffling.
+            local_shuffle_buffer_size: If not ``None``, Ray Data randomly shuffles the
+                data using a local in-memory shuffle buffer, and this value serves as
+                the minimum number of rows that must be in the buffer to yield a batch.
+                When there are no more rows to add to the buffer, Ray Data drains the
+                remaining rows. A larger buffer makes the shuffle more random but might
+                increase the latency to the first batch. If this value is smaller than
+                ``batch_size``, Ray Data rounds it up to ``batch_size``. Local shuffling
+                raises a ``ValueError`` if ``batch_size`` is ``None``.
             local_shuffle_seed: The seed to use for the local random shuffle.
             pin_memory: [Alpha] Pin memory if True and the `collate_fn` output is a
                 `TensorBatchType`. It is recommended to use this flag to pin
@@ -7050,7 +7266,14 @@ class Dataset:
             [5.1 4.9] [0 0]
 
         Args:
-            prefetch_batches: The number of batches to fetch ahead. Defaults to 1.
+            prefetch_batches: The number of batches to fetch ahead of the current batch.
+                Ray Data prepares batches in background threads while your code consumes
+                the current one. If greater than 0, a thread pool formats the batches
+                and applies ``collate_fn``. The pool has ``prefetch_batches`` threads,
+                up to a limit of 4. To change the limit, set the
+                ``RAY_DATA_MAX_FORMAT_THREADPOOL_NUM_WORKERS`` environment variable. If
+                0, Ray Data doesn't prefetch blocks and formats and collates each batch
+                without the thread pool. Defaults to 1.
             batch_size: The number of rows in each batch. Must be divisible
                 by the number of local devices. Defaults to 256.
             dtypes: The JAX dtype(s) for the created array(s); if None, the dtype
@@ -7072,12 +7295,14 @@ class Dataset:
                 Note: This function is called in a multi-threaded context; avoid using
                 thread-unsafe code.
             drop_last: Whether to drop the last batch if it's incomplete. Defaults to False.
-            local_shuffle_buffer_size: If not ``None``, the data is randomly shuffled
-                using a local in-memory shuffle buffer, and this value serves as the
-                minimum number of rows that must be in the local in-memory shuffle
-                buffer in order to yield a batch. When there are no more rows to add to
-                the buffer, the remaining rows in the buffer are drained.
-                ``batch_size`` must also be specified when using local shuffling.
+            local_shuffle_buffer_size: If not ``None``, Ray Data randomly shuffles the
+                data using a local in-memory shuffle buffer, and this value serves as
+                the minimum number of rows that must be in the buffer to yield a batch.
+                When there are no more rows to add to the buffer, Ray Data drains the
+                remaining rows. A larger buffer makes the shuffle more random but might
+                increase the latency to the first batch. If this value is smaller than
+                ``batch_size``, Ray Data rounds it up to ``batch_size``. Local shuffling
+                raises a ``ValueError`` if ``batch_size`` is ``None``.
             local_shuffle_seed: The seed to use for the local random shuffle.
             synchronize_batches: Whether to synchronize batch shapes across all hosts.
                 Setting this to False can improve performance if you guarantee that all
@@ -7143,10 +7368,13 @@ class Dataset:
         Time complexity: O(1)
 
         Args:
-            prefetch_batches: The number of batches to fetch ahead of the current batch
-                to fetch. If set to greater than 0, a separate threadpool is used
-                to fetch the objects to the local node, format the batches, and apply
-                the ``collate_fn``. Defaults to 1.
+            prefetch_batches: The number of batches to fetch ahead of the current batch.
+                Ray Data prepares batches in background threads while your code consumes
+                the current one. If greater than 0, a thread pool formats the batches.
+                The pool has ``prefetch_batches`` threads, up to a limit of 4. To change
+                the limit, set the ``RAY_DATA_MAX_FORMAT_THREADPOOL_NUM_WORKERS``
+                environment variable. If 0, Ray Data doesn't prefetch blocks and formats
+                each batch without the thread pool. Defaults to 1.
             batch_size: The number of rows in each batch, or ``None`` to use entire
                 blocks as batches (blocks may contain different numbers of rows).
                 The final batch may include fewer than ``batch_size`` rows if
@@ -7154,12 +7382,14 @@ class Dataset:
             dtypes: The TensorFlow dtype(s) for the created tensor(s); if ``None``, the
                 dtype is inferred from the tensor data.
             drop_last: Whether to drop the last batch if it's incomplete.
-            local_shuffle_buffer_size: If not ``None``, the data is randomly shuffled
-                using a local in-memory shuffle buffer, and this value serves as the
-                minimum number of rows that must be in the local in-memory shuffle
-                buffer in order to yield a batch. When there are no more rows to add to
-                the buffer, the remaining rows in the buffer are drained.
-                ``batch_size`` must also be specified when using local shuffling.
+            local_shuffle_buffer_size: If not ``None``, Ray Data randomly shuffles the
+                data using a local in-memory shuffle buffer, and this value serves as
+                the minimum number of rows that must be in the buffer to yield a batch.
+                When there are no more rows to add to the buffer, Ray Data drains the
+                remaining rows. A larger buffer makes the shuffle more random but might
+                increase the latency to the first batch. If this value is smaller than
+                ``batch_size``, Ray Data rounds it up to ``batch_size``. Local shuffling
+                raises a ``ValueError`` if ``batch_size`` is ``None``.
             local_shuffle_seed: The seed to use for the local random shuffle.
 
         Returns:
@@ -7190,15 +7420,21 @@ class Dataset:
         feature_columns: Union[str, List[str]],
         label_columns: Union[str, List[str]],
         *,
-        additional_columns: Union[str, List[str]] = None,
+        additional_columns: Optional[Union[str, List[str]]] = None,
         prefetch_batches: int = 1,
         batch_size: int = 1,
         drop_last: bool = False,
         local_shuffle_buffer_size: Optional[int] = None,
         local_shuffle_seed: Optional[int] = None,
-        feature_type_spec: Union["tf.TypeSpec", Dict[str, "tf.TypeSpec"]] = None,
-        label_type_spec: Union["tf.TypeSpec", Dict[str, "tf.TypeSpec"]] = None,
-        additional_type_spec: Union["tf.TypeSpec", Dict[str, "tf.TypeSpec"]] = None,
+        feature_type_spec: Optional[
+            Union["tf.TypeSpec", Dict[str, "tf.TypeSpec"]]
+        ] = None,
+        label_type_spec: Optional[
+            Union["tf.TypeSpec", Dict[str, "tf.TypeSpec"]]
+        ] = None,
+        additional_type_spec: Optional[
+            Union["tf.TypeSpec", Dict[str, "tf.TypeSpec"]]
+        ] = None,
     ) -> "tf.data.Dataset":
         """Return a `TensorFlow Dataset <https://www.tensorflow.org/api_docs/python/tf/data/Dataset/>`_
         over this :class:`~ray.data.Dataset`.
@@ -7211,7 +7447,13 @@ class Dataset:
             >>> import ray
             >>> ds = ray.data.read_csv("s3://anonymous@air-example-data/iris.csv")
             >>> ds
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
             If your model accepts a single tensor as input, specify a single feature column.
 
@@ -7233,7 +7475,8 @@ class Dataset:
             >>> ds = preprocessor.transform(ds)
             >>> ds
             Concatenator
-            +- Dataset(num_rows=?, schema=...)
+            +- ReadFilesCsvV2
+               +- Dataset(num_rows=?, schema=...)
             >>> ds.to_tf("features", "target")
             <_OptionsDataset element_spec=(TensorSpec(shape=(None, 4), dtype=tf.float64, name='features'), TensorSpec(shape=(None,), dtype=tf.int64, name='target'))>
 
@@ -7277,23 +7520,26 @@ class Dataset:
             additional_columns: Columns that correspond to sample weights or other metadata.
                 If this is a string, the weight data is a tensor. If this is a list, the
                 weight data is a ``dict`` that maps column names to their tensor representation.
-            prefetch_batches: The number of batches to fetch ahead of the current batch
-                to fetch. If set to greater than 0, a separate threadpool is used
-                to fetch the objects to the local node, format the batches, and apply
-                the collate_fn. Defaults to 1.
+            prefetch_batches: The number of batches to fetch ahead of the current batch.
+                Ray Data prepares batches in background threads while your code consumes
+                the current one. If greater than 0, a thread pool formats the batches.
+                The pool has ``prefetch_batches`` threads, up to a limit of 4. To change
+                the limit, set the ``RAY_DATA_MAX_FORMAT_THREADPOOL_NUM_WORKERS``
+                environment variable. If 0, Ray Data doesn't prefetch blocks and formats
+                each batch without the thread pool. Defaults to 1.
             batch_size: Record batch size. Defaults to 1.
             drop_last: Set to True to drop the last incomplete batch,
                 if the dataset size is not divisible by the batch size. If
                 False and the size of the stream is not divisible by the batch
                 size, then the last batch is smaller. Defaults to False.
-            local_shuffle_buffer_size: If non-None, the data is randomly shuffled
-                using a local in-memory shuffle buffer, and this value will serve as the
-                minimum number of rows that must be in the local in-memory shuffle
-                buffer in order to yield a batch. When there are no more rows to add to
-                the buffer, the remaining rows in the buffer is drained. This
-                buffer size must be greater than or equal to ``batch_size``, and
-                therefore ``batch_size`` must also be specified when using local
-                shuffling.
+            local_shuffle_buffer_size: If not ``None``, Ray Data randomly shuffles the
+                data using a local in-memory shuffle buffer, and this value serves as
+                the minimum number of rows that must be in the buffer to yield a batch.
+                When there are no more rows to add to the buffer, Ray Data drains the
+                remaining rows. A larger buffer makes the shuffle more random but might
+                increase the latency to the first batch. If this value is smaller than
+                ``batch_size``, Ray Data rounds it up to ``batch_size``. Local shuffling
+                raises a ``ValueError`` if ``batch_size`` is ``None``.
             local_shuffle_seed: The seed to use for the local random shuffle.
             feature_type_spec: The `tf.TypeSpec` of `feature_columns`. If there is
                 only one column, specify a `tf.TypeSpec`. If there are multiple columns,
@@ -7450,7 +7696,7 @@ class Dataset:
                         }
                     )
                 else:
-                    meta = schema.empty_table().to_pandas()
+                    meta = _create_empty_table(schema).to_pandas()
 
         dfs = []
         for ref_bundle in self.iter_internal_ref_bundles():
@@ -7490,7 +7736,7 @@ class Dataset:
         if isinstance(schema, PandasBlockSchema):
             dtypes = pd.Series(schema.types, index=schema.names)
         elif isinstance(schema, pa.Schema):
-            dtypes = schema.empty_table().to_pandas().dtypes
+            dtypes = _create_empty_table(schema).to_pandas().dtypes
         else:
             raise NotImplementedError(f"Unsupported format of schema {schema}")
         index_value = parse_index(pd.RangeIndex(-1))
@@ -7554,7 +7800,7 @@ class Dataset:
 
     @ConsumptionAPI(pattern="Time complexity:")
     @PublicAPI(api_group=IOC_API_GROUP)
-    def to_pandas(self, limit: int = None) -> "pandas.DataFrame":
+    def to_pandas(self, limit: Optional[int] = None) -> "pandas.DataFrame":
         """Convert this :class:`~ray.data.Dataset` to a single pandas DataFrame.
 
         This method errors if the number of rows exceeds the provided ``limit``.
@@ -7619,7 +7865,9 @@ class Dataset:
                     # `BlockAccessor.to_pandas()` path used for non-empty blocks
                     # so the two agree on column types (types_mapper, tensor
                     # casting, etc.).
-                    df = BlockAccessor.for_block(base_schema.empty_table()).to_pandas()
+                    df = BlockAccessor.for_block(
+                        _create_empty_table(base_schema)
+                    ).to_pandas()
                 else:
                     import pandas
 
@@ -7897,7 +8145,7 @@ class Dataset:
         return self.get_stats_summary().to_string()
 
     @PublicAPI(api_group=IM_API_GROUP, stability="alpha")
-    def explain(self):
+    def explain(self) -> None:
         """Show the logical plan and physical plan of the dataset.
 
         Examples:
@@ -8018,8 +8266,7 @@ class Dataset:
 
     @DeveloperAPI
     def serialize_lineage(self) -> bytes:
-        """
-        Serialize this dataset's lineage, not the actual data or the existing data
+        """Serialize this dataset's lineage, not the actual data or the existing data
         futures, to bytes that can be stored and later deserialized, possibly on a
         different cluster.
 
@@ -8040,7 +8287,13 @@ class Dataset:
             >>> serialized_ds = ds.serialize_lineage()
             >>> ds = ray.data.Dataset.deserialize_lineage(serialized_ds)
             >>> print(ds)
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
 
         Returns:
@@ -8091,8 +8344,7 @@ class Dataset:
     @staticmethod
     @DeveloperAPI
     def deserialize_lineage(serialized_ds: bytes) -> "Dataset":
-        """
-        Deserialize the provided lineage-serialized Dataset.
+        """Deserialize the provided lineage-serialized Dataset.
 
         This uses pickle, and assumes that the provided serialized bytes were
         serialized using :py:meth:`Dataset.serialize_lineage`.
@@ -8104,7 +8356,13 @@ class Dataset:
             >>> serialized_ds = ds.serialize_lineage()
             >>> ds = ray.data.Dataset.deserialize_lineage(serialized_ds)
             >>> print(ds)
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
         Args:
             serialized_ds: The serialized Dataset that we wish to deserialize.
@@ -8360,10 +8618,14 @@ class Dataset:
             - Iterator is fully exhausted (ie until StopIteration is raised)
             - Executor instances is garbage-collected
         """
-        from ray.data._internal.execution.streaming_executor import StreamingExecutor
+        from ray.data._internal.execution.streaming_executor import (
+            get_streaming_executor_cls,
+        )
 
         self._run_index += 1
-        return StreamingExecutor(self._context, self.get_dataset_id())
+        return get_streaming_executor_cls(self._context)(
+            self._context, self.get_dataset_id()
+        )
 
     def _initial_stats(self) -> DatasetStats:
         """The initial stats to seed a fresh executor for this dataset.
@@ -8398,13 +8660,14 @@ class Dataset:
 
         record_operators_usage(self._logical_plan.dag)
 
+        # Enforce ordering for plans that require it (Zip, Sort). Do this before
+        # planning: planners read it, e.g. ListFiles sorts nested listings.
+        if preserve_order or self._logical_plan.require_preserve_order():
+            executor._options.preserve_order = True
+
         physical_plan, callbacks = get_execution_plan(self._logical_plan)
         dag = physical_plan.dag
         stats = self._initial_stats()
-
-        # Enforce ordering for plans that require it (Zip, Sort).
-        if preserve_order or self._logical_plan.require_preserve_order():
-            executor._options.preserve_order = True
 
         return executor.execute(dag, initial_stats=stats, callbacks=callbacks)
 
@@ -8632,8 +8895,7 @@ class Schema:
         *,
         data_context: Optional[DataContext] = None,
     ):
-        """
-        Initialize a :class:`Schema` wrapper around an Arrow or Pandas schema.
+        """Initialize a :class:`Schema` wrapper around an Arrow or Pandas schema.
 
         Args:
             base_schema: The underlying Arrow or Pandas schema.
@@ -8800,7 +9062,14 @@ class _CacheMetadataIterator(OutputIterator):
             self._dataset._cache.set_num_rows(dag, self._num_rows)
             self._dataset._cache.set_size_bytes(dag, self._size_bytes)
             if schema:
-                self._dataset._cache.set_schema(dag, schema)
+                config = self._dataset._logical_plan.context.checkpoint_config
+                self._dataset._cache.set_schema(
+                    dag,
+                    schema,
+                    generated_id=(
+                        config.generated_id_column if config is not None else None
+                    ),
+                )
             raise
 
 
@@ -8831,6 +9100,9 @@ class _ExecutionCache:
         self._size_bytes: Optional[int] = None
         # Note schema can be cached via other means as well.
         self._schema: Optional["Schema"] = None
+        # The ``CheckpointConfig.generated_id_column`` binding in effect when
+        # ``_schema`` was written; ``None`` if no column was configured.
+        self._schema_generated_id: Optional[str] = None
 
         # --- Other ---
         self._stats: Optional[DatasetStats] = None
@@ -8854,12 +9126,27 @@ class _ExecutionCache:
         # backwards compatibility.
         return self._stats
 
-    def get_schema(self, dag: "LogicalOperator") -> Optional["Schema"]:
-        if self._cache_is_fresh(dag):
-            if self._bundle is not None and self._bundle.schema is not None:
-                return self._bundle.schema
-            return self._schema
-        return None
+    def get_schema(
+        self, dag: "LogicalOperator", *, generated_id: Optional[str] = None
+    ) -> Optional["Schema"]:
+        """Return the cached schema, or ``None`` on a miss.
+
+        ``generated_id`` is the ``CheckpointConfig.generated_id_column``
+        currently in effect. The column appears and disappears with the
+        config (Ray Train sets ``checkpoint_config`` on built datasets), so
+        a cached schema is valid only under the binding it was computed
+        with; any other binding is a miss.
+        """
+        if not self._cache_is_fresh(dag):
+            return None
+        if self._bundle is not None and self._bundle.schema is not None:
+            # A materialized bundle is exactly what iteration returns — no
+            # re-execution happens — so its schema holds regardless of any
+            # config set afterwards.
+            return self._bundle.schema
+        if generated_id != self._schema_generated_id:
+            return None
+        return self._schema
 
     def get_num_rows(self, dag: "LogicalOperator") -> Optional[int]:
         if self._cache_is_fresh(dag):
@@ -8893,11 +9180,18 @@ class _ExecutionCache:
         self._operator = dag
         self._size_bytes = size_bytes
 
-    def set_schema(self, dag: "LogicalOperator", schema: "Schema") -> None:
+    def set_schema(
+        self,
+        dag: "LogicalOperator",
+        schema: "Schema",
+        *,
+        generated_id: Optional[str] = None,
+    ) -> None:
         if dag != self._operator:
             self._clear_dag_dependent_cache()
         self._operator = dag
         self._schema = schema
+        self._schema_generated_id = generated_id
 
     def set_bundle(self, dag: "LogicalOperator", bundle: RefBundle) -> None:
         if dag != self._operator:
@@ -8915,6 +9209,7 @@ class _ExecutionCache:
         self._operator = None
         self._bundle = None
         self._schema = None
+        self._schema_generated_id = None
         self._num_rows = None
         self._size_bytes = None
 
@@ -8924,6 +9219,7 @@ class _ExecutionCache:
         new._bundle = self._bundle
         new._stats = self._stats
         new._schema = self._schema
+        new._schema_generated_id = self._schema_generated_id
         new._num_rows = self._num_rows
         new._size_bytes = self._size_bytes
         return new
@@ -8934,6 +9230,7 @@ class _ExecutionCache:
         new._bundle = copy.copy(self._bundle)
         new._stats = copy.copy(self._stats)
         new._schema = copy.copy(self._schema)
+        new._schema_generated_id = self._schema_generated_id
         new._num_rows = self._num_rows
         new._size_bytes = self._size_bytes
         return new

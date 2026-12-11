@@ -1,5 +1,4 @@
-"""
-[1] Mastering Diverse Domains through World Models - 2023
+"""[1] Mastering Diverse Domains through World Models - 2023
 D. Hafner, J. Pasukonis, J. Ba, T. Lillicrap
 https://arxiv.org/pdf/2301.04104v1.pdf
 """
@@ -7,7 +6,6 @@ from typing import Optional
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 
 from ray.rllib.algorithms.dreamerv3.torch.models.components import (
     representation_layer,
@@ -26,6 +24,7 @@ from ray.rllib.algorithms.dreamerv3.torch.models.components.sequence_model impor
     SequenceModel,
 )
 from ray.rllib.algorithms.dreamerv3.utils import get_dense_hidden_units, get_gru_units
+from ray.rllib.utils import tree
 from ray.rllib.utils.framework import try_import_torch
 from ray.rllib.utils.torch_utils import symlog
 

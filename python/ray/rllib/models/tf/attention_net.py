@@ -1,5 +1,4 @@
-"""
-[1] - Attention Is All You Need - Vaswani, Jones, Shazeer, Parmar,
+"""[1] - Attention Is All You Need - Vaswani, Jones, Shazeer, Parmar,
       Uszkoreit, Gomez, Kaiser - Google Brain/Research, U Toronto - 2017.
       https://arxiv.org/pdf/1706.03762.pdf
 [2] - Stabilizing Transformers for Reinforcement Learning - E. Parisotto
@@ -12,7 +11,6 @@ from typing import Any, Dict, Optional, Union
 
 import gymnasium as gym
 import numpy as np
-import tree  # pip install dm_tree
 from gymnasium.spaces import Box, Discrete, MultiDiscrete
 
 from ray._common.deprecation import deprecation_warning
@@ -26,6 +24,7 @@ from ray.rllib.models.tf.recurrent_net import RecurrentNetwork
 from ray.rllib.models.tf.tf_modelv2 import TFModelV2
 from ray.rllib.policy.sample_batch import SampleBatch
 from ray.rllib.policy.view_requirement import ViewRequirement
+from ray.rllib.utils import tree
 from ray.rllib.utils.annotations import OldAPIStack, override
 from ray.rllib.utils.framework import try_import_tf
 from ray.rllib.utils.spaces.space_utils import get_base_struct_from_space

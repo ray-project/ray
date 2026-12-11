@@ -120,16 +120,18 @@ trainer = TorchTrainer(
 trainer.fit()
 ```
 
+To shard model parameters, gradients, and optimizer states across TPU devices with TorchTitan's `simple_fsdp`, pass `parallel_strategy="simple_fsdp"` to {func}`ray.train.torch.prepare_model`. For a full example, see the **TPU** tab in {ref}`Use accelerators in the training function <tpu-pytorch-simple-fsdp>`.
+
 :::
 
 :::{tab-item} Ray Train with JaxTrainer
 
-When you set `use_tpu=True`, {class}`~ray.train.v2.jax.JaxTrainer` launches one worker per TPU host and initializes JAX's distributed runtime across the slice. As a result, `jax.devices()` returns every chip in the slice from each worker:
+When you set `use_tpu=True`, {class}`~ray.train.jax.JaxTrainer` launches one worker per TPU host and initializes JAX's distributed runtime across the slice. As a result, `jax.devices()` returns every chip in the slice from each worker:
 
 ```python
 import ray.train
 from ray.train import ScalingConfig
-from ray.train.v2.jax import JaxTrainer
+from ray.train.jax import JaxTrainer
 
 
 def train_func():
@@ -349,6 +351,14 @@ When you deploy a RayCluster on GKE with [`kuberay-tpu-webhook`](https://github.
 - **TorchTPU**: Sets `TORCH_TPU_TOPOLOGY` and `TORCH_TPU_SLICEBUILDER_ADDRESSES` so that TorchTPU can initialize across hosts.
 - **MegaScale multi-slice**: Sets `MEGASCALE_SLICE_ID`, `MEGASCALE_COORDINATOR_ADDRESS`, and `MEGASCALE_PORT` when `MEGASCALE_NUM_SLICES` is present.
 - **Ray dashboard metrics**: Sets `TPU_DEVICE_PLUGIN_HOST_IP` and `TPU_DEVICE_PLUGIN_ADDR` so that the Ray dashboard agent collects TPU utilization and HBM metrics. For the exported metric names, see {ref}`System metrics <system-metrics>`.
+
+(kuberay-tpu-logs)=
+
+## View TPU logs
+
+`libtpu` writes TPU device logs to `/tmp/tpu_logs` in the container. When a Ray node starts, Ray links that directory into the node's Ray log directory as `tpu_logs`, such as `/tmp/ray/session_latest/logs/tpu_logs`. If the `TPU_LOG_DIR` environment variable names an existing directory, Ray links that directory instead. Ray creates the link only if the directory exists when the node starts.
+
+Because the TPU logs sit in the Ray log directory, they appear under the node in the {ref}`Logs view <dash-logs-view>` of the Ray dashboard, next to the node's other log files.
 
 ## Examples and guides
 
