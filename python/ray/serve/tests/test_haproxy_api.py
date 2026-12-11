@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 from unittest import mock
 
 import httpx
@@ -44,6 +44,7 @@ from ray.serve._private.constants import (
     SERVE_INGRESS_ROUTER_HEADER_PREFIX,
     SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
     SERVE_MULTIPLEXED_MODEL_ID,
+    SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER,
     SERVE_SESSION_ID,
 )
 from ray.serve._private.haproxy import (
@@ -1718,11 +1719,13 @@ async def test_ingress_request_router_forwards_trusted_headers(
             )
 
 
-def _create_broken_router_server(port: int, status_code: int = 500):
-    """Fake /internal/route that always returns ``status_code`` (default 500).
-    Used to verify the fail-loud path: a router non-200 must surface to the
-    client as 5xx with X-Serve-Reason, not silently fall back to a primary
-    backend."""
+def _create_broken_router_server(
+    port: int, status_code: int = 500, headers: Optional[Dict[str, str]] = None
+):
+    """Fake /internal/route that always returns ``status_code`` (default 500)
+    with ``headers``. Used to verify the fail-loud path: a router non-200 must
+    surface to the client as 5xx with X-Serve-Reason, not silently fall back to
+    a primary backend."""
     app = FastAPI()
 
     @app.get("/-/healthz")
@@ -1732,6 +1735,7 @@ def _create_broken_router_server(port: int, status_code: int = 500):
     @app.post("/internal/route")
     async def route(res: Response):
         res.status_code = status_code
+        res.headers.update(headers or {})
         return {"error": "broken"}
 
     return _serve_fastapi_app(app, port, _healthz_ready(port))
@@ -1756,6 +1760,78 @@ def _backend_stot(stats_csv: str, backend_name: str) -> int:
         ):
             return int(parts[stot_idx] or 0)
     return -1
+
+
+@pytest.mark.asyncio
+async def test_router_direct_response_reaches_client(haproxy_api_cleanup):
+    """A non-200 ``/internal/route`` response marked as a direct response, such
+    as a backpressure rejection, reaches the client with its status and headers,
+    and no replica serves the request."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        haproxy_port = find_free_port()
+        stats_port = find_free_port()
+        replica_port = find_free_port()
+        router_port = find_free_port()
+
+        replica, replica_thread = _create_replica_server(
+            replica_port, replica_id_header="A"
+        )
+        router, router_thread = _create_broken_router_server(
+            router_port,
+            status_code=429,
+            headers={
+                SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER: "1",
+                "Retry-After": "5",
+            },
+        )
+
+        try:
+            backend = BackendConfig(
+                name="llm",
+                path_prefix="/",
+                app_name="llm",
+                http_health_check_path="/-/healthz",
+                servers=[
+                    ServerConfig(
+                        name="A",
+                        host="127.0.0.1",
+                        port=replica_port,
+                        replica_id="SERVE_REPLICA::app#dep#aaa",
+                    ),
+                ],
+                ingress_request_router_servers=[
+                    ServerConfig(name="router", host="127.0.0.1", port=router_port),
+                ],
+            )
+
+            await _start_router_haproxy(
+                temp_dir,
+                haproxy_port,
+                stats_port,
+                {"llm": backend},
+                haproxy_api_cleanup,
+            )
+
+            resp = requests.post(
+                f"http://127.0.0.1:{haproxy_port}/predict",
+                json={"prompt": "hi"},
+                timeout=5,
+            )
+            assert resp.status_code == 429, resp.text
+            assert resp.json() == {"error": "broken"}
+            assert resp.headers.get("Retry-After") == "5"
+            assert SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER not in resp.headers
+            assert "X-Serve-Reason" not in resp.headers
+
+            stats_csv = requests.get(
+                f"http://127.0.0.1:{stats_port}/stats;csv", timeout=5
+            ).text
+            assert _backend_stot(stats_csv, "llm") == 0, stats_csv
+            assert (
+                _backend_stot(stats_csv, "llm-via-ingress-request-router") == 0
+            ), stats_csv
+        finally:
+            _shutdown_fake_servers((replica, router), (replica_thread, router_thread))
 
 
 @pytest.mark.asyncio

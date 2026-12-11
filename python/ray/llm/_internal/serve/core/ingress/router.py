@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from ray import serve
 from ray.llm._internal.common.utils.lora_utils import get_base_model_id
@@ -25,9 +26,10 @@ from ray.serve._private.constants import (
     RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD,
     SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
     SERVE_MULTIPLEXED_MODEL_ID,
+    SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER,
 )
-from ray.serve._private.http_util import session_id_from_headers
-from ray.serve.exceptions import DeploymentUnavailableError
+from ray.serve._private.http_util import retry_after_headers, session_id_from_headers
+from ray.serve.exceptions import BackPressureError, DeploymentUnavailableError
 from ray.serve.handle import DeploymentHandle
 
 # Type-only import as LLMConfig transitively pulls in vLLM. This file should
@@ -240,6 +242,15 @@ class LLMRouter:
         # route. Subclasses override route_request instead.
         try:
             return await self.route_request(request)
+        except BackPressureError as e:
+            # HAProxy returns a direct response to the client as is, so the
+            # client gets the deployment's backpressure status and Retry-After.
+            headers = {SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER: "1"}
+            for name, value in retry_after_headers(e.retry_after_s) or []:
+                headers[name.decode()] = value.decode()
+            return JSONResponse(
+                {"detail": e.message}, status_code=e.status_code, headers=headers
+            )
         except (RuntimeError, DeploymentUnavailableError) as e:
             raise HTTPException(status_code=503, detail=str(e))
 
