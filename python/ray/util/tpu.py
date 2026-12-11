@@ -5,7 +5,7 @@ import math
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import ray
 from ray._common.network_utils import build_address, parse_address
@@ -16,6 +16,7 @@ from ray._private.accelerators.tpu import (
     DEFAULT_TORCH_TPU_SLICEBUILDER_PORT,
     DEFAULT_TPU_HEAD_RESERVATION_TIMEOUT_S,
     DEFAULT_TPU_PROCESS_PORT,
+    DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
     GKE_TPU_TOPOLOGY_ENV_VAR,
     TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR,
     TORCH_TPU_TOPOLOGY_ENV_VAR,
@@ -41,6 +42,7 @@ from ray._private.accelerators.tpu import (
     normalize_torchtpu_topology,
     normalize_tpu_accelerator_type,
     reserve_tpu_slice,
+    wait_for_tpu_vfio_ready,
 )
 from ray._private.client_mode_hook import client_mode_wrap
 from ray.util.annotations import Deprecated, DeveloperAPI, PublicAPI
@@ -1434,6 +1436,59 @@ class SlicePlacementGroup:
                     )
                 self._head_pgs[idx] = None
 
+    def _bundle_targets(
+        self, slice_index: Optional[int] = None
+    ) -> List[Tuple[PlacementGroup, int, float]]:
+        """Return ``(PlacementGroup, bundle_index, tpu_resources)`` for each bundle."""
+        if slice_index is not None and not (0 <= slice_index < self.num_slices):
+            raise ValueError(
+                f"slice_index {slice_index} is out of range for "
+                f"{self.num_slices} slice(s)."
+            )
+        pgs = (
+            self.slice_placement_groups
+            if self._pg_per_slice
+            else [self.slice_placement_group]
+        )
+        if not pgs or any(pg is None for pg in pgs):
+            raise RuntimeError("Underlying SlicePlacementGroup has been shut down.")
+        slice_indices = (
+            [slice_index] if slice_index is not None else range(self.num_slices)
+        )
+        targets: List[Tuple[PlacementGroup, int, float]] = []
+        for s in slice_indices:
+            pg = pgs[s] if self._pg_per_slice else pgs[0]
+            base = 0 if self._pg_per_slice else s * self.bundles_per_slice
+            specs = pg.bundle_specs
+            for offset in range(self.bundles_per_slice):
+                idx = base + offset
+                tpu_qty = float(specs[idx].get("TPU", 0)) if idx < len(specs) else 0.0
+                targets.append((pg, idx, tpu_qty))
+        return targets
+
+    def wait_for_vfio_ready(
+        self,
+        timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
+        slice_index: Optional[int] = None,
+    ) -> None:
+        """Wait for TPU VFIO device release on every bundle in the slice(s).
+
+        Schedules a lightweight task into each placement group bundle requesting
+        the bundle's ``TPU`` resource (when present). Requesting the bundle's
+        ``TPU`` resource ensures the Raylet waits for killed actors to release
+        the bundle and sets ``TPU_VISIBLE_CHIPS`` to only this slice's chips
+        before probing ``/dev/vfio``.
+
+        Args:
+            timeout_s: Timeout in seconds passed to ``wait_for_tpu_vfio_ready()``
+                on each bundle.
+            slice_index: Optional zero-based slice index. When set, scopes
+                probes to that slice only; ``None`` (default) probes all slices.
+        """
+        _wait_for_vfio_ready_on_bundles(
+            self._bundle_targets(slice_index=slice_index), timeout_s
+        )
+
     def shutdown(self):
         """Remove the worker placement group and all internal head PGs.
 
@@ -2682,6 +2737,35 @@ class SubslicePlacementGroup:
                     getattr(pg, "id", pg),
                 )
 
+    def _bundle_targets(self) -> List[Tuple[PlacementGroup, int, float]]:
+        """Return ``(PlacementGroup, bundle_index, tpu_resources)`` for each bundle."""
+        pg = self.placement_group
+        if pg is None:
+            raise RuntimeError("Underlying SubslicePlacementGroup has been shut down.")
+        specs = pg.bundle_specs
+        targets: List[Tuple[PlacementGroup, int, float]] = []
+        for idx in range(pg.bundle_count):
+            tpu_qty = float(specs[idx].get("TPU", 0)) if idx < len(specs) else 0.0
+            targets.append((pg, idx, tpu_qty))
+        return targets
+
+    def wait_for_vfio_ready(
+        self, timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S
+    ) -> None:
+        """Wait for TPU VFIO device release on every bundle in the subslice.
+
+        Schedules a lightweight task into each placement group bundle requesting
+        the bundle's ``TPU`` resource (when present). Requesting the bundle's
+        ``TPU`` resource ensures the Raylet waits for killed actors to release
+        the bundle and sets ``TPU_VISIBLE_CHIPS`` to only this subslice's chips
+        before probing ``/dev/vfio``.
+
+        Args:
+            timeout_s: Timeout in seconds passed to ``wait_for_tpu_vfio_ready()``
+                on each bundle.
+        """
+        _wait_for_vfio_ready_on_bundles(self._bundle_targets(), timeout_s)
+
     def shutdown(self):
         """Remove the worker placement group and all head PGs. Idempotent."""
         if self._placement_group is not None:
@@ -3166,3 +3250,222 @@ def subslice_placement_group(
             head_reservation_timeout_s,
             target_slice_name=discoverable_slice_name,
         )
+
+
+def _wait_tpu_vfio_on_host(timeout_s: float) -> None:
+    """Remote helper: wait for kernel VFIO release on the assigned TPU bundle."""
+    still_busy = wait_for_tpu_vfio_ready(timeout_s=timeout_s)
+    if still_busy:
+        raise TimeoutError(
+            f"Timed out after {timeout_s:.2f}s waiting for TPU VFIO devices "
+            f"to be released: {still_busy}."
+        )
+
+
+_WAIT_TPU_VFIO_REMOTE_FN: Optional[Any] = None
+
+
+def _get_wait_tpu_vfio_remote_fn() -> Any:
+    """Lazily wrap ``_wait_tpu_vfio_on_host`` once to avoid import-time cycles."""
+    global _WAIT_TPU_VFIO_REMOTE_FN
+    if _WAIT_TPU_VFIO_REMOTE_FN is None:
+        _WAIT_TPU_VFIO_REMOTE_FN = ray.remote(num_cpus=0)(_wait_tpu_vfio_on_host)
+    return _WAIT_TPU_VFIO_REMOTE_FN
+
+
+def _wait_for_vfio_ready_on_bundles(
+    bundle_targets: Sequence[Tuple[PlacementGroup, int, float]],
+    timeout_s: float,
+) -> None:
+    """Schedule VFIO readiness probes on each target bundle and cancel on error."""
+    wait_task = _get_wait_tpu_vfio_remote_fn()
+    refs = []
+    try:
+        for pg, bundle_idx, tpu_qty in bundle_targets:
+            opts: Dict[str, Any] = {
+                "scheduling_strategy": PlacementGroupSchedulingStrategy(
+                    placement_group=pg,
+                    placement_group_bundle_index=bundle_idx,
+                ),
+            }
+            if tpu_qty > 0:
+                opts["resources"] = {"TPU": tpu_qty}
+            refs.append(wait_task.options(**opts).remote(timeout_s))
+        if refs:
+            ray.get(refs, timeout=max(0.0, timeout_s) + 15.0)
+    except BaseException:
+        for ref in refs:
+            try:
+                ray.cancel(ref, force=True)
+            except Exception:
+                pass
+        raise
+
+
+@PublicAPI(stability="alpha")
+class SliceActorGroup:
+    """Fate-shared gang actor group for a TPU slice or subslice.
+
+    Manages a gang of Ray actors scheduled on a :class:`SlicePlacementGroup` or
+    :class:`SubslicePlacementGroup`. When any actor in the gang fails, all
+    sibling actors are torn down together (``ray.kill(..., no_restart=True)``),
+    every bundle waits for kernel TPU VFIO teardown via
+    ``wait_for_tpu_vfio_ready()`` so restarted actors do not hit ``EBUSY``, and
+    a fresh gang is created via ``actor_factory``.
+
+    In-place :meth:`restart` only recovers process crashes on a healthy slice.
+    If the TPU host session daemon fails (for example, timing out on
+    ``START_SESSION`` after a mid-startup kill even after ``/dev/vfio/*``
+    drains), replace the underlying placement group instead of restarting in
+    place.
+
+    Example:
+        .. code-block:: python
+
+            with SliceActorGroup(spg, make_workers) as gang:
+                for attempt in range(max_attempts):
+                    try:
+                        run_training(gang.actors)
+                        break
+                    except ray.exceptions.RayError:
+                        if attempt == max_attempts - 1:
+                            raise
+                        gang.restart()
+
+    Args:
+        slice_pg: The :class:`SlicePlacementGroup` or
+            :class:`SubslicePlacementGroup` hosting the actors.
+        actor_factory: Callable ``(slice_pg) -> Sequence[ActorHandle]`` used to
+            create the initial gang and to recreate the gang on :meth:`restart`.
+        slice_index: Optional zero-based slice index when ``slice_pg`` is a
+            :class:`SlicePlacementGroup`. When set, :meth:`wait_for_vfio_ready`
+            scopes bundle probes to that slice only (useful when running
+            independent actor gangs on separate slices of a multi-slice
+            placement group); ``actor_factory`` must target the same slice.
+            ``None`` (default) keeps all-slice fate-sharing.
+        vfio_ready_timeout_s: Timeout in seconds passed to
+            ``wait_for_tpu_vfio_ready()`` on each bundle during :meth:`restart`.
+    """
+
+    def __init__(
+        self,
+        slice_pg: Union[SlicePlacementGroup, SubslicePlacementGroup],
+        actor_factory: Callable[
+            [Union[SlicePlacementGroup, SubslicePlacementGroup]], Sequence[Any]
+        ],
+        *,
+        slice_index: Optional[int] = None,
+        vfio_ready_timeout_s: float = DEFAULT_TPU_VFIO_READY_TIMEOUT_S,
+    ):
+        if not isinstance(slice_pg, (SlicePlacementGroup, SubslicePlacementGroup)):
+            raise TypeError(
+                "slice_pg must be a SlicePlacementGroup or SubslicePlacementGroup, "
+                f"got {type(slice_pg).__name__!r}."
+            )
+        if slice_index is not None:
+            if isinstance(slice_pg, SubslicePlacementGroup):
+                raise ValueError(
+                    "slice_index is not supported for SubslicePlacementGroup."
+                )
+            if not (0 <= slice_index < slice_pg.num_slices):
+                raise ValueError(
+                    f"slice_index {slice_index} is out of range for "
+                    f"{slice_pg.num_slices} slice(s)."
+                )
+        self._slice_pg = slice_pg
+        self._actor_factory = actor_factory
+        self._slice_index = slice_index
+        self._vfio_ready_timeout_s = vfio_ready_timeout_s
+        self._restart_count = 0
+        self._closed = False
+        self._killed_actors: List[Any] = []
+        self._actors: List[Any] = list(actor_factory(slice_pg))
+
+    @property
+    def actors(self) -> List[Any]:
+        """Current list of actor handles in the gang."""
+        return list(self._actors)
+
+    @property
+    def slice_pg(self) -> Union[SlicePlacementGroup, SubslicePlacementGroup]:
+        """Underlying TPU slice or subslice placement group."""
+        return self._slice_pg
+
+    @property
+    def restart_count(self) -> int:
+        """Number of times this gang has been restarted."""
+        return self._restart_count
+
+    def kill_all(self) -> None:
+        """Force-kill all actors in the gang with ``no_restart=True``."""
+        actors = self._actors
+        self._actors = []
+        if actors:
+            # Retain handles until the next non-empty kill so Python GC does
+            # not trigger out-of-scope graceful destruction ahead of the async
+            # force-kill RPC.
+            self._killed_actors = actors
+        for actor in actors:
+            try:
+                ray.kill(actor, no_restart=True)
+            except Exception:
+                logger.debug(
+                    "Ignoring error while killing gang actor %s",
+                    actor,
+                    exc_info=True,
+                )
+
+    def wait_for_vfio_ready(self, timeout_s: Optional[float] = None) -> None:
+        """Wait for TPU VFIO device release on every bundle in the slice.
+
+        Delegates to :meth:`SlicePlacementGroup.wait_for_vfio_ready` or
+        :meth:`SubslicePlacementGroup.wait_for_vfio_ready`.
+
+        Args:
+            timeout_s: Optional timeout in seconds passed to
+                ``wait_for_tpu_vfio_ready()`` on each bundle. Defaults to the
+                ``vfio_ready_timeout_s`` configured on this group.
+        """
+        resolved_timeout = (
+            self._vfio_ready_timeout_s if timeout_s is None else timeout_s
+        )
+        if isinstance(self._slice_pg, SlicePlacementGroup):
+            self._slice_pg.wait_for_vfio_ready(
+                timeout_s=resolved_timeout, slice_index=self._slice_index
+            )
+        else:
+            self._slice_pg.wait_for_vfio_ready(timeout_s=resolved_timeout)
+
+    def restart(self, *, vfio_ready_timeout_s: Optional[float] = None) -> List[Any]:
+        """Tear down all actors, wait for VFIO release on every bundle, and recreate.
+
+        In-place restart only recovers process crashes on a healthy slice;
+        host session daemon failures (such as ``START_SESSION`` timeouts)
+        require replacing the underlying placement group.
+
+        Args:
+            vfio_ready_timeout_s: Optional timeout in seconds passed to
+                :meth:`wait_for_vfio_ready`. Defaults to the group's configured
+                ``vfio_ready_timeout_s``.
+
+        Returns:
+            The newly created list of actor handles.
+        """
+        if self._closed:
+            raise RuntimeError("Cannot restart a shut-down SliceActorGroup.")
+        self.kill_all()
+        self.wait_for_vfio_ready(timeout_s=vfio_ready_timeout_s)
+        self._actors = list(self._actor_factory(self._slice_pg))
+        self._restart_count += 1
+        return list(self._actors)
+
+    def shutdown(self) -> None:
+        """Tear down all actors in the gang. Idempotent."""
+        self._closed = True
+        self.kill_all()
+
+    def __enter__(self) -> "SliceActorGroup":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.shutdown()
