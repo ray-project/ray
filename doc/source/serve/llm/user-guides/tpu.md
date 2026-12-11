@@ -34,7 +34,7 @@ For a v6e `4x4` slice, this produces four host-level bundles:
 ]
 ```
 
-The model still spans all 16 chips because `tensor_parallel_size=16`. The bundle shape only tells Ray how to reserve the hosts that own those chips. If you need per-chip bundles, set `placement_group_config={"bundle_per_worker": {"TPU": 1}}`.
+The model still spans all 16 chips because `tensor_parallel_size=16`. The bundle shape only tells Ray how to reserve the hosts that own those chips. Set `placement_group_config={"bundle_per_worker": {"TPU": 1}}` only for per-device backends such as vLLM-TorchTPU. Host-level JAX vLLM-TPU expects one host-sized bundle per TPU VM, such as `{"TPU": 4}` on a four-chip host, and doesn't support per-chip `{"TPU": 1}` bundles.
 
 ```{figure} ../images/ray_serve_llm_tpu.png
 ---
@@ -65,20 +65,22 @@ The executor then does the following:
 1. Reads the TPU count from each bundle.
 1. Starts one Ray worker actor per bundle with `PlacementGroupSchedulingStrategy`, pinning each actor to its bundle.
 
-With the default topology-aware bundles, one vLLM worker actor maps to one TPU host and consumes all local TPU chips on that host. The worker process uses the chips across the multi-host slice. Otherwise, manually setting `{"TPU": 1}` results in the creation of one worker per chip.
+With the default topology-aware bundles, one vLLM-TPU worker actor maps to one TPU host and consumes all local TPU chips on that host, such as `{"TPU": 4}` on a four-chip VM. Don't pass per-chip `{"TPU": 1}` bundles to vLLM-TPU. Each worker actor then sees only one chip, which the host-level JAX executor doesn't support.
 
-When you serve with vLLM-TorchTPU, vLLM runs one worker actor per logical TPU device. On `LLMConfig`, set `placement_group_config={"bundle_per_worker": {"TPU": 1}}`, and set `"TPU_MULTIHOST_BACKEND": "ray"` in `runtime_env`. For TPU7x, see {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>`.
+Per-chip bundles apply only to per-device backends such as vLLM-TorchTPU, which runs one worker actor per logical TPU device. On `LLMConfig`, set `placement_group_config={"bundle_per_worker": {"TPU": 1}}`, and set `"TPU_MULTIHOST_BACKEND": "ray"` in `runtime_env`. For TPU7x, see {ref}`TPU7x logical devices <kuberay-tpu7x-dual-chiplet>`.
 
 ## Example
 
-Build the image from the vLLM TPU base image and install a Ray wheel that includes TPU topology support.
+Build the container image from a vLLM-TPU or vLLM-TorchTPU base image that matches the vLLM version your Ray release pins. See the vLLM compatibility table in {doc}`Troubleshooting <../troubleshooting>`, and update the base image tag and `RAY_VERSION` together when upgrading.
+
+Each Dockerfile installs `ray[serve]` and pins `grpcio-reflection` to the base image's `grpcio` version when present. Skipping `ray[llm]` preserves the base image's TPU vLLM and PyTorch or JAX packages instead of pulling PyPI CUDA wheels.
 
 ::::{tab-set}
 
 :::{tab-item} Dockerfile (vLLM-TPU)
 
 ```dockerfile
-FROM vllm/vllm-tpu:v0.21.0
+FROM vllm/vllm-tpu:v0.29.0
 
 ENV VLLM_TARGET_DEVICE=tpu
 ENV VLLM_XLA_CACHE_PATH=/tmp/vllm_xla_cache
@@ -89,10 +91,10 @@ ENV ENABLE_PJRT_COMPATIBILITY=true
 
 USER root
 
-# Use a released Ray version or wheel URL that contains TPU topology support.
-ARG RAY_PACKAGE="ray"
-RUN pip install --no-cache-dir -U "${RAY_PACKAGE}" && \
-    pip install --no-cache-dir --no-deps "ray[llm]"
+# Match RAY_VERSION and the base image tag using the vLLM compatibility table.
+ARG RAY_VERSION=2.60.0
+RUN GRPC_VER=$(python -c 'import grpc; print(grpc.__version__)' 2>/dev/null || true) && \
+    pip install --no-cache-dir "ray[serve]==${RAY_VERSION}" ${GRPC_VER:+"grpcio-reflection==${GRPC_VER}"}
 
 COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 ```
@@ -110,10 +112,14 @@ COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 :::{tab-item} Dockerfile (vLLM-TorchTPU)
 
 ```dockerfile
-FROM vllm/vllm-torchtpu:latest
+FROM vllm/vllm-torchtpu:v0.29.0
 
-ARG RAY_PACKAGE="ray[default,llm]"
-RUN pip install --no-cache-dir -U "${RAY_PACKAGE}"
+USER root
+
+# Match RAY_VERSION and the base image tag using the vLLM compatibility table.
+ARG RAY_VERSION=2.60.0
+RUN GRPC_VER=$(python -c 'import grpc; print(grpc.__version__)' 2>/dev/null || true) && \
+    pip install --no-cache-dir "ray[serve]==${RAY_VERSION}" ${GRPC_VER:+"grpcio-reflection==${GRPC_VER}"}
 
 COPY serve_tpu_multihost.py /home/ray/serve_tpu_multihost.py
 ```
