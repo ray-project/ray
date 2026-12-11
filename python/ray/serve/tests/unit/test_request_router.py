@@ -206,6 +206,61 @@ async def test_shared_request_id_cancels_stale_task():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_shared_request_id_without_fifo_mixin(cancel_first: bool):
+    """Each request sharing an internal request ID gets a replica.
+
+    Calls a replica makes while handling one request share that request's
+    internal request ID. A router without FIFOMixin matches requests only by
+    that ID, so it must still fulfill every one of them, including after one
+    of them is cancelled.
+    """
+    requests = [fake_pending_request() for _ in range(3)]
+    shared_id = requests[0].metadata.internal_request_id
+    for request in requests[1:]:
+        request.metadata.internal_request_id = shared_id
+
+    class Router(RequestRouter):
+        async def choose_replicas(self, candidate_replicas, pending_request=None):
+            return [candidate_replicas]
+
+    router = Router(
+        deployment_id=DeploymentID(name="TEST_DEPLOYMENT"),
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+        self_actor_handle=None,
+        use_replica_queue_len_cache=True,
+    )
+    replica = FakeRunningReplica("replica")
+    replica.set_queue_len_response(0)
+    if not cancel_first:
+        router.update_replicas([replica])
+    tasks = [
+        asyncio.create_task(router._choose_replica_for_request(request))
+        for request in requests
+    ]
+    try:
+        if cancel_first:
+            await asyncio.sleep(0)
+            tasks[0].cancel()
+            await asyncio.gather(tasks[0], return_exceptions=True)
+            tasks = tasks[1:]
+            router.update_replicas([replica])
+        assert await asyncio.wait_for(asyncio.gather(*tasks), timeout=2) == [
+            replica
+        ] * len(tasks)
+        assert router._pending_requests_by_id == {}
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        routing_tasks = list(router._routing_tasks)
+        for task in routing_tasks:
+            task.cancel()
+        await asyncio.gather(*routing_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_request_skips_probe(monkeypatch):
     selection_started = asyncio.Event()
     release_selection = asyncio.Event()
