@@ -315,6 +315,7 @@ class ServeController:
             get_live_placement_group_names_by_id(),
             self.cluster_node_info_cache,
             self.autoscaling_state_manager,
+            tracing_config=self.global_tracing_config,
         )
 
         # Manage all applications' state
