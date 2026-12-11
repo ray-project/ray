@@ -2044,11 +2044,20 @@ def test_repeated_executions_do_not_grow_actor_class_cache(
             AddOne, compute=ray.data.ActorPoolStrategy(size=1)
         ).take_all()
 
+    def num_map_worker_entries():
+        # Only count map worker classes: other Ray Data actors (stats, usage,
+        # location tracker) may register once, e.g. after a cluster restart.
+        return sum(
+            1
+            for descriptor in _ActorClassMethodMetadata._cache
+            if descriptor.class_name.startswith("MapWorker(")
+        )
+
     run()  # First run registers the class once.
-    before = len(_ActorClassMethodMetadata._cache)
+    before = num_map_worker_entries()
     for _ in range(5):
         run()
-    assert len(_ActorClassMethodMetadata._cache) == before
+    assert num_map_worker_entries() == before
 
 
 if __name__ == "__main__":
