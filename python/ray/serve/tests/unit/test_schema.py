@@ -33,6 +33,7 @@ from ray.serve.schema import (
     ReplicaDetails,
     ServeApplicationSchema,
     ServeDeploySchema,
+    ServeEnvVar,
     ServeInstanceDetails,
     TracingConfig,
     _deployment_info_to_schema,
@@ -1577,6 +1578,37 @@ def test_deploy_schema_config_id_is_optional_and_echoed():
         applied_config_id="c1",
     )._get_user_facing_json_serializable_dict(exclude_unset=True)
     assert reported["applied_config_id"] == "c1"
+
+
+def test_serve_instance_details_controller_env_vars():
+    """`controller_env_vars` defaults to empty and is reported when set."""
+    details = ServeInstanceDetails(
+        controller_info={"node_id": "fake_node_id"},
+        proxy_location="EveryNode",
+        proxies={},
+        applications={},
+    )
+    assert details.controller_env_vars == []
+
+    reported = ServeInstanceDetails(
+        controller_info={"node_id": "fake_node_id"},
+        proxy_location="EveryNode",
+        proxies={},
+        applications={},
+        controller_env_vars=[
+            ServeEnvVar(name="RAY_SERVE_ENABLE_HA_PROXY", value="1", default="0"),
+            ServeEnvVar(
+                name="RAY_SERVE_DEFAULT_HTTP_HOST", value="0.0.0.0", default=None
+            ),
+        ],
+    )._get_user_facing_json_serializable_dict(exclude_unset=True)
+    assert reported["controller_env_vars"] == [
+        {"name": "RAY_SERVE_ENABLE_HA_PROXY", "value": "1", "default": "0"},
+        {"name": "RAY_SERVE_DEFAULT_HTTP_HOST", "value": "0.0.0.0", "default": None},
+    ]
+
+    with pytest.raises(ValidationError):
+        ServeEnvVar(name="RAY_SERVE_X", value="1", source="env")
 
 
 def test_replica_and_deployment_versions_default_to_none():

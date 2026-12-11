@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
+from ray.serve._private import constants_utils
 from ray.serve._private.constants_utils import (
     _validate_name,
     get_env_bool,
@@ -13,6 +14,7 @@ from ray.serve._private.constants_utils import (
     get_env_int_non_negative,
     get_env_int_positive,
     get_env_str,
+    get_set_env_vars,
     parse_latency_buckets,
     str_to_list,
 )
@@ -203,6 +205,56 @@ class TestEnvValueFunctions:
         # Test with default when environment variable not set
         assert get_env_bool("RAY_SERVE_NONEXISTENT_VAR", "1") is True
         assert get_env_bool("RAY_SERVE_NONEXISTENT_VAR", "0") is False
+
+
+class TestSetEnvVars:
+    @pytest.fixture(autouse=True)
+    def empty_registry(self):
+        with patch.dict(constants_utils._set_env_vars, {}, clear=True):
+            yield
+
+    def test_records_only_set_variables(self, mock_environ):
+        mock_environ["RAY_SERVE_TEST_SET"] = "7"
+        assert get_env_int("RAY_SERVE_TEST_SET", 3) == 7
+        assert get_env_int("RAY_SERVE_TEST_UNSET", 3) == 3
+        assert get_env_str("RAY_SERVE_TEST_UNSET_NONE", None) is None
+
+        assert get_set_env_vars() == {"RAY_SERVE_TEST_SET": ("7", "3")}
+
+    def test_records_raw_value_and_default_as_strings(self, mock_environ):
+        mock_environ["RAY_SERVE_TEST_BOOL"] = "true"
+        mock_environ["RAY_SERVE_TEST_FLOAT"] = "2"
+        mock_environ["RAY_SERVE_TEST_NO_DEFAULT"] = "x"
+        assert get_env_bool("RAY_SERVE_TEST_BOOL", "1") is False
+        assert get_env_float("RAY_SERVE_TEST_FLOAT", 0.5) == 2.0
+        assert get_env_str("RAY_SERVE_TEST_NO_DEFAULT", None) == "x"
+
+        assert get_set_env_vars() == {
+            "RAY_SERVE_TEST_BOOL": ("true", "1"),
+            "RAY_SERVE_TEST_FLOAT": ("2", "0.5"),
+            "RAY_SERVE_TEST_NO_DEFAULT": ("x", None),
+        }
+
+    def test_later_read_replaces_default(self, mock_environ):
+        mock_environ["RAY_SERVE_TEST_VAR"] = "1"
+        get_env_bool("RAY_SERVE_TEST_VAR", "0")
+        get_env_bool("RAY_SERVE_TEST_VAR", "1")
+
+        assert get_set_env_vars() == {"RAY_SERVE_TEST_VAR": ("1", "1")}
+
+    def test_invalid_value_is_not_recorded(self, mock_environ):
+        mock_environ["RAY_SERVE_TEST_VAR"] = "-1"
+        with pytest.raises(ValueError):
+            get_env_int_positive("RAY_SERVE_TEST_VAR", 1)
+
+        assert get_set_env_vars() == {}
+
+    def test_returns_a_copy(self, mock_environ):
+        mock_environ["RAY_SERVE_TEST_VAR"] = "a"
+        get_env_str("RAY_SERVE_TEST_VAR", "b")
+        get_set_env_vars().clear()
+
+        assert get_set_env_vars() == {"RAY_SERVE_TEST_VAR": ("a", "b")}
 
 
 class TestValidation:

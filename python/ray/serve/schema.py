@@ -1823,6 +1823,23 @@ class DurationStats(BaseModel):
 
 
 @PublicAPI(stability="alpha")
+class ServeEnvVar(BaseModel):
+    """A Serve environment variable that is set in a Serve process."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(description="Name of the environment variable.")
+    value: str = Field(description="Value set in the environment, as a string.")
+    default: Optional[str] = Field(
+        default=None,
+        description=(
+            "Value Serve uses when the variable is unset, as a string. None if "
+            "the variable has no default."
+        ),
+    )
+
+
+@PublicAPI(stability="alpha")
 class ControllerHealthMetrics(BaseModel):
     """Health metrics for the Ray Serve controller.
 
@@ -2030,6 +2047,14 @@ class ServeInstanceDetails(BaseModel):
         description=(
             "Identifier of the last config accepted by the controller. Replica "
             "updates may still be in progress."
+        ),
+    )
+    controller_env_vars: List[ServeEnvVar] = Field(
+        default_factory=list,
+        description=(
+            "Serve environment variables (`RAY_SERVE_*`) set in the controller's "
+            "process, sorted by name. Proxies and replicas read their own "
+            "environment, so their values can differ."
         ),
     )
 

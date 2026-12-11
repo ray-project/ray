@@ -1,5 +1,4 @@
 import logging
-import os
 from typing import List
 
 from ray._common.network_utils import get_all_interfaces_ip
@@ -46,7 +45,7 @@ SERVE_PROXY_NAME = "SERVE_PROXY_ACTOR"
 #: Ray namespace used for all Serve actors
 SERVE_NAMESPACE = "serve"
 
-DEFAULT_HTTP_HOST = os.environ.get("RAY_SERVE_DEFAULT_HTTP_HOST")
+DEFAULT_HTTP_HOST = get_env_str("RAY_SERVE_DEFAULT_HTTP_HOST", None)
 
 #: HTTP Port
 DEFAULT_HTTP_PORT = 8000
@@ -639,7 +638,7 @@ RAY_SERVE_USE_COMPACT_SCHEDULING_STRATEGY = get_env_bool(
 # Use pack instead of spread scheduling strategy.
 RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY = get_env_bool(
     "RAY_SERVE_USE_PACK_SCHEDULING_STRATEGY",
-    os.environ.get("RAY_SERVE_USE_COMPACT_SCHEDULING_STRATEGY", "0"),
+    "1" if RAY_SERVE_USE_COMPACT_SCHEDULING_STRATEGY else "0",
 )
 
 # Cancel an in-progress node compaction after this long.
@@ -731,13 +730,11 @@ RAY_SERVE_RUN_ROUTER_IN_SEPARATE_LOOP = get_env_bool(
 
 # For now, this is used only for testing. In the suite of tests that
 # use gRPC to send requests, we flip this flag on.
-RAY_SERVE_USE_GRPC_BY_DEFAULT = (
-    os.environ.get("RAY_SERVE_USE_GRPC_BY_DEFAULT", "0") == "1"
-)
+RAY_SERVE_USE_GRPC_BY_DEFAULT = get_env_bool("RAY_SERVE_USE_GRPC_BY_DEFAULT", "0")
 
-RAY_SERVE_PROXY_USE_GRPC = os.environ.get("RAY_SERVE_PROXY_USE_GRPC") == "1" or (
-    not os.environ.get("RAY_SERVE_PROXY_USE_GRPC") == "0"
-    and RAY_SERVE_USE_GRPC_BY_DEFAULT
+_RAY_SERVE_PROXY_USE_GRPC_ENV = get_env_str("RAY_SERVE_PROXY_USE_GRPC", None)
+RAY_SERVE_PROXY_USE_GRPC = _RAY_SERVE_PROXY_USE_GRPC_ENV == "1" or (
+    _RAY_SERVE_PROXY_USE_GRPC_ENV != "0" and RAY_SERVE_USE_GRPC_BY_DEFAULT
 )
 
 # The default buffer size for request path logs. Setting to 1 will ensure
@@ -765,12 +762,10 @@ DRAINING_MESSAGE = "This node is being drained."
 
 # Feature flag to enable a limited form of direct ingress where ingress applications
 # listen on port 8000 (HTTP) and 9000 (gRPC). No proxies will be started.
-RAY_SERVE_ENABLE_DIRECT_INGRESS = (
-    os.environ.get("RAY_SERVE_ENABLE_DIRECT_INGRESS", "0") == "1"
-)
+RAY_SERVE_ENABLE_DIRECT_INGRESS = get_env_bool("RAY_SERVE_ENABLE_DIRECT_INGRESS", "0")
 
 # Feature flag to use HAProxy.
-RAY_SERVE_ENABLE_HA_PROXY = os.environ.get("RAY_SERVE_ENABLE_HA_PROXY", "0") == "1"
+RAY_SERVE_ENABLE_HA_PROXY = get_env_bool("RAY_SERVE_ENABLE_HA_PROXY", "0")
 
 # Ingress request router replicas pinned to each proxy node.
 RAY_SERVE_INGRESS_ROUTER_REPLICAS_PER_NODE = get_env_int_positive(
@@ -785,9 +780,7 @@ HAPROXY_INGRESS_REQUEST_ROUTER_WEIGHT = 16
 
 # Feature flag to include client IP address in HTTP access logs.
 # Off by default for privacy; set to "1" to enable.
-RAY_SERVE_LOG_CLIENT_ADDRESS = (
-    os.environ.get("RAY_SERVE_LOG_CLIENT_ADDRESS", "0") == "1"
-)
+RAY_SERVE_LOG_CLIENT_ADDRESS = get_env_bool("RAY_SERVE_LOG_CLIENT_ADDRESS", "0")
 
 # Absolute path to an HAProxy binary. When set, it takes precedence over the
 # bundled ray-haproxy package.
@@ -795,46 +788,46 @@ RAY_SERVE_HAPROXY_BINARY_PATH = get_env_str("RAY_SERVE_HAPROXY_BINARY_PATH", "")
 
 # HAProxy configuration defaults
 # Maximum number of concurrent connections
-RAY_SERVE_HAPROXY_MAXCONN = int(os.environ.get("RAY_SERVE_HAPROXY_MAXCONN", "4096"))
+RAY_SERVE_HAPROXY_MAXCONN = get_env_int("RAY_SERVE_HAPROXY_MAXCONN", 4096)
 
 # Number of threads for HAProxy
-RAY_SERVE_HAPROXY_NBTHREAD = int(os.environ.get("RAY_SERVE_HAPROXY_NBTHREAD", "4"))
+RAY_SERVE_HAPROXY_NBTHREAD = get_env_int("RAY_SERVE_HAPROXY_NBTHREAD", 4)
 
 # HAProxy configuration file location
-RAY_SERVE_HAPROXY_CONFIG_FILE_LOC = os.environ.get(
+RAY_SERVE_HAPROXY_CONFIG_FILE_LOC = get_env_str(
     "RAY_SERVE_HAPROXY_CONFIG_FILE_LOC", "/tmp/haproxy-serve/haproxy.cfg"
 )
 
 # HAProxy admin socket path
-RAY_SERVE_HAPROXY_SOCKET_PATH = os.environ.get(
+RAY_SERVE_HAPROXY_SOCKET_PATH = get_env_str(
     "RAY_SERVE_HAPROXY_SOCKET_PATH", "/tmp/haproxy-serve/admin.sock"
 )
 
 # Enable HAProxy optimized configuration (server state persistence, etc.)
 # Disabled by default to prevent test suite interference
-RAY_SERVE_ENABLE_HAPROXY_OPTIMIZED_CONFIG = (
-    os.environ.get("RAY_SERVE_ENABLE_HAPROXY_OPTIMIZED_CONFIG", "1") == "1"
+RAY_SERVE_ENABLE_HAPROXY_OPTIMIZED_CONFIG = get_env_bool(
+    "RAY_SERVE_ENABLE_HAPROXY_OPTIMIZED_CONFIG", "1"
 )
 
 # HAProxy server state path
-RAY_SERVE_HAPROXY_SERVER_STATE_BASE = os.environ.get(
+RAY_SERVE_HAPROXY_SERVER_STATE_BASE = get_env_str(
     "RAY_SERVE_HAPROXY_SERVER_STATE_BASE", "/tmp/haproxy-serve"
 )
 
 # HAProxy server state path
-RAY_SERVE_HAPROXY_SERVER_STATE_FILE = os.environ.get(
+RAY_SERVE_HAPROXY_SERVER_STATE_FILE = get_env_str(
     "RAY_SERVE_HAPROXY_SERVER_STATE_FILE", "/tmp/haproxy-serve/server-state"
 )
 
 # HAProxy hard stop after timeout
-RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S = int(
-    os.environ.get("RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S", "120")
+RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S = get_env_int(
+    "RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S", 120
 )
 
 # Timeout for a spawned HAProxy to take over the admin socket (pid-verified).
 # Generous: a reload under load transfers listener FDs from a busy predecessor.
-RAY_SERVE_HAPROXY_STARTUP_TIMEOUT_S = int(
-    os.environ.get("RAY_SERVE_HAPROXY_STARTUP_TIMEOUT_S", "30")
+RAY_SERVE_HAPROXY_STARTUP_TIMEOUT_S = get_env_int(
+    "RAY_SERVE_HAPROXY_STARTUP_TIMEOUT_S", 30
 )
 
 # HAProxy close-spread-time. Drains the old worker's idle connections over this
@@ -867,9 +860,7 @@ RAY_SERVE_HAPROXY_METRICS_REPORT_INTERVAL_S = get_env_float_non_negative(
 )
 
 # HAProxy metrics export port
-RAY_SERVE_HAPROXY_METRICS_PORT = int(
-    os.environ.get("RAY_SERVE_HAPROXY_METRICS_PORT", "9101")
-)
+RAY_SERVE_HAPROXY_METRICS_PORT = get_env_int("RAY_SERVE_HAPROXY_METRICS_PORT", 9101)
 
 # HAProxy stats UI port
 RAY_SERVE_HAPROXY_STATS_PORT = get_env_int("RAY_SERVE_HAPROXY_STATS_PORT", 8404)
@@ -877,7 +868,7 @@ RAY_SERVE_HAPROXY_STATS_PORT = get_env_int("RAY_SERVE_HAPROXY_STATS_PORT", 8404)
 # When metrics authentication is required, HAProxy serves the exporter and
 # stats page on this owner-only Unix socket. HAProxyManager exposes them on the
 # metrics port with Ray token authentication.
-RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH = os.environ.get(
+RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH = get_env_str(
     "RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH", "/tmp/haproxy-serve/exporter.sock"
 )
 
@@ -895,11 +886,13 @@ RAY_SERVE_HAPROXY_LOG_TARGET = get_env_str(
 )
 
 # HAProxy timeout configurations (in seconds, None = no timeout)
+_RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S_ENV = get_env_str(
+    "RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S", None
+)
 RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S = (
-    # Guarded by the truthiness check below; the two get() calls can't be
-    # narrowed by mypy.
-    int(os.environ.get("RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S"))  # type: ignore[arg-type]
-    if os.environ.get("RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S")
+    get_env_int("RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S", None)
+    # An empty value means no timeout, same as leaving it unset.
+    if _RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S_ENV
     else None
 )
 
@@ -928,8 +921,8 @@ RAY_SERVE_HAPROXY_TIMEOUT_CONNECT_S = get_env_int_non_negative(
 RAY_SERVE_HAPROXY_TCP_NODELAY = get_env_bool("RAY_SERVE_HAPROXY_TCP_NODELAY", "1")
 
 # HAProxy timeout client
-RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S = int(
-    os.environ.get("RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S", "3600")
+RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S = get_env_int(
+    "RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S", 3600
 )
 
 # HAProxy `timeout client-fin` on the gRPC frontend, in ms. After a reload the old
@@ -942,29 +935,29 @@ RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS = get_env_int_non_negative(
 
 # Number of consecutive failed server health checks that must occur
 # before haproxy marks the server as down.
-RAY_SERVE_HAPROXY_HEALTH_CHECK_FALL = int(
-    os.environ.get("RAY_SERVE_HAPROXY_HEALTH_CHECK_FALL", "2")
+RAY_SERVE_HAPROXY_HEALTH_CHECK_FALL = get_env_int(
+    "RAY_SERVE_HAPROXY_HEALTH_CHECK_FALL", 2
 )
 
 # Number of consecutive successful server health checks that must occur
 # before haproxy marks the server as up.
-RAY_SERVE_HAPROXY_HEALTH_CHECK_RISE = int(
-    os.environ.get("RAY_SERVE_HAPROXY_HEALTH_CHECK_RISE", "2")
+RAY_SERVE_HAPROXY_HEALTH_CHECK_RISE = get_env_int(
+    "RAY_SERVE_HAPROXY_HEALTH_CHECK_RISE", 2
 )
 
 # Time interval between each haproxy health check attempt. Also the
 # timeout of each health check before being considered as failed.
-RAY_SERVE_HAPROXY_HEALTH_CHECK_INTER = os.environ.get(
+RAY_SERVE_HAPROXY_HEALTH_CHECK_INTER = get_env_str(
     "RAY_SERVE_HAPROXY_HEALTH_CHECK_INTER", "5s"
 )
 
 # Time interval between each haproxy health check attempt when the server is in any of the transition states: UP - transitionally DOWN or DOWN - transitionally UP
-RAY_SERVE_HAPROXY_HEALTH_CHECK_FASTINTER = os.environ.get(
+RAY_SERVE_HAPROXY_HEALTH_CHECK_FASTINTER = get_env_str(
     "RAY_SERVE_HAPROXY_HEALTH_CHECK_FASTINTER", "250ms"
 )
 
 # Time interval between each haproxy health check attempt when the server is in the DOWN state
-RAY_SERVE_HAPROXY_HEALTH_CHECK_DOWNINTER = os.environ.get(
+RAY_SERVE_HAPROXY_HEALTH_CHECK_DOWNINTER = get_env_str(
     "RAY_SERVE_HAPROXY_HEALTH_CHECK_DOWNINTER", "250ms"
 )
 
@@ -1049,7 +1042,7 @@ RAY_SERVE_HAPROXY_H2_FE_MAX_CONCURRENT_STREAMS = get_env_int(
 # Flip this to true if the configured request router needs the body for its
 # decision, e.g. prefix-aware / prefix-cache routing.
 RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY = get_env_bool(
-    "RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY", False  # type: ignore[arg-type]
+    "RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY", "0"
 )
 
 # Optional flat header map returned by /internal/route. HAProxy applies these
@@ -1075,26 +1068,26 @@ RAY_SERVE_INGRESS_REQUEST_ROUTER_METRICS_ENABLED = get_env_bool(
 # Unix dgram socket that HAProxy writes the structured metric log lines to.
 # Bound by the proxy actor before HAProxy is started. Only consulted when
 # RAY_SERVE_INGRESS_REQUEST_ROUTER_METRICS_ENABLED is true.
-RAY_SERVE_HAPROXY_METRICS_SOCKET_PATH = os.environ.get(
+RAY_SERVE_HAPROXY_METRICS_SOCKET_PATH = get_env_str(
     "RAY_SERVE_HAPROXY_METRICS_SOCKET_PATH", "/tmp/haproxy-serve/metrics.sock"
 )
 
 # Both ranges sit below the Linux ephemeral range (32768-60999), where Ray
 # workers bind their own listen ports.
-RAY_SERVE_DIRECT_INGRESS_MIN_HTTP_PORT = int(
-    os.environ.get("RAY_SERVE_DIRECT_INGRESS_MIN_HTTP_PORT", "30000")
+RAY_SERVE_DIRECT_INGRESS_MIN_HTTP_PORT = get_env_int(
+    "RAY_SERVE_DIRECT_INGRESS_MIN_HTTP_PORT", 30000
 )
-RAY_SERVE_DIRECT_INGRESS_MIN_GRPC_PORT = int(
-    os.environ.get("RAY_SERVE_DIRECT_INGRESS_MIN_GRPC_PORT", "31500")
+RAY_SERVE_DIRECT_INGRESS_MIN_GRPC_PORT = get_env_int(
+    "RAY_SERVE_DIRECT_INGRESS_MIN_GRPC_PORT", 31500
 )
-RAY_SERVE_DIRECT_INGRESS_MAX_HTTP_PORT = int(
-    os.environ.get("RAY_SERVE_DIRECT_INGRESS_MAX_HTTP_PORT", "31000")
+RAY_SERVE_DIRECT_INGRESS_MAX_HTTP_PORT = get_env_int(
+    "RAY_SERVE_DIRECT_INGRESS_MAX_HTTP_PORT", 31000
 )
-RAY_SERVE_DIRECT_INGRESS_MAX_GRPC_PORT = int(
-    os.environ.get("RAY_SERVE_DIRECT_INGRESS_MAX_GRPC_PORT", "32500")
+RAY_SERVE_DIRECT_INGRESS_MAX_GRPC_PORT = get_env_int(
+    "RAY_SERVE_DIRECT_INGRESS_MAX_GRPC_PORT", 32500
 )
-RAY_SERVE_DIRECT_INGRESS_PORT_RETRY_COUNT = int(
-    os.environ.get("RAY_SERVE_DIRECT_INGRESS_PORT_RETRY_COUNT", "100")
+RAY_SERVE_DIRECT_INGRESS_PORT_RETRY_COUNT = get_env_int(
+    "RAY_SERVE_DIRECT_INGRESS_PORT_RETRY_COUNT", 100
 )
 
 # Hold released replica ports out of the pool this long so proxies can
@@ -1113,8 +1106,8 @@ RAY_SERVE_PORT_QUARANTINE_S = get_env_float_non_negative(
 # The minimum drain period for a HTTP proxy.
 # If RAY_SERVE_FORCE_STOP_UNHEALTHY_REPLICAS is set to 1,
 # then the minimum draining period is 0.
-RAY_SERVE_DIRECT_INGRESS_MIN_DRAINING_PERIOD_S = float(
-    os.environ.get("RAY_SERVE_DIRECT_INGRESS_MIN_DRAINING_PERIOD_S", "30")
+RAY_SERVE_DIRECT_INGRESS_MIN_DRAINING_PERIOD_S = get_env_float(
+    "RAY_SERVE_DIRECT_INGRESS_MIN_DRAINING_PERIOD_S", 30.0
 )
 
 # Grace added on top of the min draining period when flooring an ingress
@@ -1129,14 +1122,14 @@ SERVE_HTTP_REQUEST_DISCONNECT_DISABLED_HEADER = "x-request-disconnect-disabled"
 
 # Path to tracing exporter function
 # If empty string (default), then tracing is disabled
-RAY_SERVE_TRACING_EXPORTER_IMPORT_PATH = os.environ.get(
+RAY_SERVE_TRACING_EXPORTER_IMPORT_PATH = get_env_str(
     "RAY_SERVE_TRACING_EXPORTER_IMPORT_PATH", ""
 )
 DEFAULT_TRACING_EXPORTER_IMPORT_PATH = (
     "ray.serve._private.tracing_utils:default_tracing_exporter"
 )
-RAY_SERVE_TRACING_SAMPLING_RATIO = float(
-    os.environ.get("RAY_SERVE_TRACING_SAMPLING_RATIO", 0.01)
+RAY_SERVE_TRACING_SAMPLING_RATIO = get_env_float(
+    "RAY_SERVE_TRACING_SAMPLING_RATIO", 0.01
 )
 
 # If throughput optimized Ray Serve is enabled, set the following constants.

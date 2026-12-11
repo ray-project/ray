@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import time
 from unittest import mock
 
@@ -380,6 +381,9 @@ def test_get_serve_instance_details_json_serializable(serve_instance, policy_nam
     # the keys match what get_health_metrics returns rather than exact values.
     details_dict = json.loads(details_json)
     actual_health_metrics = details_dict.pop("controller_health_metrics")
+    # Depends on the RAY_SERVE_* variables of the test environment.
+    actual_env_vars = details_dict.pop("controller_env_vars")
+    assert all(os.environ[e["name"]] == e["value"] for e in actual_env_vars)
     expected_dict = json.loads(expected_json)
     assert details_dict == expected_dict
 
