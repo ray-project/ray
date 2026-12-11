@@ -638,6 +638,10 @@ class BackendConfig:
     # The fallback server for this backend.
     fallback_server: Optional[ServerConfig] = None
 
+    # The ingress deployment is unhealthy or failed to deploy, and has no running
+    # replicas.
+    ingress_unhealthy: bool = False
+
     # When set, the application serves as an application level router.
     is_router_application: bool = False
 
@@ -740,7 +744,7 @@ class BackendConfig:
         return result
 
     def __str__(self) -> str:
-        return f"BackendConfig(app_name='{self.app_name}', name='{self.name}', path_prefix='{self.path_prefix}', servers={self.servers}, ingress_request_router_servers={self.ingress_request_router_servers}, fallback_server={self.fallback_server}, is_router_application={self.is_router_application}, protocol={self.protocol.value})"
+        return f"BackendConfig(app_name='{self.app_name}', name='{self.name}', path_prefix='{self.path_prefix}', servers={self.servers}, ingress_request_router_servers={self.ingress_request_router_servers}, fallback_server={self.fallback_server}, ingress_unhealthy={self.ingress_unhealthy}, is_router_application={self.is_router_application}, protocol={self.protocol.value})"
 
     def __repr__(self) -> str:
         return str(self)
@@ -2215,6 +2219,8 @@ class HAProxyManager(ProxyActorInterface):
                     self._generate_server_name(target) for target in tg.targets
                 }
                 for tg in target_groups
+                # Backends of a failing ingress have no servers by design.
+                if not tg.ingress_unhealthy
             }
             fallback_servers = {
                 self._generate_server_name(target)
@@ -2364,8 +2370,10 @@ class HAProxyManager(ProxyActorInterface):
             for target in target_group.ingress_request_router_targets
         ]
 
+        # No fallback once the ingress replicas failed, so requests fail fast and
+        # healthz stops counting this backend.
         fallback_server = None
-        if fallback_target is not None:
+        if fallback_target is not None and not target_group.ingress_unhealthy:
             fallback_server = self._target_to_server(fallback_target)
 
         return BackendConfig(
@@ -2377,6 +2385,7 @@ class HAProxyManager(ProxyActorInterface):
             app_name=target_group.app_name,
             ingress_deployment_name=target_group.ingress_deployment_name,
             fallback_server=fallback_server,
+            ingress_unhealthy=target_group.ingress_unhealthy,
             protocol=target_group.protocol,
             is_router_application=target_group.is_router_application,
         )

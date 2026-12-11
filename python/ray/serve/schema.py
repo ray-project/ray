@@ -1776,6 +1776,13 @@ class TargetGroup(BaseModel):
         description="Whether the ingress routes requests to other applications' "
         "replicas. HTTP target groups only.",
     )
+    ingress_unhealthy: bool = Field(
+        False,
+        description="Whether the application has an ingress request router and its "
+        "ingress deployment is unhealthy or failed to deploy with no running "
+        "replicas, for example while Serve replaces replicas that failed health "
+        "checks.",
+    )
 
 
 @PublicAPI(stability="alpha")
