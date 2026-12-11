@@ -164,6 +164,17 @@ class RayDataLoaderFactory(BaseDataLoaderFactory):
         os.environ["RAY_TRAIN_USE_PUSH_BASED_STREAMING_SPLIT"] = (
             "1" if dataloader_config.ray_data_push_based_split else "0"
         )
+        if (
+            dataloader_config.ray_data_push_based_split
+            and not dataloader_config.ray_data_push_split_equal
+        ):
+            # The default DataConfig always splits equally. Only
+            # PushBasedDataConfig can split unequally.
+            from ray.train._internal.push_based_data_config import (
+                PushBasedDataConfig,
+            )
+
+            return PushBasedDataConfig(**data_config_kwargs, equal=False)
         return ray.train.DataConfig(**data_config_kwargs)
 
     def supports_mid_epoch_resume(self) -> bool:
@@ -208,7 +219,8 @@ class RayDataLoaderFactory(BaseDataLoaderFactory):
                 ),
                 collate_fn=self._get_collate_fn(),
                 prefetch_batches=dataloader_config.ray_data_prefetch_batches,
-                drop_last=True,
+                # Counting every row keeps each worker's last partial batch.
+                drop_last=not self.benchmark_config.verify_training_rows,
                 pin_memory=dataloader_config.ray_data_pin_memory,
             )
         )

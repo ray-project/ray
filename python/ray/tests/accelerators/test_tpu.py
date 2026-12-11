@@ -1080,6 +1080,679 @@ def test_get_num_tpu_visible_chips_per_host():
     assert tpu.get_num_tpu_visible_chips_per_host("v5p-8") == 4
 
 
+@pytest.mark.parametrize(
+    "node_selector, expected_labels, expected_resources",
+    [
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v4-podslice",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V4",
+                "ray.io/tpu-topology": "2x2x2",
+                "ray.io/tpu-pod-type": "v4-16",
+            },
+            {"TPU-v4-16-head": 1},
+            id="v4",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v4-podslice",
+                "cloud.google.com/gke-tpu-topology": "12x16x16",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V4",
+                "ray.io/tpu-topology": "12x16x16",
+                "ray.io/tpu-pod-type": "v4-6144",
+            },
+            {"TPU-v4-6144-head": 1},
+            id="v4-12x16x16",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v5-lite-device",
+                "cloud.google.com/gke-tpu-topology": "2x2",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V5LITEPOD",
+                "ray.io/tpu-topology": "2x2",
+                "ray.io/tpu-pod-type": "v5litepod-4",
+            },
+            {"TPU-v5litepod-4-head": 1},
+            id="v5e-device",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v5-lite-podslice",
+                "cloud.google.com/gke-tpu-topology": "2x4",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V5LITEPOD",
+                "ray.io/tpu-topology": "2x4",
+                "ray.io/tpu-pod-type": "v5litepod-8",
+            },
+            {"TPU-v5litepod-8-head": 1},
+            id="v5e-podslice",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "4x4",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V6E",
+                "ray.io/tpu-topology": "4x4",
+                "ray.io/tpu-pod-type": "v6e-16",
+            },
+            {"TPU-v6e-16-head": 1},
+            id="v6e",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "16x16",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V6E",
+                "ray.io/tpu-topology": "16x16",
+                "ray.io/tpu-pod-type": "v6e-256",
+            },
+            {"TPU-v6e-256-head": 1},
+            id="v6e-16x16",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V7X",
+                "ray.io/tpu-topology": "2x2x2",
+                "ray.io/tpu-pod-type": "v7x-16",
+            },
+            {"TPU-v7x-16-head": 1},
+            id="tpu7x",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "1x1x1",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V7X",
+                "ray.io/tpu-topology": "1x1x1",
+                "ray.io/tpu-pod-type": "v7x-2",
+            },
+            {"TPU-v7x-2-head": 1},
+            id="tpu7x-1x1x1",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v5p-slice",
+                "cloud.google.com/gke-tpu-topology": " 2X2X4 ",
+            },
+            {
+                "ray.io/accelerator-type": "TPU-V5P",
+                "ray.io/tpu-topology": "2x2x4",
+                "ray.io/tpu-pod-type": "v5p-32",
+            },
+            {"TPU-v5p-32-head": 1},
+            id="v5p-normalized",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            None,
+            None,
+            id="invalid-topology-dims-for-generation",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "2x4",
+            },
+            None,
+            None,
+            id="invalid-2d-topology-for-3d-generation",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "4x",
+            },
+            None,
+            None,
+            id="malformed-topology",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "0x4",
+            },
+            None,
+            None,
+            id="zero-dim-topology",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "02x04",
+            },
+            None,
+            None,
+            id="leading-zero-topology",
+        ),
+        pytest.param(
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e",
+                "cloud.google.com/gke-tpu-topology": "4x4",
+            },
+            None,
+            None,
+            id="unrecognized-accelerator",
+        ),
+        pytest.param(
+            {"cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice"},
+            None,
+            None,
+            id="missing-topology",
+        ),
+        pytest.param(
+            {"cloud.google.com/gke-tpu-topology": "2x2x2"},
+            None,
+            None,
+            id="missing-accelerator",
+        ),
+        pytest.param(
+            {"cloud.google.com/gke-accelerator": "nvidia-h100-80gb"},
+            None,
+            None,
+            id="non-tpu",
+        ),
+    ],
+)
+def test_get_node_group_accelerator_labels(
+    node_selector, expected_labels, expected_resources
+):
+    resources = {"CPU": 4, "TPU": 4}
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(
+            resources, node_selector
+        )
+        == expected_labels
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(
+            resources, node_selector
+        )
+        == expected_resources
+    )
+
+
+def test_invalid_topology_warning_logged_once(monkeypatch):
+    from ray.util import debug as ray_debug
+    from ray.util.debug import reset_log_once
+
+    reset_log_once()
+    warnings = []
+    errors = []
+    monkeypatch.setattr(
+        tpu.logger, "warning", lambda msg, *a, **k: warnings.append(msg)
+    )
+    monkeypatch.setattr(tpu.logger, "error", lambda msg, *a, **k: errors.append(msg))
+    resources = {"CPU": 4, "TPU": 4}
+
+    bad_topo = {
+        "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+        "cloud.google.com/gke-tpu-topology": "bad-topo",
+    }
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(resources, bad_topo)
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(resources, bad_topo)
+        is None
+    )
+    assert len(warnings) == 1
+
+    unknown_accel = {
+        "cloud.google.com/gke-tpu-accelerator": "tpu-v6e",
+        "cloud.google.com/gke-tpu-topology": "4x4",
+    }
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(
+            resources, unknown_accel
+        )
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(
+            resources, unknown_accel
+        )
+        is None
+    )
+    assert len(warnings) == 2
+
+    missing_topo = {"cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice"}
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(resources, missing_topo)
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(
+            resources, missing_topo
+        )
+        is None
+    )
+    assert len(errors) == 1
+    assert len(warnings) == 2
+
+    # Distinct group names with identical misconfiguration each log once.
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(
+            resources, missing_topo, group_name="group-a"
+        )
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(
+            resources, missing_topo, group_name="group-a"
+        )
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(
+            resources, missing_topo, group_name="group-b"
+        )
+        is None
+    )
+    assert len(errors) == 3
+    assert any("group-a" in msg for msg in errors)
+    assert any("group-b" in msg for msg in errors)
+
+    # Unbounded invalid annotation values must not be retained verbatim in _logged.
+    huge_ann = {"cloud.google.com/gke-tpu-slice-topology": "bad-" + ("9" * 10000)}
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(
+            resources, missing_topo, huge_ann
+        )
+        is None
+    )
+    assert len(warnings) == 3
+    assert max(len(k) for k in ray_debug._logged) < 100
+
+
+def test_resolve_gke_tpu_catches_infer_pod_type_value_error(monkeypatch):
+    from ray.util.debug import reset_log_once
+
+    reset_log_once()
+    warnings = []
+    monkeypatch.setattr(
+        tpu.logger, "warning", lambda msg, *a, **k: warnings.append(msg)
+    )
+    monkeypatch.setattr(
+        tpu,
+        "infer_tpu_pod_type_from_topology",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("bad topology")),
+    )
+    resources = {"CPU": 4, "TPU": 4}
+    selector = {
+        "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+        "cloud.google.com/gke-tpu-topology": "2x2x2",
+    }
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(resources, selector)
+        is None
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(resources, selector)
+        is None
+    )
+    assert len(warnings) == 1
+
+
+def test_base_accelerator_manager_hooks_are_none():
+    from ray._private.accelerators.accelerator import AcceleratorManager
+
+    assert AcceleratorManager.get_node_group_accelerator_labels({"GPU": 8}, {}) is None
+    assert (
+        AcceleratorManager.get_node_group_accelerator_labels({"GPU": 8}, {}, {}) is None
+    )
+    assert (
+        AcceleratorManager.get_node_group_additional_resources({"GPU": 8}, {}) is None
+    )
+    assert (
+        AcceleratorManager.get_node_group_additional_resources({"GPU": 8}, {}, {})
+        is None
+    )
+    assert (
+        AcceleratorManager.get_node_group_accelerator_labels(
+            {"GPU": 8}, {}, {}, group_name="gpu-group"
+        )
+        is None
+    )
+    assert (
+        AcceleratorManager.get_node_group_additional_resources(
+            {"GPU": 8}, {}, {}, group_name="gpu-group"
+        )
+        is None
+    )
+    assert tpu.GKE_TPU_SLICE_TOPOLOGY_ANNOTATION == (
+        "cloud.google.com/gke-tpu-slice-topology"
+    )
+
+
+@pytest.mark.parametrize(
+    "gke_accel, selector_topology, slice_annotation, runtime_topology, runtime_accel_env",
+    [
+        ("tpu-v4-podslice", "2x2x1", None, "2x2x1", "v4-8"),
+        ("tpu-v4-podslice", "2x2x2", None, "2x2x2", "v4-16"),
+        ("tpu-v4-podslice", "12x16x16", None, "12x16x16", "v4-6144"),
+        ("tpu-v5-lite-device", "1x1", None, "1x1", "v5litepod-1"),
+        ("tpu-v5-lite-device", "2x4", None, "2x4", "v5litepod-8"),
+        ("tpu-v5-lite-podslice", "4x4", None, "4x4", "v5litepod-16"),
+        ("tpu-v5p-slice", "2x2x1", None, "2x2x1", "v5p-8"),
+        ("tpu-v5p-slice", "2x2x4", None, "2x2x4", "v5p-32"),
+        ("tpu-v6e-slice", "2x4", None, "2x4", "v6e-8"),
+        ("tpu-v6e-slice", "4x4", None, "4x4", "v6e-16"),
+        ("tpu7x", "1x1x1", None, "1x1x1", "tpu7x-2"),
+        ("tpu7x", "2x2x2", None, "2x2x2", "tpu7x-16"),
+        # Sub-slicing and Dynamic Slicing: GKE's built-in mutating webhook
+        # (gke-common-webhooks) reads `gke-tpu-slice-topology` and injects
+        # matching `TPU_TOPOLOGY` and `TPU_ACCELERATOR_TYPE` env vars at runtime.
+        ("tpu7x", "4x4x4", "2x2x2", "2x2x2", "tpu7x-16"),
+        ("tpu7x", None, "2x2x1", "2x2x1", "tpu7x-8"),
+        ("tpu-v6e-slice", "4x4", "2x4", "2x4", "v6e-8"),
+        ("tpu-v6e-slice", None, "2x2", "2x2", "v6e-4"),
+    ],
+)
+def test_static_tpu_labels_match_runtime_defaults(
+    monkeypatch,
+    gke_accel,
+    selector_topology,
+    slice_annotation,
+    runtime_topology,
+    runtime_accel_env,
+):
+    from ray._private.resource_and_label_spec import ResourceAndLabelSpec
+
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", runtime_accel_env)
+    monkeypatch.setenv("TPU_TOPOLOGY", runtime_topology)
+    monkeypatch.setenv("TPU_NAME", "test-tpu-slice")
+    monkeypatch.setenv("TPU_WORKER_ID", "0")
+    monkeypatch.setattr(tpu, "_get_tpu_metadata", lambda key: None)
+
+    selector = {"cloud.google.com/gke-tpu-accelerator": gke_accel}
+    if selector_topology is not None:
+        selector["cloud.google.com/gke-tpu-topology"] = selector_topology
+    annotations = (
+        {"cloud.google.com/gke-tpu-slice-topology": slice_annotation}
+        if slice_annotation is not None
+        else None
+    )
+    resources = {"CPU": 4, "TPU": 4}
+    runtime_labels = ResourceAndLabelSpec._get_default_labels(TPUAcceleratorManager)
+    static_labels = TPUAcceleratorManager.get_node_group_accelerator_labels(
+        resources, selector, annotations
+    )
+    assert static_labels == {
+        k: v
+        for k, v in runtime_labels.items()
+        if k
+        in (
+            "ray.io/accelerator-type",
+            "ray.io/tpu-topology",
+            "ray.io/tpu-pod-type",
+        )
+    }
+
+    runtime_additional = TPUAcceleratorManager.get_current_node_additional_resources()
+    runtime_head_resources = {
+        k: v for k, v in runtime_additional.items() if k.startswith("TPU-")
+    }
+    static_additional = TPUAcceleratorManager.get_node_group_additional_resources(
+        resources, selector, annotations
+    )
+    assert static_additional == runtime_head_resources
+
+
+@pytest.mark.parametrize(
+    "resources, node_selector, annotations, expected_labels, expected_resources",
+    [
+        pytest.param(
+            {"CPU": 4, "TPU": 8},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            {
+                "ray.io/accelerator-type": "TPU-V7X",
+                "ray.io/tpu-topology": "2x2x2",
+                "ray.io/tpu-pod-type": "v7x-16",
+            },
+            {"TPU-v7x-16-head": 1},
+            id="dynamic-slicing-annotation",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 8},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "4x4x4",
+            },
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            {
+                "ray.io/accelerator-type": "TPU-V7X",
+                "ray.io/tpu-topology": "2x2x2",
+                "ray.io/tpu-pod-type": "v7x-16",
+            },
+            {"TPU-v7x-16-head": 1},
+            id="dynamic-slicing-overrides-pool-selector",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 8},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "4x4x4",
+            },
+            {"cloud.google.com/gke-tpu-slice-topology": "invalid"},
+            None,
+            None,
+            id="invalid-slice-annotation-does-not-fall-back",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "2x4",
+            },
+            {"cloud.google.com/gke-tpu-slice-topology": "  "},
+            {
+                "ray.io/accelerator-type": "TPU-V6E",
+                "ray.io/tpu-topology": "2x4",
+                "ray.io/tpu-pod-type": "v6e-8",
+            },
+            {"TPU-v6e-8-head": 1},
+            id="blank-annotation-falls-back-to-selector",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-slice-topology": "2x2x1",
+            },
+            None,
+            None,
+            None,
+            id="slice-topology-on-node-selector-ignored",
+        ),
+        pytest.param(
+            {"CPU": 4, "GPU": 8},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            None,
+            None,
+            id="non-tpu-resources-skip-labels-and-head-resource",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 0},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+                "cloud.google.com/gke-tpu-topology": "2x2x2",
+            },
+            None,
+            None,
+            None,
+            id="zero-tpu-resource-skips-labels-and-head-resource",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": True},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            None,
+            None,
+            id="boolean-tpu-resource-skips-labels-and-head-resource",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": -4},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            None,
+            None,
+            id="negative-tpu-resource-skips",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": float("nan")},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            None,
+            None,
+            id="nan-tpu-resource-skips",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": float("inf")},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            None,
+            None,
+            id="inf-tpu-resource-skips",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": "4"},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            None,
+            None,
+            id="string-tpu-resource-skips",
+        ),
+        pytest.param(
+            None,
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            None,
+            None,
+            id="non-dict-resources-skips",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            ["not-a-dict"],
+            {"cloud.google.com/gke-tpu-slice-topology": "2x2x2"},
+            None,
+            None,
+            id="non-dict-node-selector-skips",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            {
+                "cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice",
+                "cloud.google.com/gke-tpu-topology": "2x4",
+            },
+            ["not-a-dict"],
+            {
+                "ray.io/accelerator-type": "TPU-V6E",
+                "ray.io/tpu-topology": "2x4",
+                "ray.io/tpu-pod-type": "v6e-8",
+            },
+            {"TPU-v6e-8-head": 1},
+            id="non-dict-annotations-falls-back-to-selector",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice"},
+            {"cloud.google.com/gke-tpu-slice-topology": "123456x1"},
+            {
+                "ray.io/accelerator-type": "TPU-V6E",
+                "ray.io/tpu-topology": "123456x1",
+                "ray.io/tpu-pod-type": "v6e-123456",
+            },
+            {"TPU-v6e-123456-head": 1},
+            id="max-6-digit-part-boundary-valid",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice"},
+            {"cloud.google.com/gke-tpu-slice-topology": "1234567x1"},
+            None,
+            None,
+            id="7-digit-part-rejected",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 4},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu-v6e-slice"},
+            {"cloud.google.com/gke-tpu-slice-topology": "1" * 40 + "x" + "1" * 40},
+            None,
+            None,
+            id="over-63-char-numeric-topology-rejected",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 8},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {"cloud.google.com/gke-tpu-slice-topology": "9" * 4301 + "x2x2"},
+            None,
+            None,
+            id="over-4300-digit-topology-rejected-without-value-error",
+        ),
+        pytest.param(
+            {"CPU": 4, "TPU": 8},
+            {"cloud.google.com/gke-tpu-accelerator": "tpu7x"},
+            {
+                "cloud.google.com/gke-tpu-slice-topology": (
+                    "9" * 2000 + "x" + "9" * 2000 + "x" + "9" * 2000
+                )
+            },
+            None,
+            None,
+            id="product-over-4300-digits-rejected-without-value-error",
+        ),
+    ],
+)
+def test_get_node_group_dynamic_slicing_and_additional_resources(
+    resources, node_selector, annotations, expected_labels, expected_resources
+):
+    assert (
+        TPUAcceleratorManager.get_node_group_accelerator_labels(
+            resources, node_selector, annotations
+        )
+        == expected_labels
+    )
+    assert (
+        TPUAcceleratorManager.get_node_group_additional_resources(
+            resources, node_selector, annotations
+        )
+        == expected_resources
+    )
+
+
+def test_gke_tpu_generation_topology_dims_uniform_and_complete():
+    """Every mapped GKE TPU generation has one uniform topology dimensionality."""
+    for gen, topologies in tpu.VALID_TPU_TOPOLOGY.items():
+        dim_counts = {len(topology.split("x")) for topology in topologies}
+        assert len(dim_counts) == 1, f"{gen} has mixed dimensionalities: {dim_counts}"
+    for generation in tpu.GKE_TPU_ACCELERATOR_TO_GENERATION.values():
+        assert generation in tpu._GKE_TPU_GENERATION_TOPOLOGY_DIMS
+
+
 # Subslice topology test helpers
 
 
@@ -1093,6 +1766,7 @@ def test_parse_topology_dims():
 
 def test_get_worker_dims_2d():
     """Test worker dimension lookup for 2D topologies."""
+    assert tpu._get_worker_dims_for_topology("1x1") == (1, 1)
     assert tpu._get_worker_dims_for_topology("2x2") == (1, 1)
     assert tpu._get_worker_dims_for_topology("2x4") == (1, 2)
     assert tpu._get_worker_dims_for_topology("4x4") == (2, 2)
@@ -1114,7 +1788,7 @@ def test_get_worker_dims_3d():
 @pytest.mark.parametrize(
     "topology, match",
     [
-        ("1x1", "Unknown 2D topology"),
+        ("1x2", "Unknown 2D topology"),
         ("2x8", "Unknown 2D topology"),
         ("99x99", "Unknown 2D topology"),
         ("3x3x3", "Unknown 3D topology"),
@@ -1146,6 +1820,8 @@ def test_get_default_chips_per_vm():
         # 2x2 chips. Worker (x, y): 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1).
         # A 2x4 chip subslice is 2 chips in x by 4 in y, i.e. one worker in x
         # and two in y, so it groups workers by their x position.
+        (0, "4x4", "1x1", 0),
+        (3, "4x4", "1x1", 3),
         (0, "4x4", "2x2", 0),
         (1, "4x4", "2x2", 1),
         (2, "4x4", "2x2", 2),
@@ -1249,38 +1925,250 @@ def test_get_physical_worker_id_out_of_bounds(coords, parent_topology):
 
 
 def test_query_local_tpu_chip_coordinates(monkeypatch):
-    """Returns one coordinate list per local JAX TPU device."""
+    """Returns one coordinate list per local JAX TPU device, configures
+    and restores LIBTPU_INIT_ARGS, and waits for VFIO."""
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    monkeypatch.delenv("TLS_CERT_FILE", raising=False)
     devices = [mock.MagicMock(coords=(2, 0, 0)), mock.MagicMock(coords=(3, 0, 0))]
+    observed_init_args = []
+
+    def _fake_local_devices(backend):
+        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
+        return devices
+
     monkeypatch.setitem(
-        sys.modules, "jax", mock.MagicMock(local_devices=lambda backend: devices)
+        sys.modules, "jax", mock.MagicMock(local_devices=_fake_local_devices)
     )
-    assert tpu._query_local_tpu_chip_coordinates(num_hosts=4) == [
-        [2, 0, 0],
-        [3, 0, 0],
+    with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
+        assert tpu._query_local_tpu_chip_coordinates(num_hosts=4) == [
+            [2, 0, 0],
+            [3, 0, 0],
+        ]
+        mock_vfio_wait.assert_called_once_with()
+    assert observed_init_args == [
+        "--slicebuilder_use_insecure_grpc=true "
+        "--undefok=slicebuilder_use_insecure_grpc"
     ]
+    assert "LIBTPU_INIT_ARGS" not in os.environ
+
+
+def test_query_local_tpu_chip_coordinates_respects_tls_cert_file(monkeypatch):
+    """Skips injecting --slicebuilder_use_insecure_grpc when TLS_CERT_FILE is set."""
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
+    monkeypatch.setenv("TLS_CERT_FILE", "/etc/ssl/tpu.pem")
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    observed_init_args = []
+
+    def _fake_local_devices(backend):
+        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
+        return [mock.MagicMock(coords=(0, 0, 0))]
+
+    monkeypatch.setitem(
+        sys.modules, "jax", mock.MagicMock(local_devices=_fake_local_devices)
+    )
+    with patch.object(tpu, "wait_for_tpu_vfio_ready"):
+        assert tpu._query_local_tpu_chip_coordinates(num_hosts=2) == [[0, 0, 0]]
+    assert observed_init_args == [None]
+    assert "LIBTPU_INIT_ARGS" not in os.environ
+
+
+def test_query_local_tpu_chip_coordinates_single_host_no_jax_no_vfio(monkeypatch):
+    """Single-host slices return [[0, 0, 0]] without importing JAX/libtpu or VFIO."""
+    monkeypatch.setitem(sys.modules, "jax", None)
+    monkeypatch.setitem(sys.modules, "libtpu", None)
+    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, "2x2")
+    with patch.object(tpu, "wait_for_tpu_vfio_ready") as mock_vfio_wait:
+        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=1)
+        assert coords == [[0, 0, 0]]
+        assert tpu._get_physical_worker_id_from_coords(coords, "2x2") == 0
+        mock_vfio_wait.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "hostnames, jax_module, match",
+    "raw_args, expected",
     [
-        # Without every peer hostname, PJRT would report host-local coordinates.
+        (
+            "",
+            "--slicebuilder_use_insecure_grpc=true "
+            "--undefok=slicebuilder_use_insecure_grpc",
+        ),
+        (
+            "--xla_tpu_enable_async_collective_fusion=true",
+            "--xla_tpu_enable_async_collective_fusion=true "
+            "--slicebuilder_use_insecure_grpc=true "
+            "--undefok=slicebuilder_use_insecure_grpc",
+        ),
+        (
+            "--undefok=foo,bar",
+            "--undefok=foo,bar,slicebuilder_use_insecure_grpc "
+            "--slicebuilder_use_insecure_grpc=true",
+        ),
+        (
+            "-undefok=foo",
+            "--undefok=foo,slicebuilder_use_insecure_grpc "
+            "--slicebuilder_use_insecure_grpc=true",
+        ),
+        (
+            "--undefok=foo --undefok=bar",
+            "--undefok=foo --undefok=bar,slicebuilder_use_insecure_grpc "
+            "--slicebuilder_use_insecure_grpc=true",
+        ),
+        (
+            "--undefok=slicebuilder_use_insecure_grpc",
+            "--undefok=slicebuilder_use_insecure_grpc "
+            "--slicebuilder_use_insecure_grpc=true",
+        ),
+        (
+            "--slicebuilder_use_insecure_grpc=false --other=1",
+            "--slicebuilder_use_insecure_grpc=false --other=1",
+        ),
+        (
+            "--noslicebuilder_use_insecure_grpc --other=1",
+            "--noslicebuilder_use_insecure_grpc --other=1",
+        ),
+        (
+            "--tpu_tls_cert_file=/etc/ssl/cert.pem --other=1",
+            "--tpu_tls_cert_file=/etc/ssl/cert.pem --other=1",
+        ),
+    ],
+)
+def test_configure_libtpu_slicebuilder_init_args(raw_args, expected):
+    """Defaults SliceBuilder to insecure gRPC and merges --undefok unless overridden."""
+    assert tpu._configure_libtpu_slicebuilder_init_args(raw_args) == expected
+
+
+@pytest.mark.parametrize(
+    "raw_coords, parent_topology, expected_coords, expected_worker_id",
+    [
+        ([(2, 0), (3, 0)], "4x4", [[2, 0], [3, 0]], 1),
+        ([(0, 0, 1), (1, 0, 1)], "2x2x2", [[0, 0, 1], [1, 0, 1]], 1),
+    ],
+)
+def test_query_local_tpu_chip_coordinates_libtpu_sdk(
+    monkeypatch, raw_coords, parent_topology, expected_coords, expected_worker_id
+):
+    """Queries libtpu.sdk.slice.get_chip_coordinates for 2D/3D coords, configures
+    and restores LIBTPU_INIT_ARGS, and waits for VFIO even when topology and
+    worker-ID env vars are set."""
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
+    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, parent_topology)
+    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, "0")
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    monkeypatch.delenv("TLS_CERT_FILE", raising=False)
+    monkeypatch.setitem(sys.modules, "jax", None)
+
+    events = []
+    observed_init_args = []
+
+    class _FakeCoord:
+        def __init__(self, values):
+            self._values = values
+
+        def coordinates(self):
+            return self._values
+
+    def _fake_get_chip_coordinates():
+        events.append("get_chip_coordinates")
+        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
+        return [_FakeCoord(c) for c in raw_coords]
+
+    fake_slice = mock.MagicMock(get_chip_coordinates=_fake_get_chip_coordinates)
+    fake_sdk = mock.MagicMock(slice=fake_slice)
+    fake_libtpu = mock.MagicMock(
+        sdk=fake_sdk,
+        configure_library_path=lambda: events.append("configure_library_path"),
+    )
+    monkeypatch.setitem(sys.modules, "libtpu", fake_libtpu)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", fake_sdk)
+
+    with patch.object(
+        tpu,
+        "wait_for_tpu_vfio_ready",
+        side_effect=lambda: events.append("wait_vfio"),
+    ):
+        coords = tpu._query_local_tpu_chip_coordinates(num_hosts=2)
+
+    assert coords == expected_coords
+    assert all(type(v) is int for c in coords for v in c)
+    assert (
+        tpu._get_physical_worker_id_from_coords(coords, parent_topology)
+        == expected_worker_id
+    )
+    assert events == ["configure_library_path", "wait_vfio", "get_chip_coordinates"]
+    assert observed_init_args == [
+        "--slicebuilder_use_insecure_grpc=true "
+        "--undefok=slicebuilder_use_insecure_grpc"
+    ]
+    assert "LIBTPU_INIT_ARGS" not in os.environ
+
+
+def test_query_local_tpu_chip_coordinates_libtpu_restores_init_args_on_error(
+    monkeypatch,
+):
+    """Restores pre-existing LIBTPU_INIT_ARGS and wraps RuntimeError from libtpu.sdk."""
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "10.0.0.1,10.0.0.2")
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--custom_flag=1")
+    monkeypatch.delenv("TLS_CERT_FILE", raising=False)
+    monkeypatch.setitem(sys.modules, "jax", None)
+
+    observed_init_args = []
+
+    def _failing_getter():
+        observed_init_args.append(os.environ.get("LIBTPU_INIT_ARGS"))
+        raise RuntimeError("slicebuilder boom")
+
+    fake_sdk = mock.MagicMock(
+        slice=mock.MagicMock(get_chip_coordinates=_failing_getter)
+    )
+    fake_libtpu = mock.MagicMock(sdk=fake_sdk)
+    monkeypatch.setitem(sys.modules, "libtpu", fake_libtpu)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", fake_sdk)
+
+    with patch.object(tpu, "wait_for_tpu_vfio_ready"):
+        with pytest.raises(
+            RuntimeError,
+            match="Unable to discover TPU chip coordinates via libtpu.sdk",
+        ):
+            tpu._query_local_tpu_chip_coordinates(num_hosts=2)
+
+    assert observed_init_args == [
+        "--custom_flag=1 --slicebuilder_use_insecure_grpc=true "
+        "--undefok=slicebuilder_use_insecure_grpc"
+    ]
+    assert os.environ.get("LIBTPU_INIT_ARGS") == "--custom_flag=1"
+
+
+@pytest.mark.parametrize(
+    "hostnames, jax_module, libtpu_module, match",
+    [
+        # Without every peer hostname, PJRT/libtpu would report host-local coordinates.
         (
             "10.0.0.1",
             mock.MagicMock(local_devices=lambda backend: []),
+            None,
             "requires all worker hostnames",
         ),
-        # A None entry in sys.modules makes `import jax` raise ImportError.
-        ("10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4", None, "JAX is required"),
+        # When neither JAX nor libtpu.sdk is installed, even with topology/worker ID set.
+        (
+            "10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
+            None,
+            None,
+            "neither JAX nor libtpu.sdk is installed",
+        ),
     ],
 )
 def test_query_local_tpu_chip_coordinates_raises(
-    monkeypatch, hostnames, jax_module, match
+    monkeypatch, hostnames, jax_module, libtpu_module, match
 ):
     """Coordinate discovery raises RuntimeError when peer hostnames are missing
-    or JAX is not installed."""
+    or neither JAX nor libtpu.sdk is installed."""
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", hostnames)
+    monkeypatch.setenv(tpu.GKE_TPU_TOPOLOGY_ENV_VAR, "4x4")
+    monkeypatch.setenv(tpu.GKE_TPU_WORKER_ID_ENV_VAR, "0")
     monkeypatch.setitem(sys.modules, "jax", jax_module)
+    monkeypatch.setitem(sys.modules, "libtpu", libtpu_module)
+    monkeypatch.setitem(sys.modules, "libtpu.sdk", None)
     with pytest.raises(RuntimeError, match=match):
         tpu._query_local_tpu_chip_coordinates(num_hosts=4)
 

@@ -15,6 +15,7 @@ from typing import (
 from ray._common.utils import env_bool, env_float
 from ray.data._internal.execution import create_resource_allocator
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
+from ray.data._internal.execution.execution_flags import actor_only_backend_enabled
 from ray.data._internal.execution.interfaces.execution_options import (
     ExecutionOptions,
     ExecutionResources,
@@ -95,6 +96,7 @@ class ResourceManager:
         get_total_resources: Callable[[], ExecutionResources],
         data_context: DataContext,
         block_ref_counter: BlockRefCounter,
+        has_external_consumer: bool = True,
     ):
         self._topology = topology
         self._options = options
@@ -120,7 +122,13 @@ class ResourceManager:
         # - ds.iter_batches -> one iterator
         # - streaming_split -> multiple iterators
         self._external_consumer_bytes: int = 0
-        self._has_external_consumer: bool = False
+        # Whether an external consumer (an iterator or `streaming_split`) pulls
+        # the output. False only when the executor's caller drains every output
+        # bundle itself (`Dataset._execute`: materialize, write_datasink).
+        # Fixed at construction: the caller of the API already knows whether
+        # anything outside the executor reads the output, so this holds from the
+        # first scheduling step rather than from the first reported prefetch.
+        self._has_external_consumer: bool = has_external_consumer
 
         # Executor sink (DAG root: unique op with no output_dependencies).
         # Iterator/streaming_split prefetch bytes are charged on this
@@ -145,16 +153,29 @@ class ResourceManager:
 
     @property
     def has_external_consumer(self) -> bool:
-        """Return whether there is any external consumer."""
+        """Return whether there is any external consumer.
+
+        Decided at construction time and never changed afterwards; see
+        ``set_external_consumer_bytes()``.
+        """
         return self._has_external_consumer
 
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
-        """Set the bytes buffered by external consumers."""
+        """Report the bytes currently buffered by external consumers.
+
+        Only the byte count is dynamic here: whether an external consumer
+        exists at all is fixed by the constructor argument, so an execution
+        declared as consumer-less can never register one halfway through.
+        """
         assert (
             num_bytes >= 0
         ), f"external consumer bytes must be non-negative, got {num_bytes}"
+        assert self._has_external_consumer, (
+            "external consumer bytes reported for an execution declared to have "
+            "no external consumer; fix the `has_external_consumer` argument at "
+            "the executor's construction site"
+        )
         self._external_consumer_bytes = num_bytes
-        self._has_external_consumer = True
 
     def get_external_consumer_bytes(self) -> int:
         """Get the bytes buffered by external consumers."""
@@ -355,6 +376,18 @@ class ResourceManager:
     def get_op_usage_str(self, op: PhysicalOperator, *, verbose: bool) -> str:
         """Return a human-readable string representation of the resource usage of
         the given operator."""
+        if actor_only_backend_enabled(op.data_context):
+            # The actor-only backend never calls ``update_usages``, so the
+            # tracked usages below would be stale. Report the operator's own
+            # logical usage instead; its object store usage is reported
+            # separately ("Obj store: ...").
+            usage = op.running_logical_usage()
+            usage_str = f"{usage.cpu:.1f} CPU"
+            if usage.memory:
+                usage_str += f", {usage.memory_str()} memory"
+            if usage.gpu:
+                usage_str += f", {usage.gpu:.1f} GPU"
+            return usage_str
         # Handle case where operator is not in _op_running_usages dict
         if op not in self._op_running_usages:
             usage_str = "n/a"
@@ -437,6 +470,11 @@ class ResourceManager:
 
     def is_op_eligible(self, op: PhysicalOperator) -> bool:
         """Whether the op is eligible for memory reservation."""
+        # NOTE: An op reopened by lineage reconstruction is eligible here, but
+        #       `OpResourceAllocator` keeps it out of the reservation. Its usage is
+        #       taken out of the shared resources in `update_budgets`. Counting it
+        #       as ineligible here too would also add its usage to the completed ops
+        #       usage, through `_get_downstream_ineligible_ops`, and count it twice.
         return (
             not op.throttling_disabled()
             # As long as the op has finished execution, even if there are still
@@ -638,14 +676,33 @@ class OpResourceAllocator(ABC):
             )
         ]
 
-    @staticmethod
-    def _is_op_eligible(op: PhysicalOperator) -> bool:
-        """Whether the op is eligible for memory reservation."""
+    def _is_op_eligible(self, op: PhysicalOperator) -> bool:
+        """Whether the op is eligible for memory reservation.
+
+        An op that has finished execution stays ineligible even if lineage
+        reconstruction reopens it. Otherwise every reopened op would take a full
+        share of the reservation for a few reconstruction tasks, shrinking the
+        share of every op that still has work.
+        """
+        # As long as the op has finished execution, even if there are still
+        # non-taken outputs, we don't need to allocate resources for it.
         return (
-            not op.throttling_disabled()
-            # As long as the op has finished execution, even if there are still
-            # non-taken outputs, we don't need to allocate resources for it.
+            not op.has_execution_finished()
+            and not op.throttling_disabled()
+            and not self._topology[op].reopened_for_reconstruction
+        )
+
+    def _is_reconstructing(self, op: PhysicalOperator) -> bool:
+        """Whether lineage reconstruction reopened the op and it hasn't finished again.
+
+        Lineage reconstruction can reopen a finished op to re-run the tasks behind a
+        lost block. That work doesn't need a share of the reservation. A reopened op
+        downstream of the re-run counts too, even while it's idle waiting for input.
+        """
+        return (
+            self._topology[op].reopened_for_reconstruction
             and not op.has_execution_finished()
+            and not op.throttling_disabled()
         )
 
 
@@ -724,6 +781,9 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         self._op_budgets: Dict[PhysicalOperator, ExecutionResources] = {}
         # Remaining memory budget for generating new task outputs, per operator.
         self._output_budgets: Dict[PhysicalOperator, float] = {}
+        # Shared resources that no op is using. Reconstruction tasks of reopened ops
+        # are admitted against these. Recomputed in `update_budgets`.
+        self._reconstruction_budget = ExecutionResources.zero()
         # Whether each operator has reserved the minimum resources to run
         # at least one task.
         # This is used to avoid edge cases where the entire resource limits are not
@@ -822,6 +882,38 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
                 " The job may hang forever unless the cluster scales up."
             )
 
+    def _can_submit_reconstruction_task(self, op: PhysicalOperator) -> bool:
+        """Whether a reopened op can submit its next reconstruction task.
+
+        A reopened op has no reservation. Each task is admitted against the shared
+        resources that no op is using, so reconstruction never takes another op's
+        reservation, even an idle one. The unused shared object store memory also has
+        to fit the task's expected outputs, as it does for the op's budget on the
+        normal path. With no task running, one task is always admitted, so a busy
+        cluster can't stall reconstruction.
+
+        An actor pool op's tasks run on actors that already hold their CPU and GPU,
+        so for them new reconstruction tasks are only limited by the object store check.
+        """
+        if op.num_active_tasks() == 0:
+            return True
+        budget = self._reconstruction_budget
+        if not op.incremental_resource_usage().satisfies_limit(
+            budget, ignore_object_store_memory=True
+        ):
+            return False
+        return self._can_fit_task_outputs(op, budget)
+
+    def _can_fit_task_outputs(
+        self, op: PhysicalOperator, budget: ExecutionResources
+    ) -> bool:
+        """Whether the budget's object store memory fits the op's next task outputs."""
+        # The estimate is None until the op's first output, so admit the task then.
+        expected_output_bytes = (
+            op.metrics.obj_store_mem_max_pending_output_per_task or 0
+        )
+        return budget.object_store_memory >= expected_output_bytes
+
     def can_submit_new_task(self, op: PhysicalOperator) -> bool:
         """Return whether the given operator can submit a new task based on budget.
 
@@ -830,6 +922,9 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         allowed one task, so it drains what it holds instead of upstream being
         relaxed to push more into an already-full store.
         """
+        if self._is_reconstructing(op):
+            return self._can_submit_reconstruction_task(op)
+
         budget = self.get_budget(op)
 
         if budget is None:
@@ -838,11 +933,7 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         if not op.incremental_resource_usage().satisfies_limit(budget):
             return False
 
-        # The estimate is None until the op's first output, so admit the task then.
-        expected_output_bytes = (
-            op.metrics.obj_store_mem_max_pending_output_per_task or 0
-        )
-        if budget.object_store_memory >= expected_output_bytes:
+        if self._can_fit_task_outputs(op, budget):
             return True
 
         # Object-store budget can't hold another task's outputs.
@@ -870,6 +961,10 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
         )
 
     def get_budget(self, op: PhysicalOperator) -> Optional[ExecutionResources]:
+        # A reopened op has no budget of its own. It gets the shared resources no op
+        # is using, so the actor autoscaler can't scale its pool up past them.
+        if self._is_reconstructing(op):
+            return self._reconstruction_budget
         return self._op_budgets.get(op)
 
     def get_output_budget(self, op: PhysicalOperator) -> Optional[int]:
@@ -990,11 +1085,29 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
 
         self._op_budgets.clear()
         eligible_ops = self._get_eligible_ops()
+        # Throttling-disabled ops right downstream of a reopened op, e.g. a limit, are
+        # counted with it, as they are for eligible ops.
+        reopened_usage = ExecutionResources.combine_sum(
+            self._resource_manager.get_op_usage(op, include_ineligible_downstream=True)
+            for op in self._topology
+            if self._is_reconstructing(op)
+        )
         if len(eligible_ops) == 0:
+            # Nothing is reserved, so every resource the reopened ops aren't using
+            # is shared. Usage can exceed the limits, e.g., actors on a dead node
+            # still count, so each resource is floored at zero.
+            self._reconstruction_budget = limits.subtract(reopened_usage).max(
+                ExecutionResources.zero()
+            )
             return
 
         # Remaining of shared resources.
         remaining_shared = self._total_shared
+        # A reopened op does not reserve resources, but its reconstruction tasks still use
+        # resources, so their usage comes out of the shared resources pool.
+        remaining_shared = remaining_shared.subtract(reopened_usage).max(
+            ExecutionResources.zero()
+        )
         for op in eligible_ops:
             # Calculate the memory usage of the operator.
             op_mem_usage = 0
@@ -1027,6 +1140,14 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
             remaining_shared = remaining_shared.subtract(op_reserved_exceeded)
 
         remaining_shared = remaining_shared.max(ExecutionResources.zero())
+        # What's left of the shared resources after every op's usage. Reconstruction
+        # tasks are admitted against this only, never against a reservation.
+        #
+        # NOTE: The loop below also hands these resources out to the eligible ops, so
+        #       reconstruction competes with them for the shared resources. That can
+        #       oversubscribe by at most the unused shared resources, while every
+        #       op's reservation stays its own.
+        self._reconstruction_budget = remaining_shared
 
         # Throttled ops don't participate in the object-store shared reservation,
         # but still share CPU/GPU/memory, so the object-store split needs its own

@@ -7,7 +7,6 @@ overview of the design.
 
 import logging
 import queue
-import sys
 import threading
 from dataclasses import dataclass
 from typing import (
@@ -25,11 +24,13 @@ import ray
 from ray.data._internal.block_batching.interfaces import ResolvedBlock
 from ray.data._internal.execution.interfaces import BlockEntry, RefBundle
 from ray.data._internal.iterator.push_split_coordinator import (
+    UNBOUNDED_WINDOW_ROWS,
     PushSplitCoordinator,
     ReceiverKey,
     _BlockPush,
     _EndOfEpoch,
     _ExecutorError,
+    _LostBlock,
     _SequencedItem,
 )
 from ray.data._internal.stats import DatasetStats
@@ -55,7 +56,7 @@ class _BlockDelivery:
     num_rows: int
 
 
-_QueueItem = Union[_BlockDelivery, _EndOfEpoch, _ExecutorError]
+_QueueItem = Union[_BlockDelivery, _EndOfEpoch, _ExecutorError, _LostBlock]
 
 
 def streaming_split_push_based(
@@ -164,9 +165,12 @@ class _PushReceiver:
             self.reorder_pending[seq] = queue_item
             while self.reorder_next_seq in self.reorder_pending:
                 released = self.reorder_pending.pop(self.reorder_next_seq)
-                if isinstance(released, _BlockDelivery):
-                    self.queued_bytes += released.size_bytes
-                self.queue.put(released)
+                # A lost block only fills its seq. Its replacement arrives later
+                # under a new seq.
+                if not isinstance(released, _LostBlock):
+                    if isinstance(released, _BlockDelivery):
+                        self.queued_bytes += released.size_bytes
+                    self.queue.put(released)
                 self.reorder_next_seq += 1
 
     def on_block_popped(self, epoch_queue: "queue.Queue[_QueueItem]", size: int) -> int:
@@ -287,7 +291,7 @@ class PushBasedDataIterator(DataIterator):
                 # materialize() adds each bundle's size to the prefetched
                 # bytes itself, like it does for the pull split.
                 for resolved in self._iter_blocks(
-                    target_rows=sys.maxsize, track_prefetched_bytes=False
+                    target_rows=UNBOUNDED_WINDOW_ROWS, track_prefetched_bytes=False
                 ):
                     accessor = BlockAccessor.for_block(resolved.block)
                     block_ref = cast("ObjectRef[Block]", ray.put(resolved.block))
@@ -330,15 +334,24 @@ class PushBasedDataIterator(DataIterator):
         # Ray otherwise loads only when a dataset has a checkpoint config.
         from ray.data._internal.iterator.push_split_batch_iterator import (
             _MaterializedBatchIterator,
+            _MaterializedCheckpointingBatchIterator,
         )
 
-        batch_iterator = _MaterializedBatchIterator(
-            self._iter_blocks(),
-            checkpointer=self._checkpointer,
-            stats=self._iter_stats,
-            dataset_tags=dataset_tags,
-            **batch_iterator_kwargs,
-        )
+        if self._checkpointer is not None:
+            batch_iterator = _MaterializedCheckpointingBatchIterator(
+                self._iter_blocks(),
+                checkpointer=self._checkpointer,
+                stats=self._iter_stats,
+                dataset_tags=dataset_tags,
+                **batch_iterator_kwargs,
+            )
+        else:
+            batch_iterator = _MaterializedBatchIterator(
+                self._iter_blocks(),
+                stats=self._iter_stats,
+                dataset_tags=dataset_tags,
+                **batch_iterator_kwargs,
+            )
         return _BatchSource(batch_iterator, self._iter_stats, None, dataset_tags)
 
     def _iter_blocks(

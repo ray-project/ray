@@ -58,6 +58,14 @@ void TaskReceiver::HandleTaskExecutionResult(
     return_id_proto->set_object_id(object_id.Binary());
     return_id_proto->set_is_plasma_object(is_plasma_object);
   }
+  if (result.streaming_generator_completion_error != nullptr) {
+    // Reported out of band so the generator's return object keeps its None completion
+    // value. Whether to act on it is decided by TaskManager::CompletePendingTask, which
+    // ignores it unless the task already has a successful execution, i.e. for a replay.
+    SerializeReturnObject(task_spec.ReturnId(0),
+                          result.streaming_generator_completion_error,
+                          reply->mutable_streaming_generator_completion_error());
+  }
 
   bool objects_valid = result.return_objects.size() == task_spec.NumReturns();
   size_t empty_object_idx = 0;
@@ -160,6 +168,7 @@ void TaskReceiver::BeginActorTaskArgsFetch(const rpc::PushTaskRequest &request) 
   // attempt number.
   // So no two BeginArgsFetch/MarkReady calls ever collide on the same key.
   waiter_.BeginArgsFetch(dependencies,
+                         task_spec.GetDependencyIsMove(),
                          TaskAttempt{task_spec.TaskId(), task_spec.AttemptNumber()});
 }
 
@@ -256,6 +265,7 @@ void TaskReceiver::ExecuteTask(TaskToExecute &task) {
                               &result.return_objects,
                               &result.dynamic_return_objects,
                               &result.streaming_generator_returns,
+                              &result.streaming_generator_completion_error,
                               task.reply()->mutable_borrowed_refs(),
                               &result.is_retryable_error,
                               &result.actor_repr_name,

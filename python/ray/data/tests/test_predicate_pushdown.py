@@ -1,13 +1,18 @@
+import functools
+import operator
 import os
 import re
+import tempfile
 from dataclasses import replace
 from typing import Any, List
 
 import lance
 import pandas as pd
 import pyarrow as pa
+import pyarrow.orc as orc
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 from packaging.version import Version
 from pytest_lazy_fixtures import lf as lazy_fixture
 
@@ -30,7 +35,7 @@ from ray.data._internal.logical.optimizers import LogicalOptimizer
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
-from ray.data._internal.util import rows_same
+from ray.data._internal.util import _resolve_custom_scheme, rows_same
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.datasource.path_util import _unwrap_protocol
 from ray.data.datatype import DataType
@@ -78,6 +83,357 @@ def test_synthesized_path_filters_use_output_values(
     ).take_all()
     expected = [{"id": i, "path": str(file)} for i in [1, 2]] if match_path else []
     assert sorted(rows, key=lambda row: row["id"]) == expected
+
+
+@pytest.mark.parametrize("use_datasource_v2", [True, False], ids=["v2", "v1"])
+@pytest.mark.parametrize(
+    "values,predicate",
+    [
+        ([40.0, float("nan")], col("x") != 40.0),
+        ([40.0, float("nan")], ~(col("x") >= 30.0)),
+        ([40.0, float("nan")], (col("x") >= 30.0) == lit(False)),
+        ([40.0, float("nan")], col("x").is_in([float("nan")])),
+        ([-0.0, 0.0], col("x").is_in([0.0])),
+        ([40.0, float("nan")], col("x").not_in([40.0])),
+        ([40.0, float("nan")], (col("x") != 40.0) & (col("id") >= 0)),
+        ([40.0, float("nan")], col("x") > 30.0),
+        (pa.array([100, 1], pa.int8()), (col("x") + 100) > 120),
+    ],
+    ids=[
+        "ne",
+        "not_ge",
+        "ge_is_false",
+        "is_in_nan",
+        "is_in_zero",
+        "not_in",
+        "ne_and_int",
+        "gt",
+        "int8_add",
+    ],
+)
+def test_pushed_filter_matches_in_memory_filter(
+    ray_start_regular_shared,
+    tmp_path,
+    monkeypatch,
+    use_datasource_v2,
+    values,
+    predicate,
+):
+    """A pushed-down filter returns the rows the same filter keeps in memory."""
+    path = str(tmp_path / "data.parquet")
+    table = pa.table({"id": [0, 1], "x": values})
+    pq.write_table(table, path)
+    monkeypatch.setattr(
+        ray.data.DataContext.get_current(), "use_datasource_v2", use_datasource_v2
+    )
+    pushed = ray.data.read_parquet(path).filter(expr=predicate).take_all()
+    # The written table is the reference, so only the pushed filter reads files.
+    in_memory = ray.data.from_arrow(table).filter(expr=predicate).take_all()
+    assert [row["id"] for row in pushed] == [row["id"] for row in in_memory]
+
+
+_ARITHMETIC = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+    "/": operator.truediv,
+    "//": operator.floordiv,
+    "%": operator.mod,
+}
+
+
+@st.composite
+def _arithmetic_filter_case(draw):
+    """Rows of an int8 column ``x`` and a partition ``p``, and arithmetic filters."""
+    size = draw(st.integers(1, 6))
+    rows = {
+        name: draw(st.lists(st.integers(-100, 100), min_size=size, max_size=size))
+        for name in ("x", "p")
+    }
+    conjuncts = []
+    for _ in range(draw(st.integers(1, 2))):
+        name = draw(st.sampled_from(["x", "p"]))
+        operation = _ARITHMETIC[draw(st.sampled_from(list(_ARITHMETIC)))]
+        # 100 takes ``x`` past int8; 0.5 makes the result a float.
+        number = draw(st.sampled_from([2, -3, 100, 0.5]))
+        compare = draw(st.sampled_from([operator.eq, operator.lt, operator.ge]))
+        # A row's own result, so a wrapped or truncated value flips that row.
+        threshold = operation(draw(st.sampled_from(rows[name])), number)
+        conjuncts.append(compare(operation(col(name), number), threshold))
+    return rows, functools.reduce(operator.and_, conjuncts)
+
+
+@pytest.mark.parametrize(
+    "file_format,use_datasource_v2",
+    [("parquet", False), ("parquet", True), ("orc", True)],
+)
+@settings(
+    max_examples=1,
+    derandomize=True,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(case=_arithmetic_filter_case())
+# A root file stores p=7, which PyArrow's truncating 7 / 2 would drop.
+@example(case=({"x": [1], "p": [7]}, (col("p") / 2) == 3.5))
+# PyArrow alone wraps int8 100 + 100 to -56 and truncates -7 // 2 to -3.
+@example(case=({"x": [100], "p": [0]}, (col("x") + 100) == 200))
+@example(case=({"x": [-7], "p": [0]}, (col("x") // 2) == -4))
+def test_arithmetic_filter_matches_in_memory_filter(
+    ray_start_regular_shared,
+    tmp_path,
+    monkeypatch,
+    file_format,
+    use_datasource_v2,
+    case,
+):
+    """A V2 read takes the whole arithmetic filter and keeps Ray's rows."""
+    rows, predicate = case
+    monkeypatch.setattr(
+        ray.data.DataContext.get_current(), "use_datasource_v2", use_datasource_v2
+    )
+    root = tempfile.mkdtemp(dir=tmp_path)
+    write = pq.write_table if file_format == "parquet" else orc.write_table
+    for value in set(rows["p"]):
+        os.makedirs(f"{root}/p={value}")
+        x = [x for x, p in zip(rows["x"], rows["p"]) if p == value]
+        write(pa.table({"x": pa.array(x, pa.int8())}), f"{root}/p={value}/data")
+    has_root_file = file_format == "parquet" and use_datasource_v2
+    if has_root_file:
+        # A root file stores ``p`` itself, so the reader applies the ``p`` filter.
+        root_rows = {"x": pa.array(rows["x"], pa.int8()), "p": rows["p"]}
+        write(pa.table(root_rows), f"{root}/root")
+    read = ray.data.read_parquet if file_format == "parquet" else ray.data.read_orc
+    ds = read(
+        root,
+        partitioning=Partitioning("hive", field_types={"p": int}),
+        file_extensions=None,
+    )
+
+    pushed = ds.filter(expr=predicate)
+    # Every written row, read back with ``p`` as an int64 partition column.
+    copies = 2 if has_root_file else 1
+    written = pa.table(
+        {
+            "x": pa.array(rows["x"] * copies, pa.int8()),
+            "p": pa.array(rows["p"] * copies, pa.int64()),
+        }
+    )
+    in_memory = ray.data.from_arrow(written).filter(expr=predicate)
+    assert sorted((row["x"], row["p"]) for row in pushed.take_all()) == sorted(
+        (row["x"], row["p"]) for row in in_memory.take_all()
+    )
+    keeps_filter = "Filter" in _get_optimized_plan(pushed)
+    assert keeps_filter == (not use_datasource_v2)
+
+
+@pytest.mark.parametrize(
+    "table,predicate,error",
+    [
+        # 5 // 0 raises.
+        (
+            pa.table({"n": [-6, 5], "m": [2, 0]}),
+            (col("n") // col("m")) == -3,
+            "divide by zero",
+        ),
+        # 2**53 + 4 has no exact float64.
+        (
+            pa.table({"n": [2**53 + 4, 2**53 + 5, 7]}),
+            (col("n") // 3) == (2**53 + 4) // 3,
+            None,
+        ),
+        # The pushed read keeps float32, as the in-memory filter does.
+        (
+            pa.table(
+                {
+                    "n": pa.array([-0.3, 0.25], pa.float32()),
+                    "m": pa.array([0.1, 0.1], pa.float32()),
+                }
+            ),
+            (col("n") % col("m")) > 0.05,
+            None,
+        ),
+    ],
+    ids=["zero_divisor", "beyond_float64", "float32_mod"],
+)
+def test_floordiv_mod_filter_matches_in_memory_filter(
+    ray_start_regular_shared, tmp_path, monkeypatch, table, predicate, error
+):
+    """An ORC read takes ``//`` and ``%`` filters and keeps Ray's rows or error."""
+    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
+    path = str(tmp_path / "data.orc")
+    orc.write_table(table, path)
+    pushed = ray.data.read_orc(path).filter(expr=predicate)
+    in_memory = ray.data.from_arrow(table).filter(expr=predicate)
+
+    assert "Filter" not in _get_optimized_plan(pushed)
+    if error:
+        for ds in (pushed, in_memory):
+            with pytest.raises(Exception, match=error):
+                ds.take_all()
+    else:
+        assert sorted(row["n"] for row in pushed.take_all()) == sorted(
+            row["n"] for row in in_memory.take_all()
+        )
+
+
+@settings(
+    max_examples=1,
+    derandomize=True,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    symbol=st.sampled_from(["+", "-", "*"]),
+    narrow=st.integers(-100, 100),
+    wide=st.integers(-100, 100),
+)
+# int8 100 * 100 wraps to 16, but the read widens ``x`` to int64 first.
+@example(symbol="*", narrow=100, wide=100)
+def test_arithmetic_filter_on_files_of_different_widths(
+    ray_start_regular_shared, tmp_path, monkeypatch, symbol, narrow, wide
+):
+    """A file's own integer width doesn't decide a pushed filter."""
+    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
+    root = tempfile.mkdtemp(dir=tmp_path)
+    for name, value, width in (
+        ("narrow", narrow, pa.int8()),
+        ("wide", wide, pa.int64()),
+    ):
+        pq.write_table(pa.table({"x": pa.array([value], width)}), f"{root}/{name}")
+    operation = _ARITHMETIC[symbol]
+    predicate = operation(col("x"), col("x")) == operation(narrow, narrow)
+
+    pushed = ray.data.read_parquet(root, file_extensions=None).filter(expr=predicate)
+    # Both files' values as int64, the width the read gives ``x``.
+    widened = pa.table({"x": pa.array([narrow, wide], pa.int64())})
+    in_memory = ray.data.from_arrow(widened).filter(expr=predicate)
+    assert sorted(row["x"] for row in pushed.take_all()) == sorted(
+        row["x"] for row in in_memory.take_all()
+    )
+
+
+def test_arithmetic_filter_skips_files_without_a_user_schema(
+    ray_start_regular_shared, tmp_path, monkeypatch
+):
+    """Listing gets the inferred read schema, so arithmetic skips files."""
+    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
+    for value in (1, 100):
+        pq.write_table(
+            pa.table({"x": pa.array([value], pa.int8())}),
+            tmp_path / f"{value}.parquet",
+        )
+    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=(col("x") + 100) == 200)
+
+    optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
+    (list_files,) = get_operators_of_type(optimized_plan, ListFiles)
+    listed = list_files.file_indexer.list_files(
+        pa.array(list_files.paths),
+        filesystem=list_files.filesystem,
+        predicate=list_files.predicate,
+    )
+
+    assert sum(len(manifest) for manifest in listed) == 1
+    assert ds.take_all() == [{"x": 100}]
+
+
+_COMPARISONS = {
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "==": operator.eq,
+    "!=": operator.ne,
+}
+# NaN and signed zeros are what Parquet min/max statistics hide.
+_FLOAT_VALUES = [float("nan"), 0.0, -0.0, 1.0, -1.0, 2.0, 0.5, float("inf"), None]
+
+
+@st.composite
+def _float_arithmetic_filter_case(draw):
+    """Rows of floats ``f``, ``g`` and an int ``i``, a filter, and whether it is pushed."""
+    size = draw(st.integers(1, 4))
+    floats = st.lists(st.sampled_from(_FLOAT_VALUES), min_size=size, max_size=size)
+    ints = st.lists(st.sampled_from([0, 1, -2, None]), min_size=size, max_size=size)
+    rows = {"f": draw(floats), "g": draw(floats), "i": draw(ints)}
+    symbol = draw(st.sampled_from(list(_ARITHMETIC)))
+    other = draw(st.sampled_from(["f", "g", "i", 0.0, 1, 2.0, -1.5]))
+    operands = [
+        col(draw(st.sampled_from(["f", "g"]))),
+        col(other) if isinstance(other, str) else lit(other),
+    ]
+    float_column_first = draw(st.booleans())
+    if not float_column_first:
+        operands.reverse()
+    # A float divisor tells -0.0 from 0.0, which the statistics don't.
+    float_divisor = symbol in ("/", "//", "%") and (
+        not float_column_first or other in ("f", "g")
+    )
+    comparison = draw(st.sampled_from(list(_COMPARISONS)))
+    threshold = draw(st.sampled_from([0.0, 1.0, 3, col("g")]))
+    predicate = _COMPARISONS[comparison](_ARITHMETIC[symbol](*operands), threshold)
+    return rows, predicate, not float_divisor and comparison != "!="
+
+
+@settings(
+    max_examples=1,
+    derandomize=True,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(case=_float_arithmetic_filter_case(), row_group_size=st.integers(1, 3))
+# The statistics of [2.0, NaN] say 2.0 only, and 2.0 + 1 != 3 would skip the NaN row.
+@example(
+    case=(
+        {"f": [2.0, float("nan")], "g": [1.0, 1.0], "i": [1, 1]},
+        (col("f") + 1) != 3,
+        False,
+    ),
+    row_group_size=2,
+)
+# The statistics of [0.0, -0.0] say -0.0 only, and 1 / -0.0 is -inf.
+@example(
+    case=(
+        {"f": [0.0, -0.0], "g": [1.0, 1.0], "i": [1, 1]},
+        (lit(1) / col("f")) > 0,
+        False,
+    ),
+    row_group_size=2,
+)
+@example(
+    case=({"f": [0.0], "g": [1.0], "i": [1]}, col("f").power(-1) > 0, False),
+    row_group_size=1,
+)
+@example(
+    case=(
+        {"f": [2.0, float("nan")], "g": [1.0, 1.0], "i": [1, 1]},
+        (col("f") + 1) == 3,
+        True,
+    ),
+    row_group_size=2,
+)
+def test_float_arithmetic_filter_matches_in_memory_filter(
+    ray_start_regular_shared, tmp_path, monkeypatch, case, row_group_size
+):
+    """Float arithmetic is pushed only where skipping row groups keeps Ray's rows."""
+    rows, predicate, is_pushed = case
+    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
+    root = tempfile.mkdtemp(dir=tmp_path)
+    table = pa.table(
+        {
+            "f": pa.array(rows["f"], pa.float64()),
+            "g": pa.array(rows["g"], pa.float32()),
+            "i": pa.array(rows["i"], pa.int32()),
+            "row": list(range(len(rows["f"]))),
+        }
+    )
+    pq.write_table(table, f"{root}/data", row_group_size=row_group_size)
+    pushed = ray.data.read_parquet(root, file_extensions=None).filter(expr=predicate)
+    in_memory = ray.data.from_arrow(table).filter(expr=predicate)
+    assert sorted(row["row"] for row in pushed.take_all()) == sorted(
+        row["row"] for row in in_memory.take_all()
+    )
+    assert ("Filter" in _get_optimized_plan(pushed)) == (not is_pushed)
 
 
 def test_synthesized_path_residual_preserves_read_constraints(
@@ -162,157 +518,128 @@ def _check_plan_with_flexible_read(
     assert ds.take_all() == expected_result
 
 
+@pytest.fixture(scope="module")
+def iris() -> pa.Table:
+    """The rows of iris.parquet, which iris.csv also holds, read without Ray.
+
+    Expected results come from this copy, so each check reads the file once.
+    """
+    return pq.read_table(_resolve_custom_scheme("example://iris.parquet"))
+
+
 @pytest.fixture
 def parquet_ds(ray_start_regular_shared):
     """Fixture to load the Parquet dataset for testing."""
-    ds = ray.data.read_parquet("example://iris.parquet")
-    assert ds.count() == 150
-    return ds
+    return ray.data.read_parquet("example://iris.parquet")
 
 
 @pytest.fixture
 def csv_ds(ray_start_regular_shared):
     """Fixture to load the CSV dataset for testing."""
-    ds = ray.data.read_csv("example://iris.csv")
-    assert ds.count() == 150
-    return ds
+    return ray.data.read_csv("example://iris.csv")
 
 
-def test_filter_with_udfs(parquet_ds):
-    """Test filtering with UDFs where predicate pushdown does not occur."""
-    filtered_udf_ds = parquet_ds.filter(lambda r: r["sepal.length"] > 5.0)
-    filtered_udf_data = filtered_udf_ds.take_all()
-    assert filtered_udf_ds.count() == 118
-    assert all(record["sepal.length"] > 5.0 for record in filtered_udf_data)
+@pytest.mark.parametrize(
+    "ds", [lazy_fixture("parquet_ds"), lazy_fixture("csv_ds")], ids=["parquet", "csv"]
+)
+def test_iris_files_read_as_in_memory_copy(ds, iris):
+    """Both iris files read back as the 150 rows the expected results come from."""
+    assert len(iris) == 150
+    assert ds.take_all() == iris.to_pylist()
+
+
+@udf(return_dtype=DataType.bool())
+def gt5(value: pa.Array) -> pa.Array:
+    return pa.compute.greater(value, 5.0)
+
+
+_UDF_RESIDUAL = "Filter[Filter(gt5(col('sepal.length')))]"
+_OR_WITH_UDF = (col("sepal.width") > 3.0) | gt5(col("sepal.length"))
+_OR_RESIDUAL = "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]"
+
+
+@pytest.mark.parametrize(
+    "build,plan_suffix,keep",
+    [
+        pytest.param(
+            lambda ds: ds.filter(lambda r: r["sepal.length"] > 5.0),
+            "Filter[Filter(<lambda>)]",
+            lambda r: r["sepal.length"] > 5.0,
+            id="lambda_not_pushed",
+        ),
+        pytest.param(
+            lambda ds: ds.filter(expr="sepal.length > 5.0"),
+            "",
+            lambda r: r["sepal.length"] > 5.0,
+            id="string_expression_pushed",
+        ),
+        pytest.param(
+            lambda ds: ds.filter(expr=col("sepal.length") > 1.0)
+            .filter(expr=col("sepal.length") > 2.0)
+            .filter(expr=col("sepal.length") > 3.0)
+            .filter(expr=col("sepal.length") > 3.0)
+            .filter(expr=col("sepal.length") > 5.0),
+            "",
+            lambda r: r["sepal.length"] > 5.0,
+            id="chained_expressions_pushed",
+        ),
+        pytest.param(
+            lambda ds: ds.filter(expr=gt5(col("sepal.length"))),
+            _UDF_RESIDUAL,
+            lambda r: r["sepal.length"] > 5.0,
+            id="udf_expression_not_pushed",
+        ),
+        # The ``sepal.width > 3.0`` conjunct pushes into the Read either way.
+        pytest.param(
+            lambda ds: ds.filter(expr=gt5(col("sepal.length"))).filter(
+                expr=col("sepal.width") > lit(3.0)
+            ),
+            _UDF_RESIDUAL,
+            lambda r: r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0,
+            id="udf_then_expression",
+        ),
+        pytest.param(
+            lambda ds: ds.filter(expr=col("sepal.width") > lit(3.0)).filter(
+                expr=gt5(col("sepal.length"))
+            ),
+            _UDF_RESIDUAL,
+            lambda r: r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0,
+            id="expression_then_udf",
+        ),
+        pytest.param(
+            lambda ds: ds.filter(expr=_OR_WITH_UDF),
+            _OR_RESIDUAL,
+            lambda r: r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0,
+            id="or_with_udf_not_pushed",
+        ),
+        # ``sepal.length > 4.0`` pushes into the Read; the OR conjunct stays.
+        pytest.param(
+            lambda ds: ds.filter(expr=_OR_WITH_UDF & (col("sepal.length") > 4.0)),
+            _OR_RESIDUAL,
+            lambda r: (r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0)
+            and r["sepal.length"] > 4.0,
+            id="and_wrapping_or_with_udf_splits",
+        ),
+        pytest.param(
+            lambda ds: ds.filter(expr=~gt5(col("sepal.length"))),
+            "Filter[Filter(~gt5(col('sepal.length')))]",
+            lambda r: r["sepal.length"] <= 5.0,
+            id="negated_udf_not_pushed",
+        ),
+    ],
+)
+def test_udf_and_expression_filter_pushdown(parquet_ds, iris, build, plan_suffix, keep):
+    """Expression filters push into the Read; UDF filters stay above it.
+
+    Expected rows come from the in-memory ``iris`` copy, so each case reads the
+    file once.
+    """
     _check_plan_with_flexible_read(
-        filtered_udf_ds,
-        "Filter[Filter(<lambda>)]",  # UDF filter doesn't push down
-        filtered_udf_data,
+        build(parquet_ds), plan_suffix, [row for row in iris.to_pylist() if keep(row)]
     )
 
 
-def test_filter_with_expressions(parquet_ds):
-    """Test filtering with expressions where predicate pushdown occurs."""
-    filtered_udf_data = parquet_ds.filter(lambda r: r["sepal.length"] > 5.0).take_all()
-    filtered_expr_ds = parquet_ds.filter(expr="sepal.length > 5.0")
-    _check_plan_with_flexible_read(
-        filtered_expr_ds,
-        "",  # Pushed down to read, no additional operators
-        filtered_udf_data,
-    )
-
-
-def test_filter_with_udf_expression_not_pushed_down(parquet_ds):
-    """A UDF based filter expression must not be pushed into the datasource."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
-    expected = parquet_ds.filter(lambda r: r["sepal.length"] > 5.0).take_all()
-    filtered_ds = parquet_ds.filter(expr=gt5(col("sepal.length")))
-
-    # The whole UDF predicate stays as a Filter above the Read
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter(gt5(col('sepal.length')))]",
-        expected,
-    )
-
-
-@pytest.mark.parametrize("udf_first", [True, False])
-def test_filter_mixed_udf_and_expression(parquet_ds, udf_first):
-    """Convertible conjuncts push down while the UDF stays as a Filter."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
-    udf_filter = gt5(col("sepal.length"))
-    expr_filter = col("sepal.width") > lit(3.0)
-
-    if udf_first:
-        filtered_ds = parquet_ds.filter(expr=udf_filter).filter(expr=expr_filter)
-    else:
-        filtered_ds = parquet_ds.filter(expr=expr_filter).filter(expr=udf_filter)
-
-    expected = parquet_ds.filter(
-        lambda r: r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0
-    ).take_all()
-
-    # The convertible ``sepal.width > 3.0`` conjunct is pushed into the Read
-    # and only the UDF conjunct survives as a residual Filter
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter(gt5(col('sepal.length')))]",
-        expected,
-    )
-
-
-def test_or_of_pyarrow_and_udf_not_pushed_down(parquet_ds):
-    """``pyarrow_expr | udf_expr`` must stay as a Filter above the Read."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
-    or_predicate = (col("sepal.width") > 3.0) | gt5(col("sepal.length"))
-    filtered_ds = parquet_ds.filter(expr=or_predicate)
-    expected = parquet_ds.filter(
-        lambda r: r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0
-    ).take_all()
-
-    # The entire OR predicate stays as a single Filter above the Read
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]",
-        expected,
-    )
-
-
-def test_and_wrapping_or_with_udf_splits(parquet_ds):
-    """An AND of a convertible conjunct and a UDF containing OR splits correctly."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
-    or_conjunct = (col("sepal.width") > 3.0) | gt5(col("sepal.length"))
-    predicate = or_conjunct & (col("sepal.length") > 4.0)
-    filtered_ds = parquet_ds.filter(expr=predicate)
-    expected = parquet_ds.filter(
-        lambda r: (r["sepal.width"] > 3.0 or r["sepal.length"] > 5.0)
-        and r["sepal.length"] > 4.0
-    ).take_all()
-
-    # ``sepal.length > 4.0`` is pushed into the Read and only the OR conjunct
-    # survives as a residual Filter
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter((col('sepal.width') > 3.0) | gt5(col('sepal.length')))]",
-        expected,
-    )
-
-
-def test_not_udf_not_pushed_down(parquet_ds):
-    """A negation of a UDF must stay as a Filter."""
-
-    @udf(return_dtype=DataType.bool())
-    def gt5(value: pa.Array) -> pa.Array:
-        return pa.compute.greater(value, 5.0)
-
-    filtered_ds = parquet_ds.filter(expr=~gt5(col("sepal.length")))
-    expected = parquet_ds.filter(lambda r: r["sepal.length"] <= 5.0).take_all()
-
-    # The negated UDF stays as a Filter above the Read
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        "Filter[Filter(~gt5(col('sepal.length')))]",
-        expected,
-    )
-
-
-def test_filter_pushdown_source_and_op(ray_start_regular_shared):
+def test_filter_pushdown_source_and_op(ray_start_regular_shared, iris):
     """Test filtering when expressions are provided both in source and operator."""
     filter_expr = "sepal.width > 3.0"
 
@@ -321,29 +648,15 @@ def test_filter_pushdown_source_and_op(ray_start_regular_shared):
         .filter(expr=col("sepal.length") > lit(5.0))
         .filter(expr=filter_expr)
     )
-    result = ds.take_all()
-    assert all(r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0 for r in result)
+    expected = [
+        r
+        for r in iris.to_pylist()
+        if r["sepal.length"] > 5.0 and r["sepal.width"] > 3.0
+    ]
     _check_plan_with_flexible_read(
         ds,
         "",  # Both filters pushed down to read
-        result,
-    )
-
-
-def test_chained_filter_with_expressions(parquet_ds):
-    """Test chained filtering with expressions where combined pushdown occurs."""
-    filtered_expr_chained_ds = (
-        parquet_ds.filter(expr=col("sepal.length") > 1.0)
-        .filter(expr=col("sepal.length") > 2.0)
-        .filter(expr=col("sepal.length") > 3.0)
-        .filter(expr=col("sepal.length") > 3.0)
-        .filter(expr=col("sepal.length") > 5.0)
-    )
-    filtered_udf_data = parquet_ds.filter(lambda r: r["sepal.length"] > 5.0).take_all()
-    _check_plan_with_flexible_read(
-        filtered_expr_chained_ds,
-        "",  # All filters combined and pushed down to read
-        filtered_udf_data,
+        expected,
     )
 
 
@@ -403,20 +716,21 @@ def test_pushdown_filter_lance(ray_start_regular_shared, fs, data_path):
         ),
     ],
 )
-def test_filter_pushdown_csv(csv_ds, filter_fn, expected_suffix):
+def test_filter_pushdown_csv(csv_ds, iris, filter_fn, expected_suffix):
     """Test filtering on CSV files (CSV doesn't support predicate pushdown)."""
-    filtered_ds = filter_fn(csv_ds)
-    filtered_data = filtered_ds.take_all()
-    assert filtered_ds.count() == 118
-    assert all(record["sepal.length"] > 5.0 for record in filtered_data)
-    _check_plan_with_flexible_read(
-        filtered_ds,
-        expected_suffix,
-        filtered_data,
-    )
+    expected = [r for r in iris.to_pylist() if r["sepal.length"] > 5.0]
+    assert len(expected) == 118
+    _check_plan_with_flexible_read(filter_fn(csv_ds), expected_suffix, expected)
 
 
-def test_filter_mixed(csv_ds):
+def _sepal_length_between_4_and_5(iris: pa.Table) -> List[Any]:
+    """The 22 iris rows the ``test_filter_mixed*`` filters keep."""
+    rows = [r for r in iris.to_pylist() if 4.0 < r["sepal.length"] < 5.0]
+    assert len(rows) == 22
+    return rows
+
+
+def test_filter_mixed(csv_ds, iris):
     """Test that mixed function and expressions work (CSV doesn't support predicate pushdown)."""
     csv_ds = csv_ds.filter(lambda r: r["sepal.length"] < 5.0)
     csv_ds = csv_ds.filter(expr="sepal.length > 3.0")
@@ -424,52 +738,40 @@ def test_filter_mixed(csv_ds):
     csv_ds = csv_ds.map(lambda x: x)
     csv_ds = csv_ds.filter(expr="sepal.length > 2.0")
     csv_ds = csv_ds.filter(expr="sepal.length > 1.0")
-    filtered_expr_data = csv_ds.take_all()
-    assert csv_ds.count() == 22
-    assert all(record["sepal.length"] < 5.0 for record in filtered_expr_data)
-    assert all(record["sepal.length"] > 4.0 for record in filtered_expr_data)
     # After optimization: expression filters before map get fused, expression filters after map get fused
     # CSV doesn't support predicate pushdown, so filters stay after Read
     _check_plan_with_flexible_read(
         csv_ds,
         "Filter[Filter(<lambda>)] -> Filter[Filter((col('sepal.length') > 4.0) & (col('sepal.length') > 3.0))] -> "
         "MapRows[Map(<lambda>)] -> Filter[Filter((col('sepal.length') > 1.0) & (col('sepal.length') > 2.0))]",
-        filtered_expr_data,
+        _sepal_length_between_4_and_5(iris),
     )
 
 
-def test_filter_mixed_expression_first_parquet(ray_start_regular_shared):
+def test_filter_mixed_expression_first_parquet(ray_start_regular_shared, iris):
     """Test that mixed functional and expressions work with Parquet (supports predicate pushdown)."""
     ds = ray.data.read_parquet("example://iris.parquet")
     ds = ds.filter(expr="sepal.length > 3.0")
     ds = ds.filter(expr="sepal.length > 4.0")
     ds = ds.filter(lambda r: r["sepal.length"] < 5.0)
-    filtered_expr_data = ds.take_all()
-    assert ds.count() == 22
-    assert all(record["sepal.length"] < 5.0 for record in filtered_expr_data)
-    assert all(record["sepal.length"] > 4.0 for record in filtered_expr_data)
     _check_plan_with_flexible_read(
         ds,
         "Filter[Filter(<lambda>)]",  # Expressions pushed down, UDF remains
-        filtered_expr_data,
+        _sepal_length_between_4_and_5(iris),
     )
 
 
-def test_filter_mixed_expression_first_csv(ray_start_regular_shared):
+def test_filter_mixed_expression_first_csv(ray_start_regular_shared, iris):
     """Test that mixed functional and expressions work with CSV (doesn't support predicate pushdown)."""
     ds = ray.data.read_csv("example://iris.csv")
     ds = ds.filter(expr="sepal.length > 3.0")
     ds = ds.filter(expr="sepal.length > 4.0")
     ds = ds.filter(lambda r: r["sepal.length"] < 5.0)
-    filtered_expr_data = ds.take_all()
-    assert ds.count() == 22
-    assert all(record["sepal.length"] < 5.0 for record in filtered_expr_data)
-    assert all(record["sepal.length"] > 4.0 for record in filtered_expr_data)
     # CSV doesn't support predicate pushdown, so expression filters get fused but not pushed down
     _check_plan_with_flexible_read(
         ds,
         "Filter[Filter((col('sepal.length') > 4.0) & (col('sepal.length') > 3.0))] -> Filter[Filter(<lambda>)]",
-        filtered_expr_data,
+        _sepal_length_between_4_and_5(iris),
     )
 
 
@@ -544,26 +846,27 @@ def test_filter_mixed_expression_not_readfiles(ray_start_regular_shared):
 )
 def test_pushdown_with_rename_and_filter(
     ray_start_regular_shared,
+    iris,
     operations,
     output_rename_map,
     expected_filter_expr,
     test_id,
 ):
     """Test predicate pushdown with various combinations of rename and filter operations."""
-    path = "example://iris.parquet"
-    ds = operations(ray.data.read_parquet(path))
-    result = ds.take_all()
+    ds = operations(ray.data.read_parquet("example://iris.parquet"))
+    # The filter on the original names, kept in memory, then renamed. Both sides
+    # come from ``take_all()``, so a null reads the same on each.
+    rename = {old: new for new, old in output_rename_map.items()}
+    expected = [
+        {rename.get(name, name): value for name, value in row.items()}
+        for row in ray.data.from_arrow(iris)
+        .filter(expr=expected_filter_expr)
+        .take_all()
+    ]
 
     # Filters are pushed into the scan; renames stay as a ``Project`` of
     # ``AliasExpr``s above the pruned scan.
-    _check_plan_with_flexible_read(ds, "Project[Project]", result)
-
-    ds1 = ray.data.read_parquet(path).filter(expr=expected_filter_expr)
-    # Convert to pandas to ensure both datasets are fully executed
-    df = ds.to_pandas().rename(columns=output_rename_map)
-    df1 = ds1.to_pandas()
-    assert len(df) == len(df1), f"Expected {len(df)} rows, got {len(df1)} rows"
-    pd.testing.assert_frame_equal(df, df1)
+    _check_plan_with_flexible_read(ds, "Project[Project]", expected)
 
 
 def _get_optimized_plan(ds: Dataset) -> str:
@@ -750,15 +1053,17 @@ class TestPassthroughWithSubstitutionBehavior:
     def parquet_ds(self, ray_start_regular_shared):
         return ray.data.read_parquet("example://iris.parquet")
 
-    def test_simple_rename_with_filter(self, parquet_ds):
+    def test_simple_rename_with_filter(self, parquet_ds, iris):
         """Filter after rename should rebind columns and push down."""
         ds = parquet_ds.rename_columns({"sepal.length": "len"}).filter(
             expr=col("len") > 5.0
         )
 
         # Verify correctness against expected result
-        expected = parquet_ds.filter(expr=col("sepal.length") > 5.0).rename_columns(
-            {"sepal.length": "len"}
+        expected = (
+            ray.data.from_arrow(iris)
+            .filter(expr=col("sepal.length") > 5.0)
+            .rename_columns({"sepal.length": "len"})
         )
         assert rows_same(ds.to_pandas(), expected.to_pandas())
 
@@ -768,7 +1073,7 @@ class TestPassthroughWithSubstitutionBehavior:
             optimized_plan, Filter
         ), "Filter should be pushed into Read, no Filter operators should remain"
 
-    def test_chained_renames_with_filter(self, parquet_ds):
+    def test_chained_renames_with_filter(self, parquet_ds, iris):
         """Multiple renames should track through filter pushdown."""
         ds = (
             parquet_ds.rename_columns({"sepal.length": "a"})
@@ -778,7 +1083,8 @@ class TestPassthroughWithSubstitutionBehavior:
 
         # Verify correctness against expected result
         expected = (
-            parquet_ds.filter(expr=col("sepal.length") > 5.0)
+            ray.data.from_arrow(iris)
+            .filter(expr=col("sepal.length") > 5.0)
             .rename_columns({"sepal.length": "a"})
             .rename_columns({"a": "b"})
         )
@@ -790,7 +1096,7 @@ class TestPassthroughWithSubstitutionBehavior:
             optimized_plan, Filter
         ), "Filter should be pushed into Read after rebinding through renames"
 
-    def test_multiple_filters_with_renames(self, parquet_ds):
+    def test_multiple_filters_with_renames(self, parquet_ds, iris):
         """Multiple filters with renames should all rebind and push."""
         ds = (
             parquet_ds.rename_columns({"sepal.length": "a"})
@@ -801,9 +1107,8 @@ class TestPassthroughWithSubstitutionBehavior:
 
         # Verify correctness against expected result
         expected = (
-            parquet_ds.filter(
-                expr=(col("sepal.length") > 2.0) & (col("sepal.length") < 5.0)
-            )
+            ray.data.from_arrow(iris)
+            .filter(expr=(col("sepal.length") > 2.0) & (col("sepal.length") < 5.0))
             .rename_columns({"sepal.length": "a"})
             .rename_columns({"a": "b"})
         )
@@ -1103,11 +1408,11 @@ class TestPyArrowComputeUDFPushdown:
         ],
     )
     def test_string_udf_pushdown_into_parquet(
-        self, parquet_ds, build_filter, equivalent_fn
+        self, parquet_ds, iris, build_filter, equivalent_fn
     ):
         """String UDF predicates should be pushed into the Parquet reader."""
         ds = parquet_ds.filter(expr=build_filter())
-        expected = parquet_ds.filter(fn=equivalent_fn)
+        expected = ray.data.from_arrow(iris).filter(fn=equivalent_fn)
         assert rows_same(ds.to_pandas(), expected.to_pandas())
 
         optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
@@ -1115,12 +1420,12 @@ class TestPyArrowComputeUDFPushdown:
             optimized_plan, Filter
         ), "PyArrow-compute UDF filter should be pushed into Read"
 
-    def test_udf_combined_with_comparison_pushdown(self, parquet_ds):
+    def test_udf_combined_with_comparison_pushdown(self, parquet_ds, iris):
         """UDF predicate combined with comparison should both push down."""
         ds = parquet_ds.filter(
             expr=col("variety").str.starts_with("Vir") & (col("sepal.length") > 6.0)
         )
-        expected = parquet_ds.filter(
+        expected = ray.data.from_arrow(iris).filter(
             fn=lambda r: r["variety"].startswith("Vir") and r["sepal.length"] > 6.0
         )
         assert rows_same(ds.to_pandas(), expected.to_pandas())
@@ -1130,12 +1435,12 @@ class TestPyArrowComputeUDFPushdown:
             optimized_plan, Filter
         ), "Combined UDF + comparison filter should be pushed into Read"
 
-    def test_chained_udf_filters_fuse_and_push(self, parquet_ds):
+    def test_chained_udf_filters_fuse_and_push(self, parquet_ds, iris):
         """Multiple UDF filters should fuse and push into Read."""
         ds = parquet_ds.filter(expr=col("variety").str.contains("set")).filter(
             expr=col("sepal.length") > 5.0
         )
-        expected = parquet_ds.filter(
+        expected = ray.data.from_arrow(iris).filter(
             fn=lambda r: "set" in r["variety"] and r["sepal.length"] > 5.0
         )
         assert rows_same(ds.to_pandas(), expected.to_pandas())
@@ -1193,7 +1498,7 @@ class TestPyArrowComputeUDFPushdown:
         pq.write_table(table, path)
 
         ds = ray.data.read_parquet(path).filter(expr=build_filter())
-        expected = ray.data.read_parquet(path).filter(fn=equivalent_fn)
+        expected = ray.data.from_arrow(table).filter(fn=equivalent_fn)
         assert rows_same(ds.to_pandas(), expected.to_pandas())
 
         optimized_plan = LogicalOptimizer().optimize(ds._logical_plan)
@@ -1222,7 +1527,7 @@ class TestPushIntoBranchesBehavior:
         )
         assert rows_same(ds.to_pandas(), expected.to_pandas())
 
-    def test_multiple_unions_with_filter(self, ray_start_regular_shared):
+    def test_multiple_unions_with_filter(self, ray_start_regular_shared, iris):
         """Filter should push into all branches of multiple unions."""
         ds1 = ray.data.read_parquet("example://iris.parquet")
         ds2 = ray.data.read_parquet("example://iris.parquet")
@@ -1230,13 +1535,13 @@ class TestPushIntoBranchesBehavior:
         ds = ds1.union(ds2).union(ds3).filter(expr=col("sepal.length") > 5.0)
 
         # Verify correctness: should have 3x the filtered results
-        single_filtered = ray.data.read_parquet("example://iris.parquet").filter(
+        single_filtered = ray.data.from_arrow(iris).filter(
             expr=col("sepal.length") > 5.0
         )
         expected = single_filtered.union(single_filtered).union(single_filtered)
         assert rows_same(ds.to_pandas(), expected.to_pandas())
 
-    def test_branch_filters_plus_union_filter(self, ray_start_regular_shared):
+    def test_branch_filters_plus_union_filter(self, ray_start_regular_shared, iris):
         """Individual branch filters plus union filter should all push."""
         parquet_ds = ray.data.read_parquet("example://iris.parquet")
         ds1 = parquet_ds.filter(expr=col("sepal.width") > 2.0)
@@ -1244,7 +1549,7 @@ class TestPushIntoBranchesBehavior:
         ds = ds1.union(ds2).filter(expr=col("sepal.length") < 5.0)
 
         # Verify correctness: both filters applied
-        expected_single = parquet_ds.filter(
+        expected_single = ray.data.from_arrow(iris).filter(
             expr=(col("sepal.width") > 2.0) & (col("sepal.length") < 5.0)
         )
         expected = expected_single.union(expected_single)
