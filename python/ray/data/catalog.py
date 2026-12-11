@@ -544,6 +544,11 @@ class GravitinoCatalog(Catalog):
     including the default ``noop`` authentication manager. Install it with
     ``pip install -U "pyiceberg>=0.10.0"``.
 
+    For Delta reads, install the client on the driver with
+    ``pip install "apache-gravitino==2.0.0"`` and install ``deltalake`` for the
+    reader. The adapter uses the error types from the validated client version
+    2.0.0. See :func:`ray.data.read_delta` for supported table features.
+
     Args:
         uri: Gravitino main API base URI, for example
             ``"http://gravitino:8090"``. Iceberg does not contact this endpoint.
@@ -568,6 +573,8 @@ class GravitinoCatalog(Catalog):
             environment variables to supply authentication settings.
         main_api_headers: Optional HTTP headers for the Gravitino main API, such
             as an ``Authorization`` header. Used only for Delta resolution.
+            Use the final HTTPS URL of a trusted endpoint when sending these
+            headers. The client can forward them when following redirects.
 
     Example:
         >>> import ray
@@ -578,6 +585,15 @@ class GravitinoCatalog(Catalog):
         ... )
         >>> ds = ray.data.read_iceberg(  # doctest: +SKIP
         ...     table_identifier="iceberg_catalog.sales.orders", catalog=catalog
+        ... )
+
+        Read a registered external Delta table by name.
+
+        >>> delta_catalog = ray.data.GravitinoCatalog(  # doctest: +SKIP
+        ...     uri="https://gravitino.example.com", metalake="lakehouse"
+        ... )
+        >>> ds = ray.data.read_delta(  # doctest: +SKIP
+        ...     "delta_catalog.sales.orders", catalog=delta_catalog
         ... )
 
     Note:
@@ -597,7 +613,8 @@ class GravitinoCatalog(Catalog):
         authorization.
         The default representation hides authentication properties, but this
         object is not a credential-free serialization boundary. Ray execution
-        state may carry the configuration needed by PyIceberg tasks.
+        state may carry the configuration needed by PyIceberg tasks. Serialized
+        catalog objects can also contain ``main_api_headers``.
     """
 
     _: KW_ONLY

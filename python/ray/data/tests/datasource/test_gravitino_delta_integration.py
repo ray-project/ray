@@ -3,8 +3,9 @@
 Set RAY_GRAVITINO_DELTA_TEST_{URI,METALAKE,TABLE,STORAGE_OPTIONS,ENDPOINT,
 TABLE_ROOT,ACCESS,SECRET,LIMITED_ACCESS,LIMITED_SECRET}. The table has one row
 for each id 0–3 in separate files. Use Simple auth with adminUser and a
-read_denied user without table access. The limited S3 identity can read the
-Delta log but cannot access the Parquet files.
+read_denied user without table access. STORAGE_OPTIONS gives the driver access
+to the Delta log. The limited S3 identity is used by the worker filesystem and
+is denied access to Parquet files.
 """
 
 import base64

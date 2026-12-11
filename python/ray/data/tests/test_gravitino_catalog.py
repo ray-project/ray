@@ -460,12 +460,35 @@ def test_actual_pyiceberg_auth_configuration(
 
 
 @pytest.fixture
-def delta_client(monkeypatch):
+def delta_sdk(monkeypatch):
     client = mock.Mock()
     sdk = SimpleNamespace(GravitinoClient=client, NameIdentifier=mock.Mock())
+    errors = SimpleNamespace(
+        **{
+            name: type(name, (Exception,), {})
+            for name in (
+                "UnauthorizedException",
+                "ForbiddenException",
+                "NotFoundException",
+                "HTTPResponseException",
+                "GravitinoRuntimeException",
+                "RESTException",
+                "UnknownError",
+            )
+        }
+    )
+    modules = {"gravitino": sdk, "gravitino.exceptions.base": errors}
     monkeypatch.setattr("ray.data.catalog.package_version", lambda _: "2.0.0")
-    monkeypatch.setattr("ray.data.catalog.import_module", lambda _: sdk)
-    return client
+    monkeypatch.setattr("ray.data.catalog.import_module", modules.__getitem__)
+    return client, errors
+
+
+def test_delta_rejects_non_generic_catalog(catalog, delta_sdk):
+    delta_client, _ = delta_sdk
+    info = delta_client.return_value.load_catalog.return_value
+    info.provider.return_value = "lakehouse-iceberg"
+    with pytest.raises(ValueError, match="lakehouse-generic"):
+        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
 
 
 @pytest.mark.parametrize(
@@ -492,25 +515,41 @@ def test_delta_requires_supported_sdk(catalog, monkeypatch, version, message):
 @pytest.mark.parametrize(
     "override, message",
     [
-        pytest.param({"format": "iceberg"}, "format", id="wrong-format"),
+        pytest.param(
+            {"format": "iceberg", "external": "true"}, "format", id="wrong-format"
+        ),
         pytest.param({"external": "false"}, "external", id="managed"),
-        pytest.param({"location": " "}, "location", id="empty-location"),
+        pytest.param({}, "external", id="missing-external"),
+        pytest.param(
+            {"external": "true", "location": " "}, "location", id="empty-location"
+        ),
         pytest.param(None, "properties", id="missing-properties"),
     ],
 )
-def test_delta_invalid_metadata(catalog, delta_client, override, message):
+def test_delta_invalid_metadata(catalog, delta_sdk, override, message):
+    delta_client, _ = delta_sdk
     info = delta_client.return_value.load_catalog.return_value
     info.provider.return_value = "lakehouse-generic"
     tables = info.as_table_catalog.return_value
-    valid = {"format": "delta", "external": "true", "location": "s3://b/t"}
+    defaults = {"format": "delta", "location": "s3://b/t"}
     tables.load_table.return_value.properties.return_value = (
-        None if override is None else {**valid, **override}
+        None if override is None else {**defaults, **override}
     )
     with pytest.raises(ValueError, match=message):
         catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
 
 
-def test_delta_header_with_newline_is_rejected(catalog, delta_client):
+def test_delta_maps_untyped_http_denial(catalog, delta_sdk):
+    delta_client, errors = delta_sdk
+    denial = errors.HTTPResponseException("raw error")
+    denial.status_code = 403
+    delta_client.side_effect = denial
+    with pytest.raises(PermissionError, match="Gravitino main API denied access"):
+        catalog.resolve("cat.db.tbl", reader=ReaderFormat.DELTA)
+
+
+def test_delta_header_with_newline_is_rejected(catalog, delta_sdk):
+    delta_client, _ = delta_sdk
     catalog = replace(
         catalog, main_api_headers={"Authorization": "Bearer header-secret\n"}
     )

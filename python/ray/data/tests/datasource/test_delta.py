@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
@@ -56,6 +57,33 @@ def test_delta_read_basic(tmp_path, batch_size, write_mode):
         )
     )
     assert rows_same(ds.to_pandas(), expected)
+
+
+def test_read_delta_with_gravitino(ray_start_regular_shared, tmp_path, monkeypatch):
+    from deltalake import write_deltalake
+
+    path = tmp_path / "delta"
+    write_deltalake(str(path), pa.table({"id": [1, 2]}))
+    client = mock.Mock()
+    catalog_info = client.load_catalog.return_value
+    catalog_info.provider.return_value = "lakehouse-generic"
+    tables = catalog_info.as_table_catalog.return_value
+    tables.load_table.return_value.properties.return_value = {
+        "format": "delta",
+        "external": "true",
+        "location": path.as_uri(),
+    }
+    sdk = SimpleNamespace(
+        GravitinoClient=mock.Mock(return_value=client), NameIdentifier=mock.Mock()
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr("ray.data.catalog.package_version", lambda _: "2.0.0")
+        patch.setattr("ray.data.catalog.import_module", lambda _: sdk)
+        catalog = ray.data.GravitinoCatalog(
+            uri="https://gravitino.example.com", metalake="lakehouse"
+        )
+        ds = ray.data.read_delta("cat.db.tbl", catalog=catalog)
+    assert sorted(row["id"] for row in ds.take_all()) == [1, 2]
 
 
 @pytest.mark.parametrize(
