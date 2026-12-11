@@ -110,7 +110,7 @@ def relieve_output_deadlock(
             # A task-launcher drains its producer: its producer only needs to
             # feed THIS operator enough rows to launch a task, and its active
             # tasks are what relieve its producer's backpressure.
-            curr_has_active_tasks = curr_op.get_actor_info().active > 0
+            curr_has_active_tasks = curr_op.actor_pool.num_active_actors() > 0
             curr_rows_needed = num_rows_required(curr_op)
         else:
             # A pass-through launches no tasks and routes refs unchanged, so it

@@ -409,7 +409,7 @@ DEFAULT_MAX_NUM_BLOCKS_IN_STREAMING_GEN_BUFFER = 2
 DEFAULT_S3_TRY_CREATE_DIR = False
 
 DEFAULT_WAIT_FOR_MIN_ACTORS_S = env_integer(
-    "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", -1
+    "RAY_DATA_DEFAULT_WAIT_FOR_MIN_ACTORS_S", 300
 )
 
 
@@ -899,12 +899,11 @@ class DataContext:
             execution starts.
         s3_try_create_dir: If ``True``, try to create directories on S3 when a write
             call is made with a S3 URI.
-        wait_for_min_actors_s: The default time to wait for minimum requested
-            actors to start before raising a timeout, in seconds. When unset
-            (<= 0) and the actor-only backend is enabled, the wait budget is
-            derived from the number of actors being waited on (see
-            ``wait_for_min_actors_budget_s`` in the experimental actor-pool
-            operator) and the wait also aborts early when actor startup stalls.
+        wait_for_min_actors_s: How long to wait for an actor pool's minimum
+            actors to start before raising a timeout, in seconds. Default is
+            300. Set to 0 or less to never time out. Under the actor-only
+            backend, the wait starts when the operator gets its first input,
+            and a warning is logged every minute while it lasts.
         max_tasks_in_flight_per_actor: Max number of tasks that could be submitted
             for execution to individual actor at the same time. Note that only up to
             `max_concurrency` number of these tasks will be executing concurrently

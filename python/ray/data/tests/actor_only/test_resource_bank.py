@@ -1,6 +1,6 @@
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple, cast
+from typing import Any, Dict, List, Tuple, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -271,6 +271,24 @@ def _make_uncapped_op(*, outputs_per_finished_task: float | None) -> PhysicalOpe
     op._ray_actor_task_remote_args = {}
     op.metrics = MagicMock(average_num_outputs_per_task=outputs_per_finished_task)
     return cast(PhysicalOperator, op)
+
+
+def test_output_consumed_listener_hears_the_producer_at_drain():
+    """A listener learns which actor's output was consumed, when
+    ``drain_consumed_blocks`` applies it: that is when the actor's output
+    budget frees, not when the consumption is queued."""
+    bank = ResourceBank()
+    op = _make_uncapped_op(outputs_per_finished_task=None)
+    bank.maybe_register_actor(op=op, actor_id=ACTOR, node_id=NODE)
+    bank.on_task_submitted(actor_id=ACTOR, task_id=TASK, input_bms=[])
+    heard: List[str] = []
+    bank.add_output_consumed_listener(heard.append)
+    ref = _new_output(bank, op, "out-0", task_id=TASK)
+
+    bank.on_block_consumed(input_ref=cast(ObjectRef[Block], ref))
+    assert heard == []
+    bank.drain_consumed_blocks()
+    assert heard == [ACTOR]
 
 
 def test_uncapped_prebuffer_estimate_excludes_outputs_already_produced():
