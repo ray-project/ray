@@ -58,6 +58,8 @@ def test_empty_get_current_pod_name_returns_none():
         (8, "v6e-16", 2),
         (4, "v7x-8", 1),
         (4, "v7x-16", 2),
+        (8, "v7x-8", 1),
+        (8, "v7x-16", 2),
     ],
 )
 @patch("glob.glob")
@@ -168,6 +170,8 @@ def test_get_current_node_tpu_topology_from_metadata():
         ("", "TPU-V3", None, False),
         ("4x", "TPU-V3", None, True),
         ("2x2x2", "TPU-V7X", "v7x-16", False),
+        ("2x2x2", "tpu7x", "v7x-16", False),
+        ("2x2x2", "tpu7x-16", "v7x-16", False),
     ],
 )
 def test_infer_tpu_pod_type_from_topology(

@@ -9,6 +9,7 @@ import requests
 
 import ray
 from ray._private.accelerators import TPUAcceleratorManager, tpu
+from ray._private.test_utils import mock_accelerator_detection
 
 
 @patch("glob.glob")
@@ -161,19 +162,23 @@ def test_autodetect_num_tpus_vfio_sysfs_error_fails_closed(mock_list, mock_glob,
 
 
 @patch("os.listdir", return_value=["0000:c2:00.0"])
-def test_is_vfio_group_a_tpu_unicode_decode_error_fails_closed(mock_list):
+def test_tpu_vfio_bdf_unicode_decode_error_fails_closed(mock_list):
     open_mock = mock.mock_open()
     open_mock.return_value.__enter__.return_value.read.side_effect = UnicodeDecodeError(
         "ascii", b"\xff", 0, 1, "invalid byte"
     )
     with patch("builtins.open", open_mock):
-        assert tpu._is_vfio_group_a_tpu(96) is False
+        assert tpu._tpu_vfio_bdf(96) is None
 
 
 @pytest.fixture
 def vfio_sysfs(monkeypatch):
     """Mock a tpu7x host with 4 dual-VF chips (8 non-monotonic VFIO groups) + 1 non-TPU group."""
-    for var in (tpu.TPU_VISIBLE_CHIPS_ENV_VAR, tpu.TPU_VISIBLE_DEVICES_ENV_VAR):
+    for var in (
+        tpu.TPU_VISIBLE_CHIPS_ENV_VAR,
+        tpu.TPU_VISIBLE_DEVICES_ENV_VAR,
+        tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR,
+    ):
         monkeypatch.delenv(var, raising=False)
 
     # Real tpu7x PCI BDF layout (non-monotonic IOMMU groups across root buses 00 and c0)
@@ -250,6 +255,16 @@ def vfio_sysfs(monkeypatch):
             id="explicit_per_device_override_for_torchtpu",
         ),
         pytest.param(
+            {
+                tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2",
+                "TPU_VISIBLE_CHIPS": "2",
+                "TPU_VISIBLE_DEVICES": "5",
+            },
+            None,
+            ["/dev/vfio/2"],
+            id="per_device_mode_defaults_from_visible_devices",
+        ),
+        pytest.param(
             {},
             "",
             [],
@@ -275,8 +290,117 @@ def test_get_current_process_tpu_vfio_devices(
     )
 
 
+def test_autodetect_num_tpus_vfio_dual_function(vfio_sysfs, monkeypatch):
+    """VFIO detection groups dual-VF chips and scales by RAY_TPU_RESOURCE_PER_CHIP."""
+    with patch("glob.glob", return_value=[]):
+        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
+
+        monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
+        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 4
+
+        monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
+        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 8
+
+
+@pytest.mark.parametrize("env_val", ["", "invalid"])
+def test_autodetect_num_tpus_no_devices_ignores_invalid_resource_per_chip(
+    monkeypatch, env_val
+):
+    """Non-TPU hosts return 0 without reading RAY_TPU_RESOURCE_PER_CHIP."""
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
+    with (
+        patch("glob.glob", return_value=[]),
+        patch("os.listdir", side_effect=FileNotFoundError("/dev/vfio")),
+    ):
+        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 0
+
+
+def test_set_tpu_visible_ids_whole_host_vfio_cleanup(vfio_sysfs, monkeypatch):
+    """A 4-TPU allocation in default whole-chip mode hits the full-host early return."""
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "0")
+    monkeypatch.setenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, "0")
+    monkeypatch.setenv(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR, "1,1,1")
+    monkeypatch.setenv(tpu.TPU_HOST_BOUNDS_ENV_VAR, "1,1,1")
+    with patch("glob.glob", return_value=[]):
+        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+        TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
+            ["0", "1", "2", "3"]
+        )
+    assert os.environ.get(tpu.TPU_VISIBLE_CHIPS_ENV_VAR) is None
+    assert os.environ.get(tpu.TPU_VISIBLE_DEVICES_ENV_VAR) is None
+    assert os.environ.get(tpu.TPU_CHIPS_PER_HOST_BOUNDS_ENV_VAR) is None
+    assert os.environ.get(tpu.TPU_HOST_BOUNDS_ENV_VAR) is None
+
+
+def test_set_tpu_visible_ids_subhost_vfio_scaling(vfio_sysfs):
+    """Whole-chip sub-host IDs scale to PCI function indices on dual-VF hosts;
+    per-device mode preserves logical device indices unscaled."""
+    with patch("glob.glob", return_value=[]):
+        # Default whole-chip mode (RAY_TPU_RESOURCE_PER_CHIP unset -> scale=2).
+        with patch.dict("os.environ", {}, clear=True):
+            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+            for chip_ids, expected_chips, expected_devices in [
+                (["0"], "0", "0"),
+                (["1"], "1", "2"),
+                (["1", "3"], "1,3", "2,6"),
+            ]:
+                TPUAcceleratorManager.set_current_process_visible_accelerator_ids(
+                    chip_ids
+                )
+                assert os.environ[tpu.TPU_VISIBLE_CHIPS_ENV_VAR] == expected_chips
+                assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == expected_devices
+
+        # Per-device mode (RAY_TPU_RESOURCE_PER_CHIP=2 -> scale=1).
+        with patch.dict(
+            "os.environ", {tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR: "2"}, clear=True
+        ):
+            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+            TPUAcceleratorManager.set_current_process_visible_accelerator_ids(["3"])
+            assert os.environ[tpu.TPU_VISIBLE_CHIPS_ENV_VAR] == "1"
+            assert os.environ[tpu.TPU_VISIBLE_DEVICES_ENV_VAR] == "3"
+
+
+def test_wait_for_tpu_vfio_ready_per_device_mode_ignores_busy_sibling(
+    vfio_sysfs, monkeypatch
+):
+    """Under RAY_TPU_RESOURCE_PER_CHIP=2, wait_for_tpu_vfio_ready probes only
+    TPU_VISIBLE_DEVICES so a live sibling VF on the same chip does not stall it."""
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
+    monkeypatch.setenv(tpu.TPU_VISIBLE_CHIPS_ENV_VAR, "2")
+    monkeypatch.setenv(tpu.TPU_VISIBLE_DEVICES_ENV_VAR, "5")  # /dev/vfio/2 only
+    opened_paths = []
+
+    def fake_os_open(path, flags):
+        opened_paths.append(path)
+        if path != "/dev/vfio/2":
+            raise AssertionError(f"must not probe sibling VFIO group {path}")
+        return 42
+
+    with (
+        patch("os.open", side_effect=fake_os_open),
+        patch("os.close"),
+    ):
+        tpu.wait_for_tpu_vfio_ready(timeout_s=1.0)
+
+    assert opened_paths == ["/dev/vfio/2"]
+
+
 def test_get_current_process_tpu_vfio_devices_missing_vfio():
     """TPU v4 (/dev/accel*) hosts without /dev/vfio return []."""
+    with patch("os.listdir", side_effect=FileNotFoundError("/dev/vfio")):
+        assert tpu.get_current_process_tpu_vfio_devices() == []
+
+
+@pytest.mark.parametrize("env_val", ["", "invalid"])
+def test_get_current_process_tpu_vfio_devices_no_devices_ignores_invalid_resource_per_chip(
+    monkeypatch, env_val
+):
+    """Hosts without TPU VFIO devices return [] without reading RAY_TPU_RESOURCE_PER_CHIP."""
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
     with patch("os.listdir", side_effect=FileNotFoundError("/dev/vfio")):
         assert tpu.get_current_process_tpu_vfio_devices() == []
 
@@ -972,6 +1096,110 @@ def test_get_tpu_resource_per_chip(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "pod_type, expected_workers",
+    [
+        ("tpu7x-8", 1),
+        ("tpu7x-16", 2),
+        ("tpu7x-32", 4),
+    ],
+)
+def test_get_num_workers_in_current_tpu_pod_v7x_vfio(
+    vfio_sysfs, monkeypatch, pod_type, expected_workers
+):
+    """v7x hosts expose 8 VFIO groups for 4 physical chips; worker and chip counts
+    stay consistent across default and RAY_TPU_RESOURCE_PER_CHIP=2 modes.
+    """
+    monkeypatch.setenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, pod_type)
+    with patch("glob.glob", return_value=[]):
+        for env_val, expected_accels in [(None, 4), ("1", 4), ("2", 8)]:
+            if env_val is None:
+                monkeypatch.delenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+            else:
+                monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
+            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+            assert (
+                TPUAcceleratorManager.get_current_node_num_accelerators()
+                == expected_accels
+            )
+            assert (
+                TPUAcceleratorManager.get_num_workers_in_current_tpu_pod()
+                == expected_workers
+            )
+            assert ray.util.tpu.get_num_tpu_chips_on_node() == 4
+
+    # /dev/accel* path also computes the expected worker count after clearing cache.
+    with patch("glob.glob", return_value=[f"/dev/accel{i}" for i in range(8)]):
+        with patch("os.path.isdir", return_value=False):
+            monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
+            TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+            assert (
+                TPUAcceleratorManager.get_num_workers_in_current_tpu_pod()
+                == expected_workers
+            )
+
+
+def test_get_num_workers_in_current_tpu_pod_non_tpu_returns_none(monkeypatch):
+    monkeypatch.delenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, raising=False)
+    with patch.object(tpu, "_get_tpu_metadata", return_value=None):
+        assert TPUAcceleratorManager.get_num_workers_in_current_tpu_pod() is None
+
+
+def test_get_num_workers_in_current_tpu_pod_respects_mock_accelerator_detection(
+    vfio_sysfs, monkeypatch
+):
+    """Cached accelerator count honors mock_accelerator_detection even when VFIO devices exist."""
+    with mock_accelerator_detection(TPUAcceleratorManager, num_accelerators=8):
+        monkeypatch.setenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, "v6e-8")
+        assert TPUAcceleratorManager.get_num_workers_in_current_tpu_pod() == 1
+
+    with mock_accelerator_detection(TPUAcceleratorManager, num_accelerators=0):
+        monkeypatch.setenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, "tpu7x-16")
+        assert TPUAcceleratorManager.get_num_workers_in_current_tpu_pod() is None
+
+
+@pytest.mark.parametrize(
+    "pod_type, expected_workers",
+    [
+        ("v7x-8", 1),
+        ("v7x-16", 2),
+    ],
+)
+def test_get_num_workers_in_current_tpu_pod_subhost_vfio(
+    monkeypatch, pod_type, expected_workers
+):
+    """A 1-chip sub-host VFIO container still computes worker counts using 4-chip hosts."""
+    monkeypatch.delenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    monkeypatch.setenv(tpu.GKE_TPU_ACCELERATOR_TYPE_ENV_VAR, pod_type)
+    listdir_map = {
+        "/dev/vfio": ["vfio", "4", "5"],
+        "/sys/kernel/iommu_groups/4/devices": ["0000:00:03.0"],
+        "/sys/kernel/iommu_groups/5/devices": ["0000:00:03.1"],
+    }
+    with (
+        patch("glob.glob", return_value=[]),
+        patch("os.listdir", side_effect=lambda p: listdir_map[p]),
+        patch("builtins.open", mock.mock_open(read_data="0x1ae0\n")),
+    ):
+        TPUAcceleratorManager.get_current_node_num_accelerators.cache_clear()
+        assert TPUAcceleratorManager.get_current_node_num_accelerators() == 1
+        assert ray.util.tpu.get_num_tpu_chips_on_node() == 1
+        assert (
+            TPUAcceleratorManager.get_num_workers_in_current_tpu_pod()
+            == expected_workers
+        )
+
+
+@pytest.mark.parametrize("env_val", ["", "invalid"])
+def test_get_num_tpu_chips_on_node_zero_ignores_invalid_resource_per_chip(
+    monkeypatch, env_val
+):
+    """Zero-TPU hosts return 0 from get_num_tpu_chips_on_node without reading RAY_TPU_RESOURCE_PER_CHIP."""
+    monkeypatch.setenv(tpu.RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, env_val)
+    with mock_accelerator_detection(TPUAcceleratorManager, num_accelerators=0):
+        assert ray.util.tpu.get_num_tpu_chips_on_node() == 0
+
+
+@pytest.mark.parametrize(
     "accelerator_type, expected",
     [
         ("TPU-V6E", "v6e"),
@@ -1045,6 +1273,8 @@ def test_get_total_chips_from_accelerator_type():
     assert (
         tpu.get_total_chips_from_accelerator_type("v7x-16") == 8
     )  # v7x has 2 cores per chip
+    assert tpu.get_total_chips_from_accelerator_type("tpu7x-16") == 8
+    assert tpu.get_tpu_cores_per_chip("tpu7x-16") == 2
     assert (
         tpu.get_total_chips_from_accelerator_type("v4-8") == 4
     )  # v4 has 2 cores per chip
@@ -1078,6 +1308,8 @@ def test_get_num_tpu_visible_chips_per_host():
     # Other TPU generations default to 4
     assert tpu.get_num_tpu_visible_chips_per_host("v4-8") == 4
     assert tpu.get_num_tpu_visible_chips_per_host("v5p-8") == 4
+    assert tpu.get_num_tpu_visible_chips_per_host("v7x-16") == 4
+    assert tpu.get_num_tpu_visible_chips_per_host("tpu7x-16") == 4
 
 
 @pytest.mark.parametrize(
