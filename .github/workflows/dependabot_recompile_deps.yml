@@ -38,7 +38,7 @@ jobs:
         # bazel-provisioned uv does the lock compilation; this one is only for
         # raydepsets pre-hooks (placeholder wheel build) that call uv from PATH.
         run: |
-          curl -LsSf https://astral.sh/uv/0.9.26/install.sh | sh
+          curl -LsSf https://astral.sh/uv/0.13.4/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install bazelisk
@@ -55,8 +55,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Recompile requirements_compiled.txt
-        # Mirrors the "pip-compile dependencies" Buildkite job
+      - name: Recompile requirements_compiled*.txt
+        # Mirrors the "compile requirements_compiled" Buildkite job
         # (.buildkite/dependencies.rayci.yml), which runs on a py3.11 image.
         run: |
           python -m venv /tmp/pip-compile-venv
