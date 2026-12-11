@@ -7,6 +7,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from typing import List, Literal, Optional, Union
 from unittest.mock import MagicMock, patch
 
@@ -1789,7 +1790,9 @@ _stub_streaming_gens: List[ray.ObjectRefGenerator] = []
 
 
 def create_stub_streaming_gen(
-    block_nbytes: List[int], raise_exception: Optional[Exception] = None
+    block_nbytes: List[int],
+    raise_exception: Optional[Exception] = None,
+    fail_before_metadata_at: Optional[int] = None,
 ) -> ray.ObjectRefGenerator:
     """Creating a streaming generator for testing.
 
@@ -1802,6 +1805,7 @@ def create_stub_streaming_gen(
         block_nbytes: A list of the sizes of blocks yielded by the returned streaming
             generator.
         raise_exception: An exception that the streaming generator immediately raises.
+        fail_before_metadata_at: If set, fail between the two yields for this block index.
 
     Returns:
         A streaming generator that you can pass to ``DataOpTask``.
@@ -1816,12 +1820,14 @@ def create_stub_streaming_gen(
 
         task_start_s = _time.perf_counter()
 
-        for nbytes in block_nbytes:
+        for index, nbytes in enumerate(block_nbytes):
             # Create a block with a single row of the specified size.
             builder = DelegatingBlockBuilder()
             builder.add_batch({"data": np.zeros((1, nbytes), dtype=np.uint8)})
             block = builder.build()
             yield block
+            if index == fail_before_metadata_at:
+                raise ValueError("failed before yielding metadata")
 
             block_accessor = BlockAccessor.for_block(block)
             block_metadata = block_accessor.get_metadata(
@@ -1883,6 +1889,58 @@ def ensure_block_metadata_stored_in_plasma(monkeypatch):
 
 
 class TestDataOpTask:
+    @pytest.mark.parametrize(
+        "make_fetcher",
+        [
+            pytest.param(InlineMetadataFetcher, id="inline"),
+            pytest.param(ThreadedMetadataFetcher, id="threaded"),
+            pytest.param(
+                partial(ThreadedMetadataFetcher, get_object_locations=lambda refs: {}),
+                id="threaded-size-fallback",
+            ),
+        ],
+    )
+    def test_metadata_task_error_follows_valid_output(
+        self, ray_start_regular_shared, make_fetcher
+    ):
+        gen = create_stub_streaming_gen([100, 200], fail_before_metadata_at=1)
+        events = []
+        task = DataOpTask(
+            0,
+            gen,
+            BlockRefCounter(),
+            "test_op",
+            output_ready_callback=lambda bundle: events.append(bundle.size_bytes()),
+            task_done_callback=lambda error, *_: events.append(error),
+        )
+        fetcher = make_fetcher()
+        failures = []
+
+        def poll():
+            try:
+                task.on_data_ready(
+                    max_to_read=TaskPullRequest.inf(), metadata_fetcher=fetcher
+                )
+            except ValueError as error:
+                failures.append((task, error))
+            fetcher.submit("op", [task])
+            failures.extend(emit_and_fire_done_callbacks(fetcher))
+            return bool(failures)
+
+        fetcher.start()
+        try:
+            wait_for_condition(poll, timeout=20, raise_exceptions=True)
+            [(failed_task, error)] = failures
+            assert failed_task is task
+            assert isinstance(error, ValueError)
+            assert "failed before yielding metadata" in str(error)
+            assert events == [108, error]
+            assert task.has_finished
+            poll()
+            assert failures == [(task, error)]
+        finally:
+            fetcher.stop()
+
     def test_on_data_ready_single_output(self, ray_start_regular_shared):
         streaming_gen = create_stub_streaming_gen(block_nbytes=[128 * MiB])
 

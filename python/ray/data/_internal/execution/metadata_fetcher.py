@@ -27,7 +27,6 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import ray
-import ray.exceptions
 from ray._common.utils import env_bool
 from ray.data._internal.execution.interfaces.physical_operator import (
     METADATA_GET_TIMEOUT_S,
@@ -36,7 +35,7 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     DeferredEmit,
 )
 from ray.data.block import BlockMetadataWithSchema
-from ray.exceptions import GetTimeoutError
+from ray.exceptions import GetTimeoutError, RayTaskError
 from ray.experimental.locations import get_local_object_locations
 from ray.util.debug import log_once
 
@@ -67,13 +66,9 @@ class MetadataFetcher(ABC):
         refs are read off the task (``task.pending_block_ref`` /
         ``task.pending_meta_ref``).
 
-        Returns the output-budget bytes for this pair (0 if the size is
-        unknown), or ``None`` to mean "the metadata isn't available yet — stop
-        and retry next iteration" (the caller breaks, leaving the refs set).
-
-        ``None`` must be returned ONLY when the pair was NOT consumed: the
-        caller will hand the same pair back on the next call, so returning
-        ``None`` after emitting/deferring it would emit the block twice.
+        Returns the output-budget bytes for an emitted or deferred pair
+        (0 if the size is unknown). Return ``None`` to stop pulling when the
+        pair is still pending or the task has drained with a producer error.
         """
 
     def in_data_ready_done(self, task: DataOpTask) -> None:
@@ -113,7 +108,11 @@ class InlineMetadataFetcher(MetadataFetcher):
             # so a 0 timeout could cancel an in-flight download. Use a small
             # non-zero value to avoid that.
             meta_bytes: bytes = ray.get(meta_ref, timeout=METADATA_GET_TIMEOUT_S)
-        except ray.exceptions.GetTimeoutError:
+        except RayTaskError as error:
+            if task.drain_on_metadata_task_error(meta_ref, error):
+                return None
+            raise
+        except GetTimeoutError:
             # We have refs to the block and its metadata, but the metadata
             # object isn't available. This can happen if the node dies. Leave
             # the pair pending and retry next iteration.
@@ -295,16 +294,19 @@ class ThreadedMetadataFetcher(MetadataFetcher):
                     task.operator_name,
                 )
             try:
-                meta_with_schema: BlockMetadataWithSchema = pickle.loads(
-                    self._get_objects(meta_ref, timeout=METADATA_WAIT_TIMEOUT_S)
+                meta_bytes = self._get_objects(
+                    meta_ref, timeout=METADATA_WAIT_TIMEOUT_S
                 )
-            except ray.exceptions.GetTimeoutError:
+            except RayTaskError as error:
+                if task.drain_on_metadata_task_error(meta_ref, error):
+                    return None
+                raise
+            except GetTimeoutError:
                 # Metadata isn't local yet either. Leave this pair pending and
                 # retry next iteration.
                 return None
-            # Coalesce a missing size to 0: None is reserved for the "pair not
-            # consumed, retry" signal above, and this pair IS consumed
-            # (deferred) below — returning None here would defer it twice.
+            meta_with_schema: BlockMetadataWithSchema = pickle.loads(meta_bytes)
+            # A deferred pair must have a numeric budget charge.
             object_size = meta_with_schema.metadata.size_bytes or 0
 
         self._pending_deferred.append(
@@ -371,7 +373,10 @@ class ThreadedMetadataFetcher(MetadataFetcher):
                     # per-task accounting that no longer exists.
                     continue
                 if isinstance(result, BaseException):
-                    failures.append((d.task, result))
+                    if d.task.drain_on_metadata_task_error(d.meta_ref, result):
+                        self._drained_tasks.add(d.task)
+                    else:
+                        failures.append((d.task, result))
                     continue
                 try:
                     d.task.produce_block(d.block_ref, result)
@@ -489,6 +494,9 @@ class ThreadedMetadataFetcher(MetadataFetcher):
             for ref in ready:
                 try:
                     results[ref] = self._get_objects(ref, timeout=0)
+                except RayTaskError as error:
+                    # A producer may itself have raised GetTimeoutError.
+                    results[ref] = error
                 except GetTimeoutError:
                     # ray.wait reported it ready but it's no longer local (e.g. a
                     # raced eviction). Re-queue rather than treating it as a
