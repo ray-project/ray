@@ -119,11 +119,6 @@ def _setup_jax_distributed_environment(
         os.environ["JAX_PLATFORMS"] = "cuda"
         jax_platforms = "cuda"
 
-    if "cuda" in jax_platforms.split(","):
-        # Keep CUDA_VISIBLE_DEVICES: Ray sets it to this worker's own GPUs, since
-        # the JAX backend does not share visible devices across workers.
-        num_gpus_per_worker = resources_per_worker.get("GPU", 0)
-
     import jax
 
     jax_platforms_list = jax_platforms.split(",")
@@ -133,6 +128,9 @@ def _setup_jax_distributed_environment(
         jax.distributed.initialize(master_addr_with_port, num_workers, index)
         logger.info("Initialized JAX distributed on TPU.")
     elif "cuda" in jax_platforms_list:
+        # Ray sets CUDA_VISIBLE_DEVICES to this worker's own GPUs (the JAX backend
+        # does not share them), so local device ids count from 0.
+        num_gpus_per_worker = resources_per_worker.get("GPU", 0)
         if num_gpus_per_worker > 0:
             local_device_ids = list(range(num_gpus_per_worker))
         else:
