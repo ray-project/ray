@@ -57,6 +57,7 @@ def create(
     resources: Optional[Dict[str, float]] = None,
     disk: Union[str, int, float] = 0,
     num_gpus: Optional[float] = None,
+    backend: Optional[str] = None,
     **kwargs,
 ) -> ActorHandle:
     """Create a remote sandbox environment managed by a Ray actor.
@@ -103,6 +104,12 @@ def create(
         num_gpus: Number of GPUs to schedule the sandbox actor with. The
             sandbox gets every GPU Ray assigns the actor, exposed through CDI.
             This is the only way to give a sandbox created here GPUs.
+        backend: How the sandbox is isolated: "gvisor", "cloud-hypervisor"
+            (a microVM with a Linux kernel of its own, which needs /dev/kvm
+            and a Kata Containers install on the node), "substrate", or a
+            ``module:Class`` import path. None (default) uses the actor's
+            ``RAY_SANDBOX_BACKEND``, or gVisor; see
+            :class:`~ray.experimental.sandbox.runtime.SandboxRuntime`.
         **kwargs: Additional options. The removed ``readonly`` option is
             still recognized: ``readonly=False`` is ignored with a
             deprecation warning, and ``readonly=True`` raises a
@@ -148,6 +155,7 @@ def create(
         cidr_allowlist=cidr_allowlist,
         capabilities=capabilities,
         disk=disk,
+        backend=backend,
         **kwargs,
     )
 
@@ -345,6 +353,7 @@ __all__ = [
     "ImageManager",
     "get_default_oci_spec",
     "BaseSandboxBackend",
+    "CloudHypervisorSandboxBackend",
     "GVisorSandboxBackend",
     "ExecResult",
     "ExecutionResult",
@@ -355,3 +364,15 @@ __all__ = [
     "SandboxExecError",
     "SandboxNotFoundError",
 ]
+
+
+def __getattr__(name: str):
+    # Imported on first use, as the backend registry imports it, so a
+    # process that never runs a VM doesn't load its agent's protobufs.
+    if name == "CloudHypervisorSandboxBackend":
+        from ray.experimental.sandbox.backend.cloud_hypervisor import (
+            CloudHypervisorSandboxBackend,
+        )
+
+        return CloudHypervisorSandboxBackend
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

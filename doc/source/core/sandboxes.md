@@ -234,12 +234,50 @@ Every node that runs sandboxes with these hooks, such as GPU sandboxes, needs th
 If neither kernel EROFS nor FUSE is available, Ray uses an **extracted-rootfs
 fallback**: `fsck.erofs` extracts the cached EROFS image once into a shared lower
 directory, rather than mounting the image. Extraction is locked and
-published atomically. Each sandbox bind-mounts that directory read-only inside its
+published atomically, and runs in the same kind of user namespace as the
+sandboxes, so with subordinate ids the extracted files keep their owners from
+the image. Each sandbox bind-mounts that directory read-only inside its
 own mount namespace and uses a private writable overlay above it. CDI hooks and
 container writes never modify the shared image or lower directory. This needs
 overlayfs and namespace permissions, but not `/dev/fuse` or the kernel EROFS driver.
 
 On a worker that can't mount an overlayfs root filesystem, a sandbox with such hooks fails to start. For how to fix this, see [Troubleshooting](#troubleshooting).
+
+## Hardware-isolated sandboxes with Cloud Hypervisor
+
+:::{note}
+The Cloud Hypervisor backend is experimental, and it doesn't support GPUs or `disk` yet. Ray refuses `gpu_ids`, `disk`, `network="host"`, and a `memory` below 256 MiB for it when it builds the sandbox's configuration, before it pulls the image. A VM needs at least 256 MiB for its kernel and agent.
+:::
+
+Pass `backend="cloud-hypervisor"` to boot a sandbox as a microVM under KVM instead of running it in gVisor. The sandbox gets a Linux kernel of its own, and hardware virtualization separates it from the node. Use it for workloads that need a full Linux environment, or when your threat model calls for a VM boundary. A microVM takes longer to boot than a gVisor sandbox and holds more memory for its guest kernel.
+
+```python
+import ray
+from ray.experimental import sandbox
+
+sb = sandbox.create("python:3.12-slim", backend="cloud-hypervisor")
+print(ray.get(sb.exec.remote("uname -r")).stdout)  # The guest's kernel, not the node's
+```
+
+To use it for every sandbox that a worker creates, set `RAY_SANDBOX_BACKEND=cloud-hypervisor` in the worker's environment, or build `SandboxRuntime(backend="cloud-hypervisor")`. See [Sandbox backends](#sandbox-backends). A restore uses the backend that took the checkpoint. Every other call works the same for both backends, including `set_egress_allowlist`, `commit`, `checkpoint`, and `restore`. A worker node that runs these sandboxes needs the following:
+
+* **KVM**: Read and write access to `/dev/kvm` for the user that runs Ray. Run on bare metal, or on a VM with nested virtualization enabled.
+* **A Kata Containers release**: Ray boots each VM with the Cloud Hypervisor binary, guest kernel, kata-agent guest image, and `virtiofsd` from a [Kata Containers](https://github.com/kata-containers/kata-containers/releases) release, which installs under `/opt/kata`. Set `RAY_SANDBOX_KATA_DIR` if the release is installed elsewhere. On Kubernetes, the `kata-deploy` Helm chart from the same release installs it on every node.
+* **erofs-utils**: The same `mkfs.erofs` that gVisor sandboxes need, since both backends share the image cache. Install `erofsfuse` too, unless the user that runs Ray can mount filesystems. Without either, Ray extracts each image once with `fsck.erofs` instead.
+* **Subordinate ids**, unless Ray runs as root or the user that runs Ray can mount filesystems: as for [overlayfs root filesystems](#overlayfs-root-filesystems), at least 65536 subordinate uids and gids for the Ray user, and the `uidmap` package. Without them, files in the image owned by anyone but root lose their owners inside the sandbox.
+* **Unprivileged user namespaces**, unless the user that runs Ray can mount filesystems: Ray mounts each sandbox's root filesystem in one.
+* **For `network="public"`**: The same slirp4netns, util-linux, and nftables that gVisor sandboxes need, plus iproute2. The node's kernel needs nftables NAT, which routes the VM's traffic out of the sandbox's network namespace.
+* **A local filesystem at `/tmp/ray`**, such as ext4 or xfs: Ray keeps each sandbox's root filesystem writes there, in an overlay layer that the kernel can't keep on another overlay. A container's own root filesystem is an overlay, so on Kubernetes, mount an emptyDir volume at `/tmp/ray`. Ray refuses to create the sandbox otherwise.
+
+Each VM boots from Kata's read-only guest image. As in Kata Containers, the sandbox's root filesystem is an overlay that Ray merges on the node, with the image's cached EROFS file as its read-only layer and a directory in the sandbox's bundle for its writes. One virtio-fs share carries it into the VM, with any host `mounts`, and kata-agent runs the sandbox's container on it. The sandbox's writes land on the node's disk, so they don't use the VM's memory, and nothing caps them, which is why `disk` is refused. Limits need the node's delegated cgroup, as for a gVisor sandbox. Ray places the VM in that cgroup, and `cpu` and `memory` also set the VM's vCPU count and RAM. A sandbox without limits gets 2 GiB of RAM, or the value of `RAY_SANDBOX_VM_DEFAULT_MEMORY`, and two vCPUs, or the value of `RAY_SANDBOX_VM_DEFAULT_VCPUS`, but never more vCPUs than the worker has CPUs. Each vCPU slows the VM's boot and takes guest memory, so set `cpu` for a sandbox that needs more. The VM takes the node's memory only as its guest uses it, and gives back what the guest frees within seconds. When the guest runs out of memory, the sandbox stops, and `get_termination_reason` reports that it exceeded its memory limit, as for a gVisor sandbox.
+
+The two backends differ in the following ways:
+
+* **Networking**: A `public` sandbox's VM runs in the same private network namespace as a gVisor sandbox's, behind the same egress allowlist. A sandbox with `network="none"` or `network="sandbox"` has only a loopback interface. `rootless=False` is accepted and changes nothing, since a VM never needs root on the node.
+* **File I/O**: Every file operation in the root filesystem goes through virtio-fs to the node, which makes metadata-heavy work, such as unpacking or installing many small files, several times slower than in a gVisor sandbox. The writes last only as long as the sandbox, so `fsync` inside it doesn't force them to the node's disk.
+* **Host mounts**: Ray shares host paths with the VM over the same virtio-fs share. They're read-only on the node, along with every filesystem mounted under them, so nothing in the VM can write to them. Files added to a mounted host directory appear inside the sandbox within about a second. Files that the worker's user owns appear as root's inside the sandbox.
+* **Processes**: Each VM also runs a small container that Ray builds from Kata's guest image, which kills a timed-out command's processes. Its `sleep infinity` process appears in the sandbox's process list, and every command sees a `RAY_SANDBOX_EXEC_ID` environment variable.
+* **Checkpoints**: A checkpoint holds the VM's memory and the root filesystem's writes. On Linux 5.16 and later, the sandbox stops only while Cloud Hypervisor saves the VM and Ray copies those writes, and runs again before Ray compresses the checkpoint. Earlier kernels can't resume a VM that Cloud Hypervisor paused, so Ray restores the sandbox from the new checkpoint once it's written. A restore can't change `memory`, and reads the VM's memory in before the guest runs, whatever `background` says, since the guest's memory is shared with virtiofsd. Files the sandbox holds open keep working after a restore. Checkpoints stay on the node that took them: `remote=True` isn't supported yet.
 
 ## Usage patterns and examples
 
@@ -332,7 +370,7 @@ A sandbox keeps the files it writes in a private overlay, which is a file on the
 sb = sandbox.create(image="python:3.12-slim", disk="10Gi")
 ```
 
-Writes past the cap fail inside the sandbox with `ENOSPC` ("No space left on device"), and the sandbox keeps running. Deleting files frees space again. `disk` takes the units that `memory` takes and counts everything in the root filesystem, including `/tmp` and the `workdir`. In-memory mounts such as `/dev/shm` count toward the sandbox's memory instead.
+Writes past the cap fail inside the sandbox with `ENOSPC` ("No space left on device"), and the sandbox keeps running. Deleting files frees space again. `disk` takes the units that `memory` takes and counts everything in the root filesystem, including `/tmp` and the `workdir`. In-memory mounts such as `/dev/shm` count toward the sandbox's memory instead. The Cloud Hypervisor backend doesn't support `disk` yet. See [Hardware-isolated sandboxes with Cloud Hypervisor](#hardware-isolated-sandboxes-with-cloud-hypervisor).
 
 :::{note}
 A sandbox without `disk` has no cap, so it can write until the node's disk is full. Set `disk` on sandboxes that run untrusted code.
@@ -890,15 +928,19 @@ If the sandbox can't reach any resolver, `network="host"` uses the node's own `/
 
 ## Sandbox backends
 
-`SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `substrate`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`.
+`SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `cloud-hypervisor`, `substrate`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`. `sandbox.create()` also takes a `backend` argument, which picks the backend of that one sandbox's actor.
 
 A backend subclasses `ray.experimental.sandbox.backend.base.BaseSandboxBackend`. `RAY_SANDBOX_BACKEND` applies to every `SandboxRuntime` that the process builds, including the ones inside `Sandbox` actors and the HTTP API's `SandboxHost`.
 
-Some operations depend on the backend. `SandboxRuntime.commit()` works only on gVisor and raises `NotImplementedError` on a backend that can't export a root filesystem. `SandboxRuntime.delete_checkpoint()` deletes a checkpoint that you no longer need. On gVisor, it deletes the checkpoint's directory. `restore()` refuses a checkpoint that another backend took, with an error that names that backend.
+Some operations depend on the backend. `SandboxRuntime.commit()` works only on gVisor and Cloud Hypervisor and raises `NotImplementedError` on a backend that can't export a root filesystem. `SandboxRuntime.delete_checkpoint()` deletes a checkpoint that you no longer need. On gVisor, it deletes the checkpoint's directory. `restore()` refuses a checkpoint that another backend took, with an error that names that backend.
 
 ### gVisor backend
 
 The default `gvisor` backend runs each sandbox on the Ray node that creates it, in gVisor's `runsc` user-space kernel. See [What is gVisor?](#what-is-gvisor) and [Requirements](#requirements). Its `ImageManager` pulls images and caches them on the node as EROFS files that gVisor mounts. See [Container images](#container-images). The node's cgroups enforce `cpu` and `memory`, as [Enforce resource limits](#enforce-resource-limits) describes, and the node filters a public sandbox's traffic, as [Networking and DNS](#networking-and-dns) describes. `checkpoint()` saves a sandbox's memory and file system to a directory on the node's disk, or on storage that every node mounts with `remote=True`. `restore()` starts new sandboxes from that directory. See [Checkpoint and restore sandboxes](#checkpoint-and-restore-sandboxes). The gVisor backend supports every `SandboxConfig` option and `SandboxRuntime.commit()`.
+
+### Cloud Hypervisor backend
+
+The `cloud-hypervisor` backend boots each sandbox as a microVM under KVM on the Ray node that creates it, with a Linux kernel of its own. It takes the same `SandboxConfig` options as gVisor, except `network="host"`, `disk`, and GPUs, and supports `SandboxRuntime.commit()`. Its checkpoints restore only on the node that took them. See [Hardware-isolated sandboxes with Cloud Hypervisor](#hardware-isolated-sandboxes-with-cloud-hypervisor) for what the node needs and how it differs from gVisor.
 
 ### Agent Substrate backend
 
@@ -1107,7 +1149,7 @@ All endpoints sit under `/api/v1`. Except for `GET /health`, they require `Autho
 | `PUT /sandboxes/{id}/files?path=/abs/path` | Write the raw request body to a file in the sandbox. Returns `413` above `max_file_bytes`, and `409 write_failed` when the sandbox can't write the path, such as a directory or a read-only mount. Pass `append=true` to extend the file, which lets clients chunk large uploads under proxy body-size limits. |
 | `GET /sandboxes/{id}/files?path=/abs/path` | Read a file from the sandbox as `application/octet-stream`. |
 
-Errors use a JSON envelope of the form `{"error": {"code": "...", "message": "..."}}`. The codes are `401 unauthorized`, `403 forbidden` for a network mode or `rootless: false` the server doesn't allow, `404 sandbox_not_found`, `404 exec_not_found`, `404 file_not_found`, `409 conflict`, `409 unschedulable`, `409 write_failed`, `400 invalid_request`, `413 payload_too_large`, `503 sandbox_unavailable` for an actor that's briefly unreachable, such as during a restart, and FastAPI's native `422` for schema violations. The full OpenAPI schema is served at `/openapi.json`.
+Errors use a JSON envelope of the form `{"error": {"code": "...", "message": "..."}}`. The codes are `401 unauthorized`, `403 forbidden` for a network mode, backend, or `rootless: false` the server doesn't allow, `404 sandbox_not_found`, `404 exec_not_found`, `404 file_not_found`, `409 conflict`, `409 unschedulable`, `409 write_failed`, `400 invalid_request`, `413 payload_too_large`, `503 sandbox_unavailable` for an actor that's briefly unreachable, such as during a restart, and FastAPI's native `422` for schema violations. The full OpenAPI schema is served at `/openapi.json`.
 
 Keep this server behavior in mind:
 
@@ -1116,6 +1158,7 @@ Keep this server behavior in mind:
 * **Root filesystem**: Every sandbox has a writable root filesystem. Earlier versions accepted a `readonly` field. The server ignores `readonly: false` and answers `422` to `readonly: true`.
 * **Capabilities**: By default sandboxes get Docker's default Linux capability set so images behave the way they do under Docker. Ray's own default is far narrower and breaks `apt-get` and `tar`. The sets are written exactly, so `capabilities: []` runs the sandbox with no capabilities at all.
 * **Network modes**: The server accepts `none`, the default, and `public`. It answers `403 forbidden` to `host` and `sandbox` unless its `allowed_network_modes` setting lists them, and to `rootless: false` unless you set `allow_rootful`. `host` gives a sandbox the node's network and every Ray port on it, and `sandbox` needs a rootful runsc, so allow them only for trusted clients. See [Networking and DNS](#networking-and-dns).
+* **Backends**: A request's `backend` field picks `gvisor` or `cloud-hypervisor`. A request without one gets the server's `default_backend`. When `default_backend` isn't set, which is the default, the `RAY_SANDBOX_BACKEND` of the worker that hosts the sandbox picks the backend, and gVisor is used without it. The server answers `403 forbidden` to a backend that a request names and that its `allowed_backends` setting doesn't list, which by default holds `gvisor` alone. The gRPC facade's clients can't name a backend, so its sandboxes always get that default. See [Hardware-isolated sandboxes with Cloud Hypervisor](#hardware-isolated-sandboxes-with-cloud-hypervisor).
 * **Egress allowlists**: A `public` sandbox takes `cidr_allowlist` at creation, with the same entries and defaults as the Python API. See [Restrict egress to an allowlist](#restrict-egress-to-an-allowlist). The HTTP API can't change the allowlist afterward.
 
 ### Self-hosted quickstart

@@ -6,7 +6,7 @@ from ray.experimental.sandbox.backend.base import (
     SandboxStatus,
 )
 from ray.experimental.sandbox.config import SandboxConfig, pop_removed_readonly
-from ray.experimental.sandbox.runtime import SandboxRuntime
+from ray.experimental.sandbox.runtime import SandboxRuntime, _checkpoint_format
 
 
 @ray.remote
@@ -50,6 +50,12 @@ class Sandbox:
             :class:`~ray.experimental.sandbox.config.SandboxConfig`.
         restore_from: Path to checkpoint directory if restoring an existing sandbox.
         remote: If True, allow restore from a remote/shared checkpoint path across VM nodes.
+        backend: How the sandbox is isolated: "gvisor", "cloud-hypervisor"
+            (a microVM with its own kernel), "substrate", or a
+            ``module:Class`` import path; see
+            :class:`~ray.experimental.sandbox.runtime.SandboxRuntime`. None
+            (default) reads ``RAY_SANDBOX_BACKEND``, then defaults to
+            gVisor. A restore uses the backend that took the checkpoint.
         **kwargs: Additional parameters passed to runtime. The removed
             ``readonly`` option is still recognized: ``readonly=False`` is
             ignored with a deprecation warning, and ``readonly=True`` raises
@@ -73,6 +79,7 @@ class Sandbox:
         disk: Optional[Union[str, int, float]] = None,
         restore_from: Optional[str] = None,
         remote: Optional[bool] = None,
+        backend: Optional[str] = None,
         **kwargs,
     ):
         if "gpu_ids" in kwargs:
@@ -98,7 +105,12 @@ class Sandbox:
             except Exception:
                 pass
 
-        self.runtime = SandboxRuntime()
+        if restore_from and backend is None:
+            # The backend that took the checkpoint restores it.
+            backend = _checkpoint_format(str(restore_from))
+        self.runtime = (
+            SandboxRuntime() if backend is None else SandboxRuntime(backend=backend)
+        )
         if restore_from:
             restore_kwargs = dict(kwargs)
             if env is not None:

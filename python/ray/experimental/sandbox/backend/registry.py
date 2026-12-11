@@ -2,9 +2,10 @@
 
 gVisor is the default. The ``backend`` argument of ``SandboxRuntime`` or the
 ``RAY_SANDBOX_BACKEND`` environment variable selects another: ``gvisor``,
-``substrate`` (Agent Substrate, see ``backend/substrate.py``), or an import
-path ``package.module:ClassName`` of a ``BaseSandboxBackend`` subclass. The
-backend is built with no arguments.
+``cloud-hypervisor`` (a microVM per sandbox, see
+``backend/cloud_hypervisor.py``), ``substrate`` (Agent Substrate, see
+``backend/substrate.py``), or an import path ``package.module:ClassName`` of
+a ``BaseSandboxBackend`` subclass. The backend is built with no arguments.
 """
 
 import importlib
@@ -16,8 +17,14 @@ DEFAULT_BACKEND = "gvisor"
 # Imported only when selected: substrate needs the optional ate-env-rl SDK.
 BUILTIN_BACKENDS = {
     "gvisor": "ray.experimental.sandbox.backend.gvisor:GVisorSandboxBackend",
+    "cloud-hypervisor": (
+        "ray.experimental.sandbox.backend.cloud_hypervisor:"
+        "CloudHypervisorSandboxBackend"
+    ),
     "substrate": "ray.experimental.sandbox.backend.substrate:SubstrateSandboxBackend",
 }
+# The built-in backends' names, which the HTTP API's backend field takes.
+BACKEND_NAMES = tuple(BUILTIN_BACKENDS)
 
 
 def load_import_path(path: str) -> Any:

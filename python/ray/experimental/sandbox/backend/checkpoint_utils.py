@@ -18,6 +18,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from ray.experimental.sandbox.backend.registry import DEFAULT_BACKEND
 from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
 from ray.experimental.sandbox.exceptions import (
     SandboxError,
@@ -192,6 +193,8 @@ def create_manifest(
     return {
         "version": "1.0",
         "created_at": time.time(),
+        # The backend that took the checkpoint, which restores it.
+        "backend": config.backend,
         "sandbox_id": sandbox_id,
         "node_id": node_id or get_current_node_id(),
         "remote": bool(remote),
@@ -222,6 +225,7 @@ def create_manifest(
             "mounts": config.mounts,
             "oom_score_adj": config.oom_score_adj,
             "_ignore_cgroups": getattr(config, "_ignore_cgroups", False),
+            "backend": config.backend,
         },
         "state_dir": "state",
         "fs_dir": "fs",
@@ -263,6 +267,7 @@ def load_checkpoint_manifest(checkpoint_path: str) -> Tuple[Dict[str, Any], str]
 # dev.gvisor.* annotations, which carry ``disk`` as the rootfs overlay size.
 # A restore can't change them.
 _RESTORE_IMMUTABLE_FIELDS = (
+    "backend",
     "image",
     "network",
     "workdir",
@@ -341,6 +346,9 @@ def build_restored_config(
         cfg_dict["cpu"] = cpu
     if memory is not None:
         cfg_dict["memory"] = memory
+    # Checkpoints from before the backend was recorded are gVisor's, and the
+    # runtime restores them with it, so another backend can't be asked for.
+    cfg_dict.setdefault("backend", DEFAULT_BACKEND)
 
     valid_fields = {f.name for f in dataclasses.fields(SandboxConfig)}
     if (
@@ -397,9 +405,17 @@ class StagedCheckpoint:
         # a save that may still be writing into it.
         self.keep_staging = False
 
-    def __enter__(self) -> "StagedCheckpoint":
-        # The swap moves whatever is at target_path aside and deletes it, so
-        # only ever replace an earlier checkpoint.
+    def check_target(self) -> None:
+        """Refuse a target that isn't new, empty or an earlier checkpoint.
+
+        The swap moves whatever is at the target aside and deletes it, so it
+        only ever replaces an earlier checkpoint. ``__enter__`` checks too; a
+        backend that must stop its sandbox to stage a checkpoint checks first.
+
+        Raises:
+            SandboxError: If the target is a non-empty directory that holds
+                no checkpoint.
+        """
         if (
             os.path.isdir(self.target_path)
             and os.listdir(self.target_path)
@@ -410,6 +426,9 @@ class StagedCheckpoint:
                 "that doesn't hold a checkpoint. Choose a new or empty directory, "
                 "or an earlier checkpoint to replace."
             )
+
+    def __enter__(self) -> "StagedCheckpoint":
+        self.check_target()
         parent_dir = os.path.dirname(self.target_path)
         os.makedirs(parent_dir, mode=0o700, exist_ok=True)
         os.makedirs(self.staging_path, mode=0o700, exist_ok=True)

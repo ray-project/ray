@@ -145,6 +145,15 @@ class TestCheckpointUtils(unittest.TestCase):
         restored = build_restored_config(manifest, network="none", image=None)
         assert restored.network == "none"
 
+    def test_build_restored_config_keeps_an_unrecorded_backend_gvisor(self):
+        # Checkpoints from before the backend was recorded are gVisor's, which
+        # the runtime restores them with.
+        manifest = {"config": {"image": "busybox:latest", "rootless": False}}
+        assert build_restored_config(manifest).backend == "gvisor"
+        assert build_restored_config(manifest, backend="gvisor").backend == "gvisor"
+        with pytest.raises(SandboxError, match="Cannot restore with backend="):
+            build_restored_config(manifest, backend="cloud-hypervisor")
+
     def test_build_restored_config_restores_a_writable_checkpoint(self):
         # Checkpoints from before the readonly option was removed record
         # readonly=False for a writable sandbox, and still restore.
