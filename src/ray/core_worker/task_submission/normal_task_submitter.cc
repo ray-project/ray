@@ -71,6 +71,7 @@ void NormalTaskSubmitter::SubmitTask(TaskSpecification task_spec) {
     if (!scheduling_key_entry.lease_spec.has_value()) {
       scheduling_key_entry.lease_spec = LeaseSpecification(task_spec.GetMessage());
     }
+    queued_task_scheduling_keys_.insert_or_assign(task_spec.TaskId(), scheduling_key);
     scheduling_key_entry.task_queue.push_back(std::move(task_spec));
 
     if (!scheduling_key_entry.AllWorkersBusy()) {
@@ -173,6 +174,7 @@ void NormalTaskSubmitter::OnWorkerIdle(
     if (!current_queue.empty() && !lease_entry.is_busy) {
       auto task_spec = std::move(current_queue.front());
       current_queue.pop_front();
+      queued_task_scheduling_keys_.erase(task_spec.TaskId());
 
       lease_entry.is_busy = true;
       lease_entry.has_executed_task = true;
@@ -399,6 +401,9 @@ void NormalTaskSubmitter::RequestNewWorkerIfNeeded(const SchedulingKey &scheduli
                                  function_or_actor_name));
 
                 tasks_to_fail = std::move(sched_entry.task_queue);
+                for (const auto &task_to_fail : tasks_to_fail) {
+                  queued_task_scheduling_keys_.erase(task_to_fail.TaskId());
+                }
                 sched_entry.task_queue.clear();
                 if (sched_entry.CanDelete()) {
                   scheduling_key_entries_.erase(scheduling_key);
@@ -480,6 +485,9 @@ void NormalTaskSubmitter::RequestNewWorkerIfNeeded(const SchedulingKey &scheduli
                   "unavailable (crashed).";
             error_info.set_error_message(ss.str());
             tasks_to_fail = std::move(sched_entry.task_queue);
+            for (const auto &task_to_fail : tasks_to_fail) {
+              queued_task_scheduling_keys_.erase(task_to_fail.TaskId());
+            }
             sched_entry.task_queue.clear();
             if (sched_entry.CanDelete()) {
               scheduling_key_entries_.erase(scheduling_key);
@@ -557,7 +565,11 @@ void NormalTaskSubmitter::PushNormalTask(
           RAY_CHECK_GE(scheduling_key_entry.num_busy_workers, 1u);
           scheduling_key_entry.num_busy_workers--;
 
-          if (!status.ok()) {
+          if (status.ok()) {
+            // The task is completed, retried or failed below, outside the lock. Until
+            // then, a cancellation must not fail it too.
+            tasks_pending_completion_.insert(task_id);
+          } else {
             failed_tasks_pending_failure_cause_.insert(task_id);
             RAY_LOG(DEBUG) << "Getting error from raylet for task " << task_id;
             const ray::rpc::ClientCallback<ray::rpc::GetWorkerFailureCauseReply>
@@ -594,6 +606,7 @@ void NormalTaskSubmitter::PushNormalTask(
                        assigned_resources);
         }
         if (status.ok()) {
+          bool will_resubmit = false;
           if (reply.was_cancelled_before_running()) {
             RAY_LOG(DEBUG) << "Task " << task_id
                            << " was cancelled before it started running.";
@@ -602,14 +615,25 @@ void NormalTaskSubmitter::PushNormalTask(
             // If the generator was queued up for resubmission for object recovery,
             // resubmit as long as we get a valid reply.
             task_manager_.MarkGeneratorFailedAndResubmit(task_id);
-          } else if (!task_spec.GetMessage().retry_exceptions() ||
-                     !reply.is_retryable_error() ||
-                     !task_manager_.RetryTaskIfPossible(
+            will_resubmit = true;
+          } else if (task_spec.GetMessage().retry_exceptions() &&
+                     reply.is_retryable_error() &&
+                     task_manager_.RetryTaskIfPossible(
                          task_id,
                          gcs::GetRayErrorInfo(rpc::ErrorType::TASK_EXECUTION_EXCEPTION,
                                               reply.task_execution_error()))) {
+            will_resubmit = true;
+          } else {
             task_manager_.CompletePendingTask(
                 task_id, reply, addr, reply.is_application_error());
+          }
+          absl::MutexLock lock(&mu_);
+          tasks_pending_completion_.erase(task_id);
+          if (!will_resubmit) {
+            // A cancellation received meanwhile left the task here. A resubmitted task
+            // is failed as cancelled once its dependencies are resolved, which removes
+            // it; otherwise, nothing else would.
+            cancelled_tasks_.erase(task_id);
           }
         }
       });
@@ -695,20 +719,27 @@ void NormalTaskSubmitter::CancelTask(TaskSpecification task_spec,
       return;
     }
 
-    auto &scheduling_key_entry = scheduling_key_entries_[scheduling_key];
-    auto &scheduling_tasks = scheduling_key_entry.task_queue;
     // This cancels tasks that have completed dependencies and are awaiting
-    // a worker lease.
-    if (!scheduling_tasks.empty()) {
+    // a worker lease. Their queue is looked up rather than computed from task_spec:
+    // the key includes the dependencies passed by reference, which change when the
+    // dependencies are inlined, possibly while this cancellation was waiting for mu_.
+    // A task left in its queue would still run after it is failed here, and completing
+    // it would crash.
+    if (auto queued = queued_task_scheduling_keys_.find(task_id);
+        queued != queued_task_scheduling_keys_.end()) {
+      const SchedulingKey queued_key = queued->second;
+      queued_task_scheduling_keys_.erase(queued);
+      auto &scheduling_tasks = scheduling_key_entries_[queued_key].task_queue;
       for (auto spec = scheduling_tasks.begin(); spec != scheduling_tasks.end(); spec++) {
         if (spec->TaskId() == task_id) {
           scheduling_tasks.erase(spec);
-          CancelWorkerLeaseIfNeeded(scheduling_key);
+          CancelWorkerLeaseIfNeeded(queued_key);
           task_manager_.FailPendingTask(task_id, rpc::ErrorType::TASK_CANCELLED);
           return;
         }
       }
     }
+    auto &scheduling_key_entry = scheduling_key_entries_[scheduling_key];
 
     // This will get removed either when the RPC call to cancel is returned, when all
     // dependencies are resolved, or when dependency resolution is successfully cancelled.
@@ -718,6 +749,9 @@ void NormalTaskSubmitter::CancelTask(TaskSpecification task_spec,
       if (failed_tasks_pending_failure_cause_.contains(task_id)) {
         // We are waiting for the task failure cause. Do not fail it here; instead,
         // wait for the cause to come in and then handle it appropriately.
+      } else if (tasks_pending_completion_.contains(task_id)) {
+        // The worker has replied, and handling the reply completes, retries or fails
+        // the task. Failing it here as well would crash that handling.
       } else {
         // This case is reached for tasks that have unresolved dependencies.
         if (resolver_.CancelDependencyResolution(task_id)) {
