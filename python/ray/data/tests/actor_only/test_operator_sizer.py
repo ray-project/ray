@@ -234,6 +234,11 @@ class _FakePool:
     def num_reclaimable_draining_actors(self):
         return self.reclaimable
 
+    def reclaimable_node_ids(self, *, limit):
+        if self.node is None:
+            return []
+        return [self.node] * min(limit, self.reclaimable)
+
     def release_expired_pending_actors(self):
         self.upkeep_calls += 1
         return 0
@@ -1804,6 +1809,7 @@ class _LedgerOp:
         self.actor_pool = SimpleNamespace(
             per_actor_resource_usage=lambda: shape,
             num_reclaimable_draining_actors=lambda: reclaimable,
+            reclaimable_node_ids=lambda *, limit: ["n1"] * min(limit, reclaimable),
         )
 
 
@@ -1850,7 +1856,7 @@ def test_ledger_is_per_node_and_constraint_aware():
     match = {op1: None, op2: frozenset({"g1", "g2"})}
     ledger = ConstraintAwareCapacityLedger(_snapshot(free, match))
     assert ledger.max_upscale_delta(op2) == 8  # 2 GPU nodes x 4
-    ledger.grant(op2, 8)
+    ledger.grant_up_to(op2, 8)
     assert ledger.max_upscale_delta(op2) == 0
     assert ledger.max_upscale_delta(op1) == 0  # the GPU nodes are drained
 
@@ -1865,9 +1871,9 @@ def test_ledger_reclaimable_accounting():
     free = {"n1": ExecutionResources(cpu=4)}
     ledger = ConstraintAwareCapacityLedger(_snapshot(free, {op: None, peer: None}))
     assert ledger.max_upscale_delta(op) == 7
-    ledger.grant(op, 3)
+    ledger.grant_up_to(op, 3)
     assert ledger.max_upscale_delta(peer) == 4
-    ledger.grant(op, 5)  # 3 reclaimed + 2 new
+    ledger.grant_up_to(op, 5)  # 3 reclaimed + 2 new
     assert ledger.max_upscale_delta(peer) == 2
 
 
@@ -1881,7 +1887,7 @@ def test_ledger_pg_per_actor_ops_size_against_headroom():
         )
     )
     assert ledger.max_upscale_delta(op) == 3
-    ledger.grant(op, 5)  # capped at remaining
+    ledger.grant_up_to(op, 5)  # capped at remaining
     assert ledger.max_upscale_delta(op) == 0
 
 
@@ -1893,9 +1899,9 @@ def test_ledger_unknown_pg_ops_revive_draining_actors_on_top_of_headroom():
         _snapshot({}, {op: None}, unknown_pg_headroom={op: 1})
     )
     assert ledger.max_upscale_delta(op) == 3
-    ledger.grant(op, 2)  # both revived: the headroom is untouched
+    ledger.grant_up_to(op, 2)  # both revived: the headroom is untouched
     assert ledger.unknown_pg_headroom[op] == 1
-    ledger.grant(op, 3)  # 2 revived + 1 new: spends it
+    ledger.grant_up_to(op, 3)  # 2 revived + 1 new: spends it
     assert ledger.unknown_pg_headroom[op] == 0
 
 
@@ -1916,9 +1922,9 @@ def test_ledger_ops_sharing_a_pg_spend_the_same_bundles():
     )
     assert ledger.max_upscale_delta(gpu_op) == 4
     assert ledger.max_upscale_delta(cpu_op) == 4
-    ledger.grant(gpu_op, 2)
+    ledger.grant_up_to(gpu_op, 2)
     assert ledger.max_upscale_delta(cpu_op) == 2  # bundles 2 and 3 untouched
-    ledger.grant(gpu_op, 2)
+    ledger.grant_up_to(gpu_op, 2)
     assert ledger.max_upscale_delta(cpu_op) == 0
 
 
@@ -1930,7 +1936,7 @@ def test_ledger_grants_do_not_reach_where():
     snapshot = _snapshot({"n1": ExecutionResources(cpu=3)}, {op: None})
     ledger = ConstraintAwareCapacityLedger(snapshot)
 
-    ledger.grant(op, 1)
+    ledger.grant_up_to(op, 1)
     assert ledger.max_upscale_delta(op) == 2
     assert snapshot.free_by_node["n1"] == ExecutionResources(cpu=3)
 

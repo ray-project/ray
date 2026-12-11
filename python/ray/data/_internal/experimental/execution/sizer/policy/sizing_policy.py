@@ -60,20 +60,12 @@ from ray.data._internal.actor_autoscaler import ActorPoolScalingRequest
 from ray.data._internal.execution.execution_flags import (
     SIZER_BOTTLENECK_ARROW_MARGIN,
 )
-from ray.data._internal.execution.interfaces import ExecutionResources
-from ray.data._internal.execution.interfaces.common import ActorStatus
-from ray.data._internal.experimental.execution.sizer.actor_placement_strategy import (
-    FIT_EPS,
-    PLACEMENT_RESOURCE_DIMS,
-)
 from ray.data._internal.experimental.execution.sizer.bottleneck_observer import (
     Snapshot,
     blocked_by_consumer_share,
     why_should_not_upscale_bottleneck,
 )
 from ray.data._internal.experimental.execution.sizer.common import (
-    CountByNode,
-    ExecutionResourcesByNode,
     LandedUpscales,
 )
 from ray.data._internal.experimental.execution.sizer.op_profile import OpProfiles
@@ -172,13 +164,13 @@ class SizingPolicy:
            docstring), each cut to what the ledger still has.
         3. A blocked op downscales only to make room for upscalers that
            are short (``unmet``), and by no more than that room
-           (``_RoomToMake``). Its actors have queued work, so removing
-           them when no op needs the room only costs drains, and they are
-           needed again once the consumer speeds up. Downscales sort last,
-           so every upscale's ``unmet`` part is known by then. Blocked ops
-           share the room still needed, so two of them do not both make the
-           same room. A blocked op that is kept may still downscale as
-           idle.
+           (``ConstraintAwareCapacityLedger.make_room``). Its actors have
+           queued work, so removing them when no op needs the room only
+           costs drains, and they are needed again once the consumer speeds
+           up. Downscales sort last, so every upscale's ``unmet`` part is
+           known by then. Blocked ops share the room still needed, so two of
+           them do not both make the same room. A blocked op that is kept
+           may still downscale as idle.
         4. Each op the policy stepped starts cooling. A downscale records
            its step now; an upscale records it once its actors land
            (``record_landed_upscales``).
@@ -207,9 +199,6 @@ class SizingPolicy:
             return (rank, -severity.get(op, 0.0), order[op])
 
         decisions: OpDecisions = {}
-        # The room short upscalers still need; made when the first blocked
-        # downscale comes up, after every upscale is granted.
-        room: Optional[_RoomToMake] = None
         for op in sorted(wanted, key=priority):
             decision = _clamp_decision_to_within_capacity(
                 op=op,
@@ -218,12 +207,10 @@ class SizingPolicy:
             )
             request = decision.request
             if decision.rule is OpRule.DOWNSCALE_BLOCKED and request is not None:
-                if room is None:
-                    room = _RoomToMake(decisions=decisions, ctx=ctx)
                 assert (
                     request.delta < 0
                 ), f"A {decision.rule} means we should downscale with <= -1, but got {request.delta}"
-                remove = room.make(op=op, most=-request.delta)
+                remove = ctx.capacity.make_room(op=op, most=-request.delta)
                 if remove == 0:
                     logger.debug(
                         "SizingPolicy: %s not downscaled as blocked: no short "
@@ -517,120 +504,6 @@ class SizingPolicy:
         self._last_allocation_age_s = age
 
 
-class _RoomToMake:
-    """The room short upscalers still need this tick, and the blocked ops'
-    actors that make it.
-
-    A short upscaler is one whose upscale found no room in the ledger
-    (``OpDecision.unmet``). Its actors can only land on nodes where free
-    capacity, plus what the blocked ops free there, holds one of them: an
-    actor needing a GPU and a CPU gains nothing from CPUs freed next to a
-    GPU already taken. So the room is counted per node: on each node a short
-    actor may use, the blocked ops remove only enough actors to cover what
-    that actor lacks there. WHERE removes actors on those nodes first
-    (``scale_where.compute_favored_nodes``).
-
-    Each node starts from its free capacity once its draining actors finish
-    (``ClusterStateSnapshot.free_after_drains_by_node``), not its free capacity
-    now. A drain an earlier tick started to make room still holds that room
-    until it ends, and the short op stays short meanwhile. Counting only what
-    is free now would remove more actors for the same room on every tick
-    until the drain ends.
-    """
-
-    def __init__(self, *, decisions: OpDecisions, ctx: DecisionContext):
-        self._ctx = ctx
-        # Short op -> actors it still needs room for.
-        self._needed: Dict["ExperimentalActorPoolMapOperator", int] = {
-            op: d.unmet
-            for op, d in decisions.items()
-            if d.unmet > 0 and not ctx.apmo_profiles.is_pg_managed(op)
-        }
-        # Per node: free capacity once draining actors finish, plus what
-        # blocked ops removed this tick, minus what the short actors placed on
-        # it this tick take.
-        free_after_drains = ctx.snapshot.free_after_drains_by_node
-        self._free_by_node: ExecutionResourcesByNode = {
-            node_id: free_after_drains.get(node_id, res).copy()
-            for node_id, res in ctx.snapshot.free_by_node.items()
-        }
-
-    def make(self, *, op: "ExperimentalActorPoolMapOperator", most: int) -> int:
-        """How many of ``op``'s actors to remove, at most ``most``, to make
-        room for the short actors still waiting. Short actors are placed in
-        the plan one at a time, in the order their ops were granted."""
-        per_actor = op.actor_pool.per_actor_resource_usage()
-        num_serving_actors_left_by_node = self._num_serving_actors_by_node(op)
-        num_to_remove = 0
-        for short_op in self._needed:
-            short_per_actor = short_op.actor_pool.per_actor_resource_usage()
-            nodes = sorted(self._ctx.snapshot.schedulable_nodes_by_op.get(short_op, ()))
-            for node_id in nodes:
-                while self._needed[short_op] > 0:
-                    zero = ExecutionResources.zero()
-                    room = self._free_by_node.get(node_id, zero)
-                    cost = _actors_to_fit(
-                        room=room,
-                        per_actor=per_actor,
-                        short_per_actor=short_per_actor,
-                    )
-                    if cost is None or cost > num_serving_actors_left_by_node.get(
-                        node_id, 0
-                    ):
-                        break
-                    if num_to_remove + cost > most:
-                        return num_to_remove
-                    num_to_remove += cost
-                    num_serving_actors_left_by_node[node_id] = (
-                        num_serving_actors_left_by_node.get(node_id, 0) - cost
-                    )
-                    self._free_by_node[node_id] = room.add(
-                        per_actor.scale(cost)
-                    ).subtract(short_per_actor)
-                    self._needed[short_op] -= 1
-        return num_to_remove
-
-    @staticmethod
-    def _num_serving_actors_by_node(
-        op: "ExperimentalActorPoolMapOperator",
-    ) -> CountByNode:
-        """Num actors per node that a downscale can still remove.
-        Basically excludes draining actors"""
-        serving_by_node: CountByNode = {}
-        for node_id, counts in op.actor_counts_by_node().items():
-            serving = sum(
-                n for status, n in counts.items() if status is not ActorStatus.DRAINING
-            )
-            if serving > 0:
-                serving_by_node[node_id] = serving
-        return serving_by_node
-
-
-def _actors_to_fit(
-    *,
-    room: ExecutionResources,
-    per_actor: ExecutionResources,
-    short_per_actor: ExecutionResources,
-) -> int | None:
-    """How many actors of shape ``per_actor`` to remove from a node with
-    ``room`` left so that one actor of shape ``short_per_actor`` fits there,
-    or None if removing them cannot make it fit (it lacks a resource they do
-    not hold)."""
-    count = 0
-    for dim in PLACEMENT_RESOURCE_DIMS:
-        room_left: float = getattr(room, dim)
-        need: float = getattr(short_per_actor, dim)
-        lacking = need - room_left
-        if lacking <= FIT_EPS:
-            # Here, the short actor can already fit along resource `dim`
-            continue
-        to_remove = getattr(per_actor, dim)
-        if to_remove <= 0:
-            return None
-        count = max(count, math.ceil(lacking / to_remove - FIT_EPS))
-    return count
-
-
 def _downscale_floor(*, op: "ExperimentalActorPoolMapOperator", wasted: float) -> int:
     """The smallest size ``op`` can downscale to without becoming busy
     enough to upscale again.
@@ -688,10 +561,9 @@ def _clamp_decision_to_within_capacity(
     want = decision.request
     if want is None or want.delta <= 0:
         return decision
-    delta = min(want.delta, ctx.capacity.max_upscale_delta(op))
+    delta = ctx.capacity.grant_up_to(op, want.delta)
     if delta <= 0:
         return OpDecision(decision.rule, unmet=want.delta)
-    ctx.capacity.grant(op, delta)
     if delta == want.delta:
         return decision
     return OpDecision(

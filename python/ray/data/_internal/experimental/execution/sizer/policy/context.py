@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 class DecisionContext:
     """One tick's inputs for the sizing policy.
 
-    Every upscale checks and spends free capacity through ``capacity``, the
-    tick's one ledger.
+    Every upscale spends free capacity through ``capacity``, the tick's one
+    ledger, and every blocked downscale makes room through it.
     """
 
     topology: "Topology"
@@ -59,7 +59,9 @@ class DecisionContext:
         return cls(
             topology=topology,
             phase=phase,
-            capacity=ConstraintAwareCapacityLedger(snapshot),
+            capacity=ConstraintAwareCapacityLedger(
+                snapshot, pg_ops=frozenset(apmo_profiles.pg_ops)
+            ),
             apmo_profiles=apmo_profiles,
             snapshot=snapshot,
             now=now,

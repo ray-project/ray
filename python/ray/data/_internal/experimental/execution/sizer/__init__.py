@@ -78,7 +78,8 @@ how_many
 
 ledger
     The free capacity left during one tick (``ConstraintAwareCapacityLedger``).
-    Every upscale in the how-many step checks and spends it.
+    Every upscale in the how-many step spends it; then every blocked
+    downscale makes room in it for the upscales that did not fit.
 
 
 Bottleneck snapshot (``bottleneck_observer``)

@@ -23,6 +23,7 @@ from ray.data._internal.experimental.execution.sizer.bottleneck_observer import 
 )
 from ray.data._internal.experimental.execution.sizer.capacity_ledger import (
     ConstraintAwareCapacityLedger,
+    _actors_to_fit,
 )
 from ray.data._internal.experimental.execution.sizer.common import SizeChange
 from ray.data._internal.experimental.execution.sizer.models import (
@@ -40,7 +41,6 @@ from ray.data._internal.experimental.execution.sizer.policy.context import (
 )
 from ray.data._internal.experimental.execution.sizer.policy.sizing_policy import (
     SizingPolicy,
-    _actors_to_fit,
 )
 from ray.data._internal.experimental.execution.sizer.policy.states import (
     OpRule,
@@ -63,6 +63,8 @@ class _Pool:
         self._per_actor = ExecutionResources(cpu=cpu, gpu=gpu)
         self.pending = 0
         self.draining = 0
+        # Node of each draining actor an upscale may reclaim, in reclaim order.
+        self.reclaimable_nodes: list = []
 
     def committed_size(self):
         return self.current
@@ -85,7 +87,10 @@ class _Pool:
         return self.draining
 
     def num_reclaimable_draining_actors(self):
-        return 0
+        return len(self.reclaimable_nodes)
+
+    def reclaimable_node_ids(self, *, limit):
+        return self.reclaimable_nodes[:limit]
 
     def max_actor_concurrency(self):
         return 1
@@ -960,6 +965,60 @@ def test_decide_blocked_ops_share_the_room_to_make():
     assert sorted(removed.values()) == [-1, 0]
 
 
+def test_decide_makes_room_only_from_what_upscales_left():
+    """Room an upscale was granted this tick is taken. g1 has 1 CPU and 1
+    GPU free. The below-min op ranks first and takes the CPU, so the GPU
+    op's actor no longer fits there, and the blocked producer must remove
+    one actor to make room for it."""
+    producer = _op("producer", current=7)
+    producer.actors_by_node = {"g1": 7}
+    below_min = _op("below_min", current=0, min_size=1)
+    gpu_op = _op("Predictor", current=1, max_size=2, cpu=1, gpu=1)
+    ops = [producer, below_min, gpu_op]
+    policy, _ = _policy(ops, next_ops={producer: [gpu_op]})
+    ctx = _gpu_node_ctx(
+        ops,
+        free_by_node={"g1": ExecutionResources(cpu=1, gpu=1)},
+        shares={producer: (0.1, 0.9, 0.0), gpu_op: (1.0, 0.0, 0.0)},
+        bottlenecks=[(gpu_op, 0.9)],
+    )
+    decisions = policy.decide(ctx=ctx)
+    assert _delta(decisions[below_min]) == 1
+    assert decisions[gpu_op].unmet == 1
+    assert (decisions[producer].rule, _delta(decisions[producer])) == (
+        OpRule.DOWNSCALE_BLOCKED,
+        -1,
+    )
+
+
+def test_decide_makes_room_without_the_drains_upscales_reclaim():
+    """A drain an upscale reclaims frees nothing. g1 has a free GPU, and its
+    one CPU is held by a draining actor of the below-min op. The below-min op
+    ranks first and takes that actor back, so the CPU stays taken, and the
+    blocked producer must remove one actor for the GPU op's short actor."""
+    producer = _op("producer", current=7)
+    producer.actors_by_node = {"g1": 7}
+    below_min = _op("below_min", current=0, min_size=1)
+    below_min.actor_pool.reclaimable_nodes = ["g1"]
+    gpu_op = _op("Predictor", current=1, max_size=2, cpu=1, gpu=1)
+    ops = [producer, below_min, gpu_op]
+    policy, _ = _policy(ops, next_ops={producer: [gpu_op]})
+    ctx = _gpu_node_ctx(
+        ops,
+        free_by_node={"g1": ExecutionResources(cpu=0, gpu=1)},
+        free_after_drains_by_node={"g1": ExecutionResources(cpu=1, gpu=1)},
+        shares={producer: (0.1, 0.9, 0.0), gpu_op: (1.0, 0.0, 0.0)},
+        bottlenecks=[(gpu_op, 0.9)],
+    )
+    decisions = policy.decide(ctx=ctx)
+    assert _delta(decisions[below_min]) == 1
+    assert decisions[gpu_op].unmet == 1
+    assert (decisions[producer].rule, _delta(decisions[producer])) == (
+        OpRule.DOWNSCALE_BLOCKED,
+        -1,
+    )
+
+
 @pytest.mark.parametrize(
     "room, expected",
     [
@@ -977,7 +1036,7 @@ def test_actors_to_fit_counts_only_what_the_node_lacks(room, expected):
         _actors_to_fit(
             room=room,
             per_actor=ExecutionResources(cpu=1, memory=25 * MiB),
-            short_per_actor=ExecutionResources(cpu=1, gpu=1, memory=2 * GiB),
+            unmet_per_actor=ExecutionResources(cpu=1, gpu=1, memory=2 * GiB),
         )
         == expected
     )
