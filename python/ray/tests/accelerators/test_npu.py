@@ -123,5 +123,26 @@ def test_auto_detected_more_than_visible(monkeypatch, shutdown_only):
             assert ray.available_resources()["NPU"] == 3
 
 
+@pytest.mark.parametrize(
+    "container_limits,expected",
+    [
+        ({"huawei.com/Ascend910B": 1}, {"NPU": 1}),
+        ({"huawei.com/npu": 4}, {"NPU": 4}),
+        ({"huawei.com/ASCEND310P": 2}, {"NPU": 2}),
+        ({"huawei.com/Ascend910B-memory": 32, "huawei.com/Ascend910B-core": 8}, None),
+        ({"huawei.com/Ascend910B": 1, "huawei.com/Ascend910B-memory": 32}, {"NPU": 1}),
+        ({"huawei.com/Ascend910B": 0}, None),
+        ({"huawei.com/Ascend910B": 1, "huawei.com/Ascend310P": 2}, {"NPU": 2}),
+        ({"aws.amazon.com/neuroncore": 2}, None),
+        ({}, None),
+    ],
+)
+def test_get_node_group_resources_from_container_limits(container_limits, expected):
+    assert (
+        Accelerator.get_node_group_resources_from_container_limits(container_limits)
+        == expected
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
