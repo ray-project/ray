@@ -205,6 +205,9 @@ class Read(
     def supports_projection_pushdown(self) -> bool:
         return self.datasource.supports_projection_pushdown()
 
+    def _can_pushdown_projection(self, exprs: List[Expr]) -> bool:
+        return self.datasource._can_pushdown_projection(exprs)
+
     def get_projection_map(self) -> Optional[Dict[str, str]]:
         return self.datasource.get_projection_map()
 

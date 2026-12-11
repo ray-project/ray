@@ -890,6 +890,22 @@ def test_parquet_read_partitioned_explicit(
     assert materialized.size_bytes() > 0
 
 
+def test_scheduled_parquet_projection_preserves_schema(
+    tmp_path, ray_start_regular_shared
+):
+    path = str(tmp_path / "rows.parquet")
+    field = pa.field("id", pa.int64(), nullable=False, metadata={b"unit": b"user"})
+    schema = pa.schema([field, ("value", pa.string())], metadata={b"source": b"rows"})
+    pq.write_table(pa.Table.from_arrays([[10, 20], ["a", "b"]], schema=schema), path)
+    source = ray.data.read_parquet(path)
+    (ordinary,) = source.select_columns(["id"]).iter_batches(batch_format="pyarrow")
+    (scheduled,) = source.select_columns(["id"], concurrency=2).iter_batches(
+        batch_format="pyarrow"
+    )
+    assert ordinary.schema.field("id").equals(field, check_metadata=True)
+    assert scheduled.equals(ordinary, check_metadata=True)
+
+
 def test_projection_pushdown_non_partitioned(ray_start_regular_shared, temp_dir):
     if ray.data.DataContext.get_current().use_datasource_v2:
         pytest.skip(

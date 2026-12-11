@@ -29,6 +29,10 @@ class _DatasourceProjectionPushdownMixin:
         being pushed down into the reading layer"""
         return False
 
+    def _can_pushdown_projection(self, exprs: List[Expr]) -> bool:
+        """Allow a source to decline a Project before it is reduced to column names."""
+        return True
+
     def get_projection_map(self) -> Optional[Dict[str, str]]:
         """Return the projection map (always an identity mapping).
 
