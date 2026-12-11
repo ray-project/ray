@@ -1,10 +1,10 @@
 """Rewrites filters that min/max statistics can't skip on into plain comparisons.
 
 PyArrow skips row groups and files for ``x >= 5`` but not for ``(x + 1) >= 6``
-or ``s.starts_with("a")``. ``PredicatePushdown`` calls
-``rewrite_derived_predicates`` on each filter it pushes into a Parquet V2 read, which
-turns those into comparisons on the bare column that keep exactly the same
-rows, nulls included.
+or ``s.starts_with("a")``. ``ParquetScanner`` gives listing its filter through
+``rewrite_derived_predicates``, which turns those into comparisons on the bare
+column that keep exactly the same rows, nulls included. Read tasks filter rows
+with the original.
 """
 
 import sys

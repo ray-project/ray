@@ -2,14 +2,9 @@ import copy
 from dataclasses import dataclass, is_dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
-import pyarrow as pa
-
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     append_unique_predicate,
     has_arithmetic,
-)
-from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
-    ParquetScanner,
 )
 from ray.data._internal.logical.interfaces import (
     LogicalOperator,
@@ -28,12 +23,8 @@ from ray.data._internal.logical.operators import (
     Limit,
     Project,
     RandomShuffle,
-    ReadFiles,
     Repartition,
     Union,
-)
-from ray.data._internal.logical.rules.derived_predicates import (
-    rewrite_derived_predicates,
 )
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     _ColumnSubstitutionVisitor,
@@ -293,18 +284,7 @@ class PredicatePushdown(Rule):
             if split.convertible is None:
                 return filter_op
 
-            convertible = split.convertible
-            # Lets min/max statistics skip on ``(x + 1) > t`` and ``starts_with``.
-            # Parquet V2 only: it casts every block to the schema the rewrite trusts.
-            if isinstance(input_op, ReadFiles) and isinstance(
-                input_op.scanner, ParquetScanner
-            ):
-                schema = input_op.infer_schema()
-                if isinstance(schema, pa.Schema):
-                    convertible = rewrite_derived_predicates(
-                        expr=convertible, schema=schema
-                    )
-            result_op = input_op.apply_predicate(convertible)
+            result_op = input_op.apply_predicate(split.convertible)
 
             # If the operator is unchanged (e.g., predicate references partition columns
             # that can't be pushed down), keep the Filter operator

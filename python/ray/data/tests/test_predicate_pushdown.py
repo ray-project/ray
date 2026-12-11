@@ -349,7 +349,7 @@ _INT64_MAX = 2**63 - 1
 def test_derived_predicate_rewrite_keeps_rows(
     ray_start_regular_shared, tmp_path, monkeypatch, predicate
 ):
-    """Rewritten shifted comparisons and prefix matches keep Ray's rows."""
+    """Skipping on rewritten comparisons and prefix matches keeps Ray's rows."""
     monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", True)
     strings = ["a", "a\U0010ffff", "a\U0010ffffz", "b", "\ud7ff", "\ud7ffx", "\ue000"]
     # An int8 file next to an int64 file whose values make int64 ``x + c`` wrap.
@@ -377,26 +377,15 @@ def test_derived_predicate_rewrite_keeps_rows(
             "s": strings[1:] + [None],
         }
     )
-    pq.write_table(narrow, tmp_path / "narrow.parquet")
-    pq.write_table(wide, tmp_path / "wide.parquet")
+    # One row per row group, so a range that misses a value skips its row.
+    pq.write_table(narrow, tmp_path / "narrow.parquet", row_group_size=1)
+    pq.write_table(wide, tmp_path / "wide.parquet", row_group_size=1)
     table = pa.concat_tables([narrow.cast(wide.schema), wide])
 
     for expr in (predicate, ~predicate):
         expected = table.filter(eval_expr(expr=expr, block=table))["id"].to_pylist()
         rows = ray.data.read_parquet(str(tmp_path)).filter(expr=expr).take_all()
         assert sorted(row["id"] for row in rows) == sorted(expected), expr
-
-
-def test_derived_predicate_leaves_v1_reads_unchanged(
-    ray_start_regular_shared, tmp_path, monkeypatch
-):
-    """A V1 read plans with the first file's int64, but the second file is double."""
-    monkeypatch.setattr(ray.data.DataContext.get_current(), "use_datasource_v2", False)
-    pq.write_table(pa.table({"x": [5, 31000]}), tmp_path / "a.parquet")
-    pq.write_table(pa.table({"x": [5.0, 30999.5]}), tmp_path / "b.parquet")
-    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=(col("x") + 1) > 31000)
-
-    assert sorted(row["x"] for row in ds.take_all()) == [30999.5, 31000]
 
 
 @pytest.mark.parametrize(
