@@ -218,8 +218,8 @@ class _ServeCustomEncoders:
         assert isinstance(obj, np.ndarray)
         if obj.dtype.kind == "f":  # floats
             obj = obj.astype(float)
-        if obj.dtype.kind in {"i", "u"}:  # signed and unsigned integers.
-            obj = obj.astype(int)
+        # Integers need no cast: `tolist` returns exact Python ints, while
+        # casting to the platform int wraps uint64 values >= 2**63.
         return obj.tolist()
 
     @staticmethod
