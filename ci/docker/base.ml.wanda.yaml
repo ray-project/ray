@@ -9,6 +9,7 @@ srcs:
   - ci/suppress_output
   - python/requirements.txt
   - python/requirements_compiled.txt
+  - python/requirements_compiled_py$PYTHON.txt
   - python/requirements/test-requirements.txt
   - python/requirements/ml/rllib-requirements.txt
   - python/requirements/ml/rllib-test-requirements.txt
