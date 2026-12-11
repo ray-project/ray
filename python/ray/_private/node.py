@@ -78,6 +78,17 @@ _DRAIN_DEADLINE_MARGIN_MS = 10
 _DRAIN_DEADLINE_MAX_WAIT_MS = 1000
 
 
+def _new_session_name() -> str:
+    """Returns a name for a new session dir, from the current time and pid."""
+    now = datetime.datetime.today()
+    if ray_constants.RAY_ENABLE_SHORT_SESSION_DIR:
+        # Millisecond precision, like `session_250805_101128_096_1234`.
+        date_str = now.strftime("%y%m%d_%H%M%S_%f")[:-3]
+    else:
+        date_str = now.strftime("%Y-%m-%d_%H-%M-%S_%f")
+    return f"session_{date_str}_{os.getpid()}"
+
+
 def _wait_until_past_drain_deadline(deadline_timestamp_ms: int) -> None:
     """Sleep until wall-clock time is past ``deadline_timestamp_ms`` by a margin."""
     remaining_ms = (
@@ -240,11 +251,7 @@ class Node:
                 # subsequent restarts of the head node.
                 maybe_key = self.check_persisted_session_name()
                 if maybe_key is None:
-                    # date including microsecond
-                    date_str = datetime.datetime.today().strftime(
-                        "%Y-%m-%d_%H-%M-%S_%f"
-                    )
-                    self._session_name = f"session_{date_str}_{os.getpid()}"
+                    self._session_name = _new_session_name()
                 else:
                     self._session_name = ray._common.utils.decode(maybe_key)
             else:

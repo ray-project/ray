@@ -1,11 +1,13 @@
 # Unit tests for ray._private.node.Node that do not need a running Ray instance.
+import os
+import re
 import sys
 from unittest.mock import MagicMock
 
 import pytest
 
 import ray._private.ray_constants as ray_constants
-from ray._private.node import Node
+from ray._private.node import Node, _new_session_name
 from ray._raylet import GRPC_STATUS_CODE_UNAVAILABLE
 from ray.exceptions import GcsPassiveError, RpcError
 from ray.tests.unit.passive_test_utils import (
@@ -193,6 +195,21 @@ def test_start_head_processes_forwards_the_passive_gcs_state(monkeypatch, passiv
         raise_on_failure=False,
         gcs_is_passive=passive,
     )
+
+
+@pytest.mark.parametrize(
+    "short, pattern",
+    [
+        (True, r"session_\d{6}_\d{6}_\d{3}_\d+"),
+        (False, r"session_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_\d{6}_\d+"),
+    ],
+)
+def test_new_session_name(monkeypatch, short, pattern):
+    """Regression test for https://github.com/ray-project/ray/issues/55255."""
+    monkeypatch.setattr(ray_constants, "RAY_ENABLE_SHORT_SESSION_DIR", short)
+    name = _new_session_name()
+    assert re.fullmatch(pattern, name), name
+    assert name.endswith(f"_{os.getpid()}")
 
 
 if __name__ == "__main__":
