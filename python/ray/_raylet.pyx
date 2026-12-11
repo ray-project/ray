@@ -167,6 +167,7 @@ from ray.includes.libcoreworker cimport (
     CActorWideGeneratorBackpressureWaiter,
     CActorTaskBackpressureMetadata,
     CReaderRefInfo,
+    CMoveState,
 )
 from ray.includes.stream_redirection cimport (
     CStreamRedirectionOptions,
@@ -712,16 +713,40 @@ def raise_sys_exit_with_custom_error_message(
     raise e
 
 
-cdef CRayStatus check_no_consume_once_args(args):
-    """Return InvalidArgument if any ObjectRef arg was created with _consume_once=True.
+cdef find_consume_once_arg(args):
+    """Return the hex ID of the first ObjectRef arg created with _consume_once=True.
 
-    Other args are serialized into new objects, which are never consume-once.
+    Returns None if there is no such arg.
     """
-    cdef c_vector[CObjectID] arg_ids
+    cdef:
+        c_vector[CObjectID] arg_ids
+        c_vector[optional[CMoveState]] move_states
+        size_t i
+    if not CCoreWorkerProcess.GetCoreWorker().HasConsumeOnceObjects():
+        return None
     for arg in args:
-        if isinstance(arg, ObjectRef):
+        # Only ObjectRef args are checked here. A consume-once ref nested inside
+        # another arg (for eg: [ref], {"k": ref} etc.) is rejected by the serializer.
+        if isinstance(arg, ObjectRef) and not (<ObjectRef>arg).native().IsNil():
             arg_ids.push_back((<ObjectRef>arg).native())
-    return CCoreWorkerProcess.GetCoreWorker().CheckNoConsumeOnceArgs(arg_ids)
+    if arg_ids.empty():
+        return None
+    move_states = CCoreWorkerProcess.GetCoreWorker().GetMoveStates(arg_ids)
+    # The states are checked after the lock is released. That's safe because whether
+    # an object is consume-once never changes: NOT_MOVABLE stays NOT_MOVABLE, and
+    # MOVABLE only becomes MOVED.
+    for i in range(arg_ids.size()):
+        if not move_states[i].has_value():
+            # At this point, objectId is not Nil, therefore move state should not
+            # have null value. This might be a bug somewhere in ReferenceCounter.
+            # The object isn't MOVED/MOVABLE anyway, so letting it pass.
+            logger.warning(
+                f"No reference found for task argument {arg_ids[i].Hex().decode()} "
+                "while checking for consume-once arguments.")
+            continue
+        if move_states[i].value() != CMoveState.NOT_MOVABLE:
+            return arg_ids[i].Hex().decode()
+    return None
 
 
 cdef prepare_args_and_increment_put_refs(
@@ -1075,6 +1100,7 @@ cdef class StreamingGeneratorExecutionContext:
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns
         c_bool *is_retryable_error
         c_string *application_error
+        shared_ptr[CRayObject] completion_error
         shared_ptr[CTaskGeneratorBackpressureWaiter] waiter
         # Per-task accounting for the actor-wide cap. NULL when the actor
         # option `_actor_generator_backpressure_num_objects` is disabled
@@ -1226,6 +1252,28 @@ class StreamingGeneratorStats:
     object_creation_dur_s: float
 
 
+cdef shared_ptr[CRayObject] make_serialized_generator_error(
+        shared_ptr[CRayObject] return_obj):
+    """Return an owned, inlined copy of a serialized generator error.
+
+    A streamed exception may live in plasma, and the owner needs its serialized
+    cause to terminate the stream returns that a failed replay never produced,
+    without depending on another object fetch. `RayObject(copy_data=True)` alone
+    does not turn an owning plasma buffer into a local buffer, so the payload is
+    copied into a `LocalMemoryBuffer` explicitly.
+    """
+    assert return_obj.get() != NULL and return_obj.get().GetData().get() != NULL, (
+        "Serialized generator errors must contain data."
+    )
+    return make_shared[CRayObject](
+        dynamic_pointer_cast[CBuffer, LocalMemoryBuffer](
+            make_shared[LocalMemoryBuffer](
+                return_obj.get().GetData().get().Data(),
+                return_obj.get().GetData().get().Size(), True)),
+        return_obj.get().GetMetadata(),
+        return_obj.get().GetNestedRefs(), True)
+
+
 cdef report_streaming_generator_output(
     StreamingGeneratorExecutionContext context,
     output: object,
@@ -1285,6 +1333,8 @@ cdef report_streaming_generator_output(
             &return_objs,
             context.application_error)
         output_error_reported = True
+        context.completion_error = make_serialized_generator_error(
+            return_objs.back().second)
 
     # Del output here so that we can GC the memory
     # usage asap.
@@ -1361,6 +1411,10 @@ cdef report_streaming_generator_exception(
         context.is_retryable_error,
         context.application_error
     )
+
+    # Carry an owned, inlined copy for the dedicated reply field. The owner only acts
+    # on it for a lineage replay; a plain retry keeps the generator's None return.
+    context.completion_error = make_serialized_generator_error(return_objs[0].second)
 
     # Del exception here so that we can GC the memory
     # usage asap.
@@ -2052,6 +2106,7 @@ cdef void execute_task(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
         c_string *application_error,
@@ -2267,7 +2322,17 @@ cdef void execute_task(
                         else:
                             execute_streaming_generator_sync(context)
 
-                        # Streaming generator output is not used, so set it to None.
+                        # Keep the static None completion value: the owner cannot
+                        # distinguish a plain retry from a lineage replay, and only
+                        # the latter should observe this error. Report it out of
+                        # band instead, so the owner can terminate the stream
+                        # returns that a failed replay never produced.
+                        if (is_reattempt and
+                                (<StreamingGeneratorExecutionContext>context)
+                                .completion_error.get() != NULL):
+                            streaming_generator_completion_error[0] = (
+                                <StreamingGeneratorExecutionContext>context
+                            ).completion_error
                         outputs = None
 
                     next_breakpoint = (
@@ -2428,6 +2493,19 @@ cdef void execute_task(
                         f"{returns[0].size()} return values already created. "
                         "This should only occur when using generator tasks.\n"
                         "See https://github.com/ray-project/ray/issues/28689.")
+            # A failure that reports no stream item (one before the generator
+            # executor starts, a BaseException, or a retryable error whose retries
+            # run out) still needs this error so the owner can terminate a replay's
+            # missing stream returns. A retryable error with retries left is
+            # resubmitted and never read as a completion, so carrying it here is
+            # harmless: the reply is discarded.
+            if (is_reattempt and is_streaming_generator
+                    and num_errors_stored > 0
+                    and returns[0].size() > 0
+                    and returns[0][0].second.get() != NULL):
+                streaming_generator_completion_error[0] = (
+                    make_serialized_generator_error(returns[0][0].second)
+                )
         finally:
             # exit_actor() sets a worker-wide flag that every task must check, so
             # that the worker exits even when exit_actor() is called from a
@@ -2456,6 +2534,7 @@ cdef execute_task_with_cancellation_handler(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
         c_string *application_error,
@@ -2489,8 +2568,8 @@ cdef execute_task_with_cancellation_handler(
     # Once actor is created, users can change the visible accelerator ids within
     # an actor task and we don't want to reset it.
     if (<int>task_type != <int>TASK_TYPE_ACTOR_TASK):
-        original_visible_accelerator_env_vars = ray._private.utils.set_visible_accelerator_ids()
         num_threads_env_vars_set = ray._private.utils.set_num_threads_env_vars_if_unset()
+        original_visible_accelerator_env_vars = ray._private.utils.set_visible_accelerator_ids()
     else:
         original_visible_accelerator_env_vars = None
         num_threads_env_vars_set = []
@@ -2553,6 +2632,7 @@ cdef execute_task_with_cancellation_handler(
                      returns,
                      dynamic_returns,
                      streaming_generator_returns,
+                     streaming_generator_completion_error,
                      is_retryable_error,
                      actor_repr_name,
                      application_error,
@@ -2606,12 +2686,7 @@ cdef execute_task_with_cancellation_handler(
             if "OMP_NUM_THREADS" in num_threads_env_vars_set:
                 # Restore default single-thread fallback (set_num_threads_env_vars_if_unset()
                 # sets OMP_NUM_THREADS when unset) if modules were imported pre-fork.
-                for module_name in ray_constants.THREAD_POOL_MODULES:
-                    if module_name in sys.modules:
-                        try:
-                            sys.modules[module_name].set_num_threads(1)
-                        except Exception:
-                            pass
+                ray._private.utils.set_thread_pool_module_threads(1)
 
 
     if execution_info.max_calls != 0:
@@ -2680,6 +2755,7 @@ cdef CRayStatus task_execution_handler(
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *returns,
         c_vector[c_pair[CObjectID, shared_ptr[CRayObject]]] *dynamic_returns,
         c_vector[c_pair[CObjectID, c_bool]] *streaming_generator_returns,
+        shared_ptr[CRayObject] *streaming_generator_completion_error,
         shared_ptr[LocalMemoryBuffer] &creation_task_exception_pb_bytes,
         c_bool *is_retryable_error,
         c_string *actor_repr_name,
@@ -2727,6 +2803,7 @@ cdef CRayStatus task_execution_handler(
                             returns,
                             dynamic_returns,
                             streaming_generator_returns,
+                            streaming_generator_completion_error,
                             is_retryable_error,
                             actor_repr_name,
                             application_error,
@@ -3364,6 +3441,10 @@ cdef class CoreWorker:
         if self._gc_thread is not None:
             self._gc_thread.stop()
             self._gc_thread = None
+        # Set while holding the GIL so that no reference release that checks this
+        # flag can reach the C++ core worker once Shutdown() starts tearing it down.
+        # Calling into it after that exits the process (see GetCoreWorker()).
+        self._is_shut_down = True
         with nogil:
             CCoreWorkerProcess.Shutdown()
 
@@ -4009,10 +4090,10 @@ cdef class CoreWorker:
             TaskID current_task = self.get_current_task_id()
             c_string call_site
 
-        status = check_no_consume_once_args(args)
-        if not status.ok():
+        consume_once_arg = find_consume_once_arg(args)
+        if consume_once_arg is not None:
             raise ValueError(
-                f"{status.message().decode()} "
+                f"Object {consume_once_arg} was created with _consume_once=True. "
                 "It can't be passed as an argument to a task.")
 
         self.python_scheduling_strategy_to_c(
@@ -4118,10 +4199,10 @@ cdef class CoreWorker:
             c_vector[CFallbackOption] c_fallback_strategy
             c_string call_site
 
-        status = check_no_consume_once_args(args)
-        if not status.ok():
+        consume_once_arg = find_consume_once_arg(args)
+        if consume_once_arg is not None:
             raise ValueError(
-                f"{status.message().decode()} "
+                f"Object {consume_once_arg} was created with _consume_once=True. "
                 "It can't be passed as an argument to an actor constructor.")
 
         self.python_scheduling_strategy_to_c(
@@ -4382,6 +4463,8 @@ cdef class CoreWorker:
                         f" {(dereference(actor_handle).MaxPendingCalls())}"
                         " tasks are queued on the actor. This limit can be adjusted"
                         " with the `max_pending_calls` actor option.")
+                elif status.IsInvalidArgument():
+                    raise ValueError(status.message().decode())
                 else:
                     raise Exception(f"Failed to submit task to actor {actor_id} "
                                     f"due to {status.message()}")
@@ -4469,6 +4552,8 @@ cdef class CoreWorker:
     def remove_actor_handle_reference(self, ActorID actor_id):
         cdef:
             CActorID c_actor_id = actor_id.native()
+        if self._is_shut_down:
+            return
         CCoreWorkerProcess.GetCoreWorker().RemoveActorHandleReference(
             c_actor_id)
 
@@ -4632,6 +4717,8 @@ cdef class CoreWorker:
     def remove_object_ref_reference(self, ObjectRef object_ref):
         cdef:
             CObjectID c_object_id = object_ref.native()
+        if self._is_shut_down:
+            return
         # We need to release the gil since object destruction may call the
         # unhandled exception handler.
         with nogil:
@@ -4696,6 +4783,30 @@ cdef class CoreWorker:
                 c_object_id, &c_owner_address)
         check_status(op_status)
         return c_owner_address.SerializeAsString()
+
+    def has_consume_once_objects(self):
+        """Return True if this worker owns any object created with _consume_once=True.
+
+        Doesn't take the reference counter lock.
+        """
+        return CCoreWorkerProcess.GetCoreWorker().HasConsumeOnceObjects()
+
+    def get_move_state(self, ObjectRef object_ref):
+        """Return the move state of an ObjectRef in this worker's reference table.
+
+        Returns "NOT_MOVABLE", "MOVABLE" or "MOVED", or None if this worker has no
+        reference to the object.
+        """
+        cdef:
+            optional[CMoveState] move_state = (
+                CCoreWorkerProcess.GetCoreWorker().GetMoveState(object_ref.native()))
+        if not move_state.has_value():
+            return None
+        if move_state.value() == CMoveState.MOVABLE:
+            return "MOVABLE"
+        if move_state.value() == CMoveState.MOVED:
+            return "MOVED"
+        return "NOT_MOVABLE"
 
     def serialize_object_ref(self, ObjectRef object_ref):
         cdef:
@@ -5380,6 +5491,8 @@ cdef class CoreWorker:
         cdef:
             CObjectID c_generator_id = generator_id.native()
 
+        if self._is_shut_down:
+            return
         with nogil:
             CCoreWorkerProcess.GetCoreWorker().AsyncDelObjectRefStream(c_generator_id)
 

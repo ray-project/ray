@@ -5,8 +5,7 @@ from ray.experimental.sandbox.backend.base import (
     ExecResult,
     SandboxStatus,
 )
-from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxNotFoundError
+from ray.experimental.sandbox.config import SandboxConfig, pop_removed_readonly
 from ray.experimental.sandbox.runtime import SandboxRuntime
 
 
@@ -14,19 +13,22 @@ from ray.experimental.sandbox.runtime import SandboxRuntime
 class Sandbox:
     """Ray actor proxy for managing scheduling, lifecycle, command execution, and file I/O for an isolated sandbox instance.
 
+    The sandbox writes to a private copy-on-write overlay over its image.
+    Sandboxes that share an image don't see each other's writes, the cached
+    image is never modified, and the overlay is discarded with the sandbox.
+
     Args:
         image: Container image for the sandbox environment.
         cpu: Number of CPU cores allocated to the sandbox.
         memory: Amount of memory allocated to the sandbox (e.g. "1Gi", "512Mi").
         env: Environment variables to inject into the sandbox.
         workdir: Working directory for commands; None uses the image's
-            WORKDIR. On a readonly rootfs an explicit workdir is also the
-            sandbox's only writable path; see
-            :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            WORKDIR.
         ttl_seconds: Optional time-to-live in seconds, wall-clock from
             creation (not idle time). None (default) or <= 0 disables it.
         timeout_seconds: Timeout in seconds for sandbox creation.
-        rootless: If True, run gVisor in rootless mode.
+        rootless: If True, run gVisor in rootless mode. None (default) means
+            True on create, and on restore keeps the checkpoint's.
         network: Network mode ("none", "public", "host", "sandbox"); see
             :class:`~ray.experimental.sandbox.config.SandboxConfig`. "public"
             is the recommended internet-access mode.
@@ -42,17 +44,16 @@ class Sandbox:
         capabilities: Linux capabilities, written exactly (None keeps the
             runtime default; ``[]`` means none); see
             ``DOCKER_DEFAULT_CAPABILITIES``.
-        readonly: If True (default), mount container image rootfs in read-only mode
-            such that only ``workdir`` is writable. If False, the entire root filesystem
-            is writable. Writes are isolated within a per-sandbox copy-on-write overlay
-            filesystem, ensuring multiple sandboxes running the same container image do
-            not interfere with each other or modify the base image.
-        disk: Size cap of the writable rootfs (e.g. "10Gi"); writes past it
-            fail with ENOSPC. Zero (default) means no cap. Requires
-            ``readonly=False`` or a ``workdir``; see
+        disk: Size cap of the root filesystem overlay (e.g. "10Gi"); writes
+            past it fail with ENOSPC. None (default) or zero means no cap, and
+            on restore None keeps the checkpoint's; see
             :class:`~ray.experimental.sandbox.config.SandboxConfig`.
         restore_from: Path to checkpoint directory if restoring an existing sandbox.
-        **kwargs: Additional parameters passed to runtime.
+        remote: If True, allow restore from a remote/shared checkpoint path across VM nodes.
+        **kwargs: Additional parameters passed to runtime. The removed
+            ``readonly`` option is still recognized: ``readonly=False`` is
+            ignored with a deprecation warning, and ``readonly=True`` raises
+            a ``ValueError``.
     """
 
     def __init__(
@@ -64,14 +65,14 @@ class Sandbox:
         workdir: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
         timeout_seconds: float = 30.0,
-        rootless: bool = True,
+        rootless: Optional[bool] = None,
         network: Optional[str] = None,
         dns: Optional[List[str]] = None,
         cidr_allowlist: Optional[List[str]] = None,
         capabilities: Optional[List[str]] = None,
-        readonly: Optional[bool] = None,
-        disk: Union[str, int, float] = 0,
+        disk: Optional[Union[str, int, float]] = None,
         restore_from: Optional[str] = None,
+        remote: Optional[bool] = None,
         **kwargs,
     ):
         if "gpu_ids" in kwargs:
@@ -79,14 +80,14 @@ class Sandbox:
                 "Sandbox does not accept 'gpu_ids'. A sandbox gets every GPU "
                 "Ray assigned this actor, from ray.get_gpu_ids()."
             )
+        # Callers written for the removed option still pass it.
+        pop_removed_readonly(kwargs)
 
         # Extract CPU and memory from Ray assigned resources if not explicitly provided
         # For restore_from, do not default to actor-assigned resources unless explicitly requested,
         # so that the checkpoint's recorded resource limits are preserved.
         if not restore_from:
             env = env or {}
-            if readonly is None:
-                readonly = True
             try:
                 assigned = ray.get_runtime_context().get_assigned_resources()
                 if cpu is None and "CPU" in assigned and assigned["CPU"] > 0:
@@ -112,16 +113,21 @@ class Sandbox:
                 restore_kwargs["cidr_allowlist"] = cidr_allowlist
             if capabilities is not None:
                 restore_kwargs["capabilities"] = capabilities
-            if readonly is not None:
-                restore_kwargs["readonly"] = readonly
-            if disk:
+            if disk is not None:
                 restore_kwargs["disk"] = disk
+            if rootless is not None:
+                restore_kwargs["rootless"] = rootless
+            # Named parameters aren't in kwargs: pass the image on too, so
+            # that restore rejects a different one instead of ignoring it.
+            if image is not None:
+                restore_kwargs["image"] = image
 
             self.instance_id = self.runtime.restore(
                 checkpoint_path=restore_from,
                 cpu=cpu,
                 memory=memory,
                 ttl_seconds=ttl_seconds,
+                remote=remote,
                 timeout_seconds=timeout_seconds,
                 **restore_kwargs,
             )
@@ -143,13 +149,12 @@ class Sandbox:
                 workdir=workdir,
                 ttl_seconds=ttl_seconds,
                 timeout_seconds=timeout_seconds,
-                rootless=rootless,
+                rootless=rootless if rootless is not None else True,
                 network=network,
                 dns=dns,
                 cidr_allowlist=cidr_allowlist,
                 capabilities=capabilities,
-                readonly=readonly,
-                disk=disk,
+                disk=disk if disk is not None else 0,
                 gpu_ids=gpu_ids,
                 **kwargs,
             )
@@ -174,12 +179,7 @@ class Sandbox:
         Returns:
             SandboxConfig of the sandbox instance.
         """
-        meta = self.runtime._backend._sandbox_metadata.get(self.instance_id)
-        if not meta:
-            raise SandboxNotFoundError(
-                f"Sandbox '{self.instance_id}' not found or already deleted."
-            )
-        return meta["config"]
+        return self.runtime.backend.get_config(self.instance_id)
 
     def exec(
         self,
@@ -274,10 +274,9 @@ class Sandbox:
     ) -> str:
         """Push the sandbox's base image and root filesystem changes to a registry.
 
-        The sandbox must have been created with ``readonly=False``. Registry
-        credentials come from ``$DOCKER_CONFIG`` on the node that runs this
-        actor. The actor runs one call at a time, so other calls wait until
-        the push finishes; see ``SandboxRuntime.commit``.
+        Registry credentials come from ``$DOCKER_CONFIG`` on the node that
+        runs this actor. The actor runs one call at a time, so other calls
+        wait until the push finishes; see ``SandboxRuntime.commit``.
 
         Args:
             image: Target reference with a tag, such as ``registry/repo:tag``.
@@ -296,6 +295,7 @@ class Sandbox:
         checkpoint_path: Optional[str] = None,
         leave_running: bool = True,
         timeout_seconds: float = 30.0,
+        remote: bool = False,
         **kwargs,
     ) -> str:
         """Create a checkpoint of the running sandbox.
@@ -304,6 +304,9 @@ class Sandbox:
             checkpoint_path: Path where the checkpoint directory will be saved.
             leave_running: If True, keep the sandbox running after checkpointing.
             timeout_seconds: Timeout for the checkpoint operation.
+            remote: If True, mark checkpoint as remote/shared across VM nodes.
+                Requires an absolute ``checkpoint_path`` on storage that every
+                node mounts at the same path.
             **kwargs: Additional parameters passed to runtime checkpoint.
 
         Returns:
@@ -313,6 +316,7 @@ class Sandbox:
             self.instance_id,
             checkpoint_path=checkpoint_path,
             leave_running=leave_running,
+            remote=remote,
             timeout_seconds=timeout_seconds,
             **kwargs,
         )

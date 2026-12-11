@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import click
 
 from ray._private.ray_constants import DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES
+from ray.autoscaler._private.auth_token import AUTH_TOKEN_REMOTE_PATH
 from ray.autoscaler._private.cli_logger import cf, cli_logger
 from ray.autoscaler._private.constants import (
     AUTOSCALER_NODE_SSH_INTERVAL_S,
@@ -103,6 +104,34 @@ def _with_environment_variables(cmd: str, environment_variables: Dict[str, objec
         as_strings.append(s)
     all_vars = "".join(as_strings)
     return all_vars + cmd
+
+
+_OUTPUT_START_MARKER = "__RAY_COMMAND_OUTPUT_START__"
+_OUTPUT_END_MARKER = "__RAY_COMMAND_OUTPUT_END__"
+
+
+def _with_output_markers(cmd: str) -> str:
+    """Bracket the command's stdout with markers.
+
+    Login shells run profile scripts that may print a MOTD, quota warnings or
+    similar banners before (and after) the command runs. Callers that parse the
+    captured output, e.g. ``docker inspect`` JSON, break on that extra text.
+    The markers let :func:`_strip_output_markers` recover just the command's
+    own output while preserving its exit code.
+    """
+    return (
+        f"echo {_OUTPUT_START_MARKER}; ({cmd}); __ray_status=$?; "
+        f"echo; echo {_OUTPUT_END_MARKER}; exit $__ray_status"
+    )
+
+
+def _strip_output_markers(output: bytes) -> bytes:
+    """Return the part of ``output`` between the markers, if both are present."""
+    start = output.find(_OUTPUT_START_MARKER.encode())
+    end = output.rfind(_OUTPUT_END_MARKER.encode())
+    if start == -1 or end == -1 or end < start:
+        return output
+    return output[start + len(_OUTPUT_START_MARKER) : end].strip(b"\r\n")
 
 
 def _with_interactive(cmd):
@@ -304,7 +333,9 @@ class SSHCommandRunner(CommandRunnerInterface):
                     use_login_shells=is_using_login_shells(),
                 )
             else:
-                return self.process_runner.check_output(final_cmd)
+                return _strip_output_markers(
+                    self.process_runner.check_output(final_cmd)
+                )
         except subprocess.CalledProcessError as e:
             joined_cmd = " ".join(final_cmd)
             if not is_using_login_shells():
@@ -387,6 +418,8 @@ class SSHCommandRunner(CommandRunnerInterface):
         if cmd:
             if environment_variables:
                 cmd = _with_environment_variables(cmd, environment_variables)
+            if with_output:
+                cmd = _with_output_markers(cmd)
             if is_using_login_shells():
                 final_cmd += _with_interactive(cmd)
             else:
@@ -572,22 +605,9 @@ class DockerCommandRunner(CommandRunnerInterface):
                 # Without it, docker copies the source *into* the target
                 host_destination += "/."
 
-            # This path may not exist inside the container. This ensures
-            # that the path is created!
-            prefix = with_docker_exec(
-                [
-                    "mkdir -p {}".format(
-                        os.path.dirname(self._docker_expand_user(target))
-                    )
-                ],
-                container_name=self.container_name,
-                with_interactive=is_using_login_shells(),
-                docker_cmd=self.docker_cmd,
-            )[0]
-
             self.ssh_command_runner.run(
                 "{} && rsync -e '{} exec -i' -avz {} {}:{}".format(
-                    prefix,
+                    self._create_parent_in_container_cmd(target),
                     self.docker_cmd,
                     host_destination,
                     self.container_name,
@@ -595,6 +615,16 @@ class DockerCommandRunner(CommandRunnerInterface):
                 ),
                 silent=is_rsync_silent(),
             )
+
+    def _create_parent_in_container_cmd(self, target: str) -> str:
+        """Return a host command that creates the parent directory of
+        `target` in the container, since rsync doesn't create it."""
+        return with_docker_exec(
+            ["mkdir -p {}".format(os.path.dirname(self._docker_expand_user(target)))],
+            container_name=self.container_name,
+            with_interactive=is_using_login_shells(),
+            docker_cmd=self.docker_cmd,
+        )[0]
 
     def run_rsync_down(self, source, target, options=None):
         options = options or {}
@@ -762,7 +792,11 @@ class DockerCommandRunner(CommandRunnerInterface):
     def run_init(
         self, *, as_head: bool, file_mounts: Dict[str, str], sync_run_yet: bool
     ):
-        BOOTSTRAP_MOUNTS = ["~/ray_bootstrap_config.yaml", "~/ray_bootstrap_key.pem"]
+        BOOTSTRAP_MOUNTS = [
+            "~/ray_bootstrap_config.yaml",
+            "~/ray_bootstrap_key.pem",
+            AUTH_TOKEN_REMOTE_PATH,
+        ]
 
         specific_image = self.docker_config.get(
             f"{'head' if as_head else 'worker'}_image", self.docker_config.get("image")
@@ -853,7 +887,7 @@ class DockerCommandRunner(CommandRunnerInterface):
             self.run(start_command, run_env="host")
             docker_run_executed = True
 
-        # Explicitly copy in ray bootstrap files.
+        # Explicitly copy in ray bootstrap files and the auth token.
         for mount in BOOTSTRAP_MOUNTS:
             if mount in file_mounts:
                 if not sync_run_yet:
@@ -862,7 +896,8 @@ class DockerCommandRunner(CommandRunnerInterface):
                     # is called before the first `file_sync` happens
                     self.run_rsync_up(file_mounts[mount], mount)
                 self.ssh_command_runner.run(
-                    "rsync -e '{cmd} exec -i' -avz {src} {container}:{dst}".format(
+                    "{mkdir} && rsync -e '{cmd} exec -i' -avz {src} {container}:{dst}".format(
+                        mkdir=self._create_parent_in_container_cmd(mount),
                         cmd=self.docker_cmd,
                         src=os.path.join(
                             self._get_docker_host_mount_location(

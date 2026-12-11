@@ -6,8 +6,8 @@ description: Rebuild Ray from source — determines the right build mode based o
 # Rebuild Ray
 
 Canonical build docs: doc/source/ray-contribute/development.md
-Use the user's configured Python from CLAUDE.local.md, or fall back to `which python`.
-Update this skill if any changes are detected in development.rst.
+Use the active Python environment (`which python`).
+Update this skill when doc/source/ray-contribute/development.md changes.
 
 ## Determine what to rebuild
 
