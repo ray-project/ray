@@ -129,6 +129,11 @@ class TqdmExecutionProgressManager(BaseExecutionProgressManager):
         # tqdm is automatically started
         pass
 
+    def should_refresh(self) -> bool:
+        # ``refresh()`` redraws the bars immediately (it does not go through
+        # tqdm's ``mininterval``), so every update is displayed.
+        return True
+
     def refresh(self):
         self._total.refresh()
         for pg in self._sub_progress_bars:

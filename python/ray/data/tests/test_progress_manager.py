@@ -157,6 +157,12 @@ class TestGetProgressManager:
                 "[dataset]: Run `pip install rich` to enable progress reporting."
             )
 
+    def test_noop_progress_manager_never_refreshes(self, mock_topology):
+        """Nothing is displayed, so the executor can skip the operator walk."""
+        manager = NoopExecutionProgressManager("test_id", mock_topology, True, True)
+
+        assert not manager.should_refresh()
+
     @pytest.mark.parametrize(
         "enable_progress,enable_op_progress,expected_type",
         [
@@ -213,13 +219,16 @@ class TestLoggingProgressManager:
         )
 
         # Initial logging of progress
+        assert pg.should_refresh()
         mock_logger.info.reset_mock()
         pg.refresh()
+        assert not pg.should_refresh()
         mock_logger.info.assert_any_call("======= Running Dataset: dataset_123 =======")
         mock_logger.info.assert_any_call("Total Progress: 0/?")
 
         # Only 5 seconds passed from previous log, so logging doesn't occur
         current_time += 5
+        assert not pg.should_refresh()
         mock_logger.info.reset_mock()
         pg.update_total_progress(1, 10)
         pg.refresh()
@@ -227,6 +236,7 @@ class TestLoggingProgressManager:
 
         # 10 seconds has passed, so must log previous progress.
         current_time += 10
+        assert pg.should_refresh()
         mock_logger.info.reset_mock()
         pg.refresh()
         mock_logger.info.assert_any_call("======= Running Dataset: dataset_123 =======")
