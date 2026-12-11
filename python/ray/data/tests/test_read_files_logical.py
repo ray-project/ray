@@ -27,7 +27,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 impo
 from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
     ParquetScanner,
 )
-from ray.data._internal.logical.operators import ListFiles, ReadFiles
+from ray.data._internal.logical.operators import Filter, ListFiles, ReadFiles
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import Expr, col
 
@@ -165,12 +165,6 @@ def _assert_pred_equals(
         # mixed ``OR`` is pushed with the data conjuncts.
         (
             True,
-            (col("a") > 0) | (col("country") == "US"),
-            (col("a") > 0) | (col("country") == "US"),
-            None,
-        ),
-        (
-            True,
             (col("a") > 0)
             & (col("country") == "US")
             & ((col("a") < 100) | (col("country") == "CA")),
@@ -178,7 +172,7 @@ def _assert_pred_equals(
             col("country") == "US",
         ),
     ],
-    ids=["data_only", "partition_only", "mixed_and", "mixed_or", "and_with_mixed_or"],
+    ids=["data_only", "partition_only", "mixed_and", "and_with_mixed_or"],
 )
 def test_apply_predicate_splits_data_and_partition(
     tmp_path, partitioned, predicate, expected_data, expected_partition
@@ -197,6 +191,26 @@ def test_apply_predicate_splits_data_and_partition(
     assert isinstance(orig_scanner, ParquetScanner)
     assert orig_scanner.predicate is None
     assert orig_scanner.partition_predicate is None
+
+
+def test_apply_predicate_keeps_mixed_or_above_without_flag(tmp_path, monkeypatch):
+    # A reader that can't filter on partition columns must not get a mixed OR.
+    monkeypatch.setattr(ParquetScanner, "reader_filters_partition_columns", False)
+    op = _mk_partitioned_read_files(tmp_path)
+    pure_data = col("a") > 0
+    pure_partition = col("country") == "US"
+    mixed_or = (col("a") < 100) | (col("country") == "CA")
+
+    result = op.apply_predicate(pure_data & pure_partition & mixed_or)
+
+    assert isinstance(result, Filter)
+    new_read = result.input_dependencies[0]
+    assert isinstance(new_read, ReadFiles)
+    new_scanner = new_read.scanner
+    assert isinstance(new_scanner, ParquetScanner)
+    _assert_pred_equals(new_scanner.predicate, pure_data)
+    _assert_pred_equals(new_scanner.partition_predicate, pure_partition)
+    _assert_pred_equals(result.predicate_expr, mixed_or)
 
 
 @pytest.mark.parametrize(

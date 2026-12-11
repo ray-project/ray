@@ -1591,7 +1591,23 @@ class TestPushIntoBranchesBehavior:
         assert rows_same(ds.to_pandas(), expected.to_pandas())
 
 
-def test_limit_over_partition_filter(ray_start_regular_shared, tmp_path):
+@pytest.fixture
+def write_year_folders(tmp_path):
+    """Write ``year=<y>/data.parquet`` holding ``x = 0..49`` for each year."""
+
+    def write(years):
+        for year in years:
+            (tmp_path / f"year={year}").mkdir()
+            pq.write_table(
+                pa.table({"x": list(range(50))}),
+                tmp_path / f"year={year}" / "data.parquet",
+            )
+        return tmp_path
+
+    return write
+
+
+def test_limit_over_partition_filter(ray_start_regular_shared, write_year_folders):
     """A limit under a partition filter must be correct *and* still stop early.
 
     Listing prunes on row-group statistics, which cannot see partition columns
@@ -1605,14 +1621,9 @@ def test_limit_over_partition_filter(ray_start_regular_shared, tmp_path):
     drops ``year=2019`` before reading its footer. Every row it counts towards
     the limit now belongs to a file the reader keeps.
     """
-    for year in (2019, 2020):
-        (tmp_path / f"year={year}").mkdir()
-        pq.write_table(
-            pa.table({"x": list(range(50))}),
-            tmp_path / f"year={year}" / "data.parquet",
-        )
+    root = write_year_folders((2019, 2020))
 
-    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=col("year") == "2020")
+    ds = ray.data.read_parquet(str(root)).filter(expr=col("year") == "2020")
 
     optimized_plan = LogicalOptimizer().optimize(ds.limit(5)._logical_plan)
     list_files = get_operators_of_type(optimized_plan, ListFiles)
@@ -1625,16 +1636,13 @@ def test_limit_over_partition_filter(ray_start_regular_shared, tmp_path):
     assert len(ds.take(5)) == 5
 
 
-def test_limit_over_mixed_partition_filter(ray_start_regular_shared, tmp_path):
+def test_limit_over_mixed_partition_filter(
+    ray_start_regular_shared, write_year_folders
+):
     """The reader drops the rows a pushed mixed filter rejects before the limit."""
-    for year in (2019, 2020):
-        (tmp_path / f"year={year}").mkdir()
-        pq.write_table(
-            pa.table({"x": list(range(50))}),
-            tmp_path / f"year={year}" / "data.parquet",
-        )
+    root = write_year_folders((2019, 2020))
 
-    ds = ray.data.read_parquet(str(tmp_path)).filter(
+    ds = ray.data.read_parquet(str(root)).filter(
         expr=(col("year") == "2021") | (col("x") >= 45)
     )
 
@@ -1642,21 +1650,26 @@ def test_limit_over_mixed_partition_filter(ray_start_regular_shared, tmp_path):
     assert rows == [(year, x) for year in ("2019", "2020") for x in range(45, 50)]
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_mixed_partition_filter_skips_ruled_out_folders(
-    ray_start_regular_shared, tmp_path
+    ray_start_regular_shared, write_year_folders, datasource_v2
 ):
     """Folders no branch of a mixed ``OR`` names are never opened."""
-    for year in (2019, 2020, 2021):
-        (tmp_path / f"year={year}").mkdir()
-        pq.write_table(
-            pa.table({"x": list(range(50))}),
-            tmp_path / f"year={year}" / "data.parquet",
-        )
-    ds = ray.data.read_parquet(str(tmp_path)).filter(
+    root = write_year_folders((2019, 2020, 2021))
+    ds = ray.data.read_parquet(str(root)).filter(
         expr=((col("year") == "2019") & (col("x") >= 45)) | (col("year") == "2020")
     )
-    # Reading year=2021 now fails, so the read passes only if it skips that folder.
-    (tmp_path / "year=2021" / "data.parquet").write_bytes(b"not parquet")
+
+    (list_files,) = get_operators_of_type(
+        LogicalOptimizer().optimize(ds._logical_plan), ListFiles
+    )
+    pruner = list_files.partition_pruner
+    assert pruner is not None
+    # Listing drops year=2021 before reading any file in it.
+    assert [
+        pruner.should_include(str(root / f"year={year}" / "data.parquet"))
+        for year in (2019, 2020, 2021)
+    ] == [True, True, False]
 
     rows = sorted((row["year"], row["x"]) for row in ds.take_all())
     assert rows == [("2019", x) for x in range(45, 50)] + [
@@ -1665,7 +1678,7 @@ def test_mixed_partition_filter_skips_ruled_out_folders(
 
 
 def test_limit_over_partition_filter_prunes_before_listing(
-    ray_start_regular_shared, tmp_path
+    ray_start_regular_shared, write_year_folders
 ):
     """Listing reads footers only for files the partition filter keeps.
 
@@ -1673,14 +1686,9 @@ def test_limit_over_partition_filter_prunes_before_listing(
     dataset, because the limit has to be abandoned to stay correct. The
     ``ListFiles`` output row count is one row per file whose footer was read.
     """
-    for year in range(2000, 2020):
-        (tmp_path / f"year={year}").mkdir()
-        pq.write_table(
-            pa.table({"x": list(range(50))}),
-            tmp_path / f"year={year}" / "data.parquet",
-        )
+    root = write_year_folders(range(2000, 2020))
 
-    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=col("year") >= "2010")
+    ds = ray.data.read_parquet(str(root)).filter(expr=col("year") >= "2010")
 
     # 10 of 20 partitions match, and a limit of 5 is satisfied by the first
     # file, so listing should stop far short of even those 10.

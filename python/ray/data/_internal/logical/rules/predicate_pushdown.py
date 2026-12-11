@@ -29,16 +29,9 @@ from ray.data._internal.logical.operators import (
 )
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     _ColumnSubstitutionVisitor,
-    _ExprVisitorBase,
     get_column_references,
 )
-from ray.data.expressions import (
-    ColumnExpr,
-    Expr,
-    MonotonicallyIncreasingIdExpr,
-    Operation,
-    col,
-)
+from ray.data.expressions import Expr, Operation, col
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
     _flatten_and_split_predicate_chain,
@@ -62,21 +55,6 @@ class _ConvertibilitySplit:
 
     convertible: Optional[Expr]
     residual: Optional[Expr]
-
-
-class _MonotonicIdVisitor(_ExprVisitorBase):
-    """Find row IDs whose values would change if read pushdown removed rows."""
-
-    def __init__(self):
-        self.found = False
-
-    def visit_column(self, expr: ColumnExpr) -> None:
-        pass
-
-    def visit_monotonically_increasing_id(
-        self, expr: MonotonicallyIncreasingIdExpr
-    ) -> None:
-        self.found = True
 
 
 class PredicatePushdown(Rule):
@@ -285,6 +263,13 @@ class PredicatePushdown(Rule):
         input_op = filter_op.input_dependencies[0]
         predicate_expr = filter_op.predicate_expr
 
+        # Do not relocate a filter whose predicate is non-idempotent
+        # (random/uuid/monotonically_increasing_id): pushing it or any of its
+        # conjuncts into a read, through a pass-through operator, into Union
+        # branches, or to a Join side changes the rows the expression sees.
+        if not predicate_expr.is_idempotent():
+            return filter_op
+
         # Case 1: Check if operator supports predicate pushdown (e.g., Read).
         # The read stage never renames columns (renaming is always carried
         # by an ``AliasExpr`` in a ``Project`` operator above the read), so
@@ -294,11 +279,6 @@ class PredicatePushdown(Rule):
             isinstance(input_op, LogicalOperatorSupportsPredicatePushdown)
             and input_op.supports_predicate_pushdown()
         ):
-            row_ids = _MonotonicIdVisitor()
-            row_ids.visit(predicate_expr)
-            if row_ids.found:
-                # Pushing any conjunct changes the remaining rows' IDs.
-                return filter_op
             # Datasources evaluate pushed predicates via PyArrow. A predicate
             # that can't be lowered to PyArrow (e.g. it contains a UDF) must
             # stay as a Filter. Split the top level AND chain so the convertible
@@ -324,14 +304,6 @@ class PredicatePushdown(Rule):
             if split.residual is None:
                 return result_op
             return Filter(predicate_expr=split.residual, input_dependencies=[result_op])
-
-        # Datasource pushdown (Case 1) leaves random/uuid expressions above the read.
-        # Beyond that, do not relocate a filter whose predicate
-        # is non-idempotent (random/uuid/monotonically_increasing_id): pushing it
-        # through a pass-through operator, into Union branches, or to a Join side
-        # changes the row set / position the expression is evaluated over.
-        if not predicate_expr.is_idempotent():
-            return filter_op
 
         # Case 2: Check if operator allows predicates to pass through
         if isinstance(input_op, LogicalOperatorSupportsPredicatePassThrough):

@@ -180,7 +180,11 @@ def test_partition_filter_keeps_physical_statistics_pruning(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "year, unit_ids", [("2024", [(2,), (3,)]), ("2023", [(0,), (1,), (2,), (3,)])]
+    "year, unit_ids",
+    [
+        pytest.param("2024", [(2,), (3,)], id="other_partition"),
+        pytest.param("2023", [(0,), (1,), (2,), (3,)], id="matching_partition"),
+    ],
 )
 def test_mixed_filter_prunes_by_the_files_partition_value(tmp_path, year, unit_ids):
     """``(year == "2023") | (id >= 50)`` prunes on ``id`` where ``year`` differs."""

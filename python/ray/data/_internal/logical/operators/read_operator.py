@@ -7,6 +7,7 @@ from ray.data._internal.compute import ComputeStrategy
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
     combine_predicates,
+    derive_implied_predicate,
 )
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsFilterPushdown,
@@ -445,33 +446,51 @@ class ReadFiles(
             return Filter(predicate_expr=residual_unpushed, input_dependencies=[new_op])
 
         # Cuts the top-level ``AND`` chain into three buckets by referenced
-        # columns: partition-only, data-only, and mixed.
+        # columns: partition-only, data-only, and mixed. Only an ``AND`` chain
+        # is splittable: each conjunct must hold on its own, so where each one
+        # is applied doesn't change the result.
         split = _split_predicate_by_columns(predicate_expr, partition_cols)
 
-        new_scanner = self.scanner
-        # Only an ``AND`` chain is splittable: each conjunct must hold on its
-        # own, so where each one is applied doesn't change the result.
-        residual_unpushed = None
-        if split.partition_predicate is not None:
-            new_scanner = new_scanner.prune_partitions(split.partition_predicate)
-        # Mixed conjuncts (e.g. an ``OR`` over partition and data columns) are
-        # offered with the data ones; a scanner whose reader can't evaluate
-        # partition columns declines them.
-        filter_predicate = combine_predicates(
-            split.data_predicate, split.residual_predicate
+        def on_partition_columns(conjunct: Expr) -> bool:
+            columns = set(get_column_references(conjunct))
+            return bool(columns) and columns <= partition_cols
+
+        # A mixed ``OR`` whose every branch names a partition column also prunes
+        # partitions: ``((p == "a") & (x > 1)) | (p == "b")`` keeps ``p=a``
+        # and ``p=b`` only.
+        implied = (
+            None
+            if split.residual_predicate is None
+            else derive_implied_predicate(
+                split.residual_predicate, on_partition_columns
+            )
         )
+        partition_predicate = combine_predicates(split.partition_predicate, implied)
+
+        new_scanner = self.scanner
+        residual_unpushed = None
+        if partition_predicate is not None:
+            new_scanner = new_scanner.prune_partitions(partition_predicate)
+        # Mixed conjuncts (e.g. an ``OR`` over partition and data columns) are
+        # pushed only to a scanner whose reader adds partition values first.
+        filter_predicate = split.data_predicate
+        if pushes_filters and self.scanner.reader_filters_partition_columns:
+            filter_predicate = combine_predicates(
+                filter_predicate, split.residual_predicate
+            )
+        else:
+            residual_unpushed = split.residual_predicate
         if filter_predicate is not None:
             if pushes_filters:
                 # ``push_filters`` may decline part of what it was offered; that
                 # leftover is another conjunct of the same chain, so it goes back
                 # into the residual.
-                new_scanner, residual_unpushed = new_scanner.push_filters(
-                    filter_predicate
-                )
+                new_scanner, declined = new_scanner.push_filters(filter_predicate)
             else:
                 # No filter pushdown: these conjuncts stay in a ``Filter`` above
                 # the read, and only the partition ones move.
-                residual_unpushed = filter_predicate
+                declined = filter_predicate
+            residual_unpushed = combine_predicates(residual_unpushed, declined)
 
         if new_scanner is self.scanner:
             # Nothing was pushed (e.g. a data-only predicate on a scanner that
