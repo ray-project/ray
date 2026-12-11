@@ -39,17 +39,18 @@ class OpRule(enum.Enum):
     # Any phase.
     RELEASE_POOL = "release the pool of a completed op"
     UPSCALE_TO_MIN = "upscale to min size"
-    # Warmup, and the tick an op leaves ``Held`` in any phase.
-    # Grows an op toward its equal share of the allocation (or of its
-    # placement group's bundles): the share minus its committed size,
-    # recomputed every tick and cut to the upscale ceiling. Every op starts
-    # ``Held`` with this share reserved, so on the tick it leaves ``Held``
-    # this pays out the hold, ranked right after min sizes so no other op
-    # takes the room as it frees; otherwise it ranks last. Recomputing the
-    # delta keeps asking for what is still missing: a short hold, a cut
-    # grant, expired pending actors, a static-PG op (it holds no room), or
-    # a grown allocation.
+    # Warmup only. Grows an op toward its equal share of the allocation,
+    # using free room that every op competes for.
     UPSCALE_TO_WARMUP_SHARE = "upscale toward its warmup share"
+    # Same request as UPSCALE_TO_WARMUP_SHARE, but into the room reserved for
+    # the op while it was ``Held``. An op's timeline:
+    #   1. Held: no input yet, so no actors. Room for its share is reserved.
+    #   2. Its first input arrives: this rule fires, once.
+    #   3. Then, in warmup, UPSCALE_TO_WARMUP_SHARE tops it up if it is still
+    #      short. After warmup, the bottleneck rules size it.
+    # An op that has input when the sizer starts skips 1 and 2. Usually this
+    # fires in warmup. It fires after warmup only if warmup timed out first.
+    UPSCALE_RELEASED_HOLD = "upscale an op that left Held into the room it held"
     # From the bottleneck snapshot.
     UPSCALE_BOTTLENECK = "upscale a bottleneck"
     UPSCALE_BUSY = "upscale a busy op while no bottleneck is named"

@@ -58,8 +58,9 @@ status (``OpStatus``)
 
 rule (``OpRule``)
     What sized an op this tick (``SizingPolicy.decide_op``): RELEASE_POOL,
-    UPSCALE_TO_MIN, UPSCALE_TO_WARMUP_SHARE, UPSCALE_BOTTLENECK,
-    UPSCALE_BUSY, DOWNSCALE_BLOCKED, DOWNSCALE_IDLE, or NONE.
+    UPSCALE_TO_MIN, UPSCALE_TO_WARMUP_SHARE, UPSCALE_RELEASED_HOLD,
+    UPSCALE_BOTTLENECK, UPSCALE_BUSY, DOWNSCALE_BLOCKED, DOWNSCALE_IDLE, or
+    NONE.
 
 upscale / downscale
     Adding or removing actors. Every rule does one or the other, or nothing.

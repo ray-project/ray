@@ -478,8 +478,7 @@ class OperatorSizer:
         1. Room an op held until it left ``Held`` this tick is kept out of the
            free map until the ops still held have packed theirs, then given
            back, so the policy grants it to that op first
-           (``OpRule.UPSCALE_TO_WARMUP_SHARE``, ranked right after min sizes on
-           the tick an op leaves ``Held``). Otherwise a held op could take it
+           (``OpRule.UPSCALE_RELEASED_HOLD``, ranked right after min sizes). Otherwise a held op could take it
            the moment it frees: in backpressure_heterogeneous_memory_nodes, a
            held Write took the CPUs of the GPU nodes the GPU op had held, and
            the GPU op never placed an actor.

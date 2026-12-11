@@ -11,9 +11,9 @@ rule (``OpRule``):
     Cooling     below min size                            UPSCALE_TO_MIN
     Active      below min size, not left Held this tick   UPSCALE_TO_MIN
     Active      fixed-size pool                           UPSCALE_TO_MIN or NONE
-    Active      warmup, or left Held this tick            UPSCALE_TO_WARMUP_SHARE
-                (an op that left Held this tick takes the larger of this and
-                UPSCALE_TO_MIN)
+    Active      left Held this tick                       UPSCALE_RELEASED_HOLD
+                (or UPSCALE_TO_MIN, if that asks for more)
+    Active      warmup                                    UPSCALE_TO_WARMUP_SHARE
     Active      a named bottleneck that can use actors    UPSCALE_BOTTLENECK
     Active      no bottleneck named, nearly always busy   UPSCALE_BUSY
     Active      blocked by its consumer some of the time,
@@ -22,17 +22,18 @@ rule (``OpRule``):
     otherwise                                             NONE
 
 UPSCALE_TO_WARMUP_SHARE asks for the op's warmup share minus its committed
-size, recomputed every tick and cut to the upscale ceiling. Every op starts
-Held with that share reserved (``OperatorSizer._reserve_for_held_ops``), so
-on the tick an op leaves Held the rule pays out the hold. Because the delta
+size, recomputed every tick and cut to the upscale ceiling. Because the delta
 is recomputed every tick, an op that falls short keeps asking: a hold that
 reserved less than the share, a grant cut short, pending actors that
 expired, a static-PG op (it holds no room), or an allocation that grew.
 
-On the tick an op leaves Held, the rule also fires after warmup (a release
-after the warmup timeout), and it ranks right after min sizes, ahead of
-every other upscale: the room the op held is handed back to the free map
-that tick, and another op must not take it first.
+Every op starts Held with its warmup share reserved
+(``OperatorSizer._reserve_for_held_ops``). On the tick an op leaves Held,
+UPSCALE_RELEASED_HOLD pays out the hold with the same request. It fires in
+either phase (after warmup, only for a release after the warmup timeout),
+and it ranks right after min sizes, ahead of every other upscale: the room
+the op held is handed back to the free map that tick, and another op must
+not take it first.
 
 After warmup, the policy does not predict an op's right size. It steps the
 op toward it (``steps.StepSizes``) and lets the bottleneck snapshot say, a
@@ -131,13 +132,16 @@ _CONSUMER_STARVED_MAX = 0.05
 # further ordered by severity, and every rank by the tick's op order.
 _UPSCALE_RANK = {
     OpRule.UPSCALE_TO_MIN: 0,
+    # Ahead of other upscales, so none takes the room the op held.
+    OpRule.UPSCALE_RELEASED_HOLD: 1,
     OpRule.UPSCALE_BOTTLENECK: 2,
     OpRule.UPSCALE_BUSY: 3,
+    # Behind UPSCALE_RELEASED_HOLD. Both ask for a warmup share in warmup. On
+    # a tie, the scarcity order decides, and an op ahead in it would take the
+    # room the released op held. This rule never meets ranks 2 and 3, which
+    # fire only after warmup.
     OpRule.UPSCALE_TO_WARMUP_SHARE: 4,
 }
-# An UPSCALE_TO_WARMUP_SHARE for an op that left Held this tick: after min
-# sizes, before everything else, so the room it held goes to it.
-_RELEASED_HOLD_RANK = 1
 
 
 class SizingPolicy:
@@ -187,25 +191,19 @@ class SizingPolicy:
             if ctx.bottleneck_snapshot is not None
             else {}
         )
-        released_holds = self._statuses.released_holds()
 
         def priority(op: "ExperimentalActorPoolMapOperator") -> Tuple[int, float, int]:
             """During each tick, an operator has to compete with other operators
-            for resources. But how do you rank across operators? This function returns
-            the priority rank for which operator gets higher scheduling priority. A lower
-            value is a higher priority. Here's the rank tuple:
+            for resources. This function returns the priority rank for which operator
+            gets higher scheduling priority. A lower value is a higher priority.
+            The rank tuple is defined as:
 
-                1. Type of action (See `_UPSCALE_RANK` and
-                   `_RELEASED_HOLD_RANK`)
+                1. Type of action (See `_UPSCALE_RANK`)
                 2. How severe of a bottleneck it is
                 3. Index in topological order.
 
             """
-            decision = wanted[op]
-            if decision.rule is OpRule.UPSCALE_TO_WARMUP_SHARE and op in released_holds:
-                rank = _RELEASED_HOLD_RANK
-            else:
-                rank = _UPSCALE_RANK.get(decision.rule, len(_UPSCALE_RANK) + 1)
+            rank = _UPSCALE_RANK.get(wanted[op].rule, len(_UPSCALE_RANK))
             return (rank, -severity.get(op, 0.0), order[op])
 
         decisions: OpDecisions = {}
@@ -471,7 +469,8 @@ class SizingPolicy:
         self, *, op: "ExperimentalActorPoolMapOperator", ctx: DecisionContext
     ) -> Optional[OpDecision]:
         """An upscale toward ``op``'s warmup share, cut to its upscale
-        ceiling, or None if it is there."""
+        ceiling, or None if it is there. On the tick ``op`` leaves ``Held``,
+        the upscale pays out its hold (``UPSCALE_RELEASED_HOLD``)."""
         want = self.warmup.upscale(
             op=op,
             cluster_capacity=ctx.snapshot.get_global_limits(),
@@ -481,8 +480,11 @@ class SizingPolicy:
         if want is None:
             return None
         if op in self._statuses.released_holds():
-            want = ActorPoolScalingRequest.upscale(
-                delta=want.delta, reason="room held until its first input"
+            return OpDecision(
+                OpRule.UPSCALE_RELEASED_HOLD,
+                ActorPoolScalingRequest.upscale(
+                    delta=want.delta, reason="room held until its first input"
+                ),
             )
         return OpDecision(OpRule.UPSCALE_TO_WARMUP_SHARE, want)
 

@@ -535,7 +535,7 @@ def test_decide_op_grows_a_released_op_to_its_warmup_share(phase):
     policy, statuses = _policy([op])
     _release(statuses, op, held=10)
     decision = policy.decide_op(op=op, ctx=_ctx([op], phase=phase))
-    assert decision.rule is OpRule.UPSCALE_TO_WARMUP_SHARE
+    assert decision.rule is OpRule.UPSCALE_RELEASED_HOLD
     assert decision.request == ActorPoolScalingRequest.upscale(
         delta=78, reason="room held until its first input"
     )
@@ -574,7 +574,7 @@ def test_decide_grants_a_released_op_after_min_sizes_before_other_upscales():
     decisions = policy.decide(ctx=_ctx(ops, phase=SizerPhase.WARMUP))
     assert [(op, decisions[op].rule) for op in decisions] == [
         (below_min, OpRule.UPSCALE_TO_MIN),
-        (released, OpRule.UPSCALE_TO_WARMUP_SHARE),
+        (released, OpRule.UPSCALE_RELEASED_HOLD),
         (grows, OpRule.UPSCALE_TO_WARMUP_SHARE),
     ]
 
