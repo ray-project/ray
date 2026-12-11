@@ -25,6 +25,7 @@ from ray._raylet import (
     StreamingGeneratorStats,  # pyrefly: ignore[missing-module-attribute]
 )
 from ray.data._internal.arrow_ops import transform_pyarrow
+from ray.data._internal.arrow_utils import release_arrow_pool_on_exit
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.map_transformer import (
     CustomOpStatsReportFn,
@@ -233,6 +234,7 @@ class DiskShuffleWriteFn:
         self._compression = compression
         self._block_transformer = block_transformer
 
+    @release_arrow_pool_on_exit
     def __call__(
         self,
         blocks: Iterable[Block],
@@ -435,6 +437,7 @@ class DiskSortRunWriteFn:
         self._shuffle_id = shuffle_id
         self._compression = compression
 
+    @release_arrow_pool_on_exit
     def __call__(
         self,
         blocks: Iterable[Block],
@@ -466,6 +469,7 @@ class DiskSortRunWriteFn:
 
 
 @ray.remote  # pyrefly: ignore[no-matching-overload]
+@release_arrow_pool_on_exit
 def _disk_shuffle_reduce_task(
     *tables_by_input: Union[_NodeTable, _RunTable],
     partition_id: int,

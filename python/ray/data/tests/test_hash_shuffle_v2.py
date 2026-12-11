@@ -12,6 +12,7 @@ import pyarrow.compute as pc
 import pytest
 
 import ray
+from ray.data._internal.arrow_utils import release_arrow_pool_on_exit
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
 from ray.data._internal.execution.interfaces import (
     BlockEntry,
@@ -2805,6 +2806,48 @@ def test_projection_pushdown_keeps_columns_for_aggregation_without_target():
     # Count reads no column: still pruned to the key.
     count = Aggregate(key="k", aggs=[Count()], input_dependencies=[source])
     assert count.required_input_columns(None) == [{"k"}]
+
+
+def test_release_arrow_pool_on_exit_runs_after_plain_and_generator_tasks():
+    """The epilogue runs once per task: after a plain return, after the last
+    block of a generator (so a ``yield`` in the caller's loop does not release
+    early), and when the task raises."""
+    calls = []
+    with patch(
+        "ray.data._internal.arrow_utils.release_arrow_pool",
+        side_effect=lambda: calls.append("release"),
+    ):
+
+        @release_arrow_pool_on_exit
+        def plain(x):
+            return x + 1
+
+        assert plain(1) == 2
+        assert calls == ["release"]
+        calls.clear()
+
+        @release_arrow_pool_on_exit
+        def gen(n):
+            for i in range(n):
+                sent = yield i
+                calls.append(f"sent={sent}")
+
+        g = gen(2)
+        assert next(g) == 0
+        assert calls == []  # not released while blocks are still being yielded
+        assert g.send("a") == 1
+        with pytest.raises(StopIteration):
+            g.send("b")
+        assert calls == ["sent=a", "sent=b", "release"]
+        calls.clear()
+
+        @release_arrow_pool_on_exit
+        def boom():
+            raise ValueError("task failed")
+
+        with pytest.raises(ValueError):
+            boom()
+        assert calls == ["release"]
 
 
 if __name__ == "__main__":

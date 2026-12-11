@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import functools
+import inspect
 import itertools
-from typing import List, Union
+from typing import Callable, List, Union
 
 import numpy as np
 import pyarrow as pa
@@ -46,3 +48,33 @@ def _combine_as_list_array(
     array_cls = pa.LargeListArray if is_large else pa.ListArray
     list_type = pa.large_list(values.type) if is_large else pa.list_(values.type)
     return array_cls.from_arrays(offsets, values, list_type, mask=null_mask)
+
+
+def release_arrow_pool() -> None:
+    pa.default_memory_pool().release_unused()
+
+
+def release_arrow_pool_on_exit(fn: Callable) -> Callable:
+    """Wrap a function so ``release_arrow_pool`` runs when it finishes.
+
+    Runs on return, after a generator's last item, and on error.
+    """
+    if inspect.isgeneratorfunction(fn):
+
+        @functools.wraps(fn)
+        def gen_wrapper(*args, **kwargs):
+            try:
+                yield from fn(*args, **kwargs)
+            finally:
+                release_arrow_pool()
+
+        return gen_wrapper
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            release_arrow_pool()
+
+    return wrapper

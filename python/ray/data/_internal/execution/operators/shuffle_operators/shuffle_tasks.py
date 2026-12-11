@@ -23,6 +23,7 @@ import pyarrow as pa
 import ray
 from ray import ObjectRef
 from ray.data._internal.arrow_ops import transform_pyarrow
+from ray.data._internal.arrow_utils import release_arrow_pool_on_exit
 from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.util import yield_block_with_stats
 from ray.data._internal.output_buffer import BlockOutputBuffer, OutputBlockSizeOption
@@ -139,6 +140,7 @@ def cap_polars_threads() -> None:
 
 
 @ray.remote  # pyrefly: ignore[no-matching-overload]
+@release_arrow_pool_on_exit
 def _shuffle_map_task(
     *blocks: Block,
     partition_fn: PartitionFn,
@@ -309,6 +311,7 @@ def _gather_input_shards(
 
 
 @ray.remote
+@release_arrow_pool_on_exit
 def _shuffle_reduce_task(
     shard_refs_by_input: List[List[ObjectRef]],
     partition_id: int,
