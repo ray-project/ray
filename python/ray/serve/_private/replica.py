@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextvars
 import errno
 import functools
 import gc
@@ -34,13 +35,14 @@ from typing import (
     Optional,
     Set,
     Tuple,
+    TypeVar,
     Union,
     cast,
 )
 
 import grpc
 import starlette.responses
-from anyio import to_thread
+from anyio import CapacityLimiter, to_thread
 from fastapi import Request
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -220,6 +222,7 @@ from ray.serve.schema import EncodingType, LoggingConfig, ReplicaRank
 from ray.types import ObjectRef
 
 logger = logging.getLogger(SERVE_LOGGER_NAME)
+T = TypeVar("T")
 
 SERVE_BUILD_ASGI_APP_METHOD = "__serve_build_asgi_app__"
 
@@ -3731,6 +3734,10 @@ class UserCallableWrapper:
         self._user_code_threadpool: Optional[
             concurrent.futures.ThreadPoolExecutor
         ] = None
+        self._sync_method_threadpool: Optional[
+            concurrent.futures.ThreadPoolExecutor
+        ] = None
+        self._sync_method_limiter: Optional[CapacityLimiter] = None
 
         if self._run_user_code_in_separate_thread:
             # All interactions with user code run on this loop to avoid blocking the
@@ -3891,6 +3898,44 @@ class UserCallableWrapper:
         # NOTE(edoakes): the limit is thread local, so this must
         # be run on the user code event loop.
         to_thread.current_default_thread_limiter().total_tokens = limit
+        if self._sync_method_limiter is None:
+            self._sync_method_limiter = CapacityLimiter(limit)
+        else:
+            self._sync_method_limiter.total_tokens = limit
+        if (
+            self._sync_method_threadpool is None
+            or limit > self._sync_method_threadpool._max_workers
+        ):
+            if self._sync_method_threadpool is not None:
+                self._sync_method_threadpool.shutdown(wait=False)
+            self._sync_method_threadpool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=limit,
+                thread_name_prefix="serve-sync-method",
+            )
+
+    async def _run_sync_in_threadpool(self, func: Callable[[], "T"]) -> "T":
+        # Use a long-lived ThreadPoolExecutor instead of anyio.to_thread.run_sync:
+        # when the user code event loop runs via run_forever() without an anyio
+        # root task, anyio spawns and tears down a new OS thread per call, leaking
+        # per-thread state (e.g. PyTorch/cuDNN caches).
+        if self._sync_method_limiter is None:
+            self._sync_method_limiter = CapacityLimiter(
+                to_thread.current_default_thread_limiter().total_tokens
+            )
+        if self._sync_method_threadpool is None:
+            tokens = self._sync_method_limiter.total_tokens
+            max_workers = int(tokens) if math.isfinite(tokens) else None
+            self._sync_method_threadpool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="serve-sync-method",
+            )
+        async with self._sync_method_limiter:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                self._sync_method_threadpool,
+                contextvars.copy_context().run,
+                func,
+            )
 
     def get_user_method_info(self, method_name: str) -> UserMethodInfo:
         """Get UserMethodInfo for the provided call method name.
@@ -4005,11 +4050,13 @@ class UserCallableWrapper:
 
                 return result
 
-            # NOTE(edoakes): we use anyio.to_thread here because it's what Starlette
-            # uses (and therefore FastAPI too). The max size of the threadpool is
-            # set to max_ongoing_requests in the replica wrapper.
-            # anyio.to_thread propagates ContextVars to the worker thread automatically.
-            result = await to_thread.run_sync(run_callable)
+            # NOTE(edoakes): we use a long-lived ThreadPoolExecutor here instead of
+            # anyio.to_thread because _user_code_event_loop runs via run_forever(),
+            # which causes anyio to spawn a new thread per request and leak per-thread
+            # library state. The max size of the threadpool is set to
+            # max_ongoing_requests in the replica wrapper, and ContextVars are
+            # propagated to the worker thread explicitly.
+            result = await self._run_sync_in_threadpool(run_callable)
         else:
             if (
                 is_sync_method
@@ -4595,7 +4642,7 @@ class UserCallableWrapper:
                 )
 
         if enqueue and is_sync_method and self._run_sync_methods_in_threadpool:
-            await to_thread.run_sync(_call_generator_sync)
+            await self._run_sync_in_threadpool(_call_generator_sync)
         elif enqueue:
 
             async def gen_coro_wrapper():
@@ -4695,3 +4742,5 @@ class UserCallableWrapper:
         finally:
             if self._user_code_threadpool is not None:
                 self._user_code_threadpool.shutdown(wait=False)
+            if self._sync_method_threadpool is not None:
+                self._sync_method_threadpool.shutdown(wait=False)
