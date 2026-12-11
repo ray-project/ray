@@ -23,6 +23,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware.metrics import (
 )
 from ray.serve._private.constants import (
     RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD,
+    SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER,
     SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
     SERVE_MULTIPLEXED_MODEL_ID,
 )
@@ -130,7 +131,11 @@ class LLMRouter:
             time.
         4xx/5xx FastAPI ``{"detail": str}``: informational only; HAProxy
             treats any non-200 as a routing failure. When using KV aware routing,
-            a pre-routing ``/tokenize`` rejection is surfaced here.
+            a pre-routing ``/tokenize`` rejection is surfaced here. A 503 with
+            ``x-serve-router-ingress-unavailable: 1`` means the deployment can't
+            take requests: it failed to deploy, or it's unhealthy with no running
+            replicas. HAProxy then returns 503 to the client instead of falling
+            back to the Serve proxy.
 
     Health:
         ``GET /health`` is exposed as a human-operator convenience.
@@ -256,7 +261,13 @@ class LLMRouter:
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        except (RuntimeError, DeploymentUnavailableError) as e:
+        except DeploymentUnavailableError as e:
+            raise HTTPException(
+                status_code=503,
+                detail=e.message,
+                headers={SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER: "1"},
+            )
+        except RuntimeError as e:
             raise HTTPException(status_code=503, detail=str(e))
 
         response = {"host": host, "port": port, "replica_id": replica_id}
@@ -384,9 +395,13 @@ class LLMRouter:
         HAProxy, so Serve's capacity semaphore isn't load-bearing here, and
         the extra RPC + retry introduced burstiness compared to the prior
         local round-robin implementation.
+
+        ``_wait_while_unhealthy=False`` raises instead of waiting while the
+        deployment is unhealthy with no running replicas, so HAProxy returns 503
+        right away.
         """
         route_args = (routing_payload,) if routing_payload is not None else ()
-        choose_replica_kwargs = {"_reserve": False}
+        choose_replica_kwargs = {"_reserve": False, "_wait_while_unhealthy": False}
         if request_token_ids is not None:
             choose_replica_kwargs[REQUEST_TOKEN_IDS_KWARG] = request_token_ids
         async with handle.choose_replica(

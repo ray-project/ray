@@ -8,6 +8,7 @@ import pytest
 from ray.serve._private.common import (
     DeploymentID,
     DeploymentStatus,
+    DeploymentStatusInfo,
     DeploymentStatusTrigger,
     ReplicaID,
     ReplicaState,
@@ -158,8 +159,10 @@ class FakeDeploymentStateManager:
     def __init__(
         self,
         running_replica_infos: Dict[DeploymentID, List[RunningReplicaInfo]],
+        deployment_statuses: Optional[Dict[DeploymentID, DeploymentStatus]] = None,
     ):
         self.running_replica_infos = running_replica_infos
+        self.deployment_statuses = deployment_statuses or {}
 
     def get_running_replica_infos(self):
         return self.running_replica_infos
@@ -209,6 +212,19 @@ class FakeDeploymentStateManager:
             required_resources={},
             replicas=replica_details,
         )
+
+    def get_deployment_statuses(
+        self, ids: List[DeploymentID]
+    ) -> List[DeploymentStatusInfo]:
+        return [
+            DeploymentStatusInfo(
+                name=id.name,
+                status=self.deployment_statuses.get(id, DeploymentStatus.HEALTHY),
+                status_trigger=DeploymentStatusTrigger.UNSPECIFIED,
+            )
+            for id in ids
+            if id in self.running_replica_infos
+        ]
 
     def get_ingress_replicas_info(self) -> List[Tuple[str, str, int, int]]:
         return []
