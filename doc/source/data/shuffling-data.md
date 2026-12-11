@@ -215,13 +215,7 @@ hash_shuffled_ds.materialize()
 :::{tip}
 By default, key-based repartitioning uses {ref}`shuffle v2 <shuffle-v2>`, which is `ShuffleStrategy.SHUFFLE_V2`. For the available settings, see {ref}`Tune shuffle v2 <tuning-shuffle-v2>`.
 
-To fall back to the previous {ref}`hash-shuffle <hash-shuffle>` implementation, set `DataContext.shuffle_strategy` to `ShuffleStrategy.HASH_SHUFFLE`:
-
-```python
-from ray.data.context import DataContext, ShuffleStrategy
-
-DataContext.get_current().shuffle_strategy = ShuffleStrategy.HASH_SHUFFLE
-```
+The previous {ref}`hash-shuffle <hash-shuffle>` implementation, `ShuffleStrategy.HASH_SHUFFLE`, is deprecated. Setting `DataContext.shuffle_strategy` to it emits a deprecation warning, and Ray 2.64 removes it.
 :::
 
 (optimizing_shuffles)=
@@ -246,8 +240,8 @@ As long as your data loading and shuffling throughput is higher than your traini
 
 ### Enable push-based shuffle
 
-:::{note}
-`DataContext.use_push_based_shuffle` and the `RAY_DATA_PUSH_BASED_SHUFFLE` environment variable are deprecated. Select push-based shuffle with `DataContext.shuffle_strategy` or the `RAY_DATA_DEFAULT_SHUFFLE_STRATEGY` environment variable instead, as this section shows.
+:::{warning}
+Push-based shuffle, `ShuffleStrategy.SORT_SHUFFLE_PUSH_BASED`, and the pull-based sort shuffle, `ShuffleStrategy.SORT_SHUFFLE_PULL_BASED`, are deprecated and Ray 2.64 removes them, along with `DataContext.use_push_based_shuffle`, the `RAY_DATA_PUSH_BASED_SHUFFLE` environment variable, and the `debug_limit_shuffle_execution_to_num_blocks` config that this section uses. Selecting either strategy emits a deprecation warning. The default {ref}`shuffle v2 <shuffle-v2>` runs {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>`, {meth}`Dataset.sort <ray.data.Dataset.sort>`, and {meth}`Dataset.groupby <ray.data.Dataset.groupby>` through {ref}`disk-based shuffle <disk-based-shuffle>`, which isn't bounded by object-store memory, so it replaces push-based shuffle for large shuffles too.
 :::
 
 Some Dataset operations require a *shuffle* operation, which shuffles data from all of the input partitions to all of the output partitions. These operations include {meth}`Dataset.random_shuffle <ray.data.Dataset.random_shuffle>`, {meth}`Dataset.sort <ray.data.Dataset.sort>`, and {meth}`Dataset.groupby <ray.data.Dataset.groupby>`. For example, a sort operation reorders data between blocks, so it requires shuffling across partitions. Shuffling can be hard to scale to large data sizes and clusters, especially when the total dataset size doesn't fit in memory.
@@ -291,7 +285,7 @@ ds = (
 )
 ```
 
-Large-scale shuffles can take a while to finish. For debugging, you can execute only part of a shuffle, so that you can collect an execution profile more quickly. The following example limits a random shuffle operation to two output blocks:
+Large-scale shuffles can take a while to finish. For debugging, you can execute only part of a sort-based shuffle, so that you can collect an execution profile more quickly. The following example limits a random shuffle operation to two output blocks. The `debug_limit_shuffle_execution_to_num_blocks` config only applies to the deprecated sort-based strategies; shuffle v2 ignores it.
 
 ```{testcode}
 :hide:
