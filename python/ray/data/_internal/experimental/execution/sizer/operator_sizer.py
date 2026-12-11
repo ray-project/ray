@@ -155,8 +155,8 @@ class OperatorSizer:
         # Warm the non-blocking allocation cache, so the first ticks read a
         # real allocation instead of the cold-cache empty value (the client
         # submits an async RPC and serves the answer on a later call).
-        resource_reporter.get_reserved_resources_by_node()
-        pg_bundles, unknown_pg_cap_by_op = self._read_pg_capacity(resource_reporter)
+        self._resource_reporter.get_reserved_resources_by_node()
+        pg_bundles, unknown_pg_cap_by_op = self._read_pg_capacity()
         self._policy = OpSizingPolicy(
             self._profiles,
             pg_bundles=pg_bundles,
@@ -508,7 +508,7 @@ class OperatorSizer:
     # --- construction-time validation -----------------------------------------
 
     def _read_pg_capacity(
-        self, resource_reporter: "ActorOnlyResourceReporter"
+        self,
     ) -> Tuple[PlacementGroupBundles, Dict[ExperimentalActorPoolMapOperator, int]]:
         """Capacity for PG-managed ops, read once: bundle shapes are fixed at
         PG creation. Also registers the placement groups with the coordinator.
@@ -523,9 +523,9 @@ class OperatorSizer:
             for op in ops
             if (pg := op.placement_constraint().placement_group) is not None
         ]
-        resource_reporter.cache_pg_bundle_shapes(placement_groups)
+        self._resource_reporter.cache_pg_bundle_shapes(placement_groups)
         self._set_placement_groups()
-        view = resource_reporter.get_cluster_view(include_pg_bundles=True)
+        view = self._resource_reporter.get_cluster_view(include_pg_bundles=True)
         pg_bundles = PlacementGroupBundles.measure(ops, view)
         unknown_pg_caps = {
             op: bounded_max_size(op.actor_pool)
