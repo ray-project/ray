@@ -549,5 +549,19 @@ def test_gvisor_backend_pause_resume_lifecycle(tmp_path, monkeypatch):
         backend.pause_sandbox(sandbox_id)
 
 
+def test_gvisor_backend_rejects_worker_selector(tmp_path):
+    """GVisorSandboxBackend fails closed when worker_selector is passed."""
+    from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
+    from ray.experimental.sandbox.config import SandboxConfig
+
+    backend = GVisorSandboxBackend(image_manager=_FakeImageManager())
+    for selector in ({"domain": "dom-001"}, {}):
+        cfg = SandboxConfig(image="fake:latest", worker_selector=selector)
+        with pytest.raises(ValueError, match="worker_selector"):
+            backend.create_sandbox(cfg)
+        with pytest.raises(ValueError, match="worker_selector"):
+            backend.restore_sandbox(str(tmp_path / "ck"), worker_selector=selector)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))

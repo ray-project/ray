@@ -58,6 +58,7 @@ from ray.experimental.sandbox.config import (
     DOCKER_DEFAULT_CAPABILITIES,
     SandboxConfig,
     parse_memory_bytes,
+    validate_worker_selector,
 )
 from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
@@ -196,6 +197,7 @@ class SubstrateSettings:
         suspend_mode: str = "local",
         rpc_timeout: float = DEFAULT_RPC_TIMEOUT_S,
         client_factory: Optional[str] = None,
+        map_cap: Optional[int] = None,
     ):
         self.endpoint = endpoint
         self.auth_token = auth_token
@@ -215,6 +217,16 @@ class SubstrateSettings:
                 f"not {rpc_timeout!r}"
             )
         self.client_factory = client_factory
+        if map_cap is None:
+            self.map_cap = _MAP_CAP
+            self._explicit_map_cap = False
+        else:
+            if isinstance(map_cap, bool) or not isinstance(map_cap, int) or map_cap < 1:
+                raise ValueError(
+                    f"RAY_SUBSTRATE_MAP_CAP must be an integer >= 1, not {map_cap!r}"
+                )
+            self.map_cap = map_cap
+            self._explicit_map_cap = True
 
     @classmethod
     def from_env(
@@ -223,6 +235,8 @@ class SubstrateSettings:
         """Read the settings from ``environ`` (default ``os.environ``)."""
         e = os.environ if environ is None else environ
         selector = e.get("RAY_SUBSTRATE_WORKER_SELECTOR", "")
+        raw_map_cap = (e.get("RAY_SUBSTRATE_MAP_CAP") or "").strip()
+        map_cap = int(raw_map_cap) if raw_map_cap else None
         return cls(
             endpoint=e.get("RAY_SUBSTRATE_ENDPOINT") or DEFAULT_ENDPOINT,
             auth_token=_read_token(e),
@@ -234,6 +248,7 @@ class SubstrateSettings:
                 e.get("RAY_SUBSTRATE_RPC_TIMEOUT_S") or DEFAULT_RPC_TIMEOUT_S
             ),
             client_factory=e.get(_CLIENT_FACTORY_ENV) or None,
+            map_cap=map_cap,
         )
 
 
@@ -242,14 +257,54 @@ class SubstrateSettings:
 # ---------------------------------------------------------------------------
 
 
+def _configured_map_cap() -> int:
+    """Return ``RAY_SUBSTRATE_MAP_CAP`` from the environment if valid, else ``_MAP_CAP``."""
+    raw = (os.environ.get("RAY_SUBSTRATE_MAP_CAP") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return _MAP_CAP
+
+
 class _BoundedDict:
     """A thread-safe dict that drops its least recently used entries past ``cap``."""
 
     def __init__(self, cap: int = _MAP_CAP, name: Optional[str] = None):
         self._data: "collections.OrderedDict[Any, Any]" = collections.OrderedDict()
         self._lock = threading.Lock()
-        self.cap = cap
+        self._cap = cap
         self.name = name
+
+    @property
+    def cap(self) -> int:
+        with self._lock:
+            return self._cap
+
+    def _warn_dropped(self, dropped: List[Any]) -> None:
+        if dropped and self.name:
+            logger.warning(
+                "Substrate backend: forgot %d %s, such as %s",
+                len(dropped),
+                self.name,
+                dropped[0],
+            )
+
+    def set_cap(self, cap: int) -> None:
+        dropped = []
+        with self._lock:
+            self._cap = cap
+            while len(self._data) > self._cap:
+                dropped.append(self._data.popitem(last=False)[0])
+        self._warn_dropped(dropped)
+
+    def expand_cap(self, cap: int) -> None:
+        with self._lock:
+            if cap > self._cap:
+                self._cap = cap
 
     def get(self, key: Any, default: Any = None) -> Any:
         with self._lock:
@@ -267,15 +322,9 @@ class _BoundedDict:
         with self._lock:
             self._data[key] = value
             self._data.move_to_end(key)
-            while len(self._data) > self.cap:
+            while len(self._data) > self._cap:
                 dropped.append(self._data.popitem(last=False)[0])
-        if dropped and self.name:
-            logger.warning(
-                "Substrate backend: forgot %d %s, such as %s",
-                len(dropped),
-                self.name,
-                dropped[0],
-            )
+        self._warn_dropped(dropped)
 
     def pop(self, key: Any, default: Any = None) -> Any:
         with self._lock:
@@ -290,12 +339,13 @@ class _BoundedDict:
             return len(self._data)
 
 
-def _init_process_state() -> None:
+def _init_process_state(map_cap: Optional[int] = None) -> None:
     """Set (or, in a forked child, reset) every piece of per-process state."""
     global _lock, _loop, _loop_thread, _clients, _client_locks, _warned
     global _meta, _retired, _used_handles, _handle_locks, _path_locks
     global _server_features, _forked_with_clients, _background, _drain_events
     global _epoch
+    cap = map_cap if map_cap is not None else _configured_map_cap()
     _lock = threading.Lock()
     _loop = None
     _loop_thread = None
@@ -313,15 +363,18 @@ def _init_process_state() -> None:
     _forked_with_clients = False
     # Config of the sandboxes this process knows, for execs and checkpoints.
     _meta = _BoundedDict(
-        name="sandbox configs (later commands on those sandboxes use defaults)"
+        cap=cap,
+        name="sandbox configs (later commands on those sandboxes use defaults)",
     )
     # Ids checkpointed with leave_running=False: their checkpoint owns them.
     _retired = _BoundedDict(
-        _RETIRED_CAP, name="checkpointed sandboxes (delete() of one now deletes it)"
+        max(_RETIRED_CAP, cap),
+        name="checkpointed sandboxes (delete() of one now deletes it)",
     )
     # substrate:// handles used up in this process: "resumed" or "deleted".
     _used_handles = _BoundedDict(
-        name="used-up substrate:// handles (they could be restored again)"
+        cap=cap,
+        name="used-up substrate:// handles (they could be restored again)",
     )
     # The GetServerInfo features of each client's server, asked once.
     _server_features = weakref.WeakKeyDictionary()
@@ -345,10 +398,11 @@ def _after_fork_in_child() -> None:
     # refuses to make calls (see _shared_client); a child of a process that
     # had no client yet starts over with its own.
     had_clients = bool(_clients)
+    prev_cap = _meta.cap
     _abandoned_after_fork.append(
         (_clients, _loop, _loop_thread, _server_features, _background, _drain_events)
     )
-    _init_process_state()
+    _init_process_state(map_cap=prev_cap if prev_cap != _MAP_CAP else None)
     global _forked_with_clients
     _forked_with_clients = had_clients
 
@@ -968,12 +1022,20 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
 
     def __init__(
         self,
-        image_manager: Optional[Any] = None,
         *,
+        image_manager: Optional[Any] = None,
         settings: Optional[SubstrateSettings] = None,
     ):
         super().__init__(image_manager=image_manager or _NoopImageManager())
         self.settings = settings or SubstrateSettings.from_env()
+        if self.settings._explicit_map_cap:
+            _meta.set_cap(self.settings.map_cap)
+            _used_handles.set_cap(self.settings.map_cap)
+            _retired.set_cap(max(_RETIRED_CAP, self.settings.map_cap))
+        else:
+            _meta.expand_cap(self.settings.map_cap)
+            _used_handles.expand_cap(self.settings.map_cap)
+            _retired.expand_cap(max(_RETIRED_CAP, self.settings.map_cap))
         if not self.settings.client_factory:
             if importlib.util.find_spec("ate_env_rl") is None:
                 raise ImportError(SDK_MISSING_MESSAGE)
@@ -1232,7 +1294,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     atespace=atespace,
                     template_name=self.settings.template,
                     rootfs_image=config.image,
-                    worker_selector=self.settings.worker_selector,
+                    worker_selector=(
+                        config.worker_selector
+                        if config.worker_selector is not None
+                        else self.settings.worker_selector
+                    ),
                     **egress,
                 ),
                 timeout=timeout if timeout and timeout > 0 else None,
@@ -1638,7 +1704,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             if source is not None:
                 env_id, atespace = source()
             kwargs: Dict[str, Any] = {"atespace": atespace, "ids": [copy_id]}
-            if worker_selector:
+            if worker_selector is not None:
                 kwargs["worker_selector"] = worker_selector
             try:
                 (env,) = self._run(
@@ -1905,7 +1971,12 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             self._record(checkpoint, None)  # raises
         return record
 
-    def _copy(self, checkpoint: str, timeout: float) -> Tuple[str, Dict[str, Any]]:
+    def _copy(
+        self,
+        checkpoint: str,
+        timeout: float,
+        worker_selector: Optional[Dict[str, str]] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
         """Return a new copy of a checkpoint, and the record it copied.
 
         The state is read before each fork attempt, so a copy waiting behind
@@ -1917,7 +1988,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         and the checkpoint now there is copied, until ``timeout`` runs out.
         If the checkpoint was used up, the restore fails.
         """
-        selector = self.settings.worker_selector
+        selector = (
+            worker_selector
+            if worker_selector is not None
+            else self.settings.worker_selector
+        )
         current: Dict[str, Any] = {}
         deadline = time.monotonic() + _check_timeout(timeout, self.settings.rpc_timeout)
 
@@ -1958,6 +2033,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         memory: Optional[Union[str, int, float]] = None,
         timeout_seconds: float = 30.0,
         resume_in_place: bool = False,
+        worker_selector: Optional[Dict[str, str]] = None,
         **kwargs,
     ) -> str:
         """Restore a checkpoint; see the module docstring for the semantics.
@@ -1972,6 +2048,10 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             resume_in_place: Hand back the checkpointed environment itself,
                 without a call, and use the checkpoint up, instead of making
                 a copy (the default).
+            worker_selector: Optional label selector overriding the backend's
+                ``RAY_SUBSTRATE_WORKER_SELECTOR`` default for the copied
+                environment (pass ``{}`` to clear the backend default). Cannot
+                be combined with ``resume_in_place=True``.
             **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
                 options ``create`` validates, as the docs describe; others,
                 such as ``remote``, are ignored.
@@ -1980,6 +2060,12 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             The restored sandbox's id.
         """
         _check_timeout(timeout_seconds, self.settings.rpc_timeout)
+        if worker_selector is not None:
+            worker_selector = validate_worker_selector(worker_selector)
+            if resume_in_place:
+                raise SandboxError(
+                    "worker_selector cannot be used with resume_in_place=True"
+                )
         given = {
             k: kwargs[k] for k in (*_UNSUPPORTED, "network", "disk") if k in kwargs
         }
@@ -2008,7 +2094,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             _retired.pop(new_id, None)
             # No RPC: Substrate wakes the environment on its next call.
         else:
-            new_id, record = self._copy(checkpoint, timeout_seconds)
+            new_id, record = self._copy(
+                checkpoint, timeout_seconds, worker_selector=worker_selector
+            )
         config = dict(record.get("config") or {})
         if kwargs.get("env"):
             config["env"] = {**(config.get("env") or {}), **kwargs["env"]}

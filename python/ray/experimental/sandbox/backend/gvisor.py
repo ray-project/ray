@@ -578,6 +578,10 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
     def create_sandbox(self, config: SandboxConfig) -> str:
         """Create a local directory structure and initialize a gVisor sandbox instance."""
+        if config.worker_selector is not None:
+            raise ValueError(
+                "worker_selector is not supported by GVisorSandboxBackend."
+            )
         self._check_host_requirements(config)
         cgroups = self._cgroup_manager_for(config)
         sandbox_id = self._provision(config, cgroups, self._start_sandbox)
@@ -2060,6 +2064,10 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         # other overrides are SandboxConfig fields; this one would be skipped
         # as unknown, and readonly=True would restore a writable sandbox.
         pop_removed_readonly(kwargs)
+        if kwargs.get("worker_selector") is not None:
+            raise ValueError(
+                "worker_selector is not supported by GVisorSandboxBackend."
+            )
         # Step 1: Validate checkpoint bundle directory and load stored manifest configuration.
         checkpoint_path = os.path.abspath(checkpoint_path)
         if not os.path.exists(checkpoint_path):
