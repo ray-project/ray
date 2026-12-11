@@ -89,9 +89,10 @@ _ACTIVE_DATASET = None
 #
 # Use the following code to log a message at the "TRACE" level:
 # ```
-# logger.log(logging.getLevelName("TRACE"), "Your message here.")
+# logger.log(TRACE, "Your message here.")
 # ````
-logging.addLevelName(logging.DEBUG - 1, "TRACE")
+TRACE = logging.DEBUG - 1
+logging.addLevelName(TRACE, "TRACE")
 
 
 class HiddenRecordFilter:

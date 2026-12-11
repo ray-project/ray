@@ -16,6 +16,7 @@ from ray.data._internal.execution.lineage_tracker import (
 )
 from ray.data._internal.execution.streaming_executor_state import (
     _reconstruct_lost_object,
+    recover_or_count_lost_output,
 )
 from ray.data.exceptions import LineageReconstructionError
 from ray.exceptions import ObjectLostError
@@ -141,9 +142,16 @@ def _route_lost_fetches(monkeypatch, *, drained: bool, num_lost: int):
 
     reconstructed = []
 
-    def reconstruct(topology, lineage_tracker, state, lost_task, lost_error):
-        reconstructed.append(lost_task)
-        lost_task.mark_aborted(lost_error)
+    def reconstruct(
+        topology,
+        lineage_tracker,
+        lineage_task_id,
+        failed_plan_ids,
+        lost_error,
+        abort_failed_task,
+    ):
+        reconstructed.append(lineage_task_id)
+        abort_failed_task()
 
     monkeypatch.setattr(
         "ray.data._internal.execution.streaming_executor_state."
@@ -172,7 +180,7 @@ def test_failed_fetch_of_a_drained_task_is_reconstructed(monkeypatch):
     calls, reconstructed, error, task = _route_lost_fetches(
         monkeypatch, drained=True, num_lost=1
     )
-    assert reconstructed == [task]
+    assert reconstructed == [task.lineage_task_id]
     # Fired once, by the abort; never by a `mark_done` with no error.
     assert calls == [error]
 
@@ -183,7 +191,7 @@ def test_several_failed_fetches_of_one_task_reconstruct_it_once(monkeypatch):
     calls, reconstructed, error, task = _route_lost_fetches(
         monkeypatch, drained=False, num_lost=2
     )
-    assert reconstructed == [task]
+    assert reconstructed == [task.lineage_task_id]
     assert calls == [error]
 
 
@@ -193,13 +201,23 @@ def test_started_reconstruction_aborts_for_reconstruction():
     done_calls = []
     task = _abortable_task(_recording_done_callback(done_calls))
     tracker = MagicMock()
+    tracker.num_object_reconstruction_attempts = 0
     # A plan with no seeds to resubmit. The test only checks how the lost task is
     # aborted.
     tracker.register_task_failed.return_value = (set(), "plan_a")
     lost_error = _lost_error()
 
-    _reconstruct_lost_object({}, tracker, MagicMock(), task, lost_error)
+    _, started = recover_or_count_lost_output(
+        topology={},
+        lineage_tracker=tracker,
+        state=MagicMock(),
+        task=task,
+        error=lost_error,
+        max_errored_blocks=0,
+        num_errored_blocks=0,
+    )
 
+    assert started
     assert task.has_finished
     assert done_calls == [_done_call(lost_error, aborted_for_reconstruction=True)]
 
@@ -218,16 +236,14 @@ def test_reconstruction_error_wraps_object_lost_error():
     object_lost_error = ObjectLostError(
         ray.ObjectRef.nil().hex(), b"owner", "injected by test"
     )
-    lost_output_task = _abortable_task(
-        lambda exc, worker_stats, driver_stats, aborted: None
-    )
-    op_state = MagicMock()
-    op_state.op.name = "test_op"
-
     # A fresh tracker has never seen the task, so reconstruction cannot start.
     with pytest.raises(LineageReconstructionError) as raised:
         _reconstruct_lost_object(
-            {}, LineageTracker(), op_state, lost_output_task, object_lost_error
+            {},
+            LineageTracker(),
+            "seed:0",
+            frozenset(),
+            object_lost_error,
         )
     reconstruction_error = raised.value
 

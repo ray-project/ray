@@ -304,19 +304,22 @@ def requires_train_worker(raise_in_tune_session: bool = False) -> Callable:
 
 async def wait_with_logging(
     condition: asyncio.Condition,
-    predicate: Optional[Callable[[], bool]] = None,
+    predicate: Callable[[], bool],
     generate_warning_message: Optional[Callable[[], str]] = None,
     warn_interval_s: float = 60,
     timeout_s: Optional[float] = None,
 ):
-    """Waits for condition to be notified, logging warnings and eventually timing out.
+    """Waits until predicate is True, logging warnings and eventually timing out.
 
     You must acquire the condition before calling this function.
 
     Args:
         condition: The condition to wait for.
-        predicate: Wait until this predicate is True. If None, wait until the condition
-            is notified.
+        predicate: Wait until this predicate is True. It is required, not
+            optional: a bare ``condition.wait()`` can return without a notify
+            (a "spurious wake-up"), and from Python 3.13 asyncio.Condition does
+            so whenever another waiter's wait is cancelled by a timeout, which
+            this function does every ``warn_interval_s``.
         generate_warning_message: A function that generates the warning message to log.
             If None, no warning is logged.
         warn_interval_s: The interval in seconds to log a warning.
@@ -327,10 +330,7 @@ async def wait_with_logging(
         while True:
             try:
                 await asyncio.wait_for(
-                    condition.wait()
-                    if predicate is None
-                    else condition.wait_for(predicate),
-                    timeout=warn_interval_s,
+                    condition.wait_for(predicate), timeout=warn_interval_s
                 )
                 return
             # asyncio.wait_for() raises `asyncio.TimeoutError` for asyncio<=3.10

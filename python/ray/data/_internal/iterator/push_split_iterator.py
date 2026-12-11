@@ -30,6 +30,7 @@ from ray.data._internal.iterator.push_split_coordinator import (
     _BlockPush,
     _EndOfEpoch,
     _ExecutorError,
+    _LostBlock,
     _SequencedItem,
 )
 from ray.data._internal.stats import DatasetStats
@@ -55,7 +56,7 @@ class _BlockDelivery:
     num_rows: int
 
 
-_QueueItem = Union[_BlockDelivery, _EndOfEpoch, _ExecutorError]
+_QueueItem = Union[_BlockDelivery, _EndOfEpoch, _ExecutorError, _LostBlock]
 
 
 def streaming_split_push_based(
@@ -164,9 +165,12 @@ class _PushReceiver:
             self.reorder_pending[seq] = queue_item
             while self.reorder_next_seq in self.reorder_pending:
                 released = self.reorder_pending.pop(self.reorder_next_seq)
-                if isinstance(released, _BlockDelivery):
-                    self.queued_bytes += released.size_bytes
-                self.queue.put(released)
+                # A lost block only fills its seq. Its replacement arrives later
+                # under a new seq.
+                if not isinstance(released, _LostBlock):
+                    if isinstance(released, _BlockDelivery):
+                        self.queued_bytes += released.size_bytes
+                    self.queue.put(released)
                 self.reorder_next_seq += 1
 
     def on_block_popped(self, epoch_queue: "queue.Queue[_QueueItem]", size: int) -> int:
