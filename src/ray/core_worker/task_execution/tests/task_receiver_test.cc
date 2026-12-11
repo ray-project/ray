@@ -125,6 +125,7 @@ class TaskReceiverTest : public ::testing::Test {
   TaskReceiverTest()
       : actor_task_execution_arg_waiter_(std::make_unique<ActorTaskExecutionArgWaiter>(
             [](const std::vector<rpc::ObjectReference> &args,
+               const std::vector<bool> &is_move,
                const TaskID &task_id,
                int32_t attempt_number) {})) {
     auto execute_task = std::bind(&TaskReceiverTest::FakeExecuteTask,
@@ -134,7 +135,8 @@ class TaskReceiverTest : public ::testing::Test {
                                   std::placeholders::_3,
                                   std::placeholders::_4,
                                   std::placeholders::_5,
-                                  std::placeholders::_6);
+                                  std::placeholders::_6,
+                                  std::placeholders::_7);
     RayConfig::instance().initialize(
         R"({"actor_scheduling_queue_max_reorder_wait_seconds": 1})");
     receiver_ = std::make_unique<TaskReceiver>(
@@ -153,6 +155,7 @@ class TaskReceiverTest : public ::testing::Test {
       std::vector<std::pair<ObjectID, std::shared_ptr<RayObject>>>
           *dynamic_return_objects,
       std::vector<std::pair<ObjectID, bool>> *streaming_generator_returns,
+      std::shared_ptr<RayObject> *streaming_generator_completion_error,
       RepeatedObjectRefCount *borrowed_refs) {
     return Status::OK();
   }

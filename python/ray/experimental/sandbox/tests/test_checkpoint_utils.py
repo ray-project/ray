@@ -38,7 +38,6 @@ class TestCheckpointUtils(unittest.TestCase):
             sandbox_id="test-sb-123",
             config=config,
             cwd="/workspace",
-            workdir="/workspace",
             leave_running=True,
         )
 
@@ -94,7 +93,6 @@ class TestCheckpointUtils(unittest.TestCase):
         config = SandboxConfig(
             image="busybox:latest",
             network="public",
-            readonly=False,
             disk="2Gi",
             cidr_allowlist=["203.0.113.0/24"],
             mounts={"/data": "/srv/inbox"},
@@ -104,11 +102,11 @@ class TestCheckpointUtils(unittest.TestCase):
             sandbox_id="test-sb",
             config=config,
             cwd="/",
-            workdir=None,
             leave_running=True,
             compression="flate-best-speed",
         )
         assert manifest["compression"] == "flate-best-speed"
+        assert "readonly" not in manifest["config"]
         assert manifest["config"]["disk"] == "2Gi"
         assert manifest["config"]["cidr_allowlist"] == ["203.0.113.0/24"]
         # The recorded disk, allowlist and mounts come back on restore.
@@ -126,7 +124,6 @@ class TestCheckpointUtils(unittest.TestCase):
             "config": {
                 "image": "busybox:latest",
                 "network": "none",
-                "readonly": True,
                 "workdir": "/workspace",
                 "rootless": False,
                 "capabilities": None,
@@ -140,21 +137,17 @@ class TestCheckpointUtils(unittest.TestCase):
             ("mounts", {"/data": "/srv/other"}),
             ("image", "alpine:latest"),
             ("network", "public"),
-            ("readonly", False),
-            ("workdir", "/other"),
             ("rootless", True),
         ):
             with pytest.raises(SandboxError, match=f"Cannot restore with {field}="):
                 build_restored_config(manifest, **{field: value})
         # Passing the recorded value, or None, is not a change.
-        restored = build_restored_config(
-            manifest, network="none", readonly=True, workdir="/workspace", image=None
-        )
+        restored = build_restored_config(manifest, network="none", image=None)
         assert restored.network == "none"
 
-    def test_build_restored_config_workdir_is_free_on_a_writable_rootfs(self):
-        # Without a readonly rootfs, the workdir is only the working
-        # directory, not a mount.
+    def test_build_restored_config_restores_a_writable_checkpoint(self):
+        # Checkpoints from before the readonly option was removed record
+        # readonly=False for a writable sandbox, and still restore.
         manifest = {
             "config": {
                 "image": "busybox:latest",
@@ -163,7 +156,70 @@ class TestCheckpointUtils(unittest.TestCase):
                 "rootless": False,
             }
         }
-        assert build_restored_config(manifest, workdir="/other").workdir == "/other"
+        restored = build_restored_config(manifest)
+        assert restored.workdir == "/workspace"
+        assert not hasattr(restored, "readonly")
+        # A readonly override, which restore used to accept, is ignored.
+        assert build_restored_config(manifest, readonly=False).workdir == "/workspace"
+
+    def test_build_restored_config_rejects_a_workdir_change(self):
+        # runsc restores only with the cwd the checkpoint was taken with: its
+        # spec validation fails with '"Cwd" does not match across checkpoint
+        # restore'. The workdir an image sets is recorded as None.
+        for recorded in ("/workspace", None):
+            manifest = {
+                "config": {
+                    "image": "busybox:latest",
+                    "workdir": recorded,
+                    "rootless": False,
+                }
+            }
+            with pytest.raises(SandboxError, match="Cannot restore with workdir="):
+                build_restored_config(manifest, workdir="/other")
+            # Passing the recorded value, or None, is not a change.
+            assert build_restored_config(manifest, workdir=recorded).workdir == recorded
+            assert build_restored_config(manifest, workdir=None).workdir == recorded
+
+    def test_build_restored_config_accepts_another_spelling_of_a_saved_value(self):
+        # A size and a path have more than one spelling. The restored config
+        # keeps the recorded one, because runsc compares the restored spec
+        # with the saved one as written.
+        manifest = {
+            "config": {
+                "image": "busybox:latest",
+                "workdir": "/workspace",
+                "disk": "64Mi",
+                "rootless": False,
+            }
+        }
+        for override in (
+            {"disk": 64 * 1024 * 1024},
+            {"disk": "64MiB"},
+            {"disk": "67108864"},
+            {"workdir": "/workspace/"},
+            {"workdir": "/workspace/."},
+        ):
+            restored = build_restored_config(manifest, **override)
+            assert restored.disk == "64Mi"
+            assert restored.workdir == "/workspace"
+        # A different value is still a change, as is one that doesn't parse.
+        for override in ({"disk": "65Mi"}, {"disk": "a lot"}, {"workdir": "/work"}):
+            with pytest.raises(SandboxError, match="Cannot restore with"):
+                build_restored_config(manifest, **override)
+
+    def test_build_restored_config_rejects_a_readonly_checkpoint(self):
+        # Its memory state was saved with a root filesystem that has no
+        # overlay, a host-backed workdir and a tmpfs on /tmp.
+        manifest = {
+            "config": {
+                "image": "busybox:latest",
+                "readonly": True,
+                "workdir": "/workspace",
+                "rootless": False,
+            }
+        }
+        with pytest.raises(SandboxError, match="created with readonly=True"):
+            build_restored_config(manifest)
 
     def test_build_restored_config_requires_the_source_transform(self):
         manifest = {
@@ -199,6 +255,36 @@ class TestCheckpointUtils(unittest.TestCase):
             copy_fs_tree(src, dst)
         for rel in ("", "sub", os.path.join("sub", "f.txt")):
             assert chowned[os.path.normpath(os.path.join(dst, rel))] == (1234, 1234)
+
+    def test_copy_fs_tree_explains_root_squashed_storage(self):
+        src = os.path.join(self.temp_dir, "squash_src")
+        os.makedirs(src)
+        with open(os.path.join(src, "f.txt"), "w") as f:
+            f.write("x")
+        with (
+            patch("os.geteuid", return_value=0),
+            patch("os.lchown", side_effect=PermissionError(13, "Permission denied")),
+        ):
+            with pytest.raises(SandboxError, match="no_root_squash"):
+                copy_fs_tree(src, os.path.join(self.temp_dir, "squash_dst"))
+
+    def test_copy_fs_tree_skips_owners_of_an_empty_tree(self):
+        # An EROFS sandbox's rootfs holds only the gVisor filestore, which the
+        # copy leaves out. Root-squashed storage must not fail it.
+        src = os.path.join(self.temp_dir, "erofs_src")
+        os.makedirs(src)
+        with open(os.path.join(src, ".gvisor.filestore.sb-1"), "w") as f:
+            f.write("x")
+        dst = os.path.join(self.temp_dir, "erofs_dst")
+        with (
+            patch("os.geteuid", return_value=0),
+            patch(
+                "os.lchown", side_effect=PermissionError(13, "Permission denied")
+            ) as mock_lchown,
+        ):
+            copy_fs_tree(src, dst, ignore_patterns=[".gvisor.filestore.*"])
+        assert os.listdir(dst) == []
+        assert not mock_lchown.called
 
     def test_staged_checkpoint_atomic_swap_and_rollback(self):
         target_dir = os.path.join(self.temp_dir, "bundle")
@@ -246,10 +332,10 @@ class TestCheckpointUtils(unittest.TestCase):
 
     def test_harden_permissions_preserves_guest_file_modes(self):
         target_dir = os.path.join(self.temp_dir, "perm_bundle")
-        workdir = os.path.join(self.temp_dir, "workdir")
-        os.makedirs(workdir, exist_ok=True)
+        rootfs = os.path.join(self.temp_dir, "rootfs")
+        os.makedirs(rootfs, exist_ok=True)
 
-        guest_file = os.path.join(workdir, "readable.txt")
+        guest_file = os.path.join(rootfs, "readable.txt")
         with open(guest_file, "w") as f:
             f.write("public content")
         os.chmod(guest_file, 0o644)
@@ -257,14 +343,13 @@ class TestCheckpointUtils(unittest.TestCase):
         with StagedCheckpoint(target_dir) as stage:
             stage.copy_bundle_filesystems(
                 root_dir=self.temp_dir,
-                workdir=workdir,
                 sandbox_id="test-sb-perm",
             )
             stage.harden_permissions(rootless=True)
 
-        staged_guest_file = os.path.join(target_dir, "fs", "workdir", "readable.txt")
+        staged_guest_file = os.path.join(target_dir, "fs", "rootfs", "readable.txt")
         assert os.path.exists(staged_guest_file)
-        # Verify that guest file mode 0644 was preserved inside fs/workdir
+        # Verify that guest file mode 0644 was preserved inside fs/rootfs
         mode = os.stat(staged_guest_file).st_mode & 0o777
         assert mode == 0o644
 
@@ -279,12 +364,14 @@ class TestCheckpointUtils(unittest.TestCase):
         cp = CheckpointPath(
             raw_path,
             node_id="node_abc_123",
+            remote=True,
             cpu=2.5,
             memory="4Gi",
         )
         assert isinstance(cp, str)
         assert cp == raw_path
         assert cp.node_id == "node_abc_123"
+        assert cp.remote is True
         assert cp.cpu == 2.5
         assert cp.memory == "4Gi"
         assert os.path.join(cp, "manifest.json") == f"{raw_path}/manifest.json"
@@ -295,21 +382,33 @@ class TestCheckpointUtils(unittest.TestCase):
         assert isinstance(restored, CheckpointPath)
         assert restored == raw_path
         assert restored.node_id == "node_abc_123"
+        assert restored.remote is True
         assert restored.cpu == 2.5
         assert restored.memory == "4Gi"
 
-    def test_create_manifest_records_node_id(self):
+    def test_create_manifest_with_remote_and_node_id(self):
         config = SandboxConfig(image="busybox:latest", cpu=1.0, memory="512Mi")
-        manifest = create_manifest(
+        manifest_local = create_manifest(
             sandbox_id="sb-local",
             config=config,
             cwd="/",
-            workdir="/workspace",
             leave_running=True,
+            remote=False,
             node_id="node_1",
         )
-        assert manifest["node_id"] == "node_1"
-        assert "remote" not in manifest
+        assert manifest_local["remote"] is False
+        assert manifest_local["node_id"] == "node_1"
+
+        manifest_remote = create_manifest(
+            sandbox_id="sb-remote",
+            config=config,
+            cwd="/",
+            leave_running=True,
+            remote=True,
+            node_id="node_2",
+        )
+        assert manifest_remote["remote"] is True
+        assert manifest_remote["node_id"] == "node_2"
 
 
 if __name__ == "__main__":
