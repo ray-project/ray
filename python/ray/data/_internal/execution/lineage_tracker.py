@@ -638,15 +638,10 @@ class LineageTracker:
             reconstruction_plan_id: The reconstruction plan ID of the failed task if the task was a
                 re-execution attempt. If not provided, the task is assumed to be
                 the target of reconstruction from a fresh attempt.
-            reused_inputs: Input blocks of the failed task that are still alive
-                and are reused as they are. The plan owes them to the task like
-                the others, so the caller must hand them to the parent operator
-                to withhold, but a parent whose inputs to the failed task are
-                all reused is not re-run. If every input is reused, nothing is
-                traced or owed: the caller must resubmit the task on its own
-                input. If any input is reused, the failed task's re-run counts
-                as queued for the plan, so a later trace through it in the same
-                plan stops there.
+            reused_inputs: Inputs of the failed task that are still alive.
+                Their parents are not re-run, so the caller must hand these
+                blocks to the parent operator to withhold. If every input is
+                reused, nothing is traced.
 
         Returns:
             A tuple of the lineage task IDs of the seed tasks to resubmit for
@@ -771,9 +766,8 @@ class LineageTracker:
 
         _trace_parent_for_reconstruction(task_node)
         if reused_inputs:
-            # The failed task's re-run is pending for the plan, on inputs that
-            # are held for it. A later failure in the plan that traces through
-            # it must stop there, or their parents would be re-run after all.
+            # The task's re-run waits on the reused inputs, so a later trace
+            # through it in this plan must stop here, as at a queued re-run.
             task_node.plans_with_queued_reconstruction_task.add(
                 reconstruction_plan_id_to_attach
             )
@@ -791,9 +785,7 @@ class LineageTracker:
     def plans_involving(
         self, lineage_task_id: LineageTaskId
     ) -> FrozenSet[ReconstructionPlanId]:
-        """The reconstruction plans that still re-run a task: those that owe
-        outputs from it, and those with a queued reconstruction task of it.
-        Empty if the task is not registered."""
+        """Plans that will re-run this task."""
         task_node = self._lineage_task_id_to_task_node.get(lineage_task_id)
         if task_node is None:
             return frozenset()

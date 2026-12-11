@@ -668,21 +668,12 @@ class PerScopeStats(TracksObjStore):
             self.live.on_input_submitted(bm=bm)
 
     @override
-    def on_new_output(
-        self,
-        *,
-        bm: BlockMetadata,
-        task_id: ray.TaskID | None,
-        produced: bool = True,
-    ):
-        """``produced=False`` for a block that was already counted when it was
-        made, so it adds no sample to the cumulative output statistics."""
+    def on_new_output(self, *, bm: BlockMetadata, task_id: ray.TaskID | None):
         # NOTE: task_id is None on input data sources (like input_data_buffer)
         # Their object refs are ray.put(paths), rather than task generated.
         if self.actors.has_task_info(task_id=task_id):
             self.actors.on_new_output(bm=bm, task_id=task_id)
-        if produced:
-            self.cumulative.on_new_output(bm=bm)
+        self.cumulative.on_new_output(bm=bm)
         self.live.on_new_output(bm=bm)
 
     @override
@@ -902,14 +893,13 @@ class ClusterStats:
         op: PhysicalOperator,
         bm: BlockMetadata,
         task_id: ray.TaskID | None,
-        produced: bool = True,
     ):
         node_id = bm.node_id
         node_stats = self.on_register_node(node_id=node_id)
         op_stats = self.on_register_op(op=op)
         op_node_stats = self.on_register_op_node(op=op, node_id=node_id)
         for scope in (op_stats, node_stats, op_node_stats):
-            scope.on_new_output(bm=bm, task_id=task_id, produced=produced)
+            scope.on_new_output(bm=bm, task_id=task_id)
 
     def maybe_release_actor(
         self,
@@ -1127,7 +1117,7 @@ class ResourceBankBase(ABC):
     def can_charge_actor(self, *, actor_id: ActorId) -> bool:
         raise NotImplementedError
 
-    def adopt_block(
+    def adopt_orphan_block(
         self,
         *,
         op: PhysicalOperator,
@@ -1458,7 +1448,7 @@ class ResourceBank(ResourceBankBase):
         return op_stats is not None and actor_id in op_stats.actors.actor_info_map
 
     @override
-    def adopt_block(
+    def adopt_orphan_block(
         self,
         *,
         op: PhysicalOperator,
@@ -1466,17 +1456,23 @@ class ResourceBank(ResourceBankBase):
         bm: BlockMetadata,
         actor_id: ActorId,
     ) -> None:
-        """Charge a live block nothing is charged for to ``actor_id``, an actor of
-        ``op`` on the block's node, as if the actor had produced it.
+        """Charge an orphan block (a live block no actor is charged for) to
+        ``actor_id``, an actor of ``op`` on the block's node, as if the actor
+        had produced it.
 
-        Lineage reconstruction reuses a failed task's surviving input this way:
-        the bank stopped charging the block when the task took it, and the
-        block waits for the task's re-run. The adopting actor then holds its
-        node capacity for the block, like any producer, until the block is
-        consumed. A placeholder completed task stands in for the one that made
-        the block, so the usual consume path releases it. The block was counted
-        when it was made, so it adds no sample to the cumulative output
-        statistics the budget estimates read.
+        A failed task's same-node inputs are orphans: the bank stopped charging
+        them when the task was submitted. Lineage reconstruction keeps one for
+        the task's re-run by having an actor adopt it until it is consumed.
+
+        The bank links a block to its actor through the task that made it, and
+        the consume path releases the charge through that task. A placeholder
+        completed task stands in for it, so the adopted block is released like
+        any other. The block was counted in the cumulative output statistics
+        when it was made, so only the live counters change here.
+
+        If the re-run lands on the adopting actor itself, the block is briefly
+        both that actor's input and its output: the local-input consume report
+        at submit removes the output charge, as for any local input.
         """
         if not actor_only_backend_enabled():
             raise NotImplementedError
@@ -1499,9 +1495,8 @@ class ResourceBank(ResourceBankBase):
                 node_id=bm.node_id,
                 completed=True,
             )
-        self.stats.on_new_output(
-            op=op, bm=bm, task_id=placeholder_task_id, produced=False
-        )
+            scope.actors.on_new_output(bm=bm, task_id=placeholder_task_id)
+            scope.live.on_new_output(bm=bm)
         self.live_block_refs[ref_key] = UniqueBlockMetadata(
             op=op, bm=bm, task_id=placeholder_task_id
         )

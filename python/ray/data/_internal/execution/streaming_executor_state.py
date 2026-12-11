@@ -774,9 +774,17 @@ def _reconstruct_lost_object(
     path to the lost object are re-executed -- outputs the plan does not need are
     dropped as ``OBJECT_PRUNED`` rather than re-emitted.
 
-    Inputs of the failed task passed as ``reusable_inputs`` are not rebuilt:
-    the task's re-run takes them as they are. If that is every input, the task
-    is queued again on its own input and nothing else re-runs.
+    Steps:
+
+    1. Trace the failed task's plan to the seeds to re-run. Parents of
+       ``reusable_inputs`` are not traced.
+    2. Look up each seed's retained input and operator.
+    3. Keep the reusable inputs charged, then abort the failed attempt, which
+       releases the rest of its inputs.
+    4. If every input is reusable, queue the task again on its own input and
+       stop. Otherwise withhold the reusable ones in the producer operator,
+       where they wait for the rebuilt ones.
+    5. Re-inject each seed's input, or add the plan to its queued re-run.
 
     Args:
         topology: The executor's operator topology, searched for the operator

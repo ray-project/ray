@@ -11,10 +11,12 @@ An input block is reusable when both hold:
    doesn't name it.
 2. Some actor is charged for it until the re-run takes it, so the bytes stay
    accounted for:
-   - the bank still charges it to the live actor that produced it, or
-   - nothing is charged for it, and an actor on the block's node adopts it:
-     an actor of the producer operator, else an actor of the failed task's
-     own operator with output budget to spare.
+   - the bank still charges it to a live actor (a cross-node input stays
+     charged to its producer until the task is done), or
+   - it is an orphan (a same-node input stops being charged when the task is
+     submitted), and an actor on its node with output budget to spare adopts
+     it: one of the producer operator's, else one of the failed task's own
+     operator's.
 
 The check changes no state and makes every reuse decision. Lineage
 reconstruction only accepts the result:
@@ -24,10 +26,15 @@ reconstruction only accepts the result:
 - some reusable: they are withheld in the producer operator like re-made
   blocks, and the task is released once the missing ones are rebuilt;
 - none reusable: every input is rebuilt.
+
+The decisions live here. ``ExperimentalActorPoolMapOperator`` offers small
+operations on its own state (which of its actors can adopt a block, keep
+blocks charged through an abort, withhold them, stamp a re-run), and the
+shared lineage reconstruction code only passes the result through.
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -43,12 +50,14 @@ from typing import (
 from ray.data._internal.execution.interfaces import PhysicalOperator, RefBundle
 from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
 from ray.data._internal.execution.interfaces.ref_bundle import BlockSlice
+from ray.data._internal.logging import TRACE
 from ray.exceptions import ObjectLostError, RayActorError, RayTaskError
 from ray.experimental.locations import get_local_object_locations
 
 if TYPE_CHECKING:
     from ray.data._internal.execution.interfaces.common import ActorId
     from ray.data._internal.execution.lineage_tracker import (
+        BlockId,
         LineageTaskId,
         LineageTracker,
         ParentBlockOutput,
@@ -75,7 +84,7 @@ class KeptInput:
     adopter_op: Optional["ExperimentalActorPoolMapOperator"] = None
 
     @property
-    def block_id(self) -> str:
+    def block_id(self) -> "BlockId":
         (ref,) = self.bundle.block_refs
         return ref.hex()  # pyrefly: ignore[missing-attribute]
 
@@ -106,11 +115,9 @@ class ReusableInputs:
         self, reconstruction_plan_ids: AbstractSet["ReconstructionPlanId"]
     ) -> bool:
         """If a re-run of the task on its whole input is already queued, add
-        the plans to it instead of queueing another. Returns whether it did.
-
-        The failed attempt then keeps charged only the blocks the queued input
-        shares with it; its abort releases the rest.
-        """
+        the plans to it instead of queueing another, and keep charged only the
+        blocks the queued input shares with the failed attempt. Returns
+        whether it joined. Call right before the abort."""
         if not self.all_reusable or not (
             self.consumer_op.join_queued_reconstruction_task(
                 self.lineage_task_id, reconstruction_plan_ids
@@ -169,31 +176,32 @@ def get_reusable_task_inputs(
     lineage_tracker: "LineageTracker",
     error: Exception,
 ) -> Optional[ReusableInputs]:
-    """The inputs of the failed ``task`` of ``op`` that its re-run can use as
-    they are (see the module docstring). Changes no state.
+    """Which inputs of a failed task its re-run can use as they are (see the
+    module docstring). Changes no state.
 
     Args:
-        op: The failed task's operator.
+        op: The operator that ran the task.
         task: The failed task.
-        lineage_tracker: The tracker recording the dataset's task lineage.
-        error: The error the task failed with.
+        lineage_tracker: Says which plans already re-run the task, and which
+            tasks made its inputs.
+        error: The task's error.
 
     Returns:
-        The reusable inputs, or ``None`` if there are none.
+        The kept inputs and what the executor needs to keep them, or None to
+        rebuild every input as lineage reconstruction does without reuse.
     """
     # Imported here: the operator imports this module's types.
     from ray.data._internal.experimental.execution.operators.actor_pool_map_operator import (
         ExperimentalActorPoolMapOperator,
     )
 
-    if not isinstance(op, ExperimentalActorPoolMapOperator):
-        return None
     lineage_task_id = task.lineage_task_id
-    if lineage_task_id is None:
+    if not isinstance(op, ExperimentalActorPoolMapOperator) or lineage_task_id is None:
         return None
 
-    def none_reusable(reason: str, *args: Any) -> None:
-        logger.debug(
+    def log_declined(reason: str, *args: Any) -> None:
+        logger.log(
+            TRACE,
             "[lineage-reconstruction] Task %s reuses none of its inputs: " + reason,
             lineage_task_id,
             *args,
@@ -204,50 +212,82 @@ def get_reusable_task_inputs(
     # re-run. Reuse would queue a second one.
     served_plans = task.reconstruction_plan_ids
     if len(served_plans) > 1:
-        return none_reusable("it serves %d plans.", len(served_plans))
+        return log_declined("it serves %d plans.", len(served_plans))
     other_plans = lineage_tracker.plans_involving(lineage_task_id) - served_plans
     if other_plans:
-        return none_reusable(
-            "plan(s) %s already re-run it.", ", ".join(sorted(other_plans))
-        )
+        return log_declined("plans %s re-run it.", ", ".join(sorted(other_plans)))
+
     task_index = task.task_index()
-    inputs = op.running_task_input(task_index)
-    if inputs is None or not inputs.blocks:
-        return none_reusable("its input is not kept.")
+    task_input = op.running_task_input(task_index)
+    if task_input is None or not task_input.blocks:
+        return log_declined("its input is not kept.")
     try:
         dependencies = lineage_tracker.task_input_dependencies(lineage_task_id)
     except ValueError:
-        return none_reusable("its dependencies are not tracked.")
-    if len(dependencies) != len(inputs.blocks):
-        return none_reusable(
+        return log_declined("its dependencies are not tracked.")
+    if len(dependencies) != len(task_input.blocks):
+        return log_declined(
             "%d input blocks but %d dependencies.",
-            len(inputs.blocks),
+            len(task_input.blocks),
             len(dependencies),
         )
+
     # The producer withholds the kept inputs, so it must have made them all.
     producer_op = op.input_dependencies[0] if len(op.input_dependencies) == 1 else None
     if not isinstance(producer_op, ExperimentalActorPoolMapOperator) or not all(
         producer_op.owns_data_task(dependency.parent_lineage_task_id)
         for dependency in dependencies
     ):
-        return none_reusable("its upstream operator didn't produce every input.")
+        return log_declined("its upstream operator didn't produce every input.")
     # The plan is already rebuilding this task's inputs (a later failure
     # traced through it while it ran): let that rebuild supply them all.
     if any(producer_op.withholds_any(plan, dependencies) for plan in served_plans):
-        return none_reusable("a rebuild of its inputs is already withheld.")
+        return log_declined("a rebuild of its inputs is already withheld.")
 
+    alive = _alive_inputs(task_input, dependencies, error)
+    if len(alive) == len(dependencies) and not _own_actor_died(error):
+        # One of the inputs holds the error, and nothing says which.
+        return log_declined("an input holds the error.")
+    kept = _chargeable_inputs(alive, op, producer_op, task_index)
+    if not kept:
+        return log_declined(
+            "none of its %d live input(s) can be charged to an actor.", len(alive)
+        )
+    logger.debug(
+        "[lineage-reconstruction] Task %s reuses %d of its %d input block(s).",
+        lineage_task_id,
+        len(kept),
+        len(dependencies),
+    )
+    return ReusableInputs(
+        lineage_task_id=lineage_task_id,
+        task_index=task_index,
+        task_input=task_input,
+        kept=kept,
+        consumer_op=op,
+        producer_op=producer_op,
+    )
+
+
+def _alive_inputs(
+    task_input: RefBundle,
+    dependencies: List["ParentBlockOutput"],
+    error: Exception,
+) -> List[KeptInput]:
+    """The task's input blocks that are still alive, each as a one-block
+    bundle."""
     # A block is alive only if its primary copy is: once that is gone the
     # owner marks the object failed, even if a secondary copy survives. The
     # driver owns every block, so the lookup is local.
     # ``Any``: block refs are typed ``ray.types.ObjectRef``, which the lookup
     # doesn't accept and which declares no ``hex``.
-    refs: List[Any] = [entry.ref for entry in inputs.blocks]
+    refs: List[Any] = [entry.ref for entry in task_input.blocks]
     locations: Dict[Any, Dict[str, Any]] = get_local_object_locations(refs)
     lost_object_id = _lost_object_id(error)
+    slices = cast(Tuple[Optional[BlockSlice], ...], task_input.slices)
     alive: List[KeptInput] = []
-    slices = cast(Tuple[Optional[BlockSlice], ...], inputs.slices)
     for dependency, entry, block_slice, ref in zip(
-        dependencies, inputs.blocks, slices, refs
+        dependencies, task_input.blocks, slices, refs
     ):
         node_ids = (locations.get(ref) or {}).get("node_ids") or []
         primary = entry.metadata.node_id
@@ -262,39 +302,56 @@ def get_reusable_task_inputs(
                 dependency=dependency,
                 bundle=RefBundle(
                     blocks=(entry,),
-                    owns_blocks=inputs.owns_blocks,
-                    schema=inputs.schema,
+                    owns_blocks=task_input.owns_blocks,
+                    schema=task_input.schema,
                     slices=(block_slice,),
                 ),
             )
         )
-    num_lost = len(refs) - len(alive)
-    if num_lost == 0 and not _own_actor_died(error):
-        # One of the inputs holds the error, and nothing says which.
-        return none_reusable("an input holds the error.")
+    return alive
 
-    kept = op.claim_inputs_to_keep(
-        task_index=task_index, alive=alive, producer_op=producer_op
-    )
-    if not kept:
-        return none_reusable(
-            "%d of %d block(s) are lost and none of the %d alive can be kept "
-            "charged.",
-            num_lost,
-            len(refs),
-            len(alive),
+
+def _chargeable_inputs(
+    alive: List[KeptInput],
+    consumer_op: "ExperimentalActorPoolMapOperator",
+    producer_op: "ExperimentalActorPoolMapOperator",
+    task_index: int,
+) -> List[KeptInput]:
+    """The ``alive`` inputs some actor can be charged for until the re-run
+    takes them, with the actor that adopts each orphan."""
+    bank = consumer_op.resource_bank
+    kept: List[KeptInput] = []
+    orphans: List[KeptInput] = []
+    for candidate in alive:
+        (entry,) = candidate.bundle.blocks
+        charged_to = bank.producer_actor_id(ref=entry.ref)
+        if charged_to is None:
+            orphans.append(candidate)
+        # Still charged to a live actor: the producer, or a consumer actor that
+        # adopted it for an earlier re-run of this task.
+        elif producer_op.actor_pool.has_actor(
+            charged_to
+        ) or consumer_op.actor_pool.has_actor(charged_to):
+            kept.append(candidate)
+
+    # Orphans go to a producer actor on their node first, then to one of the
+    # consumer's. Not to the actor that ran the failed task: it may be dead.
+    for adopter_op, failed_task_index in (
+        (producer_op, None),
+        (consumer_op, task_index),
+    ):
+        adopters = adopter_op.assign_adopters(
+            [orphan.bundle.blocks[0].metadata for orphan in orphans],
+            failed_task_index=failed_task_index,
         )
-    logger.debug(
-        "[lineage-reconstruction] Task %s can reuse %d of its %d input block(s).",
-        lineage_task_id,
-        len(kept),
-        len(refs),
-    )
-    return ReusableInputs(
-        lineage_task_id=lineage_task_id,
-        task_index=task_index,
-        task_input=inputs,
-        kept=kept,
-        consumer_op=op,
-        producer_op=producer_op,
-    )
+        unassigned = []
+        for orphan, adopter in zip(orphans, adopters):
+            if adopter is None:
+                unassigned.append(orphan)
+            else:
+                kept.append(replace(orphan, adopter=adopter, adopter_op=adopter_op))
+        orphans = unassigned
+
+    # Restore the input order.
+    order = {candidate.dependency: index for index, candidate in enumerate(alive)}
+    return sorted(kept, key=lambda kept_input: order[kept_input.dependency])
