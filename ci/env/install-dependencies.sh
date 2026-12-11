@@ -238,6 +238,20 @@ retry_pip_install() {
   fi
 }
 
+# Prints the compiled constraints file for the running Python. Each Python
+# version has its own (requirements_compiled_py3.X.txt); fall back to the
+# Python 3.11 file, requirements_compiled.txt, when that one is absent.
+compiled_constraints_file() {
+  local python_version
+  python_version="$(python -c 'import sys; print("{}.{}".format(*sys.version_info[:2]))')"
+  local per_version="${WORKSPACE_DIR}/python/requirements_compiled_py${python_version}.txt"
+  if [[ -f "${per_version}" ]]; then
+    echo "${per_version}"
+  else
+    echo "${WORKSPACE_DIR}/python/requirements_compiled.txt"
+  fi
+}
+
 install_pip_packages() {
   # Install modules needed in all jobs.
   # shellcheck disable=SC2262
@@ -318,7 +332,7 @@ install_pip_packages() {
   fi
 
   # TODO(ray-ci): pin the dependencies.
-  CC=gcc retry_pip_install pip install -Ur "${WORKSPACE_DIR}/python/requirements.txt" -c "${WORKSPACE_DIR}/python/requirements_compiled.txt"
+  CC=gcc retry_pip_install pip install -Ur "${WORKSPACE_DIR}/python/requirements.txt" -c "$(compiled_constraints_file)"
 
   # Install deeplearning libraries (Torch + TensorFlow)
   if [[ -n "${TORCH_VERSION-}" || "${DL-}" == "1" || "${RLLIB_TESTING-}" == 1 || "${TRAIN_TESTING-}" == 1 || "${TUNE_TESTING-}" == 1 || "${DOC_TESTING-}" == 1 ]]; then
@@ -368,10 +382,12 @@ install_pip_packages() {
   # Generate the pip command with collected requirements files
   pip_cmd="pip install -U -c ${WORKSPACE_DIR}/python/requirements.txt"
 
-  if [[ -f "${WORKSPACE_DIR}/python/requirements_compiled.txt" && "${OSTYPE}" != "msys" ]]; then
+  local constraints_file
+  constraints_file="$(compiled_constraints_file)"
+  if [[ -f "${constraints_file}" && "${OSTYPE}" != "msys" ]]; then
     # On Windows, some pinned dependencies are not built for win, so we
     # skip this until we have a good wy to resolve cross-platform dependencies.
-    pip_cmd+=" -c ${WORKSPACE_DIR}/python/requirements_compiled.txt"
+    pip_cmd+=" -c ${constraints_file}"
   fi
 
   for file in "${requirements_files[@]}"; do
