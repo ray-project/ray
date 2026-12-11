@@ -9,6 +9,7 @@ from typing import Any, List
 import lance
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
 import pytest
@@ -1748,6 +1749,80 @@ def test_disjunction_over_two_joined_scans_prunes_both_reads(
 
     result = sorted(ds.to_pandas()["volume"].tolist())
     assert result == [10, 20]
+
+
+@pytest.fixture
+def execution_options_probe():
+    @udf(return_dtype=DataType(bool))
+    def probe(values):
+        assert (
+            -1 not in values.to_pylist()
+        ), "UDF evaluated a row rejected by the read residual"
+        resources = ray.get_runtime_context().get_assigned_resources()
+        options_preserved = (
+            os.environ.get("PREDICATE_FILTER_OPTIONS") == "preserved"
+            and resources.get("CPU") == 0.5
+        )
+        return pc.and_(pc.greater_equal(values, 2), pa.scalar(options_preserved))
+
+    return probe
+
+
+@pytest.fixture
+def execution_options():
+    return {
+        "num_cpus": 0.5,
+        "runtime_env": {"env_vars": {"PREDICATE_FILTER_OPTIONS": "preserved"}},
+    }
+
+
+@pytest.mark.parametrize("datasource_v2", [pytest.param(True, id="v2")], indirect=True)
+def test_partial_pushdown_preserves_execution_options(
+    ray_start_regular_shared,
+    tmp_path,
+    datasource_v2,
+    execution_options_probe,
+    execution_options,
+):
+    path = str(tmp_path / "data.parquet")
+    pq.write_table(pa.table({"id": list(range(4))}), path)
+    pq.write_table(pa.table({"id": [-1]}), tmp_path / "other.parquet")
+    # The id conditions accept both files. The path residual must reject the
+    # other file before the UDF runs, and both residuals must keep the options.
+    ds = ray.data.read_parquet(
+        str(tmp_path),
+        include_paths=True,
+        partitioning=None,
+        override_num_blocks=1,
+    ).filter(
+        expr=(col("id") > -2)
+        & (col("path") == path)
+        & execution_options_probe(col("id"))
+        & (col("id") < 3),
+        **execution_options,
+    )
+
+    assert rows_same(
+        ds.to_pandas(),
+        pd.DataFrame({"id": [2], "path": [path]}),
+    )
+
+
+def test_relocated_filter_preserves_execution_options(
+    ray_start_regular_shared, execution_options_probe, execution_options
+):
+    ds = ray.data.from_items([{"id": i} for i in range(4)])
+    ds = (
+        ds.union(ds)
+        .sort("id")
+        .rename_columns({"id": "renamed"})
+        .filter(
+            expr=execution_options_probe(col("renamed")),
+            **execution_options,
+        )
+    )
+
+    assert rows_same(ds.to_pandas(), pd.DataFrame({"renamed": [2, 3, 2, 3]}))
 
 
 if __name__ == "__main__":
