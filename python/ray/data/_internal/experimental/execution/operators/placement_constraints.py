@@ -82,7 +82,7 @@ class PlacementConstraint:
         node) are also excluded: no amount of freed capacity makes them
         placeable.
         """
-        all_nodes = frozenset(view.reserved_by_node)
+        all_nodes = frozenset(view.non_pg_reserved_by_node)
         if self.label_selector is None:
             return self._filter_by_resource(all_nodes, view, per_actor)
         try:
@@ -120,7 +120,8 @@ class PlacementConstraint:
             node_id
             for node_id in nodes
             if all(
-                getattr(view.reserved_by_node[node_id], dim) >= getattr(per_actor, dim)
+                getattr(view.non_pg_reserved_by_node[node_id], dim)
+                >= getattr(per_actor, dim)
                 for dim in PLACEMENT_RESOURCE_DIMS
             )
         )

@@ -18,6 +18,7 @@ from typing import (
 from ray.data._internal.execution.execution_flags import SIZER_WARMUP_TIMEOUT_S
 from ray.data._internal.execution.interfaces import ExecutionResources
 from ray.data._internal.execution.interfaces.common import NodeIdStr
+from ray.data._internal.execution.interfaces.execution_options import sum_by_node
 from ray.data._internal.execution.resource_manager import (
     terminal_operator_from_topology,
 )
@@ -64,13 +65,9 @@ def committed_by_node(
     PG-managed ops are excluded: their actors live inside a placement group,
     whose bundles ``build_capacity_snapshot`` takes out of the slice instead.
     """
-    committed: Dict[NodeIdStr, ExecutionResources] = {}
-    for op in profiles.non_pg_ops:
-        for node_id, usage in op.actor_pool.committed_usage_by_node.items():
-            committed[node_id] = committed.get(node_id, ExecutionResources.zero()).add(
-                usage
-            )
-    return committed
+    return sum_by_node(
+        *(op.actor_pool.committed_usage_by_node for op in profiles.non_pg_ops)
+    )
 
 
 def draining_by_node(
@@ -78,13 +75,9 @@ def draining_by_node(
 ) -> Dict[NodeIdStr, ExecutionResources]:
     """The part of ``committed_by_node`` held by draining actors: already on
     its way out, and held only until each actor is fully drained."""
-    draining: Dict[NodeIdStr, ExecutionResources] = {}
-    for op in profiles.non_pg_ops:
-        for node_id, usage in op.actor_pool.draining_usage_by_node().items():
-            draining[node_id] = draining.get(node_id, ExecutionResources.zero()).add(
-                usage
-            )
-    return draining
+    return sum_by_node(
+        *(op.actor_pool.draining_usage_by_node() for op in profiles.non_pg_ops)
+    )
 
 
 class SizingTicker:
@@ -244,31 +237,31 @@ class SizingTicker:
     ) -> TickCapacitySnapshot:
         """Capacity and schedulability as of now, for every phase of this tick.
 
-        Draining nodes are left out of ``reserved``, so anything we hold there
+        Draining nodes are left out of ``non_pg_reserved``, so anything we hold there
         shows up in ``nodes_to_reclaim``. Nodes to reclaim are left out of
         ``free``: an actor placed there would be evicted next tick. The
-        placement groups' bundles are left out too: the slice includes them,
-        but only PG actors can use them.
+        placement groups' bundles are left out too: only PG actors can use
+        them.
         """
         zero = ExecutionResources.zero()
-        pg_reserved = cluster_view.pg_reserved_by_node
-        reserved = {
-            node_id: res.subtract(pg_reserved.get(node_id, zero)).max(zero)
-            for node_id, res in cluster_view.reserved_by_node.items()
+        non_pg_reserved = {
+            node_id: res
+            for node_id, res in cluster_view.non_pg_reserved_by_node.items()
             if node_id not in cluster_view.draining_nodes
         }
-        nodes_to_reclaim = self._nodes_to_reclaim(reserved)
+        nodes_to_reclaim = self._nodes_to_reclaim(non_pg_reserved)
         committed = committed_by_node(self._profiles)
         free = {
             node_id: res.subtract(committed.get(node_id, zero)).max(zero)
-            for node_id, res in reserved.items()
+            for node_id, res in non_pg_reserved.items()
             if node_id not in nodes_to_reclaim
         }
 
         # Match against this allocation, so a schedulable node is never one we
         # cannot place on.
         view_for_match = DatasetAllocationView(
-            reserved_by_node=reserved, labels_by_node=cluster_view.labels_by_node
+            non_pg_reserved_by_node=non_pg_reserved,
+            labels_by_node=cluster_view.labels_by_node,
         )
         schedulable_nodes_by_op = {}
         per_actor_resources_by_op = {}
@@ -283,7 +276,7 @@ class SizingTicker:
             schedulable_nodes_by_op
         )
         global_limits = ExecutionResources.zero()
-        for resources in reserved.values():
+        for resources in non_pg_reserved.values():
             global_limits = global_limits.add(resources)
         held_actors_by_op = self._hold_share_for_ops_awaiting_first_input(
             free,
@@ -295,7 +288,7 @@ class SizingTicker:
 
         return TickCapacitySnapshot(
             free_by_node=free,
-            reserved_by_node=reserved,
+            reserved_by_node=non_pg_reserved,
             nodes_to_reclaim=nodes_to_reclaim,
             schedulable_nodes_by_op=schedulable_nodes_by_op,
             per_actor_resources_by_op=per_actor_resources_by_op,
