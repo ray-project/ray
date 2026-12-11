@@ -59,7 +59,7 @@ def test_delta_read_basic(tmp_path, batch_size, write_mode):
     assert rows_same(ds.to_pandas(), expected)
 
 
-def test_read_delta_with_gravitino(ray_start_regular_shared, tmp_path, monkeypatch):
+def test_read_delta_with_gravitino(tmp_path, monkeypatch):
     from deltalake import write_deltalake
 
     path = tmp_path / "delta"
