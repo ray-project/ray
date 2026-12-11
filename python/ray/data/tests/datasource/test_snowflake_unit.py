@@ -33,7 +33,11 @@ class FakeResultBatch(ArrowResultBatch):
 
     def __init__(self, table: pa.Table):
         self._table = table
-        self.rowcount = table.num_rows
+
+    @property
+    def rowcount(self) -> int:
+        # snowflake-connector-python 5.x makes `rowcount` a read-only property.
+        return self._table.num_rows
 
     def to_arrow(
         self,
