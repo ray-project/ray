@@ -775,9 +775,7 @@ class FooterReader:
             # is left: ``(p == "a") | (x > 1)`` under ``p=b`` becomes ``x > 1``.
             physical = combine_predicates(
                 physical,
-                _bind_partition_values(
-                    split.residual_predicate, values, reader_schema
-                ),
+                _bind_partition_values(split.residual_predicate, values, reader_schema),
             )
         if physical is not None and has_arithmetic(expr=physical):
             # Arithmetic prunes a file only when the file stores the columns at
