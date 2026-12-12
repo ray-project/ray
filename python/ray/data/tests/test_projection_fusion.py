@@ -18,6 +18,7 @@ from ray.data._internal.logical.operators import (
     Repartition,
     Sort,
     StreamingRepartition,
+    TopN,
 )
 from ray.data._internal.logical.operators.input_data_operator import InputData
 from ray.data._internal.logical.operators.map_operator import Project
@@ -1766,9 +1767,19 @@ class TestProjectionDerivation:
             {"n_name": "C", "amount": 7},
         ]
 
+    @pytest.mark.parametrize(
+        "enable_top_n_rewrite, sort_op_type", [(False, Sort), (True, TopN)]
+    )
     def test_requirements_pass_through_sort_filter_and_limit(
-        self, wide_parquet, ray_start_regular_shared
+        self,
+        wide_parquet,
+        ray_start_regular_shared,
+        restore_data_context,
+        enable_top_n_rewrite,
+        sort_op_type,
     ):
+        # With the rewrite on, TopNRewriteRule replaces Sort + Limit with a TopN.
+        restore_data_context.enable_top_n_rewrite = enable_top_n_rewrite
         ds = (
             ray.data.read_parquet(wide_parquet)
             .filter(expr=col("b") > 0)
@@ -1780,7 +1791,9 @@ class TestProjectionDerivation:
         plan = _optimize(ds)
         # The sort needs its key on top of what the consumer selects, and the
         # filter's column is dropped before the sort shuffle.
-        (sort,) = [op for op in plan.dag.post_order_iter() if isinstance(op, Sort)]
+        (sort,) = [
+            op for op in plan.dag.post_order_iter() if isinstance(op, sort_op_type)
+        ]
         assert _column_names(sort.input_dependencies[0]) == {"k", "a"}
         assert "unused" not in _column_names(_scan_op(plan.dag))
 
@@ -2128,7 +2141,15 @@ class TestProjectionDerivation:
     def test_aggregate_of_unknown_output_type_still_prunes_its_input(
         self, wide_parquet, ray_start_regular_shared
     ):
-        ds = ray.data.read_parquet(wide_parquet).groupby("k").aggregate(Unique("a"))
+        class UntypedUnique(Unique):
+            def output_field(self, input_schema: pa.Schema) -> None:
+                return None
+
+        ds = (
+            ray.data.read_parquet(wide_parquet)
+            .groupby("k")
+            .aggregate(UntypedUnique("a"))
+        )
 
         plan = _optimize(ds)
         assert plan.dag.infer_schema() is None
@@ -2205,4 +2226,6 @@ class TestProjectionDerivation:
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    import sys
+
+    sys.exit(pytest.main(["-v", __file__]))
