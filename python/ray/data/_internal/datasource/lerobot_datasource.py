@@ -50,6 +50,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Episode-metadata columns locating each episode's data parquet file.
+_DATA_CHUNK_INDEX_COLUMN = "data/chunk_index"
+_DATA_FILE_INDEX_COLUMN = "data/file_index"
+
 
 class _LeRobotRoot(NamedTuple):
     """Per-root derived state for the LeRobot datasource built on the driver."""
@@ -200,6 +204,16 @@ def _nested_list_column_to_numpy(column: pa.Array, name: str) -> np.ndarray:
     return values.to_numpy(zero_copy_only=False).reshape(shape)
 
 
+def _join_under_root(root: str, rel: str) -> str:
+    """Join a path from untrusted dataset metadata onto ``root``, refusing any
+    that could leave it (absolute, or with a ``..`` segment)."""
+    if rel.startswith(("/", "\\")) or ".." in rel.replace("\\", "/").split("/"):
+        raise ValueError(
+            f"LeRobot dataset path {rel!r} is outside the dataset root {root!r}."
+        )
+    return f"{root}/{rel}"
+
+
 # ---------------------------------------------------------------------------
 # Driver-side derived-state builders.
 # ---------------------------------------------------------------------------
@@ -230,9 +244,12 @@ def _build_schema(
 
     delta = delta_steps or {}
     ep = episodes_table.slice(0, 1).to_pylist()[0]
-    path = (
-        f"{fs_root}/"
-        f"{data_path.format(chunk_index=ep['data/chunk_index'], file_index=ep['data/file_index'])}"
+    path = _join_under_root(
+        fs_root,
+        data_path.format(
+            chunk_index=ep[_DATA_CHUNK_INDEX_COLUMN],
+            file_index=ep[_DATA_FILE_INDEX_COLUMN],
+        ),
     )
     with fs.open(path, "rb") as f:
         pq_schema = pq.read_schema(f)
@@ -582,8 +599,8 @@ def _build_root(
         "episode_index",
         "_global_from_index",
         "_global_to_index",
-        "data/chunk_index",
-        "data/file_index",
+        _DATA_CHUNK_INDEX_COLUMN,
+        _DATA_FILE_INDEX_COLUMN,
     ]
     for vk in meta.video_keys:
         keep += [
@@ -1165,9 +1182,9 @@ def _decode_frames_by_file(
     frames_by_slot: dict = {}
     for (chunk, fi), requests in file_requests.items():
         # Full URI (with protocol) so torchcodec detects cloud vs local.
-        vpath = (
-            f"{root.root}/"
-            f"{root.video_path.format(video_key=vk, chunk_index=chunk, file_index=fi)}"
+        vpath = _join_under_root(
+            root.root,
+            root.video_path.format(video_key=vk, chunk_index=chunk, file_index=fi),
         )
         # lerobot returns a torch.Tensor (N, C, H, W) normalized to float32 in
         # [0, 1]; rescale to uint8. .cpu() first -- a CUDA tensor can't convert
@@ -1328,9 +1345,8 @@ def _decode_image_frames(
             if data is None and isinstance(cell, dict) and cell.get("path"):
                 # Derived from how lerobot stores images
                 # There are two ways: inline bytes or a path to the image file.
-                p = cell["path"]
-                p = p if p.startswith(root.fs_root) else f"{root.fs_root}/{p}"
-                with root.fs.open(p, "rb") as fh:
+                p = cell["path"].removeprefix(f"{root.fs_root}/")
+                with root.fs.open(_join_under_root(root.fs_root, p), "rb") as fh:
                     data = fh.read()
             if data is None:
                 raise ValueError(
@@ -1365,8 +1381,12 @@ def _resolve_paths(root: _LeRobotRoot, ep_slice: pa.Table) -> tuple:
         )
 
     parquet_segs: List[str] = [
-        f"{root.fs_root}/{root.data_path.format(chunk_index=c, file_index=f)}"
-        for c, f in sorted(_unique_files("data/chunk_index", "data/file_index"))
+        _join_under_root(
+            root.fs_root, root.data_path.format(chunk_index=c, file_index=f)
+        )
+        for c, f in sorted(
+            _unique_files(_DATA_CHUNK_INDEX_COLUMN, _DATA_FILE_INDEX_COLUMN)
+        )
     ]
 
     video_segs: List[str] = []
@@ -1374,8 +1394,10 @@ def _resolve_paths(root: _LeRobotRoot, ep_slice: pa.Table) -> tuple:
         assert root.video_path is not None
         for k in root.video_keys:
             video_segs.extend(
-                f"{root.fs_root}/"
-                f"{root.video_path.format(video_key=k, chunk_index=c, file_index=f)}"
+                _join_under_root(
+                    root.fs_root,
+                    root.video_path.format(video_key=k, chunk_index=c, file_index=f),
+                )
                 for c, f in sorted(
                     _unique_files(f"videos/{k}/chunk_index", f"videos/{k}/file_index")
                 )
@@ -1714,8 +1736,8 @@ class LeRobotDatasource(Datasource):
                 key_columns.append(eps.column(f"videos/{vk}/file_index").to_pylist())
         else:
             # No video files (image dataset): group by the data parquet file.
-            key_columns.append(eps.column("data/chunk_index").to_pylist())
-            key_columns.append(eps.column("data/file_index").to_pylist())
+            key_columns.append(eps.column(_DATA_CHUNK_INDEX_COLUMN).to_pylist())
+            key_columns.append(eps.column(_DATA_FILE_INDEX_COLUMN).to_pylist())
 
         from_indices = eps.column("_global_from_index").to_pylist()
         to_indices = eps.column("_global_to_index").to_pylist()
