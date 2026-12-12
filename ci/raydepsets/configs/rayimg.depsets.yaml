@@ -258,8 +258,12 @@ depsets:
       - docker/base-deps/requirements_tpu.in
     depsets:
       - ray_img_depset_${PYTHON_SHORT}
-    # Not constrained by requirements_compiled, so apply the security floors here.
+    # Constrained by the ray image lock: the ray image installs ray[all] on top
+    # of this layer with requirements_compiled as constraints, which moves every
+    # package ray depends on to the versions in that lock. Pinning them here to
+    # the same versions keeps that step from breaking the TPU-only packages.
     constraints:
+      - python/deplocks/ray_img/ray_img_py${PYTHON_SHORT}.lock
       - python/requirements/security-requirements.txt
     output: python/deplocks/base_deps/ray_base_deps_tpu_py${PYTHON_VERSION}.lock
     append_flags:
