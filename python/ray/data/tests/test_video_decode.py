@@ -1,0 +1,249 @@
+import io
+import pathlib
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import ray
+from ray.data._internal import video_decode
+from ray.data._internal.util import rows_same
+from ray.data.tests.conftest import *  # noqa
+from ray.data.tests.util import write_video
+from ray.data.util.video import decode_video
+from ray.tests.conftest import *  # noqa
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torchcodec")
+pytest.importorskip("av")
+
+NUM_FRAMES, FPS, HEIGHT, WIDTH = 60, 30, 96, 128
+
+
+@pytest.fixture(scope="module")
+def video_path(tmp_path_factory):
+    """60 frames at 30 fps. Frame i is solid gray 16 + 3i, so each decoded frame
+    says which frame it is."""
+    frames = np.stack(
+        [np.full((HEIGHT, WIDTH, 3), 16 + 3 * i, np.uint8) for i in range(NUM_FRAMES)]
+    )
+    path = str(tmp_path_factory.mktemp("video") / "gray.mp4")
+    write_video(path, frames, fps=FPS)
+    return path
+
+
+def _identify(frames):
+    """The index of each decoded frame, read back from its gray level."""
+    return torch.round((frames.float().mean(dim=(1, 2, 3)) - 16) / 3).long()
+
+
+def test_decode_video(video_path):
+    out = decode_video(video_path, device="cpu", include_timestamps=True)
+
+    index = torch.arange(NUM_FRAMES)
+    assert out["frame"].dtype == torch.uint8
+    assert out["frame"].shape == (NUM_FRAMES, HEIGHT, WIDTH, 3)
+    assert torch.equal(_identify(out["frame"]), index)
+    assert torch.equal(out["frame_index"], index)
+    torch.testing.assert_close(
+        out["frame_timestamp"],
+        torch.stack([index / FPS, (index + 1) / FPS], dim=1).double(),
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        pytest.param({"fps": 10}, range(0, 60, 3), id="fps"),
+        pytest.param({"fps": 60}, range(60), id="fps_above_source"),
+        pytest.param(
+            {"start_seconds": 0.5, "end_seconds": 1.0}, range(15, 30), id="window"
+        ),
+        pytest.param(
+            {"start_seconds": 0.51, "end_seconds": 1.0},
+            range(16, 30),
+            id="window_starts_mid_frame",
+        ),
+        pytest.param(
+            {"start_seconds": 0.5, "end_seconds": 1.0, "fps": 10},
+            range(15, 30, 3),
+            id="window_fps",
+        ),
+        pytest.param(
+            {"start_seconds": 0.55, "end_seconds": 1.0, "fps": 10},
+            range(18, 30, 3),
+            id="window_fps_keeps_video_grid",
+        ),
+        pytest.param({"start_seconds": 1.5}, range(45, 60), id="open_end"),
+        pytest.param({"end_seconds": 0.5}, range(0, 15), id="open_start"),
+        pytest.param(
+            {"start_seconds": -1.0, "end_seconds": 0.11}, range(0, 4), id="before_video"
+        ),
+        pytest.param(
+            {"start_seconds": 1.5, "end_seconds": 9.0}, range(45, 60), id="past_video"
+        ),
+        pytest.param(
+            {"start_seconds": 5.0, "end_seconds": 6.0}, range(0), id="after_video"
+        ),
+        pytest.param(
+            {"start_seconds": 0.5, "end_seconds": 0.5}, range(0), id="empty_window"
+        ),
+    ],
+)
+def test_decode_video_selects_frames(video_path, kwargs, expected):
+    out = decode_video(video_path, device="cpu", include_timestamps=True, **kwargs)
+
+    expected = torch.tensor(list(expected), dtype=torch.int64)
+    assert out["frame"].shape == (len(expected), HEIGHT, WIDTH, 3)
+    assert torch.equal(_identify(out["frame"]), expected)
+    assert torch.equal(out["frame_index"], expected)
+    assert out["frame_timestamp"].shape == (len(expected), 2)
+
+
+@pytest.mark.parametrize("fps", [None, 10])
+def test_decode_video_windows_tile_the_video(video_path, fps):
+    expected = decode_video(video_path, device="cpu", fps=fps, include_timestamps=True)
+
+    edges = [0.0, 0.7, 1.35, 2.0]
+    windows = [
+        decode_video(
+            video_path,
+            device="cpu",
+            fps=fps,
+            start_seconds=start,
+            end_seconds=end,
+            include_timestamps=True,
+        )
+        for start, end in zip(edges, edges[1:])
+    ]
+
+    assert all(
+        torch.equal(torch.cat([w[name] for w in windows]), expected[name])
+        for name in expected
+    )
+
+
+def test_decode_video_window_does_not_copy_frames(video_path):
+    # Starting mid-frame, the decoder also returns the frame on screen at the
+    # start, which is dropped. The kept frames stay in the decoded buffer
+    # rather than being copied out, so peak memory stays at one window.
+    frames = decode_video(
+        video_path, device="cpu", start_seconds=0.55, end_seconds=1.0
+    )["frame"]
+
+    assert frames.untyped_storage().nbytes() > frames.nbytes
+
+
+@pytest.mark.parametrize(
+    "kwargs, num_frames",
+    [
+        pytest.param({}, NUM_FRAMES, id="all"),
+        pytest.param({"start_seconds": 5.0}, 0, id="empty"),
+    ],
+)
+def test_decode_video_resize(video_path, kwargs, num_frames):
+    out = decode_video(video_path, device="cpu", resize=(48, 64), **kwargs)
+
+    assert out["frame"].shape == (num_frames, 48, 64, 3)
+    assert out["frame"].is_contiguous()
+    assert torch.equal(_identify(out["frame"]), torch.arange(num_frames))
+
+
+@pytest.mark.parametrize(
+    "to_source",
+    [
+        pytest.param(pathlib.Path, id="path_object"),
+        pytest.param(lambda path: pathlib.Path(path).read_bytes(), id="bytes"),
+        pytest.param(
+            lambda path: io.BytesIO(pathlib.Path(path).read_bytes()), id="file_object"
+        ),
+    ],
+)
+def test_decode_video_sources(video_path, to_source):
+    expected = decode_video(video_path, device="cpu", include_timestamps=True)
+
+    out = decode_video(to_source(video_path), device="cpu", include_timestamps=True)
+
+    assert out.keys() == expected.keys()
+    assert all(torch.equal(out[name], expected[name]) for name in expected)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({}, id="all"),
+        pytest.param({"fps": 10}, id="fps"),
+        pytest.param({"start_seconds": 0.25, "end_seconds": 1.75}, id="window"),
+        pytest.param(
+            {"start_seconds": 0.25, "end_seconds": 1.75, "fps": 10}, id="window_fps"
+        ),
+    ],
+)
+def test_decode_video_in_small_batches(video_path, restore_data_context, kwargs):
+    # With `resize`, frames decode in batches that fit the target block size.
+    def decode():
+        return decode_video(
+            video_path,
+            device="cpu",
+            resize=(48, 64),
+            include_timestamps=True,
+            **kwargs,
+        )
+
+    expected = decode()
+    restore_data_context.target_max_block_size = 7 * HEIGHT * WIDTH * 3
+
+    out = decode()
+
+    assert all(torch.equal(out[name], expected[name]) for name in expected)
+
+
+def test_iter_frames_batches_fit_target_block_size(video_path, restore_data_context):
+    restore_data_context.target_max_block_size = 10 * HEIGHT * WIDTH * 3
+    decoder = video_decode.open_decoder(video_path, device="cpu")
+
+    sizes = [len(batch["frame"]) for batch in video_decode.iter_frames(decoder)]
+
+    assert sizes == [10] * 6
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        pytest.param({"device": "cpu", "fps": 0}, "positive integer", id="fps"),
+        pytest.param(
+            {"device": "cpu", "resize": (0, 64)}, "positive integers", id="resize"
+        ),
+        pytest.param(
+            {"device": "cpu", "start_seconds": 2.0, "end_seconds": 1.0},
+            "at most",
+            id="window",
+        ),
+        pytest.param({"device": "mps"}, "'cpu' or 'cuda'", id="device"),
+        pytest.param({"device": "gpu"}, "'cpu' or 'cuda'", id="unknown_device"),
+    ],
+)
+def test_decode_video_rejects_invalid_arguments(video_path, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        decode_video(video_path, **kwargs)
+
+
+def test_decode_video_in_map_batches(ray_start_regular_shared, video_path):
+    def decode(batch):
+        decoded = [
+            decode_video(video, device="cpu", fps=10) for video in batch["bytes"]
+        ]
+        return {
+            "num_frames": [len(d["frame"]) for d in decoded],
+            "last_frame_index": [int(d["frame_index"][-1]) for d in decoded],
+        }
+
+    ds = ray.data.read_binary_files([video_path] * 2).map_batches(decode)
+
+    expected = pd.DataFrame({"num_frames": [20, 20], "last_frame_index": [57, 57]})
+    assert rows_same(ds.to_pandas(), expected)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main(["-v", __file__]))
