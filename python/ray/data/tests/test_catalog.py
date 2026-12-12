@@ -535,9 +535,9 @@ def test_write_iceberg_uses_catalog_resolved_kwargs(ray_start_regular_shared):
             table_identifier="db.tbl",
         )
     )
-    with mock.patch("ray.data.dataset.IcebergDatasink") as ds_cls, mock.patch.object(
-        ray.data.Dataset, "write_datasink"
-    ):
+    with mock.patch(
+        "ray.data.dataset.write_tables.IcebergDatasink"
+    ) as ds_cls, mock.patch.object(ray.data.Dataset, "write_datasink"):
         ray.data.range(1).write_iceberg("main.db.tbl", catalog=catalog)
 
     _, kwargs = ds_cls.call_args
@@ -604,7 +604,7 @@ def test_write_delta_catalog_merges_storage_options_user_wins(
     )
 
     with mock.patch(
-        "ray.data.dataset.DeltaDatasink"
+        "ray.data.dataset.write_tables.DeltaDatasink"
     ) as datasink_cls, mock.patch.object(ray.data.Dataset, "write_datasink"):
         ray.data.range(1).write_delta(
             "main.db.tbl",
@@ -632,7 +632,7 @@ def test_write_delta_with_unity_catalog_builds_s3_filesystem(uc_catalog, monkeyp
     patcher = _mock_uc_sdk(storage_location="s3://bucket/tbl")
     try:
         with mock.patch(
-            "ray.data.dataset.DeltaDatasink"
+            "ray.data.dataset.write_tables.DeltaDatasink"
         ) as datasink_cls, mock.patch.object(ray.data.Dataset, "write_datasink"):
             ray.data.range(1).write_delta("main.sales.txns", catalog=uc_catalog)
     finally:

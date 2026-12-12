@@ -109,11 +109,8 @@ from ray.data.block import (
     BlockMetadataWithSchema,
 )
 from ray.data.context import DataContext
-from ray.data.dataset import (
-    Dataset,
-    MaterializedDataset,
-    _merge_named_ray_remote_args,
-)
+from ray.data.dataset import Dataset, MaterializedDataset
+from ray.data.dataset._remote_args import _merge_named_ray_remote_args
 from ray.data.datasource import (
     Connection,
     Datasource,

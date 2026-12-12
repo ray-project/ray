@@ -27,7 +27,7 @@ Style, naming, and refactoring suggestions are Nit at most.
 - New datasources and formats are implemented in `_internal/datasource_v2/`.
   The v1 tree (`_internal/datasource/`) is deprecated and being ported to v2;
   a new datasource added under `_internal/datasource/` is Important.
-- Public API changes (`dataset.py`, `read_api.py`, `grouped_data.py`,
+- Public API changes (`dataset/`, `read_api.py`, `grouped_data.py`,
   `iterator.py`, `expressions.py`, `aggregate.py`) carry the right annotation
   (`@PublicAPI`, `@DeveloperAPI`, `@Deprecated`) and a docstring with an
   example. New parameters must be optional with backward-compatible defaults.

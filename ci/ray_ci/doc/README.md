@@ -88,7 +88,9 @@ list means and when an entry should move between them.
 base-branch and working-tree versions of the changed files with `ast` and
 compares their undocumented-parameter sets, so it needs no Ray build or import
 environment. Pre-existing undocumented parameters are grandfathered; only new
-ones on the changed public surface are reported.
+ones on the changed public surface are reported. The public surface includes
+the methods of private classes that an `@PublicAPI` class inherits, such as the
+mixins that make up `ray.data.Dataset`.
 
 **Build cache.** `build_cache.py` collects the untracked files `make html`
 produced, tars them, and uploads to S3. It uploads only on postmerge builds of

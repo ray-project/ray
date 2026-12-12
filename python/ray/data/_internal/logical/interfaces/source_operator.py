@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 if TYPE_CHECKING:
 
-    from ray.data.dataset import RefBundle
+    from ray.data._internal.execution.interfaces import RefBundle
 
 
 class SourceOperator(ABC):
