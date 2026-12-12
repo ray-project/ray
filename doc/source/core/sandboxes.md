@@ -914,7 +914,7 @@ pip install ate-env-rl
 
 The SDK requires `grpcio>=1.85.1` and `protobuf>=7.35`. Copy restores and `checkpoint(leave_running=True)` need `ForkEnvironment`, which requires an `ate-env-rl` release newer than 0.2.1 and an ate-env-api that lists `fork_environment` among its features. The backend checks both and raises an error that says which one is missing.
 
-Configure the backend with environment variables on the worker nodes. Every variable has a default, so a standard Substrate installation needs only the backend name, plus a token if ate-env-api requires one. The backend reads seven variables:
+Configure the backend with environment variables on the worker nodes. Every variable has a default, so a standard Substrate installation needs only the backend name, plus a token if ate-env-api requires one. The backend reads eight variables:
 
 | Variable | Meaning |
 | --- | --- |
@@ -925,8 +925,9 @@ Configure the backend with environment variables on the worker nodes. Every vari
 | `RAY_SUBSTRATE_WORKER_SELECTOR` | The worker selector, as `<key>=<value>,...`, of the environments that the process creates and copies, such as `ate-env/domain=d3`. When unset, Substrate places them. |
 | `RAY_SUBSTRATE_SUSPEND_MODE` | `local` or `durable` snapshots. The default is `local`. |
 | `RAY_SUBSTRATE_RPC_TIMEOUT_S` | The deadline, in seconds, of a control call that has no timeout of its own, such as create, suspend, delete, status, and file calls. The default is 300. `exec()` without `timeout` has no deadline, as on gVisor. |
+| `RAY_SUBSTRATE_MAP_CAP` | Maximum number of entries kept in the per-process metadata and used-handle LRU caches (positive integer). The default is 65536. Raise this in high-scale processes that track more than 65536 sandboxes at once. |
 
-To run each sandbox on the node of the Ray worker that creates it, set `RAY_SUBSTRATE_WORKER_SELECTOR` in each worker's environment to its node's placement domain, such as `ate-env/domain=d3`. Set `RAY_SUBSTRATE_TEMPLATE` to a template for that node's CPU family. The backend reads both variables when it starts in the worker process. Copies that `restore()` makes get the restoring worker's selector but keep the checkpoint's template, so restore checkpoints on nodes of the same CPU family.
+To run each sandbox on the node of the Ray worker that creates it, set `RAY_SUBSTRATE_WORKER_SELECTOR` in each worker's environment to its node's placement domain, such as `ate-env/domain=d3`. Set `RAY_SUBSTRATE_TEMPLATE` to a template for that node's CPU family. The backend reads both variables when it starts in the worker process. To override placement per call instead of per worker process, pass `worker_selector={...}` to `SandboxConfig`, `SandboxRuntime.create()`, or `SandboxRuntime.restore()` (pass `{}` to clear the backend default). Copies that `restore()` makes get the explicit `worker_selector` or the restoring worker's default selector, while keeping the checkpoint's template, so restore checkpoints on nodes of the same CPU family.
 
 :::{warning}
 Don't use the backend before `os.fork()`. Its gRPC channel doesn't survive a fork, so in the child of a process that made calls, every call raises `SandboxError`. Fork before the first call, or start workers with the `spawn` start method.
