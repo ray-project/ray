@@ -763,10 +763,11 @@ def test_disk_shuffle_write_fn_caps_polars_threads_in_task(monkeypatch):
         list(write_fn([], ctx))
     assert seen == ["1", "4"]
 
-    # The object-store map task shares the helper.
+    # The object-store map task shares the helper; it cleans up after itself.
     monkeypatch.delenv("POLARS_MAX_THREADS", raising=False)
-    cap_polars_threads()
-    assert os.environ["POLARS_MAX_THREADS"] == "1"
+    with cap_polars_threads():
+        assert os.environ["POLARS_MAX_THREADS"] == "1"
+    assert "POLARS_MAX_THREADS" not in os.environ
 
 
 def test_disk_shuffle_map_reports_shuffled_rows_and_bytes(
