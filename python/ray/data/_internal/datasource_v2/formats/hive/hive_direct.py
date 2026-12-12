@@ -1,6 +1,7 @@
-"""Hive metadata planning composed with native Parquet and ORC datasources."""
+"""Hive metadata planning composed with native file datasources."""
 
 import copy
+import io
 import logging
 import re
 from contextlib import suppress
@@ -15,6 +16,7 @@ from typing import (
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     Optional,
     Set,
@@ -25,15 +27,33 @@ from typing import (
 from urllib.parse import urlsplit
 
 import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.csv as pcsv
 import pyarrow.dataset as pds
 from typing_extensions import override
 
 from ray.data._internal.arrow_block import ArrowBlockAccessor
-from ray.data._internal.datasource_v2.common.file_reader import FileFormat
+from ray.data._internal.datasource_v2.common.file_reader import (
+    _ARROW_DEFAULT_BATCH_SIZE,
+    FileFormat,
+    ReadUnitFragment,
+)
+from ray.data._internal.datasource_v2.common.indexing_utils import _get_path_contents
 from ray.data._internal.datasource_v2.common.listing_utils import sample_files
+from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
+    NonSamplingFileIndexer,
+)
 from ray.data._internal.datasource_v2.common.schema_inference import (
     _FULL_SCHEMA_INFERENCE_WARNING_FILE_COUNT,
     infer_schema_from_files,
+)
+from ray.data._internal.datasource_v2.formats.csv.csv_datasource_v2 import (
+    CsvDatasourceV2,
+    CsvScanner,
+)
+from ray.data._internal.datasource_v2.formats.csv.csv_file_reader import (
+    BOM_UTF8,
+    CsvFileReader,
 )
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_hs2 import _connect
@@ -70,6 +90,10 @@ _FORMATS = {
         "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
         "org.apache.hadoop.hive.ql.io.orc.OrcSerde",
     ): "orc",
+    (
+        "org.apache.hadoop.mapred.TextInputFormat",
+        "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+    ): "csv",
 }
 
 
@@ -83,6 +107,7 @@ class HiveFileTable:
     force_positional_evolution: bool = False
     tolerate_missing_schema: bool = True
     schema_evolution_case_sensitive: bool = False
+    csv_delimiter: Optional[str] = None
 
 
 def _read_hive_setting(cursor, option: str, default=None):
@@ -112,6 +137,16 @@ def read_file_table_metadata(spec: HiveReadSpec) -> HiveFileTable:
         cursor = connection.cursor(user=spec.user)
         cursor.execute(f"DESCRIBE FORMATTED `{database}`.`{table}`")
         metadata = _parse_file_table(cursor.fetchall())
+        if metadata.file_format == "csv":
+            for option, default in (
+                ("textinputformat.record.delimiter", None),
+                ("mapreduce.input.linerecordreader.line.maxlength", "2147483647"),
+                ("hive.display.partition.cols.separately", "true"),
+            ):
+                if _read_hive_setting(cursor, option, default) != default:
+                    raise ValueError(
+                        f"Hive CSV direct-read does not support setting {option}"
+                    )
         if metadata.file_format == "parquet":
             value = _read_hive_setting(cursor, "parquet.column.index.access", "false")
             if value not in ("true", "false"):
@@ -174,9 +209,7 @@ def _parse_file_table(rows) -> HiveFileTable:
     for row in rows:
         if len(row) < 3:
             raise ValueError("Hive direct-read requires complete table metadata")
-        key, value, comment = (
-            "" if item is None else str(item).strip() for item in row[:3]
-        )
+        key, value = ("" if item is None else str(item).strip() for item in row[:2])
         if key.startswith("# Partition Information"):
             raise ValueError("Hive direct-read does not yet support partitioned tables")
         if key.startswith("# Detailed Table Information"):
@@ -207,22 +240,30 @@ def _parse_file_table(rows) -> HiveFileTable:
             properties = None
             details[key] = value
         elif properties is not None:
-            if key:
-                properties[key.casefold()] = value
-            else:
-                properties[value.casefold()] = comment
+            # Hive pads formatted property rows with spaces. Preserve control
+            # characters such as a tab when removing that padding.
+            name, parameter = row[:2] if key else row[1:3]
+            properties[str(name).rstrip(" ")] = (
+                "" if parameter is None else str(parameter).rstrip(" ")
+            )
 
+    normalized_table = {
+        key.strip().casefold(): value.strip() for key, value in table_properties.items()
+    }
+    normalized_serde = {
+        key.strip().casefold(): value.strip() for key, value in serde_properties.items()
+    }
     if details.get("Table Type:") not in ("MANAGED_TABLE", "EXTERNAL_TABLE"):
         raise ValueError("Hive direct-read requires a managed or external file table")
-    if table_properties.get(
+    if normalized_table.get(
         "transactional", "false"
-    ).lower() != "false" or table_properties.get("transactional_properties"):
+    ).lower() != "false" or normalized_table.get("transactional_properties"):
         raise ValueError("Hive direct-read does not support Hive ACID tables")
-    if table_properties.get("storage_handler") or table_properties.get(
+    if normalized_table.get("storage_handler") or normalized_table.get(
         "table_type", ""
     ).lower() in ("iceberg", "delta", "hudi"):
         raise ValueError("Hive table formats require their dedicated reader")
-    provider = table_properties.get("spark.sql.sources.provider", "hive").lower()
+    provider = normalized_table.get("spark.sql.sources.provider", "hive").lower()
     if provider not in ("hive", "parquet", "orc"):
         raise ValueError("Hive direct-read does not support this table provider")
     file_format = _FORMATS.get(
@@ -234,13 +275,13 @@ def _parse_file_table(rows) -> HiveFileTable:
     for option in positional_options:
         if any(
             properties.get(option, "false").lower() != "false"
-            for properties in (table_properties, serde_properties)
+            for properties in (normalized_table, normalized_serde)
         ):
             raise ValueError(
                 "Hive direct-read does not support positional column access"
             )
     if file_format is None:
-        raise ValueError("Hive direct-read requires a supported Parquet or ORC SerDe")
+        raise ValueError("Hive direct-read requires a supported InputFormat and SerDe")
     location = details.get("Location:")
     if not location or not columns:
         raise ValueError("Hive direct-read requires a location and complete schema")
@@ -253,7 +294,55 @@ def _parse_file_table(rows) -> HiveFileTable:
         )
     if len({field.name.lower() for field in columns}) != len(columns):
         raise ValueError("Hive direct-read requires unambiguous column names")
-    return HiveFileTable(location, file_format, pa.schema(columns))
+    schema = pa.schema(columns)
+    csv_delimiter = None
+    if file_format == "csv":
+        if (
+            provider != "hive"
+            or details.get("Stored As SubDirectories:", "No").casefold() != "no"
+        ):
+            raise ValueError(
+                "Hive CSV direct-read requires an ordinary Hive file table"
+            )
+        # Hive overlays table parameters onto the SerDe properties.
+        csv_delimiter = _hive_csv_delimiter(
+            schema, {**serde_properties, **table_properties}
+        )
+    return HiveFileTable(location, file_format, schema, csv_delimiter=csv_delimiter)
+
+
+def _hive_csv_delimiter(schema: pa.Schema, properties: Dict[str, str]) -> str:
+    """Validate the supported LazySimpleSerDe profile and return its delimiter."""
+    # DESCRIBE FORMATTED Java-escapes literal tabs and pads property values.
+    # Numeric delimiters are ambiguous because trailing spaces change Hive's
+    # byte-number parsing. Accept literal comma and tab delimiters.
+    delimiter = properties.get("field.delim", properties.get("serialization.format"))
+    if delimiter == ",":
+        separator = ","
+    elif delimiter in ("\t", r"\t"):
+        separator = "\t"
+    else:
+        raise ValueError("Hive CSV direct-read requires a comma or tab field delimiter")
+
+    for key, allowed in (
+        ("escape.delim", ()),
+        ("serialization.null.format", ()),
+        ("serialization.encoding", ("utf-8", "utf8")),
+        ("serialization.last.column.takes.rest", ("false",)),
+        ("skip.header.line.count", ("0",)),
+        ("skip.footer.line.count", ("0",)),
+        ("textinputformat.record.delimiter", ()),
+        ("mapreduce.input.linerecordreader.line.maxlength", ("2147483647",)),
+    ):
+        if key in properties and properties[key].lower() not in allowed:
+            raise ValueError(f"Hive CSV direct-read does not support property {key!r}")
+    if any(
+        (field.metadata or {}).get(b"hive_type", b"").lower()
+        not in (b"string", b"int", b"bigint")
+        for field in schema
+    ):
+        raise ValueError("Hive CSV direct-read supports only STRING, INT, and BIGINT")
+    return separator
 
 
 def _compatible_read_type(expected: pa.DataType, actual: pa.DataType) -> pa.DataType:
@@ -878,15 +967,206 @@ class _HiveFileIndexer(FileIndexer):
             )
 
 
+def _cast_hive_csv_integer(
+    values: pa.ChunkedArray, field: pa.Field, path: str
+) -> pa.ChunkedArray:
+    # Arrow accepts hexadecimal. Check the original text before casting, and
+    # strip a leading plus sign for Arrow's cast.
+    decimal = pc.call_function(
+        "match_substring_regex", [values], pc.MatchSubstringOptions(r"\A[+-]?[0-9]+\z")
+    )
+    if pc.call_function("all", [decimal]).as_py() is False:
+        raise ValueError(
+            f"Invalid decimal integer in Hive CSV file {path!r}, column {field.name!r}"
+        )
+    normalized = pc.call_function(
+        "replace_substring_regex", [values], pc.ReplaceSubstringOptions(r"\A\+", "")
+    )
+    try:
+        return cast(pa.ChunkedArray, pc.cast(normalized, field.type))
+    except pa.ArrowInvalid:
+        raise ValueError(
+            f"Integer out of range in Hive CSV file {path!r}, column {field.name!r}"
+        ) from None
+
+
+class _HiveCsvInput(io.RawIOBase):
+    """Reject blank records that Arrow would pad with empty strings."""
+
+    def __init__(self, file: pa.NativeFile):
+        self._file = file
+        self._previous = b""
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._file.read(size)
+        records = data.removeprefix(BOM_UTF8) if not self._previous else data
+        # CRLF is a single line ending. Check within the buffer and across its
+        # leading boundary without making a copy of the buffer.
+        starts_blank = (
+            self._previous in (b"", b"\n") and records.startswith((b"\r", b"\n"))
+        ) or (self._previous == b"\r" and records.startswith(b"\r"))
+        if (
+            starts_blank
+            or b"\n\n" in records
+            or (b"\r" in records and (b"\n\r" in records or b"\r\r" in records))
+        ):
+            raise pa.ArrowInvalid("Blank record has missing fields")
+        if data:
+            self._previous = data[-1:]
+        return data
+
+
+class _HiveCsvFileReader(CsvFileReader):
+    """Read unquoted LazySimpleSerDe records using the declared Hive types."""
+
+    @override
+    def _iter_unit_tables(
+        self, fragment_to_read: ReadUnitFragment, scanner_kwargs: dict
+    ) -> Iterator[pa.Table]:
+        path = fragment_to_read.unit.source
+        schema = self._schema
+        assert schema is not None
+        for table in self._read_hive_records(fragment_to_read, scanner_kwargs):
+            for index, name in enumerate(table.column_names):
+                field = schema.field(name)
+                if pa.types.is_integer(field.type):
+                    table = table.set_column(
+                        index,
+                        field,
+                        _cast_hive_csv_integer(table.column(index), field, path),
+                    )
+            yield table
+
+    def _read_hive_records(
+        self, fragment_to_read: ReadUnitFragment, scanner_kwargs: dict
+    ) -> Iterator[pa.Table]:
+        # Stream through the native CSV reader even for small files. It has
+        # one input hook where the record check can run before tokenization.
+        try:
+            yield from super()._iter_streamed_unit_tables(
+                fragment_to_read, scanner_kwargs
+            )
+        except pa.ArrowInvalid as exc:
+            # A valid compressed file can have a nonzero size but no records.
+            message = str(exc)
+            if message == "Empty CSV file":
+                return
+            # Only retain structural diagnostics. Arrow can append the raw row.
+            counts = re.match(
+                r"CSV parse error: (?:Row #\d+: )?Expected (\d+) columns, got (\d+)",
+                message,
+            )
+            column = re.match(r"In CSV column #(\d+):", message)
+            if counts:
+                reason = f"Invalid field count, expected {counts[1]}, got {counts[2]}"
+            elif column:
+                reason = f"Invalid UTF-8 in CSV column #{column[1]}"
+            elif message == "Blank record has missing fields":
+                reason = message
+            elif message.startswith("straddling object straddles two block boundaries"):
+                reason = "Record exceeds the Arrow CSV block size"
+            else:
+                reason = "Check the record format and UTF-8 encoding"
+            raise ValueError(
+                f"Invalid Hive CSV file {fragment_to_read.unit.source!r}: {reason}"
+            ) from None
+
+    @override
+    def _open_csv(
+        self, file: pa.NativeFile, convert_options: pcsv.ConvertOptions
+    ) -> pcsv.CSVStreamingReader:
+        if len(self._read_options.column_names) > 1:
+            file = pa.PythonFile(_HiveCsvInput(file), mode="r")
+        return super()._open_csv(file, convert_options)
+
+
+@dataclass(frozen=True)
+class _HiveCsvScanner(CsvScanner):
+    """Reuse CSV column pruning and limit pushdown. Ray evaluates filters."""
+
+    @override
+    def create_reader(self) -> _HiveCsvFileReader:
+        return _HiveCsvFileReader(
+            read_options=self.read_options,
+            parse_options=self.parse_options,
+            convert_options=self.convert_options,
+            validate_chunk_boundaries=self.validate_chunk_boundaries,
+            chunk_size=self.chunk_size,
+            open_stream_args=self.open_stream_args,
+            batch_size=self.batch_size or _ARROW_DEFAULT_BATCH_SIZE,
+            columns=list(self.columns) if self.columns is not None else None,
+            limit=self.limit,
+            filesystem=self.filesystem,
+            schema=self.schema,
+        )
+
+
+class _HiveCsvFileIndexer(NonSamplingFileIndexer):
+    """List only the table root, where Hive and Ray agree on hidden files."""
+
+    @override
+    def _get_file_info_iterator(
+        self, paths, filesystem, preserve_order
+    ) -> Iterable[FileInfo]:
+        for path in paths.to_pylist():
+            contents = _get_path_contents(
+                path, filesystem, self._ignore_missing_paths, self._skip_paths
+            )
+            if contents.subdirs:
+                raise ValueError("Hive CSV direct-read does not support subdirectories")
+            yield from contents.files
+
+
+class _HiveCsvDatasource(CsvDatasourceV2):
+    @override
+    def _get_file_indexer(self) -> FileIndexer:
+        # Read whole files because Hadoop also accepts bare CR as a line ending.
+        return _HiveCsvFileIndexer(ignore_missing_paths=self._ignore_missing_paths)
+
+
 class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
-    """Keep native indexing, grouping, scanning, and schema sampling for Hive."""
+    """Compose native indexing, grouping, and scanning with Hive table metadata."""
 
     def __init__(self, table: HiveFileTable, filesystem=None, merge_schema=False):
         super().__init__("HiveDirect", DatasourceCategory.DATABASE)
+        self._file_format = table.file_format
+        self._hive_schema = table.schema
         # Hadoop table locations commonly use s3a; Arrow's native client uses s3.
         location = table.location
         if location.startswith("s3a://"):
             location = "s3://" + location[len("s3a://") :]
+        if table.file_format == "csv":
+            if merge_schema:
+                raise ValueError("Hive CSV direct-read does not support merge_schema")
+            assert table.csv_delimiter is not None
+            self._source: FileDataSourceV2 = _HiveCsvDatasource(
+                [location],
+                filesystem=filesystem,
+                arrow_csv_args={
+                    "read_options": pcsv.ReadOptions(
+                        column_names=table.schema.names, use_threads=False
+                    ),
+                    "parse_options": pcsv.ParseOptions(
+                        delimiter=table.csv_delimiter,
+                        quote_char=False,
+                        ignore_empty_lines=False,
+                    ),
+                    "convert_options": pcsv.ConvertOptions(
+                        column_types=dict.fromkeys(table.schema.names, pa.string()),
+                        null_values=[r"\N"],
+                        strings_can_be_null=True,
+                    ),
+                },
+            )
+            if not self._source.paths:
+                raise ValueError("Hive direct-read location could not be resolved")
+            self._schema = table.schema
+            self.column_renames = {}
+            self._retained = None
+            return
         if table.file_format == "parquet":
             from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
                 ParquetDatasourceV2,
@@ -935,13 +1215,11 @@ class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
             sampled_names = _sampled_column_names(table.schema, physical)
             _validate_file_schema(table.schema, physical, sampled_names)
             self._schema, self.column_renames = _read_schema(table.schema, physical)
-        self._hive_schema = table.schema
         self._sampled_names = sampled_names
-        self._file_format = table.file_format
         self._force_positional_evolution = table.force_positional_evolution
         self._tolerate_missing_schema = table.tolerate_missing_schema
         self._schema_evolution_case_sensitive = table.schema_evolution_case_sensitive
-        self._source: FileDataSourceV2 = source
+        self._source = source
         self._retained = sample if merge_schema else None
 
     def column_expressions(self):
@@ -996,19 +1274,21 @@ class HiveDirectDatasource(DataSourceWithMetadata[FileManifest]):
 
     def create_scanner(self, schema: pa.Schema, filesystem=None, **options):
         scanner = cast(
-            Union[ParquetScanner, OrcScanner],
+            Union[CsvScanner, ParquetScanner, OrcScanner],
             self._source.create_scanner(
                 schema, filesystem=self._source.filesystem, **options
             ),
-        )
-        scanner_type = (
-            _HiveParquetScanner if self._file_format == "parquet" else _HiveOrcScanner
         )
         scanner_options = {
             descriptor.name: getattr(scanner, descriptor.name)
             for descriptor in dataclass_fields(scanner)
             if descriptor.init
         }
+        if isinstance(scanner, CsvScanner):
+            return _HiveCsvScanner(**scanner_options)
+        scanner_type = (
+            _HiveParquetScanner if self._file_format == "parquet" else _HiveOrcScanner
+        )
         if self._file_format == "orc":
             scanner_options[
                 "force_positional_evolution"

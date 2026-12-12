@@ -1,5 +1,7 @@
 """Tests for the public HiveServer2 read API."""
 
+import csv
+import gzip
 import sys
 from types import SimpleNamespace
 from typing import Any, Callable, cast
@@ -203,6 +205,7 @@ def direct_table(tmp_path, monkeypatch):
                 file_format,
                 schema,
                 force_positional_evolution=positional,
+                csv_delimiter="," if file_format == "csv" else None,
             ),
         )
         return read_hive(
@@ -228,6 +231,41 @@ def test_direct_api_forwards_native_execution_options(monkeypatch, direct_table)
     )
     assert read.call_args.kwargs["parallelism"] == 4
     assert "ray_remote_args" not in read.call_args.kwargs
+
+
+def test_direct_csv_filters_typed_rows_with_empty_gzip_file(
+    ray_start_regular_shared, tmp_path, direct_table
+):
+    from ray.data.expressions import col
+
+    for name, rows in [("empty.gz", []), ("part.gz", [(1, "10"), (2, "002")])]:
+        with gzip.open(tmp_path / name, "wt", newline="") as stream:
+            csv.writer(stream).writerows(rows)
+    schema = pa.schema([("id", pa.int32()), ("code", pa.string())])
+    ds = direct_table("csv", schema).filter(expr=col("id") > 1)
+    assert ds.select_columns(["code"]).take_all() == [{"code": "002"}]
+
+
+def test_direct_csv_rejects_subdirectories(
+    ray_start_regular_shared, tmp_path, direct_table
+):
+    batch = tmp_path / "batch"
+    batch.mkdir()
+    with (batch / "_backup").open("w", newline="") as stream:
+        csv.writer(stream).writerow([1])
+    with pytest.raises(ValueError, match="subdirectories"):
+        direct_table("csv", pa.schema([("id", pa.int32())])).take_all()
+
+
+def test_direct_csv_omits_malformed_row_from_error(
+    ray_start_regular_shared, tmp_path, direct_table
+):
+    with (tmp_path / "part").open("w", newline="") as stream:
+        csv.writer(stream).writerow([1, "private-value", "extra"])
+    schema = pa.schema([("id", pa.int32()), ("code", pa.string())])
+    with pytest.raises(ValueError, match="part.*expected 2, got 3") as exc:
+        direct_table("csv", schema).take_all()
+    assert "private-value" not in str(exc.value)
 
 
 def test_direct_parquet_converts_values_before_filter_projection_and_limit(

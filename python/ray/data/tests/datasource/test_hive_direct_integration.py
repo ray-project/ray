@@ -174,7 +174,9 @@ def _orc_session_factory(factory, positional, settings=None):
 
 
 @contextmanager
-def _hive_table(columns, file_format, positional=None, settings=None, *, backend=None):
+def _hive_table(
+    columns, file_format, positional=None, settings=None, *, backend=None, row_format=""
+):
     # A shared local directory also permits real HS2 semantic tests without
     # requiring the independent HDFS/S3 infrastructure matrix.
     if backend is None:
@@ -188,7 +190,7 @@ def _hive_table(columns, file_format, positional=None, settings=None, *, backend
     try:
         cursor.execute(
             f"CREATE EXTERNAL TABLE {table} ({columns}) "
-            f"STORED AS {file_format.upper()} LOCATION '{location}'"
+            f"{row_format} STORED AS {file_format.upper()} LOCATION '{location}'"
         )
         created = True
         yield fs, path, table, cursor, factory
@@ -500,6 +502,58 @@ def test_hive_schema_evolution_matches_real_hs2(
         assert dataset.filter(expr=col("n") > 2**32).select_columns(
             ["id"]
         ).take_all() == [{"id": 17}]
+
+
+@pytest.mark.parametrize(
+    "delimiter",
+    [pytest.param(",", id="csv"), pytest.param(r"\t", id="tsv")],
+)
+def test_hive_csv_and_tsv_use_declared_schema(direct_runtime, delimiter):
+    schema = pa.schema(
+        [("id", pa.int32()), ("code", pa.string()), ("quantity", pa.int64())]
+    )
+    with _hive_table(
+        "id INT, code STRING, quantity BIGINT",
+        "textfile",
+        row_format=f"ROW FORMAT DELIMITED FIELDS TERMINATED BY '{delimiter}'",
+    ) as (fs, _, table, cursor, factory):
+        metadata_only = _metadata_only_factory(factory, [])
+        empty = _read_direct(table, metadata_only, fs)
+        assert empty.schema().base_schema == schema
+        assert empty.take_all() == []
+
+        cursor.execute(
+            f"INSERT INTO TABLE {table} VALUES (1, '00123', 4294967296), (2, '', NULL)"
+        )
+        cursor.execute(
+            f"""INSERT INTO TABLE {table} VALUES (3, '"literal"', -7), (4, NULL, 0)"""
+        )
+        expected = _reference_rows(cursor, table)
+        assert [row["code"] for row in expected] == ["00123", "", '"literal"', None]
+        result = _read_direct(
+            table, metadata_only, fs, override_num_blocks=2
+        ).materialize()
+        assert result.schema().base_schema == schema
+        assert sorted(result.take_all(), key=lambda row: row["id"]) == expected
+        assert any(
+            op.operator_name.startswith("ReadFilesHiveDirect")
+            and op.task_rows
+            and op.task_rows.count >= 2
+            for op in result.get_stats_summary().operators_stats
+        )
+
+
+def test_hive_csv_rejects_blank_record_with_missing_fields(direct_runtime):
+    with _hive_table(
+        "first STRING, second STRING",
+        "textfile",
+        row_format="ROW FORMAT DELIMITED FIELDS TERMINATED BY ','",
+    ) as (fs, path, table, _, factory):
+        # The malformed physical record cannot be produced with INSERT VALUES.
+        with fs.open_output_stream(f"{path}/blank-record") as stream:
+            stream.write(b"one,two\r\n\r\nthree,four\r\n")
+        with pytest.raises(ValueError, match="blank-record.*missing fields"):
+            _read_direct(table, _metadata_only_factory(factory, []), fs).take_all()
 
 
 @pytest.mark.parametrize("backend", ["hdfs", "s3"])
