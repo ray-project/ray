@@ -5,6 +5,7 @@ import pathlib
 import re
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Iterator,
     List,
@@ -353,6 +354,18 @@ def _get_file_infos_common_path_prefix(
             yield path, path_to_size[path]
 
 
+def _file_infos_fetcher(
+    paths: List[str],
+    filesystem: "RetryingPyFileSystem",
+    ignore_missing_paths: bool = False,
+) -> List[Tuple[str, int]]:
+    return list(
+        itertools.chain.from_iterable(
+            _get_file_infos(path, filesystem, ignore_missing_paths) for path in paths
+        )
+    )
+
+
 def _get_file_infos_parallel(
     paths: List[str],
     filesystem: "RetryingPyFileSystem",
@@ -369,16 +382,11 @@ def _get_file_infos_parallel(
         "metadata fetching."
     )
 
-    def _file_infos_fetcher(paths: List[str]) -> List[Tuple[str, int]]:
-        fs = filesystem
-        return list(
-            itertools.chain.from_iterable(
-                _get_file_infos(path, fs, ignore_missing_paths) for path in paths
-            )
-        )
-
     yield from _fetch_metadata_parallel(
-        paths, _file_infos_fetcher, PATHS_PER_FILE_SIZE_FETCH_TASK
+        paths,
+        _file_infos_fetcher,
+        PATHS_PER_FILE_SIZE_FETCH_TASK,
+        fetch_func_args=(filesystem, ignore_missing_paths),
     )
 
 
@@ -388,8 +396,9 @@ Meta = TypeVar("Meta")
 
 def _fetch_metadata_parallel(
     uris: List[Uri],
-    fetch_func: Callable[[List[Uri]], List[Meta]],
+    fetch_func: Callable[..., List[Meta]],
     desired_uris_per_task: int,
+    fetch_func_args: Tuple[Any, ...] = (),
     **ray_remote_args,
 ) -> Iterator[Meta]:
     """Fetch file metadata in parallel using Ray tasks."""
@@ -411,7 +420,7 @@ def _fetch_metadata_parallel(
     for uri_chunk in np.array_split(uris, parallelism):
         if len(uri_chunk) == 0:
             continue
-        fetch_tasks.append(remote_fetch_func.remote(uri_chunk))
+        fetch_tasks.append(remote_fetch_func.remote(uri_chunk, *fetch_func_args))
     results = metadata_fetch_bar.fetch_until_complete(fetch_tasks)
     yield from itertools.chain.from_iterable(results)
 
