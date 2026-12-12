@@ -1045,6 +1045,39 @@ def test_setup_jax_distributed_waits_for_tpu_vfio_ready(
     assert events == expected_events
 
 
+@pytest.mark.parametrize(
+    "ray_visible_devices, gpus_per_worker, expected_local_device_ids",
+    [("1", 1, [0]), ("2,3", 2, [0, 1]), (None, 2, [0, 1])],
+)
+def test_setup_jax_distributed_keeps_ray_assigned_gpus(
+    monkeypatch, ray_visible_devices, gpus_per_worker, expected_local_device_ids
+):
+    """JAX GPU setup keeps the CUDA_VISIBLE_DEVICES that Ray assigned to the worker."""
+    init_args = []
+    fake_jax = SimpleNamespace(
+        distributed=SimpleNamespace(
+            initialize=lambda *args, **kwargs: init_args.append(args)
+        )
+    )
+    monkeypatch.setenv("JAX_PLATFORMS", "")
+    if ray_visible_devices is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ray_visible_devices)
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    _setup_jax_distributed_environment(
+        master_addr_with_port="127.0.0.1:1234",
+        num_workers=2,
+        index=1,
+        use_tpu=False,
+        use_gpu=True,
+        resources_per_worker={"GPU": gpus_per_worker},
+    )
+    assert os.environ.get("CUDA_VISIBLE_DEVICES") == ray_visible_devices
+    assert init_args == [("127.0.0.1:1234", 2, 1, expected_local_device_ids)]
+
+
 if __name__ == "__main__":
     import sys
 
