@@ -19,11 +19,16 @@ False`` trades the other way, passing the whole unit in one call as V1 does.
 A read of no columns (``count()``) opens no row the listing marked
 ``fully_matched``: their row counts are exact, so they become one block of
 that many null rows, and only the other rows are read.
+
+A read for a global ``min()`` or ``max()`` (``min_max_from_bounds``) opens no
+file whose manifest bounds and null counts give its columns' min, max and
+nulls: each becomes three stand-in rows, as Parquet's row groups do (see
+``pushdown_min_max_files``), and only the other files are read.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
@@ -48,6 +53,7 @@ if TYPE_CHECKING:
     from pyiceberg.io.pyarrow import ArrowScan
     from pyiceberg.schema import Schema
     from pyiceberg.table.metadata import TableMetadata
+    from pyiceberg.types import IcebergType, NestedField
 
     from ray.data.expressions import Expr
 
@@ -75,6 +81,7 @@ class IcebergFileReader(Reader[FileManifest]):
         drop_all_columns: bool = False,
         after_read_filter: Optional["Expr"] = None,
         output_columns: Optional[List[str]] = None,
+        min_max_from_bounds: bool = False,
     ):
         self._table_metadata = table_metadata
         self._io = io
@@ -88,6 +95,9 @@ class IcebergFileReader(Reader[FileManifest]):
         self._after_read_filter = after_read_filter
         # The columns to keep after reading, ``None`` for all of them.
         self._output_columns = output_columns
+        # Only a global ``min()`` or ``max()`` reads the columns, so files whose
+        # bounds give them are answered with stand-in rows; see ``read``.
+        self._min_max_from_bounds = min_max_from_bounds
 
     def _scan(self, limit: Optional[int]) -> "ArrowScan":
         from pyiceberg.io.pyarrow import ArrowScan
@@ -118,6 +128,14 @@ class IcebergFileReader(Reader[FileManifest]):
             if matched_rows:
                 yield _null_rows(matched_rows)
                 rows_yielded = matched_rows
+        if self._min_max_from_bounds:
+            input_split, stand_ins = _answer_from_bounds(
+                manifest=input_split,
+                fields=self._projected_schema.fields,
+                schema=target_schema,
+            )
+            if stand_ins is not None:
+                yield stand_ins
         # ``ArrowScan`` doesn't count the after-read filter, so it gets no limit
         # then; this loop stops instead.
         limit = (
@@ -189,3 +207,112 @@ def _null_rows(num_rows: int) -> pa.Table:
     ``FileReader``'s null stub column.
     """
     return pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(num_rows)})
+
+
+def exact_bound_size(field_type: "IcebergType") -> Optional[int]:
+    """The byte length of a bound of ``field_type`` that is the exact value.
+
+    ``None`` for types whose bounds may be rounded or truncated (decimals,
+    strings, binary) or that Ray doesn't take from bounds.
+    """
+    from pyiceberg import types
+
+    # Bytes per bound, from Iceberg's binary single-value serialization:
+    # https://iceberg.apache.org/spec/#binary-single-value-serialization
+    sizes: Dict[type, int] = {
+        types.BooleanType: 1,
+        types.IntegerType: 4,
+        types.DateType: 4,
+        types.FloatType: 4,
+        types.LongType: 8,
+        types.DoubleType: 8,
+        types.TimeType: 8,
+        types.TimestampType: 8,
+        types.TimestamptzType: 8,
+    }
+    return sizes.get(type(field_type))
+
+
+def _answer_from_bounds(
+    manifest: FileManifest, fields: Sequence["NestedField"], schema: pa.Schema
+) -> Tuple[FileManifest, Optional[pa.Table]]:
+    """Stand-in rows for the files whose bounds give ``fields``, and the rest.
+
+    Args:
+        manifest: The read task's files.
+        fields: The columns read.
+        schema: Their Arrow types.
+
+    Returns:
+        A manifest of the files left to read, and the stand-in rows of the
+        others, ``None`` if there are none.
+    """
+    values: Dict[str, List[Any]] = {field.name: [] for field in fields}
+    keep = []
+    for task in scan_tasks_from_manifest(manifest=manifest):
+        rows = _stand_in_rows(task=task, fields=fields)
+        keep.append(rows is None)
+        for name, column_rows in (rows or {}).items():
+            values[name].extend(column_rows)
+    block = manifest.as_block()
+    assert isinstance(block, pa.Table)
+    remaining = FileManifest(block.filter(pa.array(keep, pa.bool_())))
+    if not values[fields[0].name]:
+        return remaining, None
+    stand_ins = pa.table(
+        {
+            name: pa.array(column_values, type=schema.field(name).type)
+            for name, column_values in values.items()
+        }
+    )
+    return remaining, stand_ins
+
+
+def _stand_in_rows(
+    task: "FileScanTask", fields: Sequence["NestedField"]
+) -> Optional[Dict[str, List[Any]]]:
+    """Three rows per field with the file's min, max and nulls: its min, its
+    max, and a null if it has nulls, else its min again.
+
+    ``None`` if the read could drop rows (delete files, a residual filter) or a
+    field's null count or bounds are missing or may not be exact.
+    """
+    from pyiceberg.conversions import from_bytes
+    from pyiceberg.expressions import AlwaysTrue
+    from pyiceberg.types import DoubleType, FloatType
+
+    data_file = task.file
+    if task.delete_files or not isinstance(task.residual, AlwaysTrue):
+        return None
+    if data_file.record_count == 0:
+        return {field.name: [] for field in fields}
+    rows = {}
+    for field in fields:
+        field_id = field.field_id
+        nulls = (data_file.null_value_counts or {}).get(field_id)
+        lower = (data_file.lower_bounds or {}).get(field_id)
+        upper = (data_file.upper_bounds or {}).get(field_id)
+        if nulls is None:
+            return None
+        if lower is not None and upper is not None:
+            # A file written before a type promotion (int to long) has bounds
+            # of the old size.
+            size = exact_bound_size(field_type=field.field_type)
+            if len(lower) != size or len(upper) != size:
+                return None
+            # Bounds leave NaN out.
+            if isinstance(field.field_type, (FloatType, DoubleType)) and (
+                (data_file.nan_value_counts or {}).get(field_id) != 0
+            ):
+                return None
+            lo = from_bytes(field.field_type, lower)
+            hi = from_bytes(field.field_type, upper)
+            if isinstance(lo, float):
+                # Writers store a zero min as -0.0 whichever zero the rows hold.
+                lo += 0.0
+        elif nulls == data_file.record_count:
+            lo = hi = None
+        else:
+            return None
+        rows[field.name] = [lo, hi, None if nulls else lo]
+    return rows
