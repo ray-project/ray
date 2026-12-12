@@ -23,11 +23,16 @@ from ray.data._internal.datasource_v2.common.schema_inference import (
     infer_schema_from_files,
 )
 from ray.data._internal.datasource_v2.common.size_estimators import (
+    OnDiskSizeEstimator,
     SamplingInMemorySizeEstimator,
 )
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.formats.orc.orc_file_reader import OrcFileReader
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
+from ray.data._internal.datasource_v2.formats.orc.orc_stripe_indexer import (
+    ORC_TARGET_BYTES,
+    OrcStripeIndexer,
+)
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DatasourceCategory,
     FileDataSourceV2,
@@ -99,6 +104,12 @@ class OrcDatasourceV2(FileDataSourceV2):
         self._file_extensions = file_extensions
         self._ignore_missing_paths = ignore_missing_paths
         self._shuffle = shuffle
+        self._enable_stripe_reads = DataContext.get_current().get_config(
+            "enable_orc_stripe_reads", False
+        )
+        self._max_stripe_bytes = (
+            DataContext.get_current().target_max_block_size or ORC_TARGET_BYTES
+        )
         self._synthesized_columns = (PathColumn(),) if include_paths else ()
 
     @property
@@ -129,6 +140,11 @@ class OrcDatasourceV2(FileDataSourceV2):
 
     @override
     def _get_file_indexer(self) -> FileIndexer:
+        if self._enable_stripe_reads:
+            return OrcStripeIndexer(
+                ignore_missing_paths=self._ignore_missing_paths,
+                max_decoded_stripe_bytes=self._max_stripe_bytes,
+            )
         return NonSamplingFileIndexer(ignore_missing_paths=self._ignore_missing_paths)
 
     @override
@@ -137,6 +153,8 @@ class OrcDatasourceV2(FileDataSourceV2):
     ) -> Optional[FilePartitioner]:
         if hints is None:
             return None
+        if self._enable_stripe_reads:
+            return RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
         reader = OrcFileReader(format=FileFormat.ORC, filesystem=self._filesystem)
         return RoundRobinPartitioner(SamplingInMemorySizeEstimator(reader), hints=hints)
 
