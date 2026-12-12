@@ -4293,7 +4293,8 @@ def read_webdataset(
         partition_filter: Path-based partition filter, if any. Can be used
             with a custom callback to read only selected partitions of a dataset.
         decoder: A function or list of functions to decode the data.
-        fileselect: A callable or list of glob patterns to select files.
+        fileselect: A callable or list of glob patterns to select files. Patterns
+            are matched against the full tar member name, after ``filerename``.
         filerename: A function or list of tuples to rename files prior to grouping.
         suffixes: A function or list of suffixes to select for creating samples.
         verbose_open: Whether to print the file names as they are opened.

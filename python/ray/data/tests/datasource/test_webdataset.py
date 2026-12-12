@@ -109,6 +109,45 @@ def test_webdataset_fileselect_skips_unselected_payloads(tmp_path, monkeypatch):
     ]
 
 
+def test_webdataset_fileselect_matches_member_names(
+    ray_start_2_cpus, tmp_path, datasource_v2
+):
+    path = tmp_path / "samples.tar"
+    with TarWriter(path) as tar:
+        tar.write("train/01.txt", b"first")
+        tar.write("train/02.label", b"second")
+        tar.write("train/0[12].txt", b"bracketed")
+        tar.write("validation/03.txt", b"third")
+
+    def rename_validation(name):
+        return name.replace("validation/", "valid/")
+
+    # (fileselect, filerename, expected sample keys). All cases run in one test
+    # so that they share one Ray cluster.
+    cases = {
+        "prefix-glob": (["train/*.txt"], None, ["train/01", "train/0[12]"]),
+        # The character class matches `train/01.txt`, and the pattern is also
+        # the literal name of `train/0[12].txt`.
+        "char-class": (["train/0[12].txt"], None, ["train/01", "train/0[12]"]),
+        "literal-name": (["train/01.txt"], None, ["train/01"]),
+        "extension-glob": (
+            ["*.txt"],
+            None,
+            ["train/01", "train/0[12]", "validation/03"],
+        ),
+        # Worked before: a literal "." + name, even with brackets in it.
+        "dot-prefixed-literal": ([".train/0[12].txt"], None, ["train/0[12]"]),
+        # Patterns match the name after `filerename`.
+        "after-rename": (["valid/*.txt"], rename_validation, ["valid/03"]),
+    }
+    for case, (fileselect, filerename, expected_keys) in cases.items():
+        ds = ray.data.read_webdataset(
+            paths=[str(path)], fileselect=fileselect, filerename=filerename
+        )
+        keys = sorted(row["__key__"] for row in ds.take_all())
+        assert keys == expected_keys, case
+
+
 @pytest.fixture
 def allow_unsafe_deserialization(monkeypatch):
     monkeypatch.setenv("RAY_DATA_WEBDATASET_ALLOW_UNSAFE_DESERIALIZATION", "1")
