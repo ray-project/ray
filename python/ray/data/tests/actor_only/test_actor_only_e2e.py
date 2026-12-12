@@ -215,5 +215,33 @@ def test_output_backpressure_does_not_busy_spin(
     assert sorted(ids) == list(range(100))
 
 
+@pytest.mark.parametrize("consumer", ["iter_rows", "materialize"])
+def test_only_batch_iterators_keep_outputs_charged_until_freed(
+    ray_start_10_cpus_shared: "BaseContext", restore_data_context, consumer: str
+) -> None:
+    """Batch iterators drop each output once read, so it stays charged to its
+    actor until Ray Core frees it. ``materialize`` keeps its outputs, so its
+    actor's charge ends when it takes them."""
+    from ray.data._internal.execution.execution_callback import ExecutionCallback
+
+    seen = set()
+
+    class FlagRecorder(ExecutionCallback):
+        def on_execution_step(self, executor) -> None:
+            seen.add(executor._output_node[1].consumer_keeps_outputs)
+
+    ray.data.DataContext.get_current().custom_execution_callback_classes.append(
+        FlagRecorder
+    )
+    ds = _items(20).map_batches(Slow, batch_size=1, compute=ActorPoolStrategy(size=1))
+    if consumer == "iter_rows":
+        assert len(list(ds.iter_rows())) == 20
+        # The first output is taken before the iterator sets the flag.
+        assert False in seen
+    else:
+        assert ds.materialize().count() == 20
+        assert seen == {True}
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", "-x", __file__]))

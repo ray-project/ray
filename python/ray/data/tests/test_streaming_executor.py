@@ -889,6 +889,26 @@ def test_get_output_blocking_sets_scheduler_wakeup(
     assert not consumer.is_alive()
 
 
+@pytest.mark.parametrize("consumer_keeps_outputs", [True, False])
+def test_get_output_blocking_reports_whether_the_consumer_keeps_outputs(
+    consumer_keeps_outputs, ray_start_regular_shared
+):
+    topo, _, o3 = _make_two_op_topology()
+    output_state = topo[o3]
+    output_state.consumer_keeps_outputs = consumer_keeps_outputs
+    o3._resource_bank = MagicMock()
+    bundle = make_ref_bundle(0)
+    output_state.add_output(bundle)
+
+    taken = output_state.get_output_blocking(None, threading.Event())
+    assert taken.block_refs == bundle.block_refs
+
+    o3._resource_bank.on_block_consumed.assert_called_once_with(
+        input_ref=bundle.block_refs[0],
+        consumer_keeps_block=consumer_keeps_outputs,
+    )
+
+
 @pytest.mark.parametrize(
     "previous_bytes,reported_bytes,expect_wakeup",
     [(100, 50, True), (100, 0, True), (100, 100, False), (50, 100, False)],

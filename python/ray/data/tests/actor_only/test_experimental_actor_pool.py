@@ -125,7 +125,7 @@ class _RecordingResourceBank(ResourceBankBase):
         self,
         input_ref: ObjectRef[Any],
         local_input: bool = False,
-        external_consumer: bool = False,
+        consumer_keeps_block: bool = False,
     ) -> None:
         pass
 

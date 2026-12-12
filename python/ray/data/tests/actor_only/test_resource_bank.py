@@ -1144,10 +1144,15 @@ def test_consumed_output_fills_its_node_until_freed(consumer_node, reports_at_su
     assert free == [900, 900, 900, 1000]
 
 
-def test_output_the_external_consumer_took_leaves_its_actors_budget():
-    """The executor's consumer may keep an output for good (``materialize``),
-    so taking it ends the charge to its actor's budget. Its node still counts
-    it until Core frees it."""
+@pytest.mark.parametrize(
+    "consumer_keeps_block,held_after_take", [(True, 0), (False, 100)]
+)
+def test_consumer_that_keeps_an_output_ends_its_actors_charge_at_take(
+    consumer_keeps_block: bool, held_after_take: int
+):
+    """A consumer that may keep an output for the whole run (``materialize``)
+    ends its actor's charge when it takes it; otherwise the actor is charged
+    until Core frees it. Its node counts it until then either way."""
     add_callback = _FakeAddCallback()
     bank, actor_op = _watched_bank(add_callback)
     bank.set_node_view(node_view={NODE: ExecutionResources(object_store_memory=1000)})
@@ -1161,14 +1166,15 @@ def test_output_the_external_consumer_took_leaves_its_actors_budget():
 
     observed = [held_and_free()]
     bank.on_block_consumed(
-        input_ref=cast(ObjectRef[Block], ref), external_consumer=True
+        input_ref=cast(ObjectRef[Block], ref),
+        consumer_keeps_block=consumer_keeps_block,
     )
     bank.drain_consumed_blocks()
     observed.append(held_and_free())
     add_callback.free(bank, ref)
     observed.append(held_and_free())
     assert (observed, bank.live_block_refs) == (
-        [(100, 900), (0, 900), (0, 1000)],
+        [(100, 900), (held_after_take, 900), (0, 1000)],
         {},
     )
 
