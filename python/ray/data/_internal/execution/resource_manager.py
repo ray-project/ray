@@ -1244,3 +1244,12 @@ class ReservationOpResourceAllocator(OpResourceAllocator):
                 self._op_budgets[op] = self._op_budgets[op].copy(
                     object_store_memory=float("inf")
                 )
+
+        # Without an external consumer the caller holds every output block until
+        # execution ends, so throttling the last op can't free any object store.
+        if not self._resource_manager.has_external_consumer:
+            for op in eligible_ops:
+                if not any(self._resource_manager.get_downstream_eligible_ops(op)):
+                    self._op_budgets[op] = self._op_budgets[op].copy(
+                        object_store_memory=float("inf")
+                    )
