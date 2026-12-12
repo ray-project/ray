@@ -1,6 +1,7 @@
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -12,6 +13,7 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 
 import pyarrow as pa
@@ -229,18 +231,34 @@ _EXACT_STATISTICS_PHYSICAL_TYPES = frozenset(
 )
 
 
-def _stand_in_rows(
+# A statistics value of one of ``_EXACT_STATISTICS_PHYSICAL_TYPES``.
+_StatValue = Optional[Union[bool, int, float]]
+
+
+@dataclass(frozen=True)
+class _MinMaxNulls:
+    """A column's min, max and whether it has nulls in one row group.
+
+    ``min`` and ``max`` are ``None`` when every row is null.
+    """
+
+    min: _StatValue
+    max: _StatValue
+    has_nulls: bool
+
+
+def _min_max_nulls_from_stats(
     row_group: pq.RowGroupMetaData,
     leaves: Dict[str, int],
     raw: Dict[str, pa.DataType],
-) -> Optional[Dict[str, List[Any]]]:
-    """Three rows per column with the row group's min, max and nulls: its min,
-    its max, and a null if it has nulls, else its min again.
+) -> Optional[Dict[str, _MinMaxNulls]]:
+    """The min, max and nulls of each column in ``leaves`` from the row group's
+    statistics.
 
     Returns ``None`` if a column's statistics can't give them. Columns in
     ``raw`` take the statistics' physical values.
     """
-    rows = {}
+    result = {}
     for column, leaf in leaves.items():
         stats = row_group.column(leaf).statistics
         if stats is None or not stats.has_null_count:
@@ -259,8 +277,8 @@ def _stand_in_rows(
             lo = hi = None
         else:
             return None
-        rows[column] = [lo, hi, None if stats.null_count else lo]
-    return rows
+        result[column] = _MinMaxNulls(min=lo, max=hi, has_nulls=stats.null_count > 0)
+    return result
 
 
 @DeveloperAPI
@@ -648,34 +666,40 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                     pa.int32() if leaf.physical_type == "INT32" else pa.int64()
                 )
 
-        values: Dict[str, List[Any]] = {column: [] for column in leaf_by_column}
+        values: Dict[str, List[_StatValue]] = {column: [] for column in leaf_by_column}
         to_read = []
         for row_group in fragment.row_groups:
             if row_group.metadata.num_rows == 0:
                 continue
-            rows = _stand_in_rows(
+            column_stats = _min_max_nulls_from_stats(
                 row_group=row_group.metadata, leaves=leaf_by_column, raw=raw_types
             )
-            if rows is None:
+            if column_stats is None:
                 to_read.append(row_group.id)
                 continue
-            for column, column_rows in rows.items():
-                values[column].extend(column_rows)
+            for column, stats in column_stats.items():
+                # Min and max over these three rows equal min and max over the
+                # row group's rows: its min, its max, and a null if it has nulls.
+                values[column].extend(
+                    [stats.min, stats.max, None if stats.has_nulls else stats.min]
+                )
 
         stand_ins = None
         if values[self._min_max_columns[0]]:
-            # Cast to the type the read would give, as the scan does.
+            # Use the fields the read would give, as the scan does, so the
+            # blocks keep `not null` and field metadata.
             target_schema = self._file_dataset_schema or file_schema
-            stand_ins = pa.table(
-                {
-                    column: pa.array(
+            stand_ins = pa.Table.from_arrays(
+                [
+                    pa.array(
                         column_values,
                         type=raw_types.get(column, file_schema.field(column).type),
                     )
                     .cast(file_schema.field(column).type)
                     .cast(target_schema.field(column).type)
                     for column, column_values in values.items()
-                }
+                ],
+                schema=pa.schema([target_schema.field(column) for column in values]),
             )
         remaining = fragment.subset(row_group_ids=to_read) if to_read else None
         return stand_ins, remaining

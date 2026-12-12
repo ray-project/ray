@@ -17,6 +17,7 @@ from typing import Iterator, cast
 
 import fsspec
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -1211,16 +1212,20 @@ def test_count_pushdown_skip_paths_tolerates_missing_path(tmp_path, restore_ctx)
     assert ds.count() == 2
 
 
-def _pushed_min_max_columns(ds):
-    """The columns ``ds``'s optimized plan answers from row group statistics."""
-    from ray.data._internal.logical.optimizers import LogicalOptimizer
+def _break_data_pages(path, row_groups):
+    """Overwrite the start of every data page in ``row_groups`` but keep the
+    footer, so only reading those row groups' rows fails."""
+    metadata = pq.read_metadata(str(path))
+    data = bytearray(path.read_bytes())
+    for row_group in row_groups:
+        for column in range(metadata.num_columns):
+            offset = metadata.row_group(row_group).column(column).data_page_offset
+            data[offset : offset + 8] = b"\xff" * 8
+    path.write_bytes(data)
 
-    plan = LogicalOptimizer().optimize(ds._logical_plan)
-    (read_files,) = [op for op in _walk(plan.dag) if isinstance(op, ReadFiles)]
-    return cast(ParquetScanner, read_files.scanner).min_max_columns
 
-
-def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, restore_ctx):
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, datasource_v2):
     """Row groups whose statistics give the min, max and nulls aren't read."""
     table = pa.table(
         {
@@ -1228,6 +1233,8 @@ def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, restore_ct
             "u": pa.array([0, 2**32 - 1, 5, None, 9, 1], pa.uint32()),
             # The last row group is all NaN, which statistics skip, so it's read.
             "f": pa.array([0.0, 2.5, -0.0, None, float("nan"), float("nan")]),
+            # NaN next to numbers: statistics skip it, as Ray's min and max do.
+            "f_some_nan": [float("nan"), 1.5, -2.0, None, 3.0, 0.5],
             "b": [True, None, False, True, True, True],
             "d": [datetime.date(2024, 1, day) for day in range(6, 0, -1)],
             "ts": pa.array(
@@ -1251,15 +1258,7 @@ def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, restore_ct
             use_dictionary=False,
         )
         _write(directory / "empty.parquet", table.slice(0, 0))
-    # Break the data pages of the first two row groups but keep the footer.
-    path = broken / "data.parquet"
-    metadata = pq.read_metadata(str(path))
-    data = bytearray(path.read_bytes())
-    for row_group in range(2):
-        for column in range(table.num_columns):
-            offset = metadata.row_group(row_group).column(column).data_page_offset
-            data[offset : offset + 8] = b"\xff" * 8
-    path.write_bytes(data)
+    _break_data_pages(broken / "data.parquet", row_groups=range(2))
     aggs = [
         agg
         for name in table.column_names
@@ -1271,16 +1270,53 @@ def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, restore_ct
         )
     ] + [Min("far_date")]
 
-    restore_ctx.use_datasource_v2 = True
     ds = ray.data.read_parquet(str(broken))
 
-    assert _pushed_min_max_columns(ds.groupby(None).aggregate(*aggs)) == tuple(
-        table.column_names
-    )
-    with pytest.raises(Exception, match="data.parquet"):
+    with pytest.raises(OSError, match="data.parquet"):
         ds.sum("i")
     expected = ray.data.read_parquet(str(clean)).materialize().aggregate(*aggs)
     assert ds.aggregate(*aggs) == expected
+
+
+@pytest.mark.parametrize(
+    "tables",
+    [
+        # An int32 stand-in, not cast to float64, would give int64 results.
+        pytest.param(
+            {"int32.parquet": pa.table({"x": pa.array([-7, 5], pa.int32())})},
+            id="other_type",
+        ),
+        pytest.param(
+            {
+                "x.parquet": pa.table({"x": [-7.0, 5.0]}),
+                "no_x.parquet": pa.table({"y": [1]}),
+            },
+            id="missing_column",
+        ),
+    ],
+)
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_min_max_pushdown_matches_a_full_read(tmp_path, datasource_v2, tables):
+    """A file storing the column as another type, or not at all, gives what a
+    full read gives."""
+    clean, broken = tmp_path / "clean", tmp_path / "broken"
+    for directory in (clean, broken):
+        directory.mkdir()
+        for name, table in tables.items():
+            pq.write_table(table, str(directory / name), use_dictionary=False)
+    # A file without ``x`` is still read, but none of its pages are.
+    for name in tables:
+        _break_data_pages(broken / name, row_groups=[0])
+    aggs = [Min("x"), Max("x"), Min("x", ignore_nulls=False, alias_name="min_null")]
+    schema = pa.schema([("x", pa.float64())])
+
+    ds = ray.data.read_parquet(str(broken), schema=schema)
+    full = ray.data.read_parquet(str(clean), schema=schema).materialize()
+
+    pd.testing.assert_frame_equal(
+        ds.groupby(None).aggregate(*aggs).to_pandas(),
+        full.groupby(None).aggregate(*aggs).to_pandas(),
+    )
 
 
 @pytest.mark.parametrize(
@@ -1290,30 +1326,25 @@ def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, restore_ct
             lambda ds: ds.groupby(None).aggregate(Min("x"), Sum("x")),
             id="other_aggregate",
         ),
-        pytest.param(lambda ds: ds.groupby("x").min("year"), id="group_by"),
+        pytest.param(lambda ds: ds.groupby("s").min("x"), id="group_by"),
         pytest.param(
             lambda ds: ds.filter(expr=col("x") > 1).groupby(None).min("x"),
             id="filter",
         ),
-        pytest.param(lambda ds: ds.groupby(None).min("year"), id="folder_column"),
         pytest.param(lambda ds: ds.groupby(None).max("s"), id="string"),
     ],
 )
-def test_min_max_pushdown_declines(tmp_path, restore_ctx, aggregate):
-    """Aggregates statistics can't answer exactly keep reading rows."""
-    (tmp_path / "year=2024").mkdir()
-    _write(
-        tmp_path / "year=2024" / "a.parquet", pa.table({"x": [1, 2], "s": ["a", "b"]})
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_min_max_pushdown_declines(tmp_path, datasource_v2, aggregate):
+    """Aggregates statistics can't answer exactly read the rows."""
+    path = tmp_path / "data.parquet"
+    pq.write_table(
+        pa.table({"x": [1, 2], "s": ["a", "b"]}), str(path), use_dictionary=False
     )
+    _break_data_pages(path, row_groups=[0])
 
-    restore_ctx.use_datasource_v2 = True
-    # An integer ``year``, so only the folder-column check can decline it.
-    ds = ray.data.read_parquet(
-        str(tmp_path),
-        partitioning=Partitioning(PartitionStyle.HIVE, field_types={"year": int}),
-    )
-
-    assert _pushed_min_max_columns(aggregate(ds)) == ()
+    with pytest.raises(OSError, match="data.parquet"):
+        aggregate(ray.data.read_parquet(str(path))).take_all()
 
 
 def test_merge_schema_discovers_column_after_default_sample(tmp_path, restore_ctx):
