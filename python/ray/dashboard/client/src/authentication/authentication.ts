@@ -56,3 +56,39 @@ export const authenticateWithToken = async (
     throw error;
   }
 };
+
+/**
+ * Extract and validate a same-origin relative redirect path from the `next`
+ * query parameter. Returns null if missing, unsafe, or pointing back to "/".
+ */
+export const getSafeNextPath = (
+  search: string,
+  fallbackHash = "",
+): string | null => {
+  const next = new URLSearchParams(search).get("next");
+  if (
+    !next ||
+    !next.startsWith("/") ||
+    next.startsWith("//") ||
+    next.includes("\\") ||
+    Array.from(next).some((c) => c < " " || c.charCodeAt(0) === 0x7f)
+  ) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(next, window.location.origin);
+    if (
+      parsed.origin !== window.location.origin ||
+      parsed.pathname === "/" ||
+      parsed.pathname.startsWith("//")
+    ) {
+      return null;
+    }
+    const hash =
+      parsed.hash || (fallbackHash.startsWith("#") ? fallbackHash : "");
+    return `${parsed.pathname}${parsed.search}${hash}`;
+  } catch {
+    return null;
+  }
+};
