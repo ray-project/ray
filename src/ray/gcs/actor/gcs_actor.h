@@ -24,6 +24,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "ray/common/id.h"
 #include "ray/common/lease/lease_spec.h"
+#include "ray/common/protobuf_utils.h"
 #include "ray/common/ray_config.h"
 #include "ray/common/scheduling/cluster_resource_data.h"
 #include "ray/common/scheduling/label_selector.h"
@@ -68,7 +69,8 @@ class GcsActor {
   }
 
   /// Create a GcsActor by actor_table_data and task_spec.
-  /// This is only for ALIVE actors.
+  /// This is only for non-DEAD actors, or DEAD actors that are still restartable
+  /// (out of scope, with restarts left).
   ///
   /// \param actor_table_data Data of the actor (see gcs.proto).
   /// \param task_spec Task spec of the actor.
@@ -87,7 +89,8 @@ class GcsActor {
         ray_event_recorder_(recorder),
         session_name_(session_name) {
     lease_spec_ = std::make_unique<LeaseSpecification>(*task_spec_);
-    RAY_CHECK(actor_table_data_.state() != rpc::ActorTableData::DEAD);
+    RAY_CHECK(actor_table_data_.state() != rpc::ActorTableData::DEAD ||
+              IsActorRestartable(actor_table_data_));
     RefreshMetrics();
   }
 
