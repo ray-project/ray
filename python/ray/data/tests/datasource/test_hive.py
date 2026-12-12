@@ -191,13 +191,191 @@ def test_public_api_rejects_native_options_before_connecting(options, error):
 
 
 @pytest.fixture
+def iceberg_connection(monkeypatch):
+    """Read a real PyIceberg metadata document through simulated HS2 and S3."""
+    from io import BytesIO
+
+    pytest.importorskip("pyiceberg")
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+    from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC
+    from pyiceberg.schema import Schema
+    from pyiceberg.table.metadata import new_table_metadata
+    from pyiceberg.table.sorting import UNSORTED_SORT_ORDER
+    from pyiceberg.types import NestedField, StringType
+
+    from ray.data.tests.unit.datasource_v2.test_hive_hs2 import _Connection, _Cursor
+
+    location = "s3a://warehouse/events"
+    pointer = f"{location}/metadata/00001.metadata.json"
+    settings = {
+        "hiveconf:fs.s3a.endpoint": "https://store.example.test",
+        "hiveconf:fs.s3a.endpoint.region": "us-east-1",
+        "hiveconf:fs.s3a.path.style.access": "true",
+        "hiveconf:fs.s3a.connection.ssl.enabled": "true",
+    }
+    metadata = new_table_metadata(
+        Schema(NestedField(1, "label", StringType())),
+        UNPARTITIONED_PARTITION_SPEC,
+        UNSORTED_SORT_ORDER,
+        location,
+    )
+
+    class Cursor(_Cursor):
+        def fetchall(self):
+            statement = self.statements[-1]
+            if statement == "DESCRIBE FORMATTED `analytics`.`events`":
+                return [
+                    ("label", "string", None),
+                    ("# Detailed Table Information", None, None),
+                    ("Table Type:", "EXTERNAL_TABLE", None),
+                    ("Location:", location, None),
+                    ("Table Parameters:", None, None),
+                    (
+                        "",
+                        "storage_handler",
+                        "org.apache.iceberg.mr.hive.HiveIcebergStorageHandler",
+                    ),
+                    ("", "table_type", "ICEBERG"),
+                    ("", "metadata_location", pointer),
+                ]
+            assert statement.startswith("SET ")
+            key = statement[4:]
+            if key not in settings:
+                return [(f"{key} is undefined",)]
+            return [(f"{key}={settings[key]}",)]
+
+    def connect(*, payload=None, **changes):
+        if payload is None:
+            payload = metadata.model_copy(update=changes).model_dump_json().encode()
+
+        def open_metadata(io, location):
+            assert location == pointer
+            assert io.properties["s3.endpoint"] == settings["hiveconf:fs.s3a.endpoint"]
+            return SimpleNamespace(location=location, open=lambda: BytesIO(payload))
+
+        monkeypatch.setattr(PyArrowFileIO, "new_input", open_metadata)
+        return lambda: _Connection(Cursor())
+
+    return connect
+
+
+@pytest.fixture
+def iceberg_table(iceberg_connection):
+    from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
+    from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
+        HiveIcebergTable,
+        read_direct_table_metadata,
+    )
+
+    def load(**changes):
+        spec = HiveReadSpec(
+            table="analytics.events", connection_factory=iceberg_connection(**changes)
+        )
+        registration = read_direct_table_metadata(spec)
+        assert isinstance(registration, HiveIcebergTable)
+        return registration.create_datasource(("analytics", "events")).table
+
+    return load
+
+
+def test_direct_iceberg_uses_registered_schema(
+    ray_start_regular_shared, iceberg_connection
+):
+    factory = iceberg_connection(properties={"client.region": "us-east-1"})
+    dataset = read_hive(
+        "analytics.events", connection_factory=factory, read_mode="direct"
+    )
+    assert dataset.schema().base_schema == pa.schema([("label", pa.large_string())])
+    assert dataset.take_all() == []
+
+
+@pytest.mark.parametrize(
+    "changes,message",
+    [
+        pytest.param(
+            {"location": "s3a://warehouse/other"},
+            "registered table location",
+            id="wrong_table",
+        ),
+        pytest.param(
+            {"payload": b"invalid metadata"},
+            "Invalid metadata JSON",
+            id="malformed_metadata",
+        ),
+        pytest.param(
+            {"properties": {"s3.endpoint": "http://other"}},
+            "overriding s3.endpoint",
+            id="endpoint",
+        ),
+        pytest.param(
+            {"properties": {"client.region": "us-west-2"}},
+            "overriding the S3 region",
+            id="region_alias_conflict",
+        ),
+        pytest.param(
+            {"properties": {"s3.region": "us-west-2", "client.region": "us-east-1"}},
+            "overriding the S3 region",
+            id="s3_region_precedence",
+        ),
+    ],
+)
+def test_direct_iceberg_rejects_bad_metadata(iceberg_table, changes, message):
+    with pytest.raises(ValueError, match=message):
+        iceberg_table(**changes)
+
+
+def test_direct_iceberg_rejects_partitioned_table(iceberg_table):
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+
+    spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "label"))
+    with pytest.raises(ValueError, match="unpartitioned table"):
+        iceberg_table(partition_specs=[spec])
+
+
+def test_direct_iceberg_preserves_only_name_mapping(iceberg_table):
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import NestedField, StringType
+
+    from ray import cloudpickle
+
+    schema = Schema(NestedField(1, "old_label", StringType()))
+    mapping = schema.name_mapping.model_dump_json()
+    table = iceberg_table(
+        properties={
+            "schema.name-mapping.default": mapping,
+            "s3.secret-access-key": "synthetic_table_secret",
+        }
+    )
+    assert table.name_mapping().model_dump_json() == mapping
+    assert b"synthetic_table_secret" not in cloudpickle.dumps(
+        (table.metadata, table.io)
+    )
+
+
+@pytest.mark.parametrize(
+    "uri,message",
+    [
+        pytest.param(
+            "s3://warehouse/data/file.parquet", "absolute s3a://", id="scheme"
+        ),
+        pytest.param("s3a://other/data/file.parquet", "table's S3 bucket", id="bucket"),
+    ],
+)
+def test_direct_iceberg_rejects_unregistered_files(iceberg_table, uri, message):
+    table = iceberg_table()
+    with pytest.raises(ValueError, match=message):
+        table.io.new_input(uri)
+
+
+@pytest.fixture
 def direct_table(tmp_path, monkeypatch):
     from ray.data._internal.datasource_v2.formats.hive import hive_direct
 
     def read(file_format, schema, *, positional=False, **options):
         monkeypatch.setattr(
             hive_direct,
-            "read_file_table_metadata",
+            "read_direct_table_metadata",
             lambda spec: hive_direct.HiveFileTable(
                 str(tmp_path),
                 file_format,
