@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -9,6 +10,7 @@ import ray._private.utils as ray_utils
 from ray._private.utils import (
     set_num_threads_env_vars_if_unset,
     set_thread_pool_module_threads,
+    sync_omp_num_threads_for_current_thread,
 )
 
 
@@ -105,6 +107,54 @@ def test_set_thread_pool_module_threads_resizes_cached_native_pools(monkeypatch)
         ]
     omp_fn.assert_called_once_with(6)
     openblas_fn.assert_called_once_with(6)
+    mkl_fn.assert_not_called()
+
+
+def test_sync_omp_num_threads_for_current_thread(monkeypatch):
+    """Syncs only the OpenMP setter once per thread on forked workers."""
+    monkeypatch.setattr(ray_utils, "_omp_synced_thread_local", threading.local())
+    monkeypatch.setattr(ray_utils, "_cached_native_thread_pool_setters", None)
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+
+    # No-op when not running in a forked worker (no cached native setters).
+    sync_omp_num_threads_for_current_thread()
+
+    omp_fn = MagicMock()
+    openblas_fn = MagicMock()
+    mkl_fn = MagicMock()
+    monkeypatch.setattr(
+        ray_utils,
+        "_cached_native_thread_pool_setters",
+        [
+            ("omp", object(), omp_fn),
+            ("openblas", object(), openblas_fn),
+            ("mkl", object(), mkl_fn),
+        ],
+    )
+
+    # First call on the current thread resizes OpenMP only; repeat call is a no-op.
+    sync_omp_num_threads_for_current_thread()
+    sync_omp_num_threads_for_current_thread()
+    omp_fn.assert_called_once_with(8)
+    openblas_fn.assert_not_called()
+    mkl_fn.assert_not_called()
+
+    # Spawned threads (such as async actor or concurrency-group threads) sync once each.
+    omp_fn.reset_mock()
+    for target in (
+        lambda: (
+            sync_omp_num_threads_for_current_thread(),
+            sync_omp_num_threads_for_current_thread(),
+        ),
+        set_num_threads_env_vars_if_unset,
+    ):
+        t = threading.Thread(target=target)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+    assert omp_fn.call_count == 2
+    omp_fn.assert_called_with(8)
+    openblas_fn.assert_not_called()
     mkl_fn.assert_not_called()
 
 

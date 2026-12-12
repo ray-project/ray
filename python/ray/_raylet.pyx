@@ -2571,6 +2571,7 @@ cdef execute_task_with_cancellation_handler(
         num_threads_env_vars_set = ray._private.utils.set_num_threads_env_vars_if_unset()
         original_visible_accelerator_env_vars = ray._private.utils.set_visible_accelerator_ids()
     else:
+        ray._private.utils.sync_omp_num_threads_for_current_thread()
         original_visible_accelerator_env_vars = None
         num_threads_env_vars_set = []
 
@@ -5053,9 +5054,14 @@ cdef class CoreWorker:
         self.cgname_to_eventloop_dict = {}
         self.fd_to_cgname_dict = {}
 
+        def _run_event_loop(loop):
+            ray._private.utils.sync_omp_num_threads_for_current_thread()
+            loop.run_forever()
+
         self.eventloop_for_default_cg = get_new_event_loop()
         self.thread_for_default_cg = threading.Thread(
-            target=lambda: self.eventloop_for_default_cg.run_forever(),
+            target=_run_event_loop,
+            args=(self.eventloop_for_default_cg,),
             name="AsyncIO Thread: default"
             )
         self.thread_for_default_cg.start()
@@ -5068,7 +5074,8 @@ cdef class CoreWorker:
 
             async_eventloop = get_new_event_loop()
             async_thread = threading.Thread(
-                target=lambda: async_eventloop.run_forever(),
+                target=_run_event_loop,
+                args=(async_eventloop,),
                 name="AsyncIO Thread: {}".format(cg_name)
             )
             async_thread.start()

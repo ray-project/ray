@@ -15,23 +15,16 @@
 #include "ray/raylet/worker_pool.h"
 
 #ifdef __linux__
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/uio.h>
-#include <sys/un.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <chrono>
-#include <climits>
 #include <cstring>
 #include <deque>
 #include <fstream>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -124,213 +117,6 @@ bool IsBootPythonWorkerPrestartDisabled() {
 #endif
 }
 
-#ifdef __linux__
-class ScopedFd {
- public:
-  explicit ScopedFd(int raw_fd = -1) : fd_(raw_fd) {}
-  ScopedFd(const ScopedFd &) = delete;
-  ScopedFd &operator=(const ScopedFd &) = delete;
-  ~ScopedFd() { Reset(); }
-
-  int Get() const { return fd_; }
-
-  void Reset(int new_fd = -1) {
-    if (fd_ >= 0) {
-      close(fd_);
-    }
-    fd_ = new_fd;
-  }
-
-  int Release() {
-    int released = fd_;
-    fd_ = -1;
-    return released;
-  }
-
- private:
-  int fd_ = -1;
-};
-
-bool WaitForSocketFd(int sock_fd,
-                     short events,
-                     std::chrono::steady_clock::time_point deadline,
-                     int &out_errno) {
-  while (true) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      out_errno = ETIMEDOUT;
-      return false;
-    }
-    const int64_t remaining_ms =
-        std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
-    struct pollfd pfd = {sock_fd, events, 0};
-    const int poll_result =
-        poll(&pfd, 1, static_cast<int>(std::min<int64_t>(remaining_ms, INT_MAX)));
-    if (poll_result < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      out_errno = errno;
-      return false;
-    }
-    if (poll_result == 0) {
-      out_errno = ETIMEDOUT;
-      return false;
-    }
-    return true;
-  }
-}
-
-StatusSet<StatusT::IOError, StatusT::TimedOut> ConnectForkServerSocket(
-    int sock_fd,
-    const struct sockaddr_un &addr,
-    std::chrono::steady_clock::time_point deadline) {
-  if (connect(sock_fd, reinterpret_cast<const struct sockaddr *>(&addr), sizeof(addr)) ==
-      0) {
-    return StatusT::OK();
-  }
-  int connect_errno = errno;
-  if (connect_errno == EINPROGRESS || connect_errno == EINTR) {
-    if (WaitForSocketFd(sock_fd, POLLOUT, deadline, connect_errno)) {
-      int so_error = 0;
-      socklen_t so_len = sizeof(so_error);
-      connect_errno = getsockopt(sock_fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len) == -1
-                          ? errno
-                          : so_error;
-    }
-  }
-  if (connect_errno == 0) {
-    return StatusT::OK();
-  }
-  if (connect_errno == ETIMEDOUT) {
-    return StatusT::TimedOut(strerror(connect_errno));
-  }
-  return StatusT::IOError(strerror(connect_errno));
-}
-
-StatusSet<StatusT::IOError, StatusT::TimedOut> SendForkServerRequest(
-    int sock_fd,
-    std::string_view payload,
-    std::chrono::steady_clock::time_point deadline) {
-  size_t total_sent = 0;
-  while (total_sent < payload.size()) {
-    ssize_t sent = send(
-        sock_fd, payload.data() + total_sent, payload.size() - total_sent, MSG_NOSIGNAL);
-    if (sent < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      int write_errno = errno;
-      if (write_errno == EAGAIN || write_errno == EWOULDBLOCK) {
-        if (WaitForSocketFd(sock_fd, POLLOUT, deadline, write_errno)) {
-          continue;
-        }
-      }
-      if (write_errno == ETIMEDOUT) {
-        return StatusT::TimedOut(strerror(write_errno));
-      }
-      return StatusT::IOError(strerror(write_errno));
-    }
-    total_sent += static_cast<size_t>(sent);
-  }
-  return StatusT::OK();
-}
-
-StatusSetOr<std::pair<pid_t, int>, StatusT::IOError, StatusT::TimedOut>
-RecvForkServerResponse(int sock_fd, std::chrono::steady_clock::time_point deadline) {
-  std::string response;
-  ScopedFd lifetime_fd_guard;
-  bool io_timed_out = false;
-  while (response.find('\n') == std::string::npos && response.size() < 4096) {
-    char buf[256];
-    struct iovec iov = {buf, sizeof(buf)};
-    alignas(struct cmsghdr) char cmsg_buf[CMSG_SPACE(sizeof(int) * 4)] = {};
-    struct msghdr msg = {};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf;
-    msg.msg_controllen = sizeof(cmsg_buf);
-    ssize_t bytes_read = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
-    if (bytes_read < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        int poll_errno = 0;
-        if (WaitForSocketFd(sock_fd, POLLIN, deadline, poll_errno)) {
-          continue;
-        }
-        if (poll_errno == ETIMEDOUT) {
-          io_timed_out = true;
-        }
-      }
-      break;
-    }
-    if (bytes_read == 0) {
-      break;
-    }
-    const auto *cmsg_buf_end =
-        static_cast<const unsigned char *>(msg.msg_control) + msg.msg_controllen;
-    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
-         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-      if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
-          cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
-        const auto *data_begin = CMSG_DATA(cmsg);
-        const auto *safe_end = std::min(
-            reinterpret_cast<const unsigned char *>(cmsg) + cmsg->cmsg_len, cmsg_buf_end);
-        const size_t num_fds =
-            safe_end > data_begin
-                ? static_cast<size_t>(safe_end - data_begin) / sizeof(int)
-                : 0;
-        for (size_t i = 0; i < num_fds; ++i) {
-          int fd = -1;
-          std::memcpy(&fd, data_begin + i * sizeof(int), sizeof(int));
-          if (fd < 0) {
-            continue;
-          }
-          if (lifetime_fd_guard.Get() == -1 && !(msg.msg_flags & MSG_CTRUNC)) {
-            lifetime_fd_guard.Reset(fd);
-          } else {
-            close(fd);
-          }
-        }
-      }
-    }
-    response.append(buf, static_cast<size_t>(bytes_read));
-  }
-
-  const size_t newline_pos = response.find('\n');
-  pid_t forked_pid = -1;
-  if (newline_pos != std::string::npos) {
-    const nlohmann::json resp_json = nlohmann::json::parse(
-        response.data(), response.data() + newline_pos, nullptr, false);
-    if (resp_json.is_object() && resp_json.contains("pid") &&
-        resp_json["pid"].is_number_integer()) {
-      const int64_t raw_pid = resp_json["pid"].get<int64_t>();
-      if (raw_pid > 0 && raw_pid <= std::numeric_limits<pid_t>::max()) {
-        forked_pid = static_cast<pid_t>(raw_pid);
-      }
-    }
-  }
-  if (forked_pid <= 0 || lifetime_fd_guard.Get() < 0) {
-    constexpr size_t kMaxLoggedResponseLen = 256;
-    const std::string response_summary =
-        response.empty() ? (io_timed_out ? "(timed out)" : "(empty)")
-                         : (response.size() > kMaxLoggedResponseLen
-                                ? absl::StrCat(std::string_view(response).substr(
-                                                   0, kMaxLoggedResponseLen),
-                                               "...(truncated)")
-                                : response);
-    if (io_timed_out) {
-      return StatusT::TimedOut(response_summary);
-    }
-    return StatusT::IOError(response_summary);
-  }
-
-  return std::make_pair(forked_pid, lifetime_fd_guard.Release());
-}
-#endif
-
 }  // namespace
 
 std::vector<int> BuildWorkerPortPool(const std::vector<int> &worker_ports,
@@ -394,6 +180,7 @@ WorkerPool::WorkerPool(instrumented_io_context &io_service,
       first_job_driver_wait_num_python_workers_(
           std::min(num_prestarted_python_workers, maximum_startup_concurrency_)),
       num_prestart_python_workers(num_prestarted_python_workers),
+      fork_server_client_(clock_),
       periodical_runner_(std::move(periodical_runner)),
       add_to_cgroup_hook_(std::move(add_to_cgroup_hook)),
       worker_pool_metrics_(worker_pool_metrics) {
@@ -416,6 +203,10 @@ WorkerPool::WorkerPool(instrumented_io_context &io_service,
     // Set worker command for this language.
     state.worker_command = entry.second;
     RAY_CHECK(!state.worker_command.empty()) << "Worker command must not be empty.";
+    if (entry.first == Language::PYTHON) {
+      python_fork_server_info_ =
+          ParsePythonForkServerCommand(state.worker_command, node_id_);
+    }
   }
   // Initialize the free ports list with the configured ports, in a random order
   // so that raylets sharing a network namespace don't all start from the low end
@@ -982,6 +773,63 @@ void WorkerPool::MonitorPopWorkerRequestForRegistration(
   });
 }
 
+WorkerPool::PythonForkServerCommandInfo WorkerPool::ParsePythonForkServerCommand(
+    const std::vector<std::string> &worker_command, const NodeID &node_id) {
+  PythonForkServerCommandInfo info;
+#ifndef __linux__
+  return info;
+#else
+  auto default_worker_it = std::find_if(
+      worker_command.begin(), worker_command.end(), [](const std::string &arg) {
+        return arg == "default_worker.py" || absl::EndsWith(arg, "/default_worker.py");
+      });
+  if (default_worker_it == worker_command.end()) {
+    return info;
+  }
+  constexpr std::string_view kSetupWorkerFilename = "setup_worker.py";
+  const size_t prefix_len =
+      static_cast<size_t>(default_worker_it - worker_command.begin());
+  if (prefix_len < 1 || prefix_len > 2 || worker_command[0].empty() ||
+      worker_command[0][0] == '-' ||
+      worker_command[0] == kWorkerDynamicOptionPlaceholder ||
+      (prefix_len == 2 && worker_command[1] != kSetupWorkerFilename &&
+       !absl::EndsWith(worker_command[1], "/setup_worker.py"))) {
+    return info;
+  }
+
+  constexpr std::string_view kTempDirPrefix = "--temp-dir=";
+  constexpr std::string_view kSessionNamePrefix = "--session-name=";
+  std::string temp_dir;
+  std::string session_name;
+  for (auto it = std::next(default_worker_it); it != worker_command.end(); ++it) {
+    const std::string &arg = *it;
+    if (arg == kWorkerDynamicOptionPlaceholder) {
+      continue;
+    }
+    if (!absl::StartsWith(arg, "--")) {
+      return info;
+    }
+    if (absl::StartsWith(arg, kTempDirPrefix)) {
+      temp_dir = arg.substr(kTempDirPrefix.size());
+    } else if (absl::StartsWith(arg, kSessionNamePrefix)) {
+      session_name = arg.substr(kSessionNamePrefix.size());
+    }
+  }
+
+  info.eligible = true;
+  info.has_setup_worker = (prefix_len == 2);
+  info.args_start_index = prefix_len + 1;
+  if (!temp_dir.empty() && !session_name.empty()) {
+    while (temp_dir.size() > 1 && temp_dir.back() == '/') {
+      temp_dir.pop_back();
+    }
+    info.default_socket_path = absl::StrCat(
+        temp_dir, "/", session_name, "/sockets/fs_", node_id.Hex().substr(0, 8), "_0");
+  }
+  return info;
+#endif
+}
+
 WorkerPool::ForkServerStartResult WorkerPool::TryStartProcessViaForkServer(
     const Language &language,
     const rpc::WorkerType worker_type,
@@ -1002,35 +850,27 @@ WorkerPool::ForkServerStartResult WorkerPool::TryStartProcessViaForkServer(
     return StatusT::InvalidArgument(
         "Worker type, language, or dynamic options are not eligible for fork server.");
   }
-
-  auto default_worker_it = std::find_if(
-      worker_command_args.begin(), worker_command_args.end(), [](const std::string &arg) {
-        return arg == "default_worker.py" || absl::EndsWith(arg, "/default_worker.py");
-      });
-  if (default_worker_it == worker_command_args.end()) {
-    return StatusT::InvalidArgument("Worker command does not invoke default_worker.py.");
-  }
-  constexpr std::string_view kSetupWorkerFilename = "setup_worker.py";
-  const size_t prefix_len =
-      static_cast<size_t>(default_worker_it - worker_command_args.begin());
-  if (prefix_len < 1 || prefix_len > 2 || worker_command_args[0].empty() ||
-      worker_command_args[0][0] == '-' ||
-      (prefix_len == 2 && worker_command_args[1] != kSetupWorkerFilename &&
-       !absl::EndsWith(worker_command_args[1], "/setup_worker.py"))) {
+  if (!python_fork_server_info_.eligible) {
     return StatusT::InvalidArgument(
-        "Unsupported interpreter prefix before default_worker.py.");
+        "Worker command template is not eligible for fork server.");
+  }
+
+  const bool has_runtime_env_context =
+      !serialized_runtime_env_context.empty() && serialized_runtime_env_context != "{}";
+  const size_t args_start =
+      python_fork_server_info_.args_start_index -
+      (python_fork_server_info_.has_setup_worker && !has_runtime_env_context ? 1 : 0);
+  if (args_start > worker_command_args.size()) {
+    return StatusT::InvalidArgument("Unexpected worker command argument layout.");
   }
 
   constexpr std::string_view kSerializedCtxPrefix = "--serialized-runtime-env-context=";
   constexpr std::string_view kLanguagePrefix = "--language=";
-  constexpr std::string_view kTempDirPrefix = "--temp-dir=";
-  constexpr std::string_view kSessionNamePrefix = "--session-name=";
 
   std::vector<std::string> worker_args;
-  std::string temp_dir;
-  std::string session_name;
-  for (auto it = std::next(default_worker_it); it != worker_command_args.end(); ++it) {
-    const std::string &arg = *it;
+  worker_args.reserve(worker_command_args.size() - args_start);
+  for (size_t i = args_start; i < worker_command_args.size(); ++i) {
+    const std::string &arg = worker_command_args[i];
     if (absl::StartsWith(arg, kSerializedCtxPrefix) ||
         absl::StartsWith(arg, kLanguagePrefix)) {
       continue;
@@ -1038,17 +878,12 @@ WorkerPool::ForkServerStartResult WorkerPool::TryStartProcessViaForkServer(
     if (!absl::StartsWith(arg, "--")) {
       return StatusT::InvalidArgument("Non-flag worker argument is not supported.");
     }
-    if (absl::StartsWith(arg, kTempDirPrefix)) {
-      temp_dir = arg.substr(kTempDirPrefix.size());
-    } else if (absl::StartsWith(arg, kSessionNamePrefix)) {
-      session_name = arg.substr(kSessionNamePrefix.size());
-    }
     worker_args.push_back(arg);
   }
 
   ProcessEnvironment runtime_env_vars;
   std::string fork_server_socket_path;
-  if (!serialized_runtime_env_context.empty() && serialized_runtime_env_context != "{}") {
+  if (has_runtime_env_context) {
     const nlohmann::json ctx_json =
         nlohmann::json::parse(serialized_runtime_env_context, nullptr, false);
     if (ctx_json.is_object()) {
@@ -1064,141 +899,25 @@ WorkerPool::ForkServerStartResult WorkerPool::TryStartProcessViaForkServer(
         }
       }
     }
-  } else if (IsRuntimeEnvEmpty(runtime_env_info.serialized_runtime_env()) &&
-             !temp_dir.empty() && !session_name.empty()) {
-    while (temp_dir.size() > 1 && temp_dir.back() == '/') {
-      temp_dir.pop_back();
-    }
-    fork_server_socket_path = absl::StrCat(
-        temp_dir, "/", session_name, "/sockets/fs_", node_id_.Hex().substr(0, 8), "_0");
+  } else if (IsRuntimeEnvEmpty(runtime_env_info.serialized_runtime_env())) {
+    fork_server_socket_path = python_fork_server_info_.default_socket_path;
   }
 
-  if (fork_server_socket_path.empty()) {
-    return StatusT::NotFound("No fork server socket configured for runtime env.");
+  auto result = fork_server_client_.RequestFork(
+      fork_server_socket_path,
+      worker_args,
+      env,
+      runtime_env_vars,
+      worker_id,
+      RayConfig::instance().worker_fork_server_timeout_ms());
+  if (result.has_value()) {
+    const pid_t forked_pid = result.value()->GetId();
+    // Forked workers inherit the fork server's cgroup directly; register the PID so
+    // subreaper cleanup doesn't kill them if the fork server exits.
+    KnownChildrenTracker::instance().AddKnownChild(
+        [forked_pid]() -> pid_t { return forked_pid; });
   }
-
-  struct sockaddr_un addr = {};
-  addr.sun_family = AF_UNIX;
-  if (fork_server_socket_path.size() >= sizeof(addr.sun_path)) {
-    RAY_LOG(WARNING).WithField(worker_id)
-        << "Fork server socket path exceeds sun_path limit: " << fork_server_socket_path
-        << "; falling back to execvpe.";
-    return StatusT::InvalidArgument("Fork server socket path exceeds sun_path limit.");
-  }
-
-  struct stat sock_st = {};
-  const bool has_live_sock =
-      stat(fork_server_socket_path.c_str(), &sock_st) == 0 && S_ISSOCK(sock_st.st_mode);
-  if (!has_live_sock) {
-    unhealthy_fork_server_sockets_.erase(fork_server_socket_path);
-    return StatusT::NotFound("Fork server socket does not exist.");
-  }
-  const uint64_t cur_dev = static_cast<uint64_t>(sock_st.st_dev);
-  const uint64_t cur_ino = static_cast<uint64_t>(sock_st.st_ino);
-
-  constexpr int64_t kUnhealthySocketCooldownMs = 5000;
-  const int64_t now_steady_ms = clock_.SteadyNowMillis();
-  auto unhealthy_it = unhealthy_fork_server_sockets_.find(fork_server_socket_path);
-  if (unhealthy_it != unhealthy_fork_server_sockets_.end()) {
-    if (unhealthy_it->second.st_dev != cur_dev ||
-        unhealthy_it->second.st_ino != cur_ino) {
-      unhealthy_fork_server_sockets_.erase(unhealthy_it);
-    } else if (now_steady_ms < unhealthy_it->second.until_ms) {
-      return StatusT::NotFound("Fork server socket is in cooldown.");
-    } else {
-      unhealthy_fork_server_sockets_.erase(unhealthy_it);
-    }
-  }
-
-  // Serialize strictly as UTF-8 and enforce the 4 MiB server line cap before connecting
-  // so invalid or oversized requests fall back to execvpe without poisoning cooldown.
-  // Must match _MAX_FORK_REQUEST_BYTES in python/ray/_private/workers/fork_server.py.
-  constexpr size_t kMaxForkRequestBytes = 4 * 1024 * 1024;
-  std::string payload;
-  try {
-    nlohmann::json request = {
-        {"args", worker_args}, {"env", env}, {"runtime_env_vars", runtime_env_vars}};
-    payload = request.dump();
-    payload.push_back('\n');
-  } catch (const nlohmann::json::type_error &e) {
-    RAY_LOG(WARNING).WithField(worker_id) << "Fork request contains non-UTF-8 data ("
-                                          << e.what() << "); falling back to execvpe.";
-    return StatusT::InvalidArgument("Fork request contains non-UTF-8 data.");
-  }
-  if (payload.size() > kMaxForkRequestBytes) {
-    RAY_LOG(WARNING).WithField(worker_id)
-        << "Fork request size (" << payload.size() << " bytes) exceeds "
-        << kMaxForkRequestBytes << "-byte limit; falling back to execvpe.";
-    return StatusT::InvalidArgument("Fork request exceeds max payload size.");
-  }
-
-  auto record_failure_and_fallback =
-      [&](const std::variant<StatusT::IOError, StatusT::TimedOut> &err)
-      -> ForkServerStartResult {
-    const int64_t fail_ms = clock_.SteadyNowMillis();
-    constexpr size_t kMaxTrackedUnhealthySockets = 64;
-    if (unhealthy_fork_server_sockets_.size() >= kMaxTrackedUnhealthySockets &&
-        !unhealthy_fork_server_sockets_.contains(fork_server_socket_path)) {
-      unhealthy_fork_server_sockets_.clear();
-    }
-    // Key by pre-connect inode so a newly replaced socket isn't poisoned.
-    unhealthy_fork_server_sockets_[fork_server_socket_path] =
-        UnhealthyForkServerSocket{fail_ms + kUnhealthySocketCooldownMs, cur_dev, cur_ino};
-    return std::visit([](const auto &e) -> ForkServerStartResult { return e; }, err);
-  };
-
-  std::memcpy(
-      addr.sun_path, fork_server_socket_path.data(), fork_server_socket_path.size());
-
-  int raw_sock_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  if (raw_sock_fd < 0) {
-    return StatusT::NotFound("Failed to create Unix socket.");
-  }
-  ScopedFd sock_guard(raw_sock_fd);
-  const int sock_fd = sock_guard.Get();
-
-  // Single monotonic deadline across connect(), send(), and recvmsg().
-  const int64_t timeout_ms =
-      std::max<int64_t>(1, RayConfig::instance().worker_fork_server_timeout_ms());
-  const std::chrono::steady_clock::time_point deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-
-  const auto connect_status = ConnectForkServerSocket(sock_fd, addr, deadline);
-  if (connect_status.has_error()) {
-    RAY_LOG(WARNING).WithField(worker_id)
-        << "Failed to connect to fork server at " << fork_server_socket_path << ": "
-        << std::visit([](const auto &e) { return e.message(); }, connect_status.error())
-        << "; falling back to execvpe.";
-    return record_failure_and_fallback(connect_status.error());
-  }
-
-  const auto send_status = SendForkServerRequest(sock_fd, payload, deadline);
-  if (send_status.has_error()) {
-    RAY_LOG(WARNING).WithField(worker_id)
-        << "Failed to send fork request to " << fork_server_socket_path << ": "
-        << std::visit([](const auto &e) { return e.message(); }, send_status.error())
-        << "; falling back to execvpe.";
-    return record_failure_and_fallback(send_status.error());
-  }
-
-  auto recv_result = RecvForkServerResponse(sock_fd, deadline);
-  if (recv_result.has_error()) {
-    RAY_LOG(WARNING).WithField(worker_id)
-        << "Invalid or timed-out response from fork server at " << fork_server_socket_path
-        << ": " << recv_result.message() << "; falling back to execvpe.";
-    return record_failure_and_fallback(recv_result.error());
-  }
-
-  const pid_t forked_pid = recv_result.value().first;
-  const int lifetime_fd = recv_result.value().second;
-  unhealthy_fork_server_sockets_.erase(fork_server_socket_path);
-  // Forked workers inherit the fork server's cgroup directly; register the PID so
-  // subreaper cleanup doesn't kill them if the fork server exits.
-  KnownChildrenTracker::instance().AddKnownChild(
-      [forked_pid]() -> pid_t { return forked_pid; });
-
-  return std::unique_ptr<ProcessInterface>(
-      std::make_unique<Process>(forked_pid, lifetime_fd));
+  return result;
 #endif
 }
 
