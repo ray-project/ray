@@ -306,6 +306,9 @@ class DataIterator(abc.ABC):
         if prefetch_bytes_callback is not None:
             # Register the external consumer with the executor's resource manager.
             prefetch_bytes_callback(0)
+        if executor is not None:
+            # Batches drop each block once read, so Ray Core frees it mid-run.
+            executor.set_consumer_keeps_outputs(False)
 
         batch_iterator = self._create_batch_iterator(
             ref_bundles_iterator,

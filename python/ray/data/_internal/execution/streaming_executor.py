@@ -633,6 +633,12 @@ class StreamingExecutor(Executor, threading.Thread):
         else:
             return self._generate_stats()
 
+    def set_consumer_keeps_outputs(self, keeps: bool) -> None:
+        """Pass False if the caller drops each output once read, so its actor
+        stays charged until Ray Core frees it. Applies to later outputs."""
+        assert self._output_node is not None, "call after execute()"
+        self._output_node[1].consumer_keeps_outputs = keeps
+
     def set_external_consumer_bytes(self, num_bytes: int) -> None:
         """Set the bytes buffered by external consumers."""
         if self._resource_manager is not None:

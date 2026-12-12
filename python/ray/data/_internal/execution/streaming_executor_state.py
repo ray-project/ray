@@ -424,6 +424,8 @@ class OpState:
         self._num_waiting_consumers: int = 0
         self._output_lock = threading.Lock()
         self._index = index
+        # Only read on the output operator (see ``set_consumer_keeps_outputs``).
+        self.consumer_keeps_outputs: bool = True
 
     @property
     def num_waiting_consumers(self) -> int:
@@ -610,7 +612,8 @@ class OpState:
                         if self.op._resource_bank is not None:
                             for br in ref.block_refs:
                                 self.op._resource_bank.on_block_consumed(
-                                    input_ref=br, external_consumer=True
+                                    input_ref=br,
+                                    consumer_keeps_block=self.consumer_keeps_outputs,
                                 )
                     scheduler_wakeup.set()
                     return ref
