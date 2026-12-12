@@ -1,7 +1,17 @@
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from ray.data._internal.execution.interfaces.common import OperatorId, TaskIndex
 from ray.data._internal.logging import TRACE
@@ -170,7 +180,8 @@ class TaskNode:
 
     # Reconstruction plans whose input for this task is queued, while the
     # reconstruction task that consumes it is not submitted yet. That reconstruction
-    # task re-produces every output the plan needs from this task.
+    # task re-produces every output the plan needs from this task. A failed task
+    # that reuses some of its inputs is added when it fails.
     plans_with_queued_reconstruction_task: Set[ReconstructionPlanId] = field(
         default_factory=set
     )
@@ -618,6 +629,7 @@ class LineageTracker:
         self,
         lineage_task_id: LineageTaskId,
         reconstruction_plan_id: Optional[ReconstructionPlanId] = None,
+        reused_inputs: AbstractSet[ParentBlockOutput] = frozenset(),
     ) -> Tuple[List[LineageTaskId], ReconstructionPlanId]:
         """Mark a task as failed and begin reconstruction of it and its lineage.
 
@@ -626,6 +638,10 @@ class LineageTracker:
             reconstruction_plan_id: The reconstruction plan ID of the failed task if the task was a
                 re-execution attempt. If not provided, the task is assumed to be
                 the target of reconstruction from a fresh attempt.
+            reused_inputs: Inputs of the failed task that are still alive.
+                Their parents are not re-run, so the caller must hand these
+                blocks to the parent operator to withhold. If every input is
+                reused, nothing is traced.
 
         Returns:
             A tuple of the lineage task IDs of the seed tasks to resubmit for
@@ -633,7 +649,8 @@ class LineageTracker:
             ID associated with this reconstruction attempt. The caller must
             resubmit every returned seed task for the plan. The seed task list is
             empty when queued reconstruction tasks of the plan already
-            re-produce every output the failed task needs.
+            re-produce every output the failed task needs, or when every input
+            is reused.
 
         Raises:
             ValueError: If the task, or a child of a task along the failed path,
@@ -717,6 +734,16 @@ class LineageTracker:
                         reconstruction_plan_id_to_attach,
                     )
                     return
+                if child_node is task_node and all(
+                    ParentBlockOutput(node.lineage_task_id, output_index)
+                    in reused_inputs
+                    for output_index in node.child_task_block_dependencies[
+                        child_node.lineage_task_id
+                    ]
+                ):
+                    # The failed task keeps every input from this task, which
+                    # the caller withholds for it: nothing to re-run.
+                    return
             if logger.isEnabledFor(TRACE):
                 logger.log(
                     TRACE,
@@ -729,10 +756,21 @@ class LineageTracker:
                 # only once.
                 seed_task_ids.add(node.lineage_task_id)
             else:
+                if node is task_node and reused_inputs >= set(
+                    node.ordered_parent_block_dependencies
+                ):
+                    # The failed task keeps its whole input and re-runs on it.
+                    return
                 for parent_task_node in node.parent_tasks:
                     _trace_parent_for_reconstruction(parent_task_node, node)
 
         _trace_parent_for_reconstruction(task_node)
+        if reused_inputs:
+            # The task's re-run waits on the reused inputs, so a later trace
+            # through it in this plan must stop here, as at a queued re-run.
+            task_node.plans_with_queued_reconstruction_task.add(
+                reconstruction_plan_id_to_attach
+            )
         # The caller resubmits every returned seed task for the plan, so each one now
         # has a queued reconstruction task.
         for seed_task_id in seed_task_ids:
@@ -743,6 +781,36 @@ class LineageTracker:
             )
         # Sort to keep the order of the seed task IDs deterministic.
         return sorted(seed_task_ids), reconstruction_plan_id_to_attach
+
+    def plans_involving(
+        self, lineage_task_id: LineageTaskId
+    ) -> FrozenSet[ReconstructionPlanId]:
+        """Plans that will re-run this task."""
+        task_node = self._lineage_task_id_to_task_node.get(lineage_task_id)
+        if task_node is None:
+            return frozenset()
+        return frozenset(task_node.plan_to_child_block_lineages).union(
+            task_node.plans_with_queued_reconstruction_task
+        )
+
+    def task_input_dependencies(
+        self, lineage_task_id: LineageTaskId
+    ) -> List[ParentBlockOutput]:
+        """The blocks a task consumes, in the order its first attempt took them.
+
+        Args:
+            lineage_task_id: The ID of the data task.
+
+        Returns:
+            The parent outputs the task consumes, in its input order.
+
+        Raises:
+            ValueError: If the task is not registered.
+        """
+        task_node = self._lineage_task_id_to_task_node.get(lineage_task_id)
+        if task_node is None:
+            raise ValueError(f"Expected task {lineage_task_id} to be registered.")
+        return list(task_node.ordered_parent_block_dependencies)
 
     def register_seed_input(
         self, seed_task_id: LineageTaskId, seed_input: "RefBundle"

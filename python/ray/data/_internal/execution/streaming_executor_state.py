@@ -24,6 +24,7 @@ from typing import (
 
 import ray
 from ray.data._internal.actor_autoscaler.autoscaling_actor_pool import ActorPoolInfo
+from ray.data._internal.execution import execution_flags
 from ray.data._internal.execution.backpressure_policy import BackpressurePolicy
 from ray.data._internal.execution.block_ref_counter import BlockRefCounter
 from ray.data._internal.execution.bundle_queue import (
@@ -74,6 +75,9 @@ if TYPE_CHECKING:
     from ray.data._internal.execution.metadata_fetcher import MetadataFetcher
     from ray.data._internal.execution.operators.output_splitter import OutputSplitter
     from ray.data._internal.execution.resource_bank import ResourceBankBase
+    from ray.data._internal.experimental.execution.task_input_reuse import (
+        ReusableInputs,
+    )
     from ray.data.block import Schema
 
 logger = logging.getLogger(__name__)
@@ -761,6 +765,7 @@ def _reconstruct_lost_object(
     failed_plan_ids: FrozenSet[ReconstructionPlanId],
     lost_error: Exception,
     abort_failed_task: Optional[Callable[[], None]] = None,
+    reusable_inputs: Optional["ReusableInputs"] = None,
 ) -> None:
     """Plan and trigger a reconstruction for a task that hit a lost object.
 
@@ -768,6 +773,18 @@ def _reconstruct_lost_object(
     and resubmits them to the source operator. Only the branches on the
     path to the lost object are re-executed -- outputs the plan does not need are
     dropped as ``OBJECT_PRUNED`` rather than re-emitted.
+
+    Steps:
+
+    1. Trace the failed task's plan to the seeds to re-run. Parents of
+       ``reusable_inputs`` are not traced.
+    2. Look up each seed's retained input and operator.
+    3. Keep the reusable inputs charged, then abort the failed attempt, which
+       releases the rest of its inputs.
+    4. If every input is reusable, queue the task again on its own input and
+       stop. Otherwise withhold the reusable ones in the producer operator,
+       where they wait for the rebuilt ones.
+    5. Re-inject each seed's input, or add the plan to its queued re-run.
 
     Args:
         topology: The executor's operator topology, searched for the operator
@@ -780,6 +797,8 @@ def _reconstruct_lost_object(
             input is re-injected. Not called if reconstruction can't start.
             External consumer tasks run outside the executor and have no task to
             abort, so they leave it unset.
+        reusable_inputs: The failed task's inputs that its re-run reuses (see
+            ``task_input_reuse``), or ``None`` to rebuild every input.
 
     Raises:
         LineageReconstructionError: If reconstruction cannot start. It is the
@@ -795,18 +814,21 @@ def _reconstruct_lost_object(
     # re-executed only for the plans whose trace returned it.
     seed_to_plan_ids: Dict[LineageTaskId, Set[ReconstructionPlanId]] = defaultdict(set)
     reconstruction_plan_ids: Set[ReconstructionPlanId] = set()
+    reused_inputs = (
+        reusable_inputs.dependencies if reusable_inputs is not None else frozenset()
+    )
     try:
         if failed_plan_ids:
             for failed_plan_id in sorted(failed_plan_ids):
                 seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
-                    lineage_task_id, failed_plan_id
+                    lineage_task_id, failed_plan_id, reused_inputs=reused_inputs
                 )
                 for seed_id in seed_ids:
                     seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
                 reconstruction_plan_ids.add(reconstruction_plan_id)
         else:
             seed_ids, reconstruction_plan_id = lineage_tracker.register_task_failed(
-                lineage_task_id
+                lineage_task_id, reused_inputs=reused_inputs
             )
             for seed_id in seed_ids:
                 seed_to_plan_ids[seed_id].add(reconstruction_plan_id)
@@ -845,8 +867,48 @@ def _reconstruct_lost_object(
             ) from lost_error
         resubmissions.append((seed_id, seed_op, seed_input))
 
+    if reusable_inputs is not None:
+        if reusable_inputs.join_queued_rerun(reconstruction_plan_ids):
+            logger.debug(
+                "[lineage-reconstruction] Plan(s) %s joined the queued "
+                "reconstruction task of task %s.",
+                plans_str,
+                lineage_task_id,
+            )
+            reusable_inputs = None
+        else:
+            # The abort releases the failed attempt's inputs, so the kept ones
+            # are committed first.
+            reusable_inputs.commit()
     if abort_failed_task is not None:
         abort_failed_task()
+
+    if reusable_inputs is not None:
+        consumer_op = reusable_inputs.consumer_op
+        if reusable_inputs.all_reusable:
+            # Nothing to rebuild: queue the task again on its own input.
+            _clear_downstream_completion_state(topology, consumer_op)
+            topology[consumer_op.input_dependencies[0]].add_output(
+                reusable_inputs.stamp_task_input(reconstruction_plan_ids)
+            )
+            logger.info(
+                "[lineage-reconstruction] Re-queued task %s on operator %r on its "
+                "own input, all still alive, for plan(s) %s.",
+                lineage_task_id,
+                consumer_op.name,
+                plans_str,
+            )
+            return
+        # The kept inputs wait in the producer for the rebuilt ones. A task that
+        # serves several plans reuses nothing, so there is one plan here.
+        (reconstruction_plan_id,) = reconstruction_plan_ids
+        reusable_inputs.withhold_until_rebuilt(reconstruction_plan_id)
+        logger.debug(
+            "[lineage-reconstruction] Task %s keeps %d input block(s) for its "
+            "re-run.",
+            lineage_task_id,
+            len(reusable_inputs.kept),
+        )
 
     for seed_id, seed_op, seed_input in resubmissions:
         # Clear the completion state of the seed op and everything downstream so a
@@ -982,6 +1044,18 @@ def recover_or_count_lost_output(
         state.op.name,
     )
     lineage_tracker.num_object_reconstruction_attempts += 1
+    reusable_inputs = None
+    if (
+        execution_flags.FT_TRACK_SURVIVING_INPUTS
+        and execution_flags.actor_only_backend_enabled()
+    ):
+        from ray.data._internal.experimental.execution.task_input_reuse import (
+            get_reusable_task_inputs,
+        )
+
+        reusable_inputs = get_reusable_task_inputs(
+            op=state.op, task=task, lineage_tracker=lineage_tracker, error=error
+        )
     try:
         _reconstruct_lost_object(
             topology,
@@ -989,6 +1063,7 @@ def recover_or_count_lost_output(
             task.lineage_task_id,
             task.reconstruction_plan_ids,
             error,
+            reusable_inputs=reusable_inputs,
             # Abort the task so the operator releases every resource it reserved. It's
             # not counted as failed since its lost output is being reconstructed.
             abort_failed_task=lambda: task.mark_aborted(

@@ -377,6 +377,49 @@ def test_local_input_transfers_primary_copy_without_double_count_after_drain():
     _assert_empty(bank.live_object_store())
 
 
+def test_adopted_block_is_charged_to_the_adopting_actor_until_consumed():
+    """A failed task's surviving local input, which the bank stopped charging
+    when the task took it, is charged to a live producer actor on its node
+    while it waits for the task's re-run."""
+    bank = ResourceBank()
+    producer_op = _make_op()
+    bank.maybe_register_actor(op=producer_op, actor_id=ACTOR, node_id=NODE)
+    ref = cast(ObjectRef[Block], _FakeRef("survivor"))
+
+    assert bank.can_charge_actor(actor_id=ACTOR)
+    assert not bank.can_charge_actor(actor_id="unknown")
+    with pytest.raises(AssertionError):
+        bank.adopt_orphan_block(
+            op=producer_op, ref=ref, bm=_bm(node=NODE_B), actor_id=ACTOR
+        )
+
+    bank.adopt_orphan_block(op=producer_op, ref=ref, bm=_bm(node=NODE), actor_id=ACTOR)
+    bank.on_output_withheld(ref=ref)
+
+    assert bank.producer_actor_id(ref=ref) == ACTOR
+    usage = bank.live_object_store(actor_id=ACTOR)
+    assert (usage.num_pulled_output_blocks, usage.num_pulled_output_bytes) == (1, 100)
+    assert _total_blocks_bytes(bank.live_object_store(node_id=NODE)) == (1, 100)
+    # It was counted when it was made: no new production sample.
+    for cumulative in (
+        bank.cumulative_object_store(op=producer_op),
+        bank.cumulative_object_store(node_id=NODE),
+        bank.cumulative_object_store(),
+    ):
+        assert cumulative.output_bytes.num_samples == 0
+        assert cumulative.output_rows.num_samples == 0
+
+    # The re-run takes it: released, then consumed like any output.
+    bank.on_output_released(ref=ref)
+    _consume(bank, cast(_FakeRef, ref))
+    _assert_empty(bank.live_object_store(actor_id=ACTOR))
+    _assert_empty(bank.live_object_store(op=producer_op))
+    _assert_empty(bank.live_object_store(node_id=NODE))
+
+    bank.deregister_actor(actor_id=ACTOR)
+    assert not bank.can_charge_actor(actor_id=ACTOR)
+
+
 def test_prebuffered_pulled_and_actorless_usage_are_correct_by_scope():
     bank = ResourceBank()
     # One actor stays busy (a single in-flight task), so its pool reports one
