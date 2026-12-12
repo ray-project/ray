@@ -5,6 +5,7 @@ import tempfile
 from contextlib import contextmanager
 from typing import Any, Callable, Iterable, List, Optional
 
+import numpy as np
 import pandas as pd
 
 import ray
@@ -65,6 +66,28 @@ def gen_bin_files(n):
                 to_write = str(i) * 500
                 fp.write(to_write.encode())
         yield (temp_dir, paths)
+
+
+def write_video(
+    path: str,
+    frames: np.ndarray,
+    *,
+    fps: int = 30,
+    codec: str = "libx264",
+    pix_fmt: str = "yuv420p",
+    options: Optional[dict] = None,
+) -> None:
+    """Encode ``frames``, an ``(N, H, W, 3)`` uint8 RGB array, with PyAV."""
+    import av
+
+    with av.open(path, mode="w") as container:
+        stream = container.add_stream(codec, rate=fps, options=options or {})
+        stream.codec_context.height, stream.codec_context.width = frames.shape[1:3]
+        stream.codec_context.pix_fmt = pix_fmt
+        for image in frames:
+            frame = av.VideoFrame.from_ndarray(image, format="rgb24")
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
 
 
 def column_udf(col, udf):
