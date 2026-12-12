@@ -827,6 +827,7 @@ async def start_asgi_http_server(
             port=http_options.port,
             root_path=http_options.root_path,
             timeout_keep_alive=http_options.keep_alive_timeout_s,
+            ws_max_size=http_options.ws_max_size,
             loop=event_loop,
             lifespan="off",
             access_log=False,

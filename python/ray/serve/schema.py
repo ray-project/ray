@@ -34,6 +34,7 @@ from ray.serve._private.constants import (
     DEFAULT_ROLLING_UPDATE_PERCENTAGE,
     DEFAULT_TRACING_EXPORTER_IMPORT_PATH,
     DEFAULT_UVICORN_KEEP_ALIVE_TIMEOUT_S,
+    DEFAULT_UVICORN_WS_MAX_SIZE,
     RAY_SERVE_LOG_ENCODING,
     RAY_SERVE_TRACING_EXPORTER_IMPORT_PATH,
     RAY_SERVE_TRACING_SAMPLING_RATIO,
@@ -1106,6 +1107,11 @@ class HTTPOptionsSchema(BaseModel):
         description="The HTTP proxy will keep idle connections alive for this duration "
         "before closing them when no requests are ongoing. Defaults to "
         f"{DEFAULT_UVICORN_KEEP_ALIVE_TIMEOUT_S} seconds.",
+    )
+    ws_max_size: PositiveInt = Field(
+        default=DEFAULT_UVICORN_WS_MAX_SIZE,
+        description="Maximum size in bytes of an incoming WebSocket message that Uvicorn "
+        "accepts. Defaults to 16 MiB.",
     )
     ssl_keyfile: Optional[str] = Field(
         default=None,
