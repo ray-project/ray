@@ -224,7 +224,7 @@ class CsvFileReader(LineChunkableFileReader):
         try:
             yield from super()._iter_unit_tables(fragment_to_read, scanner_kwargs)
         except pa.ArrowInvalid as e:
-            if unit.id == unit.source:
+            if self._is_whole_file_unit(unit):
                 raise invalid_csv_error(unit.source, e) from e
             raise invalid_csv_chunk_error(unit.source, e) from e
 
