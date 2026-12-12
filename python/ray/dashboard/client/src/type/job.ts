@@ -58,6 +58,20 @@ export type JobDetail = {
 
 export type JobListRsp = UnifiedJob[];
 
+export type JobListParams = {
+  limit: number;
+  offset: number;
+  job_id?: string;
+  submission_id?: string;
+  name?: string;
+  status?: string;
+};
+
+export type JobListPageRsp = {
+  jobs: UnifiedJob[];
+  total: number;
+};
+
 export enum JobStatus {
   PENDING = "PENDING",
   RUNNING = "RUNNING",
