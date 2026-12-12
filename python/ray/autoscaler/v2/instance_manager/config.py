@@ -3,10 +3,10 @@ import logging
 import os
 import sys
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -131,12 +131,29 @@ class InstanceReconcileConfig:
     )
 
 
+def _normalize_non_empty_str_tuple(raw: Any, field_name: str) -> Tuple[str, ...]:
+    """Validate a list/tuple of non-empty strings and deduplicate preserving order."""
+    if not isinstance(raw, (tuple, list)) or not all(
+        isinstance(item, str) and item.strip() for item in raw
+    ):
+        raise ValueError(
+            f"{field_name} must be a list or tuple of non-empty strings, got {raw!r}"
+        )
+    return tuple(dict.fromkeys(raw))
+
+
 @dataclass(frozen=True)
 class WorkerReplicaConfig:
-    """Metadata for node types provisioned and terminated as multi-worker replicas."""
+    """Metadata for worker node types with replica sizing or locality domains."""
 
     # Number of Ray worker nodes launched and terminated atomically per replica.
     workers_per_replica: int = 1
+    # Runtime label shared by all workers in one replica or locality domain.
+    domain_label_key: Optional[str] = None
+    # Runtime label holding worker index "0"..str(workers_per_replica - 1), if set.
+    worker_index_label_key: Optional[str] = None
+    # Keys in NodeTypeConfig.resources advertised only on worker 0.
+    head_resources: Tuple[str, ...] = ()
 
     def __post_init__(self):
         if (
@@ -147,6 +164,26 @@ class WorkerReplicaConfig:
             raise ValueError(
                 f"workers_per_replica must be an int >= 1, got {self.workers_per_replica!r}"
             )
+        for field_name in ("domain_label_key", "worker_index_label_key"):
+            val = getattr(self, field_name)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ValueError(
+                    f"{field_name} must be None or a non-empty string, got {val!r}"
+                )
+        if (
+            self.domain_label_key is not None
+            and self.domain_label_key == self.worker_index_label_key
+        ):
+            raise ValueError(
+                "domain_label_key and worker_index_label_key must be distinct, "
+                f"got {self.domain_label_key!r}"
+            )
+        # Deduplicate preserving order; a tuple keeps the frozen config hashable.
+        object.__setattr__(
+            self,
+            "head_resources",
+            _normalize_non_empty_str_tuple(self.head_resources, "head_resources"),
+        )
 
 
 @dataclass
@@ -170,16 +207,24 @@ class NodeTypeConfig:
     resources: Dict[str, float] = field(default_factory=dict)
     # The labels on the node.
     labels: Dict[str, str] = field(default_factory=dict)
+    # Label keys whose values are injected at runtime by the host or accelerator
+    # environment rather than configured statically in `labels`.
+    runtime_label_keys: Tuple[str, ...] = ()
     # The node config's launch config hash. It's calculated from the auth
     # config, and the node's config in the `AutoscalingConfig` for the node
     # type when launching the node. It's used to detect config changes.
     launch_config_hash: str = ""
     # Optional multi-worker replica metadata for atomic replica scaling.
     replica_config: Optional[WorkerReplicaConfig] = None
+    # Whether this node type represents the cluster's head node group.
+    is_head_node_type: bool = False
 
     def __post_init__(self):
         assert self.min_worker_nodes <= self.max_worker_nodes
         assert self.min_worker_nodes >= 0
+        self.runtime_label_keys = _normalize_non_empty_str_tuple(
+            self.runtime_label_keys, "runtime_label_keys"
+        )
         if self.workers_per_replica > 1:
             size = self.workers_per_replica
             if self.min_worker_nodes % size != 0 or self.max_worker_nodes % size != 0:
@@ -195,6 +240,14 @@ class NodeTypeConfig:
             self.replica_config.workers_per_replica
             if self.replica_config is not None
             else 1
+        )
+
+    @property
+    def domain_label_key(self) -> Optional[str]:
+        return (
+            self.replica_config.domain_label_key
+            if self.replica_config is not None
+            else None
         )
 
 
@@ -406,15 +459,15 @@ class AutoscalingConfig:
                         f"replica_config for node type {node_type!r} must be a dict, "
                         f"got {raw_replica!r}"
                     )
-                unknown_keys = set(raw_replica) - {"workers_per_replica"}
+                unknown_keys = set(raw_replica) - {
+                    f.name for f in fields(WorkerReplicaConfig)
+                }
                 if unknown_keys:
                     raise ValueError(
                         f"Unknown replica_config fields for node type {node_type!r}: "
                         f"{sorted(unknown_keys)}"
                     )
-                replica_config = WorkerReplicaConfig(
-                    workers_per_replica=raw_replica.get("workers_per_replica", 1),
-                )
+                replica_config = WorkerReplicaConfig(**raw_replica)
             if replica_config is not None and replica_config.workers_per_replica > 1:
                 if head_node_type == node_type:
                     raise ValueError(
@@ -435,8 +488,10 @@ class AutoscalingConfig:
                 priority=node_config.get("priority", 0),
                 resources=node_config.get("resources", {}),
                 labels=node_config.get("labels", {}),
+                runtime_label_keys=node_config.get("runtime_label_keys", ()),
                 launch_config_hash=launch_config_hash,
                 replica_config=replica_config,
+                is_head_node_type=(node_type == head_node_type),
             )
         return node_type_configs
 

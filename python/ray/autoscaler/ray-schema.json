@@ -393,6 +393,40 @@
 							   }
 						   }
                        },
+                       "runtime_label_keys": {
+                           "type": "array",
+                           "description": "Node label keys whose values are injected at runtime by the host or accelerator environment rather than configured statically in `labels`.",
+                           "items": {
+                               "type": "string",
+                               "pattern": "\\S"
+                           }
+                       },
+                       "replica_config": {
+                           "type": "object",
+                           "description": "Worker replica sizing, locality domain, and runtime label/resource metadata.",
+                           "properties": {
+                               "workers_per_replica": {
+                                   "type": "integer",
+                                   "minimum": 1
+                               },
+                               "domain_label_key": {
+                                   "type": ["string", "null"],
+                                   "pattern": "\\S"
+                               },
+                               "worker_index_label_key": {
+                                   "type": ["string", "null"],
+                                   "pattern": "\\S"
+                               },
+                               "head_resources": {
+                                   "type": "array",
+                                   "items": {
+                                       "type": "string",
+                                       "pattern": "\\S"
+                                   }
+                               }
+                           },
+                           "additionalProperties": false
+                       },
                        "initialization_commands": {
                            "$ref": "#/definitions/commands",
                            "description": "List of commands that will be run before `setup_commands`. If docker is enabled, these commands will run outside the container and before docker is setup."

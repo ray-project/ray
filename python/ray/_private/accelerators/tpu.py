@@ -896,6 +896,15 @@ def _get_str_from_mapping(mapping: Any, key: str, strip: bool = False) -> str:
     return val.strip() if strip else val
 
 
+def _is_positive_finite(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and val > 0
+    )
+
+
 def _resolve_gke_tpu_node_group(
     resources: Dict[str, Any],
     node_selector: Dict[str, str],
@@ -909,12 +918,7 @@ def _resolve_gke_tpu_node_group(
     (`cloud.google.com/gke-tpu-slice-topology` on pod annotations).
     """
     tpu_val = resources.get("TPU", 0) if isinstance(resources, dict) else 0
-    if not (
-        isinstance(tpu_val, (int, float))
-        and not isinstance(tpu_val, bool)
-        and math.isfinite(tpu_val)
-        and tpu_val > 0
-    ):
+    if not _is_positive_finite(tpu_val):
         return None
 
     accelerator = _get_str_from_mapping(node_selector, GKE_TPU_ACCELERATOR_LABEL)
@@ -1489,3 +1493,28 @@ class TPUAcceleratorManager(AcceleratorManager):
             return None
         _, _, pod_type = resolved
         return {f"TPU-{pod_type}-head": 1}
+
+    @staticmethod
+    def get_node_group_replica_metadata(
+        resources: Dict[str, Any],
+        node_selector: Dict[str, str],
+        annotations: Optional[Dict[str, str]] = None,
+        group_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return runtime replica metadata for GKE TPU node groups."""
+        resolved = _resolve_gke_tpu_node_group(
+            resources, node_selector, annotations, group_name=group_name
+        )
+        if not resolved:
+            return None
+        _, _, pod_type = resolved
+        head_resource = f"TPU-{pod_type}-head"
+        # Omitted head_resource defaults to 1 because get_node_group_additional_resources
+        # injects it; explicit <= 0 or non-finite values disable head-resource tracking.
+        head_val = resources.get(head_resource, 1)
+        head_resources = [head_resource] if _is_positive_finite(head_val) else []
+        return {
+            "domain_label_key": ray._raylet.RAY_NODE_TPU_SLICE_NAME_KEY,
+            "worker_index_label_key": ray._raylet.RAY_NODE_TPU_WORKER_ID_KEY,
+            "head_resources": head_resources,
+        }

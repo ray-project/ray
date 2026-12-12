@@ -19,12 +19,14 @@ from ray._private.accelerators.tpu import (
 from ray.autoscaler._private.kuberay.autoscaling_config import (
     AutoscalingConfigProducer,
     _derive_autoscaling_config_from_ray_cr,
+    _generate_available_node_types_from_ray_cr_spec,
     _get_custom_resources,
     _get_labels_from_group_spec,
     _get_num_tpus,
     _get_pod_scheduling_metadata,
     _get_ray_resources_from_group_spec,
     _get_required_node_labels,
+    _parse_worker_group_label_refs,
     _round_up_k8s_quantity,
 )
 from ray.util.debug import reset_log_once
@@ -139,6 +141,12 @@ def _get_basic_autoscaling_config() -> dict:
                     "Custom3": 1,
                     "TPU": 4,
                     "TPU-v4-16-head": 1,
+                },
+                "replica_config": {
+                    "workers_per_replica": 2,
+                    "domain_label_key": "ray.io/tpu-slice-name",
+                    "worker_index_label_key": "ray.io/tpu-worker-id",
+                    "head_resources": ["TPU-v4-16-head"],
                 },
             },
         },
@@ -442,6 +450,9 @@ def _get_autoscaling_config_with_v7x() -> dict[str, Any]:
     config = _get_basic_autoscaling_config()
     config["available_node_types"]["tpu-group"]["resources"]["TPU-v7x-16-head"] = 1
     config["available_node_types"]["tpu-group"]["resources"].pop("TPU-v4-16-head", None)
+    config["available_node_types"]["tpu-group"]["replica_config"]["head_resources"] = [
+        "TPU-v7x-16-head"
+    ]
     config["available_node_types"]["tpu-group"]["labels"].update(
         {
             "ray.io/accelerator-type": "TPU-V7X",
@@ -472,6 +483,9 @@ def _get_autoscaling_config_with_v5litepod() -> dict[str, Any]:
     config = _get_basic_autoscaling_config()
     config["available_node_types"]["tpu-group"]["resources"]["TPU-v5litepod-8-head"] = 1
     config["available_node_types"]["tpu-group"]["resources"].pop("TPU-v4-16-head", None)
+    config["available_node_types"]["tpu-group"]["replica_config"]["head_resources"] = [
+        "TPU-v5litepod-8-head"
+    ]
     config["available_node_types"]["tpu-group"]["labels"].update(
         {
             "ray.io/accelerator-type": "TPU-V5LITEPOD",
@@ -1050,6 +1064,8 @@ def test_dynamic_slicing_tpu_labels_and_resources():
     autoscaling_cfg = AutoscalingConfig(configs=derived)
     nt_cfgs = autoscaling_cfg.get_node_type_configs()
 
+    from ray.autoscaler.v2.instance_manager.config import WorkerReplicaConfig
+
     for name in ("tpu-zero-resource", "cpu-zero-tpu"):
         assert not any(
             k.startswith("TPU-") and k.endswith("-head")
@@ -1058,6 +1074,8 @@ def test_dynamic_slicing_tpu_labels_and_resources():
         assert "ray.io/accelerator-type" not in nt_cfgs[name].labels
         assert "ray.io/tpu-topology" not in nt_cfgs[name].labels
         assert "ray.io/tpu-pod-type" not in nt_cfgs[name].labels
+        assert nt_cfgs[name].replica_config is None
+        assert nt_cfgs[name].runtime_label_keys == ()
     assert nt_cfgs["gpu-group"].max_worker_nodes == 8
     for name in ("tpu-group", "tpu-ds-override"):
         assert nt_cfgs[name].max_worker_nodes == 6
@@ -1067,8 +1085,24 @@ def test_dynamic_slicing_tpu_labels_and_resources():
             "ray.io/tpu-pod-type": "v7x-16",
         }
         assert nt_cfgs[name].resources["TPU-v7x-16-head"] == 1
+        assert nt_cfgs[name].replica_config == WorkerReplicaConfig(
+            workers_per_replica=2,
+            domain_label_key="ray.io/tpu-slice-name",
+            worker_index_label_key="ray.io/tpu-worker-id",
+            head_resources=("TPU-v7x-16-head",),
+        )
+        assert nt_cfgs[name].runtime_label_keys == ()
     assert nt_cfgs["tpu-single"].max_worker_nodes == 3
+    assert nt_cfgs["tpu-single"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=1,
+        domain_label_key="ray.io/tpu-slice-name",
+        worker_index_label_key="ray.io/tpu-worker-id",
+        head_resources=("TPU-v7x-8-head",),
+    )
+    assert nt_cfgs["tpu-single"].runtime_label_keys == ()
     assert nt_cfgs["tpu-zero-hosts"].max_worker_nodes == 0
+    assert nt_cfgs["tpu-zero-hosts"].replica_config is None
+    assert nt_cfgs["tpu-zero-hosts"].runtime_label_keys == ()
     for name in ("tpu-single", "tpu-zero-hosts"):
         assert nt_cfgs[name].labels == {
             "ray.io/accelerator-type": "TPU-V7X",
@@ -1688,7 +1722,10 @@ def test_get_pod_scheduling_metadata_malformed_inputs():
 def test_node_affinity_tpu_labels_and_resources():
     """Verify required nodeAffinity derives TPU labels and head resources,
     ignores Pod template labels, and preserves explicit overrides."""
-    from ray.autoscaler.v2.instance_manager.config import AutoscalingConfig
+    from ray.autoscaler.v2.instance_manager.config import (
+        AutoscalingConfig,
+        WorkerReplicaConfig,
+    )
 
     cr = get_basic_ray_cr()
     cr["metadata"]["namespace"] = "default"
@@ -1793,6 +1830,17 @@ def test_node_affinity_tpu_labels_and_resources():
             k.startswith("TPU-") and k.endswith("-head")
             for k in nt_cfgs[name].resources
         )
+    assert nt_cfgs["tpu-affinity"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=2,
+        domain_label_key="ray.io/tpu-slice-name",
+        worker_index_label_key="ray.io/tpu-worker-id",
+        head_resources=("TPU-v6e-16-head",),
+    )
+    assert nt_cfgs["tpu-affinity"].runtime_label_keys == ()
+    assert nt_cfgs["tpu-pod-labels-only"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=2,
+    )
+    assert nt_cfgs["tpu-pod-labels-only"].runtime_label_keys == ()
 
 
 @pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
@@ -1830,6 +1878,295 @@ def test_oversized_tpu_slice_topology_annotation_handled_safely(bad_slice_topolo
     assert not any(
         k.startswith("TPU-") and k.endswith("-head") for k in tpu_nt["resources"]
     )
+
+
+def _make_label_ref(node_label_key: str, name: Optional[str] = None) -> Dict[str, Any]:
+    ref: Dict[str, Any] = {
+        "valueFrom": {"nodeRef": {"fieldPath": f"metadata.labels['{node_label_key}']"}}
+    }
+    if name is not None:
+        ref["name"] = name
+    return ref
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
+def test_worker_group_label_refs_parsing_and_runtime_label_keys():
+    from ray.autoscaler.v2.instance_manager.config import (
+        AutoscalingConfig,
+        WorkerReplicaConfig,
+    )
+
+    cr = get_basic_ray_cr()
+    cr["metadata"]["namespace"] = "default"
+
+    # labelRefs on headGroupSpec must be ignored.
+    cr["spec"]["headGroupSpec"]["labelRefs"] = [
+        _make_label_ref("topology.kubernetes.io/zone")
+    ]
+
+    # Single-host non-TPU group with labelRefs (including malformed, duplicate,
+    # and static-overlapping entries): emits runtime_label_keys, omits replica_config.
+    small = cr["spec"]["workerGroupSpecs"][0]
+    small["numOfHosts"] = 1
+    small["labels"] = {"static-key": "val"}
+    small["labelRefs"] = [
+        None,
+        "not-a-dict",
+        {},
+        {"valueFrom": None},
+        {"valueFrom": {"nodeRef": None}},
+        {"valueFrom": {"nodeRef": {"fieldPath": 123}}},
+        {"valueFrom": {"nodeRef": {"fieldPath": 'metadata.labels["double-quoted"]'}}},
+        {"valueFrom": {"nodeRef": {"fieldPath": "metadata.annotations['ann']"}}},
+        {"valueFrom": {"nodeRef": {"fieldPath": "metadata.labels['trailing-nl']\n"}}},
+        {"valueFrom": {"nodeRef": {"fieldPath": "metadata.labels['']"}}},
+        {"valueFrom": {"nodeRef": {"fieldPath": "metadata.labels['   ']"}}},
+        {"valueFrom": {"nodeRef": {"fieldPath": "metadata.labels[' padded ']"}}},
+        {"valueFrom": {"nodeRef": {"fieldPath": "spec.providerID"}}},
+        _make_label_ref("nvidia.com/gpu.clique", name="   "),
+        _make_label_ref("nvidia.com/gpu.clique", name=" padded "),
+        {"name": 999, "valueFrom": {"nodeRef": {"fieldPath": "metadata.labels['k']"}}},
+        _make_label_ref("topology.kubernetes.io/zone"),
+        _make_label_ref("nvidia.com/gpu.clique", name=""),
+        _make_label_ref("cloud.google.com/gce-topology-block", name="block-alias"),
+        _make_label_ref("topology.kubernetes.io/zone"),  # duplicate delivered key
+        _make_label_ref("ignored.node/key", name="static-key"),  # overlaps static label
+    ]
+
+    # Multi-host GPU group with two labelRefs aliasing the same node label:
+    # both appear in runtime_label_keys; replica_config carries only workers_per_replica.
+    gpu = cr["spec"]["workerGroupSpecs"][1]
+    gpu["numOfHosts"] = 4
+    gpu["maxReplicas"] = 2
+    gpu["labelRefs"] = [
+        _make_label_ref("nvidia.com/gpu.clique", name="clique-a"),
+        _make_label_ref("nvidia.com/gpu.clique", name="clique-b"),
+    ]
+
+    # TPU group with labelRefs: accelerator hook provides TPU domain_label_key
+    # and merges labelRefs + TPU runtime keys in order.
+    tpu_group = cr["spec"]["workerGroupSpecs"][2]
+    tpu_group["labelRefs"] = [
+        _make_label_ref("cloud.google.com/gce-topology-block"),
+        _make_label_ref("cloud.google.com/gke-tpu-slice-coordinates"),
+    ]
+
+    # Explicit numOfHosts: None defaults to 1; an empty static label value does
+    # not suppress runtime_label_keys.
+    none_hosts = copy.deepcopy(cr["spec"]["workerGroupSpecs"][1])
+    none_hosts["groupName"] = "none-hosts-group"
+    none_hosts["numOfHosts"] = None
+    none_hosts["maxReplicas"] = 3
+    none_hosts["rayStartParams"]["labels"] = "topology.kubernetes.io/zone="
+    none_hosts["labelRefs"] = [_make_label_ref("topology.kubernetes.io/zone")]
+    cr["spec"]["workerGroupSpecs"].append(none_hosts)
+
+    derived = _derive_autoscaling_config_from_ray_cr(cr)
+    assert "replica_config" not in derived["available_node_types"]["headgroup"]
+    assert "runtime_label_keys" not in derived["available_node_types"]["headgroup"]
+    assert "replica_config" not in derived["available_node_types"]["small-group"]
+    assert derived["available_node_types"]["small-group"]["runtime_label_keys"] == [
+        "topology.kubernetes.io/zone",
+        "nvidia.com/gpu.clique",
+        "block-alias",
+    ]
+    assert "replica_config" not in derived["available_node_types"]["none-hosts-group"]
+    assert derived["available_node_types"]["none-hosts-group"]["max_workers"] == 3
+    assert derived["available_node_types"]["none-hosts-group"][
+        "runtime_label_keys"
+    ] == ["topology.kubernetes.io/zone"]
+
+    nt_cfgs = AutoscalingConfig(configs=derived).get_node_type_configs()
+    assert nt_cfgs["headgroup"].replica_config is None
+    assert nt_cfgs["headgroup"].runtime_label_keys == ()
+    assert nt_cfgs["small-group"].replica_config is None
+    assert nt_cfgs["small-group"].runtime_label_keys == (
+        "topology.kubernetes.io/zone",
+        "nvidia.com/gpu.clique",
+        "block-alias",
+    )
+    assert nt_cfgs["gpu-group"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=4,
+    )
+    assert nt_cfgs["gpu-group"].runtime_label_keys == ("clique-a", "clique-b")
+    assert nt_cfgs["tpu-group"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=2,
+        domain_label_key="ray.io/tpu-slice-name",
+        worker_index_label_key="ray.io/tpu-worker-id",
+        head_resources=("TPU-v4-16-head",),
+    )
+    assert nt_cfgs["tpu-group"].runtime_label_keys == (
+        "cloud.google.com/gce-topology-block",
+        "cloud.google.com/gke-tpu-slice-coordinates",
+    )
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
+def test_direct_spec_helper_without_metadata_backwards_compat():
+    cr = get_basic_ray_cr()
+    node_types = _generate_available_node_types_from_ray_cr_spec(cr["spec"])
+    assert node_types["tpu-group"]["replica_config"] == {
+        "workers_per_replica": 2,
+        "domain_label_key": "ray.io/tpu-slice-name",
+        "worker_index_label_key": "ray.io/tpu-worker-id",
+        "head_resources": ["TPU-v4-16-head"],
+    }
+    assert "runtime_label_keys" not in node_types["tpu-group"]
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
+def test_worker_group_label_refs_malformed_and_whitespace_validation():
+    from ray.autoscaler.v2.instance_manager.config import (
+        AutoscalingConfig,
+        WorkerReplicaConfig,
+    )
+
+    # Unit checks: whitespace and empty label keys or aliases are skipped.
+    invalid_keys = [
+        "",
+        "   ",
+        "a b",
+        "a\nb",
+        "foo\nbar",
+        "a\tb",
+        " leading",
+        "trailing ",
+        "foo\n",
+    ]
+    invalid_refs = [_make_label_ref(key) for key in invalid_keys] + [
+        _make_label_ref("topology.kubernetes.io/zone", name=key)
+        for key in invalid_keys
+        if key != ""
+    ]
+    assert _parse_worker_group_label_refs({"labelRefs": invalid_refs}) == []
+
+    # Non-dict entries and non-string aliases are ignored cleanly without raising.
+    malformed_refs = [
+        None,
+        "not-a-dict",
+        {"valueFrom": None},
+        {"valueFrom": {"nodeRef": "bad"}},
+        {"valueFrom": {"nodeRef": {"fieldPath": 123}}},
+        {"valueFrom": {"nodeRef": {"fieldPath": "metadata.name"}}},
+        _make_label_ref("topology.kubernetes.io/zone", name=123),
+    ]
+    assert _parse_worker_group_label_refs({"labelRefs": malformed_refs}) == []
+
+    # Valid boundary keys pass through intact.
+    valid_boundary_keys = [
+        "a",
+        "0",
+        "a-b_c.d",
+        "example.com/My_Name-1.0",
+        "a" * 63,
+        "a" * 253 + "/" + "b" * 63,
+        "ray.io/tpu-slice-name",
+        "cloud.google.com/gke-tpu-partition-2x2x2-id",
+        "topology.kubernetes.io/zone",
+    ]
+    delivered = _parse_worker_group_label_refs(
+        {"labelRefs": [_make_label_ref(key) for key in valid_boundary_keys]}
+    )
+    assert delivered == valid_boundary_keys
+
+    # Duplicate delivered key across distinct node labels preserves first-seen entry only.
+    dup_delivered = _parse_worker_group_label_refs(
+        {
+            "labelRefs": [
+                _make_label_ref("node.a/key", name="dup"),
+                _make_label_ref("node.b/key", name="dup"),
+            ]
+        }
+    )
+    assert dup_delivered == ["dup"]
+
+    # E2E regression: invalid labelRefs never leak into runtime_label_keys or replica_config.
+    cr = get_basic_ray_cr()
+    cr["metadata"]["namespace"] = "default"
+    gpu = copy.deepcopy(cr["spec"]["workerGroupSpecs"][1])
+    gpu["numOfHosts"] = 2
+    gpu["maxReplicas"] = 2
+    gpu["labelRefs"] = [
+        _make_label_ref("a b"),
+        _make_label_ref("a\nb"),
+        _make_label_ref("topology.kubernetes.io/zone", name="foo\nbar"),
+        _make_label_ref(" padded "),
+        {"valueFrom": {"nodeRef": {"fieldPath": "metadata.name"}}},
+        _make_label_ref("topology.kubernetes.io/zone", name=123),
+    ]
+
+    # Duplicate delivered key E2E: deduplicates to a single "dup" runtime key.
+    dup_gpu = copy.deepcopy(cr["spec"]["workerGroupSpecs"][1])
+    dup_gpu["groupName"] = "dup-gpu-group"
+    dup_gpu["numOfHosts"] = 4
+    dup_gpu["maxReplicas"] = 2
+    dup_gpu["labelRefs"] = [
+        _make_label_ref("node.a/key", name="dup"),
+        _make_label_ref("node.b/key", name="dup"),
+    ]
+
+    cr["spec"]["workerGroupSpecs"] = [gpu, dup_gpu]
+    derived = _derive_autoscaling_config_from_ray_cr(cr)
+    nt_cfgs = AutoscalingConfig(configs=derived).get_node_type_configs()
+    assert nt_cfgs["gpu-group"].runtime_label_keys == ()
+    assert nt_cfgs["gpu-group"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=2
+    )
+    assert nt_cfgs["dup-gpu-group"].runtime_label_keys == ("dup",)
+    assert nt_cfgs["dup-gpu-group"].replica_config == WorkerReplicaConfig(
+        workers_per_replica=4
+    )
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
+def test_negative_num_of_hosts_and_explicit_zero_tpu_head_override():
+    from ray.autoscaler.v2.instance_manager.config import (
+        AutoscalingConfig,
+        WorkerReplicaConfig,
+    )
+
+    cr = get_basic_ray_cr()
+    cr["metadata"]["namespace"] = "default"
+
+    # Negative numOfHosts clamps workers to 0 and skips replica_config while keeping labelRefs.
+    neg_hosts = copy.deepcopy(cr["spec"]["workerGroupSpecs"][2])
+    neg_hosts["groupName"] = "neg-hosts-tpu"
+    neg_hosts["numOfHosts"] = -1
+    neg_hosts["minReplicas"] = 1
+    neg_hosts["maxReplicas"] = 4
+    neg_hosts["labelRefs"] = [_make_label_ref("topology.kubernetes.io/zone")]
+
+    # Explicit "TPU-v4-16-head": "0" suppresses head_resources while keeping TPU slice metadata.
+    tpu_group = cr["spec"]["workerGroupSpecs"][2]
+    tpu_group["resources"] = {"TPU": "4", "TPU-v4-16-head": "0"}
+    none_hosts = copy.deepcopy(cr["spec"]["workerGroupSpecs"][1])
+    none_hosts.update(groupName="none-hosts-group", numOfHosts=None, maxReplicas=3)
+
+    cr["spec"]["workerGroupSpecs"].extend([neg_hosts, none_hosts])
+    derived = _derive_autoscaling_config_from_ray_cr(cr)
+    raw_neg = derived["available_node_types"]["neg-hosts-tpu"]
+    assert raw_neg["min_workers"] == 0
+    assert raw_neg["max_workers"] == 0
+    for key in ("neg-hosts-tpu", "headgroup", "none-hosts-group"):
+        assert "replica_config" not in derived["available_node_types"][key]
+    assert derived["available_node_types"]["none-hosts-group"]["max_workers"] == 3
+
+    nt_cfgs = AutoscalingConfig(configs=derived).get_node_type_configs()
+    neg_nt = nt_cfgs["neg-hosts-tpu"]
+    assert neg_nt.min_worker_nodes == 0
+    assert neg_nt.max_worker_nodes == 0
+    assert neg_nt.replica_config is None
+    assert neg_nt.runtime_label_keys == ("topology.kubernetes.io/zone",)
+
+    tpu_nt = nt_cfgs["tpu-group"]
+    assert tpu_nt.resources["TPU-v4-16-head"] == 0
+    assert tpu_nt.replica_config == WorkerReplicaConfig(
+        workers_per_replica=2,
+        domain_label_key="ray.io/tpu-slice-name",
+        worker_index_label_key="ray.io/tpu-worker-id",
+        head_resources=(),
+    )
+    assert tpu_nt.runtime_label_keys == ()
 
 
 @pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
@@ -1885,6 +2222,13 @@ def test_multiple_accelerator_managers_deterministic_and_isolated():
                 "ray.io/alpha-only": "yes",
             }
 
+        @staticmethod
+        def get_node_group_replica_metadata(
+            resources, node_selector, annotations=None, group_name=None
+        ):
+            resources["MUTATED_BY_ALPHA_META"] = 999
+            return {"domain_label_key": "alpha/domain"}
+
     class ZetaManager(AcceleratorManager):
         @staticmethod
         def get_node_group_additional_resources(
@@ -1903,6 +2247,12 @@ def test_multiple_accelerator_managers_deterministic_and_isolated():
                 "ray.io/zeta-only": "yes",
             }
 
+        @staticmethod
+        def get_node_group_replica_metadata(
+            resources, node_selector, annotations=None, group_name=None
+        ):
+            return {"domain_label_key": "zeta/domain"}
+
     for managers in ([AlphaManager, ZetaManager], [ZetaManager, AlphaManager]):
         observed_in_zeta_res.clear()
         observed_in_zeta_lbl.clear()
@@ -1919,6 +2269,11 @@ def test_multiple_accelerator_managers_deterministic_and_isolated():
         assert nt["resources"]["ALPHA_RES"] == 1
         assert nt["resources"]["ZETA_RES"] == 1
         assert "MUTATED_BY_ALPHA" not in nt["resources"]
+        assert "MUTATED_BY_ALPHA_META" not in nt["resources"]
+        assert nt["replica_config"] == {
+            "workers_per_replica": 1,
+            "domain_label_key": "alpha/domain",
+        }
         assert nt["labels"] == {
             "ray.io/accelerator-type": "ALPHA-ACCEL",
             "ray.io/alpha-only": "yes",
@@ -1979,6 +2334,360 @@ def test_distinct_misconfigured_tpu_groups_each_log_once_with_bounded_keys():
         _derive_autoscaling_config_from_ray_cr(cr)
         assert mock_err.call_count == 2
         assert mock_warn.call_count == 1
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
+def test_kuberay_cr_multihost_label_refs_scheduler_rescheduling_and_idle_seam():
+    """End-to-end seam from KubeRay CR (numOfHosts=2 + labelRefs, non-TPU)
+    through AutoscalingConfig to ResourceDemandScheduler:
+    1) shared runtime_label_keys on a running replica member propagate onto
+       ALLOCATED booting siblings so pinned rescheduling gangs land without launching;
+    2) idle complete replicas inside a pinned shared clique stay protected while
+       another replica in that clique has busy work, while other cliques scale down."""
+    from ray.autoscaler.v2.instance_manager.config import AutoscalingConfig
+    from ray.autoscaler.v2.instance_manager.node_provider import CloudInstance
+    from ray.autoscaler.v2.instance_manager.replica_view import MultiHostReplicaView
+    from ray.autoscaler.v2.scheduler import (
+        ResourceDemandScheduler,
+        SchedulingRequest,
+    )
+    from ray.autoscaler.v2.schema import AutoscalerInstance
+    from ray.core.generated.autoscaler_pb2 import (
+        BundleSelector,
+        GangResourceRequest,
+        LocalityConstraint,
+        LocalityRequirement,
+        NodeState,
+        NodeStatus,
+        ResourceRequest,
+    )
+    from ray.core.generated.common_pb2 import (
+        LabelSelectorConstraint,
+        LabelSelectorOperator,
+        PlacementStrategy,
+    )
+    from ray.core.generated.instance_manager_pb2 import Instance, NodeKind
+
+    clique_key = "ray.io/gpu-clique"
+    cr = get_basic_ray_cr()
+    cr["metadata"]["namespace"] = "default"
+    gpu_wg = copy.deepcopy(cr["spec"]["workerGroupSpecs"][1])
+    gpu_wg.update(
+        groupName="gpu-clique",
+        replicas=0,
+        minReplicas=0,
+        maxReplicas=4,
+        numOfHosts=2,
+        rayStartParams={},
+        labelRefs=[
+            {
+                "name": clique_key,
+                "valueFrom": {
+                    "nodeRef": {"fieldPath": "metadata.labels['nvidia.com/gpu.clique']"}
+                },
+            }
+        ],
+    )
+    gpu_wg["template"].setdefault("metadata", {})["annotations"] = {}
+    gpu_wg["template"]["spec"]["nodeSelector"] = {}
+    gpu_wg["template"]["spec"]["containers"][0]["resources"] = {
+        "limits": {"cpu": "8", "memory": "16Gi", "nvidia.com/gpu": "4"},
+        "requests": {"cpu": "8", "memory": "16Gi", "nvidia.com/gpu": "4"},
+    }
+    cr["spec"]["workerGroupSpecs"] = [gpu_wg]
+
+    derived = _derive_autoscaling_config_from_ray_cr(cr)
+    nt_cfgs = AutoscalingConfig(configs=derived).get_node_type_configs()
+    assert nt_cfgs["gpu-clique"].runtime_label_keys == (clique_key,)
+    assert nt_cfgs["gpu-clique"].workers_per_replica == 2
+
+    def _run_inst(iid, clique, rep, *, busy=False, idle_ms=0):
+        nid = iid.encode().ljust(28, b"\0")
+        avail = {
+            "CPU": 8.0,
+            "GPU": 0.0 if busy else 4.0,
+            "memory": float(16 * 1024**3),
+        }
+        total = {"CPU": 8.0, "GPU": 4.0, "memory": float(16 * 1024**3)}
+        return AutoscalerInstance(
+            im_instance=Instance(
+                instance_id=iid,
+                instance_type="gpu-clique",
+                status=Instance.RAY_RUNNING,
+                node_id=nid.hex(),
+                cloud_instance_id=f"c-{iid}",
+                node_kind=NodeKind.WORKER,
+            ),
+            ray_node=NodeState(
+                node_id=nid,
+                instance_id=f"c-{iid}",
+                ray_node_type_name="gpu-clique",
+                status=NodeStatus.RUNNING if busy else NodeStatus.IDLE,
+                idle_duration_ms=idle_ms,
+                total_resources=total,
+                available_resources=avail,
+                labels={clique_key: clique},
+            ),
+            cloud_instance_id=f"c-{iid}",
+            cloud_instance_replica_id=rep,
+        )
+
+    def _boot_inst(iid, rep):
+        return AutoscalerInstance(
+            im_instance=Instance(
+                instance_id=iid,
+                instance_type="gpu-clique",
+                status=Instance.ALLOCATED,
+                cloud_instance_id=f"c-{iid}",
+                node_kind=NodeKind.WORKER,
+            ),
+            cloud_instance_id=f"c-{iid}",
+            cloud_instance_replica_id=rep,
+        )
+
+    def _pinned_gang(n_bundles, clique_val, pg_key):
+        reqs = []
+        for _ in range(n_bundles):
+            req = ResourceRequest(resources_bundle={"CPU": 4.0, "GPU": 4.0})
+            pc = req.placement_constraints.add()
+            pc.anti_affinity.label_name = pg_key
+            pc.anti_affinity.label_value = ""
+            reqs.append(req)
+        lr = LocalityRequirement(
+            locality_constraint=LocalityConstraint(
+                label_name=clique_key,
+                placement_strategy=PlacementStrategy.STRICT_PACK,
+            )
+        )
+        lr.label_selector.label_constraints.append(
+            LabelSelectorConstraint(
+                label_key=clique_key,
+                operator=LabelSelectorOperator.LABEL_OPERATOR_IN,
+                label_values=[clique_val],
+            )
+        )
+        return GangResourceRequest(
+            bundle_selectors=[
+                BundleSelector(resource_requests=reqs, locality_requirement=lr)
+            ]
+        )
+
+    def _build_view(insts):
+        rsizes = {
+            nt: cfg.workers_per_replica
+            for nt, cfg in nt_cfgs.items()
+            if cfg.workers_per_replica > 1
+        }
+        cloud = {
+            i.cloud_instance_id: CloudInstance(
+                i.cloud_instance_id,
+                i.im_instance.instance_type,
+                NodeKind.WORKER,
+                True,
+                replica_id=i.cloud_instance_replica_id,
+            )
+            for i in insts
+            if i.cloud_instance_id
+        }
+        return MultiHostReplicaView.build(
+            [i.im_instance for i in insts if i.im_instance], cloud, rsizes
+        )
+
+    # 1) Booting sibling inherits shared runtime label key from running peer.
+    boot_insts = [
+        _run_inst("r0-0", "clique-0", "rep-0", busy=True),
+        _boot_inst("r0-1", "rep-0"),
+    ]
+    rep_boot = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=nt_cfgs,
+            current_instances=boot_insts,
+            gang_resource_requests=[_pinned_gang(1, "clique-0", "_pg_boot")],
+            replica_view=_build_view(boot_insts),
+        )
+    )
+    assert rep_boot.to_launch == []
+    assert rep_boot.infeasible_gang_resource_requests == []
+
+    # 2) Idle rep-1 in pinned clique-0 stays protected while r0-0 is busy; rep-2 in clique-1 terminates.
+    idle_insts = [
+        _run_inst("r0-0", "clique-0", "rep-0", busy=True),
+        _run_inst("r0-1", "clique-0", "rep-0", idle_ms=60_000),
+        _run_inst("r1-0", "clique-0", "rep-1", idle_ms=60_000),
+        _run_inst("r1-1", "clique-0", "rep-1", idle_ms=60_000),
+        _run_inst("r2-0", "clique-1", "rep-2", idle_ms=60_000),
+        _run_inst("r2-1", "clique-1", "rep-2", idle_ms=60_000),
+    ]
+    rep_idle = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=nt_cfgs,
+            current_instances=idle_insts,
+            gang_resource_requests=[_pinned_gang(4, "clique-0", "_pg_pin4")],
+            idle_timeout_s=10.0,
+            replica_view=_build_view(idle_insts),
+        )
+    )
+    assert rep_idle.to_launch == []
+    assert sorted(t.instance_id for t in rep_idle.to_terminate) == ["r2-0", "r2-1"]
+
+
+@pytest.mark.skipif(platform.system() == "Windows", reason="Not relevant.")
+def test_skipped_label_refs_warn_and_valid_label_refs_suppress_when_missing():
+    """Skipped labelRefs entries log a warning while valid entries stay silent and
+    populate runtime_label_keys so missing dynamic labels stop scaling on Tick 2."""
+    import logging
+
+    from ray.autoscaler._private.kuberay import autoscaling_config as ac_mod
+    from ray.autoscaler.v2.instance_manager.config import AutoscalingConfig
+    from ray.autoscaler.v2.instance_manager.node_provider import CloudInstance
+    from ray.autoscaler.v2.instance_manager.replica_view import MultiHostReplicaView
+    from ray.autoscaler.v2.scheduler import ResourceDemandScheduler, SchedulingRequest
+    from ray.autoscaler.v2.schema import AutoscalerInstance
+    from ray.core.generated.autoscaler_pb2 import (
+        BundleSelector,
+        GangResourceRequest,
+        LocalityConstraint,
+        LocalityRequirement,
+        NodeState,
+        NodeStatus,
+        ResourceRequest,
+    )
+    from ray.core.generated.common_pb2 import PlacementStrategy
+    from ray.core.generated.instance_manager_pb2 import Instance, NodeKind
+    from ray.util.debug import reset_log_once
+
+    records = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = _ListHandler(level=logging.WARNING)
+    ac_mod.logger.addHandler(handler)
+    try:
+        reset_log_once()
+        cr_valid = get_basic_ray_cr()
+        cr_valid["metadata"]["namespace"] = "default"
+        cr_valid["spec"]["workerGroupSpecs"][0]["labelRefs"] = [
+            _make_label_ref("topology.kubernetes.io/zone"),
+            _make_label_ref("nvidia.com/gpu.clique", name=""),
+            _make_label_ref("cloud.google.com/rack", name="ray.io/rack"),
+        ]
+        records.clear()
+        valid_cfg = _generate_available_node_types_from_ray_cr_spec(cr_valid["spec"])
+        assert [m for m in records if "labelRefs" in m] == []
+        assert valid_cfg["small-group"]["runtime_label_keys"] == [
+            "topology.kubernetes.io/zone",
+            "nvidia.com/gpu.clique",
+            "ray.io/rack",
+        ]
+
+        reset_log_once()
+        cr_mixed = get_basic_ray_cr()
+        cr_mixed["metadata"]["namespace"] = "default"
+        cr_mixed["spec"]["workerGroupSpecs"] = [cr_mixed["spec"]["workerGroupSpecs"][1]]
+        gpu_wg = cr_mixed["spec"]["workerGroupSpecs"][0]
+        gpu_wg["groupName"] = "gpu-wg"
+        gpu_wg["numOfHosts"] = 2
+        gpu_wg["minReplicas"] = 0
+        gpu_wg["maxReplicas"] = 4
+        gpu_wg["labelRefs"] = [
+            {"valueFrom": {"nodeRef": {"fieldPath": "metadata.name"}}},
+            _make_label_ref("nvidia.com/gpu.clique", name="bad name"),
+            _make_label_ref("nvidia.com/gpu.clique"),
+        ]
+        records.clear()
+        full_cfg = _derive_autoscaling_config_from_ray_cr(cr_mixed)
+        warn_msgs = [m for m in records if "labelRefs" in m]
+        assert len(warn_msgs) == 2
+        assert all("gpu-wg" in msg for msg in warn_msgs)
+        assert full_cfg["available_node_types"]["gpu-wg"]["runtime_label_keys"] == [
+            "nvidia.com/gpu.clique"
+        ]
+    finally:
+        ac_mod.logger.removeHandler(handler)
+
+    # Unmocked producer -> consumer seam: valid labelRefs populates runtime_label_keys;
+    # Tick 1 launches 1 replica (2 workers), Tick 2 suppresses once running replica lacks it.
+    nt_cfgs = AutoscalingConfig(configs=full_cfg).get_node_type_configs()
+    reqs = [ResourceRequest(resources_bundle={"CPU": 1.0}) for _ in range(2)]
+    for r in reqs:
+        pc = r.placement_constraints.add()
+        pc.anti_affinity.label_name = "_pg_seam"
+    gang = GangResourceRequest(
+        bundle_selectors=[
+            BundleSelector(
+                resource_requests=reqs,
+                locality_requirement=LocalityRequirement(
+                    locality_constraint=LocalityConstraint(
+                        label_name="nvidia.com/gpu.clique",
+                        placement_strategy=PlacementStrategy.STRICT_PACK,
+                    )
+                ),
+            )
+        ]
+    )
+    rep_t1 = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=nt_cfgs,
+            current_instances=[],
+            gang_resource_requests=[gang],
+        )
+    )
+    assert [(lr.instance_type, lr.count) for lr in rep_t1.to_launch] == [("gpu-wg", 2)]
+
+    running_rep = [
+        AutoscalerInstance(
+            im_instance=Instance(
+                instance_id=f"g{i}",
+                instance_type="gpu-wg",
+                status=Instance.RAY_RUNNING,
+                node_id=(f"n{i}".encode().ljust(28, b"\0")).hex(),
+                cloud_instance_id=f"c{i}",
+                node_kind=NodeKind.WORKER,
+            ),
+            ray_node=NodeState(
+                node_id=f"n{i}".encode().ljust(28, b"\0"),
+                instance_id=f"c{i}",
+                ray_node_type_name="gpu-wg",
+                status=NodeStatus.RUNNING,
+                total_resources=dict(nt_cfgs["gpu-wg"].resources),
+                available_resources=dict(nt_cfgs["gpu-wg"].resources),
+                labels={},
+            ),
+            cloud_instance_id=f"c{i}",
+            cloud_instance_replica_id="rep-0",
+        )
+        for i in range(2)
+    ]
+    t2_view = MultiHostReplicaView.build(
+        [i.im_instance for i in running_rep],
+        {
+            i.cloud_instance_id: CloudInstance(
+                i.cloud_instance_id,
+                "gpu-wg",
+                NodeKind.WORKER,
+                True,
+                replica_id=i.cloud_instance_replica_id,
+            )
+            for i in running_rep
+        },
+        {"gpu-wg": 2},
+    )
+    rep_t2 = ResourceDemandScheduler().schedule(
+        SchedulingRequest(
+            disable_launch_config_check=True,
+            node_type_configs=nt_cfgs,
+            current_instances=running_rep,
+            gang_resource_requests=[gang],
+            replica_view=t2_view,
+        )
+    )
+    assert list(rep_t2.to_launch) == []
+    assert len(rep_t2.infeasible_gang_resource_requests) == 1
 
 
 if __name__ == "__main__":

@@ -9,14 +9,7 @@ from ray._common.utils import binary_to_hex
 from ray.autoscaler.v2.instance_manager.cloud_providers.kuberay.cloud_provider import (
     KubeRayProvider,
 )
-from ray.autoscaler.v2.instance_manager.common import (
-    _TEARDOWN_INSTANCE_STATUSES,
-    _TERMINAL_INSTANCE_STATUSES,
-    _UNALLOCATED_INSTANCE_STATUSES,
-    InstanceUtil,
-    _get_replica_key,
-    _MultiHostReplicaView,
-)
+from ray.autoscaler.v2.instance_manager.common import InstanceUtil
 from ray.autoscaler.v2.instance_manager.config import (
     AutoscalingConfig,
     InstanceReconcileConfig,
@@ -31,6 +24,14 @@ from ray.autoscaler.v2.instance_manager.node_provider import (
     LaunchNodeError,
     ReconcileStepContext,
     TerminateNodeError,
+)
+from ray.autoscaler.v2.instance_manager.replica_view import (
+    TEARDOWN_INSTANCE_STATUSES,
+    TERMINAL_INSTANCE_STATUSES,
+    UNALLOCATED_INSTANCE_STATUSES,
+    MultiHostReplicaView,
+    get_replica_key,
+    get_worker_replica_id,
 )
 from ray.autoscaler.v2.instance_manager.subscribers.cloud_resource_monitor import (
     CloudResourceMonitor,
@@ -66,7 +67,7 @@ logger = logging.getLogger(__name__)
 
 
 class _ReplicaViewCache:
-    """Tick-scoped cache for read-only `_MultiHostReplicaView` projections.
+    """Tick-scoped cache for read-only `MultiHostReplicaView` projections.
 
     Keyed by InstanceManager storage version so consecutive read-only phases
     reuse one projection without scanning IM rows repeatedly.
@@ -80,15 +81,15 @@ class _ReplicaViewCache:
         self._cloud_instances = cloud_instances
         self._replica_sizes = replica_sizes
         self._version: Optional[int] = None
-        self._view: Optional[_MultiHostReplicaView] = None
+        self._view: Optional[MultiHostReplicaView] = None
 
     def get(
         self,
         im_instances: List[IMInstance],
         version: int,
-    ) -> _MultiHostReplicaView:
+    ) -> MultiHostReplicaView:
         if self._view is None or self._version != version:
-            self._view = _MultiHostReplicaView.build(
+            self._view = MultiHostReplicaView.build(
                 im_instances, self._cloud_instances, self._replica_sizes
             )
             self._version = version
@@ -491,7 +492,7 @@ class Reconciler:
         # multi-host replica launches and prevent a batch from claiming a pod
         # belonging to an existing, draining, or tearing-down replica.
         replica_view = (
-            _MultiHostReplicaView.build(
+            MultiHostReplicaView.build(
                 im_instances, non_terminated_cloud_instances, replica_sizes
             )
             if replica_sizes
@@ -574,7 +575,7 @@ class Reconciler:
         launch_errors: Dict[Tuple[str, NodeType], LaunchNodeError],
         remaining_launch_failures: Dict[Tuple[str, NodeType], int],
         replica_sizes: Optional[Dict[NodeType, int]] = None,
-        replica_view: Optional[_MultiHostReplicaView] = None,
+        replica_view: Optional[MultiHostReplicaView] = None,
     ) -> Optional[IMInstanceUpdateEvent]:
         """Allocate, or fail the cloud instance allocation for the instance.
 
@@ -921,7 +922,7 @@ class Reconciler:
             (instance.instance_type, instance.launch_request_id)
             for instance in instances
             if instance.launch_request_id
-            and instance.status in _UNALLOCATED_INSTANCE_STATUSES
+            and instance.status in UNALLOCATED_INSTANCE_STATUSES
         }
         now_ns = time.time_ns()
         retention_ns = retention_s * 1_000_000_000
@@ -1340,10 +1341,10 @@ class Reconciler:
         version: int,
         cloud_instances: Dict[CloudInstanceId, CloudInstance],
         replica_sizes: Dict[NodeType, int],
-    ) -> _MultiHostReplicaView:
+    ) -> MultiHostReplicaView:
         if view_cache is not None:
             return view_cache.get(im_instances, version)
-        return _MultiHostReplicaView.build(im_instances, cloud_instances, replica_sizes)
+        return MultiHostReplicaView.build(im_instances, cloud_instances, replica_sizes)
 
     @staticmethod
     def _align_replica_count(count: int, size: int, gap: int) -> int:
@@ -1697,13 +1698,27 @@ class Reconciler:
 
         for im_instance in im_instances:
             ray_node = ray_nodes_by_id.get(im_instance.node_id)
+            cid = im_instance.cloud_instance_id or None
             autoscaler_instances.append(
                 AutoscalerInstance(
                     ray_node=ray_node,
                     im_instance=im_instance,
-                    cloud_instance_id=im_instance.cloud_instance_id or None,
+                    cloud_instance_id=cid,
+                    cloud_instance_replica_id=get_worker_replica_id(
+                        im_instance, cloud_instances.get(cid)
+                    ),
                 )
             )
+
+        if replica_sizes is None:
+            replica_sizes = Reconciler._get_multihost_replica_sizes(autoscaling_config)
+        pre_view = (
+            Reconciler._get_replica_view(
+                view_cache, im_instances, version, cloud_instances, replica_sizes
+            )
+            if replica_sizes
+            else None
+        )
 
         # TODO(rickyx): We should probably name it as "Planner" or "Scaler"
         # or "ClusterScaler"
@@ -1725,6 +1740,7 @@ class Reconciler:
             recoverable_resource_availabilities=(
                 cloud_resource_monitor.get_recoverable_resource_availabilities()
             ),
+            replica_view=pre_view,
         )
 
         if isinstance(cloud_provider, KubeRayProvider):
@@ -1759,15 +1775,6 @@ class Reconciler:
 
         # Scale the clusters if needed.
         to_launch = reply.to_launch
-        if replica_sizes is None:
-            replica_sizes = Reconciler._get_multihost_replica_sizes(autoscaling_config)
-        pre_view = (
-            Reconciler._get_replica_view(
-                view_cache, im_instances, version, cloud_instances, replica_sizes
-            )
-            if replica_sizes
-            else None
-        )
         to_terminate = Reconciler._filter_partial_replica_terminations(
             to_terminate=reply.to_terminate,
             im_instances=im_instances,
@@ -1787,7 +1794,7 @@ class Reconciler:
         if replica_sizes:
             for req in to_terminate:
                 if req.instance_status == IMInstance.RAY_RUNNING:
-                    rk = _get_replica_key(
+                    rk = get_replica_key(
                         im_instances_by_instance_id.get(req.instance_id),
                         cloud_instances,
                         replica_sizes,
@@ -1820,7 +1827,7 @@ class Reconciler:
                 # The instance is not yet running, so we can't request to stop/drain Ray.
                 # Therefore, we can skip the RAY_STOP_REQUESTED state and directly terminate the node.
                 if (
-                    _get_replica_key(
+                    get_replica_key(
                         im_instance_to_terminate, cloud_instances, replica_sizes
                     )
                     in stopping_reps
@@ -1856,7 +1863,7 @@ class Reconciler:
         if replica_sizes:
             pre_overrides = {iid: ev.new_instance_status for iid, ev in updates.items()}
             align_view = (
-                _MultiHostReplicaView.build(
+                MultiHostReplicaView.build(
                     im_instances,
                     cloud_instances,
                     replica_sizes,
@@ -1865,6 +1872,7 @@ class Reconciler:
                 if pre_overrides
                 else pre_view
             )
+            assert align_view is not None
             for nt, size in replica_sizes.items():
                 rem_queued = sorted(
                     (
@@ -1881,11 +1889,7 @@ class Reconciler:
                 )
                 if not rem_queued:
                     continue
-                gap_0 = (
-                    align_view.unlabeled_backfill_gap(nt, size, extra_queued=0)
-                    if align_view is not None
-                    else 0
-                )
+                gap_0 = align_view.unlabeled_backfill_gap(nt, size, extra_queued=0)
                 total_q = len(rem_queued)
                 rem = total_q - Reconciler._align_replica_count(total_q, size, gap_0)
                 if rem > 0:
@@ -1900,7 +1904,7 @@ class Reconciler:
                         )
 
         pending_launches = [[req.instance_type, req.count] for req in to_launch]
-        if pending_launches and replica_sizes:
+        if pending_launches and align_view is not None:
             # Cap multi-worker launches by instances still occupying slots after
             # this tick's updates (including draining multi-worker replicas and
             # whole active replicas) so queued launches stay whole-replica aligned
@@ -2012,7 +2016,7 @@ class Reconciler:
         im_instances_by_instance_id: Dict[str, IMInstance],
         cloud_instances: Dict[CloudInstanceId, CloudInstance],
         replica_sizes: Dict[NodeType, int],
-        view: Optional[_MultiHostReplicaView] = None,
+        view: Optional[MultiHostReplicaView] = None,
         _logger: logging.Logger = logger,
     ) -> List[TerminationRequest]:
         """Keep only whole-replica multi-worker scale-downs, deferring partial or
@@ -2021,7 +2025,7 @@ class Reconciler:
             return list(to_terminate)
 
         if view is None:
-            view = _MultiHostReplicaView.build(
+            view = MultiHostReplicaView.build(
                 im_instances, cloud_instances, replica_sizes
             )
         # Mid-materialization guard is bounded by request_status_timeout_s.
@@ -2031,7 +2035,7 @@ class Reconciler:
             if i.cloud_instance_id
             and (i.instance_type, i.cloud_instance_id) not in view.live_cids
             and i.status
-            not in _TERMINAL_INSTANCE_STATUSES | _UNALLOCATED_INSTANCE_STATUSES
+            not in TERMINAL_INSTANCE_STATUSES | UNALLOCATED_INSTANCE_STATUSES
         }
         present_by_rep: Dict[Tuple[NodeType, str], Set[str]] = defaultdict(set)
         for cid, c_inst in cloud_instances.items():
@@ -2051,7 +2055,7 @@ class Reconciler:
         skipped_by_rep: Dict[str, List[str]] = defaultdict(list)
         for req in to_terminate:
             inst = im_instances_by_instance_id.get(req.instance_id)
-            rep_key = _get_replica_key(inst, cloud_instances, replica_sizes)
+            rep_key = get_replica_key(inst, cloud_instances, replica_sizes)
             if rep_key is not None and req.instance_status != IMInstance.QUEUED:
                 nt, rid = rep_key
                 rep_cids = present_by_rep[rep_key]
@@ -2105,7 +2109,7 @@ class Reconciler:
 
         im_instances, version = Reconciler._get_im_instances(instance_manager)
         updates = {}
-        statuses_to_terminate = _TEARDOWN_INSTANCE_STATUSES - {IMInstance.TERMINATING}
+        statuses_to_terminate = TEARDOWN_INSTANCE_STATUSES - {IMInstance.TERMINATING}
         # The cloud provider deletes a multi-worker replica as a unit. When a
         # requested stop was accepted by some workers of a replica but another still
         # runs Ray (its stop was rejected, is pending, or is draining), the stopped
@@ -2134,7 +2138,7 @@ class Reconciler:
         if replica_sizes:
             for instance in im_instances:
                 if instance.status == IMInstance.TERMINATING:
-                    rep_key = _get_replica_key(instance, cloud_instances, replica_sizes)
+                    rep_key = get_replica_key(instance, cloud_instances, replica_sizes)
                     if rep_key is not None:
                         terminating_reps.add(rep_key)
 
@@ -2157,7 +2161,7 @@ class Reconciler:
                 )
                 continue
 
-            rep_key = _get_replica_key(instance, cloud_instances, replica_sizes)
+            rep_key = get_replica_key(instance, cloud_instances, replica_sizes)
             if (
                 InstanceUtil.is_solicited_stop(instance)
                 and rep_key in ray_running_reps
@@ -2193,7 +2197,7 @@ class Reconciler:
                 if (
                     instance.instance_id in updates
                     or not instance.cloud_instance_id
-                    or _get_replica_key(instance, cloud_instances, replica_sizes)
+                    or get_replica_key(instance, cloud_instances, replica_sizes)
                     not in terminating_reps
                 ):
                     continue
@@ -2534,7 +2538,7 @@ class Reconciler:
                     else None
                 )
                 rep_id = c_inst.replica_id if c_inst is not None else None
-                if rep_id and inst.status not in _TERMINAL_INSTANCE_STATUSES:
+                if rep_id and inst.status not in TERMINAL_INSTANCE_STATUSES:
                     known_reps_by_type[nt].add(rep_id)
                 if inst.status == IMInstance.QUEUED and not inst.launch_request_id:
                     queued_by_type[nt].append(inst)
@@ -2696,7 +2700,7 @@ class Reconciler:
             for instance in instances
             if instance.cloud_instance_id
             and instance.launch_request_id
-            and instance.status not in _TERMINAL_INSTANCE_STATUSES
+            and instance.status not in TERMINAL_INSTANCE_STATUSES
         }
 
         for ray_node in ray_nodes:
