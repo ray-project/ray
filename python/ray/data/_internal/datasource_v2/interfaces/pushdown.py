@@ -146,6 +146,41 @@ class SupportsLimitPushdown(ABC):
 
 
 @DeveloperAPI
+class SupportsMinMaxPushdown(ABC):
+    """Mixin for scanners whose reader can answer ``min()`` and ``max()`` from
+    file statistics.
+
+    The reader may replace part of a file with a few rows that have the same
+    minimum, maximum and nulls in each pushed column, so the ``Min`` and
+    ``Max`` aggregates above the read return what a full read would.
+
+    Mix this in when your file statistics give exact bounds. Your scanner
+    should:
+
+    1. Return ``None`` from :meth:`push_min_max` when a filter or limit was
+       pushed, or when a column's values don't come from the file (folder
+       or synthesized columns) or its statistics may be rounded or truncated.
+    2. Read only the pushed columns.
+    3. Have its reader yield, in place of each part it skips, rows with that
+       part's minimum, maximum and nulls, and read the parts whose statistics
+       can't give them.
+    """
+
+    @abstractmethod
+    def push_min_max(self, columns: List[str]) -> Optional["Scanner"]:
+        """Push the columns of a global ``Min`` or ``Max`` down to the scanner.
+
+        Args:
+            columns: Columns whose minimum and maximum are all the read is for.
+
+        Returns:
+            A copy of this scanner that reads only ``columns`` and may answer
+            them from statistics, or ``None`` if it can't do so exactly.
+        """
+        ...
+
+
+@DeveloperAPI
 class SupportsPartitionPruning(ABC):
     """Mixin for scanners that support partition pruning.
 

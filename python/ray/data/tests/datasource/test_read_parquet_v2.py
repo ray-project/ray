@@ -7,6 +7,7 @@ triggers Ray auto-init, so they live alongside the other datasource
 integration tests rather than under ``tests/unit/``.
 """
 
+import datetime
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ from ray.data._internal.execution.operators.map_operator import (
     get_safe_default_logical_memory,
 )
 from ray.data._internal.logical.operators import ListFiles, ReadFiles
+from ray.data.aggregate import Max, Min, Sum
 from ray.data.context import DataContext
 from ray.data.datasource import FileShuffleConfig
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
@@ -1207,6 +1209,111 @@ def test_count_pushdown_skip_paths_tolerates_missing_path(tmp_path, restore_ctx)
     ds = ray.data.read_parquet([str(a), missing], skip_paths=[missing])
 
     assert ds.count() == 2
+
+
+def _pushed_min_max_columns(ds):
+    """The columns ``ds``'s optimized plan answers from row group statistics."""
+    from ray.data._internal.logical.optimizers import LogicalOptimizer
+
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    (read_files,) = [op for op in _walk(plan.dag) if isinstance(op, ReadFiles)]
+    return cast(ParquetScanner, read_files.scanner).min_max_columns
+
+
+def test_min_max_pushdown_answers_from_row_group_statistics(tmp_path, restore_ctx):
+    """Row groups whose statistics give the min, max and nulls aren't read."""
+    table = pa.table(
+        {
+            "i": pa.array([3, None, -1, 5, 0, 7], pa.int64()),
+            "u": pa.array([0, 2**32 - 1, 5, None, 9, 1], pa.uint32()),
+            # The last row group is all NaN, which statistics skip, so it's read.
+            "f": pa.array([0.0, 2.5, -0.0, None, float("nan"), float("nan")]),
+            "b": [True, None, False, True, True, True],
+            "d": [datetime.date(2024, 1, day) for day in range(6, 0, -1)],
+            "ts": pa.array(
+                [1, 1_700_000_000_123_456_789, -5, None, 0, 2],
+                pa.timestamp("ns", tz="UTC"),
+            ),
+            "t": pa.array([1, 86_399_999_999_999, 5, 6, None, 0], pa.time64("ns")),
+            "all_null_first": pa.array([None, None, 1, 2, 3, 4], pa.int32()),
+            # Its max is past year 9999, which has no Python value, so only its
+            # min is aggregated.
+            "far_date": pa.array([0, 3_000_000, 1, 2, 3, 4], pa.date32()),
+        }
+    )
+    clean, broken = tmp_path / "clean", tmp_path / "broken"
+    for directory in (clean, broken):
+        directory.mkdir()
+        pq.write_table(
+            table,
+            str(directory / "data.parquet"),
+            row_group_size=2,
+            use_dictionary=False,
+        )
+        _write(directory / "empty.parquet", table.slice(0, 0))
+    # Break the data pages of the first two row groups but keep the footer.
+    path = broken / "data.parquet"
+    metadata = pq.read_metadata(str(path))
+    data = bytearray(path.read_bytes())
+    for row_group in range(2):
+        for column in range(table.num_columns):
+            offset = metadata.row_group(row_group).column(column).data_page_offset
+            data[offset : offset + 8] = b"\xff" * 8
+    path.write_bytes(data)
+    aggs = [
+        agg
+        for name in table.column_names
+        if name != "far_date"
+        for agg in (
+            Min(name),
+            Max(name),
+            Min(name, ignore_nulls=False, alias_name=f"min_{name}_with_nulls"),
+        )
+    ] + [Min("far_date")]
+
+    restore_ctx.use_datasource_v2 = True
+    ds = ray.data.read_parquet(str(broken))
+
+    assert _pushed_min_max_columns(ds.groupby(None).aggregate(*aggs)) == tuple(
+        table.column_names
+    )
+    with pytest.raises(Exception, match="data.parquet"):
+        ds.sum("i")
+    expected = ray.data.read_parquet(str(clean)).materialize().aggregate(*aggs)
+    assert ds.aggregate(*aggs) == expected
+
+
+@pytest.mark.parametrize(
+    "aggregate",
+    [
+        pytest.param(
+            lambda ds: ds.groupby(None).aggregate(Min("x"), Sum("x")),
+            id="other_aggregate",
+        ),
+        pytest.param(lambda ds: ds.groupby("x").min("year"), id="group_by"),
+        pytest.param(
+            lambda ds: ds.filter(expr=col("x") > 1).groupby(None).min("x"),
+            id="filter",
+        ),
+        pytest.param(lambda ds: ds.groupby(None).min("year"), id="folder_column"),
+        pytest.param(lambda ds: ds.groupby(None).max("s"), id="string"),
+    ],
+)
+def test_min_max_pushdown_declines(tmp_path, restore_ctx, aggregate):
+    """Aggregates statistics can't answer exactly keep reading rows."""
+    (tmp_path / "year=2024").mkdir()
+    _write(
+        tmp_path / "year=2024" / "a.parquet", pa.table({"x": [1, 2], "s": ["a", "b"]})
+    )
+
+    restore_ctx.use_datasource_v2 = True
+    # An integer ``year``, so only the folder-column check can decline it.
+    ds = ray.data.read_parquet(
+        str(tmp_path),
+        partitioning=Partitioning(PartitionStyle.HIVE, field_types={"year": int}),
+    )
+
+    assert _pushed_min_max_columns(aggregate(ds)) == ()
 
 
 def test_merge_schema_discovers_column_after_default_sample(tmp_path, restore_ctx):
