@@ -3,10 +3,10 @@ import logging
 import os
 import sys
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -133,10 +133,16 @@ class InstanceReconcileConfig:
 
 @dataclass(frozen=True)
 class WorkerReplicaConfig:
-    """Metadata for node types provisioned and terminated as multi-worker replicas."""
+    """Metadata for worker node types with replica sizing or locality domains."""
 
     # Number of Ray worker nodes launched and terminated atomically per replica.
     workers_per_replica: int = 1
+    # Runtime label shared by all workers in one replica or locality domain.
+    domain_label_key: Optional[str] = None
+    # Runtime label holding worker index "0"..str(workers_per_replica - 1), if set.
+    worker_index_label_key: Optional[str] = None
+    # Keys in NodeTypeConfig.resources advertised only on worker 0.
+    head_resources: Tuple[str, ...] = ()
 
     def __post_init__(self):
         if (
@@ -147,6 +153,29 @@ class WorkerReplicaConfig:
             raise ValueError(
                 f"workers_per_replica must be an int >= 1, got {self.workers_per_replica!r}"
             )
+        for field_name in ("domain_label_key", "worker_index_label_key"):
+            val = getattr(self, field_name)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ValueError(
+                    f"{field_name} must be None or a non-empty string, got {val!r}"
+                )
+        if (
+            self.domain_label_key is not None
+            and self.domain_label_key == self.worker_index_label_key
+        ):
+            raise ValueError(
+                "domain_label_key and worker_index_label_key must be distinct, "
+                f"got {self.domain_label_key!r}"
+            )
+        heads = self.head_resources
+        if not isinstance(heads, (tuple, list)) or not all(
+            isinstance(item, str) and item.strip() for item in heads
+        ):
+            raise ValueError(
+                f"head_resources must be a list or tuple of non-empty strings, got {heads!r}"
+            )
+        # Deduplicate preserving order; a tuple keeps the frozen config hashable.
+        object.__setattr__(self, "head_resources", tuple(dict.fromkeys(heads)))
 
 
 @dataclass
@@ -406,15 +435,15 @@ class AutoscalingConfig:
                         f"replica_config for node type {node_type!r} must be a dict, "
                         f"got {raw_replica!r}"
                     )
-                unknown_keys = set(raw_replica) - {"workers_per_replica"}
+                unknown_keys = set(raw_replica) - {
+                    f.name for f in fields(WorkerReplicaConfig)
+                }
                 if unknown_keys:
                     raise ValueError(
                         f"Unknown replica_config fields for node type {node_type!r}: "
                         f"{sorted(unknown_keys)}"
                     )
-                replica_config = WorkerReplicaConfig(
-                    workers_per_replica=raw_replica.get("workers_per_replica", 1),
-                )
+                replica_config = WorkerReplicaConfig(**raw_replica)
             if replica_config is not None and replica_config.workers_per_replica > 1:
                 if head_node_type == node_type:
                     raise ValueError(

@@ -6078,6 +6078,338 @@ def test_attempt_cache_matches_uncached_scheduling(seed):
     )
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_sched_best_node_preferred_node_ids_precedence(cached):
+    """Within a node type, preferred_node_ids ranks between score[0] gpu_ok and
+    score[1:] utilization; across node types, utilization wins and preference
+    only breaks exact ties (preserving input order)."""
+    source = ResourceRequestSource.PENDING_DEMAND
+    cpu_req = _req(1)
+    label_a_req = _req(1, "A")
+    gpu_req = _req(1, extra={"GPU": 1})
+
+    def _pick(reqs, nodes, *, preferred=None, num_committed=0):
+        best, _, _ = ResourceDemandScheduler._sched_best_node(
+            reqs,
+            nodes,
+            source,
+            {},
+            {},
+            attempts={} if cached else None,
+            num_committed=num_committed,
+            preferred_node_ids=preferred,
+        )
+        assert best is not None
+        return best
+
+    tight = _make_running_node("n_tight", {"CPU": 1})
+    preferred = _make_running_node("n_pref", {"CPU": 4})
+    tight.node_type = preferred.node_type = "t_shared"
+    assert (
+        _pick([cpu_req], [tight, preferred], preferred={id(preferred)}).ray_node_id
+        == "n_pref"
+    )
+    assert _pick([cpu_req], [tight, preferred]).ray_node_id == "n_tight"
+
+    # Across distinct node types, tighter utilization beats preference.
+    cross_tight = _make_running_node("n_cross_tight", {"CPU": 1})
+    cross_pref = _make_running_node("n_cross_pref", {"CPU": 4})
+    assert (
+        _pick(
+            [cpu_req], [cross_tight, cross_pref], preferred={id(cross_pref)}
+        ).ray_node_id
+        == "n_cross_tight"
+    )
+    # Exact cross-type score ties prefer a committed sibling, then input order.
+    tie_a = _make_running_node("n_tie_a", {"CPU": 4})
+    tie_b = _make_running_node("n_tie_b", {"CPU": 4})
+    assert _pick([cpu_req], [tie_a, tie_b], preferred={id(tie_b)}).ray_node_id == (
+        "n_tie_b"
+    )
+    both = {id(tie_a), id(tie_b)}
+    assert _pick([cpu_req], [tie_a, tie_b], preferred=both).ray_node_id == "n_tie_a"
+    assert _pick([cpu_req], [tie_b, tie_a], preferred=both).ray_node_id == "n_tie_b"
+
+    gpu_node = _make_running_node("n_gpu", {"CPU": 1, "GPU": 1})
+    cpu_node = _make_running_node("n_cpu", {"CPU": 4})
+    assert (
+        _pick([cpu_req], [gpu_node, cpu_node], preferred={id(gpu_node)}).ray_node_id
+        == "n_cpu"
+    )
+    wide_gpu = _make_running_node("n_gpu_wide", {"CPU": 4, "GPU": 2})
+    gpu_node.node_type = wide_gpu.node_type = "t_gpu"
+    assert (
+        _pick(
+            [gpu_req], [cpu_node, gpu_node, wide_gpu], preferred={id(wide_gpu)}
+        ).ray_node_id
+        == "n_gpu_wide"
+    )
+
+    labeled_node = _make_running_node("n_con", {"CPU": 4}, labels={"accel": "A"})
+    assert (
+        _pick(
+            [label_a_req, cpu_req], [tight, labeled_node], preferred={id(tight)}
+        ).ray_node_id
+        == "n_con"
+    )
+    assert (
+        _pick(
+            [cpu_req], [cpu_node, tight], preferred={id(tight)}, num_committed=1
+        ).ray_node_id
+        == "n_cpu"
+    )
+
+    for pending_status in (Instance.QUEUED, Instance.ALLOCATED):
+        other_pending, pref_pending = (
+            SchedulingNode(
+                node_type="cpu_p",
+                total_resources={"CPU": 4.0},
+                available_resources={"CPU": 4.0},
+                labels={},
+                status=SchedulingNodeStatus.SCHEDULABLE,
+                im_instance_id=f"{name}_{pending_status}",
+                im_instance_status=pending_status,
+            )
+            for name in ("p_other", "p_pref")
+        )
+        assert (
+            _pick(
+                [cpu_req], [other_pending, pref_pending], preferred={id(pref_pending)}
+            ).im_instance_id
+            == pref_pending.im_instance_id
+        )
+
+
+def test_enforce_min_workers_ippr_keeps_baseline_resources():
+    """min_worker_nodes launches on IPPR-enabled types keep baseline cfg.resources,
+    while demand-driven launches still apply IPPR max caps."""
+    min_mem, max_mem = 4 * 1024**3, 16 * 1024**3
+    ippr_specs = IPPRSpecs(
+        groups={
+            "cpu_ippr": IPPRGroupSpec(
+                min_cpu=2.0,
+                max_cpu=8.0,
+                min_memory=min_mem,
+                max_memory=max_mem,
+                resize_timeout=60,
+            )
+        }
+    )
+    res = {"CPU": 2.0, "memory": float(min_mem)}
+    req_6cpu = [ResourceRequestUtil.make({"CPU": 6.0})]
+    min_cfg = {
+        "cpu_ippr": NodeTypeConfig(
+            name="cpu_ippr", min_worker_nodes=1, max_worker_nodes=2, resources=res
+        )
+    }
+    dem_cfg = {
+        "cpu_ippr": NodeTypeConfig(
+            name="cpu_ippr", min_worker_nodes=0, max_worker_nodes=2, resources=res
+        )
+    }
+    sched = ResourceDemandScheduler(event_logger)
+    r1 = sched.schedule(sched_request(min_cfg, ippr_specs=ippr_specs))
+    r2 = sched.schedule(
+        sched_request(min_cfg, resource_requests=req_6cpu, ippr_specs=ippr_specs)
+    )
+    r3 = sched.schedule(
+        sched_request(dem_cfg, resource_requests=req_6cpu, ippr_specs=ippr_specs)
+    )
+    assert _launch_and_terminate(r1) == ({"cpu_ippr": 1}, [])
+    assert _launch_and_terminate(r2) == ({"cpu_ippr": 2}, [])
+    assert not r2.infeasible_resource_requests
+    assert _launch_and_terminate(r3) == ({"cpu_ippr": 1}, [])
+    assert [r.cluster_resources["CPU"] for r in (r1, r2, r3)] == [2.0, 10.0, 8.0]
+
+
+def test_single_host_leaving_node_excluded_from_non_queued_min_guard(monkeypatch):
+    """Queued and `RAY_STOP_REQUESTED` single-host workers do not satisfy non-queued
+    `min_worker_nodes`, protecting the last running worker and preventing premature
+    queued-only termination."""
+    cpu_cfg = {
+        "cpu": NodeTypeConfig(
+            name="cpu", min_worker_nodes=1, max_worker_nodes=4, resources={"CPU": 4}
+        )
+    }
+    leaving = _make_running_instance("sr-0", "cpu", total={"CPU": 4}, idle_ms=0)
+    leaving.im_instance.status = Instance.RAY_STOP_REQUESTED
+    idle_runs = [
+        _make_running_instance(f"run-{i}", "cpu", total={"CPU": 4}, idle_ms=60_000)
+        for i in range(2)
+    ]
+    for inst in idle_runs:
+        inst.ray_node.status = NodeStatus.IDLE
+    queued = _pending_instance("q-0", Instance.QUEUED, instance_type="cpu")
+    for insts in ([idle_runs[0], queued], [leaving, idle_runs[0], queued]):
+        reply = ResourceDemandScheduler(event_logger).schedule(
+            sched_request(
+                cpu_cfg,
+                instances=insts,
+                idle_timeout_s=10.0,
+                pending_idle_timeout_s=100.0,
+            )
+        )
+        assert not reply.to_terminate
+    # Two idle running workers + one queued worker evicts only one running worker.
+    reply = ResourceDemandScheduler(event_logger).schedule(
+        sched_request(cpu_cfg, instances=[*idle_runs, queued], idle_timeout_s=10.0)
+    )
+    assert not reply.to_launch
+    assert len(reply.to_terminate) == 1
+    sched = ResourceDemandScheduler(event_logger)
+    for now_s in (100.0, 120.0):
+        monkeypatch.setattr(time, "monotonic", lambda t=now_s: t)
+        reply = sched.schedule(
+            sched_request(
+                cpu_cfg, instances=[leaving, queued], pending_idle_timeout_s=10.0
+            )
+        )
+        assert not reply.to_terminate
+
+
+@pytest.mark.parametrize(
+    "is_queued,expected_term_id,expected_launch,expected_infeasible",
+    [
+        pytest.param(True, "q0", {"cpu": 1}, 0, id="queued_frees_slot"),
+        pytest.param(False, "i-r0", {}, 1, id="running_holds_slot"),
+    ],
+)
+def test_outdated_worker_slot_release_under_max_workers(
+    is_queued, expected_term_id, expected_launch, expected_infeasible
+):
+    """An outdated QUEUED worker frees its `max_worker_nodes=1` slot in the same
+    tick, while an outdated RAY_RUNNING worker holds its slot until terminated."""
+    cfgs = {
+        "cpu": NodeTypeConfig(
+            name="cpu",
+            min_worker_nodes=0,
+            max_worker_nodes=1,
+            resources={"CPU": 4},
+            launch_config_hash="new",
+        )
+    }
+    if is_queued:
+        worker = AutoscalerInstance(
+            im_instance=Instance(
+                instance_id="q0",
+                instance_type="cpu",
+                status=Instance.QUEUED,
+                launch_config_hash="old",
+                node_kind=NodeKind.WORKER,
+            )
+        )
+    else:
+        worker = _make_running_instance("r0", "cpu", total={"CPU": 4})
+        worker.im_instance.launch_config_hash = "old"
+    reply = ResourceDemandScheduler(event_logger).schedule(
+        sched_request(
+            cfgs,
+            instances=[worker],
+            resource_requests=[ResourceRequestUtil.make({"CPU": 4})],
+            disable_launch_config_check=False,
+        )
+    )
+    assert [(r.instance_id, r.cause) for r in reply.to_terminate] == [
+        (expected_term_id, TerminationRequest.Cause.OUTDATED)
+    ]
+    assert {r.instance_type: r.count for r in reply.to_launch} == expected_launch
+    assert len(reply.infeasible_resource_requests) == expected_infeasible
+
+
+def test_ippr_skips_to_terminate_nodes():
+    """An outdated node marked `TO_TERMINATE` must not be selected for IPPR upsizing."""
+    cfgs = {
+        "cpu": NodeTypeConfig(
+            name="cpu",
+            min_worker_nodes=0,
+            max_worker_nodes=2,
+            resources={"CPU": 4, "memory": 4},
+            launch_config_hash="new",
+        )
+    }
+    outdated = _make_running_instance(
+        "old-0", "cpu", total={"CPU": 4, "memory": 4}, avail={"CPU": 4, "memory": 4}
+    )
+    outdated.im_instance.launch_config_hash = "old"
+    outdated.cloud_instance_id = "pod-old"
+    outdated.im_instance.cloud_instance_id = "pod-old"
+    ippr_specs = IPPRSpecs(
+        groups={
+            "cpu": IPPRGroupSpec(
+                min_cpu=2, max_cpu=16, min_memory=2, max_memory=16, resize_timeout=60
+            )
+        }
+    )
+    ippr_statuses = {
+        "pod-old": IPPRStatus(
+            cloud_instance_id="pod-old",
+            spec=ippr_specs.groups["cpu"],
+            current_cpu=4,
+            current_memory=4,
+            desired_cpu=4,
+            desired_memory=4,
+        )
+    }
+    reply = ResourceDemandScheduler(event_logger).schedule(
+        sched_request(
+            cfgs,
+            instances=[outdated],
+            resource_requests=[ResourceRequestUtil.make({"CPU": 8})],
+            disable_launch_config_check=False,
+            ippr_specs=ippr_specs,
+            ippr_statuses=ippr_statuses,
+        )
+    )
+    assert not reply.to_ippr
+    assert [(r.instance_id, r.cause) for r in reply.to_terminate] == [
+        ("i-old-0", TerminationRequest.Cause.OUTDATED)
+    ]
+    assert {r.instance_type: r.count for r in reply.to_launch} == {"cpu": 1}
+
+
+def test_idle_termination_breaks_idle_duration_ties_by_avg_util():
+    """When expired single-host workers tie on `idle_duration_ms`, idle termination
+    evicts the lower-utilization worker first."""
+    cfgs = {
+        "cpu": NodeTypeConfig(
+            name="cpu", min_worker_nodes=1, max_worker_nodes=4, resources={"CPU": 4}
+        )
+    }
+    used_node = _make_running_instance(
+        "used-0", "cpu", total={"CPU": 4}, avail={"CPU": 2}, idle_ms=60_000
+    )
+    empty_node = _make_running_instance(
+        "empty-0", "cpu", total={"CPU": 4}, avail={"CPU": 4}, idle_ms=60_000
+    )
+    for inst in (used_node, empty_node):
+        inst.ray_node.status = NodeStatus.IDLE
+    reply = ResourceDemandScheduler(event_logger).schedule(
+        sched_request(cfgs, instances=[used_node, empty_node], idle_timeout_s=10.0)
+    )
+    assert [(r.instance_id, r.cause) for r in reply.to_terminate] == [
+        ("i-empty-0", TerminationRequest.Cause.IDLE)
+    ]
+
+
+def test_idle_termination_shared_head_worker_type_counts_head_toward_min():
+    """On a single-host type shared by the head node and workers with `min_worker_nodes=1`,
+    the running head counts toward the non-queued minimum so an idle excess worker terminates."""
+    cfgs = {
+        "head": NodeTypeConfig(
+            name="head", min_worker_nodes=1, max_worker_nodes=4, resources={"CPU": 4}
+        )
+    }
+    head = _make_running_instance("h0", "head", total={"CPU": 4})
+    head.im_instance.node_kind = NodeKind.HEAD
+    worker = _make_running_instance("w0", "head", total={"CPU": 4}, idle_ms=60_000)
+    worker.ray_node.status = NodeStatus.IDLE
+    reply = ResourceDemandScheduler(event_logger).schedule(
+        sched_request(cfgs, instances=[head, worker], idle_timeout_s=10.0)
+    )
+    assert not reply.to_launch
+    assert [r.instance_id for r in reply.to_terminate] == ["i-w0"]
+
+
 if __name__ == "__main__":
     if os.environ.get("PARALLEL_CI"):
         sys.exit(pytest.main(["-n", "auto", "--boxed", "-vs", __file__]))
