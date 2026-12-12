@@ -30,6 +30,9 @@ from ray.data._internal.datasource_v2.formats.parquet.decoded_size.arrow_layout 
     _UNSUPPORTED,
     _leaf_layout,
 )
+from ray.data._internal.datasource_v2.formats.parquet.decoded_size.footer_counts import (
+    LeafChunk,
+)
 from ray.data._internal.datasource_v2.formats.parquet.decoded_size.schema_pin import (
     _pinned_walk,
 )
@@ -263,8 +266,8 @@ def test_estimate_against_pyarrow(tmp_path, case):
 
 
 def test_inexact_leaves_without_size_statistics_fall_back(tmp_path):
-    """Without SizeStatistics, a list leaf and a string leaf with no min and max fall
-    back; the int64 stays exact."""
+    """Without SizeStatistics, a list leaf and a string leaf with no min, max or
+    distinct count fall back; the int64 stays exact."""
     table = pa.table(
         {
             "i": pa.array(np.arange(N, dtype="int64")),
@@ -325,6 +328,97 @@ def test_strings_with_a_dictionary_are_guessed_from_min_and_max(
 
     estimate = _estimate(path, size_statistics=_no_size_statistics)
     assert _allocated(path) <= estimate <= slack * _allocated(path)
+
+
+class _DistinctCountOnly:
+    """A chunk with the statistics PyArrow 25 reads from a DuckDB file: a distinct
+    count, but no min and max."""
+
+    def __init__(self, chunk, distinct_count):
+        self._chunk = chunk
+        self.statistics = SimpleNamespace(
+            has_min_max=False,
+            has_distinct_count=True,
+            distinct_count=distinct_count,
+            has_null_count=True,
+            null_count=chunk.statistics.null_count,
+        )
+
+    def __getattr__(self, name):
+        # Everything but the statistics is the real chunk's.
+        return getattr(self._chunk, name)
+
+
+def _distinct_count_leaf(path, distinct_count):
+    """``path``'s one leaf in its one row group, its chunk a ``_DistinctCountOnly``."""
+    metadata = pq.read_metadata(str(path))
+    row_group = metadata.row_group(0)
+    profiles = build_leaf_profiles(
+        parquet_schema=metadata.schema,
+        pinned_schema=None,
+        format_kwargs=None,
+        file_metadata=metadata,
+    )
+    assert profiles is not None
+    profile = profiles[0]
+    assert profile is not None
+    leaf = LeafChunk(
+        index=0,
+        profile=profile,
+        chunk=_DistinctCountOnly(
+            chunk=row_group.column(0), distinct_count=distinct_count
+        ),
+        stats=None,
+        num_rows=row_group.num_rows,
+    )
+    return row_group, leaf
+
+
+@pytest.mark.parametrize("compression", ["NONE", "SNAPPY", "LZ4"])
+@pytest.mark.parametrize(
+    "distinct_values, slack",
+    [
+        (["GET", "DELETE", "OPTIONS"], 1.3),
+        ([f"code-{i:04d}" for i in range(300)], 2.2),
+    ],
+    ids=["few values", "many values"],
+)
+def test_strings_with_a_dictionary_are_guessed_from_the_distinct_count(
+    tmp_path, distinct_values, slack, compression
+):
+    """Without SizeStatistics or min and max, a string chunk with a dictionary page
+    is sized from the footer's distinct count."""
+    values = [
+        None if i % 7 == 0 else distinct_values[i % len(distinct_values)]
+        for i in range(N)
+    ]
+    path = _write(
+        _table(values, pa.string()), tmp_path / "f.parquet", compression=compression
+    )
+    row_group, leaf = _distinct_count_leaf(
+        path=path, distinct_count=len(distinct_values)
+    )
+
+    assert leaf.modelled()
+    estimate = estimate_row_group(row_group=row_group, leaves=[leaf], read=Read())
+    assert _allocated(path) <= estimate <= slack * _allocated(path)
+
+
+@pytest.mark.parametrize(
+    "compression, distinct_count", [("ZSTD", 300), ("SNAPPY", 0)]
+)
+def test_strings_with_an_unusable_distinct_count_fall_back(
+    tmp_path, compression, distinct_count
+):
+    """A dictionary page under a heavy codec may shrink too far to guess from, and
+    a distinct count of zero says nothing: both fall back."""
+    values = [f"code-{i % 300:04d}" for i in range(N)]
+    path = _write(
+        _table(values, pa.string()), tmp_path / "f.parquet", compression=compression
+    )
+    _, leaf = _distinct_count_leaf(path=path, distinct_count=distinct_count)
+
+    assert not leaf.modelled()
 
 
 def _with(stats_for_leaf_0):

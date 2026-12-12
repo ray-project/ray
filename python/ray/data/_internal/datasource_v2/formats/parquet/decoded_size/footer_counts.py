@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Iterable, Sequence
 
-from pyarrow.parquet import ColumnChunkMetaData, RowGroupMetaData
+from pyarrow.parquet import ColumnChunkMetaData, RowGroupMetaData, Statistics
 
 from ray.data._internal.datasource_v2.formats.parquet.decoded_size.arrow_layout import (
     _BINARY,
@@ -113,15 +113,48 @@ class LeafChunk:
         if values <= 0:
             return 0
         statistics = chunk.statistics
-        if statistics is None or not statistics.has_min_max:
+        if statistics is None:
             return None
-        longest = max(len(statistics.min_raw), len(statistics.max_raw))
+        if statistics.has_min_max:
+            length = max(len(statistics.min_raw), len(statistics.max_raw))
+        else:
+            length = self._mean_dictionary_value_length(statistics=statistics)
+        if length is None:
+            return None
         # The uncompressed bytes hold most values' bytes once the dictionary outgrows
         # its page and the rest are written PLAIN, or when every value is distinct.
         return max(
-            math.ceil(_MIN_MAX_LENGTH_FACTOR * longest * values),
+            math.ceil(_STRING_LENGTH_FACTOR * length * values),
             chunk.total_uncompressed_size,
         )
+
+    def _mean_dictionary_value_length(self, statistics: Statistics) -> float | None:
+        """A guess at the mean length of the dictionary page's values, from the
+        footer's distinct count: low when the page compresses more than
+        ``_DICTIONARY_PAGE_COMPRESSION`` times."""
+        chunk = self.chunk
+        if (
+            not statistics.has_distinct_count
+            or chunk.compression not in _LIGHT_CODECS
+        ):
+            return None
+        distinct_count = statistics.distinct_count
+        # The dictionary page as the file stores it: with its header, and compressed
+        # if the chunk is.
+        stored = chunk.data_page_offset - chunk.dictionary_page_offset
+        if distinct_count <= 0 or stored <= 0:
+            return None
+        smallest = max(stored - _SMALLEST_PAGE_HEADER, 1)
+        # Uncompressed, the page is at most its stored bytes plus all that
+        # compression saved the chunk.
+        saved = max(chunk.total_uncompressed_size - chunk.total_compressed_size, 0)
+        largest = min(stored + saved, chunk.total_uncompressed_size)
+        if smallest <= _INCOMPRESSIBLE_PAGE_BYTES:
+            page = smallest
+        else:
+            page = min(largest, _DICTIONARY_PAGE_COMPRESSION * smallest)
+        # A dictionary page stores each value as a 4-byte length and its bytes.
+        return max(page / distinct_count - 4, 1)
 
     def levels_known(self) -> bool:
         """Whether every array length and null count is exact."""
@@ -219,8 +252,26 @@ def leaf_chunks(
 
 # A dictionary-encoded string chunk's values are guessed at this many times the
 # longer of its min and max: on TPC-H and synthetic web logs that alone ran from
-# 0.94 to 1.25 times the true bytes.
-_MIN_MAX_LENGTH_FACTOR = 1.1
+# 0.94 to 1.25 times the true bytes. Without min and max, at this many times the
+# mean length of its dictionary page's values.
+_STRING_LENGTH_FACTOR = 1.1
+
+# No page header is shorter, so a dictionary page's values take at most its stored
+# bytes less this.
+_SMALLEST_PAGE_HEADER = 13
+
+# A stored dictionary page this small is taken as its uncompressed size: a few
+# short values barely compress.
+_INCOMPRESSIBLE_PAGE_BYTES = 256
+
+# A larger dictionary page is guessed at this many times its stored bytes: Snappy
+# and LZ4 shrank synthetic codes, dates, ids and UUIDs 1.0 to 4.4 times, and URLs
+# with a shared prefix 10 times.
+_DICTIONARY_PAGE_COMPRESSION = 4
+
+# The codecs that guess holds for: Zstandard and gzip shrank the same sequential
+# codes, dates and ids 6 to 37 times.
+_LIGHT_CODECS = frozenset({"UNCOMPRESSED", "SNAPPY", "LZ4"})
 
 # A string chunk's encodings when its footer bounds its values' bytes: no
 # dictionary or shared prefixes, and RLE or BIT_PACKED only for its levels.
