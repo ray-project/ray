@@ -5,7 +5,7 @@ import shlex
 import sys
 import time
 from subprocess import list2cmdline
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import click
 
@@ -95,11 +95,50 @@ def _log_job_status(client: JobSubmissionClient, job_id: str) -> JobStatus:
     return info.status
 
 
-async def _tail_logs(client: JobSubmissionClient, job_id: str) -> JobStatus:
+async def _tail_logs(client: JobSubmissionClient, job_id: str) -> None:
     async for lines in client.tail_job_logs(job_id):
         print(lines, end="")
 
-    return _log_job_status(client, job_id)
+
+# The CLI gives up on a status request after it fails this many times.
+_MAX_STATUS_FAILURES = 5
+
+
+def _with_retries(job_id: str, request: Callable[[], JobStatus]) -> JobStatus:
+    # The log stream also closes when the dashboard's job module dies, and status
+    # requests fail until the dashboard has restarted it. The wait for the job can
+    # last as long as the job runs. So retry a request that fails.
+    failures = 0
+    while True:
+        try:
+            return request()
+        except Exception as e:
+            failures += 1
+            if failures >= _MAX_STATUS_FAILURES:
+                raise
+            cli_logger.warning(
+                f"Failed to get the status of job '{job_id}', retrying: {e}",
+                no_format=True,
+            )
+            time.sleep(1)
+
+
+def _tail_logs_until_exit(client: JobSubmissionClient, job_id: str) -> JobStatus:
+    get_or_create_event_loop().run_until_complete(_tail_logs(client, job_id))
+    job_status = _with_retries(job_id, lambda: _log_job_status(client, job_id))
+    if not job_status.is_terminal():
+        # The log stream can close while the job is still running, for example
+        # when the dashboard's stream from the job's agent ends.
+        cli_logger.warning(
+            f"The log stream for job '{job_id}' closed while the job is "
+            f"{job_status}. Waiting for the job to exit."
+        )
+        while not _with_retries(
+            job_id, lambda: client.get_job_status(job_id)
+        ).is_terminal():
+            time.sleep(1)
+        job_status = _with_retries(job_id, lambda: _log_job_status(client, job_id))
+    return job_status
 
 
 @click.group("job")
@@ -236,7 +275,8 @@ def submit(
     """Submits a job to be run on the cluster.
 
     By default (if --no-wait is not set), streams logs to stdout until the job finishes.
-    If the job succeeded, exits with 0. If it failed, exits with 1.
+    If the job succeeded, exits with 0. If it failed, exits with 1. If the log
+    stream closes before the job finishes, waits for the job to finish.
 
     Example:
         `ray job submit -- python my_script.py --arg=val`
@@ -351,9 +391,7 @@ def submit(
             cli_logger.print(
                 "Tailing logs until the job exits (disable with --no-wait):"
             )
-            job_status = get_or_create_event_loop().run_until_complete(
-                _tail_logs(client, job_id)
-            )
+            job_status = _tail_logs_until_exit(client, job_id)
             if job_status == JobStatus.FAILED:
                 sys.exit(1)
         else:
@@ -547,7 +585,8 @@ def logs(
     Args:
         address: Address of the Ray cluster to connect to.
         job_id: The submission ID of the job whose logs to fetch.
-        follow: If True, stream the logs (``tail -f`` style) instead of printing them once.
+        follow: If True, stream the logs (``tail -f`` style) until the job exits
+            instead of printing them once.
         headers: JSON string of headers to attach to requests.
         verify: Path to a CA bundle, or boolean toggling TLS verification.
     """
@@ -556,7 +595,7 @@ def logs(
     # sdk version 0 did not have log streaming
     if follow:
         if int(sdk_version) > 0:
-            get_or_create_event_loop().run_until_complete(_tail_logs(client, job_id))
+            _tail_logs_until_exit(client, job_id)
         else:
             cli_logger.warning(
                 "Tailing logs is not enabled for the Jobs SDK client version "
