@@ -1628,7 +1628,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         ``count_withheld=False`` they are left out: the budget the actor would
         have once its plans release them."""
         actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
-        # Charged until Ray Core frees the object, not when Ray Data consumes it.
+        # Charged until Ray Core frees the object (see ``held_output_bytes``).
         held_bytes = self.resource_bank.held_output_bytes(actor_id=actor_id)
         pulled_blocks = actor_object_store.num_pulled_output_blocks
         if not count_withheld:

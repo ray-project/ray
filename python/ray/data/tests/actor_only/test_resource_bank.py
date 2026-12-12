@@ -1144,6 +1144,35 @@ def test_consumed_output_fills_its_node_until_freed(consumer_node, reports_at_su
     assert free == [900, 900, 900, 1000]
 
 
+def test_output_the_external_consumer_took_leaves_its_actors_budget():
+    """The executor's consumer may keep an output for good (``materialize``),
+    so taking it ends the charge to its actor's budget. Its node still counts
+    it until Core frees it."""
+    add_callback = _FakeAddCallback()
+    bank, actor_op = _watched_bank(add_callback)
+    bank.set_node_view(node_view={NODE: ExecutionResources(object_store_memory=1000)})
+    ref = _new_output(bank, actor_op, "aa01", task_id=TASK, size_bytes=100)
+
+    def held_and_free() -> Tuple[int, float]:
+        return (
+            bank.held_output_bytes(actor_id=ACTOR),
+            bank.free_object_store_bytes(node_id=NODE),
+        )
+
+    observed = [held_and_free()]
+    bank.on_block_consumed(
+        input_ref=cast(ObjectRef[Block], ref), external_consumer=True
+    )
+    bank.drain_consumed_blocks()
+    observed.append(held_and_free())
+    add_callback.free(bank, ref)
+    observed.append(held_and_free())
+    assert (observed, bank.live_block_refs) == (
+        [(100, 900), (0, 900), (0, 1000)],
+        {},
+    )
+
+
 def test_consumed_output_no_longer_counts_as_the_producers():
     """Until Core frees it, a consumed block keeps its entry, but every reader
     of the budget side must treat it as gone."""
