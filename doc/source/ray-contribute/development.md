@@ -225,7 +225,7 @@ nvm install 14
 nvm use 14
 ```
 
-The `install-bazel.sh` script installs `bazelisk`. Note that `bazel` is installed at `$HOME/bin/bazel`. Make sure it's on your `PATH`. If you prefer to use `bazel` directly, only version `7.5.0` is supported.
+The `install-bazel.sh` script installs `bazelisk`. Note that `bazel` is installed at `$HOME/bin/bazel`. Make sure it's on your `PATH`. If you prefer to use `bazel` directly, only version `8.8.1` is supported.
 
 ### Preparing to build Ray on macOS
 
@@ -308,7 +308,7 @@ If you run into an error building protobuf, switching from miniforge to anaconda
 
 The following links were accurate at the time of writing. If a URL has changed, search the organization's site.
 
-- Bazel 7.5.0 (<https://github.com/bazelbuild/bazel/releases/tag/7.5.0>)
+- Bazel 8.8.1 (<https://github.com/bazelbuild/bazel/releases/tag/8.8.1>)
 - Microsoft Visual Studio 2019 (or Microsoft Build Tools 2019 - <https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2019>)
 - JDK 15 (<https://www.oracle.com/java/technologies/javase-jdk15-downloads.html>)
 - Miniforge 3 (<https://github.com/conda-forge/miniforge/blob/main/README.md>)
@@ -340,7 +340,7 @@ ray/ci/env/install-bazel.sh
 
 3. Define an environment variable `BAZEL_SH` to point to `bash.exe`. If git for Windows was installed for all users, bash's path should be `C:\Program Files\Git\bin\bash.exe`. If git was installed for a single user, adjust the path accordingly.
 
-4. Install Bazel 7.5.0. Go to the Bazel 7.5.0 release page and download `bazel-7.5.0-windows-x86_64.exe`. Copy the exe into the directory of your choice. Define an environment variable `BAZEL_PATH` to the full exe path (example: `set BAZEL_PATH=C:\bazel\bazel.exe`). Also add the Bazel directory to `PATH` (example: `set PATH=%PATH%;C:\bazel`).
+4. Install Bazel 8.8.1. Go to the Bazel 8.8.1 release page and download `bazel-8.8.1-windows-x86_64.exe`. Copy the exe into the directory of your choice. Define an environment variable `BAZEL_PATH` to the full exe path (example: `set BAZEL_PATH=C:\bazel\bazel.exe`). Also add the Bazel directory to `PATH` (example: `set PATH=%PATH%;C:\bazel`).
 
 5. Download the Ray source code and build it.
 
@@ -364,7 +364,7 @@ You can tweak the build with the following environment variables (when running `
 - `RAY_DISABLE_EXTRA_CPP`: If set and equal to `1`, a regular (non-`cpp`) build won't provide some `cpp` interfaces.
 - `SKIP_BAZEL_BUILD`: If set and equal to `1`, Ray skips all Bazel build steps.
 - `SKIP_THIRDPARTY_INSTALL_CONDA_FORGE`: If set, setup skips installation of third-party packages required for build. This is active on conda-forge where pip isn't used to create a build environment.
-- `RAY_DEBUG_BUILD`: Can be set to `debug`, `asan`, or `tsan`. Ray ignores any other value.
+- `RAY_DEBUG_BUILD`: Can be set to `debug`, `asan`, `tsan`, or `deps-only`. Ray ignores any other value. `deps-only` skips the Bazel build and produces a placeholder wheel (version `100.0.0.dev0`) that installs Ray's dependencies without any Ray code.
 - `BAZEL_ARGS`: If set, pass a space-separated set of arguments to Bazel. This can be useful for restricting resource usage during builds, for example. See [the Bazel user manual](https://bazel.build/docs/user-manual) for more information about valid arguments.
 - `IS_AUTOMATED_BUILD`: Used in conda-forge CI to tweak the build for the managed CI machines.
 - `SRC_DIR`: Can be set to the root of the source checkout, defaults to `None`, which is `cwd()`.
@@ -402,12 +402,12 @@ http_archive(
   ...,
 ) if False else native.new_local_repository(
   name = "cython",
-  build_file = "bazel/BUILD.cython",
+  build_file = "bazel/cython.BUILD",
   path = "../cython",
 )
 ```
 
-This replaces the existing `http_archive` rule with one that references a sibling of your Ray directory (named `cython`) using the build file provided in the Ray repository (`bazel/BUILD.cython`). If the dependency already has a Bazel build file in it, you can use `native.local_repository` instead, and omit `build_file`.
+This replaces the existing `http_archive` rule with one that references a sibling of your Ray directory (named `cython`) using the build file provided in the Ray repository (`bazel/cython.BUILD`). If the dependency already has a Bazel build file in it, you can use `native.local_repository` instead, and omit `build_file`.
 
 To test switching back to the original rule, change `False` to `True`.
 
