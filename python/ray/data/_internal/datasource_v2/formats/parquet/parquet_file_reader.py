@@ -11,6 +11,7 @@ from typing import (
     Optional,
     Sequence,
     Set,
+    Tuple,
 )
 
 import pyarrow as pa
@@ -23,7 +24,10 @@ if TYPE_CHECKING:
     from ray.data.datasource.partitioning import Partitioning
 
 from ray._common.utils import env_integer
-from ray.data._internal.arrow_block import ArrowBlockAccessor
+from ray.data._internal.arrow_block import (
+    _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
+    ArrowBlockAccessor,
+)
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
@@ -56,7 +60,10 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     _row_group_uncompressed_size,
     read_format_kwargs,
 )
-from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+    FileChunk,
+    FileManifest,
+)
 from ray.data._internal.datasource_v2.interfaces.read_units import (
     ReadUnit,
     ReadUnitFragment,
@@ -170,6 +177,28 @@ def _estimate_batch_size_from_metadata(
     )
 
     return target_batch_size
+
+
+def _split_stubbed(manifest: FileManifest) -> Tuple[int, FileManifest]:
+    """Split a manifest into the row count of its stubbed runs and the rows
+    still to read."""
+    stub_rows = 0
+    to_read: List[int] = []
+    for idx, chunk_metadata in enumerate(manifest.file_chunk_metadatas):
+        if chunk_metadata is None:
+            to_read.append(idx)
+            continue
+        chunk = FileChunk.from_metadata(chunk_metadata)
+        if chunk.matched_rows is not None:
+            stub_rows += chunk.matched_rows
+        else:
+            to_read.append(idx)
+
+    if len(to_read) == len(manifest):
+        return stub_rows, manifest
+
+    read_mask = pa.array(to_read, type=pa.int64())
+    return stub_rows, FileManifest(manifest.as_block().take(read_mask))
 
 
 def _estimate_batch_size_from_chunk_stats(
@@ -746,6 +775,15 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             "fragment_readahead": 1,
         }
         return kwargs
+
+    @override
+    def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
+        """Answer stubbed runs from their ``FileChunk.matched_rows`` (the listing
+        sets it only on filtered counts); read everything else."""
+        stub_rows, input_split = _split_stubbed(input_split)
+        if stub_rows:
+            yield pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(stub_rows)})
+        yield from super().read(input_split)
 
     @override
     def read_metadata(self, file_manifest: FileManifest) -> Iterator[BlockMetadata]:

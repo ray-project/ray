@@ -65,8 +65,10 @@ from ray.data._internal.planner.checkpoint import (
     plan_write_op_with_checkpoint_writer,
 )
 from ray.data._internal.planner.plan_all_to_all_op import (
+    LEGACY_HASH_SHUFFLE_PATH,
     _select_shuffle_v2_op_classes,
     plan_all_to_all_op,
+    warn_shuffle_v1_deprecated,
 )
 from ray.data._internal.planner.plan_download_op import plan_download_op
 from ray.data._internal.planner.plan_list_files_op import plan_list_files_op
@@ -282,6 +284,7 @@ def plan_join_op(
         ShuffleStrategy.GPU_SHUFFLE,
     ):
         return _plan_join_shuffle_v2(logical_op, physical_children, data_context)
+    warn_shuffle_v1_deprecated(data_context, LEGACY_HASH_SHUFFLE_PATH)
     return JoinOperator(
         data_context=data_context,
         left_input_op=physical_children[0],
