@@ -38,7 +38,7 @@ from ray.data._internal.untrusted_unpickling import (
     forbid_untrusted_unpickling,
     guard_iterator,
 )
-from ray.data.block import Block
+from ray.data.block import Block, BlockAccessor
 from ray.data.context import DataContext
 
 logger = logging.getLogger(__name__)
@@ -68,8 +68,16 @@ def plan_read_files_op(
         # ``prune_input_split`` is an identity by default; ``FileScanner``
         # overrides it to drop files failing a pushed-down partition predicate.
         for block in blocks:
+<<<<<<< HEAD
             with forbid_untrusted_unpickling():
                 manifest = scanner.prune_input_split(FileManifest(block))
+=======
+            # A block can arrive empty and without the manifest's columns,
+            # such as when a checkpoint filter upstream dropped all its rows.
+            if BlockAccessor.for_block(block).num_rows() == 0:
+                continue
+            manifest = scanner.prune_input_split(FileManifest(block))
+>>>>>>> e4b65243e3 ([Data] read_mcap: read training and labeling samples, one row per sample)
             if len(manifest) == 0:
                 continue
             # Forbid unpickling flag set around the reader only; ``block_udf`` and fused
