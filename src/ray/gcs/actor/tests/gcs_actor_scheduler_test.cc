@@ -17,6 +17,7 @@
 
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -152,6 +153,15 @@ class GcsActorSchedulerTest : public ::testing::Test {
         io_context_->GetIoService(),
         *gcs_actor_table_,
         *gcs_node_manager_,
+        /*get_committed_bundle_node=*/
+        [this](const BundleID &bundle_id) -> std::optional<NodeID> {
+          for (const auto &[committed_bundle_id, node_id] : committed_bundle_nodes_) {
+            if (committed_bundle_id == bundle_id) {
+              return node_id;
+            }
+          }
+          return std::nullopt;
+        },
         /*schedule_failure_handler=*/
         [this](std::shared_ptr<gcs::GcsActor> actor,
                const rpc::RequestWorkerLeaseReply::SchedulingFailureType failure_type,
@@ -255,6 +265,22 @@ class GcsActorSchedulerTest : public ::testing::Test {
     return MakeGcsActor(msg);
   }
 
+  // Creates an actor with a PlacementGroupSchedulingStrategy targeting bundle
+  // `bundle_index` of `placement_group_id`, owned by a worker on `owner_node_id`.
+  std::shared_ptr<gcs::GcsActor> NewGcsActorInPlacementGroup(
+      const PlacementGroupID &placement_group_id,
+      int64_t bundle_index,
+      const NodeID &owner_node_id,
+      const std::unordered_map<std::string, double> &resources) {
+    rpc::TaskSpec msg = MakeActorTaskSpec(resources);
+    msg.mutable_caller_address()->set_node_id(owner_node_id.Binary());
+    auto *strategy = msg.mutable_scheduling_strategy()
+                         ->mutable_placement_group_scheduling_strategy();
+    strategy->set_placement_group_id(placement_group_id.Binary());
+    strategy->set_placement_group_bundle_index(bundle_index);
+    return MakeGcsActor(msg);
+  }
+
   std::shared_ptr<rpc::GcsNodeInfo> AddNewNode(
       std::unordered_map<std::string, double> node_resources) {
     auto node_info = GenNodeInfo();
@@ -294,6 +320,8 @@ class GcsActorSchedulerTest : public ::testing::Test {
   std::shared_ptr<rpc::RayletClientPool> raylet_client_pool_;
   ray::observability::FakeHistogram fake_scheduler_placement_time_ms_histogram_;
   NodeID local_node_id_;
+  // Bundles the fake placement group scheduler reports as committed, and their nodes.
+  std::vector<std::pair<BundleID, NodeID>> committed_bundle_nodes_;
 };
 
 /**************************************************************/
@@ -899,6 +927,37 @@ TEST_F(GcsActorSchedulerTest, TestSelectForwardingNodeForNodeAffinityStrategy) {
     auto fallback = gcs_actor_scheduler_->SelectForwardingNode(affinity_dead);
     ASSERT_TRUE(fallback == node_a_id || fallback == node_b_id);
   }
+}
+
+TEST_F(GcsActorSchedulerTest, TestSelectForwardingNodeForPlacementGroupBundle) {
+  // Two alive nodes. The owner of every actor below lives on node A.
+  auto node_a = AddNewNode({{"CPU", 8.0}});
+  auto node_b = AddNewNode({{"CPU", 8.0}});
+  auto node_a_id = NodeID::FromBinary(node_a->node_id());
+  auto node_b_id = NodeID::FromBinary(node_b->node_id());
+
+  // Bundle 0 is committed on node B, bundle 1 on a node that is not alive, and
+  // bundle 2 is not committed yet.
+  auto pg_id = PlacementGroupID::Of(JobID::FromInt(1));
+  committed_bundle_nodes_.emplace_back(BundleID(pg_id, 0), node_b_id);
+  committed_bundle_nodes_.emplace_back(BundleID(pg_id, 1), NodeID::FromRandom());
+
+  // An actor that targets a specific committed bundle is forwarded to the bundle's
+  // node rather than the owner's node, so the raylet there can schedule it without
+  // the cluster resource view.
+  auto in_bundle_0 = NewGcsActorInPlacementGroup(pg_id, 0, node_a_id, {{"CPU", 1.0}});
+  ASSERT_EQ(gcs_actor_scheduler_->SelectForwardingNode(in_bundle_0), node_b_id);
+
+  // A bundle on a node that is not alive, a bundle that is not committed, and an
+  // actor that doesn't target a specific bundle (bundle_index=-1) all fall back to
+  // the owner's node.
+  auto in_bundle_1 = NewGcsActorInPlacementGroup(pg_id, 1, node_a_id, {{"CPU", 1.0}});
+  auto in_bundle_2 = NewGcsActorInPlacementGroup(pg_id, 2, node_a_id, {{"CPU", 1.0}});
+  auto in_any_bundle =
+      NewGcsActorInPlacementGroup(pg_id, -1, node_a_id, {{"CPU", 1.0}});
+  ASSERT_EQ(gcs_actor_scheduler_->SelectForwardingNode(in_bundle_1), node_a_id);
+  ASSERT_EQ(gcs_actor_scheduler_->SelectForwardingNode(in_bundle_2), node_a_id);
+  ASSERT_EQ(gcs_actor_scheduler_->SelectForwardingNode(in_any_bundle), node_a_id);
 }
 
 }  // namespace gcs

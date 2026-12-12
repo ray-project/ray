@@ -584,6 +584,11 @@ GcsPlacementGroupScheduler::GetBundlesOnNode(const NodeID &node_id) const {
   return bundles_on_node;
 }
 
+std::optional<NodeID> GcsPlacementGroupScheduler::GetCommittedBundleNode(
+    const BundleID &bundle_id) const {
+  return committed_bundle_location_index_.GetBundleLocation(bundle_id);
+}
+
 void GcsPlacementGroupScheduler::ReleaseUnusedBundles(
     const absl::flat_hash_map<NodeID, std::vector<rpc::Bundle>> &node_to_bundles) {
   // The purpose of this function is to release bundles that may be leaked.

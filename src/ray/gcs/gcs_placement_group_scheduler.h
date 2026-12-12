@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -337,6 +338,12 @@ class GcsPlacementGroupScheduler : public GcsPlacementGroupSchedulerInterface {
   /// \return The bundles belong to the node.
   absl::flat_hash_map<PlacementGroupID, std::vector<int64_t>> GetBundlesOnNode(
       const NodeID &node_id) const override;
+
+  /// Get the node on which the specified bundle is committed.
+  ///
+  /// \param bundle_id ID of a bundle.
+  /// \return The node the bundle is committed on, or std::nullopt if it's not committed.
+  std::optional<NodeID> GetCommittedBundleNode(const BundleID &bundle_id) const;
 
   /// Notify raylets to release unused bundles.
   ///
