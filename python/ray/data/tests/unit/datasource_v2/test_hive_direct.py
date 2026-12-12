@@ -12,6 +12,7 @@ from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveRead
 from ray.data._internal.datasource_v2.formats.hive.hive_direct import (
     HiveDirectDatasource,
     HiveFileTable,
+    _cast_hive_csv_integer,
     _cast_hive_timestamps,
     _parse_file_table,
     _read_schema,
@@ -30,6 +31,10 @@ def _metadata(file_format="parquet", table_type="EXTERNAL_TABLE", properties=Non
         "orc": (
             "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat",
             "org.apache.hadoop.hive.ql.io.orc.OrcSerde",
+        ),
+        "csv": (
+            "org.apache.hadoop.mapred.TextInputFormat",
+            "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
         ),
     }
     input_format, serde = formats[file_format]
@@ -106,6 +111,36 @@ def test_serde_transactional_key_is_not_a_table_transaction_flag():
     rows = _metadata()
     rows.extend([("Storage Desc Params:", None, None), ("", "transactional", "true")])
     assert _parse_file_table(rows).file_format == "parquet"
+
+
+@pytest.mark.parametrize(
+    "key,value,error",
+    [
+        pytest.param("field.delim", ";", "comma or tab", id="delimiter"),
+        pytest.param("escape.delim", r"\\", "escape.delim", id="escape"),
+        pytest.param("skip.header.line.count", "1", "skip.header", id="header"),
+        pytest.param("serialization.null.format", "NULL", "null.format", id="null"),
+    ],
+)
+def test_csv_rejects_unsupported_hive_properties(key, value, error):
+    schema = [("id", "int", None), ("payload", "string", None)]
+    rows = _metadata("csv")
+    rows[1:3] = schema
+    rows.extend(
+        [
+            ("Storage Desc Params:", None, None),
+            ("", "serialization.format".ljust(20), ",".ljust(20)),
+            ("", key.ljust(20), value.ljust(20)),
+        ]
+    )
+    with pytest.raises(ValueError, match=error):
+        _parse_file_table(rows)
+
+
+def test_csv_rejects_nondecimal_integer_with_file_and_column():
+    field = pa.field("id", pa.int32())
+    with pytest.raises(ValueError, match=r"decimal integer.*part-0.*column 'id'"):
+        _cast_hive_csv_integer(pa.chunked_array([["0x10"]]), field, "part-0")
 
 
 @pytest.mark.parametrize("section", ["table", "serde"])
@@ -588,6 +623,7 @@ def test_orc_adaptive_batch_size_with_hive_projection(
         )
     )
     scanner = source.create_scanner(source.infer_schema(None))
+    assert isinstance(scanner, hive_direct._HiveOrcScanner)
     assert scanner.target_block_size == 65536
     scanner = replace(scanner, batch_size=batch_size)
     scanner, residual = scanner.push_filters(col("id") >= 128)

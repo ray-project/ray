@@ -4616,8 +4616,8 @@ def read_hive(
         and selects the requested columns locally.
 
     Notes:
-        Direct reads retain Hive's schema. Widening supports only signed
-        integers, FLOAT to DOUBLE, and same-scale DECIMAL precision increases,
+        Direct reads retain Hive's schema. Parquet and ORC widening supports
+        only signed integers, FLOAT to DOUBLE, and same-scale DECIMAL precision increases,
         including supported ARRAY/MAP/STRUCT types. Top-level CHAR/VARCHAR
         enforce lengths, with padding for CHAR; nested CHAR/VARCHAR is unsupported.
         TIMESTAMP uses timezone-naive microseconds, rounded down even before
@@ -4635,6 +4635,20 @@ def read_hive(
 
         Parquet schema checks add footer I/O that can repeat across splits
         and delay first output.
+
+        CSV and TSV support headerless UTF-8 text with Hadoop
+        ``TextInputFormat`` and Hive ``LazySimpleSerDe``. Use comma or tab
+        field delimiters, default ``\\N`` nulls, and unescaped fields. Quotes
+        are literal characters. Hive supplies the column order and types
+        (``STRING``, ``INT``, and ``BIGINT``), even for empty tables. Each record
+        must have exactly the declared number of fields. Integer fields require
+        a decimal integer in range or the null marker. Records that span
+        multiple Arrow CSV block boundaries can fail to parse. The default
+        block size is 1 MiB.
+
+        Ray reads CSV and TSV files in parallel directly under the table
+        location. Names starting with ``.`` or ``_`` are ignored. Other
+        subdirectories are unsupported.
 
     Examples:
 
@@ -4712,7 +4726,7 @@ def read_hive(
             data scanning. HS2 mode sends it as SQL; direct mode uses Ray's
             global limit. This argument isn't supported for query reads.
         read_mode: ``"hs2"`` preserves the single-query HiveServer2 path.
-            ``"direct"`` uses native Parquet/ORC readers for nonpartitioned,
+            ``"direct"`` uses native Parquet, ORC, or CSV readers for nonpartitioned,
             non-ACID tables. Queries, custom SerDes, Iceberg/Delta/Hudi, and
             Parquet positional access are unsupported. The driver validates
             Hive metadata before file planning. See Notes for compatibility.
@@ -4720,7 +4734,7 @@ def read_hive(
             Driver and workers need storage credentials, network access and
             client dependencies; storage access doesn't inherit HS2 policies.
             HDFS needs Hadoop/libhdfs; S3 uses the filesystem's credentials.
-        merge_schema: In direct mode, ``True`` reads all eligible file schemas
+        merge_schema: For Parquet and ORC in direct mode, ``True`` reads all eligible file schemas
             on the driver before returning the Dataset and retains their paths
             and sizes. ``False`` (default) samples up to 16 files and may miss
             incompatible files. Mixed Parquet timestamp units can fail in Arrow
@@ -4728,6 +4742,7 @@ def read_hive(
             apply; errors never replay through HS2. Full inference adds driver
             I/O and O(files) serialized lineage. Retained paths aren't an atomic
             snapshot and don't protect against same-path replacements.
+            CSV and TSV require ``False`` because Hive supplies their schema.
             See https://github.com/ray-project/ray/issues/67040 for
             planning optimizations.
         num_cpus: The number of CPUs to reserve for the read task.
