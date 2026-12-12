@@ -4,7 +4,7 @@ Run once, by hand, on a cluster that can write the output bucket. The output
 is a {CSV, JSONL} x {plain, gzip} x {512 MiB, 2 GiB per file} copy of the
 source table:
 
-    <output-root>/{csv,csv_gzip,jsonl,jsonl_gzip}/sf100/lineitem_{512mib,2gib}/
+    <output-root>/{csv,csv_gzip,jsonl,jsonl_gzip}/sf10/lineitem_{512mib,2gib}/
 """
 
 import argparse
@@ -19,7 +19,7 @@ import ray
 from ray.data import DataContext, Dataset
 from ray.data.datasource import FilenameProvider
 
-SOURCE = "s3://ray-benchmark-data/tpch/parquet/sf100/lineitem"
+SOURCE = "s3://ray-benchmark-data/tpch/parquet/sf10/lineitem"
 OUTPUT_ROOT = "s3://ray-benchmark-data/tpch"
 TARGET_FILE_BYTES = {"512mib": 512 * 1024**2, "2gib": 2 * 1024**3}
 # (format, encoding) -> (output directory, file extension).
@@ -76,7 +76,7 @@ def main(args: argparse.Namespace) -> None:
             ds = source.repartition(n)
             for encoding in ("plain", "gzip"):
                 directory, extension = OUTPUTS[(fmt, encoding)]
-                path = f"{args.output_root}/{directory}/sf100/lineitem_{size}"
+                path = f"{args.output_root}/{directory}/sf10/lineitem_{size}"
                 print(f"Writing {n} {extension} files to {path}")
                 write(ds, fmt, path, extension, compressed=encoding == "gzip")
 
