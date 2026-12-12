@@ -7,7 +7,9 @@ are safe anytime on the executor thread.
 ::
 
     set_node_view                  # once per scheduling tick
+    set_has_external_consumer      # consumer thread, when an iterator starts
     drain_consumed_blocks          # once per tick; applies queued consumptions
+    release_taken_sink_outputs     # when a consumer waits for output
          |
          |  maybe_register_actor   # first sighting of an actor on a node
          |       |
@@ -1130,6 +1132,12 @@ class ResourceBankBase(ABC):
     def drain_consumed_blocks(self) -> None:
         raise NotImplementedError
 
+    def set_has_external_consumer(self) -> None:
+        raise NotImplementedError
+
+    def release_taken_sink_outputs(self) -> None:
+        raise NotImplementedError
+
     def held_output_bytes(self, *, actor_id: ActorId) -> int:
         """Output bytes of ``actor_id`` that occupy the object store."""
         return self.live_object_store(actor_id=actor_id).num_pulled_output_bytes
@@ -1242,6 +1250,12 @@ class ResourceBank(ResourceBankBase):
         # Bytes of each node's ``counted_on_node`` outputs. See
         # ``free_object_store_bytes``.
         self._data_released_bytes_by_node: Dict[NodeIdStr, int] = {}
+        # Whether an iterator reads the executor's output. See
+        # ``set_has_external_consumer``.
+        self._has_external_consumer = False
+        # Outputs an iterator took that are still charged to their actors. See
+        # ``release_taken_sink_outputs``.
+        self._taken_sink_refs: Dict[str, UniqueBlockMetadata] = {}
         # To have 1 source of truth of the shape of the cluster, we set this value
         # at the start of each scheduling loop.
         self._node_view: Optional[Dict[NodeIdStr, ExecutionResources]] = None
@@ -1352,9 +1366,11 @@ class ResourceBank(ResourceBankBase):
         moves a local input's bytes onto its node's count, which counted them as
         the task's input until then.
 
-        ``external_consumer`` marks a block the executor's consumer took. It
-        stops counting toward its actor's budget, since the consumer may keep it
-        for good (``materialize``), but its node counts it until it is freed.
+        ``external_consumer`` marks a block the executor's consumer took. If an
+        iterator took it, it counts toward its actor's budget until it is freed
+        or the consumer waits (``release_taken_sink_outputs``). Otherwise it
+        stops counting at once, since the consumer may keep it for good
+        (``materialize``). Its node counts it until it is freed either way.
         """
         if not actor_only_backend_enabled():
             raise NotImplementedError
@@ -1397,10 +1413,35 @@ class ResourceBank(ResourceBankBase):
             self._apply_freed_ref(ref_key=ref_key, unique_bm=unique_bm)
 
     @override
+    def set_has_external_consumer(self) -> None:
+        """Record that an iterator (``iter_batches``, ``streaming_split``)
+        reads the executor's output. Applies to outputs taken from then on.
+
+        Called from consumer threads. It only ever sets one bool to True, which
+        is atomic, so it needs no lock.
+        """
+        if not actor_only_backend_enabled():
+            raise NotImplementedError
+
+        self._has_external_consumer = True
+
+    @override
+    def release_taken_sink_outputs(self) -> None:
+        """Stop charging actors for the outputs an iterator took. Call when a
+        consumer waits for output: its caller may keep what it took (a list of
+        batches), so no free would come. Executor thread ONLY."""
+        if not actor_only_backend_enabled():
+            raise NotImplementedError
+
+        for unique_bm in self._taken_sink_refs.values():
+            self._set_counted_on_actor(unique_bm=unique_bm, counted=False)
+        self._taken_sink_refs = {}
+
+    @override
     def held_output_bytes(self, *, actor_id: ActorId) -> int:
         """Pulled bytes plus ``counted_on_actor`` bytes: an output counts until
         Ray Core frees it, not until Ray Data consumes it, unless the
-        executor's consumer took it."""
+        executor's consumer took it (see ``on_block_consumed``)."""
         if not actor_only_backend_enabled():
             raise NotImplementedError
         pulled = self.live_object_store(actor_id=actor_id).num_pulled_output_bytes
@@ -1500,8 +1541,8 @@ class ResourceBank(ResourceBankBase):
     ) -> None:
         """Release one tracked ref's budget. Unknown or already-released refs
         do nothing, except that a later report for a local input puts its bytes
-        on its node's count, and one from the external consumer takes them off
-        its actor's."""
+        on its node's count, and one from the external consumer is passed to
+        ``_on_taken_from_sink``."""
         unique_bm = self.live_block_refs.get(ref_key)
         if unique_bm is None:
             return
@@ -1509,7 +1550,7 @@ class ResourceBank(ResourceBankBase):
             if not local_input:
                 self._set_counted_on_node(unique_bm=unique_bm, counted=True)
             if external_consumer:
-                self._set_counted_on_actor(unique_bm=unique_bm, counted=False)
+                self._on_taken_from_sink(ref_key=ref_key, unique_bm=unique_bm)
             return
         self._set_withheld(ref_key=ref_key, withheld=False)
         self.stats.on_block_consumed(
@@ -1519,12 +1560,24 @@ class ResourceBank(ResourceBankBase):
         )
         if unique_bm.state is BlockState.HELD:
             unique_bm.state = BlockState.DATA_RELEASED
-            if not external_consumer:
-                self._set_counted_on_actor(unique_bm=unique_bm, counted=True)
+            self._set_counted_on_actor(unique_bm=unique_bm, counted=True)
+            if external_consumer:
+                self._on_taken_from_sink(ref_key=ref_key, unique_bm=unique_bm)
             if not local_input:
                 self._set_counted_on_node(unique_bm=unique_bm, counted=True)
         else:
             del self.live_block_refs[ref_key]
+
+    def _on_taken_from_sink(
+        self, *, ref_key: str, unique_bm: UniqueBlockMetadata
+    ) -> None:
+        """An iterator drops each output once read, so it stays charged to its
+        actor until it is freed. Other consumers may keep it for good."""
+        if self._has_external_consumer:
+            if unique_bm.counted_on_actor:
+                self._taken_sink_refs[ref_key] = unique_bm
+        else:
+            self._set_counted_on_actor(unique_bm=unique_bm, counted=False)
 
     def _apply_freed_ref(self, *, ref_key: str, unique_bm: UniqueBlockMetadata) -> None:
         """Ray Core freed ``unique_bm``'s object. A report for an entry that's
@@ -1532,6 +1585,7 @@ class ResourceBank(ResourceBankBase):
         if self.live_block_refs.get(ref_key) is not unique_bm:
             return
         if unique_bm.state is BlockState.DATA_RELEASED:
+            self._taken_sink_refs.pop(ref_key, None)
             self._set_counted_on_actor(unique_bm=unique_bm, counted=False)
             self._set_counted_on_node(unique_bm=unique_bm, counted=False)
             del self.live_block_refs[ref_key]
@@ -1739,6 +1793,7 @@ class ResourceBank(ResourceBankBase):
         self._reserved_headroom_bytes = {}
         self._data_released_bytes_by_actor = {}
         self._data_released_bytes_by_node = {}
+        self._taken_sink_refs = {}
         # Drop any reports that arrived after the drain above (e.g. a straggler
         # consumer); they reference now-released refs and would otherwise
         # accumulate unbounded across executions.

@@ -1144,13 +1144,30 @@ def test_consumed_output_fills_its_node_until_freed(consumer_node, reports_at_su
     assert free == [900, 900, 900, 1000]
 
 
-def test_output_the_external_consumer_took_leaves_its_actors_budget():
-    """The executor's consumer may keep an output for good (``materialize``),
-    so taking it ends the charge to its actor's budget. Its node still counts
-    it until Core frees it."""
+@pytest.mark.parametrize(
+    "has_external_consumer, consumer_waits, expected",
+    [
+        # materialize() may keep the output for good: released at take.
+        (False, False, [(100, 900), (0, 900), (0, 900), (0, 1000)]),
+        # An iterator drops it: charged until Core frees it.
+        (True, False, [(100, 900), (100, 900), (100, 900), (0, 1000)]),
+        # An iterator whose caller keeps it: released once the consumer waits.
+        (True, True, [(100, 900), (100, 900), (0, 900), (0, 1000)]),
+    ],
+)
+def test_output_the_external_consumer_took_stays_on_its_actor_only_for_iterators(
+    has_external_consumer: bool,
+    consumer_waits: bool,
+    expected: List[Tuple[int, float]],
+):
+    """An output the executor's consumer took counts toward its actor's budget
+    until Core frees it only if an iterator took it and no consumer has waited
+    since. Its node counts it until it is freed either way."""
     add_callback = _FakeAddCallback()
     bank, actor_op = _watched_bank(add_callback)
     bank.set_node_view(node_view={NODE: ExecutionResources(object_store_memory=1000)})
+    if has_external_consumer:
+        bank.set_has_external_consumer()
     ref = _new_output(bank, actor_op, "aa01", task_id=TASK, size_bytes=100)
 
     def held_and_free() -> Tuple[int, float]:
@@ -1165,10 +1182,14 @@ def test_output_the_external_consumer_took_leaves_its_actors_budget():
     )
     bank.drain_consumed_blocks()
     observed.append(held_and_free())
+    if consumer_waits:
+        bank.release_taken_sink_outputs()
+    observed.append(held_and_free())
     add_callback.free(bank, ref)
     observed.append(held_and_free())
-    assert (observed, bank.live_block_refs) == (
-        [(100, 900), (0, 900), (0, 1000)],
+    assert (observed, bank.live_block_refs, bank._taken_sink_refs) == (
+        expected,
+        {},
         {},
     )
 

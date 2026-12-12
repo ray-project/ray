@@ -643,6 +643,8 @@ class StreamingExecutor(Executor, threading.Thread):
             self._resource_manager.set_external_consumer_bytes(num_bytes)
             if freed:
                 self._scheduler_wakeup.set()
+        if self._resource_bank is not None:
+            self._resource_bank.set_has_external_consumer()
 
     def _generate_stats(self) -> DatasetStats:
         """Create a new stats object reflecting execution status so far."""
