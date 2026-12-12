@@ -50,6 +50,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Episode-metadata columns locating each episode's data parquet file.
+_DATA_CHUNK_INDEX_COLUMN = "data/chunk_index"
+_DATA_FILE_INDEX_COLUMN = "data/file_index"
+
 
 class _LeRobotRoot(NamedTuple):
     """Per-root derived state for the LeRobot datasource built on the driver."""
@@ -243,7 +247,8 @@ def _build_schema(
     path = _join_under_root(
         fs_root,
         data_path.format(
-            chunk_index=ep["data/chunk_index"], file_index=ep["data/file_index"]
+            chunk_index=ep[_DATA_CHUNK_INDEX_COLUMN],
+            file_index=ep[_DATA_FILE_INDEX_COLUMN],
         ),
     )
     with fs.open(path, "rb") as f:
@@ -594,8 +599,8 @@ def _build_root(
         "episode_index",
         "_global_from_index",
         "_global_to_index",
-        "data/chunk_index",
-        "data/file_index",
+        _DATA_CHUNK_INDEX_COLUMN,
+        _DATA_FILE_INDEX_COLUMN,
     ]
     for vk in meta.video_keys:
         keep += [
@@ -1379,7 +1384,9 @@ def _resolve_paths(root: _LeRobotRoot, ep_slice: pa.Table) -> tuple:
         _join_under_root(
             root.fs_root, root.data_path.format(chunk_index=c, file_index=f)
         )
-        for c, f in sorted(_unique_files("data/chunk_index", "data/file_index"))
+        for c, f in sorted(
+            _unique_files(_DATA_CHUNK_INDEX_COLUMN, _DATA_FILE_INDEX_COLUMN)
+        )
     ]
 
     video_segs: List[str] = []
@@ -1729,8 +1736,8 @@ class LeRobotDatasource(Datasource):
                 key_columns.append(eps.column(f"videos/{vk}/file_index").to_pylist())
         else:
             # No video files (image dataset): group by the data parquet file.
-            key_columns.append(eps.column("data/chunk_index").to_pylist())
-            key_columns.append(eps.column("data/file_index").to_pylist())
+            key_columns.append(eps.column(_DATA_CHUNK_INDEX_COLUMN).to_pylist())
+            key_columns.append(eps.column(_DATA_FILE_INDEX_COLUMN).to_pylist())
 
         from_indices = eps.column("_global_from_index").to_pylist()
         to_indices = eps.column("_global_to_index").to_pylist()
