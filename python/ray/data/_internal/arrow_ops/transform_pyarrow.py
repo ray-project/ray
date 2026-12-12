@@ -156,8 +156,10 @@ def _numeric_hash_key(column: "pyarrow.ChunkedArray") -> "pyarrow.ChunkedArray":
         return column.cast(pyarrow.int64(), safe=False)
 
     values = column.cast(pyarrow.float64())
+    # int64 holds [-2**63, 2**63), so -2.0**63 is integral but 2.0**63 is not.
     is_integral = pac.and_(
-        pac.equal(values, pac.floor(values)), pac.less(pac.abs(values), 2.0**63)
+        pac.equal(values, pac.floor(values)),
+        pac.and_(pac.greater_equal(values, -(2.0**63)), pac.less(values, 2.0**63)),
     )
     as_int = pac.cast(pac.if_else(is_integral, values, 0.0), pyarrow.int64())
     bits = pyarrow.chunked_array(

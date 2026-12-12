@@ -320,15 +320,14 @@ def test_hash_partition_int_and_float_keys_consistent(
         _hash_partition_vectorized(pa.table({"k": floats}), num_partitions),
     )
 
-    # Edge values: -0.0 is 0, negative and large integral floats match their
-    # integer, and non-integral floats hash without raising.
+    # Edge values: -0.0 is 0, negative and large integral floats (down to the
+    # int64 minimum) match their integer, and non-integral floats hash without
+    # raising.
+    int_edges = pa.array([0, -3, 2**60, -(2**63)], pa.int64())
+    float_edges = pa.array([-0.0, -3.0, float(2**60), -(2.0**63)])
     assert np.array_equal(
-        _hash_partition_vectorized(
-            pa.table({"k": pa.array([0, -3, 2**60], pa.int64())}), num_partitions
-        ),
-        _hash_partition_vectorized(
-            pa.table({"k": pa.array([-0.0, -3.0, float(2**60)])}), num_partitions
-        ),
+        _hash_partition_vectorized(pa.table({"k": int_edges}), num_partitions),
+        _hash_partition_vectorized(pa.table({"k": float_edges}), num_partitions),
     )
     _hash_partition_vectorized(
         pa.table({"k": pa.array([1.5, float("nan"), float("inf"), 2.0**70])}),
