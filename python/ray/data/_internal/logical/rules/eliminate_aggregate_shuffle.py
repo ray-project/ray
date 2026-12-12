@@ -116,6 +116,10 @@ class EliminateAggregateShuffle(Rule):
         if shuffle_ops is None:
             return None
         map_op = shuffle_ops[-1]
+        # Replacing it would drop the maps fused into the disk shuffle's writer.
+        # Only a shuffle restored in an earlier optimizer pass has them.
+        if len(map_op._logical_operators) > 1:
+            return None
         (source,) = map_op.input_dependencies
 
         distribution = aggregate.required_input_distribution
