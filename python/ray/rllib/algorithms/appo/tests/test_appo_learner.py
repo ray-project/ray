@@ -1,3 +1,4 @@
+import tempfile
 import time
 import unittest
 
@@ -86,6 +87,22 @@ class TestAPPOLearner(unittest.TestCase):
         learner_group.update(batch=train_batch.as_multi_agent())
 
         algo.stop()
+
+    def test_kl_coeff_survives_save_and_restore(self):
+        """The adapted KL coefficient is part of the Learner's checkpoint."""
+        env = gym.make("CartPole-v1")
+        config = appo.APPOConfig().environment("CartPole-v1").training(kl_coeff=1.0)
+        learner = config.build_learner(env=env)
+        learner.curr_kl_coeffs_per_module[DEFAULT_MODULE_ID].data.fill_(0.0625)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            learner.save_to_path(tmpdir)
+            restored = config.build_learner(env=env)
+            restored.restore_from_path(tmpdir)
+
+        self.assertEqual(
+            restored.curr_kl_coeffs_per_module[DEFAULT_MODULE_ID].item(), 0.0625
+        )
 
     def test_kl_coeff_changes(self):
         initial_kl_coeff = 0.01

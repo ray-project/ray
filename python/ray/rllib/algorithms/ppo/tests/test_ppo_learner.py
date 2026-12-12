@@ -9,6 +9,7 @@ import ray.rllib.algorithms.ppo as ppo
 from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_CURR_KL_COEFF_KEY,
     LEARNER_RESULTS_KL_KEY,
+    LEARNER_STATE_CURR_KL_COEFFS_KEY,
 )
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.rl_module import DEFAULT_MODULE_ID
@@ -84,6 +85,28 @@ class TestPPO(unittest.TestCase):
             s1 = learner_group1.get_state()
             s2 = learner_group2.get_state()
             check(s1, s2)
+
+    def test_kl_coeff_survives_save_and_restore(self):
+        """The adapted KL coefficient is part of the Learner's checkpoint."""
+        config = ppo.PPOConfig().training(kl_coeff=1.0)
+        learner = config.build_learner(env=self.ENV)
+        learner.curr_kl_coeffs_per_module[DEFAULT_MODULE_ID].data.fill_(0.0625)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            learner.save_to_path(tmpdir)
+            restored = config.build_learner(env=self.ENV)
+            restored.restore_from_path(tmpdir)
+
+        check(restored.curr_kl_coeffs_per_module[DEFAULT_MODULE_ID].item(), 0.0625)
+
+    def test_restore_skips_the_kl_coeff_of_an_unknown_module(self):
+        learner = ppo.PPOConfig().build_learner(env=self.ENV)
+        state = learner.get_state()
+        state[LEARNER_STATE_CURR_KL_COEFFS_KEY]["not_a_module"] = 0.5
+
+        learner.set_state(state)
+
+        self.assertNotIn("not_a_module", learner.curr_kl_coeffs_per_module)
 
     def test_skipped_update_leaves_the_kl_coeff_alone(self):
         """A skipped update measures no KL, so it must not move the KL coefficient."""
