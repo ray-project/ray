@@ -139,7 +139,12 @@ def _physical_dag(ds: Dataset) -> PhysicalOperator:
 
 
 def _skips_aggregate_shuffle(ds: Dataset) -> bool:
-    return any("mode=complete" in op.name for op in _physical_dag(ds).post_order_iter())
+    # A one-phase aggregation of raw rows (complete), or of the partial state
+    # EagerAggregation leaves below a join (final).
+    return any(
+        "mode=complete" in op.name or "mode=final" in op.name
+        for op in _physical_dag(ds).post_order_iter()
+    )
 
 
 def _sum_every_column(
@@ -385,6 +390,8 @@ def test_project_preserves_columns_without_schema(
             True,
             id="with_column",
         ),
+        # Sums only lval, a left column: EagerAggregation moves the select
+        # below the join, and the group-by skips its shuffle in mode=final.
         pytest.param(
             lambda: _join().select_columns(["id", "lval"]),
             lambda: _join_pd()[["id", "lval"]],
@@ -587,11 +594,13 @@ def _filter_join_sum_add_column() -> Dataset:
         pytest.param(_filter_join_sum_add_column, id="map_between_join_and_groupby"),
         # TPC-H q18 shape: with a limit downstream, FuseOperators doesn't fuse
         # into the reduce, so the select stays between the join and the group-by.
+        # The aggregation reads both inputs, so EagerAggregation doesn't move
+        # the select below the join.
         pytest.param(
             lambda: _join()
-            .select_columns(["id", "rval"])
+            .select_columns(["id", "lval", "rval"])
             .groupby("id")
-            .aggregate(Sum(on="rval", alias_name="s"))
+            .aggregate(Sum(on="rval", alias_name="s"), Sum(on="lval", alias_name="l"))
             .sort(["s", "id"])
             .limit(5),
             id="downstream_limit",

@@ -9,6 +9,7 @@ from .configure_map_task_memory import (
     ConfigureMapTaskMemoryUsingOutputSize,
 )
 from .derive_list_files_pushdown import DeriveListFilesPushdown
+from .eager_aggregation import EagerAggregation
 from .eliminate_aggregate_shuffle import (
     EliminateAggregateShuffle,
     EnsureLocalAggregateReadsWholePartitions,
@@ -34,6 +35,7 @@ __all__ = [
     "ConfigureMapTaskMemoryRule",
     "ConfigureMapTaskMemoryUsingOutputSize",
     "DeriveListFilesPushdown",
+    "EagerAggregation",
     "EliminateAggregateShuffle",
     "EnsureLocalAggregateReadsWholePartitions",
     "ExtractEquiJoinKeys",
