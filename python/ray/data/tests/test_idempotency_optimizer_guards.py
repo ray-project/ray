@@ -5,6 +5,8 @@ Covers the shared ``is_idempotent`` contract as consumed by CommonSubExprElimina
 ProjectionPushdown, PredicatePushdown, and LimitPushdown.
 """
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import ray
@@ -132,6 +134,15 @@ def test_filter_with_nonidempotent_predicate_not_fused(ray_start_regular_shared)
     )
     plan = _optimized_plan_str(ds)
     assert plan.count("Filter[") == 2, plan
+
+
+def test_filter_with_row_id_not_pushed_into_read(ray_start_regular_shared, tmp_path):
+    # Pushing ``x > 1`` into the read would renumber the rows the id sees.
+    pq.write_table(pa.table({"x": list(range(10))}), tmp_path / "data.parquet")
+    predicate = (col("x") > 1) & (monotonically_increasing_id() < 5)
+    ds = ray.data.read_parquet(str(tmp_path)).filter(expr=predicate)
+    # Pushed, the ids restart at x=2 and the filter keeps x=2..6.
+    assert sorted(row["x"] for row in ds.take_all()) == [2, 3, 4]
 
 
 # ---------------------------------------------------------------------------

@@ -180,6 +180,26 @@ def test_partition_filter_keeps_physical_statistics_pruning(tmp_path):
     assert all(group.fully_matched for group in chunks.row_groups)
 
 
+@pytest.mark.parametrize(
+    "year, unit_ids",
+    [
+        pytest.param("2024", [(2,), (3,)], id="other_partition"),
+        pytest.param("2023", [(0,), (1,), (2,), (3,)], id="matching_partition"),
+    ],
+)
+def test_mixed_filter_prunes_by_the_files_partition_value(tmp_path, year, unit_ids):
+    """``(year == "2023") | (id >= 50)`` prunes on ``id`` where ``year`` differs."""
+    path = tmp_path / f"year={year}" / "data.parquet"
+    path.parent.mkdir()
+    path, size = _write(path, pa.table({"id": list(range(100))}), row_group_size=25)
+    chunks = _reader(
+        filter_expr=(col("year") == "2023") | (col("id") >= 50),
+        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+    )._read_and_chunk(FileInfo(path, size))
+    assert [group.unit_ids for group in chunks.row_groups] == unit_ids
+    assert not any(group.fully_matched for group in chunks.row_groups)
+
+
 def test_unsampled_partition_column_does_not_use_overridden_statistics(tmp_path):
     path = tmp_path / "year=2024" / "data.parquet"
     path.parent.mkdir()
