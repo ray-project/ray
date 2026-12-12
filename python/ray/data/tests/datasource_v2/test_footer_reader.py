@@ -4,11 +4,17 @@
 these drive it directly against local Parquet fixtures. No Ray cluster needed.
 """
 
+import operator
+import tempfile
 import time
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import Mock, PropertyMock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 from pyarrow.fs import LocalFileSystem
 
 from ray.data._internal.datasource_v2.common.file_pruners import (
@@ -18,6 +24,7 @@ from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     FooterReader,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
+from ray.data._internal.planner.plan_expression.expression_evaluator import eval_expr
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
 
@@ -36,6 +43,39 @@ def four_row_groups(tmp_path):
 
 def _reader(**kwargs):
     return FooterReader(filesystem=LocalFileSystem(), io_concurrency=2, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "attempts, errors, expected_calls",
+    [
+        (1, ["custom footer error"], 1),
+        (3, ["custom footer error"], 3),
+        (3, [], 1),
+        (3, ["unrelated error"], 1),
+    ],
+)
+def test_footer_reader_uses_explicit_io_retry_config(
+    monkeypatch, attempts, errors, expected_calls
+):
+    from ray.data.context import DataContext
+
+    monkeypatch.setattr("ray._common.retry.time.sleep", lambda _: None)
+    ctx = DataContext(io_retry_max_attempts=9)
+    ctx.retried_io_errors = ["custom footer error"]
+    reader = _reader(io_retry_max_attempts=attempts, retried_io_errors=errors)
+    errors.append("later error")
+    assert "later error" not in reader.retried_io_errors
+    fragment = Mock()
+    metadata = PropertyMock(side_effect=OSError("custom footer error"))
+    type(fragment).metadata = metadata
+    reader.file_format = Mock()
+    reader.file_format.make_fragment.return_value = fragment
+
+    with reader.pool, DataContext.current(ctx):
+        with pytest.raises(OSError, match="custom footer error"):
+            reader._read_and_chunk(FileInfo("ids.parquet", 123))
+
+    assert metadata.call_count == expected_calls
 
 
 def _filter_leaves(reader, metadata):
@@ -208,6 +248,48 @@ def test_declared_schema_cast_prevents_raw_statistics_pruning(tmp_path):
     assert not chunks.row_groups[0].fully_matched
 
 
+_INT_TYPES = [pa.int8(), pa.int16(), pa.int32(), pa.int64()]
+
+
+@settings(
+    max_examples=200,
+    derandomize=True,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    operation=st.sampled_from([operator.add, operator.sub, operator.mul]),
+    stored=st.sampled_from(_INT_TYPES),
+    read=st.sampled_from(_INT_TYPES + [None]),
+    value=st.integers(-100, 100),
+    matches=st.booleans(),
+)
+# int8 100 * 100 wraps to 16, but a read that widens ``x`` to int64 gives 10000.
+@example(
+    operation=operator.mul, stored=pa.int8(), read=pa.int64(), value=100, matches=True
+)
+def test_arithmetic_prunes_only_files_stored_at_the_read_types(
+    tmp_path, operation, stored, read, value, matches
+):
+    """An arithmetic filter drops a row group only when the read drops its rows."""
+    table = pa.table({"x": pa.array([value], stored)})
+    path, size = _write(
+        Path(tempfile.mkdtemp(dir=tmp_path)) / "data.parquet", table, row_group_size=1
+    )
+    read_schema = pa.schema([("x", read)]) if read is not None else None
+    expression = operation(col("x"), col("x"))
+    read_table = table if read_schema is None else table.cast(read_schema)
+    answer = eval_expr(expr=expression, block=read_table)[0].as_py()
+
+    chunks = _reader(
+        filter_expr=expression == (answer if matches else answer + 1),
+        read_schema=read_schema,
+    )._read_and_chunk(FileInfo(path, size))
+
+    # Only a file stored at the read's types is pruned on arithmetic.
+    assert (len(chunks.row_groups) == 0) == (not matches and read == stored)
+
+
 class _FakeStatistics:
     def __init__(self, has_null_count, null_count):
         self.has_null_count = has_null_count
@@ -277,6 +359,19 @@ class TestReadAndChunk:
 
         assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
 
+    def test_midnight_datetime_prunes_date_row_groups(self, tmp_path):
+        # Two days per row group (Jan 1-2, 3-4, 5-6, 7-8): with one, PyArrow
+        # prunes even by a timestamp.
+        days = [date(1995, 1, 1 + 2 * (i // 25) + i % 2) for i in range(100)]
+        table = pa.table({"d": pa.array(days, pa.date32())})
+        path, size = _write(tmp_path / "data.parquet", table, row_group_size=25)
+
+        chunks = _reader(
+            filter_expr=col("d") >= datetime(1995, 1, 5), read_schema=table.schema
+        )._read_and_chunk(FileInfo(path, size))
+
+        assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
+
     def test_fully_matched_marks_only_wholly_surviving_groups(self, four_row_groups):
         path, size = four_row_groups
 
@@ -289,6 +384,24 @@ class TestReadAndChunk:
         assert by_idx[1] is False, "partially matching group must not count as exact"
         assert by_idx[2] is True
         assert by_idx[3] is True
+
+    def test_stub_fully_matched_zeroes_only_matched_runs(self, four_row_groups):
+        path, size = four_row_groups
+
+        def runs(stub_fully_matched):
+            reader = _reader(
+                filter_expr=col("id") >= 30, stub_fully_matched=stub_fully_matched
+            )
+            chunked = reader._read_and_chunk(FileInfo(path, size))
+            return {
+                rg.unit_ids[0]: (rg.size_bytes, rg.peak_decoded_memory_bytes)
+                for rg in chunked.row_groups
+            }
+
+        read, stubbed = runs(False), runs(True)
+        # Row group 1 is partial, so it keeps its sizes; 2 and 3 cost nothing.
+        assert (0, 0) not in read.values()
+        assert stubbed == {1: read[1], 2: (0, 0), 3: (0, 0)}
 
     def test_predicate_matching_nothing_yields_no_row_groups(self, four_row_groups):
         path, size = four_row_groups

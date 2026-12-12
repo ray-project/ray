@@ -48,6 +48,9 @@ from ray.data._internal.datasource_v2.formats.delta.delta_file_pruning import (
 from ray.data._internal.datasource_v2.formats.delta.delta_filesystem import (
     add_known_file_sizes,
 )
+from ray.data._internal.datasource_v2.formats.delta.delta_partition_filters import (
+    select_files,
+)
 from ray.data._internal.datasource_v2.formats.parquet.footer_file_indexer import (
     FooterFileIndexer,
 )
@@ -101,6 +104,8 @@ class DeltaTableSnapshot:
         version: The table version to read.
         storage_options: ``deltalake`` storage options, for credentials. Left
             out of the ``repr``.
+        partition_filters: ``read_delta``'s ``partition_filters``, already
+            checked: only the data files they select are read.
     """
 
     table_uri: str
@@ -108,6 +113,7 @@ class DeltaTableSnapshot:
     storage_options: Optional[Dict[str, Any]] = dataclasses.field(
         default=None, repr=False
     )
+    partition_filters: Optional[List[Any]] = None
 
     def open(self) -> "DeltaTable":
         """Open the table at the pinned version."""
@@ -125,11 +131,14 @@ class DeltaTableSnapshot:
         Sorted by path. ``deltalake`` lists them in the order it replays the
         log, which follows the layout of the latest checkpoint, so one version
         could otherwise list its files in another order once a checkpoint is
-        written with its rows in another order.
+        written with its rows in another order. With ``partition_filters``,
+        only the files they select.
         """
         # ``deltalake`` returns an arro3-core table, not a PyArrow one;
         # ``pa.table`` converts it through the Arrow C stream interface.
         add_actions = pa.table(self.open().get_add_actions(flatten=True))
+        if self.partition_filters is not None:
+            add_actions = select_files(add_actions, self.partition_filters)
         return add_actions.sort_by(ADD_ACTION_PATH_COLUMN)
 
 

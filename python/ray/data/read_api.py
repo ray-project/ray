@@ -656,12 +656,15 @@ def _read_datasource_v2(
         time.perf_counter() - listing_started if listing_started is not None else None
     )
     schema_started = time.perf_counter() if sample_all_files_for_schema else None
+    planning_num_rows = None
     with forbid_untrusted_unpickling():
         if sample_all_files_for_schema and isinstance(datasource, FileDataSourceV2):
             assert sample is not None
-            schema = datasource.infer_full_schema(
+            inference = datasource.infer_full_schema_with_metadata(
                 sample, ray_remote_args=ray_remote_args
             )
+            schema = inference.schema
+            planning_num_rows = inference.num_rows
         else:
             schema = datasource.infer_schema(sample)
     schema_elapsed = (
@@ -771,6 +774,7 @@ def _read_datasource_v2(
         scanner=scanner,
         schema=schema,
         parallelism=parallelism,
+        planned_num_rows=planning_num_rows,
         ray_remote_args=ray_remote_args,
         compute=compute_strategy,
         block_udf=block_udf,
@@ -1899,8 +1903,10 @@ def read_parquet(
 
         ``merge_schema=True`` lists all eligible files and reads every footer during
         planning, which can be expensive for large or remote datasets. Larger
-        eligible reads distribute schema I/O across Ray tasks. Execution reads
-        footer metadata again.
+        eligible reads distribute schema I/O across Ray tasks. A plain count may
+        use row counts recorded during planning. Input files must remain stable:
+        files changed or removed after planning may not be reflected in count.
+        Other counts and row-group indexing read footer metadata during execution.
         With more than 10,000 candidate files, the reader warns before schema
         merging. Retained path and size metadata adds O(files) data to serialized
         lineage.
@@ -2374,12 +2380,10 @@ def read_json(
         objects, and a line that is an array becomes a row with columns ``"0"``,
         ``"1"``, and so on.
 
-        ``arrow_open_stream_args``, and JSON options other than
-        ``read_options`` and ``parse_options``, use the V1 reader. To use the
-        V1 reader everywhere, set
-        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
-        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray.
+        It supports only ``compression`` and ``buffer_size`` in
+        ``arrow_open_stream_args``, and only ``read_options`` and
+        ``parse_options`` in ``**arrow_json_args``. Any other key raises a
+        ``ValueError`` that lists the supported ones.
 
     Examples:
         Read a JSON file in remote storage.
@@ -2443,7 +2447,12 @@ def read_json(
             `pyarrow.fs.FileSystem.open_input_file <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.fs.FileSystem.html\
                     #pyarrow.fs.FileSystem.open_input_stream>`_.
-            when opening input files to read.
+            when opening input files to read. The DataSourceV2 reader supports
+            only ``compression``, the codec of every file, which overrides the
+            codec inferred from the file extension, and ``buffer_size``, which
+            applies to files read as a stream rather than in byte ranges.
+            Other keys raise a
+            ``ValueError``. Not supported with ``lines=True``.
         partition_filter: A
             :class:`~ray.data.datasource.partitioning.PathPartitionFilter`.
             Use with a custom callback to read only selected partitions of a
@@ -2488,7 +2497,9 @@ def read_json(
             named remote parameters instead.
         **arrow_json_args: JSON read options to pass to `pyarrow.json.read_json <https://\
             arrow.apache.org/docs/python/generated/pyarrow.json.read_json.html#pyarrow.\
-            json.read_json>`_.
+            json.read_json>`_. The DataSourceV2 reader supports only
+            ``read_options`` and ``parse_options``. Other keys raise a
+            ``ValueError``.
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified paths.
     """  # noqa: E501
@@ -2504,19 +2515,15 @@ def read_json(
                 raise ValueError(f"`{param}` is not supported when `lines=True`.")
 
     from ray.data._internal.datasource_v2.formats.json.json_datasource_v2 import (
-        JSON_V2_ARGS,
         JsonDatasourceV2,
     )
 
-    if (
-        DataContext.get_current().use_datasource_v2
-        and not arrow_open_stream_args
-        and set(arrow_json_args) <= JSON_V2_ARGS
-    ):
+    if DataContext.get_current().use_datasource_v2:
         datasource_v2 = JsonDatasourceV2(
             paths=paths if isinstance(paths, list) else [paths],
             lines=lines,
             arrow_json_args=arrow_json_args,
+            arrow_open_stream_args=arrow_open_stream_args,
             filesystem=filesystem,
             partitioning=partitioning,
             file_extensions=file_extensions,
@@ -2602,6 +2609,7 @@ def read_csv(
     ignore_missing_paths: bool = False,
     shuffle: Optional[Union[Literal["files"], FileShuffleConfig]] = None,
     file_extensions: Optional[List[str]] = None,
+    validate_chunk_boundaries: bool = True,
     concurrency: Optional[int] = None,
     override_num_blocks: Optional[int] = None,
     # Advanced Ray remote parameters
@@ -2626,16 +2634,14 @@ def read_csv(
         Column types are inferred per piece, so :meth:`Dataset.schema` before
         execution is a guess from the first about 1 MiB of up to 16 sampled
         files, and one file's pieces can produce different types for the same
-        column. A newline inside a quoted or escaped value isn't supported in
-        split reads: a piece cut at one fails to parse (pass
-        ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)`` to
-        read such files whole) or can return wrong rows.
-        ``arrow_open_stream_args``, and CSV options other than
-        ``read_options``, ``parse_options`` and ``convert_options``, use the V1
-        reader. To use the V1 reader everywhere, set
-        ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
-        ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
-        Ray.
+        column. By default, a boundary between pieces that falls inside a quoted
+        value raises ``ValueError``. PyArrow handles the final record at EOF.
+        Pass ``parse_options=pyarrow.csv.ParseOptions(newlines_in_values=True)``
+        to read files containing quoted newlines without splitting them.
+        It supports only ``compression`` and ``buffer_size`` in
+        ``arrow_open_stream_args``, and only ``read_options``,
+        ``parse_options`` and ``convert_options`` in ``**arrow_csv_args``. Any
+        other key raises a ``ValueError`` that lists the supported ones.
 
     Examples:
         Read a file in remote storage.
@@ -2731,7 +2737,12 @@ def read_csv(
             `pyarrow.fs.FileSystem.open_input_file <https://arrow.apache.org/docs/\
                 python/generated/pyarrow.fs.FileSystem.html\
                     #pyarrow.fs.FileSystem.open_input_stream>`_.
-            when opening input files to read.
+            when opening input files to read. The DataSourceV2 reader supports
+            only ``compression``, the codec of every file, which overrides the
+            codec inferred from the file extension, and ``buffer_size``, which
+            applies to files read as a stream rather than in byte ranges.
+            Other keys raise a
+            ``ValueError``.
         partition_filter: A
             :class:`~ray.data.datasource.partitioning.PathPartitionFilter`.
             Use with a custom callback to read only selected partitions of a
@@ -2752,6 +2763,12 @@ def read_csv(
             If setting to :class:`~ray.data.FileShuffleConfig`, you can pass a seed to
             shuffle the input files. Defaults to not shuffle with ``None``.
         file_extensions: A list of file extensions to filter files by.
+        validate_chunk_boundaries: Check whether a boundary between byte-range
+            chunks falls inside a quoted field. Defaults to True. Set to False
+            to skip this check when the producer guarantees one physical line
+            per record. If a quoted field spans a chunk boundary, disabling the
+            check can silently produce incorrect rows. Applies only to DataSourceV2
+            split reads.
         concurrency: The maximum number of Ray tasks to run concurrently. Set this
             to control number of tasks to run concurrently. This doesn't change the
             total number of tasks run or the total number of output blocks. By default,
@@ -2774,23 +2791,25 @@ def read_csv(
         **arrow_csv_args: CSV read options to pass to
             `pyarrow.csv.open_csv <https://arrow.apache.org/docs/python/generated/\
             pyarrow.csv.open_csv.html#pyarrow.csv.open_csv>`_
-            when opening CSV files.
+            when opening CSV files. The DataSourceV2 reader supports only
+            ``read_options``, ``parse_options`` and ``convert_options``. Other
+            keys raise a ``ValueError``.
     Returns:
         :class:`~ray.data.Dataset` producing records read from the specified paths.
     """
     from ray.data._internal.datasource_v2.formats.csv.csv_datasource_v2 import (
-        CSV_V2_ARGS,
         CsvDatasourceV2,
     )
 
-    if (
-        DataContext.get_current().use_datasource_v2
-        and not arrow_open_stream_args
-        and set(arrow_csv_args) <= CSV_V2_ARGS
-    ):
+    if not isinstance(validate_chunk_boundaries, bool):
+        raise TypeError("validate_chunk_boundaries must be a bool")
+
+    if DataContext.get_current().use_datasource_v2:
         datasource_v2 = CsvDatasourceV2(
             paths=paths if isinstance(paths, list) else [paths],
             arrow_csv_args=arrow_csv_args,
+            arrow_open_stream_args=arrow_open_stream_args,
+            validate_chunk_boundaries=validate_chunk_boundaries,
             filesystem=filesystem,
             partitioning=partitioning,
             file_extensions=file_extensions,
@@ -2846,16 +2865,6 @@ def read_csv(
     )
 
 
-def _text_read_uses_v2(arrow_open_stream_args: Optional[Dict[str, Any]]) -> bool:
-    """Whether ``read_text`` routes through DataSource V2.
-
-    V2 has no ``open_stream_args``, so those reads keep the V1 reader.
-    """
-    return (
-        DataContext.get_current().use_datasource_v2 and arrow_open_stream_args is None
-    )
-
-
 @PublicAPI
 def read_text(
     paths: Union[str, List[str]],
@@ -2891,8 +2900,7 @@ def read_text(
 
     Note:
         The DataSourceV2 reader is selected through the ``use_datasource_v2``
-        setting of :class:`~ray.data.context.DataContext`. A read that sets
-        ``arrow_open_stream_args`` uses the V1 reader. If you encounter a
+        setting of :class:`~ray.data.context.DataContext`. If you encounter a
         DataSourceV2 limitation, use the V1 reader by setting
         ``ray.data.DataContext.get_current().use_datasource_v2 = False``, or
         ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
@@ -2976,7 +2984,7 @@ def read_text(
         :class:`~ray.data.Dataset` producing lines of text read from the specified
         paths.
     """
-    if _text_read_uses_v2(arrow_open_stream_args):
+    if DataContext.get_current().use_datasource_v2:
         from ray.data._internal.datasource_v2.formats.text.text_datasource_v2 import (
             TextDatasourceV2,
         )
@@ -2991,6 +2999,7 @@ def read_text(
             ignore_missing_paths=ignore_missing_paths,
             include_paths=include_paths,
             shuffle=shuffle,
+            open_stream_args=arrow_open_stream_args,
         )
         return _read_datasource_v2(
             datasource_v2,
@@ -6976,6 +6985,9 @@ def read_delta(
             of the inner ANDs (this form needs ``deltalake`` 1.6.6 or later).
             Every column must be a partition column, so the result is exact. To
             filter on other columns, use :meth:`~ray.data.Dataset.filter`.
+            Write values in the column type's standard form, for example
+            ``'2024-01-02'`` for a date and ``'2024-01-02 03:04:05'`` for a
+            timestamp in UTC; ``''`` stands for null. NaN isn't supported.
         parallelism: This argument is deprecated. Use ``override_num_blocks`` argument.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
         num_gpus: The number of GPUs to reserve for each parallel read worker. For
@@ -7061,14 +7073,7 @@ def read_delta(
 
     ctx = DataContext.get_current()
     dt = None
-    # The V2 reader doesn't turn ``partition_filters`` into partition pruning
-    # yet, so it would read every partition. Such a read goes to the V1
-    # reader without opening the table for the V2 checks.
-    if (
-        ctx.use_datasource_v2
-        and ctx._use_delta_datasource_v2
-        and partition_filters is None
-    ):
+    if ctx.use_datasource_v2 and ctx._use_delta_datasource_v2:
         import deltalake
         from packaging.version import parse as parse_version
 
@@ -7095,6 +7100,10 @@ def read_delta(
             arrow_parquet_args=arrow_parquet_args,
         )
         if unsupported_reason is None:
+            if partition_filters is not None:
+                # Rejects what the V1 reader rejects; the V2 listing then
+                # selects the files the V1 reader would read.
+                _delta_partition_filter_kwargs(checked_table, partition_filters)
             datasource_v2 = DeltaDatasourceV2(
                 checked_table,
                 storage_options=storage_options,
@@ -7103,6 +7112,7 @@ def read_delta(
                 include_paths=include_paths,
                 shuffle=shuffle,
                 version_pinned_by_caller=version is not None,
+                partition_filters=partition_filters,
             )
             return _read_datasource_v2(
                 datasource_v2,
@@ -7132,17 +7142,6 @@ def read_delta(
                 version=checked_table.version(),
                 storage_options=storage_options,
             )
-        )
-
-    elif (
-        ctx.use_datasource_v2
-        and ctx._use_delta_datasource_v2
-        and partition_filters is not None
-    ):
-        logger.info(
-            "Reading Delta table %r with the V1 reader: the DataSourceV2 reader "
-            "doesn't apply `partition_filters` yet.",
-            path,
         )
 
     if dt is None:

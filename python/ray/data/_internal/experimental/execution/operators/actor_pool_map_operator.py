@@ -84,6 +84,7 @@ from ray.data._internal.execution.operators.map_operator import MapOperator
 from ray.data._internal.execution.resource_bank import (
     DEFAULT_BYTES_PER_OUTPUT,
     ResourceBankBase,
+    _prebuffer_blocks_from_object_cap,
 )
 from ray.data._internal.execution.util import memory_string, merge_label_selector
 from ray.data._internal.experimental.execution.actor_only_op_metrics import (
@@ -929,6 +930,27 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         # which the pool resolves per actor from its node's object store.
         assert max_num_outputs_per_actor is not None
 
+        # The pull budget subtracts the prebuffer reserve from this cap once a
+        # task starts, so a cap at or below it leaves zero; keep one block.
+        min_num_outputs_per_actor = (
+            _prebuffer_blocks_from_object_cap(
+                raw=self._ray_remote_args.get(
+                    "_actor_generator_backpressure_num_objects"
+                )
+            )
+            + 1
+        )
+        if max_num_outputs_per_actor < min_num_outputs_per_actor:
+            if log_once(f"actor_only_output_count_limit_clamped_{id(self)}"):
+                logger.warning(
+                    f"{self.name}: raising the per-actor output-block cap from "
+                    f"{max_num_outputs_per_actor} to {min_num_outputs_per_actor}, "
+                    "one above the generator's prebuffer reserve, so actors can "
+                    "pull outputs. For a smaller cap, lower "
+                    "DataContext._max_num_blocks_in_streaming_gen_buffer."
+                )
+            max_num_outputs_per_actor = min_num_outputs_per_actor
+
         per_actor_resource_usage = ExecutionResources(
             cpu=self._ray_remote_args.get("num_cpus"),
             gpu=self._ray_remote_args.get("num_gpus"),
@@ -969,7 +991,12 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
 
         for input_ref in input_refs:
             self._metrics.on_input_dequeued(input_ref, input_index=0)
-        self._bundle_queue.add(bundled_input)
+        # A lineage reconstruction task goes ahead of normal input: a plan
+        # withholds the outputs it has rebuilt until its last task runs, and
+        # the operators holding them can't free that budget until then.
+        self._bundle_queue.add(
+            bundled_input, priority=bundled_input.reconstruction_stamp is not None
+        )
         for (
             node_id,
             num_bytes,
@@ -1593,15 +1620,32 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
             for actor_id in self.actor_pool.running_actor_ids()
         )
 
-    def _actor_pull_budget(self, actor_id: ActorId) -> TaskPullRequest:
+    def _actor_pull_budget(
+        self, actor_id: ActorId, *, count_withheld: bool = True
+    ) -> TaskPullRequest:
         """Remaining per-actor pull budget: limit minus pulled and prebuffered
-        outputs, clamped at zero. All tasks on an actor share it."""
+        outputs, clamped at zero. All tasks on an actor share it.
+
+        Outputs withheld by lineage reconstruction count as pulled. With
+        ``count_withheld=False`` they are left out: the budget the actor would
+        have once its plans release them."""
         actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
+        pulled_bytes = actor_object_store.num_pulled_output_bytes
+        pulled_blocks = actor_object_store.num_pulled_output_blocks
+        if not count_withheld:
+            # Withheld outputs are part of the pulled counts; take them out.
+            # Clamp at zero so a negative difference can't inflate the budget.
+            pulled_bytes = max(
+                0, pulled_bytes - actor_object_store.num_withheld_output_bytes
+            )
+            pulled_blocks = max(
+                0, pulled_blocks - actor_object_store.num_withheld_output_blocks
+            )
         max_output_bytes_per_actor = self.max_output_bytes_for_actor(actor_id=actor_id)
         max_bytes_to_read = max(
             0.0,
             max_output_bytes_per_actor
-            - actor_object_store.num_pulled_output_bytes
+            - pulled_bytes
             - actor_object_store.num_prebuffered_output_bytes,
         )
 
@@ -1611,7 +1655,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         max_blocks_to_read = max(
             0.0,
             max_outputs_per_actor
-            - actor_object_store.num_pulled_output_blocks
+            - pulled_blocks
             - actor_object_store.num_prebuffered_output_blocks,
         )
         return TaskPullRequest(
@@ -1708,7 +1752,9 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
                 slots += min(state.num_tasks_in_flight, conc)
         return slots
 
-    def output_backpressured_actors(self) -> Tuple[int, int]:
+    def output_backpressured_actors(
+        self, *, count_withheld: bool = True
+    ) -> Tuple[int, int]:
         """(blocked, running) ACTOR counts for output backpressure.
 
         An actor is blocked when its remaining pull budget is exhausted in any
@@ -1723,6 +1769,11 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         Draining and restarting actors are excluded from both: they take no
         new work, and a stuck drain shows up in the drain metrics instead.
 
+        With ``count_withheld=False`` an actor blocked only by outputs that
+        lineage reconstruction withholds counts as unblocked (see
+        ``_actor_pull_budget``). Its consumers aren't what holds it back:
+        the outputs wait for the plan's other tasks.
+
         The scan is O(actors) with ResourceBank lookups, so every call also
         write-throughs its result for the progress-bar path (see
         ``cached_output_backpressured_actors``): callers that need exact
@@ -1732,16 +1783,25 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         info = self.get_actor_info()
         zeros = TaskPullRequest.zero()
         blocked = 0
+        blocked_not_by_withheld = 0
         for states in self.actor_pool.alive_actor_states_by_node().values():
             for actor_id, state in states.items():
                 if state.status not in (ActorStatus.IDLE, ActorStatus.ACTIVE):
                     continue
-                if not self._actor_pull_budget(actor_id).all_fields_gt(zeros):
-                    blocked += 1
-        result = (blocked, info.running)
-        self._output_backpressured_actors_cache = result
+                if self._actor_pull_budget(actor_id).all_fields_gt(zeros):
+                    continue
+                blocked += 1
+                if not count_withheld and not self._actor_pull_budget(
+                    actor_id, count_withheld=False
+                ).all_fields_gt(zeros):
+                    blocked_not_by_withheld += 1
+        # The cache keeps the default view, which the progress bar and metrics
+        # read.
+        self._output_backpressured_actors_cache = (blocked, info.running)
         self._output_backpressured_actors_cache_ts = time.monotonic()
-        return result
+        if count_withheld:
+            return blocked, info.running
+        return blocked_not_by_withheld, info.running
 
     def cached_output_backpressured_actors(self) -> Tuple[int, int]:
         """The last write-through result of ``output_backpressured_actors``,

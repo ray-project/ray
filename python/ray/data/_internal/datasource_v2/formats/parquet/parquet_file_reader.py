@@ -11,6 +11,7 @@ from typing import (
     Optional,
     Sequence,
     Set,
+    Tuple,
 )
 
 import pyarrow as pa
@@ -23,6 +24,10 @@ if TYPE_CHECKING:
     from ray.data.datasource.partitioning import Partitioning
 
 from ray._common.utils import env_integer
+from ray.data._internal.arrow_block import (
+    _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
+    ArrowBlockAccessor,
+)
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
@@ -55,7 +60,10 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     _row_group_uncompressed_size,
     read_format_kwargs,
 )
-from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
+from ray.data._internal.datasource_v2.interfaces.file_manifest import (
+    FileChunk,
+    FileManifest,
+)
 from ray.data._internal.datasource_v2.interfaces.read_units import (
     ReadUnit,
     ReadUnitFragment,
@@ -169,6 +177,28 @@ def _estimate_batch_size_from_metadata(
     )
 
     return target_batch_size
+
+
+def _split_stubbed(manifest: FileManifest) -> Tuple[int, FileManifest]:
+    """Split a manifest into the row count of its stubbed runs and the rows
+    still to read."""
+    stub_rows = 0
+    to_read: List[int] = []
+    for idx, chunk_metadata in enumerate(manifest.file_chunk_metadatas):
+        if chunk_metadata is None:
+            to_read.append(idx)
+            continue
+        chunk = FileChunk.from_metadata(chunk_metadata)
+        if chunk.matched_rows is not None:
+            stub_rows += chunk.matched_rows
+        else:
+            to_read.append(idx)
+
+    if len(to_read) == len(manifest):
+        return stub_rows, manifest
+
+    read_mask = pa.array(to_read, type=pa.int64())
+    return stub_rows, FileManifest(manifest.as_block().take(read_mask))
 
 
 def _estimate_batch_size_from_chunk_stats(
@@ -457,7 +487,13 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         physical_predicate = self._predicate
         residual_predicate = None
         if self._predicate is not None:
-            split = _split_predicate_by_columns(self._predicate, set(values))
+            # Conditions ``schema`` can't type, like ``col("part").abs() * 2``,
+            # filter after the read.
+            split = _split_predicate_by_columns(
+                predicate=self._predicate,
+                partition_columns=set(values),
+                schema=schema,
+            )
             physical_predicate = split.data_predicate
             residual_predicate = split.residual_predicate
             if split.partition_predicate is not None and (
@@ -499,7 +535,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             )
             local_kwargs["columns"] = physical_columns
         local_kwargs["filter"] = (
-            physical_predicate.to_pyarrow() if physical_predicate is not None else None
+            physical_predicate.to_pyarrow(schema=schema)
+            if physical_predicate is not None
+            else None
         )
         needed = (
             None if self._columns is None else set(self._columns) | residual_columns
@@ -509,7 +547,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         ):
             table = self._apply_partition_values(table, values, required_columns=needed)
             if residual_predicate is not None:
-                table = table.filter(residual_predicate.to_pyarrow())
+                table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
 
     def _iter_physical_fragment_tables(
@@ -739,6 +777,15 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         return kwargs
 
     @override
+    def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
+        """Answer stubbed runs from their ``FileChunk.matched_rows`` (the listing
+        sets it only on filtered counts); read everything else."""
+        stub_rows, input_split = _split_stubbed(input_split)
+        if stub_rows:
+            yield pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(stub_rows)})
+        yield from super().read(input_split)
+
+    @override
     def read_metadata(self, file_manifest: FileManifest) -> Iterator[BlockMetadata]:
         """Yield one ``BlockMetadata`` per file, with ``num_rows`` from the footer.
 
@@ -766,6 +813,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                 lambda: fragment.metadata,
                 description=f"read Parquet footer for {path}",
                 match=retried_io_errors,
+                max_attempts=DataContext.get_current().io_retry_max_attempts,
             )
             return metadata.num_rows
 

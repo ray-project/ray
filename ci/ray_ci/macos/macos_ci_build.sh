@@ -3,7 +3,7 @@
 set -ex
 
 export CI="true"
-export PYTHON="3.10"
+export PYTHON="3.11"
 export RAY_BUILD_ENV="macos-py${PYTHON}"
 export RAY_USE_RANDOM_PORTS="1"
 export RAY_DEFAULT_BUILD="1"

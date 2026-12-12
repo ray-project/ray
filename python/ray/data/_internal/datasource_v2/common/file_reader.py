@@ -344,9 +344,6 @@ class FileReader(Reader[FileManifest]):
 
         scanner_kwargs = {
             "columns": columns_to_read_from_file,
-            "filter": (
-                self._predicate.to_pyarrow() if self._predicate is not None else None
-            ),
             "batch_size": self._resolve_batch_size(dataset, input_split),
             "batch_readahead": _ARROW_SCANNER_BATCH_READAHEAD,
         }
@@ -614,6 +611,7 @@ class FileReader(Reader[FileManifest]):
                 ),
                 f"read fragment {fragment.path}",
                 match=ctx.retried_io_errors,
+                max_attempts=ctx.io_retry_max_attempts,
             ):
                 if len(table) > 0:
                     yield table, ReadUnitPosition(
@@ -658,7 +656,13 @@ class FileReader(Reader[FileManifest]):
         a different scan schema override :meth:`_get_scan_schema` instead.
         """
         scanner = fragment.scanner(
-            **scanner_kwargs, schema=self._get_scan_schema(fragment, scanner_kwargs)
+            **scanner_kwargs,
+            filter=(
+                self._predicate.to_pyarrow(schema=self._schema)
+                if self._predicate is not None
+                else None
+            ),
+            schema=self._get_scan_schema(fragment, scanner_kwargs),
         )
         for tagged in scanner.scan_batches():
             yield pa.Table.from_batches(batches=[tagged.record_batch])
