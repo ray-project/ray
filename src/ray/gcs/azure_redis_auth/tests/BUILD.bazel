@@ -1,0 +1,25 @@
+load("@rules_cc//cc:defs.bzl", "cc_test")
+
+cc_test(
+    name = "sdk_lifecycle_test",
+    timeout = "short",
+    srcs = ["sdk_lifecycle_test.cc"],
+    args = ["$(location federated-token.txt)"],
+    data = ["federated-token.txt"],
+    linkopts = [
+        "-pthread",
+        "-ldl",
+    ],
+    tags = ["team:core"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        "//src/ray/util:clock",
+        "@com_github_azure_azure_sdk_for_cpp//:azure_identity",
+        "@entra_openssl//:openssl",
+    ],
+)
+
+exports_files(
+    ["federated-token.txt"],
+    visibility = ["//release/k8s_tests/entra_redis_spike/tests:__pkg__"],
+)
