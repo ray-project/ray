@@ -13,6 +13,8 @@ from ray.experimental.sandbox.backend.base import (
 )
 from ray.experimental.sandbox.backend.registry import (
     BUILTIN_BACKENDS,
+    DEFAULT_BACKEND,
+    RAY_SANDBOX_BACKEND_ENV,
     resolve_backend_factory,
 )
 from ray.experimental.sandbox.config import (
@@ -57,8 +59,19 @@ class SandboxRuntime:
         """
         if backend is None or isinstance(backend, str):
             self._backend = resolve_backend_factory(backend)()
+            name = backend
+            if name is None:
+                name = os.environ.get(RAY_SANDBOX_BACKEND_ENV, "").strip()
+            name = (name or DEFAULT_BACKEND).strip()
+            self._backend_name: Optional[str] = (
+                name.lower() if name.lower() in BUILTIN_BACKENDS else name
+            )
         else:
             self._backend = backend
+            # A built-in backend's instance; another's configs validate as
+            # gVisor's, as every config did before backends were pluggable.
+            name = getattr(type(backend), "name", "")
+            self._backend_name = name if name in BUILTIN_BACKENDS else None
         self._image_manager = self._backend.image_manager
         self._ttl_timers: Dict[str, threading.Timer] = {}
 
@@ -136,6 +149,7 @@ class SandboxRuntime:
         _oci_spec_transform_fn: Optional[Callable[[Dict], Optional[Dict]]] = None,
         _ignore_cgroups: bool = False,
         disk: Union[str, int, float] = 0,
+        backend: Optional[str] = None,
         **kwargs,
     ) -> str:
         """Provision the sandbox instance and return unique instance ID.
@@ -182,6 +196,9 @@ class SandboxRuntime:
             disk: Size cap of the root filesystem overlay (e.g. "10Gi");
                 writes past it fail with ENOSPC. Zero means no cap; see
                 :class:`~ray.experimental.sandbox.config.SandboxConfig`.
+            backend: The backend the sandbox needs, which must be this
+                runtime's; None takes this runtime's. Construct the runtime
+                with ``SandboxRuntime(backend=...)`` to choose another.
             **kwargs: Additional parameters. The removed ``readonly`` option
                 is still recognized: ``readonly=False`` is ignored with a
                 deprecation warning, and ``readonly=True`` raises a
@@ -189,9 +206,23 @@ class SandboxRuntime:
 
         Returns:
             A unique string identifier for the created sandbox.
+
+        Raises:
+            ValueError: If ``backend`` isn't this runtime's backend.
         """
         # The option is gone, but callers written for it still pass it.
         pop_removed_readonly(kwargs)
+        if (
+            backend is not None
+            and backend.strip().lower() != (self._backend_name or "").lower()
+        ):
+            raise ValueError(
+                f"This runtime runs {self._backend_name or type(self._backend).__name__} "
+                f"sandboxes, not backend={backend!r}; create the sandbox with "
+                f"SandboxRuntime(backend={backend!r})."
+            )
+        if self._backend_name is not None:
+            kwargs["backend"] = self._backend_name
         cfg = SandboxConfig(
             image=image,
             cpu=cpu,

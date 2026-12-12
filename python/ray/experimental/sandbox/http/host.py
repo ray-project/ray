@@ -86,6 +86,8 @@ class SandboxSpec(_SandboxSpecBase, total=False):
     cidr_allowlist: Optional[List[str]]
     shell: Optional[str]
     rootless: bool
+    # None: the hosting worker's RAY_SANDBOX_BACKEND, or gVisor.
+    backend: Optional[str]
     capabilities: Optional[List[str]]
     cpu_limit: Optional[float]
     memory_limit_mb: Optional[int]
@@ -282,8 +284,10 @@ class SandboxHost:
             if factory is None:
                 from ray.experimental.sandbox.runtime import SandboxRuntime
 
-                factory = SandboxRuntime
-            self._runtime = factory()
+                # One runtime per sandbox, on the sandbox's backend.
+                self._runtime = SandboxRuntime(backend=self._spec.get("backend"))
+            else:
+                self._runtime = factory()
             await asyncio.to_thread(
                 self._runtime.check_resources,
                 cpu=float(self._spec.get("cpu_limit") or 0),
@@ -346,6 +350,7 @@ class SandboxHost:
                         self._spec.get("start_timeout_seconds", 60.0)
                     ),
                     rootless=bool(self._spec.get("rootless", True)),
+                    backend=self._spec.get("backend"),
                     network=self._spec.get("network", "none"),
                     dns=self._spec.get("dns"),
                     cidr_allowlist=self._spec.get("cidr_allowlist"),

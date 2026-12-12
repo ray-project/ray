@@ -2,6 +2,7 @@
 
 import json
 import sys
+import types
 
 import pytest
 
@@ -185,6 +186,93 @@ def test_restore_refuses_another_backends_checkpoint(tmp_path):
     assert rt.restore(str(ckpt)) == "restored"
     # Only built-in backend names count as schemes.
     assert rt.restore("file:///somewhere/ckpt") == "restored"
+
+
+class _RecordingSandbox:
+    """Stands in for the Sandbox actor class, recording each actor's
+    options instead of starting it."""
+
+    def __init__(self):
+        self.options_seen = []
+
+    def options(self, **options):
+        self.options_seen.append(options)
+        return types.SimpleNamespace(remote=lambda **kwargs: kwargs)
+
+
+@pytest.fixture
+def actor_options(monkeypatch):
+    import ray.experimental.sandbox as sandbox_module
+
+    recording = _RecordingSandbox()
+    monkeypatch.setattr(sandbox_module, "Sandbox", recording)
+    return recording.options_seen
+
+
+_VM_NODES = {"sandbox.ray.io/cloud-hypervisor": "true"}
+
+
+@pytest.mark.parametrize(
+    "backend, selector",
+    [
+        ("cloud-hypervisor", _VM_NODES),
+        (" Cloud-Hypervisor ", _VM_NODES),
+        ("gvisor", None),
+        (None, None),
+    ],
+)
+def test_create_schedules_a_vm_sandbox_onto_labeled_nodes(
+    actor_options, backend, selector
+):
+    """Only the nodes an operator labeled can run VM sandboxes. A gVisor
+    sandbox, or one whose backend the actor's RAY_SANDBOX_BACKEND picks,
+    runs on any node."""
+    from ray.experimental.sandbox import create
+
+    create("busybox:latest", backend=backend)
+    assert actor_options[-1].get("label_selector") == selector
+
+
+def test_create_combines_the_callers_label_selector(actor_options):
+    from ray.experimental.sandbox import create
+
+    create("busybox:latest", backend="cloud-hypervisor", label_selector={"zone": "a"})
+    assert actor_options[-1]["label_selector"] == {"zone": "a", **_VM_NODES}
+    with pytest.raises(ValueError, match="sandbox.ray.io/cloud-hypervisor"):
+        create(
+            "busybox:latest",
+            backend="cloud-hypervisor",
+            label_selector={"sandbox.ray.io/cloud-hypervisor": "false"},
+        )
+
+
+@pytest.mark.parametrize(
+    "backend, selector",
+    [("cloud-hypervisor", _VM_NODES), ("gvisor", None), (None, None)],
+)
+def test_restore_schedules_onto_nodes_that_run_the_checkpoints_backend(
+    actor_options, tmp_path, backend, selector
+):
+    """A checkpoint restores on the backend that took it, so a VM's
+    restores only on a labeled node, still pinned to the node that took it.
+    A manifest without a backend is gVisor's."""
+    from ray.experimental.sandbox import restore
+
+    node_id = "ab" * 28
+    manifest = {
+        "version": "1.0",
+        "sandbox_id": "ray-sandbox-000000000001",
+        "node_id": node_id,
+        "remote": False,
+        "config": {"cpu": 1, "memory": "1Gi"},
+    }
+    if backend is not None:
+        manifest["backend"] = backend
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    (tmp_path / "state").mkdir()
+    restore(str(tmp_path))
+    assert actor_options[-1].get("label_selector") == selector
+    assert actor_options[-1]["scheduling_strategy"].node_id == node_id
 
 
 def test_unknown_backend(monkeypatch):

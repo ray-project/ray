@@ -1,11 +1,32 @@
+import fcntl
+import glob
+import json
 import os
+import re
 import shutil
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Dict,
+    FrozenSet,
+    List,
+    Optional,
+    Sequence,
+    Union,
+)
 
+from ray.experimental.sandbox.backend.features import (
+    ALL_FEATURES,
+    SandboxFeature,
+    config_features,
+    unsupported_message,
+)
 from ray.experimental.sandbox.config import SandboxConfig
+from ray.experimental.sandbox.exceptions import SandboxError, SandboxExecError
 from ray.util.annotations import PublicAPI
 
 
@@ -78,8 +99,133 @@ class ExecResult:
 ExecutionResult = ExecResult
 
 
+def _with_host_mounts(
+    config: SandboxConfig,
+) -> Optional[Callable[[Dict[str, Any]], Dict[str, Any]]]:
+    """The spec transform that adds ``config.mounts`` after the user's own.
+
+    Each host path becomes a read-only bind mount, replacing any mount at
+    the same sandbox path.
+
+    Args:
+        config: The sandbox's configuration.
+
+    Returns:
+        The transform for ``prepare_oci_bundle``, which is the user's own
+        when ``config`` has no mounts.
+    """
+    host_mounts = config.mounts
+    if not host_mounts:
+        return config._oci_spec_transform_fn
+
+    def transform_with_mounts(spec: Dict) -> Dict:
+        if config._oci_spec_transform_fn is not None:
+            result = config._oci_spec_transform_fn(spec)
+            if result is not None:
+                spec = result
+        mounts = spec.setdefault("mounts", [])
+        mounts[:] = [
+            mount for mount in mounts if mount.get("destination") not in host_mounts
+        ]
+        for target, source in host_mounts.items():
+            mounts.append(
+                {
+                    "destination": target,
+                    "type": "bind",
+                    "source": source,
+                    "options": ["rbind", "ro"],
+                }
+            )
+        return spec
+
+    return transform_with_mounts
+
+
+# A sandbox bundle's directory name, and the file in it that the sandbox's
+# owner holds locked while the sandbox lives, recording what reclaiming the
+# bundle takes and the CPUs the sandbox is pinned to. Every backend's bundles
+# follow it, so each counts the others' CPUs.
+_BUNDLE_NAME = re.compile(r"ray-sandbox-[0-9a-f]{12}")
+_OWNER_FILE = ".owner"
+# The directory, in the node's sandbox directory, that holds VM bundles.
+_VM_BUNDLES_DIRNAME = "vm"
+
+
+def _pinned_cpus(bundle_dirs: Sequence[str]) -> List[List[int]]:
+    """The CPUs that each sandbox in ``bundle_dirs`` with a live owner runs on.
+
+    A bundle counts while its owner holds the owner file's lock, so a
+    sandbox stops counting as soon as its owner dies.
+
+    Args:
+        bundle_dirs: The directories that hold bundles, every backend's.
+
+    Returns:
+        One list of CPUs per such sandbox.
+    """
+    used = []
+    for bundle_dir in bundle_dirs:
+        for root_dir in glob.glob(os.path.join(bundle_dir, "ray-sandbox-*")):
+            if not _BUNDLE_NAME.fullmatch(os.path.basename(root_dir)):
+                continue
+            try:
+                with open(os.path.join(root_dir, _OWNER_FILE), encoding="utf-8") as f:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        owner = json.load(f)  # Its owner holds the lock.
+                    else:
+                        continue  # Nobody owns it.
+            except (OSError, ValueError):
+                continue
+            cpus = owner.get("cpus") if isinstance(owner, dict) else None
+            if isinstance(cpus, list):
+                used.append([c for c in cpus if type(c) is int])
+    return used
+
+
+def _lookup_db_entry(text: str, name: str) -> Optional[List[str]]:
+    """Return the fields of the ``name`` entry in passwd- or group-style text."""
+    for line in text.splitlines():
+        fields = line.split(":")
+        if len(fields) >= 3 and fields[0] == name:
+            return fields
+    return None
+
+
 class BaseSandboxBackend(ABC):
-    """Abstract Base Class defining the contract for Sandbox Backends."""
+    """Abstract Base Class defining the contract for Sandbox Backends.
+
+    A backend declares its registry ``name`` and the optional
+    ``SandboxFeature`` members it implements. ``validate_config`` refuses a
+    config that needs one it lacks, so the refusal comes before any image is
+    pulled, and the methods for one it lacks raise ``NotImplementedError``.
+    A backend that declares none, such as one loaded by import path,
+    refuses nothing when the config is built.
+    """
+
+    # The name the registry and SandboxConfig.backend select this backend by.
+    name: ClassVar[str] = ""
+    # The optional features this backend implements.
+    supported_features: ClassVar[FrozenSet[SandboxFeature]] = ALL_FEATURES
+
+    @classmethod
+    def validate_config(cls, config: SandboxConfig) -> None:
+        """Refuse a config that this backend can't create a sandbox from.
+
+        Called while the config is built, so the error comes before any image
+        is pulled.
+
+        Args:
+            config: The sandbox configuration.
+
+        Raises:
+            ValueError: If the config needs a feature this backend lacks.
+        """
+        missing = config_features(config) - cls.supported_features
+        if missing:
+            feature = min(missing, key=lambda f: f.value)
+            raise ValueError(unsupported_message(cls.name, feature))
 
     #: The ``backend`` that this backend's checkpoint manifests carry (a
     #: manifest without the field is gVisor's), or None to skip the check.
@@ -222,6 +368,85 @@ class BaseSandboxBackend(ABC):
             f"{type(self).__name__} does not support changing a sandbox's "
             "egress allowlist"
         )
+
+    def get_config(self, sandbox_id: str) -> SandboxConfig:
+        """Return the configuration of a tracked, running sandbox.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            The configuration the sandbox was created with.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not expose configs")
+
+    def sandbox_dir(self, sandbox_id: str) -> str:
+        """Return the sandbox's host directory, which is removed with it.
+
+        Args:
+            sandbox_id: Unique string identifier of the sandbox.
+
+        Returns:
+            The directory's path.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not expose sandbox directories"
+        )
+
+    def _read_account_file(self, sandbox_id: str, path: str) -> str:
+        """``/etc/passwd`` or ``/etc/group`` as the running sandbox sees it."""
+        try:
+            return self.read_file(sandbox_id, path).decode("utf-8", errors="replace")
+        except SandboxError as err:
+            raise SandboxExecError(
+                f"cannot read {path} inside the sandbox to resolve a user name "
+                f"(pass a numeric uid instead): {err}"
+            ) from err
+
+    def _resolve_exec_user(self, sandbox_id: str, user: str) -> str:
+        """Turn ``user`` into the numeric ``uid[:gid]`` form.
+
+        Names resolve against the ``/etc/passwd`` and ``/etc/group`` inside
+        the running sandbox, read through ``read_file``: that covers users the
+        image ships and users added since, and needs no host copy of the root
+        filesystem. A named user with no explicit group gets its login group.
+
+        Args:
+            sandbox_id: The running sandbox.
+            user: ``uid``, ``uid:gid``, or ``name[:group]``.
+
+        Returns:
+            A ``uid`` or ``uid:gid`` string.
+
+        Raises:
+            SandboxExecError: When a named user or group is unknown to the
+                sandbox, or its account files cannot be read.
+        """
+        name, _, group = user.partition(":")
+        if name.isdigit() and (not group or group.isdigit()):
+            return user
+        uid, login_gid = name, None
+        if not name.isdigit():
+            passwd = self._read_account_file(sandbox_id, "/etc/passwd")
+            entry = _lookup_db_entry(passwd, name)
+            if entry is None:
+                raise SandboxExecError(
+                    f"user {name!r} not found in the sandbox's /etc/passwd; "
+                    "pass a numeric uid instead"
+                )
+            uid = entry[2]
+            login_gid = entry[3] if len(entry) > 3 else None
+        if group and not group.isdigit():
+            groups = self._read_account_file(sandbox_id, "/etc/group")
+            entry = _lookup_db_entry(groups, group)
+            if entry is None:
+                raise SandboxExecError(
+                    f"group {group!r} not found in the sandbox's /etc/group; "
+                    "pass a numeric gid instead"
+                )
+            group = entry[2]
+        gid = group or login_gid
+        return uid if gid is None else f"{uid}:{gid}"
 
     @abstractmethod
     def checkpoint_sandbox(

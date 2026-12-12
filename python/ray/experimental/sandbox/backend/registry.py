@@ -2,9 +2,10 @@
 
 gVisor is the default. The ``backend`` argument of ``SandboxRuntime`` or the
 ``RAY_SANDBOX_BACKEND`` environment variable selects another: ``gvisor``,
-``substrate`` (Agent Substrate, see ``backend/substrate.py``), or an import
-path ``package.module:ClassName`` of a ``BaseSandboxBackend`` subclass. The
-backend is built with no arguments.
+``cloud-hypervisor`` (a microVM per sandbox, see
+``backend/cloud_hypervisor.py``), ``substrate`` (Agent Substrate, see
+``backend/substrate.py``), or an import path ``package.module:ClassName`` of
+a ``BaseSandboxBackend`` subclass. The backend is built with no arguments.
 """
 
 import importlib
@@ -16,8 +17,36 @@ DEFAULT_BACKEND = "gvisor"
 # Imported only when selected: substrate needs the optional ate-env-rl SDK.
 BUILTIN_BACKENDS = {
     "gvisor": "ray.experimental.sandbox.backend.gvisor:GVisorSandboxBackend",
+    "cloud-hypervisor": (
+        "ray.experimental.sandbox.backend.cloud_hypervisor:"
+        "CloudHypervisorSandboxBackend"
+    ),
     "substrate": "ray.experimental.sandbox.backend.substrate:SubstrateSandboxBackend",
 }
+# The built-in backends' names, which the HTTP API's backend field takes.
+BACKEND_NAMES = tuple(BUILTIN_BACKENDS)
+
+# The node label that the cluster's operator sets, to NODE_LABEL_VALUE, on
+# the nodes that can run a backend's sandboxes, for each backend whose
+# sandboxes need more of a node than Ray does: a cloud-hypervisor sandbox
+# needs KVM and a Kata Containers install. sandbox.create() and
+# sandbox.restore() schedule such a sandbox's actor onto those nodes.
+BACKEND_NODE_LABELS = {"cloud-hypervisor": "sandbox.ray.io/cloud-hypervisor"}
+NODE_LABEL_VALUE = "true"
+
+
+def node_label_selector(backend: Optional[str]) -> Dict[str, str]:
+    """The label selector that places a sandbox of ``backend`` on a node
+    that can run it.
+
+    Args:
+        backend: A backend name, or None.
+
+    Returns:
+        The selector, empty for a backend whose sandboxes run on any node.
+    """
+    key = BACKEND_NODE_LABELS.get((backend or "").strip().lower())
+    return {key: NODE_LABEL_VALUE} if key else {}
 
 
 def load_import_path(path: str) -> Any:
