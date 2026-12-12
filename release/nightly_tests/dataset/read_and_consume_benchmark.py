@@ -6,7 +6,7 @@ from typing import Callable, List
 from benchmark import Benchmark
 
 import ray
-from ray.data import SaveMode
+from ray.data import DataContext, SaveMode
 
 # Add a random prefix to avoid conflicts between different runs.
 WRITE_PATH = f"s3://ray-data-write-benchmark/{uuid.uuid4().hex}"
@@ -22,7 +22,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("path", type=str)
     parser.add_argument(
         "--format",
-        choices=["image", "parquet", "tfrecords"],
+        choices=["image", "parquet", "tfrecords", "csv", "json"],
         required=True,
     )
     parser.add_argument(
@@ -86,7 +86,10 @@ def main(args):
         consume_fn(ds)
 
         # Report arguments for the benchmark.
-        return vars(args)
+        return {
+            **vars(args),
+            "use_datasource_v2": DataContext.get_current().use_datasource_v2,
+        }
 
     if args.write_delta and args.write_delta_mode == "overwrite":
         # Populate the table once first (same source/scale as the timed run
@@ -108,6 +111,10 @@ def get_read_fn(args: argparse.Namespace) -> Callable[[List[str]], ray.data.Data
         read_fn = ray.data.read_parquet
     elif args.format == "tfrecords":
         read_fn = ray.data.read_tfrecords
+    elif args.format == "csv":
+        read_fn = ray.data.read_csv
+    elif args.format == "json":
+        read_fn = ray.data.read_json
     else:
         assert False, f"Invalid data format argument: {args}"
 
