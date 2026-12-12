@@ -186,7 +186,7 @@ def _run_upscale_downscale_flow(
     policy_state = ctx.policy_state or {}
 
     # Track a fake clock that advances by CONTROL_LOOP_INTERVAL_S per call,
-    # simulating real control-loop timing for the wall-clock delay logic.
+    # simulating real control-loop timing for the delay logic.
     # Uses integer division (tick / ticks_per_second) instead of multiplication
     # (tick * 0.1) to avoid IEEE 754 double-rounding: a*0.1 rounds 0.1 first then
     # multiplies, whereas a/10 is a single correctly-rounded operation.
@@ -198,7 +198,7 @@ def _run_upscale_downscale_flow(
         return current
 
     with patch("ray.serve.autoscaling_policy.time") as mock_time:
-        mock_time.time = _advance_time
+        mock_time.monotonic = _advance_time
 
         # We should scale up only after enough consecutive scale-up decisions.
         for i in range(upscale_wait_periods):
@@ -1104,6 +1104,69 @@ class TestAutoscalingConfigParameters:
         )
         assert decision_num_replicas == 0
 
+    @pytest.mark.parametrize(
+        "target,desired,clock_step_s",
+        [
+            # Scale-up pending, clock set back (e.g. an NTP correction).
+            (5, 8, -60.0),
+            # Scale-up pending, clock jumps forward.
+            (5, 8, 60.0),
+            # Scale-down pending, clock jumps forward.
+            (5, 2, 600.0),
+            # Scale-down pending, clock set back.
+            (5, 2, -600.0),
+        ],
+    )
+    def test_apply_delay_logic_ignores_wall_clock_steps(
+        self, target, desired, clock_step_s
+    ):
+        """A step of the system clock must not stretch or cut a pending delay.
+
+        Drives _apply_delay_logic without _now, as the controller does, once per
+        CONTROL_LOOP_INTERVAL_S of elapsed time. The wall clock (time.time)
+        steps once, 5s in; the monotonic clock does not. The decision must fire
+        once the configured delay has elapsed, whatever the step.
+        """
+        config = AutoscalingConfig(min_replicas=1, max_replicas=10)
+        delay_s = (
+            config.upscale_delay_s if desired > target else config.downscale_delay_s
+        )
+        ticks_per_second = round(1.0 / CONTROL_LOOP_INTERVAL_S)
+        step_at_tick = 5 * ticks_per_second
+        tick = [0]
+
+        def _elapsed():
+            # tick / ticks_per_second keeps the subtraction exact in IEEE 754.
+            return tick[0] / ticks_per_second
+
+        def _wall():
+            step = clock_step_s if tick[0] >= step_at_tick else 0.0
+            return 1_700_000_000.0 + _elapsed() + step
+
+        policy_state = {}
+        fired_after_s = None
+        max_ticks = int((delay_s + abs(clock_step_s) + 10) * ticks_per_second)
+        with patch("ray.serve.autoscaling_policy.time") as mock_time:
+            mock_time.time = _wall
+            mock_time.monotonic = lambda: 5_000.0 + _elapsed()
+            for _ in range(max_ticks):
+                decision, policy_state = _apply_delay_logic(
+                    desired_num_replicas=desired,
+                    curr_target_num_replicas=target,
+                    config=config,
+                    policy_state=policy_state,
+                )
+                if decision != target:
+                    fired_after_s = _elapsed()
+                    break
+                tick[0] += 1
+
+        assert decision == desired
+        assert delay_s <= fired_after_s <= delay_s + CONTROL_LOOP_INTERVAL_S, (
+            f"delay_s={delay_s}, clock step {clock_step_s:+}s at 5s: "
+            f"fired after {fired_after_s}s of elapsed time"
+        )
+
 
 @_apply_autoscaling_config
 def simple_custom_policy(ctx: AutoscalingContext):
@@ -1565,7 +1628,7 @@ class TestAppLevelPolicyStateIsolation:
         }
 
         with patch("ray.serve.autoscaling_policy.time") as mock_time:
-            mock_time.time = lambda: fake_now
+            mock_time.monotonic = lambda: fake_now
             _, final_state = wrapped(contexts)
 
         # d1 had counter=3, timestamp=fake_now. Delay logic sees scale-up
