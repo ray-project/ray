@@ -345,6 +345,43 @@ RayLease CreateLease(
   return RayLease(std::move(lease_spec));
 }
 
+RayLease CreateActorCreationLease(
+    const std::unordered_map<std::string, double> &required_resources,
+    rpc::SchedulingStrategy scheduling_strategy = rpc::SchedulingStrategy()) {
+  TaskSpecBuilder spec_builder;
+  JobID job_id = RandomJobId();
+  rpc::Address address;
+  address.set_node_id(NodeID::FromRandom().Binary());
+  address.set_worker_id(WorkerID::FromRandom().Binary());
+  spec_builder.SetCommonTaskSpec(RandomTaskId(),
+                                 "dummy_actor",
+                                 Language::PYTHON,
+                                 FunctionDescriptorBuilder::BuildPython("", "", "", ""),
+                                 job_id,
+                                 rpc::JobConfig(),
+                                 TaskID::Nil(),
+                                 0,
+                                 TaskID::Nil(),
+                                 address,
+                                 1,
+                                 /*returns_dynamic=*/false,
+                                 /*is_streaming_generator*/ false,
+                                 /*generator_backpressure_num_objects*/ -1,
+                                 required_resources,
+                                 required_resources,
+                                 "",
+                                 0,
+                                 TaskID::Nil(),
+                                 "");
+  spec_builder.SetActorCreationTaskSpec(ActorID::Of(job_id, RandomTaskId(), 0),
+                                        /*serialized_actor_handle=*/"",
+                                        scheduling_strategy);
+  TaskSpecification spec = std::move(spec_builder).ConsumeAndBuild();
+  LeaseSpecification lease_spec(spec.GetMessage());
+  lease_spec.GetMutableMessage().set_lease_id(LeaseID::FromRandom().Binary());
+  return RayLease(std::move(lease_spec));
+}
+
 class FakeLeaseDependencyManager : public LeaseDependencyManagerInterface {
  public:
   explicit FakeLeaseDependencyManager(std::unordered_set<ObjectID> &missing_objects)
@@ -479,6 +516,13 @@ class ClusterLeaseManagerTest : public ::testing::Test {
 
     rpc::GcsNodeAddressAndLiveness info;
     node_info_[id] = info;
+  }
+
+  void SetNodeAvailableCpus(const NodeID &id, double total_cpus, double available_cpus) {
+    scheduler_->GetClusterResourceManager().AddOrUpdateNode(
+        scheduling::NodeID(id.Binary()),
+        {{ray::kCPU_ResourceLabel, total_cpus}},
+        {{ray::kCPU_ResourceLabel, available_cpus}});
   }
 
   void AssertNoLeaks() {
@@ -3517,6 +3561,87 @@ TEST_F(ClusterLeaseManagerTestWithoutCPUsAtHead, OneCpuInfeasibleLease) {
     }
     ASSERT_TRUE(one_cpu_found);
   }
+}
+
+TEST_F(ClusterLeaseManagerTestWithoutCPUsAtHead, ActorLeaseNotSpilledToBusyNode) {
+  // The remote node is feasible for the lease but has no available resources.
+  auto remote_node_id = NodeID::FromRandom();
+  AddNode(remote_node_id, 1);
+  SetNodeAvailableCpus(remote_node_id, /*total_cpus=*/1, /*available_cpus=*/0);
+
+  int num_callbacks = 0;
+  auto callback = [&](Status, std::function<void()>, std::function<void()>) {
+    num_callbacks++;
+  };
+
+  // A normal task lease is still queued on the busy node.
+  RayLease lease = CreateLease({{ray::kCPU_ResourceLabel, 1}});
+  rpc::RequestWorkerLeaseReply lease_reply;
+  lease_manager_.QueueAndScheduleLease(
+      lease,
+      false,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &lease_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 1);
+  ASSERT_EQ(lease_reply.retry_at_raylet_address().node_id(), remote_node_id.Binary());
+
+  // An actor lease stays in the queue instead.
+  RayLease actor_lease = CreateActorCreationLease({{ray::kCPU_ResourceLabel, 1}});
+  rpc::RequestWorkerLeaseReply actor_reply;
+  lease_manager_.QueueAndScheduleLease(
+      actor_lease,
+      false,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &actor_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 1);
+  ASSERT_EQ(lease_manager_.GetPendingQueueSize(), 1);
+  ASSERT_EQ(lease_manager_.GetInfeasibleQueueSize(), 0);
+
+  // The actor lease is spilled once the node has available resources.
+  SetNodeAvailableCpus(remote_node_id, /*total_cpus=*/1, /*available_cpus=*/1);
+  lease_manager_.ScheduleAndGrantLeases();
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 2);
+  ASSERT_EQ(actor_reply.retry_at_raylet_address().node_id(), remote_node_id.Binary());
+
+  AssertNoLeaks();
+}
+
+TEST_F(ClusterLeaseManagerTestWithoutCPUsAtHead,
+       HardNodeAffinityActorLeaseSpilledToBusyNode) {
+  auto remote_node_id = NodeID::FromRandom();
+  AddNode(remote_node_id, 1);
+  SetNodeAvailableCpus(remote_node_id, /*total_cpus=*/1, /*available_cpus=*/0);
+
+  int num_callbacks = 0;
+  auto callback = [&](Status, std::function<void()>, std::function<void()>) {
+    num_callbacks++;
+  };
+
+  // An actor lease with hard node affinity is still sent to its busy target node.
+  rpc::SchedulingStrategy scheduling_strategy;
+  scheduling_strategy.mutable_node_affinity_scheduling_strategy()->set_node_id(
+      remote_node_id.Binary());
+  scheduling_strategy.mutable_node_affinity_scheduling_strategy()->set_soft(false);
+  RayLease actor_lease =
+      CreateActorCreationLease({{ray::kCPU_ResourceLabel, 1}}, scheduling_strategy);
+  rpc::RequestWorkerLeaseReply actor_reply;
+  lease_manager_.QueueAndScheduleLease(
+      actor_lease,
+      false,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &actor_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 1);
+  ASSERT_FALSE(actor_reply.canceled());
+  ASSERT_EQ(actor_reply.retry_at_raylet_address().node_id(), remote_node_id.Binary());
+
+  AssertNoLeaks();
 }
 
 }  // namespace raylet

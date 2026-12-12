@@ -359,6 +359,15 @@ NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
     return NodeSchedulingResult::NoNodeAvailable();
   }
 
+  // Don't send an actor lease to a remote node that has no available resources for it.
+  // Queueing on a busy node only pays off for short-running tasks, and when the local
+  // resource view is stale the guess is often wrong, which causes extra spillback hops.
+  // Keep the lease in the queue instead; it's retried when the resource view changes.
+  // A hard node affinity lease must still go to its target node.
+  if (lease_spec.IsActorCreationTask() && !lease_spec.HasHardNodeAffinity()) {
+    return NodeSchedulingResult::NoNodeAvailable();
+  }
+
   return NodeSchedulingResult::Scheduled(highest_priority_unavailable_node);
 }
 
