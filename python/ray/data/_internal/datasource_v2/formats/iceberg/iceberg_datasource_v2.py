@@ -4,7 +4,8 @@ Wires the V2 listing (:class:`IcebergFileIndexer`, driven by the upstream
 ``ListFiles`` op), scanning (:class:`IcebergScanner`) and reading
 (:class:`IcebergFileReader`) components against a table in a PyIceberg catalog.
 Constructed from ``read_api.read_iceberg`` when
-the private ``DataContext._use_iceberg_datasource_v2`` is set.
+the private ``DataContext._use_iceberg_datasource_v2`` is set, and from
+``read_api.read_hive`` for Iceberg direct reads.
 
 The catalog is loaded here, on the driver: the listing and read tasks get the
 loaded table's metadata and ``FileIO``, as V1's read tasks do, because the
@@ -114,6 +115,13 @@ class IcebergDatasourceV2(DataSourceWithMetadata[FileManifest]):
         )
         self._table: Optional["Table"] = None
         self._snapshot_pinned = False
+
+    @classmethod
+    def _from_table(cls, table: "Table") -> "IcebergDatasourceV2":
+        """Use metadata already resolved by another reader."""
+        datasource = cls(".".join(table.name()))
+        datasource._table = table
+        return datasource
 
     # --- Driver-side catalog access -------------------------------------
 

@@ -948,9 +948,9 @@ Compared with {func}`~ray.data.read_sql`, the default HS2 mode fetches results i
 (native-hive-file-reads)=
 #### Native Hive file reads
 
-Use `read_mode="direct"` to read supported Parquet or ORC Hive tables without partitions using native Ray Data readers. Both managed and external tables are eligible. The driver gets metadata through HiveServer2. Workers read storage directly. Queries, partitions, transactional tables, custom SerDes, and Iceberg/Delta/Hudi tables aren't supported.
+Use `read_mode="direct"` to read supported nonpartitioned Hive tables using native Ray Data readers. The driver gets metadata through HiveServer2, and workers read storage directly. Parquet and ORC support managed and external tables. Iceberg supports external tables in the default Hive 4.2 catalog on S3A-compatible storage. Queries, Hive ACID tables, custom SerDes, Delta, and Hudi are unsupported.
 
-Driver and workers need independent storage access. Pass a configured PyArrow `filesystem` when needed. See {func}`~ray.data.read_hive` for client requirements, column mapping, type compatibility, and schema-checking costs.
+Provision storage access for the driver and workers. For Parquet or ORC, pass a configured PyArrow `filesystem` when needed. For Iceberg, install `pyiceberg>=0.11.0` and use `s3a://` paths in a single bucket. Ray gets the endpoint, region, path-style access, and TLS settings from HiveConf through HiveServer2 and uses the runtime's S3 credential chain. See {func}`~ray.data.read_hive` for the required settings and snapshot behavior.
 
 ```python
 dataset = ray.data.read_hive(

@@ -24,6 +24,7 @@ from ray.data import DataContext
 from ray.data.tests.datasource.test_hive_integration import (
     _connection_options,
 )
+from ray.exceptions import RayTaskError
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("RAY_HIVE_TEST_HOST"),
@@ -128,7 +129,7 @@ def _metadata_only_factory(factory, statements):
             class Cursor:
                 def execute(self, statement):
                     assert statement.startswith("DESCRIBE FORMATTED ") or re.fullmatch(
-                        r"SET [a-z.]+", statement
+                        r"SET (?:hiveconf:)?[a-z0-9_.-]+", statement
                     )
                     statements.append(statement)
                     return cursor.execute(statement)
@@ -151,7 +152,7 @@ def _metadata_lookup_count(statements):
     return sum(statement.startswith("DESCRIBE FORMATTED ") for statement in statements)
 
 
-def _orc_session_factory(factory, positional, settings=None):
+def _session_factory(factory, positional=None, settings=None):
     class Connection:
         def __init__(self):
             self.connection = factory()
@@ -180,7 +181,7 @@ def _hive_table(columns, file_format, positional=None, settings=None, *, backend
     if backend is None:
         backend = "local" if os.environ.get("RAY_HIVE_DIRECT_LOCAL_URI") else "hdfs"
     fs, path, location = _storage(backend)
-    factory = _orc_session_factory(_native_connection_factory(), positional, settings)
+    factory = _session_factory(_native_connection_factory(), positional, settings)
     connection = factory()
     cursor = connection.cursor()
     table = "ray_evolution_" + uuid.uuid4().hex[:12]
@@ -784,6 +785,118 @@ def test_name_mapping_matches_real_hs2_beyond_sampling(
                 for row in reference
                 if row[" value"] > 20 and row["key"] is not None
             ]
+
+
+def test_iceberg_read_uses_registered_snapshot_and_worker_identity(direct_runtime):
+    """Run against Hive with Iceberg, two read tasks, and a metadata-only identity."""
+    from functools import partial
+
+    from ray.data._internal.metadata_exporter import sanitize_for_struct
+
+    credential_names = (
+        "RAY_HIVE_ICEBERG_DENIED_ACCESS_KEY",
+        "RAY_HIVE_ICEBERG_DENIED_SECRET_KEY",
+    )
+    required = ("RAY_DATA_ICEBERG_BIN_PACKING_BYTES", *credential_names)
+    if missing := [name for name in required if not os.environ.get(name)]:
+        pytest.skip(
+            f"Set {', '.join(missing)} for Iceberg integration "
+            "(use RAY_DATA_ICEBERG_BIN_PACKING_BYTES=1 for the small test files)"
+        )
+    factory = _native_connection_factory()
+    table = "ray_iceberg_" + uuid.uuid4().hex[:12]
+    # An unrelated session variable must not change the Iceberg catalog.
+    session = _session_factory(factory, settings={"hivevar:type": "batch"})
+    dataset = partial(_read_direct, table, _metadata_only_factory(session, []), None)
+    expected_schema = pa.schema([("id", pa.int64()), ("label", pa.large_string())])
+    file_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={b"PARQUET:field_id": b"1"}),
+            pa.field("label", pa.string(), metadata={b"PARQUET:field_id": b"2"}),
+        ]
+    )
+
+    def tag_read_worker(row):
+        context = ray.get_runtime_context()
+        return {
+            **row,
+            "_worker": context.get_worker_id(),
+            "_task": context.get_task_id(),
+            "_pid": os.getpid(),
+        }
+
+    with factory() as connection, connection.cursor() as cursor:
+
+        def append(id_, label):
+            filename = f"fixture-{id_}.parquet"
+            data = pa.table({"id": [id_], "label": [label]}, schema=file_schema)
+            _write(fs, f"{path}/data/{filename}", "parquet", data)
+            cursor.execute(
+                f"LOAD DATA INPATH '{location}/data/{filename}' INTO TABLE {table}"
+            )
+
+        created = False
+        fs, path, location = _storage("s3")
+        try:
+            cursor.execute(
+                f"CREATE EXTERNAL TABLE {table} (id BIGINT, label STRING) "
+                f"STORED BY ICEBERG LOCATION '{location}' "
+                "TBLPROPERTIES ('format-version'='2', 'write.format.default'='parquet')"
+            )
+            created = True
+            empty = dataset()
+            assert empty.schema().base_schema == expected_schema
+            assert empty.take_all() == []
+            append(1, "original")
+            append(2, None)
+            expected = [{"id": 1, "label": "original"}, {"id": 2, "label": None}]
+            assert _reference_rows(cursor, table) == expected
+            pinned = dataset()
+            append(3, "later")
+
+            materialized = pinned.map(tag_read_worker).materialize()
+            rows = materialized.take_all()
+            workers = {
+                (row.pop("_worker"), row.pop("_task"), row.pop("_pid")) for row in rows
+            }
+            print(f"Iceberg read tasks (worker, task, PID) {sorted(workers)}")
+            assert re.search(r"ReadFilesIcebergV2[^\n]*->Map", materialized.stats())
+            assert len({task_id for _, task_id, _ in workers}) >= 2
+            assert all(pid != os.getpid() for _, _, pid in workers)
+            assert sorted(rows, key=lambda row: row["id"]) == expected
+            assert pinned.schema().base_schema == expected_schema
+            assert sorted(dataset().take_all(), key=lambda row: row["id"]) == [
+                *expected,
+                {"id": 3, "label": "later"},
+            ]
+            assert dataset(limit=0).take_all() == []
+            assert len(dataset(limit=1).take_all()) == 1
+
+            # Expand these names on the worker, keeping credentials out of the plan.
+            denied = dataset(
+                runtime_env={
+                    "env_vars": {
+                        "AWS_ACCESS_KEY_ID": "${RAY_HIVE_ICEBERG_DENIED_ACCESS_KEY}",
+                        "AWS_SECRET_ACCESS_KEY": "${RAY_HIVE_ICEBERG_DENIED_SECRET_KEY}",
+                    }
+                }
+            )
+            exported = str(sanitize_for_struct(denied._logical_plan.dag._get_args()))
+            if any(os.environ[name] in exported for name in credential_names):
+                pytest.fail("Iceberg worker credentials appeared in exported metadata")
+            with pytest.raises(
+                RayTaskError,
+                match=r"(?i)access[ _]?denied|403",
+            ) as error:
+                denied.take_all()
+            failure = str(error.value)
+            assert "ReadFilesIcebergV2" in failure and ".parquet" in failure
+        finally:
+            try:
+                if created:
+                    cursor.execute(f"DROP TABLE IF EXISTS {table}")
+            finally:
+                fs.delete_dir(path)
 
 
 if __name__ == "__main__":
