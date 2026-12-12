@@ -56,6 +56,9 @@ class InputData(LogicalOperator, SourceOperator):
         else:
             return None
 
+    def supports_metadata_only_schema_inference(self) -> bool:
+        return True
+
     def infer_schema(self):
         return unify_schemas_with_validation([data.schema for data in self.input_data])
 

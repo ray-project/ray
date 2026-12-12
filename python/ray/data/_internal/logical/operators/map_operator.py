@@ -648,6 +648,9 @@ class Project(
                 return False
         return True
 
+    def supports_metadata_only_schema_inference(self) -> bool:
+        return True
+
     def infer_schema(self) -> Optional["Schema"]:
         import pyarrow as pa
 
