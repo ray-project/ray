@@ -399,6 +399,38 @@ def test_direct_late_file_failure_does_not_replay_hs2(
             )
 
 
+def test_direct_json_file_failure_does_not_replay_hs2(
+    ray_start_regular_shared, tmp_path
+):
+    import json
+
+    from ray.data.tests.unit.datasource_v2.test_hive_direct import (
+        _metadata,
+        _metadata_session,
+    )
+
+    warehouse = tmp_path / "events"
+    warehouse.mkdir()
+    (warehouse / "000000_0").write_text(json.dumps({"id": 1}) + "\n")
+    (warehouse / "000001_0").write_text(json.dumps({"id": "invalid"}) + "\n")
+    trace = tmp_path / "connections"
+
+    def factory():
+        with trace.open("a") as log:
+            log.write("connect\n")
+        connection, _ = _metadata_session(
+            "json", rows=_metadata("json", location=str(warehouse))
+        )
+        return connection
+
+    dataset = read_hive("events", connection_factory=factory, read_mode="direct")
+    with pytest.raises(
+        Exception, match=r"Failed to parse line-delimited JSON.*000001_0"
+    ):
+        dataset.take_all()
+    assert trace.read_text() == "connect\n"
+
+
 @pytest.mark.parametrize(
     "file_format,merge_schema", [("parquet", True), ("orc", False), ("orc", True)]
 )
