@@ -1,5 +1,6 @@
 import itertools
 import re
+import sys
 import types
 from typing import Iterable
 
@@ -288,6 +289,59 @@ def test_hash_partition_dictionary_encoding_consistent():
             num_partitions,
         ),
     )
+
+
+@pytest.mark.parametrize("use_polars", [True, False], ids=["polars", "pandas"])
+@pytest.mark.parametrize(
+    "int_type,float_type",
+    [
+        (pa.int64(), pa.float64()),
+        (pa.int32(), pa.float32()),
+        (pa.uint8(), pa.float16()),
+    ],
+)
+def test_hash_partition_int_and_float_keys_consistent(
+    monkeypatch, use_polars, int_type, float_type
+):
+    # Equal keys must partition identically whether a block holds them as
+    # integers or as floats (e.g. two CSV files of one dataset, one inferred as
+    # int64 and one as double), on both hash implementations.
+    if use_polars:
+        pytest.importorskip("polars")
+    else:
+        monkeypatch.setitem(sys.modules, "polars", None)
+    num_partitions = 16
+    values = list(range(100))
+
+    ints = pa.array(values + [None], type=int_type)
+    floats = pa.array([float(v) for v in values] + [None], type=float_type)
+    assert np.array_equal(
+        _hash_partition_vectorized(pa.table({"k": ints}), num_partitions),
+        _hash_partition_vectorized(pa.table({"k": floats}), num_partitions),
+    )
+
+    # Edge values: -0.0 is 0, negative and large integral floats (down to the
+    # int64 minimum) match their integer, and non-integral floats hash without
+    # raising.
+    int_edges = pa.array([0, -3, 2**60, -(2**63)], pa.int64())
+    float_edges = pa.array([-0.0, -3.0, float(2**60), -(2.0**63)])
+    assert np.array_equal(
+        _hash_partition_vectorized(pa.table({"k": int_edges}), num_partitions),
+        _hash_partition_vectorized(pa.table({"k": float_edges}), num_partitions),
+    )
+    _hash_partition_vectorized(
+        pa.table({"k": pa.array([1.5, float("nan"), float("inf"), 2.0**70])}),
+        num_partitions,
+    )
+
+
+def test_hash_partition_large_int_keys_spread():
+    # Integer keys are hashed as integers, so large consecutive IDs still
+    # spread over all partitions (casting them to float64 would collapse
+    # every 256 of them into one value).
+    keys = pa.array(np.arange(10_000, dtype=np.int64) + 2**60)
+    parts = hash_partition(pa.table({"k": keys}), hash_cols=["k"], num_partitions=64)
+    assert len(parts) == 64
 
 
 def test_hash_partitioning_union_key():

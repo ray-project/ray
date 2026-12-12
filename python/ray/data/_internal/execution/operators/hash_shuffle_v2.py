@@ -2,7 +2,7 @@ from typing import Dict, Iterable, List
 
 import pyarrow as pa
 
-from ray.data._internal.arrow_ops.transform_pyarrow import hash_partition
+from ray.data._internal.arrow_ops.transform_pyarrow import concat, hash_partition
 from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks import (
     PartitionFn,
     ReduceFn,
@@ -48,7 +48,9 @@ def _concat_reduce(
     tables = tables_by_input[0]
     if not tables:
         return
-    yield pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+    # Shards can disagree on a column's type (e.g. null-typed in one block,
+    # int64 in another, or int64 and float64 keys hashed alike), so promote.
+    yield concat(tables, promote_types=True)
 
 
 def _sort_reduce(key_columns: List[str]) -> ReduceFn:
@@ -63,7 +65,7 @@ def _sort_reduce(key_columns: List[str]) -> ReduceFn:
         tables = tables_by_input[0]
         if not tables:
             return
-        combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+        combined = concat(tables, promote_types=True)
         yield combined.sort_by([(k, "ascending") for k in key_columns])
 
     return _reduce
