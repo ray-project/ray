@@ -703,6 +703,14 @@ def _disk_shuffle_reduce_task(
                                     _compression,
                                 )
 
+                    # Decoded: unlink now so the kernel drops its dirty pages.
+                    os.close(fd)
+                    fd = -1
+                    try:
+                        os.unlink(prefetch_file)
+                    except OSError:
+                        pass
+
                     accum_tables_by_input: List[List[pa.Table]] = []
                     start = 0
                     for inp, groups in zip(inputs, groups_by_input):
@@ -729,7 +737,8 @@ def _disk_shuffle_reduce_task(
                         output_buffer.finalize()
                         yield from output_buffer.iter_ready_blocks()
                 finally:
-                    os.close(fd)
+                    if fd >= 0:
+                        os.close(fd)
 
             yield from _emit_blocks(_reduce_output_blocks())
         finally:
