@@ -41,7 +41,7 @@ from ray._private.ray_constants import (
 from ray.autoscaler._private.commands import debug_status
 from ray.core.generated import reporter_pb2, reporter_pb2_grpc
 from ray.dashboard.consts import GCS_RPC_TIMEOUT_SECONDS
-from ray.dashboard.modules.reporter.utils import HealthChecker
+from ray.dashboard.modules.reporter.utils import HealthChecker, parse_require_leader
 from ray.dashboard.state_aggregator import StateAPIManager
 from ray.dashboard.subprocesses.module import SubprocessModule
 from ray.dashboard.subprocesses.routes import SubprocessRouteTable as routes
@@ -1129,8 +1129,26 @@ class ReportHead(SubprocessModule):
 
     @routes.get("/api/gcs_healthz")
     async def health_check(self, req: aiohttp.web.Request) -> aiohttp.web.Response:
+        """Check the health of the GCS.
+
+        By default this is a liveness check. With `?require_leader=true` it is
+        a readiness check: it also fails while the GCS is a passive standby,
+        which keeps a passive head out of the head service's endpoints.
+        """
         try:
-            alive = await self._health_checker.check_gcs_liveness()
+            require_leader = parse_require_leader(req.query)
+        except ValueError as e:
+            return aiohttp.web.HTTPBadRequest(reason=str(e))
+
+        try:
+            if require_leader:
+                if not await self._health_checker.check_gcs_leadership():
+                    return aiohttp.web.HTTPServiceUnavailable(
+                        reason="Readiness check failed: GCS is not the leader"
+                    )
+                alive = True
+            else:
+                alive = await self._health_checker.check_gcs_liveness()
             if alive is True:
                 return aiohttp.web.Response(
                     text="success",
