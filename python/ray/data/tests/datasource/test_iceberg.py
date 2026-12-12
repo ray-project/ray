@@ -5202,6 +5202,104 @@ class TestIcebergDatasourceV2:
         assert datasource.snapshot_id is None
         assert datasource._snapshot_row_count() == 0
 
+    @staticmethod
+    def _min_max_columns(ds) -> Tuple[str, ...]:
+        from ray.data._internal.logical.operators.read_operator import ReadFiles
+
+        plan = LogicalOptimizer().optimize(ds._logical_plan)
+        (read_files,) = [op for op in _walk(plan.dag) if isinstance(op, ReadFiles)]
+        return read_files.scanner.min_max_columns
+
+    def test_min_max_answered_from_bounds(self, tmp_path, restore_data_context):
+        """A global ``min()``/``max()`` opens no file whose bounds give it."""
+        import datetime
+
+        from ray.data.aggregate import Max, Min
+
+        catalog_kwargs = {
+            "name": "bounds",
+            "type": "sql",
+            "uri": f"sqlite:///{tmp_path}/catalog.db",
+            "warehouse": f"file://{tmp_path}",
+        }
+        catalog = pyi_catalog.load_catalog(**catalog_kwargs)
+        catalog.create_namespace("db")
+        data = pa.table(
+            {
+                "i": pa.array([3, None, -1], pa.int64()),
+                "b": [True, None, False],
+                "d": [datetime.date(2024, 1, 3), None, datetime.date(2024, 1, 1)],
+                "ts": pa.array([5, None, 1], pa.timestamp("us")),
+                # All null, so it has no bounds; its null count answers it.
+                "n": pa.array([None, None, None], pa.int32()),
+                # PyIceberg writes no NaN counts, so this column is read.
+                "f": [0.5, None, 2.0],
+            }
+        )
+        table = catalog.create_table("db.t", schema=data.schema)
+        table.append(data)
+        table.append(data.slice(2))
+        restore_data_context._use_iceberg_datasource_v2 = True
+        ds = read_iceberg(table_identifier="db.t", catalog_kwargs=catalog_kwargs)
+        bounded = ["i", "b", "d", "ts", "n"]
+        aggs = [
+            agg
+            for name in bounded
+            for agg in (
+                Min(name),
+                Max(name),
+                Min(name, ignore_nulls=False, alias_name=f"min_{name}_with_nulls"),
+            )
+        ]
+        expected = ds.materialize().aggregate(*aggs)
+        assert self._min_max_columns(ds.groupby(None).aggregate(*aggs)) == tuple(
+            bounded
+        )
+
+        # Break every data file's pages but keep its footer.
+        for task in table.scan().plan_files():
+            path = task.file.file_path[len("file://") :]
+            metadata = pq.read_metadata(path)
+            with open(path, "rb") as f:
+                raw = bytearray(f.read())
+            for row_group in range(metadata.num_row_groups):
+                for column in range(metadata.num_columns):
+                    chunk = metadata.row_group(row_group).column(column)
+                    for offset in (
+                        chunk.dictionary_page_offset,
+                        chunk.data_page_offset,
+                    ):
+                        if offset:
+                            raw[offset : offset + 8] = b"\xff" * 8
+            with open(path, "wb") as f:
+                f.write(raw)
+
+        with pytest.raises(Exception, match="page header"):
+            ds.sum("i")
+        with pytest.raises(Exception, match="page header"):
+            ds.max("f")
+        assert ds.aggregate(*aggs) == expected
+
+    @pytest.mark.parametrize(
+        "drop_rows",
+        [lambda ds: ds.limit(2), lambda ds: ds.filter(expr=col("col_a") > 1)],
+    )
+    def test_min_max_not_answered_from_bounds_when_rows_are_dropped(
+        self, restore_data_context, drop_rows
+    ):
+        from ray.data.aggregate import Max
+
+        restore_data_context._use_iceberg_datasource_v2 = True
+        ds = read_iceberg(
+            table_identifier=f"{_DB_NAME}.{_TABLE_NAME}",
+            catalog_kwargs=_CATALOG_KWARGS.copy(),
+        )
+        assert self._min_max_columns(ds.groupby(None).aggregate(Max("col_a"))) == (
+            "col_a",
+        )
+        dropped = drop_rows(ds).groupby(None).aggregate(Max("col_a"))
+        assert self._min_max_columns(dropped) == ()
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
