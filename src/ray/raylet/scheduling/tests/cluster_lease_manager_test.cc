@@ -345,6 +345,48 @@ RayLease CreateLease(
   return RayLease(std::move(lease_spec));
 }
 
+RayLease CreateActorCreationLease(
+    const std::unordered_map<std::string, double> &required_resources,
+    rpc::SchedulingStrategy scheduling_strategy = rpc::SchedulingStrategy(),
+    int num_args = 0) {
+  TaskSpecBuilder spec_builder;
+  JobID job_id = RandomJobId();
+  rpc::Address address;
+  address.set_node_id(NodeID::FromRandom().Binary());
+  address.set_worker_id(WorkerID::FromRandom().Binary());
+  spec_builder.SetCommonTaskSpec(RandomTaskId(),
+                                 "dummy_actor",
+                                 Language::PYTHON,
+                                 FunctionDescriptorBuilder::BuildPython("", "", "", ""),
+                                 job_id,
+                                 rpc::JobConfig(),
+                                 TaskID::Nil(),
+                                 0,
+                                 TaskID::Nil(),
+                                 address,
+                                 1,
+                                 /*returns_dynamic=*/false,
+                                 /*is_streaming_generator*/ false,
+                                 /*generator_backpressure_num_objects*/ -1,
+                                 required_resources,
+                                 required_resources,
+                                 "",
+                                 0,
+                                 TaskID::Nil(),
+                                 "");
+  for (int i = 0; i < num_args; i++) {
+    ObjectID put_id = ObjectID::FromIndex(RandomTaskId(), /*index=*/i + 1);
+    spec_builder.AddArg(TaskArgByReference(put_id, rpc::Address(), ""));
+  }
+  spec_builder.SetActorCreationTaskSpec(ActorID::Of(job_id, RandomTaskId(), 0),
+                                        /*serialized_actor_handle=*/"",
+                                        scheduling_strategy);
+  TaskSpecification spec = std::move(spec_builder).ConsumeAndBuild();
+  LeaseSpecification lease_spec(spec.GetMessage());
+  lease_spec.GetMutableMessage().set_lease_id(LeaseID::FromRandom().Binary());
+  return RayLease(std::move(lease_spec));
+}
+
 class FakeLeaseDependencyManager : public LeaseDependencyManagerInterface {
  public:
   explicit FakeLeaseDependencyManager(std::unordered_set<ObjectID> &missing_objects)
@@ -1198,6 +1240,213 @@ TEST_F(ClusterLeaseManagerTest, TestGrantOrReject) {
     local_lease_manager_->CleanupLease(leased_workers_.begin()->second);
     leased_workers_.erase(leased_workers_.begin());
   }
+  AssertNoLeaks();
+}
+
+TEST_F(ClusterLeaseManagerTest, ActorGrantOrRejectLeaseRejectedWhenLocalNodeFull) {
+  // An actor lease spilled to a full node is rejected right away, even when every
+  // other node is full too, instead of waiting on this node for resources.
+  pool_.PushWorker(std::static_pointer_cast<WorkerInterface>(
+      std::make_shared<MockWorker>(WorkerID::FromRandom(), 1234, clock_)));
+  // The remote node is full too.
+  auto remote_node_id = NodeID::FromRandom();
+  AddNode(remote_node_id, 8);
+  ASSERT_TRUE(scheduler_->AllocateRemoteTaskResources(
+      scheduling::NodeID(remote_node_id.Binary()), {{ray::kCPU_ResourceLabel, 8}}));
+
+  int num_callbacks = 0;
+  auto callback = [&](Status, std::function<void()>, std::function<void()>) {
+    num_callbacks++;
+  };
+
+  // Use up all the local CPUs.
+  rpc::RequestWorkerLeaseReply local_reply;
+  lease_manager_.QueueAndScheduleLease(
+      CreateLease({{ray::kCPU_ResourceLabel, 8}}),
+      /*grant_or_reject=*/false,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &local_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 1);
+  ASSERT_EQ(leased_workers_.size(), 1);
+
+  rpc::RequestWorkerLeaseReply actor_reply;
+  lease_manager_.QueueAndScheduleLease(
+      CreateActorCreationLease({{ray::kCPU_ResourceLabel, 1}}),
+      /*grant_or_reject=*/true,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &actor_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 2);
+  ASSERT_TRUE(actor_reply.rejected());
+  ASSERT_EQ(lease_manager_.GetPendingQueueSize(), 0);
+
+  local_lease_manager_->CleanupLease(leased_workers_.begin()->second);
+  leased_workers_.clear();
+  AssertNoLeaks();
+}
+
+TEST_F(ClusterLeaseManagerTest, ActorGrantOrRejectLeaseRejectedWhenLocallyInfeasible) {
+  // An actor lease spilled to a node that can never run it is rejected instead of
+  // waiting in this node's infeasible queue.
+  int num_callbacks = 0;
+  auto callback = [&](Status, std::function<void()>, std::function<void()>) {
+    num_callbacks++;
+  };
+
+  rpc::RequestWorkerLeaseReply reply;
+  lease_manager_.QueueAndScheduleLease(
+      CreateActorCreationLease({{ray::kGPU_ResourceLabel, 1}}),
+      /*grant_or_reject=*/true,
+      false,
+      std::vector<internal::ReplyCallback>{internal::ReplyCallback(callback, &reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 1);
+  ASSERT_TRUE(reply.rejected());
+  ASSERT_EQ(announce_infeasible_lease_calls_, 0);
+  ASSERT_EQ(lease_manager_.GetInfeasibleQueueSize(), 0);
+  AssertNoLeaks();
+}
+
+TEST_F(ClusterLeaseManagerTest, ActorGrantOrRejectLeaseGrantedWhenLocalNodeHasResources) {
+  // An actor lease spilled to a node with the resources for it is granted there, even
+  // when another node is less loaded.
+  pool_.PushWorker(std::static_pointer_cast<WorkerInterface>(
+      std::make_shared<MockWorker>(WorkerID::FromRandom(), 1234, clock_)));
+  pool_.PushWorker(std::static_pointer_cast<WorkerInterface>(
+      std::make_shared<MockWorker>(WorkerID::FromRandom(), 1235, clock_)));
+  AddNode(NodeID::FromRandom(), 8);
+
+  int num_callbacks = 0;
+  auto callback = [&](Status, std::function<void()>, std::function<void()>) {
+    num_callbacks++;
+  };
+
+  rpc::RequestWorkerLeaseReply local_reply;
+  lease_manager_.QueueAndScheduleLease(
+      CreateLease({{ray::kCPU_ResourceLabel, 7}}),
+      /*grant_or_reject=*/false,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &local_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(leased_workers_.size(), 1);
+
+  rpc::RequestWorkerLeaseReply actor_reply;
+  lease_manager_.QueueAndScheduleLease(
+      CreateActorCreationLease({{ray::kCPU_ResourceLabel, 1}}),
+      /*grant_or_reject=*/true,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &actor_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 2);
+  ASSERT_FALSE(actor_reply.rejected());
+  ASSERT_TRUE(actor_reply.retry_at_raylet_address().node_id().empty());
+  ASSERT_EQ(leased_workers_.size(), 2);
+
+  while (!leased_workers_.empty()) {
+    local_lease_manager_->CleanupLease(leased_workers_.begin()->second);
+    leased_workers_.erase(leased_workers_.begin());
+  }
+  AssertNoLeaks();
+}
+
+TEST_F(ClusterLeaseManagerTest, HardNodeAffinityActorGrantOrRejectLeaseWaitsOnTarget) {
+  // A hard node affinity actor lease spilled to its full target node waits there
+  // instead of being rejected.
+  pool_.PushWorker(std::static_pointer_cast<WorkerInterface>(
+      std::make_shared<MockWorker>(WorkerID::FromRandom(), 1234, clock_)));
+
+  int num_callbacks = 0;
+  auto callback = [&](Status, std::function<void()>, std::function<void()>) {
+    num_callbacks++;
+  };
+
+  rpc::RequestWorkerLeaseReply local_reply;
+  lease_manager_.QueueAndScheduleLease(
+      CreateLease({{ray::kCPU_ResourceLabel, 8}}),
+      /*grant_or_reject=*/false,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &local_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(leased_workers_.size(), 1);
+
+  rpc::SchedulingStrategy scheduling_strategy;
+  scheduling_strategy.mutable_node_affinity_scheduling_strategy()->set_node_id(
+      id_.Binary());
+  scheduling_strategy.mutable_node_affinity_scheduling_strategy()->set_soft(false);
+  auto actor_lease =
+      CreateActorCreationLease({{ray::kCPU_ResourceLabel, 1}}, scheduling_strategy);
+  rpc::RequestWorkerLeaseReply actor_reply;
+  lease_manager_.QueueAndScheduleLease(
+      actor_lease,
+      /*grant_or_reject=*/true,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &actor_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 1);
+  ASSERT_FALSE(actor_reply.rejected());
+  ASSERT_TRUE(local_lease_manager_->IsLeaseQueued(
+      actor_lease.GetLeaseSpecification().GetSchedulingClass(),
+      actor_lease.GetLeaseSpecification().LeaseId()));
+
+  ASSERT_TRUE(lease_manager_.CancelLease(actor_lease.GetLeaseSpecification().LeaseId()));
+  local_lease_manager_->CleanupLease(leased_workers_.begin()->second);
+  leased_workers_.clear();
+  AssertNoLeaks();
+}
+
+TEST_F(ClusterLeaseManagerTest, ActorGrantOrRejectLeaseRejectedWhenResourcesTaken) {
+  // An actor lease spilled to a node with the resources for it is accepted, but the
+  // resources are taken while its args are resolved. It's then rejected instead of
+  // waiting on this node, even though no other node has the resources either.
+  pool_.PushWorker(std::static_pointer_cast<WorkerInterface>(
+      std::make_shared<MockWorker>(WorkerID::FromRandom(), 1234, clock_)));
+
+  int num_callbacks = 0;
+  auto callback = [&](Status, std::function<void()>, std::function<void()>) {
+    num_callbacks++;
+  };
+
+  auto actor_lease = CreateActorCreationLease(
+      {{ray::kCPU_ResourceLabel, 8}}, rpc::SchedulingStrategy(), /*num_args=*/1);
+  auto missing_arg = actor_lease.GetLeaseSpecification().GetDependencyIds()[0];
+  missing_objects_.insert(missing_arg);
+  rpc::RequestWorkerLeaseReply actor_reply;
+  lease_manager_.QueueAndScheduleLease(
+      actor_lease,
+      /*grant_or_reject=*/true,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &actor_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 0);
+
+  // Another lease takes all the local CPUs.
+  rpc::RequestWorkerLeaseReply local_reply;
+  lease_manager_.QueueAndScheduleLease(
+      CreateLease({{ray::kCPU_ResourceLabel, 8}}),
+      /*grant_or_reject=*/false,
+      false,
+      std::vector<internal::ReplyCallback>{
+          internal::ReplyCallback(callback, &local_reply)});
+  pool_.TriggerCallbacks();
+  ASSERT_EQ(num_callbacks, 1);
+  ASSERT_EQ(leased_workers_.size(), 1);
+
+  // The arg is resolved, but the CPUs are gone.
+  missing_objects_.erase(missing_arg);
+  local_lease_manager_->LeasesUnblocked({actor_lease.GetLeaseSpecification().LeaseId()});
+  ASSERT_EQ(num_callbacks, 2);
+  ASSERT_TRUE(actor_reply.rejected());
+
+  local_lease_manager_->CleanupLease(leased_workers_.begin()->second);
+  leased_workers_.clear();
   AssertNoLeaks();
 }
 

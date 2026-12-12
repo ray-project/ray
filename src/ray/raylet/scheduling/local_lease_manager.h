@@ -222,12 +222,16 @@ class LocalLeaseManager : public LocalLeaseManagerInterface {
   void GrantScheduledLeasesToWorkers();
 
   /// Helper method when the current node does not have the available resources to run a
-  /// lease.
+  /// lease. Spills the lease back to another node, or rejects it if it's a
+  /// grant-or-reject lease.
   ///
-  /// \returns the scheduler's answer; the lease was spilled iff it picked another node.
-  /// The lease may not be spilled if the spillback policy specifies the local node (which
-  /// may happen if no other nodes have the requested resources available).
-  NodeSchedulingResult TrySpillback(const std::shared_ptr<internal::Work> &work);
+  /// \param[out] must_fail Set to whether a lease that stays on this node must fail
+  /// rather than wait for resources.
+  /// \returns whether the lease left this node. The lease stays if the spillback policy
+  /// specifies the local node (which may happen if no other nodes have the requested
+  /// resources available), or if it's granted or rejected by this node alone and this
+  /// node still has the resources for it.
+  bool TrySpillback(const std::shared_ptr<internal::Work> &work, bool *must_fail);
 
   bool PickedOtherNode(const NodeSchedulingResult &result) const;
 

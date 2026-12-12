@@ -229,6 +229,7 @@ class ClusterResourceManager {
   FRIEND_TEST(ClusterResourceSchedulerTest,
               FallbackSchedulesAvailableNodeOverUnavailablePrimary);
   FRIEND_TEST(ClusterResourceSchedulerTest, FallbackWaitsOnUnavailableHighestPriority);
+  FRIEND_TEST(ClusterResourceSchedulerTest, IsSchedulableOnLocalNodeTest);
   FRIEND_TEST(ClusterResourceSchedulerTest,
               FallbackReturnsNilForGCSIfAllNodesUnavailable);
 
