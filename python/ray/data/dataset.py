@@ -2803,6 +2803,11 @@ class Dataset:
             Because iterators are pulling blocks from the same :class:`Dataset`
             execution, if one iterator falls behind, other iterators may be stalled.
 
+        If you stop reading a split early, close its active batch iterator so the
+        other consumers can finish the current epoch. For example, after starting
+        to consume ``batches = iter(split.iter_batches())``, call ``batches.close()``
+        when you are done with that split.
+
         Examples:
 
             >>> import ray

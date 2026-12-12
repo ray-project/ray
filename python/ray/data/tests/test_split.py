@@ -3,8 +3,10 @@ import math
 import random
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any, List, Tuple
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -17,6 +19,8 @@ from ray.data._internal.execution.interfaces import BlockEntry, RefBundle
 from ray.data._internal.execution.interfaces.ref_bundle import (
     _ref_bundles_iterator_to_block_refs_list,
 )
+from ray.data._internal.execution.streaming_executor_state import OpState
+from ray.data._internal.iterator.stream_split_iterator import SplitCoordinator
 from ray.data._internal.logical.interfaces import LogicalPlan
 from ray.data._internal.logical.operators import InputData
 from ray.data._internal.split import (
@@ -1071,6 +1075,121 @@ def test_streaming_split_reports_and_clears_prefetched_bytes(
         assert (
             bytes_val == 0
         ), f"Split {split_idx} stale bytes after 2nd epoch: {bytes_val}"
+
+
+@pytest.mark.parametrize("advance_epoch", [False, True])
+@pytest.mark.parametrize("empty_bundle", [False, True])
+def test_inflight_get_cannot_restore_finished_split_buffers(advance_epoch, empty_bundle):
+    coordinator_type = SplitCoordinator.__ray_metadata__.modified_class
+    entered, resume = threading.Event(), threading.Event()
+    executor = Mock()
+    metadata = BlockMetadata(
+        num_rows=1, size_bytes=64, exec_stats=None, input_files=None
+    )
+    entries = [BlockEntry(ray.ObjectRef.from_random(), metadata) for _ in range(2)]
+
+    def get_next(split):
+        assert split == 0
+        assert not entered.is_set(), "The closed iterator was read again"
+        entered.set()
+        assert resume.wait(timeout=5)
+        return RefBundle(
+            [] if empty_bundle else entries,
+            schema=None,
+            owns_blocks=True,
+            output_split_idx=0,
+        )
+
+    next_output_iterator = SimpleNamespace(
+        get_next=Mock(
+            return_value=RefBundle(
+                entries[:1], schema=None, owns_blocks=True, output_split_idx=0
+            )
+        )
+    )
+
+    state = SimpleNamespace(
+        _cur_epoch=0,
+        _n=2,
+        _lock=threading.Lock(),
+        _finished_splits=set(),
+        _next_bundle={},
+        _output_iterator=SimpleNamespace(get_next=get_next),
+        _client_prefetched_bytes={0: 64, 1: 256},
+        _num_rows_dispatched={0: 0, 1: 0},
+        _current_executor=executor,
+        _coordinator_overhead_s=0,
+        _maybe_log_dispatch=Mock(),
+    )
+    state._get_total_prefetched_bytes = (
+        lambda: coordinator_type._get_total_prefetched_bytes(state)
+    )
+    state._report_prefetched_bytes_to_executor = (
+        lambda: coordinator_type._report_prefetched_bytes_to_executor(state)
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(coordinator_type.get, state, 0, 0, 1024)
+        try:
+            assert entered.wait(timeout=5)
+            coordinator_type.notify_split_finished(state, 0, 0)
+            if advance_epoch:
+                with state._lock:
+                    state._cur_epoch = 1
+                    state._finished_splits.clear()
+                    state._output_iterator = next_output_iterator
+                    state._client_prefetched_bytes[0] = 512
+        finally:
+            resume.set()
+        assert future.result(timeout=5) is None
+    assert state._next_bundle == {}
+    assert state._client_prefetched_bytes == {0: 512 if advance_epoch else 0, 1: 256}
+    assert state._num_rows_dispatched == {0: 0, 1: 0}
+    executor.close_output_split.assert_called_once_with(0)
+    next_output_iterator.get_next.assert_not_called()
+    if advance_epoch:
+        bundle = coordinator_type.get(state, 1, 0)
+        assert list(bundle.block_refs) == [entries[0].ref]
+
+
+def test_closed_split_output_progress_and_actor_metric_lock(monkeypatch):
+    metrics = SimpleNamespace(
+        num_external_outqueue_blocks=0, num_external_outqueue_bytes=0
+    )
+    bank = Mock()
+    op = SimpleNamespace(
+        num_output_splits=lambda: 2,
+        input_dependencies=[],
+        output_dependencies=[],
+        metrics=metrics,
+        _resource_bank=bank,
+    )
+    state = OpState(op, [], 0)
+    lock_states = []
+    monkeypatch.setattr(
+        state,
+        "refresh_actor_metrics",
+        lambda: lock_states.append(state._output_lock.locked()),
+    )
+    metadata = BlockMetadata(
+        num_rows=1, size_bytes=64, exec_stats=None, input_files=None
+    )
+    late = BlockEntry(ray.ObjectRef.from_random(), metadata)
+    active = BlockEntry(ray.ObjectRef.from_random(), metadata)
+    state.close_output_split(0)
+    state.add_output(
+        RefBundle([late], schema=None, owns_blocks=True, output_split_idx=0)
+    )
+    state.add_output(
+        RefBundle([active], schema=None, owns_blocks=True, output_split_idx=1)
+    )
+
+    assert (state.num_completed_tasks, lock_states) == (2, [False])
+    assert not state.output_queue.has_next(0)
+    assert state.output_queue.has_next(1)
+    assert metrics.num_external_outqueue_blocks == 1
+    assert metrics.num_external_outqueue_bytes == 64
+    bank.on_block_consumed.assert_called_once_with(input_ref=late.ref)
 
 
 def test_streaming_splits_schema_access(ray_start_regular_shared_2_cpus):
