@@ -119,6 +119,8 @@ _FORK_BACKOFF_FIRST_S = 0.05
 _FORK_BACKOFF_MAX_S = 2.0
 # A fork attempt starts only with at least this long left before the deadline.
 _FORK_MIN_ATTEMPT_S = 1.0
+# ate-env-api's ForkEnvironment caps count per RPC at MaxForkCount = 64.
+_MAX_FORK_COUNT = 64
 # First pause between the deletes of copies that a failed fork may still make.
 _EVENTUAL_DELETE_FIRST_S = 1.0
 # Pause between those deletes while shutdown() waits for them.
@@ -590,6 +592,47 @@ def _is_not_found(err: BaseException) -> bool:
 
 def _is_aborted(err: BaseException) -> bool:
     return _code_name(err) == "ABORTED"
+
+
+# Errors where ate-env-api rejects ForkEnvironment upfront before creating any
+# copies (so polling DeleteEnvironment on copy_ids would only spin on missing IDs).
+_FORK_REFUSED_CODES = frozenset(
+    {
+        "INVALID_ARGUMENT",
+        "FAILED_PRECONDITION",
+        "PERMISSION_DENIED",
+        "UNAUTHENTICATED",
+        "NOT_FOUND",
+        "UNIMPLEMENTED",
+    }
+)
+_FORK_REFUSED_TYPES = frozenset(
+    {
+        "InvalidArgumentError",
+        "FailedPreconditionError",
+        "PermissionDeniedError",
+        "NotFoundError",
+    }
+)
+
+
+def _is_fork_refused(err: BaseException) -> bool:
+    return (
+        _code_name(err) in _FORK_REFUSED_CODES
+        or type(err).__name__ in _FORK_REFUSED_TYPES
+    )
+
+
+def _validate_worker_selector(selector: Dict[str, str]) -> Dict[str, str]:
+    """Validate and shallow-copy a ``worker_selector`` mapping."""
+    if not isinstance(selector, dict):
+        raise TypeError("worker_selector must be a dictionary of str -> str.")
+    for k, v in selector.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise TypeError("worker_selector keys and values must be strings.")
+        if not k.strip():
+            raise ValueError("worker_selector keys must be non-empty strings.")
+    return dict(selector)
 
 
 def _is_no_snapshot(err: BaseException) -> bool:
@@ -1619,30 +1662,57 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         source: Optional[Callable[[], Tuple[str, str]]] = None,
         deadline: Optional[float] = None,
     ) -> str:
-        """Copy ``env_id`` once (ForkEnvironment, count 1); returns the copy.
+        """Copy ``env_id`` once (ForkEnvironment, count 1); returns the copy."""
+        return self._fork_many(
+            env_id,
+            atespace,
+            1,
+            timeout,
+            worker_selector,
+            source=source,
+            deadline=deadline,
+        )[0]
+
+    def _fork_many(
+        self,
+        env_id: str,
+        atespace: str,
+        count: int,
+        timeout: Optional[float],
+        worker_selector: Optional[Dict[str, str]] = None,
+        source: Optional[Callable[[], Tuple[str, str]]] = None,
+        deadline: Optional[float] = None,
+    ) -> List[str]:
+        """Copy ``env_id`` ``count`` times (1.._MAX_FORK_COUNT) in one ForkEnvironment RPC.
 
         Retries ABORTED (a busy source) with jittered backoff until
         ``timeout`` or ``deadline`` (``time.monotonic()``). ``source``, if
         given, returns the ``(env_id, atespace)`` to fork before each attempt.
         """
+        if not isinstance(count, int) or isinstance(count, bool) or not (
+            1 <= count <= _MAX_FORK_COUNT
+        ):
+            raise ValueError(
+                f"count must be an integer between 1 and {_MAX_FORK_COUNT}, got {count!r}"
+            )
         if deadline is None:
             deadline = time.monotonic() + _check_timeout(
                 timeout, self.settings.rpc_timeout
             )
         budget = deadline - time.monotonic()
         self._require_fork()
-        copy_id = _new_env_id()
+        copy_ids = [_new_env_id() for _ in range(count)]
         delay = _FORK_BACKOFF_FIRST_S
         woken = False
         while True:
             if source is not None:
                 env_id, atespace = source()
-            kwargs: Dict[str, Any] = {"atespace": atespace, "ids": [copy_id]}
-            if worker_selector:
+            kwargs: Dict[str, Any] = {"atespace": atespace, "ids": copy_ids}
+            if worker_selector is not None:
                 kwargs["worker_selector"] = worker_selector
             try:
-                (env,) = self._run(
-                    self.client.fork(env_id, 1, **kwargs),
+                envs = self._run(
+                    self.client.fork(env_id, count, **kwargs),
                     timeout=max(deadline - time.monotonic(), _FORK_MIN_ATTEMPT_S)
                     + _GRACE_S,
                 )
@@ -1666,12 +1736,12 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     # Replaced meanwhile: copy the new one, while time is left.
                     if source()[0] != env_id and time.monotonic() < deadline:
                         continue
-                if not (aborted or _is_not_found(err)):
-                    # A timeout or a lost answer: the server may still make
-                    # the copy. An error answer too: the server undoes a failed
-                    # fork, but a delete that fails there leaves the copy. So
-                    # delete it once it exists.
-                    self._delete_eventually([copy_id], atespace)
+                if not (aborted or _is_fork_refused(err)):
+                    # A timeout, lost answer, or ambiguous server error: the
+                    # server may still make the copies (or leave a copy if its
+                    # own rollback delete fails). Client-refused errors fail
+                    # before any copies are created, so skip polling deletes.
+                    self._delete_eventually(copy_ids, atespace)
                 if aborted:
                     raise SandboxError(
                         f"Substrate fork of {env_id}: the source stayed busy for "
@@ -1681,7 +1751,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 raise _map_error(
                     err, SandboxError, f"Substrate fork of {env_id}"
                 ) from err
-            return env.id
+            return [e.id for e in envs]
 
     def checkpoint_sandbox(
         self,
@@ -1905,81 +1975,26 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             self._record(checkpoint, None)  # raises
         return record
 
-    def _copy(self, checkpoint: str, timeout: float) -> Tuple[str, Dict[str, Any]]:
-        """Return a new copy of a checkpoint, and the record it copied.
-
-        The state is read before each fork attempt, so a copy waiting behind
-        other forks follows a new checkpoint at the path and stops when the
-        checkpoint is used up. After the fork it is read once more: if the
-        checkpoint changed meanwhile (resumed in place and checkpointed
-        again, or replaced: its old environment may have been resumed too),
-        the copy may hold a resumed sandbox's later state, so it is deleted
-        and the checkpoint now there is copied, until ``timeout`` runs out.
-        If the checkpoint was used up, the restore fails.
-        """
-        selector = self.settings.worker_selector
-        current: Dict[str, Any] = {}
-        deadline = time.monotonic() + _check_timeout(timeout, self.settings.rpc_timeout)
-
-        def source() -> Tuple[str, str]:
-            current["record"] = self._load(checkpoint)
-            record = current["record"]
-            return record["env_id"], record.get("atespace") or self.settings.atespace
-
-        while True:
-            copy = self._fork("", "", None, selector, source=source, deadline=deadline)
-            record = current["record"]
-            atespace = record.get("atespace") or self.settings.atespace
-            try:
-                after = self._load(checkpoint)
-            except SandboxError as err:
-                self._delete_eventually([copy], atespace)
-                raise SandboxError(
-                    f"Substrate checkpoint {checkpoint!r} was used up while it was "
-                    f"being copied; deleted the copy: {err}"
-                ) from err
-            if (after["env_id"], after.get("generation")) == (
-                record["env_id"],
-                record.get("generation"),
-            ):
-                return copy, record
-            self._delete_eventually([copy], atespace)
-            if time.monotonic() + _FORK_MIN_ATTEMPT_S >= deadline:
-                raise SandboxError(
-                    f"Substrate checkpoint {checkpoint!r} was checkpointed again "
-                    "while it was being copied, until the restore's timeout ran "
-                    "out; deleted the copy"
-                )
-
-    def restore_sandbox(
+    def _validate_restore_options(
         self,
         checkpoint_path: str,
-        cpu: Optional[float] = None,
-        memory: Optional[Union[str, int, float]] = None,
-        timeout_seconds: float = 30.0,
-        resume_in_place: bool = False,
-        **kwargs,
-    ) -> str:
-        """Restore a checkpoint; see the module docstring for the semantics.
-
-        Args:
-            checkpoint_path: The ``CheckpointPath``, path, or handle that
-                ``checkpoint`` returned.
-            cpu: Not enforced: the template decides resources.
-            memory: Not enforced.
-            timeout_seconds: How long a copy may take, waiting for other
-                copies of the same checkpoint included (plus grace).
-            resume_in_place: Hand back the checkpointed environment itself,
-                without a call, and use the checkpoint up, instead of making
-                a copy (the default).
-            **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
-                options ``create`` validates, as the docs describe; others,
-                such as ``remote``, are ignored.
-
-        Returns:
-            The restored sandbox's id.
-        """
-        _check_timeout(timeout_seconds, self.settings.rpc_timeout)
+        *,
+        cpu: Optional[float],
+        memory: Optional[Union[str, int, float]],
+        timeout_seconds: float,
+        worker_selector: Optional[Dict[str, str]],
+        resume_in_place: bool,
+        kwargs: Dict[str, Any],
+    ) -> Tuple[str, float, Optional[str], Optional[Dict[str, str]]]:
+        """Validate restore options shared by ``restore_sandbox`` and ``restore_many_sandboxes``."""
+        timeout = _check_timeout(timeout_seconds, self.settings.rpc_timeout)
+        validated_selector: Optional[Dict[str, str]] = None
+        if worker_selector is not None:
+            validated_selector = _validate_worker_selector(worker_selector)
+            if resume_in_place:
+                raise SandboxError(
+                    "worker_selector cannot be used with resume_in_place=True"
+                )
         given = {
             k: kwargs[k] for k in (*_UNSUPPORTED, "network", "disk") if k in kwargs
         }
@@ -2002,28 +2017,244 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 raise SandboxError(
                     f"Checkpoint {checkpoint!r} is of image {recorded!r}, not {image!r}"
                 )
+        return checkpoint, timeout, workdir, validated_selector
+
+    def _record_restored_meta(
+        self,
+        instance_ids: List[str],
+        record: Dict[str, Any],
+        *,
+        cpu: Optional[float],
+        memory: Optional[Union[str, int, float]],
+        workdir: Optional[str],
+        kwargs: Dict[str, Any],
+    ) -> None:
+        """Assemble and store independent metadata entries for restored sandboxes."""
+        base_config = dict(record.get("config") or {})
+        if kwargs.get("env"):
+            base_config["env"] = {**(base_config.get("env") or {}), **kwargs["env"]}
+        if workdir:
+            base_config["workdir"] = workdir
+        if kwargs.get("shell"):
+            base_config["shell"] = kwargs["shell"]
+        if cpu is not None:
+            base_config["cpu"] = cpu
+        if memory is not None:
+            base_config["memory"] = memory
+        # The checkpoint's atespace, where a copy is made too.
+        base_config["atespace"] = record.get("atespace") or self.settings.atespace
+        for new_id in instance_ids:
+            entry = dict(base_config)
+            if isinstance(entry.get("env"), dict):
+                entry["env"] = dict(entry["env"])
+            _meta[new_id] = entry
+
+    def _copy(
+        self,
+        checkpoint: str,
+        timeout: float,
+        count: int = 1,
+        worker_selector: Optional[Dict[str, str]] = None,
+    ) -> Tuple[List[str], Dict[str, Any]]:
+        """Return ``count`` new copies of a checkpoint, and the record copied.
+
+        Requests larger than ``_MAX_FORK_COUNT`` (64, ate-env-api's per-RPC
+        ``MaxForkCount`` limit) are chunked into batches of up to 64 under a
+        shared wall-clock deadline, rolling back earlier chunks if a later
+        chunk fails or if the checkpoint changes mid-restore.
+
+        The state is read before each fork attempt, so a copy waiting behind
+        other forks follows a new checkpoint at the path and stops when the
+        checkpoint is used up. After all chunks finish it is read once more: if
+        the checkpoint changed meanwhile (resumed in place and checkpointed
+        again, or replaced: its old environment may have been resumed too),
+        the copies may hold a resumed sandbox's later state, so they are deleted
+        and the checkpoint now there is copied, until ``timeout`` runs out.
+        If the checkpoint was used up, the restore fails.
+        """
+        selector = (
+            worker_selector
+            if worker_selector is not None
+            else self.settings.worker_selector
+        )
+        current: Dict[str, Any] = {}
+        deadline = time.monotonic() + timeout
+        noun = "copy" if count == 1 else "copies"
+
+        def source() -> Tuple[str, str]:
+            current["record"] = self._load(checkpoint)
+            record = current["record"]
+            return record["env_id"], record.get("atespace") or self.settings.atespace
+
+        while True:
+            copies: List[str] = []
+            first_record: Optional[Dict[str, Any]] = None
+            first_atespace: Optional[str] = None
+            changed = False
+            try:
+                remaining = count
+                while remaining > 0:
+                    chunk = min(remaining, _MAX_FORK_COUNT)
+                    chunk_ids = self._fork_many(
+                        "",
+                        "",
+                        chunk,
+                        None,
+                        selector,
+                        source=source,
+                        deadline=deadline,
+                    )
+                    record = current["record"]
+                    atespace = record.get("atespace") or self.settings.atespace
+                    if first_record is None:
+                        first_record = record
+                        first_atespace = atespace
+                    elif (record["env_id"], record.get("generation")) != (
+                        first_record["env_id"],
+                        first_record.get("generation"),
+                    ):
+                        # Checkpoint changed between chunks: roll back all
+                        # chunks and retry if time remains.
+                        self._delete_eventually(copies, first_atespace)
+                        self._delete_eventually(chunk_ids, atespace)
+                        copies = []
+                        changed = True
+                        break
+                    copies.extend(chunk_ids)
+                    remaining -= chunk
+            except BaseException:
+                if copies and first_atespace is not None:
+                    self._delete_eventually(copies, first_atespace)
+                raise
+            if changed:
+                if time.monotonic() + _FORK_MIN_ATTEMPT_S >= deadline:
+                    raise SandboxError(
+                        f"Substrate checkpoint {checkpoint!r} was checkpointed again "
+                        "while it was being copied, until the restore's timeout ran "
+                        f"out; deleted the {noun}"
+                    )
+                continue
+            assert first_record is not None and first_atespace is not None
+            try:
+                after = self._load(checkpoint)
+            except SandboxError as err:
+                self._delete_eventually(copies, first_atespace)
+                raise SandboxError(
+                    f"Substrate checkpoint {checkpoint!r} was used up while it was "
+                    f"being copied; deleted the {noun}: {err}"
+                ) from err
+            if (after["env_id"], after.get("generation")) == (
+                first_record["env_id"],
+                first_record.get("generation"),
+            ):
+                return copies, first_record
+            self._delete_eventually(copies, first_atespace)
+            if time.monotonic() + _FORK_MIN_ATTEMPT_S >= deadline:
+                raise SandboxError(
+                    f"Substrate checkpoint {checkpoint!r} was checkpointed again "
+                    "while it was being copied, until the restore's timeout ran "
+                    f"out; deleted the {noun}"
+                )
+
+    def restore_sandbox(
+        self,
+        checkpoint_path: str,
+        cpu: Optional[float] = None,
+        memory: Optional[Union[str, int, float]] = None,
+        timeout_seconds: float = 30.0,
+        resume_in_place: bool = False,
+        worker_selector: Optional[Dict[str, str]] = None,
+        **kwargs,
+    ) -> str:
+        """Restore a checkpoint; see the module docstring for the semantics.
+
+        Args:
+            checkpoint_path: The ``CheckpointPath``, path, or handle that
+                ``checkpoint`` returned.
+            cpu: Not enforced: the template decides resources.
+            memory: Not enforced.
+            timeout_seconds: How long a copy may take, waiting for other
+                copies of the same checkpoint included (plus grace).
+            resume_in_place: Hand back the checkpointed environment itself,
+                without a call, and use the checkpoint up, instead of making
+                a copy (the default).
+            worker_selector: Optional label selector overriding the backend's
+                ``RAY_SUBSTRATE_WORKER_SELECTOR`` default for the copied
+                environment (pass ``{}`` to clear the backend default). Cannot
+                be combined with ``resume_in_place=True``.
+            **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
+                options ``create`` validates, as the docs describe; others,
+                such as ``remote``, are ignored.
+
+        Returns:
+            The restored sandbox's id.
+        """
+        checkpoint, timeout, workdir, validated_selector = (
+            self._validate_restore_options(
+                checkpoint_path,
+                cpu=cpu,
+                memory=memory,
+                timeout_seconds=timeout_seconds,
+                worker_selector=worker_selector,
+                resume_in_place=resume_in_place,
+                kwargs=kwargs,
+            )
+        )
         if resume_in_place:
             record = self._use_up(checkpoint, _RESUMED)
             new_id = record["env_id"]
             _retired.pop(new_id, None)
             # No RPC: Substrate wakes the environment on its next call.
         else:
-            new_id, record = self._copy(checkpoint, timeout_seconds)
-        config = dict(record.get("config") or {})
-        if kwargs.get("env"):
-            config["env"] = {**(config.get("env") or {}), **kwargs["env"]}
-        if workdir:
-            config["workdir"] = workdir
-        if kwargs.get("shell"):
-            config["shell"] = kwargs["shell"]
-        if cpu is not None:
-            config["cpu"] = cpu
-        if memory is not None:
-            config["memory"] = memory
-        # The checkpoint's atespace, where a copy is made too.
-        config["atespace"] = record.get("atespace") or self.settings.atespace
-        _meta[new_id] = config
+            (new_id,), record = self._copy(
+                checkpoint,
+                timeout,
+                count=1,
+                worker_selector=validated_selector,
+            )
+        self._record_restored_meta(
+            [new_id], record, cpu=cpu, memory=memory, workdir=workdir, kwargs=kwargs
+        )
         return new_id
+
+    def restore_many_sandboxes(
+        self,
+        checkpoint_path: str,
+        count: int,
+        cpu: Optional[float] = None,
+        memory: Optional[Union[str, int, float]] = None,
+        timeout_seconds: float = 30.0,
+        worker_selector: Optional[Dict[str, str]] = None,
+        **kwargs,
+    ) -> List[str]:
+        """Restore ``count`` independent copies of ``checkpoint_path`` using batched ForkEnvironment RPCs."""
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise ValueError(f"count must be a positive integer, got {count!r}")
+        if kwargs.get("resume_in_place"):
+            raise SandboxError(
+                "restore_many_sandboxes does not support resume_in_place=True"
+            )
+        checkpoint, timeout, workdir, validated_selector = (
+            self._validate_restore_options(
+                checkpoint_path,
+                cpu=cpu,
+                memory=memory,
+                timeout_seconds=timeout_seconds,
+                worker_selector=worker_selector,
+                resume_in_place=False,
+                kwargs=kwargs,
+            )
+        )
+        copies, record = self._copy(
+            checkpoint,
+            timeout,
+            count=count,
+            worker_selector=validated_selector,
+        )
+        self._record_restored_meta(
+            copies, record, cpu=cpu, memory=memory, workdir=workdir, kwargs=kwargs
+        )
+        return copies
 
     def delete_checkpoint(self, checkpoint_path: str) -> None:
         """Delete a checkpoint's environment and files; later restores fail.

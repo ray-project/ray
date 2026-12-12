@@ -539,6 +539,47 @@ class SandboxRuntime:
             timer.start()
         return instance_id
 
+    def restore_many(
+        self,
+        checkpoint_path: str,
+        count: int,
+        cpu: Optional[float] = None,
+        memory: Optional[Union[str, int, float]] = None,
+        ttl_seconds: Optional[int] = None,
+        timeout_seconds: float = 30.0,
+        remote: Optional[bool] = None,
+        **kwargs,
+    ) -> List[str]:
+        """Restore ``count`` independent copies from a checkpoint in one batch.
+
+        Backends supporting batched copy-restore (such as Agent Substrate's
+        ``ForkEnvironment(count=N)``) execute this in a single RPC rather than
+        serializing ``count`` individual restores.
+        """
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise ValueError(f"count must be a positive integer, got {count!r}")
+        pop_removed_readonly(kwargs)
+        self._check_checkpoint_format(checkpoint_path)
+        instance_ids = self._backend.restore_many_sandboxes(
+            checkpoint_path=checkpoint_path,
+            count=count,
+            cpu=cpu,
+            memory=memory,
+            remote=remote,
+            timeout_seconds=timeout_seconds,
+            **kwargs,
+        )
+        for instance_id in instance_ids:
+            old = self._ttl_timers.pop(instance_id, None)
+            if old is not None:
+                old.cancel()
+            if ttl_seconds is not None and ttl_seconds > 0:
+                timer = threading.Timer(ttl_seconds, self._expire, args=(instance_id,))
+                timer.daemon = True
+                self._ttl_timers[instance_id] = timer
+                timer.start()
+        return instance_ids
+
     def _check_checkpoint_format(self, checkpoint_path: str) -> None:
         expected = getattr(self._backend, "checkpoint_format", None)
         found = _checkpoint_format(str(checkpoint_path))

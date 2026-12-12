@@ -19,9 +19,13 @@ from unittest.mock import Mock
 import pytest
 
 from ray.experimental.sandbox._internal.image_utils import image_cache_name
-from ray.experimental.sandbox.backend.base import ExecResult, SandboxStatus
+from ray.experimental.sandbox.backend.base import (
+    BaseSandboxBackend,
+    ExecResult,
+    SandboxStatus,
+)
 from ray.experimental.sandbox.config import SandboxConfig
-from ray.experimental.sandbox.exceptions import SandboxError
+from ray.experimental.sandbox.exceptions import SandboxError, SandboxTimeoutError
 from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.util.annotations import RayDeprecationWarning
 
@@ -31,8 +35,9 @@ class _FakeImageManager:
         return f"/tmp/fake-images/{image}"
 
 
-class _FakeBackend:
+class _FakeBackend(BaseSandboxBackend):
     def __init__(self):
+        super().__init__(image_manager=_FakeImageManager())
         self.configs = []
         self.deleted = []
 
@@ -471,6 +476,58 @@ def test_checkpoint_and_restore_forward_to_backend():
     assert runtime._backend.restores[0]["checkpoint_path"] == ckpt_path
     assert runtime._backend.restores[0]["kwargs"]["cpu"] == 4.0
     assert runtime._backend.restores[0]["kwargs"]["memory"] == "2Gi"
+
+    # BaseSandboxBackend.restore_many_sandboxes provides the default fallback
+    # calling restore_sandbox count times under a shared deadline.
+    many_ids = runtime.restore_many(checkpoint_path=ckpt_path, count=3, cpu=2.0)
+    assert len(many_ids) == 3
+    assert len(runtime._backend.restores) == 4
+    with pytest.raises(ValueError, match="count"):
+        runtime.restore_many(checkpoint_path=ckpt_path, count=0)
+    with pytest.raises(ValueError, match="count"):
+        runtime.restore_many(checkpoint_path=ckpt_path, count=True)
+    with pytest.raises(SandboxError, match="resume_in_place"):
+        runtime.restore_many(checkpoint_path=ckpt_path, count=2, resume_in_place=True)
+    with pytest.raises(SandboxTimeoutError):
+        runtime.restore_many(checkpoint_path=ckpt_path, count=2, timeout_seconds=0)
+
+
+def test_restore_many_default_rolls_back_and_budgets_deadline():
+    runtime = _fake_runtime()
+    orig_restore = runtime._backend.restore_sandbox
+
+    # Failure on copy 3 of 4 deletes the first 2 already-restored sandboxes.
+    def fail_on_third(checkpoint_path: str, **kwargs):
+        if len(runtime._backend.restores) == 2:
+            raise SandboxError("boom on copy 3")
+        return orig_restore(checkpoint_path, **kwargs)
+
+    runtime._backend.restore_sandbox = fail_on_third
+    with pytest.raises(SandboxError, match="boom on copy 3"):
+        runtime.restore_many("/tmp/ck", count=4, timeout_seconds=10.0)
+    assert runtime._backend.deleted == [
+        "ray-sandbox-restored-1",
+        "ray-sandbox-restored-2",
+    ]
+    assert runtime._ttl_timers == {}
+
+    # Shared deadline shrinks across iterations and rolls back on timeout.
+    runtime2 = _fake_runtime()
+    orig_restore2 = runtime2._backend.restore_sandbox
+    seen_timeouts = []
+
+    def slow_restore(checkpoint_path: str, **kwargs):
+        seen_timeouts.append(kwargs["timeout_seconds"])
+        time.sleep(0.06)
+        return orig_restore2(checkpoint_path, **kwargs)
+
+    runtime2._backend.restore_sandbox = slow_restore
+    with pytest.raises(SandboxTimeoutError):
+        runtime2.restore_many("/tmp/ck", count=5, timeout_seconds=0.1)
+    assert len(seen_timeouts) < 5
+    if len(seen_timeouts) >= 2:
+        assert seen_timeouts[1] < seen_timeouts[0]
+    assert len(runtime2._backend.deleted) == len(runtime2._backend.restores)
 
 
 def test_gvisor_backend_pause_resume_lifecycle(tmp_path, monkeypatch):

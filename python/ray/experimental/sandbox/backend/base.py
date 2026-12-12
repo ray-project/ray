@@ -1,5 +1,7 @@
+import math
 import os
 import shutil
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -288,6 +290,76 @@ class BaseSandboxBackend(ABC):
             A unique string identifier for the restored sandbox instance.
         """
         pass
+
+    def restore_many_sandboxes(
+        self,
+        checkpoint_path: str,
+        count: int,
+        cpu: Optional[float] = None,
+        memory: Optional[Union[str, int, float]] = None,
+        timeout_seconds: float = 30.0,
+        remote: Optional[bool] = None,
+        **kwargs,
+    ) -> List[str]:
+        """Restore ``count`` independent sandbox instances from a checkpoint bundle.
+
+        The default implementation invokes :meth:`restore_sandbox` ``count``
+        times under a shared ``timeout_seconds`` wall-clock deadline and
+        deletes any already-restored sandboxes if a later restore fails.
+        Backends with native batched copy-restore override this method.
+        """
+        from ray.experimental.sandbox.exceptions import (
+            SandboxError,
+            SandboxTimeoutError,
+        )
+
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise ValueError(f"count must be a positive integer, got {count!r}")
+        if kwargs.get("resume_in_place"):
+            raise SandboxError(
+                "restore_many_sandboxes does not support resume_in_place=True"
+            )
+        if (
+            not isinstance(timeout_seconds, (int, float))
+            or isinstance(timeout_seconds, bool)
+            or not math.isfinite(timeout_seconds)
+        ):
+            raise ValueError(
+                f"timeout_seconds must be a finite number, got {timeout_seconds!r}"
+            )
+        if timeout_seconds <= 0:
+            raise SandboxTimeoutError(
+                f"Timed out before restoring {count} sandboxes: "
+                f"timeout_seconds={timeout_seconds}"
+            )
+        deadline = time.monotonic() + float(timeout_seconds)
+        restored: List[str] = []
+        try:
+            for _ in range(count):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SandboxTimeoutError(
+                        f"Timed out after restoring {len(restored)} of {count} "
+                        f"sandboxes within {timeout_seconds}s"
+                    )
+                restored.append(
+                    self.restore_sandbox(
+                        checkpoint_path=checkpoint_path,
+                        cpu=cpu,
+                        memory=memory,
+                        remote=remote,
+                        timeout_seconds=remaining,
+                        **kwargs,
+                    )
+                )
+        except BaseException:
+            for sid in restored:
+                try:
+                    self.delete_sandbox(sid)
+                except Exception:
+                    pass
+            raise
+        return restored
 
     def check_resources(
         self, cpu: float = 0.0, memory: Union[str, int, float] = 0
