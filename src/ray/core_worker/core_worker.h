@@ -1624,6 +1624,12 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
   /// \param node_id The node whose buffered FreeLocalObjects requests to flush.
   void SendFreeLocalObjectsBatchIfNeeded(const NodeID &node_id);
 
+  /// Send UpdateGeneratorBackpressureConsumed to the executor of a streaming
+  /// generator. A negative count tells the executor the stream was deleted.
+  void SendGeneratorBackpressureConsumed(const rpc::Address &worker_addr,
+                                         const ObjectID &generator_id,
+                                         int64_t total_num_object_consumed);
+
   static nlohmann::json OverrideRuntimeEnv(const nlohmann::json &child,
                                            const std::shared_ptr<nlohmann::json> &parent);
 
@@ -2184,6 +2190,14 @@ class CoreWorker : public std::enable_shared_from_this<CoreWorker> {
 
   absl::flat_hash_map<ObjectID, GeneratorBackpressureState> generator_backpressure_states_
       ABSL_GUARDED_BY(mutex_);
+
+  /// Owner side: latest consumed count for each (generator, executor) whose
+  /// UpdateGeneratorBackpressureConsumed send is queued on io_service_ but has
+  /// not run yet. An entry exists only while that send is queued. Never hold
+  /// this mutex while acquiring another lock, posting, or sending an RPC.
+  absl::Mutex pending_consumed_updates_mu_;
+  absl::flat_hash_map<std::pair<ObjectID, WorkerID>, int64_t> pending_consumed_updates_
+      ABSL_GUARDED_BY(pending_consumed_updates_mu_);
 
   /// Registry of async-streaming-generator unblock notifications, keyed by
   /// generator id. Deliberately guarded by its own mutex (not `mutex_`) so the
