@@ -218,6 +218,7 @@ def _shuffle_map_task(
     num_partitions: int,
     compression: Optional[str],
     block_transformer: Optional[BlockTransformer] = None,
+    combine_input_blocks: bool = False,
 ) -> Tuple[
     Union[Tuple[BlockMetadata, Dict[int, Tuple[int, int]], "pa.Schema"], pa.Buffer],
     ...,
@@ -230,7 +231,7 @@ def _shuffle_map_task(
     total_rows = sum(a.num_rows() for a in accessors)
     total_bytes = sum((a.size_bytes() or 0) for a in accessors)
 
-    if block_transformer is not None:
+    if block_transformer is not None or combine_input_blocks:
         arrow_inputs = [
             TableBlockAccessor.try_convert_block_type(b, block_type=BlockType.ARROW)
             for a, b in zip(accessors, blocks)
@@ -241,7 +242,9 @@ def _shuffle_map_task(
             )
         ]
         combined_input = transform_pyarrow.concat(arrow_inputs, promote_types=True)
-        shard_source_blocks: Tuple[Block, ...] = (block_transformer(combined_input),)
+        if block_transformer is not None:
+            combined_input = block_transformer(combined_input)
+        shard_source_blocks: Tuple[Block, ...] = (combined_input,)
         partition_accumulators = _partition_blocks_to_shards(
             shard_source_blocks, partition_fn
         )
