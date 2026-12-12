@@ -566,12 +566,14 @@ res = ray.get(resumed_sb.exec.remote("cat /workspace/state.txt"))
 
 :::{note}
 * **Rootless mode:** gVisor's checkpoint and restore mechanism requires `rootless=False` and `SYS_PTRACE` capabilities inside worker containers to dump process memory maps and namespaces.
-* **Node-local storage:** A checkpoint only resides on the worker node that took it, such as under `/tmp/ray` or on a local NVMe SSD. `sandbox.restore()` pins the restored actor to that node with Ray's `NodeAffinitySchedulingStrategy`, and reserves the checkpointed sandbox's CPU and memory unless you override them.
+* **Node-local vs. shared storage:**
+  * **Node-local storage (default, `remote=False`):** When saving to local disk or NVMe SSD (such as `/tmp/ray`), the checkpoint only resides on that worker node. `sandbox.restore()` pins the restored actor to that node with Ray's `NodeAffinitySchedulingStrategy`.
+  * **Shared storage (`remote=True`):** When saving to a filesystem that every node mounts at the same path (such as NFS, Filestore, or Cloud Storage FUSE), pass an absolute path and `remote=True`, as in `base_sb.checkpoint.remote(checkpoint_path, remote=True)`. Ray can then schedule restored sandboxes on any node in the cluster. Every node must build the sandbox's image identically (see the image builds note below), and host paths in `mounts` must exist on every node. Checkpoints keep the owners of the sandbox's files, so the storage must let root set owners: export NFS with `no_root_squash`.
 * **Overrides on restore:** `sandbox.restore()` accepts `cpu`, `memory`, `env`, `dns`, and `cidr_allowlist` overrides. The saved state depends on `image`, `network`, `workdir`, `capabilities`, `disk`, and `mounts`, so restore raises an error if you pass a different value for any of them. A sandbox created with an `_oci_spec_transform_fn` must be restored with the same function, because the checkpoint can't save it.
 * **Read-only sandboxes:** Earlier Ray versions could create a sandbox with a read-only root filesystem through `readonly=True`. Restore refuses a checkpoint of one, because its saved state depends on that root filesystem.
 * **Egress allowlist:** a checkpoint saves the allowlist in force when it's taken, including changes from `set_egress_allowlist()`.
 * **Checkpoint path:** `checkpoint()` replaces an earlier checkpoint at the same path, but refuses a non-empty directory that doesn't hold one.
-* **Image builds:** gVisor restores only onto the same build of the sandbox's image. If the image was evicted from the cache and rebuilt, or its tag moved, since the checkpoint, restore fails with an error that says so.
+* **Image builds:** gVisor restores only onto the same build of the sandbox's image. If the image was evicted from the cache and rebuilt, its tag moved, or another node built it differently, restore fails with an error that says so.
 * **Compression:** `checkpoint(compression="flate-best-speed")` writes a smaller checkpoint. gVisor loads guest memory in the background only from uncompressed checkpoints, so a sandbox restored from a compressed one starts after all of its memory is loaded.
 :::
 
@@ -641,7 +643,11 @@ ray.get(sb.delete.remote())
 
 ## Container images
 
-Sandboxes boot from OCI container images. The image manager pulls an image straight from the registry's HTTP API, with no Docker daemon, keeps its layers in a node-wide layer cache, flattens them, and caches the result under `/tmp/ray/sandbox/images` on the node for reuse by subsequent sandboxes on that node using the same image. References that name the same image share one cache entry, so `python:3.12-slim`, `library/python:3.12-slim`, and `docker.io/library/python:3.12-slim` pull and build it once. The cached root filesystem is a single EROFS image, built with `mkfs.erofs`, that gVisor mounts inside the Sentry, which keeps the image's file ownership intact. Each sandbox gets its own private writable overlay on top of the cached root filesystem, and Ray discards the overlay with the sandbox. A sandbox whose OCI spec has hooks that run on the host boots from an overlayfs root filesystem instead. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems). A cache left by an earlier Ray version, which extracted images into directories, is rebuilt on the next pull.
+Sandboxes boot from OCI container images. The image manager pulls an image straight from the registry's HTTP API, with no Docker daemon. It keeps the image's layers in a node-wide layer cache, flattens them, and caches the result under `/tmp/ray/sandbox/images` on the node. Later sandboxes on that node that use the same image reuse the cached result. References that name the same image share one cache entry, so `python:3.12-slim`, `library/python:3.12-slim`, and `docker.io/library/python:3.12-slim` pull and build it once. A cache left by an earlier Ray version, which extracted images into directories, is rebuilt on the next pull.
+
+The cached root filesystem is a single EROFS image, built with `mkfs.erofs`, that gVisor mounts inside the Sentry, which keeps the image's file ownership intact. Each sandbox gets its own private writable overlay on top of the cached root filesystem, and Ray discards the overlay with the sandbox. A sandbox whose OCI spec has hooks that run on the host boots from an overlayfs root filesystem instead. For details, see [Overlayfs root filesystems](#overlayfs-root-filesystems).
+
+With erofs-utils 1.8 or later, every build of an image is byte-identical while files keep their modification times. That holds on any node and after the image is evicted and rebuilt, as long as every node runs the same erofs-utils version. Different versions, such as 1.8 and 1.9, build different images from the same tree, so Ray rebuilds a cached image when the node's erofs-utils version changes. Versions before 1.8 build an identical layout but stamp each build with its own time.
 
 ### Pull from private registries
 
@@ -881,6 +887,111 @@ When you pass `dns`, Ray checks that the sandbox can reach each resolver before 
 To change the default for every sandbox on a node, set `RAY_SANDBOX_DEFAULT_DNS` on the worker nodes to a comma-separated list of IPv4 addresses, such as `RAY_SANDBOX_DEFAULT_DNS=10.0.0.2`. A sandbox's own `dns` still takes precedence. An entry that isn't an IPv4 address, or that's a loopback address such as `127.0.0.53`, makes `public` sandbox creation fail. Ray checks that a sandbox can reach the node's resolvers the same way that it checks `dns`, until a sandbox in the worker process reaches them.
 
 If the sandbox can't reach any resolver, `network="host"` uses the node's own `/etc/resolv.conf`. It also gives the sandbox the node's whole network, including every Ray port and instance metadata, so use it only for trusted code. Configure anything beyond that through the OCI spec. See [Pass custom OCI configurations to gVisor](#pass-custom-oci-configurations-to-gvisor).
+
+## Sandbox backends
+
+`SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `substrate`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`.
+
+A backend subclasses `ray.experimental.sandbox.backend.base.BaseSandboxBackend`. `RAY_SANDBOX_BACKEND` applies to every `SandboxRuntime` that the process builds, including the ones inside `Sandbox` actors and the HTTP API's `SandboxHost`.
+
+Some operations depend on the backend. `SandboxRuntime.commit()` works only on gVisor and raises `NotImplementedError` on a backend that can't export a root filesystem. `SandboxRuntime.delete_checkpoint()` deletes a checkpoint that you no longer need. On gVisor, it deletes the checkpoint's directory. `restore()` refuses a checkpoint that another backend took, with an error that names that backend.
+
+### gVisor backend
+
+The default `gvisor` backend runs each sandbox on the Ray node that creates it, in gVisor's `runsc` user-space kernel. See [What is gVisor?](#what-is-gvisor) and [Requirements](#requirements). Its `ImageManager` pulls images and caches them on the node as EROFS files that gVisor mounts. See [Container images](#container-images). The node's cgroups enforce `cpu` and `memory`, as [Enforce resource limits](#enforce-resource-limits) describes, and the node filters a public sandbox's traffic, as [Networking and DNS](#networking-and-dns) describes. `checkpoint()` saves a sandbox's memory and file system to a directory on the node's disk, or on storage that every node mounts with `remote=True`. `restore()` starts new sandboxes from that directory. See [Checkpoint and restore sandboxes](#checkpoint-and-restore-sandboxes). The gVisor backend supports every `SandboxConfig` option and `SandboxRuntime.commit()`.
+
+### Agent Substrate backend
+
+The `substrate` backend runs each sandbox as an Agent Substrate environment through the ate-env-api service, instead of as a gVisor sandbox on the Ray node.
+
+#### Install and configure the Substrate backend
+
+The backend needs the `ate-env-rl` Python package, which Ray doesn't install:
+
+```bash
+pip install ate-env-rl
+```
+
+The SDK requires `grpcio>=1.85.1` and `protobuf>=7.35`. Copy restores and `checkpoint(leave_running=True)` need `ForkEnvironment`, which requires an `ate-env-rl` release newer than 0.2.1 and an ate-env-api that lists `fork_environment` among its features. The backend checks both and raises an error that says which one is missing.
+
+Configure the backend with environment variables on the worker nodes. Every variable has a default, so a standard Substrate installation needs only the backend name, plus a token if ate-env-api requires one. The backend reads seven variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `RAY_SUBSTRATE_ENDPOINT` | The ate-env-api `host:port`. The default is `ate-env-api.ate-env.svc:7777`. |
+| `RAY_SUBSTRATE_AUTH_TOKEN_FILE` or `RAY_SUBSTRATE_AUTH_TOKEN` | The bearer token for ate-env-api, as a file that holds it or as the token itself. The backend strips surrounding whitespace and treats a blank value as unset. |
+| `RAY_SUBSTRATE_ATESPACE` | The atespace of the environments. The default is `ate-env`. |
+| `RAY_SUBSTRATE_TEMPLATE` | The template of the environments that the process creates. When unset, ate-env-api uses its default template. |
+| `RAY_SUBSTRATE_WORKER_SELECTOR` | The worker selector, as `<key>=<value>,...`, of the environments that the process creates and copies, such as `ate-env/domain=d3`. When unset, Substrate places them. |
+| `RAY_SUBSTRATE_SUSPEND_MODE` | `local` or `durable` snapshots. The default is `local`. |
+| `RAY_SUBSTRATE_RPC_TIMEOUT_S` | The deadline, in seconds, of a control call that has no timeout of its own, such as create, suspend, delete, status, and file calls. The default is 300. `exec()` without `timeout` has no deadline, as on gVisor. |
+
+To run each sandbox on the node of the Ray worker that creates it, set `RAY_SUBSTRATE_WORKER_SELECTOR` in each worker's environment to its node's placement domain, such as `ate-env/domain=d3`. Set `RAY_SUBSTRATE_TEMPLATE` to a template for that node's CPU family. The backend reads both variables when it starts in the worker process. Copies that `restore()` makes get the restoring worker's selector but keep the checkpoint's template, so restore checkpoints on nodes of the same CPU family.
+
+:::{warning}
+Don't use the backend before `os.fork()`. Its gRPC channel doesn't survive a fork, so in the child of a process that made calls, every call raises `SandboxError`. Fork before the first call, or start workers with the `spawn` start method.
+:::
+
+#### Sandbox options on Substrate
+
+The Substrate template decides a sandbox's resources, network, and isolation, so the backend handles `SandboxConfig` options differently from gVisor. `create()` raises `SandboxCreationError` for the options that the backend can't honor: `mounts`, `cidr_allowlist`, `dns`, `capabilities`, `gpu_ids`, a non-zero `disk`, `oom_score_adj`, and any `network` other than the default `"none"`. Capabilities equal to `DOCKER_DEFAULT_CAPABILITIES` count as unset, because the HTTP API passes them when a request names none.
+
+The backend handles the remaining options as follows:
+
+- The backend doesn't enforce `cpu` and `memory`, and logs that once per process. A `Sandbox` actor still reserves its CPU and memory on the Ray node, although the sandbox runs on a Substrate node.
+- The backend ignores `rootless` and `_oci_spec_transform_fn`.
+- `env` and `shell` work as on gVisor. Images must be pinned by digest.
+- `workdir` works as on gVisor. Commands run there, relative file paths resolve against it, and the first command that finds it missing creates it. Without `workdir`, commands and relative paths use `/`, not the image's `WORKDIR`.
+- `restore()` applies the same rules to the options you pass it. It honors `env`, an absolute `workdir`, and `shell`, and records `cpu` and `memory` for later checkpoints. A restored sandbox lives in its checkpoint's atespace, whatever `RAY_SUBSTRATE_ATESPACE` the restoring process has.
+
+With the default network, the backend asks for an egress policy that denies all egress, when ate-env-api lists the `egress_policy` feature and the installed `ate-env-rl` can send one. An ate-env-api that lists `default_egress_policy` applies its default policy to a sandbox created without one. The backend refuses to create sandboxes on such a server with an `ate-env-rl` that can't send a policy. An ate-env-api with neither feature leaves egress to the template, so use a template without egress where sandboxes must have none. Copies from `restore()` and `checkpoint(leave_running=True)` get their source's egress policy.
+
+A new sandbox starts suspended, so `get_status()` reports `PAUSED` until its first command or file call wakes it. gVisor reports `RUNNING` instead. Calls work in either state.
+
+#### Commands and files on Substrate
+
+A string command runs with the sandbox's shell, and a list command runs as given, without a shell. Output is raw bytes, and `combine_output` keeps the order in which the guest streams it. A missing file raises `SandboxError`, and `SandboxNotFoundError` means that the sandbox itself is gone. `exec(user=...)` isn't supported. `pause()` suspends the sandbox, and `resume()` does nothing, because the next call wakes it. `write_file(append=True)` reads the file's size and then writes at that offset, so it isn't atomic against other writers.
+
+`exec()` fails at once when its `timeout` isn't positive. When the timeout expires, the guest kills the command, and the backend waits at most a few seconds for the command's output stream. Without a timeout, `exec()` waits as long as the stream stays open.
+
+:::{caution}
+A descendant process that leaves the command's session, for example with `setsid`, and keeps its stdout or stderr open isn't killed when the timeout expires. It keeps the stream open and counts against the guest's limit of 10 concurrent processes until it exits.
+:::
+
+The guest truncates a command's output past 10 MiB and adds a note at the end, and the command still exits normally. Some ate-env-guest releases also fail with `RESOURCE_EXHAUSTED` when a command writes more than 4 MiB of output that the backend hasn't read yet. Write large output to a file in the sandbox and read it with `read_file()`, which has neither limit.
+
+#### Checkpoints on Substrate
+
+A Substrate checkpoint is a suspended environment that belongs to the checkpoint. The following table describes each checkpoint operation:
+
+| Operation | Substrate backend |
+| --- | --- |
+| `checkpoint(sid, leave_running=False)` | Suspends the sandbox, which becomes the checkpoint. In this process, `exec(sid)` then raises an error and `delete(sid)` does nothing. |
+| `checkpoint(sid, leave_running=True)` | Copies the sandbox into a new suspended environment, which becomes the checkpoint. The sandbox keeps its state, and its later changes don't reach the checkpoint. The fork pauses the sandbox for the length of the call, and its next command wakes it. |
+| `checkpoint(sid)` without `checkpoint_path` | Returns a `substrate://` handle that restores on any node. Each checkpoint has its own handle. `ray.experimental.sandbox.restore()` also accepts the handle as a string. |
+| `checkpoint(sid, checkpoint_path, remote=...)` | Writes a manifest that `ray.experimental.sandbox.restore()` reads, in files that only the user can read, as on gVisor. `remote` says whether every node mounts the path, which must then be absolute. Like gVisor, it refuses a non-empty directory that holds no checkpoint. |
+| `restore(checkpoint)` | Returns a new sandbox copied from the checkpoint with one fork call, and leaves the checkpoint in place. If a new checkpoint replaced the one it copied during the fork, the backend deletes the copy and copies the new checkpoint instead, while `timeout_seconds` lasts. |
+| `restore(checkpoint, resume_in_place=True)` | Returns the checkpointed environment itself, without a remote call. Substrate wakes it on its next command. The checkpoint is used up, and another restore of it raises `SandboxError`. |
+| `delete(copy)` | Deletes that sandbox only. |
+| `SandboxRuntime.delete_checkpoint(checkpoint)` | Deletes the checkpoint's environment and files, but keeps the files of a new checkpoint that another call wrote at the same path in the meantime. A new checkpoint at the same path also replaces the old one. |
+
+Each checkpoint holds a suspended environment until you delete it, resume it in place, or replace it. Call `delete_checkpoint()` on checkpoints that copy flows no longer need. A loop that checkpoints and restores once per step should restore with `resume_in_place=True`, so that each step reuses one environment instead of leaving a checkpoint environment behind.
+
+Substrate refuses concurrent forks of one environment, so concurrent copies of one checkpoint run one at a time. The backend retries a busy fork until the restore's `timeout_seconds` runs out. For a fan-out of N copies of one checkpoint, pass a `timeout_seconds` of about N times the fork latency.
+
+With the `local` suspend mode, a snapshot reaches object storage in the background. If the Substrate node fails before then, the checkpoint is lost.
+
+A checkpoint of a sandbox that never ran has no snapshot to copy when its template has no ready golden snapshot. In that case, the backend wakes the sandbox with one short command and forks again.
+
+A path checkpoint keeps its state, which is its environment and whether it was resumed or deleted, in a lock file in `checkpoint_path`. The backend reads and writes that state under an `flock` on the file. Writes, resumes in place, and deletes take an exclusive lock, and copies take a shared lock before and after their fork. This coordination works across the processes of one node, and on shared storage with POSIX locks, such as NFS, because the lock bypasses cached directory entries.
+
+:::{note}
+On NFS that several nodes share, mount with `lookupcache=positive`. Otherwise, a node that looked up a checkpoint's lock file before another node created it can miss the file for as long as it caches directory entries, which `acdirmin` sets.
+:::
+
+:::{caution}
+A `substrate://` handle has no lock file, so the backend tracks a used-up handle in one process only. Another process, such as another `Sandbox` actor, can still resume in place a handle that one process resumed or deleted. It then shares the environment, or finds the environment gone on its first call. Coordinate handles across processes yourself, or use a path checkpoint.
+:::
 
 ## Architecture
 

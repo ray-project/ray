@@ -69,10 +69,7 @@ py_test_module_list(
 py_test(
     name = "tests/datasource_v2/test_orc_stripe_indexer",
     size = "medium",
-    srcs = [
-        "tests/datasource/orc_decode_trace.py",
-        "tests/datasource_v2/test_orc_stripe_indexer.py",
-    ],
+    srcs = ["tests/datasource_v2/test_orc_stripe_indexer.py"],
     data = [
         "tests/datasource_v2/data/empty.orc",
         "tests/datasource_v2/data/no-index.orc",
@@ -251,7 +248,11 @@ py_test(
 py_test(
     name = "test_hive",
     size = "small",
-    srcs = ["tests/datasource/test_hive.py"],
+    srcs = [
+        "tests/datasource/test_hive.py",
+        "tests/unit/datasource_v2/test_hive_hs2.py",
+    ],
+    main = "tests/datasource/test_hive.py",
     tags = [
         "exclusive",
         "team:data",
@@ -1721,6 +1722,20 @@ py_test(
 )
 
 py_test(
+    name = "test_iceberg_catalog_e2e",
+    size = "medium",
+    srcs = ["tests/datasource/test_iceberg_catalog_e2e.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_kafka",
     size = "medium",
     srcs = ["tests/datasource/test_kafka.py"],
@@ -2373,6 +2388,20 @@ py_test(
 )
 
 py_test(
+    name = "test_untrusted_unpickling",
+    size = "small",
+    srcs = ["tests/test_untrusted_unpickling.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
     name = "test_util",
     size = "small",
     srcs = ["tests/test_util.py"],
@@ -2766,8 +2795,22 @@ py_test(
 
 py_test(
     name = "test_delta",
-    size = "small",
+    size = "medium",
     srcs = ["tests/datasource/test_delta.py"],
+    tags = [
+        "exclusive",
+        "team:data",
+    ],
+    deps = [
+        ":conftest",
+        "//:ray_lib",
+    ],
+)
+
+py_test(
+    name = "test_delta_v2",
+    size = "medium",
+    srcs = ["tests/datasource/test_delta_v2.py"],
     tags = [
         "exclusive",
         "team:data",
@@ -2980,7 +3023,7 @@ py_test(
 
 py_test(
     name = "test_random_api",
-    size = "small",
+    size = "medium",
     srcs = ["tests/test_random_api.py"],
     tags = [
         "exclusive",

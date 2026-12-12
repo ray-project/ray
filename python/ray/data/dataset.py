@@ -2347,11 +2347,13 @@ class Dataset:
         .. tip::
 
             Repartitioning with ``keys`` or ``shuffle=True`` shuffles the whole dataset.
-            Under ``ShuffleStrategy.SHUFFLE_V2``, if the dataset is much larger than
-            the cluster's aggregate object-store memory, enable
-            :ref:`disk-based shuffle <disk-based-shuffle>` by
-            setting ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Under ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
             >>> import ray
@@ -2415,10 +2417,6 @@ class Dataset:
             if sort is not False:
                 warnings.warn(
                     "`sort` is ignored when `target_num_rows_per_block` is set."
-                )
-            if shuffle:
-                warnings.warn(
-                    "`shuffle` is ignored when `target_num_rows_per_block` is set."
                 )
         else:
             if strict:
@@ -3721,11 +3719,14 @@ class Dataset:
 
         .. tip::
 
-            Joins hash-shuffle both input datasets by key. If the inputs are
-            much larger than the cluster's aggregate object-store memory,
-            enable :ref:`disk-based shuffle <disk-based-shuffle>` by setting
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Joins hash-shuffle both input datasets by key. Under
+            ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Args:
             ds: Other dataset to join against
@@ -3909,11 +3910,14 @@ class Dataset:
 
         .. tip::
 
-            Grouping hash-shuffles the dataset by key. If the dataset is much
-            larger than the cluster's aggregate object-store memory, enable
-            :ref:`disk-based shuffle <disk-based-shuffle>` by setting
-            ``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = True`` or the
-            environment variable ``RAY_DATA_ENABLE_DISK_SHUFFLE=1``.
+            Grouping hash-shuffles the dataset by key. Under
+            ``ShuffleStrategy.SHUFFLE_V2`` the shuffle goes through
+            :ref:`disk-based shuffle <disk-based-shuffle>` by default, so it isn't
+            bounded by the cluster's aggregate object-store memory. Shuffling
+            through the object store instead
+            (``ray.data.DataContext.get_current().use_disk_based_hash_shuffle = False``
+            or ``RAY_DATA_ENABLE_DISK_SHUFFLE=0``) is deprecated and will be
+            removed in Ray 2.64.
 
         Examples:
 
@@ -4756,6 +4760,8 @@ class Dataset:
         For Datasets which only read Parquet files (created with
         :meth:`~ray.data.read_parquet`), this method reads the file metadata to
         efficiently count the number of rows without reading in the entire data.
+        A plain read with ``merge_schema=True`` may use row counts recorded
+        during planning; files changed or removed afterwards may not be reflected.
 
         Examples:
             >>> import ray
@@ -4774,6 +4780,31 @@ class Dataset:
         meta_count = self._meta_count()
         if meta_count is not None:
             return meta_count
+
+        from ray.data._internal.logical.operators.read_operator import (
+            ListFiles,
+            ReadFiles,
+        )
+
+        read = self._logical_plan.dag
+        if (
+            isinstance(read, ReadFiles)
+            and read.planned_num_rows is not None
+            and read.block_udf is None
+            and self.context.checkpoint_config is None
+            and read.scanner.metadata_row_count_is_exact()
+            and read.get_projection_map() is None
+            and isinstance(read.input_dependencies[0], ListFiles)
+        ):
+            listing = read.input_dependencies[0]
+            if (
+                listing.partition_filter is None
+                and listing.predicate is None
+                and listing.limit is None
+                and listing.partition_pruner is None
+                and listing.projected_columns is None
+            ):
+                return read.planned_num_rows
 
         # NOTE: Project the dataset to avoid the need to carry actual
         #       data when we're only interested in the total count
@@ -4979,9 +5010,11 @@ class Dataset:
 
         Examples:
             >>> import ray
-            >>> ds = ray.data.read_csv("s3://anonymous@ray-example-data/iris.csv")
+            >>> ds = ray.data.read_binary_files(
+            ...     "s3://anonymous@ray-example-data/pdf-sample_0.pdf"
+            ... )
             >>> ds.input_files()
-            ['ray-example-data/iris.csv']
+            ['ray-example-data/pdf-sample_0.pdf']
 
         Returns:
             The list of input files used to create the dataset, or an empty
@@ -6290,8 +6323,12 @@ class Dataset:
             >>> db_dir.cleanup()
 
         Arguments:
-            sql: An ``INSERT INTO`` statement that specifies the table to write to. The
-                number of parameters must match the number of columns in the table.
+            sql: An ``INSERT INTO`` statement with one parameter per column, in the
+                dataset's known column order. Ray binds each block by column name
+                in that order. If the column order is unknown before execution,
+                all nonempty blocks must have the same column order. Use
+                :meth:`Dataset.select_columns` to set it explicitly. A mismatch
+                across write tasks is reported after those tasks may have committed.
             connection_factory: A function that takes no arguments and returns a
                 Python DB API2
                 `Connection object <https://peps.python.org/pep-0249/#connection-objects>`_.
@@ -6302,7 +6339,12 @@ class Dataset:
                 total number of tasks run. By default, concurrency is dynamically
                 decided based on the available resources.
         """  # noqa: E501
-        datasink = SQLDatasink(sql=sql, connection_factory=connection_factory)
+        datasink = SQLDatasink(
+            sql=sql,
+            connection_factory=connection_factory,
+            # Fetching a missing schema would run part of the dataset an extra time.
+            column_names=self.columns(fetch_if_missing=False),
+        )
         self.write_datasink(
             datasink,
             ray_remote_args=ray_remote_args,
@@ -7432,7 +7474,13 @@ class Dataset:
             >>> import ray
             >>> ds = ray.data.read_csv("s3://anonymous@air-example-data/iris.csv")
             >>> ds
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
             If your model accepts a single tensor as input, specify a single feature column.
 
@@ -7454,7 +7502,8 @@ class Dataset:
             >>> ds = preprocessor.transform(ds)
             >>> ds
             Concatenator
-            +- Dataset(num_rows=?, schema=...)
+            +- ReadFilesCsvV2
+               +- Dataset(num_rows=?, schema=...)
             >>> ds.to_tf("features", "target")
             <_OptionsDataset element_spec=(TensorSpec(shape=(None, 4), dtype=tf.float64, name='features'), TensorSpec(shape=(None,), dtype=tf.int64, name='target'))>
 
@@ -8265,7 +8314,13 @@ class Dataset:
             >>> serialized_ds = ds.serialize_lineage()
             >>> ds = ray.data.Dataset.deserialize_lineage(serialized_ds)
             >>> print(ds)
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
 
         Returns:
@@ -8328,7 +8383,13 @@ class Dataset:
             >>> serialized_ds = ds.serialize_lineage()
             >>> ds = ray.data.Dataset.deserialize_lineage(serialized_ds)
             >>> print(ds)
-            Dataset(num_rows=?, schema=...)
+            shape: (?, 5)
+            ╭───────────────────┬──────────────────┬───────────────────┬──────────────────┬────────╮
+            │ sepal length (cm) ┆ sepal width (cm) ┆ petal length (cm) ┆ petal width (cm) ┆ target │
+            │ ---               ┆ ---              ┆ ---               ┆ ---              ┆ ---    │
+            │ double            ┆ double           ┆ double            ┆ double           ┆ int64  │
+            ╰───────────────────┴──────────────────┴───────────────────┴──────────────────┴────────╯
+            (Dataset isn't materialized)
 
         Args:
             serialized_ds: The serialized Dataset that we wish to deserialize.
@@ -8574,20 +8635,35 @@ class Dataset:
             self._current_executor.shutdown(force=True)
             self._current_executor = None
 
-    def _create_executor(self) -> "StreamingExecutor":
+    def _create_executor(self, has_external_consumer: bool) -> "StreamingExecutor":
         """Create a StreamingExecutor for this dataset.
 
         Increments _run_index and tags the executor with get_dataset_id().
+
+        Args:
+            has_external_consumer: Whether an external consumer (an iterator or
+                ``streaming_split``) pulls the output, rather than this dataset's
+                caller collecting every output bundle itself. No default: each
+                caller states which kind of execution it starts.
+
+        Returns:
+            The ``StreamingExecutor`` for this dataset.
 
         NOTE: Executor will be shutdown upon either of the 2 following conditions:
 
             - Iterator is fully exhausted (ie until StopIteration is raised)
             - Executor instances is garbage-collected
         """
-        from ray.data._internal.execution.streaming_executor import StreamingExecutor
+        from ray.data._internal.execution.streaming_executor import (
+            get_streaming_executor_cls,
+        )
 
         self._run_index += 1
-        return StreamingExecutor(self._context, self.get_dataset_id())
+        return get_streaming_executor_cls(self._context)(
+            self._context,
+            self.get_dataset_id(),
+            has_external_consumer=has_external_consumer,
+        )
 
     def _initial_stats(self) -> DatasetStats:
         """The initial stats to seed a fresh executor for this dataset.
@@ -8622,13 +8698,14 @@ class Dataset:
 
         record_operators_usage(self._logical_plan.dag)
 
+        # Enforce ordering for plans that require it (Zip, Sort). Do this before
+        # planning: planners read it, e.g. ListFiles sorts nested listings.
+        if preserve_order or self._logical_plan.require_preserve_order():
+            executor._options.preserve_order = True
+
         physical_plan, callbacks = get_execution_plan(self._logical_plan)
         dag = physical_plan.dag
         stats = self._initial_stats()
-
-        # Enforce ordering for plans that require it (Zip, Sort).
-        if preserve_order or self._logical_plan.require_preserve_order():
-            executor._options.preserve_order = True
 
         return executor.execute(dag, initial_stats=stats, callbacks=callbacks)
 
@@ -8684,7 +8761,9 @@ class Dataset:
                     schema=schema,
                 )
             else:
-                with self._create_executor() as executor:
+                # Every output bundle is collected below, not pulled by a
+                # consumer outside the executor.
+                with self._create_executor(has_external_consumer=False) as executor:
                     bundles = self._execute_dag(executor, preserve_order=preserve_order)
                     bundle = RefBundle.merge_ref_bundles(list(bundles))
                     executor.get_stats().set_uuid_recursive(self._uuid)
@@ -8755,7 +8834,7 @@ class Dataset:
                 self._current_executor = None
             return iter([cached_bundle]), self._cache.get_stats(), None
 
-        executor = self._create_executor()
+        executor = self._create_executor(has_external_consumer=True)
         bundle_iter = self._build_bundle_iterator(executor)
 
         # Force execution of the first bundle so executor.get_stats() is populated

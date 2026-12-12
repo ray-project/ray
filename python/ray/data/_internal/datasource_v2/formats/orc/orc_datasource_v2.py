@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
-import numpy as np
 import pyarrow as pa
 from typing_extensions import override
 
@@ -25,6 +23,7 @@ from ray.data._internal.datasource_v2.common.schema_inference import (
     infer_schema_from_files,
 )
 from ray.data._internal.datasource_v2.common.size_estimators import (
+    OnDiskSizeEstimator,
     SamplingInMemorySizeEstimator,
 )
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
@@ -44,9 +43,6 @@ from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     FilePartitioner,
     PartitionHints,
 )
-from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
-    InMemorySizeEstimator,
-)
 from ray.data._internal.util import _is_local_scheme, _normalize_paths_to_strings
 from ray.data.context import DataContext
 from ray.data.datasource.file_based_datasource import FileShuffleConfig
@@ -62,21 +58,6 @@ if TYPE_CHECKING:
     from pyarrow.fs import FileSystem
 
 
-class _OrcOnDiskSizeEstimator(InMemorySizeEstimator):
-    """Size stripe rows by their encoded bytes and whole files by file size."""
-
-    def estimate_in_memory_sizes(self, manifest: FileManifest) -> np.ndarray:
-        return np.array(
-            [
-                size if chunk is None else chunk["size_bytes"]
-                for size, chunk in zip(
-                    manifest.file_sizes, manifest.file_chunk_metadatas
-                )
-            ],
-            dtype=np.float64,
-        )
-
-
 def _read_orc_schema(path: str, filesystem: "FileSystem", size: Optional[int]):
     import pyarrow.orc as orc
 
@@ -90,6 +71,7 @@ def _read_orc_schema(path: str, filesystem: "FileSystem", size: Optional[int]):
         read,
         description=f"read ORC schema for {path}",
         match=DataContext.get_current().retried_io_errors,
+        max_attempts=DataContext.get_current().io_retry_max_attempts,
     )
 
 
@@ -172,9 +154,7 @@ class OrcDatasourceV2(FileDataSourceV2):
         if hints is None:
             return None
         if self._enable_stripe_reads:
-            if DataContext.get_current().execution_options.preserve_order:
-                hints = replace(hints, num_buckets=1)
-            return RoundRobinPartitioner(_OrcOnDiskSizeEstimator(), hints=hints)
+            return RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
         reader = OrcFileReader(format=FileFormat.ORC, filesystem=self._filesystem)
         return RoundRobinPartitioner(SamplingInMemorySizeEstimator(reader), hints=hints)
 

@@ -2,18 +2,25 @@ import math
 from contextlib import ExitStack, closing
 from functools import partial
 from itertools import groupby
-from typing import Any, Dict, Generator, Iterator, List, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterator, List, Optional, Sequence, cast
 
 import pyarrow as pa
 import pyarrow.dataset as pds
 from pyarrow.fs import FileSystem, LocalFileSystem
 from typing_extensions import override
 
-from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
+from ray._common.retry import call_with_retry
+from ray.data._internal.arrow_block import (
+    _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
+    ArrowBlockAccessor,
+)
 from ray.data._internal.datasource_v2.common.file_reader import (
     _ARROW_DEFAULT_BATCH_SIZE,
     FileFormat,
     FileReader,
+)
+from ray.data._internal.datasource_v2.common.partitioning_utils import (
+    _evaluate_path_predicate,
 )
 from ray.data._internal.datasource_v2.common.pushdown_utils import (
     _split_predicate_by_columns,
@@ -25,18 +32,14 @@ from ray.data._internal.datasource_v2.formats.orc.orc_metadata import (
     OrcFileMetadata,
     OrcStripeMetadata,
     orc_read_unit_id,
-    read_orc_file,
+    physical_columns,
     read_orc_layout,
-    require_stripe_reads,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
     FileManifest,
 )
-from ray.data._internal.datasource_v2.interfaces.read_units import (
-    ReadUnit,
-    ReadUnitFragment,
-)
+from ray.data._internal.datasource_v2.interfaces.read_units import ReadUnit
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     ReadUnitPosition,
     SynthesizedColumn,
@@ -45,7 +48,7 @@ from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_co
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
-from ray.data._internal.util import call_with_retry, iterate_with_retry
+from ray.data._internal.util import iterate_with_retry
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning
 from ray.data.expressions import Expr
@@ -155,65 +158,38 @@ class OrcFileReader(FileReader):
             yield table
 
     @override
-    def _get_whole_file_fragment(self, fragment):
-        path = fragment.path
-        rows = None
-        if any(c.requires_read_unit_boundaries for c in self._synthesized_columns):
-            rows = read_orc_file(
-                path, self._filesystem, lambda reader, size: reader.nrows
-            )
-        return ReadUnitFragment(
-            fragment, ReadUnit(id=path, source=path, count=1, num_rows=rows)
-        )
-
-    @override
     def _read_fragment_batches(self, dataset, scanner_kwargs, manifest):
-        if self._limit is not None and self._limit <= 0:
-            return
         if all(m is None for m in manifest.file_chunk_metadatas):
             yield from super()._read_fragment_batches(dataset, scanner_kwargs, manifest)
             return
         fragments = {f.path: f for f in dataset.get_fragments()}
-        rows = 0
         entries = zip(manifest.paths, manifest.file_chunk_metadatas)
         for (path, whole), group in groupby(
             entries, key=lambda item: (item[0], item[1] is None)
         ):
             if whole:
-                batches = super()._read_fragments_sequential(
+                yield from super()._read_fragments_sequential(
                     (self._get_whole_file_fragment(fragments[path]) for _ in group),
                     scanner_kwargs,
                 )
             else:
-                batches = self._read_stripes(
+                yield from self._read_stripes(
                     path, (metadata for _, metadata in group), scanner_kwargs
                 )
-            with closing(
-                cast(Generator[Tuple[pa.Table, ReadUnitPosition], None, None], batches)
-            ):
-                for table, position in batches:
-                    yield table, position
-                    rows += table.num_rows
-                    if self._limit is not None and rows >= self._limit:
-                        return
 
     def _read_stripes(self, path, metadatas, scanner_kwargs):
         import pyarrow.orc as orc
 
-        require_stripe_reads(path)
+        filesystem = self._filesystem or LocalFileSystem()
         reader = layout = None
-        retry_errors = DataContext.get_current().retried_io_errors
+        ctx = DataContext.get_current()
         with ExitStack() as inputs:
 
             def open_reader():
                 nonlocal reader, layout
                 if reader is None:
                     try:
-                        source = inputs.enter_context(
-                            (self._filesystem or LocalFileSystem()).open_input_file(
-                                path
-                            )
-                        )
+                        source = inputs.enter_context(filesystem.open_input_file(path))
                         owner = orc.ORCFile(source)
                         actual = read_orc_layout(owner, path, source.size())
                         if layout is not None and actual != layout:
@@ -236,7 +212,10 @@ class OrcFileReader(FileReader):
                     raise
 
             call_with_retry(
-                open_reader, description=f"open ORC {path}", match=retry_errors
+                open_reader,
+                description=f"open ORC {path}",
+                match=ctx.retried_io_errors,
+                max_attempts=ctx.io_retry_max_attempts,
             )
             layout = cast(OrcFileMetadata, layout)
             stripes = layout.stripes
@@ -264,7 +243,8 @@ class OrcFileReader(FileReader):
                         iterate_with_retry(
                             partial(read, stripe),
                             f"read ORC unit {unit.id}",
-                            match=retry_errors,
+                            match=ctx.retried_io_errors,
+                            max_attempts=ctx.io_retry_max_attempts,
                         )
                     ) as batches:
                         for table in batches:
@@ -278,31 +258,19 @@ class OrcFileReader(FileReader):
         self, reader, path, stripe: OrcStripeMetadata, scanner_kwargs
     ):
         def scan(schema, kwargs):
-            names = schema.names if kwargs.get("columns") is None else kwargs["columns"]
-            physical_names = reader.schema.names
-            columns = [
-                name
-                for name in physical_names
-                if any(
-                    requested == name
-                    or (
-                        requested not in physical_names
-                        and requested.startswith(name + ".")
-                    )
-                    for requested in names
-                )
-            ]
+            columns = physical_columns(reader.schema, kwargs["columns"])
             # Empty read_stripe projections lose row counts on released Arrow.
             # Use the validated footer count without decoding any file column.
-            table = (
-                pa.Table.from_batches(
-                    [reader.read_stripe(stripe.index, columns=columns)]
-                )
-                if columns
-                else pa.table(
+            if columns:
+                try:
+                    batch = reader.read_stripe(stripe.index, columns=columns)
+                except (AttributeError, NotImplementedError) as error:
+                    raise RuntimeError(f"Cannot read ORC stripe for {path}") from error
+                table = pa.Table.from_batches([batch])
+            else:
+                table = pa.table(
                     {_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(stripe.num_rows)}
                 )
-            )
             raise_on_pickle_object_columns(table)
             fragment = next(pds.dataset(table).get_fragments())
             yield from fragment.scanner(schema=schema, **kwargs).scan_batches()
@@ -319,6 +287,10 @@ class OrcFileReader(FileReader):
         values are synthesized from the path, then any residual predicate is
         evaluated on the resulting table.
         """
+        if self._partition_parser is None:
+            yield from super()._iter_fragment_tables(fragment, scanner_kwargs)
+            return
+
         yield from self._scan_tables(
             fragment.path,
             fragment.physical_schema,
@@ -337,15 +309,12 @@ class OrcFileReader(FileReader):
     ) -> Iterator[pa.Table]:
         partitions = self._get_partition_values(path)
         synthesized = {column.name for column in self._synthesized_columns}
-        partition_names = set(partitions)
-        if self._partition_parser is not None:
-            partition_names.update(self._partition_parser._scheme.field_names or ())
-        schema = self._schema or physical_schema
-        if not set(schema.names).difference(synthesized, partition_names):
-            # Keep logical types and nullable fields on unpartitioned paths too.
-            for field in physical_schema:
-                if schema.get_field_index(field.name) == -1:
-                    schema = schema.append(field)
+        schema = self._schema
+        if self._partition_parser is None:
+            # Follow FileReader's whole-file schema fallback for unpartitioned reads.
+            schema = self._file_dataset_schema
+        if schema is None:
+            schema = physical_schema
         schema = pa.schema([field for field in schema if field.name not in synthesized])
 
         for name, value in partitions.items():
@@ -369,74 +338,57 @@ class OrcFileReader(FileReader):
 
         data_predicate = self._predicate
         residual_predicate = None
-        partition_matches = True
         if self._predicate is not None:
-            split = _split_predicate_by_columns(self._predicate, set(partitions))
+            split = _split_predicate_by_columns(
+                predicate=self._predicate,
+                partition_columns=set(partitions),
+                schema=schema,
+            )
             data_predicate = split.data_predicate
             residual_predicate = split.residual_predicate
-            if split.partition_predicate is not None:
-                # Compare the same typed values that will appear in the output.
-                # A missing directory key stays a data predicate, so root-file
-                # values and logical nulls cannot be pruned by a path guess.
-                partition_columns = set(
-                    get_column_references(split.partition_predicate)
+            # Compare the same typed values that will appear in the output.
+            # A missing directory key stays a data predicate, so root-file
+            # values and logical nulls cannot be pruned by a path guess.
+            if split.partition_predicate is not None and (
+                _evaluate_path_predicate(
+                    split.partition_predicate,
+                    partitions,
+                    self._schema,
+                    path=path,
                 )
-                partition_table = pa.table(
-                    {
-                        name: self._broadcast_partition_value(name, value, 1)
-                        for name, value in partitions.items()
-                        if name in partition_columns
-                    }
-                )
-                partition_matches = (
-                    partition_table.filter(
-                        split.partition_predicate.to_pyarrow()
-                    ).num_rows
-                    > 0
-                )
+                is False
+            ):
+                return
 
         # The shared kwargs are also used by concurrent fragment reads.
         scan_kwargs: Dict[str, Any] = dict(scanner_kwargs)
-
-        if not partition_matches:
-            return
 
         required_names = set(required_columns)
         # Partition fields come from the path, so only read physical columns.
         scan_kwargs["columns"] = [
             name for name in required_columns if name not in partitions
         ]
-        # Start from the full predicate in scanner_kwargs. After splitting,
-        # only the data part belongs in PyArrow; other parts are handled separately.
-        if data_predicate is not self._predicate:
-            scan_kwargs["filter"] = (
-                data_predicate.to_pyarrow() if data_predicate is not None else None
-            )
+        # Only the data part goes to PyArrow, typed with this file's scan schema.
+        scan_kwargs["filter"] = (
+            data_predicate.to_pyarrow(schema=schema)
+            if data_predicate is not None
+            else None
+        )
         file_schema = pa.schema(
             [field for field in schema if field.name not in partitions]
-        )
-        # Filtering must not hide an unsafe column that this scan will decode.
-        decoded_names = set(scan_kwargs["columns"])
-        decoded_schema = pa.schema(
-            [field for field in physical_schema if field.name in decoded_names]
-        )
-        raise_on_pickle_object_columns(pa.Table.from_batches([], schema=decoded_schema))
-        residual_filter = (
-            residual_predicate.to_pyarrow() if residual_predicate is not None else None
         )
         for tagged in scan(file_schema, scan_kwargs):
             table = pa.Table.from_batches([tagged.record_batch])
             table = self._apply_partition_values(
                 table, partitions, required_columns=required_names
             )
-            if residual_filter is not None:
-                table = table.filter(residual_filter)
+            if residual_predicate is not None:
+                table = ArrowBlockAccessor(table).filter(residual_predicate)
             yield table
 
     @override
     def _on_batch_read(self, table: pa.Table) -> None:
         super()._on_batch_read(table)
-        raise_on_pickle_object_columns(table)
         if self._target_block_size is None or table.nbytes == 0 or table.num_rows == 0:
             return
         row_size = table.nbytes / table.num_rows

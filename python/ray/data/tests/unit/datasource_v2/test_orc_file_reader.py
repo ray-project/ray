@@ -28,7 +28,6 @@ from ray.data._internal.datasource_v2.formats.orc.orc_file_reader import OrcFile
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.logical.operators.read_operator import ListFiles, ReadFiles
-from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
@@ -199,19 +198,6 @@ def test_orc_reader_reports_corrupt_file_path(tmp_path):
         )
 
     assert str(path) in str(exc.value)
-
-
-def test_orc_reader_rejects_pickle_object_columns(monkeypatch):
-    storage = pa.array([b"payload"], type=pa.large_binary())
-    extension = pa.ExtensionArray.from_storage(ArrowPythonObjectType(), storage)
-    table = pa.table({"object": extension})
-    reader = OrcFileReader(format=FileFormat.ORC)
-
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        reader._on_batch_read(table)
-
-    monkeypatch.setenv("RAY_DATA_AUTOLOAD_PICKLE_OBJECT_SCALAR", "1")
-    reader._on_batch_read(table)
 
 
 def test_orc_reader_empty_file_yields_no_batches(tmp_path):
@@ -1259,68 +1245,6 @@ def test_orc_missing_predicate_column_is_null_filled(
     assert [row["id"] for batch in batches for row in batch.to_pylist()] == expected
 
 
-def test_orc_filter_cannot_hide_decoded_pickle_column(tmp_path, monkeypatch):
-    physical_schema = pa.schema(
-        [("id", pa.int64()), ("object", ArrowPythonObjectType())]
-    )
-
-    class Fragment:
-        path = str(tmp_path / "root.orc")
-
-        def __init__(self):
-            self.physical_schema = physical_schema
-
-        def scanner(self, **kwargs):
-            pytest.fail("Unsafe decoded columns must be rejected before scanning")
-
-    fragment = Fragment()
-    reader = OrcScanner(
-        schema=physical_schema,
-        predicate=col("id") > 100,
-        partitioning=Partitioning(PartitionStyle.HIVE),
-    ).create_reader()
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(
-            reader._iter_fragment_tables(
-                fragment, {"filter": (col("id") > 100).to_pyarrow()}
-            )
-        )
-
-    from ray.data._internal.datasource_v2.formats.orc.orc_metadata import (
-        OrcStripeMetadata,
-    )
-
-    schema = pa.schema([("id", pa.int64()), ("object", pa.large_binary())])
-    reader = OrcScanner(schema=schema, predicate=col("id") > 100).create_reader()
-    owner = Mock(schema=schema)
-    owner.read_stripe.return_value = pa.record_batch(
-        [
-            pa.array([0]),
-            pa.ExtensionArray.from_storage(
-                physical_schema.field("object").type,
-                pa.array([b"must not unpickle"], type=pa.large_binary()),
-            ),
-        ],
-        schema=physical_schema,
-    )
-    access = Mock(side_effect=AssertionError("unsafe table accessed"))
-    monkeypatch.setattr(pds, "dataset", access)
-    monkeypatch.setattr(
-        "ray.data._internal.object_extensions.arrow.pickle.load", access
-    )
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(
-            reader._iter_stripe_tables(
-                owner,
-                "root.orc",
-                OrcStripeMetadata(0, 1, 0, 1, 3),
-                dict(columns=None, filter=None, batch_size=2),
-            )
-        )
-    assert owner.read_stripe.call_count == 1
-    access.assert_not_called()
-
-
 @pytest.mark.parametrize("mixed_or", [False, True])
 def test_orc_synthesized_path_filters_stay_residual(mixed_or):
     scanner = OrcScanner(
@@ -1600,6 +1524,32 @@ def test_orc_reader_batch_sizing_fragments_are_fixed(
     }
     assert 7 not in observed_sizes
     assert reader._sampled_batch_size in observed_sizes
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_orc_reader_initial_estimate_is_cached(
+    tmp_path, monkeypatch, orc_read_requests, available
+):
+    from ray.data._internal.datasource_v2.formats.orc import orc_file_reader
+
+    path = tmp_path / "data.orc"
+    table = pa.table({"payload": ["x" * 4096] * 256})
+    _write_orc(path, table)
+    original = orc_file_reader.estimate_batch_size
+    estimate = Mock(wraps=original) if available else Mock(return_value=None)
+    monkeypatch.setattr(orc_file_reader, "estimate_batch_size", estimate)
+    # Keep all batches empty so observed rows cannot replace the initial estimate.
+    reader = OrcScanner(
+        schema=table.schema, target_block_size=65536, predicate=col("payload") == ""
+    ).create_reader()
+    for _ in range(2):
+        assert list(reader.read(_manifest(path))) == []
+    estimate.assert_called_once()
+    expected = 16 if available else _ARROW_DEFAULT_BATCH_SIZE
+    assert [request["batch_size"] for request in orc_read_requests["scans"]] == [
+        expected,
+        expected,
+    ]
 
 
 @pytest.mark.parametrize("batch_size,target", [(7, 65536), (None, None)])

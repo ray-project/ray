@@ -1,5 +1,6 @@
 """List ORC stripes as read units."""
 
+import logging
 import secrets
 from dataclasses import replace
 
@@ -22,19 +23,15 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import (
 from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
+from ray.util.debug import log_once
+
+logger = logging.getLogger(__name__)
 
 ORC_TARGET_BYTES = 128 * 1024 * 1024
 
-_ORC_CHUNK_TYPE = pa.struct(
-    [
-        pa.field("unit_ids", pa.list_(pa.int64())),
-        pa.field("num_rows", pa.int64()),
-        pa.field("size_bytes", pa.int64()),
-        pa.field("fully_matched", pa.bool_()),
-        pa.field("unit_sizes", pa.list_(pa.int64())),
-        pa.field("unit_rows", pa.list_(pa.int64())),
-    ]
-)
+# Each row holds one stripe. Give whole-file nulls the same Arrow type,
+# including optional fields added by FileChunk.
+_ORC_CHUNK_TYPE = pa.array([FileChunk((0,), 0, 0).to_metadata()]).type
 
 
 def _orc_manifest(paths, sizes, chunk_metadatas):
@@ -74,82 +71,47 @@ class OrcStripeIndexer(NonSamplingFileIndexer):
         self._max_decoded_stripe_bytes = max_decoded_stripe_bytes
         self._shuffle_seed = secrets.randbits(64)
 
-    def _replayable_shuffle(self, config):
-        if config is not None and config.seed is None:
-            return replace(config, seed=self._shuffle_seed, reseed_after_execution=True)
-        return config
+    def list_files(self, paths, **kwargs):
+        return self._list_chunks(super().list_files, paths, **kwargs)
 
-    def list_files(
-        self,
-        paths,
-        *,
-        filesystem,
-        pruners=None,
-        preserve_order=False,
-        predicate=None,
-        limit=None,
-        projected_columns=None,
-        shuffle_config=None,
-        execution_idx=0,
-        excluded_read_unit_ids=None,
-    ):
-        files = super().list_files(
-            paths,
-            filesystem=filesystem,
-            pruners=pruners,
-            # Listing tasks can be replayed after partially yielding manifests.
-            preserve_order=True,
-            shuffle_config=self._replayable_shuffle(shuffle_config),
-            execution_idx=execution_idx,
-            excluded_read_unit_ids=excluded_read_unit_ids,
-        )
-        yield from self._list_chunks(
-            files,
-            filesystem,
-            predicate,
-            limit,
-            excluded_read_unit_ids,
-            projected_columns,
-        )
-
-    def list_files_from_file_infos(
-        self,
-        file_infos,
-        *,
-        filesystem,
-        pruners=None,
-        preserve_order=False,
-        predicate=None,
-        limit=None,
-        projected_columns=None,
-        shuffle_config=None,
-        execution_idx=0,
-        excluded_read_unit_ids=None,
-    ):
-        files = super().list_files_from_file_infos(
-            file_infos,
-            filesystem=filesystem,
-            pruners=pruners,
-            preserve_order=True,
-            shuffle_config=self._replayable_shuffle(shuffle_config),
-            execution_idx=execution_idx,
-            excluded_read_unit_ids=excluded_read_unit_ids,
-        )
-        yield from self._list_chunks(
-            files,
-            filesystem,
-            predicate,
-            limit,
-            excluded_read_unit_ids,
-            projected_columns,
+    def list_files_from_file_infos(self, file_infos, **kwargs):
+        return self._list_chunks(
+            super().list_files_from_file_infos, file_infos, **kwargs
         )
 
     def _list_chunks(
-        self, manifests, filesystem, predicate, limit, excluded, projected_columns=None
+        self,
+        list_files,
+        inputs,
+        *,
+        filesystem,
+        predicate=None,
+        limit=None,
+        projected_columns=None,
+        shuffle_config=None,
+        excluded_read_unit_ids=None,
+        **kwargs,
     ):
         if limit is not None and limit <= 0:
             return
-        excluded = excluded or frozenset()
+        # Replaying a partially yielded listing must reproduce its manifest prefix.
+        # Task grouping separately honors the dataset's execution-time ordering.
+        kwargs["preserve_order"] = True
+        if shuffle_config is not None and shuffle_config.seed is None:
+            shuffle_config = replace(
+                shuffle_config, seed=self._shuffle_seed, reseed_after_execution=True
+            )
+        manifests = list_files(
+            inputs,
+            filesystem=filesystem,
+            shuffle_config=shuffle_config,
+            excluded_read_unit_ids=excluded_read_unit_ids,
+            **kwargs,
+        )
+        excluded = excluded_read_unit_ids or frozenset()
+        columns = projected_columns
+        if columns is not None and predicate is not None:
+            columns = list(dict.fromkeys([*columns, *get_column_references(predicate)]))
         matched = 0
         files = (
             (str(path), size)
@@ -168,11 +130,6 @@ class OrcStripeIndexer(NonSamplingFileIndexer):
             if size <= self._min_split_size and not excluded and limit is None:
                 yield _orc_manifest([path], [size], [None])
                 continue
-            columns = projected_columns
-            if columns is not None and predicate is not None:
-                columns = list(
-                    dict.fromkeys([*columns, *get_column_references(predicate)])
-                )
             layout = read_orc_metadata(path, filesystem, columns)
             chunks = []
             stripes = layout.stripes
@@ -199,6 +156,15 @@ class OrcStripeIndexer(NonSamplingFileIndexer):
                         raise RuntimeError(
                             f"Cannot safely resume ORC stripes for {path}"
                         )
+                    reason = "unavailable" if estimate is None else "over budget"
+                    if log_once(f"orc_stripe_estimate_{reason}"):
+                        logger.info(
+                            "Streaming whole ORC files because the decoded stripe "
+                            "size estimate is %s (estimate: %s, limit: %d bytes).",
+                            reason,
+                            estimate,
+                            self._max_decoded_stripe_bytes,
+                        )
                     split = False
             if split and stripes is not None:
                 for stripe in stripes:
@@ -220,10 +186,16 @@ class OrcStripeIndexer(NonSamplingFileIndexer):
                     if predicate is None:
                         matched += stripe.num_rows
             else:
-                if stripes is None and _has_excluded_stripe(path, excluded):
-                    raise RuntimeError(
-                        f"Cannot resume ORC stripes without layout for {path}"
-                    )
+                if stripes is None:
+                    if _has_excluded_stripe(path, excluded):
+                        raise RuntimeError(
+                            f"Cannot resume ORC stripes without layout for {path}"
+                        )
+                    if log_once("orc_stripe_layout_unavailable"):
+                        logger.warning(
+                            "Streaming whole ORC files because PyArrow cannot "
+                            "provide the stripe layout."
+                        )
                 chunks.append(None)
                 if predicate is None:
                     matched += layout.num_rows

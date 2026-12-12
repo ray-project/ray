@@ -1,8 +1,7 @@
 """ORC-specific contracts; generic scanner/packer behavior is tested alongside them."""
 
-import io
+import logging
 from collections import Counter
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -14,6 +13,7 @@ import pytest
 from pyarrow import orc
 from pyarrow.fs import LocalFileSystem
 
+from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.formats.orc import orc_metadata as metadata
 from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator import (
@@ -22,62 +22,41 @@ from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator impor
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
 from ray.data._internal.datasource_v2.formats.orc.orc_stripe_indexer import (
     OrcStripeIndexer,
-    _orc_manifest,
 )
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
-from ray.data._internal.datasource_v2.interfaces.file_manifest import (
-    FileChunk,
-    FileManifest,
-)
+from ray.data._internal.datasource_v2.interfaces.file_manifest import FileChunk
+from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data.datasource.file_based_datasource import FileShuffleConfig
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
-from ray.data.tests.datasource.orc_decode_trace import (
-    write_orc_stripes,
-)
 
 
 @pytest.fixture
 def case(tmp_path):
-    path = tmp_path / "year=2024" / "data.orc"
-    path.parent.mkdir()
-    write_orc_stripes(
-        path, pa.table({"id": range(16), "label": [str(i) for i in range(16)]})
-    )
-    layout = metadata.read_orc_metadata(str(path), None)
+    path = tmp_path / "data.orc"
+    table = pa.table({"id": range(16), "label": [str(i) for i in range(16)]})
+    with orc.ORCWriter(str(path), stripe_size=1, batch_size=7) as writer:
+        for start, rows in ((0, 5), (5, 7), (12, 4)):
+            writer.write(table.slice(start, rows))
     return SimpleNamespace(
         path=path,
-        layout=layout,
+        size=path.stat().st_size,
+        schema=table.schema,
         indexer=OrcStripeIndexer(ignore_missing_paths=True, min_split_size=0),
     )
 
 
-def selected(case, ids=(0, 2)):
-    rows = tuple((5, 7, 4)[i] for i in ids)
-    sizes = tuple(case.layout.stripes[i].size_bytes for i in ids)
-    run = FileChunk(ids, sum(rows), sum(sizes), unit_rows=rows, unit_sizes=sizes)
-    return _orc_manifest(
-        paths=[str(case.path)],
-        sizes=[case.layout.size],
-        chunk_metadatas=[run.to_metadata()],
+@pytest.fixture
+def selected(case):
+    """Two actual manifest rows for stripes 0 and 2 of the same file."""
+    return next(
+        case.indexer.list_files(
+            pa.array([str(case.path)]),
+            filesystem=LocalFileSystem(),
+            excluded_read_unit_ids={metadata.orc_read_unit_id(str(case.path), 1)},
+        )
     )
-
-
-def read_ids(case, manifests, **kwargs):
-    reader = OrcScanner(
-        schema=orc.ORCFile(str(case.path)).schema, batch_size=2, **kwargs
-    ).create_reader()
-    return [
-        row["id"]
-        for manifest in manifests
-        for table in reader.read(manifest)
-        for row in table.to_pylist()
-    ]
-
-
-class Input(io.BytesIO):
-    def size(self):
-        return len(self.getbuffer())
 
 
 @pytest.mark.parametrize(
@@ -113,69 +92,63 @@ def test_footer_omits_optional_zero_fields(filename, nrows, stripes):
     ]
 
 
-def test_missing_stripe_estimate_falls_back_or_rejects_resume(case, monkeypatch):
-    monkeypatch.setattr(
-        "ray.data._internal.datasource_v2.formats.orc.orc_stripe_indexer.read_orc_metadata",
-        lambda *_: replace(case.layout, estimated_max_stripe_bytes=None),
-    )
-    paths = pa.array([str(case.path)])
-    manifest = next(case.indexer.list_files(paths, filesystem=LocalFileSystem()))
-    assert manifest.file_chunk_metadatas.tolist() == [None]
-    monkeypatch.setattr(orc.ORCFile, "read_stripe", Mock(side_effect=AssertionError))
-    assert read_ids(case, [manifest]) == list(range(16))
-    with pytest.raises(RuntimeError, match="Cannot safely resume"):
-        list(
-            case.indexer.list_files(
-                paths,
-                filesystem=LocalFileSystem(),
-                excluded_read_unit_ids={metadata.orc_read_unit_id(str(case.path), 1)},
-            )
-        )
-
-
-def test_small_file_skips_footer_and_missing_layout_rejects_exclusion(
-    case, monkeypatch
+@pytest.mark.parametrize(
+    "columns,budget,reason",
+    [
+        pytest.param([], 1024, "unavailable", id="no-physical-columns"),
+        pytest.param(["id"], 1, "over budget", id="large-stripe"),
+    ],
+)
+def test_stripe_size_fallback_or_reject_resume(
+    case, columns, budget, reason, caplog, propagate_logs
 ):
-    name = "ray.data._internal.datasource_v2.formats.orc.orc_stripe_indexer.read_orc_metadata"
-    monkeypatch.setattr(name, Mock(side_effect=AssertionError("footer read")))
-    indexer = OrcStripeIndexer(ignore_missing_paths=False)
-    paths = pa.array([str(case.path)])
-    manifest = next(indexer.list_files(paths, filesystem=LocalFileSystem()))
-    assert manifest.file_chunk_metadatas.tolist() == [None]
-    monkeypatch.setattr(orc.ORCFile, "read_stripe", Mock(side_effect=AssertionError))
-    assert read_ids(case, [manifest], predicate=col("id") >= 12, limit=2) == [12, 13]
-    monkeypatch.setattr(name, lambda *_: replace(case.layout, stripes=None))
-    with pytest.raises(RuntimeError, match="without layout"):
+    indexer = OrcStripeIndexer(
+        ignore_missing_paths=False, min_split_size=0, max_decoded_stripe_bytes=budget
+    )
+    paths = pa.array([str(case.path)] * 2)
+    kwargs = dict(filesystem=LocalFileSystem(), projected_columns=columns)
+    with caplog.at_level(logging.INFO, logger="ray.data"):
+        manifests = list(indexer.list_files(paths, **kwargs))
+    assert [m.file_chunk_metadatas.tolist() for m in manifests] == [[None], [None]]
+    assert sum(reason in message for message in caplog.messages) == 1
+    with pytest.raises(RuntimeError, match="Cannot safely resume"):
         list(
             indexer.list_files(
                 paths,
-                filesystem=LocalFileSystem(),
+                **kwargs,
                 excluded_read_unit_ids={metadata.orc_read_unit_id(str(case.path), 1)},
             )
         )
 
 
-def test_unknown_size_rejects_stripe_resume(case):
-    info = FileInfo(str(case.path), None)
-    excluded = {metadata.orc_read_unit_id(str(case.path), 1)}
-    manifest = FileManifest.construct_manifest(
-        paths=[info.path], sizes=[None], chunk_metadatas=[None]
+def test_small_file_skips_stripe_listing_and_decode(case, monkeypatch):
+    indexer = OrcStripeIndexer(ignore_missing_paths=False)
+    paths = pa.array([str(case.path)])
+    monkeypatch.setattr(orc, "ORCFile", Mock(side_effect=AssertionError("footer read")))
+    manifest = next(indexer.list_files(paths, filesystem=LocalFileSystem()))
+    reader = OrcScanner(
+        schema=case.schema, predicate=col("id") >= 12, limit=2
+    ).create_reader()
+    assert pa.concat_tables(list(reader.read(manifest)))["id"].to_pylist() == [12, 13]
+
+
+@pytest.mark.parametrize(
+    "size", [pytest.param(None, id="unknown-size"), pytest.param(1, id="no-layout")]
+)
+def test_missing_layout_rejects_stripe_resume(case, size, monkeypatch):
+    path = str(case.path)
+    monkeypatch.setattr(orc, "ORCFile", lambda _: SimpleNamespace(nrows=16))
+    manifests = case.indexer.list_files_from_file_infos(
+        [FileInfo(path, size)],
+        filesystem=LocalFileSystem(),
+        excluded_read_unit_ids={metadata.orc_read_unit_id(path, 1)},
     )
-    paths = [
-        case.indexer.list_files_from_file_infos(
-            [info], filesystem=LocalFileSystem(), excluded_read_unit_ids=excluded
-        ),
-        case.indexer._list_chunks([manifest], LocalFileSystem(), None, None, excluded),
-    ]
-    for manifests in paths:
-        with pytest.raises(
-            RuntimeError, match="Cannot resume ORC stripes without layout"
-        ):
-            list(manifests)
+    with pytest.raises(RuntimeError, match="Cannot resume ORC stripes without layout"):
+        list(manifests)
 
 
 def test_corrupt_footer_fails_and_closes_input(case):
-    source = Input(case.path.read_bytes()[:8])
+    source = pa.BufferReader(case.path.read_bytes()[:8])
     with pytest.raises((pa.ArrowInvalid, OSError), match="data.orc"):
         metadata.read_orc_metadata(
             str(case.path), SimpleNamespace(open_input_file=lambda _: source)
@@ -200,39 +173,43 @@ def test_corrupt_footer_fails_and_closes_input(case):
             ),
         )
         with pytest.raises(pa.ArrowInvalid, match="data.orc"):
-            metadata.read_orc_layout(reader, str(case.path), case.layout.size)
+            metadata.read_orc_layout(reader, str(case.path), case.size)
 
 
-def test_missing_stripe_api_rejects_assignment(case, monkeypatch):
-    assignment = selected(case)
-    reader = OrcScanner(schema=orc.ORCFile(str(case.path)).schema).create_reader()
-    reader_type = metadata._orc.ORCReader
-    for target, attribute, replacement in (
-        (metadata._orc, "ORCReader", lambda: reader_type()),
-        (orc.ORCFile, "read_stripe", None),
-    ):
-        with monkeypatch.context() as patch:
-            patch.setattr(target, attribute, replacement)
-            with pytest.raises(RuntimeError, match="requires Arrow stripe/footer"):
-                list(reader.read(assignment))
-
-
-def test_stripe_partition_only_schema_keeps_root_columns(case, tmp_path):
-    root = tmp_path / "root.orc"
-    root.write_bytes(case.path.read_bytes())
-    source = SimpleNamespace(path=root, layout=case.layout)
+def test_stripe_partition_only_schema_keeps_declared_columns(case, selected):
     scanner = OrcScanner(
         schema=pa.schema([("year", pa.int32())]),
         batch_size=2,
         partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
         synthesized_columns=(PathColumn(),),
     )
-    batches = list(scanner.create_reader().read(selected(source)))
-    assert all(batch.schema.field("year").type == pa.int32() for batch in batches)
-    assert [row for batch in batches for row in batch.to_pylist()] == [
-        dict(id=i, label=str(i), year=None, path=str(source.path))
-        for i in (*range(5), *range(12, 16))
+    table = pa.concat_tables(list(scanner.create_reader().read(selected)))
+    assert table.schema == scanner.read_schema()
+    assert table.to_pylist() == [
+        {"year": None, "path": str(case.path)} for _ in range(9)
     ]
+    reader = scanner.prune_columns([]).create_reader()
+    empty = pa.concat_tables(list(reader.read(selected)))
+    assert empty.column_names == [_BATCH_SIZE_PRESERVING_STUB_COL_NAME]
+    assert empty.num_rows == 9
+
+
+def test_unpartitioned_stripes_keep_physical_columns_for_empty_schema(selected):
+    scanner = OrcScanner(schema=pa.schema([]))
+    table = pa.concat_tables(list(scanner.create_reader().read(selected)))
+    assert table.to_pylist() == [
+        {"id": i, "label": str(i)} for i in (*range(5), *range(12, 16))
+    ]
+
+
+def test_stripe_filter_cannot_hide_a_pickled_column(case, selected, monkeypatch):
+    # A decoder may return an extension array built outside the read guard.
+    objects = ArrowPythonObjectArray.from_objects([None])
+    batch = pa.record_batch([pa.array([0]), objects], names=["id", "label"])
+    monkeypatch.setattr(orc.ORCFile, "read_stripe", lambda *a, **kw: batch)
+    reader = OrcScanner(schema=case.schema, predicate=col("id") > 100).create_reader()
+    with pytest.raises(ValueError, match="arrow_pickled_object"):
+        list(guard_iterator(lambda: reader.read(selected)))
 
 
 @pytest.mark.parametrize(
@@ -243,7 +220,7 @@ def test_listing_limit_stops_before_later_invalid_footer(case, limit, expected_c
     invalid = case.path.with_name("invalid.orc")
     invalid.write_bytes(b"invalid ORC")
     infos = [
-        FileInfo(str(case.path), case.layout.size),
+        FileInfo(str(case.path), case.size),
         FileInfo(str(invalid), invalid.stat().st_size),
     ]
     listings = (
@@ -266,26 +243,19 @@ def test_listing_limit_stops_before_later_invalid_footer(case, limit, expected_c
 
 
 @pytest.mark.parametrize(
-    "limit,expected_count",
-    [pytest.param(None, 10, id="all"), pytest.param(6, 2, id="limit")],
-)
-@pytest.mark.parametrize(
     "seed", [pytest.param(0, id="fixed"), pytest.param(None, id="auto")]
 )
-def test_prelisted_shuffle_excludes_files_before_shuffling(
-    case, limit, expected_count, seed
-):
+def test_prelisted_shuffle_excludes_files_before_shuffling(case, seed):
     paths = [case.path.parent / f"{name}.orc" for name in "abcd"]
     for path in paths:
         path.write_bytes(case.path.read_bytes())
     inputs = paths + [paths[0]]
-    infos = [FileInfo(str(path), case.layout.size) for path in inputs]
+    infos = [FileInfo(str(path), case.size) for path in inputs]
     excluded = {str(paths[1]), metadata.orc_read_unit_id(str(paths[0]), 1)}
     kwargs = dict(
         filesystem=LocalFileSystem(),
         shuffle_config=FileShuffleConfig(seed=seed),
         excluded_read_unit_ids=excluded,
-        limit=limit,
     )
 
     def rows(manifests):
@@ -299,52 +269,40 @@ def test_prelisted_shuffle_excludes_files_before_shuffling(
     prelisted = rows(case.indexer.list_files_from_file_infos(infos, **kwargs))
     assert prelisted == listed
     assert rows(case.indexer.list_files_from_file_infos(infos, **kwargs)) == prelisted
-    assert str(paths[1]) not in {path for path, _ in listed}
-    expected: list[tuple[str, tuple[int, ...]]] = [
+    expected = [
         (str(path), (index,))
         for path in inputs
         if path != paths[1]
         for index in range(3)
         if (path, index) != (paths[0], 1)
     ]
-    assert len(listed) == expected_count
-    assert not (Counter(listed) - Counter(expected))
+    assert Counter(listed) == Counter(expected)
+    assert (
+        rows(case.indexer.list_files_from_file_infos(infos, limit=6, **kwargs))
+        == listed[:2]
+    )
 
 
-def test_unordered_listing_replay_is_stable(case, monkeypatch):
+def test_unordered_listing_replay_is_stable(case):
     import threading
-
-    from ray.data._internal.datasource_v2.common import non_sampling_file_indexer
 
     other = case.path.with_name("other.orc")
     other.write_bytes(case.path.read_bytes())
     paths = [str(case.path), str(other), str(case.path)]
-    original = non_sampling_file_indexer._get_path_contents
     ready = threading.Event()
-    delayed = [paths[0]]
 
-    def list_path(path, *args, **kwargs):
-        if path == delayed[0]:
-            assert ready.wait(timeout=3)
-        result = original(path, *args, **kwargs)
-        if path != delayed[0]:
-            ready.set()
-        return result
+    class DelayedFS(LocalFileSystem):
+        def get_file_info(self, path):
+            if path == delayed:
+                assert ready.wait(timeout=3)
+            else:
+                ready.set()
+            return super().get_file_info(path)
 
-    monkeypatch.setattr(non_sampling_file_indexer, "_get_path_contents", list_path)
-    indexer = OrcStripeIndexer(
-        ignore_missing_paths=False,
-        min_split_size=0,
-        num_workers=3,
-        max_paths_per_output=1,
-    )
     expected = [(path, (stripe,)) for path in paths for stripe in range(3)]
-    for path in paths[:2]:
-        delayed[0] = path
+    for delayed in paths[:2]:
         ready.clear()
-        manifests = indexer.list_files(
-            pa.array(paths), filesystem=LocalFileSystem(), preserve_order=False
-        )
+        manifests = case.indexer.list_files(pa.array(paths), filesystem=DelayedFS())
         assert [
             (str(p), tuple(chunk["unit_ids"]))
             for m in manifests
@@ -352,14 +310,13 @@ def test_unordered_listing_replay_is_stable(case, monkeypatch):
         ] == expected
 
 
-def test_stripe_positions_filter_and_retry(case, monkeypatch, restore_data_context):
+def test_stripe_positions_filter_and_retry(
+    case, selected, monkeypatch, restore_data_context
+):
     predicate = (col("id") == 1) | (col("id") == 3) | (col("id") >= 12)
-    scanner = OrcScanner(
-        schema=orc.ORCFile(str(case.path)).schema,
-        batch_size=2,
-        predicate=predicate,
-    )
-    reader = scanner.create_reader()
+    reader = OrcScanner(
+        schema=case.schema, batch_size=2, predicate=predicate
+    ).create_reader()
     original, failed = reader._iter_stripe_tables, False
 
     def flaky(*args):
@@ -373,16 +330,15 @@ def test_stripe_positions_filter_and_retry(case, monkeypatch, restore_data_conte
     monkeypatch.setattr(reader, "_iter_stripe_tables", flaky)
     restore_data_context.retried_io_errors = ["transient ORC"]
     monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
-    manifest = FileManifest.concat([selected(case, (0,)), selected(case, (2,))])
     batches = list(
         reader._read_fragment_batches(
             ds.dataset(str(case.path), format="orc"),
             dict(columns=None, filter=predicate.to_pyarrow(), batch_size=2),
-            manifest,
+            selected,
         )
     )
     assert failed
-    assert [row["id"] for batch, _ in batches for row in batch.to_pylist()] == [
+    assert pa.concat_tables([batch for batch, _ in batches])["id"].to_pylist() == [
         1,
         3,
         12,
@@ -401,54 +357,50 @@ def test_stripe_positions_filter_and_retry(case, monkeypatch, restore_data_conte
 
 
 @pytest.fixture
-def tracked_stripe_input(case, monkeypatch, restore_data_context):
+def tracked_stripe_input(case, selected, monkeypatch, restore_data_context):
     restore_data_context.retried_io_errors = ["transient ORC"]
     monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
 
-    def create(limit=None, manifest=None):
-        source = Input(case.path.read_bytes())
+    def create(limit=None):
+        source = pa.BufferReader(case.path.read_bytes())
         opened = Mock(return_value=source)
+
+        class TrackedFS(LocalFileSystem):
+            def open_input_file(self, path):
+                return opened(path)
+
         reader = OrcScanner(
-            schema=orc.ORCFile(str(case.path)).schema, batch_size=2, limit=limit
+            schema=case.schema, batch_size=2, limit=limit, filesystem=TrackedFS()
         ).create_reader()
-        reader._filesystem = SimpleNamespace(open_input_file=opened)
-        batches = reader._read_fragment_batches(
-            ds.dataset(str(case.path), format="orc"),
-            dict(columns=None, filter=None, batch_size=2),
-            selected(case) if manifest is None else manifest,
-        )
-        return reader, batches, source, opened
+        return reader.read(selected), source, opened
 
     return create
 
 
-def test_stripe_open_retry_and_reuse(case, tracked_stripe_input):
-    manifest = FileManifest.concat([selected(case, (0,)), selected(case, (2,))])
-    _, batches, source, opened = tracked_stripe_input(manifest=manifest)
+def test_stripe_open_retry_and_reuse(tracked_stripe_input):
+    batches, source, opened = tracked_stripe_input()
     opened.side_effect = [OSError("transient ORC"), source]
-    assert sum(batch.num_rows for batch, _ in batches) == 9
+    assert sum(batch.num_rows for batch in batches) == 9
     assert opened.call_count == 2 and source.closed
 
 
 def test_stripe_limit_and_early_close_close_input(tracked_stripe_input):
-    _, batches, source, opened = tracked_stripe_input()
+    batches, source, opened = tracked_stripe_input()
     next(batches)
     batches.close()
     assert opened.call_count == 1 and source.closed
-    _, batches, source, opened = tracked_stripe_input(limit=1)
-    assert sum(batch.num_rows for batch, _ in batches) == 2
+    batches, source, opened = tracked_stripe_input(limit=1)
+    assert sum(batch.num_rows for batch in batches) == 1
     assert opened.call_count == 1 and source.closed
-    _, batches, _, opened = tracked_stripe_input(limit=0)
+    batches, _, opened = tracked_stripe_input(limit=0)
     assert list(batches) == []
     opened.assert_not_called()
 
 
 def test_stripe_decoder_error_closes_input(tracked_stripe_input, monkeypatch):
-    reader, batches, source, opened = tracked_stripe_input()
-    monkeypatch.setattr(
-        reader, "_iter_stripe_tables", Mock(side_effect=ValueError("decode"))
-    )
-    with pytest.raises(ValueError, match="decode"):
+    batches, source, opened = tracked_stripe_input()
+    monkeypatch.delattr(orc.ORCFile, "read_stripe")
+    with pytest.raises(RuntimeError, match="Cannot read ORC stripe.*data.orc"):
         list(batches)
     assert opened.call_count == 1 and source.closed
 

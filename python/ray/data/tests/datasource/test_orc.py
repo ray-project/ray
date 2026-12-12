@@ -15,14 +15,46 @@ from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.orc_datasink import ORCDatasink
 from ray.data._internal.datasource.orc_datasource import ORCDatasource
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
+from ray.data.context import DataContext
 from ray.data.expressions import col
 
 
 def _write_orc(path, table):
     with pa.OSFile(path, "wb") as sink:
         orc.write_table(table, sink)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_zip_preserves_orc_file_order(
+    ray_start_regular_shared: object,
+    tmp_path: Path,
+    restore_data_context: DataContext,
+    datasource_v2: bool,
+) -> None:
+    restore_data_context.execution_options.preserve_order = False
+    restore_data_context.read_op_min_num_blocks = 4
+    restore_data_context.target_min_block_size = 1
+    ids = []
+    for index in range(16):
+        # The first file is larger so the files don't weigh the same.
+        num_rows = 100 if index == 0 else 1
+        path = tmp_path / f"{index:02d}" / "data.orc"
+        path.parent.mkdir(exist_ok=True)
+        _write_orc(str(path), pa.table({"id": [index] * num_rows}))
+        ids += [index] * num_rows
+
+    # ``zip()`` turns on ordering at execution time. Listing a nested directory
+    # depends on it during planning, so this also covers when it's enabled.
+    ds = ray.data.read_orc(str(tmp_path)).zip(
+        ray.data.range(len(ids)).rename_columns({"id": "expected_id"})
+    )
+
+    assert ds.take_all() == [
+        {"id": id_, "expected_id": index} for index, id_ in enumerate(ids)
+    ]
 
 
 @pytest.mark.parametrize("explicit_type", [False, True])
@@ -321,22 +353,30 @@ def test_read_orc_skips_empty_stripes(monkeypatch):
 
 
 def test_read_orc_rejects_pickle_object_columns(monkeypatch):
+    # The stripe bytes come from the file: build them as Arrow IPC and let
+    # ``read_stripe`` parse them, the way pyarrow's ORC reader would, so the
+    # pickled-object type is rebuilt during the read and refused there.
     storage = pa.array([b"payload"], type=pa.large_binary())
     extension_array = pa.ExtensionArray.from_storage(ArrowPythonObjectType(), storage)
     record_batch = pa.record_batch([extension_array], names=["col"])
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, record_batch.schema) as writer:
+        writer.write_batch(record_batch)
+    stripe_bytes = sink.getvalue()
 
     class FakeORCFile:
         nstripes = 1
 
         def read_stripe(self, stripe_index):
             assert stripe_index == 0
-            return record_batch
+            return pa.ipc.open_stream(stripe_bytes).read_next_batch()
 
     monkeypatch.setattr(orc, "ORCFile", lambda _: FakeORCFile())
 
     datasource = ORCDatasource.__new__(ORCDatasource)
+    # Run the read function the way the read operator does: under the guard.
     with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(datasource._read_stream(None, "unused"))
+        list(guard_iterator(lambda: datasource._read_stream(None, "unused")))
 
 
 def test_read_orc_basic(ray_start_regular_shared, tmp_path, datasource_v2):
@@ -1602,8 +1642,9 @@ def _orc_read_task_count(dataset):
 
 
 @pytest.fixture
-def enable_orc_stripe_reads(restore_data_context):
+def stripe_context(ray_start_regular_shared, datasource_v2, restore_data_context):
     restore_data_context.set_config("enable_orc_stripe_reads", True)
+    return restore_data_context
 
 
 @_ORC_STRIPE_RESOURCES
@@ -1613,13 +1654,7 @@ def enable_orc_stripe_reads(restore_data_context):
     [pytest.param(False, id="listing"), pytest.param(True, id="prelisted")],
 )
 def test_read_orc_stripe_unknown_file_size(
-    ray_start_regular_shared,
-    tmp_path,
-    large_stripe_files,
-    datasource_v2,
-    restore_data_context,
-    enable_orc_stripe_reads,
-    merge_schema,
+    tmp_path, large_stripe_files, stripe_context, merge_schema
 ):
     from fsspec.implementations.local import LocalFileSystem
     from pyarrow.fs import FSSpecHandler, PyFileSystem
@@ -1628,10 +1663,10 @@ def test_read_orc_stripe_unknown_file_size(
         def info(self, path, **kwargs):
             info = super().info(path, **kwargs)
             if Path(path).name == "unknown.orc":
-                info["size"] = None
+                return {**info, "size": None}
             return info
 
-    restore_data_context.execution_options.preserve_order = True
+    stripe_context.execution_options.preserve_order = True
     unknown, known = tmp_path / "unknown.orc", large_stripe_files / "multi.orc"
     _write_orc(str(unknown), pa.table({"id": [100]}))
     filesystem = PyFileSystem(FSSpecHandler(UnknownSizeLocalFileSystem()))
@@ -1648,65 +1683,52 @@ def test_read_orc_stripe_unknown_file_size(
     assert dataset.filter(expr=col("id") == 2).limit(1).take_all() == [{"id": 2}]
 
 
-@pytest.fixture
-def stripe_dataset(large_stripe_files, datasource_v2, enable_orc_stripe_reads):
+@_ORC_STRIPE_RESOURCES
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_orc_small_files_remain_parallel(tmp_path, stripe_context):
+    # One listing task and 16 files above the minimum weight fill all four buckets.
+    stripe_context.target_min_block_size = 1
+    for i in range(16):
+        _write_orc(str(tmp_path / f"{i}.orc"), pa.table({"id": [i]}))
+    result = ray.data.read_orc(str(tmp_path), override_num_blocks=4).materialize()
+    assert sorted(row["id"] for row in result.take_all()) == list(range(16))
+    assert _orc_read_task_count(result) == 4
+
+
+@_ORC_STRIPE_RESOURCES
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_orc_stripe_public_contract(large_stripe_files, stripe_context):
     from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 
-    return ray.data.read_orc(
-        str(large_stripe_files),
-        partitioning=Partitioning(PartitionStyle.HIVE),
-        include_paths=True,
-        override_num_blocks=4,
-    )
-
-
-@_ORC_STRIPE_RESOURCES
-@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-def test_read_orc_small_files_remain_parallel(
-    ray_start_regular_shared, tmp_path, datasource_v2, enable_orc_stripe_reads
-):
-    paths = [tmp_path / f"{i}.orc" for i in range(16)]
-    for i, path in enumerate(paths):
-        _write_orc(str(path), pa.table({"id": [i]}))
-    dataset = ray.data.read_orc([str(path) for path in paths], override_num_blocks=4)
-    materialized = dataset.materialize()
-    assert sorted(row["id"] for row in materialized.take_all()) == list(range(16))
-    assert _orc_read_task_count(materialized) >= 2
-
-
-@_ORC_STRIPE_RESOURCES
-@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
-def test_orc_stripe_public_contract(
-    ray_start_regular_shared,
-    stripe_dataset,
-    large_stripe_files,
-    datasource_v2,
-    restore_data_context,
-):
-    single = (
-        ray.data.read_orc(str(large_stripe_files / "multi.orc"))
-        .select_columns(["id"])
-        .materialize()
-    )
+    source = ray.data.read_orc(str(large_stripe_files / "multi.orc"))
+    narrow = source.select_columns(["id"])
+    # Set ordering on the dataset after construction, as zip() does.
+    narrow.context.execution_options.preserve_order = True
+    single = narrow.materialize()
     assert _orc_read_task_count(single) >= 2
-    assert sorted(row["id"] for row in single.take_all()) == list(range(16))
+    assert [row["id"] for row in single.take_all()] == list(range(16))
     wide_filter = (
-        ray.data.read_orc(str(large_stripe_files / "multi.orc"))
-        .filter(expr=col("payload").is_not_null())
+        source.filter(expr=col("payload").is_not_null())
         .select_columns(["id"])
         .materialize()
     )
     assert _orc_read_task_count(wide_filter) == 1
     assert sorted(row["id"] for row in wide_filter.take_all()) == list(range(16))
+    stripe_dataset = ray.data.read_orc(
+        str(large_stripe_files),
+        partitioning=Partitioning(PartitionStyle.HIVE),
+        include_paths=True,
+        override_num_blocks=4,
+    )
     assert stripe_dataset.count() == 17
     batches = list(
         stripe_dataset.select_columns(["id", "label", "year", "path"]).iter_batches(
             batch_format="pyarrow"
         )
     )
-    assert all(batch.schema.field("id").type == pa.int64() for batch in batches)
-    rows = [row for batch in batches for row in batch.to_pylist()]
-    assert sorted(rows, key=lambda row: row["id"]) == [
+    table = pa.concat_tables(batches)
+    assert table.schema.field("id").type == pa.int64()
+    assert table.sort_by("id").to_pylist() == [
         {
             "id": i,
             "label": str(i) if i < 16 else None,
@@ -1719,7 +1741,7 @@ def test_orc_stripe_public_contract(
     missing = stripe_dataset.filter(expr=predicate).select_columns(["id"])
     assert sorted(row["id"] for row in missing.take_all()) == list(range(16))
 
-    restore_data_context.execution_options.preserve_order = True
+    stripe_context.execution_options.preserve_order = True
     paths = [large_stripe_files / "single.orc", large_stripe_files / "multi.orc"]
     reverse = ray.data.read_orc([str(path) for path in paths]).select_columns(["id"])
     assert reverse.limit(3).take_all() == [{"id": 16}, {"id": 0}, {"id": 1}]
@@ -1732,19 +1754,11 @@ def test_orc_stripe_public_contract(
     [pytest.param((), (), id="AA"), pytest.param(("single.orc",), (16,), id="ABA")],
 )
 def test_orc_repeated_multi_stripe_paths(
-    ray_start_regular_shared,
-    large_stripe_files,
-    datasource_v2,
-    restore_data_context,
-    enable_orc_stripe_reads,
-    middle_files,
-    middle_ids,
+    large_stripe_files, stripe_context, middle_files, middle_ids
 ):
-    restore_data_context.execution_options.preserve_order = True
+    stripe_context.execution_options.preserve_order = True
     first = str(large_stripe_files / "multi.orc")
-    paths = (
-        [first] + [str(large_stripe_files / path) for path in middle_files] + [first]
-    )
+    paths = [first, *(str(large_stripe_files / path) for path in middle_files), first]
     expected = list(range(16)) + list(middle_ids) + list(range(16))
     dataset = ray.data.read_orc(paths).select_columns(["id"])
     assert [row["id"] for row in dataset.take_all()] == expected
@@ -1753,7 +1767,7 @@ def test_orc_repeated_multi_stripe_paths(
     assert [row["id"] for row in rows] == [value for value in expected if value >= 12][
         :6
     ]
-    restore_data_context.set_config("enable_orc_stripe_reads", False)
+    stripe_context.set_config("enable_orc_stripe_reads", False)
     whole = ray.data.read_orc(paths).select_columns(["id"])
     assert [row["id"] for row in whole.take_all()] == expected
 
@@ -1761,31 +1775,18 @@ def test_orc_repeated_multi_stripe_paths(
 @_ORC_STRIPE_RESOURCES
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 def test_orc_stripe_remote_filesystem(
-    ray_start_regular_shared,
-    large_stripe_files,
-    s3_fs,
-    s3_path,
-    datasource_v2,
-    enable_orc_stripe_reads,
+    large_stripe_files, s3_fs, s3_path, stripe_context
 ):
-    import shutil
+    from pyarrow.fs import copy_files
 
-    prefix = s3_path.removeprefix("s3://")
-    path = large_stripe_files / "multi.orc"
-    with (
-        path.open("rb") as source,
-        s3_fs.open_output_stream(f"{prefix}/{path.name}") as out,
-    ):
-        shutil.copyfileobj(source, out, length=1024 * 1024)
+    path = f"{s3_path.rstrip('/')}/multi.orc"
+    copy_files(
+        str(large_stripe_files / "multi.orc"),
+        path.removeprefix("s3://"),
+        destination_filesystem=s3_fs,
+    )
     striped = (
-        ray.data.read_orc(
-            f"{s3_path.rstrip('/')}/multi.orc",
-            filesystem=s3_fs,
-            num_cpus=1,
-            concurrency=4,
-        )
-        .select_columns(["id"])
-        .materialize()
+        ray.data.read_orc(path, filesystem=s3_fs).select_columns(["id"]).materialize()
     )
     assert sorted(row["id"] for row in striped.take_all()) == list(range(16))
     assert _orc_read_task_count(striped) >= 2

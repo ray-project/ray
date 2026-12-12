@@ -7,7 +7,6 @@ from unittest.mock import Mock
 import pyarrow as pa
 import pytest
 from pyarrow import orc
-from pyarrow.fs import LocalFileSystem
 
 import ray.data.read_api as read_api
 from ray.data._internal.datasource_v2.common.non_sampling_file_indexer import (
@@ -21,11 +20,7 @@ from ray.data._internal.datasource_v2.formats.orc.orc_datasource_v2 import (
     _read_orc_schema,
 )
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
-from ray.data._internal.datasource_v2.interfaces.file_manifest import (
-    ChunkMetadata,
-    FileChunk,
-    FileManifest,
-)
+from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManifest
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import PartitionHints
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
@@ -139,29 +134,6 @@ def test_resolve_partitioning_and_reuse_generic_file_components(tmp_path, root_f
     partitioner.finalize()
     assert partitioner.has_partition()
     assert partitioner.next_partition().paths.tolist() == sample.paths.tolist()
-
-
-def test_stripe_partitioner_uses_hints_and_encoded_sizes(restore_data_context):
-    restore_data_context.set_config("enable_orc_stripe_reads", True)
-    restore_data_context.execution_options.preserve_order = True
-    datasource = OrcDatasourceV2(["/virtual.orc"], filesystem=LocalFileSystem())
-    hints = PartitionHints(0, 100, 4)
-    partitioner = datasource.get_file_partitioner(hints=hints)
-    assert isinstance(partitioner, RoundRobinPartitioner)
-    assert partitioner.num_buckets == 1
-    chunks: list[ChunkMetadata | None] = []
-    chunks.extend(FileChunk((i,), 1, 40).to_metadata() for i in range(2))
-    manifest = FileManifest.construct_manifest(
-        paths=["a"] * 2, sizes=[200] * 2, chunk_metadatas=chunks
-    )
-    partitioner.add_input(manifest)
-    partitioner.finalize()
-    result = partitioner.next_partition()
-    assert [tuple(c["unit_ids"]) for c in result.file_chunk_metadatas] == [(0,), (1,)]
-    restore_data_context.execution_options.preserve_order = False
-    partitioner = datasource.get_file_partitioner(hints=hints)
-    assert isinstance(partitioner, RoundRobinPartitioner)
-    assert partitioner.num_buckets == 4 and not partitioner.requires_global_input
 
 
 def test_list_and_read_orc_files_with_partition_columns(tmp_path):

@@ -1,13 +1,18 @@
 from dataclasses import asdict, dataclass
 from functools import cached_property
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from ray.data._internal.table_block import TableBlockAccessor
-from ray.data.block import Block, BlockAccessor, BlockColumnAccessor
+from ray.data.block import (
+    CONSUMER_MEMORY_BYTES_METADATA_KEY,
+    Block,
+    BlockAccessor,
+    BlockColumnAccessor,
+)
 
 # The per-row chunk metadata a ``FileManifest`` carries: ``None`` for a whole
 # file, else the dict form of a ``FileChunk`` (see ``FileChunk.to_metadata``).
@@ -28,8 +33,8 @@ class FileChunk:
     pairwise-disjoint unit ids — a single run for a file listed once, one run
     per copy when the user lists the same path repeatedly. The
     packer only sums ``size_bytes`` against its budget; the indexer decides
-    what the number measures (Parquet records the projection-scoped
-    uncompressed size from the footer).
+    what the number measures (Parquet records the run's decoded Arrow size,
+    estimated from the footer).
     """
 
     unit_ids: Tuple[int, ...]
@@ -42,6 +47,12 @@ class FileChunk:
     # one unit, so a partitioner can split the run at exact boundaries.
     unit_sizes: Tuple[int, ...] = ()
     unit_rows: Tuple[int, ...] = ()
+    # The most memory decoding the run holds at once, or ``None`` when the indexer
+    # makes no estimate. Parquet records PyArrow's peak, estimated from the footer.
+    peak_decoded_memory_bytes: Optional[int] = None
+    # Rows the reader returns for this run instead of reading it, known from
+    # metadata. Only a filtered count sets it; ``None`` means the run is read.
+    matched_rows: Optional[int] = None
 
     def __post_init__(self):
         for name in ("unit_sizes", "unit_rows"):
@@ -50,6 +61,11 @@ class FileChunk:
                 f"{name} has {len(breakdown)} entries for {len(self.unit_ids)} "
                 "unit_ids; a breakdown is empty or has one entry per unit"
             )
+
+    @property
+    def needs_read(self) -> bool:
+        """Whether the reader must read this run (``matched_rows`` is unset)."""
+        return self.matched_rows is None
 
     def to_metadata(self) -> ChunkMetadata:
         return asdict(self)
@@ -64,7 +80,39 @@ class FileChunk:
             fully_matched=bool(metadata["fully_matched"]),
             unit_sizes=tuple(metadata["unit_sizes"]),
             unit_rows=tuple(metadata["unit_rows"]),
+            # A null among the rows makes Arrow return the others as floats.
+            peak_decoded_memory_bytes=(
+                None
+                if metadata["peak_decoded_memory_bytes"] is None
+                else int(metadata["peak_decoded_memory_bytes"])
+            ),
+            matched_rows=(
+                None
+                if metadata["matched_rows"] is None
+                else int(metadata["matched_rows"])
+            ),
         )
+
+
+def sum_peak_decoded_memory_bytes(chunks: Iterable[FileChunk]) -> Optional[int]:
+    """The chunks' ``peak_decoded_memory_bytes`` summed; ``None`` unless every one has
+    an estimate."""
+    total = 0
+    for chunk in chunks:
+        if chunk.peak_decoded_memory_bytes is None:
+            return None
+        total += chunk.peak_decoded_memory_bytes
+    return total
+
+
+def sum_matched_rows(chunks: Iterable[FileChunk]) -> Optional[int]:
+    """The chunks' ``matched_rows`` summed; ``None`` unless every one has it."""
+    total = 0
+    for chunk in chunks:
+        if chunk.matched_rows is None:
+            return None
+        total += chunk.matched_rows
+    return total
 
 
 # File manifest column names
@@ -208,6 +256,11 @@ class FileManifest:
                 for manifest in manifests
             ]
         )
+        # ``concat_tables`` keeps the first manifest's memory estimate, which
+        # doesn't describe the merged rows.
+        metadata = dict(merged.schema.metadata or {})
+        if metadata.pop(CONSUMER_MEMORY_BYTES_METADATA_KEY, None) is not None:
+            merged = merged.replace_schema_metadata(metadata)
         return cls(merged)
 
     def shuffle(self, seed: Optional[int]) -> "FileManifest":
@@ -247,6 +300,7 @@ class FileManifest:
         sizes: Sequence[Optional[int]],
         chunk_metadatas: List[Optional[ChunkMetadata]],
         extra_columns: Optional[pa.Table] = None,
+        consumer_memory_bytes: Optional[int] = None,
     ) -> "FileManifest":
         """Build a manifest from the required columns, plus any source columns.
 
@@ -259,6 +313,8 @@ class FileManifest:
             extra_columns: The source's own columns (see
                 :attr:`extra_columns`), one row each, in the same row order.
                 Appended as-is, so their Arrow types survive the round trip.
+            consumer_memory_bytes: The reading task's estimated memory, stored
+                in the block's schema metadata.
 
         Returns:
             A manifest whose rows are ``paths`` in the order given.
@@ -285,4 +341,12 @@ class FileManifest:
             ), f"{extra_columns.num_rows} extra-column rows for {len(paths)} paths"
             for field in extra_columns.schema:
                 block = block.append_column(field, extra_columns[field.name])
+        if consumer_memory_bytes is not None:
+            value = str(consumer_memory_bytes).encode()
+            block = block.replace_schema_metadata(
+                {
+                    **(block.schema.metadata or {}),
+                    CONSUMER_MEMORY_BYTES_METADATA_KEY: value,
+                }
+            )
         return cls(block)

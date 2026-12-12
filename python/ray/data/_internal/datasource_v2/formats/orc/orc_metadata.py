@@ -1,13 +1,13 @@
 """ORC layouts from the footer already parsed by an Arrow file reader."""
 
-import logging
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, cast
 
 import pyarrow as pa
-from pyarrow import _orc, orc
+from pyarrow import orc
 from pyarrow.fs import FileSystem, LocalFileSystem
 
+from ray._common.retry import call_with_retry
 from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator import (
     DecodeError,
     Message,
@@ -17,10 +17,7 @@ from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator impor
     _FooterFields,
     _optional_int,
 )
-from ray.data._internal.util import call_with_retry
 from ray.data.context import DataContext
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -42,23 +39,22 @@ class OrcFileMetadata:
     estimated_max_stripe_bytes: Optional[int] = None
 
 
-def supports_stripe_reads() -> bool:
-    """Require the existing stripe decoder and serialized-footer APIs."""
-    return callable(getattr(orc.ORCFile, "read_stripe", None)) and callable(
-        getattr(getattr(_orc, "ORCReader", None), "serialized_file_tail", None)
-    )
-
-
-def require_stripe_reads(path: str) -> None:
-    """An existing assignment must not fall back to a whole-file read."""
-    if not supports_stripe_reads():
-        raise RuntimeError(
-            f"ORC stripe assignment for {path} requires Arrow stripe/footer APIs"
-        )
-
-
 def orc_read_unit_id(path: str, stripe_index: int) -> str:
     return f"{path}#stripe{stripe_index}"
+
+
+def physical_columns(schema: pa.Schema, columns: Optional[Sequence[str]]):
+    """Size and decode the same ORC columns, preferring a literal dotted name."""
+    names = schema.names
+    if columns is None:
+        return names
+    requested = set(columns)
+    nested = requested.difference(names)
+    return [
+        name
+        for name in names
+        if name in requested or any(column.startswith(name + ".") for column in nested)
+    ]
 
 
 def _required_int(message: Message, name: str) -> int:
@@ -73,23 +69,17 @@ def read_orc_layout(
     path: str,
     size: int,
     *,
-    allow_unsupported: bool = False,
+    for_listing: bool = False,
     columns: Optional[Sequence[str]] = None,
 ) -> OrcFileMetadata:
     """Inspect the open decoder's footer without opening or reading its input."""
-    get_tail = getattr(getattr(reader, "reader", None), "serialized_file_tail", None)
-    if not callable(get_tail):
-        raise RuntimeError(f"ORC serialized footer is unavailable on worker for {path}")
     try:
-        try:
-            data = get_tail()
-        except NotImplementedError as error:
-            if not allow_unsupported:
-                raise RuntimeError(
-                    f"ORC stripe layout is unavailable for {path}"
-                ) from error
-            logger.debug("ORC layout is unsupported for %s; using a whole file", path)
+        data = reader.reader.serialized_file_tail()
+    except (AttributeError, NotImplementedError) as error:
+        if for_listing:
             return OrcFileMetadata(path, size, reader.nrows, None)
+        raise RuntimeError(f"ORC stripe layout is unavailable for {path}") from error
+    try:
         if not isinstance(data, bytes):
             raise ValueError("Serialized ORC footer must be bytes")
         tail = _file_tail_message_type().FromString(data)
@@ -119,24 +109,12 @@ def read_orc_layout(
         ):
             raise ValueError("Stripe rows/count disagree with the ORC file")
         estimate = None
-        schema = getattr(reader, "schema", None) if allow_unsupported else None
-        if row and schema is not None and reader.writer_version != "ORIGINAL":
-            physical_columns = (
-                schema.names
-                if columns is None
-                else [
-                    name
-                    for name in schema.names
-                    if any(
-                        column == name or column.startswith(name + ".")
-                        for column in columns
-                    )
-                ]
-            )
+        if for_listing and row and reader.writer_version != "ORIGINAL":
+            schema = reader.schema
             file_bytes = _estimate_projected_size(
                 footer,
                 schema,
-                physical_columns,
+                physical_columns(schema, columns),
                 collection_counts_valid=reader.row_index_stride > 0,
             )
             if file_bytes is not None:
@@ -147,13 +125,21 @@ def read_orc_layout(
         raise pa.ArrowInvalid(f"Invalid ORC layout for {path}: {error}") from error
 
 
-def read_orc_file(path, filesystem, inspect):
-    """Open one owned Arrow reader, with the usual path context and IO retry."""
+def read_orc_metadata(
+    path: str, filesystem: Optional[FileSystem], columns: Optional[Sequence[str]] = None
+) -> OrcFileMetadata:
+    """Read layout and estimate projected stripe sizes without decoding rows."""
 
     def read():
         try:
             with (filesystem or LocalFileSystem()).open_input_file(path) as source:
-                return inspect(orc.ORCFile(source), source.size())
+                return read_orc_layout(
+                    orc.ORCFile(source),
+                    path,
+                    source.size(),
+                    for_listing=True,
+                    columns=columns,
+                )
         except (pa.ArrowInvalid, OSError) as error:
             raise type(error)(f"Failed to read ORC file {path}: {error}") from error
 
@@ -161,17 +147,5 @@ def read_orc_file(path, filesystem, inspect):
         read,
         description=f"read ORC file {path}",
         match=DataContext.get_current().retried_io_errors,
-    )
-
-
-def read_orc_metadata(
-    path: str, filesystem: Optional[FileSystem], columns: Optional[Sequence[str]] = None
-) -> OrcFileMetadata:
-    """Read layout only; decoding and schema inference remain separate."""
-    return read_orc_file(
-        path,
-        filesystem,
-        lambda reader, size: read_orc_layout(
-            reader, path, size, allow_unsupported=True, columns=columns
-        ),
+        max_attempts=DataContext.get_current().io_retry_max_attempts,
     )
