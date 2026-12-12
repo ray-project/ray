@@ -378,6 +378,16 @@ class TestRoutingPayload:
         pr = PendingRequest(args=[completion], kwargs={}, metadata=MagicMock())
         assert router._extract_text_from_request(pr) == "hello world"
 
+        # Anthropic Messages keep the system prompt outside `messages`.
+        for system in (b'"Be brief. "', b'[{"type":"text","text":"Be brief. "}]'):
+            anthropic = _parse_routing_payload(
+                b'{"system":'
+                + system
+                + b',"messages":[{"role":"user","content":"hello world"}]}'
+            )
+            pr = PendingRequest(args=[anthropic], kwargs={}, metadata=MagicMock())
+            assert router._extract_text_from_request(pr) == "Be brief. hello world"
+
 
 class TestOpenAiIngress:
     @pytest.mark.parametrize("stream_batching_interval_ms", [None, 0, 10000])

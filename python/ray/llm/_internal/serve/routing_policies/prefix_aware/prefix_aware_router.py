@@ -148,12 +148,14 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
             pending_request: The request to extract text from
 
         Returns:
-            A string containing the prompt text or concatenated message contents
+            A string containing the prompt text, or the system prompt and
+            message contents concatenated
 
         Raises:
             ValueError: If no prompt or messages attribute is found in the request
         """
         prompt = None
+        system = None
         for arg in pending_request.args:
             valid_input_types = ["messages", "prompt"]
             for valid_input_type in valid_input_types:
@@ -161,6 +163,9 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
                     prompt = (
                         arg.prompt if valid_input_type == "prompt" else arg.messages
                     )
+                    # Anthropic Messages requests put the system prompt outside
+                    # `messages`, and the engine renders it first.
+                    system = getattr(arg, "system", None)
                     break
             if prompt is not None:
                 break
@@ -169,7 +174,7 @@ class PrefixCacheAffinityRouter(LocalityMixin, MultiplexMixin, RequestRouter):
                 "No request with message or prompt attribute found in pending_request.args"
             )
 
-        return self._normalize_prompt_to_string(prompt)
+        return self._coerce_to_text(system) + self._normalize_prompt_to_string(prompt)
 
     def _coerce_to_text(self, value: Any) -> str:
         if value is None:
