@@ -858,6 +858,19 @@ class DeploymentAutoscalingState:
             if len(non_empty_series) > 1:
                 aligned_start = max(ts[0].timestamp for ts in non_empty_series)
                 if aligned_start <= merged_timeseries[-1].timestamp:
+                    agg = self._config.aggregation_function
+                    if getattr(agg, "value", agg) in ("max", "min"):
+                        # MAX/MIN count the value in effect at the window
+                        # open, so read the open on the same 10ms-rounded
+                        # basis as the merged events (mirrors
+                        # `merge_and_aggregate_arrays`). On the raw basis the
+                        # carried value can be a partial total from before a
+                        # late series' first rounded-forward event.
+                        aligned_start = float(
+                            autoscaling_metrics_merge._round_10ms(
+                                np.array([aligned_start])
+                            )[0]
+                        )
                     window_start = max(aligned_start, merged_timeseries[0].timestamp)
 
             # Calculate the aggregated metric value

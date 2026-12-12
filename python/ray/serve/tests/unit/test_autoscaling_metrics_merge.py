@@ -60,17 +60,25 @@ def test_array_merge_matches_object_kernels():
         assert ref_merge == [(round(float(t), 2), float(v)) for t, v in zip(mts, mtot)]
         now = 100.0
         lw = max(now - merged[-1].timestamp, 1e-3) if merged else 1e-3
-        ws = None
+        aligned = None
         ne = [s for s in tl if s]
         if merged and len(ne) > 1:
             a = max(s[0].timestamp for s in ne)
             if a <= merged[-1].timestamp:
-                ws = max(a, merged[0].timestamp)
+                aligned = a
         for fn in (
             AggregationFunction.MEAN,
             AggregationFunction.MAX,
             AggregationFunction.MIN,
         ):
+            # Mirror production: MAX/MIN read the window open on the 10ms
+            # basis of the merged events; MEAN keeps it raw.
+            ws = None
+            if aligned is not None:
+                a = aligned
+                if fn in (AggregationFunction.MAX, AggregationFunction.MIN):
+                    a = float(merge._round_10ms(np.array([a]))[0])
+                ws = max(a, merged[0].timestamp)
             ref_v = (
                 aggregate_timeseries(merged, fn, last_window_s=lw, window_start=ws)
                 or 0.0
@@ -159,6 +167,85 @@ def test_array_path_equals_production_object_path_unrounded_timestamps():
             mts, _ = merge.merge_instantaneous_total_arrays(ts, val, offs)
             merged = merge_instantaneous_total(tl)
             assert [float(p.timestamp) for p in merged] == [float(x) for x in mts]
+
+
+def test_aggregate_arrays_max_min_count_value_in_effect_at_window_open():
+    """MAX/MIN must count the total already in effect when the window opens
+    (between events), like MEAN does -- not only events inside the window.
+    Dropping the carried value under-reports MAX when the total only falls
+    inside the window, and over-reports MIN when it only rises."""
+    mts = np.array([0.1, 0.5, 0.9])
+    # In effect at 0.3 (window open) is 6; the total then falls to 1.
+    assert (
+        merge.aggregate_arrays(mts, np.array([6.0, 1.0, 1.0]), "max", 0.3, 1.0) == 6.0
+    )
+    # In effect at 0.3 is 6; the total then rises to 16.
+    assert (
+        merge.aggregate_arrays(mts, np.array([6.0, 16.0, 16.0]), "min", 0.3, 1.0) == 6.0
+    )
+
+
+def test_merge_and_aggregate_max_min_idle_replica_opens_window():
+    """A newly started idle replica (first value 0) adds no change event, so
+    the window opens between merged events. The total in effect at the open
+    (6 throughout [100.3, 100.6)) must count toward MAX/MIN."""
+    # Replica A holds 6, then drops to 1 at 100.6; idle replica B starts 100.3.
+    tl = [
+        [TimeStampedValue(100.0, 6.0), TimeStampedValue(100.6, 1.0)],
+        [TimeStampedValue(100.3, 0.0)],
+    ]
+    ts, val, offs = _to_arrays(tl)
+    assert merge.merge_and_aggregate_arrays(ts, val, offs, 101.0, "max") == 6.0
+
+    # MIN variant: A rises 6 -> 16 at 100.6; the in-effect 6 is the trough.
+    tl[0][1] = TimeStampedValue(100.6, 16.0)
+    ts, val, offs = _to_arrays(tl)
+    assert merge.merge_and_aggregate_arrays(ts, val, offs, 101.0, "min") == 6.0
+
+
+def test_merge_and_aggregate_max_min_rounding_guard():
+    """Carrying the value in effect must not carry a *partial* total: B's
+    first event at raw 1001.007 rounds forward to 1001.01, so a raw-basis
+    window open would carry A's pre-B 0 into MIN. The total is 6 throughout
+    the aligned window, so both MAX and MIN are 6."""
+    tl = [
+        [TimeStampedValue(1000.0, 1.0), TimeStampedValue(1000.5, 0.0)],
+        [TimeStampedValue(1001.007, 6.0)],
+    ]
+    ts, val, offs = _to_arrays(tl)
+    assert merge.merge_and_aggregate_arrays(ts, val, offs, 1002.0, "min") == 6.0
+    assert merge.merge_and_aggregate_arrays(ts, val, offs, 1002.0, "max") == 6.0
+
+
+def test_object_and_array_paths_agree_for_max_min_unrounded_timestamps():
+    """The production object path (with a MAX/MIN config) and the array path
+    must agree on unrounded timestamps, including the rounded window open."""
+    rng = random.Random(23)
+    for fn, fn_name in (
+        (AggregationFunction.MAX, "max"),
+        (AggregationFunction.MIN, "min"),
+    ):
+        for _ in range(100):
+            tl = []
+            for _ in range(rng.randint(2, 5)):
+                base = 88.0 + rng.random()
+                tss = sorted(
+                    {
+                        base + j * (0.031 + rng.random() * 0.4)
+                        for j in range(rng.randint(1, 8))
+                    }
+                )
+                tl.append([TimeStampedValue(t, float(rng.randint(0, 12))) for t in tss])
+            das = DeploymentAutoscalingState(DeploymentID(name="d", app_name="a"))
+            das._config = AutoscalingConfig(
+                min_replicas=1, max_replicas=10, aggregation_function=fn
+            )
+            ts, val, offs = _to_arrays(tl)
+            now = 100.0
+            with mock.patch("time.time", return_value=now):
+                expected = das._merge_and_aggregate_timeseries(list(tl))
+                actual = merge.merge_and_aggregate_arrays(ts, val, offs, now, fn_name)
+            assert abs(expected - actual) < 1e-9, (fn_name, expected, actual, tl)
 
 
 def test_aggregate_arrays_rejects_an_unknown_function():
