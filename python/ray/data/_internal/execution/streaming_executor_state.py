@@ -609,7 +609,9 @@ class OpState:
                         self.op.metrics.num_external_outqueue_bytes -= ref.size_bytes()
                         if self.op._resource_bank is not None:
                             for br in ref.block_refs:
-                                self.op._resource_bank.on_block_consumed(input_ref=br)
+                                self.op._resource_bank.on_block_consumed(
+                                    input_ref=br, external_consumer=True
+                                )
                     scheduler_wakeup.set()
                     return ref
                 if not starving:

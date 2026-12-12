@@ -1618,7 +1618,7 @@ class ExperimentalActorPoolMapOperator(ActorPoolMapOperator):
         an actor share it."""
         actor_object_store = self.resource_bank.live_object_store(actor_id=actor_id)
         max_output_bytes_per_actor = self.max_output_bytes_for_actor(actor_id=actor_id)
-        # Charged until Ray Core frees the object, not when Ray Data consumes it.
+        # Charged until Ray Core frees the object (see ``held_output_bytes``).
         held_bytes = self.resource_bank.held_output_bytes(actor_id=actor_id)
         max_bytes_to_read = max(
             0.0,

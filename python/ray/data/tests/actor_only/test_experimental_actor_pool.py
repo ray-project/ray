@@ -122,7 +122,10 @@ class _RecordingResourceBank(ResourceBankBase):
 
     @override
     def on_block_consumed(
-        self, input_ref: ObjectRef[Any], local_input: bool = False
+        self,
+        input_ref: ObjectRef[Any],
+        local_input: bool = False,
+        external_consumer: bool = False,
     ) -> None:
         pass
 

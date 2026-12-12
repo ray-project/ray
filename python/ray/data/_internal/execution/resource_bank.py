@@ -151,6 +151,9 @@ class UniqueBlockMetadata:
     # Whether this ``DATA_RELEASED`` block is in its node's count. It isn't while
     # a task on its node reads it, since that task's input already counts it.
     counted_on_node: bool = False
+    # Whether this ``DATA_RELEASED`` block is in its actor's held bytes. It isn't
+    # once the executor's consumer took it, which may keep it for good.
+    counted_on_actor: bool = False
 
 
 @dataclass(kw_only=True, slots=True, repr=False, eq=False)
@@ -1116,7 +1119,11 @@ class ResourceBankBase(ABC):
         raise NotImplementedError
 
     def on_block_consumed(
-        self, *, input_ref: ObjectRef[Block], local_input: bool = False
+        self,
+        *,
+        input_ref: ObjectRef[Block],
+        local_input: bool = False,
+        external_consumer: bool = False,
     ) -> None:
         raise NotImplementedError
 
@@ -1222,14 +1229,14 @@ class ResourceBank(ResourceBankBase):
         # threads (get_output_blocking) and Ray Core's object-freed callback
         # thread. Only the executor thread writes `stats` and `live_block_refs`;
         # the other two only append to these queues, which the executor drains.
-        self._consumed_refs: List[Tuple[str, bool]] = []
+        self._consumed_refs: List[Tuple[str, bool, bool]] = []
         self._freed_refs: List[Tuple[str, UniqueBlockMetadata]] = []
         self._consumed_refs_lock: threading.Lock = threading.Lock()
         # Set by ``finalize_dataset``. Core keeps reporting frees for outputs a
         # consumer still holds; those reports are dropped rather than queued.
         self._finalized = False
         self._add_object_out_of_scope_callback = add_object_out_of_scope_callback
-        # Bytes of each actor's ``DATA_RELEASED`` outputs. See
+        # Bytes of each actor's ``counted_on_actor`` outputs. See
         # ``held_output_bytes``.
         self._data_released_bytes_by_actor: Dict[ActorId, int] = {}
         # Bytes of each node's ``counted_on_node`` outputs. See
@@ -1326,7 +1333,11 @@ class ResourceBank(ResourceBankBase):
 
     @override
     def on_block_consumed(
-        self, *, input_ref: ObjectRef[Block], local_input: bool = False
+        self,
+        *,
+        input_ref: ObjectRef[Block],
+        local_input: bool = False,
+        external_consumer: bool = False,
     ):
         """Report that ``input_ref`` is no longer needed downstream.
 
@@ -1340,13 +1351,21 @@ class ResourceBank(ResourceBankBase):
         again when the task finishes. The second report releases nothing; it only
         moves a local input's bytes onto its node's count, which counted them as
         the task's input until then.
+
+        ``external_consumer`` marks a block the executor's consumer took. It
+        stops counting toward its actor's budget, since the consumer may keep it
+        for good (``materialize``), but its node counts it until it is freed.
         """
         if not actor_only_backend_enabled():
             raise NotImplementedError
 
         with self._consumed_refs_lock:
             self._consumed_refs.append(
-                (input_ref.hex(), local_input)  # pyrefly: ignore[missing-attribute]
+                (
+                    input_ref.hex(),  # pyrefly: ignore[missing-attribute]
+                    local_input,
+                    external_consumer,
+                )
             )
 
     @override
@@ -1368,16 +1387,20 @@ class ResourceBank(ResourceBankBase):
             self._consumed_refs = []
             self._freed_refs = []
 
-        for ref_key, local_input in refs:
-            self._apply_consumed_ref(ref_key=ref_key, local_input=local_input)
+        for ref_key, local_input, external_consumer in refs:
+            self._apply_consumed_ref(
+                ref_key=ref_key,
+                local_input=local_input,
+                external_consumer=external_consumer,
+            )
         for ref_key, unique_bm in freed:
             self._apply_freed_ref(ref_key=ref_key, unique_bm=unique_bm)
 
     @override
     def held_output_bytes(self, *, actor_id: ActorId) -> int:
-        """Pulled bytes plus ``DATA_RELEASED`` bytes: an output counts until
-        Ray Core frees it, not until Ray Data consumes it. Not read by any
-        budget yet."""
+        """Pulled bytes plus ``counted_on_actor`` bytes: an output counts until
+        Ray Core frees it, not until Ray Data consumes it, unless the
+        executor's consumer took it."""
         if not actor_only_backend_enabled():
             raise NotImplementedError
         pulled = self.live_object_store(actor_id=actor_id).num_pulled_output_bytes
@@ -1468,16 +1491,25 @@ class ResourceBank(ResourceBankBase):
             delta=1 if withheld else -1,
         )
 
-    def _apply_consumed_ref(self, *, ref_key: str, local_input: bool = False) -> None:
+    def _apply_consumed_ref(
+        self,
+        *,
+        ref_key: str,
+        local_input: bool = False,
+        external_consumer: bool = False,
+    ) -> None:
         """Release one tracked ref's budget. Unknown or already-released refs
         do nothing, except that a later report for a local input puts its bytes
-        on its node's count."""
+        on its node's count, and one from the external consumer takes them off
+        its actor's."""
         unique_bm = self.live_block_refs.get(ref_key)
         if unique_bm is None:
             return
         if unique_bm.state is BlockState.DATA_RELEASED:
             if not local_input:
                 self._set_counted_on_node(unique_bm=unique_bm, counted=True)
+            if external_consumer:
+                self._set_counted_on_actor(unique_bm=unique_bm, counted=False)
             return
         self._set_withheld(ref_key=ref_key, withheld=False)
         self.stats.on_block_consumed(
@@ -1487,7 +1519,8 @@ class ResourceBank(ResourceBankBase):
         )
         if unique_bm.state is BlockState.HELD:
             unique_bm.state = BlockState.DATA_RELEASED
-            self._add_data_released_bytes(unique_bm=unique_bm, sign=1)
+            if not external_consumer:
+                self._set_counted_on_actor(unique_bm=unique_bm, counted=True)
             if not local_input:
                 self._set_counted_on_node(unique_bm=unique_bm, counted=True)
         else:
@@ -1499,7 +1532,7 @@ class ResourceBank(ResourceBankBase):
         if self.live_block_refs.get(ref_key) is not unique_bm:
             return
         if unique_bm.state is BlockState.DATA_RELEASED:
-            self._add_data_released_bytes(unique_bm=unique_bm, sign=-1)
+            self._set_counted_on_actor(unique_bm=unique_bm, counted=False)
             self._set_counted_on_node(unique_bm=unique_bm, counted=False)
             del self.live_block_refs[ref_key]
         else:
@@ -1537,12 +1570,15 @@ class ResourceBank(ResourceBankBase):
             if not self._finalized:
                 self._freed_refs.append((id_bytes.hex(), unique_bm))
 
-    def _add_data_released_bytes(
-        self, *, unique_bm: UniqueBlockMetadata, sign: int
+    def _set_counted_on_actor(
+        self, *, unique_bm: UniqueBlockMetadata, counted: bool
     ) -> None:
+        if unique_bm.counted_on_actor == counted:
+            return
         actor_id = unique_bm.actor_id
         assert actor_id is not None, "only an actor's outputs are watched"
-        delta = sign * (unique_bm.bm.size_bytes or 0)
+        unique_bm.counted_on_actor = counted
+        delta = (unique_bm.bm.size_bytes or 0) * (1 if counted else -1)
         _add_count(self._data_released_bytes_by_actor, actor_id, delta)
 
     def _set_counted_on_node(
