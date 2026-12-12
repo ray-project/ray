@@ -179,6 +179,8 @@ python -m compileall -q -j 0 "${VLLM_SITE_PACKAGES}"
 # Export installed packages
 $HOME/anaconda3/bin/pip freeze > /home/ray/pip-freeze.txt
 
+# Remove the unused Nsight Compute profiler after building the CUDA kernels.
+sudo apt-get purge -y cuda-nsight-compute-13-0 nsight-compute-2025.3.0
 sudo rm -rf /var/lib/apt/lists/*
 sudo apt-get clean
 
