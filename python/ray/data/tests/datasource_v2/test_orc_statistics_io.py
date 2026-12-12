@@ -6,11 +6,14 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
+import fsspec
 import pyarrow as pa
 import pyarrow.dataset as pds
 import pyarrow.orc as orc
 import pytest
+from pyarrow.fs import FSSpecHandler, PyFileSystem
 
 from ray.data._internal.datasource_v2.formats.orc import (
     orc_file_reader as reader_module,
@@ -126,28 +129,35 @@ def _assert_statistics_exclude_file(path, schema, predicate):
 @pytest.mark.parametrize(
     "mode,predicate,expected",
     [
-        pytest.param("off", col("x") > 10, [], id="disabled"),
+        pytest.param("off", col("x") > 2, [{"x": 3}], id="disabled"),
         pytest.param("file", None, [{"x": 1}, {"x": 2}, {"x": 3}], id="no-filter"),
         pytest.param(
             "file", (col("x") + 1) > 2, [{"x": 2}, {"x": 3}], id="unsupported"
         ),
+        pytest.param("file", col("x") > 2.5, [{"x": 3}], id="float-literal"),
+        pytest.param("file", col("x") > 10, [], id="excluded"),
     ],
 )
-def test_no_pruning_has_no_extra_statistics(
-    tmp_path, monkeypatch, mode, predicate, expected
-):
+def test_orc_scan_or_statistics_opens_file_once(tmp_path, mode, predicate, expected):
     path = tmp_path / "data.orc"
     table = pa.table({"x": [1, 2, 3]})
     _write(path, table)
 
-    def fail(*args):
-        pytest.fail("Unexpected statistics work")
+    opened = []
 
-    monkeypatch.setattr(reader_module, "read_metadata", fail)
+    class TrackingHandler(FSSpecHandler):
+        def open_input_file(self, path):
+            opened.append(path)
+            return super().open_input_file(path)
+
     scanner = OrcScanner(
-        schema=table.schema, predicate=predicate, statistics_pruning=mode
+        schema=table.schema,
+        predicate=predicate,
+        statistics_pruning=mode,
+        filesystem=PyFileSystem(TrackingHandler(fsspec.filesystem("file"))),
     )
     assert _rows(scanner, path) == expected
+    assert opened == [str(path)]
 
 
 def test_unavailable_metadata_falls_back_but_io_errors_propagate(tmp_path, monkeypatch):
@@ -274,7 +284,26 @@ def test_serialized_footer_statistics_and_file_pruning(tmp_path, monkeypatch, co
     )
 
 
-def test_qualified_java_and_unqualified_cpp_string_statistics(tmp_path):
+@pytest.fixture
+def override_serialized_tail(monkeypatch):
+    original = orc.ORCFile
+
+    def override(get_tail):
+        def open_file(source):
+            file = original(source)
+            native = file.reader
+            file.reader = Mock(wraps=native)
+            file.reader.serialized_file_tail.side_effect = partial(get_tail, native)
+            return file
+
+        monkeypatch.setattr(metadata_module.orc, "ORCFile", open_file)
+
+    return override
+
+
+def test_qualified_java_and_unqualified_cpp_string_statistics(
+    tmp_path, override_serialized_tail
+):
     path = (
         Path(__file__).parent.parent
         / "unit"
@@ -303,6 +332,16 @@ def test_qualified_java_and_unqualified_cpp_string_statistics(tmp_path):
     assert stats["s"].minimum is None
     assert stats["s"].values == 2
 
+    def snapshot(native):
+        tail = _file_tail(native)
+        tail.footer.software_version = "2.2.1-SNAPSHOT"
+        return tail.SerializeToString()
+
+    override_serialized_tail(snapshot)
+    with pa.OSFile(str(path), "rb") as source:
+        stats = read_metadata(source).statistics
+    assert stats["s"].minimum is None
+
 
 def _missing_tail(native):
     raise NotImplementedError
@@ -327,11 +366,15 @@ def _invalid_boolean(footer):
     pass
 
 
-def _altered_tail(native, mutate):
-    tail = cast(
+def _file_tail(native):
+    return cast(
         Any,
         _file_tail_message_type().FromString(native.serialized_file_tail()),
     )
+
+
+def _altered_tail(native, mutate):
+    tail = _file_tail(native)
     # The physical file contains a True row, but these statistics say otherwise.
     tail.footer.statistics[1].number_of_values = 0
     mutate(tail.footer)
@@ -349,28 +392,12 @@ def _altered_tail(native, mutate):
     ],
 )
 def test_serialized_footer_unavailable_or_contradictory_retains_rows(
-    tmp_path, monkeypatch, serialized_tail
+    tmp_path, override_serialized_tail, serialized_tail
 ):
     path = tmp_path / "values.orc"
     table = pa.table({"flag": [True, None], "x": [1, 2]})
     _write(path, table)
-    original = orc.ORCFile
-
-    class TailReader:
-        def __init__(self, native):
-            self.native = native
-
-        def serialized_file_tail(self):
-            return serialized_tail(self.native)
-
-    class WrappedFile:
-        def __init__(self, source):
-            self.native = original(source)
-            self.reader = TailReader(self.native.reader)
-            self.nrows = self.native.nrows
-            self.nstripes = self.native.nstripes
-
-    monkeypatch.setattr(metadata_module.orc, "ORCFile", WrappedFile)
+    override_serialized_tail(serialized_tail)
     predicate = col("flag") == lit(True)
     scanner = OrcScanner(
         schema=table.schema, predicate=predicate, statistics_pruning="file"

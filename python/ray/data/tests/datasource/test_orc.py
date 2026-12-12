@@ -16,8 +16,10 @@ from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource.orc_datasink import ORCDatasink
 from ray.data._internal.datasource.orc_datasource import ORCDatasource
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data._internal.util import rows_same
 from ray.data.block import BlockAccessor
+from ray.data.context import DataContext
 from ray.data.expressions import col
 
 
@@ -166,6 +168,24 @@ def test_orc_file_statistics_pruning_public_worker(
 
 @pytest.mark.parametrize("datasource_v2", [True], indirect=True)
 @pytest.mark.parametrize(
+    "mode", [pytest.param("off", id="off"), pytest.param("file", id="file")]
+)
+def test_orc_pruning_preserves_division_error(
+    ray_start_regular_shared,
+    restore_data_context,
+    datasource_v2,
+    orc_pruning_files,
+    mode,
+):
+    restore_data_context.orc_statistics_pruning = mode
+    path = orc_pruning_files("division.orc", [-6, 5], m=[2, 0])
+    predicate = (col("x") > 10) & (col("x") // col("m") == -3)
+    with pytest.raises(pa.ArrowInvalid, match="divide by zero"):
+        ray.data.read_orc(str(path)).filter(expr=predicate).take_all()
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
     "style,parts",
     [
         pytest.param("hive", ("year={}", "unused=not-an-int"), id="hive"),
@@ -223,6 +243,36 @@ def test_orc_file_statistics_pruning_with_partitions(
 def _write_orc(path, table):
     with pa.OSFile(path, "wb") as sink:
         orc.write_table(table, sink)
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_zip_preserves_orc_file_order(
+    ray_start_regular_shared: object,
+    tmp_path: Path,
+    restore_data_context: DataContext,
+    datasource_v2: bool,
+) -> None:
+    restore_data_context.execution_options.preserve_order = False
+    restore_data_context.read_op_min_num_blocks = 4
+    restore_data_context.target_min_block_size = 1
+    ids = []
+    for index in range(16):
+        # The first file is larger so the files don't weigh the same.
+        num_rows = 100 if index == 0 else 1
+        path = tmp_path / f"{index:02d}" / "data.orc"
+        path.parent.mkdir(exist_ok=True)
+        _write_orc(str(path), pa.table({"id": [index] * num_rows}))
+        ids += [index] * num_rows
+
+    # ``zip()`` turns on ordering at execution time. Listing a nested directory
+    # depends on it during planning, so this also covers when it's enabled.
+    ds = ray.data.read_orc(str(tmp_path)).zip(
+        ray.data.range(len(ids)).rename_columns({"id": "expected_id"})
+    )
+
+    assert ds.take_all() == [
+        {"id": id_, "expected_id": index} for index, id_ in enumerate(ids)
+    ]
 
 
 @pytest.mark.parametrize("explicit_type", [False, True])
@@ -521,22 +571,30 @@ def test_read_orc_skips_empty_stripes(monkeypatch):
 
 
 def test_read_orc_rejects_pickle_object_columns(monkeypatch):
+    # The stripe bytes come from the file: build them as Arrow IPC and let
+    # ``read_stripe`` parse them, the way pyarrow's ORC reader would, so the
+    # pickled-object type is rebuilt during the read and refused there.
     storage = pa.array([b"payload"], type=pa.large_binary())
     extension_array = pa.ExtensionArray.from_storage(ArrowPythonObjectType(), storage)
     record_batch = pa.record_batch([extension_array], names=["col"])
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, record_batch.schema) as writer:
+        writer.write_batch(record_batch)
+    stripe_bytes = sink.getvalue()
 
     class FakeORCFile:
         nstripes = 1
 
         def read_stripe(self, stripe_index):
             assert stripe_index == 0
-            return record_batch
+            return pa.ipc.open_stream(stripe_bytes).read_next_batch()
 
     monkeypatch.setattr(orc, "ORCFile", lambda _: FakeORCFile())
 
     datasource = ORCDatasource.__new__(ORCDatasource)
+    # Run the read function the way the read operator does: under the guard.
     with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(datasource._read_stream(None, "unused"))
+        list(guard_iterator(lambda: datasource._read_stream(None, "unused")))
 
 
 def test_read_orc_basic(ray_start_regular_shared, tmp_path, datasource_v2):

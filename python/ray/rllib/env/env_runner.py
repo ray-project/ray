@@ -3,11 +3,11 @@ import logging
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import gymnasium as gym
-import tree  # pip install dm_tree
 
 import ray
 from ray.rllib.core import COMPONENT_RL_MODULE
 from ray.rllib.env.env_errors import StepFailedRecreateEnvError
+from ray.rllib.utils import tree
 from ray.rllib.utils.actor_manager import FaultAwareApply
 from ray.rllib.utils.debug import update_global_seed_if_necessary
 from ray.rllib.utils.framework import try_import_tf

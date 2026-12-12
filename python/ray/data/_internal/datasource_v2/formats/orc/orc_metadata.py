@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, cast
 
 from google.protobuf.message import DecodeError
-from pyarrow import orc
+from pyarrow import Schema, orc
 
 from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator import (
     _file_tail_message_type,
@@ -31,6 +31,7 @@ class ColumnStatistics:
 class OrcMetadata:
     rows: int
     statistics: Dict[str, ColumnStatistics]
+    physical_schema: Schema
 
 
 def _statistics(raw, rows, columns, string_safe):
@@ -205,8 +206,13 @@ def read_metadata(source) -> OrcMetadata:
     ):
         raise MetadataUnavailable("Inconsistent ORC row or stripe counts")
     # Only this qualified Java writer is known to emit exact, ordered bounds.
-    string_safe = footer.writer == 0 and version == (2, 2, 1) and ps.writer_version == 9
+    string_safe = (
+        footer.writer == 0
+        and footer.software_version == "2.2.1"
+        and ps.writer_version == 9
+    )
     return OrcMetadata(
         footer.number_of_rows,
         _statistics(footer.statistics, footer.number_of_rows, columns, string_safe),
+        reader.schema,
     )

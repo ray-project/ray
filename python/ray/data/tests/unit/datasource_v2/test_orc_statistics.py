@@ -4,7 +4,6 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pyarrow as pa
-import pyarrow.orc as orc
 import pytest
 
 from ray.data._internal.datasource_v2.formats.orc.orc_batch_size_estimator import (
@@ -16,7 +15,6 @@ from ray.data._internal.datasource_v2.formats.orc.orc_metadata import (
 )
 from ray.data._internal.datasource_v2.formats.orc.orc_predicate import OrcPredicate
 from ray.data._internal.datasource_v2.formats.orc.orc_scanner import OrcScanner
-from ray.data._internal.object_extensions.arrow import ArrowPythonObjectType
 from ray.data.context import DataContext
 from ray.data.expressions import col, lit
 
@@ -118,36 +116,8 @@ def test_statistics_pruning_configuration(restore_data_context):
         context.orc_statistics_pruning = "stripe"
     with pytest.raises(ValueError, match="orc_statistics_pruning"):
         OrcScanner(schema=pa.schema([("x", pa.int64())]), statistics_pruning="stripe")
-
-
-def test_statistics_pruning_checks_pickle_columns_before_skipping():
-    schema = pa.schema([("x", pa.int64()), ("object", ArrowPythonObjectType())])
-    sink = pa.BufferOutputStream()
-    orc.write_table(pa.table({"x": [1], "object": [b"payload"]}), sink)
-    data = sink.getvalue()
-
-    class Filesystem:
-        def open_input_file(self, path):
-            return pa.BufferReader(data)
-
-    class Fragment:
-        physical_schema = schema
-        path = "data.orc"
-        filesystem = Filesystem()
-
-        def scanner(self, **kwargs):
-            return object()
-
-    predicate = col("x") > 10
-    reader = OrcScanner(
-        schema=schema, predicate=predicate, statistics_pruning="file"
-    ).create_reader()
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(
-            reader._scan_with_statistics(
-                Fragment(), {"columns": None}, schema, predicate
-            )
-        )
+    with pytest.raises(ValueError, match="shuffle"):
+        OrcScanner(schema=pa.schema([]), shuffle=cast(Any, "invalid"))
 
 
 def test_presence_counts_bounds_and_writer():

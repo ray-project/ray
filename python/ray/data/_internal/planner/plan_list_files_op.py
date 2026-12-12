@@ -27,7 +27,7 @@ import ray
 from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.datasource_v2.common.listing_utils import (
     list_files_for_each_block,
-    partition_files,
+    partition_files_per_task,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import PATH_COLUMN_NAME
 from ray.data._internal.execution.interfaces import (
@@ -45,11 +45,18 @@ from ray.data._internal.execution.operators.map_transformer import (
     MapTransformFn,
 )
 from ray.data._internal.logical.operators import ListFiles
+from ray.data._internal.untrusted_unpickling import guard_iterator
 from ray.data.block import Block, BlockAccessor
 from ray.data.context import DataContext
 from ray.types import ObjectRef
 
 logger = logging.getLogger(__name__)
+
+
+def _guarded_list_files_for_each_block(blocks, ctx, **kwargs):
+    # Listing tasks parse file footers: set the forbid flag.
+    yield from guard_iterator(partial(list_files_for_each_block, blocks, ctx, **kwargs))
+
 
 # Cap on the number of parallel listing tasks. In practice most reads
 # pass a single directory (one task); this matters when users hand in
@@ -97,7 +104,7 @@ def plan_list_files_op(
     transform_fns: List[MapTransformFn] = [
         BlockMapTransformFn(
             partial(
-                list_files_for_each_block,
+                _guarded_list_files_for_each_block,
                 indexer=indexer,
                 filesystem=filesystem,
                 prelisted_file_infos=op.prelisted_file_infos is not None,
@@ -121,7 +128,7 @@ def plan_list_files_op(
     if partitioner is not None:
         transform_fns.append(
             BlockMapTransformFn(
-                partial(partition_files, partitioner=partitioner),
+                partition_files_per_task(partitioner),
                 disable_block_shaping=True,
             )
         )

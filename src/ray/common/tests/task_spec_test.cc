@@ -213,6 +213,30 @@ TEST(TaskSpecTest, TestArgIsMove) {
   ASSERT_FALSE(task_spec.ArgIsMove(0));
   ASSERT_TRUE(task_spec.ArgIsMove(1));
   ASSERT_FALSE(task_spec.ArgIsMove(2));
+  ASSERT_EQ(task_spec.GetDependencies().size(), 2);
+  ASSERT_EQ(task_spec.GetDependencyIsMove(), (std::vector<bool>{false, true}));
+}
+
+TEST(TaskSpecTest, TestUsesTensorTransport) {
+  TaskSpecification task_spec;
+  ASSERT_FALSE(task_spec.UsesTensorTransport());
+
+  auto &message = task_spec.GetMutableMessage();
+  auto *arg = message.add_args();
+
+  message.set_tensor_transport("");
+  arg->set_tensor_transport("");
+  arg->mutable_object_ref()->set_tensor_transport("");
+  ASSERT_FALSE(task_spec.UsesTensorTransport());
+
+  message.set_tensor_transport("transport");
+  ASSERT_TRUE(task_spec.UsesTensorTransport());
+  message.clear_tensor_transport();
+  arg->set_tensor_transport("transport");
+  ASSERT_TRUE(task_spec.UsesTensorTransport());
+  arg->clear_tensor_transport();
+  arg->mutable_object_ref()->set_tensor_transport("transport");
+  ASSERT_TRUE(task_spec.UsesTensorTransport());
 }
 
 TEST(TaskSpecTest, TestRootDetachedActorId) {

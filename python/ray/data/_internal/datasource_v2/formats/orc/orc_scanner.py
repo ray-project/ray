@@ -40,7 +40,8 @@ class OrcScanner(ArrowFileScanner):
         default_factory=lambda: DataContext.get_current().orc_statistics_pruning
     )
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
+        super().__post_init__()
         validate_statistics_pruning(self.statistics_pruning)
 
     @override

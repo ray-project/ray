@@ -2248,6 +2248,42 @@ class TestChooseReplica:
         assert replica._reserved_slots == set()
         assert replica._slot_counter == 0
 
+    async def test_choose_replica_no_reserve_ignores_queue_limit(
+        self, setup_router: Tuple[AsyncioRouter, FakeRequestRouter]
+    ):
+        """Concurrent ``_reserve=False`` picks are not rejected by
+        max_queued_requests; the replica enforces it on direct ingress."""
+        router, fake_request_router = setup_router
+        router.update_deployment_config(DeploymentConfig(max_queued_requests=1))
+
+        r1_id = ReplicaID(
+            unique_id="test-replica-1", deployment_id=DeploymentID(name="test")
+        )
+        replica = FakeReplica(r1_id)
+        fake_request_router._replicas_list = [replica]
+        fake_request_router._replicas = {r1_id: replica}
+
+        unblock = asyncio.Event()
+
+        async def blocking_choose_replicas(candidate_replicas, pending_request=None):
+            await unblock.wait()
+            return [candidate_replicas]
+
+        fake_request_router.choose_replicas = blocking_choose_replicas
+
+        async def pick():
+            async with router.choose_replica(
+                dummy_request_metadata(), _reserve=False
+            ) as selection:
+                return selection._replica
+
+        tasks = [asyncio.create_task(pick()) for _ in range(3)]
+        await asyncio.sleep(0.01)
+        assert router._metrics_manager.num_queued_requests == 3
+
+        unblock.set()
+        assert await asyncio.gather(*tasks) == [replica] * 3
+
     async def test_choose_replica_no_reserve_calls_on_request_routed(
         self, setup_router: Tuple[AsyncioRouter, FakeRequestRouter]
     ):

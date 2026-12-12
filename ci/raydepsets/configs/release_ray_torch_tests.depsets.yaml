@@ -202,17 +202,3 @@ depsets:
       - ci/raydepsets/pre_hooks/remove-compiled-headers.sh ${PYTHON_VERSION}
     build_arg_sets:
       - py311_cuda128
-
-  # Only pyarrow, installed --no-deps over the image's pyarrow 23. Not expanded
-  # from the image lock, which pins pyarrow 23.
-  - name: torch_${CUDA_CODE}_image_classification_pyarrow19_py${PYTHON_SHORT}
-    operation: compile
-    requirements:
-      - release/ray_release/byod/requirements_image_classification_pyarrow19.in
-    output: release/ray_release/byod/torch_${CUDA_CODE}_image_classification_pyarrow19_py${PYTHON_VERSION}.lock
-    append_flags:
-      - --no-deps
-      - --python-version=${PYTHON_VERSION}
-      - --python-platform=linux
-    build_arg_sets:
-      - py311_cuda128
