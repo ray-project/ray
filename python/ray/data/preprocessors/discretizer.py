@@ -36,7 +36,7 @@ class _AbstractKBinsDiscretizer(SerializablePreprocessorBase):
         for col, out_col, series in zip(
             self.columns, self.output_columns, input_columns
         ):
-            labels = self.dtypes.get(col) if self.dtypes else False
+            labels = self.dtypes.get(col, False) if self.dtypes else False
             ordered = True
             if labels:
                 if isinstance(labels, pd.CategoricalDtype):
