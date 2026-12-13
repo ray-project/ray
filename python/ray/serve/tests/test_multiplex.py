@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 from collections import Counter
 from typing import List, Set
 
@@ -14,9 +15,10 @@ from ray._common.test_utils import (
     wait_for_condition,
 )
 from ray._common.utils import get_or_create_event_loop
-from ray.serve._private.common import DeploymentID, ReplicaID
+from ray.serve._private.common import DeploymentID, ReplicaID, ReplicaState
 from ray.serve._private.config import DeploymentConfig
 from ray.serve._private.constants import (
+    PUSH_MULTIPLEXED_MODEL_IDS_INTERVAL_S,
     SERVE_DEFAULT_APP_NAME,
     SERVE_MULTIPLEXED_MODEL_ID,
 )
@@ -561,6 +563,105 @@ def test_request_routing_info(serve_instance):
             "model2",
             "model3",
         },
+    )
+
+
+def _get_replica_model_ids(client, deployment_name: str) -> dict:
+    """Map each running replica's ID to its `multiplexed_model_ids` in the
+    controller's replica details."""
+    details = ServeInstanceDetails(**client.get_serve_details())
+    replicas = (
+        details.applications[SERVE_DEFAULT_APP_NAME]
+        .deployments[deployment_name]
+        .replicas
+    )
+    return {
+        r.replica_id: set(r.multiplexed_model_ids)
+        for r in replicas
+        if r.state == ReplicaState.RUNNING
+    }
+
+
+def test_failed_load_unreported_in_replica_details(serve_instance):
+    """A model that fails to load is reported while loading, then dropped
+    from the replica details once the load fails."""
+    signal = SignalActor.remote()
+
+    @serve.deployment
+    class MyModel:
+        @serve.multiplexed(max_num_models_per_replica=2)
+        async def get_model(self, model_id: str):
+            if model_id == "bad":
+                await signal.wait.remote()
+                raise RuntimeError("Failed to load model 'bad'.")
+            return model_id
+
+        async def __call__(self, model_id: str):
+            await self.get_model(model_id)
+            return _get_internal_replica_context().replica_id.unique_id
+
+    handle = serve.run(MyModel.bind())
+    replica_id = handle.remote("good").result()
+    wait_for_condition(
+        lambda: _get_replica_model_ids(serve_instance, "MyModel")
+        == {replica_id: {"good"}}
+    )
+
+    # The loading model is reported while its load is blocked.
+    response = handle.remote("bad")
+    wait_for_condition(
+        lambda: _get_replica_model_ids(serve_instance, "MyModel")
+        == {replica_id: {"good", "bad"}}
+    )
+
+    # The load fails, so the replica re-pushes without it.
+    ray.get(signal.send.remote())
+    with pytest.raises(Exception, match="Failed to load model 'bad'"):
+        response.result()
+    wait_for_condition(
+        lambda: _get_replica_model_ids(serve_instance, "MyModel")
+        == {replica_id: {"good"}}
+    )
+
+
+def test_replica_details_after_controller_restart(serve_instance):
+    """After a controller restart, the replica's model IDs stay empty until
+    its model cache next changes."""
+
+    @serve.deployment
+    class MyModel:
+        @serve.multiplexed(max_num_models_per_replica=2)
+        async def get_model(self, model_id: str):
+            return model_id
+
+        async def __call__(self, model_id: str):
+            await self.get_model(model_id)
+            return _get_internal_replica_context().replica_id.unique_id
+
+    handle = serve.run(MyModel.bind())
+    replica_id = handle.remote("model1").result()
+    wait_for_condition(
+        lambda: _get_replica_model_ids(serve_instance, "MyModel")
+        == {replica_id: {"model1"}}
+    )
+
+    ray.kill(serve.context._global_client._controller, no_restart=False)
+
+    # The recovered controller doesn't know the replica's models.
+    wait_for_condition(
+        lambda: _get_replica_model_ids(serve_instance, "MyModel") == {replica_id: set()}
+    )
+    # The replica only pushes when its cache changes, so it stays empty,
+    # including after a request for a model that's already loaded.
+    assert handle.remote("model1").result() == replica_id
+    time.sleep(10 * PUSH_MULTIPLEXED_MODEL_IDS_INTERVAL_S)
+    assert _get_replica_model_ids(serve_instance, "MyModel") == {replica_id: set()}
+
+    # Loading another model pushes the full set again.
+    assert handle.remote("model2").result() == replica_id
+    wait_for_condition(
+        lambda: _get_replica_model_ids(serve_instance, "MyModel")
+        == {replica_id: {"model1", "model2"}}
     )
 
 

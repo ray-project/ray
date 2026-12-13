@@ -5993,10 +5993,15 @@ class DeploymentState:
                 # Retain replicas that allocated a log file so the dashboard can
                 # still show their logs after the actor is gone.
                 if replica.actor_details.log_file_path is not None:
+                    dead_details_update: Dict[str, Any] = {
+                        "state": ReplicaState.STOPPED
+                    }
+                    # A stopped replica holds no models, so drop its last
+                    # reported multiplexed model IDs.
+                    if replica.actor_details.multiplexed_model_ids:
+                        dead_details_update["multiplexed_model_ids"] = ()
                     self._recent_dead_replicas.append(
-                        replica.actor_details.model_copy(
-                            update={"state": ReplicaState.STOPPED}
-                        )
+                        replica.actor_details.model_copy(update=dead_details_update)
                     )
 
                 # Record shutdown duration metric.

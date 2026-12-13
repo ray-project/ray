@@ -1121,6 +1121,40 @@ def test_record_multiplexed_model_ids_updates_replica_details(
     assert details.multiplexed_model_ids == ("model-c",)
 
 
+def test_recent_dead_replica_clears_multiplexed_model_ids(
+    mock_deployment_state_manager,
+):
+    """A stopped replica's entry in recent_dead_replicas holds no model IDs."""
+    create_dsm, _, _, _ = mock_deployment_state_manager
+    dsm: DeploymentStateManager = create_dsm()
+    dsm.deploy(TEST_DEPLOYMENT_ID, deployment_info()[0])
+    ds = dsm._get_deployment_state_for_testing(TEST_DEPLOYMENT_ID)
+
+    dsm.update()
+    # set_ready() allocates the log file path, so the replica is retained.
+    ds._replicas.get()[0]._actor.set_ready()
+    dsm.update()
+    check_counts(ds, total=1, by_state=[(ReplicaState.RUNNING, 1, None)])
+
+    replica_id = ds._replicas.get()[0].replica_id
+    ds.record_request_routing_info(
+        RequestRoutingInfo(replica_id=replica_id, multiplexed_model_ids=["model-a"])
+    )
+    (details,) = ds.list_replica_details()
+    assert details.multiplexed_model_ids == ("model-a",)
+
+    ds.delete()
+    dsm.update()
+    ds._replicas.get()[0]._actor.set_done_stopping()
+    dsm.update()
+    check_counts(ds, total=0)
+
+    (dead,) = ds.list_recent_dead_replicas()
+    assert dead.replica_id == replica_id.unique_id
+    assert dead.state == ReplicaState.STOPPED
+    assert dead.multiplexed_model_ids == ()
+
+
 def test_force_kill(mock_deployment_state_manager):
     create_dsm, timer, _, _ = mock_deployment_state_manager
     dsm: DeploymentStateManager = create_dsm()
