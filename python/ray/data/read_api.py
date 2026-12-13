@@ -22,6 +22,7 @@ import numpy as np
 
 import ray
 from ray._private.auto_init_hook import wrap_auto_init
+from ray.data._internal import video_decode
 from ray.data._internal.compute import ComputeStrategy
 from ray.data._internal.datasource.audio_datasource import AudioDatasource
 from ray.data._internal.datasource.avro_datasource import AvroDatasource
@@ -4015,6 +4016,7 @@ def read_lerobot(
     delta_timestamps: Optional[Dict[str, List[float]]] = None,
     delta_tolerance_s: float = 1e-4,
     storage_options: Optional[Dict[str, Any]] = None,
+    decode_device: Literal["cpu", "cuda"] = "cpu",
     num_cpus: Optional[float] = None,
     num_gpus: Optional[float] = None,
     memory: Optional[float] = None,
@@ -4162,12 +4164,26 @@ def read_lerobot(
             fsspec, not through ``filesystem`` -- so pass them alongside a pyarrow
             ``filesystem`` for credentialed cloud video. When ``filesystem`` is
             not given, they also resolve the metadata / parquet filesystem.
+        decode_device: Where video frames are decoded. ``"cpu"`` (the
+            default) decodes with torchcodec on the CPU. ``"cuda"`` decodes on
+            the GPU's hardware video decoder (NVDEC), which frees the CPUs for
+            the rest of the pipeline. It needs ``num_gpus``, torchcodec 0.14 or
+            later built for your CUDA version (so lerobot 0.7 or later), and a
+            GPU that can decode the dataset's codec; otherwise the read raises
+            an error that names the cause, rather than falling back to the CPU.
+            Ray starts a new worker for each task that reserves a GPU; pass
+            ``max_calls=0`` to reuse workers, so each read task doesn't
+            initialize CUDA again.
+            Frames are copied to host memory as uint8, as on the CPU, and
+            differ from CPU-decoded frames by about one level per pixel.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
             Video decoding is CPU-intensive, so raising this (and lowering
             ``concurrency``) can prevent oversubscription.
         num_gpus: The number of GPUs to reserve for each parallel read worker.
-            Video frames are decoded on CPU (torchcodec), so this does not
-            accelerate decoding -- it only reserves GPUs for the read tasks.
+            With ``decode_device="cuda"``, each read task decodes on its GPU;
+            ``num_gpus=0.25``, for example, runs four decoding tasks per GPU.
+            Otherwise video is decoded on the CPU and this only reserves GPUs
+            for the read tasks.
         memory: The heap memory in bytes to reserve for each parallel read
             worker.
         concurrency: The maximum number of Ray tasks to run concurrently. Set
@@ -4204,6 +4220,11 @@ def read_lerobot(
     # Validated here rather than only in ``LeRobotDatasource`` so the message
     # lists every granularity this API accepts -- the datasource proper never
     # sees ``"dataset"``, and keeps its own (narrower) check for direct use.
+    video_decode.validate_decode_device(decode_device)
+    video_decode.validate_decode_resources(
+        decode_device, num_gpus=num_gpus, ray_remote_args=ray_remote_args
+    )
+
     valid_granularities = ("file", "episode", "dataset")
     if read_granularity not in valid_granularities:
         raise ValueError(
@@ -4223,6 +4244,7 @@ def read_lerobot(
             frame_tolerance_s=frame_tolerance_s,
             delta_timestamps=delta_timestamps,
             delta_tolerance_s=delta_tolerance_s,
+            decode_device=decode_device,
         )
         if (
             override_num_blocks is not None
@@ -4252,6 +4274,7 @@ def read_lerobot(
             frame_tolerance_s=frame_tolerance_s,
             delta_timestamps=delta_timestamps,
             delta_tolerance_s=delta_tolerance_s,
+            decode_device=decode_device,
         )
         if override_num_blocks is None:
             # Default to one read task per video-file group. Ray's generic
