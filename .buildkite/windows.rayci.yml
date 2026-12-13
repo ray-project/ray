@@ -22,194 +22,42 @@ steps:
         --test-env=USERPROFILE
     depends_on: windowsbuild
 
-  - label: ":windows: wheel {{matrix}}"
-    # we have linux/mac wheels tag, but do not have a windows wheels tag..
-    # so using python and core_cpp here, to make sure at least it builds
-    key: windows_wheels
+  # TEMPORARY (triage): core shard 3 of 5 with the IPv4 preference, which makes
+  # the test Redis fail to bind on Server 2022. "diag" dumps what holds the port;
+  # "skip" also stops the harness from retrying a port Redis could not bind.
+  - label: ":mag: windows redis bind triage: diag (core shard 3/5, prefixpolicy)"
     tags:
-      - oss
-      - core_python
-      - core_cpp
-      - release_wheels
       - windows
     job_env: WINDOWS
     instance_type: windows-experimental
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:build_in_docker_windows -- wheel --python-version {{matrix}} --operating-system windows
-    matrix:
-      - "3.11"
-      - "3.12"
-      - "3.13"
-      - "3.14"
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
-
-  - label: ":ray: core: :windows: cpp tests"
-    tags:
-      - core_cpp
-      - windows
-    job_env: WINDOWS
-    instance_type: windows-experimental
-    commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //:all //src/... core
-        --build-name windowsbuild
-        --operating-system windows
-        --except-tags no_windows,cgroup
-        --test-env=CI="1"
-        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
-        --test-env=USERPROFILE
-        --parallelism-per-worker 2
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
-
-  - label: ":ray: core: :windows: python tests"
-    tags:
-      - core_python
-      - windows
-    job_env: WINDOWS
-    instance_type: windows-experimental
-    parallelism: 5
-    commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
+      - export RAYCI_WIN_LOCALHOST_FIX=prefixpolicy &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
         --build-name windowsbuild
         --operating-system windows
         --except-tags no_windows,use_all_core_windows
         --test-env=CI="1"
         --test-env=RAY_CI_POST_WHEEL_TESTS="1"
         --test-env=USERPROFILE
-        --workers "$${BUILDKITE_PARALLEL_JOB_COUNT}" --worker-id "$${BUILDKITE_PARALLEL_JOB}" --parallelism-per-worker 2
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
+        --workers 5 --worker-id 3 --parallelism-per-worker 2
+    depends_on: windowsbuild
 
-  - label: ":ray: core: :windows: enormous python tests"
+  - label: ":mag: windows redis bind triage: skip bad port (core shard 3/5, prefixpolicy)"
     tags:
-      - core_python
       - windows
     job_env: WINDOWS
     instance_type: windows-experimental
     commands:
       - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
-        --build-name windowsbuild
-        --operating-system windows
-        --only-tags use_all_core_windows
-        --except-tags no_windows
-        --test-env=CI="1"
-        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
-        --test-env=USERPROFILE
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
-
-  - label: ":ray-serve: serve: :windows: tests"
-    tags:
-      - serve
-      - windows
-    job_env: WINDOWS
-    instance_type: windows-experimental
-    parallelism: 2
-    commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - export RAYCI_WIN_LOCALHOST_FIX=prefixpolicy && bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
+      - export RAYCI_WIN_LOCALHOST_FIX=prefixpolicy &&
+        bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
         --build-name windowsbuild
         --operating-system windows
         --except-tags no_windows,use_all_core_windows
         --test-env=CI="1"
         --test-env=RAY_CI_POST_WHEEL_TESTS="1"
         --test-env=USERPROFILE
-        --workers "$${BUILDKITE_PARALLEL_JOB_COUNT}" --worker-id "$${BUILDKITE_PARALLEL_JOB}" --parallelism-per-worker 1
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
-
-  - label: ":ray-serve: serve: :windows: enormous tests"
-    tags:
-      - serve
-      - windows
-    job_env: WINDOWS
-    instance_type: windows-experimental
-    commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - export RAYCI_WIN_LOCALHOST_FIX=prefixpolicy && bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
-        --build-name windowsbuild
-        --operating-system windows
-        --only-tags use_all_core_windows
-        --except-tags no_windows
-        --test-env=CI="1"
-        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
-        --test-env=USERPROFILE
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
-
-  - label: ":train: ml: :windows: tests"
-    tags:
-      - train
-      - windows
-    job_env: WINDOWS
-    instance_type: windows-experimental
-    commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/train:test_windows ml
-        --build-name windowsbuild
-        --operating-system windows
-        --test-env=CI="1"
-        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
-        --test-env=USERPROFILE
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
-
-  - label: "flaky :windows: core tests"
-    key: windows_core_flaky_tests
-    tags:
-      - flaky
-      - windows
-      - skip-on-premerge
-    job_env: WINDOWS
-    instance_type: windows-experimental
-    parallelism: 2
-    commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - bazel run //ci/ray_ci:test_in_docker -- //:all //src/... //python/ray/tests/... core
-        --run-flaky-tests
-        --except-tags no_windows
-        --build-name windowsbuild
-        --operating-system windows
-        --test-env=CI="1"
-        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
-        --test-env=USERPROFILE
-        --workers "$${BUILDKITE_PARALLEL_JOB_COUNT}" --worker-id "$${BUILDKITE_PARALLEL_JOB}"
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
-    soft_fail: true
-
-  - label: "flaky :windows: serve tests"
-    key: windows_serve_flaky_tests
-    tags:
-      - flaky
-      - windows
-      - skip-on-premerge
-    job_env: WINDOWS
-    instance_type: windows-experimental
-    commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - export RAYCI_WIN_LOCALHOST_FIX=prefixpolicy && bazel run //ci/ray_ci:test_in_docker -- //python/ray/serve/... serve
-        --except-tags no_windows
-        --run-flaky-tests
-        --build-name windowsbuild
-        --operating-system windows
-        --test-env=CI="1"
-        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
-        --test-env=USERPROFILE
-    depends_on:
-      - windowsbuild
-      - block-windows-tests
-    soft_fail: true
+        --test-env=RAY_TEST_REDIS_SKIP_BAD_PORTS="1"
+        --workers 5 --worker-id 3 --parallelism-per-worker 2
+    depends_on: windowsbuild

@@ -272,6 +272,72 @@ def redis_alive(port, enable_tls):
     return False
 
 
+# TEMPORARY (triage): ports on which the test Redis failed to start, and a dump
+# of what holds a port when that happens.
+_REDIS_BAD_PORTS = set()
+_REDIS_DIAG_COUNT = 0
+
+
+def _dump_redis_port_diag(port: int):
+    global _REDIS_DIAG_COUNT
+    if os.name != "nt" or _REDIS_DIAG_COUNT >= 3:
+        return
+    _REDIS_DIAG_COUNT += 1
+    import sys
+
+    def emit(msg):
+        print(f"[redis-diag] {msg}", file=sys.stderr, flush=True)
+
+    emit(f"Redis failed to start on port {port} (dump {_REDIS_DIAG_COUNT})")
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano"], capture_output=True, text=True, timeout=60
+        ).stdout
+        pids = set()
+        for line in out.splitlines():
+            if "LISTENING" not in line and f":{port} " not in line:
+                continue
+            emit("netstat: " + " ".join(line.split()))
+            if f":{port} " in line:
+                pids.add(line.split()[-1])
+        for pid in pids:
+            try:
+                proc = psutil.Process(int(pid))
+                emit(f"pid {pid}: {proc.name()} :: {' '.join(proc.cmdline())[:400]}")
+            except Exception as e:
+                emit(f"pid {pid}: {e!r}")
+    except Exception as e:
+        emit(f"netstat failed: {e!r}")
+    for family, addr in (
+        (socket.AF_INET, "0.0.0.0"),
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET6, "::"),
+        (socket.AF_INET6, "::1"),
+    ):
+        for exclusive in (False, True):
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as s:
+                    if exclusive:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    s.bind((addr, port))
+                result = "ok"
+            except OSError as e:
+                result = repr(e)
+            emit(f"bind {addr} port {port} exclusive={exclusive}: {result}")
+    try:
+        out = subprocess.run(
+            ["netsh", "interface", "ipv6", "show", "prefixpolicies"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout
+        for line in out.splitlines():
+            if line.strip():
+                emit("prefixpolicy: " + line.strip())
+    except Exception as e:
+        emit(f"netsh failed: {e!r}")
+
+
 def _find_available_ports(start: int, end: int, *, num: int = 1) -> List[int]:
     ports = []
     for _ in range(num):
@@ -279,12 +345,17 @@ def _find_available_ports(start: int, end: int, *, num: int = 1) -> List[int]:
         with socket.socket() as s:
             s.bind(("", 0))
             random_port = s.getsockname()[1]
-        if random_port >= start and random_port <= end and random_port not in ports:
+        if (
+            random_port >= start
+            and random_port <= end
+            and random_port not in ports
+            and random_port not in _REDIS_BAD_PORTS
+        ):
             ports.append(random_port)
             continue
 
         for port in range(start, end + 1):
-            if port in ports:
+            if port in ports or port in _REDIS_BAD_PORTS:
                 continue
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -357,6 +428,11 @@ def start_redis(db_dir):
                 )
             except Exception as e:
                 print(f"Fails to start redis on port {port} with exception {e}")
+                # TEMPORARY (triage): show what holds the port; optionally do not
+                # pick this port again.
+                _dump_redis_port_diag(port)
+                if os.environ.get("RAY_TEST_REDIS_SKIP_BAD_PORTS") == "1":
+                    _REDIS_BAD_PORTS.add(port)
                 if (
                     proc is not None
                     and proc.process is not None
