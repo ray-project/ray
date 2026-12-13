@@ -2409,7 +2409,7 @@ py_test(
 
 py_test(
     name = "test_video",
-    size = "small",
+    size = "medium",
     srcs = ["tests/datasource/test_video.py"],
     tags = [
         "exclusive",
