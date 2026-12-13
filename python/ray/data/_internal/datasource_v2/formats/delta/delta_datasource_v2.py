@@ -1,10 +1,10 @@
 """``DataSourceV2`` for Delta Lake tables.
 
-``read_delta`` opens the table once, in a Ray task (``open_delta_table``),
-which pins the version and loads the log. The driver gets the schema and
-partition columns; the file list stays in the object store for the listing
-(``DeltaFileIndexer``). The data files are Parquet and read by the Parquet
-reader (``DeltaScanner``).
+``read_delta`` opens the table once, on the driver (``open_delta_table``),
+which pins the version and loads the log. It takes the schema and partition
+columns, and a background thread puts the file list in the object store for
+the listing (``DeltaFileIndexer``). The data files are Parquet and read by the
+Parquet reader (``DeltaScanner``).
 
 Everything goes through a filesystem rooted at the table directory, with paths
 relative to it, as ``DeltaTable.to_pyarrow_dataset`` -- the V1 reader -- does.
@@ -32,13 +32,11 @@ from typing_extensions import override
 from ray._common.utils import env_integer
 from ray.data._internal.datasource_v2.common.synthesized_columns import PathColumn
 from ray.data._internal.datasource_v2.formats.delta.delta_file_indexer import (
-    ADD_ACTION_PATH_COLUMN,
     DeltaFileIndexer,
     DeltaTableSnapshot,
+    LoadedAddActions,
     is_supported_partition_type,
-    load_add_actions,
     make_partitioning,
-    resolve_data_file_path,
 )
 from ray.data._internal.datasource_v2.formats.delta.delta_filesystem import (
     make_table_filesystem,
@@ -69,7 +67,6 @@ if TYPE_CHECKING:
     from deltalake import DeltaTable
     from pyarrow.fs import FileSystem
 
-    from ray import ObjectRef
     from ray.data._internal.datasource_v2.common.online_bin_packer import (
         OnlineBinPacker,
     )
@@ -145,8 +142,8 @@ def delta_datasource_v2_unsupported_reason(
 class DeltaTableInfo:
     """What the driver needs from one version of a Delta table.
 
-    Unlike a ``deltalake.DeltaTable``, it can be pickled, so the task that
-    opens the table returns it.
+    Read from the log when ``read_delta`` opens the table. Unlike a
+    ``deltalake.DeltaTable``, it holds no file list.
 
     Attributes:
         table_uri: The table URI, as ``DeltaTable.table_uri`` reports it.
@@ -195,14 +192,40 @@ class DeltaTableInfo:
         )
 
 
-def _open_and_load_table(
+def open_delta_table(
     table_uri: str,
+    *,
     version: Optional[int],
     storage_options: Optional[Dict[str, Any]],
     partition_filters: Optional[List[Any]],
     include_paths: bool,
-) -> Tuple[DeltaTableInfo, Optional[pa.Table]]:
-    """Open the table and, if V2 can read it, load its ``add`` actions."""
+) -> Tuple[DeltaTableInfo, Optional[LoadedAddActions]]:
+    """Open a Delta table once, on the driver, for :class:`DeltaDatasourceV2`.
+
+    ``deltalake`` has no metadata-only load
+    (https://github.com/delta-io/delta-rs/issues/5034), so opening a table
+    loads its file list. ``read_delta`` needs only the table's description, so
+    a background thread puts the ``add`` actions in the object store, where
+    the listing reads them instead of loading the log again, and then frees
+    the table.
+
+    Args:
+        table_uri: The table URI.
+        version: The version to read, or ``None`` for the latest.
+        storage_options: ``deltalake`` storage options, for credentials.
+        partition_filters: ``read_delta``'s ``partition_filters``. They're
+            checked here, and only the files they select are kept.
+        include_paths: The read's ``include_paths`` argument.
+
+    Returns:
+        The table's description, and its ``add`` actions, which are ``None``
+        if the V2 reader can't read the table.
+
+    Raises:
+        Exception: What opening or checking the table raised, such as
+            ``deltalake``'s ``TableNotFoundError`` or a ``ValueError`` for
+            invalid ``partition_filters``.
+    """
     from deltalake import DeltaTable
 
     from ray.data.read_api import _delta_partition_filter_kwargs
@@ -214,69 +237,7 @@ def _open_and_load_table(
     if partition_filters is not None:
         # Rejects what the V1 reader rejects.
         _delta_partition_filter_kwargs(table, partition_filters)
-    add_actions = load_add_actions(table, partition_filters)
-    # Raises for a data file outside the table directory, such as a shallow
-    # clone's, so that ``read_delta`` fails instead of the listing task.
-    for path in add_actions[ADD_ACTION_PATH_COLUMN].to_pylist():
-        resolve_data_file_path(path)
-    return info, add_actions
-
-
-def open_delta_table(
-    table_uri: str,
-    *,
-    version: Optional[int],
-    storage_options: Optional[Dict[str, Any]],
-    partition_filters: Optional[List[Any]],
-    include_paths: bool,
-    ray_remote_args: Optional[Dict[str, Any]] = None,
-) -> Tuple[DeltaTableInfo, "ObjectRef[Optional[pa.Table]]"]:
-    """Open a Delta table once, in a Ray task, for :class:`DeltaDatasourceV2`.
-
-    ``deltalake`` has no metadata-only load
-    (https://github.com/delta-io/delta-rs/issues/5034), so opening a table
-    loads its file list. The task returns the table's description to the
-    driver, which then never holds the file list, and keeps the ``add``
-    actions in the object store, where the listing reads them instead of
-    loading the log again.
-
-    Args:
-        table_uri: The table URI.
-        version: The version to read, or ``None`` for the latest.
-        storage_options: ``deltalake`` storage options, for credentials.
-        partition_filters: ``read_delta``'s ``partition_filters``. The task
-            checks them and keeps only the files they select.
-        include_paths: The read's ``include_paths`` argument.
-        ray_remote_args: Options for the task, such as its ``runtime_env``.
-
-    Returns:
-        The table's description, and a reference to its ``add`` actions, which
-        are ``None`` if the V2 reader can't read the table.
-
-    Raises:
-        Exception: What opening or checking the table raised, such as
-            ``deltalake``'s ``TableNotFoundError`` or a ``ValueError`` for
-            invalid ``partition_filters``.
-    """
-    import ray
-    from ray.data._internal.remote_fn import cached_remote_fn
-    from ray.exceptions import RayTaskError
-
-    open_remote = cached_remote_fn(_open_and_load_table, num_returns=2).options(
-        **(ray_remote_args or {})
-    )
-    info_ref, add_actions_ref = open_remote.remote(
-        table_uri, version, storage_options, partition_filters, include_paths
-    )
-    try:
-        info = ray.get(info_ref)
-    except RayTaskError as e:
-        # Raise the table's own error, as when the driver opened the table.
-        if isinstance(e.cause, Exception):
-            raise e.cause from e
-        raise
-    assert isinstance(info, DeltaTableInfo), type(info)
-    return info, add_actions_ref
+    return info, LoadedAddActions.in_background(table, partition_filters)
 
 
 @DeveloperAPI
@@ -294,7 +255,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
         self,
         table: Union["DeltaTable", DeltaTableInfo],
         *,
-        loaded_add_actions: Optional["ObjectRef[pa.Table]"] = None,
+        loaded_add_actions: Optional[LoadedAddActions] = None,
         storage_options: Optional[Dict[str, Any]] = None,
         filesystem: Optional["FileSystem"] = None,
         columns: Optional[List[str]] = None,
@@ -309,7 +270,7 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             table: The table, opened at the version to read, or its
                 description from ``open_delta_table``.
             loaded_add_actions: The ``add`` actions ``open_delta_table``
-                loaded, which the listing reads instead of loading the log
+                loads, which the listing reads instead of loading the log
                 again. ``None`` loads them in the listing.
             storage_options: The ``deltalake`` storage options the table was
                 opened with.

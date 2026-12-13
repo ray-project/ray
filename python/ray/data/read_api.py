@@ -7084,17 +7084,15 @@ def read_delta(
                 f"PyArrow scan options were passed: {sorted(arrow_parquet_args)}"
             )
         else:
-            # Opens the table once, in a Ray task: the driver gets the schema,
-            # and the file list stays in the object store for the listing.
+            # Opens the table once: this returns once it has the schema, and
+            # a background thread puts the file list in the object store for
+            # the listing.
             table_info, loaded_add_actions = open_delta_table(
                 path,
                 version=version,
                 storage_options=storage_options,
                 partition_filters=partition_filters,
                 include_paths=include_paths,
-                ray_remote_args=_delta_open_task_remote_args(
-                    runtime_env, ray_remote_args
-                ),
             )
             unsupported_reason = table_info.unsupported_reason
             if unsupported_reason is None:
@@ -7477,19 +7475,6 @@ def _get_num_output_blocks(
     elif override_num_blocks is not None:
         parallelism = override_num_blocks
     return parallelism
-
-
-def _delta_open_task_remote_args(
-    runtime_env: Optional[Dict[str, Any]],
-    ray_remote_args: Optional[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Options for the task that opens a Delta table for the V2 reader.
-
-    It takes the read's ``runtime_env``, which may be what installs
-    ``deltalake`` on the workers.
-    """
-    runtime_env = runtime_env or (ray_remote_args or {}).get("runtime_env")
-    return {"runtime_env": runtime_env} if runtime_env else {}
 
 
 def _delta_partition_filter_kwargs(

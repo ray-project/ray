@@ -14,9 +14,11 @@ carries them to the reader in a manifest column (``PARTITION_VALUES_COLUMN``).
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import logging
 import posixpath
+import threading
 import urllib.parse
 from dataclasses import dataclass
 from typing import (
@@ -98,8 +100,8 @@ class DeltaTableSnapshot:
     """One version of a Delta table, by reference.
 
     A ``deltalake.DeltaTable`` wraps a Rust handle that can't be pickled, so
-    listing tasks receive this instead. ``read_delta`` opens the table once, in
-    a Ray task, and keeps its ``add`` actions in the object store
+    listing tasks receive this instead. ``read_delta`` opens the table once, on
+    the driver, and puts its ``add`` actions in the object store
     (``loaded_add_actions``), so the listing needn't load the log again.
 
     Attributes:
@@ -109,8 +111,8 @@ class DeltaTableSnapshot:
             out of the ``repr``.
         partition_filters: ``read_delta``'s ``partition_filters``, already
             checked: only the data files they select are read.
-        loaded_add_actions: The ``add`` actions ``load_add_actions`` returned
-            when the table was opened, or ``None`` to load them in the listing.
+        loaded_add_actions: The ``add`` actions loaded when ``read_delta``
+            opened the table, or ``None`` to load them in the listing.
     """
 
     table_uri: str
@@ -119,7 +121,9 @@ class DeltaTableSnapshot:
         default=None, repr=False
     )
     partition_filters: Optional[List[Any]] = None
-    loaded_add_actions: Optional["ObjectRef[pa.Table]"] = None
+    loaded_add_actions: Optional["LoadedAddActions"] = dataclasses.field(
+        default=None, repr=False
+    )
 
     def open(self) -> "DeltaTable":
         """Open the table at the pinned version."""
@@ -136,30 +140,103 @@ class DeltaTableSnapshot:
 
         Sorted by path, as ``load_add_actions`` returns them. With
         ``partition_filters``, only the files they select. The table is
-        loaded again only if the ``add`` actions loaded with it are lost, or
-        if Ray rebuilt them by reopening the table, which then may have read a
-        later version.
+        loaded again only if the ``add`` actions loaded with it are lost.
         """
         if self.loaded_add_actions is not None:
             import ray
             from ray.exceptions import ObjectLostError
 
             try:
-                # The open task's output: Ray wrote these bytes, not the files.
+                # ``read_delta`` put them: Ray wrote these bytes, not the files.
                 with allow_unsafe_unpickling():
-                    add_actions = ray.get(self.loaded_add_actions)
+                    return ray.get(self.loaded_add_actions.object_ref())
             except ObjectLostError:
-                add_actions = None
-            if (
-                add_actions is not None
-                and _version_of_add_actions(add_actions) == self.version
-            ):
-                return add_actions
+                pass
         return load_add_actions(self.open(), self.partition_filters)
 
 
-# Schema metadata key of the table version ``load_add_actions`` read.
-_ADD_ACTIONS_VERSION_KEY = b"ray.data.delta.version"
+class LoadedAddActions:
+    """The ``add`` actions of the table ``read_delta`` opened, in the object store.
+
+    ``read_delta`` returns once it has read the table's metadata. A background
+    thread of the driver loads the ``add`` actions meanwhile, which takes a
+    while for a table with many files, and puts them in the object store.
+    Pickling waits for that thread, so a listing task receives the object
+    reference. If the thread failed, pickling raises its error, and the read
+    fails with it.
+    """
+
+    def __init__(self, object_ref: "concurrent.futures.Future[ObjectRef[pa.Table]]"):
+        self._object_ref = object_ref
+
+    @classmethod
+    def in_background(
+        cls, table: "DeltaTable", partition_filters: Optional[List[Any]]
+    ) -> "LoadedAddActions":
+        """Load ``table``'s ``add`` actions in a background thread.
+
+        Args:
+            table: The table, opened at the version to read. Only the thread
+                keeps it, and only until the ``add`` actions are loaded.
+            partition_filters: ``read_delta``'s ``partition_filters``, already
+                checked.
+
+        Returns:
+            The ``add`` actions, once the thread has put them.
+        """
+        from ray._private.auto_init_hook import auto_init_ray
+
+        # ``ray.put`` connects to Ray if needed: do that here, not in the thread.
+        auto_init_ray()
+        object_ref: "concurrent.futures.Future[ObjectRef[pa.Table]]" = (
+            concurrent.futures.Future()
+        )
+        tables = [table]
+        del table
+
+        def put_add_actions() -> None:
+            import ray
+
+            try:
+                # Frees the log once the ``add`` actions are loaded.
+                add_actions = load_add_actions(tables.pop(), partition_filters)
+                object_ref.set_result(ray.put(add_actions))
+            except BaseException as e:
+                object_ref.set_exception(e)
+
+        threading.Thread(
+            target=put_add_actions, name="ray.data.read_delta", daemon=True
+        ).start()
+        return cls(object_ref)
+
+    @classmethod
+    def of(cls, object_ref: "ObjectRef[pa.Table]") -> "LoadedAddActions":
+        """``add`` actions already in the object store."""
+        loaded: "concurrent.futures.Future[ObjectRef[pa.Table]]" = (
+            concurrent.futures.Future()
+        )
+        loaded.set_result(object_ref)
+        return cls(loaded)
+
+    def object_ref(self) -> "ObjectRef[pa.Table]":
+        """Wait until the ``add`` actions are in the object store.
+
+        Returns:
+            The reference to them.
+
+        Raises:
+            Exception: What loading them raised.
+        """
+        return self._object_ref.result()
+
+    def __reduce__(self):
+        return LoadedAddActions.of, (self.object_ref(),)
+
+    def __copy__(self) -> "LoadedAddActions":
+        return self
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "LoadedAddActions":
+        return self
 
 
 def load_add_actions(
@@ -174,25 +251,17 @@ def load_add_actions(
 
     Returns:
         The ``add`` actions, as ``DeltaTable.get_add_actions(flatten=True)``
-        gives them, with the version in the schema metadata. Sorted by path:
-        ``deltalake`` lists them in the order it replays the log, which follows
-        the layout of the latest checkpoint, so a version reloaded after a
-        checkpoint written with its rows in another order would otherwise list
-        its files in another order.
+        gives them. Sorted by path: ``deltalake`` lists them in the order it
+        replays the log, which follows the layout of the latest checkpoint, so
+        a version reloaded after a checkpoint written with its rows in another
+        order would otherwise list its files in another order.
     """
     # ``deltalake`` returns an arro3-core table, not a PyArrow one; ``pa.table``
     # converts it through the Arrow C stream interface.
     add_actions = pa.table(table.get_add_actions(flatten=True))
     if partition_filters is not None:
         add_actions = select_files(add_actions, partition_filters)
-    return add_actions.sort_by(ADD_ACTION_PATH_COLUMN).replace_schema_metadata(
-        {_ADD_ACTIONS_VERSION_KEY: str(table.version()).encode()}
-    )
-
-
-def _version_of_add_actions(add_actions: pa.Table) -> Optional[int]:
-    version = (add_actions.schema.metadata or {}).get(_ADD_ACTIONS_VERSION_KEY)
-    return None if version is None else int(version)
+    return add_actions.sort_by(ADD_ACTION_PATH_COLUMN)
 
 
 def resolve_data_file_path(logged_path: str) -> str:
