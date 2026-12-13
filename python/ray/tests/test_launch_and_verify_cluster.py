@@ -71,16 +71,28 @@ def test_get_docker_image_uses_job_python(docker_override, expected, monkeypatch
     )
 
 
-@pytest.mark.parametrize("node_python_matches", [True, False])
-def test_node_python_setup_command(node_python_matches, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "node_python_matches,conda_on_path",
+    [
+        (True, False),
+        # As on the AWS default AMI.
+        (False, False),
+        # As on the GCP images.
+        (False, True),
+    ],
+)
+def test_node_python_setup_command(
+    node_python_matches, conda_on_path, monkeypatch, tmp_path
+):
     """Runs the command with a fake `python` and conda on a fake node."""
     home = tmp_path / "home"
-    conda = home / "anaconda3" / "bin" / "conda"
-    conda.parent.mkdir(parents=True)
-    conda.write_text('#!/bin/sh\necho "$@" > "$HOME/conda_args"\n')
-    conda.chmod(0o755)
+    home.mkdir()
     node_bin = tmp_path / "bin"
     node_bin.mkdir()
+    conda = (node_bin if conda_on_path else home / "anaconda3" / "bin") / "conda"
+    conda.parent.mkdir(parents=True, exist_ok=True)
+    conda.write_text('#!/bin/sh\necho "$@" > "$HOME/conda_args"\n')
+    conda.chmod(0o755)
     node_python = node_bin / "python"
     if node_python_matches:
         node_python.symlink_to(sys.executable)
