@@ -293,6 +293,13 @@ class PushBasedDataIterator(DataIterator):
             doesn't need the whole split in memory.
         """
         self._check_not_on_actor_task_thread()
+        logger.warning(
+            "materialize() on a push-based streaming split copies each block "
+            "one more time than the pull-based split does. Each block is in "
+            "this node's object store twice until Ray releases the pushed "
+            "copy. Use iter_batches() when you don't need the whole split in "
+            "memory."
+        )
 
         def gen_ref_bundles() -> Iterator[RefBundle]:
             try:
