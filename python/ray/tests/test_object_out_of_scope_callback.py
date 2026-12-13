@@ -68,6 +68,34 @@ class TestAddObjectOutOfScopeCallback:
             assert set(fire_counts) == expected, "Unexpected or missing object IDs"
             assert all(c == 1 for c in fire_counts.values()), "A callback fired twice"
 
+    def test_callback_thread_keeps_its_thread_state(self, ray_instance):
+        """The callback thread keeps one Python thread state across callbacks.
+
+        ``threading.local`` storage lives in the thread state, so a value set
+        by one callback is visible to the next only if the thread state was
+        not destroyed in between. Creating a thread state per callback is
+        about 10x more expensive on Python 3.11+ than on 3.10.
+        """
+        n = 3
+        local = threading.local()
+        counts = []
+        lock = threading.Lock()
+        all_fired = threading.Event()
+
+        def on_freed(_):
+            local.count = getattr(local, "count", 0) + 1
+            with lock:
+                counts.append(local.count)
+                if len(counts) == n:
+                    all_fired.set()
+
+        for i in range(n):
+            ref = ray.put(i)
+            assert _core_worker().add_object_out_of_scope_callback(ref, on_freed)
+            del ref
+        assert all_fired.wait(timeout=5), "Callbacks did not fire within 5 s"
+        assert sorted(counts) == list(range(1, n + 1))
+
     def test_callback_exception_does_not_crash(self, ray_instance):
         """A Python exception inside the callback must not propagate to C++."""
         second_fired = threading.Event()

@@ -3322,6 +3322,35 @@ cdef class GcsClient:
                 ray._private.utils._CALLED_FREQ[name] += 1
         return getattr(self.inner, name)
 
+cdef extern from *:
+    """
+/* Gives the calling non-Python thread a PyThreadState that outlives the
+ * current GIL acquisition.
+ *
+ * A thread that Python did not create has no thread state, so each
+ * PyGILState_Ensure/PyGILState_Release pair (Cython's `with gil`) creates one
+ * and destroys it again. That costs about 1 us on CPython 3.10 and about 10 us
+ * on 3.11 and later, which dominates a burst of small callbacks.
+ *
+ * The first call on a thread takes one PyGILState_Ensure that is never
+ * released and then drops the GIL. Later `with gil` blocks on that thread find
+ * the existing thread state and only acquire and release the GIL. Later calls
+ * are a thread-local check. The thread state is reclaimed at interpreter
+ * finalization, like that of any other thread still alive at that point.
+ */
+static inline void _RayKeepThreadStateOnThisThread(void) {
+  static thread_local bool has_thread_state = false;
+  if (has_thread_state) {
+    return;
+  }
+  has_thread_state = true;
+  PyGILState_Ensure();
+  PyEval_SaveThread();
+}
+    """
+    void _RayKeepThreadStateOnThisThread() nogil
+
+
 cdef void _invoke_object_out_of_scope_callback(
         const CObjectID &c_object_id, void *user_callback) noexcept nogil:
     """Invoked on the object_freed_callback_service_ thread when an object goes
@@ -3333,6 +3362,9 @@ cdef void _invoke_object_out_of_scope_callback(
         user_callback: The Python callable registered by the caller, kept
             alive by the Py_INCREF in ``add_object_out_of_scope_callback``.
     """
+    # Every callback runs on the same dedicated thread, so keep one thread
+    # state there instead of creating and destroying one per callback.
+    _RayKeepThreadStateOnThisThread()
     with gil:
         try:
             callback = <object>user_callback
