@@ -10,13 +10,14 @@ import ray
 from ray.data._internal import video_decode
 from ray.data._internal.util import rows_same
 from ray.data.tests.conftest import *  # noqa
-from ray.data.tests.util import write_video
+from ray.data.tests.util import video_decode_skip_reason, write_video
 from ray.data.util.video import decode_video
 from ray.tests.conftest import *  # noqa
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("torchcodec")
-pytest.importorskip("av")
+SKIP_REASON = video_decode_skip_reason()
+pytestmark = pytest.mark.skipif(SKIP_REASON is not None, reason=str(SKIP_REASON))
+if SKIP_REASON is None:
+    import torch
 
 NUM_FRAMES, FPS, HEIGHT, WIDTH = 60, 30, 96, 128
 
