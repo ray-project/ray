@@ -68,6 +68,41 @@ def gen_bin_files(n):
         yield (temp_dir, paths)
 
 
+def video_decode_skip_reason(
+    *, cuda: bool = False, modules: Iterable[str] = ()
+) -> Optional[str]:
+    """Why the video decoding tests can't run here, or ``None`` if they can.
+
+    For ``pytest.mark.skipif``: a module-level ``pytest.importorskip`` raises
+    instead of skipping when Bazel runs the test file as a script.
+
+    Args:
+        cuda: Whether the tests decode on a CUDA GPU.
+        modules: Modules the tests need besides torch, torchcodec and PyAV.
+
+    Returns:
+        The reason to skip, or ``None``.
+    """
+    import importlib.util
+
+    needed = ("torch", "torchcodec", "av", *modules)
+    missing = [name for name in needed if importlib.util.find_spec(name) is None]
+    if missing:
+        return f"Needs {', '.join(missing)}."
+    if cuda:
+        import torch
+        import torchcodec
+        from packaging.version import Version
+
+        from ray.data._internal.video_decode import MIN_CUDA_TORCHCODEC_VERSION
+
+        if not torch.cuda.is_available():
+            return "Needs a CUDA GPU."
+        if Version(torchcodec.__version__).release < MIN_CUDA_TORCHCODEC_VERSION:
+            return "Decoding on CUDA needs a newer torchcodec."
+    return None
+
+
 def write_video(
     path: str,
     frames: np.ndarray,
