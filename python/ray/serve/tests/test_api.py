@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import os
 import sys
 from typing import Dict, List, Optional, overload
@@ -861,6 +862,20 @@ class TestAppBuilder:
 
             assert args == args_dict
             return self.A.bind()
+
+        app = call_user_app_builder_with_args_if_necessary(build, args_dict)
+        assert isinstance(app, Application)
+
+        class CallableBuilder:
+            def __call__(self, args: "TestAppBuilder.TypedArgs"):
+                assert isinstance(args, TestAppBuilder.TypedArgs)
+                return TestAppBuilder.A.bind()
+
+        @functools.wraps(CallableBuilder())
+        def build(*args, **kwargs):
+            """Wrapper whose unwrapped callable has no `__globals__`."""
+
+            return build.__wrapped__(*args, **kwargs)
 
         app = call_user_app_builder_with_args_if_necessary(build, args_dict)
         assert isinstance(app, Application)

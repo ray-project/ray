@@ -440,8 +440,13 @@ def call_user_app_builder_with_args_if_necessary(
     annotation = param.annotation
     if isinstance(annotation, str):
         # Resolve a string annotation, e.g. from `from __future__ import annotations`.
+        # `inspect.signature` follows `__wrapped__`, so look the name up where the
+        # unwrapped callable was defined, falling back to the builder's globals
+        # when that callable has none (e.g. a callable class instance).
         try:
-            annotation = eval(annotation, inspect.unwrap(builder).__globals__)
+            unwrapped = inspect.unwrap(builder)
+            fn_globals = getattr(unwrapped, "__globals__", builder.__globals__)
+            annotation = eval(annotation, fn_globals)
         except Exception:
             pass
     if inspect.isclass(annotation) and issubclass(annotation, BaseModel):
