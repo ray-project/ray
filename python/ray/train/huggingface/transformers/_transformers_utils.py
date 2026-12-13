@@ -94,11 +94,18 @@ class RayTrainReportCallback(TrainerCallback):
             for log in state.log_history:
                 metrics.update(log)
 
-            # Copy ckpt files and construct a Ray Train Checkpoint
-            source_ckpt_path = transformers.trainer.get_last_checkpoint(args.output_dir)
-            if source_ckpt_path is not None:
+            # Copy ckpt files for the current step and construct a Ray Train Checkpoint.
+            # Avoid get_last_checkpoint(), which picks the highest-numbered checkpoint-*
+            # folder in output_dir (stale checkpoints from a prior attempt) and raises
+            # FileNotFoundError if output_dir does not exist on non-saving ranks.
+            checkpoint_dir = (
+                Path(args.output_dir) / f"checkpoint-{state.global_step}"
+                if args.output_dir is not None
+                else None
+            )
+            if checkpoint_dir is not None and checkpoint_dir.is_dir():
                 target_ckpt_path = Path(tmpdir, self.CHECKPOINT_NAME).as_posix()
-                shutil.copytree(source_ckpt_path, target_ckpt_path)
+                shutil.copytree(checkpoint_dir, target_ckpt_path)
                 checkpoint = Checkpoint.from_directory(tmpdir)
             else:
                 checkpoint = None
