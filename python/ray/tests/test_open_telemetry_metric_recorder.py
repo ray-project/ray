@@ -347,6 +347,23 @@ def _families(name):
     return [m for m in REGISTRY.collect() if m.name == name]
 
 
+def _without_scope_labels(labels):
+    """Drops the otel_scope_name, otel_scope_version and otel_scope_schema_url
+    labels that newer opentelemetry-exporter-prometheus versions add to every
+    sample, so assertions hold on every exporter version Ray supports."""
+    return {k: v for k, v in labels.items() if not k.startswith("otel_scope_")}
+
+
+def _sample_value_without_otel_scope_labels(name, labels=None):
+    """Like REGISTRY.get_sample_value, but ignores the otel_scope_* labels."""
+    labels = labels or {}
+    for family in REGISTRY.collect():
+        for sample in family.samples:
+            if sample.name == name and _without_scope_labels(sample.labels) == labels:
+                return sample.value
+    return None
+
+
 def _histogram_dp(tags, bucket_counts, total, bounds=(1.0, 10.0, 100.0)):
     return {
         "tags": tags,
@@ -384,7 +401,9 @@ def test_record_histogram_aggregated_batch(
             labels = {"endpoint": endpoint}
             if le is not None:
                 labels["le"] = le
-            return REGISTRY.get_sample_value(f"ray_test_histogram_{suffix}", labels)
+            return _sample_value_without_otel_scope_labels(
+                f"ray_test_histogram_{suffix}", labels
+            )
 
         # Bucket samples are cumulative across buckets, as Prometheus expects.
         buckets = [
@@ -419,13 +438,17 @@ def test_record_histogram_aggregated_batch_mixed_label_sets(
         )
 
         (family,) = _families("ray_test_histogram")
-        count_labels = [s.labels for s in family.samples if s.name.endswith("_count")]
+        count_labels = [
+            _without_scope_labels(s.labels)
+            for s in family.samples
+            if s.name.endswith("_count")
+        ]
         assert count_labels == [
             {"Component": "a", "SessionName": "s"},
             {"Component": "b", "SessionName": ""},
         ]
         assert (
-            REGISTRY.get_sample_value(
+            _sample_value_without_otel_scope_labels(
                 "ray_test_histogram_count", {"Component": "b", "SessionName": ""}
             )
             == 2
@@ -452,7 +475,7 @@ def test_record_histogram_aggregated_batch_bounds_mismatch(
         )
 
         def count(model_name):
-            return REGISTRY.get_sample_value(
+            return _sample_value_without_otel_scope_labels(
                 "ray_test_histogram_count", {"model_name": model_name}
             )
 
@@ -509,7 +532,7 @@ def test_serve_aggregated_histograms(mock_get_meter, mock_set_meter_provider):
     )
 
     def count():
-        return REGISTRY.get_sample_value(
+        return _sample_value_without_otel_scope_labels(
             "ray_test_histogram_count", {"endpoint": "/api"}
         )
 
@@ -575,10 +598,15 @@ def test_prometheus_reader_serves_producers_with_sdk_metrics(with_sdk_metrics):
         if with_sdk_metrics:
             provider.get_meter("test").create_counter("test_sdk_counter").add(3)
 
-        assert REGISTRY.get_sample_value("test_produced_histogram_count") == 1
+        assert (
+            _sample_value_without_otel_scope_labels("test_produced_histogram_count")
+            == 1
+        )
         assert len(_families("test_produced_histogram")) == 1
         if with_sdk_metrics:
-            assert REGISTRY.get_sample_value("test_sdk_counter_total") == 3
+            assert (
+                _sample_value_without_otel_scope_labels("test_sdk_counter_total") == 3
+            )
             assert len(_families("test_sdk_counter")) == 1
 
 
@@ -590,7 +618,7 @@ def test_prometheus_reader_isolates_failing_producer(mock_logger_exception):
     with _serving_reader(producer) as (_, provider):
         provider.get_meter("test").create_counter("test_sdk_counter").add(3)
 
-        assert REGISTRY.get_sample_value("test_sdk_counter_total") == 3
+        assert _sample_value_without_otel_scope_labels("test_sdk_counter_total") == 3
     mock_logger_exception.assert_called()
 
 
