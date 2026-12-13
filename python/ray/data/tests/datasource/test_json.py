@@ -490,6 +490,33 @@ def test_json_write_date_columns(
     assert rows == [{"d32": value, "d64": value} for value in expected]
 
 
+@pytest.mark.parametrize("block_format", ["arrow", "pandas"])
+@pytest.mark.parametrize(
+    "date_unit, expected",
+    [
+        ("ms", [1704067200000, -86400000]),
+        ("s", [1704067200, -86400]),
+    ],
+)
+def test_json_write_date64_time_of_day(
+    ray_start_regular_shared, tmp_path, block_format, date_unit, expected
+):
+    # date64 values that aren't whole days are written as the day they fall in,
+    # like pandas < 3 does.
+    table = pa.table({"d": pa.array([1704067200123, -1], pa.date64())})
+    if block_format == "arrow":
+        block = table
+    else:
+        block = table.to_pandas(types_mapper=pd.ArrowDtype)
+
+    ray.data.from_blocks([block]).write_json(tmp_path, date_unit=date_unit)
+
+    [filename] = os.listdir(tmp_path)
+    with open(os.path.join(tmp_path, filename)) as f:
+        rows = [json.loads(line) for line in f]
+    assert rows == [{"d": value} for value in expected]
+
+
 @pytest.mark.parametrize("override_num_blocks", [None, 2])
 def test_json_roundtrip(
     ray_start_regular_shared,

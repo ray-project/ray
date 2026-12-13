@@ -78,11 +78,12 @@ def _cast_arrow_dates_to_epoch(df: pd.DataFrame, date_unit: str) -> pd.DataFrame
 
     df = df.copy(deep=False)
     for i in positions:
-        values = (
-            pyarrow.array(df.iloc[:, i])
-            .cast(pyarrow.timestamp(date_unit))
-            .cast(pyarrow.int64())
-        )
+        values = pyarrow.array(df.iloc[:, i])
+        if pyarrow.types.is_date64(values.type):
+            # date64 should hold whole days, but Arrow doesn't enforce it.
+            # pandas < 3 drops the time of day, so floor to the day as well.
+            values = pc.floor_temporal(values.cast(pyarrow.timestamp("ms")), unit="day")
+        values = values.cast(pyarrow.timestamp(date_unit)).cast(pyarrow.int64())
         df.isetitem(
             i, pd.Series(values, index=df.index, dtype=pd.ArrowDtype(pyarrow.int64()))
         )
