@@ -283,6 +283,14 @@ class PushBasedDataIterator(DataIterator):
         window is unbounded: the coordinator pushes as fast as the executor
         produces. ``iter_batches`` doesn't use this; it reads the blocks
         directly through ``_create_batch_source``.
+
+        .. warning::
+            This method and ``materialize()`` copy every block of the split
+            one more time than the pull-based split does. The pull-based split
+            returns the references it receives, without a copy. Here, each
+            block is in the worker node's object store twice until Ray
+            releases the pushed copy. Use ``iter_batches`` when the caller
+            doesn't need the whole split in memory.
         """
         self._check_not_on_actor_task_thread()
 
