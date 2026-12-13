@@ -174,13 +174,80 @@ DEFAULT_SHUFFLE_COMPRESSION = _deduce_default_shuffle_compression()
 # minor releases after the deprecation shipped (Ray 2.61).
 OBJECT_STORE_SHUFFLE_REMOVAL_VERSION = "2.64"
 
-OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE = (
+_OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE = (
     "Shuffling through the object store under `ShuffleStrategy.SHUFFLE_V2` "
     "(`DataContext.use_disk_based_hash_shuffle = False` or "
     "`RAY_DATA_ENABLE_DISK_SHUFFLE=0`) is deprecated and will be removed in "
     f"Ray {OBJECT_STORE_SHUFFLE_REMOVAL_VERSION}, after which shuffle v2 always "
-    "uses the disk-based shuffle. Remove the override to switch now."
+    "uses the disk-based shuffle."
 )
+
+# ``None`` until the first ``pyarrow.flight`` import attempt.
+_pyarrow_flight_available: Optional[bool] = None
+_pyarrow_flight_import_error: Optional[BaseException] = None
+
+DISK_SHUFFLE_REQUIRES_FLIGHT_MESSAGE = (
+    "Disk-based shuffle requires pyarrow.flight, and this pyarrow installation "
+    "cannot import it. conda-forge's `pyarrow` does not ship libarrow-flight; "
+    "install `pyarrow-all` or `libarrow-flight`. Until that library is "
+    "installed, and until the object-store shuffle is removed in Ray "
+    f"{OBJECT_STORE_SHUFFLE_REMOVAL_VERSION}, set `RAY_DATA_ENABLE_DISK_SHUFFLE=0` "
+    "or `DataContext.use_disk_based_hash_shuffle = False` to shuffle through "
+    "the object store. Without Flight, groupby, sort, random_shuffle, and join "
+    "otherwise fail in the reduce task after the map stage has already run."
+)
+
+
+def pyarrow_flight_available() -> bool:
+    """Whether ``import pyarrow.flight`` succeeds in this process.
+
+    conda-forge's ``pyarrow`` ships the Flight extension module without
+    ``libarrow_flight``, so the import fails there. pip wheels include it.
+    The result is cached: the planner and the object-store deprecation both
+    consult it, and the import is not free when Flight is present.
+    """
+    global _pyarrow_flight_available, _pyarrow_flight_import_error
+    if _pyarrow_flight_available is None:
+        try:
+            importlib.import_module("pyarrow.flight")
+        except ImportError as exc:
+            _pyarrow_flight_available = False
+            _pyarrow_flight_import_error = exc
+        else:
+            _pyarrow_flight_available = True
+            _pyarrow_flight_import_error = None
+    return _pyarrow_flight_available
+
+
+def require_pyarrow_flight() -> None:
+    """Raise if a disk shuffle is about to be planned and Flight cannot import.
+
+    Checked while planning, before any shuffle task is submitted.
+    """
+    if pyarrow_flight_available():
+        return
+    raise ImportError(DISK_SHUFFLE_REQUIRES_FLIGHT_MESSAGE) from (
+        _pyarrow_flight_import_error
+    )
+
+
+def object_store_shuffle_deprecation_message() -> str:
+    """Deprecation text for the object-store shuffle v2 path.
+
+    When Flight cannot be imported, omit "Remove the override to switch now":
+    dropping the override selects the disk shuffle, which cannot run.
+    """
+    if pyarrow_flight_available():
+        return (
+            _OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE
+            + " Remove the override to switch now."
+        )
+    return (
+        _OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE
+        + " This pyarrow installation cannot import `pyarrow.flight`, which "
+        "the disk shuffle needs. Install `pyarrow-all` or `libarrow-flight` "
+        "before removing the override."
+    )
 
 
 DEFAULT_HASH_SHUFFLE_REDUCE_BATCH_SIZE = env_integer(
@@ -1567,7 +1634,7 @@ class DataContext:
         ):
             warnings.warn(
                 "`DataContext.use_disk_based_hash_shuffle` is deprecated. "
-                + OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE,
+                + object_store_shuffle_deprecation_message(),
                 RayDeprecationWarning,
                 stacklevel=2,
             )

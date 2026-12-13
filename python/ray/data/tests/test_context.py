@@ -259,6 +259,75 @@ def test_use_external_hash_shuffle_alias(monkeypatch):
     assert _deduce_default_enable_disk_shuffle() is False
 
 
+def test_object_store_shuffle_deprecation_mentions_flight_when_missing(monkeypatch):
+    """Missing Flight must not tell the user to turn the disk shuffle back on."""
+    from ray.data.context import object_store_shuffle_deprecation_message
+
+    monkeypatch.setattr("ray.data.context.pyarrow_flight_available", lambda: False)
+    message = object_store_shuffle_deprecation_message()
+    assert "pyarrow-all" in message
+    assert "Remove the override" not in message
+
+    with pytest.warns(RayDeprecationWarning, match="pyarrow-all") as recorded:
+        ctx = ray.data.DataContext(use_disk_based_hash_shuffle=False)
+    assert ctx.use_disk_based_hash_shuffle is False
+    assert "Remove the override" not in str(recorded[0].message)
+
+    monkeypatch.setattr("ray.data.context.pyarrow_flight_available", lambda: True)
+    assert (
+        "Remove the override to switch now."
+        in object_store_shuffle_deprecation_message()
+    )
+
+
+def test_disk_shuffle_plan_requires_flight(monkeypatch):
+    """The planner raises before building a shuffle task when Flight is missing."""
+    from ray.data._internal.planner.plan_all_to_all_op import _plan_disk_shuffle_writer
+
+    monkeypatch.setattr("ray.data.context.pyarrow_flight_available", lambda: False)
+    with pytest.raises(ImportError, match="RAY_DATA_ENABLE_DISK_SHUFFLE=0") as caught:
+        _plan_disk_shuffle_writer(
+            None,
+            None,
+            make_write_fn=lambda *_args: None,
+            map_cpus=0,
+            name="DiskHashShuffleMap",
+            on_start=None,
+        )
+    message = str(caught.value)
+    assert "pyarrow-all" in message
+    assert "libarrow-flight" in message
+
+
+def test_groupby_without_flight_fails_on_the_driver(
+    ray_start_regular_shared, restore_data_context, monkeypatch
+):
+    """groupby fails while planning, not as a reduce-task ImportError."""
+    monkeypatch.setattr("ray.data.context.pyarrow_flight_available", lambda: False)
+    dataset = ray.data.range(16).map(lambda row: {"k": row["id"] % 4})
+    with pytest.raises(ImportError, match="pyarrow-all") as caught:
+        dataset.groupby("k").count().take_all()
+    assert "RAY_DATA_ENABLE_DISK_SHUFFLE=0" in str(caught.value)
+    assert type(caught.value) is ImportError
+
+
+def test_groupby_without_flight_still_runs_on_object_store(
+    ray_start_regular_shared, restore_data_context, monkeypatch
+):
+    """The temporary override still completes a groupby when Flight is missing."""
+    monkeypatch.setattr("ray.data.context.pyarrow_flight_available", lambda: False)
+    with pytest.warns(RayDeprecationWarning, match="pyarrow-all"):
+        restore_data_context.use_disk_based_hash_shuffle = False
+    rows = (
+        ray.data.range(16)
+        .map(lambda row: {"k": row["id"] % 4})
+        .groupby("k")
+        .count()
+        .take_all()
+    )
+    assert sum(row["count()"] for row in rows) == 16
+
+
 def test_enable_ray_data_reconstruction_defaults_false():
     """Resolution falls back to `False` without a connection and by default."""
     from ray.data.context import DataContext
