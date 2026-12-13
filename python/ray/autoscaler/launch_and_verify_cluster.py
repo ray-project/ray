@@ -190,11 +190,14 @@ def node_python_setup_command() -> str:
 
     The Ray wheel under test is built for this job's Python, and a node
     image's own Python can be another version: the AWS default AMI's newest
-    and the pinned GCP image's are 3.10. The command does nothing when `python` on the node, or in its
-    container, already is this job's version. Otherwise it creates a conda
-    environment of that version and puts it first on the PATH of the later
-    commands, which each run in a new shell that sources `~/.bashrc`. It
-    fails on a node with another Python and no conda.
+    and the pinned GCP image's are 3.10. The command does nothing when
+    `python` on the node, or in its container, already is this job's version.
+    Otherwise it creates a conda environment of that version and puts it
+    first on the PATH of the later commands, which each run in a new shell
+    that sources `~/.bashrc`. The
+    environment comes from conda-forge alone, as the AWS default AMI's conda
+    is configured with a channel that no longer answers. The command fails on
+    a node with another Python and no conda.
 
     Returns:
         The shell command.
@@ -205,6 +208,7 @@ def node_python_setup_command() -> str:
         f"python -c 'import sys; "
         f"sys.exit(sys.version_info[:2] != ({major}, {minor}))' 2>/dev/null || "
         f'("$(command -v conda || echo "{NODE_CONDA_FALLBACK}")" create -y -q '
+        f"--override-channels -c conda-forge "
         f'-p "{env_dir}" python={major}.{minor} && '
         f"echo 'export PATH=\"{env_dir}/bin:$PATH\"' >> ~/.bashrc)"
     )
