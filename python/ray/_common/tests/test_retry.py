@@ -134,3 +134,29 @@ def test_call_with_retry_regex_matching(pattern, should_retry):
 
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
+
+
+@pytest.mark.parametrize(
+    "jitter, expected_delays",
+    [
+        # 2**i * 1.2 would be 1.2 / 2.4 / 4.8; the cap must clamp the last two.
+        (1.2, [1.2, 2.0, 2.0]),
+        # Jitter below 1 must not be raised to the cap either.
+        (0.8, [0.8, 1.6, 2.0]),
+    ],
+)
+def test_backoff_respects_max_backoff_s_after_jitter(
+    monkeypatch, jitter, expected_delays
+):
+    """``max_backoff_s`` bounds the final delay, not just the exponential term."""
+    delays = []
+    monkeypatch.setattr("time.sleep", delays.append)
+    monkeypatch.setattr("random.uniform", lambda a, b: jitter)
+
+    def func():
+        raise ValueError("transient error")
+
+    with pytest.raises(ValueError, match="transient error"):
+        call_with_retry(func, "func", None, len(expected_delays) + 1, 2)
+
+    assert delays == pytest.approx(expected_delays)
