@@ -704,8 +704,8 @@ def _disk_shuffle_reduce_task(
                                 )
 
                     # Decoded: unlink now so the kernel drops its dirty pages.
-                    os.close(fd)
-                    fd = -1
+                    decoded_fd, fd = fd, -1
+                    os.close(decoded_fd)
                     try:
                         os.unlink(prefetch_file)
                     except OSError:
