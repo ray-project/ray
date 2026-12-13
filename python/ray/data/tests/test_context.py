@@ -261,7 +261,10 @@ def test_use_external_hash_shuffle_alias(monkeypatch):
 
 def test_object_store_shuffle_deprecation_mentions_flight_when_missing(monkeypatch):
     """Missing Flight must not tell the user to turn the disk shuffle back on."""
-    from ray.data.context import object_store_shuffle_deprecation_message
+    from ray.data.context import (
+        OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE,
+        object_store_shuffle_deprecation_message,
+    )
 
     monkeypatch.setattr("ray.data.context.pyarrow_flight_available", lambda: False)
     message = object_store_shuffle_deprecation_message()
@@ -274,10 +277,9 @@ def test_object_store_shuffle_deprecation_mentions_flight_when_missing(monkeypat
     assert "Remove the override" not in str(recorded[0].message)
 
     monkeypatch.setattr("ray.data.context.pyarrow_flight_available", lambda: True)
-    assert (
-        "Remove the override to switch now."
-        in object_store_shuffle_deprecation_message()
-    )
+    message = object_store_shuffle_deprecation_message()
+    assert "Remove the override to switch now." in message
+    assert message == OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE
 
 
 def test_disk_shuffle_plan_requires_flight(monkeypatch):

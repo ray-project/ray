@@ -182,9 +182,17 @@ _OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE = (
     "uses the disk-based shuffle."
 )
 
+# Deprecated: use ``object_store_shuffle_deprecation_message()`` instead.
+# Kept so existing importers still see the previous static string. That
+# string always says to remove the override; the function omits that sentence
+# when ``pyarrow.flight`` cannot be imported.
+OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE = (
+    _OBJECT_STORE_SHUFFLE_DEPRECATION_MESSAGE + " Remove the override to switch now."
+)
+
 # ``None`` until the first ``pyarrow.flight`` import attempt.
 _pyarrow_flight_available: Optional[bool] = None
-_pyarrow_flight_import_error: Optional[BaseException] = None
+_pyarrow_flight_import_error: Optional[ImportError] = None
 
 DISK_SHUFFLE_REQUIRES_FLIGHT_MESSAGE = (
     "Disk-based shuffle requires pyarrow.flight, and this pyarrow installation "
@@ -210,12 +218,15 @@ def pyarrow_flight_available() -> bool:
     if _pyarrow_flight_available is None:
         try:
             importlib.import_module("pyarrow.flight")
+            error = None
+            available = True
         except ImportError as exc:
-            _pyarrow_flight_available = False
-            _pyarrow_flight_import_error = exc
-        else:
-            _pyarrow_flight_available = True
-            _pyarrow_flight_import_error = None
+            error = exc
+            available = False
+        # Publish the error before the flag. A reader that observes
+        # ``available is False`` then also observes ``error``.
+        _pyarrow_flight_import_error = error
+        _pyarrow_flight_available = available
     return _pyarrow_flight_available
 
 
