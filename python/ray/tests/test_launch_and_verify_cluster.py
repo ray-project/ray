@@ -1,4 +1,5 @@
 """Unit tests for `ray.autoscaler.launch_and_verify_cluster`."""
+import subprocess
 import sys
 
 import pytest
@@ -40,6 +41,8 @@ def test_override_wheel_with_local_mounts_wheel_directory(file_mounts, tmp_path)
     assert f"$HOME/{launcher.REMOTE_WHEEL_DIR}/{wheel.name}[default]" in (
         config["setup_commands"][-1]
     )
+    # The wheel installs on the Python that the command before it sets up.
+    assert config["setup_commands"][-2] == launcher.node_python_setup_command()
 
 
 def _job_python() -> str:
@@ -66,6 +69,50 @@ def test_get_docker_image_uses_job_python(docker_override, expected, monkeypatch
     assert launcher.get_docker_image(docker_override) == (
         expected and expected.format(py=py)
     )
+
+
+@pytest.mark.parametrize("node_python_matches", [True, False])
+def test_node_python_setup_command(node_python_matches, monkeypatch, tmp_path):
+    """Runs the command with a fake `python` and conda on a fake node."""
+    home = tmp_path / "home"
+    conda = home / "anaconda3" / "bin" / "conda"
+    conda.parent.mkdir(parents=True)
+    conda.write_text('#!/bin/sh\necho "$@" > "$HOME/conda_args"\n')
+    conda.chmod(0o755)
+    node_bin = tmp_path / "bin"
+    node_bin.mkdir()
+    node_python = node_bin / "python"
+    if node_python_matches:
+        node_python.symlink_to(sys.executable)
+    else:
+        # A Python of another version exits non-zero on the version check.
+        node_python.write_text("#!/bin/sh\nexit 1\n")
+        node_python.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{node_bin}:/usr/bin:/bin")
+
+    subprocess.run(
+        ["bash", "-c", launcher.node_python_setup_command()], check=True, cwd=tmp_path
+    )
+
+    env_dir = f"{home}/ray_release_test_py{_job_python().replace('.', '')}"
+    if node_python_matches:
+        assert not (home / "conda_args").exists()
+        assert not (home / ".bashrc").exists()
+    else:
+        assert (home / "conda_args").read_text().split() == [
+            "create",
+            "-y",
+            "-q",
+            "-p",
+            env_dir,
+            f"python={_job_python()}",
+        ]
+        # Unexpanded, as the default setup commands write it: sourcing expands it.
+        assert (home / ".bashrc").read_text() == (
+            f'export PATH="$HOME/ray_release_test_py'
+            f"{_job_python().replace('.', '')}/bin:$PATH\"\n"
+        )
 
 
 def test_find_local_ray_wheel_picks_job_python(monkeypatch, tmp_path):
