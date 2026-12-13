@@ -1638,6 +1638,10 @@ class NodeKillerBase(ResourceKillerActor):
             # Collect nodes to kill, limited by batch size.
             for candidate in candidates[: self.batch_size_to_kill]:
                 nodes_to_kill.append(_resource_from_node_info(candidate))
+            if not nodes_to_kill:
+                # Without an await, this loop would block the actor's event loop,
+                # so stop_run could never run.
+                await asyncio.sleep(1)
 
         return nodes_to_kill
 
@@ -2001,7 +2005,7 @@ def get_resource_usage(gcs_address, timeout=10):
 # Gets the load metrics report assuming gcs is local.
 def get_load_metrics_report(webui_url):
     webui_url = format_web_url(webui_url)
-    response = requests.get(f"{webui_url}/api/cluster_status")
+    response = request_with_auth_token("GET", f"{webui_url}/api/cluster_status")
     response.raise_for_status()
     return response.json()["data"]["clusterStatus"]["loadMetricsReport"]
 

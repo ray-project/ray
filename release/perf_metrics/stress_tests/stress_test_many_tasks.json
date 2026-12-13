@@ -3,44 +3,44 @@
         {
             "perf_metric_name": "stage_0_time",
             "perf_metric_type": "LATENCY",
-            "perf_metric_value": 5.916650772094727
+            "perf_metric_value": 10.738169431686401
         },
         {
             "perf_metric_name": "stage_1_avg_iteration_time",
             "perf_metric_type": "LATENCY",
-            "perf_metric_value": 13.974480891227723
+            "perf_metric_value": 13.01863706111908
         },
         {
             "perf_metric_name": "stage_2_avg_iteration_time",
             "perf_metric_type": "LATENCY",
-            "perf_metric_value": 35.23652429580689
+            "perf_metric_value": 35.20881519317627
         },
         {
             "perf_metric_name": "stage_3_creation_time",
             "perf_metric_type": "LATENCY",
-            "perf_metric_value": 1.6458725929260254
+            "perf_metric_value": 1.487391471862793
         },
         {
             "perf_metric_name": "stage_3_time",
             "perf_metric_type": "LATENCY",
-            "perf_metric_value": 2233.5541713237762
+            "perf_metric_value": 2180.548395872116
         },
         {
             "perf_metric_name": "stage_4_spread",
             "perf_metric_type": "LATENCY",
-            "perf_metric_value": 0.29790567267326706
+            "perf_metric_value": 0.2558298559901196
         }
     ],
-    "stage_0_time": 5.916650772094727,
-    "stage_1_avg_iteration_time": 13.974480891227723,
-    "stage_1_max_iteration_time": 14.465687036514282,
-    "stage_1_min_iteration_time": 12.817598104476929,
-    "stage_1_time": 139.74486827850342,
-    "stage_2_avg_iteration_time": 35.23652429580689,
-    "stage_2_max_iteration_time": 36.06356930732727,
-    "stage_2_min_iteration_time": 34.830111265182495,
-    "stage_2_time": 176.18315863609314,
-    "stage_3_creation_time": 1.6458725929260254,
-    "stage_3_time": 2233.5541713237762,
-    "stage_4_spread": 0.29790567267326706
+    "stage_0_time": 10.738169431686401,
+    "stage_1_avg_iteration_time": 13.01863706111908,
+    "stage_1_max_iteration_time": 13.482256889343262,
+    "stage_1_min_iteration_time": 11.786530256271362,
+    "stage_1_time": 130.186457157135,
+    "stage_2_avg_iteration_time": 35.20881519317627,
+    "stage_2_max_iteration_time": 36.04200839996338,
+    "stage_2_min_iteration_time": 34.62568402290344,
+    "stage_2_time": 176.04464483261108,
+    "stage_3_creation_time": 1.487391471862793,
+    "stage_3_time": 2180.548395872116,
+    "stage_4_spread": 0.2558298559901196
 }

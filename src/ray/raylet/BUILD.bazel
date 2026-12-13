@@ -157,6 +157,7 @@ ray_cc_library(
         "@com_google_absl//absl/random",
         "@com_google_absl//absl/random:bit_gen_ref",
         "@com_google_absl//absl/strings",
+        "@nlohmann_json",
     ],
 )
 
@@ -294,6 +295,7 @@ ray_cc_library(
     deps = [
         ":worker_killing_policy_interface",
         "//src/ray/common:lease",
+        "//src/ray/common:ray_config",
         "//src/ray/common/monitors:memory_monitor_utils",
         "//src/ray/util:compat",
         "@com_google_absl//absl/strings",

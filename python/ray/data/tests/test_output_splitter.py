@@ -1,15 +1,20 @@
 import collections
 import itertools
 import random
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
 
 import ray
-from ray.data._internal.execution.interfaces import ExecutionOptions
+from ray.data._internal.execution.interfaces import ExecutionOptions, RefBundle
+from ray.data._internal.execution.interfaces.ref_bundle import ReconstructionStamp
 from ray.data._internal.execution.operators import output_splitter
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
-from ray.data._internal.execution.operators.output_splitter import OutputSplitter
+from ray.data._internal.execution.operators.output_splitter import (
+    OutputSplitter,
+    _split,
+)
 from ray.data._internal.execution.util import make_ref_bundles
 from ray.data.context import DataContext
 from ray.data.tests.conftest import noop_counter
@@ -68,6 +73,53 @@ def test_split_operator(ray_start_regular_shared, equal, chunk_size):
             output_splits[i],
             expected_splits[i],
         )
+
+
+def test_split_operator_routes_reproduced_input_to_its_split(
+    ray_start_regular_shared,
+):
+    """A re-produced input goes back to the split that took the lost one. Its
+    rows were already counted for that split, so an equal split still gives
+    every split the same fresh rows."""
+    num_splits = 2
+    input_op = InputDataBuffer(
+        DataContext.get_current(), make_ref_bundles([[i] for i in range(10)])
+    )
+    op = OutputSplitter(
+        input_op, num_splits, equal=True, data_context=DataContext.get_current()
+    )
+    op.route_reconstructed_block_to_split("consumer:7", 1)
+    op.start(ExecutionOptions(), noop_counter())
+    (reproduced,) = make_ref_bundles([[100]])
+    reproduced = replace(
+        reproduced,
+        reconstruction_stamp=ReconstructionStamp("consumer:7", frozenset({"plan"})),
+    )
+
+    fresh_rows = [[] for _ in range(num_splits)]
+    reproduced_splits = []
+
+    def drain():
+        while op.has_next():
+            bundle = op.get_next()
+            rows = [row for ref in bundle.block_refs for row in ray.get(ref)["id"]]
+            if bundle.reconstruction_stamp is not None:
+                reproduced_splits.append((bundle.output_split_idx, rows))
+            else:
+                fresh_rows[bundle.output_split_idx].extend(rows)
+
+    for i in range(5):
+        op.add_input(input_op.get_next(), 0)
+    op.add_input(reproduced, 0)
+    drain()
+    while input_op.has_next():
+        op.add_input(input_op.get_next(), 0)
+    op.all_inputs_done()
+    drain()
+
+    assert reproduced_splits == [(1, [100])]
+    assert [len(rows) for rows in fresh_rows] == [5, 5]
+    assert sorted(fresh_rows[0] + fresh_rows[1]) == list(range(10))
 
 
 @pytest.mark.parametrize("equal", [False, True])
@@ -278,6 +330,54 @@ def test_split_operator_with_locality(ray_start_regular_shared, equal, random_se
         f"Expected >=85% with locality-aware dispatching. "
         f"Hits: {locality_hits}/{total}"
     )
+
+
+def test_split_restamps_node_id_on_new_pieces(ray_start_regular_shared):
+    """Pieces created by a remote split live on the worker, not the source node.
+
+    Blocks handed through unchanged keep the source node_id: they are still
+    the original objects.
+    """
+    stale = "not-the-worker"
+    whole, sliced = make_ref_bundles([[0, 1], [2, 3, 4]])
+
+    def stamp(bundle):
+        return replace(
+            bundle,
+            blocks=tuple(
+                replace(entry, metadata=replace(entry.metadata, node_id=stale))
+                for entry in bundle.blocks
+            ),
+        )
+
+    whole, sliced = stamp(whole), stamp(sliced)
+    bundle = RefBundle(
+        blocks=whole.blocks + sliced.blocks,
+        owns_blocks=True,
+        schema=whole.schema,
+    )
+    # 2 rows of the first block, then 1 row sliced off the second.
+    left, right = _split(bundle, left_size=3)
+
+    assert left.blocks[0].ref == whole.blocks[0].ref
+    assert left.blocks[0].metadata.node_id == stale
+
+    worker = ray.get_runtime_context().get_node_id()
+    assert worker != stale
+    assert left.blocks[1].metadata.node_id == worker
+    assert right.blocks[0].metadata.node_id == worker
+    assert left.blocks[1].metadata.exec_stats is None
+    assert right.blocks[0].metadata.exec_stats is None
+    sliced_bytes = sliced.blocks[0].metadata.size_bytes
+    assert (
+        left.blocks[1].metadata.size_bytes + right.blocks[0].metadata.size_bytes
+        == sliced_bytes
+    )
+
+    assert left.num_rows() == 3
+    assert right.num_rows() == 2
+    assert list(ray.get(left.blocks[1].ref)["id"]) == [2]
+    assert list(ray.get(right.blocks[0].ref)["id"]) == [3, 4]
 
 
 def test_split_operator_warns_when_memory_constrained(ray_start_regular_shared):
