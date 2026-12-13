@@ -140,7 +140,7 @@ _prelude() {
 
   # Install locked dependencies to ensure consistent package versions
   # Strip hashes from lock file since pip can't verify hashes for VCS dependencies
-  sed 's/ \\$//; s/ --hash[^ ]*//g' python/deplocks/ci/macos_depset_py3.11.lock > /tmp/macos_depset_no_hashes.txt
+  sed 's/ \\$//; s/ --hash[^ ]*//g' python/deplocks/ci/"macos_depset_py${PYTHON}.lock" > /tmp/macos_depset_no_hashes.txt
   pip install -r /tmp/macos_depset_no_hashes.txt --no-deps
 
   ./ci/ci.sh build
@@ -158,7 +158,10 @@ _epilogue() {
     # Persist ray logs
     mkdir -p /tmp/artifacts/.ray/
     find /tmp/ray -path '*/logs/*' | tar -czf /tmp/artifacts/.ray/ray_logs.tgz -T -
-    # Cleanup runtime environment to save storage
+    # Cleanup runtime environment to save storage. virtualenv >= 21.16 leaves
+    # its app-data wheel images read-only (under runtime_resources/pip), and
+    # rm cannot empty a directory it has no write permission on.
+    chmod -R u+w /tmp/ray || true
     rm -rf /tmp/ray
     # Cleanup local caches - this should not clean up global disk cache
     bazel clean
