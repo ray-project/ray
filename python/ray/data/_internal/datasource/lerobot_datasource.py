@@ -30,6 +30,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import ray
+from ray.data._internal import video_decode
 from ray.data._internal.datasource._lerobot_compat import new_decoder_cache
 from ray.data._internal.datasource.image_utils import _ALLOWED_PIL_FORMATS
 from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
@@ -116,6 +117,10 @@ class _LeRobotRoot(NamedTuple):
     """Max seconds a decoded video frame's timestamp may differ from a row's
     timestamp before it is rejected (passed to lerobot's ``decode_video_frames``).
     Resolved at construction: the caller's value, or ``0.5 / fps`` when unset."""
+
+    decode_device: str
+    """Where video frames are decoded: ``"cpu"``, or ``"cuda"`` for the read
+    task's GPU."""
 
     delta_steps: Dict[str, List[int]]
     """``delta_timestamps`` resolved to integer frame offsets per feature key
@@ -535,6 +540,7 @@ def _build_root(
     delta_timestamps: Optional[Dict[str, List[float]]] = None,
     *,
     delta_tolerance_s: float,
+    decode_device: str,
 ) -> Tuple[_LeRobotRoot, pa.Table]:
     """Compute the per-root derived state bundle for a lerobot
     ``LeRobotDatasetMetadata`` instance.
@@ -563,6 +569,8 @@ def _build_root(
         delta_tolerance_s: Frame-grid tolerance (seconds) for the
             ``delta_timestamps`` offset check; forwarded to lerobot's
             ``check_delta_timestamps``.
+        decode_device: Where read tasks decode video frames, ``"cpu"`` or
+            ``"cuda"``.
 
     Returns:
         A ``(root_bundle, episodes_table)`` tuple: the ``_LeRobotRoot``
@@ -666,6 +674,7 @@ def _build_root(
         storage_options=video_storage_options,
         stats_json=stats_json,
         frame_tolerance_s=resolved_frame_tolerance_s,
+        decode_device=decode_device,
         delta_steps=delta_steps,
     )
     return root_bundle, episodes_table
@@ -679,6 +688,7 @@ def _resolve_root(
     delta_timestamps: Optional[Dict[str, List[float]]] = None,
     *,
     delta_tolerance_s: float,
+    decode_device: str,
 ) -> Tuple[_LeRobotRoot, pa.Table, "LeRobotDatasetMetadata"]:
     """Resolve one root into its read-task bundle + per-episode table.
 
@@ -704,6 +714,7 @@ def _resolve_root(
         frame_tolerance_s=frame_tolerance_s,
         delta_timestamps=delta_timestamps,
         delta_tolerance_s=delta_tolerance_s,
+        decode_device=decode_device,
     )
     return built_root, built_episodes, meta
 
@@ -877,7 +888,7 @@ def _read_lerobot_segment(
 
     if root.video_keys:
         video_meta = _video_episode_meta(ep_slice, root.video_keys)
-        cache = new_decoder_cache(root.storage_options)
+        cache = new_decoder_cache(root.storage_options, device=root.decode_device)
         # Video-decoder timestamp tolerance, resolved at construction.
         tolerance_s = root.frame_tolerance_s
     else:
@@ -1176,6 +1187,7 @@ def _decode_frames_by_file(
     reshape the result."""
     # Imported here, not at module top, so ``import ray.data`` stays lerobot-free
     # until video is actually decoded on a worker.
+    import torch
     from lerobot.datasets.video_utils import decode_video_frames_torchcodec
 
     assert root.video_path is not None
@@ -1187,21 +1199,20 @@ def _decode_frames_by_file(
             root.video_path.format(video_key=vk, chunk_index=chunk, file_index=fi),
         )
         # lerobot returns a torch.Tensor (N, C, H, W) normalized to float32 in
-        # [0, 1]; rescale to uint8. .cpu() first -- a CUDA tensor can't convert
-        # directly (decode is CPU-only today, so this is a no-op guard).
+        # [0, 1], on the decoder's device. Rescale to uint8 there, so a GPU
+        # copies a quarter of the bytes to host memory.
         frames = decode_video_frames_torchcodec(
             vpath,
             [timestamp for _, timestamp in requests],
             tolerance_s,
             decoder_cache=cache,
         )
-        arr = frames.permute(0, 2, 3, 1).contiguous().cpu().numpy()
-        if arr.dtype != np.uint8:
-            if arr.dtype.kind == "f":
-                # Undo lerobot's /255; round so pixels survive the round-trip.
-                arr = (arr * 255.0).round().clip(0, 255).astype(np.uint8)
-            else:
-                arr = arr.astype(np.uint8)
+        if frames.is_floating_point():
+            # Undo lerobot's /255; round so pixels survive the round-trip. In
+            # place, so one float copy of the frames is alive at a time.
+            frames = frames.mul_(255.0).round_().clamp_(0, 255)
+        frames = frames.to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+        arr = frames.cpu().numpy()
         for i, (slot, _timestamp) in enumerate(requests):
             frames_by_slot[slot] = arr[i]
     return frames_by_slot
@@ -1487,6 +1498,7 @@ class LeRobotDatasource(Datasource):
         frame_tolerance_s: Optional[float] = None,
         delta_timestamps: Optional[Dict[str, List[float]]] = None,
         delta_tolerance_s: float = 1e-4,
+        decode_device: Literal["cpu", "cuda"] = "cpu",
     ):
         """Initialize LeRobot datasource.
 
@@ -1533,6 +1545,10 @@ class LeRobotDatasource(Datasource):
                 ``delta_timestamps`` offsets; an offset must be a multiple of
                 ``1 / fps`` within this tolerance. Defaults to ``1e-4`` (lerobot's
                 ``LeRobotDataset`` default).
+            decode_device: Where video frames are decoded: ``"cpu"``, or
+                ``"cuda"`` for the GPU's hardware video decoder (NVDEC), which
+                needs torchcodec 0.14 or later and a GPU reserved for each read
+                task.
         Raises:
             ValueError: If ``frame_tolerance_s`` is non-positive, if a
                 ``delta_timestamps`` key is not a feature or an offset does not
@@ -1557,6 +1573,8 @@ class LeRobotDatasource(Datasource):
         # Validated + converted to per-root integer frame steps in ``_build_root``.
         self._delta_timestamps: Optional[Dict[str, List[float]]] = delta_timestamps
         self._delta_tolerance_s: float = delta_tolerance_s
+        video_decode.validate_decode_device(decode_device)
+        self._decode_device = decode_device
 
         try:
             self._read_granularity = _ReadGranularity(read_granularity)
@@ -1586,6 +1604,7 @@ class LeRobotDatasource(Datasource):
                 self._frame_tolerance_s,
                 delta_timestamps=self._delta_timestamps,
                 delta_tolerance_s=self._delta_tolerance_s,
+                decode_device=self._decode_device,
             )
             self.distilled_metas.append(built_root)
             self._episodes.append(built_episodes)
@@ -1928,6 +1947,7 @@ def _read_lerobot_datasets(
     max_block_bytes: int,
     delta_timestamps: Optional[Dict[str, List[float]]] = None,
     delta_tolerance_s: float = 1e-4,
+    decode_device: str = "cpu",
 ) -> Iterator[pa.Table]:
     """Resolve and read this task's chunk of whole datasets on a worker.
 
@@ -1949,6 +1969,7 @@ def _read_lerobot_datasets(
             frame_tolerance_s,
             delta_timestamps=delta_timestamps,
             delta_tolerance_s=delta_tolerance_s,
+            decode_device=decode_device,
         )
 
         # ``episodes`` is a per-root read-time pushdown. Unlike the "file" and
@@ -2020,6 +2041,9 @@ class LeRobotPerDatasetDatasource(Datasource):
         delta_tolerance_s: Frame-grid tolerance, in seconds, for
             ``delta_timestamps`` offsets. An offset must be a multiple of
             ``1 / fps`` within this tolerance. Defaults to ``1e-4``.
+        decode_device: Where video frames are decoded: ``"cpu"``, or ``"cuda"``
+            for the GPU's hardware video decoder (NVDEC), which needs
+            torchcodec 0.14 or later and a GPU reserved for each read task.
     """
 
     def __init__(
@@ -2034,6 +2058,7 @@ class LeRobotPerDatasetDatasource(Datasource):
         frame_tolerance_s: Optional[float] = None,
         delta_timestamps: Optional[Dict[str, List[float]]] = None,
         delta_tolerance_s: float = 1e-4,
+        decode_device: Literal["cpu", "cuda"] = "cpu",
     ):
         super().__init__()
 
@@ -2068,6 +2093,8 @@ class LeRobotPerDatasetDatasource(Datasource):
         self._frame_tolerance_s = frame_tolerance_s
         self._delta_timestamps = delta_timestamps
         self._delta_tolerance_s = delta_tolerance_s
+        video_decode.validate_decode_device(decode_device)
+        self._decode_device = decode_device
         self._supports_distributed_reads = not _is_local_scheme(self._roots)
 
         # Resolve ONLY the first root, purely for a representative output schema
@@ -2080,6 +2107,7 @@ class LeRobotPerDatasetDatasource(Datasource):
             self._frame_tolerance_s,
             delta_timestamps=self._delta_timestamps,
             delta_tolerance_s=self._delta_tolerance_s,
+            decode_device=self._decode_device,
         )
         self._schema: pa.Schema = first_root.schema
 
@@ -2144,6 +2172,7 @@ class LeRobotPerDatasetDatasource(Datasource):
                 max_block_bytes,
                 self._delta_timestamps,
                 self._delta_tolerance_s,
+                decode_device=self._decode_device,
             )
             start = end
             # num_rows / size_bytes are unknown before the roots are resolved on

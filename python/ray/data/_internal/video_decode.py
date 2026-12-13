@@ -28,6 +28,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Literal,
     Optional,
     Tuple,
     Union,
@@ -56,6 +57,12 @@ NVDEC_SUPPORT_MATRIX_URL = (
 # can map to an index a hair above a whole number; this keeps it in the window.
 _FRAME_INDEX_TOLERANCE = 1e-6
 
+# An open-GOP keyframe's leading frames come before it on screen but after it
+# in the file, so a seek to one of them can land on the keyframe. H.264 and
+# HEVC reorder at most 16 frames, so a decode that starts that much earlier
+# seeks to an earlier keyframe.
+_MAX_REORDER_FRAMES = 16
+
 # `_resize` filters in float32, 4 bytes for each byte of a frame, so it resizes
 # a quarter of a batch at a time to keep that copy the size of the batch.
 _RESIZE_CHUNKS = 4
@@ -83,6 +90,36 @@ def validate_resize(resize: Optional[Tuple[int, int]]) -> None:
         )
 
 
+def validate_decode_device(decode_device: str) -> None:
+    """Check a reader's ``decode_device``.
+
+    A reader takes ``"cuda"`` rather than a device index: Ray assigns each
+    task its GPUs through ``CUDA_VISIBLE_DEVICES``, so ``"cuda"`` is the GPU
+    the task reserved.
+    """
+    if decode_device not in ("cpu", "cuda"):
+        raise ValueError(
+            f"Expected `decode_device` to be 'cpu' or 'cuda', but got "
+            f"{decode_device!r} instead."
+        )
+
+
+def validate_decode_resources(
+    decode_device: str,
+    *,
+    num_gpus: Optional[float],
+    ray_remote_args: Optional[Dict[str, Any]],
+) -> None:
+    """Raise if ``decode_device`` is ``"cuda"`` but read tasks reserve no GPU."""
+    reserved = num_gpus or (ray_remote_args or {}).get("num_gpus")
+    if decode_device == "cuda" and not reserved:
+        raise ValueError(
+            "`decode_device='cuda'` needs a GPU for each read task. Pass "
+            "`num_gpus`, for example `num_gpus=0.25` to run four decoding "
+            "tasks on each GPU."
+        )
+
+
 def frame_stride(source_fps: Optional[float], fps: Optional[int]) -> int:
     """Keep every ``stride``-th frame to sample ``source_fps`` down to ``fps``."""
     if fps is None or not source_fps:
@@ -94,19 +131,23 @@ def open_decoder(
     source: Union[bytes, str, os.PathLike, BinaryIO],
     *,
     device: Union[str, "torch.device"],
+    seek_mode: Literal["exact", "approximate"] = "exact",
+    dimension_order: Literal["NHWC", "NCHW"] = "NHWC",
 ) -> "VideoDecoder":
-    """Open a torchcodec decoder that returns NHWC uint8 frames on ``device``.
+    """Open a torchcodec decoder that returns uint8 frames on ``device``.
 
     On CUDA, NVDEC decodes and frames never pass through host memory.
     torchcodec falls back to CPU decoding silently when NVDEC can't decode a
     video; this raises instead, with the cause and the fix.
 
-    The decoder scans the stream once when it opens ("exact" seek mode), so
-    frame counts, indices and stream bounds are exact.
-
     Args:
         source: Encoded video: bytes, a local path, or a seekable binary file.
         device: ``"cpu"`` or a CUDA device.
+        seek_mode: ``"exact"`` scans the whole stream when the decoder opens,
+            so frame counts, indices and stream bounds are exact.
+            ``"approximate"`` reads only the header and the frames decoded,
+            and estimates them from the average frame rate.
+        dimension_order: The layout of the frames the decoder returns.
 
     Returns:
         A torchcodec ``VideoDecoder``.
@@ -139,7 +180,7 @@ def open_decoder(
         ) from e
     if device.type == "cpu":
         return VideoDecoder(
-            source, device=device, seek_mode="exact", dimension_order="NHWC"
+            source, device=device, seek_mode=seek_mode, dimension_order=dimension_order
         )
 
     if Version(torchcodec.__version__).release < MIN_CUDA_TORCHCODEC_VERSION:
@@ -163,7 +204,10 @@ def open_decoder(
         # created. Naming it keeps a future default from changing that.
         with set_cuda_backend("nvdec"):
             decoder = VideoDecoder(
-                source, device=device, seek_mode="exact", dimension_order="NHWC"
+                source,
+                device=device,
+                seek_mode=seek_mode,
+                dimension_order=dimension_order,
             )
     except RuntimeError as e:
         if "Unsupported device" in str(e):
@@ -228,12 +272,11 @@ def iter_frames(
         indices = range(0, len(decoder), stride)
         for i in range(0, len(indices), frames_per_batch):
             chunk = list(indices[i : i + frames_per_batch])
-            batch = decoder.get_frames_at(chunk)
-            if stride > 1 and period:
-                # Sampled frames are reached by seeking.
-                _redecode_lost_frames(
-                    decoder, batch, indices=chunk, begin=begin, period=period
-                )
+            # Sampled frames are reached by seeking; consecutive ones aren't.
+            if stride > 1:
+                batch = get_frames_at(decoder, chunk)
+            else:
+                batch = decoder.get_frames_at(chunk)
             yield _columns(
                 batch,
                 torch.as_tensor(chunk, dtype=torch.int64),
@@ -284,6 +327,55 @@ def iter_frames(
             include_timestamps=include_timestamps,
             period=period,
         )
+
+
+def get_frames_at(decoder: "VideoDecoder", indices: List[int]) -> "FrameBatch":
+    """``decoder.get_frames_at(indices)``, with the frames NVDEC lost
+    re-decoded (see ``_redecode_lost_frames``)."""
+    batch = decoder.get_frames_at(indices)
+    metadata = decoder.metadata
+    if metadata.average_fps:
+        _redecode_lost_frames(
+            decoder,
+            batch,
+            indices=indices,
+            begin=metadata.begin_stream_seconds or 0.0,
+            period=1 / metadata.average_fps,
+        )
+    return batch
+
+
+def get_frames_in_runs(decoder: "VideoDecoder", indices: List[int]) -> "FrameBatch":
+    """The frames at ``indices``, in order, decoded one run of consecutive
+    indices at a time (see ``_decode_run``).
+
+    For a CUDA decoder asked for consecutive frames. When a seek lands on an
+    open-GOP keyframe, NVDEC can lose it, and ``decoder.get_frames_at`` then
+    shifts every later frame of the run, or raises at the end of the stream,
+    before the loss can be repaired.
+    """
+    import torch
+    from torchcodec import FrameBatch
+
+    metadata = decoder.metadata
+    if not indices or not metadata.average_fps:
+        return decoder.get_frames_at(indices)
+    begin, period = metadata.begin_stream_seconds or 0.0, 1 / metadata.average_fps
+    runs = list(_runs(sorted(set(indices))))
+    if len(runs) == 1 and indices == list(range(runs[0][0], runs[0][1] + 1)):
+        # One run, in order, as lerobot asks for a file's frames: no copy.
+        return _decode_run(decoder, *runs[0], begin=begin, period=period)
+    decoded: Dict[int, Tuple["FrameBatch", int]] = {}
+    for first, last in runs:
+        run = _decode_run(decoder, first, last, begin=begin, period=period)
+        for row in range(last - first + 1):
+            decoded[first + row] = (run, row)
+    rows = [decoded[index] for index in indices]
+    return FrameBatch(
+        data=torch.stack([run.data[row] for run, row in rows]),
+        pts_seconds=torch.stack([run.pts_seconds[row] for run, row in rows]),
+        duration_seconds=torch.stack([run.duration_seconds[row] for run, row in rows]),
+    )
 
 
 def empty_frames(
@@ -369,23 +461,105 @@ def _redecode_lost_frames(
     """Replace, in place, the frames of ``batch`` that NVDEC lost.
 
     When a seek lands on an open-GOP keyframe (common in HEVC), NVDEC can lose
-    it and return the next frame in its place, with that frame's timestamp
-    (torchcodec 0.14 to 1.0). Decoding into the keyframe from the frame before
-    it is always right. A frame counts as lost when its timestamp doesn't
-    match its index, which for variable frame rate video can also re-decode
-    frames that were right.
+    it and return the next frame in its place, with that frame's timestamp,
+    and every consecutive frame the same call decodes after it shifts by one
+    too (torchcodec 0.14 to 1.0). A frame counts as lost when its timestamp
+    doesn't match its index, which for variable frame rate video can also
+    re-decode frames that were right. Each run of lost frames is decoded
+    again with ``_decode_run``.
     """
     # TODO: Remove once torchcodec fixes
     # https://github.com/meta-pytorch/torchcodec/issues/1896.
     if not batch.data.is_cuda:
         return
-    found = ((batch.pts_seconds - begin) / period).round().tolist()
-    for row, (index, at) in enumerate(zip(indices, found)):
-        if index > 0 and at != index:
-            pair = decoder.get_frames_in_range(index - 1, index + 1)
-            batch.data[row] = pair.data[1]
-            batch.pts_seconds[row] = pair.pts_seconds[1]
-            batch.duration_seconds[row] = pair.duration_seconds[1]
+    found = _index_of(batch.pts_seconds, begin=begin, period=period)
+    lost = sorted({i for i, at in zip(indices, found) if at != i})
+    for first, last in _runs(lost):
+        run = _decode_run(
+            decoder, first, last, begin=begin, period=period, from_first=False
+        )
+        for row, index in enumerate(indices):
+            if first <= index <= last:
+                batch.data[row] = run.data[index - first]
+                batch.pts_seconds[row] = run.pts_seconds[index - first]
+                batch.duration_seconds[row] = run.duration_seconds[index - first]
+
+
+def _decode_run(
+    decoder: "VideoDecoder",
+    first: int,
+    last: int,
+    *,
+    begin: float,
+    period: float,
+    from_first: bool = True,
+) -> "FrameBatch":
+    """Frames ``first`` through ``last``, decoded in one call.
+
+    If a frame of the run doesn't come back, the call landed on an open-GOP
+    keyframe that NVDEC lost: a seek that lands on one loses it, and the
+    frames after it shift by one, or, when the run ends at the last frame,
+    torchcodec raises. The call is then repeated from the frame before the
+    run, so it decodes forward through the keyframe, which keeps it, and if
+    that fails too, from ``_MAX_REORDER_FRAMES`` further back, because in
+    approximate seek mode FFmpeg can seek past the frame asked for onto the
+    keyframe after it. Only if that raises too does it start at the first
+    frame. ``from_first=False`` skips the attempt from ``first`` itself, for a
+    run that already came back wrong.
+
+    Frames are taken by position, as torchcodec returns them; timestamps only
+    decide whether to repeat the call. For variable frame rate video, whose
+    timestamps stray from the frame grid, a run can be decoded up to three
+    times.
+
+    TODO: Remove once torchcodec fixes
+    https://github.com/meta-pytorch/torchcodec/issues/1896.
+    """
+    from torchcodec import FrameBatch
+
+    wanted = set(range(first, last + 1))
+    widest = max(first - 1 - _MAX_REORDER_FRAMES, 0)
+    leads = [first] if from_first else []
+    leads += [max(first - 1, 0), widest, 0]
+    window, lead = None, 0
+    for lead in dict.fromkeys(leads):
+        try:
+            window = decoder.get_frames_in_range(lead, last + 1)
+        except RuntimeError as e:
+            # A lost keyframe shifted the run past the last frame. Any other
+            # error is real.
+            if "no more frames" not in str(e) or lead == 0:
+                raise
+            continue
+        found = _index_of(window.pts_seconds, begin=begin, period=period)
+        if wanted <= set(found) or lead <= widest:
+            break
+    assert window is not None
+    rows = slice(first - lead, last - lead + 1)
+    return FrameBatch(
+        data=window.data[rows],
+        pts_seconds=window.pts_seconds[rows],
+        duration_seconds=window.duration_seconds[rows],
+    )
+
+
+def _index_of(pts: "torch.Tensor", *, begin: float, period: float) -> List[int]:
+    """The frame index each timestamp falls on, for constant frame rate."""
+    return [int(i) for i in ((pts - begin) / period).round().tolist()]
+
+
+def _runs(values: List[int]) -> Iterator[Tuple[int, int]]:
+    """Yield ``(first, last)`` for each run of consecutive ints in sorted
+    ``values``."""
+    if not values:
+        return
+    first = last = values[0]
+    for value in values[1:]:
+        if value != last + 1:
+            yield first, last
+            first = value
+        last = value
+    yield first, last
 
 
 def _columns(
