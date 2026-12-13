@@ -170,14 +170,12 @@ class DataConfig:
         """
         from ray._private.ray_constants import env_bool
         from ray.train.v2._internal.constants import (
-            DEFAULT_USE_PUSH_BASED_STREAMING_SPLIT,
             USE_PUSH_BASED_STREAMING_SPLIT_ENV_VAR,
             is_v2_enabled,
         )
 
         return is_v2_enabled() and env_bool(
-            USE_PUSH_BASED_STREAMING_SPLIT_ENV_VAR,
-            DEFAULT_USE_PUSH_BASED_STREAMING_SPLIT,
+            USE_PUSH_BASED_STREAMING_SPLIT_ENV_VAR, True
         )
 
     def _streaming_split(
