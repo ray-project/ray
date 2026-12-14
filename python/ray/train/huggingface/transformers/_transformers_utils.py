@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Iterator, Optional, Type, Union
 
+import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset, IterableDataset
 
 import ray
@@ -88,6 +89,11 @@ class RayTrainReportCallback(TrainerCallback):
             **kwargs: Other keyword arguments from the Transformers callback
                 handler. Unused.
         """
+        # Wait for rank 0 to finish writing the checkpoint so that other ranks
+        # don't copy a partially written checkpoint.
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+
         with TemporaryDirectory() as tmpdir:
             # Aggregate all the logged metrics
             metrics = {}
