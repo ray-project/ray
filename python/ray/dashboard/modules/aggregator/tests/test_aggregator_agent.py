@@ -727,8 +727,8 @@ def _add_events_request(events, dropped_task_attempts=()):
 async def test_aggregator_agent_stalled_http_publisher_keeps_exposed_events(
     monkeypatch,
 ):
-    """While the HTTP destination is down, events that only the task publishers
-    take can't evict the events waiting for HTTP."""
+    """While the HTTP destination is down, events that the task publishers take and
+    send before the next ones arrive don't evict the events waiting for HTTP."""
     agent, destinations = _create_agent_with_fake_destinations(
         monkeypatch, http_event_types="TASK_DEFINITION_EVENT", buffer_size=4
     )
@@ -766,8 +766,9 @@ async def test_aggregator_agent_stalled_http_publisher_keeps_exposed_events(
 async def test_aggregator_agent_stalled_task_publishers_keep_task_events(
     monkeypatch,
 ):
-    """While the task destinations are down, events that only the HTTP publisher
-    takes can't evict the task events waiting for them."""
+    """While the task destinations are down, events that the HTTP publisher takes
+    and sends before the next ones arrive don't evict the task events waiting for
+    them."""
     agent, destinations = _create_agent_with_fake_destinations(
         monkeypatch,
         http_event_types="TASK_DEFINITION_EVENT,ACTOR_LIFECYCLE_EVENT",
@@ -839,7 +840,8 @@ async def test_aggregator_agent_keeps_dropped_task_attempts_after_failed_publish
     monkeypatch,
 ):
     """When a batch runs out of retries, the publisher doesn't go on to drain the
-    remaining dropped task attempts into a destination that is down."""
+    remaining dropped task attempts into a destination that is down. It sends them
+    on the next request, even one with no event or metadata for it."""
     agent, destinations = _create_agent_with_fake_destinations(
         monkeypatch, http_event_types="ALL", buffer_size=4
     )
@@ -856,10 +858,13 @@ async def test_aggregator_agent_keeps_dropped_task_attempts_after_failed_publish
         assert gcs.num_calls == 1
 
         gcs.healthy = True
-        await agent.AddEvents(_add_events_request([], attempts[:1]), None)
+        actor_event = _event(RayEvent.EventType.ACTOR_LIFECYCLE_EVENT, "actor")
+        await agent.AddEvents(_add_events_request([actor_event]), None)
         await async_wait_for_condition(lambda: len(gcs.dropped_attempt_batches) == 2)
 
-    assert [len(batch) for batch in gcs.dropped_attempt_batches] == [100, 51]
+    expected = [(task_id, i) for i in range(250)]
+    assert gcs.dropped_attempt_batches == [expected[100:200], expected[200:]]
+    assert gcs.messages == []
 
 
 @pytest.mark.asyncio

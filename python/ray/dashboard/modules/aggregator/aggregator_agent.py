@@ -246,10 +246,9 @@ class AggregatorAgent(
                 )
 
         # The task publishers only wake up for the events they publish, so wake them up
-        # to send dropped task attempts that came without such events.
-        if events_data.task_events_metadata.dropped_task_attempts:
-            await self._gcs_publisher.wake()
-            await self._dashboard_head_publisher.wake()
+        # to send dropped task attempts that are pending without such events.
+        await self._gcs_publisher.wake()
+        await self._dashboard_head_publisher.wake()
 
         for publisher in self._publishers:
             publisher.record_filtered_events()

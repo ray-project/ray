@@ -1,6 +1,6 @@
 import asyncio
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
@@ -55,7 +55,8 @@ class MultiConsumerEventBuffer:
         self._has_new_events_to_consume = asyncio.Condition(self._lock)
         self._consumers: Dict[str, _ConsumerState] = {}
         # Number of consumer queues that hold each buffered event, keyed by id(event)
-        self._num_queues_holding_event: Dict[int, int] = {}
+        # and kept in arrival order
+        self._num_queues_holding_event: OrderedDict[int, int] = OrderedDict()
 
         self._max_batch_size = max_batch_size
 
@@ -94,8 +95,8 @@ class MultiConsumerEventBuffer:
             self._num_queues_holding_event[id(event_copy)] = len(targets)
 
             while len(self._num_queues_holding_event) > self._max_size:
-                # The dict keeps arrival order, so its first key is the oldest event,
-                # which is at the front of every queue that holds it.
+                # The first key is the oldest event, which is at the front of every
+                # queue that holds it.
                 oldest_event_id = next(iter(self._num_queues_holding_event))
                 for consumer_name, consumer_state in self._consumers.items():
                     events = consumer_state.events

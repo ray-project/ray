@@ -180,13 +180,13 @@ The [AddEvents()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7
 1. Records metrics for each received event.
 1. Adds each event to the `MultiConsumerEventBuffer` through [add_event()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/multi_consumer_event_buffer.py#L62).
 1. Handles errors if adding events fails.
-1. Wakes the GCS and dashboard head publishers when the request carries dropped task attempts, so that they send the attempts even if the request has no task events.
+1. Wakes the GCS and dashboard head publishers if they have dropped task attempts pending, so that they send the attempts even if the request has no task events.
 
 ### MultiConsumerEventBuffer
 
 The [MultiConsumerEventBuffer](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/multi_consumer_event_buffer.py) is an asyncio-friendly buffer with the following properties:
 
-- **Supports multiple consumers**: Each consumer has its own queue that holds only the events it accepts. An event leaves the buffer once every consumer that accepts it has consumed it, so while one publisher retries against a destination that's down, the events it doesn't publish don't pile up in the buffer.
+- **Supports multiple consumers**: Each consumer has its own queue that holds only the events it accepts. An event leaves the buffer once every consumer that accepts it has consumed it, so while one publisher retries against a destination that's down, the events it doesn't publish don't pile up in its queue. A backlog in another publisher's queue still counts toward the buffer size and can evict its events.
 - **Bounded buffer**: The buffer holds at most `max_size` events across all queues, set by `RAY_DASHBOARD_AGGREGATOR_AGENT_MAX_EVENT_BUFFER_SIZE`. Queues share one copy of an event that more than one consumer accepts, and that event counts once.
 - **Tracks evictions**: When the buffer is full, it drops the oldest event from every queue that holds it and tracks the evictions per consumer.
 - **Safe for asyncio**: Uses `asyncio.Lock` and `asyncio.Condition` for synchronization.
