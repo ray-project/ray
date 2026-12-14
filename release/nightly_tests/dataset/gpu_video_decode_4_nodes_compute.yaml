@@ -1,0 +1,23 @@
+# g6.12xlarge nodes: 48 vCPUs and 4 NVIDIA L4 GPUs each, so CPU and GPU
+# decoding run on the same hardware.
+cloud: {{env["ANYSCALE_CLOUD_NAME"]}}
+
+# Four g6.12xlarge nodes in one zone aren't always available.
+enable_cross_zone_scaling: true
+
+advanced_instance_config:
+    IamInstanceProfile: {"Name": "ray-autoscaler-v1"}
+
+head_node:
+    instance_type: g6.12xlarge
+    # Set, as in air_benchmarks/compute_gpu_4x4_aws.yaml, so the head node
+    # decodes too and all four nodes do the work.
+    resources:
+        CPU: 48
+        GPU: 4
+
+worker_nodes:
+    - instance_type: g6.12xlarge
+      min_nodes: 3
+      max_nodes: 3
+      market_type: ON_DEMAND
