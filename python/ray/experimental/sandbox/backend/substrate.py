@@ -2095,6 +2095,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             try:
                 remaining = count
                 while remaining > 0:
+                    if copies and time.monotonic() >= deadline:
+                        raise SandboxTimeoutError(
+                            f"Substrate restore of {checkpoint!r} timed out after "
+                            f"{timeout}s before copying remaining {remaining} {noun}"
+                        )
                     chunk = min(remaining, _MAX_FORK_COUNT)
                     chunk_ids = self._fork_many(
                         "",
@@ -2181,8 +2186,12 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 a copy (the default).
             worker_selector: Optional label selector overriding the backend's
                 ``RAY_SUBSTRATE_WORKER_SELECTOR`` default for the copied
-                environment (pass ``{}`` to clear the backend default). Cannot
-                be combined with ``resume_in_place=True``.
+                environment. Passing ``{}`` clears ``RAY_SUBSTRATE_WORKER_SELECTOR``
+                so the copy inherits the checkpoint source's selector (which is
+                unpinned only if the source itself had no selector; ``ate-env-api``
+                ``ForkEnvironment`` treats an empty map as inherit-from-source and
+                cannot unpin a pinned source). Cannot be combined with
+                ``resume_in_place=True``.
             **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
                 options ``create`` validates, as the docs describe; others,
                 such as ``remote``, are ignored.
@@ -2228,7 +2237,27 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         worker_selector: Optional[Dict[str, str]] = None,
         **kwargs,
     ) -> List[str]:
-        """Restore ``count`` independent copies of ``checkpoint_path`` using batched ForkEnvironment RPCs."""
+        """Restore ``count`` independent copies of ``checkpoint_path`` using batched ForkEnvironment RPCs.
+
+        Args:
+            checkpoint_path: The ``CheckpointPath``, path, or handle that
+                ``checkpoint`` returned.
+            count: Number of independent copies to create (chunked into
+                ``ForkEnvironment`` batches of at most 64 under the shared
+                ``timeout_seconds`` deadline).
+            cpu: Not enforced: the template decides resources.
+            memory: Not enforced.
+            timeout_seconds: Shared wall-clock deadline across all batches.
+            worker_selector: Optional label selector overriding the backend's
+                ``RAY_SUBSTRATE_WORKER_SELECTOR`` default for the copied
+                environments. Passing ``{}`` clears ``RAY_SUBSTRATE_WORKER_SELECTOR``
+                so copies inherit the checkpoint source's selector (which is
+                unpinned only if the source itself had no selector; ``ate-env-api``
+                ``ForkEnvironment`` treats an empty map as inherit-from-source and
+                cannot unpin a pinned source).
+            **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
+                options ``create`` validates.
+        """
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             raise ValueError(f"count must be a positive integer, got {count!r}")
         if kwargs.get("resume_in_place"):

@@ -1763,5 +1763,45 @@ def test_fork_client_refused_errors_skip_delete_eventually(
     assert len(deleted_batches[0][0]) == 3
 
 
+def test_restore_many_chunked_deadline_rolls_back_earlier_chunks(
+    fake, tmp_path, monkeypatch
+):
+    rt = SandboxRuntime()
+    sid = rt.create(image=IMAGE)
+    ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
+
+    clock = [100.0]
+    monkeypatch.setattr(sb.time, "monotonic", lambda: clock[0])
+
+    deleted_batches = []
+    monkeypatch.setattr(
+        rt.backend,
+        "_delete_eventually",
+        lambda ids, atespace: deleted_batches.append((list(ids), atespace)),
+    )
+
+    client = rt.backend.client
+    orig_fork = client.fork
+    fork_counts = []
+
+    async def _slow_first_chunk(env_id, count, **kwargs):
+        fork_counts.append(count)
+        res = await orig_fork(env_id, count, **kwargs)
+        # First chunk completes past the 1.0s shared deadline.
+        clock[0] += 1.5
+        return res
+
+    monkeypatch.setattr(client, "fork", _slow_first_chunk)
+
+    with pytest.raises(SandboxTimeoutError, match="timed out"):
+        rt.restore_many(ck, count=70, timeout_seconds=1.0)
+
+    # Chunk 2 (6 copies) must never start once deadline expired, and chunk 1
+    # (64 copies) must be scheduled for rollback deletion.
+    assert fork_counts == [64]
+    assert len(deleted_batches) == 1
+    assert len(deleted_batches[0][0]) == 64
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-sv", __file__]))
