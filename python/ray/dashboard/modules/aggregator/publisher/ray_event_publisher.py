@@ -4,6 +4,7 @@ import random
 from abc import ABC, abstractmethod
 from typing import Dict, Optional
 
+from ray.core.generated import events_base_event_pb2
 from ray.dashboard.modules.aggregator.constants import (
     CONSUMER_TAG_KEY,
 )
@@ -48,6 +49,16 @@ class RayEventPublisherInterface(ABC):
     @abstractmethod
     async def wait_until_running(self, timeout: Optional[float] = None) -> bool:
         """Wait until the publisher has started."""
+        pass
+
+    @abstractmethod
+    def can_expose_event(self, event: events_base_event_pb2.RayEvent) -> bool:
+        """Check if the publisher publishes this event to its destination."""
+        pass
+
+    @abstractmethod
+    def record_filtered_events(self, num_filtered: int) -> None:
+        """Record events that were filtered out before reaching the publisher."""
         pass
 
 
@@ -152,6 +163,15 @@ class RayEventPublisher(RayEventPublisherInterface):
         except asyncio.TimeoutError:
             return False
 
+    def can_expose_event(self, event: events_base_event_pb2.RayEvent) -> bool:
+        return self._publish_client.can_expose_event(event)
+
+    def record_filtered_events(self, num_filtered: int) -> None:
+        if num_filtered > 0:
+            metric_recorder.set_metric_value(
+                filtered_counter_name, self._common_metric_tags, int(num_filtered)
+            )
+
     async def _async_publish_with_retries(self, batch) -> None:
         """Attempts to publish a batch with retries.
 
@@ -220,10 +240,7 @@ class RayEventPublisher(RayEventPublisherInterface):
                 self._common_metric_tags,
                 int(num_published),
             )
-        if num_filtered > 0:
-            metric_recorder.set_metric_value(
-                filtered_counter_name, self._common_metric_tags, int(num_filtered)
-            )
+        self.record_filtered_events(num_filtered)
         metric_recorder.set_metric_value(
             consecutive_failures_gauge_name, self._common_metric_tags, 0
         )
@@ -287,3 +304,9 @@ class NoopPublisher(RayEventPublisherInterface):
 
     async def wait_until_running(self, timeout: Optional[float] = None) -> bool:
         return True
+
+    def can_expose_event(self, event: events_base_event_pb2.RayEvent) -> bool:
+        return False
+
+    def record_filtered_events(self, num_filtered: int) -> None:
+        pass

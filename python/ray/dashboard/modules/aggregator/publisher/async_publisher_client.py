@@ -88,7 +88,7 @@ class PublisherClientInterface(ABC):
         """Count the number of events in a given PublishBatch."""
         return len(batch.events)
 
-    def _can_expose_event(self, event) -> bool:
+    def can_expose_event(self, event) -> bool:
         """Check if an event should be allowed to be published."""
         if self._allow_all_event_types:
             return True
@@ -147,7 +147,7 @@ class AsyncHttpPublisherClient(PublisherClientInterface):
                 num_events_published=0,
                 num_events_filtered_out=0,
             )
-        filtered = [e for e in events_batch if self._can_expose_event(e)]
+        filtered = [e for e in events_batch if self.can_expose_event(e)]
         num_filtered_out = len(events_batch) - len(filtered)
         if not filtered:
             # All filtered out -> success but nothing published
@@ -263,7 +263,7 @@ class AsyncGCSTaskEventsPublisherClient(PublisherClientInterface):
             )
 
         # Filter events based on exposable event types
-        filtered_events = [e for e in events if self._can_expose_event(e)]
+        filtered_events = [e for e in events if self.can_expose_event(e)]
         num_filtered_out = len(events) - len(filtered_events)
 
         if not filtered_events and not has_dropped_task_attempts:
@@ -391,7 +391,7 @@ class AsyncDashboardHeadPublisherClient(PublisherClientInterface):
             )
 
         # Filter events based on exposable event types
-        filtered_events = [e for e in events if self._can_expose_event(e)]
+        filtered_events = [e for e in events if self.can_expose_event(e)]
         num_filtered_out = len(events) - len(filtered_events)
 
         if not filtered_events and not has_dropped_task_attempts:

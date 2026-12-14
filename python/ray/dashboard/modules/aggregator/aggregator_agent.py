@@ -190,6 +190,12 @@ class AggregatorAgent(
             logger.info("Publishing events to the dashboard head is disabled")
             self._dashboard_head_publisher = NoopPublisher()
 
+        # The GCS and dashboard head publishers send pending task metadata with their
+        # next batch, so every event has to reach the buffer while one is enabled.
+        self._filter_events_on_receipt = not (
+            PUBLISH_EVENTS_TO_GCS or PUBLISH_TASK_EVENTS_TO_DASHBOARD_HEAD
+        )
+
         # Metrics
         self._open_telemetry_metric_recorder = OpenTelemetryMetricRecorder()
 
@@ -219,6 +225,7 @@ class AggregatorAgent(
 
         received_count = len(request.events_data.events)
         failed_count = 0
+        filtered_count = 0
         events_data = request.events_data
 
         if PUBLISH_EVENTS_TO_GCS:
@@ -230,15 +237,25 @@ class AggregatorAgent(
 
         for event in events_data.events:
             try:
+                # An event that isn't published would only take buffer space away
+                # from the events that are waiting to be published.
+                if (
+                    self._filter_events_on_receipt
+                    and not self._http_endpoint_publisher.can_expose_event(event)
+                ):
+                    filtered_count += 1
+                    continue
                 await self._event_buffer.add_event(event)
             except Exception as e:
                 failed_count += 1
                 logger.error(
-                    f"Failed to add event with id={event.event_id.decode()} to buffer. "
+                    f"Failed to add event with id={event.event_id.hex()} to buffer. "
                     "Error: %s",
                     e,
                 )
 
+        if filtered_count > 0:
+            self._http_endpoint_publisher.record_filtered_events(filtered_count)
         if received_count > 0:
             self._open_telemetry_metric_recorder.set_metric_value(
                 self._events_received_metric_name, self._common_tags, received_count

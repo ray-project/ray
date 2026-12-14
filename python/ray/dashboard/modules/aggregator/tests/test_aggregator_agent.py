@@ -1,12 +1,14 @@
 import base64
 import json
 import sys
+import threading
 import uuid
 from typing import Optional
 from unittest.mock import MagicMock
 
 import pytest
 from google.protobuf.timestamp_pb2 import Timestamp
+from werkzeug.wrappers import Response
 
 import ray.dashboard.consts as dashboard_consts
 from ray._common.network_utils import find_free_port
@@ -530,6 +532,82 @@ def test_aggregator_agent_profile_events_not_exposed(
         assert req_json[0]["event_type"] == "TASK_DEFINITION_EVENT"
     else:
         assert req_json[0]["eventType"] == "TASK_DEFINITION_EVENT"
+
+
+@pytest.mark.parametrize(
+    "ray_start_cluster_head_with_env_vars",
+    [
+        {
+            "env_vars": generate_event_export_env_vars(
+                additional_env_vars={
+                    "RAY_DASHBOARD_AGGREGATOR_AGENT_MAX_EVENT_BUFFER_SIZE": "2",
+                    "RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES": "TASK_DEFINITION_EVENT",
+                    "RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_MAX_RETRIES": "-1",
+                    "RAY_DASHBOARD_AGGREGATOR_AGENT_PUBLISHER_MAX_BACKOFF_SECONDS": "0.1",
+                    "RAY_enable_task_events_to_dashboard_head": "0",
+                }
+            )
+        },
+    ],
+    indirect=True,
+)
+def test_aggregator_agent_unexposed_events_do_not_evict_exposed_events(
+    ray_start_cluster_head_with_env_vars,
+    httpserver,
+    fake_timestamp,
+):
+    """Events that the HTTP publisher doesn't expose aren't buffered, so they can't
+    evict exposed events that are still waiting to be published."""
+    cluster = ray_start_cluster_head_with_env_vars
+    stub = get_event_aggregator_grpc_stub(
+        cluster.gcs_address, cluster.head_node.node_id
+    )
+
+    endpoint_is_up = threading.Event()
+    request_rejected = threading.Event()
+    published_messages = []
+
+    def handler(request):
+        if not endpoint_is_up.is_set():
+            request_rejected.set()
+            return Response("", status=503)
+        published_messages.extend(e["message"] for e in json.loads(request.data))
+        return Response("", status=200)
+
+    httpserver.expect_request("/", method="POST").respond_with_handler(handler)
+
+    def task_definition_event(event_id, message):
+        return RayEvent(
+            event_id=event_id,
+            source_type=RayEvent.SourceType.CORE_WORKER,
+            event_type=RayEvent.EventType.TASK_DEFINITION_EVENT,
+            timestamp=fake_timestamp[0],
+            severity=RayEvent.Severity.INFO,
+            message=message,
+        )
+
+    # The publisher takes this event out of the buffer and keeps retrying it while
+    # the endpoint is down, so the events below stay in the buffer.
+    stub.AddEvents(
+        AddEventsRequest(
+            events_data=RayEventsData(events=[task_definition_event(b"1", "event1")])
+        )
+    )
+    wait_for_condition(request_rejected.is_set)
+
+    # More unexposed profile events than the buffer holds follow the exposed event.
+    stub.AddEvents(
+        AddEventsRequest(
+            events_data=RayEventsData(
+                events=[task_definition_event(b"2", "event2")]
+                + [_create_profile_event_request(fake_timestamp[0]) for _ in range(5)]
+            )
+        )
+    )
+
+    endpoint_is_up.set()
+    wait_for_condition(lambda: "event2" in published_messages)
+    assert published_messages == ["event1", "event2"]
 
 
 @pytest.mark.parametrize(

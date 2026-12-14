@@ -178,7 +178,8 @@ The [AddEvents()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7
 1. Checks whether event processing is enabled.
 1. Iterates through the events in the request.
 1. Records metrics for each received event.
-1. Adds each event to the `MultiConsumerEventBuffer` through [add_event()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/multi_consumer_event_buffer.py#L62).
+1. When only the HTTP publisher is enabled, skips each event that it doesn't expose, so that the event doesn't take buffer space from events that are waiting to be published. See [Event filtering](#event-filtering).
+1. Adds each remaining event to the `MultiConsumerEventBuffer` through [add_event()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/multi_consumer_event_buffer.py#L62).
 1. Handles errors if adding events fails.
 
 ### MultiConsumerEventBuffer
@@ -198,7 +199,7 @@ The buffer provides the following key operations:
 
 ### Event filtering
 
-The agent checks whether it can expose an event to external services through [_can_expose_event()](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/aggregator_agent.py#L195). Ray publishes externally only the events whose type is in the `EXPOSABLE_EVENT_TYPES` set.
+Each publisher client decides whether to publish an event through `can_expose_event()`. The HTTP client publishes only the event types listed in `RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES`. When neither the GCS publisher nor the dashboard head publisher is enabled, the agent doesn't buffer an event that the HTTP client doesn't expose. It counts that event as filtered when it receives the event. Those two publishers send pending task metadata with their next batch, so the agent buffers every event while one of them is enabled.
 
 ## Event publishing to HTTP
 
@@ -220,7 +221,7 @@ The publisher runs in an async context and uses `asyncio` for non-blocking opera
 
 The [AsyncHttpPublisherClient](https://github.com/ray-project/ray/blob/4ebdc0abe5e5a551625fe7f87053c7e668a6ff74/python/ray/dashboard/modules/aggregator/publisher/async_publisher_client.py#L60) handles HTTP publishing in the following steps:
 
-1. **Event filtering**: Filters events using `events_filter_fn`, typically `_can_expose_event`.
+1. **Event filtering**: Filters events using `can_expose_event()`.
 1. **JSON conversion**: Converts protobuf events to JSON dictionaries.
    - Uses `message_to_json()` from protobuf.
    - Optionally preserves proto field names or converts them to camelCase.
