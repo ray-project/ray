@@ -4,7 +4,8 @@ formats.
 Each file is one read unit, read whole. The schema is the format's data
 columns, the partition columns found in the sampled paths, and the
 synthesized columns (``path`` for ``include_paths``). No file is opened while
-planning: read tasks are sized by bytes on disk.
+planning: read tasks are sized by :meth:`FileStreamDatasourceV2._size_estimator`,
+bytes on disk unless a format estimates its decoded size.
 """
 
 from __future__ import annotations
@@ -40,6 +41,9 @@ from ray.data._internal.datasource_v2.interfaces.file_manifest import FileManife
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     FilePartitioner,
     PartitionHints,
+)
+from ray.data._internal.datasource_v2.interfaces.in_memory_size_estimator import (
+    InMemorySizeEstimator,
 )
 from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
@@ -149,8 +153,17 @@ class FileStreamDatasourceV2(FileDataSourceV2):
     ) -> Optional[FilePartitioner]:
         if hints is None:
             return None
-        # Sized by bytes on disk, as V1 does, without opening files.
-        return RoundRobinPartitioner(OnDiskSizeEstimator(), hints=hints)
+        return RoundRobinPartitioner(self._size_estimator(), hints=hints)
+
+    def _size_estimator(self) -> InMemorySizeEstimator:
+        """Estimate each file's decoded size, which sizes the read tasks.
+
+        Defaults to bytes on disk, as V1 does for binary files, without
+        opening any. A format that decodes to many times its encoded size,
+        such as images or video, overrides this so a read task's peak decoded
+        memory stays near its target.
+        """
+        return OnDiskSizeEstimator()
 
     @property
     @override

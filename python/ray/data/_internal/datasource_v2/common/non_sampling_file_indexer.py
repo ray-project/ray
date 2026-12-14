@@ -178,8 +178,9 @@ class NonSamplingFileIndexer(FileIndexer):
         ``FooterFileIndexer`` is the Parquet example. This default ignores
         ``predicate``, ``limit`` and ``projected_columns``.
         """
-        # ``list_file_infos`` already skips zero-size files and applies pruners,
-        # so this method only batches them into manifests, one row per file.
+        # ``list_file_infos`` already skips zero-size files (unless
+        # ``keep_empty_files`` is set) and applies pruners, so this method
+        # only batches them into manifests, one row per file.
         # Shuffle, when requested, happens after path discovery and before the
         # manifests are built.
         file_infos = self._iter_file_infos_for_list(
@@ -388,7 +389,8 @@ class NonSamplingFileIndexer(FileIndexer):
         pruners: Optional[List[FilePruner]] = None,
         preserve_order: bool = False,
     ) -> Iterable[FileInfo]:
-        """Yield pruned, non-empty ``FileInfo``\\ s (path + on-disk size).
+        """Yield pruned ``FileInfo``\\ s (path + on-disk size), skipping
+        zero-size files unless ``keep_empty_files`` is set.
 
         The raw file-info stream that :meth:`list_files` (via
         :meth:`_iter_file_infos_for_list`) optionally shuffles, then chunks
@@ -426,8 +428,9 @@ class NonSamplingFileIndexer(FileIndexer):
         self,
         file_infos: Iterable[FileInfo],
     ) -> Iterable[FileManifest]:
-        # ``file_infos`` are already filtered (zero-size skipped, pruners applied)
-        # by ``list_file_infos``; this method only batches them into manifests,
+        # ``file_infos`` are already filtered (zero-size skipped unless
+        # ``keep_empty_files`` is set, pruners applied) by
+        # ``list_file_infos``; this method only batches them into manifests,
         # one row per entry of ``_chunk_metadatas_of_file``. Indexers that read
         # a file to split it (the Parquet footer indexer) override
         # ``list_files`` instead.

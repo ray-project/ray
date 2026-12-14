@@ -12,13 +12,13 @@ which turns one open stream into Arrow tables; the base class does the rest:
   ``arrow_open_stream_args``, inferring the compression codec from the path
   and decompressing Snappy with python-snappy, as V1 ``FileBasedDatasource``
   does;
-- retries transient errors by reopening the file, so every attempt replays the
-  same rows;
+- retries transient errors, up to ``DataContext.io_retry_max_attempts``, by
+  reopening the file, so every attempt replays the same rows;
 - evaluates a pushed-down partition predicate on the path before opening it;
 - applies the per-task row limit;
-- appends partition columns and synthesized columns such as ``path``, null-fills
-  planned columns a file lacks, applies the projection, and refuses
-  pickled-object columns.
+- appends the planned partition columns and synthesized columns such as
+  ``path``, null-fills planned columns a file lacks, applies the projection,
+  and refuses pickled-object columns.
 
 :class:`FixedRowsPerFileMetadata` is the matching ``SupportsMetadata`` for a
 format whose every file holds the same number of rows, such as one binary blob
@@ -54,6 +54,7 @@ from ray.data._internal.planner.plan_expression.expression_visitors import (
     get_column_references,
 )
 from ray.data._internal.util import (
+    RetryingPyFileSystem,
     iterate_with_retry,
 )
 from ray.data.block import BlockMetadata
@@ -113,8 +114,15 @@ class FileStreamReader(Reader[FileManifest], ABC):
             synthesized_columns: Columns appended to every table rather than
                 read, e.g. ``PathColumn`` for ``include_paths``.
             schema: Dataset schema, used to type partition columns and to
-                null-fill the columns a file's path lacks.
+                null-fill the columns a file's path lacks. A partition key
+                the schema doesn't plan, because the sampled paths didn't
+                have it, is dropped.
         """
+        # ``read`` retries each file's open and decode as one unit, so a
+        # ``RetryingPyFileSystem`` would only stack a second retry loop
+        # inside it.
+        if isinstance(filesystem, RetryingPyFileSystem):
+            filesystem = filesystem.unwrap()
         self._filesystem = filesystem
         self._open_stream_args = dict(open_stream_args or {})
         self._columns = list(columns) if columns is not None else None
@@ -178,6 +186,7 @@ class FileStreamReader(Reader[FileManifest], ABC):
                 partial(self._read_file, path),
                 f"read {path}",
                 match=list(ctx.retried_io_errors),
+                max_attempts=ctx.io_retry_max_attempts,
             ):
                 if remaining is not None:
                     if table.num_rows > remaining:
@@ -264,14 +273,24 @@ class FileStreamReader(Reader[FileManifest], ABC):
     def _append_partition_columns(
         self, table: pa.Table, path: str, wanted: Optional[Set[str]]
     ) -> pa.Table:
-        """Append the partition values parsed from ``path``, if wanted."""
+        """Append the partition values parsed from ``path``, if wanted.
+
+        With a schema, only the partition columns it plans are appended: the
+        schema takes partition keys from sampled paths, so a key only
+        unsampled paths have would otherwise give this block a column the
+        plan doesn't have.
+        """
         if self._partition_parser is None:
             return table
         num_rows = table.num_rows
         partitions = self._partition_parser(path)
         _raise_on_partition_field_clash(partitions, table.column_names)
+        schema = self._schema
+        planned = set(schema.names) if schema is not None else None
         for name, value in partitions.items():
             if wanted is not None and name not in wanted:
+                continue
+            if planned is not None and name not in planned:
                 continue
             table = table.append_column(
                 name, _broadcast_partition_value(name, value, num_rows, self._schema)

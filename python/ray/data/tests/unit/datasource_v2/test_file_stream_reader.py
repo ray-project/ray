@@ -8,7 +8,8 @@ from typing import Any, Iterator, List, Optional
 import pyarrow as pa
 import pytest
 import snappy
-from pyarrow.fs import FileSystem, LocalFileSystem
+from fsspec.implementations.local import LocalFileSystem as FsspecLocalFileSystem
+from pyarrow.fs import FileSystem, FSSpecHandler, LocalFileSystem, PyFileSystem
 
 from ray.data._internal.arrow_block import _BATCH_SIZE_PRESERVING_STUB_COL_NAME
 from ray.data._internal.datasource_v2.common.file_stream_datasource_v2 import (
@@ -34,6 +35,8 @@ from ray.data._internal.datasource_v2.interfaces.synthesized_columns import (
     SynthesizedColumn,
 )
 from ray.data._internal.object_extensions.arrow import ArrowPythonObjectArray
+from ray.data._internal.untrusted_unpickling import forbid_untrusted_unpickling
+from ray.data._internal.util import RetryingPyFileSystem
 from ray.data.context import DataContext
 from ray.data.datasource.partitioning import Partitioning, PartitionStyle
 from ray.data.expressions import col
@@ -161,6 +164,32 @@ def test_reader_retries_by_reopening_the_file(tmp_path, monkeypatch):
     assert len(opened) == 2
 
 
+def test_reader_retries_up_to_io_retry_max_attempts_once(
+    tmp_path, monkeypatch, restore_data_context
+):
+    """A ``RetryingPyFileSystem`` around the filesystem adds no retries of its own."""
+    path = _write(tmp_path / "a.txt", "a\n")
+    ctx = DataContext.get_current()
+    ctx.retried_io_errors = ["flaky storage"]
+    ctx.io_retry_max_attempts = 3
+    monkeypatch.setattr("ray.data._internal.util.time.sleep", lambda _: None)
+    opens = []
+
+    class FlakyFileSystem(FsspecLocalFileSystem):
+        def _open(self, path, *args, **kwargs):
+            opens.append(path)
+            raise OSError("flaky storage")
+
+    filesystem = RetryingPyFileSystem.wrap(
+        PyFileSystem(FSSpecHandler(FlakyFileSystem())),
+        retryable_errors=ctx.retried_io_errors,
+    )
+
+    with pytest.raises(OSError, match="flaky storage"):
+        list(LineReader(filesystem=filesystem).read(_manifest(path)))
+    assert len(opens) == 3
+
+
 def test_reader_rejects_chunked_manifests(tmp_path):
     path = _write(tmp_path / "a.txt", "a\n")
     manifest = FileManifest.construct_manifest(
@@ -253,6 +282,20 @@ def test_reader_rejects_a_partition_field_named_like_a_data_column(tmp_path):
         list(reader.read(_manifest(path)))
 
 
+def test_reader_drops_partition_keys_the_schema_does_not_plan(tmp_path):
+    # The schema's partition columns come from sampled paths; a key only an
+    # unsampled path has must not give its block an extra column.
+    path = _write(tmp_path / "year=2024" / "a.txt", "a\n")
+    reader = LineReader(
+        partitioning=Partitioning(PartitionStyle.HIVE, base_dir=str(tmp_path)),
+        schema=LINE_SCHEMA,
+    )
+
+    table = pa.concat_tables(list(reader.read(_manifest(path))))
+
+    assert table.equals(pa.table({"line": ["a"]}, schema=LINE_SCHEMA))
+
+
 def test_reader_applies_partition_predicate_before_opening(tmp_path):
     root = _write(tmp_path / "root.txt", "r\n")
     nested = _write(tmp_path / "year=2024" / "a.txt", "n\n")
@@ -288,8 +331,10 @@ def test_reader_rejects_pickled_object_columns(tmp_path):
         def _read_stream(self, stream, path):
             yield pa.table({"obj": ArrowPythonObjectArray.from_objects([object()])})
 
-    with pytest.raises(ValueError, match="arrow_pickled_object"):
-        list(PickledReader().read(_manifest(path)))
+    # Read tasks run under this guard, which is what makes the check raise.
+    with forbid_untrusted_unpickling():
+        with pytest.raises(ValueError, match="arrow_pickled_object"):
+            list(PickledReader().read(_manifest(path)))
 
 
 def test_scanner_metadata_row_count_is_exact_until_a_pushdown_drops_rows():
