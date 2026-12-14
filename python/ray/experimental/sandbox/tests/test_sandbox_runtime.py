@@ -788,13 +788,63 @@ def test_warm_pool_boots_on_a_few_threads():
         and time.monotonic() < deadline
     ):
         time.sleep(0.01)
-    assert len(runtime._warm._boots._threads) == _WARM_BOOT_CONCURRENCY
+    assert len(runtime._warm._workers) == _WARM_BOOT_CONCURRENCY
     assert not runtime.wait_for_warm_pool(timeout_seconds=0.1)
     release.set()
     assert runtime.wait_for_warm_pool(timeout_seconds=10)
     assert runtime._backend.most_running == _WARM_BOOT_CONCURRENCY
     assert len(runtime._backend.configs) == 24
     runtime.close()
+
+
+_EXITS_WITHOUT_CLOSE = """
+import sys
+import threading
+
+from ray.experimental.sandbox.runtime import SandboxRuntime
+
+booting = threading.Semaphore(0)
+
+
+class Backend:
+    image_manager = None
+
+    def create_sandbox(self, config):
+        with open(sys.argv[1], "a") as boots:
+            boots.write("boot\\n")
+        booting.release()
+        # Still booting when the process exits.
+        threading.Event().wait()
+
+    def assign_config(self, sandbox_id, config):
+        pass
+
+
+runtime = SandboxRuntime(Backend(), warm_pool=[{"image": "img", "size": 12}])
+for _ in range(int(sys.argv[2])):
+    booting.acquire()
+"""
+
+
+def test_a_process_that_exits_without_close_starts_no_queued_boot(tmp_path):
+    """A pool boots on daemon threads, so a process that exits without
+    closing its pool exits at once: it doesn't first boot every sandbox that
+    is still queued."""
+    from ray.experimental.sandbox.runtime import _WARM_BOOT_CONCURRENCY
+
+    boots = tmp_path / "boots"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _EXITS_WITHOUT_CLOSE,
+            str(boots),
+            str(_WARM_BOOT_CONCURRENCY),
+        ],
+        check=True,
+        timeout=60,
+    )
+    assert len(boots.read_text().splitlines()) == _WARM_BOOT_CONCURRENCY
 
 
 def test_a_matching_create_gets_the_profiles_env_warm_or_cold():

@@ -1,10 +1,11 @@
 import asyncio
 import collections
-import concurrent.futures
 import dataclasses
+import functools
 import json
 import logging
 import os
+import queue
 import tempfile
 import threading
 import time
@@ -150,18 +151,32 @@ class _WarmPool:
             self._profiles[key] = cfg
             self._slots[key] = [_Slot(key) for _ in range(size)]
             self._ready[key] = collections.deque()
-        # Boots queue here and run a few at a time.
-        self._boots = concurrent.futures.ThreadPoolExecutor(
-            max_workers=_WARM_BOOT_CONCURRENCY,
-            thread_name_prefix="sandbox-warm-pool",
-        )
-        # So do the deletes of sandboxes that died while ready. A pool whose
-        # sandboxes died together would otherwise delete them all at once.
-        self._discards = concurrent.futures.ThreadPoolExecutor(
-            max_workers=_WARM_BOOT_CONCURRENCY,
-            thread_name_prefix="sandbox-warm-pool-discard",
-        )
+        # Boots queue here and run a few at a time. So do the deletes of
+        # sandboxes that died while ready: a pool whose sandboxes died
+        # together would otherwise delete them all at once. The threads are
+        # daemons, so a process that exits without closing its pool starts
+        # none of the boots still queued.
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        total = sum(len(slots) for slots in self._slots.values())
+        self._workers = [
+            threading.Thread(target=self._work, name="sandbox-warm-pool", daemon=True)
+            for _ in range(min(_WARM_BOOT_CONCURRENCY, total))
+        ]
+        for worker in self._workers:
+            worker.start()
         self.refill_all()
+
+    def _work(self) -> None:
+        """Run queued boots and discards until close queues a None."""
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            try:
+                job()
+            except Exception:
+                # The thread has the jobs behind this one to run.
+                logger.exception("A warm-pool boot or delete failed")
 
     def with_profile_env(self, cfg: SandboxConfig) -> SandboxConfig:
         """Give a create that matches a profile the profile's env, under its own.
@@ -195,10 +210,10 @@ class _WarmPool:
                     slot.state = _CLAIMED
                     taken = slot.sandbox_id
                 else:
-                    # Died while ready: free what it holds. Submitted under
-                    # the lock, so none lands after close's shutdown.
+                    # Died while ready: free what it holds. Queued under the
+                    # lock, so none lands after close has stopped the workers.
                     slot.state = _DELETING
-                    self._discards.submit(self._discard, slot.sandbox_id)
+                    self._jobs.put(functools.partial(self._discard, slot.sandbox_id))
         return taken
 
     def _discard(self, instance_id: str) -> None:
@@ -267,9 +282,9 @@ class _WarmPool:
             for slot in self._slots[key]:
                 if slot.state == _EMPTY:
                     slot.state = _BOOTING
-                    # Submitted under the lock, so none lands after close's
-                    # shutdown.
-                    self._boots.submit(self._boot, slot)
+                    # Queued under the lock, so none lands after close has
+                    # stopped the workers.
+                    self._jobs.put(functools.partial(self._boot, slot))
 
     def refill_all(self) -> None:
         for key in self._profiles:
@@ -368,11 +383,14 @@ class _WarmPool:
             self._changed.notify_all()
         for timer in retries:
             timer.cancel()
-        # Queued boots never start. One already booting deletes its sandbox
-        # when it finishes, and close waits for it, and for the deletes of
-        # sandboxes that died: once it returns, the pool holds nothing.
-        self._boots.shutdown(wait=True, cancel_futures=True)
-        self._discards.shutdown(wait=True)
+        # Queued boots find the pool closed and boot nothing. One already
+        # booting deletes its sandbox when it finishes, and close waits for
+        # it, and for the deletes of sandboxes that died: once it returns,
+        # the pool holds nothing.
+        for _ in self._workers:
+            self._jobs.put(None)
+        for worker in self._workers:
+            worker.join()
         return ready
 
 
