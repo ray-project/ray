@@ -228,9 +228,7 @@ def create_collective_group(
         raise RuntimeError(
             "World size must be greater than zero. Got '{}'.".format(world_size)
         )
-    if not all(r >= 0 for r in ranks):
-        raise RuntimeError("Ranks must be non-negative.")
-    if not all(r < world_size for r in ranks):
+    if len(ranks) > world_size:
         raise RuntimeError("Ranks cannot be greater than world_size.")
 
     # Check if backend is registered and available
