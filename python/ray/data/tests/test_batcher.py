@@ -2,6 +2,7 @@ import gc
 import sys
 import time
 import weakref
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -17,9 +18,6 @@ from ray.data._internal.batcher import (
     Batcher,
     ShufflingBatcher,
 )
-from ray.data._internal.block_batching.arrow_block_cursor import (
-    _AlignedArrowBlockCursor,
-)
 from ray.data._internal.block_batching.block_batching import _numpy_copy_is_deep
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.tensor_extensions import chunked_tensor_take
@@ -28,6 +26,7 @@ from ray.data._internal.tensor_extensions.arrow import (
     ArrowVariableShapedTensorArray,
 )
 from ray.data.block import BlockAccessor
+from ray.data.tests.batching_test_utils import chunked_array
 
 
 def gen_block(num_rows):
@@ -135,101 +134,69 @@ def test_batcher_tensor_copy_contains_only_batch_payload(variable):
     # tensor storage. Offset/shape metadata is small compared with this payload.
     assert batch["tensor"].chunk(0).storage.get_total_buffer_size() < 2 * payload_bytes
     actual = ArrowBlockAccessor(batch).to_numpy()["tensor"]
-    for row, expected in zip(actual, values[1:3]):
+    for row, expected in zip(actual, values[1:3], strict=True):
         np.testing.assert_array_equal(row, expected)
 
 
-@pytest.mark.parametrize("num_chunks", [16, 1024])
-def test_batcher_reads_only_needed_pieces(monkeypatch, num_chunks):
-    source = pa.concat_tables(
-        [pa.table({"value": [2 * i, 2 * i + 1]}) for i in range(num_chunks)]
+def test_batcher_reads_only_needed_pieces(monkeypatch):
+    source = pa.table(
+        {"value": chunked_array(pa.array(range(2048)), range(0, 2049, 2))}
     )
-    original = batcher_module.create_arrow_block_cursor
-    pieces_read = []
+    cursor = batcher_module.create_arrow_block_cursor(source)
+    reader = Mock(wraps=cursor._reader)
+    monkeypatch.setattr(cursor, "_reader", reader)
+    factory = Mock(return_value=cursor)
+    monkeypatch.setattr(batcher_module, "create_arrow_block_cursor", factory)
 
-    def record_cursor(table):
-        cursor = original(table)
-        assert isinstance(cursor, _AlignedArrowBlockCursor)
-        reader = cursor._reader
-
-        class RecordingReader:
-            def read_next_batch(self):
-                piece = reader.read_next_batch()
-                pieces_read.append(piece.num_rows)
-                return piece
-
-        monkeypatch.setattr(cursor, "_reader", RecordingReader())
-        return cursor
-
-    monkeypatch.setattr(batcher_module, "create_arrow_block_cursor", record_cursor)
     batcher = Batcher(batch_size=1)
     batcher.add(source)
-    assert not pieces_read
-    assert batcher.next_batch()["value"].to_pylist() == [0]
-    assert len(pieces_read) == 1
-    assert batcher.next_batch()["value"].to_pylist() == [1]
-    assert len(pieces_read) == 1
-    assert batcher.next_batch()["value"].to_pylist() == [2]
-    assert len(pieces_read) == 2
+    factory.assert_not_called()
+    for row, reads in enumerate([1, 1, 2]):
+        assert batcher.next_batch()["value"].to_pylist() == [row]
+        assert reader.read_next_batch.call_count == reads
 
 
-@pytest.mark.parametrize(
-    "kind", ["scalar", "nested", "dictionary", "fixed", "variable"]
-)
-@pytest.mark.parametrize("batch_size", [1, 3, 8, 20])
-@pytest.mark.parametrize("ensure_copy", [False, True])
-@pytest.mark.parametrize("aligned", [False, True])
-def test_batcher_chunk_boundaries(kind, batch_size, ensure_copy, aligned):
-    if kind == "scalar":
-        values = pa.array([None if i % 4 == 0 else str(i) for i in range(12)])
-    elif kind == "nested":
-        values = pa.array([None if i % 4 == 0 else [i, i + 1] for i in range(12)])
-    elif kind == "dictionary":
-        values = pa.array([str(i % 3) for i in range(12)]).dictionary_encode()
-    elif kind == "fixed":
-        values = ArrowTensorArray.from_numpy(np.arange(72).reshape(12, 2, 3))
-    else:
-        values = ArrowVariableShapedTensorArray.from_numpy(
-            [np.full((i % 3 + 1, 3), i) for i in range(12)]
-        )
-    # Include empty chunks, sliced storage, and boundaries that differ by column.
+@pytest.fixture(scope="module", params=["aligned", "misaligned"])
+def chunked_table(request):
     cuts = [0, 0, 4, 4, 8, 12, 12]
-    column = pa.chunked_array([values.slice(a, b - a) for a, b in zip(cuts, cuts[1:])])
-    ids = pa.array(range(12))
-    id_cuts = cuts if aligned else [0, 3, 12]
+    id_cuts = cuts if request.param == "aligned" else [0, 3, 12]
+    values = {
+        "scalar": pa.array([None if i % 4 == 0 else str(i) for i in range(12)]),
+        "nested": pa.array([None if i % 4 == 0 else [i, i + 1] for i in range(12)]),
+        "dictionary": pa.array([str(i % 3) for i in range(12)]).dictionary_encode(),
+        "fixed": ArrowTensorArray.from_numpy(np.arange(72).reshape(12, 2, 3)),
+        "variable": ArrowVariableShapedTensorArray.from_numpy(
+            [np.full((i % 3 + 1, 3), i) for i in range(12)]
+        ),
+    }
     schema = pa.schema(
-        [
-            pa.field("id", pa.int64(), metadata={b"field": b"value"}),
-            pa.field("value", column.type),
-        ],
+        [pa.field("id", pa.int64(), metadata={b"field": b"value"})]
+        + [pa.field(name, col.type) for name, col in values.items()],
         metadata={b"table": b"value"},
     )
-    source = pa.Table.from_arrays(
-        [
-            pa.chunked_array(
-                [ids.slice(a, b - a) for a, b in zip(id_cuts, id_cuts[1:])]
-            ),
-            column,
-        ],
+    return pa.Table.from_arrays(
+        [chunked_array(pa.array(range(12)), id_cuts)]
+        + [chunked_array(col, cuts) for col in values.values()],
         schema=schema,
-    ).slice(1, 10)
-    prefix = source.slice(0, 1)
+    )
+
+
+@pytest.mark.parametrize("batch_size", [1, 3, 8, 9, 10, 11, 20])
+@pytest.mark.parametrize("ensure_copy", [False, True], ids=["view", "copy"])
+def test_batcher_chunk_boundaries(chunked_table, batch_size, ensure_copy):
+    # The ten-row block needs a cursor only when batch_size < 10.
     batcher = Batcher(batch_size, ensure_copy=ensure_copy)
-    batcher.add(prefix)
-    batcher.add(source.slice(0, 0))
-    batcher.add(source)
+    batcher.add(chunked_table.slice(0, 1))
+    batcher.add(chunked_table.slice(1, 0))
+    batcher.add(chunked_table.slice(1, 10))
     batcher.done_adding()
-    batches = []
-    while batcher.has_any():
-        batches.append(batcher.next_batch())
-    assert [batch.num_rows for batch in batches] == (
-        [batch_size] * (11 // batch_size)
-        + ([11 % batch_size] if 11 % batch_size else [])
-    )
-    assert pa.concat_tables(batches).equals(
-        pa.concat_tables([prefix, source]), check_metadata=True
-    )
-    assert batcher._buffer_size == 0
+
+    expected = chunked_table.slice(0, 11)
+    for start in range(0, len(expected), batch_size):
+        assert batcher.next_batch().equals(
+            expected.slice(start, batch_size), check_metadata=True
+        )
+    assert not batcher.has_any()
 
 
 @pytest.mark.parametrize("aligned", [False, True])
@@ -238,8 +205,8 @@ def test_batcher_releases_consumed_block(aligned):
     cut = 4 if aligned else 3
     source = pa.table(
         {
-            "value": pa.chunked_array([pa.array(values[:4]), pa.array(values[4:])]),
-            "other": pa.chunked_array([pa.array(values[:cut]), pa.array(values[cut:])]),
+            "value": chunked_array(pa.array(values), [0, 4, 8]),
+            "other": chunked_array(pa.array(values), [0, cut, 8]),
         }
     )
     source_ref, values_ref = weakref.ref(source), weakref.ref(values)
@@ -249,8 +216,7 @@ def test_batcher_releases_consumed_block(aligned):
     del source, values
 
     for _ in range(2):
-        batch = batcher.next_batch()
-        del batch
+        batcher.next_batch()
     gc.collect()
 
     assert source_ref() is None

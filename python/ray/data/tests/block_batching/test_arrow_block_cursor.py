@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -9,16 +11,17 @@ from ray.data._internal.block_batching.arrow_block_cursor import (
     _ColumnArrowBlockCursor,
     create_arrow_block_cursor,
 )
+from ray.data.tests.batching_test_utils import chunked_array
 
 
-def _chunked_array(values, boundaries):
-    """Split an Arrow array into views, preserving empty chunks and offsets."""
-    return pa.chunked_array(
-        [
-            values.slice(start, end - start)
-            for start, end in zip(boundaries, boundaries[1:])
-        ]
-    )
+def _buffer_addresses(column):
+    return {
+        buffer.address
+        for chunk in column.iterchunks()
+        if len(chunk)
+        for buffer in chunk.buffers()
+        if buffer is not None
+    }
 
 
 @pytest.mark.parametrize("batch_size", [1, 3, 8])
@@ -69,7 +72,7 @@ def test_cursor_layouts(cuts, cursor_type, sliced, batch_size):
             [None if row % 7 == 3 else index * 100 + row for row in range(23)],
             type=pa.int64(),
         ).slice(2, 19)
-        columns.append(_chunked_array(values, boundaries))
+        columns.append(chunked_array(values, boundaries))
     schema = pa.schema(
         [
             pa.field(str(i), column.type, metadata={b"column": str(i).encode()})
@@ -80,15 +83,7 @@ def test_cursor_layouts(cuts, cursor_type, sliced, batch_size):
     source = pa.Table.from_arrays(columns, schema=schema)
     if sliced:
         source = source.slice(1, 17)
-    source_buffers = [
-        {
-            buffer.address
-            for chunk in column.chunks
-            for buffer in chunk.buffers()
-            if buffer is not None
-        }
-        for column in source.columns
-    ]
+    source_buffers = [_buffer_addresses(column) for column in source.columns]
     cursor = create_arrow_block_cursor(source)
     assert isinstance(cursor, cursor_type)
     for offset in range(0, len(source), batch_size):
@@ -96,13 +91,7 @@ def test_cursor_layouts(cuts, cursor_type, sliced, batch_size):
         batch = cursor.peek(num_rows)
         assert batch.equals(source.slice(offset, num_rows), check_metadata=True)
         for column, buffers in zip(batch.columns, source_buffers):
-            for chunk in column.chunks:
-                if len(chunk):
-                    assert all(
-                        buffer.address in buffers
-                        for buffer in chunk.buffers()
-                        if buffer is not None
-                    )
+            assert _buffer_addresses(column) <= buffers
         cursor.advance(num_rows)
 
 
@@ -117,7 +106,7 @@ def test_continuous_columns_stay_continuous(
     source = pa.table(
         {
             "dense": values,
-            "sparse": _chunked_array(
+            "sparse": chunked_array(
                 pa.array(sparse_values), range(0, len(values) + 1, 64)
             ),
         }
@@ -128,7 +117,7 @@ def test_continuous_columns_stay_continuous(
         other_values = values + 20000
         source = source.append_column(
             "sparse_two",
-            _chunked_array(pa.array(other_values), range(0, len(values) + 1, 32)),
+            chunked_array(pa.array(other_values), range(0, len(values) + 1, 32)),
         )
     schema = pa.schema(
         [
@@ -167,7 +156,7 @@ def test_columns_do_not_expand_to_union_of_boundaries():
     for shift in range(4):
         values = pa.array(np.arange(16) + shift * 100)
         cuts = [0, 2 + shift, 6 + shift, 10 + shift, 16]
-        columns.append(_chunked_array(values, cuts))
+        columns.append(chunked_array(values, cuts))
     source = pa.Table.from_arrays(columns, names=[str(i) for i in range(4)])
     cursor = create_arrow_block_cursor(source)
     batch = cursor.peek(12)
@@ -183,30 +172,19 @@ def test_column_chunk_visits_are_linear(monkeypatch, batch_size):
     for shift in (0, 3, 7):
         values = pa.array(np.arange(512) + shift * 100)
         cuts = [0, *range(16 + shift, 512, 16), 512]
-        columns.append(_chunked_array(values, cuts))
+        columns.append(chunked_array(values, cuts))
     source = pa.Table.from_arrays(columns, names=["a", "b", "c"])
     cursor = _ColumnArrowBlockCursor(source)
-    chunk_reads = []
-
-    class CountingColumn:
-        def __init__(self, column):
-            self.column = column
-            self.type = column.type
-
-        def chunk(self, index):
-            chunk_reads.append(index)
-            return self.column.chunk(index)
-
-    monkeypatch.setattr(
-        cursor, "_columns", [CountingColumn(column) for column in source.columns]
-    )
+    tracked = [Mock(wraps=col, type=col.type) for col in source.columns]
+    monkeypatch.setattr(cursor, "_columns", tracked)
     batches = []
     for start in range(0, len(source), batch_size):
         rows = min(batch_size, len(source) - start)
         batches.append(cursor.peek(rows))
         cursor.advance(rows)
     assert pa.concat_tables(batches).equals(source)
-    assert len(chunk_reads) <= 2 * sum(c.num_chunks for c in source.columns)
+    for column, original in zip(tracked, source.columns):
+        assert column.chunk.call_count <= 2 * original.num_chunks
 
 
 if __name__ == "__main__":

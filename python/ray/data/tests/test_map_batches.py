@@ -22,6 +22,7 @@ from ray.data._internal.execution.operators.task_pool_map_operator import (
 from ray.data._internal.logical.optimizers import get_execution_plan
 from ray.data.context import DataContext
 from ray.data.dataset import Dataset
+from ray.data.tests.batching_test_utils import chunked_array
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.test_util import ConcurrencyCounter  # noqa
 from ray.data.tests.util import column_udf, extract_values
@@ -485,45 +486,42 @@ def test_map_batches_batch_mutation(
     assert [row["id"] for row in ds.iter_rows()] == list(range(1, num_rows + 1))
 
 
-@pytest.mark.parametrize("kind", ["scalar", "fixed", "variable"])
-def test_map_batches_chunked_batch_mutation(ray_start_regular_shared, kind):
-    from ray.data._internal.tensor_extensions.arrow import (
-        ArrowTensorArray,
-        ArrowVariableShapedTensorArray,
-    )
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param(np.arange(12), id="scalar"),
+        pytest.param(np.arange(36).reshape(12, 3), id="fixed"),
+        pytest.param(
+            np.array([np.arange(i % 3 + 1) + i for i in range(12)], dtype=object),
+            id="variable",
+        ),
+    ],
+)
+def test_map_batches_chunked_batch_mutation(ray_start_regular_shared, values):
+    from ray.data._internal.tensor_extensions.arrow import ArrowTensorArray
 
-    arrays = []
-    for start in (0, 4, 8):
-        if kind == "scalar":
-            array = pa.array(np.arange(start, start + 4))
-        elif kind == "fixed":
-            array = ArrowTensorArray.from_numpy(
-                np.repeat(np.arange(start, start + 4)[:, None], 3, axis=1)
-            )
-        else:
-            array = ArrowVariableShapedTensorArray.from_numpy(
-                [np.full(i % 3 + 1, i) for i in range(start, start + 4)]
-            )
-        arrays.append(array)
-    table = pa.table({"id": np.arange(12), "value": pa.chunked_array(arrays)})
-    source = ray.data.from_arrow(table)
+    column = chunked_array(ArrowTensorArray.from_numpy(values), [0, 4, 8, 12])
+    source = ray.data.from_arrow(pa.table({"id": np.arange(12), "value": column}))
     assert ray.get(source.to_arrow_refs()[0])["value"].num_chunks == 3
 
     def mutate(batch):
-        if kind == "variable":
-            for row in batch["value"]:
-                row += 100
-        else:
-            batch["value"] += 100
+        for i in range(len(batch["value"])):
+            batch["value"][i] += 100
         return batch
 
+    def check_rows(dataset, expected):
+        rows = sorted(dataset.take_all(), key=lambda row: row["id"])
+        assert [row["id"] for row in rows] == list(range(len(expected)))
+        assert [np.asarray(row["value"]).tolist() for row in rows] == [
+            value.tolist() for value in expected
+        ]
+
+    original = [value.copy() for value in values]
     result = source.map_batches(
         mutate, batch_size=3, batch_format="numpy", zero_copy_batch=False
     )
-    for row in result.take_all():
-        np.testing.assert_array_equal(row["value"], row["id"] + 100)
-    for row in source.take_all():
-        np.testing.assert_array_equal(row["value"], row["id"])
+    check_rows(result, [value + 100 for value in original])
+    check_rows(source, original)
 
 
 def test_map_batches_preserves_chunked_batch_views(ray_start_regular_shared):

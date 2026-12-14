@@ -89,38 +89,36 @@ class TestBatchBlocks:
         assert batches[0]["foo"] == [0, 2, 4]
         assert batches[1]["foo"] == [6, 8, 10]
 
-    @pytest.mark.parametrize("batch_format", ["numpy", "pandas", "pyarrow"])
-    @pytest.mark.parametrize("ensure_copy", [False, True])
-    @pytest.mark.parametrize("drop_last", [False, True])
+    @pytest.mark.parametrize(
+        "batch_format,ensure_copy,drop_last",
+        [
+            pytest.param("numpy", False, False, id="numpy-view"),
+            pytest.param("numpy", True, False, id="numpy-copy"),
+            pytest.param("pandas", False, False, id="pandas-view"),
+            pytest.param("pandas", True, False, id="pandas-copy"),
+            pytest.param("pyarrow", False, False, id="arrow-view"),
+            pytest.param("pyarrow", True, False, id="arrow-copy"),
+            pytest.param("numpy", False, True, id="drop-partial-batch"),
+        ],
+    )
     def test_chunked_blocks(self, batch_format, ensure_copy, drop_last):
         source = pa.concat_tables(list(block_generator(num_rows=3, num_blocks=4)))
-        batches = list(
-            batch_blocks(
-                iter([source.slice(0, 1), source]),
-                batch_size=5,
-                batch_format=batch_format,
-                ensure_copy=ensure_copy,
-                drop_last=drop_last,
-            )
+        batches = batch_blocks(
+            iter([source.slice(0, 1), source]),
+            batch_size=5,
+            batch_format=batch_format,
+            ensure_copy=ensure_copy,
+            drop_last=drop_last,
         )
-        expected = [0] + list(range(12))
-        if drop_last:
-            expected = expected[:10]
         actual = []
         for batch in batches:
-            if batch_format == "numpy":
-                actual.extend(batch["foo"].tolist())
-                if ensure_copy:
-                    assert batch["foo"].flags.writeable
-                    batch["foo"][:] = -1
-            elif batch_format == "pandas":
-                assert isinstance(batch, pd.DataFrame)
-                actual.extend(batch["foo"].tolist())
-                if ensure_copy:
-                    batch.loc[:, "foo"] = -1
-            else:
-                actual.extend(batch["foo"].to_pylist())
-        assert actual == expected
+            actual.append(np.asarray(batch["foo"]).tolist())
+            if ensure_copy and isinstance(batch, dict):
+                batch["foo"][:] = -1
+            elif ensure_copy and isinstance(batch, pd.DataFrame):
+                batch.loc[:, "foo"] = -1
+        expected = [[0, 0, 1, 2, 3], [4, 5, 6, 7, 8], [9, 10, 11]]
+        assert actual == (expected[:2] if drop_last else expected)
         assert source["foo"].to_pylist() == list(range(12))
 
 

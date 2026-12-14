@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from os import urandom
 from typing import Callable, Iterator
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -124,18 +125,13 @@ def test_blocks_to_batches(block_size, drop_last):
 def test_blocks_to_batches_propagates_build_error(monkeypatch):
     source = pa.table({"value": pa.chunked_array([[0, 1], [2, 3]])})
     error = pa.ArrowMemoryError("batch allocation failed")
-    calls = []
-
-    def fail_build(self):
-        calls.append(None)
-        raise error
-
-    monkeypatch.setattr(DelegatingBlockBuilder, "build", fail_build)
+    build = Mock(side_effect=error)
+    monkeypatch.setattr(DelegatingBlockBuilder, "build", build)
     batches = blocks_to_batches(iter([ResolvedBlock(block=source)]), batch_size=3)
     with pytest.raises(pa.ArrowMemoryError, match="batch allocation failed") as exc:
         next(batches)
     assert exc.value is error
-    assert len(calls) == 1
+    build.assert_called_once()
 
 
 @pytest.mark.parametrize("batch_format", ["pandas", "numpy", "pyarrow"])
