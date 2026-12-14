@@ -23,9 +23,9 @@ steps:
     depends_on: windowsbuild
 
   # TEMPORARY (triage): core shard 3 of 5 with the IPv4 preference, which makes
-  # the test Redis fail to bind on Server 2022. "diag" dumps what holds the port;
-  # "skip" also stops the harness from retrying a port Redis could not bind.
-  - label: ":mag: windows redis bind triage: diag (core shard 3/5, prefixpolicy)"
+  # the test Redis fail to bind on Server 2022 (the Bazel server holds
+  # [::1]:49160). Both runs use the port probe that also checks IPv6.
+  - label: ":mag: windows redis bind triage: IPv6 port probe, run A (core shard 3/5, prefixpolicy)"
     tags:
       - windows
     job_env: WINDOWS
@@ -43,7 +43,7 @@ steps:
         --workers 5 --worker-id 3 --parallelism-per-worker 2
     depends_on: windowsbuild
 
-  - label: ":mag: windows redis bind triage: skip bad port (core shard 3/5, prefixpolicy)"
+  - label: ":mag: windows redis bind triage: IPv6 port probe, run B (core shard 3/5, prefixpolicy)"
     tags:
       - windows
     job_env: WINDOWS
@@ -58,6 +58,5 @@ steps:
         --test-env=CI="1"
         --test-env=RAY_CI_POST_WHEEL_TESTS="1"
         --test-env=USERPROFILE
-        --test-env=RAY_TEST_REDIS_SKIP_BAD_PORTS="1"
         --workers 5 --worker-id 3 --parallelism-per-worker 2
     depends_on: windowsbuild
