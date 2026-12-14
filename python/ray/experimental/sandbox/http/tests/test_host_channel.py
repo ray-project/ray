@@ -85,8 +85,8 @@ def test_calls_round_trip_with_results_and_errors():
             "sandbox_id": "sb-1",
             "exec_key": "k",
         }
-        # The host's own exceptions come back as themselves.
-        with pytest.raises(ValueError, match="bad command"):
+        # A lost command reply must not trigger a replay through Ray.
+        with pytest.raises(AttributeError, match="not served"):
             await channel.call("start_exec", ("sb-1", ["x"]), {"exec_key": "k"})
         # Only the listed methods are served.
         with pytest.raises(AttributeError, match="not served"):
@@ -104,7 +104,8 @@ def test_frames_far_above_the_stream_limit_round_trip():
     for more than the buffer holds resumes the paused transport."""
 
     async def scenario():
-        server = HostChannelServer(_Host(), CHANNEL_METHODS)
+        # Exercise both directions with a test-only echo method.
+        server = HostChannelServer(_Host(), frozenset({"write_file"}))
         channel = await _connected(server)
         try:
             data = bytes(range(256)) * (8 * 4096)  # 8 MiB
@@ -316,6 +317,79 @@ def test_hosted_calls_use_the_channel_and_fall_back_to_ray():
         # Later calls use Ray until the retry interval passes.
         assert (await handle.describe.remote())["status"] == "running"
         assert host.ray_calls == ["describe", "get_exec_by_key", "describe"]
+
+    asyncio.run(scenario())
+
+
+def test_only_retryable_calls_use_the_channel(monkeypatch):
+    async def scenario():
+        target = _Host()
+        host = _HostHandle(target, HostChannelServer(target, CHANNEL_METHODS))
+        resolver = RayActorHandleResolver(
+            SandboxAPISettings(host_mode="node", host_channel=True)
+        )
+        handle = HostedSandboxHandle(host, "host", "sb-1", resolver)
+        sent = []
+
+        async def lost_reply(method, args, kwargs):
+            sent.append(method)
+            raise HostChannelError("reply lost")
+
+        channel = SimpleNamespace(call=lost_reply)
+        monkeypatch.setattr(resolver, "host_channel", lambda actor: channel)
+        with pytest.raises(ValueError, match="bad command"):
+            await handle.start_exec.remote(["echo"])
+        await handle.write_file.remote("/file", b"x", append=True)
+        await handle.write_file.remote("/file", b"y", True)
+        assert sent == []
+        assert host.ray_calls == ["start_exec", "write_file", "write_file"]
+
+        with pytest.raises(ValueError, match="bad command"):
+            await handle.start_exec.remote(["echo"], exec_key="job")
+        assert sent == []
+        assert host.ray_calls[-1] == "start_exec"
+        assert (await handle.describe.remote())["status"] == "running"
+        assert sent == ["describe"]
+        assert host.ray_calls[-1] == "describe"
+
+    asyncio.run(scenario())
+
+
+def test_dropping_hosts_closes_connected_and_connecting_slots():
+    async def scenario():
+        resolver = RayActorHandleResolver(
+            SandboxAPISettings(host_mode="node", host_channel=True)
+        )
+        for i in range(4):
+            server = HostChannelServer(_Host(), CHANNEL_METHODS)
+            host = _HostHandle(_Host(), server)
+            resolver._node_hosts["node"] = ("name", host)
+            assert resolver.host_channel(host) is None
+            slot = next(iter(resolver._channels.values()))
+            await asyncio.wait_for(slot.task, timeout=2)
+            assert slot.channel.ready
+            await asyncio.to_thread(resolver._drop_node_host, "node", host)
+            await asyncio.sleep(0)
+            assert not resolver._channels and slot.channel.closed
+            server.close()
+
+        waiting = asyncio.Event()
+
+        async def endpoint():
+            waiting.set()
+            await asyncio.Event().wait()
+
+        host = SimpleNamespace(
+            _actor_id=SimpleNamespace(hex=lambda: "old"),
+            channel_endpoint=_Remote(endpoint),
+        )
+        resolver.host_channel(host)
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        task = next(iter(resolver._channels.values())).task
+        resolver._drop_node_host("node", host)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+        assert not resolver._channels
 
     asyncio.run(scenario())
 

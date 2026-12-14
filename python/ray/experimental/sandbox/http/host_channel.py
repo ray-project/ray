@@ -1,25 +1,14 @@
 """A direct call path from API replicas to sandbox node hosts.
 
-Every call a replica makes on a hosted sandbox (``describe``, ``start_exec``,
-``get_exec_by_key``...) is otherwise a Ray actor task on the sandbox's
-``SandboxNodeHost``. An asyncio actor starts its tasks one by one on a
-single thread that takes the GIL for each, and that dispatch is what limits
-a busy host: under a burst of ~650 calls/s per node host, calls waited
-~100 ms between arriving and starting while the host's event loop itself
-stayed idle (measured, Ray 2.58).
+A replica normally sends one Ray task per call to a node host. The opt-in
+channel multiplexes the reads in CHANNEL_METHODS over one TCP connection per
+replica and host. Calls that can change state always travel via Ray. A broken
+connection can lose a reply after execution, so only reads may be replayed.
 
-A ``HostChannel`` carries those calls over one TCP connection per replica
-and host instead, served on the host's own event loop. The server listens on
-the node's IP, which other processes on the network can reach, sandboxes
-with network access among them. A connection's first frame must be the
-host's token, raw bytes compared before anything else is read; callers get
-the token through a Ray call (``channel_endpoint``), so the channel admits
-exactly who can already call the host through Ray. Calls and replies after
-that are msgpack (plain data only), never pickle, so even a caller with the
-token can only call the listed methods. A call whose connection breaks
-fails with ``HostChannelError`` and the caller repeats it as a Ray actor
-task; the methods served here are idempotent (reads, or keyed by the
-caller's ids).
+Enable this only on a trusted, isolated node network. The endpoint listens on
+the node IP. The client obtains a token from the actor and sends it before
+any request is decoded. The token and msgpack payloads travel in plaintext.
+A network observer could read them and reuse the token.
 """
 
 import asyncio
@@ -35,7 +24,7 @@ import msgpack
 logger = logging.getLogger(__name__)
 
 _HEADER = struct.Struct("!I")
-# Largest frame either side accepts; file writes travel as call arguments.
+# Maximum frame size for a request or file-read response.
 _MAX_FRAME_BYTES = 1 << 30
 # Largest first frame (the token) a connection may send.
 _MAX_HELLO_BYTES = 256

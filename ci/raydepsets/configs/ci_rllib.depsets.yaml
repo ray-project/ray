@@ -1,7 +1,7 @@
 build_arg_sets:
-  py310:
-    PYTHON_VERSION: "3.10"
-    PYTHON_SHORT: "310"
+  py311:
+    PYTHON_VERSION: "3.11"
+    PYTHON_SHORT: "311"
   py312:
     PYTHON_VERSION: "3.12"
     PYTHON_SHORT: "312"
@@ -25,7 +25,7 @@ depsets:
       - --python-platform=linux
       - --unsafe-package ray
     build_arg_sets:
-      - py310
+      - py311
       - py312
 
   - name: rllib_gpubuild_depset_${PYTHON_SHORT}
@@ -46,5 +46,5 @@ depsets:
       - --python-platform=linux
       - --unsafe-package ray
     build_arg_sets:
-      - py310
+      - py311
       - py312

@@ -9,6 +9,10 @@ from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
 from ray.data._internal.datasource_v2.common.file_scanner import FileScanner
+from ray.data._internal.datasource_v2.common.pushdown_utils import (
+    _split_predicate_by_columns,
+    combine_predicates,
+)
 from ray.data._internal.datasource_v2.interfaces.file_pruner import FilePruner
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsColumnPruning,
@@ -96,31 +100,43 @@ class ArrowFileScanner(
     def push_filters(
         self, predicate: "Expr"
     ) -> Tuple["ArrowFileScanner", Optional["Expr"]]:
-        """Push filter predicate down to the scanner.
+        """Push the conjuncts the reader can evaluate and return the rest.
 
-        ANDs the predicate with any existing predicate. The Ray ``Expr`` is
+        ANDs accepted conjuncts with any existing predicate. The Ray ``Expr`` is
         retained as the source of truth so the reader can introspect filter
         columns; conversion to a PyArrow expression happens at the
         scanner-kwargs boundary in :class:`FileReader`.
 
-        This method handles data-column predicates only. Partition predicates
-        should be pushed via :meth:`prune_partitions` instead; the optimizer
-        is responsible for splitting them before calling either method.
+        The optimizer sends conjuncts over partition columns alone to
+        :meth:`prune_partitions`, and the data ones here, plus the mixed ones
+        when :attr:`reader_filters_partition_columns` is set. Predicates
+        referencing enabled synthesized columns must run after the reader
+        computes them. Only top-level AND conjuncts can be separated; a mixed
+        OR or NOT stays intact.
 
         Args:
             predicate: Ray Data expression to push down.
 
         Returns:
-            A pair ``(scanner, residual)`` where ``scanner`` has the predicate
-            merged into its PyArrow filter. ``residual`` is ``None`` because
-            PyArrow handles the full filter at scan time.
+            A pair ``(scanner, residual)`` where ``scanner`` has accepted
+            conjuncts merged into its PyArrow filter. ``residual`` contains
+            the conjuncts that must run after the read or use arithmetic the
+            schema can't type, or ``None`` if all conjuncts were accepted.
         """
-        if self.predicate is not None:
-            combined = self.predicate & predicate
-        else:
-            combined = predicate
+        # The reader types the pushed arithmetic with this schema.
+        split = _split_predicate_by_columns(
+            predicate=predicate,
+            partition_columns=self._synthesized_column_names(),
+            schema=self.schema,
+        )
+        residual = combine_predicates(
+            split.partition_predicate, split.residual_predicate
+        )
+        if split.data_predicate is None:
+            return self, residual
 
-        return replace(self, predicate=combined), None
+        combined = combine_predicates(self.predicate, split.data_predicate)
+        return replace(self, predicate=combined), residual
 
     @override
     def pushed_predicate(self) -> Optional["Expr"]:

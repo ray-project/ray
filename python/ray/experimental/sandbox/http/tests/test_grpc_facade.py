@@ -7,7 +7,6 @@ same fake resolver and runtime seams the REST app tests use.
 from __future__ import annotations
 
 import asyncio
-import collections
 import inspect
 import json
 import logging
@@ -384,9 +383,7 @@ class _VacantNodeHostHandle:
 
     def __init__(self, sandbox_id: str) -> None:
         self._sandbox_id = sandbox_id
-        self._host = object.__new__(node_host.SandboxNodeHost)
-        self._host._sandboxes = {}
-        self._host._exec_starts = collections.deque()
+        self._host = node_host.SandboxNodeHost()
 
     def __getattr__(self, name: str) -> Any:
         method = getattr(self._host, name)
@@ -399,7 +396,7 @@ class _VacantNodeHostHandle:
         return _Method()
 
 
-def test_get_task_id_holds_until_the_sandbox_runs() -> None:
+def test_get_task_id_holds_until_the_sandbox_runs(monkeypatch) -> None:
     """The SDK sleeps half a second after each empty answer, so the call is
     held while the sandbox boots and answers once it runs, rather than on
     each step of the boot."""
@@ -408,27 +405,44 @@ def test_get_task_id_holds_until_the_sandbox_runs() -> None:
     async def scenario() -> Tuple[bool, str, str]:
         resolver = FakeResolver()
         runtime = FakeSandboxRuntime()
+        runtime.pull_gate = threading.Event()
         runtime.create_gate = threading.Event()
         resolver.next_runtime = runtime
         async with _Facade(resolver, port):
             channel, control, _ = _channel(port)
             try:
                 sandbox_id = await _make_sandbox(control)
+                host = resolver.handles[sandbox_id].host
+                describe = host.describe
+
+                async def describe_during_pull(*args, **kwargs):
+                    # The host observes the completed pull on this event loop.
+                    # Start its long poll before yielding to that transition.
+                    runtime.pull_gate.set()
+                    return await describe(*args, **kwargs)
+
+                monkeypatch.setattr(host, "describe", describe_during_pull)
                 call = asyncio.ensure_future(
                     control.SandboxGetTaskId(
                         api_pb2.SandboxGetTaskIdRequest(sandbox_id=sandbox_id)
                     )
                 )
+
                 # Pulled, and now starting: the earlier facade answered here
                 # with an empty task id.
-                while not runtime.create_calls:
-                    await asyncio.sleep(0.01)
-                await asyncio.sleep(0.2)
-                held = not call.done()
+                async def wait_for_start():
+                    while not runtime.create_calls:
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(wait_for_start(), timeout=5.0)
+                done, _ = await asyncio.wait([call], timeout=0.2)
+                held = not done
                 runtime.create_gate.set()
                 reply = await asyncio.wait_for(call, timeout=5.0)
                 return held, reply.task_id, sandbox_id
             finally:
+                runtime.pull_gate.set()
+                runtime.create_gate.set()
                 await channel.close()
 
     held, task_id, sandbox_id = asyncio.run(scenario())
