@@ -21,6 +21,7 @@ from ray.llm._internal.serve.core.configs.openai_api_models import (
     ChatCompletionResponse,
     CompletionRequest,
     CompletionResponse,
+    ErrorInfo,
     ErrorResponse,
 )
 from ray.llm._internal.serve.core.ingress.utils import (
@@ -35,7 +36,7 @@ from ray.llm._internal.serve.engines.vllm.kv_transfer.base import BaseConnectorB
 from ray.llm._internal.serve.serving_patterns.data_parallel.dp_server import DPServer
 from ray.llm._internal.serve.utils.broadcast import broadcast
 from ray.serve._private.http_util import session_id_from_headers
-from ray.serve.exceptions import DeploymentUnavailableError
+from ray.serve.exceptions import BackPressureError, DeploymentUnavailableError
 from ray.serve.handle import DeploymentHandle
 
 logger = logging.getLogger(__name__)
@@ -296,7 +297,16 @@ class PDOrchestratorMixin:
             prefill_gen = self._routed_prefill_handle(raw_request_info).chat.remote(
                 prefill_request, raw_request_info
             )
-            prefill_chunk = await prefill_gen.__anext__()
+            try:
+                prefill_chunk = await prefill_gen.__anext__()
+            except BackPressureError as e:
+                # vLLM's route turns a raised exception into a 500, so return the
+                # deployment's backpressure status as an error response instead.
+                return ErrorResponse(
+                    error=ErrorInfo(
+                        message=str(e), type=type(e).__name__, code=e.status_code
+                    )
+                )
             if isinstance(prefill_chunk, list):
                 prefill_chunk = prefill_chunk[0]
             if isinstance(prefill_chunk, ErrorResponse):

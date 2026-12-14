@@ -29,10 +29,13 @@ from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
     PDPrefillServer,
 )
 from ray.serve._private.http_util import SERVE_SESSION_ID
+from ray.serve.exceptions import BackPressureError
 
 
 async def _aiter(items):
     for item in items:
+        if isinstance(item, Exception):
+            raise item
         yield item
 
 
@@ -568,11 +571,10 @@ class TestPDOrchestratorMixin:
         assert server._prefill_handle.calls[0]["session_id"] == "session-a"
         assert decode_calls[0].kv_transfer_params == {"remote_engine_id": "prefill-1"}
 
-
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("prefill_fails", [False, True])
+    @pytest.mark.parametrize("prefill_outcome", ["ok", "error", "backpressure"])
     async def test_direct_streaming_anthropic_messages_runs_remote_prefill(
-        self, prefill_fails
+        self, prefill_outcome
     ):
         """vLLM's /v1/messages handler generates through create_chat_completion,
         which the decode server wraps to run remote prefill first and decode with
@@ -589,9 +591,14 @@ class TestPDOrchestratorMixin:
         from ray.llm.tests.serve.mocks.mock_vllm_engine import MockVLLMEngine
 
         error = ErrorResponse(error=ErrorInfo(message="prefill", type="x", code=500))
+        backpressure = BackPressureError(
+            num_queued_requests=32, max_queued_requests=32, status_code=429
+        )
         server = PDDecodeServer.__new__(PDDecodeServer)
         server._prefill_handle = _FakePrefillHandle(
-            prefill_chunk=error if prefill_fails else None
+            prefill_chunk={"ok": None, "error": error, "backpressure": backpressure}[
+                prefill_outcome
+            ]
         )
         server._llm_config = LLMConfig(
             model_loading_config=ModelLoadingConfig(model_id="test-model")
@@ -632,8 +639,14 @@ class TestPDOrchestratorMixin:
         assert server._prefill_handle.calls[0]["method"] == "chat"
         assert prefill_request.max_tokens == 1
         assert prefill_request.stream is False
-        if prefill_fails:
+        if prefill_outcome == "error":
             assert result is error
+            assert decode_calls == []
+        elif prefill_outcome == "backpressure":
+            assert (result.error.code, result.error.message) == (
+                429,
+                str(backpressure),
+            )
             assert decode_calls == []
         else:
             assert result == "decoded"
