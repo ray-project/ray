@@ -749,6 +749,10 @@ def test_boot_key_matches_a_gpu_sandboxs_driver_capabilities():
     )
 
 
+def test_a_runtime_with_no_warm_pool_has_nothing_to_wait_for():
+    assert _fake_runtime().wait_for_warm_pool(timeout_seconds=0)
+
+
 def test_close_deletes_the_booted_sandboxes():
     runtime = _pooled_runtime([{"image": "img", "size": 2}])
     runtime.close()

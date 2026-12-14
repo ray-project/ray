@@ -1067,10 +1067,12 @@ class SandboxRuntime:
             timeout_seconds: How long to wait.
 
         Returns:
-            True once the pools are full; False on timeout, or with no pool.
+            True once the pools are full, or at once for a runtime with no
+            pool, which has nothing to wait for; False on timeout, or if the
+            pool is closed before it is full.
         """
         if self._warm is None:
-            return False
+            return True
         return self._warm.wait_full(timeout_seconds)
 
     def close(self) -> None:
