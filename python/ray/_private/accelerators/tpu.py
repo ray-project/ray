@@ -1,18 +1,21 @@
 import errno
 import glob
+import hashlib
 import itertools
 import logging
+import math
 import os
 import re
 import time
 from functools import lru_cache
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
 
 import ray
 from ray._private.accelerators.accelerator import AcceleratorManager
 from ray._private.ray_constants import env_bool
+from ray.util.debug import log_once
 from ray.util.placement_group import (
     PlacementGroup,
     placement_group,
@@ -28,6 +31,18 @@ GKE_TPU_ACCELERATOR_TYPE_ENV_VAR = "TPU_ACCELERATOR_TYPE"
 GKE_TPU_TOPOLOGY_ENV_VAR = "TPU_TOPOLOGY"
 GKE_TPU_WORKER_ID_ENV_VAR = "TPU_WORKER_ID"
 GKE_TPU_NAME_ENV_VAR = "TPU_NAME"
+
+GKE_TPU_TOPOLOGY_LABEL = "cloud.google.com/gke-tpu-topology"
+GKE_TPU_ACCELERATOR_LABEL = "cloud.google.com/gke-tpu-accelerator"
+GKE_TPU_SLICE_TOPOLOGY_ANNOTATION = "cloud.google.com/gke-tpu-slice-topology"
+GKE_TPU_ACCELERATOR_TO_GENERATION = {
+    "tpu-v4-podslice": "v4",
+    "tpu-v5-lite-device": "v5litepod",
+    "tpu-v5-lite-podslice": "v5litepod",
+    "tpu-v5p-slice": "v5p",
+    "tpu-v6e-slice": "v6e",
+    "tpu7x": "v7x",
+}
 
 # Constants for accessing the `accelerator-type` from TPU VM
 # instance metadata.
@@ -96,6 +111,7 @@ DEFAULT_MEGASCALE_PORT = "8081"
 TORCH_TPU_TOPOLOGY_ENV_VAR = "TORCH_TPU_TOPOLOGY"
 TORCH_TPU_SLICEBUILDER_ADDRESSES_ENV_VAR = "TORCH_TPU_SLICEBUILDER_ADDRESSES"
 DEFAULT_TORCH_TPU_SLICEBUILDER_PORT = 8471
+TPU_SKIP_MDS_QUERY_ENV_VAR = "TPU_SKIP_MDS_QUERY"
 
 # Accelerators that support up to 8 chips per host for single-host topologies: v5e, v6e
 TPU_8_CHIPS_PER_HOST_TYPES = ("v5litepod", "v6e")
@@ -154,6 +170,11 @@ VALID_TPU_TOPOLOGY = {
     }.union(_get_larger_3d_topologies(16, 24, 24)),
 }
 
+_GKE_TPU_GENERATION_TOPOLOGY_DIMS = {
+    gen: len(next(iter(topologies)).split("x"))
+    for gen, topologies in VALID_TPU_TOPOLOGY.items()
+}
+
 
 def _parse_topology_dims(topology: str) -> Tuple[int, ...]:
     """Parse a topology string (e.g. "2x4", "2x2x2") into a dimension tuple."""
@@ -163,7 +184,7 @@ def _parse_topology_dims(topology: str) -> Tuple[int, ...]:
 # Worker grid dimensions for each valid TPU topology.
 # Maps topology -> (worker_x, worker_y) for 2D, (worker_x, worker_y, worker_z) for 3D.
 # Assumes DEFAULT_TPU_NUM_CHIPS_PER_HOST (4) chips per worker for most types
-# (2x2 in 2D, 2x2x1 in 3D); single-chip "1x1" has no multi-chip worker grid.
+# (2x2 in 2D, 2x2x1 in 3D); single-chip "1x1" fits on a single worker (1, 1).
 # For v5e/v6e single-host topologies with 8 chips, the worker count is 1.
 @lru_cache(maxsize=None)
 def _get_worker_dims_for_topology(topology: str) -> Tuple[int, ...]:
@@ -175,13 +196,13 @@ def _get_worker_dims_for_topology(topology: str) -> Tuple[int, ...]:
     dims = _parse_topology_dims(topology_norm)
     if len(dims) not in (2, 3):
         raise ValueError(f"Unsupported topology dimensionality for '{topology}'.")
-    if (
-        dims[0] < 2
-        or dims[1] < 2
-        or not any(
-            topology_norm in topologies for topologies in VALID_TPU_TOPOLOGY.values()
-        )
+    if not any(
+        topology_norm in topologies for topologies in VALID_TPU_TOPOLOGY.values()
     ):
+        raise ValueError(f"Unknown {len(dims)}D topology: '{topology}'.")
+    if topology_norm == "1x1":
+        return (1, 1)
+    if dims[0] < 2 or dims[1] < 2:
         raise ValueError(f"Unknown {len(dims)}D topology: '{topology}'.")
     return (dims[0] // 2, dims[1] // 2, *dims[2:])
 
@@ -224,11 +245,13 @@ def _get_tpu_metadata(key: str) -> Optional[str]:
     return None
 
 
-def _accelerator_type_check(accelerator_type: str):
-    if not accelerator_type.startswith(VALID_TPU_TYPES):
+def _accelerator_type_check(accelerator_type: str) -> str:
+    normalized = normalize_tpu_accelerator_type(accelerator_type)
+    if not normalized.startswith(VALID_TPU_TYPES):
         raise ValueError(
             f"Invalid accelerator type: {accelerator_type}. Must start with one of: {VALID_TPU_TYPES}"
         )
+    return normalized
 
 
 def normalize_torchtpu_topology(
@@ -268,25 +291,25 @@ def normalize_torchtpu_topology(
 
 def get_total_chips_from_accelerator_type(accelerator_type: str) -> int:
     """Calculates total chips from a GCP accelerator ("pod") type string (e.g. "v6e-16")."""
-    _accelerator_type_check(accelerator_type)
+    normalized = _accelerator_type_check(accelerator_type)
 
-    parts = accelerator_type.split("-")
+    parts = normalized.split("-")
     if len(parts) < 2:
         raise ValueError(
             f"Accelerator type must include size (e.g. 'v6e-8'), got: {accelerator_type}"
         )
 
     num_cores = int(parts[1])
-    cores_per_chip = get_tpu_cores_per_chip(accelerator_type)
+    cores_per_chip = get_tpu_cores_per_chip(normalized)
 
     return num_cores // cores_per_chip
 
 
 def get_num_tpu_visible_chips_per_host(accelerator_type: str) -> int:
-    _accelerator_type_check(accelerator_type)
+    normalized = _accelerator_type_check(accelerator_type)
 
-    if accelerator_type.startswith(TPU_8_CHIPS_PER_HOST_TYPES):
-        total_chips = get_total_chips_from_accelerator_type(accelerator_type)
+    if normalized.startswith(TPU_8_CHIPS_PER_HOST_TYPES):
+        total_chips = get_total_chips_from_accelerator_type(normalized)
 
         # Sub/single-host topologies return their exact chip count
         if total_chips <= 8:
@@ -297,8 +320,8 @@ def get_num_tpu_visible_chips_per_host(accelerator_type: str) -> int:
 
 
 def get_tpu_cores_per_chip(accelerator_type: str) -> int:
-    _accelerator_type_check(accelerator_type)
-    if accelerator_type.startswith(SINGLE_CORE_TPU_TYPES):
+    normalized = _accelerator_type_check(accelerator_type)
+    if normalized.startswith(SINGLE_CORE_TPU_TYPES):
         return 1
 
     return DEFAULT_TPU_NUM_CORES_PER_CHIP
@@ -322,7 +345,7 @@ def infer_tpu_pod_type_from_topology(
         return None
     try:
         num_chips = get_num_chips_from_topology(topology)
-        generation = accelerator_type.lower().replace("tpu-", "")
+        generation = normalize_tpu_accelerator_type(accelerator_type).split("-")[0]
         num_cores = num_chips * get_tpu_cores_per_chip(generation)
 
         return f"{generation}-{num_cores}"
@@ -418,12 +441,65 @@ def _get_physical_worker_id_from_coords(
     return _linear_index(worker_pos, worker_dims)
 
 
-def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
-    """Return one [x, y, z] coordinate list per local TPU chip, queried via JAX.
+def _configure_libtpu_slicebuilder_init_args(raw_args: str) -> str:
+    """Default SliceBuilder to insecure gRPC on GKE/GCE unless overridden."""
+    flags = raw_args.split()
+    if any(
+        flag.startswith("-")
+        and flag.lstrip("-").split("=", 1)[0]
+        in (
+            "slicebuilder_use_insecure_grpc",
+            "noslicebuilder_use_insecure_grpc",
+            "tpu_tls_cert_file",
+        )
+        for flag in flags
+    ):
+        return " ".join(flags)
+    flags.append("--slicebuilder_use_insecure_grpc=true")
+    for idx in range(len(flags) - 1, -1, -1):
+        flag = flags[idx]
+        if flag.startswith(("--undefok=", "-undefok=")):
+            items = [x for x in flag.split("=", 1)[1].split(",") if x]
+            if "slicebuilder_use_insecure_grpc" not in items:
+                items.append("slicebuilder_use_insecure_grpc")
+            flags[idx] = f"--undefok={','.join(items)}"
+            return " ".join(flags)
+    flags.append("--undefok=slicebuilder_use_insecure_grpc")
+    return " ".join(flags)
 
-    On a multi-host slice TPU_WORKER_HOSTNAMES must list all num_hosts hosts
-    so that PJRT reports slice-wide rather than host-local coordinates.
+
+def _query_tpu_chip_coordinates_from_libtpu() -> Optional[List[List[int]]]:
+    """Query local TPU chip coordinates via ``libtpu.sdk`` if available."""
+    try:
+        import libtpu  # type: ignore[import-not-found]
+        from libtpu import sdk  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    slice_mod = getattr(sdk, "slice", None)
+    getter = getattr(slice_mod, "get_chip_coordinates", None)
+    if getter is None:
+        return None
+
+    if hasattr(libtpu, "configure_library_path"):
+        libtpu.configure_library_path()
+    wait_for_tpu_vfio_ready()
+    raw_coords = getter()
+    return [[int(v) for v in c.coordinates()] for c in raw_coords] or None
+
+
+def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
+    """Return one coordinate list per local TPU chip on a multi-host slice.
+
+    On a multi-host slice ``TPU_WORKER_HOSTNAMES`` must list all ``num_hosts``
+    hosts so that PJRT and ``libtpu.sdk`` report slice-wide rather than
+    host-local coordinates.
     """
+    if num_hosts < 1:
+        raise ValueError(f"num_hosts must be >= 1, got {num_hosts}.")
+    if num_hosts == 1:
+        return [[0, 0, 0]]
+
     resolved_hosts = [
         h.strip()
         for h in os.environ.get(TPU_WORKER_HOSTNAMES_ENV_VAR, "").split(",")
@@ -431,22 +507,49 @@ def _query_local_tpu_chip_coordinates(num_hosts: int) -> List[List[int]]:
     ]
     # Without every peer's hostname, PJRT initializes as a single host and
     # reports host-local coordinates instead of global slice coordinates.
-    if num_hosts > 1 and len(resolved_hosts) < num_hosts:
+    if len(resolved_hosts) < num_hosts:
         raise RuntimeError(
             f"TPU chip coordinate discovery on a {num_hosts}-host slice requires "
             f"all worker hostnames in {TPU_WORKER_HOSTNAMES_ENV_VAR}, got "
             f"{len(resolved_hosts)}."
         )
 
+    prev_init_args = os.environ.get("LIBTPU_INIT_ARGS")
+    if not os.environ.get("TLS_CERT_FILE"):
+        os.environ["LIBTPU_INIT_ARGS"] = _configure_libtpu_slicebuilder_init_args(
+            prev_init_args or ""
+        )
     try:
-        import jax  # type: ignore[import-untyped]
-    except ImportError as e:
-        raise RuntimeError(
-            "JAX is required for TPU subslice discovery. "
-            "Install jax[tpu] on all TPU worker nodes."
-        ) from e
+        try:
+            import jax  # type: ignore[import-untyped]
+        except ImportError:
+            jax = None
 
-    return [list(d.coords) for d in jax.local_devices(backend="tpu")]
+        if jax is not None:
+            wait_for_tpu_vfio_ready()
+            return [
+                [int(v) for v in d.coords] for d in jax.local_devices(backend="tpu")
+            ]
+
+        try:
+            libtpu_coords = _query_tpu_chip_coordinates_from_libtpu()
+        except RuntimeError as e:
+            raise RuntimeError(
+                f"Unable to discover TPU chip coordinates via libtpu.sdk ({e}). "
+                "Install jax[tpu] or upgrade libtpu on all TPU worker nodes."
+            ) from e
+    finally:
+        if prev_init_args is None:
+            os.environ.pop("LIBTPU_INIT_ARGS", None)
+        else:
+            os.environ["LIBTPU_INIT_ARGS"] = prev_init_args
+    if libtpu_coords:
+        return libtpu_coords
+
+    raise RuntimeError(
+        "Unable to discover TPU chip coordinates: neither JAX nor libtpu.sdk "
+        "is installed on all TPU worker nodes."
+    )
 
 
 def _get_subslice_index(
@@ -558,33 +661,14 @@ def reserve_tpu_slice(
     return (slice_name, head_placement_group)
 
 
-def _is_vfio_group_a_tpu(group: int) -> bool:
-    """Return True iff the VFIO group is backed by a Google TPU PCI device.
-
-    The VFIO framework exposes any device bound to ``vfio-pci`` as
-    ``/dev/vfio/<iommu_group>``. The directory entry alone does not identify
-    the underlying device — for example, NVIDIA BlueField-3's SoC Management
-    Interface is bound to ``vfio-pci`` by RShim and surfaces as
-    ``/dev/vfio/96`` even though the device is not a TPU.
-
-    To distinguish TPU groups from non-TPU groups we inspect
-    ``/sys/kernel/iommu_groups/<group>/devices/*/vendor`` and look for
-    Google's PCI vendor ID (``0x1ae0``).
-
-    Args:
-        group: The numeric IOMMU group id found under ``/dev/vfio``.
-
-    Returns:
-        True if the group is backed by a Google TPU PCI device. If the
-        sysfs entry is missing or unreadable, returns False — we fail
-        closed because a false positive here would prevent the actual
-        accelerators (e.g. NVIDIA GPUs) from being registered.
-    """
-    return _tpu_vfio_bdf(group) is not None
-
-
 def _tpu_vfio_bdf(group: int) -> Optional[str]:
-    """Return the sysfs PCI BDF name if VFIO ``group`` is a Google TPU, else None."""
+    """Return the sysfs PCI BDF name if VFIO ``group`` is a Google TPU, else None.
+
+    Inspects ``/sys/kernel/iommu_groups/<group>/devices/*/vendor`` for Google's
+    PCI vendor ID (``0x1ae0``) so non-TPU VFIO devices (such as NVIDIA
+    BlueField-3 RShim interfaces) are ignored. Fails closed (returns None) if
+    sysfs entries are missing or unreadable.
+    """
     sysfs_root = f"/sys/kernel/iommu_groups/{group}/devices"
     try:
         devices = os.listdir(sysfs_root)
@@ -645,16 +729,22 @@ def get_current_process_tpu_vfio_devices(
 
     Args:
         visible_devices: Comma-separated device indices, counted over all TPU
-            PCI functions on the host in PCI address order. If None, selects
-            every function on the chips listed in ``TPU_VISIBLE_CHIPS``, or on
-            all chips if the variable is unset.
+            PCI functions on the host in PCI address order. If None and
+            ``get_tpu_resource_per_chip() > 1``, defaults to
+            ``TPU_VISIBLE_DEVICES``. Otherwise selects every function on the
+            chips listed in ``TPU_VISIBLE_CHIPS``, or on all chips if the
+            variable is unset.
 
     Returns:
         The selected paths. Hosts without TPU VFIO groups, such as TPU v4 hosts
         that expose ``/dev/accel*``, return an empty list.
     """
     chips = _discover_tpu_vfio_devices()
+    if not chips:
+        return []
     all_paths = [path for chip in chips for path in chip]
+    if visible_devices is None and get_tpu_resource_per_chip() > 1:
+        visible_devices = os.environ.get(TPU_VISIBLE_DEVICES_ENV_VAR)
     if visible_devices is not None:
         indices = _parse_indices(visible_devices)
         return [all_paths[i] for i in indices if i < len(all_paths)]
@@ -756,6 +846,143 @@ def get_tpu_resource_per_chip() -> int:
     return int(value)
 
 
+_MAX_GKE_TPU_TOPOLOGY_LEN = 63
+_MAX_GKE_TPU_TOPOLOGY_PART_LEN = 6
+_MAX_LOGGED_VALUE_PREVIEW_LEN = 64
+
+
+def _is_valid_gke_tpu_topology(generation: str, topology: str) -> bool:
+    """Validate positive ASCII integer dimensions for a GKE TPU generation.
+
+    Checks dimensionality and length bounds rather than VALID_TPU_TOPOLOGY
+    membership because GKE supports shapes outside that static table
+    (e.g., tpu7x 1x1x1, v4 12x16x16).
+    """
+    expected_dims = _GKE_TPU_GENERATION_TOPOLOGY_DIMS.get(generation)
+    if not expected_dims or not topology or len(topology) > _MAX_GKE_TPU_TOPOLOGY_LEN:
+        return False
+    parts = topology.split("x")
+    return len(parts) == expected_dims and all(
+        1 <= len(part) <= _MAX_GKE_TPU_TOPOLOGY_PART_LEN
+        and part.isascii()
+        and part.isdigit()
+        and not part.startswith("0")
+        for part in parts
+    )
+
+
+def _gke_tpu_log_once_key(
+    reason: str,
+    group_name: Optional[str],
+    accelerator: str = "",
+    topology: str = "",
+) -> str:
+    """Return a fixed-length, per-group log_once key for GKE TPU diagnostics."""
+    payload = f"{group_name or ''}\0{accelerator}\0{topology}".encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()[:16]
+    return f"gke_tpu_{reason}_{digest}"
+
+
+def _truncate_for_log(value: str) -> str:
+    if len(value) <= _MAX_LOGGED_VALUE_PREVIEW_LEN:
+        return value
+    return f"{value[:_MAX_LOGGED_VALUE_PREVIEW_LEN]}... (len={len(value)})"
+
+
+def _get_str_from_mapping(mapping: Any, key: str, strip: bool = False) -> str:
+    val = mapping.get(key) if isinstance(mapping, dict) else None
+    if not isinstance(val, str):
+        return ""
+    return val.strip() if strip else val
+
+
+def _resolve_gke_tpu_node_group(
+    resources: Dict[str, Any],
+    node_selector: Dict[str, str],
+    annotations: Optional[Dict[str, str]] = None,
+    group_name: Optional[str] = None,
+) -> Optional[Tuple[str, str, str]]:
+    """Resolve ``(generation, topology, pod_type)`` for a GKE TPU node group.
+
+    Reads required GKE node labels (`cloud.google.com/gke-tpu-accelerator`,
+    `cloud.google.com/gke-tpu-topology`) and GKE TPU Dynamic Slicing
+    (`cloud.google.com/gke-tpu-slice-topology` on pod annotations).
+    """
+    tpu_val = resources.get("TPU", 0) if isinstance(resources, dict) else 0
+    if not (
+        isinstance(tpu_val, (int, float))
+        and not isinstance(tpu_val, bool)
+        and math.isfinite(tpu_val)
+        and tpu_val > 0
+    ):
+        return None
+
+    accelerator = _get_str_from_mapping(node_selector, GKE_TPU_ACCELERATOR_LABEL)
+    # On GKE, the built-in TPU mutating webhook (gke-common-webhooks) reads
+    # `cloud.google.com/gke-tpu-slice-topology` on Pod annotations and injects
+    # runtime `TPU_TOPOLOGY` and `TPU_ACCELERATOR_TYPE` env vars, overriding
+    # the parent node-pool `gke-tpu-topology` selector for sub-slicing and
+    # Dynamic Slicing.
+    topology = (
+        _get_str_from_mapping(
+            annotations, GKE_TPU_SLICE_TOPOLOGY_ANNOTATION, strip=True
+        )
+        or _get_str_from_mapping(node_selector, GKE_TPU_TOPOLOGY_LABEL, strip=True)
+    ).lower()
+    group_ctx = f" for group '{group_name}'" if group_name else ""
+
+    if not accelerator or not topology:
+        if log_once(
+            _gke_tpu_log_once_key("missing_selector", group_name, accelerator, topology)
+        ):
+            logger.error(
+                f"Pods using TPUs{group_ctx} require `{GKE_TPU_ACCELERATOR_LABEL}` "
+                f"and either `{GKE_TPU_TOPOLOGY_LABEL}` node selector/affinity or "
+                f"`{GKE_TPU_SLICE_TOPOLOGY_ANNOTATION}` pod annotation. "
+                "See https://docs.ray.io/en/latest/kuberay/user-guides/tpu.html#configuring-kubernetes-pods-for-tpu-usage "
+                "and https://cloud.google.com/kubernetes-engine/docs/how-to/tpus."
+            )
+        return None
+
+    generation = GKE_TPU_ACCELERATOR_TO_GENERATION.get(accelerator)
+    if not generation:
+        if log_once(
+            _gke_tpu_log_once_key("unknown_accelerator", group_name, accelerator)
+        ):
+            logger.warning(
+                f"Unrecognized GKE TPU accelerator '{_truncate_for_log(accelerator)}'"
+                f"{group_ctx}; skipping default TPU labels and head resource."
+            )
+        return None
+
+    if not _is_valid_gke_tpu_topology(generation, topology):
+        if log_once(
+            _gke_tpu_log_once_key("invalid_topology", group_name, accelerator, topology)
+        ):
+            logger.warning(
+                f"Invalid GKE TPU topology '{_truncate_for_log(topology)}' for "
+                f"accelerator '{accelerator}'{group_ctx}; skipping default TPU "
+                "labels and head resource."
+            )
+        return None
+
+    try:
+        pod_type = infer_tpu_pod_type_from_topology(topology, generation)
+    except ValueError:
+        if log_once(
+            _gke_tpu_log_once_key("invalid_topology", group_name, accelerator, topology)
+        ):
+            logger.warning(
+                f"Invalid GKE TPU topology '{_truncate_for_log(topology)}' for "
+                f"accelerator '{accelerator}'{group_ctx}; skipping default TPU "
+                "labels and head resource."
+            )
+        return None
+    if not pod_type or len(pod_type) > _MAX_GKE_TPU_TOPOLOGY_LEN:
+        return None
+    return generation, topology, pod_type
+
+
 class TPUAcceleratorManager(AcceleratorManager):
     """Google TPU accelerators."""
 
@@ -800,7 +1027,8 @@ class TPUAcceleratorManager(AcceleratorManager):
         TPU chips are represented as devices within `/dev/`, either as
         `/dev/accel*` or `/dev/vfio/*`.
 
-        Assumes each TPU-backed IOMMU group contains exactly one TPU device.
+        On VFIO-backed hosts, TPU IOMMU groups are grouped by physical PCI
+        device and scaled by `get_tpu_resource_per_chip()`.
 
         Returns:
             The number of TPUs if any were detected, otherwise 0.
@@ -816,22 +1044,10 @@ class TPUAcceleratorManager(AcceleratorManager):
         if accel_chips:
             return len(accel_chips)
 
-        try:
-            vfio_entries = os.listdir("/dev/vfio")
-            numeric_entries = [int(entry) for entry in vfio_entries if entry.isdigit()]
-        except OSError as e:
-            logger.debug("Failed to detect number of TPUs: %s", e)
+        vfio_chips = _discover_tpu_vfio_devices()
+        if not vfio_chips:
             return 0
-
-        # Preserve the existing VFIO fallback accounting: each validated
-        # IOMMU group contributes one TPU resource. Some hardware may expose
-        # multiple VFIO groups per physical chip; callers should configure the
-        # TPU resource count explicitly when group count and chip count differ.
-        tpu_count = 0
-        for group in numeric_entries:
-            if _is_vfio_group_a_tpu(group):
-                tpu_count += 1
-        return tpu_count
+        return len(vfio_chips) * get_tpu_resource_per_chip()
 
     @staticmethod
     def is_valid_tpu_accelerator_type(tpu_accelerator_type: str) -> bool:
@@ -960,8 +1176,16 @@ class TPUAcceleratorManager(AcceleratorManager):
         os.environ[TPU_VISIBLE_CHIPS_ENV_VAR] = ",".join(
             str(chip) for chip in physical_chips
         )
+        accel_chips = [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
+        devices_per_chip = (
+            1
+            if accel_chips
+            else max((len(chip) for chip in _discover_tpu_vfio_devices()), default=1)
+        )
+        scale = max(1, devices_per_chip // resource_per_chip)
         os.environ[TPU_VISIBLE_DEVICES_ENV_VAR] = ",".join(
-            sorted(visible_tpu_chips, key=int)
+            str(int(device_id) * scale)
+            for device_id in sorted(visible_tpu_chips, key=int)
         )
         if len(physical_chips) in (1, 2):
             expected_chip_bounds = (
@@ -1062,19 +1286,27 @@ class TPUAcceleratorManager(AcceleratorManager):
     def get_num_workers_in_current_tpu_pod() -> Optional[int]:
         """Return the total number of workers in a TPU pod."""
         tpu_pod_type = TPUAcceleratorManager.get_current_node_tpu_pod_type()
-        chips_per_host = TPUAcceleratorManager.get_current_node_num_accelerators()
-        cores_per_chip = get_tpu_cores_per_chip(tpu_pod_type)  # Hard-coded map.
-        cores_per_host = chips_per_host * cores_per_chip
-        if tpu_pod_type and cores_per_host > 0:
-            num_cores = int(tpu_pod_type.split("-")[1])
-            num_workers = num_cores // cores_per_host
-            # If the chip count doesn't fill a full host, a sub-host is still treated as a host.
-            if num_cores % cores_per_host != 0:
-                num_workers += 1
-            return num_workers
-        else:
+        chips_per_host = (
+            TPUAcceleratorManager.get_current_node_num_accelerators()
+            // get_tpu_resource_per_chip()
+            if tpu_pod_type
+            else 0
+        )
+        if chips_per_host <= 0:
             logging.debug("Could not get num workers in TPU pod.")
             return None
+        if not normalize_tpu_accelerator_type(tpu_pod_type).startswith(
+            TPU_8_CHIPS_PER_HOST_TYPES
+        ):
+            chips_per_host = DEFAULT_TPU_NUM_CHIPS_PER_HOST
+        cores_per_chip = get_tpu_cores_per_chip(tpu_pod_type)  # Hard-coded map.
+        cores_per_host = chips_per_host * cores_per_chip
+        num_cores = int(tpu_pod_type.split("-")[1])
+        num_workers = num_cores // cores_per_host
+        # If the chip count doesn't fill a full host, a sub-host is still treated as a host.
+        if num_cores % cores_per_host != 0:
+            num_workers += 1
+        return num_workers
 
     @staticmethod
     def get_current_node_tpu_topology() -> Optional[str]:
@@ -1221,3 +1453,39 @@ class TPUAcceleratorManager(AcceleratorManager):
             tpu_labels[ray._raylet.RAY_NODE_TPU_POD_TYPE_KEY] = pod_type
 
         return tpu_labels
+
+    @staticmethod
+    def get_node_group_accelerator_labels(
+        resources: Dict[str, Any],
+        node_selector: Dict[str, str],
+        annotations: Optional[Dict[str, str]] = None,
+        group_name: Optional[str] = None,
+    ) -> Optional[Dict[str, str]]:
+        """Derive TPU node-group labels from GKE TPU selectors and annotations."""
+        resolved = _resolve_gke_tpu_node_group(
+            resources, node_selector, annotations, group_name=group_name
+        )
+        if not resolved:
+            return None
+        generation, topology, pod_type = resolved
+        return {
+            ray._raylet.RAY_NODE_ACCELERATOR_TYPE_KEY: f"TPU-{generation.upper()}",
+            ray._raylet.RAY_NODE_TPU_TOPOLOGY_KEY: topology,
+            ray._raylet.RAY_NODE_TPU_POD_TYPE_KEY: pod_type,
+        }
+
+    @staticmethod
+    def get_node_group_additional_resources(
+        resources: Dict[str, Any],
+        node_selector: Dict[str, str],
+        annotations: Optional[Dict[str, str]] = None,
+        group_name: Optional[str] = None,
+    ) -> Optional[Dict[str, int]]:
+        """Derive TPU head resource (`TPU-<pod-type>-head`) for a TPU node group."""
+        resolved = _resolve_gke_tpu_node_group(
+            resources, node_selector, annotations, group_name=group_name
+        )
+        if not resolved:
+            return None
+        _, _, pod_type = resolved
+        return {f"TPU-{pod_type}-head": 1}

@@ -194,6 +194,54 @@ TEST_F(RedisStoreClientTest, BasicSimple) {
   ASSERT_TRUE(WaitForCondition([cnt]() { return *cnt == 0; }, 5000));
 }
 
+TEST_F(RedisStoreClientTest, AsyncMultiGetWithDuplicateKeysCompletes) {
+  // A key listed twice in one request must not stall that request or the later
+  // requests on the same key. The put is issued first, so the request usually
+  // takes the queued path.
+  std::atomic<int> callbacks{0};
+  store_client_->AsyncPut("T",
+                          "dup",
+                          "v",
+                          true,
+                          {[&callbacks](auto r) {
+                             ASSERT_TRUE(r);
+                             callbacks++;
+                           },
+                           *io_service_pool_->Get()});
+  store_client_->AsyncMultiGet(
+      "T",
+      {"dup", "dup"},
+      {[&callbacks](absl::flat_hash_map<std::string, std::string> m) {
+         ASSERT_EQ(m.size(), 1);
+         ASSERT_EQ(m["dup"], "v");
+         callbacks++;
+       },
+       *io_service_pool_->Get()});
+  store_client_->AsyncGet("T",
+                          "dup",
+                          {[&callbacks](auto s, auto r) {
+                             ASSERT_TRUE(r.has_value());
+                             ASSERT_EQ(*r, "v");
+                             callbacks++;
+                           },
+                           *io_service_pool_->Get()});
+  ASSERT_TRUE(WaitForCondition([&callbacks]() { return callbacks == 3; }, 5000));
+}
+
+TEST_F(RedisStoreClientTest, AsyncMultiGetWithDuplicateIdleKeysCompletes) {
+  // No request is in flight for the key, so this covers the immediate-send path.
+  std::atomic<int> callbacks{0};
+  store_client_->AsyncMultiGet(
+      "T",
+      {"idle", "idle"},
+      {[&callbacks](absl::flat_hash_map<std::string, std::string> m) {
+         ASSERT_TRUE(m.empty());
+         callbacks++;
+       },
+       *io_service_pool_->Get()});
+  ASSERT_TRUE(WaitForCondition([&callbacks]() { return callbacks == 1; }, 5000));
+}
+
 TEST_F(RedisStoreClientTest, Complicated) {
   int window = 10;
   std::atomic<size_t> finished{0};
@@ -542,7 +590,7 @@ class RedisStoreClientMetricsTest : public ::testing::Test {
         std::move(value),
         /*overwrite=*/true,
         {[&promise](bool added) { promise.set_value(added); }, *io_service_});
-    promise.get_future().get();
+    (void)promise.get_future().get();
   }
 
   std::optional<std::string> GetSync(const std::string &table, const std::string &key) {
@@ -761,7 +809,7 @@ TEST_F(RedisStoreClientMetricsTest, LabelsMatchCommandsAndTables) {
     std::promise<int> promise;
     store_client_->AsyncGetNextJobID(
         {[&promise](int id) { promise.set_value(id); }, *io_service_});
-    promise.get_future().get();
+    (void)promise.get_future().get();
   }
   {
     std::promise<Status> promise;

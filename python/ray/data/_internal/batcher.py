@@ -223,6 +223,8 @@ class Batcher(BatcherInterface):
                 returns True, the batch isn't copied, because the caller makes
                 its own full copy later.
         """
+        if batch_size is not None and batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         self._batch_size = batch_size
         self._buffer = []
         self._buffer_size = 0
@@ -366,6 +368,8 @@ class ShufflingBatcher(BatcherInterface):
         """
         if batch_size is None:
             raise ValueError("Must specify a batch_size if using a local shuffle.")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         self._batch_size = batch_size
         self._rng = np.random.default_rng(shuffle_seed)
         if shuffle_buffer_min_size < batch_size:

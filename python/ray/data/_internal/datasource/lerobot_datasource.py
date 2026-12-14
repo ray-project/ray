@@ -32,13 +32,12 @@ import pyarrow.parquet as pq
 import ray
 from ray.data._internal.datasource._lerobot_compat import new_decoder_cache
 from ray.data._internal.datasource.image_utils import _ALLOWED_PIL_FORMATS
-from ray.data._internal.object_extensions.arrow import raise_on_pickle_object_columns
+from ray.data._internal.untrusted_unpickling import allow_unsafe_unpickling
 from ray.data._internal.util import (
     _check_import,
     _is_local_scheme,
     _resolve_custom_scheme,
 )
-from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.block import BlockMetadata
 from ray.data.context import DataContext
 from ray.data.datasource.datasource import Datasource, ReadTask
@@ -50,6 +49,10 @@ if TYPE_CHECKING:
     from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 
 logger = logging.getLogger(__name__)
+
+# Episode-metadata columns locating each episode's data parquet file.
+_DATA_CHUNK_INDEX_COLUMN = "data/chunk_index"
+_DATA_FILE_INDEX_COLUMN = "data/file_index"
 
 
 class _LeRobotRoot(NamedTuple):
@@ -201,6 +204,16 @@ def _nested_list_column_to_numpy(column: pa.Array, name: str) -> np.ndarray:
     return values.to_numpy(zero_copy_only=False).reshape(shape)
 
 
+def _join_under_root(root: str, rel: str) -> str:
+    """Join a path from untrusted dataset metadata onto ``root``, refusing any
+    that could leave it (absolute, or with a ``..`` segment)."""
+    if rel.startswith(("/", "\\")) or ".." in rel.replace("\\", "/").split("/"):
+        raise ValueError(
+            f"LeRobot dataset path {rel!r} is outside the dataset root {root!r}."
+        )
+    return f"{root}/{rel}"
+
+
 # ---------------------------------------------------------------------------
 # Driver-side derived-state builders.
 # ---------------------------------------------------------------------------
@@ -231,9 +244,12 @@ def _build_schema(
 
     delta = delta_steps or {}
     ep = episodes_table.slice(0, 1).to_pylist()[0]
-    path = (
-        f"{fs_root}/"
-        f"{data_path.format(chunk_index=ep['data/chunk_index'], file_index=ep['data/file_index'])}"
+    path = _join_under_root(
+        fs_root,
+        data_path.format(
+            chunk_index=ep[_DATA_CHUNK_INDEX_COLUMN],
+            file_index=ep[_DATA_FILE_INDEX_COLUMN],
+        ),
     )
     with fs.open(path, "rb") as f:
         pq_schema = pq.read_schema(f)
@@ -467,28 +483,6 @@ def _resolve_filesystem(
     return fs, fs_root, video_root_uri, video_storage_options
 
 
-def _raise_on_pickle_object_meta_parquet(local_meta_dir: str, root_uri: str) -> None:
-    """Reject ``meta/**/*.parquet`` files that store pickled-object columns.
-
-    lerobot reads ``meta/tasks.parquet`` (and ``subtasks.parquet``,
-    ``episodes/**/*.parquet``) itself via pandas and HF datasets, which would
-    unpickle ``ray.data.arrow_pickled_object`` columns on the driver. Only parquet
-    footers are read here; no row data is decoded.
-    """
-    meta_dir = Path(local_meta_dir)
-    for path in sorted(meta_dir.rglob("*.parquet")):
-        # Read the schema outside the ``try`` so a corrupt file's ``ArrowInvalid``
-        # (a ``ValueError`` subclass) isn't relabeled as a pickle rejection.
-        schema = pq.read_schema(path)
-        try:
-            # Unpickling untrusted data can execute arbitrary code. Reject object
-            # columns unless the user has explicitly opted in.
-            raise_on_pickle_object_columns(_create_empty_table(schema))
-        except ValueError as e:
-            rel = path.relative_to(meta_dir).as_posix()
-            raise ValueError(f"{root_uri!r}: meta/{rel}: {e}") from e
-
-
 def _load_lerobot_metadata(
     root: Union[str, Path],
     fs: "fsspec.AbstractFileSystem",
@@ -507,16 +501,17 @@ def _load_lerobot_metadata(
 
     # repo_id is decorative for read-only use (error messages / HF Hub fallback
     # target); we pass the root itself so any fallback fails clearly.
+    # lerobot parses ``meta/*.parquet`` itself with pandas and HF datasets. This
+    # runs inside the datasource constructor, where unpickling is blocked, so a
+    # pickled-object column in those files is refused before lerobot reads it.
     if "://" not in root_uri:
         # Local path: lerobot reads it directly.
-        _raise_on_pickle_object_meta_parquet(os.path.join(root_uri, "meta"), root_uri)
         return LeRobotDatasetMetadata(repo_id=root_uri, root=root_uri)
 
     # Remote URI: copy meta/ locally and let lerobot parse the local copy.
     local_root = tempfile.mkdtemp(prefix="ray_data_lerobot_")
     try:
         fs.get(f"{fs_root}/meta", os.path.join(local_root, "meta"), recursive=True)
-        _raise_on_pickle_object_meta_parquet(os.path.join(local_root, "meta"), root_uri)
         meta = LeRobotDatasetMetadata(repo_id=root_uri, root=local_root)
     except Exception:
         # The finalizer below is attached to ``meta``, which doesn't exist yet, so
@@ -604,8 +599,8 @@ def _build_root(
         "episode_index",
         "_global_from_index",
         "_global_to_index",
-        "data/chunk_index",
-        "data/file_index",
+        _DATA_CHUNK_INDEX_COLUMN,
+        _DATA_FILE_INDEX_COLUMN,
     ]
     for vk in meta.video_keys:
         keep += [
@@ -779,7 +774,10 @@ def _read_lerobot_task(
 ) -> Iterator[pa.Table]:
     """Stream decoded rows as Arrow tables, iterating over all segments."""
     # Get only the roots this task needs.
-    roots: Dict[int, _LeRobotRoot] = dict(zip(root_indices, ray.get(root_refs)))
+    # Ray's own objects, so they may be unpickled inside the guard.
+    with allow_unsafe_unpickling():
+        fetched_roots = ray.get(root_refs)
+    roots: Dict[int, _LeRobotRoot] = dict(zip(root_indices, fetched_roots))
     for root_idx, start, end, parquet_segs, ep_slice in segments_resolved:
         yield from _read_lerobot_segment(
             roots[root_idx],
@@ -859,9 +857,6 @@ def _read_lerobot_segment(
     for path in parquet_segs:
         with fs.open(path, "rb") as f:
             table = pq.read_table(f, filters=filters)
-        # Unpickling untrusted data can execute arbitrary code. Reject object
-        # columns unless the user has explicitly opted in.
-        raise_on_pickle_object_columns(table)
         pq_tables.append(table)
     full = pa.concat_tables(pq_tables) if pq_tables else None
     if full is None or full.num_rows == 0:
@@ -1187,9 +1182,9 @@ def _decode_frames_by_file(
     frames_by_slot: dict = {}
     for (chunk, fi), requests in file_requests.items():
         # Full URI (with protocol) so torchcodec detects cloud vs local.
-        vpath = (
-            f"{root.root}/"
-            f"{root.video_path.format(video_key=vk, chunk_index=chunk, file_index=fi)}"
+        vpath = _join_under_root(
+            root.root,
+            root.video_path.format(video_key=vk, chunk_index=chunk, file_index=fi),
         )
         # lerobot returns a torch.Tensor (N, C, H, W) normalized to float32 in
         # [0, 1]; rescale to uint8. .cpu() first -- a CUDA tensor can't convert
@@ -1350,9 +1345,8 @@ def _decode_image_frames(
             if data is None and isinstance(cell, dict) and cell.get("path"):
                 # Derived from how lerobot stores images
                 # There are two ways: inline bytes or a path to the image file.
-                p = cell["path"]
-                p = p if p.startswith(root.fs_root) else f"{root.fs_root}/{p}"
-                with root.fs.open(p, "rb") as fh:
+                p = cell["path"].removeprefix(f"{root.fs_root}/")
+                with root.fs.open(_join_under_root(root.fs_root, p), "rb") as fh:
                     data = fh.read()
             if data is None:
                 raise ValueError(
@@ -1387,8 +1381,12 @@ def _resolve_paths(root: _LeRobotRoot, ep_slice: pa.Table) -> tuple:
         )
 
     parquet_segs: List[str] = [
-        f"{root.fs_root}/{root.data_path.format(chunk_index=c, file_index=f)}"
-        for c, f in sorted(_unique_files("data/chunk_index", "data/file_index"))
+        _join_under_root(
+            root.fs_root, root.data_path.format(chunk_index=c, file_index=f)
+        )
+        for c, f in sorted(
+            _unique_files(_DATA_CHUNK_INDEX_COLUMN, _DATA_FILE_INDEX_COLUMN)
+        )
     ]
 
     video_segs: List[str] = []
@@ -1396,8 +1394,10 @@ def _resolve_paths(root: _LeRobotRoot, ep_slice: pa.Table) -> tuple:
         assert root.video_path is not None
         for k in root.video_keys:
             video_segs.extend(
-                f"{root.fs_root}/"
-                f"{root.video_path.format(video_key=k, chunk_index=c, file_index=f)}"
+                _join_under_root(
+                    root.fs_root,
+                    root.video_path.format(video_key=k, chunk_index=c, file_index=f),
+                )
                 for c, f in sorted(
                     _unique_files(f"videos/{k}/chunk_index", f"videos/{k}/file_index")
                 )
@@ -1736,8 +1736,8 @@ class LeRobotDatasource(Datasource):
                 key_columns.append(eps.column(f"videos/{vk}/file_index").to_pylist())
         else:
             # No video files (image dataset): group by the data parquet file.
-            key_columns.append(eps.column("data/chunk_index").to_pylist())
-            key_columns.append(eps.column("data/file_index").to_pylist())
+            key_columns.append(eps.column(_DATA_CHUNK_INDEX_COLUMN).to_pylist())
+            key_columns.append(eps.column(_DATA_FILE_INDEX_COLUMN).to_pylist())
 
         from_indices = eps.column("_global_from_index").to_pylist()
         to_indices = eps.column("_global_to_index").to_pylist()

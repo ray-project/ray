@@ -6,10 +6,6 @@ from typing import AbstractSet, FrozenSet, Iterable, Iterator, List, Optional, T
 
 import pyarrow as pa
 
-from ray.data._internal.datasource_v2.common.pushdown_utils import (
-    combine_predicate_chain,
-    flatten_predicate_chain,
-)
 from ray.data._internal.datasource_v2.formats.hive.hive_contract import HiveReadSpec
 from ray.data._internal.datasource_v2.formats.hive.hive_hs2 import (
     _EMPTY_PROJECTION_COLUMN,
@@ -37,6 +33,10 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
 from ray.data._internal.datasource_v2.interfaces.reader import Reader
 from ray.data._internal.datasource_v2.interfaces.scanner import Scanner
 from ray.data.expressions import Expr, Operation
+from ray.data.util.expression_utils import (
+    _combine_predicate_chain,
+    _flatten_and_split_predicate_chain,
+)
 
 _READ_UNIT = "hive://read"
 
@@ -163,7 +163,7 @@ class _HiveTableScanner(
         schema = self.read_schema()
         pushed_sql: List[str] = []
         residual: List[Expr] = []
-        for conjunct in flatten_predicate_chain(predicate, Operation.AND):
+        for conjunct in _flatten_and_split_predicate_chain(predicate, Operation.AND):
             sql = filter_sql(conjunct, schema, self._string_columns)
             if sql is None:
                 residual.append(conjunct)
@@ -180,7 +180,7 @@ class _HiveTableScanner(
             combined = f"({combined})"
         return (
             replace(self, _protected_spec=_ProtectedHiveReadSpec(self._spec, combined)),
-            combine_predicate_chain(residual, Operation.AND),
+            _combine_predicate_chain(residual, Operation.AND),
         )
 
     # The single-unit Hive indexer can't use a predicate for listing. Keep the
