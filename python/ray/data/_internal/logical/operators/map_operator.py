@@ -26,7 +26,10 @@ from ray.data._internal.logical.interfaces import (
     LogicalOperatorSupportsProjectionPushdown,
     PredicatePassThroughBehavior,
 )
-from ray.data._internal.logical.operators.one_to_one_operator import AbstractOneToOne
+from ray.data._internal.logical.operators.one_to_one_operator import (
+    AbstractOneToOne,
+    Limit,
+)
 from ray.data._internal.random_config import RandomSeedConfig
 from ray.data.block import UserDefinedFunction
 from ray.data.expressions import (
@@ -680,7 +683,11 @@ class Project(
             and set(source.get_projection_map() or ()) == set(names)
         ):
             return names
-        while isinstance(source, Filter) and source.is_expression_based():
+        # Limit pushdown can put a Limit between a retained Project and its
+        # scan. Like an expression filter, it only changes which rows survive.
+        while isinstance(source, Limit) or (
+            isinstance(source, Filter) and source.is_expression_based()
+        ):
             source = source.input_dependencies[0]
         if isinstance(source, Project):
             visible = source._arrow_selection_columns()

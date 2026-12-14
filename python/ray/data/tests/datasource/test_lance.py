@@ -633,8 +633,8 @@ def _only_arrow_batch(dataset):
     return batch
 
 
-@pytest.mark.parametrize("residual", [False, True])
-def test_lance_projection_with_filter(tmp_path, ray_start_regular_shared, residual):
+@pytest.fixture
+def lance_vectors(tmp_path):
     uri = str(tmp_path / "vectors.lance")
     schema = pa.schema(
         [
@@ -648,7 +648,14 @@ def test_lance_projection_with_filter(tmp_path, ray_start_regular_shared, residu
         pa.Table.from_arrays([[1, 2, 3], [0, 1, 2], [[1.0]] * 3], schema=schema),
         uri,
     )
+    return uri, schema
 
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_lance_projection_with_filter(
+    lance_vectors, ray_start_regular_shared, residual
+):
+    uri, schema = lance_vectors
     source = ray.data.read_lance(uri)
     score = col("score")
     predicate = (
@@ -686,6 +693,67 @@ def test_lance_projection_with_filter(tmp_path, ray_start_regular_shared, residu
     )
     assert ids.take_all() == [{"id": 2}, {"id": 3}]
     assert source.schema().names == ["id", "score", "vector"]
+
+
+@pytest.mark.parametrize(
+    "select,first_id",
+    [
+        pytest.param(
+            lambda ds: ds.filter(expr=col("score") >= 1).select_columns(["id"]),
+            2,
+            id="filtered",
+        ),
+        pytest.param(
+            lambda ds: ds.select_columns(["id"], concurrency=2), 1, id="scheduled"
+        ),
+    ],
+)
+def test_lance_limit_preserves_projection_schema(
+    lance_vectors, ray_start_regular_shared, select, first_id
+):
+    uri, schema = lance_vectors
+    ids = select(ray.data.read_lance(uri))
+    limited = ids.limit(1)
+    plan = LogicalOptimizer().optimize(limited._logical_plan)
+    assert isinstance(plan, LogicalPlan)
+    expected = pa.schema([schema.field("id")], metadata=schema.metadata)
+    assert expected.equals(plan.dag.infer_schema(), check_metadata=True)
+    first = _only_arrow_batch(limited)
+    # Executing the parent can change where Limit sits relative to Project.
+    ids.take_all()
+    repeated = _only_arrow_batch(ids.limit(1))
+    assert first.equals(repeated, check_metadata=True)
+    assert first.to_pylist() == [{"id": first_id}]
+    assert first.schema.equals(expected, check_metadata=True)
+
+
+def test_lance_scheduled_projection_reuses_read(
+    lance_vectors, ray_start_regular_shared
+):
+    uri, _ = lance_vectors
+    source = ray.data.read_lance(uri).select_columns(["id", "score"])
+    source.take_all()
+    # A reordered projection still needs to reach the scanner.
+    names = ["score", "id"]
+    ds = source.select_columns(names, concurrency=2)
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    assert isinstance(plan.dag, Project)
+    plan.dag.infer_schema()
+    with patch.object(
+        lance.LanceDataset,
+        "get_fragments",
+        autospec=True,
+        side_effect=lance.LanceDataset.get_fragments,
+    ) as get_fragments:
+        dag = LogicalOptimizer().optimize(plan).dag
+        assert isinstance(dag, Project)
+        dag.infer_schema()
+    get_fragments.assert_not_called()
+    (read,) = dag.input_dependencies
+    assert isinstance(read, Read)
+    (task,) = read.datasource.get_read_tasks(1)
+    _, scanner_columns = _run_task_and_capture_scanner_columns(task)
+    assert scanner_columns == names
 
 
 @pytest.mark.parametrize(
