@@ -21,7 +21,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PYTHONS = [(3, 10), (3, 11), (3, 12), (3, 13), (3, 14)]
+SUPPORTED_PYTHONS = [(3, 10), (3, 11), (3, 12), (3, 13), (3, 14), (3, 15)]
 # When the bazel version is updated, make sure to update it
 # in WORKSPACE file as well.
 
@@ -39,7 +39,7 @@ RUNTIME_ENV_AGENT_THIRDPARTY_SUBDIR = os.path.join(
     "ray", "_private", "runtime_env", "agent", "thirdparty_files"
 )
 RUNTIME_ENV_AGENT_PIP_PACKAGES = [
-    "aiohttp==3.14.3",
+    "aiohttp==3.14.4",
     "idna==3.15",
 ]
 DEPS_ONLY_VERSION = "100.0.0.dev0"
@@ -223,7 +223,7 @@ if setup_spec.type == SetupType.RAY:
     pandas_dep = "pandas >= 2.2.3"
     numpy_dep = "numpy >= 1.20"
     pyarrow_deps = [
-        "pyarrow >= 17.0.0",
+        "pyarrow >= 23.0.0",
     ]
     pydantic_deps = [
         "pydantic>=2.5.0,<3; python_version < '3.14'",
@@ -239,7 +239,7 @@ if setup_spec.type == SetupType.RAY:
 
     setup_spec.extras = {
         "cgraph": [
-            "cupy-cuda12x; sys_platform != 'darwin'",
+            "cupy-cuda12x; sys_platform != 'darwin' and python_version < '3.15'",
         ],
         "client": [
             # The Ray client needs a specific range of gRPC to work:
@@ -256,7 +256,7 @@ if setup_spec.type == SetupType.RAY:
         "default": [
             # If adding dependencies necessary to launch the dashboard api server,
             # please add it to python/ray/dashboard/optional_deps.py as well.
-            "aiohttp >= 3.14.1",
+            "aiohttp >= 3.14.4",
             "aiohttp_cors",
             "colorful",
             "py-spy >= 0.2.0; python_version < '3.12'",
@@ -331,9 +331,9 @@ if setup_spec.type == SetupType.RAY:
     setup_spec.extras["cpp"] = ["ray-cpp==" + setup_spec.version]
 
     setup_spec.extras["rllib"] = setup_spec.extras["tune"] + [
-        "dm_tree",
+        "optree>=0.12.0",
         "gymnasium==1.2.2",
-        "lz4",
+        "lz4; python_version < '3.15'",
         "ormsgpack>=1.7.0",
         "pyyaml",
         "scipy",
@@ -385,9 +385,9 @@ if setup_spec.type == SetupType.RAY:
     setup_spec.extras["llm"] = list(
         set(
             [
-                "vllm[audio]==0.31.0",
-                "nixl==1.4.1",
-                "nixl-cu13==1.4.1",
+                "vllm[audio]==0.34.0",
+                "nixl==1.5.2",
+                "nixl-cu13==1.5.2",
                 "jsonref>=1.1.0",
                 "jsonschema",
                 "ninja",
@@ -723,7 +723,7 @@ if __name__ == "__main__":
         shutil.rmtree(build_dir)
 
     with open(
-        os.path.join(ROOT_DIR, os.path.pardir, "README.rst"), "r", encoding="utf-8"
+        os.path.join(ROOT_DIR, os.path.pardir, "README.md"), "r", encoding="utf-8"
     ) as f:
         long_readme = f.read()
 
@@ -746,6 +746,7 @@ if __name__ == "__main__":
         author_email="ray-dev@googlegroups.com",
         description=(setup_spec.description),
         long_description=long_readme,
+        long_description_content_type="text/markdown",
         url="https://github.com/ray-project/ray",
         keywords=(
             "ray distributed parallel machine-learning hyperparameter-tuning"
@@ -758,6 +759,7 @@ if __name__ == "__main__":
             "Programming Language :: Python :: 3.12",
             "Programming Language :: Python :: 3.13",
             "Programming Language :: Python :: 3.14",
+            "Programming Language :: Python :: 3.15",
         ],
         packages=setup_spec.get_packages(),
         cmdclass=cmdclass,
@@ -779,6 +781,8 @@ if __name__ == "__main__":
                 "includes/*.pxd",
                 "*.pxd",
                 "serve/_private/ingress_request_router.lua.tmpl",
+                "serve/_private/request_router_common.lua.tmpl",
+                "serve/_private/router_application.lua.tmpl",
             ],
         },
         include_package_data=True,

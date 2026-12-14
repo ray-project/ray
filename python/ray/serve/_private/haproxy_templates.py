@@ -69,7 +69,11 @@ HAPROXY_CONFIG_TEMPLATE = """global
     {%- if has_ingress_request_router %}
     lua-load-per-thread {{ ingress_request_router_lua_path }}
     {%- endif %}
-    {%- if has_ingress_request_router and ingress_request_router_forward_body %}
+    {%- if has_router_applications %}
+    lua-load-per-thread {{ router_application_lua_path }}
+    {%- endif %}
+    {%- if (has_ingress_request_router and ingress_request_router_forward_body) or has_router_applications %}
+    # Routed requests buffer the body; routers see at most this much of it.
     tune.bufsize {{ ingress_request_router_bufsize }}
     {%- else %}
     tune.bufsize {{ config.bufsize }}
@@ -133,17 +137,29 @@ defaults
     load-server-state-from-file global
     {%- endif %}
     balance {{ config.balance_algorithm }}
+{%- if config.metrics_auth_required %}
+# Metrics need the token: the exporter and stats page listen only on a 0600
+# unix socket. HAProxyManager serves both on metrics_port behind the token check.
+listen internal_metrics
+    bind unix@{{ config.exporter_socket_path }} mode 600
+    mode http
+    http-request use-service prometheus-exporter if { path {{ config.metrics_uri }} }
+    stats enable
+    stats uri {{ config.stats_uri }}
+    stats refresh 1s
+    no log
+{%- else %}
 frontend prometheus
     bind :{{ config.metrics_port }}
     mode http
     http-request use-service prometheus-exporter if { path {{ config.metrics_uri }} }
     no log
+{%- endif %}
 frontend http_frontend
     bind {{ config.frontend_host }}:{{ config.frontend_port }}
-    {%- if has_ingress_request_router %}
-    # Direct-streaming requests first pass through the ingress request router,
-    # then are forwarded to a selected replica. Generate a request ID here when
-    # the client did not provide one so both hops use the same lifecycle ID.
+    {%- if has_ingress_request_router or has_router_applications %}
+    # A routed client request creates an internal routing-decision request and
+    # a subsequent data-plane request. Give both backend requests the same ID.
     unique-id-format %[uuid]
     http-request set-header x-request-id %[unique-id] if !{ req.hdr(x-request-id) -m found }
     {%- endif %}
@@ -199,6 +215,24 @@ frontend http_frontend
     {%- endif %}
     {%- endfor %}
     {%- endif %}
+    {%- if has_router_applications %}
+    # Requests whose longest-prefix match is a router application: Lua asks it
+    # for a replica; anything unrouted 503s, never reaching the router's backend.
+    {%- for backend in backends %}
+    http-request set-var(txn.serve_backend) str({{ backend.name or 'unknown' }}) if is_{{ backend.name or 'unknown' }} !{ var(txn.serve_backend) -m found }
+    {%- endfor %}
+    {%- for backend in backends %}
+    {%- if backend.is_router_application %}
+    http-request set-var(txn.router_app) str({{ backend.name or 'unknown' }}) if { var(txn.serve_backend) -m str "{{ backend.name or 'unknown' }}" }
+    {%- endif %}
+    {%- endfor %}
+    acl is_router_request var(txn.router_app) -m found
+    # Drop client-supplied Serve-owned headers.
+    http-request del-header {{ ingress_request_router_header_prefix }} -m beg if is_router_request
+    http-request wait-for-body time {{ ingress_request_router_timeout_s }}s if is_router_request
+    http-request lua.route_via_router_application if is_router_request
+    http-request return status 503 content-type text/plain lf-string "Router application failed: %[var(txn.router_failed)]" hdr X-Serve-Reason %[var(txn.router_failed)] hdr Retry-After 1 if is_router_request !{ var(txn.router_backend) -m found }
+    {%- endif %}
     {%- if has_ingress_request_router %}
     # Set txn.ingress_request_router_app to the first matching router-bearing
     # backend. Backends are sorted longest-prefix-first, and the !found guard
@@ -222,7 +256,7 @@ frontend http_frontend
     {%- if ingress_request_router_forward_body %}
     http-request wait-for-body time {{ ingress_request_router_timeout_s }}s if has_ingress_request_router_app
     {%- endif %}
-    http-request lua.route_via_ingress_request_router if has_ingress_request_router_app
+    http-request lua.route_via_ingress_request_router if has_ingress_request_router_app{% if has_router_applications %} !is_router_request{% endif %}
     # Fall back to primary replicas when the ingress router fails.
     {%- for backend in backends %}
     {%- if backend.ingress_router_fallback %}
@@ -239,6 +273,14 @@ frontend http_frontend
     # Return 503 on unrecoverable router failures before the use_backend rules.
     http-request return status 503 content-type text/plain lf-string "Ingress request router failed: %[var(txn.ingress_request_router_failed)]" hdr X-Serve-Reason %[var(txn.ingress_request_router_failed)] if { var(txn.ingress_request_router_failed) -m found } !{ var(txn.ingress_request_router_recoverable) -m found }
     {%- endif %}
+    {%- if has_router_applications %}
+    # Router-selected backend wins over path routing and ingress request routers.
+    {%- for backend in backends %}
+    {%- if backend.servers and not backend.is_router_application %}
+    use_backend {{ backend.name or 'unknown' }} if { var(txn.router_backend) -m str "{{ backend.name or 'unknown' }}" }
+    {%- endif %}
+    {%- endfor %}
+    {%- endif %}
     # Static routing based on path prefixes in decreasing length then alphabetical order
 {%- for backend in backends %}
     {%- if has_ingress_request_router and backend.ingress_request_router_servers %}
@@ -253,6 +295,36 @@ frontend http_frontend
     default_backend default_backend
 backend default_backend
     http-request return status 404 content-type text/plain lf-string "Path \'%[path]\' not found. Ping http://.../-/routes for available routes."
+{%- if ingress_router_server_ids %}
+frontend ingress_request_routers
+    bind unix@{{ config.ingress_router_socket_path }} mode 600
+    no log
+    {%- for backend in backends if backend.name in ingress_router_server_ids %}
+    use_backend {{ backend.name }}-ingress-request-routers if { path /{{ backend.name }} }
+    {%- endfor %}
+    default_backend default_backend
+{%- for item in backends_with_health_config if item.backend.name in ingress_router_server_ids %}
+{%- set backend = item.backend %}
+{%- set hc = item.health_config %}
+backend {{ backend.name }}-ingress-request-routers
+    no log
+    balance hdr(x-serve-router-session-id)
+    hash-type consistent sdbm avalanche
+    hash-balance-factor 0
+    http-request set-path /internal/route
+    http-reuse always
+    timeout server {{ ingress_request_router_timeout_s }}s
+    # Draining routers fail /-/healthz and leave the ring.
+    {%- if hc.health_path %}
+    option httpchk GET {{ hc.health_path }}
+    http-check expect status 200
+    {%- endif %}
+    {{ hc.default_server_directive }} weight {{ ingress_router_weight }}
+    {%- for server in backend.ingress_request_router_servers %}
+    server {{ server.name }} {{ server.host }}:{{ server.port }} id {{ ingress_router_server_ids[backend.name][server.name] }} check
+    {%- endfor %}
+{%- endfor %}
+{%- endif %}
 {%- for item in backends_with_health_config %}
 {%- set backend = item.backend %}
 {%- set hc = item.health_config %}
@@ -293,6 +365,13 @@ backend {{ backend.name or 'unknown' }}
     http-check expect status 200
     {%- endif %}
     {{ hc.default_server_directive }}
+    {%- if has_router_applications and backend.servers and not backend.is_router_application %}
+    # Pin to the replica a router application selected.
+    force-persist if { var(txn.router_server) -m found }
+    {%- for server in backend.servers %}
+    use-server {{ server.name }} if { var(txn.router_server) -m str "{{ server.name }}" }
+    {%- endfor %}
+    {%- endif %}
     # Servers in this backend
     {%- for server in backend.servers %}
     server {{ server.name }} {{ server.host }}:{{ server.port }} check{% if config.observe_mark_down_enabled %} observe layer4 error-limit {{ config.observe_error_limit }} on-error mark-down{% endif %}
@@ -354,6 +433,11 @@ frontend grpc_frontend
     bind {{ config.grpc_frontend_host }}:{{ config.grpc_frontend_port }} proto h2
     mode http
     log global
+    {%- if config.grpc_timeout_client_fin_ms %}
+    # Close idle connections a soft-stopping worker has sent GOAWAY on, so
+    # clients reconnect to the new worker instead of waiting on them.
+    timeout client-fin {{ config.grpc_timeout_client_fin_ms }}ms
+    {%- endif %}
     # No per-request ingress-metrics log line here (unlike http_frontend): a
     # gRPC call's real status is `grpc-status`, sent in HTTP/2 trailers on
     # success, and HAProxy cannot read trailers in log-format (haproxy/haproxy#112).
@@ -451,9 +535,11 @@ backend {{ backend.name or 'unknown' }}
     {%- endif %}
 {%- endfor %}
 {%- endif %}
+{%- if not config.metrics_auth_required %}
 listen stats
   bind *:{{ config.stats_port }}
   stats enable
   stats uri {{ config.stats_uri }}
   stats refresh 1s
+{%- endif %}
 """

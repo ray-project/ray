@@ -73,6 +73,23 @@ class GcsPlacementGroupManager : public rpc::PlacementGroupInfoGcsServiceHandler
 
   ~GcsPlacementGroupManager() override = default;
 
+  /**
+   * @brief Add a listener for the removal of a placement group.
+   *
+   * @param listener Called with the id of a removed placement group once its REMOVED
+   * state is stored.
+   */
+  void AddPlacementGroupRemovedListener(
+      std::function<void(const PlacementGroupID &)> listener);
+
+  /**
+   * @brief Check whether a placement group exists and has not been removed.
+   *
+   * @param placement_group_id The id of the placement group.
+   * @return True if the placement group exists and has not been removed.
+   */
+  bool IsPlacementGroupRegistered(const PlacementGroupID &placement_group_id) const;
+
   void HandleCreatePlacementGroup(rpc::CreatePlacementGroupRequest request,
                                   rpc::CreatePlacementGroupReply *reply,
                                   rpc::SendReplyCallback send_reply_callback) override;
@@ -129,7 +146,7 @@ class GcsPlacementGroupManager : public rpc::PlacementGroupInfoGcsServiceHandler
                                              const std::string &ray_namespace);
 
   /// Handle placement_group creation task failure. This should be called when scheduling
-  /// an placement_group creation task is infeasible.
+  /// a placement_group creation task is infeasible.
   ///
   /// \param placement_group The placement_group whose creation task is infeasible.
   /// \param is_feasible whether the scheduler can be retry or not currently.
@@ -291,6 +308,10 @@ class GcsPlacementGroupManager : public rpc::PlacementGroupInfoGcsServiceHandler
   bool IsInPendingQueue(const PlacementGroupID &placement_group_id) const;
 
   /// Reschedule this placement group if it still has unplaced bundles.
+  ///
+  /// \return True if the group is not ready yet, so `WaitPlacementGroup` callers
+  /// must keep waiting. A later scheduling attempt, or removing the group, answers
+  /// them.
   bool RescheduleIfStillHasUnplacedBundles(const PlacementGroupID &placement_group_id);
 
   /// The io loop that is used to delay execution of tasks (e.g.,
@@ -314,7 +335,7 @@ class GcsPlacementGroupManager : public rpc::PlacementGroupInfoGcsServiceHandler
   /// The pending placement_groups which will not be scheduled until there's a
   /// resource change. The pending queue is represented as an ordered map, where
   /// the key is the time to schedule the pg and value if a pair containing the
-  /// actual placement group and a exp-backoff.
+  /// actual placement group and an exponential backoff.
   /// When error happens, we'll retry it later and this can be simply done by
   /// inserting an element into the queue with a bigger key. With this, we don't
   /// need to post retry job to io context. And when schedule pending placement
@@ -377,6 +398,10 @@ class GcsPlacementGroupManager : public rpc::PlacementGroupInfoGcsServiceHandler
       &placement_group_scheduling_latency_in_ms_histogram_;
   ray::observability::MetricInterface &placement_group_count_gauge_;
   ClockInterface &clock_;
+
+  /// Listeners which monitor the removal of placement groups.
+  std::vector<std::function<void(const PlacementGroupID &)>>
+      placement_group_removed_listeners_;
 
   FRIEND_TEST(GcsPlacementGroupManagerMockTest, PendingQueuePriorityReschedule);
   FRIEND_TEST(GcsPlacementGroupManagerMockTest, PendingQueuePriorityFailed);

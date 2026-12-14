@@ -5,13 +5,12 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
 import gymnasium as gym
 import numpy as np
-import tree
 
 from ray._common.deprecation import deprecation_warning
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.multi_rl_module import MultiRLModule
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
-from ray.rllib.utils import flatten_dict, try_import_torch
+from ray.rllib.utils import flatten_dict, tree, try_import_torch
 from ray.rllib.utils.annotations import (
     OverrideToImplementCustomLogic,
     OverrideToImplementCustomLogic_CallToSuperRecommended,
@@ -118,6 +117,15 @@ class OfflinePreLearner:
 
     OfflinePreLearner can be overridden to implement custom logic and passed into
     `AlgorithmConfig.offline(prelearner_class)`.
+
+    Args:
+        config: The AlgorithmConfig to build the RLModule and the Learner
+            connector pipeline from.
+        spaces: The observation and action space to build the Learner connector
+            pipeline with.
+        module_state: The RLModule state to set on the newly built RLModule.
+        **kwargs: Deprecated. A `module_spec` keyword argument is still accepted,
+            with a deprecation warning, in place of `config.rl_module_spec`.
     """
 
     default_prelearner_buffer_class = EpisodeReplayBuffer

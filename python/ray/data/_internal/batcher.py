@@ -3,7 +3,7 @@ import logging
 import warnings
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Set, Tuple
+from typing import Callable, Dict, Optional, Set, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -254,20 +254,30 @@ class Batcher(BatcherInterface):
 
     # Stage forward-only views; commit consumption only after output succeeds.
 
-    def __init__(self, batch_size: Optional[int], ensure_copy: bool = False):
-        """
-        Construct a batcher that yields batches of batch_sizes rows.
+    def __init__(
+        self,
+        batch_size: Optional[int],
+        ensure_copy: bool = False,
+        skip_copy: Optional[Callable[[Block], bool]] = None,
+    ):
+        """Construct a batcher that yields batches of batch_sizes rows.
 
         Args:
             batch_size: The size of batches to yield.
             ensure_copy: Whether batches are always copied from the underlying base
                 blocks (not zero-copy views).
+            skip_copy: Called on each batch when ``ensure_copy`` is set. If it
+                returns True, the batch isn't copied, because the caller makes
+                its own full copy later.
         """
+        if batch_size is not None and batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         self._batch_size = batch_size
         self._buffer: deque[_BufferedBlock] = deque()
         self._buffer_size = 0
         self._done_adding = False
         self._ensure_copy = ensure_copy
+        self._skip_copy = skip_copy
 
     def add(self, block: Block) -> None:
         """Add a block to the block buffer.
@@ -309,7 +319,7 @@ class Batcher(BatcherInterface):
         if self._batch_size is None:
             assert len(self._buffer) == 1
             block = self._buffer[0].peek(self._buffer_size)
-            if needs_copy:
+            if needs_copy and not self._caller_copies(block):
                 accessor = BlockAccessor.for_block(block)
                 block = accessor.slice(0, accessor.num_rows(), copy=True)
             self._buffer.clear()
@@ -330,7 +340,7 @@ class Batcher(BatcherInterface):
 
         needs_copy = needs_copy and not output.will_build_yield_copy()
         batch = output.build()
-        if needs_copy:
+        if needs_copy and not self._caller_copies(batch):
             accessor = BlockAccessor.for_block(batch)
             batch = accessor.slice(0, accessor.num_rows(), copy=True)
 
@@ -342,6 +352,9 @@ class Batcher(BatcherInterface):
                 assert consumed is buffered
         self._buffer_size -= rows_to_take
         return batch
+
+    def _caller_copies(self, batch: Block) -> bool:
+        return self._skip_copy is not None and self._skip_copy(batch)
 
 
 class ShufflingBatcher(BatcherInterface):
@@ -390,6 +403,8 @@ class ShufflingBatcher(BatcherInterface):
         """
         if batch_size is None:
             raise ValueError("Must specify a batch_size if using a local shuffle.")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
         self._batch_size = batch_size
         self._rng = np.random.default_rng(shuffle_seed)
         if shuffle_buffer_min_size < batch_size:

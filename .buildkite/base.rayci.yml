@@ -10,6 +10,7 @@ steps:
         - "3.12"
         - "3.13"
         - "3.14"
+        - "3.15"
     env:
       PYTHON: "{{array.python}}"
 
@@ -84,7 +85,7 @@ steps:
     wanda: ci/docker/base.cu130.wanda.yaml
     array:
       python:
-        - "3.10"
+        - "3.11"
         - "3.12"
     env:
       PYTHON: "{{array.python}}"

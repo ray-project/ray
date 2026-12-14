@@ -114,6 +114,7 @@ class TestBatchBlocks:
                     assert batch["foo"].flags.writeable
                     batch["foo"][:] = -1
             elif batch_format == "pandas":
+                assert isinstance(batch, pd.DataFrame)
                 actual.extend(batch["foo"].tolist())
                 if ensure_copy:
                     batch.loc[:, "foo"] = -1

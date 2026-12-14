@@ -20,6 +20,7 @@ from ray.data._internal.batcher import (
 from ray.data._internal.block_batching.arrow_block_cursor import (
     _AlignedArrowBlockCursor,
 )
+from ray.data._internal.block_batching.block_batching import _numpy_copy_is_deep
 from ray.data._internal.delegating_block_builder import DelegatingBlockBuilder
 from ray.data._internal.tensor_extensions import chunked_tensor_take
 from ray.data._internal.tensor_extensions.arrow import (
@@ -31,6 +32,14 @@ from ray.data.block import BlockAccessor
 
 def gen_block(num_rows):
     return pa.table({"foo": [1] * num_rows})
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_batcher_rejects_non_positive_batch_size(batch_size):
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        Batcher(batch_size)
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        ShufflingBatcher(batch_size=batch_size, shuffle_buffer_min_size=4)
 
 
 @pytest.mark.parametrize("ensure_copy", [False, True])
@@ -59,10 +68,18 @@ def test_batching_arrow_ipc_bytes(ensure_copy, max_chunksize, prefix_rows):
     assert pa.concat_tables(batches).equals(expected)
 
 
-@pytest.mark.parametrize("ensure_copy", [False, True])
-@pytest.mark.parametrize("chunk_size,batch_size", [(4096, 256), (4, 3)])
+@pytest.mark.parametrize(
+    "chunk_size,batch_size,ensure_copy,skip_copy,shares_buffers",
+    [
+        pytest.param(4096, 256, False, None, True, id="within-chunk-view"),
+        pytest.param(4096, 256, True, None, False, id="within-chunk-copy"),
+        pytest.param(4, 3, False, None, True, id="cross-chunk-view"),
+        pytest.param(4, 3, True, None, False, id="cross-chunk-copy"),
+        pytest.param(4, 3, True, _numpy_copy_is_deep, True, id="numpy-copies-later"),
+    ],
+)
 def test_batcher_reuses_source_buffers(
-    monkeypatch, ensure_copy, chunk_size, batch_size
+    monkeypatch, chunk_size, batch_size, ensure_copy, skip_copy, shares_buffers
 ):
     source = pa.concat_tables(
         [
@@ -74,15 +91,14 @@ def test_batcher_reuses_source_buffers(
     combine = batcher_module.transform_pyarrow.combine_chunked_array
 
     def combine_batch_only(column, *args, **kwargs):
-        # Writable batches may copy their own payload, but neither mode should
-        # combine the entire source or the unconsumed part of it.
+        # Copy at most the current batch, never the whole input or its remainder.
         assert len(column) <= batch_size
         return combine(column, *args, **kwargs)
 
     monkeypatch.setattr(
         batcher_module.transform_pyarrow, "combine_chunked_array", combine_batch_only
     )
-    batcher = Batcher(batch_size=batch_size, ensure_copy=ensure_copy)
+    batcher = Batcher(batch_size, ensure_copy=ensure_copy, skip_copy=skip_copy)
     batcher.add(source)
     batcher.done_adding()
 
@@ -90,10 +106,9 @@ def test_batcher_reuses_source_buffers(
     while batcher.has_any():
         batch = batcher.next_batch()
         for chunk in batch["value"].chunks:
-            assert (chunk.buffers()[1].address in source_buffers) == (not ensure_copy)
+            assert (chunk.buffers()[1].address in source_buffers) == shares_buffers
         batches.append(batch)
     assert pa.concat_tables(batches).equals(source)
-    assert batcher._buffer_size == 0
 
 
 @pytest.mark.parametrize("variable", [False, True])
@@ -242,6 +257,34 @@ def test_batcher_releases_consumed_block(aligned):
     assert values_ref() is None
     # The Batcher is still alive and has another input to consume.
     assert batcher.has_batch()
+
+
+@pytest.mark.parametrize("batch_size", [None, 4])
+@pytest.mark.parametrize("numpy_format", [False, True])
+@pytest.mark.parametrize(
+    "values,copy_skippable",
+    [(list(range(4)), True), ([[i] for i in range(4)], False)],
+)
+def test_batcher_skip_copy(batch_size, numpy_format, values, copy_skippable):
+    block = pa.table({"a": values})
+    batcher = Batcher(
+        batch_size,
+        ensure_copy=True,
+        # What batch_blocks passes for batch_format='numpy'.
+        skip_copy=_numpy_copy_is_deep if numpy_format else None,
+    )
+    batcher.add(block)
+    batcher.done_adding()
+    batch = batcher.next_batch()
+
+    def data_address(table):
+        return table.column("a").chunk(0).buffers()[-1].address
+
+    # The block copy is skipped only for columns that the later NumPy copy
+    # fully copies.
+    copy_skipped = data_address(batch) == data_address(block)
+    assert copy_skipped == (numpy_format and copy_skippable)
+    assert batch.equals(block)
 
 
 def test_shuffling_batcher():
