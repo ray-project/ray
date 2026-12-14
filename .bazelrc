@@ -128,6 +128,7 @@ build:windows --attempt_to_print_relative_paths
 build:windows --experimental_repository_cache_hardlinks
 # For colored output (seems necessary on Windows)
 build:windows --color=yes
+test:windows --test_timeout=90,450,1350,5400
 # For compiler colored output (seems necessary on Windows)
 build:clang-cl --per_file_copt="-\\.(asm|S)$@-fansi-escape-codes"
 build:clang-cl --per_file_copt="-\\.(asm|S)$@-fcolor-diagnostics"

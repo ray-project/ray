@@ -22,17 +22,24 @@ steps:
         --test-env=USERPROFILE
     depends_on: windowsbuild
 
-  # TEMPORARY (triage): why core tests run 15-25% slower on Server 2022.
-  # Read-only: micro-benchmarks plus facts about the host and container.
-  - label: ":stopwatch: windows 2022 host diagnostics {{matrix}}"
+  # TEMPORARY (triage): the two core shards with the tests that time out on
+  # Server 2022, run with 1.5x Windows time limits from .bazelrc.
+  - label: ":stopwatch: windows 1.5x time limits (core shard index {{matrix}})"
     tags:
       - windows
     job_env: WINDOWS
     instance_type: windows-experimental
     commands:
-      - export WIN_BENCH_SKIP_LOCALHOST=1 && python ci/pipeline/win_bench.py
-      - powershell -ExecutionPolicy Bypass -File ci/pipeline/win_diag.ps1
+      - bash ci/ray_ci/windows/install_tools.sh
+      - bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
+        --build-name windowsbuild
+        --operating-system windows
+        --except-tags no_windows,use_all_core_windows
+        --test-env=CI="1"
+        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
+        --test-env=USERPROFILE
+        --workers 5 --worker-id {{matrix}} --parallelism-per-worker 2
     matrix:
-      - "run A"
-      - "run B"
-    depends_on: []
+      - "2"
+      - "4"
+    depends_on: windowsbuild
