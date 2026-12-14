@@ -28,8 +28,10 @@ that many null rows, and only the other rows are read.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Iterator, List, Optional, Tuple
 
+import numpy as np
 import pyarrow as pa
 
 from ray.data._internal.arrow_block import (
@@ -59,6 +61,10 @@ if TYPE_CHECKING:
     from pyiceberg.table.metadata import TableMetadata
 
     from ray.data.expressions import Expr
+
+# Temporary, for the TPC-H A/B (TODO 74): ``sorted`` drops position deletes
+# with ``_SortedPositions``; anything else leaves it to PyIceberg.
+_DELETE_DROPPER_ENV = "RAY_DATA_ICEBERG_DELETE_DROPPER"
 
 
 @DeveloperAPI
@@ -181,16 +187,65 @@ class IcebergFileReader(Reader[FileManifest]):
             if remaining is not None and remaining <= 0:
                 return
             task = tasks[index]
+            positions = deletes.positions(index=index)
+            if positions and os.environ.get(_DELETE_DROPPER_ENV) == "sorted":
+                _install_sorted_dropper()
+                positions = _SortedPositions(positions)
             # The lazy form of ``to_record_batches``, given decoded deletes.
             for record_batch in self._scan(
                 limit=remaining
             )._record_batches_from_scan_tasks_and_deletes(
                 tasks=[task],
-                deletes_per_file={task.file.file_path: deletes.positions(index=index)},
+                deletes_per_file={task.file.file_path: positions},
             ):
                 rows_read += record_batch.num_rows
                 yield record_batch
             deletes.release(index=index)
+
+
+class _SortedPositions(list):
+    """A file's deleted positions as PyIceberg takes them, plus all of them
+    sorted once, so each batch finds its own with two binary searches.
+
+    PyIceberg's ``_combine_positional_deletes`` builds each batch's row numbers
+    from Python ints and hashes every position of the file again per batch.
+    """
+
+    def __init__(self, positions: List[pa.ChunkedArray]):
+        super().__init__(positions)
+        self.sorted = np.unique(np.concatenate([p.to_numpy() for p in positions]))
+
+    def kept(self, start_index: int, end_index: int) -> pa.Array:
+        """The indices in ``[0, end_index - start_index)`` whose file
+        position isn't deleted, as ``_combine_positional_deletes`` returns."""
+        low, high = np.searchsorted(self.sorted, [start_index, end_index])
+        keep = np.ones(end_index - start_index, dtype=bool)
+        keep[self.sorted[low:high] - start_index] = False
+        return pa.array(np.flatnonzero(keep), pa.int64())
+
+
+_pyiceberg_combine_positional_deletes = None
+
+
+def _combine_positional_deletes(positional_deletes, start_index, end_index):
+    if isinstance(positional_deletes, _SortedPositions):
+        return positional_deletes.kept(start_index, end_index)
+    return _pyiceberg_combine_positional_deletes(
+        positional_deletes, start_index, end_index
+    )
+
+
+def _install_sorted_dropper() -> None:
+    """Route ``_SortedPositions`` around PyIceberg's per-batch delete
+    function; every other caller still gets PyIceberg's own."""
+    global _pyiceberg_combine_positional_deletes
+    import pyiceberg.io.pyarrow as pyiceberg_pyarrow
+
+    if pyiceberg_pyarrow._combine_positional_deletes is not _combine_positional_deletes:
+        _pyiceberg_combine_positional_deletes = (
+            pyiceberg_pyarrow._combine_positional_deletes
+        )
+        pyiceberg_pyarrow._combine_positional_deletes = _combine_positional_deletes
 
 
 def _without_fully_matched(manifest: FileManifest) -> Tuple[FileManifest, int]:
