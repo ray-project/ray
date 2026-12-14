@@ -72,12 +72,13 @@ from ray.data._internal.datasource_v2.formats.parquet.row_group_match_counts imp
 from ray.data._internal.datasource_v2.interfaces.file_indexer import FileInfo
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileChunk
 from ray.data._internal.planner.plan_expression.expression_visitors import (
+    _ColumnSubstitutionVisitor,
     get_column_references,
 )
 from ray.data._internal.util import call_with_retry, filesystem_for_sized_opens
 from ray.data.checkpoint.generated_id import GENERATED_ID_COLUMN_TYPE
-from ray.data.datasource.partitioning import Partitioning
-from ray.data.expressions import Operation
+from ray.data.datasource.partitioning import Partitioning, _broadcast_partition_value
+from ray.data.expressions import Operation, lit
 from ray.data.util.expression_utils import (
     _combine_predicate_chain,
     _flatten_and_split_predicate_chain,
@@ -302,6 +303,19 @@ def _has_known_nulls(row_group: RowGroupMetaData, indices: list[int]) -> bool:
         if stats is not None and stats.has_null_count and stats.null_count > 0:
             return True
     return False
+
+
+def _bind_partition_values(
+    predicate: Expr, values: Mapping[str, Any], schema: pa.Schema | None
+) -> Expr:
+    """``predicate`` with each partition column replaced by this file's value."""
+    return _ColumnSubstitutionVisitor(
+        {
+            name: lit(_broadcast_partition_value(name, values[name], 1, schema)[0])
+            for name in get_column_references(predicate)
+            if name in values
+        }
+    ).visit(predicate)
 
 
 class _FilterLeaves(NamedTuple):
@@ -734,16 +748,28 @@ class FooterReader:
         )
 
     def _filter_for_file(
-        self, path: str, schema: ParquetSchema
+        self,
+        path: str,
+        schema: ParquetSchema,
+        partition_values: Mapping[str, Any] | None = None,
     ) -> tuple[pc.Expression | None, Expr | None, bool]:
-        """Select safe physical conditions and whether they cover the full filter."""
+        """Select safe physical conditions and whether they cover the full filter.
+
+        ``partition_values`` are the file's when the listing brought them;
+        ``None`` parses them from ``path``.
+        """
         if self._predicate is None or (
             self.partitioning is None
             and self.logical_schema is None
+            and partition_values is None
             and self.filter is not None
         ):
             return self.filter, self._predicate, True
-        values = self._partition_values(path)
+        values = (
+            self._partition_values(path)
+            if partition_values is None
+            else dict(partition_values)
+        )
         split = _split_predicate_by_columns(self._predicate, set(values))
         complete = split.residual_predicate is None
         if split.partition_predicate is not None:
@@ -760,15 +786,23 @@ class FooterReader:
                     )
                     is True
                 )
-        physical = split.data_predicate
         logical_schema = self.logical_schema
         physical_schema = schema.to_arrow_schema()
+        # The read types partition values and arithmetic with this schema.
+        reader_schema = (
+            logical_schema if logical_schema is not None else self.read_schema
+        )
+        physical = split.data_predicate
+        if split.residual_predicate is not None:
+            # Put in this file's partition values, so statistics prune by what
+            # is left: ``(p == "a") | (x > 1)`` under ``p=b`` becomes ``x > 1``.
+            physical = combine_predicates(
+                physical,
+                _bind_partition_values(split.residual_predicate, values, reader_schema),
+            )
         if physical is not None and has_arithmetic(expr=physical):
             # Arithmetic prunes a file only when the file stores the columns at
             # the types the read computes with: a wider read changes the result.
-            arithmetic_schema = (
-                logical_schema if logical_schema is not None else self.read_schema
-            )
             conjuncts = list(
                 _flatten_and_split_predicate_chain(physical, Operation.AND)
             )
@@ -780,7 +814,7 @@ class FooterReader:
                     _read_schema_matches_physical_schema(
                         expr=conjunct,
                         physical_schema=physical_schema,
-                        read_schema=arithmetic_schema,
+                        read_schema=reader_schema,
                     )
                     and conjunct._is_pyarrow_convertible(schema=physical_schema)
                 )
@@ -922,7 +956,7 @@ class FooterReader:
         # single schema, so resolve them once rather than rescanning every leaf
         # for each group.
         file_filter, physical_filter, complete_filter = self._filter_for_file(
-            path, metadata.schema
+            path, metadata.schema, partition_values
         )
         filter_leaves = self._locate_filter_columns(
             metadata.schema,
@@ -964,8 +998,13 @@ class FooterReader:
             # ~filter cannot match any of its rows, i.e. the negation prunes it
             # out. For those, num_rows is an exact survivor count and can drive
             # the limit push-down. Any failure defaults to "not fully matched",
-            # which is always safe (falls back to the post-filter stop).
-            not_fully_ids = self._try_split_by_row_group(fragment, ~file_filter, path)
+            # which is always safe (falls back to the post-filter stop). An
+            # incomplete filter matches no group fully, so skip the split.
+            not_fully_ids = (
+                self._try_split_by_row_group(fragment, ~file_filter, path)
+                if complete_filter
+                else None
+            )
             not_fully = set(rg_indices) if not_fully_ids is None else set(not_fully_ids)
             # The negation test alone is not sufficient: ``~filter`` can prune a
             # group that still holds a row the filter does not return, and then
