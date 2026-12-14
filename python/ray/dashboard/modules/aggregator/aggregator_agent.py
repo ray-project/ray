@@ -41,7 +41,7 @@ THREAD_POOL_EXECUTOR_MAX_WORKERS = ray_constants.env_integer(
 CHECK_MAIN_THREAD_LIVENESS_INTERVAL_SECONDS = ray_constants.env_float(
     "RAY_DASHBOARD_AGGREGATOR_AGENT_CHECK_MAIN_THREAD_LIVENESS_INTERVAL_SECONDS", 0.1
 )
-# Maximum number of events the aggregator agent buffers for each publisher
+# Maximum size of the event buffer in the aggregator agent
 # The default value was 1,000,000 but was reduced to 100,000 now to avoid being OOM Killed.
 # We observed that the previous 1,000,000 could take up to 20 GB of memory.
 # TODO (rueian): Find a better way for the event buffer to store events while avoiding being OOM Killed. For example:
@@ -248,10 +248,8 @@ class AggregatorAgent(
         # The task publishers only wake up for the events they publish, so wake them up
         # to send dropped task attempts that came without such events.
         if events_data.task_events_metadata.dropped_task_attempts:
-            if PUBLISH_EVENTS_TO_GCS:
-                await self._event_buffer.wake_consumer("ray_gcs")
-            if PUBLISH_TASK_EVENTS_TO_DASHBOARD_HEAD:
-                await self._event_buffer.wake_consumer("dashboard_head")
+            await self._gcs_publisher.wake()
+            await self._dashboard_head_publisher.wake()
 
         for publisher in self._publishers:
             publisher.record_filtered_events()

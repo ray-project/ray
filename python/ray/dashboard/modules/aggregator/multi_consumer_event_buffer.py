@@ -30,13 +30,14 @@ class _ConsumerState:
 class MultiConsumerEventBuffer:
     """A buffer which allows adding one event at a time and consuming events in batches.
     Supports multiple consumers. Each consumer has its own queue that only holds the
-    events it accepts, so a consumer that stops consuming can't make another consumer
-    lose events. Tracks the number of events evicted for each consumer.
+    events it accepts, and an event leaves the buffer once every consumer that
+    accepts it has consumed it. Tracks the number of events evicted for each consumer.
 
     Buffer is not thread-safe but is asyncio-friendly. All operations must be called from within the same event loop.
 
     Arguments:
-        max_size: Maximum number of events to store for each consumer.
+        max_size: Maximum number of events to store in the buffer. An event that is
+            in more than one consumer's queue counts once.
         max_batch_size: Maximum number of events to return in a batch when calling wait_for_batch.
         common_metric_tags: Tags to add to all metrics.
     """
@@ -47,12 +48,14 @@ class MultiConsumerEventBuffer:
         max_batch_size: int,
         common_metric_tags: Optional[Dict[str, str]] = None,
     ):
-        if max_size < 1:
-            raise ValueError(f"max_size must be at least 1, got {max_size}")
+        if max_size < 0:
+            raise ValueError("max_size must be non-negative")
         self._max_size = max_size
         self._lock = asyncio.Lock()
         self._has_new_events_to_consume = asyncio.Condition(self._lock)
         self._consumers: Dict[str, _ConsumerState] = {}
+        # Number of consumer queues that hold each buffered event, keyed by id(event)
+        self._num_queues_holding_event: Dict[int, int] = {}
 
         self._max_batch_size = max_batch_size
 
@@ -69,7 +72,8 @@ class MultiConsumerEventBuffer:
     async def add_event(self, event: events_base_event_pb2.RayEvent) -> None:
         """Add an event to the queue of every consumer that accepts it.
 
-        If a consumer's queue is full, its oldest event is dropped.
+        If the buffer is full, the oldest event is dropped from every queue that
+        holds it.
         """
         async with self._lock:
             targets = [
@@ -85,9 +89,19 @@ class MultiConsumerEventBuffer:
             event_copy = RayEvent()
             event_copy.CopyFrom(event)
 
-            for consumer_name, consumer_state in targets:
-                if len(consumer_state.events) >= self._max_size:
-                    dropped_event = consumer_state.events.popleft()
+            for _, consumer_state in targets:
+                consumer_state.events.append(event_copy)
+            self._num_queues_holding_event[id(event_copy)] = len(targets)
+
+            while len(self._num_queues_holding_event) > self._max_size:
+                # The dict keeps arrival order, so its first key is the oldest event,
+                # which is at the front of every queue that holds it.
+                oldest_event_id = next(iter(self._num_queues_holding_event))
+                for consumer_name, consumer_state in self._consumers.items():
+                    events = consumer_state.events
+                    if not events or id(events[0]) != oldest_event_id:
+                        continue
+                    dropped_event = self._pop_oldest_event(consumer_state)
                     self._metric_recorder.set_metric_value(
                         self.evicted_events_metric_name,
                         {
@@ -97,21 +111,28 @@ class MultiConsumerEventBuffer:
                         },
                         1,
                     )
-                consumer_state.events.append(event_copy)
 
             # Signal the consumers that there are new events to consume
             self._has_new_events_to_consume.notify_all()
 
+    def _pop_oldest_event(
+        self, consumer_state: _ConsumerState
+    ) -> events_base_event_pb2.RayEvent:
+        event = consumer_state.events.popleft()
+        self._num_queues_holding_event[id(event)] -= 1
+        if self._num_queues_holding_event[id(event)] == 0:
+            del self._num_queues_holding_event[id(event)]
+        return event
+
     async def wake_consumer(self, consumer_name: str) -> None:
         """Make the consumer's pending or next wait_for_batch call stop waiting for
         its first event. If the consumer has no events, the call returns an empty
-        batch. A call that already has events keeps its timeout. Does nothing for an
-        unknown consumer.
+        batch. A call that already has events keeps its timeout.
         """
         async with self._lock:
             consumer_state = self._consumers.get(consumer_name)
             if consumer_state is None:
-                return
+                raise KeyError(f"unknown consumer '{consumer_name}'")
             consumer_state.wake_pending = True
             self._has_new_events_to_consume.notify_all()
 
@@ -151,7 +172,7 @@ class MultiConsumerEventBuffer:
                 return batch
 
             # Add the first event to the batch
-            batch.append(events.popleft())
+            batch.append(self._pop_oldest_event(consumer_state))
 
             # Phase 2: add items to the batch up to timeout or until full
             deadline = time.monotonic() + max(0.0, float(timeout_seconds))
@@ -162,7 +183,7 @@ class MultiConsumerEventBuffer:
 
                 # Drain whatever is available
                 while len(batch) < max_batch and events:
-                    batch.append(events.popleft())
+                    batch.append(self._pop_oldest_event(consumer_state))
 
                 if len(batch) >= max_batch:
                     break
@@ -199,11 +220,8 @@ class MultiConsumerEventBuffer:
             self._consumers[consumer_name] = _ConsumerState(accepts=accepts)
 
     async def size(self) -> int:
-        """Get the number of events in the largest consumer queue."""
-        return max(
-            (len(consumer_state.events) for consumer_state in self._consumers.values()),
-            default=0,
-        )
+        """Get total number of events in the buffer."""
+        return len(self._num_queues_holding_event)
 
 
 def _event_type_name(event: events_base_event_pb2.RayEvent) -> str:

@@ -4,7 +4,7 @@ import logging
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import FrozenSet, List, Optional
 
 import aiohttp
 
@@ -49,6 +49,14 @@ _EVENT_TYPES_WITHOUT_RUNTIME_ENV = frozenset(
 )
 
 
+def _event_type_values(event_type_names: List[str]) -> FrozenSet[int]:
+    """Return the enum values of the named event types, skipping unknown names."""
+    event_type = events_base_event_pb2.RayEvent.EventType
+    return frozenset(
+        event_type.Value(name) for name in event_type_names if name in event_type.keys()
+    )
+
+
 @dataclass
 class PublishStats:
     """Data class that represents stats of publishing a batch of events."""
@@ -81,7 +89,8 @@ class PublisherClientInterface(ABC):
     """
 
     def __init__(self):
-        self._exposable_event_types_list: List[str] = []
+        # Enum values of the event types this client publishes
+        self._exposable_event_types: FrozenSet[int] = frozenset()
         self._allow_all_event_types: bool = False
 
     def count_num_events_in_batch(self, batch: PublishBatch) -> int:
@@ -92,17 +101,7 @@ class PublisherClientInterface(ABC):
         """Check if an event should be allowed to be published."""
         if self._allow_all_event_types:
             return True
-        if not self._exposable_event_types_list:
-            return False
-
-        try:
-            event_type_name = events_base_event_pb2.RayEvent.EventType.Name(
-                event.event_type
-            )
-        except ValueError:
-            # An event type this version doesn't know can't be in the list.
-            return False
-        return event_type_name in self._exposable_event_types_list
+        return event.event_type in self._exposable_event_types
 
     @abstractmethod
     async def publish(self, batch: PublishBatch) -> PublishStats:
@@ -134,13 +133,14 @@ class AsyncHttpPublisherClient(PublisherClientInterface):
 
         if HTTP_EXPOSABLE_EVENT_TYPES.strip().upper() == "ALL":
             self._allow_all_event_types = True
-            self._exposable_event_types_list = []
         else:
-            self._exposable_event_types_list = [
-                event_type.strip()
-                for event_type in HTTP_EXPOSABLE_EVENT_TYPES.split(",")
-                if event_type.strip()
-            ]
+            self._exposable_event_types = _event_type_values(
+                [
+                    event_type.strip()
+                    for event_type in HTTP_EXPOSABLE_EVENT_TYPES.split(",")
+                    if event_type.strip()
+                ]
+            )
 
     async def publish(self, batch: PublishBatch) -> PublishStats:
         events_batch: list[events_base_event_pb2.RayEvent] = batch.events
@@ -247,7 +247,7 @@ class AsyncGCSTaskEventsPublisherClient(PublisherClientInterface):
         self._executor = executor
         self._timeout_s = timeout_s
 
-        self._exposable_event_types_list = TASK_EVENT_TYPES
+        self._exposable_event_types = _event_type_values(TASK_EVENT_TYPES)
 
     async def publish(
         self,
@@ -356,7 +356,7 @@ class AsyncDashboardHeadPublisherClient(PublisherClientInterface):
         # Resolved lazily from InternalKV on first publish and cached.
         self._endpoint = None
 
-        self._exposable_event_types_list = exposable_event_types
+        self._exposable_event_types = _event_type_values(exposable_event_types)
 
     async def _get_endpoint(self) -> Optional[str]:
         """Lazily resolve and cache the dashboard head's endpoint from InternalKV.

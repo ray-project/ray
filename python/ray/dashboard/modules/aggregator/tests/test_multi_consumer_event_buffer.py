@@ -239,9 +239,9 @@ class TestMultiConsumerEventBuffer:
         assert consumed_events == produced_events
 
     @pytest.mark.asyncio
-    async def test_rejected_events_do_not_evict_accepted_events(self):
-        """Events a consumer rejects don't take space in its queue, and a consumer
-        that isn't consuming doesn't affect another consumer."""
+    async def test_consumed_events_do_not_evict_events_of_another_consumer(self):
+        """Events that every accepting consumer has consumed leave the buffer, so
+        they can't evict the events a consumer that isn't consuming waits for."""
         buffer = MultiConsumerEventBuffer(max_size=2, max_batch_size=10)
         await buffer.register_consumer(
             "definitions",
@@ -259,11 +259,10 @@ class TestMultiConsumerEventBuffer:
         definition_2 = _create_test_event(b"definition2")
         for event in [definition_1, *profiles, definition_2]:
             await buffer.add_event(event)
+            assert await buffer.wait_for_batch("all", timeout_seconds=0) == [event]
 
         batch = await buffer.wait_for_batch("definitions", timeout_seconds=0.1)
         assert batch == [definition_1, definition_2]
-        batch = await buffer.wait_for_batch("all", timeout_seconds=0.1)
-        assert batch == [profiles[4], definition_2]
 
     @pytest.mark.asyncio
     async def test_consumers_share_a_copy_of_the_added_event(self):
@@ -321,8 +320,8 @@ class TestMultiConsumerEventBuffer:
         await buffer.add_event(event)
         assert await asyncio.wait_for(wait_task, timeout=1) == [event]
 
-        # Waking an unknown consumer is a no-op.
-        await buffer.wake_consumer("unknown_consumer")
+        with pytest.raises(KeyError, match="unknown consumer"):
+            await buffer.wake_consumer("unknown_consumer")
 
     @pytest.mark.asyncio
     async def test_add_event_leaves_queues_unchanged_if_a_filter_raises(self):
@@ -365,9 +364,42 @@ class TestMultiConsumerEventBuffer:
             unknown_events[2]
         ]
 
-    def test_max_size_must_be_positive(self):
-        with pytest.raises(ValueError, match="max_size must be at least 1"):
-            MultiConsumerEventBuffer(max_size=0, max_batch_size=10)
+    @pytest.mark.asyncio
+    async def test_max_size_bounds_events_across_consumers(self):
+        """max_size bounds the events in all queues together. When the buffer is
+        full, the oldest event is dropped from every queue that holds it."""
+        buffer = MultiConsumerEventBuffer(max_size=4, max_batch_size=10)
+        task = RayEvent.EventType.TASK_DEFINITION_EVENT
+        actor = RayEvent.EventType.ACTOR_LIFECYCLE_EVENT
+        await buffer.register_consumer("all")
+        await buffer.register_consumer("tasks", accepts=lambda e: e.event_type == task)
+        dropped = []
+        buffer._metric_recorder.set_metric_value = lambda name, tags, value: (
+            dropped.append((tags["consumer"], tags["event_type"]))
+        )
+
+        tasks = [_create_test_event(f"task{i}".encode(), task) for i in range(2)]
+        actors = [_create_test_event(f"actor{i}".encode(), actor) for i in range(3)]
+        for event in [*tasks, *actors]:
+            await buffer.add_event(event)
+
+        assert dropped == [
+            ("all", "TASK_DEFINITION_EVENT"),
+            ("tasks", "TASK_DEFINITION_EVENT"),
+        ]
+        assert await buffer.size() == 4
+        batch = await buffer.wait_for_batch("all", timeout_seconds=0.1)
+        assert batch == [tasks[1], *actors]
+        batch = await buffer.wait_for_batch("tasks", timeout_seconds=0.1)
+        assert batch == [tasks[1]]
+        assert await buffer.size() == 0
+
+    @pytest.mark.asyncio
+    async def test_zero_max_size_keeps_no_events(self):
+        buffer = MultiConsumerEventBuffer(max_size=0, max_batch_size=10)
+        await buffer.register_consumer("test_consumer")
+        await buffer.add_event(_create_test_event(b"event"))
+        assert await buffer.size() == 0
 
 
 if __name__ == "__main__":

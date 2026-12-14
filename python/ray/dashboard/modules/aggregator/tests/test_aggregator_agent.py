@@ -6,14 +6,13 @@ import sys
 import threading
 import uuid
 from typing import Optional
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from google.protobuf.timestamp_pb2 import Timestamp
 from werkzeug.wrappers import Response
 
 import ray.dashboard.consts as dashboard_consts
-import ray.dashboard.utils as dashboard_utils
 from ray._common.network_utils import find_free_port
 from ray._common.test_utils import async_wait_for_condition, wait_for_condition
 from ray._private import ray_constants
@@ -641,7 +640,8 @@ class _FakeDestination:
 
 def _create_agent_with_fake_destinations(monkeypatch, http_event_types, buffer_size):
     """Create an AggregatorAgent with all three publishers enabled. Each publisher
-    keeps its real client, but the client sends to a _FakeDestination."""
+    keeps its client and the client's event filter, but publish() delivers to a
+    _FakeDestination."""
     module = "ray.dashboard.modules.aggregator"
     monkeypatch.setattr(f"{module}.aggregator_agent.PUBLISH_EVENTS_TO_GCS", True)
     monkeypatch.setattr(
@@ -652,76 +652,35 @@ def _create_agent_with_fake_destinations(monkeypatch, http_event_types, buffer_s
         f"{module}.publisher.async_publisher_client.HTTP_EXPOSABLE_EVENT_TYPES",
         http_event_types,
     )
-    destinations = {
-        "http_service": _FakeDestination(),
-        "ray_gcs": _FakeDestination(),
-        "dashboard_head": _FakeDestination(),
-    }
-
-    def read_request(serialized):
-        events_data = AddEventsRequest.FromString(serialized).events_data
-        return (
-            [event.message for event in events_data.events],
-            [
-                (attempt.task_id, attempt.attempt_number)
-                for attempt in events_data.task_events_metadata.dropped_task_attempts
-            ],
-        )
-
-    async def add_events_to_gcs(serialized, timeout, executor):
-        if destinations["ray_gcs"].deliver(*read_request(serialized)):
-            return dashboard_utils.HTTPStatusCode.OK
-        return dashboard_utils.HTTPStatusCode.INTERNAL_ERROR
-
     dashboard_agent = MagicMock()
     dashboard_agent.events_export_addr = "http://127.0.0.1:1"
     dashboard_agent.session_name = "test_session"
     dashboard_agent.ip = "127.0.0.1"
-    dashboard_agent.gcs_client.async_add_events = add_events_to_gcs
     agent = AggregatorAgent(dashboard_agent)
 
-    http_client = agent._http_endpoint_publisher._publish_client
-    http_client.set_session(AsyncMock())
-
-    async def send_http_request(json_data, num_filtered_out):
-        delivered = destinations["http_service"].deliver(
-            [event["message"] for event in json_data]
-        )
-        return PublishStats(delivered, len(json_data) if delivered else 0, 0)
-
-    http_client._send_http_request = send_http_request
-
-    class FakeDashboardHeadResponse:
-        def __init__(self, serialized):
-            self._serialized = serialized
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        def raise_for_status(self):
-            if not destinations["dashboard_head"].deliver(
-                *read_request(self._serialized)
-            ):
-                raise RuntimeError("dashboard head is down")
-
-    async def get_endpoint():
-        return "http://127.0.0.1:2/api/task_events"
-
-    dashboard_head_client = agent._dashboard_head_publisher._publish_client
-    dashboard_head_client._get_endpoint = get_endpoint
-    dashboard_head_client._http_client = AsyncMock()
-    dashboard_head_client._http_client.post = (
-        lambda endpoint, data: FakeDashboardHeadResponse(data)
-    )
-
+    destinations = {}
     for publisher in (
         agent._http_endpoint_publisher,
         agent._gcs_publisher,
         agent._dashboard_head_publisher,
     ):
+        destination = destinations[publisher._name] = _FakeDestination()
+        client = publisher._publish_client
+
+        async def publish(batch, client=client, destination=destination):
+            events = batch.events
+            assert all(client.can_expose_event(event) for event in events)
+            metadata = batch.task_events_metadata
+            delivered = destination.deliver(
+                [event.message for event in events],
+                [
+                    (attempt.task_id, attempt.attempt_number)
+                    for attempt in (metadata.dropped_task_attempts if metadata else [])
+                ],
+            )
+            return PublishStats(delivered, len(events) if delivered else 0, 0)
+
+        client.publish = publish
         publisher._max_backoff = 0.05
     return agent, destinations
 
@@ -783,18 +742,20 @@ async def test_aggregator_agent_stalled_http_publisher_keeps_exposed_events(
         await agent.AddEvents(_add_events_request([_event(definition, "def1")]), None)
         await async_wait_for_condition(lambda: "def1" in http.rejected_messages)
 
-        await agent.AddEvents(
-            _add_events_request([_event(profile, "profile_marker")]), None
-        )
-        await async_wait_for_condition(
-            lambda: all("profile_marker" in d.messages for d in task_destinations)
-        )
-
+        # def2 waits for HTTP only, once the task publishers have sent it.
         await agent.AddEvents(_add_events_request([_event(definition, "def2")]), None)
-        await agent.AddEvents(
-            _add_events_request([_event(profile, f"profile{i}") for i in range(5)]),
-            None,
+        await async_wait_for_condition(
+            lambda: all("def2" in d.messages for d in task_destinations)
         )
+        # More profile events than the buffer holds, sent while the task publishers
+        # keep up.
+        for i in range(6):
+            await agent.AddEvents(
+                _add_events_request([_event(profile, f"profile{i}")]), None
+            )
+            await async_wait_for_condition(
+                lambda: all(f"profile{i}" in d.messages for d in task_destinations)
+            )
 
         http.healthy = True
         await async_wait_for_condition(lambda: "def2" in http.messages)
@@ -825,15 +786,15 @@ async def test_aggregator_agent_stalled_task_publishers_keep_task_events(
             lambda: all("task1" in d.rejected_messages for d in task_destinations)
         )
 
+        # task2 waits for the task publishers only, once HTTP has sent it.
         await agent.AddEvents(_add_events_request([_event(definition, "task2")]), None)
-        await agent.AddEvents(
-            _add_events_request(
-                [_event(actor, f"actor{i}") for i in range(4)]
-                + [_event(actor, "actor_marker")]
-            ),
-            None,
-        )
-        await async_wait_for_condition(lambda: "actor_marker" in http.messages)
+        await async_wait_for_condition(lambda: "task2" in http.messages)
+        # More actor events than the buffer holds, sent while HTTP keeps up.
+        for i in range(6):
+            await agent.AddEvents(
+                _add_events_request([_event(actor, f"actor{i}")]), None
+            )
+            await async_wait_for_condition(lambda: f"actor{i}" in http.messages)
 
         for destination in task_destinations:
             destination.healthy = True
@@ -871,6 +832,34 @@ async def test_aggregator_agent_sends_dropped_task_attempts_without_events(
             expected[200:],
         ]
     assert destinations["http_service"].num_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_aggregator_agent_keeps_dropped_task_attempts_after_failed_publish(
+    monkeypatch,
+):
+    """When a batch runs out of retries, the publisher doesn't go on to drain the
+    remaining dropped task attempts into a destination that is down."""
+    agent, destinations = _create_agent_with_fake_destinations(
+        monkeypatch, http_event_types="ALL", buffer_size=4
+    )
+    gcs = destinations["ray_gcs"]
+    gcs.healthy = False
+    agent._gcs_publisher._max_retries = 0
+    task_id = TaskID.for_fake_task(JobID.from_int(1)).binary()
+    attempts = [TaskAttempt(task_id=task_id, attempt_number=i) for i in range(250)]
+
+    async with _run_agent(agent):
+        await agent.AddEvents(_add_events_request([], attempts), None)
+        await async_wait_for_condition(lambda: gcs.num_calls == 1)
+        await asyncio.sleep(0.2)
+        assert gcs.num_calls == 1
+
+        gcs.healthy = True
+        await agent.AddEvents(_add_events_request([], attempts[:1]), None)
+        await async_wait_for_condition(lambda: len(gcs.dropped_attempt_batches) == 2)
+
+    assert [len(batch) for batch in gcs.dropped_attempt_batches] == [100, 51]
 
 
 @pytest.mark.asyncio
