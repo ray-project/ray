@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -1038,6 +1039,88 @@ def test_with_column_output_is_sliced_to_target_block_size(
     assert len(sizes) > 1
     assert max(sizes) < 1.5 * ctx.target_max_block_size
     assert sum(meta.num_rows for b in bundles for meta in b.metadata) == num_rows
+
+
+def test_with_column_udf_returns_numpy_and_pandas_on_arrow_blocks(
+    ray_start_regular_shared,
+):
+    """Verify NumPy and pandas UDF outputs convert to Arrow columns per row."""
+
+    @udf(return_dtype=DataType.int64())
+    def double_numpy(x: pa.Array) -> np.ndarray:
+        return x.to_numpy() * 2
+
+    @udf(return_dtype=DataType.tensor(shape=(2,), dtype=DataType.float64()))
+    def pair_tensor(x: pa.Array) -> np.ndarray:
+        vals = x.to_numpy().astype(np.float64)
+        return np.stack([vals, vals + 10.0], axis=1)
+
+    @udf(return_dtype=DataType.int64())
+    def nullable_series(x: pa.Array) -> pd.Series:
+        return pd.Series(
+            [None if v == 2 else v * 2 for v in x.to_pylist()],
+            dtype="Int64",
+        )
+
+    @udf(return_dtype=DataType.string())
+    def label_series(x: pa.Array) -> pd.Series:
+        return pd.Series([None if v == 2 else f"v{v}" for v in x.to_pylist()])
+
+    ds = ray.data.from_items([{"x": 1}, {"x": 2}, {"x": 3}], override_num_blocks=1)
+
+    # 1D NumPy array result and composite arithmetic expression
+    np_ds = ds.with_column("y", double_numpy(col("x"))).with_column(
+        "y_plus_1", double_numpy(col("x")) + 1
+    )
+    assert np_ds.take_all() == [
+        {"x": 1, "y": 2, "y_plus_1": 3},
+        {"x": 2, "y": 4, "y_plus_1": 5},
+        {"x": 3, "y": 6, "y_plus_1": 7},
+    ]
+    mat_schema = np_ds.materialize().schema()
+    assert mat_schema.types[mat_schema.names.index("y")] == pa.int64()
+
+    # 2D NumPy array result (tensor column)
+    tensor_rows = ds.with_column("t", pair_tensor(col("x"))).take_all()
+    assert [row["t"].tolist() for row in tensor_rows] == [
+        [1.0, 11.0],
+        [2.0, 12.0],
+        [3.0, 13.0],
+    ]
+
+    # pandas.Series results with nulls (Int64 and string)
+    series_ds = ds.with_column("s_int", nullable_series(col("x"))).with_column(
+        "s_str", label_series(col("x"))
+    )
+    assert series_ds.take_all() == [
+        {"x": 1, "s_int": 2, "s_str": "v1"},
+        {"x": 2, "s_int": None, "s_str": None},
+        {"x": 3, "s_int": 6, "s_str": "v3"},
+    ]
+
+
+def test_with_column_udf_returns_arrow_on_pandas_blocks(ray_start_regular_shared):
+    """Verify pyarrow.Array UDF outputs work in composite expressions on pandas blocks."""
+
+    @udf(return_dtype=DataType.int64())
+    def double_arrow(x: pd.Series) -> pa.Array:
+        return pa.array(x.to_numpy() * 2)
+
+    df = pd.DataFrame({"x": [1, 2, 3]})
+    ds = ray.data.from_pandas(df)
+    result_df = (
+        ds.with_column("y", double_arrow(col("x")))
+        .with_column("y_plus_1", double_arrow(col("x")) + 1)
+        .to_pandas()
+    )
+    expected_df = pd.DataFrame(
+        {
+            "x": [1, 2, 3],
+            "y": [2, 4, 6],
+            "y_plus_1": [3, 5, 7],
+        }
+    )
+    assert rows_same(result_df, expected_df)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.logical.rules.projection_pushdown import (
     _extract_input_columns_renaming_mapping,
 )
+from ray.data._internal.tensor_extensions.arrow import convert_to_pyarrow_array
 from ray.data.block import Block, BlockAccessor, BlockColumn, BlockType
 from ray.data.expressions import (
     AliasExpr,
@@ -810,6 +811,17 @@ class NativeExpressionEvaluator(_ExprVisitor[Union[BlockColumn, ScalarType]]):
                 f"Expected type (pandas.Series, numpy.ndarray, pyarrow.Array, "
                 f"pyarrow.ChunkedArray)"
             )
+
+        block_type = self.block_accessor.block_type()
+        if block_type == BlockType.ARROW:
+            if isinstance(result, np.ndarray):
+                result = convert_to_pyarrow_array(result, expr.fn.__name__)
+            elif isinstance(result, pd.Series):
+                result = pa.Array.from_pandas(result)
+        elif block_type == BlockType.PANDAS and isinstance(
+            result, (pa.Array, pa.ChunkedArray)
+        ):
+            result = result.to_pandas()
 
         return result
 
