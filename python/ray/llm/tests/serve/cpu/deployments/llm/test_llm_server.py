@@ -8,9 +8,11 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from starlette.datastructures import State
 from vllm.entrypoints.common.cli_args import make_arg_parser
+from vllm.entrypoints.serve.utils.api_utils import with_cancellation
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine.exceptions import EngineDeadError
 
@@ -22,7 +24,10 @@ from ray.llm._internal.serve.core.configs.llm_config import (
 )
 from ray.llm._internal.serve.core.configs.openai_api_models import CompletionRequest
 from ray.llm._internal.serve.core.protocol import RawRequestInfo
-from ray.llm._internal.serve.core.server.llm_server import LLMServer
+from ray.llm._internal.serve.core.server.llm_server import (
+    LLMServer,
+    _DisconnectOnCancelMiddleware,
+)
 from ray.llm._internal.serve.engines.vllm.vllm_engine import (
     VLLMEngine,
     _canonicalize_request_id_header,
@@ -858,6 +863,66 @@ class TestBuildAsgiApp:
 
         assert response.status_code == 500
         assert response.json()["error"]["message"] == EngineDeadError.CLIENT_MESSAGE
+
+
+class TestDisconnectOnCancelMiddleware:
+    @pytest.mark.asyncio
+    async def test_cancel_aborts_with_cancellation_handler(self):
+        """Cancelling the request task cancels the handler inside vLLM's `with_cancellation`."""
+        handler_started = asyncio.Event()
+        handler_cancelled = asyncio.Event()
+
+        app = FastAPI()
+        app.add_middleware(_DisconnectOnCancelMiddleware)
+
+        @app.post("/generate")
+        @with_cancellation
+        async def generate(raw_request: Request):
+            handler_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                handler_cancelled.set()
+                raise
+
+        body_sent = False
+
+        async def receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            # Serve consumes the client's disconnect message itself.
+            await asyncio.Event().wait()
+
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/generate",
+            "raw_path": b"/generate",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [],
+            "server": ("127.0.0.1", 8000),
+            "client": ("127.0.0.1", 12345),
+        }
+        request_task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.wait_for(handler_started.wait(), timeout=5)
+
+        request_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request_task
+
+        assert handler_cancelled.is_set()
+        assert sent == []
 
 
 if __name__ == "__main__":

@@ -713,8 +713,14 @@ def test_map_batches_preserve_empty_blocks(
 
 
 def test_map_batches_combine_empty_blocks(
-    ray_start_regular_shared, target_max_block_size_infinite_or_default
+    ray_start_regular_shared,
+    target_max_block_size_infinite_or_default,
+    restore_data_context,
 ):
+    # Under the disk-based shuffle (the default) the map fuses into the sort's
+    # reduce task, so empty partitions can't be bundled into a later map task
+    # and each one emits an empty block. Test the standalone map op.
+    restore_data_context.use_disk_based_hash_shuffle = False
     xs = [x % 3 for x in list(range(100))]
 
     # ds1 has 1 block which contains 100 rows.

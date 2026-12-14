@@ -13,21 +13,34 @@ except ImportError as exc:
 # isort: on
 
 
-from ray.air.config import CheckpointConfig, FailureConfig, RunConfig, ScalingConfig
-from ray.air.result import Result
+from typing import TYPE_CHECKING
+
+# The v2 branch below rebinds these names. Hide the v1 imports from static
+# type checkers so they type the names from the v2 API.
+if not TYPE_CHECKING:
+    from ray.air.config import CheckpointConfig, FailureConfig, RunConfig, ScalingConfig
+    from ray.air.result import Result
 
 # Import this first so it can be used in other modules
 from ray.train._checkpoint import Checkpoint
 from ray.train._internal.data_config import DataConfig
-from ray.train._internal.session import get_checkpoint, get_dataset_shard, report
+
+if not TYPE_CHECKING:
+    from ray.train._internal.session import get_checkpoint, get_dataset_shard, report
 from ray.train._internal.syncer import SyncConfig
 from ray.train.backend import BackendConfig
-from ray.train.base_trainer import TrainingFailedError
+
+if not TYPE_CHECKING:
+    from ray.train.base_trainer import TrainingFailedError
 from ray.train.constants import TRAIN_DATASET_KEY
-from ray.train.context import TrainContext, get_context
+
+if not TYPE_CHECKING:
+    from ray.train.context import TrainContext, get_context
 from ray.train.v2._internal.constants import is_v2_enabled
 
-if is_v2_enabled():
+# Static type checkers can't evaluate is_v2_enabled(), so TYPE_CHECKING makes
+# them resolve the v2 API, which is the runtime default.
+if TYPE_CHECKING or is_v2_enabled():
     try:
         import pydantic  # noqa: F401
     except (ImportError, ModuleNotFoundError) as exc:
@@ -120,7 +133,7 @@ TrainContext.__module__ = "ray.train"
 TrainingFailedError.__module__ = "ray.train"
 
 # TODO: consider implementing these in v1 and raising ImportError instead.
-if is_v2_enabled():
+if TYPE_CHECKING or is_v2_enabled():
     __all__.extend(
         [
             "CheckpointUploadMode",

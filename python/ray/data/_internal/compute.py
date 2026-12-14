@@ -142,6 +142,9 @@ class ActorPoolStrategy(ComputeStrategy):
                 bytes, used by the actor-only backend's output backpressure.
             max_num_outputs_per_actor: Per-actor cap on outstanding output
                 blocks, used by the actor-only backend's output backpressure.
+                It is raised to one above the streaming generator's buffer
+                (``DataContext._max_num_blocks_in_streaming_gen_buffer``, 2 by
+                default), so a cap of 1 or 2 takes effect as 3.
             enable_true_multi_threading: If enable_true_multi_threading=False, no more
                 than 1 UDF runs per actor. Otherwise, respects the `max_concurrent_calls_per_actor` argument.
                 By default, this flag is `None`, which gets translated to `False`.
