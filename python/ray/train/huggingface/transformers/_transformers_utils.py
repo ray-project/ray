@@ -20,9 +20,11 @@ try:
     import transformers.trainer
     from transformers import Trainer
     from transformers.trainer_callback import TrainerCallback
+    from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 except ImportError as e:
     TRANSFORMERS_IMPORT_ERROR = e
     TrainerCallback = object
+    PREFIX_CHECKPOINT_DIR = "checkpoint"
 
 if TYPE_CHECKING:
     from transformers import TrainerControl, TrainerState, TrainingArguments
@@ -95,11 +97,8 @@ class RayTrainReportCallback(TrainerCallback):
                 metrics.update(log)
 
             # Copy ckpt files for the current step and construct a Ray Train Checkpoint.
-            # Avoid get_last_checkpoint(), which picks the highest-numbered checkpoint-*
-            # folder in output_dir (stale checkpoints from a prior attempt) and raises
-            # FileNotFoundError if output_dir does not exist on non-saving ranks.
             checkpoint_dir = (
-                Path(args.output_dir) / f"checkpoint-{state.global_step}"
+                Path(args.output_dir) / f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}"
                 if args.output_dir is not None
                 else None
             )
