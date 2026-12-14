@@ -354,6 +354,35 @@ def download_ssh_key_gcp():
     os.chmod(local_key_path, 0o400)
 
 
+def print_head_node_diagnostics(cluster_config: Path, env: dict) -> None:
+    """Print the head node's view of the cluster and its autoscaler logs.
+
+    They say why a worker node didn't join, and are gone once the cluster is
+    cleaned up. A failure to get them is only printed.
+
+    Args:
+        cluster_config: The path of the cluster configuration file.
+        env: The environment that the other `ray` commands ran with.
+    """
+    print("======================================")
+    print("Head node diagnostics...")
+    command = (
+        "ray status; "
+        "tail -n 200 /tmp/ray/session_latest/logs/monitor*.log "
+        "/tmp/ray/session_latest/logs/monitor*.err "
+        "/tmp/ray/session_latest/logs/monitor*.out"
+    )
+    try:
+        subprocess.run(
+            ["ray", "exec", str(cluster_config), command],
+            check=False,
+            env=env,
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Couldn't get the head node diagnostics: {e}")
+
+
 def cleanup_cluster(config_yaml: dict, cluster_config: Path) -> None:
     """Clean up the cluster using the given cluster configuration file.
 
@@ -557,6 +586,7 @@ def run_ray_commands(
             f"Error: Verification failed after {retries} attempts. Cleaning up cluster "
             "before exiting..."
         )
+        print_head_node_diagnostics(cluster_config, env)
         cleanup_cluster(config_yaml, cluster_config)
         print("======================================")
         print("Exiting script.")
