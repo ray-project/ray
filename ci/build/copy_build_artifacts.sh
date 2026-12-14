@@ -37,11 +37,6 @@ else
   ARTIFACT_PATH=".jar/linux"
 fi
 
-if [[ "$IS_WINDOWS" == "1" ]]; then
-  ARTIFACT_PATH="python/dist"
-  ARTIFACT_MOUNT="/c/artifact-mount"
-fi
-
 export PATH=/opt/python/cp39-cp39/bin:$PATH
 ./ci/env/env_info.sh
 
