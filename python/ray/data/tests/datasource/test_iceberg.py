@@ -3643,7 +3643,9 @@ class TestIcebergDatasourceV2:
             def __init__(self, **kwargs):
                 pass
 
-            def to_record_batches(self, tasks):
+            def _record_batches_from_scan_tasks_and_deletes(
+                self, tasks, deletes_per_file
+            ):
                 yield from poisoned.to_batches()
 
         monkeypatch.setattr(pyi_pa_io, "ArrowScan", FakeArrowScan)
@@ -4390,6 +4392,174 @@ class TestIcebergDatasourceV2:
         # is the reader's doing, not the encoder's.
         (carried,) = scan_tasks_from_manifest(manifest_from_scan_tasks([dirty]))
         assert carried.file.record_count == clean_count
+
+    @staticmethod
+    def _position_delete_file(path, rows, row_group_size=None) -> DataFile:
+        """Write ``(data file path, position)`` rows as a position delete file."""
+        from pyiceberg.manifest import DataFileContent
+
+        rows = sorted(rows)
+        pq.write_table(
+            pa.table(
+                {
+                    "file_path": pa.array([row[0] for row in rows], pa.string()),
+                    "pos": pa.array([row[1] for row in rows], pa.int64()),
+                }
+            ),
+            path,
+            row_group_size=row_group_size,
+        )
+        return DataFile.from_args(
+            content=DataFileContent.POSITION_DELETES,
+            file_path=f"file://{path}",
+            file_format=FileFormat.PARQUET,
+            record_count=len(rows),
+            file_size_in_bytes=path.stat().st_size,
+        )
+
+    @pytest.mark.parametrize("listing_decodes", [True, False])
+    def test_each_delete_file_is_decoded_once(
+        self, tmp_path, monkeypatch, listing_decodes
+    ):
+        """Each position delete file is decoded once, by the listing or a read task.
+
+        The listing decodes the delete file two data files share; with no
+        listing budget, the read task decodes it once for both. The delete file
+        only one data file names is always left to the read task.
+        """
+        from pyiceberg.io.pyarrow import ArrowScan
+
+        from ray.data._internal.datasource_v2.formats.iceberg import (
+            iceberg_delete_files,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_file_reader import (  # noqa: E501
+            IcebergFileReader,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            manifest_from_scan_tasks,
+        )
+
+        table = self._load_table()
+        first, second, untouched = sorted(
+            table.scan().plan_files(), key=lambda task: -task.file.record_count
+        )[:3]
+        shared = self._position_delete_file(
+            path=tmp_path / "shared.parquet",
+            rows=[
+                (first.file.file_path, 0),
+                (first.file.file_path, 2),
+                (second.file.file_path, 1),
+            ],
+        )
+        own = self._position_delete_file(
+            path=tmp_path / "own.parquet", rows=[(first.file.file_path, 1)]
+        )
+        tasks = [
+            FileScanTask(first.file, delete_files={shared, own}),
+            untouched,
+            FileScanTask(second.file, delete_files={shared}),
+        ]
+
+        decoded = []
+        decode = iceberg_delete_files.decode_delete_file
+
+        def recording_decode(**kwargs):
+            decoded.append(kwargs["delete_file"].file_path)
+            return decode(**kwargs)
+
+        monkeypatch.setattr(
+            iceberg_delete_files, "decode_delete_file", recording_decode
+        )
+        if not listing_decodes:
+            monkeypatch.setattr(iceberg_delete_files, "_MAX_LISTING_DECODE_BYTES", 0)
+
+        listed = iceberg_delete_files.decode_shared_delete_files(
+            io=table.io, tasks=tasks
+        )
+        assert decoded == ([shared.file_path] if listing_decodes else [])
+        reader = IcebergFileReader(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=table.schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+        )
+        manifest = manifest_from_scan_tasks(tasks=tasks, listed_deletes=listed)
+        result = pa.concat_tables(reader.read(manifest))
+        assert sorted(decoded) == sorted([shared.file_path, own.file_path])
+
+        expected = ArrowScan(
+            table_metadata=table.metadata,
+            io=table.io,
+            projected_schema=table.schema(),
+            row_filter=pyi_expr.AlwaysTrue(),
+        ).to_table(tasks=tasks)
+        assert expected.num_rows == sum(task.file.record_count for task in tasks) - 4
+        assert sorted(result["col_a"].to_pylist()) == sorted(
+            expected["col_a"].to_pylist()
+        )
+
+    def test_decode_delete_file_matches_pyiceberg(self, tmp_path):
+        """The decoder returns PyIceberg's positions for the data files asked for.
+
+        ``b``'s positions span two row groups, ``a``'s row group is skipped,
+        and a data file the delete file doesn't name gets no entry.
+        """
+        from pyiceberg.io.pyarrow import _read_deletes
+
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (  # noqa: E501
+            decode_delete_file,
+        )
+
+        table = self._load_table()
+        rows = [
+            ("s3://t/a", 0),
+            ("s3://t/a", 5),
+            ("s3://t/b", 1),
+            ("s3://t/b", 2),
+            ("s3://t/b", 7),
+            ("s3://t/c", 3),
+        ]
+        delete_file = self._position_delete_file(
+            path=tmp_path / "deletes.parquet", rows=rows, row_group_size=2
+        )
+
+        decoded = decode_delete_file(
+            io=table.io,
+            delete_file=delete_file,
+            data_paths={"s3://t/b", "s3://t/missing"},
+        )
+        assert set(decoded) == {"s3://t/b"}
+        assert (
+            decoded["s3://t/b"].to_pylist()
+            == _read_deletes(io=table.io, data_file=delete_file)["s3://t/b"].to_pylist()
+            == [1, 2, 7]
+        )
+
+    def test_manifest_carries_listed_deletes(self):
+        """The listing's decoded positions survive the manifest round trip."""
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (  # noqa: E501
+            ListedDeletes,
+        )
+        from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+            listed_deletes_from_manifest,
+            manifest_from_scan_tasks,
+        )
+
+        table = self._load_table()
+        first, second = list(table.scan().plan_files())[:2]
+        listed = ListedDeletes(
+            delete_files=frozenset({"s3://t/deletes.parquet"}),
+            positions=pa.chunked_array([[0, 2], [5]], pa.int64()),
+        )
+        manifest = manifest_from_scan_tasks(
+            tasks=[first, second], listed_deletes={first.file.file_path: listed}
+        )
+
+        first_listed, second_listed = listed_deletes_from_manifest(manifest=manifest)
+        assert first_listed.delete_files == listed.delete_files
+        assert first_listed.positions.to_pylist() == [0, 2, 5]
+        assert second_listed.delete_files == frozenset()
+        assert second_listed.positions.to_pylist() == []
 
     @pytest.mark.parametrize("one_file_per_call", [True, False])
     @pytest.mark.parametrize(

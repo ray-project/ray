@@ -12,9 +12,13 @@ reached. Filter parts PyArrow's statistics could get wrong (see
 ``iceberg_filter_pushdown``) are applied after ``ArrowScan``, with Ray's own
 evaluator, and the columns read only for them are then dropped.
 
-One file per call bounds memory but re-reads a delete file shared by several
-data files once per file; ``IcebergConfig.read_file_tasks_sequentially =
-False`` trades the other way, passing the whole unit in one call as V1 does.
+Files are read one at a time, streaming each file's batches, and each
+position delete file is decoded once: the listing decoded those shared by
+several data files (``iceberg_delete_files``), and the read task decodes the
+rest once, dropping each after the last file that needs it.
+``IcebergConfig.read_file_tasks_sequentially = False`` passes the whole unit
+to ``ArrowScan`` in one call instead, as V1 does: files read in parallel, but
+every file's batches are held.
 
 A read of no columns (``count()``) opens no row the listing marked
 ``fully_matched``: their row counts are exact, so they become one block of
@@ -31,7 +35,11 @@ from ray.data._internal.arrow_block import (
     _BATCH_SIZE_PRESERVING_STUB_COL_NAME,
     ArrowBlockAccessor,
 )
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (
+    ReadTaskDeletes,
+)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_manifest import (
+    listed_deletes_from_manifest,
     scan_tasks_from_manifest,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
@@ -57,10 +65,10 @@ class IcebergFileReader(Reader[FileManifest]):
     """Decodes a manifest's files with PyIceberg's ``ArrowScan``, one at a time.
 
     ``ArrowScan`` reads Parquet and ORC data files; Avro ones raise
-    ``ValueError``, as in V1. It holds every batch of the files it is given, so
-    one file per call keeps memory to one file. With
-    ``DataContext.iceberg_config.read_file_tasks_sequentially = False`` the
-    whole unit goes in one call, as in V1.
+    ``ValueError``, as in V1. Each file's batches stream out as they are
+    decoded. With ``DataContext.iceberg_config.read_file_tasks_sequentially =
+    False`` the whole unit goes to ``ArrowScan.to_record_batches`` in one call,
+    which holds every file's batches, as in V1.
     """
 
     def __init__(
@@ -158,18 +166,30 @@ class IcebergFileReader(Reader[FileManifest]):
         if not tasks:
             return
         if not DataContext.get_current().iceberg_config.read_file_tasks_sequentially:
-            # One call reads a delete file shared by several files once, but
-            # holds every file's batches. A list, since PyIceberg iterates twice.
+            # Holds every file's batches. A list, since PyIceberg iterates twice.
             yield from self._scan(limit=limit).to_record_batches(tasks)
             return
+        deletes = ReadTaskDeletes(
+            io=self._io,
+            tasks=tasks,
+            listed=list(listed_deletes_from_manifest(manifest=input_split)),
+        )
         rows_read = 0
-        for task in tasks:
+        for index in deletes.read_order:
             remaining = None if limit is None else limit - rows_read
             if remaining is not None and remaining <= 0:
                 return
-            for record_batch in self._scan(limit=remaining).to_record_batches([task]):
+            task = tasks[index]
+            # The lazy form of ``to_record_batches``, given decoded deletes.
+            for record_batch in self._scan(
+                limit=remaining
+            )._record_batches_from_scan_tasks_and_deletes(
+                tasks=[task],
+                deletes_per_file={task.file.file_path: deletes.positions(index=index)},
+            ):
                 rows_read += record_batch.num_rows
                 yield record_batch
+            deletes.release(index=index)
 
 
 def _without_fully_matched(manifest: FileManifest) -> Tuple[FileManifest, int]:

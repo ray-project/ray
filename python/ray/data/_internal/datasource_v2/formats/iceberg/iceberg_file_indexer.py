@@ -24,6 +24,13 @@ when ``iceberg_row_match`` proves every row of the file passes that filter, and
 listing stops once those files hold the pushed limit's rows, as Parquet's
 footer indexer does. The sampled footers are read once planning is done.
 
+Then the listing decodes, once each, the position delete files that two or more
+listed data files name (``iceberg_delete_files``), and each row carries only its
+own file's positions, so read tasks sharing a delete file don't each decode it.
+Read tasks decode the other delete files themselves. With
+``read_file_tasks_sequentially`` off, the reader ignores what the listing
+decoded, so the listing decodes nothing.
+
 When the table's REST catalog plans scans on its server, the task rebuilds the
 catalog from the properties the driver resolved (``ServerSidePlanning``) and
 gives it to the ``DataScan``, so PyIceberg asks the server for the file list
@@ -50,6 +57,9 @@ from typing import (
 
 from typing_extensions import override
 
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (
+    decode_shared_delete_files,
+)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_filter_pushdown import (
     split_predicate,
     to_iceberg_filter,
@@ -222,6 +232,8 @@ class IcebergFileIndexer(FileIndexer):
         """
         from pyiceberg.schema import index_by_id
 
+        from ray.data.context import DataContext
+
         scan, filters_after_read = self._data_scan(predicate)
         decoded = self._decoded_projection(scan, predicate, projected_columns)
         # ``column_sizes`` has entries only for primitive columns, so a struct,
@@ -258,6 +270,11 @@ class IcebergFileIndexer(FileIndexer):
                 # hold at least ``limit`` rows.
                 break
         bytes_per_row = self._sampled_bytes_per_row(decoded, tasks)
+        listed_deletes = (
+            decode_shared_delete_files(io=self._io, tasks=tasks)
+            if DataContext.get_current().iceberg_config.read_file_tasks_sequentially
+            else {}
+        )
         for start in range(0, len(tasks), _FILES_PER_MANIFEST_BLOCK):
             end = start + _FILES_PER_MANIFEST_BLOCK
             yield manifest_from_scan_tasks(
@@ -266,6 +283,7 @@ class IcebergFileIndexer(FileIndexer):
                 sampled_bytes_per_row=bytes_per_row,
                 fully_matched=matched[start:end],
                 reads_no_columns=reads_no_columns,
+                listed_deletes=listed_deletes,
             )
 
     def _decoded_projection(

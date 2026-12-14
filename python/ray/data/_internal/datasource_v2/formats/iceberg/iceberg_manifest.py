@@ -26,6 +26,12 @@ PyIceberg version.
 
 The pickle is zlib-compressed, since a partition's data files often share the
 same delete files and each row carries its own copy.
+
+Each row also carries the delete files the listing decoded for its data file
+and the positions they delete from it (``iceberg_delete_files``), as Arrow
+lists, so the reader skips decoding them. Its memory request adds 8 bytes per
+position the read task can hold for the file: those, plus up to the file's row
+count from its other delete files.
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Mapping,
     Optional,
     Sequence,
     Set,
@@ -46,6 +53,11 @@ from typing import (
 import pyarrow as pa
 
 from ray import cloudpickle
+from ray.data._internal.datasource_v2.formats.iceberg.iceberg_delete_files import (
+    BYTES_PER_POSITION,
+    NO_LISTED_DELETES,
+    ListedDeletes,
+)
 from ray.data._internal.datasource_v2.formats.iceberg.iceberg_utils import (
     _estimate_inmemory_file_size,
 )
@@ -62,6 +74,10 @@ if TYPE_CHECKING:
 
 # The planned ``FileScanTask``, pickled.
 SCAN_TASK_COLUMN_NAME = "__ib_scan_task"
+# The delete files the listing decoded for the row's data file.
+LISTED_DELETE_FILES_COLUMN_NAME = "__ib_listed_delete_files"
+# The positions those delete files remove from the row's data file.
+LISTED_POSITIONS_COLUMN_NAME = "__ib_listed_positions"
 
 # A read task's memory request per decoded byte it reads.
 _MEMORY_PER_DECODED_BYTE = 3
@@ -74,6 +90,7 @@ def manifest_from_scan_tasks(
     sampled_bytes_per_row: Optional["Fraction"] = None,
     fully_matched: Optional[Sequence[bool]] = None,
     reads_no_columns: bool = False,
+    listed_deletes: Optional[Mapping[str, ListedDeletes]] = None,
 ) -> FileManifest:
     """Encode PyIceberg scan tasks as one manifest block, one row per task.
 
@@ -91,6 +108,8 @@ def manifest_from_scan_tasks(
         reads_no_columns: Whether the read decodes no column (``count()``).
             The reader then opens no ``fully_matched`` file, so such a row is
             sized by its own bytes.
+        listed_deletes: Per data file path, the delete files the listing
+            decoded and their positions (``decode_shared_delete_files``).
 
     Returns:
         A manifest with one row per task, in order.
@@ -99,9 +118,15 @@ def manifest_from_scan_tasks(
 
     if fully_matched is None:
         fully_matched = [False] * len(tasks)
+    listed_per_task = [
+        (listed_deletes or {}).get(task.file.file_path, NO_LISTED_DELETES)
+        for task in tasks
+    ]
     pickled_tasks = [zlib.compress(cloudpickle.dumps(task), 1) for task in tasks]
     chunks: List[Optional[Dict[str, Any]]] = []
-    for task, pickled, matched in zip(tasks, pickled_tasks, fully_matched):
+    for task, pickled, matched, listed in zip(
+        tasks, pickled_tasks, fully_matched, listed_per_task
+    ):
         if reads_no_columns and matched:
             size_bytes = len(pickled)
         elif (
@@ -117,7 +142,8 @@ def manifest_from_scan_tasks(
                 unit_ids=(),
                 num_rows=task.file.record_count,
                 size_bytes=size_bytes,
-                peak_decoded_memory_bytes=size_bytes * _MEMORY_PER_DECODED_BYTE,
+                peak_decoded_memory_bytes=size_bytes * _MEMORY_PER_DECODED_BYTE
+                + BYTES_PER_POSITION * _held_positions(task=task, listed=listed),
                 fully_matched=matched,
             ).to_metadata()
         )
@@ -130,6 +156,13 @@ def manifest_from_scan_tasks(
                 # 64-bit offsets, since a packed bin's tasks can pass binary's
                 # 2 GiB limit.
                 SCAN_TASK_COLUMN_NAME: pa.array(pickled_tasks, type=pa.large_binary()),
+                LISTED_DELETE_FILES_COLUMN_NAME: pa.array(
+                    [sorted(listed.delete_files) for listed in listed_per_task],
+                    type=pa.list_(pa.string()),
+                ),
+                LISTED_POSITIONS_COLUMN_NAME: _list_array(
+                    arrays=[listed.positions for listed in listed_per_task]
+                ),
             }
         ),
     )
@@ -143,3 +176,37 @@ def scan_tasks_from_manifest(manifest: FileManifest) -> Iterator["FileScanTask"]
         with allow_unsafe_unpickling():
             task = cloudpickle.loads(zlib.decompress(data))
         yield task
+
+
+def listed_deletes_from_manifest(manifest: FileManifest) -> Iterator[ListedDeletes]:
+    """Each manifest row's listed delete files and positions, in row order."""
+    block = manifest.as_block()
+    assert isinstance(block, pa.Table)
+    for record_batch in block.to_batches():
+        delete_files = record_batch.column(LISTED_DELETE_FILES_COLUMN_NAME)
+        positions = record_batch.column(LISTED_POSITIONS_COLUMN_NAME)
+        for index in range(record_batch.num_rows):
+            yield ListedDeletes(
+                delete_files=frozenset(delete_files[index].as_py()),
+                positions=pa.chunked_array([positions[index].values]),
+            )
+
+
+def _held_positions(*, task: "FileScanTask", listed: ListedDeletes) -> int:
+    """The most positions a read task holds for ``task``'s data file."""
+    not_listed = sum(
+        delete_file.record_count
+        for delete_file in task.delete_files
+        if delete_file.file_path not in listed.delete_files
+    )
+    return len(listed.positions) + min(task.file.record_count, not_listed)
+
+
+def _list_array(*, arrays: List[pa.ChunkedArray]) -> pa.ListArray:
+    """One list per array, without copying the values to Python."""
+    offsets = [0]
+    for array in arrays:
+        offsets.append(offsets[-1] + len(array))
+    chunks = [chunk for array in arrays for chunk in array.chunks]
+    values = pa.chunked_array(chunks, pa.int64()).combine_chunks()
+    return pa.ListArray.from_arrays(pa.array(offsets, pa.int32()), values)
