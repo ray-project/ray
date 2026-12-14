@@ -1,8 +1,9 @@
 """``VideoDatasourceV2``: ``read_videos`` on DataSource V2.
 
 A port of V1 ``VideoDatasource`` onto the shared byte-stream classes: each
-file is one read unit, read whole and decoded with decord by
-:class:`VideoReader`. Parameters, rows and errors match V1. Unlike other
+file is one read unit, read whole and decoded by :class:`VideoReader`, with
+decord on the CPU or, with ``decode_device="cuda"``, on the GPU's hardware
+decoder. Parameters, rows and errors match V1. Unlike other
 byte-stream formats, no schema is inferred while planning: a frame's shape
 depends on the file, and opening a video on the driver would download it
 whole, so the schema comes from the first block read.
@@ -15,7 +16,7 @@ The scanner supports column pruning, a per-task row limit and partition
 pruning; not filter pushdown.
 """
 
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -54,7 +55,7 @@ class _VideoSizeEstimator(InMemorySizeEstimator):
 
 @DeveloperAPI
 class VideoDatasourceV2(FileStreamDatasourceV2):
-    """V2 datasource for video files, decoded with decord."""
+    """V2 datasource for video files, decoded with decord or NVDEC."""
 
     def __init__(
         self,
@@ -63,6 +64,7 @@ class VideoDatasourceV2(FileStreamDatasourceV2):
         include_timestamps: bool = False,
         fps: Optional[int] = None,
         resize: Optional[Tuple[int, int]] = None,
+        decode_device: Literal["cpu", "cuda"] = "cpu",
         **kwargs: Any,
     ):
         """Initialize the datasource.
@@ -74,15 +76,24 @@ class VideoDatasourceV2(FileStreamDatasourceV2):
             fps: Keep about this many frames per second; every frame if
                 ``None``.
             resize: Resize frames to ``(height, width)`` while decoding.
+            decode_device: ``"cpu"`` decodes with decord; ``"cuda"`` with the
+                GPU's hardware decoder (NVDEC), through torchcodec. Read tasks
+                must reserve a GPU for ``"cuda"``.
             **kwargs: :class:`FileStreamDatasourceV2` arguments.
         """
-        _check_import(self, module="decord", package="decord")
+        video_decode.validate_decode_device(decode_device)
+        # torchcodec loads torch and FFmpeg, so for "cuda" it's checked where
+        # frames are decoded, in `video_decode.open_decoder`, not on a driver
+        # that may have neither.
+        if decode_device == "cpu":
+            _check_import(self, module="decord", package="decord")
         video_decode.validate_fps(fps)
         video_decode.validate_resize(resize)
         super().__init__(paths, name="Video", **kwargs)
         self._include_timestamps = include_timestamps
         self._fps = fps
         self._resize = resize
+        self._decode_device = decode_device
 
     @override
     def _size_estimator(self) -> InMemorySizeEstimator:
@@ -110,4 +121,5 @@ class VideoDatasourceV2(FileStreamDatasourceV2):
             include_timestamps=self._include_timestamps,
             fps=self._fps,
             resize=self._resize,
+            decode_device=self._decode_device,
         )

@@ -1086,6 +1086,7 @@ def read_videos(
     include_timestamps: bool = False,
     fps: Optional[int] = None,
     resize: Optional[Tuple[int, int]] = None,
+    decode_device: Literal["cpu", "cuda"] = "cpu",
     ignore_missing_paths: bool = False,
     file_extensions: Optional[List[str]] = VideoDatasource._FILE_EXTENSIONS,
     shuffle: Union[Literal["files"], None] = None,
@@ -1133,6 +1134,12 @@ def read_videos(
         >>> ds = ray.data.read_videos(path, fps=5)  # doctest: +SKIP
         >>> ds = ray.data.read_videos(path, resize=(240, 320))  # doctest: +SKIP
 
+        Decode on GPUs, four read tasks to a GPU:
+
+        >>> ds = ray.data.read_videos(  # doctest: +SKIP
+        ...     path, decode_device="cuda", num_gpus=0.25, max_calls=0
+        ... )
+
     Args:
         paths: A single file or directory, or a list of file or directory paths.
             A list of paths can contain both files and directories.
@@ -1167,6 +1174,19 @@ def read_videos(
             time. This ordering mirrors the ``size`` parameter of
             :func:`~ray.data.read_images`. If unspecified, frames retain their
             original shape.
+        decode_device: Where video frames are decoded. ``"cpu"`` (the
+            default) decodes with decord. ``"cuda"`` decodes on the GPU's
+            hardware video decoder (NVDEC), which frees the CPUs for the rest
+            of the pipeline; ``fps`` sampling and ``resize`` also run on the
+            GPU, so only the kept frames are copied to host memory. It needs
+            ``num_gpus``, the DataSourceV2 reader, torchcodec 0.14 or later
+            built for your CUDA version, and a GPU that can decode the video's
+            codec; otherwise the read raises an error that names the cause,
+            rather than falling back to the CPU. Ray starts a new worker for
+            each task that reserves a GPU; pass ``max_calls=0`` to reuse
+            workers, so each read task doesn't initialize CUDA again. Rows
+            and columns are the same as on the CPU, and frames differ from
+            CPU-decoded frames by a few levels per pixel.
         ignore_missing_paths: If True, ignores any file/directory paths in ``paths``
             that are not found. Defaults to False.
         file_extensions: A list of file extensions to filter files by.
@@ -1181,9 +1201,11 @@ def read_videos(
             input data size and available resources. You shouldn't manually set this
             value in most cases.
         num_cpus: The number of CPUs to reserve for each parallel read worker.
-        num_gpus: The number of GPUs to reserve for each parallel read worker. For
-            example, specify `num_gpus=1` to request 1 GPU for each parallel read
-            worker.
+        num_gpus: The number of GPUs to reserve for each parallel read worker.
+            With ``decode_device="cuda"``, each read task decodes on its GPU;
+            ``num_gpus=0.25``, for example, runs four decoding tasks per GPU.
+            Otherwise video is decoded on the CPU and this only reserves GPUs
+            for the read tasks.
         memory: The heap memory in bytes to reserve for each parallel read worker.
         label_selector: Labels required on the node where each read task runs.
         fallback_strategy: Alternative label requirements that Ray tries in order if
@@ -1199,6 +1221,10 @@ def read_videos(
     Returns:
         A :class:`~ray.data.Dataset` containing video frames from the video files.
     """
+    video_decode.validate_decode_device(decode_device)
+    video_decode.validate_decode_resources(
+        decode_device, num_gpus=num_gpus, ray_remote_args=ray_remote_args
+    )
     if DataContext.get_current().use_datasource_v2:
         from ray.data._internal.datasource_v2.formats.video.video_datasource_v2 import (
             VideoDatasourceV2,
@@ -1209,6 +1235,7 @@ def read_videos(
             include_timestamps=include_timestamps,
             fps=fps,
             resize=resize,
+            decode_device=decode_device,
             filesystem=filesystem,
             open_stream_args=arrow_open_stream_args,
             partitioning=partitioning,
@@ -1234,6 +1261,11 @@ def read_videos(
             partition_filter=partition_filter,
         )
 
+    if decode_device == "cuda":
+        raise ValueError(
+            "`decode_device='cuda'` needs the DataSourceV2 reader. Set "
+            "`ray.data.DataContext.get_current().use_datasource_v2 = True`."
+        )
     datasource = VideoDatasource(
         paths,
         filesystem=filesystem,

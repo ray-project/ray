@@ -125,6 +125,53 @@ def write_video(
         container.mux(stream.encode())
 
 
+# Codecs for the GPU decoding tests, as (PyAV encoder, encoder options).
+GPU_TEST_CODECS = {
+    "h264": ("libx264", None),
+    # A keyframe every 30 frames, with open GOPs: when a seek lands on one of
+    # these keyframes, NVDEC loses it (meta-pytorch/torchcodec#1896).
+    "hevc_open_gop": (
+        "libx265",
+        {
+            "x265-params": "keyint=30:min-keyint=30:open-gop=1:bframes=4:"
+            "b-adapt=0:scenecut=0:log-level=error"
+        },
+    ),
+}
+
+
+def write_gradient_video(
+    path: str,
+    num_frames: int,
+    *,
+    height: int,
+    width: int,
+    fps: int,
+    codec: str = "libx264",
+    options: Optional[dict] = None,
+    pix_fmt: str = "yuv420p",
+) -> None:
+    """Encode a video with every hue in each frame: red rises across, green
+    down, and blue rises and falls 8 levels a frame over each 30 frames, so a
+    frame shifted by one stands out."""
+    y, x = np.mgrid[0:height, 0:width]
+    frames = []
+    for i in range(num_frames):
+        step = i % 30 if (i // 30) % 2 == 0 else 29 - i % 30
+        blue = np.full_like(x, 8 * step)
+        frames.append(
+            np.stack([x * 255 // (width - 1), y * 255 // (height - 1), blue], -1)
+        )
+    write_video(
+        path,
+        np.stack(frames).astype(np.uint8),
+        fps=fps,
+        codec=codec,
+        pix_fmt=pix_fmt,
+        options=options,
+    )
+
+
 def column_udf(col, udf):
     @functools.wraps(udf)
     def wraps(row):

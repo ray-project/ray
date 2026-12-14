@@ -1,7 +1,7 @@
 """The video ``Scanner``: the read's options plus the optimizer's pushdowns."""
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 
 import pyarrow as pa
 from typing_extensions import override
@@ -29,6 +29,7 @@ class VideoScanner(FileStreamScanner):
     include_timestamps: bool = False
     fps: Optional[int] = None
     resize: Optional[Tuple[int, int]] = None
+    decode_device: Literal["cpu", "cuda"] = "cpu"
 
     @override
     def read_schema(self) -> Optional[pa.Schema]:
@@ -40,5 +41,6 @@ class VideoScanner(FileStreamScanner):
             include_timestamps=self.include_timestamps,
             fps=self.fps,
             resize=self.resize,
+            decode_device=self.decode_device,
             **self._reader_kwargs(),
         )

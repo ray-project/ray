@@ -1,4 +1,4 @@
-"""The video ``Reader``: decodes each file with decord, one row per frame.
+"""The video ``Reader``: decodes each file, one row per frame.
 
 Each file is read whole from one stream and decoded in order, as V1
 ``VideoDatasource`` does; with ``fps``, every ``frame_stride``-th frame is
@@ -7,14 +7,23 @@ with ``include_timestamps``, ``frame_timestamp`` (``[start, end]`` seconds).
 V1 built one block per frame; this reader collects frames into tables of about
 ``DataContext.target_max_block_size`` bytes, or of the per-task row limit, so
 ``take(1)`` stops decoding early. A frame the projection drops is decoded, to
-keep the frame count, but not converted. A projected column this read doesn't
-produce raises, as in V1, since no schema is planned to check it against::
+keep the frame count, but not converted or copied. A projected column this read
+doesn't produce raises, as in V1, since no schema is planned to check it
+against::
 
-    file --open stream--> decord.VideoReader --every stride-th frame-->
-        rows --batched to the target block size--> Arrow tables
+    file --open stream--> decord.VideoReader on the CPU --every stride-th
+        frame--> rows --batched to the target block size--> Arrow tables
+
+With ``decode_device="cuda"``, the GPU's hardware decoder (NVDEC) decodes,
+through ``video_decode``; frames are sampled and resized on the GPU, and only
+the projected columns are copied to host memory. A row limit stops decoding at
+the end of a batch::
+
+    file --bytes--> video_decode.open_decoder (NVDEC) --iter_frames-->
+        batches of target block size on the GPU --to host--> Arrow tables
 """
 
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -27,10 +36,14 @@ from ray.data._internal.datasource_v2.common.file_stream_reader import (
 from ray.data.block import BlockAccessor
 from ray.util.annotations import DeveloperAPI
 
+# decord's type for frame timestamps; GPU reads cast theirs to it, so both
+# devices give one schema.
+_TIMESTAMP_DTYPE = np.float32
+
 
 @DeveloperAPI
 class VideoReader(FileStreamReader):
-    """Reads video files with decord, one row per kept frame."""
+    """Reads video files with decord or NVDEC, one row per kept frame."""
 
     def __init__(
         self,
@@ -38,6 +51,7 @@ class VideoReader(FileStreamReader):
         include_timestamps: bool = False,
         fps: Optional[int] = None,
         resize: Optional[Tuple[int, int]] = None,
+        decode_device: Literal["cpu", "cuda"] = "cpu",
         **kwargs: Any,
     ):
         """Initialize the reader.
@@ -48,20 +62,27 @@ class VideoReader(FileStreamReader):
             fps: Keep about this many frames per second; every frame if
                 ``None``.
             resize: Resize frames to ``(height, width)`` while decoding.
+            decode_device: ``"cpu"`` decodes with decord; ``"cuda"`` with the
+                GPU's hardware decoder, through torchcodec.
             **kwargs: :class:`FileStreamReader` arguments.
         """
         super().__init__(**kwargs)
         self._include_timestamps = include_timestamps
         self._fps = fps
         self._resize = resize
+        self._decode_device = decode_device
 
     @override
     def _read_stream(self, stream: pa.NativeFile, path: str) -> Iterator[pa.Table]:
+        self._raise_on_unknown_columns(path)
+        if self._decode_device == "cuda":
+            yield from self._read_on_gpu(stream)
+            return
+
         import decord
 
         from ray.data.context import DataContext
 
-        self._raise_on_unknown_columns(path)
         load_args = {}
         if self._resize is not None:
             load_args = {"height": self._resize[0], "width": self._resize[1]}
@@ -114,6 +135,32 @@ class VideoReader(FileStreamReader):
                 f"`read_videos` doesn't produce column {unknown[0]!r} for "
                 f"{path!r}; its columns are {sorted(known)}."
             )
+
+    def _read_on_gpu(self, stream: pa.NativeFile) -> Iterator[pa.Table]:
+        # decord reads a file object whole too.
+        decoder = video_decode.open_decoder(stream.read(), device="cuda")
+        with_timestamps = self._include_timestamps and self._wants("frame_timestamp")
+        # `frame_index` is always kept, as on the CPU.
+        names = [
+            name
+            for name in ("frame", "frame_index", "frame_timestamp")
+            if name == "frame_index" or self._wants(name)
+        ]
+        batches = video_decode.iter_frames(
+            decoder,
+            fps=self._fps,
+            resize=self._resize,
+            include_timestamps=with_timestamps,
+        )
+        for batch in batches:
+            columns = {
+                name: batch[name].cpu().numpy() for name in names if name in batch
+            }
+            if "frame_timestamp" in columns:
+                columns["frame_timestamp"] = columns["frame_timestamp"].astype(
+                    _TIMESTAMP_DTYPE
+                )
+            yield BlockAccessor.batch_to_block(columns)
 
 
 def _to_table(rows: Dict[str, List[Any]]) -> pa.Table:
