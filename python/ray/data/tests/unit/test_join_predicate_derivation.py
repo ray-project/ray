@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from typing import Optional, Tuple, cast
 from unittest.mock import Mock
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -181,6 +182,13 @@ def test_derive_one_sided_predicate(test_case: DerivationTestCase):
     [
         (a == 1, x == 1),
         (lit(1) == a, x == 1),
+        (a == np.int32(3), x == np.int32(3)),
+        (lit(np.int64(-128)) == a, x == np.int64(-128)),
+        (a == np.uint64(127), x == np.uint64(127)),
+        (a == np.uint64(128), None),
+        (a == np.int16(-129), None),
+        (a == np.bool_(True), None),
+        (a == np.timedelta64(1, "D"), None),
         (a == -128, x == -128),
         (a == 127, x == 127),
         (a == 128, None),

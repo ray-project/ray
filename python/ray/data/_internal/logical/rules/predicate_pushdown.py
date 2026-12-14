@@ -488,6 +488,7 @@ class PredicatePushdown(Rule):
         Inner joins coalesce the keys under the left name. Only infer from
         that output: the old right name may now denote an unrelated payload.
         """
+        import numpy as np
         import pyarrow as pa
 
         if (
@@ -520,7 +521,9 @@ class PredicatePushdown(Rule):
                 isinstance(column, ColumnExpr)
                 and column.name == left_key
                 and isinstance(literal, LiteralExpr)
-                and type(literal.value) is int
+                and isinstance(literal.value, (int, np.integer))
+                # NumPy classifies timedelta64 as an integer too.
+                and not isinstance(literal.value, (bool, np.timedelta64))
             ):
                 values.append(literal.value)
         if not values:
@@ -561,7 +564,8 @@ class PredicatePushdown(Rule):
         bound = 1 << (dtype.bit_width - 1)
         inferred = []
         for value in values:
-            if -bound <= value < bound:
+            # Compare in Python to avoid NumPy signed/unsigned promotion.
+            if -bound <= int(value) < bound:
                 predicate = col(right_key) == value
                 if not any(predicate.structurally_equals(p) for p in existing):
                     inferred.append(predicate)
