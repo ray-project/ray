@@ -13,9 +13,8 @@ import {
 } from "@mui/material";
 import Autocomplete from "@mui/material/Autocomplete";
 import Pagination from "@mui/material/Pagination";
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { Outlet } from "react-router-dom";
-import { sliceToPage } from "../../common/util";
 import Loading from "../../components/Loading";
 import { SearchInput } from "../../components/SearchComponent";
 import TitleCard from "../../components/TitleCard";
@@ -63,16 +62,30 @@ const JobList = () => {
     isRefreshing,
     onSwitchChange,
     jobList,
+    total,
     changeFilter,
     page,
     setPage,
   } = useJobList();
 
-  const {
-    items: list,
-    constrainedPage,
-    maxPage,
-  } = sliceToPage(jobList, page.pageNo, page.pageSize);
+  const [pageSizeInput, setPageSizeInput] = useState(String(page.pageSize));
+  useEffect(() => {
+    setPageSizeInput(String(page.pageSize));
+  }, [page.pageSize]);
+
+  const applyPageSize = () => {
+    const value = Number(pageSizeInput);
+    if (Number.isInteger(value) && value >= 1 && value <= 500) {
+      if (value !== page.pageSize) {
+        setPage("pageSize", value);
+      }
+      setPageSizeInput(String(value));
+    } else {
+      setPageSizeInput(String(page.pageSize));
+    }
+  };
+
+  const maxPage = Math.max(1, Math.ceil(total / page.pageSize));
 
   return (
     <Box sx={{ padding: 2, width: "100%" }}>
@@ -116,11 +129,18 @@ const JobList = () => {
               sx={{ width: 120 }}
               label="Page Size"
               size="small"
-              defaultValue={10}
+              type="number"
+              value={pageSizeInput}
+              inputProps={{ min: 1, max: 500 }}
+              onChange={({ target: { value } }) => setPageSizeInput(value)}
+              onBlur={applyPageSize}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  applyPageSize();
+                }
+              }}
               InputProps={{
-                onChange: ({ target: { value } }) => {
-                  setPage("pageSize", Math.min(Number(value), 500) || 10);
-                },
                 endAdornment: (
                   <InputAdornment position="end">Per Page</InputAdornment>
                 ),
@@ -144,7 +164,7 @@ const JobList = () => {
           <div>
             <Pagination
               count={maxPage}
-              page={constrainedPage}
+              page={Math.min(page.pageNo, maxPage)}
               onChange={(e, pageNo) => setPage("pageNo", pageNo)}
             />
           </div>
@@ -168,7 +188,7 @@ const JobList = () => {
               </TableRow>
             </TableHead>
             <TableBody>
-              {list.map((job, index) => {
+              {jobList.map((job, index) => {
                 const { job_id, submission_id } = job;
                 return (
                   <JobRow key={job_id ?? submission_id ?? index} job={job} />
