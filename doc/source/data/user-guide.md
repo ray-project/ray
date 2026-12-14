@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: "How-to guides for Ray Data tasks: loading, transforming, joining, shuffling, and iterating over data, and working with images, text, tensors, and LLMs."
+    description: "How-to guides for Ray Data tasks: loading, transforming, joining, shuffling, and iterating over data, and working with images, video, text, tensors, and LLMs."
 ---
 
 (data_user_guide)=
@@ -23,6 +23,7 @@ shuffling-data
 mixing-data
 saving-data
 working-with-images
+working-with-video
 working-with-text
 working-with-tensors
 working-with-pytorch

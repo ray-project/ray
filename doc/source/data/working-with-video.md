@@ -1,0 +1,137 @@
+---
+myst:
+  html_meta:
+    description: "Read video files and LeRobot datasets with Ray Data, and decode them on the GPUs' hardware video decoders (NVDEC) instead of the CPUs."
+---
+
+(working_with_video)=
+
+# Working with video
+
+This guide shows you how to read video with Ray Data, and how to decode it on the GPUs' hardware video decoders (NVDEC) instead of on the CPUs. Decoding video is CPU-intensive, so moving it to the GPUs frees the CPUs for the rest of the work.
+
+(reading_videos)=
+
+## Read video frames
+
+Call {func}`~ray.data.read_videos` to read video files into a dataset with one row per frame. Each row has a `frame` column, an `(H, W, 3)` uint8 RGB array, and a `frame_index` column, the frame's index in its video.
+
+```python
+import ray
+
+ds = ray.data.read_videos(
+    "s3://anonymous@ray-example-data/basketball.mp4",
+    include_timestamps=True,
+    fps=5,
+    resize=(240, 320),
+)
+```
+
+`include_timestamps=True` adds each frame's start and end time in seconds as a `frame_timestamp` column. `fps` keeps about that many frames per second, and `frame_index` stays the frame's index in the original video. `resize` takes `(height, width)`. To add each file's path as a `path` column, pass `include_paths=True`.
+
+To read a LeRobot v3 dataset, with its camera frames joined to the rows of its parquet data, call {func}`~ray.data.read_lerobot`.
+
+(decoding_videos_on_gpus)=
+
+## Decode on GPUs
+
+To decode on the GPUs, pass `decode_device="cuda"` and reserve a GPU for each read task with `num_gpus`:
+
+```python
+import ray
+
+ds = ray.data.read_videos(
+    "s3://anonymous@ray-example-data/basketball.mp4",
+    decode_device="cuda",
+    num_gpus=0.25,
+    max_calls=0,
+)
+```
+
+`num_gpus=0.25` runs four read tasks on each GPU. Ray starts a new worker for each task that reserves a GPU, so pass `max_calls=0` to reuse workers and keep each read task from initializing CUDA again. `fps` sampling and `resize` run on the GPU, so only the frames you keep are copied to host memory. The rows and columns are the same as with CPU decoding. The frames differ from CPU-decoded frames by a few levels per pixel, because the two convert YUV to RGB differently.
+
+{func}`~ray.data.read_lerobot` takes the same `decode_device` and `num_gpus` arguments:
+
+```python
+import ray
+
+ds = ray.data.read_lerobot(
+    "s3://anonymous@ray-example-data/lerobot/libero-mini",
+    decode_device="cuda",
+    num_gpus=0.25,
+    max_calls=0,
+)
+```
+
+If a GPU can't decode a video, the read raises an error that names the cause and the fix. It doesn't fall back to the CPU.
+
+:::{note}
+`read_videos` decodes on GPUs only with the DataSourceV2 reader, the default. If you set `DataContext.use_datasource_v2` to `False`, `decode_device="cuda"` raises an error.
+:::
+
+(decoding_videos_in_udfs)=
+
+## Decode in a GPU UDF
+
+If your model runs on a GPU, decode each video on that GPU inside {meth}`~ray.data.Dataset.map_batches` with {func}`~ray.data.util.video.decode_video`. The frames go from the hardware decoder to your model without a copy through host memory. `decode_video` takes the encoded video as bytes, a local path, or a seekable file object, and returns the columns `read_videos` returns, as tensors on the GPU.
+
+```python
+import numpy as np
+import ray
+from ray.data.util.video import decode_video
+
+
+class EmbedVideos:
+    def __init__(self):
+        import torch
+
+        # Replace this with your model.
+        self.model = torch.nn.Identity()
+
+    def __call__(self, batch):
+        embeddings = []
+        for video in batch["bytes"]:
+            frames = decode_video(video, fps=2, resize=(224, 224))
+            # Frames are (N, H, W, 3) uint8 tensors on the GPU.
+            x = frames["frame"].permute(0, 3, 1, 2).float() / 255
+            embeddings.append(self.model(x).mean(dim=(0, 2, 3)).cpu())
+        return {"embedding": np.stack(embeddings)}
+
+
+ds = ray.data.read_binary_files(
+    "s3://anonymous@ray-example-data/basketball.mp4"
+).map_batches(
+    EmbedVideos,
+    batch_size=8,
+    num_gpus=1,
+    compute=ray.data.ActorPoolStrategy(size=1),
+)
+```
+
+`decode_video` returns every frame it keeps at once, so bound its memory with `fps`, `resize`, or a time window, `start_seconds` and `end_seconds`. Windows that share an edge never share a frame, so you can split a long recording into windows and decode them in parallel.
+
+(gpu_video_decoding_requirements)=
+
+## Set up GPU decoding
+
+Ray Data decodes video on GPUs with [torchcodec](https://github.com/meta-pytorch/torchcodec). To decode on GPUs, do the following:
+
+1. Install torchcodec 0.14 or later, built for your CUDA version, for example `pip install torchcodec --index-url https://download.pytorch.org/whl/cu130`. torchcodec loads FFmpeg's libraries, so install FFmpeg too. See [torchcodec's installation instructions](https://github.com/meta-pytorch/torchcodec).
+1. For `read_lerobot`, install lerobot 0.7 or later. Earlier releases cap torchcodec below 0.14.
+1. In a container, set `NVIDIA_DRIVER_CAPABILITIES` to include `video`. Otherwise the process can't load NVIDIA's video decoding library, `libnvcuvid`.
+1. Check that your GPUs can decode your videos' codec, profile, bit depth, and chroma format in [NVIDIA's codec support matrix](https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new). For example, the NVIDIA L4 decodes H.264 only with 4:2:0 chroma.
+
+## Handle bad files at scale
+
+By default, one video that fails to decode, such as a corrupt file or one your GPUs can't decode, fails the whole dataset. To let a bounded number of read tasks fail and keep going, set `max_errored_blocks` on the {class}`~ray.data.DataContext`. To learn more, see {ref}`execution_configurations`.
+
+```python
+import ray
+
+# Tolerate up to 10 blocks with errors.
+ray.data.DataContext.get_current().max_errored_blocks = 10
+```
+
+:::{note}
+`read_videos` reads each file whole into host memory before decoding it, on the CPU and on GPUs. For recordings of many gigabytes, split them into shorter files.
+:::
