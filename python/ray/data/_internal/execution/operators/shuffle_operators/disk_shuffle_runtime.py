@@ -930,6 +930,56 @@ def _fetch_from_file_server(
             ) from e
 
 
+def _copy_local_members(sink: "_PwriteSink", members: List[_FileRanges]) -> None:
+    """Copy every member's byte ranges from this node's shuffle files into
+    ``sink``, in the order a file server streams them.
+
+    Like the server, a range the file cannot fill raises instead of writing
+    short: a short region would desync every later record at decode.
+    """
+    for member in members:
+        fd = os.open(member.path, os.O_RDONLY)
+        try:
+            for off, length in member.ranges:
+                pos, end = off, off + length
+                while pos < end:
+                    buf = os.pread(fd, min(end - pos, _FLIGHT_CHUNK), pos)
+                    if not buf:
+                        raise ValueError(
+                            f"short read: {member.path} @{off}+{length}, "
+                            f"got {pos - off}"
+                        )
+                    sink.write(buf)
+                    pos += len(buf)
+        finally:
+            os.close(fd)
+
+
+def _fetch_members(
+    sink: "_PwriteSink",
+    shuffle_id: str,
+    node_id: str,
+    members: List[_FileRanges],
+    local_node_id: str,
+) -> None:
+    """Fill ``sink`` with ``members`` of the mapper node ``node_id``: straight
+    from disk when that is this reducer's node, else from the node's file
+    server.
+
+    A local read does not wait for the ``ShuffleFileServer`` actor, whose
+    startup dominates a small shuffle.
+    """
+    if node_id == local_node_id:
+        try:
+            _copy_local_members(sink, members)
+            return
+        except FileNotFoundError:
+            # Same node, but this worker does not see the mappers' files
+            # (e.g. another filesystem view). The file server does.
+            sink.reset()
+    _fetch_from_file_server(sink, shuffle_id, node_id, members)
+
+
 def disk_shuffle_dirs(shuffle_id: str) -> Tuple[str, str]:
     prefix = os.path.join(tempfile.gettempdir(), f"ray_shuffle_disk_{shuffle_id}")
     return f"{prefix}_map", f"{prefix}_reduce"
