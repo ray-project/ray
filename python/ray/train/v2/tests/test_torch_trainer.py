@@ -336,6 +336,21 @@ def test_move_to_device_keeps_packed_sequence_batch_sizes_on_cpu():
     assert labels.device.type == "meta"
 
 
+def test_move_to_device_falls_back_to_tuple_for_custom_namedtuple_new():
+    """A namedtuple subclass whose __new__ takes other arguments becomes a tuple."""
+    from ray.train.torch.train_loop_utils import _WrappedDataLoader
+
+    class Pair(namedtuple("Pair", ["x", "y"])):
+        def __new__(cls, both):
+            return super().__new__(cls, both, both)
+
+    loader = _WrappedDataLoader([], device=torch.device("cpu"), auto_transfer=False)
+    loader.device = torch.device("meta")
+    moved = loader._move_to_device(Pair(torch.zeros(2)))
+    assert type(moved) is tuple
+    assert all(t.device.type == "meta" for t in moved)
+
+
 def test_is_backend_nccl():
     assert _is_backend_nccl("nccl")
     assert _is_backend_nccl("cuda:nccl")
