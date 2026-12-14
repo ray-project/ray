@@ -1341,6 +1341,16 @@ class Replica:
             for handle in handles:
                 deployment_id = handle.deployment_id
                 seen_deployment_ids.add(deployment_id)
+        except Exception:
+            # The list is best-effort metadata. A new controller calls this again on
+            # live replicas when it recovers them. By then the init args can hold
+            # objects that cannot be pickled (for example an SSLContext or an event
+            # loop), and a failed scan must not stop a healthy replica.
+            logger.warning(
+                "Could not scan init args for DeploymentHandles; outbound "
+                "deployments may be incomplete.",
+                exc_info=True,
+            )
         finally:
             scanner.clear()
 
