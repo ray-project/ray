@@ -7,6 +7,7 @@ these drive it directly against local Parquet fixtures. No Ray cluster needed.
 import operator
 import tempfile
 import time
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import Mock, PropertyMock
 
@@ -177,6 +178,26 @@ def test_partition_filter_keeps_physical_statistics_pruning(tmp_path):
     )._read_and_chunk(FileInfo(path, size))
     assert [group.unit_ids for group in chunks.row_groups] == [(2,), (3,)]
     assert all(group.fully_matched for group in chunks.row_groups)
+
+
+@pytest.mark.parametrize(
+    "year, unit_ids",
+    [
+        pytest.param("2024", [(2,), (3,)], id="other_partition"),
+        pytest.param("2023", [(0,), (1,), (2,), (3,)], id="matching_partition"),
+    ],
+)
+def test_mixed_filter_prunes_by_the_files_partition_value(tmp_path, year, unit_ids):
+    """``(year == "2023") | (id >= 50)`` prunes on ``id`` where ``year`` differs."""
+    path = tmp_path / f"year={year}" / "data.parquet"
+    path.parent.mkdir()
+    path, size = _write(path, pa.table({"id": list(range(100))}), row_group_size=25)
+    chunks = _reader(
+        filter_expr=(col("year") == "2023") | (col("id") >= 50),
+        partitioning=Partitioning(PartitionStyle.HIVE, field_names=["year"]),
+    )._read_and_chunk(FileInfo(path, size))
+    assert [group.unit_ids for group in chunks.row_groups] == unit_ids
+    assert not any(group.fully_matched for group in chunks.row_groups)
 
 
 def test_unsampled_partition_column_does_not_use_overridden_statistics(tmp_path):
@@ -358,6 +379,19 @@ class TestReadAndChunk:
 
         assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
 
+    def test_midnight_datetime_prunes_date_row_groups(self, tmp_path):
+        # Two days per row group (Jan 1-2, 3-4, 5-6, 7-8): with one, PyArrow
+        # prunes even by a timestamp.
+        days = [date(1995, 1, 1 + 2 * (i // 25) + i % 2) for i in range(100)]
+        table = pa.table({"d": pa.array(days, pa.date32())})
+        path, size = _write(tmp_path / "data.parquet", table, row_group_size=25)
+
+        chunks = _reader(
+            filter_expr=col("d") >= datetime(1995, 1, 5), read_schema=table.schema
+        )._read_and_chunk(FileInfo(path, size))
+
+        assert [rg.unit_ids[0] for rg in chunks.row_groups] == [2, 3]
+
     def test_fully_matched_marks_only_wholly_surviving_groups(self, four_row_groups):
         path, size = four_row_groups
 
@@ -370,6 +404,24 @@ class TestReadAndChunk:
         assert by_idx[1] is False, "partially matching group must not count as exact"
         assert by_idx[2] is True
         assert by_idx[3] is True
+
+    def test_stub_fully_matched_zeroes_only_matched_runs(self, four_row_groups):
+        path, size = four_row_groups
+
+        def runs(stub_fully_matched):
+            reader = _reader(
+                filter_expr=col("id") >= 30, stub_fully_matched=stub_fully_matched
+            )
+            chunked = reader._read_and_chunk(FileInfo(path, size))
+            return {
+                rg.unit_ids[0]: (rg.size_bytes, rg.peak_decoded_memory_bytes)
+                for rg in chunked.row_groups
+            }
+
+        read, stubbed = runs(False), runs(True)
+        # Row group 1 is partial, so it keeps its sizes; 2 and 3 cost nothing.
+        assert (0, 0) not in read.values()
+        assert stubbed == {1: read[1], 2: (0, 0), 3: (0, 0)}
 
     def test_predicate_matching_nothing_yields_no_row_groups(self, four_row_groups):
         path, size = four_row_groups
