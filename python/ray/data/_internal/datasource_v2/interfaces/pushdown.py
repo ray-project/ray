@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, ClassVar, List, Optional, Set, Tuple
 
 from typing_extensions import Self
 
@@ -23,12 +23,18 @@ class SupportsFilterPushdown(ABC):
     drops the ``Filter`` operator on the strength of this promise.
     """
 
+    # Set when the reader adds partition values before filtering; only then
+    # does the optimizer push conjuncts mixing partition and data columns.
+    reader_filters_partition_columns: ClassVar[bool] = False
+
     @abstractmethod
     def push_filters(self, predicate: "Expr") -> Tuple["Scanner", Optional["Expr"]]:
         """Push a filter predicate down to the scanner.
 
         Args:
-            predicate: Expression representing the filter condition.
+            predicate: Expression representing the filter condition. It names
+                partition columns only if :attr:`reader_filters_partition_columns`
+                is set.
 
         Returns:
             Tuple of (new_scanner, residual_predicate) where:
@@ -158,9 +164,11 @@ class SupportsPartitionPruning(ABC):
     def partition_columns(self) -> Set[str]:
         """Names of columns that are partition keys.
 
-        Callers (e.g. the predicate-pushdown rule) use this to decide
-        whether a predicate should be routed through :meth:`push_filters`
-        (data columns) or :meth:`prune_partitions` (partition columns).
+        Callers (e.g. the predicate-pushdown rule) send conjuncts over these
+        columns alone to :meth:`prune_partitions`, with what a mixed ``OR``
+        implies about them. Conjuncts that also name data columns go to
+        ``push_filters`` only if the scanner sets
+        ``reader_filters_partition_columns``.
         Must be fully populated by schema inference at planning time.
         """
         ...
