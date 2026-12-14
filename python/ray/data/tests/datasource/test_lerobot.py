@@ -1101,6 +1101,22 @@ def test_read_lerobot_rejects_pickle_object_columns(
     assert not marker.exists(), "pickle.load executed attacker code"
 
 
+def test_read_lerobot_rejects_data_path_outside_root(
+    ray_start_regular_shared, lerobot_dataset_no_video
+):
+    """``meta/info.json`` is untrusted: its ``data_path`` template must not be
+    able to point the reader outside the dataset root."""
+    info_path = os.path.join(lerobot_dataset_no_video, "meta", "info.json")
+    with open(info_path) as f:
+        info = json.load(f)
+    info["data_path"] = "../outside.parquet"
+    with open(info_path, "w") as f:
+        json.dump(info, f)
+
+    with pytest.raises(ValueError, match="outside the dataset root"):
+        ray.data.read_lerobot(lerobot_dataset_no_video)
+
+
 def _fsspec_fs_with_creds():
     """An fsspec filesystem carrying credential-like storage_options."""
     import fsspec
