@@ -700,7 +700,8 @@ def test_split_consumer_backpressure_override(
     guard = OutputBackpressureGuard(topo, resource_manager)
     state = topo[splitter]
     state._num_waiting_consumers = 1
-    state._waiting_output_splits.add(0)
+    if state.replicas is not None:
+        state.replicas.waiting.add(0)
     delivery = replace(make_ref_bundle(0), output_split_idx=1)
     state.add_output(delivery)
 
@@ -713,7 +714,8 @@ def test_split_consumer_backpressure_override(
     assert not guard.should_unblock(producer)
 
     # A waiting rank can still need another block to complete its first batch.
-    state._waiting_output_splits = {2, 3}
+    assert state.replicas is not None
+    state.replicas.waiting = {2, 3}
     state.record_split_progress(1, consumed=0, delivered=8)
     assert guard.should_unblock(producer)
     # An exact reader can drain its queue without another block.
@@ -957,7 +959,7 @@ def test_replica_wait_is_visible_when_scheduler_wakes(ray_start_regular_shared):
     demand_at_wakeup = []
 
     def notify():
-        demand_at_wakeup.append(0 in state._waiting_output_splits)
+        demand_at_wakeup.append(state.has_replica_demand())
         notified.set()
 
     with ThreadPoolExecutor(max_workers=1) as pool:

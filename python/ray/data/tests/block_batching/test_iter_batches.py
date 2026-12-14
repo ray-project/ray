@@ -18,6 +18,7 @@ from ray.data._internal.block_batching.interfaces import (
 )
 from ray.data._internal.block_batching.iter_batches import (
     BatchIterator,
+    BatchProgress,
     prefetch_batches_locally,
     restore_original_order,
 )
@@ -654,6 +655,21 @@ def test_iter_batches_counts_rows_at_pipeline_exit(ray_start_regular_shared):
     assert stats.iter_rows_total == 6
 
 
+def test_replica_progress_counts_only_yielded_rows_without_stats(
+    ray_start_regular_shared,
+):
+    progress = BatchProgress()
+    batches = BatchIterator(
+        ref_bundle_generator(num_rows=2, num_blocks=4),
+        batch_size=3,
+        prefetch_batches=2,
+        drop_last=True,
+        progress=progress,
+    )
+    assert [progress.rows_yielded for _ in batches] == [3, 6]
+    assert progress.rows_yielded == 6
+
+
 def test_iter_batches_e2e_async(ray_start_regular_shared):
     """We add time.sleep in 3 places:
     1. In the base generator to simulate streaming executor blocking on next results.
@@ -720,6 +736,37 @@ def test_iter_batches_preserve_order_flag(
     assert sorted(indices) == list(range(num_blocks))
     if preserve_order:
         assert indices == list(range(num_blocks)), indices
+
+
+def test_ordered_batches_bound_prefetch(ray_start_regular_shared, restore_data_context):
+    import torch
+
+    from ray.data.collate_fn import NumpyBatchCollateFn
+
+    second_batch_collated = threading.Event()
+    third_batch_started = threading.Event()
+
+    class SlowFirstBatch(NumpyBatchCollateFn):
+        def __call__(self, batch):
+            index = int(batch["id"][0])
+            if index == 0:
+                assert second_batch_collated.wait(5), "Expected parallel collation"
+                assert not third_batch_started.wait(
+                    1
+                ), "Ordered prefetch exceeded two batches"
+            elif index == 2:
+                third_batch_started.set()
+            result = {"id": torch.tensor(batch["id"])}
+            if index == 1:
+                second_batch_collated.set()
+            return result
+
+    ray.data.DataContext.get_current().execution_options.preserve_order = True
+    dataset = ray.data.range(8, override_num_blocks=1).materialize()
+    batches = dataset.iter_torch_batches(
+        batch_size=1, prefetch_batches=2, collate_fn=SlowFirstBatch(), device="cpu"
+    )
+    assert [batch["id"].item() for batch in batches] == list(range(8))
 
 
 def test_finalize_fn_runs_after_restore_original_order(ray_start_regular_shared):

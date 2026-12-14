@@ -231,7 +231,7 @@ class OutputBackpressureGuard:
     def _evaluate_unblock_raw(self, op: PhysicalOperator) -> bool:
         """Underlying liveness check without interval throttling."""
         if (
-            self._output_state.has_replicated_outputs
+            self._output_state.replicas is not None
             and not self._output_state.has_replica_demand()
         ):
             return False
@@ -408,6 +408,44 @@ class OutputSplitFinished(Exception):
     """An outstanding pull for a reader that has already finished its epoch."""
 
 
+class _ReaderProgress(NamedTuple):
+    consumed: int = 0
+    delivered: int = 0
+
+
+class _ReplicaState:
+    """Per-epoch reader state for replicated outputs, guarded by OpState._output_lock."""
+
+    def __init__(self, splitter: OutputSplitter):
+        self.splitter = splitter
+        self.finished: Set[int] = set()
+        self.waiting: Set[int] = set()
+        self.progress = [_ReaderProgress()] * splitter.num_output_splits()
+
+    def has_demand(self, output_queue: OpBufferQueue) -> bool:
+        """Whether a budget override can feed a waiting replicated reader."""
+        waiting = self.waiting - self.finished
+        if not waiting:
+            return False
+        queued = {
+            i
+            for i in range(self.splitter.num_output_splits())
+            if i not in self.finished and output_queue.has_next(i)
+        }
+        if not queued:
+            return True
+        batch_readers = self.splitter.batch_readers
+        if batch_readers is not None and queued - batch_readers:
+            # Exact block consumers can drain queued input without filling a
+            # batch. A stalled materializer must not accumulate empty blocks.
+            return False
+        waiting -= queued
+        # A reader may need more blocks to yield its current batch. Stop once
+        # all requesting readers are ahead of a backlogged reader's deliveries.
+        fewest_delivered_rows = min(self.progress[i].delivered for i in queued)
+        return any(self.progress[i].consumed <= fewest_delivered_rows for i in waiting)
+
+
 class OpState:
     """The execution state tracked for each PhysicalOperator.
 
@@ -450,12 +488,11 @@ class OpState:
         # _output_lock guards all fields mutated concurrently by consumer
         # threads (num_waiting_consumers, outqueue metrics) since += / -=
         # are not atomic.
-        self.has_replicated_outputs = (
-            isinstance(op, OutputSplitter) and op.consumers_per_split > 1
+        self.replicas = (
+            _ReplicaState(op)
+            if isinstance(op, OutputSplitter) and op.consumers_per_split > 1
+            else None
         )
-        self._finished_output_splits: Set[int] = set()
-        self._waiting_output_splits: Set[int] = set()
-        self._split_progress: Dict[int, Tuple[int, int]] = {}
         self._num_waiting_consumers: int = 0
         self._output_lock = threading.Lock()
         self._index = index
@@ -468,40 +505,14 @@ class OpState:
     def record_split_progress(
         self, split_idx: int, consumed: int, delivered: int
     ) -> None:
+        assert self.replicas is not None
         with self._output_lock:
-            self._split_progress[split_idx] = (consumed, delivered)
+            self.replicas.progress[split_idx] = _ReaderProgress(consumed, delivered)
 
     def has_replica_demand(self) -> bool:
-        """Whether a budget override can feed a waiting replicated reader."""
-        splitter = self.op
-        assert isinstance(splitter, OutputSplitter)
+        assert self.replicas is not None
         with self._output_lock:
-            waiting = self._waiting_output_splits - self._finished_output_splits
-            if not waiting:
-                return False
-            queued = {
-                i
-                for i in range(splitter.num_output_splits())
-                if i not in self._finished_output_splits
-                and self.output_queue.has_next(i)
-            }
-            if not queued:
-                return True
-            batch_readers = splitter.batch_readers
-            if batch_readers is not None and queued - batch_readers:
-                # Exact block consumers can drain queued input without filling a
-                # batch. A stalled materializer must not accumulate empty blocks.
-                return False
-            waiting -= queued
-            # A reader may need more blocks to yield its current batch. Stop once
-            # all requesting readers are ahead of a backlogged reader's deliveries.
-            fewest_delivered_rows = min(
-                self._split_progress.get(i, (0, 0))[1] for i in queued
-            )
-            return any(
-                self._split_progress.get(i, (0, 0))[0] <= fewest_delivered_rows
-                for i in waiting
-            )
+            return self.replicas.has_demand(self.output_queue)
 
     def __repr__(self):
         return f"OpState({self.op.name})"
@@ -594,10 +605,10 @@ class OpState:
             self._warned_on_schema_divergence |= diverged
 
         self.num_completed_tasks += 1
-        if self.has_replicated_outputs:
+        if self.replicas is not None:
             # An early exit can discard this reader's queue during publication.
             with self._output_lock:
-                if ref.output_split_idx in self._finished_output_splits:
+                if ref.output_split_idx in self.replicas.finished:
                     return
                 self._enqueue_output(ref)
         else:
@@ -617,8 +628,9 @@ class OpState:
 
     def discard_output_split(self, split_idx: int) -> None:
         """Drop queued and future deliveries to a finished replica."""
+        assert self.replicas is not None
         with self._output_lock:
-            self._finished_output_splits.add(split_idx)
+            self.replicas.finished.add(split_idx)
             while (ref := self.output_queue.pop(split_idx)) is not None:
                 self.op.metrics.num_external_outqueue_blocks -= len(ref.blocks)
                 self.op.metrics.num_external_outqueue_bytes -= ref.size_bytes()
@@ -684,7 +696,10 @@ class OpState:
                 # execution.
                 if self._exception is not None:
                     raise self._exception
-                if output_split_idx in self._finished_output_splits:
+                if (
+                    self.replicas is not None
+                    and output_split_idx in self.replicas.finished
+                ):
                     raise OutputSplitFinished()
                 if self._finished and not self.output_queue.has_next(output_split_idx):
                     raise StopIteration()
@@ -707,8 +722,8 @@ class OpState:
                     # Queue is empty — mark this consumer as starving.
                     with self._output_lock:
                         self._num_waiting_consumers += 1
-                        if self.has_replicated_outputs:
-                            self._waiting_output_splits.add(output_split_idx)
+                        if self.replicas is not None:
+                            self.replicas.waiting.add(output_split_idx)
                     scheduler_wakeup.set()
                     starving = True
                 time.sleep(0.01)
@@ -716,8 +731,8 @@ class OpState:
             if starving:
                 with self._output_lock:
                     self._num_waiting_consumers -= 1
-                    if self.has_replicated_outputs:
-                        self._waiting_output_splits.discard(output_split_idx)
+                    if self.replicas is not None:
+                        self.replicas.waiting.discard(output_split_idx)
 
     def input_queue_bytes(self) -> int:
         """Return the object store memory of this operator's inqueue."""

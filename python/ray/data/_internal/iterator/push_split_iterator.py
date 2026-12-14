@@ -38,6 +38,7 @@ from ray.data.context import DataContext
 from ray.data.iterator import DataIterator, _BatchSource
 
 if TYPE_CHECKING:
+    from ray.data._internal.block_batching.iter_batches import BatchProgress
     from ray.data._internal.execution.interfaces import NodeIdStr
     from ray.data.dataset import Dataset, Schema
 
@@ -247,7 +248,7 @@ class PushBasedDataIterator(DataIterator):
         ).remote(split_dataset, num_readers)
         readers = [PushBasedDataIterator(coord_actor, i) for i in range(num_readers)]
         for reader in readers:
-            reader._preserve_batch_order = consumers_per_split > 1
+            reader._is_replicated = consumers_per_split > 1
         return readers
 
     def __init__(
@@ -305,9 +306,10 @@ class PushBasedDataIterator(DataIterator):
             _MaterializedCheckpointingBatchIterator,
         )
 
+        blocks = self._iter_blocks(batch_iterator_kwargs.get("progress"))
         if self._checkpointer is not None:
             batch_iterator = _MaterializedCheckpointingBatchIterator(
-                self._iter_blocks(),
+                blocks,
                 checkpointer=self._checkpointer,
                 stats=self._iter_stats,
                 dataset_tags=dataset_tags,
@@ -315,17 +317,18 @@ class PushBasedDataIterator(DataIterator):
             )
         else:
             batch_iterator = _MaterializedBatchIterator(
-                self._iter_blocks(),
+                blocks,
                 stats=self._iter_stats,
                 dataset_tags=dataset_tags,
                 **batch_iterator_kwargs,
             )
         return _BatchSource(batch_iterator, self._iter_stats, None, dataset_tags)
 
-    def _iter_blocks(self) -> Iterator[ResolvedBlock]:
+    def _iter_blocks(
+        self, progress: Optional["BatchProgress"]
+    ) -> Iterator[ResolvedBlock]:
         """Join the next epoch and yield the blocks pushed to this split."""
         receiver, epoch = self._join_epoch()
-        initial_rows = self._iter_stats.iter_rows_total
         target_rows = self._prefetch_window_rows()
         pending_consumed_bytes = 0
         self._update_flow_window(epoch, target_rows, 0, 0)
@@ -355,7 +358,7 @@ class PushBasedDataIterator(DataIterator):
                 target_rows,
                 item.num_rows,
                 pending_consumed_bytes,
-                self._iter_stats.iter_rows_total - initial_rows,
+                progress.rows_yielded if progress is not None else 0,
             )
             pending_consumed_bytes = item.size_bytes
             yield ResolvedBlock(block=item.block)

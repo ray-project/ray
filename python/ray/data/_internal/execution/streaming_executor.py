@@ -742,7 +742,7 @@ class StreamingExecutor(Executor, threading.Thread):
         """Stop retaining output for a replica that has finished the epoch."""
         if self._output_node is not None:
             _, state = self._output_node
-            if state.has_replicated_outputs:
+            if state.replicas is not None:
                 state.discard_output_split(split_idx)
 
     def enable_external_consumer_tasks(self) -> ExternalConsumerTasks:

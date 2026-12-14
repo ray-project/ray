@@ -4,6 +4,7 @@ import time
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Set, Tuple
 
 import ray
+from ray.data._internal.block_batching.iter_batches import BatchProgress
 from ray.data._internal.execution import streaming_executor_state
 from ray.data._internal.execution.interfaces import (
     NodeIdStr,
@@ -60,7 +61,7 @@ class StreamSplitDataIterator(DataIterator):
             for i in range(num_readers)
         ]
         for reader in readers:
-            reader._preserve_batch_order = consumers_per_split > 1
+            reader._is_replicated = consumers_per_split > 1
         return readers
 
     def __init__(
@@ -88,21 +89,19 @@ class StreamSplitDataIterator(DataIterator):
             f"StreamSplitDataIterator created: split={output_split_idx}, {world_size=}"
         )
 
-    def _to_batch_ref_bundle_iterator(self):
-        return self._to_ref_bundle_iterator(for_batches=True)
+    def _to_batch_ref_bundle_iterator(self, progress: Optional[BatchProgress]):
+        return self._to_ref_bundle_iterator(progress=progress)
 
     def _to_ref_bundle_iterator(
         self,
         *,
-        for_batches: bool = False,
+        progress: Optional[BatchProgress] = None,
     ) -> Tuple[Iterator[RefBundle], Optional[DatasetStats], None]:
-        initial_rows = self._iter_stats.iter_rows_total
-
         def gen_blocks() -> Iterator[RefBundle]:
             logger.debug(f"Split {self._output_split_idx}: requesting new epoch.")
             cur_epoch = ray.get(
                 self._coord_actor.start_epoch.remote(
-                    self._output_split_idx, for_batches
+                    self._output_split_idx, progress is not None
                 )
             )
             logger.debug(f"Split {self._output_split_idx}: epoch {cur_epoch} started")
@@ -131,9 +130,7 @@ class StreamSplitDataIterator(DataIterator):
                         cur_epoch,
                         self._output_split_idx,
                         prefetched_bytes,
-                        self._iter_stats.iter_rows_total - initial_rows
-                        if for_batches
-                        else None,
+                        progress.rows_yielded if progress is not None else None,
                     )
                     yield RefBundle(
                         blocks=block_ref_and_md.blocks,
