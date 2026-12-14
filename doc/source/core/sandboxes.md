@@ -537,7 +537,7 @@ print(ray.get(worker.run.remote("echo $TASK", {"TASK": "warm"})))
 ray.get(worker.close.remote())
 ```
 
-A profile is the keyword arguments of `create` plus a `size`, the number of sandboxes the profile keeps.
+A profile is the keyword arguments of `create` plus a `size`, the number of sandboxes the profile keeps. A profile can't set `ttl_seconds`: pass it to each `create` call, because a sandbox's TTL starts when a call takes it.
 
 A sandbox that a `create` call takes still counts toward the size until it's deleted, whether by `delete`, by its TTL, or by a checkpoint that stops it. Only then does the runtime boot a new one in its place. As a result, a pool never holds more sandboxes than its size. A `create` call that finds no booted sandbox boots one as usual, outside the pool.
 

@@ -132,21 +132,31 @@ class _WarmPool:
         self._closed = False
         for profile in profiles:
             kwargs = dict(profile)
-            size = int(kwargs.pop("size", 0))
-            kwargs.pop("ttl_seconds", None)
+            size = kwargs.pop("size", 0)
+            if kwargs.pop("ttl_seconds", None) is not None:
+                raise ValueError(
+                    f"Invalid warm_pool profile {profile!r}: a profile takes no "
+                    "'ttl_seconds'. A sandbox's TTL starts when a create takes "
+                    "it, so pass ttl_seconds to each create()."
+                )
             pop_removed_readonly(kwargs)
             cfg = SandboxConfig(**kwargs)
             key = _boot_key(cfg)
-            if key is None or size <= 0:
+            if (
+                key is None
+                or isinstance(size, bool)
+                or not isinstance(size, int)
+                or size <= 0
+            ):
                 raise ValueError(
                     f"Invalid warm_pool profile {profile!r}: it needs a positive "
-                    "'size' and no _oci_spec_transform_fn."
+                    "integer 'size' and no _oci_spec_transform_fn."
                 )
             if key in self._profiles:
                 raise ValueError(
                     f"Invalid warm_pool profile {profile!r}: an earlier profile "
-                    "boots the same sandboxes (only env, ttl_seconds and "
-                    "timeout_seconds differ)."
+                    "boots the same sandboxes (only env and timeout_seconds "
+                    "differ)."
                 )
             self._profiles[key] = cfg
             self._slots[key] = [_Slot(key) for _ in range(size)]
@@ -423,7 +433,8 @@ class SandboxRuntime:
             defaults to gVisor.
         warm_pool: Sandboxes to keep booted ahead of creates: a list of
             profiles, each the ``create()`` keyword arguments of one boot
-            configuration plus its pool ``"size"``. A create whose arguments
+            configuration plus its pool ``"size"``. A profile takes no
+            ``ttl_seconds``: a TTL belongs to each create. A create whose arguments
             match a profile's (``env``, ``ttl_seconds`` and
             ``timeout_seconds`` aside, though a GPU sandbox's
             ``NVIDIA_DRIVER_CAPABILITIES`` must match too, since it's fixed
@@ -610,8 +621,8 @@ class SandboxRuntime:
             cfg = self._warm.with_profile_env(cfg)
         instance_id = self._warm.take(cfg) if self._warm is not None else None
         if instance_id is not None:
-            # It booted with the profile's env and TTL; from here on it has
-            # this create's.
+            # It booted for its profile; from here on its config, with the
+            # env and the TTL, is this create's.
             try:
                 self._backend.assign_config(instance_id, cfg)
             except Exception as exc:

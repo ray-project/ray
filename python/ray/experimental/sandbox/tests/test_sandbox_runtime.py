@@ -618,8 +618,12 @@ def test_a_create_no_profile_matches_boots_cold():
 def test_invalid_warm_pool_profiles_are_refused():
     from ray.experimental.sandbox.runtime import _WarmPool
 
-    with pytest.raises(ValueError, match="size"):
-        _WarmPool(_fake_runtime(), [{"image": "img"}])
+    for size in ({}, {"size": 0}, {"size": 2.9}, {"size": "2"}, {"size": True}):
+        with pytest.raises(ValueError, match="positive integer 'size'"):
+            _WarmPool(_fake_runtime(), [{"image": "img", **size}])
+    # A TTL starts when a create takes a sandbox, so a profile can't set one.
+    with pytest.raises(ValueError, match="pass ttl_seconds to each create"):
+        _WarmPool(_fake_runtime(), [{"image": "img", "ttl_seconds": 600, "size": 1}])
     # A create couldn't choose between two profiles that differ only in env.
     with pytest.raises(ValueError, match="earlier profile"):
         _WarmPool(
