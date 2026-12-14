@@ -647,6 +647,7 @@ class DeploymentScheduler:
             set
         )
         self._held_since: Dict[ReplicaID, float] = {}
+        self._logged_timeouts: Dict[ReplicaID, Set[str]] = {}
 
         self._cluster_node_info_cache = cluster_node_info_cache
         self._head_node_id = head_node_id
@@ -765,6 +766,7 @@ class DeploymentScheduler:
         self._outdated_replicas[deployment_id].discard(replica_id)
         self._held_replicas[deployment_id].discard(replica_id)
         self._held_since.pop(replica_id, None)
+        self._logged_timeouts.pop(replica_id, None)
         self._logged_pack_placement_failures.discard(replica_id)
 
     def on_replicas_outdated(
@@ -801,6 +803,7 @@ class DeploymentScheduler:
     ):
         deployment_id = replica_id.deployment_id
         self._held_since.pop(replica_id, None)
+        self._logged_timeouts.pop(replica_id, None)
         landed = self._landed_probes.get(deployment_id)
         if landed is not None and landed.node_id == target_node_id:
             del self._landed_probes[deployment_id]
@@ -1968,11 +1971,13 @@ class DeploymentScheduler:
             for rule in unmet
             if rule.wait_timeout_s is not None and waited_s >= rule.wait_timeout_s
         )
-        if timed_out:
+        described = {rule.describe() for rule in timed_out}
+        if not described <= self._logged_timeouts.get(replica_id, set()):
             logger.info(
                 f"{replica_id} waited {waited_s:.0f}s, so "
                 f"{[rule.describe() for rule in timed_out]} gave way for it."
             )
+            self._logged_timeouts.setdefault(replica_id, set()).update(described)
         return timed_out
 
     def _hold_for(

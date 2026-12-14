@@ -4872,6 +4872,55 @@ class TestRequiredWaitTimeout:
             scheduler.schedule(upscales={}, downscales={})
             assert _target_node(request) == a2
 
+    def test_timeout_logs_once_while_another_rule_holds_the_replica(self):
+        a1 = _hex(1)
+        slice_key = "ray.io/tpu-slice-name"
+        timer = MockTimer(0)
+        with mock.patch("time.time", new=timer.time):
+            scheduler, d_id = _rules_scheduler(
+                {a1: (4, {ZONE: "a", slice_key: "s1"})},
+                [
+                    MinTopologyDomainsConstraint(
+                        ZONE, 2, required=True, wait_timeout_s=10
+                    ),
+                    MinTopologyDomainsConstraint(slice_key, 2, required=True),
+                ],
+            )
+            scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+            request = _request(ReplicaID("r1", d_id))
+            scheduler.schedule(upscales={d_id: [request]}, downscales={})
+
+            timer.advance(100)
+            with mock.patch("ray.serve._private.deployment_scheduler.logger") as log:
+                for _ in range(3):
+                    scheduler.schedule(upscales={}, downscales={})
+            assert not request.on_scheduled.called
+            messages = [c.args[0] for c in log.info.call_args_list]
+            assert sum("gave way for it" in m for m in messages) == 1
+
+    def test_probe_keeps_asking_after_the_rule_times_out(self):
+        a1 = _hex(1)
+        timer = MockTimer(0)
+        with mock.patch("time.time", new=timer.time):
+            scheduler, d_id = _rules_scheduler(
+                {a1: (4, {ZONE: "a"})},
+                [
+                    MinTopologyDomainsConstraint(
+                        ZONE, 2, required=True, wait_timeout_s=60
+                    )
+                ],
+            )
+            scheduler.on_replica_running(ReplicaID("r0", d_id), a1)
+            request = _request(ReplicaID("r1", d_id))
+            scheduler.schedule(upscales={d_id: [request]}, downscales={})
+            probe = scheduler._probes[d_id]
+
+            timer.advance(60)
+            scheduler.schedule(upscales={}, downscales={})
+            assert _target_node(request) == a1
+            assert scheduler._probes[d_id] is probe
+            assert probe.label_selector == {ZONE: ["exists()", "!in(a)"]}
+
     def test_a_newer_replica_doesnt_take_the_hold(self):
         a1 = _hex(1)
         timer = MockTimer(0)
