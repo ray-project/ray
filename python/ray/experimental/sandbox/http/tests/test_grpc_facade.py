@@ -489,6 +489,52 @@ def test_get_task_id_answers_empty_when_the_boot_outlasts_the_hold(monkeypatch) 
     assert answers == [(0.1, "starting")]
 
 
+def test_get_task_id_answers_before_the_callers_deadline(monkeypatch) -> None:
+    """A caller whose deadline is shorter than the hold gets the empty task
+    id it polls on rather than DEADLINE_EXCEEDED, whether the sandbox is
+    still booting or its host has not answered."""
+    port = next(_next_port)
+    deadline = 3.0
+
+    async def scenario() -> Tuple[List[Tuple], List[str]]:
+        resolver = FakeResolver()
+        runtime = FakeSandboxRuntime()
+        runtime.create_gate = threading.Event()
+        resolver.next_runtime = runtime
+        # An actor that never answers, as one still being scheduled.
+        never = types.SimpleNamespace(
+            remote=lambda **kwargs: asyncio.get_running_loop().create_future()
+        )
+        resolver.handles["sb-stalled0001"] = types.SimpleNamespace(describe=never)
+        async with _Facade(resolver, port):
+            channel, control, _ = _channel(port)
+            try:
+                sandbox_id = await _make_sandbox(control)
+                answers = _watch_describe(
+                    monkeypatch, resolver.handles[sandbox_id].host
+                )
+                await _wait_for_start(runtime)
+                replies = await asyncio.gather(
+                    *(
+                        control.SandboxGetTaskId(
+                            api_pb2.SandboxGetTaskIdRequest(sandbox_id=each),
+                            timeout=deadline,
+                        )
+                        for each in (sandbox_id, "sb-stalled0001")
+                    )
+                )
+                return answers, [reply.task_id for reply in replies]
+            finally:
+                runtime.create_gate.set()
+                await channel.close()
+
+    answers, task_ids = asyncio.run(scenario())
+    assert task_ids == ["", ""]
+    ((hold, status),) = answers
+    assert status == "starting"
+    assert hold == pytest.approx(deadline / 3, abs=0.2)
+
+
 def test_named_create_replaces_dead_actor() -> None:
     """A named create whose actor died kills it and boots a fresh sandbox."""
     port = next(_next_port)
