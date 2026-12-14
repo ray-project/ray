@@ -4,13 +4,14 @@ from unittest.mock import Mock
 import pytest
 
 import ray
+from ray._common.constants import HEAD_NODE_RESOURCE_NAME
+from ray.actor import _ActorClassMethodMetadata
 from ray.cluster_utils import Cluster
 from ray.data._internal.cluster_autoscaler.base_autoscaling_coordinator import (
     STANDARD_RESOURCE_TYPES,
     ResourceRequestStrategy,
 )
 from ray.data._internal.cluster_autoscaler.default_autoscaling_coordinator import (
-    HEAD_NODE_RESOURCE_LABEL,
     DefaultAutoscalingCoordinator,
     _AutoscalingCoordinatorActor,
     _format_node_resources_for_log,
@@ -28,7 +29,7 @@ CLUSTER_NODES_WITH_HEAD = [
             "CPU": 10,
             "GPU": 5,
             "object_store_memory": 1000,
-            HEAD_NODE_RESOURCE_LABEL: 1,
+            HEAD_NODE_RESOURCE_NAME: 1,
         },
         "Alive": True,
     },
@@ -57,7 +58,7 @@ CLUSTER_NODES_WITHOUT_HEAD = [
             "CPU": 0,
             "GPU": 0,
             "object_store_memory": 1000,
-            HEAD_NODE_RESOURCE_LABEL: 1,
+            HEAD_NODE_RESOURCE_NAME: 1,
         },
         "Alive": True,
     },
@@ -465,6 +466,21 @@ def test_coordinator_actor_runs_on_the_head_node(cluster):
     ray.util.remove_placement_group(pg)
     cluster.remove_node(worker)
     assert ray.get(coordinator.get_reserved_resources.remote("r"), timeout=60) == {}
+
+
+def test_get_or_create_reuses_the_actor_class(ray_start_regular_shared):
+    """Repeated calls must not add entries to Ray's actor method metadata cache."""
+    coordinator = get_or_create_autoscaling_coordinator()
+    # If the actor was created before the cache was last reset (for example, by
+    # an earlier test in this cluster), getting it adds one entry for the
+    # handle's methods. Measure after that.
+    get_or_create_autoscaling_coordinator()
+    cache_size = len(_ActorClassMethodMetadata._cache)
+    for _ in range(3):
+        assert (
+            get_or_create_autoscaling_coordinator()._actor_id == coordinator._actor_id
+        )
+    assert len(_ActorClassMethodMetadata._cache) == cache_size
 
 
 @pytest.fixture
