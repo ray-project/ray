@@ -1,7 +1,6 @@
 """Unit tests for compacting committed generated IDs into what a resumed job
 can skip: done read units and row masks of partly done row groups."""
 
-import posixpath
 from typing import Iterable, List, Sequence, Tuple
 
 import numpy as np
@@ -201,17 +200,19 @@ def test_compacted_path_matches_the_source_path(path):
 
 
 @pytest.mark.parametrize(
-    "path",
-    ["bucket/dir/a.parquet", "/a.parquet", "//a.parquet", "a.parquet"],
-    ids=["relative", "root", "root_separators", "no_directory"],
+    "path, prefix, name",
+    [
+        pytest.param("bucket/dir/a.parquet", "bucket/dir", "a.parquet", id="relative"),
+        pytest.param("/a.parquet", "/", "a.parquet", id="root"),
+        pytest.param("//a.parquet", "//", "a.parquet", id="root_separators"),
+        pytest.param("a.parquet", "", "a.parquet", id="no_directory"),
+        pytest.param("dir//a.parquet", "dir/", "a.parquet", id="repeated_separator"),
+    ],
 )
-def test_path_fields_keep_the_checkpoint_format(path):
-    """Paths that always round-tripped keep the ``posixpath`` split, so
-    checkpoints written earlier still decode to the same paths."""
-    ids = _build_generated_ids(path, 0, 1, ROW_GROUP_SIZE, 0, 1)
+def test_path_fields_keep_the_checkpoint_format(path, prefix, name):
+    row = _build_generated_ids(path, 0, 1, ROW_GROUP_SIZE, 0, 1)[0].as_py()
 
-    assert ids[0][PATH_PREFIX_FIELD].as_py() == posixpath.dirname(path)
-    assert ids[0][FILE_NAME_FIELD].as_py() == posixpath.basename(path)
+    assert (row[PATH_PREFIX_FIELD], row[FILE_NAME_FIELD]) == (prefix, name)
 
 
 def test_partial_mask_lookup_indexes_masks_by_unit_id():
