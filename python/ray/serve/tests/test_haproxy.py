@@ -1414,6 +1414,65 @@ def test_multiplexed_routing_retry(shutdown_ray):
             assert response.text == "model"
 
 
+def test_multiplexed_app_fails_fast_without_healthy_replicas(ray_shutdown):
+    """Requests fail fast while the only replica is unhealthy and not replaced yet.
+
+    The multiplexed app routes through Serve's ingress request router. The replica
+    fails its health checks and its replacement blocks in ``__init__``. Requests
+    get 503 right away instead of queueing on the fallback proxy, healthz fails,
+    and both recover once the replacement starts.
+    """
+    ray.init(num_cpus=4)
+    serve.start()
+    healthy = SignalActor.remote()
+    ray.get(healthy.send.remote())
+
+    @serve.deployment(health_check_period_s=1, health_check_timeout_s=1)
+    class Model:
+        def __init__(self):
+            ray.get(healthy.wait.remote())
+
+        async def check_health(self):
+            await healthy.wait.remote()
+
+        @serve.multiplexed
+        async def load(self, model_id: str):
+            return model_id
+
+        async def __call__(self, request: Request):
+            return await self.load(serve.get_multiplexed_model_id())
+
+    serve.run(Model.bind())
+
+    def get_responses(timeout_s):
+        with httpx.Client(timeout=timeout_s) as client:
+            response = client.get(
+                "http://localhost:8000/", headers={"serve_multiplexed_model_id": "m1"}
+            )
+            healthz = client.get("http://localhost:8000/-/healthz")
+        return response, healthz
+
+    def serving():
+        response, healthz = get_responses(timeout_s=20)
+        assert response.status_code == 200, response.text
+        assert response.text == "m1"
+        assert healthz.status_code == 200, healthz.text
+        return True
+
+    def failing_fast():
+        response, healthz = get_responses(timeout_s=2)
+        assert response.status_code == 503, response.text
+        assert response.headers["x-serve-reason"] == "ingress_unavailable"
+        assert healthz.status_code == 503, healthz.text
+        return True
+
+    wait_for_condition(serving, timeout=60)
+    ray.get(healthy.send.remote(clear=True))
+    wait_for_condition(failing_fast, timeout=60)
+    ray.get(healthy.send.remote())
+    wait_for_condition(serving, timeout=60)
+
+
 def test_pick_only_routing_calls_on_request_routed(shutdown_ray):
     """Pick-only selections must reach on_request_routed, or a stateful policy
     sends every request to the same replica."""

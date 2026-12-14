@@ -12,12 +12,13 @@ HAPROXY_HEALTHZ_RULES_TEMPLATE = """    # Health check endpoint
     # Override: force health checks to fail (used by drain/disable)
     http-request return status {{ health_info.status }} content-type text/plain string "{{ health_info.health_message }}" if healthcheck
 {%- elif backends %}
-    # 200 if any backend has at least one server UP
-{%-   for backend in backends %}
+    # 200 if any backend has at least one server UP. Backends flagged
+    # ingress_unhealthy don't count.
+{%-   for backend in backends if not backend.ingress_unhealthy %}
     acl backend_{{ backend.name or 'unknown' }}_server_up nbsrv({{ backend.name or 'unknown' }}) ge 1
 {%-   endfor %}
     # Any backend with a server UP passes the health check (OR logic)
-{%-   for backend in backends %}
+{%-   for backend in backends if not backend.ingress_unhealthy %}
     http-request return status {{ health_info.status }} content-type text/plain string "{{ health_info.health_message }}" if healthcheck backend_{{ backend.name or 'unknown' }}_server_up
 {%-   endfor %}
     http-request return status 503 content-type text/plain string "Service Unavailable" if healthcheck
@@ -40,12 +41,13 @@ HAPROXY_GRPC_HEALTHZ_RULES_TEMPLATE = """    # Health check endpoint (gRPC `Heal
     # Override: force health checks to fail (used by drain/disable)
     http-request return status 200 content-type application/grpc hdr grpc-status 14 hdr grpc-message "{{ health_info.health_message }}" if is_healthz
 {%- elif backends %}
-    # OK if any backend has at least one server UP
-{%-   for backend in backends %}
+    # OK if any backend has at least one server UP. Backends flagged
+    # ingress_unhealthy don't count.
+{%-   for backend in backends if not backend.ingress_unhealthy %}
     acl backend_{{ backend.name or 'unknown' }}_server_up nbsrv({{ backend.name or 'unknown' }}) ge 1
 {%-   endfor %}
     # Any backend with a server UP passes the health check (OR logic)
-{%-   for backend in backends %}
+{%-   for backend in backends if not backend.ingress_unhealthy %}
     http-request return status 200 content-type application/grpc hdr grpc-status 0 if is_healthz backend_{{ backend.name or 'unknown' }}_server_up
 {%-   endfor %}
     http-request return status 200 content-type application/grpc hdr grpc-status 14 hdr grpc-message "Service Unavailable" if is_healthz
@@ -257,11 +259,12 @@ frontend http_frontend
     http-request wait-for-body time {{ ingress_request_router_timeout_s }}s if has_ingress_request_router_app
     {%- endif %}
     http-request lua.route_via_ingress_request_router if has_ingress_request_router_app{% if has_router_applications %} !is_router_request{% endif %}
-    # Fall back to primary replicas when the ingress router fails.
+    # Fall back to primary replicas when the ingress router fails, unless it
+    # reports that the ingress can't take requests.
     {%- for backend in backends %}
     {%- if backend.ingress_router_fallback %}
-    http-request set-var(txn.ingress_request_router_recoverable) str(1) if { var(txn.ingress_request_router_app) -m str "{{ backend.name or 'unknown' }}" } { var(txn.ingress_request_router_failed) -m found }
-    http-request set-var(txn.ingress_request_router_fallback) str(1) if { var(txn.ingress_request_router_app) -m str "{{ backend.name or 'unknown' }}" } { var(txn.ingress_request_router_failed) -m found }
+    http-request set-var(txn.ingress_request_router_recoverable) str(1) if { var(txn.ingress_request_router_app) -m str "{{ backend.name or 'unknown' }}" } { var(txn.ingress_request_router_failed) -m found } !{ var(txn.ingress_request_router_failed) -m str "ingress_unavailable" }
+    http-request set-var(txn.ingress_request_router_fallback) str(1) if { var(txn.ingress_request_router_app) -m str "{{ backend.name or 'unknown' }}" } { var(txn.ingress_request_router_failed) -m found } !{ var(txn.ingress_request_router_failed) -m str "ingress_unavailable" }
     {%- endif %}
     {%- endfor %}
     # A pin-miss can also use the fallback Serve proxy.
@@ -270,6 +273,9 @@ frontend http_frontend
     http-request set-var(txn.ingress_request_router_recoverable) str(1) if { var(txn.ingress_request_router_app) -m str "{{ backend.name or 'unknown' }}" } { var(txn.ingress_request_router_failed) -m str "unknown_replica_id" }
     {%- endif %}
     {%- endfor %}
+    # The router didn't pick a replica, so give fallback requests back the
+    # client's multiplexed model ID removed above.
+    http-request set-header serve_multiplexed_model_id %[var(txn.multiplexed_model_id)] if { var(txn.ingress_request_router_recoverable) -m found } { var(txn.multiplexed_model_id) -m found }
     # Return 503 on unrecoverable router failures before the use_backend rules.
     http-request return status 503 content-type text/plain lf-string "Ingress request router failed: %[var(txn.ingress_request_router_failed)]" hdr X-Serve-Reason %[var(txn.ingress_request_router_failed)] if { var(txn.ingress_request_router_failed) -m found } !{ var(txn.ingress_request_router_recoverable) -m found }
     {%- endif %}

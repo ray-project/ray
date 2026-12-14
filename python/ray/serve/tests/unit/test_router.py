@@ -25,6 +25,7 @@ from ray.serve._private import autoscaling_metrics_codec
 from ray.serve._private.common import (
     DeploymentHandleSource,
     DeploymentID,
+    DeploymentTargetInfo,
     ReplicaID,
     ReplicaQueueLengthInfo,
     RequestMetadata,
@@ -35,6 +36,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_COLLECT_AUTOSCALING_METRICS_ON_HANDLE,
     RAY_SERVE_METRICS_EXPORT_INTERVAL_MS,
 )
+from ray.serve._private.exceptions import DeploymentUnhealthyError
 from ray.serve._private.replica import Replica as ServeReplica
 from ray.serve._private.replica_result import ReplicaResult, gRPCReplicaResult
 from ray.serve._private.request_router import (
@@ -1528,6 +1530,24 @@ class TestChooseReplica:
 
         with pytest.raises(DeploymentUnavailableError):
             async with router.choose_replica(request_metadata):
+                pass
+
+    async def test_choose_replica_raises_while_unhealthy(
+        self, setup_router: Tuple[AsyncioRouter, FakeRequestRouter]
+    ):
+        """With _wait_while_unhealthy=False, choose_replica fails right away when
+        the deployment is unhealthy and has no running replicas."""
+        router, _ = setup_router
+        router.update_deployment_targets(
+            DeploymentTargetInfo(
+                is_available=True, running_replicas=[], is_unhealthy=True
+            )
+        )
+
+        with pytest.raises(DeploymentUnhealthyError):
+            async with router.choose_replica(
+                dummy_request_metadata(), _wait_while_unhealthy=False
+            ):
                 pass
 
     async def test_choose_replica_raises_backpressure(

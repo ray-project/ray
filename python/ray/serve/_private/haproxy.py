@@ -87,6 +87,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_INGRESS_REQUEST_ROUTER_METRICS_ENABLED,
     SERVE_CONTROLLER_NAME,
     SERVE_INGRESS_ROUTER_HEADER_PREFIX,
+    SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER,
     SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
     SERVE_LOGGER_NAME,
     SERVE_MULTIPLEXED_MODEL_ID,
@@ -181,7 +182,9 @@ def _routers_and_targets_by_backend(
         entries = [
             (s.replica_id, s.name) for s in backend.servers if s.replica_id is not None
         ]
-        if not entries:
+        # Without replicas, only an unhealthy ingress asks its router, which
+        # rejects the request.
+        if not entries and not backend.ingress_unhealthy:
             continue
         candidates = backend.ingress_request_router_servers
         colocated = [s for s in candidates if s.host == local_host]
@@ -641,6 +644,11 @@ class BackendConfig:
     # When set, the application serves as an application level router.
     is_router_application: bool = False
 
+    # The app has an ingress request router and its ingress is unhealthy with no
+    # running replicas. HAProxy asks the router, which rejects requests, and health
+    # checks ignore this backend.
+    ingress_unhealthy: bool = False
+
     # The app name for this backend.
     app_name: str = field(default_factory=str)
 
@@ -740,7 +748,7 @@ class BackendConfig:
         return result
 
     def __str__(self) -> str:
-        return f"BackendConfig(app_name='{self.app_name}', name='{self.name}', path_prefix='{self.path_prefix}', servers={self.servers}, ingress_request_router_servers={self.ingress_request_router_servers}, fallback_server={self.fallback_server}, is_router_application={self.is_router_application}, protocol={self.protocol.value})"
+        return f"BackendConfig(app_name='{self.app_name}', name='{self.name}', path_prefix='{self.path_prefix}', servers={self.servers}, ingress_request_router_servers={self.ingress_request_router_servers}, fallback_server={self.fallback_server}, is_router_application={self.is_router_application}, ingress_unhealthy={self.ingress_unhealthy}, protocol={self.protocol.value})"
 
     def __repr__(self) -> str:
         return str(self)
@@ -1394,6 +1402,7 @@ class HAProxyApi(ProxyApi):
             FORWARD_BODY=str(RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY).lower(),
             SESSION_HEADER=SERVE_SESSION_ID.lower(),
             REQUEST_PATH_HEADER=SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
+            INGRESS_UNAVAILABLE_HEADER=SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER,
             ROUTERS=_format_routers_lua(routers),
             ROUTER_SOCKET=_lua_str(self.cfg.ingress_router_socket_path),
             REPLICA_TARGETS=_format_replica_targets_lua(targets),
@@ -1476,7 +1485,10 @@ class HAProxyApi(ProxyApi):
                 )
                 for backend in http_backends
                 if backend.ingress_request_router_servers
-                and any(s.replica_id is not None for s in backend.servers)
+                and (
+                    backend.ingress_unhealthy
+                    or any(s.replica_id is not None for s in backend.servers)
+                )
             }
             router_application_lua_path = self._write_router_application_lua(
                 http_backends
@@ -2379,6 +2391,7 @@ class HAProxyManager(ProxyActorInterface):
             fallback_server=fallback_server,
             protocol=target_group.protocol,
             is_router_application=target_group.is_router_application,
+            ingress_unhealthy=target_group.ingress_unhealthy,
         )
 
     async def _reload_haproxy(self) -> None:

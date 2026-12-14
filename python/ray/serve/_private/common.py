@@ -791,6 +791,8 @@ class RunningReplicaInfo:
 class DeploymentTargetInfo:
     is_available: bool
     running_replicas: List[RunningReplicaInfo]
+    # The deployment is UNHEALTHY or DEPLOY_FAILED.
+    is_unhealthy: bool = False
 
 
 class ServeComponentType(str, Enum):

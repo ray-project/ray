@@ -58,6 +58,7 @@ from ray.serve._private.constants import (
 )
 from ray.serve._private.constants_utils import warn_if_deprecated_env_var_set
 from ray.serve._private.event_loop_monitoring import EventLoopMonitor
+from ray.serve._private.exceptions import DeploymentUnhealthyError
 from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
 from ray.serve._private.metrics_utils import (
     QUEUED_REQUESTS_KEY,
@@ -650,6 +651,7 @@ class AsyncioRouter:
         # By default, deployment is available unless we receive news
         # otherwise through a long poll broadcast from the controller.
         self._deployment_available = True
+        self._deployment_unhealthy = False
 
         # The request router will be lazy loaded to decouple form the initialization.
         self._request_router: Optional[RequestRouter] = request_router
@@ -826,6 +828,7 @@ class AsyncioRouter:
 
     def update_deployment_targets(self, deployment_target_info: DeploymentTargetInfo):
         self._deployment_available = deployment_target_info.is_available
+        self._deployment_unhealthy = deployment_target_info.is_unhealthy
 
         running_replicas = deployment_target_info.running_replicas
         if self.request_router:
@@ -1270,6 +1273,8 @@ class AsyncioRouter:
         Behavior:
           1. Refuses immediately if the deployment is unavailable.
           2. Waits for the router to finish initial setup before routing.
+             With ``_wait_while_unhealthy=False``, then refuses if the
+             deployment is unhealthy and has no running replicas.
           3. Refuses with backpressure if the queue limit is already
              reached, unless ``_reserve=False``; otherwise the request counts
              against router-level request and queue metrics for the duration
@@ -1293,8 +1298,18 @@ class AsyncioRouter:
         # reserve_slot RPC and the rejection-retry loop; the configured
         # RequestRouter still drives ordering.
         reserve = request_kwargs.pop("_reserve", True)
+        # Internal opt-out for callers that can reject the request (e.g. ingress
+        # router): fail while the deployment is unhealthy with no running
+        # replicas, instead of waiting for a replacement replica to start.
+        wait_while_unhealthy = request_kwargs.pop("_wait_while_unhealthy", True)
 
         await self._request_router_initialized.wait()
+        if (
+            not wait_while_unhealthy
+            and self._deployment_unhealthy
+            and not self._active_request_router.curr_replicas
+        ):
+            raise DeploymentUnhealthyError(self.deployment_id)
 
         # Pick-only callers send the request to the replica directly, and the
         # replica enforces max_queued_requests on that path. Concurrent picks

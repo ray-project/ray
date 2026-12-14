@@ -3580,6 +3580,7 @@ class DeploymentState:
         # consume_ingress_membership_removed.
         self._ingress_membership_removed: bool = False
         self._last_broadcasted_availability: Optional[bool] = None
+        self._last_broadcasted_unhealthy: Optional[bool] = None
         self._last_broadcasted_deployment_config: Optional[DeploymentConfig] = None
 
         self._docs_path: Optional[str] = None
@@ -3816,6 +3817,7 @@ class DeploymentState:
         """
         self._last_broadcasted_running_replica_infos = []
         self._last_broadcasted_availability = None
+        self._last_broadcasted_unhealthy = None
         self._last_broadcasted_deployment_config = None
 
     @property
@@ -3985,16 +3987,26 @@ class DeploymentState:
             running_set_changed or self._request_routing_info_updated
         )
         availability_changed = is_available != self._last_broadcasted_availability
+        is_unhealthy = self._curr_status_info.status in (
+            DeploymentStatus.UNHEALTHY,
+            DeploymentStatus.DEPLOY_FAILED,
+        )
+        unhealthy_changed = is_unhealthy != self._last_broadcasted_unhealthy
 
         # Clear the dirty flag now that we've done the comparison.
         self._broadcasted_replicas_set_changed = False
 
-        if not running_broadcasted_replicas_set_changed and not availability_changed:
+        if (
+            not running_broadcasted_replicas_set_changed
+            and not availability_changed
+            and not unhealthy_changed
+        ):
             return running_set_changed
 
         deployment_metadata = DeploymentTargetInfo(
             is_available=is_available,
             running_replicas=running_replica_infos,
+            is_unhealthy=is_unhealthy,
         )
         # `LongPollHost.notify_changed`'s `KeyType` doesn't include
         # `Tuple[LongPollNamespace, DeploymentID]` keys.
@@ -4017,6 +4029,7 @@ class DeploymentState:
         )
         self._last_broadcasted_running_replica_infos = running_replica_infos
         self._last_broadcasted_availability = is_available
+        self._last_broadcasted_unhealthy = is_unhealthy
         self._request_routing_info_updated = False
         return running_set_changed
 

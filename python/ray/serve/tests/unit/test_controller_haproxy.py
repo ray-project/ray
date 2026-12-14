@@ -2,6 +2,7 @@ import pytest
 
 from ray.serve._private.common import (
     DeploymentID,
+    DeploymentStatus,
     ReplicaID,
     RequestProtocol,
     RunningReplicaInfo,
@@ -223,6 +224,71 @@ def test_get_target_groups_app_with_no_running_replicas(
             targets=[],
         ),
     ]
+
+
+@pytest.mark.parametrize(
+    "has_router, status, expected_unhealthy",
+    [
+        (True, DeploymentStatus.UNHEALTHY, True),
+        (True, DeploymentStatus.DEPLOY_FAILED, True),
+        # Scaled to zero, or replicas starting: requests still use the fallback.
+        (True, DeploymentStatus.HEALTHY, False),
+        (True, DeploymentStatus.UPDATING, False),
+        (False, DeploymentStatus.UNHEALTHY, False),
+    ],
+)
+def test_get_target_groups_for_unhealthy_ingress_without_replicas(
+    haproxy_controller: FakeHAProxyController,
+    has_router: bool,
+    status: DeploymentStatus,
+    expected_unhealthy: bool,
+):
+    """With no running ingress replicas, an app with an ingress request router
+    keeps the router in the path only while its ingress is unhealthy."""
+    ingress_id = DeploymentID(name="app1_ingress", app_name="app1")
+    router_id = DeploymentID(name="app1_router", app_name="app1")
+    router_replica_id = ReplicaID(unique_id="router_replica", deployment_id=router_id)
+    haproxy_controller.application_state_manager = FakeApplicationStateManager(
+        app_statuses={"app1": {}},
+        route_prefixes={"app1": "/app1"},
+        ingress_deployments={"app1": ingress_id.name},
+        ingress_request_router_deployments=(
+            {"app1": router_id.name} if has_router else {}
+        ),
+    )
+    haproxy_controller.deployment_state_manager = FakeDeploymentStateManager(
+        running_replica_infos={
+            ingress_id: [],
+            router_id: [
+                RunningReplicaInfo(
+                    replica_id=router_replica_id,
+                    node_id="node1",
+                    node_ip="10.0.0.1",
+                    availability_zone="az1",
+                    actor_name="router_replica",
+                    max_ongoing_requests=100,
+                )
+            ],
+        },
+        deployment_statuses={ingress_id: status},
+    )
+    router_port = haproxy_controller.allocate_replica_port(
+        "node1", router_replica_id.unique_id, RequestProtocol.HTTP
+    )
+
+    http_group, grpc_group = haproxy_controller.get_target_groups(
+        from_proxy_manager=True
+    )
+
+    assert http_group.targets == []
+    assert http_group.ingress_request_router_targets == (
+        [Target(ip="10.0.0.1", port=router_port, instance_id="", name="router_replica")]
+        if expected_unhealthy
+        else []
+    )
+    assert http_group.ingress_router_fallback is expected_unhealthy
+    assert http_group.ingress_unhealthy is expected_unhealthy
+    assert grpc_group.ingress_unhealthy is expected_unhealthy
 
 
 def test_broadcast_fallback_targets(

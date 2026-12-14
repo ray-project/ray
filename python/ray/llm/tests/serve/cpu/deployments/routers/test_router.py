@@ -30,6 +30,10 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
 )
 from ray.llm.tests.serve.mocks.mock_vllm_engine import MockVLLMEngine
 from ray.serve._private.common import DeploymentID
+from ray.serve._private.constants import (
+    SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER,
+)
+from ray.serve._private.exceptions import DeploymentUnhealthyError
 from ray.serve.exceptions import DeploymentUnavailableError
 
 
@@ -211,8 +215,11 @@ class TestDirectStreamingLLMRouter:
         assert "empty prompt" in exc_info.value.detail
 
     @pytest.mark.asyncio
-    async def test_route_returns_503_on_deployment_unavailable(self):
-        err = DeploymentUnavailableError(DeploymentID(name="LLMServer:test"))
+    @pytest.mark.parametrize(
+        "error_cls", [DeploymentUnavailableError, DeploymentUnhealthyError]
+    )
+    async def test_route_returns_503_on_deployment_unavailable(self, error_cls):
+        err = error_cls(DeploymentID(name="LLMServer:test"))
         router = _new_direct_router()
         router._pick_replica = AsyncMock(side_effect=err)
 
@@ -220,6 +227,9 @@ class TestDirectStreamingLLMRouter:
             await router.route(_FakeRequest(b"{}"))
         assert exc_info.value.status_code == 503
         assert "LLMServer:test" in exc_info.value.detail
+        assert exc_info.value.headers == {
+            SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER: "1"
+        }
 
     @pytest.mark.asyncio
     async def test_pick_replica_returns_backend_endpoint_from_handle(self):
@@ -258,7 +268,7 @@ class TestDirectStreamingLLMRouter:
     @pytest.mark.asyncio
     async def test_pick_replica_forwards_payload_positionally(self):
         """A routing payload reaches ``choose_replica`` as the first positional
-        arg, alongside the ``_reserve=False`` fast-path flag."""
+        arg, alongside the pick-only flags."""
         replica = _DirectRouterReplica("r1", full_id="d#r1")
 
         captured = {}
@@ -277,7 +287,7 @@ class TestDirectStreamingLLMRouter:
         await router._pick_replica(handle=handle, routing_payload=payload)
 
         assert captured["args"] == (payload,)
-        assert captured["kwargs"] == {"_reserve": False}
+        assert captured["kwargs"] == {"_reserve": False, "_wait_while_unhealthy": False}
 
     @pytest.mark.asyncio
     async def test_pick_replica_omits_positional_arg_when_no_payload(self):
@@ -300,7 +310,7 @@ class TestDirectStreamingLLMRouter:
         await router._pick_replica(handle=handle, routing_payload=None)
 
         assert captured["args"] == ()
-        assert captured["kwargs"] == {"_reserve": False}
+        assert captured["kwargs"] == {"_reserve": False, "_wait_while_unhealthy": False}
 
     @pytest.mark.asyncio
     async def test_pick_replica_raises_when_endpoint_missing(self):

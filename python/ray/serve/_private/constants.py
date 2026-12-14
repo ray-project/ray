@@ -459,6 +459,13 @@ SERVE_INGRESS_ROUTER_HEADER_PREFIX = "x-serve-router-"
 # the client instead of interpreting as an application/replica decision.
 SERVE_ROUTER_APPLICATION_DIRECT_RESPONSE_HEADER = "x-serve-router-direct-response"
 
+# Set by an ingress request router on a non-200 /internal/route response when the
+# ingress deployment can't take requests. HAProxy then returns 503 instead of
+# falling back to the Serve proxy, where requests would wait for a replica.
+SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER = (
+    SERVE_INGRESS_ROUTER_HEADER_PREFIX + "ingress-unavailable"
+)
+
 # Original client method forwarded to a router application's internal decision
 # request. The decision transport itself always uses POST so it can carry a body.
 SERVE_ROUTER_APPLICATION_ORIGINAL_METHOD_HEADER = (

@@ -27,6 +27,7 @@ from ray.serve._private.application_state import ApplicationStateManager, Status
 from ray.serve._private.autoscaling_state import AutoscalingStateManager
 from ray.serve._private.common import (
     DeploymentID,
+    DeploymentStatus,
     HandleMetricReport,
     NodeId,
     ReplicaID,
@@ -1849,6 +1850,30 @@ class ServeController:
         is_router_application = self.application_state_manager.is_router_application(
             app_name
         )
+        ingress_request_router_deployment_name = (
+            self.application_state_manager.get_ingress_request_router_deployment_name(
+                app_name
+            )
+        )
+        ingress_unhealthy = False
+        ingress_request_router_targets = []
+        if ingress_request_router_deployment_name is not None and any(
+            status_info.status
+            in (DeploymentStatus.UNHEALTHY, DeploymentStatus.DEPLOY_FAILED)
+            for status_info in self.deployment_state_manager.get_deployment_statuses(
+                [DeploymentID(name=ingress_deployment_name, app_name=app_name)]
+            )
+        ):
+            # While the ingress is unhealthy, route through its ingress request
+            # router, which rejects requests instead of the fallback proxy
+            # queueing them.
+            ingress_unhealthy = True
+            ingress_request_router_targets = self._get_targets_for_protocol(
+                self._get_running_replica_details_for_deployment(
+                    app_name, ingress_request_router_deployment_name
+                ),
+                RequestProtocol.HTTP,
+            )
 
         if self._ha_proxy_enabled:
             http_targets = []
@@ -1869,9 +1894,11 @@ class ServeController:
                     route_prefix=route_prefix,
                     targets=http_targets,
                     app_name=app_name,
-                    ingress_request_router_targets=[],
+                    ingress_request_router_targets=ingress_request_router_targets,
+                    ingress_router_fallback=ingress_unhealthy,
                     ingress_deployment_name=ingress_deployment_name,
                     is_router_application=is_router_application,
+                    ingress_unhealthy=ingress_unhealthy,
                 )
             )
         if include_grpc:
@@ -1883,6 +1910,7 @@ class ServeController:
                     app_name=app_name,
                     ingress_request_router_targets=[],
                     ingress_deployment_name=ingress_deployment_name,
+                    ingress_unhealthy=ingress_unhealthy,
                 )
             )
 

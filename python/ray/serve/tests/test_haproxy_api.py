@@ -43,6 +43,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_HAPROXY_MAXCONN,
     RAY_SERVE_INGRESS_REQUEST_ROUTER_OPT_HEADERS_FIELD,
     SERVE_INGRESS_ROUTER_HEADER_PREFIX,
+    SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER,
     SERVE_INGRESS_ROUTER_REQUEST_PATH_HEADER,
     SERVE_MULTIPLEXED_MODEL_ID,
     SERVE_SESSION_ID,
@@ -380,7 +381,8 @@ frontend http_frontend
     # the healthz metric with should_record_access_log=False.
     http-request set-log-level debug if healthcheck
     http-request set-var-fmt(txn.serve_route) "/-/healthz" if healthcheck
-    # 200 if any backend has at least one server UP
+    # 200 if any backend has at least one server UP. Backends flagged
+    # ingress_unhealthy don't count.
     acl backend_api_backend_server_up nbsrv(api_backend) ge 1
     acl backend_web_backend_server_up nbsrv(web_backend) ge 1
     # Any backend with a server UP passes the health check (OR logic)
@@ -1317,6 +1319,7 @@ async def _start_router_haproxy(
     stats_port,
     backend_configs,
     haproxy_api_cleanup,
+    wait_for_healthz=True,
     **config_overrides,
 ):
     """Build, start, and await readiness of an HAProxyApi for the ingress
@@ -1348,14 +1351,15 @@ async def _start_router_haproxy(
     haproxy_api_cleanup(api)
     await api.start()
     wait_for_condition(lambda: check_haproxy_ready(stats_port), timeout=10)
-    # Wait for primary-backend health checks to mark the replicas UP.
-    await async_wait_for_condition(
-        lambda: requests.get(
-            f"http://127.0.0.1:{haproxy_port}/-/healthz", timeout=2
-        ).status_code
-        == 200,
-        timeout=10,
-    )
+    if wait_for_healthz:
+        # Wait for primary-backend health checks to mark the replicas UP.
+        await async_wait_for_condition(
+            lambda: requests.get(
+                f"http://127.0.0.1:{haproxy_port}/-/healthz", timeout=2
+            ).status_code
+            == 200,
+            timeout=10,
+        )
     return api
 
 
@@ -3913,6 +3917,93 @@ async def test_ingress_router_fallback_uses_primary_backend(
                 assert await response.aread() == b"started\ndone\n"
     finally:
         release.set()
+        _shutdown_fake_servers(servers, threads)
+
+
+@pytest.mark.asyncio
+async def test_unhealthy_ingress_routes_via_router(haproxy_api_cleanup, tmp_path):
+    """With the ingress unhealthy and no replicas, HAProxy asks the router. A plain
+    503 falls back to the Serve proxy with the client's multiplexed model ID, and
+    an ingress-unavailable 503 is returned to the client."""
+    unhealthy = threading.Event()
+    num_routed = 0
+    router_app = FastAPI()
+
+    @router_app.get("/-/healthz")
+    async def router_health():
+        return {}
+
+    @router_app.post("/internal/route")
+    async def route():
+        nonlocal num_routed
+        num_routed += 1
+        if unhealthy.is_set():
+            return Response(
+                status_code=503,
+                headers={SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER: "1"},
+            )
+        return Response(status_code=503)
+
+    fallback_app = FastAPI()
+
+    @fallback_app.get("/-/healthz")
+    async def fallback_health():
+        return {}
+
+    @fallback_app.post("/predict")
+    async def fallback_predict(request: Request):
+        return Response(request.headers.get("serve_multiplexed_model_id", ""))
+
+    servers, threads = [], []
+    router_port, fallback_port = find_free_port(), find_free_port()
+    for app, port in ((router_app, router_port), (fallback_app, fallback_port)):
+        server, thread = _serve_fastapi_app(app, port, _healthz_ready(port))
+        servers.append(server)
+        threads.append(thread)
+    backend = BackendConfig(
+        name="llm",
+        path_prefix="/",
+        ingress_request_router_servers=[
+            ServerConfig(name="router", host="127.0.0.1", port=router_port)
+        ],
+        fallback_server=ServerConfig(
+            name="fallback", host="127.0.0.1", port=fallback_port
+        ),
+        ingress_router_fallback=True,
+        ingress_unhealthy=True,
+    )
+    http_port, stats_port = find_free_port(), find_free_port()
+    try:
+        await _start_router_haproxy(
+            str(tmp_path),
+            http_port,
+            stats_port,
+            {"llm": backend},
+            haproxy_api_cleanup,
+            wait_for_healthz=False,
+        )
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{http_port}",
+            headers={"serve_multiplexed_model_id": "m1"},
+            timeout=10,
+        ) as client:
+
+            async def falls_back() -> bool:
+                response = await client.post("/predict", json={})
+                return response.status_code == 200 and response.text == "m1"
+
+            # Waits for the fallback health check to mark it UP.
+            await async_wait_for_condition(falls_back, timeout=10)
+            assert num_routed >= 1
+            assert (await client.get("/-/healthz")).status_code == 503
+
+            unhealthy.set()
+            routed_before = num_routed
+            response = await client.post("/predict", json={})
+            assert response.status_code == 503
+            assert response.headers["x-serve-reason"] == "ingress_unavailable"
+            assert num_routed == routed_before + 1
+    finally:
         _shutdown_fake_servers(servers, threads)
 
 

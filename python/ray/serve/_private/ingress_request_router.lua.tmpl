@@ -2,6 +2,7 @@
 
 local FORWARD_BODY = ${FORWARD_BODY}
 local MODEL_ID_HEADER = "serve_multiplexed_model_id"
+local INGRESS_UNAVAILABLE_HEADER = "${INGRESS_UNAVAILABLE_HEADER}"
 local ROUTERS = ${ROUTERS}
 local REPLICA_TARGETS = ${REPLICA_TARGETS}
 local ROUTER_SOCKET = ${ROUTER_SOCKET}
@@ -108,10 +109,14 @@ local function route(txn, app, pool, replica_map)
         return
     end
 
-    local status, _, response_body = parse_response(response)
+    local status, head, response_body = parse_response(response)
     txn:set_var("txn.ingress_request_router_status", status and tostring(status) or "")
     if status ~= 200 then
-        txn:set_var("txn.ingress_request_router_failed", "router_non_200")
+        if head and response_header(head, INGRESS_UNAVAILABLE_HEADER) == "1" then
+            txn:set_var("txn.ingress_request_router_failed", "ingress_unavailable")
+        else
+            txn:set_var("txn.ingress_request_router_failed", "router_non_200")
+        end
         return
     end
 

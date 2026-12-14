@@ -1,11 +1,15 @@
 from typing import Any, Dict
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from ray import serve
-from ray.serve._private.constants import SERVE_MULTIPLEXED_MODEL_ID
+from ray.serve._private.constants import (
+    SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER,
+    SERVE_MULTIPLEXED_MODEL_ID,
+)
 from ray.serve._private.http_util import session_id_from_headers
+from ray.serve.exceptions import DeploymentUnavailableError
 from ray.serve.handle import DeploymentHandle
 
 
@@ -17,7 +21,7 @@ class MultiplexedIngressRequestRouter:
         self._ingress = ingress
         self._ingress._init()
 
-    async def __call__(self, request: Request) -> JSONResponse:
+    async def __call__(self, request: Request) -> Response:
         model_id = request.headers.get(SERVE_MULTIPLEXED_MODEL_ID)
         if model_id is None:
             model_id = request.headers.get(SERVE_MULTIPLEXED_MODEL_ID.replace("_", "-"))
@@ -30,10 +34,19 @@ class MultiplexedIngressRequestRouter:
         if session_id is not None:
             handle = handle.options(session_id=session_id)
 
-        async with handle.choose_replica(_reserve=False) as selection:
-            response: Dict[str, Any] = {
-                "replica_id": selection._replica.replica_id.to_full_id_str()
-            }
-            if model_id is not None:
-                response["request_headers"] = {SERVE_MULTIPLEXED_MODEL_ID: model_id}
-            return JSONResponse(response)
+        try:
+            async with handle.choose_replica(
+                _reserve=False, _wait_while_unhealthy=False
+            ) as selection:
+                response: Dict[str, Any] = {
+                    "replica_id": selection._replica.replica_id.to_full_id_str()
+                }
+                if model_id is not None:
+                    response["request_headers"] = {SERVE_MULTIPLEXED_MODEL_ID: model_id}
+                return JSONResponse(response)
+        except DeploymentUnavailableError as e:
+            return PlainTextResponse(
+                e.message,
+                status_code=503,
+                headers={SERVE_INGRESS_ROUTER_INGRESS_UNAVAILABLE_HEADER: "1"},
+            )
