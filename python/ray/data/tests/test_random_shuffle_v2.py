@@ -110,6 +110,28 @@ def test_random_shuffle_reduce_permutes_and_is_seeded_per_partition():
     assert mixed.equals(expected)
 
 
+@pytest.mark.parametrize(
+    "ray_start_cluster", [{"num_nodes": 2, "num_cpus": 2}], indirect=True
+)
+def test_random_shuffle_v2_reads_local_and_remote_files(
+    ray_start_cluster, disk_shuffle_v2
+):
+    # Mappers run on both nodes, so each reducer reads its own node's files
+    # from disk and the other node's through the file server.
+    disk_shuffle_v2.shuffle_input_batch_bytes = 0
+
+    def tag_mapper_node(batch):
+        node_id = ray.get_runtime_context().get_node_id()
+        batch["node"] = [node_id] * len(batch["id"])
+        return batch
+
+    ds = ray.data.range(2000, override_num_blocks=16).map_batches(tag_mapper_node)
+    rows = ds.random_shuffle().take_all()
+
+    assert sorted(row["id"] for row in rows) == list(range(2000))
+    assert len({row["node"] for row in rows}) == 2
+
+
 def test_random_shuffle_planner_routes_to_disk_shuffle_v2(
     ray_start_regular_shared_2_cpus, disk_shuffle_v2
 ):
@@ -190,32 +212,6 @@ def test_random_shuffle_v2_promotes_compatible_block_schemas(
         ray.data.from_arrow([null_block, int_block]).random_shuffle(seed=0).take_all()
     )
     assert Counter(r["v"] for r in rows) == {1: 1, 2: 1, None: 2}
-
-
-def test_random_shuffle_v2_reads_local_and_remote_files(
-    ray_start_cluster, disk_shuffle_v2
-):
-    # Mappers write on both nodes and every partition mixes rows from every
-    # mapper, so each reducer reads its own node's files from disk and the
-    # other node's through the file server.
-    cluster = ray_start_cluster
-    for _ in range(2):
-        cluster.add_node(num_cpus=2)
-    # Leave the shared cluster the tests above run on.
-    ray.shutdown()
-    ray.init(cluster.address)
-    disk_shuffle_v2.shuffle_input_batch_bytes = 0
-
-    def tag_mapper_node(batch):
-        node_id = ray.get_runtime_context().get_node_id()
-        batch["node"] = [node_id] * len(batch["id"])
-        return batch
-
-    ds = ray.data.range(2000, override_num_blocks=16).map_batches(tag_mapper_node)
-    rows = ds.random_shuffle().take_all()
-
-    assert sorted(row["id"] for row in rows) == list(range(2000))
-    assert len({row["node"] for row in rows}) == 2
 
 
 if __name__ == "__main__":

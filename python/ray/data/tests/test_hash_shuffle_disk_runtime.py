@@ -33,7 +33,6 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     ShuffleFileServerAnomalyError,
     _append_record,
     _compute_prefetch_layout,
-    _copy_local_members,
     _counts_to_array,
     _decode_records,
     _encode_shard,
@@ -402,88 +401,44 @@ def test_fetch_from_file_server(tmp_path):
         os.close(fd)
 
 
-def test_copy_local_members(tmp_path):
-    # A same-node read lands the members' ranges back to back, in member
-    # order, exactly as the file server streams them.
-    (tmp_path / "a.shf").write_bytes(b"AAAAaaaaXXXX")
-    (tmp_path / "b.shf").write_bytes(b"skipBBBB")
-    fd, sink = _open_sink(tmp_path)
-    try:
-        _copy_local_members(
-            sink,
-            [
-                _FileRanges(path=str(tmp_path / "a.shf"), ranges=[(0, 4), (4, 4)]),
-                _FileRanges(path=str(tmp_path / "b.shf"), ranges=[(4, 4)]),
-            ],
-        )
-        assert os.pread(fd, 12, 0) == b"AAAAaaaaBBBB"
-    finally:
-        os.close(fd)
-
-
-def test_copy_local_members_short_read_fails(tmp_path):
-    # Same contract as the file server: never write a short region.
-    (tmp_path / "s.shf").write_bytes(b"only8byt")
-    fd, sink = _open_sink(tmp_path)
-    try:
-        with pytest.raises(ValueError, match="short read"):
-            _copy_local_members(
-                sink, [_FileRanges(path=str(tmp_path / "s.shf"), ranges=[(0, 64)])]
-            )
-    finally:
-        os.close(fd)
-
-
 @pytest.mark.parametrize(
-    "mapper_node_id, expect_file_server",
-    [("node-1", False), ("node-2", True)],
-    ids=["same_node_reads_disk", "other_node_uses_file_server"],
+    "mapper_node_id, local_files, expected",
+    [
+        pytest.param("node-1", ["a.shf", "b.shf"], b"LA01LA02LB02", id="same_node"),
+        pytest.param("node-2", ["a.shf", "b.shf"], b"SA01SA02SB02", id="other_node"),
+        # b.shf is missing once a.shf is copied, so the file server has to
+        # refill a partly written sink from its start.
+        pytest.param("node-1", ["a.shf"], b"SA01SA02SB02", id="same_node_file_missing"),
+    ],
 )
-def test_fetch_members_routes_by_node(tmp_path, mapper_node_id, expect_file_server):
-    payload = b"SHARD_" * 4
-    (tmp_path / "s.shf").write_bytes(payload)
-    members = [_FileRanges(path=str(tmp_path / "s.shf"), ranges=[(0, len(payload))])]
+def test_fetch_members(tmp_path, mapper_node_id, local_files, expected):
+    # The reducer runs on node-1. The mappers' paths and the file server hold
+    # different bytes, so the sink shows which of the two was read.
+    local_dir, served_dir = tmp_path / "local", tmp_path / "served"
+    local_dir.mkdir()
+    served_dir.mkdir()
+    for name in local_files:
+        (local_dir / name).write_bytes(
+            {"a.shf": b"LA01LA02", "b.shf": b"LB01LB02"}[name]
+        )
+    (served_dir / "a.shf").write_bytes(b"SA01SA02")
+    (served_dir / "b.shf").write_bytes(b"SB01SB02")
+    members = [
+        _FileRanges(path=str(local_dir / "a.shf"), ranges=[(0, 4), (4, 4)]),
+        _FileRanges(path=str(local_dir / "b.shf"), ranges=[(4, 4)]),
+    ]
     fd, sink = _open_sink(tmp_path)
+    key = _file_server_name("shuffle-0", mapper_node_id)
     try:
-        with patch.object(
-            _runtime, "_fetch_from_file_server"
-        ) as fetch_from_file_server:
+        with _running_flight_server(served_dir) as endpoint:
+            with _ENDPOINT_CACHE_LOCK:
+                _ENDPOINT_CACHE[key] = endpoint
             _fetch_members(
                 sink, "shuffle-0", mapper_node_id, members, local_node_id="node-1"
             )
-        if expect_file_server:
-            fetch_from_file_server.assert_called_once_with(
-                sink, "shuffle-0", mapper_node_id, members
-            )
-        else:
-            fetch_from_file_server.assert_not_called()
-            assert os.pread(fd, len(payload), 0) == payload
+        assert os.pread(fd, len(expected), 0) == expected
     finally:
-        os.close(fd)
-
-
-def test_fetch_members_falls_back_when_local_file_is_missing(tmp_path):
-    # The first member is readable and the second is not, so the sink is
-    # partly written. It must be rewound before the file server refills it.
-    (tmp_path / "a.shf").write_bytes(b"AAAA")
-    members = [
-        _FileRanges(path=str(tmp_path / "a.shf"), ranges=[(0, 4)]),
-        _FileRanges(path=str(tmp_path / "missing.shf"), ranges=[(0, 4)]),
-    ]
-    fd, sink = _open_sink(tmp_path)
-    sink_positions = []
-    try:
-        with patch.object(
-            _runtime,
-            "_fetch_from_file_server",
-            side_effect=lambda sink, *args: sink_positions.append(sink._pos),
-        ) as fetch_from_file_server:
-            _fetch_members(sink, "shuffle-0", "node-1", members, local_node_id="node-1")
-        fetch_from_file_server.assert_called_once_with(
-            sink, "shuffle-0", "node-1", members
-        )
-        assert sink_positions == [0]
-    finally:
+        _clear_endpoint_cache("shuffle-0", mapper_node_id)
         os.close(fd)
 
 
