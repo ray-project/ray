@@ -2,6 +2,8 @@
 
 set -ex
 
+# TEMPORARY: touched to select the Windows CI steps in a check build. Do not merge.
+
 # Delete the existing bazel and replace it with bazelisk.
 powershell ci/ray_ci/windows/install_bazelisk.ps1
 
