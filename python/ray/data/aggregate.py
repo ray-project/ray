@@ -24,6 +24,7 @@ import pyarrow.compute as pc
 
 from ray.data._internal.arrow_aggregation import (
     ArrowAggSpec,
+    _count_values_by_group,
     absmax_input_type,
     absmax_spec,
     count_spec,
@@ -1555,6 +1556,25 @@ class ValueCounter(VectorizedAggregateFnV2[Dict[str, List], Dict[str, List]]):
     ) -> Optional[Dict[str, List]]:
         if len(accumulator_col) == 0:
             return None
+
+        if isinstance(accumulator_col, (pa.Array, pa.ChunkedArray)):
+            if accumulator_col.null_count == len(accumulator_col):
+                return None
+            try:
+                values = pc.list_flatten(pc.struct_field(accumulator_col, ["values"]))
+                counts = pc.list_flatten(pc.struct_field(accumulator_col, ["counts"]))
+                merged_values, merged_counts = _count_values_by_group(
+                    values,
+                    np.zeros(len(values), dtype=np.int64),
+                    1,
+                    weights=counts,
+                )
+                return {
+                    "values": merged_values.values.to_pylist(),
+                    "counts": merged_counts.values.to_pylist(),
+                }
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+                pass
 
         values: List[Any] = []
         counts: List[int] = []

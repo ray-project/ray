@@ -868,13 +868,18 @@ class TestTopKUnique:
         if isinstance(agg, TopKUnique):
             assert agg.finalize(compacted) == ["c"]
 
-    def test_topk_unique_combine_column_whole_list_fallback(self):
+    @pytest.mark.parametrize(
+        "agg",
+        [TopKUnique(on="t", k=1), ValueCounter(on="t")],
+        ids=["topk_unique", "value_counter"],
+    )
+    def test_topk_unique_combine_column_whole_list_fallback(self, agg):
         """Whole-list values can't be grouped by Arrow; the Python merge must
         produce the same counts."""
-        agg = TopKUnique(on="t", k=1)
+        topk = TopKUnique(on="t", k=1)
         accumulators = [
-            agg.aggregate_block(pa.table({"t": [["a", "b"], ["a", "b"], None]})),
-            agg.aggregate_block(pa.table({"t": [["c"], ["a", "b"], None]})),
+            topk.aggregate_block(pa.table({"t": [["a", "b"], ["a", "b"], None]})),
+            topk.aggregate_block(pa.table({"t": [["c"], ["a", "b"], None]})),
         ]
 
         merged = agg._combine_column(self._accumulator_column(accumulators))
