@@ -2359,14 +2359,14 @@ class DeploymentScheduler:
     @staticmethod
     def _pinned_selector_chain(
         scheduling_request: ReplicaSchedulingRequest, node_id: str
-    ) -> List[Dict[str, str]]:
+    ) -> List[LabelSelector]:
         """The replica's selector and fallbacks, each pinned to one node."""
         options = scheduling_request.actor_options
         own_selectors = [options.get("label_selector") or {}] + [
             fallback.get("label_selector") or {}
             for fallback in options.get("fallback_strategy") or []
         ]
-        chain: List[Dict[str, str]] = []
+        chain: List[LabelSelector] = []
         for own_selector in own_selectors:
             selector = merge_selectors([own_selector, {RAY_NODE_ID_LABEL: node_id}])
             if selector not in chain:
