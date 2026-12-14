@@ -137,7 +137,7 @@ _UNSUPPORTED = (
 # Options that are logged once and otherwise ignored, with their defaults.
 _IGNORED = {"cpu": 0.0, "memory": 0, "rootless": True}
 # The config that a checkpoint carries to its restores.
-_CARRIED = ("image", "shell", "env", "workdir", "cpu", "memory")
+_CARRIED = ("image", "shell", "env", "workdir", "cpu", "memory", "worker_selector")
 
 
 # ---------------------------------------------------------------------------
@@ -294,12 +294,9 @@ class _BoundedDict:
             )
 
     def set_cap(self, cap: int) -> None:
-        dropped = []
+        """Set the cap without evicting already-tracked entries."""
         with self._lock:
-            self._cap = cap
-            while len(self._data) > self._cap:
-                dropped.append(self._data.popitem(last=False)[0])
-        self._warn_dropped(dropped)
+            self._cap = max(cap, len(self._data))
 
     def expand_cap(self, cap: int) -> None:
         with self._lock:
@@ -339,13 +336,16 @@ class _BoundedDict:
             return len(self._data)
 
 
-def _init_process_state(map_cap: Optional[int] = None) -> None:
+def _init_process_state(
+    map_cap: Optional[int] = None, *, explicit_map_cap: bool = False
+) -> None:
     """Set (or, in a forked child, reset) every piece of per-process state."""
     global _lock, _loop, _loop_thread, _clients, _client_locks, _warned
     global _meta, _retired, _used_handles, _handle_locks, _path_locks
     global _server_features, _forked_with_clients, _background, _drain_events
-    global _epoch
+    global _epoch, _map_cap_explicit
     cap = map_cap if map_cap is not None else _configured_map_cap()
+    _map_cap_explicit = explicit_map_cap
     _lock = threading.Lock()
     _loop = None
     _loop_thread = None
@@ -399,10 +399,14 @@ def _after_fork_in_child() -> None:
     # had no client yet starts over with its own.
     had_clients = bool(_clients)
     prev_cap = _meta.cap
+    prev_explicit = _map_cap_explicit
     _abandoned_after_fork.append(
         (_clients, _loop, _loop_thread, _server_features, _background, _drain_events)
     )
-    _init_process_state(map_cap=prev_cap if prev_cap != _MAP_CAP else None)
+    _init_process_state(
+        map_cap=prev_cap if prev_explicit else None,
+        explicit_map_cap=prev_explicit,
+    )
     global _forked_with_clients
     _forked_with_clients = had_clients
 
@@ -1029,13 +1033,12 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         super().__init__(image_manager=image_manager or _NoopImageManager())
         self.settings = settings or SubstrateSettings.from_env()
         if self.settings._explicit_map_cap:
+            global _map_cap_explicit
+            with _lock:
+                _map_cap_explicit = True
             _meta.set_cap(self.settings.map_cap)
             _used_handles.set_cap(self.settings.map_cap)
             _retired.set_cap(max(_RETIRED_CAP, self.settings.map_cap))
-        else:
-            _meta.expand_cap(self.settings.map_cap)
-            _used_handles.expand_cap(self.settings.map_cap)
-            _retired.expand_cap(max(_RETIRED_CAP, self.settings.map_cap))
         if not self.settings.client_factory:
             if importlib.util.find_spec("ate_env_rl") is None:
                 raise ImportError(SDK_MISSING_MESSAGE)
@@ -1287,6 +1290,11 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         client = self.client
         # network="none": deny all egress, where the server can be told to.
         egress = self._egress_policy(client)
+        effective_selector = (
+            config.worker_selector
+            if config.worker_selector is not None
+            else self.settings.worker_selector
+        )
         try:
             env = self._run(
                 client.create(
@@ -1294,11 +1302,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     atespace=atespace,
                     template_name=self.settings.template,
                     rootfs_image=config.image,
-                    worker_selector=(
-                        config.worker_selector
-                        if config.worker_selector is not None
-                        else self.settings.worker_selector
-                    ),
+                    worker_selector=effective_selector,
                     **egress,
                 ),
                 timeout=timeout if timeout and timeout > 0 else None,
@@ -1323,6 +1327,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 "cpu": config.cpu,
                 "memory": config.memory,
                 "atespace": atespace,
+                "worker_selector": (
+                    dict(effective_selector) if effective_selector is not None else None
+                ),
             }
         return env.id
 
@@ -1393,6 +1400,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             raise SandboxNotFoundError(
                 f"Sandbox '{sandbox_id}' not found or already deleted."
             )
+        ws = meta.get("worker_selector")
         return SandboxConfig(
             image=meta.get("image") or "unknown",
             cpu=meta.get("cpu") or 0.0,
@@ -1400,6 +1408,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             env=dict(meta.get("env") or {}),
             workdir=meta.get("workdir"),
             shell=meta.get("shell") or DEFAULT_SHELL,
+            worker_selector=dict(ws) if ws is not None else None,
         )
 
     # --- commands and files ---
@@ -2050,8 +2059,12 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 a copy (the default).
             worker_selector: Optional label selector overriding the backend's
                 ``RAY_SUBSTRATE_WORKER_SELECTOR`` default for the copied
-                environment (pass ``{}`` to clear the backend default). Cannot
-                be combined with ``resume_in_place=True``.
+                environment. Passing ``{}`` clears ``RAY_SUBSTRATE_WORKER_SELECTOR``
+                so the copy inherits the checkpoint source's selector (which is
+                unpinned only if the source itself had no selector; ``ate-env-api``
+                ``ForkEnvironment`` treats an empty map as inherit-from-source and
+                cannot unpin a pinned source). Cannot be combined with
+                ``resume_in_place=True``.
             **kwargs: ``env``, ``workdir``, ``shell`` and ``image``, and the
                 options ``create`` validates, as the docs describe; others,
                 such as ``remote``, are ignored.
@@ -2108,6 +2121,18 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             config["cpu"] = cpu
         if memory is not None:
             config["memory"] = memory
+        if not resume_in_place:
+            src_selector = config.get("worker_selector")
+            if worker_selector:
+                config["worker_selector"] = dict(worker_selector)
+            elif worker_selector is None and self.settings.worker_selector:
+                config["worker_selector"] = dict(self.settings.worker_selector)
+            elif src_selector:
+                config["worker_selector"] = dict(src_selector)
+            elif worker_selector is not None:
+                config["worker_selector"] = {}
+        elif config.get("worker_selector") is not None:
+            config["worker_selector"] = dict(config["worker_selector"])
         # The checkpoint's atespace, where a copy is made too.
         config["atespace"] = record.get("atespace") or self.settings.atespace
         _meta[new_id] = config

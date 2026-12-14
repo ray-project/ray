@@ -1593,13 +1593,15 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
     orig_meta_cap = sb._meta.cap
     orig_handles_cap = sb._used_handles.cap
     orig_retired_cap = sb._retired.cap
+    orig_explicit = sb._map_cap_explicit
+    cf = sb.SubstrateSettings.from_env().client_factory
     try:
         # Expanding cap via RAY_SUBSTRATE_MAP_CAP.
         big_cap = orig_meta_cap + 1024
         settings = sb.SubstrateSettings.from_env(
             {
                 "RAY_SUBSTRATE_MAP_CAP": str(big_cap),
-                sb._CLIENT_FACTORY_ENV: sb.SubstrateSettings.from_env().client_factory,
+                sb._CLIENT_FACTORY_ENV: cf,
             }
         )
         sb.SubstrateSandboxBackend(settings=settings)
@@ -1607,24 +1609,32 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
         assert sb._used_handles.cap == big_cap
         assert sb._retired.cap == max(sb._RETIRED_CAP, big_cap)
 
-        # Lowering cap (< 65536) is respected and evicts excess entries.
-        small_settings = sb.SubstrateSettings(
-            map_cap=2,
-            client_factory=sb.SubstrateSettings.from_env().client_factory,
-        )
+        # Setting a smaller explicit cap must NOT evict already-tracked live
+        # sandboxes belonging to another backend in the same process.
+        sb._meta.clear()
         sb._meta["a"] = {"x": 1}
         sb._meta["b"] = {"x": 2}
         sb._meta["c"] = {"x": 3}
+        small_settings = sb.SubstrateSettings(map_cap=2, client_factory=cf)
         sb.SubstrateSandboxBackend(settings=small_settings)
-        assert sb._meta.cap == 2
+        assert sb._meta.cap == 3  # clamped to len(_meta), no eviction
+        assert len(sb._meta) == 3
+        assert "a" in sb._meta
         assert sb._used_handles.cap == 2
-        assert len(sb._meta) == 2
-        assert "a" not in sb._meta
         # _retired never shrinks below _RETIRED_CAP.
         assert sb._retired.cap == sb._RETIRED_CAP
 
+        # Creating a default backend (map_cap=None) must NOT undo an earlier
+        # explicit small cap.
+        sb._meta.clear()
+        sb.SubstrateSandboxBackend(settings=small_settings)
+        assert sb._meta.cap == 2
+        sb.SubstrateSandboxBackend(settings=sb.SubstrateSettings(client_factory=cf))
+        assert sb._meta.cap == 2
+        assert sb._used_handles.cap == 2
+
         # _init_process_state / _after_fork_in_child reads RAY_SUBSTRATE_MAP_CAP
-        # instead of resetting to 65536.
+        # when no explicit cap was configured.
         monkeypatch.setenv("RAY_SUBSTRATE_MAP_CAP", "256")
         sb._init_process_state()
         assert sb._meta.cap == 256
@@ -1632,34 +1642,61 @@ def test_map_cap_configures_process_caches_and_survives_fork(fake, monkeypatch):
         sb._after_fork_in_child()
         assert sb._meta.cap == 256
         assert sb._used_handles.cap == 256
+
+        # An explicit map_cap == _MAP_CAP (65536) must survive os.fork() even
+        # when RAY_SUBSTRATE_MAP_CAP is set to a different value in the env.
+        sb.SubstrateSandboxBackend(
+            settings=sb.SubstrateSettings(map_cap=sb._MAP_CAP, client_factory=cf)
+        )
+        assert sb._meta.cap == sb._MAP_CAP
+        sb._after_fork_in_child()
+        assert sb._meta.cap == sb._MAP_CAP
+        assert sb._used_handles.cap == sb._MAP_CAP
     finally:
+        sb._meta.clear()
         sb._meta.set_cap(orig_meta_cap)
         sb._used_handles.set_cap(orig_handles_cap)
         sb._retired.set_cap(orig_retired_cap)
+        sb._map_cap_explicit = orig_explicit
 
 
 def test_per_sandbox_worker_selector_overrides_backend_default(fake, tmp_path):
-    rt = SandboxRuntime(
-        backend=sb.SubstrateSandboxBackend(
-            settings=sb.SubstrateSettings(
-                worker_selector={"pool": "default"},
-                client_factory=sb.SubstrateSettings.from_env().client_factory,
-            )
+    backend = sb.SubstrateSandboxBackend(
+        settings=sb.SubstrateSettings(
+            worker_selector={"pool": "default"},
+            client_factory=sb.SubstrateSettings.from_env().client_factory,
         )
     )
+    rt = SandboxRuntime(backend=backend)
     sid = rt.create(image=IMAGE)
-    rt.create(image=IMAGE, worker_selector={"domain": "dom-042"})
-    rt.create(image=IMAGE, worker_selector={})
+    sid_override = rt.create(image=IMAGE, worker_selector={"domain": "dom-042"})
+    sid_cleared = rt.create(image=IMAGE, worker_selector={})
     selectors = [o["selector"] for o in fake.ops("create")]
     assert selectors == [{"pool": "default"}, {"domain": "dom-042"}, {}]
+    # get_config() reflects the effective worker_selector for every sandbox.
+    assert backend.get_config(sid).worker_selector == {"pool": "default"}
+    assert backend.get_config(sid_override).worker_selector == {"domain": "dom-042"}
+    assert backend.get_config(sid_cleared).worker_selector == {}
 
-    # Checkpoint restore also honors per-call worker_selector (including {}).
+    # Checkpoint restore also honors per-call worker_selector (including {})
+    # and records the effective selector in get_config().
     ck = rt.checkpoint(sid, checkpoint_path=str(tmp_path / "ck"), leave_running=False)
-    rt.restore(ck)
-    rt.restore(ck, worker_selector={"domain": "dom-099"})
-    rt.restore(ck, worker_selector={})
+    r_default = rt.restore(ck)
+    r_override = rt.restore(ck, worker_selector={"domain": "dom-099"})
+    r_inherit = rt.restore(ck, worker_selector={})
     fork_selectors = [o["selector"] for o in fake.ops("fork")]
     assert fork_selectors == [{"pool": "default"}, {"domain": "dom-099"}, {}]
+    assert backend.get_config(r_default).worker_selector == {"pool": "default"}
+    assert backend.get_config(r_override).worker_selector == {"domain": "dom-099"}
+    # Pinned source ({"pool": "default"}) restored with {} inherits source selector.
+    assert backend.get_config(r_inherit).worker_selector == {"pool": "default"}
+
+    # Unpinned source restored with {} clears the backend default -> {}.
+    ck_unpinned = rt.checkpoint(
+        sid_cleared, checkpoint_path=str(tmp_path / "ck-unpinned"), leave_running=False
+    )
+    r_unpinned = rt.restore(ck_unpinned, worker_selector={})
+    assert backend.get_config(r_unpinned).worker_selector == {}
 
     with pytest.raises(TypeError, match="worker_selector"):
         rt.restore(ck, worker_selector="bad")
