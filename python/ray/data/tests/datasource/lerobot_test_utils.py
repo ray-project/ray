@@ -19,7 +19,7 @@ FRAME_H, FRAME_W, FRAME_C = 4, 4, 3
 
 def create_video(path: str, num_frames: int, fps: int = FPS) -> None:
     """Write a tiny mp4 video with solid-colored frames."""
-    import av
+    import av  # pyrefly: ignore[missing-import]
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     container = av.open(path, mode="w")
@@ -134,7 +134,7 @@ def create_lerobot_dataset(
         json.dump(info, f)
 
     # -- meta/stats.json --
-    stats = {
+    stats: Dict[str, Dict[str, Any]] = {
         "action": {"mean": [0.0, 0.0], "std": [1.0, 1.0]},
         "state": {"mean": [0.0, 0.0], "std": [1.0, 1.0]},
     }
