@@ -21,12 +21,14 @@ from typing import (
     Any,
     Callable,
     Deque,
+    Dict,
     Generic,
     Iterable,
     Iterator,
     List,
     Optional,
     Sequence,
+    Set,
     Tuple,
     TypeVar,
 )
@@ -42,8 +44,10 @@ from ray.data._internal.datasource_v2.formats.mcap.mcap_io import (
     read_summary_from,
     read_tail,
 )
+from ray.data._internal.datasource_v2.formats.mcap.mcap_options import MCAPSelection
 from ray.data._internal.datasource_v2.interfaces.file_manifest import FileChunk
 from ray.data._internal.util import call_with_retry
+from ray.data.context import DataContext
 
 if TYPE_CHECKING:
     from mcap.records import ChunkIndex, Statistics
@@ -60,7 +64,7 @@ _MESSAGE_RECORD_HEADER_BYTES = 31
 _PARSED_MESSAGE_BYTES = 295
 # Bytes one entry of the log-time merge's heap holds, beyond the path in its
 # ``row_id`` (``mcap_chunks``).
-_HEAP_ENTRY_BYTES = 250
+_HEAP_ENTRY_BYTES = 255
 # Most spare capacity of a ``bytearray`` grown by ``+=``, as a share of its bytes.
 _BUFFER_GROWTH = 1 / 8
 
@@ -122,11 +126,10 @@ def read_summaries(
     ``budget_bytes``, and the next file always fits when nothing is held. A
     section counts against the budget until the caller asks for the next item.
     """
-    from ray.data.context import DataContext
-
     retried_io_errors = DataContext.get_current().retried_io_errors
     queue = iter(items)
-    with ThreadPoolExecutor(max_workers=max(1, io_concurrency)) as pool:
+    pool = ThreadPoolExecutor(max_workers=max(1, io_concurrency))
+    try:
         window = _SectionWindow(
             pool, filesystem, retried_io_errors, budget_bytes, io_concurrency
         )
@@ -138,6 +141,10 @@ def read_summaries(
                 return
             yield fetched.item, fetched.read
             window.release(fetched)
+    finally:
+        # No ``with`` block: it would join the workers, and the garbage collector
+        # can close this generator while the thread holds a lock joining needs.
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 @dataclass(frozen=True)
@@ -213,7 +220,10 @@ def _read_tail(
             return read_tail(f, path)
 
     return call_with_retry(
-        read, description=f"read MCAP summary for {path}", match=retried_io_errors
+        read,
+        description=f"read MCAP summary for {path}",
+        match=retried_io_errors,
+        max_attempts=DataContext.get_current().io_retry_max_attempts,
     )
 
 
@@ -235,6 +245,7 @@ def _read_section(
         read,
         description=f"read MCAP summary for {tail.path}",
         match=retried_io_errors,
+        max_attempts=DataContext.get_current().io_retry_max_attempts,
     )
 
 
@@ -243,6 +254,31 @@ def _section_bytes(tail_read: "Future[SummaryTail]") -> int:
     if tail_read.exception() is not None:
         return 0
     return tail_read.result().section_bytes
+
+
+def topic_chunks(summary: "Summary", channel_ids: Set[int]) -> List["ChunkIndex"]:
+    """The chunks that may hold a topic whose channels are ``channel_ids``.
+
+    A chunk may hold it when its message indexes name one of those channels, or
+    name none (``MCAPSelection.chunk_may_match``). A summary that lists no channel cannot tell, so every chunk may.
+    One that lists others but none of the topic's says the file lacks the topic.
+    """
+    if not summary.channels:
+        return list(summary.chunk_indexes)
+    if not channel_ids:
+        return []
+    any_time = MCAPSelection()
+    return [
+        c for c in summary.chunk_indexes if any_time.chunk_may_match(c, channel_ids)
+    ]
+
+
+def channel_ids_by_topic(summary: "Summary") -> Dict[str, Set[int]]:
+    """The ids of each topic's channels in ``summary``."""
+    by_topic: Dict[str, Set[int]] = {}
+    for channel_id, channel in summary.channels.items():
+        by_topic.setdefault(channel.topic, set()).add(channel_id)
+    return by_topic
 
 
 def chunk_unit_id(path: str, chunk_start_offset: int) -> str:

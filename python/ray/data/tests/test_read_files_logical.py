@@ -98,7 +98,9 @@ def _mk_partitioned_read_files(tmp_path: Path) -> ReadFiles:
 
 def test_construction_stores_schema_and_infer_schema_returns_it(tmp_path):
     op = _mk_read_files(tmp_path)
-    assert op.infer_schema().names == ["a", "b"]
+    schema = op.infer_schema()
+    assert schema is not None
+    assert schema.names == ["a", "b"]
 
 
 def test_input_dependency_is_list_files(tmp_path):
@@ -159,8 +161,18 @@ def _assert_pred_equals(
             col("a") > 0,
             col("country") == "US",
         ),
+        # The Parquet reader adds partition values before filtering, so a
+        # mixed ``OR`` is pushed with the data conjuncts.
+        (
+            True,
+            (col("a") > 0)
+            & (col("country") == "US")
+            & ((col("a") < 100) | (col("country") == "CA")),
+            (col("a") > 0) & ((col("a") < 100) | (col("country") == "CA")),
+            col("country") == "US",
+        ),
     ],
-    ids=["data_only", "partition_only", "mixed_and"],
+    ids=["data_only", "partition_only", "mixed_and", "and_with_mixed_or"],
 )
 def test_apply_predicate_splits_data_and_partition(
     tmp_path, partitioned, predicate, expected_data, expected_partition
@@ -181,22 +193,10 @@ def test_apply_predicate_splits_data_and_partition(
     assert orig_scanner.partition_predicate is None
 
 
-def test_apply_predicate_mixed_or_keeps_filter_above(tmp_path):
+def test_apply_predicate_keeps_mixed_or_above_without_flag(tmp_path, monkeypatch):
+    # A reader that can't filter on partition columns must not get a mixed OR.
+    monkeypatch.setattr(ParquetScanner, "reader_filters_partition_columns", False)
     op = _mk_partitioned_read_files(tmp_path)
-
-    # Mixed-column ``OR`` can't be safely split — neither bucket is
-    # populated, so ``apply_predicate`` returns ``self`` and the rule
-    # leaves the ``Filter`` above ``ReadFiles`` untouched.
-    result = op.apply_predicate((col("a") > 0) | (col("country") == "US"))
-    assert result is op
-
-
-def test_apply_predicate_mixed_and_with_unsplittable_residual(tmp_path):
-    op = _mk_partitioned_read_files(tmp_path)
-
-    # Top-level ``AND`` of one pure-data, one pure-partition, and one
-    # mixed-OR conjunct: the first two push, the OR stays as a residual
-    # ``Filter`` so we don't silently drop it.
     pure_data = col("a") > 0
     pure_partition = col("country") == "US"
     mixed_or = (col("a") < 100) | (col("country") == "CA")
@@ -210,8 +210,6 @@ def test_apply_predicate_mixed_and_with_unsplittable_residual(tmp_path):
     assert isinstance(new_scanner, ParquetScanner)
     _assert_pred_equals(new_scanner.predicate, pure_data)
     _assert_pred_equals(new_scanner.partition_predicate, pure_partition)
-    # The residual carried by the new Filter is exactly the mixed-OR
-    # conjunct that couldn't be pushed.
     _assert_pred_equals(result.predicate_expr, mixed_or)
 
 
