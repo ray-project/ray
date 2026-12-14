@@ -49,9 +49,6 @@ from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operat
     extract_partition_id,
     make_partition_sentinel,
 )
-from ray.data._internal.execution.operators.shuffle_operators.shuffle_reduce_operator import (  # noqa: E501
-    _SHUFFLE_REDUCE_RUNTIME_ENV,
-)
 from ray.data._internal.execution.operators.shuffle_operators.shuffle_tasks import (
     SHUFFLE_PEAK_MEMORY_MULTIPLIER,
 )
@@ -63,7 +60,7 @@ from ray.data._internal.execution.operators.sort_shuffle import plan_range_parti
 from ray.data._internal.execution.operators.task_pool_map_operator import (
     TaskPoolMapOperator,
 )
-from ray.data._internal.execution.util import merge_label_selector, merge_runtime_envs
+from ray.data._internal.execution.util import merge_label_selector
 from ray.data._internal.logical.interfaces.partitioning import HashPartitioning
 from ray.data._internal.stats import StatsDict
 from ray.data._internal.utils.transform_pyarrow import _create_empty_table
@@ -595,7 +592,6 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         remote_args: Dict[str, Any] = {
             "num_cpus": self._DEFAULT_SHUFFLE_REDUCE_TASK_NUM_CPUS,
             "scheduling_strategy": "SPREAD",
-            "runtime_env": _SHUFFLE_REDUCE_RUNTIME_ENV,
         }
         if memory_estimate > 0:
             remote_args["memory"] = memory_estimate
@@ -606,9 +602,7 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         user_runtime_env = user_args.pop("runtime_env", None)
         remote_args.update(user_args)
         if user_runtime_env is not None:
-            remote_args["runtime_env"] = merge_runtime_envs(
-                _SHUFFLE_REDUCE_RUNTIME_ENV, user_runtime_env
-            )
+            remote_args["runtime_env"] = user_runtime_env
         remote_args["name"] = self.name
         remote_args["num_returns"] = "streaming"
         remote_args = merge_label_selector(

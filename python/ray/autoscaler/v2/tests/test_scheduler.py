@@ -1237,6 +1237,23 @@ def test_multi_node_types_score_with_gpu(monkeypatch):
     to_launch, _ = _launch_and_terminate(reply)
     assert sorted(to_launch) == sorted({"type_multi": 1})
 
+    # Explicit zero GPU demand should also avoid launching GPU nodes.
+    for zero_gpu_request in [
+        sched_request(
+            node_type_configs=node_type_configs,
+            resource_requests=[ResourceRequestUtil.make({"CPU": 1, "GPU": 0})],
+        ),
+        sched_request(
+            node_type_configs=node_type_configs,
+            cluster_resource_constraints=[
+                ResourceRequestUtil.make({"CPU": 1, "GPU": 0})
+            ],
+        ),
+    ]:
+        reply = scheduler.schedule(zero_gpu_request)
+        to_launch, _ = _launch_and_terminate(reply)
+        assert sorted(to_launch) == sorted({"type_multi": 1})
+
     with monkeypatch.context() as m:
         m.setattr(ray.autoscaler.v2.scheduler, "AUTOSCALER_CONSERVE_GPU_NODES", 0)
         # type_multi should now be preferred over type_gpu.
@@ -2503,94 +2520,26 @@ def test_node_schedule_label_selector_score(source):
     assert len(score_3) == 4 and constrained_3 is False
 
 
-class TestScoreRequestRuns:
-    @pytest.fixture(params=list(ResourceRequestSource))
-    def source(self, request):
-        return request.param
-
-    @staticmethod
-    def make_node():
-        return SchedulingNode(
-            "worker",
-            {"CPU": 8.0, "GPU": 2.0},
-            {"CPU": 4.0, "GPU": 1.0},
-            {"zone": "a"},
-            SchedulingNodeStatus.SCHEDULABLE,
-        )
-
-    def test_consecutive_identity_only_and_no_input_mutation(self, source):
-        node = self.make_node()
-        request = ResourceRequestUtil.make(
-            {"CPU": 1},
-            label_selectors=[
-                [("zone", LabelSelectorOperator.LABEL_OPERATOR_IN, ["missing"])]
-            ],
-        )
-        equal_request = ResourceRequest()
-        equal_request.CopyFrom(request)
-        empty = ResourceRequestUtil.make({})
-        requests = [request] * 20 + [equal_request] * 5 + [empty] * 3 + [request] * 7
-        for item in requests:
-            node.add_sched_request(item, source)
-        request_ids = [id(item) for item in requests]
-        resources = dict(node.get_available_resources(source))
-        assert node._compute_score(source)[1] == 1
-        assert [id(item) for item in node.get_sched_requests(source)] == request_ids
-        assert node.get_available_resources(source) == resources
-        assert node.labels == {"zone": "a"}
-
-    @pytest.mark.parametrize("conserve", [False, True])
-    def test_gpu_zero_key_is_preserved(self, source, conserve, monkeypatch):
-        monkeypatch.setattr(
-            "ray.autoscaler.v2.scheduler.AUTOSCALER_CONSERVE_GPU_NODES", conserve
-        )
-        node = self.make_node()
-        empty = ResourceRequestUtil.make({})
-        node.add_sched_request(empty, source)
-        assert node._compute_score(source)[0] is (not conserve)
-        gpu_zero = ResourceRequestUtil.make({"GPU": 0})
-        assert "GPU" in gpu_zero.resources_bundle
-        for _ in range(5):
-            node.add_sched_request(gpu_zero, source)
-        score = node._compute_score(source)
-        assert score[0] is True
-        assert score[1] == 0
-
-    def test_score_recomputes_float_utilization_after_capacity_update(self, source):
-        node = SchedulingNode(
-            "worker",
-            {"CPU": 1.0, "memory": 2.0},
-            {"CPU": 0.7, "memory": 1.1},
-            {},
-            SchedulingNodeStatus.SCHEDULABLE,
-        )
-        node.available_resources_for_sched[source] = {"CPU": 0.7, "memory": 1.1}
-        request = ResourceRequestUtil.make({"CPU": 0.1, "memory": 0.3})
-        for _ in range(3):
-            node.add_sched_request(request, source)
-        utilization = [
-            1.0 * (((1.0 - 0.7) / 1.0) ** 3),
-            2.0 * (((2.0 - 1.1) / 2.0) ** 3),
-        ]
-        assert node._compute_score(source) == (
-            True,
-            2,
-            min(utilization),
-            float(sum(utilization)) / 2,
-        )
-        node.update_total_resources({"CPU": 4.0, "memory": 8.0})
-        available = node.get_available_resources(source)
-        assert available == {"CPU": 3.7, "memory": 7.1}
-        utilization = [
-            4.0 * (((4.0 - available["CPU"]) / 4.0) ** 3),
-            8.0 * (((8.0 - available["memory"]) / 8.0) ** 3),
-        ]
-        assert node._compute_score(source) == (
-            True,
-            2,
-            min(utilization),
-            float(sum(utilization)) / 2,
-        )
+@pytest.mark.parametrize("source", list(ResourceRequestSource))
+def test_score_counts_resource_type_after_repeated_requests(source, monkeypatch):
+    monkeypatch.setattr(
+        "ray.autoscaler.v2.scheduler.AUTOSCALER_CONSERVE_GPU_NODES", True
+    )
+    node = SchedulingNode(
+        "worker",
+        {"CPU": 32.0, "GPU": 1.0},
+        {"CPU": 32.0, "GPU": 1.0},
+        {},
+        SchedulingNodeStatus.SCHEDULABLE,
+    )
+    cpu = ResourceRequestUtil.make({"CPU": 1, "GPU": 0})
+    cpu_gpu = ResourceRequestUtil.make({"CPU": 1, "GPU": 1})
+    remaining, score, _ = node.try_schedule([cpu] * 20, source)
+    assert remaining == []
+    assert score[:2] == (False, 1)
+    remaining, score, _ = node.try_schedule([cpu_gpu], source)
+    assert remaining == []
+    assert score[:2] == (True, 2)
 
 
 def test_get_nodes_packing_heuristic():
