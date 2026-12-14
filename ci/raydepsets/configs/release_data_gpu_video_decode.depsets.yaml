@@ -1,0 +1,34 @@
+build_arg_sets:
+  cu130:
+    PYTHON_VERSION: py312
+    PYTHON_VERSION_STR: "3.12"
+    CUDA_CODE: cu130
+
+depsets:
+  # Extra packages for the Ray Data GPU video decoding release tests, on the
+  # ray-llm (`llm-cu130`) image, the release image with torch and torchcodec
+  # new enough to decode on CUDA. byod.python_depset installs this lock with
+  # --no-deps, so it's constrained to the image's two locks, the LLM lock and
+  # the base image's, to keep every package the image has.
+  - name: data_gpu_video_decode_${PYTHON_VERSION}_${CUDA_CODE}
+    operation: expand
+    depsets:
+      - subset_rayllm_depset_${PYTHON_VERSION}_${CUDA_CODE}
+    requirements:
+      - release/ray_release/byod/requirements_data_gpu_video_decode.in
+    constraints:
+      - python/deplocks/llm/rayllm_${PYTHON_VERSION}_${CUDA_CODE}.lock
+      - python/deplocks/base_extra/ray_base_extra_py${PYTHON_VERSION_STR}.lock
+      # The image's lock doesn't constrain the new packages, so apply the
+      # security floors here.
+      - python/requirements/security-requirements.txt
+    output: release/ray_release/byod/data_gpu_video_decode_${PYTHON_VERSION}_${CUDA_CODE}.lock
+    append_flags:
+      - --python-version=${PYTHON_VERSION_STR}
+      - --unsafe-package ray
+      - --python-platform=x86_64-manylinux_2_31
+      - --index https://download.pytorch.org/whl/${CUDA_CODE}
+      # The image's NCCL, newer than torch's pin.
+      - --override python/requirements/llm/nccl_overrides.txt
+    build_arg_sets:
+      - cu130

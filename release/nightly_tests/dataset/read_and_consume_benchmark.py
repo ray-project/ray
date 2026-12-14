@@ -15,6 +15,9 @@ WRITE_PATH = f"s3://ray-data-write-benchmark/{uuid.uuid4().hex}"
 # redirect -- it defaults to us-east-1 and fails outright ("Received redirect
 # without LOCATION") against a bucket hosted elsewhere unless told explicitly.
 WRITE_DELTA_STORAGE_OPTIONS = {"AWS_REGION": "us-west-2"}
+# With --decode-device cuda, four read tasks share each GPU, as the
+# `decode_device` docs of read_videos and read_lerobot suggest.
+GPUS_PER_DECODE_TASK = 0.25
 
 
 def parse_args() -> argparse.Namespace:
@@ -22,8 +25,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("path", type=str)
     parser.add_argument(
         "--format",
-        choices=["image", "parquet", "tfrecords"],
+        choices=["image", "parquet", "tfrecords", "videos", "lerobot"],
         required=True,
+    )
+    parser.add_argument(
+        "--decode-device",
+        choices=["cpu", "cuda"],
+        default="cpu",
+        help="Where --format videos or lerobot decodes video.",
     )
     parser.add_argument(
         "--memory",
@@ -66,6 +75,8 @@ def parse_args() -> argparse.Namespace:
     )
 
     args = parser.parse_args()
+    if args.decode_device == "cuda" and args.format not in ("videos", "lerobot"):
+        parser.error("--decode-device cuda needs --format videos or lerobot.")
     if not args.write_delta and (
         args.write_delta_mode != "append" or args.write_delta_partition_by
     ):
@@ -108,9 +119,30 @@ def get_read_fn(args: argparse.Namespace) -> Callable[[List[str]], ray.data.Data
         read_fn = ray.data.read_parquet
     elif args.format == "tfrecords":
         read_fn = ray.data.read_tfrecords
+    elif args.format == "videos":
+        # One read task per file, so tasks are even and the decoder, not how
+        # files are packed into tasks, sets the time.
+        read_fn = functools.partial(ray.data.read_videos, override_num_blocks=args.sf)
+    elif args.format == "lerobot":
+        # One read task per copy of the dataset, as for videos. The driver
+        # doesn't load each copy's metadata.
+        read_fn = functools.partial(
+            ray.data.read_lerobot,
+            read_granularity="dataset",
+            override_num_blocks=args.sf,
+        )
     else:
         assert False, f"Invalid data format argument: {args}"
 
+    if args.decode_device == "cuda":
+        # Workers are reused, so each read task doesn't initialize CUDA again.
+        return functools.partial(
+            read_fn,
+            memory=args.memory,
+            decode_device="cuda",
+            num_gpus=GPUS_PER_DECODE_TASK,
+            max_calls=0,
+        )
     return functools.partial(read_fn, memory=args.memory)
 
 

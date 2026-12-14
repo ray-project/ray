@@ -1,0 +1,10 @@
+# read_videos' CPU decoder, the baseline GPU decoding is compared with.
+decord==0.6.0
+# read_lerobot. Not lerobot[dataset]: that extra caps av below 16, and the
+# llm-cu130 image has av 17. read_lerobot decodes with torchcodec, which the
+# image has, so this installs the extra's other packages.
+lerobot==0.7.1
+datasets>=4.8,<6
+jsonlines
+# read_lerobot opens datasets on S3 through fsspec.
+s3fs
