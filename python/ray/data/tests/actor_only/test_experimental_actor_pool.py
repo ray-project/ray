@@ -2522,7 +2522,10 @@ def test_actor_pull_budget_with_and_without_withheld_outputs(count_withheld, exp
         num_withheld_output_bytes=60,
         num_withheld_output_blocks=3,
     )
-    bank = SimpleNamespace(live_object_store=lambda actor_id: live)
+    bank = SimpleNamespace(
+        live_object_store=lambda actor_id: live,
+        held_output_bytes=lambda actor_id: live.num_pulled_output_bytes,
+    )
     op.max_output_bytes_for_actor = lambda actor_id: 100
     op.max_outputs_for_actor = lambda actor_id: 4
 
