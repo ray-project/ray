@@ -199,6 +199,11 @@ def node_python_setup_command() -> str:
     later commands, which each run in a new shell that sources `~/.bashrc`.
     The environment has pip, which the later commands install with.
 
+    The command can run more than once on a node, after a provider's default
+    setup command has put the image's Python first on the PATH again. It then
+    only puts the environment it made first again: `uv venv` asks before it
+    replaces an environment, which hangs the setup.
+
     Returns:
         The shell command.
     """
@@ -207,9 +212,10 @@ def node_python_setup_command() -> str:
     return (
         f"python -c 'import sys; "
         f"sys.exit(sys.version_info[:2] != ({major}, {minor}))' 2>/dev/null || "
+        f'(([ -x "{env_dir}/bin/python" ] || '
         f"(curl -LsSf https://astral.sh/uv/{NODE_UV_VERSION}/install.sh | "
         f'env UV_UNMANAGED_INSTALL="{NODE_UV_DIR}" sh && '
-        f'"{NODE_UV_DIR}/uv" venv --seed --python {major}.{minor} "{env_dir}" && '
+        f'"{NODE_UV_DIR}/uv" venv --seed --python {major}.{minor} "{env_dir}")) && '
         f"echo 'export PATH=\"{env_dir}/bin:$PATH\"' >> ~/.bashrc)"
     )
 

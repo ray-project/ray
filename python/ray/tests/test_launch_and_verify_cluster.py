@@ -121,9 +121,23 @@ def test_node_python_setup_command(node_python_matches, monkeypatch, tmp_path):
             f"{home}/{env_name}",
         ]
         # Unexpanded, as the default setup commands write it: sourcing expands it.
-        assert (home / ".bashrc").read_text() == (
-            f'export PATH="$HOME/{env_name}/bin:$PATH"\n'
+        path_line = f'export PATH="$HOME/{env_name}/bin:$PATH"\n'
+        assert (home / ".bashrc").read_text() == path_line
+
+        # A second run, with the node's Python first on the PATH again, keeps
+        # the environment that is there and only puts it first again.
+        (home / env_name / "bin").mkdir(parents=True)
+        (home / env_name / "bin" / "python").symlink_to(sys.executable)
+        (home / "curl_args").unlink()
+        (home / "uv_args").unlink()
+        subprocess.run(
+            ["bash", "-c", launcher.node_python_setup_command()],
+            check=True,
+            cwd=tmp_path,
         )
+        assert not (home / "curl_args").exists()
+        assert not (home / "uv_args").exists()
+        assert (home / ".bashrc").read_text() == path_line * 2
 
 
 def test_find_local_ray_wheel_picks_job_python(monkeypatch, tmp_path):
