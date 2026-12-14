@@ -1002,10 +1002,14 @@ std::optional<NodeID> ReferenceCounter::UpdateObjectPrimaryMoved(
     // so it still pins the object and stays the primary.
     return std::nullopt;
   }
+  if (it->second.locations_being_freed.contains(node_id)) {
+    // The new node's copy is being freed, so it can't hold the primary. This happens
+    // when a retry of the producer reported the copy before the move did.
+    return std::nullopt;
+  }
   const std::optional<NodeID> previous_primary = it->second.pinned_at_node_id_;
   UpdateOwnedObjectCounters(object_id, it->second, /*decrement=*/true);
   it->second.pinned_at_node_id_ = node_id;
-  it->second.locations_being_freed.erase(node_id);
   std::optional<NodeID> node_to_free;
   // The consumer's node is now the primary. There is nothing to free when there
   // is no previous primary. This would happen when the producer (previous

@@ -1205,6 +1205,9 @@ bool TaskManager::HandleReportGeneratorItemReturns(
             "Freeing the extra copy of moved object %s on node %s",
             object_id.Hex(),
             worker_node_id.Hex());
+        // TODO(CORE-5014): a report that arrives after the node's copy is gone leaves the
+        // node in locations_being_freed, and a pin that arrives after the free keeps the
+        // copy.
         free_stale_unconsumed_generator_objects_async_(object_id, {worker_node_id});
         continue;
       }

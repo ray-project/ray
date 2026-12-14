@@ -562,12 +562,12 @@ class ReferenceCounterInterface {
    * @brief Record that a moved object's primary copy is now pinned at another
    * node, and pick the previous primary's copy for the caller to free.
    *
-   * Nothing changes when the new node is already dead: the previous primary
-   * was never freed and stays the primary. No copy is picked when there is no
-   * previous primary (recovery is in flight) or when the previous primary is
-   * the new node (a repeated update). A picked copy is
-   * left out of GetObjectLocationsForRecovery until that node reports it
-   * removed or dies, or the object goes out of scope.
+   * Nothing changes when the new node is already dead, or when its copy is being
+   * freed: the previous primary was never freed and stays the primary. No copy is picked
+   * when there is no previous primary (recovery is in flight) or when the previous
+   * primary is the new node (a repeated update). A picked copy is left out of
+   * GetObjectLocationsForRecovery until that node reports it removed or dies, or the
+   * object goes out of scope.
    *
    * @param[in] object_id The moved object.
    * @param[in] node_id The node that now pins the primary copy.

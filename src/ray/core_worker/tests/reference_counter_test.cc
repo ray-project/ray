@@ -3044,8 +3044,8 @@ TEST_F(ReferenceCountTest, TestUpdateObjectPrimaryMoved) {
   rc->RemoveLocalReference(id, nullptr);
 }
 
-/// A node that becomes the primary again, by a move back or by a pin, is no
-/// longer being freed.
+/// A node that becomes the primary again by a pin is no longer being freed. A move to
+/// a node whose copy is being freed is refused, since the free would delete that copy.
 TEST_F(ReferenceCountTest, TestPrimaryIsNotBeingFreed) {
   const NodeID producer = NodeID::FromRandom();
   const NodeID consumer = NodeID::FromRandom();
@@ -3066,10 +3066,10 @@ TEST_F(ReferenceCountTest, TestPrimaryIsNotBeingFreed) {
   };
 
   const ObjectID moved_back = add_moved_object();
-  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(moved_back, producer), consumer);
-  EXPECT_EQ(PinnedAt(*rc, moved_back), producer);
+  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(moved_back, producer), std::nullopt);
+  EXPECT_EQ(PinnedAt(*rc, moved_back), consumer);
   EXPECT_EQ(*rc->GetObjectLocationsForRecovery(moved_back),
-            absl::flat_hash_set<NodeID>{producer});
+            absl::flat_hash_set<NodeID>{consumer});
 
   const ObjectID pinned_back = add_moved_object();
   rc->UpdateObjectPinnedAtRaylet(pinned_back, producer);
@@ -3187,19 +3187,35 @@ TEST_F(ReferenceCountTest, TestMarkExtraCopyOfMovedObject) {
   EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(moved, consumer));
   EXPECT_EQ(PinnedAt(*rc, moved), consumer);
 
+  // A retry on the consumer's node reports the copy before the move does. That copy is
+  // freed, so the move is refused and the producer's copy stays the primary.
+  const ObjectID retried_on_consumer = add_object(MoveState::MOVABLE);
+  EXPECT_TRUE(rc->TryCommitMoves({retried_on_consumer}).ok());
+  rc->AddObjectLocation(retried_on_consumer, consumer);
+  EXPECT_TRUE(rc->MarkExtraCopyOfMovedObject(retried_on_consumer, consumer));
+  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(retried_on_consumer, consumer), std::nullopt);
+  EXPECT_EQ(PinnedAt(*rc, retried_on_consumer), producer);
+  EXPECT_EQ(*rc->GetObjectLocationsForRecovery(retried_on_consumer),
+            absl::flat_hash_set<NodeID>{producer});
+  // Once the consumer's node reports its copy removed, a later move there is recorded.
+  rc->RemoveObjectLocation(retried_on_consumer, consumer);
+  EXPECT_EQ(rc->UpdateObjectPrimaryMoved(retried_on_consumer, consumer), producer);
+  EXPECT_EQ(PinnedAt(*rc, retried_on_consumer), consumer);
+
   // Without a primary, the reported copy becomes the primary.
   const ObjectID moved_then_lost = add_moved_object();
   rc->ResetObjectsOnRemovedNode(consumer);
   EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(moved_then_lost, producer));
 
-  // An object that was not moved keeps today's behavior.
+  // A copy of an object that was not moved is never extra.
   const ObjectID movable = add_object(MoveState::MOVABLE);
   const ObjectID not_movable = add_object(MoveState::NOT_MOVABLE);
   const NodeID other = NodeID::FromRandom();
   EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(movable, other));
   EXPECT_FALSE(rc->MarkExtraCopyOfMovedObject(not_movable, other));
 
-  for (const ObjectID &id : {moved, moved_then_lost, movable, not_movable}) {
+  for (const ObjectID &id :
+       {moved, retried_on_consumer, moved_then_lost, movable, not_movable}) {
     rc->RemoveLocalReference(id, nullptr);
   }
 }
