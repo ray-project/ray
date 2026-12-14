@@ -25,11 +25,7 @@ from collections import deque
 from functools import lru_cache
 from typing import BinaryIO, Deque, Dict, Iterator, List, Optional, Set, Tuple, Union
 
-from ray.experimental.sandbox._internal import (
-    docker_config,
-    image_build_child,
-    layer_cache,
-)
+from ray.experimental.sandbox._internal import docker_config, layer_cache
 from ray.experimental.sandbox.exceptions import SandboxCreationError
 
 logger = logging.getLogger(__name__)
@@ -1439,15 +1435,6 @@ def reserve_image_cache_space(image_dir: str, needed_bytes: int) -> None:
         )
 
 
-# Flattening an image's layers and streaming the tree into mkfs.erofs read
-# and write every file through tarfile, which holds the interpreter lock, so
-# a process that pulls several images at once would build them one at a
-# time, whatever the node's CPUs. While one build runs in a process, the
-# next ones run in child interpreters.
-_builds_lock = threading.Lock()
-_building_here = False
-
-
 def _cgroup_and_parents(root: str, path: str) -> Iterator[str]:
     """The cgroup at ``path`` under ``root``, then each one above it."""
     root = os.path.normpath(root)
@@ -1520,15 +1507,20 @@ def _usable_cpus(
     return max(1, count)
 
 
-# Builds run at most one per two CPUs in children, plus one in this process.
-# A build takes one of these slots before it looks at this process, so builds
-# that waited for a slot use this process as soon as its build ends.
+# Flattening an image's layers and streaming the tree into mkfs.erofs read
+# and write every file through tarfile, which holds the interpreter lock, so
+# a process that pulls several images at once would build them one at a
+# time, whatever the node's CPUs. While one build runs in a process, the
+# next ones run in child interpreters, at most one per two CPUs. A build
+# takes one of these slots before it looks at this process, so builds that
+# waited for a slot use this process as soon as its build ends.
 _builds = threading.BoundedSemaphore(1 + max(1, _usable_cpus() // 2))
-# The line a child build's error comes back on, among whatever else the
-# child prints.
-_CHILD_ERROR = image_build_child.CHILD_ERROR
+_builds_lock = threading.Lock()
+_building_here = False
 # What a child runs: this module and the few it imports, without Ray.
-_CHILD_ENTRYPOINT = os.path.abspath(image_build_child.__file__)
+_CHILD_ENTRYPOINT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "image_build_child.py"
+)
 # The packages a child stands in for, so that it imports their modules.
 _CHILD_PACKAGES = (
     "ray",
@@ -1574,50 +1566,58 @@ def _build_rootfs_image(
     )
 
 
-def _build_rootfs_image_here_or_in_a_child(*args) -> None:
+def _build_rootfs_image_here_or_in_a_child(
+    image: str, rootfs_dir: str, image_dir: str, timeout_seconds: float, blob_dir: str
+) -> None:
     """``_build_rootfs_image`` in this process, or in a child interpreter
     while another build runs in this process."""
     global _building_here
     with _builds:
         with _builds_lock:
             here = not _building_here
-            _building_here = _building_here or here
+            _building_here = True
         if not here:
-            _build_rootfs_image_in_a_child(*args)
+            _build_rootfs_image_in_a_child(
+                image, rootfs_dir, image_dir, timeout_seconds, blob_dir
+            )
             return
         try:
-            _build_rootfs_image(*args)
+            _build_rootfs_image(image, rootfs_dir, image_dir, timeout_seconds, blob_dir)
         finally:
             with _builds_lock:
                 _building_here = False
 
 
-def _build_rootfs_image_in_a_child(*args) -> None:
+def _build_rootfs_image_in_a_child(
+    image: str, rootfs_dir: str, image_dir: str, timeout_seconds: float, blob_dir: str
+) -> None:
     """``_build_rootfs_image`` in a new interpreter. Its logs go to this
     process's stderr; its error, if any, comes back as the message of a
     ``SandboxCreationError``."""
+    request = {
+        "packages": _child_packages(),
+        "build": {
+            "image": image,
+            "rootfs_dir": rootfs_dir,
+            "image_dir": image_dir,
+            "timeout_seconds": timeout_seconds,
+            "blob_dir": blob_dir,
+        },
+        # The child stops if this process dies.
+        "parent": os.getpid(),
+    }
     proc = subprocess.run(
-        [
-            sys.executable,
-            _CHILD_ENTRYPOINT,
-            json.dumps(_child_packages()),
-            json.dumps(args),
-            # The child stops if this process dies.
-            str(os.getpid()),
-        ],
+        [sys.executable, _CHILD_ENTRYPOINT, json.dumps(request)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        text=True,
     )
     if proc.returncode != 0:
         message = f"Building the image failed (exit status {proc.returncode})"
-        for line in reversed(proc.stdout.splitlines()):
-            if line.startswith(_CHILD_ERROR):
-                try:
-                    message = json.loads(line[len(_CHILD_ERROR) :]) or message
-                except ValueError:
-                    pass
-                break
+        try:
+            # The last line that a failed child prints is its error.
+            message = json.loads(proc.stdout.splitlines()[-1])["error"] or message
+        except (IndexError, KeyError, TypeError, ValueError):
+            pass
         raise SandboxCreationError(message)
 
 

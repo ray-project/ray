@@ -707,6 +707,13 @@ def test_pull_nonexistent_image(tmp_path, fake_docker_hub):
         )
 
 
+def _dispatch(image):
+    """Send a build of ``image`` through the here-or-child dispatch."""
+    image_utils._build_rootfs_image_here_or_in_a_child(
+        image, "rootfs", "image-dir", 5.0, "blobs"
+    )
+
+
 def test_a_build_that_overlaps_another_runs_in_a_child(monkeypatch):
     """A build that starts while another runs in this process goes to a child
     interpreter, so the two don't share one interpreter lock; one that runs
@@ -715,7 +722,7 @@ def test_a_build_that_overlaps_another_runs_in_a_child(monkeypatch):
     calls = []
 
     def here(*args):
-        calls.append(("here", args))
+        calls.append(("here", args[0]))
         started.set()
         release.wait(10)
 
@@ -723,18 +730,16 @@ def test_a_build_that_overlaps_another_runs_in_a_child(monkeypatch):
     monkeypatch.setattr(
         image_utils,
         "_build_rootfs_image_in_a_child",
-        lambda *args: calls.append(("child", args)),
+        lambda *args: calls.append(("child", args[0])),
     )
-    first = threading.Thread(
-        target=image_utils._build_rootfs_image_here_or_in_a_child, args=("a",)
-    )
+    first = threading.Thread(target=_dispatch, args=("a",))
     first.start()
     assert started.wait(10)
-    image_utils._build_rootfs_image_here_or_in_a_child("b")
+    _dispatch("b")
     release.set()
     first.join()
-    image_utils._build_rootfs_image_here_or_in_a_child("c")
-    assert calls == [("here", ("a",)), ("child", ("b",)), ("here", ("c",))]
+    _dispatch("c")
+    assert calls == [("here", "a"), ("child", "b"), ("here", "c")]
 
 
 def test_a_child_interpreter_builds_the_same_image(tmp_path):
@@ -762,22 +767,24 @@ def test_a_child_interpreter_builds_the_same_image(tmp_path):
 def test_a_child_interpreter_runs_the_site_hooks(tmp_path, monkeypatch):
     """A child starts the way a worker process does, so what a site hook sets
     up there, such as trust in a private registry's CA, applies to the pulls
-    that a child makes too."""
+    that a child makes too. What a hook prints doesn't hide a build's error."""
     hooks = tmp_path / "hooks"
     hooks.mkdir()
     (hooks / "sitecustomize.py").write_text(
-        "import os\nopen(os.environ['SITE_HOOK_RAN'], 'w').close()\n"
+        "import os\n"
+        "open(os.environ['SITE_HOOK_RAN'], 'w').close()\n"
+        "print('a site hook ran')\n"
     )
     monkeypatch.setenv("PYTHONPATH", str(hooks))
     monkeypatch.setenv("SITE_HOOK_RAN", str(tmp_path / "ran"))
-    local_tar = tmp_path / "sample.tar"
-    _write_sample_tar(local_tar)
-    image_dir = tmp_path / "image"
-    rootfs = image_dir / "rootfs"
-    rootfs.mkdir(parents=True)
-    image_utils._build_rootfs_image_in_a_child(
-        str(local_tar), str(rootfs), str(image_dir), 5.0, str(tmp_path)
-    )
+    with pytest.raises(SandboxCreationError, match="not found"):
+        image_utils._build_rootfs_image_in_a_child(
+            str(tmp_path / "nonexistent_image.tar"),
+            str(tmp_path / "rootfs"),
+            str(tmp_path),
+            5.0,
+            str(tmp_path),
+        )
     assert (tmp_path / "ran").exists()
 
 
@@ -789,48 +796,30 @@ def test_a_build_runs_here_once_this_process_is_free(monkeypatch):
     calls = []
 
     def here(*args):
-        calls.append(("here", args))
+        calls.append(("here", args[0]))
         here_started.set()
         here_release.wait(10)
 
     def child(*args):
-        calls.append(("child", args))
+        calls.append(("child", args[0]))
         child_started.set()
         child_release.wait(10)
 
     monkeypatch.setattr(image_utils, "_build_rootfs_image", here)
     monkeypatch.setattr(image_utils, "_build_rootfs_image_in_a_child", child)
-    first = threading.Thread(
-        target=image_utils._build_rootfs_image_here_or_in_a_child, args=("a",)
-    )
+    first = threading.Thread(target=_dispatch, args=("a",))
     first.start()
     assert here_started.wait(10)
-    second = threading.Thread(
-        target=image_utils._build_rootfs_image_here_or_in_a_child, args=("b",)
-    )
+    second = threading.Thread(target=_dispatch, args=("b",))
     second.start()
     assert child_started.wait(10)
     here_release.set()
     first.join()
     here_started.clear()
-    image_utils._build_rootfs_image_here_or_in_a_child("c")
+    _dispatch("c")
     child_release.set()
     second.join()
-    assert calls == [("here", ("a",)), ("child", ("b",)), ("here", ("c",))]
-
-
-def test_a_child_builds_error_survives_other_output(monkeypatch, tmp_path):
-    """The child's error comes back even when it prints other lines after."""
-    child = tmp_path / "child.py"
-    child.write_text(
-        "import sys\n"
-        "print('ray-sandbox-image-build-error: \"no such image\"')\n"
-        'print(\'{"error": "not this one"}\')\n'
-        "sys.exit(1)\n"
-    )
-    monkeypatch.setattr(image_utils, "_CHILD_ENTRYPOINT", str(child))
-    with pytest.raises(SandboxCreationError, match="^no such image$"):
-        image_utils._build_rootfs_image_in_a_child("img", "/r", "/d", 5.0, "/b")
+    assert calls == [("here", "a"), ("child", "b"), ("here", "c")]
 
 
 def test_builds_that_waited_for_a_slot_run_here_once_this_process_is_free(
@@ -845,23 +834,18 @@ def test_builds_that_waited_for_a_slot_run_here_once_this_process_is_free(
     calls = []
 
     def here(*args):
-        calls.append(("here", args))
+        calls.append(("here", args[0]))
         here_started.set()
         here_release.wait(10)
 
     def child(*args):
-        calls.append(("child", args))
+        calls.append(("child", args[0]))
         child_started.set()
         child_release.wait(10)
 
     monkeypatch.setattr(image_utils, "_build_rootfs_image", here)
     monkeypatch.setattr(image_utils, "_build_rootfs_image_in_a_child", child)
-    builds = [
-        threading.Thread(
-            target=image_utils._build_rootfs_image_here_or_in_a_child, args=(name,)
-        )
-        for name in "abc"
-    ]
+    builds = [threading.Thread(target=_dispatch, args=(name,)) for name in "abc"]
     builds[0].start()
     assert here_started.wait(10)
     builds[1].start()
@@ -876,26 +860,25 @@ def test_builds_that_waited_for_a_slot_run_here_once_this_process_is_free(
     child_release.set()
     for build in builds[1:]:
         build.join()
-    assert calls == [("here", ("a",)), ("child", ("b",)), ("here", ("c",))]
+    assert calls == [("here", "a"), ("child", "b"), ("here", "c")]
 
 
-def _run_child_build(tmp_path, build_body):
+def _run_child_build(tmp_path, build_body=None):
     """Run the child entrypoint on a stand-in image_utils whose
-    ``_build_rootfs_image`` has the body ``build_body``."""
-    (tmp_path / "image_utils.py").write_text(
-        "import threading, time\n\n\n"
-        "def _build_rootfs_image(*args):\n"
-        f"    {build_body}\n"
-    )
-    packages = {name: [str(tmp_path)] for name in image_utils._CHILD_PACKAGES}
+    ``_build_rootfs_image`` has the body ``build_body``, or on none at all."""
+    if build_body is not None:
+        (tmp_path / "image_utils.py").write_text(
+            "import threading, time\n\n\n"
+            "def _build_rootfs_image():\n"
+            f"    {build_body}\n"
+        )
+    request = {
+        "packages": {name: [str(tmp_path)] for name in image_utils._CHILD_PACKAGES},
+        "build": {},
+        "parent": os.getpid(),
+    }
     return subprocess.run(
-        [
-            sys.executable,
-            image_utils._CHILD_ENTRYPOINT,
-            json.dumps(packages),
-            "[]",
-            str(os.getpid()),
-        ],
+        [sys.executable, image_utils._CHILD_ENTRYPOINT, json.dumps(request)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -909,7 +892,7 @@ def test_a_child_reports_an_error_that_has_no_message(tmp_path):
     assert result.returncode == 1
     assert "Traceback (most recent call last)" in result.stderr
     assert "MemoryError" in result.stderr
-    assert result.stdout == image_utils._CHILD_ERROR + '"MemoryError"\n'
+    assert json.loads(result.stdout) == {"error": "MemoryError"}
 
 
 def test_a_failed_child_build_exits_without_waiting_for_its_downloads(tmp_path):
@@ -922,15 +905,19 @@ def test_a_failed_child_build_exits_without_waiting_for_its_downloads(tmp_path):
         "    raise RuntimeError('layer failed')",
     )
     assert result.returncode == 1
-    assert result.stdout == image_utils._CHILD_ERROR + '"layer failed"\n'
+    assert json.loads(result.stdout) == {"error": "layer failed"}
 
 
-def test_an_empty_child_error_keeps_the_exit_status(monkeypatch, tmp_path):
-    """A child that reports an empty message still fails with an explanation."""
+@pytest.mark.parametrize(
+    "output", ["", "not an error", '"not an error"', '{"error": ""}']
+)
+def test_a_child_that_reports_no_error_fails_with_its_exit_status(
+    monkeypatch, tmp_path, output
+):
+    """A child that ends without reporting an error, as one that the kernel
+    kills does, still fails the pull with an explanation."""
     child = tmp_path / "child.py"
-    child.write_text(
-        "import sys\nprint('ray-sandbox-image-build-error: \"\"')\nsys.exit(3)\n"
-    )
+    child.write_text(f"import sys\nsys.stdout.write({output!r})\nsys.exit(3)\n")
     monkeypatch.setattr(image_utils, "_CHILD_ENTRYPOINT", str(child))
     with pytest.raises(SandboxCreationError, match="exit status 3"):
         image_utils._build_rootfs_image_in_a_child("img", "/r", "/d", 5.0, "/b")
@@ -1055,26 +1042,9 @@ def test_build_slots_follow_the_cpus_a_container_gets(tmp_path, monkeypatch):
 def test_a_child_reports_an_import_that_fails(tmp_path):
     """A child that can't load image_utils sends the error back like any
     other, rather than only a traceback and an exit status."""
-    packages = {name: [str(tmp_path)] for name in image_utils._CHILD_PACKAGES}
-    result = subprocess.run(
-        [
-            sys.executable,
-            image_utils._CHILD_ENTRYPOINT,
-            json.dumps(packages),
-            "[]",
-            str(os.getpid()),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    result = _run_child_build(tmp_path)
     assert result.returncode == 1
-    error = [
-        line
-        for line in result.stdout.splitlines()
-        if line.startswith(image_utils._CHILD_ERROR)
-    ]
-    assert len(error) == 1 and "image_utils" in error[0], result.stdout
+    assert "image_utils" in json.loads(result.stdout)["error"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Needs a parent-death signal")
@@ -1151,7 +1121,6 @@ def test_a_child_build_loads_image_utils_without_ray():
         "ray.experimental.sandbox.exceptions",
         "ray.experimental.sandbox._internal",
         "ray.experimental.sandbox._internal.docker_config",
-        "ray.experimental.sandbox._internal.image_build_child",
         "ray.experimental.sandbox._internal.image_utils",
         "ray.experimental.sandbox._internal.layer_cache",
     }, modules

@@ -21,10 +21,6 @@ import traceback
 import types
 from typing import Dict, List
 
-# The line a build's error goes back to the parent on, among whatever else
-# this process prints.
-CHILD_ERROR = "ray-sandbox-image-build-error: "
-
 
 def _load_image_utils(packages: Dict[str, List[str]]) -> types.ModuleType:
     """Import image_utils with an empty stand-in for each of ``packages``,
@@ -58,16 +54,19 @@ def _die_with_parent(parent: int) -> None:
 
 
 def main() -> None:
-    packages, args = json.loads(sys.argv[1]), json.loads(sys.argv[2])
-    _die_with_parent(int(sys.argv[3]))
+    request = json.loads(sys.argv[1])
+    _die_with_parent(request["parent"])
     try:
         # Inside, so that a failed import comes back as an error too.
-        _load_image_utils(packages)._build_rootfs_image(*args)
+        image_utils = _load_image_utils(request["packages"])
+        image_utils._build_rootfs_image(**request["build"])
     except BaseException as err:
         traceback.print_exc()
         # MemoryError and KeyboardInterrupt, among others, have no message.
         message = str(err) or type(err).__name__
-        print(CHILD_ERROR + json.dumps(message), flush=True)
+        # The parent takes the last line that this process prints for the
+        # error, and nothing prints after it.
+        print(json.dumps({"error": message}), flush=True)
         sys.stderr.flush()
         # Not sys.exit, which waits for the layer downloads that still run: a
         # stalled one would hold this error back until its request times out.
