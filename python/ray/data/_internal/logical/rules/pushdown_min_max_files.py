@@ -17,7 +17,7 @@ those of a full read::
 """
 
 from dataclasses import replace
-from typing import List
+from typing import List, Type
 
 from ray.data._internal.datasource_v2.interfaces.pushdown import (
     SupportsMinMaxPushdown,
@@ -25,6 +25,9 @@ from ray.data._internal.datasource_v2.interfaces.pushdown import (
 from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan, Rule
 from ray.data._internal.logical.operators.all_to_all_operator import Aggregate
 from ray.data._internal.logical.operators.read_operator import ReadFiles
+from ray.data._internal.logical.rules.limit_pushdown import LimitPushdownRule
+from ray.data._internal.logical.rules.predicate_pushdown import PredicatePushdown
+from ray.data._internal.logical.rules.projection_pushdown import ProjectionPushdown
 from ray.data.aggregate import Max, Min
 
 
@@ -60,6 +63,15 @@ class PushdownMinMaxFiles(Rule):
 
     See the module docstring.
     """
+
+    @classmethod
+    def dependencies(cls) -> List[Type[Rule]]:
+        # ProjectionPushdown folds a ``Project`` between the ``Aggregate`` and
+        # the ``ReadFiles`` (``select_columns(["x"]).min("x")``) so the
+        # ``Aggregate`` sits directly on the read. Predicate and limit pushdown
+        # move filters and limits into the scanner, which ``push_min_max``
+        # needs to see to stay exact.
+        return [ProjectionPushdown, PredicatePushdown, LimitPushdownRule]
 
     def apply(self, plan: LogicalPlan) -> LogicalPlan:  # pyrefly: ignore[bad-override]
         dag = plan.dag._apply_transform(_rewrite)
