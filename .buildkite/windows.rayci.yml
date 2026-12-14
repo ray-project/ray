@@ -22,41 +22,17 @@ steps:
         --test-env=USERPROFILE
     depends_on: windowsbuild
 
-  # TEMPORARY (triage): core shard 3 of 5 with the IPv4 preference, which makes
-  # the test Redis fail to bind on Server 2022 (the Bazel server holds
-  # [::1]:49160). Both runs use the port probe that also checks IPv6.
-  - label: ":mag: windows redis bind triage: IPv6 port probe, run A (core shard 3/5, prefixpolicy)"
+  # TEMPORARY (triage): why core tests run 15-25% slower on Server 2022.
+  # Read-only: micro-benchmarks plus facts about the host and container.
+  - label: ":stopwatch: windows 2022 host diagnostics {{matrix}}"
     tags:
       - windows
     job_env: WINDOWS
     instance_type: windows-experimental
     commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - export RAYCI_WIN_LOCALHOST_FIX=prefixpolicy &&
-        bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
-        --build-name windowsbuild
-        --operating-system windows
-        --except-tags no_windows,use_all_core_windows
-        --test-env=CI="1"
-        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
-        --test-env=USERPROFILE
-        --workers 5 --worker-id 3 --parallelism-per-worker 2
-    depends_on: windowsbuild
-
-  - label: ":mag: windows redis bind triage: IPv6 port probe, run B (core shard 3/5, prefixpolicy)"
-    tags:
-      - windows
-    job_env: WINDOWS
-    instance_type: windows-experimental
-    commands:
-      - bash ci/ray_ci/windows/install_tools.sh
-      - export RAYCI_WIN_LOCALHOST_FIX=prefixpolicy &&
-        bazel run //ci/ray_ci:test_in_docker -- //python/ray/tests/... core
-        --build-name windowsbuild
-        --operating-system windows
-        --except-tags no_windows,use_all_core_windows
-        --test-env=CI="1"
-        --test-env=RAY_CI_POST_WHEEL_TESTS="1"
-        --test-env=USERPROFILE
-        --workers 5 --worker-id 3 --parallelism-per-worker 2
-    depends_on: windowsbuild
+      - export WIN_BENCH_SKIP_LOCALHOST=1 && python ci/pipeline/win_bench.py
+      - powershell -ExecutionPolicy Bypass -File ci/pipeline/win_diag.ps1
+    matrix:
+      - "run A"
+      - "run B"
+    depends_on: []

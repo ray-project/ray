@@ -97,6 +97,27 @@ def resolve():
         socket.gethostbyname(socket.gethostname())
 
 
+def open_stdlib_files():
+    # Read-only opens of files that already exist, as a Python start does.
+    root = os.path.dirname(os.__file__)
+    n = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            if name.endswith((".py", ".pyc", ".pyd", ".dll")):
+                with open(os.path.join(dirpath, name), "rb") as f:
+                    f.read(4096)
+                n += 1
+                if n >= 3000:
+                    return
+
+
+def spawn_python_site():
+    for _ in range(10):
+        subprocess.run(
+            [sys.executable, "-c", "import numpy, grpc, yaml, aiohttp"], check=False
+        )
+
+
 print("BENCH host", platform.platform(), platform.python_version(), flush=True)
 timed("cpu_loop", cpu_loop)
 timed("spawn_python_x20", spawn_python)
@@ -105,5 +126,8 @@ timed("spawn_cmd_x100", spawn_cmd)
 timed("small_files_2000", small_files)
 timed("big_file_256MB_fsync", big_file)
 timed("loopback_127.0.0.1_x300", loopback("127.0.0.1"))
-timed("loopback_localhost_x300", loopback("localhost"), repeat=1)
+if os.environ.get("WIN_BENCH_SKIP_LOCALHOST") != "1":
+    timed("loopback_localhost_x300", loopback("localhost"), repeat=1)
 timed("resolve_hostname_x20", resolve)
+timed("open_stdlib_files_3000", open_stdlib_files)
+timed("spawn_python_site_x10", spawn_python_site)
