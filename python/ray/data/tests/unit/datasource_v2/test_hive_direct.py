@@ -1352,6 +1352,7 @@ def test_partition_value_conversion_matches_declared_types(text, data_type, expe
         ("2026-13-01", pa.date32()),
         ("nope", pa.bool_()),
         ("2026-09-01 12:00:00+08:00", pa.timestamp("us")),
+        ("2026-09-01 12:34:56.123456+08:00", pa.timestamp("us")),
         ("1.2.3", pa.decimal128(10, 2)),
     ],
 )

@@ -157,12 +157,9 @@ def _partition_key_field(name: str, hive_type: str) -> pa.Field:
 
 def _parse_partition_timestamp(text: str) -> datetime.datetime:
     """Parse a partition timestamp value, discarding sub-microsecond digits."""
-    date_part, dot, fraction = text.partition(".")
-    if dot:
-        digits = "".join(character for character in fraction if character.isdigit())
-        text = f"{date_part}.{digits[:6]}" if digits else date_part
+    truncated = re.sub(r"\.(\d{1,6})\d*", r".\1", text)
     try:
-        value = datetime.datetime.fromisoformat(text)
+        value = datetime.datetime.fromisoformat(truncated)
     except ValueError as error:
         raise ValueError(
             f"Hive direct-read has an invalid timestamp partition value {text!r}"
@@ -1013,7 +1010,7 @@ class _HivePartitionColumn(SynthesizedColumn):
         value = values[self._index]
         if value is None:
             return pa.nulls(num_rows, type=self.type)
-        return pa.array([value] * num_rows, type=self.type)
+        return pa.repeat(pa.scalar(value, type=self.type), num_rows)
 
 
 class _HiveParquetSchemaValidatingReader(ParquetFileReader):

@@ -20,7 +20,6 @@ from pyarrow import orc
 
 import ray
 from ray.actor import ActorHandle
-from ray.data import DataContext
 from ray.data.tests.datasource.test_hive_integration import (
     _connection_options,
 )
@@ -31,8 +30,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module")
-def direct_runtime():
+@pytest.fixture
+def direct_runtime(shutdown_only, restore_data_context):
     with patch.dict(
         os.environ,
         {
@@ -41,17 +40,10 @@ def direct_runtime():
         },
     ):
         ray.init(num_cpus=4, include_dashboard=False, object_store_memory=512 * 1024**2)
-        original = DataContext.get_current()
-        context = original.copy()
-        context.use_datasource_v2 = True
-        context.target_min_block_size = 1
-        context.target_max_block_size = 16 * 1024
-        DataContext._set_current(context)
-        try:
-            yield
-        finally:
-            ray.shutdown()
-            DataContext._set_current(original)
+        restore_data_context.use_datasource_v2 = True
+        restore_data_context.target_min_block_size = 1
+        restore_data_context.target_max_block_size = 16 * 1024
+        yield
 
 
 def _storage(backend):

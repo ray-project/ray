@@ -410,24 +410,30 @@ def test_direct_empty_table_preserves_schema(
     assert dataset.schema().base_schema == declared
 
 
-@pytest.mark.parametrize("file_format", ["parquet", "orc"])
-def test_direct_api_partitioned_read_synthesizes_and_filters_residual(
-    ray_start_regular_shared, tmp_path, monkeypatch, file_format
-):
-    from datetime import date
-
+@pytest.fixture(params=["parquet", "orc"], ids=["parquet", "orc"])
+def hive_file_writer(request):
     import pyarrow.parquet as pq
     from pyarrow import orc
+
+    return request.param, {"parquet": pq.write_table, "orc": orc.write_table}[
+        request.param
+    ]
+
+
+def test_direct_api_partitioned_read_synthesizes_and_filters_residual(
+    ray_start_regular_shared, tmp_path, monkeypatch, hive_file_writer
+):
+    from datetime import date
 
     from ray.data._internal.datasource_v2.formats.hive import hive_direct
     from ray.data.expressions import col
 
+    file_format, writer = hive_file_writer
     first = tmp_path / "p1"
     second = tmp_path / "region=u%3Ds"
     unregistered = tmp_path / "unregistered"
     for directory in (first, second, unregistered):
         directory.mkdir()
-    writer = pq.write_table if file_format == "parquet" else orc.write_table
     writer(pa.table({"id": [1, 3]}), first / "000000_0")
     writer(pa.table({"id": [2, 4]}), second / "000001_0")
     writer(pa.table({"id": [99]}), unregistered / "part-99")
