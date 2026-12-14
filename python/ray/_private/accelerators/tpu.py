@@ -1003,19 +1003,23 @@ class TPUAcceleratorManager(AcceleratorManager):
         if tpu_visible_chips is None:
             return None
 
-        if tpu_visible_chips == "":
+        # libtpu parses TPU_VISIBLE_CHIPS as an unordered set of non-negative
+        # decimal indices scanned in ascending order, ignoring non-numeric
+        # tokens (e.g. "-1" or "none"). Match that canonical order so Raylet
+        # slots stay contiguous even when GKE injects permuted chip lists.
+        chips = sorted(set(_parse_indices(tpu_visible_chips)))
+        if not chips:
             return []
 
         resource_per_chip = get_tpu_resource_per_chip()
         if resource_per_chip == 1:
-            return list(tpu_visible_chips.split(","))
+            return [str(chip) for chip in chips]
 
         # Ray allocates one ID per logical device, so expand each physical chip
         # index into the device IDs it hosts.
         return [
-            str(int(chip) * resource_per_chip + device)
-            for chip in tpu_visible_chips.split(",")
-            if chip.strip()
+            str(chip * resource_per_chip + device)
+            for chip in chips
             for device in range(resource_per_chip)
         ]
 
