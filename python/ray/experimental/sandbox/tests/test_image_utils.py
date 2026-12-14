@@ -761,6 +761,28 @@ def test_a_child_interpreter_builds_the_same_image(tmp_path):
         )
 
 
+def test_a_child_interpreter_runs_the_site_hooks(tmp_path, monkeypatch):
+    """A child starts the way a worker process does, so what a site hook sets
+    up there, such as trust in a private registry's CA, applies to the pulls
+    that a child makes too."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "sitecustomize.py").write_text(
+        "import os\nopen(os.environ['SITE_HOOK_RAN'], 'w').close()\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(hooks))
+    monkeypatch.setenv("SITE_HOOK_RAN", str(tmp_path / "ran"))
+    local_tar = tmp_path / "sample.tar"
+    _write_sample_tar(local_tar)
+    image_dir = tmp_path / "image"
+    rootfs = image_dir / "rootfs"
+    rootfs.mkdir(parents=True)
+    image_utils._build_rootfs_image_in_a_child(
+        str(local_tar), str(rootfs), str(image_dir), 5.0, str(tmp_path)
+    )
+    assert (tmp_path / "ran").exists()
+
+
 def test_a_build_runs_here_once_this_process_is_free(monkeypatch):
     """A build that starts after this process's own build ended runs here,
     even while a child still builds."""
@@ -1014,7 +1036,6 @@ def test_a_child_reports_an_import_that_fails(tmp_path):
     result = subprocess.run(
         [
             sys.executable,
-            "-S",
             image_utils._CHILD_ENTRYPOINT,
             json.dumps(packages),
             "[]",
@@ -1089,6 +1110,7 @@ def test_a_child_build_loads_image_utils_without_ray():
         "print(' '.join(sorted(m for m in sys.modules if m.startswith('ray'))))\n"
     )
     result = subprocess.run(
+        # -S: a site hook of the environment the tests run in may import Ray.
         [sys.executable, "-S", "-c", script],
         capture_output=True,
         text=True,

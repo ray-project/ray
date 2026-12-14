@@ -1599,7 +1599,6 @@ def _build_rootfs_image_in_a_child(*args) -> None:
     proc = subprocess.run(
         [
             sys.executable,
-            "-S",
             _CHILD_ENTRYPOINT,
             json.dumps(_child_packages()),
             json.dumps(args),

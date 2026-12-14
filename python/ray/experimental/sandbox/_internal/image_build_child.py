@@ -1,10 +1,16 @@
 """Build one image's root filesystem in a child interpreter, for
 ``image_utils._build_rootfs_image_in_a_child``.
 
-Run this file directly with Python -S. It loads image_utils without importing
-Ray: empty packages stand in for ``ray``, ``ray.util`` and the sandbox's
-packages, so only image_utils, the few modules it imports and the standard
-library load, from the directories the parent loaded them from.
+Run this file directly. The interpreter starts as a Ray worker's does, with
+the parent's environment, working directory, umask and site hooks, so a build
+here pulls and builds what a build in the parent would. State patched into the
+parent at run time, such as an opener installed with
+``urllib.request.install_opener``, doesn't reach it.
+
+It loads image_utils without importing Ray: empty packages stand in for
+``ray``, ``ray.util`` and the sandbox's packages, so only image_utils, the few
+modules it imports and the standard library load, from the directories the
+parent loaded them from.
 """
 
 import json
