@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import logging
 import operator
-from typing import Any, Callable, Dict, List, Optional, TypeVar, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
 import numpy as np
 import pandas as pd
@@ -49,11 +49,38 @@ def _pa_is_in(left: Any, right: Any) -> Any:
     return pc.is_in(left, right)
 
 
+def _recast_via_widening(value: Any, other: Any) -> Any:
+    """Widen a narrow NumPy column used with a Python number to 64 bits.
+
+    Arrow blocks treat a Python number as 64-bit, so int8 ``x + 100`` is 200
+    there, while NumPy keeps int8 and wraps to -56.
+    """
+    if not isinstance(value, pd.Series) or not isinstance(value.dtype, np.dtype):
+        return value
+    if value.dtype.itemsize >= 8 or isinstance(other, bool):
+        return value
+    if isinstance(other, int) and value.dtype.kind in "iu":
+        return value.astype(np.int64)
+    if isinstance(other, float) and value.dtype.kind == "f":
+        return value.astype(np.float64)
+    return value
+
+
+def _pd_arithmetic(op: Callable[[Any, Any], Any]) -> Callable[[Any, Any], Any]:
+    def apply(left: Any, right: Any) -> Any:
+        return op(
+            _recast_via_widening(value=left, other=right),
+            _recast_via_widening(value=right, other=left),
+        )
+
+    return apply
+
+
 _PANDAS_EXPR_OPS_MAP: Dict[Operation, Callable[..., Any]] = {
-    Operation.ADD: operator.add,
-    Operation.SUB: operator.sub,
-    Operation.MUL: operator.mul,
-    Operation.DIV: operator.truediv,
+    Operation.ADD: _pd_arithmetic(op=operator.add),
+    Operation.SUB: _pd_arithmetic(op=operator.sub),
+    Operation.MUL: _pd_arithmetic(op=operator.mul),
+    Operation.DIV: _pd_arithmetic(op=operator.truediv),
     Operation.MOD: operator.mod,
     Operation.FLOORDIV: operator.floordiv,
     Operation.GT: operator.gt,
@@ -72,15 +99,21 @@ _PANDAS_EXPR_OPS_MAP: Dict[Operation, Callable[..., Any]] = {
 }
 
 
+# Operand types of a ``pc.Expression`` pair. An expression has no type until it
+# is bound to a file, so ``Expr.to_pyarrow(schema)`` passes them in.
+_Types = Tuple[pa.DataType, pa.DataType]
+
+
 def _is_pa_string_type(t: pa.DataType) -> bool:
     return pa.types.is_string(t) or pa.types.is_large_string(t)
 
 
+def _decoded(t: pa.DataType) -> pa.DataType:
+    return t.value_type if pa.types.is_dictionary(t) else t
+
+
 def _is_pa_string_like(x: Union[pa.Array, pa.ChunkedArray]) -> bool:
-    t = x.type
-    if pa.types.is_dictionary(t):
-        t = t.value_type
-    return _is_pa_string_type(t)
+    return _is_pa_string_type(_decoded(x.type))
 
 
 def _pa_decode_dict_string_array(x: Union[pa.Array, pa.ChunkedArray]) -> Any:
@@ -118,7 +151,15 @@ def _to_pa_string_input(x: Any) -> Any:
     )
 
 
-def _pa_add_or_concat(left: Any, right: Any) -> Any:
+def _pa_add_or_concat(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
+    if types is not None:
+        if not any(_is_pa_string_type(_decoded(t)) for t in types):
+            return pc.add(left, right)
+        left, right = (
+            side.cast(pa.string()) if pa.types.is_dictionary(t) else side
+            for side, t in zip((left, right), types)
+        )
+        return pc.binary_join_element_wise(left, right, "")
     if isinstance(left, pa.Scalar):
         left = left.as_py()
     if isinstance(right, pa.Scalar):
@@ -138,17 +179,105 @@ def _pa_add_or_concat(left: Any, right: Any) -> Any:
     return pc.add(left, right)
 
 
+def _is_integer_operand(x: Any) -> bool:
+    """Whether ``x`` is a Python int or an Arrow integer array / scalar."""
+    if isinstance(x, (pa.Array, pa.ChunkedArray, pa.Scalar)):
+        return pa.types.is_integer(x.type)
+    return isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_))
+
+
+def _are_integers(left: Any, right: Any, types: Optional[_Types]) -> bool:
+    if types is not None:
+        return pa.types.is_integer(types[0]) and pa.types.is_integer(types[1])
+    return _is_integer_operand(left) and _is_integer_operand(right)
+
+
+def _to_arrow(x: Any) -> Any:
+    if isinstance(x, (pa.Array, pa.ChunkedArray, pa.Scalar, pc.Expression)):
+        return x
+    return pa.scalar(x)
+
+
+def _as_float64(x: Any) -> Any:
+    if isinstance(x, pc.Expression):
+        return x.cast(pa.float64())
+    return pc.cast(_to_arrow(x), pa.float64())
+
+
+def _pa_floor_divide(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
+    """Floor division (``//``) with Python semantics.
+
+    ``pc.divide`` truncates toward zero for integers, so ``pc.floor`` of that
+    result rounds ``-7 // 2`` to ``-3`` instead of ``-4``. For two integer
+    operands, subtract one whenever the division was inexact and the operands
+    have opposite signs. Division by zero still raises, as ``pc.divide`` does.
+
+    ``pc.Expression`` operands have no type until they are bound to a schema.
+    Without ``types`` the integer check can't be made, so they are divided in
+    float64 instead, which floors correctly for integers below 2**53 and is a
+    no-op for floats. Unlike the integer path, this doesn't raise on a zero
+    divisor.
+    """
+    if types is None and (
+        isinstance(left, pc.Expression) or isinstance(right, pc.Expression)
+    ):
+        return pc.floor(pc.divide(_as_float64(left), _as_float64(right)))
+    quotient = pc.divide(left, right)
+    if _are_integers(left, right, types):
+        left_arrow, right_arrow = _to_arrow(left), _to_arrow(right)
+        remainder = pc.subtract(left_arrow, pc.multiply(quotient, right_arrow))
+        # Both sides are null on the same rows, so this equals ``pc.and_``,
+        # which PyArrow expressions don't have.
+        needs_adjust = pc.and_kleene(
+            pc.not_equal(remainder, 0),
+            pc.not_equal(pc.less(left_arrow, 0), pc.less(right_arrow, 0)),
+        )
+        # The quotient is at least as wide as the left side, so subtracting
+        # in the left side's type doesn't change its type.
+        adjust_type = quotient.type if types is None else types[0]
+        quotient = pc.subtract(quotient, needs_adjust.cast(adjust_type))
+    return pc.floor(quotient)
+
+
+def _pa_mod(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
+    # r = N - floor(N / M) * M
+    quotient = _pa_floor_divide(left, right, types)
+    return pc.subtract(left, pc.multiply(quotient, right))
+
+
+def _pa_true_divide(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
+    # Python's ``/`` divides integers as floats; PyArrow truncates them.
+    if _are_integers(left, right, types):
+        # ``safe=False`` rounds integers above 2**53 instead of raising.
+        left, right = (
+            float(side)
+            if isinstance(side, (int, np.integer))
+            else side.cast(pa.float64(), safe=False)
+            for side in (left, right)
+        )
+        # Checked, so integer division by zero still raises.
+        return pc.divide_checked(left, right)
+    # Unchecked, so float division by zero stays inf or NaN, as on pandas blocks.
+    return pc.divide(left, right)
+
+
+# PyArrow picks the result type itself once the literals are typed, so these
+# take ``types`` only to share one signature with the other arithmetic.
+def _pa_subtract(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
+    return pc.subtract(left, right)
+
+
+def _pa_multiply(left: Any, right: Any, types: Optional[_Types] = None) -> Any:
+    return pc.multiply(left, right)
+
+
 _ARROW_EXPR_OPS_MAP: Dict[Operation, Callable[..., Any]] = {
     Operation.ADD: _pa_add_or_concat,
-    Operation.SUB: pc.subtract,
-    Operation.MUL: pc.multiply,
-    Operation.DIV: pc.divide,
-    Operation.MOD: lambda left, right: (
-        # Modulo op is essentially:
-        #   r = N - floor(N/M) * M
-        pc.subtract(left, pc.multiply(pc.floor(pc.divide(left, right)), right))
-    ),
-    Operation.FLOORDIV: lambda left, right: pc.floor(pc.divide(left, right)),
+    Operation.SUB: _pa_subtract,
+    Operation.MUL: _pa_multiply,
+    Operation.DIV: _pa_true_divide,
+    Operation.MOD: _pa_mod,
+    Operation.FLOORDIV: _pa_floor_divide,
     Operation.GT: pc.greater,
     Operation.LT: pc.less,
     Operation.GE: pc.greater_equal,

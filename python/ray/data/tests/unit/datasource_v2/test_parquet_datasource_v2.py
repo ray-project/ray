@@ -5,6 +5,7 @@ include-paths schema augmentation against a local tmpdir.
 """
 
 import os
+import sys
 from unittest.mock import Mock, PropertyMock
 
 import pyarrow as pa
@@ -12,6 +13,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
+from ray.data._internal.datasource_v2.common import file_reader
 from ray.data._internal.datasource_v2.common.file_pruners import (
     PartitionPredicatePruner,
 )
@@ -30,6 +32,7 @@ from ray.data._internal.datasource_v2.formats.parquet.footer_reader import (
     FooterReader,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
+    DEFAULT_BIN_PACKING_BYTES,
     ParquetDatasourceV2,
     _read_parquet_schema,
 )
@@ -38,6 +41,9 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_file_reader import
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
     ParquetScanner,
+)
+from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
+    read_format_kwargs,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     FileChunk,
@@ -126,6 +132,27 @@ def test_parquet_schema_reader_uses_listed_size_and_retries(monkeypatch, size):
         "test.parquet", filesystem=filesystem, file_size=size
     )
     assert metadata_property.call_count == 2
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_parquet_schema_reader_respects_io_retry_max_attempts(monkeypatch, attempts):
+    import pyarrow.dataset as pds
+
+    fragment = Mock()
+    metadata_property = PropertyMock(side_effect=OSError("retryable footer error"))
+    type(fragment).metadata = metadata_property
+    file_format = Mock()
+    file_format.make_fragment.return_value = fragment
+    monkeypatch.setattr(pds, "ParquetFileFormat", lambda: file_format)
+    monkeypatch.setattr("ray._common.retry.time.sleep", lambda _: None)
+    ctx = DataContext(io_retry_max_attempts=attempts)
+    ctx.retried_io_errors = ["retryable"]
+
+    with DataContext.current(ctx):
+        with pytest.raises(OSError, match="retryable footer error"):
+            _read_parquet_schema("test.parquet", pafs.LocalFileSystem(), 123)
+
+    assert metadata_property.call_count == attempts
 
 
 def test_infer_schema_unpartitioned(tmp_path):
@@ -479,11 +506,85 @@ def test_create_scanner_returns_parquet_scanner(tmp_path):
     assert scanner.schema == schema
 
 
-def test_get_file_partitioner_returns_bin_packer(tmp_path):
-    """Parquet sizes read units from footer stats, so the hints are unused."""
+@pytest.mark.parametrize("cap,expected_workers", [(2, 2), (4, 3), (0, None)])
+def test_parquet_fragment_workers(tmp_path, monkeypatch, cap, expected_workers):
+    monkeypatch.setattr(file_reader, "_MAX_FRAGMENT_WORKERS", cap)
+    monkeypatch.setattr(
+        DataContext.get_current().execution_options, "preserve_order", False
+    )
+    paths = [str(tmp_path / f"{i}.parquet") for i in range(3)]
+    schema = pa.schema([("id", pa.int64())])
+    for i, path in enumerate(paths):
+        pq.write_table(pa.table({"id": [i]}, schema=schema), path)
+    pool = Mock(wraps=file_reader.make_async_gen)
+    monkeypatch.setattr(file_reader, "make_async_gen", pool)
+
+    scanner = ParquetDatasourceV2(paths).create_scanner(schema)
+    batches = scanner.create_reader().read(_manifest_of(paths))
+    ids = [value for batch in batches for value in batch["id"].to_pylist()]
+    assert sorted(ids) == [0, 1, 2]
+    if expected_workers is None:
+        pool.assert_not_called()
+    else:
+        pool.assert_called_once()
+        assert pool.call_args.kwargs["num_workers"] == expected_workers
+        assert pool.call_args.kwargs["preserve_ordering"]
+
+
+def _bin_bytes(partitioner, sizes):
+    """The bytes in each bin ``partitioner`` makes of one file's row groups."""
+    partitioner.add_input(
+        FileManifest.construct_manifest(
+            paths=["f"] * len(sizes),
+            sizes=[sum(sizes)] * len(sizes),
+            chunk_metadatas=[
+                FileChunk(unit_ids=(i,), num_rows=1, size_bytes=size).to_metadata()
+                for i, size in enumerate(sizes)
+            ],
+        )
+    )
+    partitioner.finalize()
+    bins = []
+    while partitioner.has_partition():
+        chunks = partitioner.next_partition().file_chunk_metadatas
+        bins.append(sum(chunk["size_bytes"] for chunk in chunks))
+    return bins
+
+
+@pytest.mark.parametrize(
+    "bucket",
+    [
+        pytest.param(2, id="small_block_target"),
+        pytest.param(sys.maxsize, id="block_sizing_off"),
+    ],
+)
+def test_file_partitioner_bins_ignore_the_block_target(tmp_path, bucket):
+    """Bins close at ``DEFAULT_BIN_PACKING_BYTES`` whatever the block target."""
+    budget = DEFAULT_BIN_PACKING_BYTES
     datasource = ParquetDatasourceV2([str(tmp_path)])
-    hints = PartitionHints(min_bucket_size=1, max_bucket_size=2, num_buckets=7)
-    assert isinstance(datasource.get_file_partitioner(hints=hints), OnlineBinPacker)
+    hints = PartitionHints(min_bucket_size=1, max_bucket_size=bucket, num_buckets=7)
+    partitioner = datasource.get_file_partitioner(hints=hints)
+    assert isinstance(partitioner, OnlineBinPacker)
+    assert _bin_bytes(partitioner, [budget // 2] * 4) == [budget, budget]
+
+
+@pytest.mark.parametrize(
+    "schema, expected",
+    [
+        pytest.param(None, {"a"}, id="no_cast"),
+        pytest.param(pa.schema([("a", pa.string())]), set(), id="cast_to_string"),
+        pytest.param(
+            pa.schema([("a", pa.dictionary(pa.int32(), pa.string()))]),
+            {"a"},
+            id="cast_to_dictionary",
+        ),
+    ],
+)
+def test_read_passes_the_dictionary_columns_its_cast_keeps(schema, expected):
+    """A read that casts to the schema passes ``dictionary_columns`` only for the
+    columns the schema holds as dictionaries."""
+    kwargs = read_format_kwargs({"dictionary_columns": ["a"]}, schema)
+    assert set(kwargs.get("dictionary_columns", ())) == expected
 
 
 def test_paths_and_filesystem_resolved(tmp_path):
@@ -714,7 +815,7 @@ class _FakeFooterActor:
     def __init__(self):
         self.read_footers = self
 
-    def remote(self, batch, *, result_batch_size):
+    def remote(self, batch, *, result_batch_size, partition_values):
         return [
             [
                 ChunkedFile(
@@ -748,6 +849,44 @@ def fake_footer_actors(monkeypatch):
     # The driver resolves refs and tears the pool down; neither needs a real Ray.
     monkeypatch.setattr(ray, "get", lambda ref: ref)
     monkeypatch.setattr(ray, "kill", lambda _actor: None)
+
+
+@pytest.mark.parametrize("errors", [[], ["custom footer error"]])
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_footer_indexer_snapshots_and_forwards_io_retry_config(
+    tmp_path, monkeypatch, errors, attempts
+):
+    import ray
+    from ray.data._internal.datasource_v2.formats.parquet import footer_file_indexer
+
+    path = tmp_path / "ids.parquet"
+    _write_parquet(str(path), pa.table({"id": [1]}))
+    actor_class = Mock()
+    actor_class.options.return_value.remote.return_value = _FakeFooterActor()
+    monkeypatch.setattr(footer_file_indexer, "FooterReaderActor", actor_class)
+    monkeypatch.setattr(ray, "get", lambda ref: ref)
+    monkeypatch.setattr(ray, "kill", lambda actor: None)
+    monkeypatch.setenv("RAY_DATA_PARQUET_FOOTER_NUM_ACTORS", "1")
+    ctx = DataContext(io_retry_max_attempts=attempts)
+    ctx.retried_io_errors = list(errors)
+
+    with DataContext.current(ctx):
+        datasource = ParquetDatasourceV2([str(path)])
+        indexer = datasource._get_file_indexer()
+        ctx.io_retry_max_attempts = 9
+        ctx.retried_io_errors.append("later error")
+        manifests = list(
+            indexer.list_files(
+                pa.array(datasource.paths), filesystem=datasource.filesystem
+            )
+        )
+
+    assert manifests
+    actor_class.options.assert_called_once_with(scheduling_strategy="SPREAD")
+    kwargs = actor_class.options.return_value.remote.call_args.kwargs
+    assert kwargs["io_retry_max_attempts"] == attempts
+    assert kwargs["retried_io_errors"] == errors
+    assert kwargs["retried_io_errors"] is not ctx.retried_io_errors
 
 
 def test_footer_indexer_preserves_listing_order_across_batches(
