@@ -711,13 +711,16 @@ class Worker:
         if self._file_rotation_enabled:
             return
 
+        offsets = self._get_task_log_offsets()
+        if offsets is None:
+            return
+
         self.core_worker.record_task_log_start(
             task_id,
             attempt_number,
             self.get_out_file_path(),
             self.get_err_file_path(),
-            self.get_current_out_offset(),
-            self.get_current_err_offset(),
+            *offsets,
         )
 
     def record_task_log_end(self, task_id: TaskID, attempt_number: int):
@@ -737,12 +740,11 @@ class Worker:
         if self._file_rotation_enabled:
             return
 
-        self.core_worker.record_task_log_end(
-            task_id,
-            attempt_number,
-            self.get_current_out_offset(),
-            self.get_current_err_offset(),
-        )
+        offsets = self._get_task_log_offsets()
+        if offsets is None:
+            return
+
+        self.core_worker.record_task_log_end(task_id, attempt_number, *offsets)
 
     def get_out_file_path(self) -> str:
         """Get the out log file path"""
@@ -752,21 +754,24 @@ class Worker:
         """Get the err log file path"""
         return self._err_filepath if self._err_filepath is not None else ""
 
-    @staticmethod
-    def _get_log_offset(filepath: Optional[AnyStr]) -> int:
-        """Return the log size, or zero if the path is unset or no longer exists."""
-        if filepath is None:
-            return 0
+    def _get_task_log_offsets(self) -> Optional[Tuple[int, int]]:
+        """Skip the offset pair if a log disappears rather than report a false zero."""
         try:
-            return os.path.getsize(filepath)
+            return self.get_current_out_offset(), self.get_current_err_offset()
         except FileNotFoundError:
-            return 0
+            return None
 
     def get_current_out_offset(self) -> int:
-        return self._get_log_offset(self._out_filepath)
+        """Get the current offset of the out file if seekable, else 0"""
+        if self._out_filepath is not None:
+            return os.path.getsize(self._out_filepath)
+        return 0
 
     def get_current_err_offset(self) -> int:
-        return self._get_log_offset(self._err_filepath)
+        """Get the current offset of the err file if seekable, else 0"""
+        if self._err_filepath is not None:
+            return os.path.getsize(self._err_filepath)
+        return 0
 
     def get_serialization_context(self):
         """Get the SerializationContext of the job that this worker is processing.
