@@ -12,8 +12,14 @@ WORKDIR = "C:\\rayci"
 # 1s on Windows Server 2019 and 2s on Windows Server 2022. Raising the
 # precedence of the IPv4-mapped prefix makes "localhost" connect over IPv4
 # first. The setting is per container and does not persist from the image
-# build, so it is applied at the start of every container run.
+# build, so it has to be applied at the start of a container run.
 #
+# It is opt-in per CI step, by setting this environment variable to "1" before
+# running the step's command. The Serve steps set it: their tests time out on
+# the slower connect. It is left off elsewhere because it changes which
+# ephemeral ports long-lived processes get.
+PREFER_IPV4_LOCALHOST_ENV = "RAYCI_WINDOWS_PREFER_IPV4_LOCALHOST"
+
 # MSYS2_ARG_CONV_EXCL stops bash from rewriting the prefix argument as a path.
 # Output goes to stderr because some callers parse the stdout of the script.
 _PREFER_IPV4_COMMAND = (
@@ -61,8 +67,10 @@ class WindowsContainer(Container):
         gpu_ids: Optional[List[int]] = None,
         volumes: Optional[List[str]] = None,
     ) -> List[str]:
+        if os.environ.get(PREFER_IPV4_LOCALHOST_ENV) == "1":
+            script = [_PREFER_IPV4_COMMAND] + script
         return super().get_run_command(
-            [_PREFER_IPV4_COMMAND] + script,
+            script,
             network=network,
             gpu_ids=gpu_ids,
             volumes=volumes,
