@@ -41,7 +41,10 @@ _NODES_TTL_SECONDS = 30.0
 # How many hosts one create asks for room before it stops looking, and how
 # long a replica skips a host that answered "full". Without them a create on
 # a nearly full cluster would ask every host in turn.
-_MAX_ADMIT_PROBES = 16
+# Bounds a probe, including lookup and placement. Only a separate add
+# can start work, so a late success here can safely expire on its host.
+_ADMIT_TIMEOUT_SECONDS = 2.0
+_MAX_ADMIT_PROBES = 4
 _FULL_HOST_SECONDS = 1.0
 # How long a listing waits for the node hosts to report their sandboxes.
 _LIST_HOSTS_SECONDS = 10.0
@@ -149,6 +152,13 @@ class HostedSandboxHandle:
         return _HostedMethod(self, name)
 
 
+def _probe_node() -> str:
+    """Return the node on which Ray scheduled this resource request."""
+    import ray
+
+    return ray.get_runtime_context().get_node_id()
+
+
 def _reservation_bundle(actor_options: Dict[str, Any]) -> Dict[str, float]:
     """The placement-group bundle that reserves what the host actor would have."""
     bundle: Dict[str, float] = {}
@@ -238,6 +248,7 @@ class RayActorHandleResolver:
         self._lock = threading.Lock()
         self._host_class: Any = None
         self._node_host_actor_class: Any = None
+        self._probe_task: Any = None
         self._handles: "OrderedDict[str, Any]" = OrderedDict()
         # host_mode="node": node id -> (actor name, handle), and the nodes
         # that sandboxes without a reservation spread over.
@@ -246,9 +257,12 @@ class RayActorHandleResolver:
         # prefix names (None for a prefix two nodes share). Replaced as a
         # whole on each refresh, so readers need no lock or copy.
         self._nodes: Tuple[str, ...] = ()
-        self._node_prefixes: Dict[str, Optional[str]] = {}
+        # Sandbox-id prefix -> the alive nodes whose ids start with it: one,
+        # but for two nodes in about 2**40 pairs (see _hosted).
+        self._node_prefixes: Dict[str, Tuple[str, ...]] = {}
         # Each node's total resources, which its host admits against.
         self._node_resources: Dict[str, Dict[str, float]] = {}
+        self._prefix_misses: Dict[str, float] = {}
         self._nodes_at = 0.0
         self._refreshing_nodes = False
         self._refresh_task: Any = None
@@ -352,24 +366,25 @@ class RayActorHandleResolver:
                 break
             probes += 1
             name = _hosted_sandbox_id(node_id)
-            for attempt in (0, 1):
-                entry = self._cached_node_host(node_id) or await asyncio.to_thread(
-                    self._node_host, node_id
+            ticket = uuid.uuid4().hex
+            try:
+                host_name, host, result = await asyncio.wait_for(
+                    self._probe_host(node_id, name, ticket, demand),
+                    timeout=_ADMIT_TIMEOUT_SECONDS,
                 )
-                host_name, host = entry
-                try:
-                    result = await host.admit.remote(
-                        name, ctor_kwargs["spec"], ctor_kwargs["settings"], demand
+            except Exception as exc:
+                if not (
+                    isinstance(exc, asyncio.TimeoutError)
+                    or _is_actor_unavailable(exc)
+                    or _is_actor_gone(exc)
+                    or _is_unschedulable(exc)
+                ):
+                    raise
+            else:
+                if result.get("ok"):
+                    return await self._activate(
+                        host_name, host, name, ticket, ctor_kwargs
                     )
-                    break
-                except Exception as exc:
-                    if attempt or not _is_actor_gone(exc):
-                        raise
-                    self._drop_node_host(node_id, host)
-            if result.get("ok"):
-                handle = HostedSandboxHandle(host, host_name, name, self)
-                self._cache(name, handle)
-                return handle
             full[node_id] = time.monotonic() + _FULL_HOST_SECONDS
             if len(full) > 4 * len(nodes):
                 # Nodes that left the cluster since they were marked.
@@ -378,6 +393,20 @@ class RayActorHandleResolver:
                 }
                 full = self._full_hosts
         return None
+
+    async def _probe_host(
+        self, node_id: str, name: str, ticket: str, demand: Dict[str, float]
+    ) -> Tuple[str, Any, Dict[str, Any]]:
+        host_name, host = self._cached_node_host(node_id) or await asyncio.to_thread(
+            self._node_host, node_id
+        )
+        try:
+            result = await host.admit.remote(name, ticket, demand)
+        except Exception as exc:
+            if _is_actor_gone(exc) and not _is_actor_unavailable(exc):
+                self._drop_node_host(node_id, host)
+            raise
+        return host_name, host, result
 
     def prestart(self) -> int:
         """Start the host on every node that can run sandboxes (host_mode="node").
@@ -465,10 +494,10 @@ class RayActorHandleResolver:
                 if n.get("Alive") and n.get("Resources", {}).get("CPU", 0) > 0
             }
             nodes = tuple(sorted(resources))
-            prefixes: Dict[str, Optional[str]] = {}
+            prefixes: Dict[str, Tuple[str, ...]] = {}
             for node_id in nodes:
                 prefix = node_id[:_NODE_PREFIX_CHARS]
-                prefixes[prefix] = None if prefix in prefixes else node_id
+                prefixes[prefix] = prefixes.get(prefix, ()) + (node_id,)
             with self._lock:
                 self._nodes, self._nodes_at = nodes, time.monotonic()
                 self._node_prefixes = prefixes
@@ -504,12 +533,24 @@ class RayActorHandleResolver:
             raise RuntimeError("no alive node with CPUs to host a sandbox")
         return nodes[next(self._spread) % len(nodes)]
 
-    def _node_for_prefix(self, prefix: str) -> Optional[str]:
-        """The alive node whose id starts with ``prefix``, if exactly one does."""
-        if prefix not in self._node_prefixes:
-            # A node that joined since the last listing.
-            self._cpu_nodes(refresh=True)
-        return self._node_prefixes.get(prefix)
+    def _nodes_for_prefix(self, prefix: str) -> Tuple[str, ...]:
+        """The alive nodes whose ids start with ``prefix``: nearly always one."""
+        nodes = self._node_prefixes.get(prefix)
+        if nodes is not None:
+            return nodes
+        # Polls for a lost sandbox should not each list the entire cluster.
+        # A normal refresh can still make a newly joined node visible at once.
+        with self._lock:
+            if time.monotonic() < self._prefix_misses.get(prefix, 0.0):
+                return ()
+        self._cpu_nodes(refresh=True)
+        nodes = self._node_prefixes.get(prefix, ())
+        if not nodes:
+            with self._lock:
+                if len(self._prefix_misses) >= 1024:
+                    self._prefix_misses.clear()
+                self._prefix_misses[prefix] = time.monotonic() + 1.0
+        return nodes
 
     async def acreate(
         self,
@@ -521,8 +562,7 @@ class RayActorHandleResolver:
         """``create`` for event-loop callers.
 
         With ``host_mode="node"``, a fresh sandbox waits for its reservation
-        on the loop (up to ``scheduling_grace_seconds``) instead of in a
-        worker thread, so a burst of creates holds no threads.
+        and registration under one ``scheduling_grace_seconds`` deadline.
 
         Args:
             name: The sandbox id, used as the actor name.
@@ -538,58 +578,84 @@ class RayActorHandleResolver:
             return await asyncio.to_thread(
                 self.create, name, actor_options, ctor_kwargs, get_if_exists
             )
-        from ray.util.placement_group import (
-            placement_group,
-            placement_group_table,
-            remove_placement_group,
+        return await asyncio.wait_for(
+            self._place(_reservation_bundle(actor_options), ctor_kwargs),
+            timeout=self._settings.scheduling_grace_seconds,
         )
 
-        bundle = _reservation_bundle(actor_options)
-        if bundle and self._settings.reservation_slab_cpus and set(bundle) == {"CPU"}:
+    async def _select_node(self, bundle: Dict[str, float]) -> str:
+        """Probe with a short Ray task so autoscaling sees the demand.
+
+        A replica can die while scheduling. It must never own a placement
+        group that could survive until the Serve job exits. Only the node
+        host reserves capacity and it rechecks placement before boot.
+        """
+        if not bundle:
+            return await asyncio.to_thread(self._spread_node)
+        import ray
+
+        with self._lock:
+            if self._probe_task is None:
+                self._probe_task = ray.remote(_probe_node)
+            probe = self._probe_task
+        resources = dict(bundle)
+        task = probe.options(
+            num_cpus=resources.pop("CPU", 0),
+            memory=resources.pop("memory", None),
+            resources=resources,
+            scheduling_strategy="DEFAULT",
+        ).remote()
+        try:
+            return await task
+        except asyncio.CancelledError:
+            ray.cancel(task)
+            raise
+
+    async def _place(
+        self, bundle: Dict[str, float], ctor_kwargs: Dict[str, Any]
+    ) -> HostedSandboxHandle:
+        if self._settings.reservation_slab_cpus and set(bundle) == {"CPU"}:
             handle = await self._admit(bundle, ctor_kwargs)
             if handle is not None:
                 return handle
-            # Every host is full: reserve this sandbox on its own, which also
-            # shows the autoscaler the demand.
-        reservation = None
-        if bundle:
-            reservation = await asyncio.to_thread(
-                placement_group, [bundle], strategy="STRICT_PACK", lifetime="detached"
-            )
-            try:
-                await asyncio.wait_for(
-                    reservation.ready(), timeout=self._settings.scheduling_grace_seconds
-                )
-                table = await asyncio.to_thread(placement_group_table, reservation)
-            except BaseException:
-                await asyncio.to_thread(remove_placement_group, reservation)
-                raise
-            node_id = next(iter(table["bundles_to_node_id"].values()))
-        else:
-            node_id = await asyncio.to_thread(self._spread_node)
-        # The id names the node the reservation landed on (see
-        # _hosted_sandbox_id), so it is chosen only now.
+            # The individual placement below also signals autoscaling demand.
+        node_id = await self._select_node(bundle)
         name = _hosted_sandbox_id(node_id)
-        ctor_kwargs = dict(ctor_kwargs, sandbox_id=name)
+        ticket = uuid.uuid4().hex
+        for attempt in (0, 1):
+            host_name, host = await asyncio.to_thread(self._node_host, node_id)
+            try:
+                reserved = await host.reserve.remote(
+                    name, ticket, bundle, self._settings.scheduling_grace_seconds
+                )
+                if not reserved:
+                    raise asyncio.TimeoutError
+                return await self._activate(host_name, host, name, ticket, ctor_kwargs)
+            except Exception as exc:
+                if attempt or not _is_actor_gone(exc) or _is_actor_unavailable(exc):
+                    raise
+                self._drop_node_host(node_id, host)
+        raise asyncio.TimeoutError
+
+    async def _activate(
+        self,
+        host_name: str,
+        host: Any,
+        name: str,
+        ticket: str,
+        ctor_kwargs: Dict[str, Any],
+    ) -> HostedSandboxHandle:
         try:
-            for attempt in (0, 1):
-                host_name, host = await asyncio.to_thread(self._node_host, node_id)
-                try:
-                    await host.add.remote(
-                        name,
-                        ctor_kwargs["spec"],
-                        ctor_kwargs["settings"],
-                        reservation.id.hex() if reservation is not None else None,
-                    )
-                    break
-                except Exception as exc:
-                    if attempt or not _is_actor_gone(exc):
-                        raise
-                    # A host this resolver cached has died; start another.
-                    self._drop_node_host(node_id, host)
+            await host.add.remote(
+                name, ctor_kwargs["spec"], ctor_kwargs["settings"], ticket
+            )
         except BaseException:
-            if reservation is not None:
-                await asyncio.to_thread(remove_placement_group, reservation)
+            # An abort arriving before add invalidates its ticket. If add
+            # already ran, the same abort shuts the sandbox down first.
+            try:
+                host.abort.remote(name, ticket)
+            except Exception:
+                logger.warning("Could not cancel sandbox %s", name, exc_info=True)
             raise
         handle = HostedSandboxHandle(host, host_name, name, self)
         self._cache(name, handle)
@@ -601,26 +667,60 @@ class RayActorHandleResolver:
         The id names the node; the node's host is the one live actor with
         that host name. A sandbox whose host has restarted since reads as
         terminated there.
+
+        The id holds only the start of the node's id, which two alive nodes
+        share once in about 2**40 pairs. The sandbox is then on the one whose
+        host lists it. If neither does, the first answers, as any host does
+        for a sandbox it doesn't hold.
         """
         import ray
 
         match = _HOSTED_ID.fullmatch(name)
         if match is None:
             return None
-        node_id = self._node_for_prefix(match.group(1))
-        if node_id is None:
+        hosts = [
+            entry
+            for entry in map(
+                self._existing_node_host, self._nodes_for_prefix(match.group(1))
+            )
+            if entry is not None
+        ]
+        if not hosts:
             return None
+        entry = hosts[0]
+        if len(hosts) > 1:
+            for candidate in hosts:
+                try:
+                    held = ray.get(
+                        candidate[1].sandbox_ids.remote(), timeout=_LIST_HOSTS_SECONDS
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Sandbox node host %s didn't list its sandboxes: %s",
+                        candidate[0],
+                        exc,
+                    )
+                    continue
+                if name in held:
+                    entry = candidate
+                    break
+        return HostedSandboxHandle(entry[1], entry[0], name, self)
+
+    def _existing_node_host(self, node_id: str) -> Optional[Tuple[str, Any]]:
+        """The host on ``node_id`` if one runs there. It's never created here."""
+        import ray
+
         with self._lock:
             entry = self._node_hosts.get(node_id)
-        if entry is None:
-            host_name = f"{NODE_HOST_PREFIX}{node_id}"
-            try:
-                host = ray.get_actor(host_name, namespace=self._settings.namespace)
-            except ValueError:
-                return None
-            with self._lock:
-                entry = self._node_hosts.setdefault(node_id, (host_name, host))
-        return HostedSandboxHandle(entry[1], entry[0], name, self)
+        if entry is not None:
+            return entry
+        host_name = f"{NODE_HOST_PREFIX}{node_id}"
+        try:
+            host = ray.get_actor(host_name, namespace=self._settings.namespace)
+        except ValueError:
+            return None
+        with self._lock:
+            return self._node_hosts.setdefault(node_id, (host_name, host))
 
     def create(
         self,
@@ -679,10 +779,12 @@ class RayActorHandleResolver:
         if match is None:
             return None
         # A node id is never reused, so a prefix the last listing knows still
-        # names its node; one it doesn't know is left to ``get``.
-        node_id = self._node_prefixes.get(match.group(1))
-        if node_id is None:
+        # names its node; one it doesn't know, or one that two nodes share,
+        # is left to ``get``.
+        nodes = self._node_prefixes.get(match.group(1), ())
+        if len(nodes) != 1:
             return None
+        (node_id,) = nodes
         with self._lock:
             entry = self._node_hosts.get(node_id)
         if entry is None:

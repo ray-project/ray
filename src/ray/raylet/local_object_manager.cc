@@ -142,6 +142,11 @@ bool LocalObjectManager::ObjectPendingDeletion(const ObjectID &object_id) {
   return objects_pending_deletion_.find(object_id) != objects_pending_deletion_.end();
 }
 
+bool LocalObjectManager::HoldsPrimaryCopy(const ObjectID &object_id) const {
+  auto it = local_objects_.find(object_id);
+  return it != local_objects_.end() && !it->second.is_freed_;
+}
+
 void LocalObjectManager::SpillObjectUptoMaxThroughput() {
   if (RayConfig::instance().object_spilling_config().empty()) {
     return;

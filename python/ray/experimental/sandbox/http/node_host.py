@@ -12,13 +12,14 @@ its own one-bundle group or a share of a slab its host holds (see
 like the actor's own request, without starting a process; the host releases
 it when the sandbox goes.
 
-The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) creates
-the reservation, picks the host on the node Ray chose, and hands the API
+The resolver (``RayActorHandleResolver`` with ``host_mode="node"``) picks
+the host on the node Ray chose and hands the API
 layers a proxy with the ``SandboxHost`` method surface, so they don't change.
 """
 
 import asyncio
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Coroutine, Dict, Optional, Set
 
@@ -30,6 +31,9 @@ logger = logging.getLogger(__name__)
 # Threads for the blocking parts of every hosted sandbox (image pulls,
 # `runsc run` until running, `runsc exec`), shared by the whole node.
 _EXECUTOR_THREADS = 512
+# A facade that dies or times out before confirming a reservation never
+# starts a sandbox. Return the unclaimed capacity even if no caller retries.
+_CLAIM_SECONDS = 10.0
 # A slab with no sandboxes left is released after this long, so a burst that
 # follows a burst of terminates finds it still reserved.
 _SLAB_IDLE_SECONDS = 60.0
@@ -37,19 +41,13 @@ _SLAB_IDLE_SECONDS = 60.0
 # full. Room on its own node places it at once; a slab still pending after
 # this would only wait for a node to free up or join (and show the
 # autoscaler demand nobody has), so it is released instead.
-_SLAB_PLACEMENT_SECONDS = 0.2
+# The core worker accepts whole seconds. A fractional value below one
+# becomes a zero-length poll, even on an idle cluster.
+_SLAB_PLACEMENT_SECONDS = 1
 # After a failed growth the host answers "full" at once for this long (or
 # until a sandbox leaves), so a burst on a full cluster doesn't wait out a
 # placement per admit.
 _FULL_SECONDS = 1.0
-# A host that knows its node's resources admits a sandbox the node has room
-# for at once and reserves its slab in the background, so a create never
-# waits for Ray to place a group. That reservation may take this long (the
-# GCS places groups one at a time, and a burst on a large cluster queues one
-# per node); past it the host stops admitting ahead of its reservations for
-# _FLOAT_RETRY_SECONDS.
-_FLOAT_PLACEMENT_SECONDS = 60.0
-_FLOAT_RETRY_SECONDS = 10.0
 _EPSILON = 1e-9
 
 
@@ -154,8 +152,7 @@ class SandboxNodeHost:
             among its sandboxes, such as ``{"CPU": 4}`` (see ``admit``).
             None reserves each sandbox on its own.
         node_resources: This node's total resources, such as ``{"CPU": 32}``.
-            With them the host admits a sandbox the node has room for
-            without waiting for its slab (see ``admit``).
+            These cap growth. Only a placed group grants capacity.
     """
 
     def __init__(
@@ -164,15 +161,13 @@ class SandboxNodeHost:
         slab: Optional[Dict[str, float]] = None,
         node_resources: Optional[Dict[str, float]] = None,
     ) -> None:
-        import ray
-
         self._host_class = host_class
         self._sandboxes: Dict[str, SandboxHost] = {}
-        # Sandbox id -> its placement group's id (hex), for sandboxes the
-        # resolver reserved one by one.
-        self._reservations: Dict[str, str] = {}
+        self._reservations: Dict[str, Any] = {}
+        self._tickets: Dict[str, str] = {}
+        self._pending: Dict[str, asyncio.TimerHandle] = {}
+        self._node_id: Optional[str] = None
         self._executor_set = False
-        self._node_id = ray.get_runtime_context().get_node_id()
         # Slab reservations (see admit): the smallest one this host reserves.
         self._slab_shape = dict(slab or {})
         self._slabs: list = []
@@ -180,11 +175,7 @@ class SandboxNodeHost:
         self._grow_lock = asyncio.Lock()
         self._waiting: list = []
         self._full_until = 0.0
-        # Sandboxes admitted ahead of their slab (see admit): id -> demand.
         self._node_total = dict(node_resources or {})
-        self._floating: Dict[str, Dict[str, float]] = {}
-        self._float_task: Optional[asyncio.Task] = None
-        self._float_blocked_until = 0.0
         # Boots run as tasks nobody awaits; the loop keeps only weak
         # references to tasks.
         self._background: Set[asyncio.Task] = set()
@@ -224,16 +215,86 @@ class SandboxNodeHost:
             )
             self._executor_set = True
 
+    def _local_node(self) -> str:
+        if self._node_id is None:
+            import ray
+
+            self._node_id = ray.get_runtime_context().get_node_id()
+        return self._node_id
+
+    def _has_ticket(self, sandbox_id: str, ticket: str) -> bool:
+        current = self._tickets.get(sandbox_id)
+        if current is None:
+            return False
+        if current != ticket:
+            raise ValueError("sandbox ID already has a different reservation")
+        return True
+
+    def _hold(self, sandbox_id: str, ticket: str) -> None:
+        self._tickets[sandbox_id] = ticket
+        self._pending[sandbox_id] = asyncio.get_running_loop().call_later(
+            _CLAIM_SECONDS, self._release, sandbox_id
+        )
+
+    async def reserve(
+        self, sandbox_id: str, ticket: str, bundle: Dict[str, float], timeout: float
+    ) -> bool:
+        """Hold resources without booting until the facade confirms with add."""
+        if self._has_ticket(sandbox_id, ticket):
+            return True
+        if bundle:
+            group = await self._reserve_here(bundle, timeout)
+            if group is None:
+                return False
+            # Racing requests can have acquired separate groups while waiting.
+            if sandbox_id in self._tickets:
+                await self._remove_group(group, "a repeated reservation")
+                return self._has_ticket(sandbox_id, ticket)
+            self._reservations[sandbox_id] = group
+        self._hold(sandbox_id, ticket)
+        return True
+
+    async def _reserve_here(self, shape: Dict[str, float], timeout: float) -> Any:
+        """Reserve on this node. Ray removes the group when its owning actor dies."""
+        from ray.util.placement_group import placement_group, placement_group_table
+
+        node_id = self._local_node()
+        group = await asyncio.to_thread(
+            placement_group,
+            [shape],
+            strategy="STRICT_PACK",
+            _soft_target_node_id=node_id,
+        )
+        keep = False
+        try:
+            if await asyncio.to_thread(group.wait, math.ceil(timeout)):
+                table = await asyncio.to_thread(placement_group_table, group)
+                keep = table["bundles_to_node_id"].get(0) == node_id
+            return group if keep else None
+        finally:
+            if not keep:
+                await self._remove_group(group, "a misplaced or timed-out reservation")
+
+    async def abort(self, sandbox_id: str, ticket: str) -> None:
+        """Cancel only the caller's reservation, including a late add."""
+        if self._tickets.get(sandbox_id) == ticket:
+            await self.remove(sandbox_id)
+
     async def add(
         self,
         sandbox_id: str,
         spec: SandboxSpec,
         settings: HostSettings,
-        reservation: Optional[str] = None,
+        ticket: str,
     ) -> Dict[str, Any]:
         """Register a sandbox and start booting it. Idempotent."""
-        self._use_executor()
-        if sandbox_id not in self._sandboxes:
+        if not self._has_ticket(sandbox_id, ticket):
+            raise asyncio.TimeoutError("sandbox reservation expired")
+        if sandbox_id in self._sandboxes:
+            return {"ok": True}
+        self._pending.pop(sandbox_id).cancel()
+        try:
+            self._use_executor()
             self._sandboxes[sandbox_id] = self._host_class(
                 sandbox_id,
                 spec,
@@ -241,128 +302,49 @@ class SandboxNodeHost:
                 on_exit=lambda: self._release(sandbox_id),
             )
             self._spawn(self._sandboxes[sandbox_id].boot())
-            if reservation:
-                self._reservations[sandbox_id] = reservation
+        except BaseException:
+            self._release(sandbox_id)
+            raise
         return {"ok": True}
 
     async def admit(
-        self,
-        sandbox_id: str,
-        spec: SandboxSpec,
-        settings: HostSettings,
-        demand: Dict[str, float],
+        self, sandbox_id: str, ticket: str, demand: Dict[str, float]
     ) -> Dict[str, Any]:
-        """Reserve ``demand`` from this host's slabs and add the sandbox.
+        """Hold a share of a placed group until add confirms the create.
 
-        A slab is one placement group on this node that many sandboxes share,
-        so a burst of creates costs Ray a reservation per slab instead of per
-        sandbox. When no slab has room, the host reserves another, at least
-        ``slab`` and at least ``demand``, aimed at its own node; one Ray puts
-        elsewhere (the node is full) is released again and the host reports
-        ``{"error_code": "full"}``, so the caller tries another host.
-
-        A host that knows its node's resources doesn't make the sandbox wait
-        for that reservation: while its slabs and the sandboxes admitted
-        ahead of them fit the node, it adds the sandbox at once and reserves
-        the slab in the background.
+        A timeout can race the reply. A probe never starts a sandbox, so
+        another host can be tried safely. An unconfirmed share expires.
         """
         self._use_executor()
-        if sandbox_id in self._sandboxes:
+        if self._has_ticket(sandbox_id, ticket):
             return {"ok": True}
         slab = self._fitting_slab(demand)
         loop = asyncio.get_running_loop()
         if slab is None and loop.time() < self._full_until:
             return self._full()
-        if slab is None and self._can_float(demand, loop.time()):
-            self._floating[sandbox_id] = dict(demand)
-            if self._float_task is None or self._float_task.done():
-                self._float_task = asyncio.ensure_future(self._reserve_floating())
-            return await self.add(sandbox_id, spec, settings)
         if slab is None:
-            # Admits that arrive while slabs grow wait here; the grower
-            # reserves for all of them at once.
             self._waiting.append(demand)
             try:
                 async with self._grow_lock:
-                    slab = self._fitting_slab(demand) or await self._grow(demand)
+                    slab = self._fitting_slab(demand)
+                    if slab is None and loop.time() >= self._full_until:
+                        slab = await self._grow(demand)
+                        if slab is None:
+                            self._full_until = loop.time() + _FULL_SECONDS
             finally:
                 self._waiting.remove(demand)
-        if slab is None:
-            self._full_until = loop.time() + _FULL_SECONDS
-            return self._full()
-        # A repeat of this admit (its reply was lost) may have finished
-        # while this one waited; nothing yields from here to add().
-        if sandbox_id in self._sandboxes:
+        # The same request may have won the race while this one waited.
+        if self._has_ticket(sandbox_id, ticket):
             return {"ok": True}
+        if slab is None:
+            return self._full()
         slab.take(sandbox_id, demand)
         self._slab_of[sandbox_id] = slab
-        return await self.add(sandbox_id, spec, settings)
+        self._hold(sandbox_id, ticket)
+        return {"ok": True}
 
     def _full(self) -> Dict[str, Any]:
-        # The caller tries another host.
-        return {"error_code": "full", "message": f"node {self._node_id} is full"}
-
-    def _can_float(self, demand: Dict[str, float], now: float) -> bool:
-        """Whether the node has room for ``demand`` by this host's own count:
-        its slabs plus the sandboxes admitted ahead of theirs."""
-        if not self._node_total or now < self._float_blocked_until:
-            return False
-        for k, v in demand.items():
-            total = self._node_total.get(k)
-            if total is None:
-                return False
-            floating = sum(d.get(k, 0.0) for d in self._floating.values())
-            if self._held(k) + floating + v > total + _EPSILON:
-                return False
-        return True
-
-    async def _reserve_floating(self) -> None:
-        """Reserve slabs for the sandboxes admitted ahead of them.
-
-        Runs while there are any. Each slab is at least as large as what the
-        host already holds, so a node filling up takes a handful of groups.
-        If Ray can't place one here (something else holds the node's
-        resources), the host answers "full" for a while; the sandboxes it
-        already admitted stay.
-        """
-        loop = asyncio.get_running_loop()
-        while self._floating:
-            async with self._grow_lock:
-                self._settle_floating()
-                if not self._floating:
-                    break
-                need: Dict[str, float] = {}
-                for demand in self._floating.values():
-                    for k, v in demand.items():
-                        need[k] = need.get(k, 0.0) + v
-                shape = {}
-                for k, v in need.items():
-                    held = self._held(k)
-                    want = max(v, self._slab_shape.get(k, 0.0), held)
-                    room = self._node_total.get(k, 0.0) - held
-                    shape[k] = max(v, min(want, room))
-                try:
-                    slab = await self._grow_one(shape, _FLOAT_PLACEMENT_SECONDS)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed to reserve a sandbox slab: %s", exc)
-                    slab = None
-                if slab is None:
-                    self._float_blocked_until = loop.time() + _FLOAT_RETRY_SECONDS
-                    self._full_until = loop.time() + _FULL_SECONDS
-                    return
-                self._settle_floating()
-
-    def _settle_floating(self) -> None:
-        """Move the sandboxes admitted ahead of their slab into slabs with room."""
-        for sandbox_id in list(self._floating):
-            demand = self._floating[sandbox_id]
-            slab = self._fitting_slab(demand)
-            if slab is None:
-                continue
-            del self._floating[sandbox_id]
-            if sandbox_id in self._sandboxes:
-                slab.take(sandbox_id, demand)
-                self._slab_of[sandbox_id] = slab
+        return {"error_code": "full", "message": "no sandbox capacity on this node"}
 
     def _fitting_slab(self, demand: Dict[str, float]) -> Optional[_Slab]:
         for slab in self._slabs:
@@ -423,43 +405,15 @@ class SandboxNodeHost:
             import ray
 
             return dict(
-                ray._private.state.available_resources_per_node()[self._node_id]
+                ray._private.state.available_resources_per_node()[self._local_node()]
             )
         except Exception:
             return None
 
-    async def _grow_one(
-        self, shape: Dict[str, float], wait_seconds: float = _SLAB_PLACEMENT_SECONDS
-    ) -> Optional[_Slab]:
-        """Reserve one slab of ``shape`` on this node, or None if it lands elsewhere."""
-        from ray.util.placement_group import (
-            placement_group,
-            placement_group_table,
-            remove_placement_group,
-        )
-
-        # Not detached: Ray removes a slab once the actor that made it (this
-        # host) exits, however it exits, and the sandboxes in it go with it.
-        reservation = await asyncio.to_thread(
-            placement_group,
-            [shape],
-            strategy="STRICT_PACK",
-            _soft_target_node_id=self._node_id,
-        )
-        try:
-            # wait() asks the GCS. ready() would run a task in the group,
-            # which starts a Ray worker process on the node for every slab.
-            if await asyncio.to_thread(reservation.wait, wait_seconds):
-                table = await asyncio.to_thread(placement_group_table, reservation)
-                placed = next(iter(table["bundles_to_node_id"].values()))
-            else:
-                placed = None
-        except Exception:
-            placed = None
-        if placed == self._node_id:
-            return self._add_slab(reservation, shape)
-        await asyncio.to_thread(remove_placement_group, reservation)
-        return None
+    async def _grow_one(self, shape: Dict[str, float]) -> Optional[_Slab]:
+        """Reserve a slab on this node before accounting it as usable."""
+        group = await self._reserve_here(shape, _SLAB_PLACEMENT_SECONDS)
+        return self._add_slab(group, shape) if group is not None else None
 
     def _add_slab(self, reservation: Any, shape: Dict[str, float]) -> _Slab:
         slab = _Slab(reservation, shape)
@@ -473,9 +427,6 @@ class SandboxNodeHost:
         return slab
 
     def _release_slab_share(self, sandbox_id: str) -> None:
-        if self._floating.pop(sandbox_id, None) is not None:
-            self._full_until = 0.0  # room again
-            return
         slab = self._slab_of.pop(sandbox_id, None)
         if slab is None:
             return
@@ -498,20 +449,20 @@ class SandboxNodeHost:
         self._spawn(self._remove_group(slab.reservation, "a sandbox slab"))
 
     async def _remove_group(self, reservation: Any, what: str) -> None:
-        """Remove a placement group (or the one a hex id names) from a worker
-        thread: it's a GCS call."""
-        from ray._raylet import PlacementGroupID
-        from ray.util.placement_group import PlacementGroup, remove_placement_group
+        """Release the reservation off the actor event loop."""
+        from ray.util.placement_group import remove_placement_group
 
         try:
-            if isinstance(reservation, str):
-                reservation = PlacementGroup(PlacementGroupID.from_hex(reservation))
             await asyncio.to_thread(remove_placement_group, reservation)
         except Exception as exc:
             logger.warning("Failed to release %s: %s", what, exc)
 
     def _release(self, sandbox_id: str) -> None:
         """Forget a sandbox whose container is gone and free its reservation."""
+        self._tickets.pop(sandbox_id, None)
+        timer = self._pending.pop(sandbox_id, None)
+        if timer is not None:
+            timer.cancel()
         self._sandboxes.pop(sandbox_id, None)
         self._release_slab_share(sandbox_id)
         reservation = self._reservations.pop(sandbox_id, None)
