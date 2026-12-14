@@ -552,9 +552,9 @@ def test_warm_pool_hands_out_booted_sandboxes():
 
 
 def test_assigned_config_reaches_get_config_and_exec(tmp_path, monkeypatch):
-    """A pooled sandbox handed to a create stores the create's config, with
-    its env on top of the boot's, and runs every command with that env: the
-    backend's own exec_command and get_config both see it."""
+    """A pooled sandbox handed to a create stores the create's config and
+    runs every command with its env: the backend's own exec_command and
+    get_config both see it."""
     import subprocess
 
     from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
@@ -568,12 +568,12 @@ def test_assigned_config_reaches_get_config_and_exec(tmp_path, monkeypatch):
         "cwd": "/",
         "status": SandboxStatus.RUNNING,
     }
-    create = dataclasses.replace(booted, env={"A": "create"}, ttl_seconds=60)
+    # As the runtime hands it over: the boot's env under the create's own.
+    create = dataclasses.replace(
+        booted, env={"A": "create", "B": "boot"}, ttl_seconds=60
+    )
     backend.assign_config("sb-1", create)
-
-    config = backend.get_config("sb-1")
-    assert config.env == {"A": "create", "B": "boot"}
-    assert config.ttl_seconds == 60
+    assert backend.get_config("sb-1") == create
 
     launched = []
 
@@ -593,9 +593,8 @@ def test_assigned_config_reaches_get_config_and_exec(tmp_path, monkeypatch):
         [args[i + 1] for i, arg in enumerate(args) if arg == "-env"]
         for args in launched
     ]
-    # The boot's env is in the sandbox's spec; the create's is passed on
-    # every command, under the command's own.
-    assert envs == [["A=create", "C=exec"], ["A=exec"]]
+    # The create's env is passed on every command, under the command's own.
+    assert envs == [["A=create", "B=boot", "C=exec"], ["A=exec", "B=boot"]]
 
 
 @pytest.mark.parametrize("timer", [True, False])

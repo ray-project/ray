@@ -1,5 +1,4 @@
 import collections
-import dataclasses
 import fcntl
 import functools
 import glob
@@ -1382,21 +1381,18 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         """Hand a booted sandbox to a create that boots the same way.
 
         A warm pool boots sandboxes before the creates they serve, with its
-        profile's env. The sandbox's stored config becomes the create's, with
-        the create's env on top of the boot's, so ``get_config``, checkpoints,
-        and commands all see one config. The boot's env is already in the
-        sandbox's OCI spec, so each command gets the create's env passed in.
+        profile's env. The sandbox's stored config becomes the create's, so
+        ``get_config``, checkpoints, and commands all see one config. The
+        sandbox's OCI spec holds only the env it booted with, so each command
+        gets the create's env passed in.
 
         Args:
             sandbox_id: The booted sandbox.
             config: The create's config, whose boot-time fields match the
-                sandbox's.
+                sandbox's and whose env has the boot's env under its own.
         """
         meta = self._get_metadata_or_raise(sandbox_id)
-        booted: SandboxConfig = meta["config"]
-        meta["config"] = dataclasses.replace(
-            config, env={**(booted.env or {}), **(config.env or {})}
-        )
+        meta["config"] = config
         meta["assigned_env"] = dict(config.env or {})
 
     def exec_command(
