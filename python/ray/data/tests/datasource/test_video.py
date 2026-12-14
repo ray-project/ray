@@ -168,6 +168,19 @@ def test_read_videos_invalid_params():
     with pytest.raises(ValueError):
         ray.data.read_videos(uri, fps=1.5)  # pyrefly: ignore[bad-argument-type]
 
+    # `decode_device` is "cpu" or "cuda", and "cuda" needs a GPU per read task.
+    with pytest.raises(ValueError, match="Expected `decode_device`"):
+        ray.data.read_videos(uri, decode_device="gpu")  # pyrefly: ignore
+    with pytest.raises(ValueError, match="needs a GPU for each read task"):
+        ray.data.read_videos(uri, decode_device="cuda")
+
+
+@pytest.mark.parametrize("datasource_v2", [False], indirect=True)
+def test_read_videos_on_gpu_needs_datasource_v2():
+    uri = "s3://anonymous@ray-example-data/basketball.mp4"
+    with pytest.raises(ValueError, match="needs the DataSourceV2 reader"):
+        ray.data.read_videos(uri, decode_device="cuda", num_gpus=1)
+
 
 if __name__ == "__main__":
     import sys
