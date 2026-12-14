@@ -303,7 +303,9 @@ def test_a_file_that_grew_while_a_line_crossed_a_chunks_end_fails(monkeypatch):
     "name, codec",
     [("a.jsonl.zst", "zstd"), ("A.JSONL.GZ", "gzip"), ("a.jsonl.br", "brotli")],
 )
-def test_reader_decodes_a_streamed_file_by_its_extension(tmp_path, name, codec):
+def test_reader_does_not_inspect_a_compressed_file_without_a_plan_schema(
+    tmp_path, name, codec
+):
     path = tmp_path / name
     rows = b"".join(b'{"id": %d}\n' % i for i in range(200))
     path.write_bytes(pa.Codec(codec).compress(rows).to_pybytes())
