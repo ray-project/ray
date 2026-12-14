@@ -11,6 +11,7 @@ import json
 import os
 import signal
 import sys
+import traceback
 import types
 from typing import Dict, List
 
@@ -57,6 +58,7 @@ def main() -> None:
         # Inside, so that a failed import comes back as an error too.
         _load_image_utils(packages)._build_rootfs_image(*args)
     except BaseException as err:
+        traceback.print_exc()
         # MemoryError and KeyboardInterrupt, among others, have no message.
         message = str(err) or type(err).__name__
         print(CHILD_ERROR + json.dumps(message), flush=True)
