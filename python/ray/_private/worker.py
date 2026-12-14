@@ -752,17 +752,21 @@ class Worker:
         """Get the err log file path"""
         return self._err_filepath if self._err_filepath is not None else ""
 
+    @staticmethod
+    def _get_log_offset(filepath: Optional[AnyStr]) -> int:
+        """Return the log size, or zero if the path is unset or no longer exists."""
+        if filepath is None:
+            return 0
+        try:
+            return os.path.getsize(filepath)
+        except FileNotFoundError:
+            return 0
+
     def get_current_out_offset(self) -> int:
-        """Get the current offset of the out file if seekable, else 0"""
-        if self._out_filepath is not None:
-            return os.path.getsize(self._out_filepath)
-        return 0
+        return self._get_log_offset(self._out_filepath)
 
     def get_current_err_offset(self) -> int:
-        """Get the current offset of the err file if seekable, else 0"""
-        if self._err_filepath is not None:
-            return os.path.getsize(self._err_filepath)
-        return 0
+        return self._get_log_offset(self._err_filepath)
 
     def get_serialization_context(self):
         """Get the SerializationContext of the job that this worker is processing.

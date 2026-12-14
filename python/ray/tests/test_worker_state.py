@@ -17,6 +17,25 @@ _SYSTEM_CONFIG = {
 }
 
 
+def test_worker_log_offsets_after_file_removal(tmp_path):
+    worker = ray._private.worker.Worker()
+    stdout = tmp_path / "worker.out"
+    stderr = tmp_path / "worker.err"
+    stdout.write_bytes(b"out")
+    stderr.write_bytes(b"error")
+    worker.set_out_file(str(stdout))
+    worker.set_err_file(str(stderr))
+
+    stdout.unlink()
+    assert worker.get_current_out_offset() == 0
+    assert worker.get_current_err_offset() == 5
+
+    stdout.write_bytes(b"new")
+    stderr.unlink()
+    assert worker.get_current_out_offset() == 3
+    assert worker.get_current_err_offset() == 0
+
+
 def test_worker_paused(shutdown_only):
     ray.init(num_cpus=1, _system_config=_SYSTEM_CONFIG)
 
