@@ -478,6 +478,15 @@ def test_read_lerobot_grouping_same_row_count(
         ),
         pytest.param({"decode_device": "gpu"}, "'cpu' or 'cuda'", id="decode_device"),
         pytest.param({"decode_device": "cuda"}, "num_gpus", id="cuda_without_gpus"),
+        pytest.param(
+            {
+                "decode_device": "cuda",
+                "num_gpus": 0,
+                "ray_remote_args": {"num_gpus": 1},
+            },
+            "num_gpus",
+            id="cuda_with_zero_named_gpus",
+        ),
     ],
 )
 def test_read_lerobot_rejects_invalid_arguments(
