@@ -290,27 +290,26 @@ def _runsc_extra_flags() -> List[str]:
 
     Raises:
         SandboxCreationError: If the value can't be split like a shell command
-            line, has a token that isn't a flag, or sets a flag that Ray sets.
+            line, has a word that isn't a flag, or sets a flag that Ray sets.
+            Callers of a sandbox API see the message, so it says which word
+            or flag is wrong without quoting the node's value.
     """
-    value = os.environ.get(_RUNSC_FLAGS_ENV, "")
     try:
-        flags = shlex.split(value)
+        flags = shlex.split(os.environ.get(_RUNSC_FLAGS_ENV, ""))
     except ValueError as err:
         raise SandboxCreationError(
-            f"{_RUNSC_FLAGS_ENV}={value!r} isn't a valid shell command line: {err}"
+            f"{_RUNSC_FLAGS_ENV} isn't a valid shell command line: {err}"
         ) from None
-    for flag in flags:
+    for position, flag in enumerate(flags, start=1):
         name = flag.lstrip("-").partition("=")[0]
         if not flag.startswith("-") or not name:
             # runsc would read it as the subcommand.
             raise SandboxCreationError(
-                f"{_RUNSC_FLAGS_ENV}={value!r}: {flag!r} isn't a flag. Write a "
+                f"{_RUNSC_FLAGS_ENV}: word {position} isn't a flag. Write a "
                 "flag's value as --flag=value."
             )
         if name in _RUNSC_RESERVED_FLAGS:
-            raise SandboxCreationError(
-                f"{_RUNSC_FLAGS_ENV}={value!r}: Ray sets --{name} itself."
-            )
+            raise SandboxCreationError(f"{_RUNSC_FLAGS_ENV}: Ray sets --{name} itself.")
     return flags
 
 

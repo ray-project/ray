@@ -3595,29 +3595,33 @@ def test_restore_in_place_rejects_bad_node_runsc_flags_before_it_runs_runsc(
 @pytest.mark.parametrize(
     "value, reason",
     [
-        ("--platform='kvm", "valid shell command line"),
-        # runsc would read a token that isn't a flag as the subcommand.
-        ("--platform kvm", "'kvm' isn't a flag"),
-        ("kvm", "'kvm' isn't a flag"),
-        ("--", "'--' isn't a flag"),
+        ("--platform='kvm", " isn't a valid shell command line: No closing quotation"),
+        # runsc would read a word that isn't a flag as the subcommand.
+        (
+            "--debug-log /var/log/runsc/",
+            ": word 2 isn't a flag. Write a flag's value as --flag=value.",
+        ),
+        ("kvm", ": word 1 isn't a flag. Write a flag's value as --flag=value."),
+        ("--", ": word 1 isn't a flag. Write a flag's value as --flag=value."),
         # Ray relies on the values that it gives these.
-        ("--ignore-cgroups=false", "Ray sets --ignore-cgroups itself"),
-        ("-rootless", "Ray sets --rootless itself"),
-        ("--platform=kvm --root=/elsewhere", "Ray sets --root itself"),
-        ("--network=host", "Ray sets --network itself"),
-        ("--overlay2=none", "Ray sets --overlay2 itself"),
+        ("--ignore-cgroups=false", ": Ray sets --ignore-cgroups itself."),
+        ("-rootless", ": Ray sets --rootless itself."),
+        ("--platform=kvm --root=/elsewhere", ": Ray sets --root itself."),
+        ("--network=host", ": Ray sets --network itself."),
+        ("--overlay2=none", ": Ray sets --overlay2 itself."),
     ],
 )
 def test_runsc_flags_that_ray_cant_pass_on_fail_creates(monkeypatch, value, reason):
-    """A bad RAY_SANDBOX_RUNSC_FLAGS fails creates with an error that names
-    the variable, rather than running sandboxes without the node's flags or
-    with flags that undo Ray's."""
+    """A bad RAY_SANDBOX_RUNSC_FLAGS fails creates, rather than running
+    sandboxes without the node's flags or with flags that undo Ray's. The
+    error names the variable and the word or flag that's wrong. It reaches
+    whoever asked for the sandbox, so it never quotes the node's value."""
     monkeypatch.setenv("RAY_SANDBOX_RUNSC_FLAGS", value)
     monkeypatch.setattr(gvisor.shutil, "which", lambda name: f"/usr/bin/{name}")
     backend = GVisorSandboxBackend(image_manager=_RecordingImageManager())
-    with pytest.raises(SandboxCreationError, match="RAY_SANDBOX_RUNSC_FLAGS") as err:
+    with pytest.raises(SandboxCreationError) as err:
         backend.create_sandbox(GVisorSandboxConfig(image="busybox:latest"))
-    assert reason in str(err.value)
+    assert str(err.value) == f"RAY_SANDBOX_RUNSC_FLAGS{reason}"
 
 
 def test_runsc_flags_cant_set_any_flag_of_rays_own_boot_commands():
