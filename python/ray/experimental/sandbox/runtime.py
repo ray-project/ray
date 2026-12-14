@@ -434,17 +434,23 @@ class SandboxRuntime:
         warm_pool: Sandboxes to keep booted ahead of creates: a list of
             profiles, each the ``create()`` keyword arguments of one boot
             configuration plus its pool ``"size"``. A profile takes no
-            ``ttl_seconds``: a TTL belongs to each create. A create whose arguments
-            match a profile's (``env``, ``ttl_seconds`` and
-            ``timeout_seconds`` aside, though a GPU sandbox's
-            ``NVIDIA_DRIVER_CAPABILITIES`` must match too, since it's fixed
-            at boot) takes a booted sandbox at once, which
-            runs every command with the create's ``env`` (on top of the
-            profile's). A profile holds at most ``size`` sandboxes, ready or
-            in use: the runtime boots a new one when a sandbox it handed out
-            is deleted, not when it's handed out, and creates that find none
-            ready boot cold, outside the pool, with the same ``env``. None or
-            empty keeps no pool.
+            ``ttl_seconds``: a TTL belongs to each create. None or empty
+            keeps no pool.
+
+            * What must match: a create takes one of a profile's booted
+              sandboxes at once when its arguments equal the profile's,
+              apart from those in the next item. A GPU sandbox's
+              ``NVIDIA_DRIVER_CAPABILITIES`` in ``env`` must match too,
+              since it's fixed at boot.
+            * What may differ: ``env``, ``ttl_seconds`` and
+              ``timeout_seconds``. The sandbox runs every command with the
+              create's ``env`` on top of the profile's.
+            * What a miss does: a create that finds no sandbox ready boots
+              cold, outside the pool, with the same ``env``.
+
+            A profile holds at most ``size`` sandboxes, ready or in use: the
+            runtime boots a new one when a sandbox it handed out is deleted,
+            not when it's handed out.
     """
 
     def __init__(
