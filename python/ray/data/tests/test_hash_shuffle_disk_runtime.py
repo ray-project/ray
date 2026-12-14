@@ -434,12 +434,6 @@ def test_copy_local_members_short_read_fails(tmp_path):
         os.close(fd)
 
 
-_FETCH_FROM_FILE_SERVER = (
-    "ray.data._internal.execution.operators.shuffle_operators."
-    "disk_shuffle_runtime._fetch_from_file_server"
-)
-
-
 @pytest.mark.parametrize(
     "mapper_node_id, expect_file_server",
     [("node-1", False), ("node-2", True)],
@@ -451,7 +445,9 @@ def test_fetch_members_routes_by_node(tmp_path, mapper_node_id, expect_file_serv
     members = [_FileRanges(path=str(tmp_path / "s.shf"), ranges=[(0, len(payload))])]
     fd, sink = _open_sink(tmp_path)
     try:
-        with patch(_FETCH_FROM_FILE_SERVER) as fetch_from_file_server:
+        with patch.object(
+            _runtime, "_fetch_from_file_server"
+        ) as fetch_from_file_server:
             _fetch_members(
                 sink, "shuffle-0", mapper_node_id, members, local_node_id="node-1"
             )
@@ -477,8 +473,9 @@ def test_fetch_members_falls_back_when_local_file_is_missing(tmp_path):
     fd, sink = _open_sink(tmp_path)
     sink_positions = []
     try:
-        with patch(
-            _FETCH_FROM_FILE_SERVER,
+        with patch.object(
+            _runtime,
+            "_fetch_from_file_server",
             side_effect=lambda sink, *args: sink_positions.append(sink._pos),
         ) as fetch_from_file_server:
             _fetch_members(sink, "shuffle-0", "node-1", members, local_node_id="node-1")
